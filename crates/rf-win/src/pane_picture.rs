@@ -121,6 +121,95 @@ fn display_p3(profile: &IWICColorContext) -> bool {
         && format!("{:x}", Sha256::digest(bytes)) == "7e1c7ec53e8ea35fed3e169dee62115ac045f26c7bc256fab16a5c26c29eacbd"
 }
 
+// Normalised Catmull-Rom weights at the destination pixel centres. Only
+// in-bounds source samples contribute, including at the edges of the frame.
+struct Tap {
+    start: usize,
+    weights: Vec<f32>,
+}
+
+fn taps(src: u32, dst: u32) -> Vec<Tap> {
+    let scale = f64::from(src) / f64::from(dst);
+    (0..dst).map(|i| {
+        let centre = (f64::from(i) + 0.5) * scale - 0.5;
+        let start = (centre - 2.0 * scale).ceil().max(0.0) as usize;
+        let end = ((centre + 2.0 * scale).floor() as usize + 1).min(src as usize);
+        let mut weights: Vec<f32> = (start..end).map(|j| {
+            let x = (j as f64 - centre).abs() / scale;
+            if x < 1.0 {
+                (1.0 + x * x * (1.5 * x - 2.5)) as f32
+            } else {
+                (0.5 * (1.0 - x) * (2.0 - x).powi(2)) as f32
+            }
+        }).collect();
+        let sum: f32 = weights.iter().sum();
+        for w in &mut weights { *w /= sum; }
+        Tap { start, weights }
+    }).collect()
+}
+
+// This Rec.2020 profile has a different transfer curve from the one assumed
+// by WIC's float converter. Filter in the source gamut before clipping (#2171).
+fn rec2020_fit(profile: &IWICColorContext, src: &IWICBitmapSource, (w, h): (u32, u32), (tw, th): (u32, u32)) -> Option<Bgra> {
+    use sha2::{Digest, Sha256};
+    use windows::Win32::Graphics::Imaging::WICRect;
+    let mut bytes = [0; 504];
+    let mut len = 0;
+    unsafe { profile.GetProfileBytes(&mut bytes, &mut len) }.ok()?;
+    if len as usize != bytes.len() || format!("{:x}", Sha256::digest(bytes)) != "f0d6596aaa04e6d59ecaab5c3d59ff0bbd67ff31844bdbcb6ea19a87e04bd02b" {
+        return None;
+    }
+    // Type 3 curve and D50 colourants from this exact profile, in 16.16 units.
+    let lut: [f32; 256] = std::array::from_fn(|i| {
+        let x = i as f32 / 255.0;
+        if x < 5324.0 / 65536.0 { x * (14564.0 / 65536.0) }
+        else { ((59616.0 * x + 5920.0) / 65536.0).powf(145636.0 / 65536.0) }
+    });
+    let horizontal = taps(w, tw);
+    let vertical = taps(h, th);
+    let mut line = vec![[0.0; 3]; tw as usize];
+    let mut pending = std::collections::VecDeque::new();
+    let mut next = 0;
+    let mut data = Vec::with_capacity((tw * th * 4) as usize);
+    let mut strip = vec![0; (w * 3 * 32) as usize];
+    for top in (0..h).step_by(32) {
+        let height = (h - top).min(32);
+        let rect = WICRect { X: 0, Y: top as i32, Width: w as i32, Height: height as i32 };
+        unsafe { src.CopyPixels(&rect, w * 3, &mut strip) }.ok()?;
+        for (offset, row) in strip.chunks_exact(w as usize * 3).take(height as usize).enumerate() {
+            let y = top as usize + offset;
+            for (dst, tap) in line.iter_mut().zip(&horizontal) {
+                *dst = [0.0; 3];
+                for (px, &weight) in row[3 * tap.start..].chunks_exact(3).zip(&tap.weights) {
+                    for c in 0..3 { dst[c] += lut[px[c] as usize] * weight; }
+                }
+            }
+            while let Some(tap) = vertical.get(next).filter(|t| t.start == y) {
+                pending.push_back((tap, vec![[0.0; 3]; tw as usize]));
+                next += 1;
+            }
+            for (tap, pixels) in &mut pending {
+                let weight = tap.weights[y - tap.start];
+                for (dst, src) in pixels.iter_mut().zip(&line) {
+                    for c in 0..3 { dst[c] += src[c] * weight; }
+                }
+            }
+            while pending.front().is_some_and(|(t, _)| y + 1 == t.start + t.weights.len()) {
+                for [b, g, r] in pending.pop_front()?.1 {
+                    data.extend([
+                        encoded(-0.01816689 * r - 0.10059618 * g + 1.11831236 * b),
+                        encoded(-0.12456781 * r + 1.13291463 * g - 0.00834077 * b),
+                        encoded(1.66036505 * r - 0.58745070 * g - 0.07281107 * b),
+                        255,
+                    ]);
+                }
+            }
+        }
+    }
+    (data.len() == (tw * th * 4) as usize).then_some(Bgra { width: tw, height: th, data })
+}
+
+
 fn encoded(linear: f32) -> u8 {
     let v = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
     (v * 255.0).round() as u8
@@ -289,6 +378,9 @@ fn photo_preview(factory: &IWICImagingFactory, profile: &IWICColorContext, sourc
         let mut src = source.clone();
         let fine = w.max(h) <= 16384 && u64::from(w) * u64::from(h) <= 52_000_000
             && source.GetPixelFormat().ok()? == GUID_WICPixelFormat24bppBGR;
+        if fine && orientation == 1 && let Some(image) = rec2020_fit(profile, source, (w, h), (tw, th)) {
+            return Some(image);
+        }
         if w.max(h) > 4096 {
             // Ask for full JPEG scanlines before the codec can subsample fine detail (#2171).
             if fine {
@@ -359,12 +451,13 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         let mut src: IWICBitmapSource = frame.cast()?;
         let profile = document_profile(&factory, &frame, path);
         let srgb = profile.as_ref().is_some_and(already_srgb);
+        // Keep the strip path available for 60 MP panoramas, bounded to 64 Mi pixels.
         // The float converter assumes the sRGB transfer curve. Other profiles,
         // notably linear TIFFs, must still go through the ICC transform below.
         if matches!(path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str(),
             "jpg" | "jpeg" | "jpe" | "jfif" | "tif" | "tiff")
             && fw.max(fh) > 2048 && size <= 2048 && fw.max(fh) <= 16384
-            && u64::from(fw) * u64::from(fh) <= 52_000_000
+            && u64::from(fw) * u64::from(fh) <= 64 * 1024 * 1024
             && (srgb || profile.as_ref().is_some_and(display_p3))
             && let Some(image) = linear_fit(&factory, &src, (tw, th), !srgb, orientation)
         {
@@ -521,6 +614,18 @@ mod tests {
         assert!(handles(Path::new("a.JPG")) && handles(Path::new("a.png")));
         assert!(!handles(Path::new("a.mp4")) && !handles(Path::new("a.pdf")) && !handles(Path::new("a.heic")) && !handles(Path::new("noext")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_weights_keep_constant_channels_at_the_edges() {
+        for (src, dst) in [(7901, 384), (4523, 220), (13, 1), (1, 1)] {
+            let kernels = taps(src, dst);
+            assert_eq!(kernels.len(), dst as usize);
+            for tap in kernels {
+                assert!(tap.start + tap.weights.len() <= src as usize);
+                assert!((tap.weights.iter().sum::<f32>() - 1.0).abs() < 0.00001);
+            }
+        }
     }
 
     #[test]
