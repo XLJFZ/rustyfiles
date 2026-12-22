@@ -68,6 +68,13 @@ fn decode(reader: impl Read, size: u32) -> Option<RgbaImage> {
     }
     // Request the transform before rendering, while the decoder still has the source precision.
     picture.request_color_encoding(target);
+    if reduce {
+        // A 34 MP photo exhausted the 768 MiB decoder budget before the first row (#4858).
+        // Bound the working grids per render and filter only after joining the bands.
+        let linear = render_linear(&mut picture, (8_000_000 / w).max(1))?;
+        drop(picture);
+        return Some(reduce_linear(linear, side));
+    }
     let frame = picture.render_frame(0).ok()?;
     let mut stream = frame.stream();
     let channels = stream.channels() as usize;
@@ -75,34 +82,45 @@ fn decode(reader: impl Read, size: u32) -> Option<RgbaImage> {
         return None;
     }
     // The stream already applies the file's orientation and selects the first alpha channel.
-    if !reduce {
-        let mut rgba = RgbaImage::new(w, h);
-        let mut row = vec![0u8; w as usize * channels];
-        for pixels in rgba.rows_mut() {
-            if stream.write_to_buffer(&mut row) != row.len() {
-                return None;
-            }
-            for (dst, src) in pixels.zip(row.chunks_exact(channels)) {
-                dst.0 = expand(src, 255)?;
-            }
-        }
-        return Some(rgba);
-    }
-    let mut linear = Linear::new(w, h);
-    let mut row = vec![0u16; w as usize * channels];
-    for pixels in linear.rows_mut() {
+    let mut rgba = RgbaImage::new(w, h);
+    let mut row = vec![0u8; w as usize * channels];
+    for pixels in rgba.rows_mut() {
         if stream.write_to_buffer(&mut row) != row.len() {
             return None;
         }
         for (dst, src) in pixels.zip(row.chunks_exact(channels)) {
-            let [r, g, b, a] = expand(src, u16::MAX)?;
-            let associate = |v: u16| ((u32::from(v) * u32::from(a) + 32767) / 65535) as u16;
-            dst.0 = [associate(r), associate(g), associate(b), a];
+            dst.0 = expand(src, 255)?;
         }
     }
-    drop(frame);
-    drop(picture);
-    Some(reduce_linear(linear, side))
+    Some(rgba)
+}
+
+fn render_linear(picture: &mut JxlImage, band_rows: u32) -> Option<Linear> {
+    let (w, h) = (picture.width(), picture.height());
+    let mut linear = Linear::new(w, h);
+    let mut rows = linear.rows_mut();
+    for top in (0..h).step_by(band_rows as usize) {
+        let height = band_rows.min(h - top);
+        picture.set_image_region(jxl_oxide::CropInfo { left: 0, top, width: w, height });
+        let frame = picture.render_frame_cropped(0).ok()?;
+        let mut stream = frame.stream();
+        let channels = stream.channels() as usize;
+        if (stream.width(), stream.height()) != (w, height) || !(1..=4).contains(&channels) {
+            return None;
+        }
+        let mut row = vec![0u16; w as usize * channels];
+        for pixels in rows.by_ref().take(height as usize) {
+            if stream.write_to_buffer(&mut row) != row.len() {
+                return None;
+            }
+            for (dst, src) in pixels.zip(row.chunks_exact(channels)) {
+                let [r, g, b, a] = expand(src, u16::MAX)?;
+                let associate = |v: u16| ((u32::from(v) * u32::from(a) + 32767) / 65535) as u16;
+                dst.0 = [associate(r), associate(g), associate(b), a];
+            }
+        }
+    }
+    Some(linear)
 }
 
 fn expand<T: Copy>(src: &[T], opaque: T) -> Option<[T; 4]> {
@@ -137,6 +155,17 @@ fn reduce_linear(src: Linear, side: u32) -> RgbaImage {
 mod tests {
     use super::*;
     use rf_convert::{Picture, PictureFormat, PictureOptions, encode_picture};
+
+    #[test]
+    fn cropped_bands_keep_every_row_including_the_short_last_band() {
+        let rgba: Vec<u8> = (0..32).flat_map(|y| [y * 7, 96, 45, 255].repeat(64)).collect();
+        let picture = Picture { width: 64, height: 32, rgba: &rgba };
+        let bytes = encode_picture(picture, PictureFormat::Jxl, &PictureOptions::default()).unwrap();
+        let mut image = JxlImage::builder().read(bytes.as_slice()).unwrap();
+        let full = render_linear(&mut image, 32).unwrap();
+        assert_ne!(full.get_pixel(0, 0), full.get_pixel(0, 31));
+        assert_eq!(render_linear(&mut image, 13).unwrap(), full);
+    }
 
     #[test]
     fn highlights_are_averaged_in_linear_light() {
