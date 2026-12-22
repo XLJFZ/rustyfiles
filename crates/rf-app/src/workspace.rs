@@ -9510,6 +9510,14 @@ impl Workspace {
             }
             col = col.children(net_drive_rows);
         }
+        #[cfg(windows)]
+        if !rail {
+            let tab = self.active_view();
+            let v = tab.read(cx);
+            if matches!(v.location(), Location::Path(_)) && !v.loading {
+                col = col.child(tab.update(cx, |v, cx| v.photo_sidebar(p, cx)));
+            }
+        }
         // The tags are known at once, the pins and drives above them a moment later: drawn before those, the coloured tag rows stood
         // at the top of the sidebar for the first 90 ms of a cold start and then jumped down (seen frame by frame:
         // a red and blue flash when a folder is opened with the app closed). They wait for the places.

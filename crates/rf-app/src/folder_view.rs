@@ -38,6 +38,9 @@ mod fold_memory;
 pub(crate) mod prop_cols;
 /// The Photos layout: justified rows of pictures under month headers.
 mod photos;
+mod photo_filters;
+#[cfg(windows)]
+use rf_win::photo_metadata;
 /// Combined duration of selected media files for the status bar.
 mod sel_duration;
 pub(crate) use sel_duration::SelectionDuration;
@@ -1245,20 +1248,20 @@ struct View {
 }
 
 fn compute_view(entries: &[Entry], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
-    compute_view_ranked(entries, filter, sort, then, group, extra, None)
+    compute_view_ranked(entries, filter, sort, then, group, extra, None, None)
 }
 
 /// [`compute_view`] for the sort keys that sort by a rank made beforehand (tag, path: see
 /// `sort_ext`). Without the ranks the view is sorted by name and says so in its `spec` (it is
 /// then not taken for the view of the wanted sort).
-fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, ranks: Option<&[u32]>) -> View {
+fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, ranks: Option<&[u32]>, photos: Option<&photo_filters::PhotoFilters>) -> View {
     let mut all: Vec<u32> = (0..entries.len() as u32).collect();
     let sort = if sort.key.needs_ranks() && ranks.is_none() { SortSpec { key: SortKey::Name, ..sort } } else { sort };
     match ranks {
         Some(r) => sort.sort_indices_ranked(entries, r, &mut all),
         None => sort.sort_indices_then(&then, entries, &mut all),
     }
-    view_from_sorted(entries, Arc::new(all), filter, sort, then, group, extra)
+    view_from_sorted(entries, Arc::new(all), filter, sort, then, group, extra, photos)
 }
 
 /// A folder's entries after the watcher's changes (see `apply_patch`).
@@ -1357,8 +1360,9 @@ type Extra<'a> = Option<&'a dyn Fn(u32) -> (u32, String)>;
 
 /// [`compute_view`] from entries already in sort order: filtering only (typing in the filter
 /// box of a 100,000-file folder costs a pass over the names, not a sort per keystroke).
-fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
-    let mut v: Vec<u32> = sorted.iter().copied().filter(|&i| filter.accepts(&entries[i as usize])).collect();
+fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, photos: Option<&photo_filters::PhotoFilters>) -> View {
+    let mut v: Vec<u32> = sorted.iter().copied().filter(|&i| filter.accepts(&entries[i as usize])
+        && photos.is_none_or(|f| f.accepts(&entries[i as usize].name))).collect();
     let mut rows = Vec::new();
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
@@ -1790,6 +1794,7 @@ pub struct FolderView {
     /// visible index → row index (grouping only).
     row_of_vi: Vec<usize>,
     pub filter: Filter,
+    photo_filters: photo_filters::PhotoFilters,
     pub(crate) selected: HashSet<u32>,
     /// Columns for Windows properties: nothing is allocated or started until one is chosen.
     props: prop_cols::PropState,
@@ -2319,6 +2324,7 @@ impl FolderView {
             win_tags: Default::default(),
             rows: Vec::new(),
             row_of_vi: Vec::new(),
+            photo_filters: Default::default(),
             filter: Filter {
                 show_hidden: prefs.show_hidden,
                 show_system: prefs.show_system_files,
@@ -3445,6 +3451,7 @@ impl FolderView {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.photo_filters = Default::default();
         // This PC reached by Back, Forward, a saved session or a pane made on it (not by `navigate`): Home takes its place in the
         // history, so Back does not land on it again and again
         if this_pc_to_home(cx.global::<crate::settings::Settings>().this_pc_opens_home, self.location()) {
@@ -4680,6 +4687,7 @@ impl FolderView {
             self.sortx_before_swap();
         }
         self.entries = new_entries;
+        self.scan_photos(cx);
         self.entries_gen += 1;
         // A watcher patch or reload updated this folder; drop any cached side-column copy so going back to its parent shows the new list (issue 3818).
         if let Some(dir) = self.location().path().map(Path::to_path_buf) {
@@ -4802,15 +4810,16 @@ impl FolderView {
                 }
             };
             let extra: Extra = if group.needs_extra() { Some(&key) } else { None };
+            let photos = self.photo_filters.active().then_some(&self.photo_filters);
             match &self.sorted_cache {
                 // the same entries in the same order: only the filter or grouping changed
                 Some((sort, generation, sorted)) if *sort == self.sort && *generation == self.entries_gen && sorted.len() == self.entries.len() => {
-                    view_from_sorted(&self.entries, sorted.clone(), &self.filter, self.sort, self.sort_then, self.group, extra)
+                    view_from_sorted(&self.entries, sorted.clone(), &self.filter, self.sort, self.sort_then, self.group, extra, photos)
                 }
                 _ => {
                     // (ranks for a sort by tag or path; None for every other key)
                     let ranks = self.sortx_ranks();
-                    compute_view_ranked(&self.entries, &self.filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
+                    compute_view_ranked(&self.entries, &self.filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()), photos)
                 }
             }
         };
@@ -4946,6 +4955,10 @@ impl FolderView {
         match view {
             // (a grouping that needs the tag store or the parents was not computed off this thread)
             Some(v) if v.len == self.entries.len() && v.spec == (self.filter.clone(), self.sort, self.group, self.sort_then) && !self.group.needs_extra() => {
+                if self.photo_filters.active() {
+                    self.sorted_cache = Some((self.sort, self.entries_gen, v.sorted));
+                    return false;
+                }
                 self.install_view(v);
                 true
             }
@@ -12652,7 +12665,7 @@ mod tile_tests {
                 for dot_hidden in [false, true] {
                     let f = Filter { query: q.into(), dot_hidden, ..Default::default() };
                     let full = compute_view(&entries, &f, sort, rf_core::SortThen::NONE, GroupBy::None, None);
-                    let fast = view_from_sorted(&entries, base.sorted.clone(), &f, sort, rf_core::SortThen::NONE, GroupBy::None, None);
+                    let fast = view_from_sorted(&entries, base.sorted.clone(), &f, sort, rf_core::SortThen::NONE, GroupBy::None, None, None);
                     assert_eq!(full.visible, fast.visible, "{key:?} {q:?}");
                 }
             }
@@ -15795,12 +15808,12 @@ mod view_cost_tests {
         let spec = SortSpec::default();
         let sorted = compute_view(&es, &f, spec, SortThen::NONE, GroupBy::None, None).sorted;
         for g in [GroupBy::Modified, GroupBy::Created, GroupBy::Day, GroupBy::Month, GroupBy::Year, GroupBy::Type, GroupBy::Size, GroupBy::Name] {
-            let v = time(&format!("group {g:?}"), || view_from_sorted(&es, sorted.clone(), &f, spec, SortThen::NONE, g, None));
+            let v = time(&format!("group {g:?}"), || view_from_sorted(&es, sorted.clone(), &f, spec, SortThen::NONE, g, None, None));
             println!("   rows {} fingerprint {}", v.rows.len(), fingerprint(&v));
         }
         for q in ["ş", "rapor", "çalış", "IMG_00"] {
             let fq = Filter { query: q.into(), ..f.clone() };
-            let v = time(&format!("filter {q:?}"), || view_from_sorted(&es, sorted.clone(), &fq, spec, SortThen::NONE, GroupBy::None, None));
+            let v = time(&format!("filter {q:?}"), || view_from_sorted(&es, sorted.clone(), &fq, spec, SortThen::NONE, GroupBy::None, None, None));
             println!("   kept {}", v.visible.len());
         }
     }

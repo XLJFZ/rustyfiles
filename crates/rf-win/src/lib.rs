@@ -113,6 +113,7 @@ pub mod jumplists;
 pub mod wsearch;
 pub mod preview_host;
 pub mod props;
+pub mod photo_metadata;
 pub mod propcols;
 pub mod recycle;
 pub mod recycle_settings;

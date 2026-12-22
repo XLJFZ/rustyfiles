@@ -1,0 +1,246 @@
+//! Read once per local picture on the folder's background worker. Ask for all
+//! fields together so a shell handler only has to open the file once.
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use rf_core::propcols::{PropCell, PropValue};
+use crate::propcols::{PropSource, SystemSource};
+
+fn windows_rating(value: i64) -> Option<i8> {
+    match value {
+        1..=12 => Some(1),
+        13..=37 => Some(2),
+        38..=62 => Some(3),
+        63..=87 => Some(4),
+        88..=99 => Some(5),
+        _ => None,
+    }
+}
+
+fn xmp_rating(xml: &str) -> Option<i8> {
+    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    const RATING: (&str, &str) = ("http://ns.adobe.com/xap/1.0/", "Rating");
+    let options = roxmltree::ParsingOptions { nodes_limit: 32_768, ..Default::default() };
+    let doc = roxmltree::Document::parse_with_options(xml, options).ok()?;
+    let value = doc.descendants().filter(|n| n.has_tag_name((RDF, "RDF"))).flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name((RDF, "Description")))
+        .find_map(|n| n.attribute(RATING).or_else(|| n.children().find(|c| c.has_tag_name(RATING))?.text()))?;
+    value.trim().parse().ok().filter(|n| (-1..=5).contains(n))
+}
+
+fn local_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if crate::propcols::is_online_only(meta.file_attributes()) {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+// A RAW sidecar can override even an existing rating, including when the
+// photographer cleared the stars. A same-stem JPEG must not inherit it.
+fn sidecar_rating(path: &Path) -> Option<i8> {
+    if !rf_convert::is_camera_raw(&rf_convert::ext_of(path)) {
+        return None;
+    }
+    let xmp = path.with_extension("xmp");
+    if !local_file(&xmp) {
+        return None;
+    }
+    let mut xml = String::new();
+    std::fs::File::open(xmp).ok()?.take(2 << 20).read_to_string(&mut xml).ok()?;
+    xmp_rating(&xml)
+}
+
+fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 6] {
+    let number = |i: usize| match &cells.get(i)?.value {
+        PropValue::Int(n) => Some(*n),
+        _ => None,
+    };
+    let stars = sidecar.or_else(|| number(5).and_then(windows_rating))
+        .or_else(|| number(6).filter(|v| (1..=5).contains(v)).map(|v| v as i8));
+    let mut values = std::array::from_fn(|i| cells.get(i).map(|c| c.text.trim().to_owned()).unwrap_or_default());
+    if values[0].is_empty() {
+        values[0] = cells.get(7).map(|c| c.text.trim().to_owned()).unwrap_or_default();
+    }
+    values[5] = match stars {
+        Some(n) => n.to_string(),
+        None if !cells.is_empty() => "0".to_owned(),
+        None => String::new(),
+    };
+    values
+}
+
+// Lightroom can store the rating in an XMP packet the Windows handler omits.
+fn embedded_rating(mut data: &[u8]) -> Option<i8> {
+    let end = b"</x:xmpmeta>";
+    while let Some(start) = data.windows(10).position(|w| w == b"<x:xmpmeta") {
+        let packet = &data[start..];
+        let len = packet.windows(end.len()).position(|w| w == end)? + end.len();
+        if let Some(stars) = std::str::from_utf8(&packet[..len]).ok().and_then(xmp_rating) {
+            return Some(stars);
+        }
+        data = &packet[len..];
+    }
+    None
+}
+
+// A JPEG XL container stores a big-endian TIFF offset at the front of its Exif box.
+fn jxl_exif(mut data: &[u8]) -> Option<&[u8]> {
+    while data.len() >= 8 {
+        let len = u32::from_be_bytes(data[..4].try_into().ok()?) as usize;
+        if len < 8 { return None; }
+        let (item, rest) = data.split_at_checked(len)?;
+        if &item[4..8] == b"Exif" {
+            let offset = u32::from_be_bytes(item.get(8..12)?.try_into().ok()?) as usize;
+            return item.get(12..)?.get(offset..);
+        }
+        data = rest;
+    }
+    None
+}
+
+fn camera_fields(data: &[u8], values: &mut [String; 6]) {
+    use exif::Tag;
+    let data = if data.get(4..8) == Some(b"JXL ") { jxl_exif(data).unwrap_or_default() } else { data };
+    // A TIFF's pixel strips and some tags can be beyond the bounded prefix.
+    let Ok(exif) = exif::Reader::new().continue_on_error(true).read_from_container(&mut std::io::Cursor::new(data))
+        .or_else(|e| e.distill_partial_result(|_| {})) else { return };
+    let tags = [Tag::Model, Tag::LensModel, Tag::FNumber, Tag::PhotographicSensitivity, Tag::ExposureTime];
+    for (value, tag) in values.iter_mut().zip(tags) {
+        if let Some(field) = exif.get_field(tag, exif::In::PRIMARY) {
+            let text = field.display_value().with_unit(&exif).to_string();
+            let label = text.trim_matches('"').trim();
+            if !label.is_empty() && label.len() < 200 && !label.chars().any(char::is_control) {
+                *value = label.to_owned();
+            }
+        }
+    }
+}
+
+// Lightroom writes the main directory after the strips but the EXIF subdirectory
+// before them. Keep the original EXIF offsets and copy just the model and pointer.
+fn tiff_directory(head: &mut Vec<u8>, tail: &[u8], start: u64) -> Option<()> {
+    if head.get(..4)? != b"II*\0" { return None; }
+    let offset = |b: &[u8]| Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as u64);
+    let pos = offset(&head[4..])?;
+    if pos < head.len() as u64 { return None; }
+    let directory = tail.get(pos.checked_sub(start)? as usize..)?;
+    let count = u16::from_le_bytes(directory.get(..2)?.try_into().ok()?) as usize;
+    let entries = directory.get(2..2 + count * 12)?;
+    let mut model = entries.chunks_exact(12).find(|e| e[..4] == [16, 1, 2, 0])?.to_vec();
+    let exif = entries.chunks_exact(12).find(|e| e[..4] == [105, 135, 4, 0] && offset(&e[4..]) == Some(1))?;
+    let len = offset(&model[4..])? as usize;
+    if len > 256 { return None; }
+    if len > 4 {
+        let at = offset(&model[8..])?;
+        if at >= start {
+            let name = tail.get((at - start) as usize..)?.get(..len)?;
+            model[8..].copy_from_slice(&(head.len() as u32).to_le_bytes());
+            head.extend_from_slice(name);
+        }
+    }
+    let index = head.len() as u32;
+    head[4..8].copy_from_slice(&index.to_le_bytes());
+    head.extend_from_slice(&2u16.to_le_bytes());
+    head.extend_from_slice(&model);
+    head.extend_from_slice(exif);
+    head.extend_from_slice(&[0; 4]);
+    Some(())
+}
+
+fn photo_header(path: &Path) -> std::io::Result<(Vec<u8>, Option<i8>)> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let mut data = Vec::new();
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let limit = 256 << 10;
+    (&mut file).take(limit).read_to_end(&mut data)?;
+    let mut rating = embedded_rating(&data);
+    // Some exports put EXIF and XMP after the compressed image.
+    if data.len() == limit as usize {
+        match ext.as_str() {
+            "tiff" | "tif" => {
+                let start = file.seek(SeekFrom::End(-(limit as i64)))?;
+                let mut tail = Vec::new();
+                file.take(limit).read_to_end(&mut tail)?;
+                rating = rating.or_else(|| embedded_rating(&tail));
+                let _ = tiff_directory(&mut data, &tail, start);
+            }
+            "avif" | "heic" | "heif" if rating.is_none() && file.metadata()?.len() <= 4 << 20 => {
+                file.take((4 << 20) - limit).read_to_end(&mut data)?;
+                rating = embedded_rating(&data);
+            }
+            _ => {}
+        }
+    }
+    Ok((data, rating))
+}
+
+pub fn read(path: &Path) -> [String; 6] {
+    static SOURCE: OnceLock<SystemSource> = OnceLock::new();
+    static KEYS: OnceLock<[Arc<str>; 8]> = OnceLock::new();
+    if crate::drives::is_network_path(path) || !local_file(path) {
+        return Default::default();
+    }
+    let names = KEYS.get_or_init(|| [
+        "System.Photo.CameraModel", "System.Photo.LensModel", "System.Photo.FNumber",
+        "System.Photo.ISOSpeed", "System.Photo.ExposureTime", "System.Rating",
+        "System.SimpleRating", "System.Photo.CameraManufacturer",
+    ].map(Arc::from));
+    let source = SOURCE.get_or_init(|| SystemSource::new(Duration::from_secs(2)));
+    let cells = source.read(path, names).unwrap_or_default();
+    let (data, embedded) = photo_header(path).unwrap_or_default();
+    let rating = sidecar_rating(path).or(embedded);
+    let mut values = fields(&cells, rating);
+    camera_fields(&data, &mut values);
+    values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_raw_and_a_cleared_rating_override_the_camera() {
+        let mut cells = vec![PropCell::empty(); 8];
+        cells[5] = PropCell::new("5 stars", PropValue::Int(99));
+        cells[7] = PropCell::new("DJI", PropValue::text("DJI"));
+        assert_eq!(fields(&cells, None)[0], "DJI");
+        assert_eq!(fields(&cells, None)[5], "5");
+        assert_eq!(fields(&cells, Some(-1))[5], "-1");
+        assert_eq!(fields(&cells, Some(0))[5], "0");
+        assert_eq!(fields(&[], None)[5], "");
+        assert_eq!(windows_rating(37), Some(2));
+        assert_eq!(windows_rating(38), Some(3));
+        assert_eq!(windows_rating(100), None);
+    }
+
+    #[test]
+    fn bounded_jxl_and_tiff_offsets() {
+        assert_eq!(jxl_exif(b"\0\0\0\x10Exif\0\0\0\0II*\0"), Some(&b"II*\0"[..]));
+        assert_eq!(jxl_exif(b"\0\0\0\x10Exif\xff\xff\xff\xffII*\0"), None);
+        let mut head = b"II*\0\x64\0\0\0".to_vec();
+        let mut tail = vec![2, 0, 16, 1, 2, 0, 6, 0, 0, 0, 126, 0, 0, 0, 105, 135, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0];
+        assert!(tiff_directory(&mut head, &tail, 100).is_none());
+        tail.extend_from_slice(b"Model\0");
+        assert!(tiff_directory(&mut head, &tail, 100).is_some());
+        assert_eq!(&head[8..14], b"Model\0");
+        assert_eq!(head[4], 14);
+    }
+
+    #[test]
+    fn xmp_uses_the_rating_namespace_and_valid_range() {
+        let xml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><rdf:Description xmp:Rating="-1"/></rdf:RDF>"#;
+        assert_eq!(xmp_rating(xml), Some(-1));
+        let packet = format!(r#"head<x:xmpmeta xmlns:x="adobe:ns:meta/">{xml}</x:xmpmeta>tail"#);
+        assert_eq!(embedded_rating(packet.as_bytes()), Some(-1));
+        assert_eq!(xmp_rating(&xml.replace("-1", "6")), None);
+        assert_eq!(xmp_rating(&xml.replace("xmp:Rating", "Rating")), None);
+    }
+}
