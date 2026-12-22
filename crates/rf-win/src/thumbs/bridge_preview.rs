@@ -48,7 +48,25 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     if w.max(h) > 4096 || w.max(h) < if document { size } else { size.min(320) } {
         return None;
     }
-    crate::pane_picture::decode(&jpg, size).ok()
+    // The cache is already reduced. Letting the JPEG decoder subsample it
+    // again loses fine detail before the pane gets to filter it.
+    let full = crate::pane_picture::decode(&jpg, w.max(h)).ok()?;
+    fit_render(full, size.max(1))
+}
+
+fn fit_render(full: Bgra, size: u32) -> Option<Bgra> {
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images};
+    let long = full.width.max(full.height);
+    if long <= size {
+        return Some(full);
+    }
+    let fit = |n: u32| ((n * size + long / 2) / long).max(1);
+    let (width, height) = (fit(full.width), fit(full.height));
+    let src = images::ImageRef::new(full.width, full.height, &full.data, PixelType::U8x4).ok()?;
+    let mut dst = images::Image::new(width, height, PixelType::U8x4);
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom)).use_alpha(false);
+    Resizer::new().resize(&src, &mut dst, &options).ok()?;
+    Some(Bgra { width, height, data: dst.into_vec() })
 }
 
 fn instance(xml: &str) -> Option<String> {
@@ -132,6 +150,17 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitting_a_cached_jpeg_keeps_bgra_and_never_enlarges() {
+        for (w, h, size, expected) in [(7, 3, 4, (4, 2)), (1, 9, 2, (1, 2)), (3, 2, 12, (3, 2))] {
+            let pixel = [19, 100, 212, 255];
+            let full = Bgra { width: w, height: h, data: pixel.repeat((w * h) as usize) };
+            let out = fit_render(full, size).unwrap();
+            assert_eq!((out.width, out.height), expected);
+            assert_eq!(out.data, pixel.repeat((out.width * out.height) as usize));
+        }
+    }
 
     #[test]
     fn a_directory_hash_must_match_once() {
