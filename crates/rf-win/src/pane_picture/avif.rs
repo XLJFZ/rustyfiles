@@ -49,7 +49,18 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra>
         if src.transformFlags & (AVIF_TRANSFORM_CLAP | AVIF_TRANSFORM_PASP) != 0 {
             return None;
         }
-        let (w, h) = fitted(src.width, src.height, size.clamp(1, 4096));
+        let side = size.clamp(1, 4096);
+        let target = fitted(src.width, src.height, side);
+        // Reducing YUV all the way to a small preview loses colour detail before
+        // the P3 transform (#4855). Finish the fit in RGB, bounded to 1024 px.
+        let intermediate = if src.alphaPlane.is_null() && src.icc.size == 0
+            && src.colorPrimaries == 12 && src.transferCharacteristics == 13
+        {
+            side.max((side * 2).min(1024))
+        } else {
+            side
+        };
+        let (w, h) = fitted(src.width, src.height, intermediate);
         // libavif clears the diagnostic buffer even on a successful resize (#4855).
         if (w, h) != (src.width, src.height) && (!src.alphaPlane.is_null()
             || avifImageScale(image, w, h, &mut (*ptr).diag) != AVIF_RESULT_OK)
@@ -91,6 +102,11 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra>
             }
             out
         };
+        if (w, h) != target {
+            let buf = image::RgbaImage::from_raw(w, h, data)?;
+            data = image::imageops::resize(&buf, target.0, target.1, image::imageops::FilterType::CatmullRom).into_raw();
+        }
+        let (w, h) = target;
         if img.transformFlags & (AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR) != 0 {
             // Rotate anticlockwise, then mirror. The spatial operations preserve BGRA byte order.
             let mut buf = image::RgbaImage::from_raw(w, h, data)?;
@@ -140,7 +156,8 @@ fn srgb(pixel: [u16; 3], primaries: u16, transfer: u16) -> Option<[u8; 3]> {
     let [r, g, b] = v;
     let mut linear = match primaries {
         1 | 2 => v,
-        12 => [1.224745*r - 0.224904*g, -0.042058*r + 1.042081*g, -0.019642*r - 0.078655*g + 1.098537*b],
+        // Both spaces use D65. Channel differences keep equal inputs neutral (#4855).
+        12 => [r + 0.2249402*(r-g), g + 0.042057*(g-r), b + 0.0196376*(b-r) + 0.078636*(b-g)],
         9 => [1.660491*r - 0.587641*g - 0.072850*b, -0.124550*r + 1.132900*g - 0.008349*b, -0.018151*r - 0.100579*g + 1.118730*b],
         _ => return None,
     };
@@ -165,6 +182,14 @@ fn srgb(pixel: [u16; 3], primaries: u16, transfer: u16) -> Option<[u8; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_p3_grays_stay_neutral() {
+        for n in 0..=1023 {
+            let gray = ((n * 65535u32 + 511) / 1023) as u16;
+            assert_eq!(srgb([gray; 3], 12, 13), srgb([gray; 3], 1, 13));
+        }
+    }
 
     #[test]
     fn linear_and_hdr_grays_keep_their_order() {
