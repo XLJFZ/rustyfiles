@@ -50,8 +50,9 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra>
             return None;
         }
         let (w, h) = fitted(src.width, src.height, size.clamp(1, 4096));
+        // libavif clears the diagnostic buffer even on a successful resize (#4855).
         if (w, h) != (src.width, src.height) && (!src.alphaPlane.is_null()
-            || avifImageScale(image, w, h, std::ptr::null_mut()) != AVIF_RESULT_OK)
+            || avifImageScale(image, w, h, &mut (*ptr).diag) != AVIF_RESULT_OK)
         {
             return None;
         }
