@@ -227,6 +227,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Kanal", "Channels"),
     ("Boyutlar", "Dimensions"),
     ("Bit derinliği", "Bit depth"),
+    ("Derecelendirme", "Rating"),
     ("Kamera", "Camera"),
     ("Çekim tarihi", "Date taken"),
     ("Sanatçı", "Artist"),

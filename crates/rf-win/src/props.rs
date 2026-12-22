@@ -15,6 +15,8 @@ use windows::core::PCWSTR;
 use crate::shell::ensure_com;
 use crate::wide::wide;
 
+mod rating;
+
 /// (label, key) pairs shown in the preview pane, in display order.
 fn wanted() -> Vec<(&'static str, PROPERTYKEY)> {
     vec![
@@ -56,12 +58,12 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
     ensure_com();
     let w = wide(path);
     // BESTEFFORT: don't force slow handlers to fully parse; never hydrates cloud files by itself
-    let store: IPropertyStore =
-        match unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_BESTEFFORT | GPS_OPENSLOWITEM) } {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
+    let store: Option<IPropertyStore> = unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_BESTEFFORT | GPS_OPENSLOWITEM) }.ok();
     let mut out = Vec::new();
+    if let Some(stars) = rating::stars(path, store.as_ref()) {
+        out.push(("Derecelendirme", stars));
+    }
+    let Some(store) = store else { return out };
     for (label, key) in wanted() {
         if key == PKEY_Video_FrameWidth {
             if let (Some(wd), Some(h)) = (display(&store, &PKEY_Video_FrameWidth), display(&store, &PKEY_Video_FrameHeight)) {
