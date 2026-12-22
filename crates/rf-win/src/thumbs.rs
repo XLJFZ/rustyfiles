@@ -22,6 +22,8 @@ use crate::shell::ensure_com;
 use crate::thumb_limit;
 use crate::wide::wide;
 
+mod jxl;
+
 /// Straight-alpha BGRA, top-down rows.
 #[derive(Clone)]
 pub struct Bgra {
@@ -652,9 +654,14 @@ const LANE_THREADS: usize = 2;
 /// The picture of an urgent request. An ordinary picture file is decoded in this process (`pane_picture`) and not by the
 /// shell: with every core of a 16-thread machine busy, the shell's way of making a 1920 x 1080 JPEG's thumbnail took 63 ms
 /// to 2.5 s on a warm thread (up to 30 s on a lane thread while the list's workers made their tiles through the shell
-/// at the same moment) and WIC's 12 ms; on an idle machine 23 to 75 ms and 9 ms. Everything else, and a file WIC cannot
-/// read, is the shell's.
+/// at the same moment) and WIC's 12 ms; on an idle machine 23 to 75 ms and 9 ms. JPEG XL has its own decoder for the
+/// pane only: decoding full frames for every tile would be too costly. The shell still gets the files we cannot read.
 fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
+    if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly) && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jxl"))
+        && let Some(b) = jxl::preview(path, size)
+    {
+        return Some(b);
+    }
     if matches!(kind, Kind::Thumbnail) && crate::pane_picture::handles(path) {
         if let Ok(b) = crate::pane_picture::decode(path, size) {
             return Some(b);

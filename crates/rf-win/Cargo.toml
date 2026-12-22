@@ -9,6 +9,8 @@ publish.workspace = true
 # (the portable copy takes the installed copy's settings without its tabs: portable.rs)
 toml.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "exr", "hdr", "dds", "pnm"] }
+# The same JPEG XL decoder as rf-jxl's tests, with the ICC engine already used by image.
+jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms"] }
 fast_image_resize = { version = "6.2", features = ["only_u8x4"] }
 resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 kamadak-exif = "0.6"
