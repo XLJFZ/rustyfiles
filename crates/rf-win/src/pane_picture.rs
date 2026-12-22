@@ -66,6 +66,12 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
     let name = wide(path);
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        #[cfg(feature = "avif-preview")]
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("avif"))
+            && let Some(picture) = avif::preview(&factory, path, size)
+        {
+            return Ok(picture);
+        }
         let decoder = factory.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
         let (mut fw, mut fh) = (0u32, 0u32);
@@ -113,6 +119,8 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
 }
 
 mod avif_grid;
+#[cfg(feature = "avif-preview")]
+mod avif;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,190 @@
+//! Optional libavif path. Some Windows codecs return chroma and luma in place of RGB
+//! for 4:4:4 files. A profile transform cannot recover RGB from those values (#4855).
+use super::*;
+use libavif_sys::*;
+use std::io::Read;
+use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat64bppRGBA;
+
+struct Decoder(*mut avifDecoder);
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe { avifDecoderDestroy(self.0) }
+    }
+}
+
+pub(super) fn preview(factory: &IWICImagingFactory, path: &Path, size: u32) -> Option<Bgra> {
+    const LIMIT: u64 = 64 << 20;
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > LIMIT as usize {
+        return None;
+    }
+    decode(factory, &bytes, size)
+}
+
+fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra> {
+    // The decoder owns the image and ICC data. Its memory IO borrows bytes for this call.
+    unsafe {
+        let ptr = avifDecoderCreate();
+        if ptr.is_null() {
+            return None;
+        }
+        let _decoder = Decoder(ptr);
+        (*ptr).maxThreads = 2;
+        (*ptr).imageSizeLimit = 52_000_000;
+        (*ptr).imageDimensionLimit = 16384;
+        (*ptr).ignoreXMP = 1;
+        if avifDecoderSetIOMemory(ptr, bytes.as_ptr(), bytes.len()) != AVIF_RESULT_OK
+            || avifDecoderParse(ptr) != AVIF_RESULT_OK || avifDecoderNextImage(ptr) != AVIF_RESULT_OK
+        {
+            return None;
+        }
+        let image = (*ptr).image;
+        let src = image.as_ref()?;
+        // Leave clean apertures and non-square pixels to the platform's presentation logic.
+        if src.transformFlags & (AVIF_TRANSFORM_CLAP | AVIF_TRANSFORM_PASP) != 0 {
+            return None;
+        }
+        let (w, h) = fitted(src.width, src.height, size.clamp(1, 4096));
+        if (w, h) != (src.width, src.height) && (!src.alphaPlane.is_null()
+            || avifImageScale(image, w, h, std::ptr::null_mut()) != AVIF_RESULT_OK)
+        {
+            return None;
+        }
+        let img = image.as_ref()?;
+        let mut rgb = avifRGBImage::default();
+        avifRGBImageSetDefaults(&mut rgb, image);
+        rgb.depth = 16;
+        rgb.format = AVIF_RGB_FORMAT_RGBA;
+        rgb.alphaPremultiplied = 0;
+        rgb.rowBytes = w * 8;
+        let mut samples = vec![0u16; (w * h * 4) as usize];
+        rgb.pixels = samples.as_mut_ptr().cast();
+        if avifImageYUVToRGB(image, &mut rgb) != AVIF_RESULT_OK {
+            return None;
+        }
+        let mut data = if img.icc.size != 0 {
+            if img.icc.size > 4 << 20 || img.icc.data.is_null() {
+                return None;
+            }
+            let profile = factory.CreateColorContext().ok()?;
+            profile.InitializeFromMemory(std::slice::from_raw_parts(img.icc.data, img.icc.size)).ok()?;
+            let srgb = factory.CreateColorContext().ok()?;
+            srgb.InitializeFromExifColorSpace(1).ok()?;
+            let raw = std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2);
+            let bitmap = factory.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat64bppRGBA, w * 8, raw).ok()?;
+            let transform = factory.CreateColorTransformer().ok()?;
+            transform.Initialize(&bitmap, &profile, &srgb, &GUID_WICPixelFormat32bppBGRA).ok()?;
+            let mut out = vec![0; samples.len()];
+            transform.CopyPixels(std::ptr::null(), w * 4, &mut out).ok()?;
+            out
+        } else {
+            let mut out = Vec::with_capacity(samples.len());
+            for px in samples.chunks_exact(4) {
+                let [r, g, b] = srgb([px[0], px[1], px[2]], img.colorPrimaries, img.transferCharacteristics)?;
+                out.extend([b, g, r, ((u32::from(px[3]) + 128) / 257) as u8]);
+            }
+            out
+        };
+        if img.transformFlags & (AVIF_TRANSFORM_IROT | AVIF_TRANSFORM_IMIR) != 0 {
+            // Rotate anticlockwise, then mirror. The spatial operations preserve BGRA byte order.
+            let mut buf = image::RgbaImage::from_raw(w, h, data)?;
+            if img.transformFlags & AVIF_TRANSFORM_IROT != 0 {
+                use image::imageops::*;
+                buf = match img.irot.angle {
+                    1 => rotate270(&buf),
+                    2 => rotate180(&buf),
+                    3 => rotate90(&buf),
+                    _ => buf,
+                };
+            }
+            if img.transformFlags & AVIF_TRANSFORM_IMIR != 0 {
+                if img.imir.axis == 0 {
+                    image::imageops::flip_vertical_in_place(&mut buf);
+                } else {
+                    image::imageops::flip_horizontal_in_place(&mut buf);
+                }
+            }
+            let (width, height) = buf.dimensions();
+            data = buf.into_raw();
+            return Some(Bgra { width, height, data });
+        }
+        Some(Bgra { width: w, height: h, data })
+    }
+}
+
+// CICP primaries and transfer are independent of the YUV matrix handled by libavif.
+// Decode to linear light first. PQ is absolute (203 nit diffuse white), HLG assumes a
+// 1000 nit reference display. The pane is SDR: compress highlights with a shared gain.
+fn srgb(pixel: [u16; 3], primaries: u16, transfer: u16) -> Option<[u8; 3]> {
+    let mut v = pixel.map(|x| f32::from(x) / 65535.0);
+    for x in &mut v {
+        let a = *x;
+        *x = match transfer {
+            2 | 13 => if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) },
+            1 | 6 | 14 | 15 => if a < 0.081 { a / 4.5 } else { ((a + 0.099) / 1.099).powf(1.0 / 0.45) },
+            8 => a,
+            16 => {
+                let p = a.powf(32.0 / 2523.0);
+                ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(16384.0 / 2610.0) * (10000.0 / 203.0)
+            }
+            18 => if a <= 0.5 { a * a / 3.0 } else { (((a - 0.5599107) / 0.17883277).exp() + 0.28466892) / 12.0 },
+            _ => return None,
+        };
+    }
+    let [r, g, b] = v;
+    let mut linear = match primaries {
+        1 | 2 => v,
+        12 => [1.224745*r - 0.224904*g, -0.042058*r + 1.042081*g, -0.019642*r - 0.078655*g + 1.098537*b],
+        9 => [1.660491*r - 0.587641*g - 0.072850*b, -0.124550*r + 1.132900*g - 0.008349*b, -0.018151*r - 0.100579*g + 1.118730*b],
+        _ => return None,
+    };
+    if transfer == 18 {
+        let y = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+        linear = linear.map(|x| x * y.max(0.0).powf(0.2) * (1000.0 / 203.0));
+    }
+    if matches!(transfer, 16 | 18) {
+        let peak = linear.into_iter().fold(0.0f32, f32::max);
+        if peak > 0.75 {
+            let gain = (1.0 - 0.25 / (1.0 + 4.0 * (peak - 0.75))) / peak;
+            linear = linear.map(|x| x * gain);
+        }
+    }
+    Some(linear.map(|x| {
+        let a = x.clamp(0.0, 1.0);
+        let encoded = if a <= 0.0031308 { 12.92 * a } else { 1.055 * a.powf(1.0 / 2.4) - 0.055 };
+        (encoded * 255.0).round() as u8
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_and_hdr_grays_keep_their_order() {
+        assert_eq!(srgb([32768; 3], 1, 8), Some([188; 3]));
+        assert_eq!(srgb([0, 255, 32768], 1, 8), Some([0, 13, 188]));
+        for transfer in [16, 18] {
+            let ramp = (0..=1023).map(|n| srgb([(n * 65535u32 / 1023) as u16; 3], 9, transfer).unwrap()[0]).collect::<Vec<_>>();
+            assert!(ramp.windows(2).all(|p| p[0] <= p[1]));
+            assert_eq!(ramp[0], 0);
+            assert!(ramp[1023] > 245);
+        }
+    }
+
+    #[test]
+    fn tiled_picture_needs_no_windows_avif_extension() {
+        ensure_com();
+        let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let file = include_bytes!("../../tests/data/grid.avif");
+        let b = decode(&factory, file, 120).unwrap();
+        assert_eq!((b.width, b.height), (120, 100));
+        assert!(b.data[2] > 200 && b.data[1] < 25 && b.data[0] < 25);
+        assert!(decode(&factory, &file[..16], 120).is_none());
+    }
+}
