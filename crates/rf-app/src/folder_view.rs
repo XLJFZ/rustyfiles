@@ -2222,6 +2222,7 @@ impl FolderView {
                 this.filter.show_hidden = hidden;
                 this.filter.show_system = system;
                 this.filter.dot_hidden = dot;
+                this.photo_filters.recount(&this.entries, &this.filter);
                 // (the side columns were listed with the old rules)
                 this.invalidate_columns();
                 this.rebuild_visible();
@@ -5533,6 +5534,7 @@ impl FolderView {
         let q = crate::search_kinds::expand(&q);
         if self.filter.query != q {
             self.filter.query = q;
+            self.photo_filters.recount(&self.entries, &self.filter);
             self.rebuild_visible();
             cx.notify();
         }
@@ -8663,6 +8665,7 @@ impl FolderView {
         if self.filter.patterns != patterns || self.filter.folders_only != folders_only {
             self.filter.patterns = patterns;
             self.filter.folders_only = folders_only;
+            self.photo_filters.recount(&self.entries, &self.filter);
             self.rebuild_visible();
             cx.notify();
         }

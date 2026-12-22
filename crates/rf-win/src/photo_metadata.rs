@@ -57,14 +57,20 @@ fn sidecar_rating(path: &Path) -> Option<i8> {
     xmp_rating(&xml)
 }
 
-fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 6] {
+fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 9] {
     let number = |i: usize| match &cells.get(i)?.value {
         PropValue::Int(n) => Some(*n),
         _ => None,
     };
     let stars = sidecar.or_else(|| number(5).and_then(windows_rating))
         .or_else(|| number(6).filter(|v| (1..=5).contains(v)).map(|v| v as i8));
-    let mut values = std::array::from_fn(|i| cells.get(i).map(|c| c.text.trim().to_owned()).unwrap_or_default());
+    let mut values: [String; 9] = Default::default();
+    for (value, cell) in values[..5].iter_mut().zip(cells) {
+        *value = cell.text.trim().to_owned();
+    }
+    values[6] = cells.get(8).map(|c| c.text.trim().to_owned()).unwrap_or_default();
+    values[7] = number(9).and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|time| time.with_timezone(&chrono::Local).date_naive().to_string()).unwrap_or_default();
     if values[0].is_empty() {
         values[0] = cells.get(7).map(|c| c.text.trim().to_owned()).unwrap_or_default();
     }
@@ -105,19 +111,28 @@ fn jxl_exif(mut data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn camera_fields(data: &[u8], values: &mut [String; 6]) {
+fn camera_fields(data: &[u8], values: &mut [String; 9]) {
     use exif::Tag;
     let data = if data.get(4..8) == Some(b"JXL ") { jxl_exif(data).unwrap_or_default() } else { data };
     // A TIFF's pixel strips and some tags can be beyond the bounded prefix.
     let Ok(exif) = exif::Reader::new().continue_on_error(true).read_from_container(&mut std::io::Cursor::new(data))
         .or_else(|e| e.distill_partial_result(|_| {})) else { return };
-    let tags = [Tag::Model, Tag::LensModel, Tag::FNumber, Tag::PhotographicSensitivity, Tag::ExposureTime];
-    for (value, tag) in values.iter_mut().zip(tags) {
+    // Keep the local camera day. Two shutter releases on that day belong in one group.
+    if let Some(field) = exif.get_field(Tag::DateTimeOriginal, exif::In::PRIMARY)
+        && let exif::Value::Ascii(parts) = &field.value
+        && let Some(day) = parts.first().and_then(|b| b.get(..10)).and_then(|b| std::str::from_utf8(b).ok())
+        && let Ok(date) = chrono::NaiveDate::parse_from_str(day, "%Y:%m:%d")
+    {
+        values[7] = date.to_string();
+    }
+    let tags = [(0, Tag::Model), (1, Tag::LensModel), (2, Tag::FNumber), (3, Tag::PhotographicSensitivity),
+        (4, Tag::ExposureTime), (6, Tag::FocalLength)];
+    for (index, tag) in tags {
         if let Some(field) = exif.get_field(tag, exif::In::PRIMARY) {
             let text = field.display_value().with_unit(&exif).to_string();
             let label = text.trim_matches('"').trim();
             if !label.is_empty() && label.len() < 200 && !label.chars().any(char::is_control) {
-                *value = label.to_owned();
+                values[index] = label.to_owned();
             }
         }
     }
@@ -182,23 +197,30 @@ fn photo_header(path: &Path) -> std::io::Result<(Vec<u8>, Option<i8>)> {
     Ok((data, rating))
 }
 
-pub fn read(path: &Path) -> [String; 6] {
+pub fn read(path: &Path) -> [String; 9] {
     static SOURCE: OnceLock<SystemSource> = OnceLock::new();
-    static KEYS: OnceLock<[Arc<str>; 8]> = OnceLock::new();
+    static KEYS: OnceLock<[Arc<str>; 10]> = OnceLock::new();
     if crate::drives::is_network_path(path) || !local_file(path) {
         return Default::default();
     }
     let names = KEYS.get_or_init(|| [
         "System.Photo.CameraModel", "System.Photo.LensModel", "System.Photo.FNumber",
         "System.Photo.ISOSpeed", "System.Photo.ExposureTime", "System.Rating",
-        "System.SimpleRating", "System.Photo.CameraManufacturer",
+        "System.SimpleRating", "System.Photo.CameraManufacturer", "System.Photo.FocalLength", "System.Photo.DateTaken",
     ].map(Arc::from));
-    let source = SOURCE.get_or_init(|| SystemSource::new(Duration::from_secs(2)));
-    let cells = source.read(path, names).unwrap_or_default();
     let (data, embedded) = photo_header(path).unwrap_or_default();
     let rating = sidecar_rating(path).or(embedded);
-    let mut values = fields(&cells, rating);
+    let mut values = fields(&[], rating);
     camera_fields(&data, &mut values);
+    values[8] = rf_convert::ext_of(path).to_ascii_uppercase();
+    // A complete EXIF/XMP record needs no second read by a shell handler.
+    if values[..8].iter().any(String::is_empty) {
+        let source = SOURCE.get_or_init(|| SystemSource::new(Duration::from_secs(2)));
+        let cells = source.read(path, names).unwrap_or_default();
+        for (value, fallback) in values.iter_mut().zip(fields(&cells, rating)) {
+            if value.is_empty() { *value = fallback; }
+        }
+    }
     values
 }
 
@@ -213,6 +235,9 @@ mod tests {
         cells[7] = PropCell::new("DJI", PropValue::text("DJI"));
         assert_eq!(fields(&cells, None)[0], "DJI");
         assert_eq!(fields(&cells, None)[5], "5");
+        assert_eq!(fields(&cells, Some(3))[5], "3");
+        assert_eq!(fields(&cells, None)[6], "");
+        assert_eq!(fields(&cells, None)[7], "");
         assert_eq!(fields(&cells, Some(-1))[5], "-1");
         assert_eq!(fields(&cells, Some(0))[5], "0");
         assert_eq!(fields(&[], None)[5], "");

@@ -230,6 +230,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Kamera", "Camera"),
     ("Fotoğraf filtreleri", "Photo filters"),
     ("Kamera / Drone", "Camera / drone"),
+    ("Odak uzaklığı", "Focal length"),
+    ("Dosya biçimi", "File format"),
     ("Lens", "Lens"),
     ("Diyafram", "Aperture"),
     ("ISO", "ISO"),
