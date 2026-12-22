@@ -9,7 +9,10 @@ use std::ptr::null_mut;
 
 pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(ext.as_str(), "nef" | "arw" | "dng" | "cr2" | "cr3" | "heic" | "heif" | "avif" | "jxl")
+    // These formats have an independent high-resolution pane decoder. Only
+    // substitute a Bridge render if it can fill the requested preview.
+    let document = matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "psd" | "psb" | "pdd");
+    if !(document || matches!(ext.as_str(), "nef" | "arw" | "dng" | "cr2" | "cr3" | "heic" | "heif" | "avif" | "jxl"))
         || !matches!(path.components().next()?, std::path::Component::Prefix(p) if matches!(p.kind(), std::path::Prefix::Disk(_)))
         || !path.is_absolute()
     {
@@ -42,7 +45,7 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     }
     // Bridge's high quality previews are already oriented. Read the JPEG as its own document.
     let (w, h) = image::image_dimensions(&jpg).ok()?;
-    if w.max(h) > 4096 || w.max(h) < size.min(320) {
+    if w.max(h) > 4096 || w.max(h) < if document { size } else { size.min(320) } {
         return None;
     }
     crate::pane_picture::decode(&jpg, size).ok()
