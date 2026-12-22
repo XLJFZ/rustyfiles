@@ -29,11 +29,10 @@ use crate::shell::ensure_com;
 use crate::thumbs::Bgra;
 use crate::wide::wide;
 
-/// Extensions of the files WIC reads with the codecs every Windows has (WebP's is an optional package: when it is
-/// missing the decode fails and the shell is asked instead).
+/// WebP and AVIF need optional Windows codecs. If missing, the shell still gets its turn.
 pub fn handles(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "dib" | "gif" | "tif" | "tiff" | "webp")
+    matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "dib" | "gif" | "tif" | "tiff" | "webp" | "avif")
 }
 
 /// How to turn a picture with this EXIF orientation (1 to 8) upright: WIC's flip and rotate options.
@@ -102,10 +101,18 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         conv.Initialize(&src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let stride = sw * 4;
         let mut data = vec![0u8; stride as usize * sh as usize];
-        conv.CopyPixels(std::ptr::null(), stride, &mut data)?;
+        if let Err(err) = conv.CopyPixels(std::ptr::null(), stride, &mut data) {
+            // Some AVIF grids open and report their size, but Windows can only decode their individual tiles.
+            if orientation != 1 || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("avif")) {
+                return Err(err.into());
+            }
+            avif_grid::fill(&factory, path, (fw, fh), (sw, sh), &mut data)?;
+        }
         Ok(Bgra { width: sw, height: sh, data })
     }
 }
+
+mod avif_grid;
 
 #[cfg(test)]
 mod tests {
@@ -207,6 +214,7 @@ mod tests {
         std::fs::write(&p, b"this is text").unwrap();
         assert!(decode(&p, 64).is_err());
         assert!(handles(Path::new("a.JPG")) && handles(Path::new("a.png")));
+        assert!(handles(Path::new("a.avif")) && handles(Path::new("a.AVIF")));
         assert!(!handles(Path::new("a.mp4")) && !handles(Path::new("a.pdf")) && !handles(Path::new("a.heic")) && !handles(Path::new("noext")));
         let _ = std::fs::remove_dir_all(&dir);
     }
