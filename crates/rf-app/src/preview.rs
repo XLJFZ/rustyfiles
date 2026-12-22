@@ -17,6 +17,8 @@ use crate::theme::{self, Palette};
 // the same pane laid out for a wide and low box (setting preview_position = bottom)
 #[path = "preview_wide.rs"]
 mod wide;
+#[path = "preview_histogram.rs"]
+mod histogram;
 
 const TEXT_LIMIT: usize = 48 * 1024;
 const PREVIEW_PX: u32 = 384;
@@ -89,6 +91,7 @@ pub struct Preview {
     /// The last picture shown: it stays briefly while the next file of the same kind loads, so arrowing through photos or videos
     /// doesn't flash a type icon.
     last_thumb: Option<std::sync::Arc<RenderImage>>,
+    histogram: Option<histogram::Histogram>,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
     archive_copy: Option<(PathBuf, PathBuf)>,
     _archive_task: Option<Task<()>>,
@@ -335,6 +338,7 @@ impl Preview {
             player: None,
             resume: None,
             last_thumb: None,
+            histogram: None,
             archive_copy: None,
             _archive_task: None,
             in_archive: false,
@@ -383,6 +387,14 @@ impl Preview {
         }
         // (the pane's picture is what the user waits for: it is not made behind the list's own tiles)
         let thumb = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { None };
+        // Never measure a picture held over from the previous selection.
+        if let Some(im) = &thumb && !self.large && self.wide.is_none() && matches!(icons::category(e), Category::Image)
+            && cx.global::<crate::settings::Settings>().preview_histogram
+        {
+            histogram::Histogram::request(&mut self.histogram, im, cx);
+        } else {
+            self.histogram = None;
+        }
         match thumb {
             Some(im) => {
                 self.trace.shown();
@@ -1097,6 +1109,7 @@ impl Preview {
             }
             TargetDecision::New => {}
         }
+        self.histogram = None;
         // A video poster must not stand in for a document while its handler is being looked up.
         if !hold_between_same_kind(&self.target, &target) {
             self.last_thumb = None;
@@ -1708,6 +1721,7 @@ impl Preview {
                     )
                 }
             })
+            .children(self.histogram.as_ref().and_then(|h| h.chart(&p)))
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
             .child(
                 div()

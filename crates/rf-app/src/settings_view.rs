@@ -4169,6 +4169,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
+        L::FileImage,
+        t!("Önizleme histogramı"),
+        Some(t!("Sağdaki bölmede önizleme piksellerinin RGB dağılımını gösterir")),
+        sw("preview-histogram", p, s.preview_histogram, |s, v| s.preview_histogram = v),
+    )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
         L::Play,
         t!("Auto-play videos in preview"),
         Some(t!("Automatically start playing video files when selected in the preview pane")),
