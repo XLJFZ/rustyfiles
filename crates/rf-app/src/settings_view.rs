@@ -4215,6 +4215,14 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             sw("sidebar-win-icons", p, s.sidebar_windows_icons, |s, v| s.sidebar_windows_icons = v),
         )));
     }
+    #[cfg(windows)]
+    v.push((ag(AppearanceGroup::Sidebar), card(
+        p,
+        L::FileImage,
+        t!("Fotoğraf filtreleri"),
+        Some(t!("Fotoğraf bilgilerini okumak için kenar çubuğundaki filtreleri genişletin")),
+        sw("sidebar-photo-filters", p, s.sidebar_photo_filters, |s, v| s.sidebar_photo_filters = v),
+    )));
     let hidden = s.sidebar_hidden.clone();
     let libs = s.show_libraries;
     let user_folders = s.sidebar_user_folders;

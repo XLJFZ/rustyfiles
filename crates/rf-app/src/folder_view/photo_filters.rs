@@ -51,6 +51,15 @@ fn count(row: &Values, selected: &[HashSet<String>; FIELDS], counts: &mut [BTree
 }
 
 impl PhotoFilters {
+    // Hiding the controls must never leave a tab silently filtered.
+    pub(super) fn disable(&mut self) -> bool {
+        let active = self.active();
+        if self.open || active || self.scan.is_some() || !self.rows.is_empty() {
+            *self = Self::default();
+        }
+        active
+    }
+
     fn collapse(&mut self) {
         self.open = false;
         if !self.active() {
@@ -87,6 +96,7 @@ impl PhotoFilters {
 
 impl FolderView {
     pub(super) fn scan_photos(&mut self, cx: &mut Context<Self>) {
+        if !cx.global::<crate::settings::Settings>().sidebar_photo_filters { return; }
         if !self.photo_filters.open && !self.photo_filters.active() { return; }
         let Location::Path(dir) = self.location() else { return };
         if rf_win::ftp::is_remote(dir) || crate::archive_view::is_browsable_path(dir) { return; }
@@ -244,6 +254,17 @@ mod tests {
         values[0] = camera.into();
         values[5] = rating.into();
         f.rows.insert(name.into(), (Stamp { photo: (123, 1000), sidecar: None }, values));
+    }
+
+    #[test]
+    fn hiding_photo_filters_clears_even_a_collapsed_selection() {
+        let mut f = PhotoFilters::default();
+        insert(&mut f, "a", "Nikon", "4");
+        f.selected[5].insert("4".into());
+        f.collapse();
+        assert!(f.disable());
+        assert!(!f.active() && !f.open && f.rows.is_empty());
+        assert!(!f.disable());
     }
 
     #[test]

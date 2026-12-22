@@ -9511,7 +9511,7 @@ impl Workspace {
             col = col.children(net_drive_rows);
         }
         #[cfg(windows)]
-        if !rail {
+        if !rail && cx.global::<crate::settings::Settings>().sidebar_photo_filters {
             let tab = self.active_view();
             let v = tab.read(cx);
             if matches!(v.location(), Location::Path(_)) && !v.loading {

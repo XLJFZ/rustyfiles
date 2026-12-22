@@ -2216,6 +2216,9 @@ impl FolderView {
                 this.folder_order_changed(order, cx);
             }
             this.follow_settings_columns(cx);
+            if !cx.global::<crate::settings::Settings>().sidebar_photo_filters && this.photo_filters.disable() {
+                this.rebuild_visible();
+            }
             let s = cx.global::<crate::settings::Settings>();
             let (hidden, system, dot) = (s.show_hidden, s.show_system_files, !s.show_dot_files);
             if (this.filter.show_hidden, this.filter.show_system, this.filter.dot_hidden) != (hidden, system, dot) {

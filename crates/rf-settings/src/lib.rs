@@ -1284,6 +1284,9 @@ pub struct Settings {
     /// The sidebar's rows (and the folder tree's drives) and the tabs have Windows' own pictures, as in the Explorer look, in the
     /// other look too (issue 1211). Off.
     pub sidebar_windows_icons: bool,
+    /// Show the optional photo metadata filters in the Windows sidebar.
+    #[serde(skip_serializing_if = "is_false")]
+    pub sidebar_photo_filters: bool,
     /// The command bar's pictures in the accent colour, as Files draws them (issue 413). Off.
     pub toolbar_accent_icons: bool,
     /// Windows File Explorer's pictures in the context menus without the rest of its look (issue 407). Off.
@@ -2465,6 +2468,7 @@ impl Default for Settings {
             toolbar_icon_size: ToolbarIconSize::Medium,
             toolbar_windows_icons: false,
             sidebar_windows_icons: false,
+            sidebar_photo_filters: false,
             toolbar_accent_icons: false,
             menu_windows_icons: false,
             toolbar_extra: Vec::new(),
