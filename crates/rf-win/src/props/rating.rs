@@ -1,7 +1,7 @@
 //! Ratings for the preview's existing background property request. Windows uses a percentage,
 //! while Bridge can keep a different rating for a RAW original in a neighbouring XMP file.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 
@@ -27,7 +27,7 @@ fn shell_rating(store: &IPropertyStore) -> Option<u32> {
     number(&PKEY_Rating).and_then(windows_stars).or_else(|| number(&PKEY_SimpleRating).filter(|n| (1..=5).contains(n)))
 }
 
-fn xmp_rating(xml: &str) -> Option<u32> {
+fn xmp_rating(xml: &str) -> Option<i8> {
     const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
     const RATING: (&str, &str) = ("http://ns.adobe.com/xap/1.0/", "Rating");
     let options = roxmltree::ParsingOptions { nodes_limit: 32_768, ..Default::default() };
@@ -36,27 +36,45 @@ fn xmp_rating(xml: &str) -> Option<u32> {
         .filter(|n| n.has_tag_name((RDF, "Description")))
         .find_map(|n| n.attribute(RATING).or_else(|| n.children().find(|c| c.has_tag_name(RATING))?.text()))?;
     // An explicit zero (unrated) or -1 (rejected) in a sidecar supersedes any older stars in the RAW.
-    match value.trim().parse::<i32>().ok()? {
-        -1 | 0 => Some(0),
-        n @ 1..=5 => Some(n as u32),
-        _ => None,
-    }
+    value.trim().parse().ok().filter(|n| (-1..=5).contains(n))
 }
 
-fn packet(path: &Path, sidecar: bool) -> Option<u32> {
+fn packet(path: &Path, sidecar: bool) -> Option<i8> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || crate::propcols::is_online_only(meta.file_attributes()) {
         return None;
     }
-    // Read only the front of the photo. Never scan an entire large RAW for a missing rating.
     let mut bytes = Vec::new();
     let limit = if sidecar { 2 << 20 } else { 256 << 10 };
-    std::fs::File::open(path).ok()?.take(limit).read_to_end(&mut bytes).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    (&mut file).take(limit).read_to_end(&mut bytes).ok()?;
     if sidecar {
         return xmp_rating(std::str::from_utf8(&bytes).ok()?);
     }
+    if let Some(n) = embedded_rating(&bytes) {
+        return Some(n);
+    }
+    // Lightroom can place metadata after the image. Match the sidebar's
+    // read bounds without ever scanning the intervening strips of a large TIFF.
+    if bytes.len() < limit as usize {
+        return None;
+    }
+    match rf_convert::ext_of(path).as_str() {
+        "tif" | "tiff" => {
+            file.seek(SeekFrom::End(-(limit as i64))).ok()?;
+            bytes.clear();
+            file.take(limit).read_to_end(&mut bytes).ok()?;
+        }
+        "avif" | "heic" | "heif" if meta.len() <= 4 << 20 => {
+            file.take((4 << 20) - limit).read_to_end(&mut bytes).ok()?;
+        }
+        _ => return None,
+    }
+    embedded_rating(&bytes)
+}
+
+fn embedded_rating(mut rest: &[u8]) -> Option<i8> {
     // An AVIF may carry a short XMP packet before the one with the photo's rating.
-    let mut rest = bytes.as_slice();
     let end = b"</x:xmpmeta>";
     while let Some(start) = rest.windows(10).position(|w| w == b"<x:xmpmeta") {
         let packet = &rest[start..];
@@ -69,15 +87,26 @@ fn packet(path: &Path, sidecar: bool) -> Option<u32> {
     None
 }
 
+fn display_rating(xmp: Option<i8>, shell: impl FnOnce() -> Option<u32>) -> Option<String> {
+    // The property store can lag behind Lightroom edits. Explicit XMP values
+    // win even when a photo has been rejected or its stars have been cleared.
+    match xmp.or_else(|| shell().map(|n| n as i8))? {
+        -1 => Some("✕".into()),
+        0 => Some("☆☆☆☆☆".into()),
+        n @ 1..=5 => Some("★".repeat(n as usize)),
+        _ => None,
+    }
+}
+
 pub(super) fn stars(path: &Path, store: Option<&IPropertyStore>) -> Option<String> {
     let ext = rf_convert::ext_of(path);
-    let local_picture = rf_convert::is_picture(&ext) && !crate::drives::is_network_path(path);
+    let local_picture = (rf_convert::is_picture(&ext) || matches!(ext.as_str(), "psb" | "pdd" | "jfif"))
+        && !crate::drives::is_network_path(path);
     // A JPEG exported beside a NEF with the same stem must not inherit the NEF's rating.
     let sidecar = local_picture && rf_convert::is_camera_raw(&ext);
-    let count = (if sidecar { packet(&path.with_extension("xmp"), true) } else { None })
-        .or_else(|| store.and_then(shell_rating))
-        .or_else(|| if local_picture { packet(path, false) } else { None })?;
-    (count > 0).then(|| "★".repeat(count as usize))
+    let xmp = (if sidecar { packet(&path.with_extension("xmp"), true) } else { None })
+        .or_else(|| if local_picture { packet(path, false) } else { None });
+    display_rating(xmp, || store.and_then(shell_rating))
 }
 
 #[cfg(test)]
@@ -105,7 +134,16 @@ mod tests {
         assert_eq!(xmp_rating(&xmp("><xmp:Rating> 2 </xmp:Rating></rdf:Description>")), Some(2));
         assert_eq!(xmp_rating(&xmp(r#"Rating="4"/>"#)), None);
         assert_eq!(xmp_rating(&xmp(r#"xmp:Rating="6"/>"#)), None);
-        assert_eq!(xmp_rating(&xmp(r#"xmp:Rating="-1"/>"#)), Some(0));
+        assert_eq!(xmp_rating(&xmp(r#"xmp:Rating="-1"/>"#)), Some(-1));
+    }
+
+    #[test]
+    fn explicit_ratings_override_stale_shell_stars() {
+        assert_eq!(display_rating(Some(3), || Some(5)).as_deref(), Some("★★★"));
+        assert_eq!(display_rating(Some(-1), || Some(5)).as_deref(), Some("✕"));
+        assert_eq!(display_rating(Some(0), || Some(5)).as_deref(), Some("☆☆☆☆☆"));
+        assert_eq!(display_rating(None, || Some(5)).as_deref(), Some("★★★★★"));
+        assert_eq!(display_rating(None, || None), None);
     }
 
     #[test]
@@ -123,7 +161,17 @@ mod tests {
         assert_eq!(stars(&raw, None).as_deref(), Some("★★★★★"));
         assert_eq!(stars(&jpg, None).as_deref(), Some("★★★"));
         std::fs::write(&sidecar, xmp(r#"xmp:Rating="0"/>"#)).unwrap();
-        assert_eq!(stars(&raw, None), None);
+        assert_eq!(stars(&raw, None).as_deref(), Some("☆☆☆☆☆"));
+        let mut tail = vec![0; 512 << 10];
+        tail.extend_from_slice(&embedded);
+        for ext in ["tif", "avif", "heif", "heic"] {
+            let path = raw.with_extension(ext);
+            std::fs::write(&path, &tail).unwrap();
+            assert_eq!(stars(&path, None).as_deref(), Some("★★★"));
+        }
+        let jxl = raw.with_extension("jxl");
+        std::fs::write(&jxl, &embedded).unwrap();
+        assert_eq!(stars(&jxl, None).as_deref(), Some("★★★"));
         std::fs::write(&sidecar, b"<truncated").unwrap();
         assert_eq!(stars(&raw, None).as_deref(), Some("★★★"));
         let _ = std::fs::remove_dir_all(&dir);
