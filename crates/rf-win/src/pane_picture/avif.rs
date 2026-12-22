@@ -1,7 +1,7 @@
 //! Optional libavif path. Some Windows codecs return chroma and luma in place of RGB
 //! for 4:4:4 files. A profile transform cannot recover RGB from those values (#4855).
 use super::*;
-use libavif_sys::*;
+use avif_preview::*;
 use std::io::Read;
 use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat64bppRGBA;
 

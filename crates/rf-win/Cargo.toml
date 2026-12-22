@@ -50,11 +50,8 @@ cfb = "0.14"
 russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 russh-sftp = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
-libavif-sys = { version = "0.18.0", default-features = false, features = ["codec-aom"], optional = true }
+avif-preview = { package = "libavif-sys", version = "0.18.0", default-features = false, features = ["codec-aom"], optional = true }
 
 [dev-dependencies]
 # the glass_shot example reads and writes pictures
 png = "0.18"
-
-[features]
-avif-preview = ["dep:libavif-sys"]
