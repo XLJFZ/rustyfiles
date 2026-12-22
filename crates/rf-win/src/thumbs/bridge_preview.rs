@@ -65,7 +65,12 @@ fn fit_render(full: Bgra, size: u32) -> Option<Bgra> {
     let src = images::ImageRef::new(full.width, full.height, &full.data, PixelType::U8x4).ok()?;
     let mut dst = images::Image::new(width, height, PixelType::U8x4);
     let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom)).use_alpha(false);
-    Resizer::new().resize(&src, &mut dst, &options).ok()?;
+    // Fix the order of the separable filter. With 8-bit intermediates, rounding
+    // after a column pass first gives a different colour on fine detail.
+    let mut rows = images::Image::new(width, full.height, PixelType::U8x4);
+    let mut resizer = Resizer::new();
+    resizer.resize(&src, &mut rows, &options).ok()?;
+    resizer.resize(&rows, &mut dst, &options).ok()?;
     Some(Bgra { width, height, data: dst.into_vec() })
 }
 
