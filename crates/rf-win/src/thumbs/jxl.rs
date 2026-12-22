@@ -10,29 +10,14 @@ use jxl_oxide::{AllocTracker, EnumColourEncoding, JxlImage, RenderingIntent};
 use super::Bgra;
 
 pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
-    const MAX_BYTES: u64 = 64 << 20;
+    // 16-bit RGBA exports can exceed 64 MiB even within the existing pixel budget.
+    const MAX_BYTES: u64 = 96 << 20;
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_BYTES {
         return None;
     }
     let image = std::panic::catch_unwind(|| decode(file.take(MAX_BYTES), size)).ok()??;
-    fit_preview(image, size.max(1))
-}
-
-// Keep the last display-size fit alpha-aware too. Straight RGB in transparent
-// pixels must not bleed into neighbouring opaque pixels.
-fn fit_preview(image: RgbaImage, size: u32) -> Option<Bgra> {
-    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images};
-    let (w, h) = image.dimensions();
-    if w.max(h) <= size {
-        return Some(crate::look::decode::bgra_within(image, size));
-    }
-    let (tw, th) = fitted(w, h, size);
-    let src = images::ImageRef::new(w, h, image.as_raw(), PixelType::U8x4).ok()?;
-    let mut dst = images::Image::new(tw, th, PixelType::U8x4);
-    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom)).use_alpha(true);
-    Resizer::new().resize(&src, &mut dst, &options).ok()?;
-    Some(crate::look::decode::bgra_within(RgbaImage::from_raw(tw, th, dst.into_vec())?, size))
+    Some(crate::look::decode::bgra_within(image, size.max(1)))
 }
 
 fn fitted(w: u32, h: u32, side: u32) -> (u32, u32) {
@@ -61,7 +46,7 @@ fn decode(reader: impl Read, size: u32) -> Option<RgbaImage> {
     };
     // Form a high-quality preview in linear light before fitting it to the pane.
     // Averaging encoded samples here darkens fine detail and specular highlights.
-    let side = size.clamp(2048, 4096);
+    let side = size.clamp(1, 4096);
     let reduce = w.max(h) > side;
     if reduce {
         target.tf = jxl_oxide::color::TransferFunction::Linear;
@@ -69,11 +54,9 @@ fn decode(reader: impl Read, size: u32) -> Option<RgbaImage> {
     // Request the transform before rendering, while the decoder still has the source precision.
     picture.request_color_encoding(target);
     if reduce {
-        // A 34 MP photo exhausted the 768 MiB decoder budget before the first row (#4858).
-        // Bound the working grids per render and filter only after joining the bands.
-        let linear = render_linear(&mut picture, (8_000_000 / w).max(1))?;
-        drop(picture);
-        return Some(reduce_linear(linear, side));
+        // A 34 MP photo exhausted the decoder budget before the first row (#4858).
+        // Keep one filter across bands to avoid seams and a second, sRGB resize.
+        return render_linear(&mut picture, (8_000_000 / w).max(1), side);
     }
     let frame = picture.render_frame(0).ok()?;
     let mut stream = frame.stream();
@@ -95,10 +78,60 @@ fn decode(reader: impl Read, size: u32) -> Option<RgbaImage> {
     Some(rgba)
 }
 
-fn render_linear(picture: &mut JxlImage, band_rows: u32) -> Option<Linear> {
+// Normalised Catmull-Rom weights at the destination pixel centres. Only
+// in-bounds source samples contribute, including at the edges of the frame.
+struct Tap {
+    start: usize,
+    weights: Vec<f32>,
+}
+
+fn taps(src: u32, dst: u32) -> Vec<Tap> {
+    let scale = f64::from(src) / f64::from(dst);
+    (0..dst).map(|i| {
+        let centre = (f64::from(i) + 0.5) * scale - 0.5;
+        let start = (centre - 2.0 * scale).ceil().max(0.0) as usize;
+        let end = ((centre + 2.0 * scale).floor() as usize + 1).min(src as usize);
+        let mut weights: Vec<f32> = (start..end).map(|j| {
+            let x = (j as f64 - centre).abs() / scale;
+            if x < 1.0 {
+                (1.0 + x * x * (1.5 * x - 2.5)) as f32
+            } else {
+                (0.5 * (1.0 - x) * (2.0 - x).powi(2)) as f32
+            }
+        }).collect();
+        let sum: f32 = weights.iter().sum();
+        for w in &mut weights { *w /= sum; }
+        Tap { start, weights }
+    }).collect()
+}
+
+type Pixel = [f32; 4];
+
+fn add(dst: &mut Pixel, src: Pixel, weight: f32) {
+    for c in 0..4 { dst[c] += src[c] * weight; }
+}
+
+fn encode([r, g, b, a]: Pixel) -> image::Rgba<u8> {
+    let byte = |v: f32| {
+        let l = (v / a.max(f32::EPSILON)).clamp(0.0, 1.0);
+        let s = if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+        (s * 255.0).round() as u8
+    };
+    image::Rgba([byte(r), byte(g), byte(b), (a * 255.0).round() as u8])
+}
+
+fn render_linear(picture: &mut JxlImage, band_rows: u32, side: u32) -> Option<RgbaImage> {
     let (w, h) = (picture.width(), picture.height());
-    let mut linear = Linear::new(w, h);
-    let mut rows = linear.rows_mut();
+    let (tw, th) = fitted(w, h, side);
+    let mut image = RgbaImage::new(tw, th);
+    let mut output = image.rows_mut();
+    let horizontal = taps(w, tw);
+    let vertical = taps(h, th);
+    let mut linear = vec![[0.0; 4]; w as usize];
+    let mut line = vec![[0.0; 4]; tw as usize];
+    // Only the output rows whose filter overlaps the current input row are live.
+    let mut pending = std::collections::VecDeque::new();
+    let mut next = 0;
     for top in (0..h).step_by(band_rows as usize) {
         let height = band_rows.min(h - top);
         picture.set_image_region(jxl_oxide::CropInfo { left: 0, top, width: w, height });
@@ -108,19 +141,41 @@ fn render_linear(picture: &mut JxlImage, band_rows: u32) -> Option<Linear> {
         if (stream.width(), stream.height()) != (w, height) || !(1..=4).contains(&channels) {
             return None;
         }
-        let mut row = vec![0u16; w as usize * channels];
-        for pixels in rows.by_ref().take(height as usize) {
+        let mut row = vec![0.0f32; w as usize * channels];
+        for y in top as usize..(top + height) as usize {
             if stream.write_to_buffer(&mut row) != row.len() {
                 return None;
             }
-            for (dst, src) in pixels.zip(row.chunks_exact(channels)) {
-                let [r, g, b, a] = expand(src, u16::MAX)?;
-                let associate = |v: u16| ((u32::from(v) * u32::from(a) + 32767) / 65535) as u16;
-                dst.0 = [associate(r), associate(g), associate(b), a];
+            for (dst, src) in linear.iter_mut().zip(row.chunks_exact(channels)) {
+                let [r, g, b, a] = expand(src, 1.0)?;
+                *dst = [r * a, g * a, b * a, a];
+            }
+            for (dst, tap) in line.iter_mut().zip(&horizontal) {
+                *dst = [0.0; 4];
+                for (&src, &weight) in linear[tap.start..].iter().zip(&tap.weights) {
+                    add(dst, src, weight);
+                }
+            }
+            while let Some(tap) = vertical.get(next).filter(|t| t.start == y) {
+                pending.push_back((tap, vec![[0.0; 4]; tw as usize]));
+                next += 1;
+            }
+            for (tap, pixels) in &mut pending {
+                let weight = tap.weights[y - tap.start];
+                for (dst, &src) in pixels.iter_mut().zip(&line) {
+                    add(dst, src, weight);
+                }
+            }
+            while pending.front().is_some_and(|(tap, _)| y + 1 == tap.start + tap.weights.len()) {
+                let (_, pixels) = pending.pop_front()?;
+                for (dst, pixel) in output.next()?.zip(pixels) {
+                    *dst = encode(pixel);
+                }
             }
         }
     }
-    Some(linear)
+    if output.next().is_some() { return None; }
+    Some(image)
 }
 
 fn expand<T: Copy>(src: &[T], opaque: T) -> Option<[T; 4]> {
@@ -130,24 +185,6 @@ fn expand<T: Copy>(src: &[T], opaque: T) -> Option<[T; 4]> {
         [r, g, b] => [r, g, b, opaque],
         [r, g, b, a] => [r, g, b, a],
         _ => return None,
-    })
-}
-
-type Linear = image::ImageBuffer<image::Rgba<u16>, Vec<u16>>;
-
-fn reduce_linear(src: Linear, side: u32) -> RgbaImage {
-    let (w, h) = src.dimensions();
-    let (tw, th) = fitted(w, h, side);
-    let small = image::imageops::resize(&src, tw, th, image::imageops::FilterType::CatmullRom);
-    drop(src);
-    RgbaImage::from_fn(small.width(), small.height(), |x, y| {
-        let [r, g, b, a] = small.get_pixel(x, y).0;
-        let encode = |v: u16| {
-            let l = v.min(a) as f32 / a.max(1) as f32;
-            let s = if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-            (s * 255.0).round() as u8
-        };
-        image::Rgba([encode(r), encode(g), encode(b), ((u32::from(a) + 128) / 257) as u8])
     })
 }
 
@@ -162,24 +199,34 @@ mod tests {
         let picture = Picture { width: 64, height: 32, rgba: &rgba };
         let bytes = encode_picture(picture, PictureFormat::Jxl, &PictureOptions::default()).unwrap();
         let mut image = JxlImage::builder().read(bytes.as_slice()).unwrap();
-        let full = render_linear(&mut image, 32).unwrap();
-        assert_ne!(full.get_pixel(0, 0), full.get_pixel(0, 31));
-        assert_eq!(render_linear(&mut image, 13).unwrap(), full);
+        let full = render_linear(&mut image, 32, 32).unwrap();
+        assert_ne!(full.get_pixel(0, 0), full.get_pixel(0, 15));
+        assert_eq!(render_linear(&mut image, 13, 32).unwrap(), full);
     }
 
     #[test]
     fn highlights_are_averaged_in_linear_light() {
-        let mut pair = Linear::new(2, 1);
-        pair.put_pixel(0, 0, image::Rgba([65535; 4]));
-        pair.put_pixel(1, 0, image::Rgba([0, 0, 0, 65535]));
-        assert_eq!(reduce_linear(pair.clone(), 1).get_pixel(0, 0).0, [188, 188, 188, 255]);
-        pair.put_pixel(1, 0, image::Rgba([0; 4]));
-        let pixel = reduce_linear(pair, 1).get_pixel(0, 0).0;
-        assert_eq!(&pixel[..3], &[255; 3]);
-        assert!(pixel[3].abs_diff(128) <= 1);
-        let edge = RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 0]).unwrap();
-        let b = fit_preview(edge, 1).unwrap();
-        assert!(b.data[2] >= 253 && b.data[0] == 0 && b.data[3].abs_diff(128) <= 1);
+        let weights = taps(2, 1);
+        let pair = |black_alpha| {
+            let mut pixel = [0.0; 4];
+            add(&mut pixel, [1.0; 4], weights[0].weights[0]);
+            add(&mut pixel, [0.0, 0.0, 0.0, black_alpha], weights[0].weights[1]);
+            encode(pixel).0
+        };
+        assert_eq!(pair(1.0), [188, 188, 188, 255]);
+        assert_eq!(pair(0.0), [255, 255, 255, 128]);
+    }
+
+    #[test]
+    fn a_short_axis_and_a_noninteger_reduction_keep_constant_colour() {
+        for (src, dst) in [(1, 1), (5504, 274), (7706, 384), (37, 36)] {
+            let samples = taps(src, dst);
+            assert_eq!(samples.len(), dst as usize);
+            for t in samples {
+                assert!(t.start + t.weights.len() <= src as usize);
+                assert!((t.weights.iter().sum::<f32>() - 1.0).abs() < 0.00001);
+            }
+        }
     }
 
     #[test]
@@ -189,8 +236,8 @@ mod tests {
             let picture = Picture { width: 64, height: 32, rgba: &rgba };
             let bytes = encode_picture(picture, PictureFormat::Jxl, &PictureOptions::default()).unwrap();
             let image = decode(bytes.as_slice(), 32).unwrap();
-            assert_eq!(image.dimensions(), (64, 32));
-            let b = fit_preview(image, 32).unwrap();
+            assert_eq!(image.dimensions(), (32, 16));
+            let b = crate::look::decode::bgra_within(image, 32);
             assert_eq!((b.width, b.height), (32, 16));
             let px = &b.data[..4];
             assert_eq!(px[3], alpha);
