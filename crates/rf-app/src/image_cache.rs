@@ -10,16 +10,26 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui_kit::*;
 use rf_core::Entry;
+use rf_core::previewpane::PictureSource;
 use rf_win::thumbs::{Bgra, Kind, Request, Response, ThumbPool, folder_has_own_icon, has_unique_icon};
 
 enum Slot {
     Pending,
-    Ready(Arc<RenderImage>),
+    Ready(Arc<RenderImage>, Option<PictureSource>),
     Failed,
     /// The picture the user is looking at could not be made at this moment (issue 2494). It is asked for again once
     /// [`FAILED_RETRY_AFTER`] has passed. One refusal from the shell used to keep the file icon in the preview pane
     /// for the rest of the session even though the same picture usually comes on a later try.
     FailedAt(std::time::Instant),
+}
+
+impl Slot {
+    fn source_for(&self, shown: &Arc<RenderImage>) -> Option<PictureSource> {
+        match self {
+            Self::Ready(cached, source) if Arc::ptr_eq(cached, shown) => *source,
+            _ => None,
+        }
+    }
 }
 
 /// How long a failed preview picture rests before it may be asked for again. The rest keeps a picture that truly
@@ -166,24 +176,24 @@ fn forget_shared_icons() {
 /// 2026-12-08: 90 ms against Arke's 76). These are big, so only the latest `SHARED_THUMBS_BYTES` are kept, the oldest going first;
 /// each window still keeps its own within its budget.
 struct SharedThumbs {
-    map: HashMap<u64, (Arc<RenderImage>, usize)>,
+    map: HashMap<u64, (Arc<RenderImage>, usize, Option<PictureSource>)>,
     order: std::collections::VecDeque<u64>,
     bytes: usize,
 }
 static SHARED_THUMBS: Mutex<Option<SharedThumbs>> = Mutex::new(None);
 const SHARED_THUMBS_BYTES: usize = 48 << 20;
 
-fn shared_thumb(key: u64) -> Option<(Arc<RenderImage>, usize)> {
+fn shared_thumb(key: u64) -> Option<(Arc<RenderImage>, usize, Option<PictureSource>)> {
     SHARED_THUMBS.lock().ok()?.as_ref()?.map.get(&key).cloned()
 }
 
-fn share_thumb(key: u64, img: &Arc<RenderImage>, bytes: usize) {
+fn share_thumb(key: u64, img: &Arc<RenderImage>, bytes: usize, source: Option<PictureSource>) {
     if bytes > SHARED_THUMBS_BYTES / 8 {
         return;
     }
     let Ok(mut g) = SHARED_THUMBS.lock() else { return };
     let t = g.get_or_insert_with(|| SharedThumbs { map: HashMap::new(), order: std::collections::VecDeque::new(), bytes: 0 });
-    if let Some((_, old)) = t.map.insert(key, (img.clone(), bytes)) {
+    if let Some((_, old, _)) = t.map.insert(key, (img.clone(), bytes, source)) {
         t.bytes -= old.min(t.bytes);
         t.order.retain(|k| *k != key);
     }
@@ -191,7 +201,7 @@ fn share_thumb(key: u64, img: &Arc<RenderImage>, bytes: usize) {
     t.bytes += bytes;
     while t.bytes > SHARED_THUMBS_BYTES {
         let Some(k) = t.order.pop_front() else { break };
-        if let Some((_, b)) = t.map.remove(&k) {
+        if let Some((_, b, _)) = t.map.remove(&k) {
             t.bytes -= b.min(t.bytes);
         }
     }
@@ -327,12 +337,12 @@ impl ImageCache {
                                         u.1 = bytes;
                                         c.thumb_ready += 1;
                                         // the next window starts with it too (`SHARED_THUMBS`)
-                                        share_thumb(r.key, &img, bytes);
+                                        share_thumb(r.key, &img, bytes, r.source);
                                     } else {
                                         // a generic picture: the next window starts with it (`SHARED_ICONS`)
                                         share_icon(r.key, &img);
                                     }
-                                    Slot::Ready(img)
+                                    Slot::Ready(img, r.source)
                                 }
                                 None if retries(r.urgent, c.thumb_use.contains_key(&r.key), &mut c.retried, r.key) => {
                                     // (nothing else may draw again by then: the retry is made by the next draw)
@@ -405,7 +415,7 @@ impl ImageCache {
         let evicted = &mut self.evicted;
         self.map.retain(|k, slot| match slot {
             Slot::Pending => true,
-            Slot::Ready(img) => {
+            Slot::Ready(img, _) => {
                 images += 1;
                 evicted.push(img.clone());
                 dropped_keys.push(*k);
@@ -450,20 +460,20 @@ impl ImageCache {
             self.map.remove(&key);
         }
         match self.map.get(&key) {
-            Some(Slot::Ready(img)) => Some(img.clone()),
+            Some(Slot::Ready(img, _)) => Some(img.clone()),
             Some(Slot::Pending) | Some(Slot::Failed) | Some(Slot::FailedAt(_)) => None,
             None if !is_thumb && let Some(img) = shared_icon(key) => {
-                self.map.insert(key, Slot::Ready(img.clone()));
+                self.map.insert(key, Slot::Ready(img.clone(), None));
                 Some(img)
             }
-            None if is_thumb && let Some((img, bytes)) = shared_thumb(key) => {
+            None if is_thumb && let Some((img, bytes, source)) = shared_thumb(key) => {
                 // charged to this window's budget like one it made itself
                 if let Some(u) = self.thumb_use.get_mut(&key) {
                     self.thumb_cost = self.thumb_cost - cost(u.1) + cost(bytes);
                     u.1 = bytes;
                 }
                 self.thumb_ready += 1;
-                self.map.insert(key, Slot::Ready(img.clone()));
+                self.map.insert(key, Slot::Ready(img.clone(), source));
                 Some(img)
             }
             None => {
@@ -484,7 +494,7 @@ impl ImageCache {
                 if let Some((_, bytes)) = self.thumb_use.remove(&key) {
                     self.thumb_cost -= cost(bytes).min(self.thumb_cost);
                 }
-                if let Some(Slot::Ready(img)) = self.map.remove(&key) {
+                if let Some(Slot::Ready(img, _)) = self.map.remove(&key) {
                     self.evicted.push(img);
                     self.thumb_ready = self.thumb_ready.saturating_sub(1);
                 }
@@ -589,7 +599,7 @@ impl ImageCache {
         cx: &mut Context<Self>,
     ) -> PackPicture {
         match self.map.get(&key) {
-            Some(Slot::Ready(im)) => return PackPicture::Ready(im.clone()),
+            Some(Slot::Ready(im, _)) => return PackPicture::Ready(im.clone()),
             Some(Slot::Pending) => return PackPicture::Pending,
             Some(Slot::Failed) | Some(Slot::FailedAt(_)) => return PackPicture::Native,
             None => {}
@@ -602,7 +612,7 @@ impl ImageCache {
                 c.map.insert(
                     key,
                     match outcome {
-                        PackPicture::Ready(im) => Slot::Ready(im),
+                        PackPicture::Ready(im) => Slot::Ready(im, None),
                         PackPicture::Native | PackPicture::Pending => Slot::Failed,
                     },
                 );
@@ -829,7 +839,7 @@ impl ImageCache {
     fn theme_icon(&mut self, file: std::path::PathBuf, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let key = key_of(&[&"theme", &file, &px]);
         match self.map.get(&key) {
-            Some(Slot::Ready(im)) => return Some(im.clone()),
+            Some(Slot::Ready(im, _)) => return Some(im.clone()),
             Some(_) => return None,
             None => {}
         }
@@ -846,7 +856,7 @@ impl ImageCache {
         cx.spawn(async move |this, cx| {
             let b = work.await;
             let _ = this.update(cx, |c, cx| {
-                c.map.insert(key, b.as_ref().and_then(to_render_image).map_or(Slot::Failed, Slot::Ready));
+                c.map.insert(key, b.as_ref().and_then(to_render_image).map_or(Slot::Failed, |im| Slot::Ready(im, None)));
                 cx.notify();
             });
         })
@@ -858,7 +868,7 @@ impl ImageCache {
     pub fn overlay(&mut self, index: i32, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let key = key_of(&[&"overlay", &index, &px]);
         match self.map.get(&key) {
-            Some(Slot::Ready(im)) => return Some(im.clone()),
+            Some(Slot::Ready(im, _)) => return Some(im.clone()),
             Some(_) => return None,
             None => {}
         }
@@ -867,7 +877,7 @@ impl ImageCache {
         cx.spawn(async move |this, cx| {
             let b = work.await;
             let _ = this.update(cx, |c, cx| {
-                c.map.insert(key, b.as_ref().and_then(to_render_image).map_or(Slot::Failed, Slot::Ready));
+                c.map.insert(key, b.as_ref().and_then(to_render_image).map_or(Slot::Failed, |im| Slot::Ready(im, None)));
                 cx.notify();
             });
         })
@@ -889,7 +899,7 @@ impl ImageCache {
         if r.is_none() && generation > 0 {
             // the picture of before stays while the new one is made: the row does not blink
             let before = key_of(&[&"shell", &parsing, &px, &(generation - 1)]);
-            if let Some(Slot::Ready(img)) = self.map.get(&before) {
+            if let Some(Slot::Ready(img, _)) = self.map.get(&before) {
                 r = Some(img.clone());
             }
         }
@@ -948,8 +958,13 @@ impl ImageCache {
 
     /// The picture the user is looking at right now (the preview pane's, Quick Look's): made by the pool's urgent lane,
     /// at normal priority and not behind the list's own tiles. The list's tiles use `thumbnail`.
-    pub fn pane_picture(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        self.thumbnail_as(dir, e, size, true, None, cx)
+    pub fn pane_picture(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> (Option<Arc<RenderImage>>, Option<PictureSource>) {
+        let image = self.thumbnail_as(dir, e, size, true, None, cx);
+        // A theme or type icon can be returned instead. Only trust the source of
+        // the exact pixels served from this file's pane slot.
+        let key = file_picture_key(true, dir, &e.name, &e.modified_ms, (size, None::<u32>));
+        let source = image.as_ref().and_then(|im| self.map.get(&key)?.source_for(im));
+        (image, source)
     }
 
     fn thumbnail_as(&mut self, dir: &Path, e: &Entry, size: u32, urgent: bool, fit: Option<u32>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
@@ -1200,6 +1215,19 @@ mod tests {
     // (not `super::*`: the toolkit's glob import brings a `test` attribute of its own that shadows the standard one)
     use super::{FAILED_RETRY_AFTER, cost, failed_retry_due, file_picture_key, folder_icon_is_real, folder_icon_shows_on_pin, folder_keeps_shell_icon, forget_pending, refresh_folder_icons, row_icon_px, set_ui_scale, shell_own_picture};
     use crate::settings::IconThemePref;
+
+    #[test]
+    fn only_the_current_photo_can_supply_a_histogram() {
+        use super::{Bgra, PictureSource, Slot, to_render_image};
+        let pixel = Bgra { width: 1, height: 1, data: vec![0, 0, 255, 255] };
+        let shown = to_render_image(&pixel).unwrap();
+        let previous = to_render_image(&pixel).unwrap();
+        let photo = Slot::Ready(shown.clone(), Some(PictureSource::Embedded));
+        assert_eq!(photo.source_for(&shown), Some(PictureSource::Embedded));
+        assert_eq!(photo.source_for(&previous), None);
+        assert_eq!(Slot::Ready(shown.clone(), None).source_for(&shown), None);
+        assert_eq!(Slot::Pending.source_for(&shown), None);
+    }
 
     /// Native mode keeps per-folder keys for any READONLY/SYSTEM folder so `Music`, `Videos` and custom folders
     /// never share or poison the plain folder slot (`"dir"` / `"dirL"`).

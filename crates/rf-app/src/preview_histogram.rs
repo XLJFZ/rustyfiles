@@ -2,7 +2,10 @@
 
 use super::{Palette, Preview};
 use crate::t;
-use gpui_kit::component::v_flex;
+use gpui_kit::assets::IconName as L;
+use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use rf_core::previewpane::PictureSource;
 use gpui_kit::*;
 use std::sync::{Arc, Weak};
 
@@ -23,12 +26,13 @@ fn count(bgra: &[u8]) -> Bins {
 
 pub(super) struct Histogram {
     image: Weak<RenderImage>,
+    source: PictureSource,
     bins: Option<Arc<Bins>>,
     _task: Task<()>,
 }
 
 impl Histogram {
-    pub(super) fn request(slot: &mut Option<Self>, image: &Arc<RenderImage>, cx: &mut Context<Preview>) {
+    pub(super) fn request(slot: &mut Option<Self>, image: &Arc<RenderImage>, source: PictureSource, cx: &mut Context<Preview>) {
         let key = Arc::downgrade(image);
         if slot.as_ref().is_some_and(|h| h.image.ptr_eq(&key)) {
             return;
@@ -45,7 +49,7 @@ impl Histogram {
                 }
             });
         });
-        *slot = Some(Self { image: key, bins: None, _task: task });
+        *slot = Some(Self { image: key, source, bins: None, _task: task });
     }
 
     pub(super) fn chart(&self, p: &Palette) -> Option<AnyElement> {
@@ -72,10 +76,37 @@ impl Histogram {
                 }
             },
         ).w_full().h(px(76.)).flex_shrink_0();
+        let caption = match self.source {
+            PictureSource::File => t!("RGB · Dosyadan önizleme"),
+            PictureSource::Embedded => t!("RGB · Gömülü önizleme"),
+            PictureSource::Document => t!("RGB · Belge önizlemesi"),
+            PictureSource::Thumbnail => t!("RGB · Küçük resim"),
+        };
         Some(v_flex().w_full().flex_shrink_0().gap_1().p_2().rounded(crate::theme::RADIUS_SM).bg(p.tile_bg)
-            .child(div().text_xs().text_color(p.text_secondary).child(t!("Önizleme histogramı")))
+            .child(div().text_xs().text_color(p.text_secondary).child(caption))
             .child(plot).into_any_element())
     }
+}
+
+pub(super) fn toggle(p: &Palette, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
+    let on = cx.global::<crate::settings::Settings>().preview_histogram;
+    let label = t!("Önizleme histogramı");
+    h_flex()
+        .id("preview-histogram-toggle")
+        .role(Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .flex_shrink_0()
+        .gap_2()
+        .text_sm()
+        .child(div().size(px(16.)).flex().items_center().justify_center().rounded(px(4.))
+            .border_1().border_color(if on { p.accent } else { p.text_tertiary })
+            .when(on, |d| d.bg(p.accent).child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))))
+        .child(label)
+        .on_click(cx.listener(|_, _, _, cx| {
+            crate::settings::update(cx, |s| s.preview_histogram = !s.preview_histogram);
+            cx.notify();
+        }))
 }
 
 #[cfg(test)]

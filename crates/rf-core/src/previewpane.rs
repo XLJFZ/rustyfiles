@@ -10,6 +10,16 @@
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
+/// How the displayed pixels were obtained. Icons and unknown sources have no
+/// source tag and are never used as photographic data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureSource {
+    File,
+    Embedded,
+    Document,
+    Thumbnail,
+}
+
 /// Where the preview pane sits. Stored in the settings as "right" or "bottom"; anything else reads as the default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]

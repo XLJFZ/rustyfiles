@@ -5466,6 +5466,7 @@ pub mod thumbs {
     pub struct Response {
         pub key: u64,
         pub image: Option<Arc<Bgra>>,
+        pub source: Option<rf_core::previewpane::PictureSource>,
         pub dropped: bool,
         pub waited: Duration,
         pub took: Duration,
@@ -5511,7 +5512,8 @@ pub mod thumbs {
                         };
                         let started = std::time::Instant::now();
                         let image = get_image(&req.path, req.fit.unwrap_or(req.size), req.kind).ok().map(Arc::new);
-                        on_done(Response { key: req.key, image, dropped: false, waited: started - queued, took: started.elapsed(), urgent: req.urgent });
+                        let source = image.as_ref().map(|_| rf_core::previewpane::PictureSource::Thumbnail);
+                        on_done(Response { key: req.key, image, source, dropped: false, waited: started - queued, took: started.elapsed(), urgent: req.urgent });
                     }
                 });
             }
@@ -5524,7 +5526,7 @@ pub mod thumbs {
             drop(q);
             self.queue.1.notify_one();
             for (d, at) in dropped {
-                (self.on_done)(Response { key: d.key, image: None, dropped: true, waited: at.elapsed(), took: Duration::ZERO, urgent: d.urgent });
+                (self.on_done)(Response { key: d.key, image: None, source: None, dropped: true, waited: at.elapsed(), took: Duration::ZERO, urgent: d.urgent });
             }
         }
         pub fn clear(&self) { self.queue.0.lock().clear(); }

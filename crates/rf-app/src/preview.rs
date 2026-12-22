@@ -386,12 +386,12 @@ impl Preview {
             self.trace.asked(want, true, self.last_thumb.is_some());
         }
         // (the pane's picture is what the user waits for: it is not made behind the list's own tiles)
-        let thumb = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { None };
-        // Never measure a picture held over from the previous selection.
-        if let Some(im) = &thumb && !self.large && self.wide.is_none() && matches!(icons::category(e), Category::Image)
+        let (thumb, source) = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { (None, None) };
+        // Neither a held picture nor an icon tells us anything about the selected photo.
+        if let (Some(im), Some(source)) = (&thumb, source) && !self.large && self.wide.is_none() && matches!(icons::category(e), Category::Image)
             && cx.global::<crate::settings::Settings>().preview_histogram
         {
-            histogram::Histogram::request(&mut self.histogram, im, cx);
+            histogram::Histogram::request(&mut self.histogram, im, source, cx);
         } else {
             self.histogram = None;
         }
@@ -1721,7 +1721,9 @@ impl Preview {
                     )
                 }
             })
-            .children(self.histogram.as_ref().and_then(|h| h.chart(&p)))
+            .when(matches!(cat, Category::Image) && !handler, |c| {
+                c.child(histogram::toggle(&p, cx)).children(self.histogram.as_ref().and_then(|h| h.chart(&p)))
+            })
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
             .child(
                 div()
