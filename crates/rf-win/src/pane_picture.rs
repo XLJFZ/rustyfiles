@@ -214,7 +214,7 @@ fn srgb_source(factory: &IWICImagingFactory, profile: &IWICColorContext, src: &I
 // scanlines through this chain, without a full-size float bitmap.
 fn photo_preview(factory: &IWICImagingFactory, profile: &IWICColorContext, source: &IWICBitmapSource,
     (w, h): (u32, u32), (tw, th): (u32, u32), orientation: u16) -> Option<Bgra> {
-    use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat128bppPRGBAFloat;
+    use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat64bppRGBA, GUID_WICPixelFormat128bppPRGBAFloat};
     unsafe {
         let scale = |src: &IWICBitmapSource, (x, y): (u32, u32)| -> Option<IWICBitmapSource> {
             let scaler = factory.CreateBitmapScaler().ok()?;
@@ -227,10 +227,18 @@ fn photo_preview(factory: &IWICImagingFactory, profile: &IWICColorContext, sourc
             conv.cast().ok()
         };
         let mut src = source.clone();
+        let fine = w.max(h) <= 16384 && u64::from(w) * u64::from(h) <= 52_000_000
+            && source.GetPixelFormat().ok()? == GUID_WICPixelFormat24bppBGR;
         if w.max(h) > 4096 {
+            // Ask for full JPEG scanlines before the codec can subsample fine detail (#2171).
+            if fine {
+                src = convert(&src, &GUID_WICPixelFormat32bppBGRA)?;
+            }
             src = scale(&src, fitted(w, h, 4096))?;
         }
-        src = srgb_source(factory, profile, &src, &GUID_WICPixelFormat32bppBGRA)?;
+        // Keep fractional channel values from the ICC transform until the linear fit (#2171).
+        let output = if fine { &GUID_WICPixelFormat64bppRGBA } else { &GUID_WICPixelFormat32bppBGRA };
+        src = srgb_source(factory, profile, &src, output)?;
         src = convert(&src, &GUID_WICPixelFormat128bppPRGBAFloat)?;
         src = scale(&src, fitted(w, h, 2048))?;
         src = convert(&src, &GUID_WICPixelFormat32bppBGRA)?;
@@ -442,6 +450,22 @@ mod tests {
         assert!(handles(Path::new("a.JPG")) && handles(Path::new("a.png")));
         assert!(!handles(Path::new("a.mp4")) && !handles(Path::new("a.pdf")) && !handles(Path::new("a.heic")) && !handles(Path::new("noext")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_tagged_jpeg_keeps_its_linear_profile_during_the_fit() {
+        use image::ImageEncoder;
+        let png = png::Decoder::new(std::io::Cursor::new(include_bytes!("../tests/data/linear16.png"))).read_info().unwrap();
+        let path = std::env::temp_dir().join(format!("rf-wide-jpeg-{}.jpg", std::process::id()));
+        let mut bytes = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
+        enc.set_icc_profile(png.info().icc_profile.as_ref().unwrap().to_vec()).unwrap();
+        enc.write_image(&vec![128; 8192 * 32 * 3], 8192, 32, image::ExtendedColorType::Rgb8).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let b = decode(&path, 384).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!((b.width, b.height), (384, 2));
+        assert!(at(&b, 192, 0).0.abs_diff(188) <= 2);
     }
 
     #[test]
