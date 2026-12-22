@@ -51,6 +51,13 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra>
         }
         let side = size.clamp(1, 4096);
         let target = fitted(src.width, src.height, side);
+        // A tiled P3 export loses highlights if we shrink the YUV planes first.
+        if src.yuvFormat == AVIF_PIXEL_FORMAT_YUV444 && src.alphaPlane.is_null() && src.icc.size == 0
+            && src.colorPrimaries == 12 && src.transferCharacteristics == 13
+            && src.transformFlags == 0 && side <= 2048 && target != (src.width, src.height)
+        {
+            return fit_p3(src, target);
+        }
         // Reducing YUV all the way to a small preview loses colour detail before
         // the P3 transform (#4855). Finish the fit in RGB, bounded to 1024 px.
         let intermediate = if src.alphaPlane.is_null() && src.icc.size == 0
@@ -134,6 +141,106 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra>
     }
 }
 
+// Normalised Catmull-Rom weights at the destination pixel centres. Only
+// in-bounds source samples contribute, including at the edges of the frame.
+struct Tap {
+    start: usize,
+    weights: Vec<f32>,
+}
+
+fn taps(src: u32, dst: u32) -> Vec<Tap> {
+    let scale = f64::from(src) / f64::from(dst);
+    (0..dst).map(|i| {
+        let centre = (f64::from(i) + 0.5) * scale - 0.5;
+        let start = (centre - 2.0 * scale).ceil().max(0.0) as usize;
+        let end = ((centre + 2.0 * scale).floor() as usize + 1).min(src as usize);
+        let mut weights: Vec<f32> = (start..end).map(|j| {
+            let x = (j as f64 - centre).abs() / scale;
+            if x < 1.0 {
+                (1.0 + x * x * (1.5 * x - 2.5)) as f32
+            } else {
+                (0.5 * (1.0 - x) * (2.0 - x).powi(2)) as f32
+            }
+        }).collect();
+        let sum: f32 = weights.iter().sum();
+        for w in &mut weights { *w /= sum; }
+        Tap { start, weights }
+    }).collect()
+}
+
+// Decode only a narrow view at a time. A 4:4:4 crop has no chroma neighbours
+// outside the strip. Accumulate linear light before clipping to sRGB (#4855).
+fn fit_p3(src: &avifImage, (tw, th): (u32, u32)) -> Option<Bgra> {
+    struct View(*mut avifImage);
+    impl Drop for View {
+        fn drop(&mut self) { unsafe { avifImageDestroy(self.0) } }
+    }
+    let view = View(std::ptr::NonNull::new(unsafe { avifImageCreateEmpty() })?.as_ptr());
+    let (w, h) = (src.width, src.height);
+    let horizontal = taps(w, tw);
+    let vertical = taps(h, th);
+    let lut: Vec<_> = (0..=65535).map(|i| {
+        let a = i as f32 / 65535.0;
+        if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) }
+    }).collect();
+    let mut samples = vec![[0u16; 4]; w as usize * 64];
+    let mut line = vec![[0.0; 3]; tw as usize];
+    let mut pending = std::collections::VecDeque::new();
+    let mut next = 0;
+    let mut data = Vec::with_capacity((tw * th * 4) as usize);
+    for top in (0..h).step_by(64) {
+        let height = (h - top).min(64);
+        let rect = avifCropRect { x: 0, y: top, width: w, height };
+        // The decoder owns the planes for the lifetime of the borrowed view.
+        unsafe {
+            if avifImageSetViewRect(view.0, src, &rect) != AVIF_RESULT_OK { return None; }
+            let mut rgb = avifRGBImage::default();
+            avifRGBImageSetDefaults(&mut rgb, view.0);
+            rgb.depth = 16;
+            rgb.format = AVIF_RGB_FORMAT_RGBA;
+            rgb.rowBytes = w * 8;
+            rgb.pixels = samples.as_mut_ptr().cast();
+            if avifImageYUVToRGB(view.0, &mut rgb) != AVIF_RESULT_OK { return None; }
+        }
+        for (offset, row) in samples.chunks_exact(w as usize).take(height as usize).enumerate() {
+            let y = top as usize + offset;
+            for (dst, tap) in line.iter_mut().zip(&horizontal) {
+                *dst = [0.0; 3];
+                for (px, &weight) in row[tap.start..].iter().zip(&tap.weights) {
+                    for c in 0..3 { dst[c] += lut[px[c] as usize] * weight; }
+                }
+            }
+            while let Some(tap) = vertical.get(next).filter(|t| t.start == y) {
+                pending.push_back((tap, vec![[0.0; 3]; tw as usize]));
+                next += 1;
+            }
+            for (tap, pixels) in &mut pending {
+                let weight = tap.weights[y - tap.start];
+                for (dst, src) in pixels.iter_mut().zip(&line) {
+                    for c in 0..3 { dst[c] += src[c] * weight; }
+                }
+            }
+            while pending.front().is_some_and(|(tap, _)| y + 1 == tap.start + tap.weights.len()) {
+                for [r, g, b] in pending.pop_front()?.1 {
+                    let [r, g, b] = p3_linear(r, g, b).map(encode);
+                    data.extend([b, g, r, 255]);
+                }
+            }
+        }
+    }
+    (data.len() == (tw * th * 4) as usize).then_some(Bgra { width: tw, height: th, data })
+}
+
+fn p3_linear(r: f32, g: f32, b: f32) -> [f32; 3] {
+    [r + 0.2249402*(r-g), g + 0.042057*(g-r), b + 0.0196376*(b-r) + 0.078636*(b-g)]
+}
+
+fn encode(x: f32) -> u8 {
+    let a = x.clamp(0.0, 1.0);
+    let encoded = if a <= 0.0031308 { 12.92 * a } else { 1.055 * a.powf(1.0 / 2.4) - 0.055 };
+    (encoded * 255.0).round() as u8
+}
+
 // CICP primaries and transfer are independent of the YUV matrix handled by libavif.
 // Decode to linear light first. PQ is absolute (203 nit diffuse white), HLG assumes a
 // 1000 nit reference display. The pane is SDR: compress highlights with a shared gain.
@@ -157,7 +264,7 @@ fn srgb(pixel: [u16; 3], primaries: u16, transfer: u16) -> Option<[u8; 3]> {
     let mut linear = match primaries {
         1 | 2 => v,
         // Both spaces use D65. Channel differences keep equal inputs neutral (#4855).
-        12 => [r + 0.2249402*(r-g), g + 0.042057*(g-r), b + 0.0196376*(b-r) + 0.078636*(b-g)],
+        12 => p3_linear(r, g, b),
         9 => [1.660491*r - 0.587641*g - 0.072850*b, -0.124550*r + 1.132900*g - 0.008349*b, -0.018151*r - 0.100579*g + 1.118730*b],
         _ => return None,
     };
@@ -172,16 +279,21 @@ fn srgb(pixel: [u16; 3], primaries: u16, transfer: u16) -> Option<[u8; 3]> {
             linear = linear.map(|x| x * gain);
         }
     }
-    Some(linear.map(|x| {
-        let a = x.clamp(0.0, 1.0);
-        let encoded = if a <= 0.0031308 { 12.92 * a } else { 1.055 * a.powf(1.0 / 2.4) - 0.055 };
-        (encoded * 255.0).round() as u8
-    }))
+    Some(linear.map(encode))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cropped_edges_preserve_constant_light() {
+        for tap in taps(8256, 384) {
+            assert!(tap.start + tap.weights.len() <= 8256);
+            assert!((tap.weights.iter().sum::<f32>() - 1.0).abs() < 0.00001);
+        }
+        assert_eq!(p3_linear(0.5, 0.5, 0.5).map(encode), [188; 3]);
+    }
 
     #[test]
     fn display_p3_grays_stay_neutral() {
