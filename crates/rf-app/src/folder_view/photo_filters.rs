@@ -51,6 +51,15 @@ fn count(row: &Values, selected: &[HashSet<String>; FIELDS], counts: &mut [BTree
 }
 
 impl PhotoFilters {
+    fn collapse(&mut self) {
+        self.open = false;
+        if !self.active() {
+            self.scan = None;
+            self.rows = Default::default();
+            self.counts = Default::default();
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         self.selected.iter().any(|s| !s.is_empty())
     }
@@ -160,11 +169,11 @@ impl FolderView {
         panel = panel.child(row(0, format!("{}  {}", arrow(filters.open), t!("Fotoğraf filtreleri")))
             .when(filters.active(), |d| d.text_color(p.accent))
             .on_click(cx.listener(|v, _, _, cx| {
-                v.photo_filters.open = !v.photo_filters.open;
                 if v.photo_filters.open {
+                    v.photo_filters.collapse();
+                } else {
+                    v.photo_filters.open = true;
                     v.scan_photos(cx);
-                } else if !v.photo_filters.active() {
-                    v.photo_filters.scan = None;
                 }
                 cx.notify();
             })));
@@ -235,6 +244,23 @@ mod tests {
         values[0] = camera.into();
         values[5] = rating.into();
         f.rows.insert(name.into(), (Stamp { photo: (123, 1000), sidecar: None }, values));
+    }
+
+    #[test]
+    fn collapse_releases_only_unused_metadata() {
+        let mut f = PhotoFilters::default();
+        insert(&mut f, "a", "Nikon", "4");
+        f.selected[5].insert("4".into());
+        f.recount(&[entry("a")], &Filter::default());
+        f.open = true;
+        f.collapse();
+        assert!(!f.open && f.accepts("a"));
+        assert_eq!(f.counts[0]["Nikon"], 1);
+        f.open = true;
+        f.selected[5].clear();
+        f.collapse();
+        assert_eq!(f.rows.capacity(), 0);
+        assert!(f.counts.iter().all(|map| map.is_empty()));
     }
 
     #[test]
