@@ -111,6 +111,66 @@ fn embedded_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode)
     }
 }
 
+// A matching Display P3 profile has sRGB's transfer function and D65 white.
+// Fit in linear source space before clipping out-of-gamut pixels (#2171).
+fn display_p3(profile: &IWICColorContext) -> bool {
+    use sha2::{Digest, Sha256};
+    let mut bytes = [0; 548];
+    let mut len = 0;
+    unsafe { profile.GetProfileBytes(&mut bytes, &mut len) }.is_ok() && len as usize == bytes.len()
+        && format!("{:x}", Sha256::digest(bytes)) == "7e1c7ec53e8ea35fed3e169dee62115ac045f26c7bc256fab16a5c26c29eacbd"
+}
+
+fn encoded(linear: f32) -> u8 {
+    let v = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+    (v * 255.0).round() as u8
+}
+
+fn to_bgra([mut r, mut g, mut b, a]: [f32; 4], p3: bool) -> [u8; 4] {
+    if a <= 0.0 { return [0; 4]; }
+    // Linear Display P3 to linear sRGB, both D65. The difference form keeps
+    // neutrals exact. Unpremultiply after the matrix and encode only once.
+    if p3 {
+        let diff = r - g;
+        b = b - 0.01963755 * (r - b) - 0.07863605 * (g - b);
+        g -= 0.04205695 * diff;
+        r += 0.22494018 * diff;
+    }
+    [encoded(b / a), encoded(g / a), encoded(r / a), (a * 255.).round() as u8]
+}
+
+fn linear_fit(factory: &IWICImagingFactory, source: &IWICBitmapSource, (tw, th): (u32, u32), p3: bool, orientation: u16) -> Option<Bgra> {
+    use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat128bppPRGBAFloat, WICBitmapInterpolationModeHighQualityCubic, WICRect};
+    unsafe {
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(source, &GUID_WICPixelFormat128bppPRGBAFloat, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let fit = factory.CreateBitmapScaler().ok()?;
+        fit.Initialize(&conv, tw, th, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+        if fit.GetPixelFormat().ok()? != GUID_WICPixelFormat128bppPRGBAFloat { return None; }
+        // Copy only a strip of floats at a time. Even a 2048px pane needs at most 2 MiB of scratch space.
+        let mut raw = vec![0; (tw * th.min(64) * 16) as usize];
+        let mut data = Vec::with_capacity((tw * th * 4) as usize);
+        for y in (0..th).step_by(64) {
+            let rows = (th - y).min(64);
+            let rect = WICRect { X: 0, Y: y as i32, Width: tw as i32, Height: rows as i32 };
+            let strip = &mut raw[..(tw * rows * 16) as usize];
+            fit.CopyPixels(&rect, tw * 16, strip).ok()?;
+            for p in strip.chunks_exact(16) {
+                let pixel = std::array::from_fn(|i| f32::from_le_bytes(p[4 * i..4 * i + 4].try_into().unwrap()));
+                data.extend_from_slice(&to_bgra(pixel, p3));
+            }
+        }
+        if orientation == 1 {
+            return Some(Bgra { width: tw, height: th, data });
+        }
+        let bitmap = factory.CreateBitmapFromMemory(tw, th, &GUID_WICPixelFormat32bppBGRA, tw * 4, &data).ok()?;
+        let rotate = factory.CreateBitmapFlipRotator().ok()?;
+        rotate.Initialize(&bitmap, upright(orientation)).ok()?;
+        let (w, h) = if orientation >= 5 { (th, tw) } else { (tw, th) };
+        copy_bgra(&rotate.cast().ok()?, w, h)
+    }
+}
+
 // WIC can change channel values even when converting the Windows standard
 // sRGB profile to EXIF sRGB. Match the whole profile, never its display name.
 fn already_srgb(profile: &IWICColorContext) -> bool {
@@ -299,6 +359,17 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         let mut src: IWICBitmapSource = frame.cast()?;
         let profile = document_profile(&factory, &frame, path);
         let srgb = profile.as_ref().is_some_and(already_srgb);
+        // The float converter assumes the sRGB transfer curve. Other profiles,
+        // notably linear TIFFs, must still go through the ICC transform below.
+        if matches!(path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "jpe" | "jfif" | "tif" | "tiff")
+            && fw.max(fh) > 2048 && size <= 2048 && fw.max(fh) <= 16384
+            && u64::from(fw) * u64::from(fh) <= 52_000_000
+            && (srgb || profile.as_ref().is_some_and(display_p3))
+            && let Some(image) = linear_fit(&factory, &src, (tw, th), !srgb, orientation)
+        {
+            return Ok(image);
+        }
         let profile = profile.filter(|_| !srgb);
         if fw.max(fh) > 2048 && size <= 2048
             && let Some(profile) = &profile
@@ -450,6 +521,16 @@ mod tests {
         assert!(handles(Path::new("a.JPG")) && handles(Path::new("a.png")));
         assert!(!handles(Path::new("a.mp4")) && !handles(Path::new("a.pdf")) && !handles(Path::new("a.heic")) && !handles(Path::new("noext")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linear_photo_fit_encodes_straight_channels_after_filtering() {
+        for p3 in [false, true] {
+            assert_eq!(to_bgra([0.25, 0.25, 0.25, 0.5], p3), [188, 188, 188, 128]);
+            assert_eq!(to_bgra([0.1, 0.2, 0.3, 0.0], p3), [0; 4]);
+        }
+        assert_eq!(to_bgra([0.5, 0.0, 0.0, 1.0], true), [0, 0, 205, 255]);
+        assert_eq!(to_bgra([0.5, 0.0, 0.0, 1.0], false), [0, 0, 188, 255]);
     }
 
     #[test]
