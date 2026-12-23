@@ -651,10 +651,15 @@ const LANE_THREADS: usize = 2;
 
 #[cfg(feature = "bridge-previews")]
 mod bridge_preview;
+mod xmp_adjust;
+mod edited_raw;
+pub use edited_raw::{EditSource, edited_raw};
 
 fn pane_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
     #[cfg(feature = "bridge-previews")]
     if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        // RAW edits have their own labelled pane and never enter the shared image cache.
+        && !crate::look::decode::is_raw(&rf_convert::ext_of(path))
         && let Some(b) = bridge_preview::preview(path, size)
     {
         return Some(b);

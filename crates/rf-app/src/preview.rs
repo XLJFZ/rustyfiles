@@ -102,6 +102,9 @@ pub struct Preview {
     play_wait: Option<(bool, isize)>,
     changed_at: std::time::Instant,
     _hold_task: Option<Task<()>>,
+    edit_listing: u64,
+    edit_task: Option<(u32, Task<()>)>,
+    edit: Option<(std::sync::Arc<RenderImage>, rf_win::thumbs::EditSource)>,
     _autoplay_task: Option<Task<()>>,
     /// Debounced settings write after the picture's height in the right pane is dragged (issue 1133).
     _picture_save: Option<Task<()>>,
@@ -343,6 +346,9 @@ impl Preview {
             play_wait: None,
             changed_at: std::time::Instant::now(),
             _hold_task: None,
+            edit_listing: 0,
+            edit_task: None,
+            edit: None,
             _autoplay_task: None,
             _picture_save: None,
             wide: None,
@@ -1104,6 +1110,8 @@ impl Preview {
         if should_reset_scroll(&self.target, &target) {
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
+        self.edit_task = None;
+        self.edit = None;
         self.target = target;
         self.changed_at = std::time::Instant::now();
         if let Some((_, e)) = &self.target {
@@ -1567,6 +1575,37 @@ impl Preview {
         cx.notify();
     }
 
+    // The selected RAW can stay the same while a sidecar is saved or removed.
+    pub fn set_edit_listing(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.edit_listing != generation {
+            self.edit_listing = generation;
+            self.edit = None;
+            if self.edit_task.take().is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    // Keep edited pixels out of the normal cache: editing just the sidecar
+    // leaves the RAW timestamp unchanged. Dropping the task cancels delivery.
+    fn request_edit(&mut self, path: &Path, size: u32, cx: &mut Context<Self>) {
+        if self.edit_task.as_ref().is_some_and(|(asked, _)| *asked == size) {
+            return;
+        }
+        let path = path.to_owned();
+        self.edit_task = Some((size, cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            let result = cx.background_spawn(async move {
+                let (image, source) = rf_win::thumbs::edited_raw(&path, size)?;
+                Some((crate::image_cache::to_render_image(&image)?, source))
+            }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.edit = result;
+                cx.notify();
+            });
+        })));
+    }
+
     /// The pane as it is for one item (what `render` shows under the bar of a pair).
     fn render_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::for_window(window);
@@ -1654,7 +1693,26 @@ impl Preview {
                 };
                 pane_picture_px(logical * window.scale_factor())
             };
-            let thumb = self.thumb_or_hold(&dir, &e, want, cx);
+            let show_edits = cx.global::<crate::settings::Settings>().preview_xmp && !self.in_archive
+                && !e.is_dir() && !e.link && !e.is_cloud_placeholder() && rf_convert::is_camera_raw(&e.ext);
+            if show_edits {
+                self.request_edit(&path, want, cx);
+            } else {
+                self.edit_task = None;
+                self.edit = None;
+            }
+            let thumb = self.edit.as_ref().map(|(image, _)| image.clone()).or_else(|| self.thumb_or_hold(&dir, &e, want, cx));
+            let label = if show_edits && thumb.is_some() {
+                use rf_win::thumbs::EditSource;
+                Some(match self.edit.as_ref().map(|(_, source)| source) {
+                    Some(EditSource::Bridge) => t!("Adobe Bridge önbelleği"),
+                    Some(EditSource::Embedded) => t!("Yaklaşık XMP · Gömülü JPEG"),
+                    Some(EditSource::Windows) => t!("Yaklaşık XMP · Windows"),
+                    None => t!("Standart önizleme · XMP uygulanmadı"),
+                })
+            } else {
+                None
+            };
             // Settings › "Windows' icons while pictures load" › "Preview pane": what has no picture shows Windows' own big icon for its
             // type (a folder's, a program's own), as Explorer's preview pane does, instead of ours
             let preview_win_icons = cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
@@ -1681,7 +1739,11 @@ impl Preview {
                 .justify_center()
                 .rounded(theme::RADIUS)
                 .bg(p.hover)
+                .relative()
                 .child(visual)
+                .when_some(label, |d, text| d.child(
+                    div().absolute().bottom_1().left_1().px_1().bg(p.content_bg).text_color(p.text_secondary).text_xs().child(text)
+                ))
                 .into_any_element()
         };
         // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)

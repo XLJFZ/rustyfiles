@@ -1781,7 +1781,7 @@ pub struct FolderView {
     /// The entries in sort order, for the sort and the entries generation it was made with.
     sorted_cache: Option<(SortSpec, u64, Arc<Vec<u32>>)>,
     /// Changes whenever `entries` do (cache key of `sorted_cache`).
-    entries_gen: u64,
+    pub(crate) entries_gen: u64,
     /// The sort of a big folder made off the interface thread (see `rebuild_after_sort`) and the number it was started under: a
     /// result is used only while nothing else has started or installed a view since.
     view_task: Option<Task<()>>,

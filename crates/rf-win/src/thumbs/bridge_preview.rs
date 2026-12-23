@@ -8,6 +8,14 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
+    render(path, size, false)
+}
+
+pub(super) fn edited(path: &Path, size: u32) -> Option<Bgra> {
+    render(path, size, true)
+}
+
+fn render(path: &Path, size: u32, require_edits: bool) -> Option<Bgra> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     // These formats have an independent high-resolution pane decoder. Only
     // substitute a Bridge render if it can fill the requested preview.
@@ -30,12 +38,12 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
             let mut xml = String::new();
             std::fs::File::open(&sidecar).ok()?.take((4 << 20) + 1).read_to_string(&mut xml).ok()?;
             let revision = instance(&xml)?;
-            if xml.len() as u64 != meta.len() {
+            if xml.len() as u64 != meta.len() || (require_edits && !revision.1) {
                 return None;
             }
             (meta.last_write_time(), Some(revision))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+        Err(e) if !require_edits && e.kind() == std::io::ErrorKind::NotFound => (0, None),
         _ => return None,
     };
     // A companion ACR can change independently of both the RAW and the XMP.

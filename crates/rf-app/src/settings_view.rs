@@ -4256,6 +4256,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("İki dosya seçiliyken (ya da bölünmüş sekmenin her panelinde birer dosya) önizleme farklarını göstermeyi önerir")),
         sw("preview-compare", p, s.preview_compare, |s, v| s.preview_compare = v),
     )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
+        L::Image,
+        t!("Yan önizlemede RAW için XMP ayarlarını göster"),
+        Some(t!("Varsa eşleşen Adobe Bridge önizlemesini kullanır. Aksi halde pozlama, kontrast, doygunluk ve canlılığı yaklaşık olarak uygular.")),
+        sw("preview-xmp", p, s.preview_xmp, |s, v| s.preview_xmp = v),
+    )));
     // the sidebar's rows and the tabs with Windows' own pictures, as the Explorer look has them (issue 1211); that look has them anyway
     if !s.windows_file_explorer_theme {
         v.push((ag(AppearanceGroup::Sidebar), card(
