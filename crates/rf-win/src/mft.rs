@@ -109,6 +109,9 @@ pub struct Record {
     pub names: Vec<Name>,
     /// The size of the unnamed data stream (0 for a folder).
     pub size: u64,
+    /// What that stream takes on the volume (issue 1155): the clusters given to it, or for a compressed or sparse stream the ones
+    /// in use; a stream kept inside the record takes its length rounded up to 8 bytes, as a directory listing says.
+    pub alloc: u64,
     /// Last written, as a FILETIME (100 ns since 1601), from the standard information.
     pub modified: u64,
     pub created: u64,
@@ -122,6 +125,9 @@ pub struct Record {
 
 pub(crate) const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 pub(crate) const ATTR_FILE_NAME: u32 = 0x30;
+/// Attribute header flags: the stream is compressed, the stream is sparse.
+const ATTR_COMPRESSED: u16 = 0x0001;
+const ATTR_SPARSE: u16 = 0x8000;
 pub(crate) const ATTR_DATA: u32 = 0x80;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 pub(crate) const FLAG_IN_USE: u16 = 0x01;
@@ -197,16 +203,19 @@ pub fn parse_record(rec: &[u8], number: u64) -> Option<Record> {
             // the unnamed data stream (named ones are alternate data streams)
             ATTR_DATA if name_len == 0 => {
                 r.has_size = true;
-                r.size = if non_resident {
+                if non_resident {
                     // only the first piece of a data attribute split over records says the size (its starting VCN is 0)
                     if u64_at(a, 0x10).unwrap_or(1) == 0 {
-                        u64_at(a, 0x30).unwrap_or(0)
-                    } else {
-                        r.size
+                        r.size = u64_at(a, 0x30).unwrap_or(0);
+                        // a compressed or sparse stream says the clusters in use apart (a header 8 bytes longer, issue 1155)
+                        let packed = u16_at(a, 0x0C).unwrap_or(0) & (ATTR_COMPRESSED | ATTR_SPARSE) != 0;
+                        let long_header = u16_at(a, 0x20).is_some_and(|runs| runs >= 0x48);
+                        r.alloc = u64_at(a, if packed && long_header { 0x40 } else { 0x28 }).unwrap_or(0);
                     }
                 } else {
-                    u32_at(a, 0x10).unwrap_or(0) as u64
-                };
+                    r.size = u32_at(a, 0x10).unwrap_or(0) as u64;
+                    r.alloc = r.size.next_multiple_of(8);
+                }
             }
             _ => {}
         }
@@ -316,6 +325,8 @@ pub struct Entry {
     /// FILE_ATTRIBUTE_* bits.
     pub attrs: u32,
     pub size: u64,
+    /// The size on disk ([`Record::alloc`]); 0 for a folder.
+    pub alloc: u64,
     /// Last written, as a FILETIME.
     pub modified: u64,
 }
@@ -374,6 +385,7 @@ impl Table {
             e.modified = r.modified;
             if r.has_size {
                 e.size = r.size;
+                e.alloc = r.alloc;
                 e.flags |= Entry::SIZED;
             }
             if r.dir && r.security_id != 0 {
@@ -381,6 +393,7 @@ impl Table {
             }
         } else if r.has_size && e.flags & Entry::SIZED == 0 && e.size == 0 {
             e.size = r.size;
+            e.alloc = r.alloc;
         }
         for name in r.names {
             let Ok(parent) = u32::try_from(name.parent) else {
@@ -742,6 +755,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_size_on_disk_is_the_clusters_given_or_in_use() {
+        // (issue 1155: the file table must give the same size on disk as the walk's listing)
+        let file = |data: Vec<u8>| {
+            let rec = make_record(FLAG_IN_USE, 0, &[(ATTR_FILE_NAME, file_name_attr(ROOT, "a.bin", 1)), (ATTR_DATA, data)]);
+            let r = parse(rec, 41).unwrap();
+            (r.size, r.alloc)
+        };
+        // inside the record: its length rounded up to 8 bytes, as FileIdExtdDirectoryInfo says (100 bytes take 104)
+        assert_eq!(file(resident(&[7u8; 100], 0)), (100, 104));
+        // given clusters: the allocated size
+        let mut plain = non_resident_data(5000, 0, &[0x11, 0x02, 0x10, 0x00]);
+        plain[0x28..0x30].copy_from_slice(&8192u64.to_le_bytes());
+        assert_eq!(file(plain), (5000, 8192));
+        // compressed: the header is 8 bytes longer and says the clusters in use at 0x40
+        let mut packed = vec![0u8; 0x50];
+        packed[4..8].copy_from_slice(&0x50u32.to_le_bytes());
+        packed[8] = 1;
+        packed[0x0C..0x0E].copy_from_slice(&ATTR_COMPRESSED.to_le_bytes());
+        packed[0x20..0x22].copy_from_slice(&0x48u16.to_le_bytes());
+        packed[0x28..0x30].copy_from_slice(&65536u64.to_le_bytes());
+        packed[0x30..0x38].copy_from_slice(&60000u64.to_le_bytes());
+        packed[0x40..0x48].copy_from_slice(&12288u64.to_le_bytes());
+        assert_eq!(file(packed), (60000, 12288));
+    }
+
+    #[test]
     fn a_free_record_is_nothing() {
         assert_eq!(
             parse(
@@ -798,6 +837,7 @@ pub(crate) mod tests {
                 flags: Entry::USED,
                 attrs: 0x20,
                 size: 9_999,
+                alloc: 0,
                 modified: 2
             }
         );

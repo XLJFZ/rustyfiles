@@ -2,11 +2,9 @@
 
 use super::{Palette, Preview};
 use crate::t;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
+use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 use rf_core::previewpane::PictureSource;
-use gpui_kit::*;
+use gpui::*;
 use std::sync::{Arc, Weak};
 
 type Bins = [[u32; 256]; 3];

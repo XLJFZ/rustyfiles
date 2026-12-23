@@ -93,7 +93,7 @@
   <img alt="rustyfiles 以详细信息视图显示“项目”文件夹，带有标签页、面包屑导航栏，侧边栏中固定了若干文件夹；窗口是覆盖在桌面壁纸上的玻璃效果" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows 版，启用实验性的 HyperGlass 背景（设置 › 外观）。默认是 Mica，与资源管理器相同。</sub>
+<sub>Windows 版，启用 HyperGlass 背景（仅限 GPU，设置 › 外观）。默认是 Mica，与资源管理器相同。</sub>
 
 ## 速度有多快
 
@@ -320,7 +320,7 @@ rustyfiles 自带的下载管理器，是一个附加组件：设置 › 附加�
 
 设置 › 附加组件里还有两个，安装方式相同，都是我们自己做的（MIT）：**HyperTask**，窗口永不卡死的任务管理器（[源代码](https://github.com/gelenmedya/hypertask)），Dock 可以用它代替 Windows 的任务管理器；以及 **inalterm**，一个 Windows 上的 GPU 终端（实验功能，[源代码](https://github.com/gelenmedya/inalterm)）。这一页是一个商店：一个列表，点开每一行可以看到详情，每个附加组件都标明是 rustyfiles 出品还是社区出品，并有一个“主题”部分，可以安装颜色主题并应用。
 
-## Windows 上的实验功能：HyperGlass、Dock 与桌面
+## Windows 上：HyperGlass（仅限 GPU），以及实验性的 Dock 与桌面
 
 默认关闭，且仍处于早期阶段：仅在一台配有两台显示器的电脑上构建并试用过。可能存在粗糙之处，欢迎反馈你发现的问题。
 在运行 rustyfiles 的四种方式中（设置 › 常规 › rustyfiles 如何运行），前三种里资源管理器会继续在后台运行，Windows 的任何内容都不会在磁盘上被删除或替换。第四种，把 rustyfiles 用作 Windows 外壳，登录时不会启动资源管理器；出问题时，一个小小的守护程序会把资源管理器还给你，卸载后一切恢复原状。
@@ -534,8 +534,7 @@ rustyfiles 站在他人的成果之上，一路上借鉴了许多想法。
 它的设置与布局塑造了我们的版本，而它将资源管理器替换为默认文件管理器的思路也指引了我们。感谢 Files 社区。
 
 [GPUI](https://gpui.rs) 是 [Zed](https://github.com/zed-industries/zed) 编辑器的 UI 框架，它在 Windows 上以 GPU 绘制 rustyfiles 的每一个像素，
-使这样快速的窗口成为可能。感谢 Zed 团队构建并分享了它，也感谢 [Longbridge](https://github.com/longbridge/gpui-kit) 提供的 gpui-kit，
-即我们所依赖的组件。
+使这样快速的窗口成为可能。感谢 Zed 团队构建并分享了它，也感谢 [Longbridge](https://github.com/longbridge) 提供了我们在早期版本中使用的组件。
 
 DirectLook 沿用了 macOS Quick Look 的理念，还有由 Paddy Xu 开发、率先将其带到 Windows 的 [QuickLook](https://github.com/QL-Win/QuickLook)。
 rarchive 的 RAR 格式知识则来自 Alexander Roshal 的 UnRAR 源代码。

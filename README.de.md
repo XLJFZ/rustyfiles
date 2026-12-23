@@ -94,7 +94,7 @@
   <img alt="rustyfiles zeigt einen Projects-Ordner in der Detailansicht, mit Tabs, einer Pfadleiste und angehefteten Ordnern in der Seitenleiste; das Fenster ist Glas über dem Hintergrundbild des Desktops" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, mit dem experimentellen HyperGlass-Hintergrund (Einstellungen › Darstellung). Standard ist Mica, wie im Explorer.</sub>
+<sub>Windows, mit dem HyperGlass-Hintergrund, nur GPU (Einstellungen › Darstellung). Standard ist Mica, wie im Explorer.</sub>
 
 ## Wie schnell
 
@@ -297,7 +297,7 @@ Der eigene Download-Manager von rustyfiles, ein Add-on: Einstellungen › Add-on
 
 Unter Einstellungen › Add-ons gibt es zwei weitere, auf dieselbe Weise installiert und von uns gemacht (MIT): **HyperTask**, ein Task-Manager, dessen Fenster nie hängt ([Quellcode](https://github.com/gelenmedya/hypertask)), den das Dock statt des Task-Managers von Windows öffnen kann, und **inalterm**, ein GPU-Terminal für Windows (experimentell, [Quellcode](https://github.com/gelenmedya/inalterm)). Die Seite ist ein Store: eine Liste, deren Zeilen sich für Details öffnen, jedes Add-on als rustyfiles oder Community gekennzeichnet, mit einem Teil Themes, der ein Farbthema installiert und anwendet.
 
-## Experimentell unter Windows: HyperGlass, das Dock und der Desktop
+## Unter Windows: HyperGlass (nur GPU) sowie das experimentelle Dock und der Desktop
 
 Standardmäßig aus und noch früh: gebaut und auf einem PC mit zwei Monitoren getestet. Erwarten Sie raue Kanten und melden Sie bitte, was Ihnen auffällt. Bei drei der vier Arten, rustyfiles laufen zu lassen (Einstellungen › Allgemein › Wie rustyfiles läuft), läuft der Explorer im Hintergrund weiter, und nichts von Windows wird auf der Festplatte entfernt oder ersetzt. Die vierte, rustyfiles als Windows-Shell, startet beim Anmelden keinen Explorer; ein kleiner Wächter gibt den Explorer zurück, wenn etwas schiefgeht, und die Deinstallation stellt alles wieder her.
 
@@ -498,7 +498,7 @@ rustyfiles baut auf der Arbeit anderer Menschen auf und hat unterwegs viele Idee
 
 [Files](https://github.com/files-community/Files) zeigte, wie ein moderner Dateimanager für Windows aussehen kann. Sein Funktionsumfang war unsere Checkliste, seine Einstellungen und sein Layout haben unsere geprägt, und sein Ansatz, den Explorer als Standard-Dateimanager zu ersetzen, hat unseren geleitet. Danke an die Files-Community.
 
-[GPUI](https://gpui.rs), das UI-Framework des Editors [Zed](https://github.com/zed-industries/zed), zeichnet unter Windows jeden Pixel von rustyfiles auf der GPU und macht ein so schnelles Fenster möglich. Danke an das Zed-Team für den Bau und das Teilen, und an [Longbridge](https://github.com/longbridge/gpui-kit) für gpui-kit, die Komponenten, auf denen wir aufbauen.
+[GPUI](https://gpui.rs), das UI-Framework des Editors [Zed](https://github.com/zed-industries/zed), zeichnet unter Windows jeden Pixel von rustyfiles auf der GPU und macht ein so schnelles Fenster möglich. Danke an das Zed-Team für den Bau und das Teilen, und an [Longbridge](https://github.com/longbridge) für die Komponenten, die wir in früheren Versionen verwendet haben.
 
 DirectLook folgt der Idee von macOS Quick Look und von [QuickLook](https://github.com/QL-Win/QuickLook) von Paddy Xu, das sie als Erstes unter Windows brachte. rarchive hat das RAR-Format aus dem UnRAR-Quellcode von Alexander Roshal gelernt.
 

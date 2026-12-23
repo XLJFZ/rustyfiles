@@ -7,13 +7,15 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::look::Popup;
 use rf_core::Entry;
 use rf_win::dock::island;
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;
 use rf_win::git::FileState;
 
+use crate::glass_watch::{self, PopupGlass};
 use crate::theme::{self, Palette};
 
 /// How long the pointer must rest on an item before the card opens: the same second the toolkit tooltip waits (upstream 1bc04a08),
@@ -444,6 +446,8 @@ fn ensure_window(data: &ItemTipData, cx: &mut App) -> Option<(WindowHandle<Hover
         log::warn!("hover_tip: could not style popup window: {e:#}");
     }
     rf_win::window::set_click_through(hwnd);
+    // (a popup of ours stays out of the screen the glass bends, or the glass would show the card behind itself)
+    crate::glass::keep_out_of_capture(hwnd);
     host_g(cx).made = Some(Made { handle, hwnd });
     Some((handle, hwnd))
 }
@@ -540,6 +544,9 @@ fn show_now(key: ItemTipKey, is_swap: bool, cx: &mut App) {
             rf_win::window::set_cloaked(hwnd, false);
             geo::show_at(hwnd, rect);
         }
+        // over a window that shows glass the card is glass too, as menus and flyouts are (it was the one opaque card over it)
+        let liquid = crate::glass::liquid(owner_hwnd);
+        let _ = handle.update(cx, |v, _, cx| v.on_shown(hwnd, dark, liquid, cx));
         cx.update(|cx| start_looking(generation, owner_hwnd, cx));
     })
     .detach();
@@ -606,6 +613,9 @@ fn window_height_for(content_h: f32) -> f32 {
 
 pub struct HoverTipView {
     data: Option<ItemTipData>,
+    /// The glass behind the card while it is shown over a window with glass (`None`: the plain card fill).
+    glass: Option<PopupGlass>,
+    _watch: Option<Task<()>>,
     tip_w: f32,
     generation: u64,
     probe: Rc<Cell<Option<(u64, f32)>>>,
@@ -613,7 +623,7 @@ pub struct HoverTipView {
 
 impl HoverTipView {
     fn new() -> Self {
-        Self { data: None, tip_w: 220.0, generation: 0, probe: Rc::new(Cell::new(None)) }
+        Self { data: None, glass: None, _watch: None, tip_w: 220.0, generation: 0, probe: Rc::new(Cell::new(None)) }
     }
 
     fn set_data(&mut self, data: ItemTipData, tip_w: f32, generation: u64, cx: &mut Context<Self>) {
@@ -629,7 +639,22 @@ impl HoverTipView {
         self.probe.get().filter(|(g, _)| *g == generation).map(|(_, h)| h)
     }
 
+    /// Shown: the glass goes on when the window it belongs to shows glass, and comes off when that window no longer does.
+    fn on_shown(&mut self, hwnd: isize, dark: bool, liquid: bool, cx: &mut Context<Self>) {
+        if liquid && self.glass.is_none() {
+            self.glass = Some(PopupGlass::start(hwnd, dark));
+            self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
+        } else if !liquid && self.glass.is_some() {
+            self.glass = None;
+            self._watch = None;
+        }
+        cx.notify();
+    }
+
     fn on_hidden(&mut self, cx: &mut Context<Self>) {
+        // (the glass comes off with the card, as a dock tip's does: nothing is captured or drawn for a hidden window)
+        self.glass = None;
+        self._watch = None;
         self.data = None;
         cx.notify();
     }
@@ -641,6 +666,7 @@ impl Render for HoverTipView {
             return div().size_full().into_any_element();
         };
         let p = Palette::for_window(window);
+        let surface = if self.glass.is_some() { Popup::Glass } else { Popup::Card };
         let card = crate::folder_view::item_tip_card(&d.entry, d.path.as_ref(), d.folder_size.clone(), &d.media, d.git, &p, window, self.tip_w);
         let probe = self.probe.clone();
         let generation = self.generation;
@@ -652,7 +678,7 @@ impl Render for HoverTipView {
             .flex_col()
             .items_start()
             .rounded(theme::RADIUS)
-            .bg(p.card_bg)
+            .bg(p.popup_fill(surface, self.glass.as_ref()))
             .border_1()
             .border_color(p.border)
             .px(px(10.))

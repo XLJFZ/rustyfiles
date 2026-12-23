@@ -368,6 +368,7 @@ impl IslandGlass {
             Act::Nothing => {}
             Act::GiveUp(why) => {
                 log::warn!("dock glass: giving up on this island for now, it paints its own fill: {why}");
+                crate::glass::note_failure(&why);
                 self.release();
             }
             Act::Retry => {

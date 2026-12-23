@@ -99,7 +99,7 @@
   <img alt="rustyfiles showing a Projects folder in details view, with tabs, a breadcrumb bar and pinned folders in the sidebar; the window is glass over the desktop's wallpaper" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, with the experimental HyperGlass backdrop (Settings › Appearance). The default is Mica, as in Explorer.</sub>
+<sub>Windows, with the HyperGlass backdrop, GPU only (Settings › Appearance). The default is Mica, as in Explorer.</sub>
 
 ## How fast
 
@@ -398,7 +398,7 @@ open instead of Windows' Task Manager, and **inalterm**, a GPU terminal for Wind
 whose rows open for details, each add-on marked rustyfiles or Community, with a Themes part that
 installs a colour theme and applies it.
 
-## Experimental on Windows: HyperGlass, the Dock and the desktop
+## On Windows: HyperGlass (GPU only), and the experimental Dock and desktop
 
 Off by default and early: built and tried on one PC with two monitors. Expect rough edges, and please
 report what you find. In three of the four ways to run rustyfiles (Settings › General › How rustyfiles
@@ -414,7 +414,8 @@ back if something goes wrong, and uninstalling puts everything back.
 <summary><b>What each part does</b></summary>
 
 - **HyperGlass** (Settings › Appearance) is a fifth backdrop: the window's background is glass that
-  bends and frosts what is behind it.
+  bends and frosts what is behind it. GPU only: with the CPU renderer, or on a graphics card without
+  Direct3D 11, Acrylic is used in its place.
 - **The Dock** (Settings › Dock, one switch) puts three glass islands at the bottom of each monitor
   in place of Windows' taskbar: a Start panel and search of its own, the running and pinned apps with
   window previews, the tray icons, a control centre and a notification panel. While it is on, a tap
@@ -664,8 +665,8 @@ replacing Explorer as the default file manager guided ours. Thank you to the Fil
 
 [GPUI](https://gpui.rs), the UI framework of the [Zed](https://github.com/zed-industries/zed) editor,
 draws every pixel of rustyfiles on Windows on the GPU and makes a window this fast possible. Thank you
-to the Zed team for building it and sharing it, and to [Longbridge](https://github.com/longbridge/gpui-kit)
-for gpui-kit, the components we build on.
+to the Zed team for building it and sharing it, and to [Longbridge](https://github.com/longbridge)
+for the components we used in earlier versions.
 
 DirectLook follows the idea of macOS Quick Look, and [QuickLook](https://github.com/QL-Win/QuickLook)
 by Paddy Xu, which brought it to Windows first. rarchive learned the RAR format from the UnRAR source

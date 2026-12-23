@@ -103,7 +103,7 @@
   <img alt="rustyfiles يعرض مجلد Projects في عرض التفاصيل، مع علامات التبويب وشريط مسار المجلدات والمجلدات المثبّتة في الشريط الجانبي؛ والنافذة زجاجية فوق خلفية سطح المكتب" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows، مع خلفية HyperGlass التجريبية (الإعدادات › المظهر). الخلفية الافتراضية هي Mica كما في المستكشف.</sub>
+<sub>Windows، مع خلفية HyperGlass، لوحدة معالجة الرسومات فقط (الإعدادات › المظهر). الخلفية الافتراضية هي Mica كما في المستكشف.</sub>
 
 ## ما مدى سرعته
 
@@ -402,7 +402,7 @@ Install، ويُتحقق من SHA-256 الخاص به أولًا، ويمكن إ
 تُفتح صفوفها لعرض التفاصيل، وكل إضافة موسومة بـ rustyfiles أو Community، مع قسم Themes الذي
 يثبّت سمة ألوان ويطبّقها.
 
-## تجريبي على Windows: HyperGlass والـ Dock وسطح المكتب
+## على Windows: ‏HyperGlass (لوحدة معالجة الرسومات فقط)، والـ Dock وسطح المكتب التجريبيان
 
 معطّل افتراضيًا ومبكّر: بُني وجُرّب على حاسوب واحد بشاشتين. توقّع بعض الخشونة، ونرجو أن
 تبلّغنا بما تجده. في ثلاث من طرق تشغيل rustyfiles الأربع (الإعدادات › عام › How rustyfiles
@@ -667,8 +667,8 @@ rustyfiles مجاني وسيبقى مجانيًا. هؤلاء يدعمون عم�
 
 [GPUI](https://gpui.rs)، إطار الواجهة في محرر [Zed](https://github.com/zed-industries/zed)،
 يرسم كل بكسل من rustyfiles على Windows بوحدة الرسوميات، وهو ما يجعل نافذة بهذه السرعة ممكنة. شكرًا
-لفريق Zed على بنائه ومشاركته، ولـ [Longbridge](https://github.com/longbridge/gpui-kit)
-على gpui-kit، المكوّنات التي نبني عليها.
+لفريق Zed على بنائه ومشاركته، ولـ [Longbridge](https://github.com/longbridge)
+على المكوّنات التي استخدمناها في الإصدارات السابقة.
 
 يتبع DirectLook فكرة Quick Look في macOS، و[QuickLook](https://github.com/QL-Win/QuickLook)
 من Paddy Xu، الذي جلبها إلى Windows أولًا. وتعلّم rarchive صيغة RAR من مصدر UnRAR

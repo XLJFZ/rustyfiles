@@ -14,10 +14,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::apps::App as AppEntry;
 use rf_win::dock::layout::{DockEdge, Rect};
 use rf_win::dock::panel::{self as geo, CloseCause};
@@ -92,6 +91,41 @@ pub fn rows() -> Vec<Row> {
         r(t!("Çalıştır"), L::Play, Act::Open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"), 2),
         r(t!("Güç"), L::Power, Act::Power, 3),
     ]
+}
+
+/// The row Windows' own Win+X menu reaches with this letter (its English access keys, which people type blind: Win+X, U, U shuts
+/// the PC down). The rows Windows has no letter for (Services, the Control Panel, rustyfiles' own) have none here either.
+fn letter_act(key: &str) -> Option<Act> {
+    Some(match key {
+        "f" => Act::Uri("ms-settings:appsfeatures"),
+        "o" => Act::Uri("ms-settings:powersleep"),
+        "y" => Act::Uri("ms-settings:about"),
+        "m" => Act::Open("devmgmt.msc"),
+        "w" => Act::Open("ncpa.cpl"),
+        "k" => Act::Open("diskmgmt.msc"),
+        "g" => Act::Open("compmgmt.msc"),
+        "v" => Act::Open("eventvwr.msc"),
+        "i" => Act::Open("wt.exe"),
+        "a" => Act::TerminalAdmin,
+        "t" => Act::TaskManager,
+        "n" => Act::Uri("ms-settings:"),
+        "e" => Act::Files,
+        "r" => Act::Open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
+        "u" => Act::Power,
+        _ => return None,
+    })
+}
+
+/// The power action of the letter in Windows' "Shut down or sign out" submenu.
+fn letter_power(key: &str) -> Option<PowerAction> {
+    Some(match key {
+        "i" => PowerAction::SignOut,
+        "s" => PowerAction::Sleep,
+        "h" => PowerAction::Hibernate,
+        "u" => PowerAction::Shutdown,
+        "r" => PowerAction::Restart,
+        _ => return None,
+    })
 }
 
 /// The menu's height for these rows: the rows, a hairline with its room between two groups, and the padding.
@@ -633,6 +667,27 @@ impl MenuView {
         }
     }
 
+    /// A letter typed in the menu, as in Windows' Win+X menu: a row's access key chooses that row, and in the power submenu an
+    /// action's key chooses that action (its confirmation, when that is on, still asks).
+    fn letter(&mut self, key: &str, window: &Window, cx: &mut Context<Self>) {
+        if !self.live() {
+            return;
+        }
+        match self.power {
+            PowerMenu::Closed => {
+                if let Some(act) = letter_act(key).filter(|a| self.rows.iter().any(|r| r.act == *a)) {
+                    self.choose_main(act, window, cx);
+                }
+            }
+            PowerMenu::Open => {
+                if let Some(action) = letter_power(key).filter(|a| self.power_items.contains(a)) {
+                    self.choose_power(action, window, cx);
+                }
+            }
+            PowerMenu::Confirming(_) => {}
+        }
+    }
+
     fn key(&mut self, key: &str, shift: bool, window: &Window, cx: &mut Context<Self>) {
         if !self.live() {
             return;
@@ -764,7 +819,7 @@ impl Render for MenuView {
                             .rounded(px(8.))
                             .cursor_pointer()
                             .when(self.hot == i, move |d| d.bg(hover))
-                            .child(div().size(px(18.)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(row.icon).size(px(16.)).text_color(text)))
+                            .child(div().size(px(18.)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(row.icon).size(icon::MD).text_color(text)))
                             .child(div().flex_1().min_w_0().truncate().child(row.label))
                             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                                 if *on && this.hot != i {
@@ -790,7 +845,7 @@ impl Render for MenuView {
                         .rounded(px(8.))
                         .cursor_pointer()
                         .when(self.power_hi == 0, move |d| d.bg(hover))
-                        .child(div().size(px(18.)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(L::ArrowLeft).size(px(16.)).text_color(text)))
+                        .child(div().size(px(18.)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(L::ArrowLeft).size(icon::MD).text_color(text)))
                         .child(div().flex_1().min_w_0().truncate().child(t!("Geri")))
                         .on_hover(cx.listener(|this, on: &bool, _, cx| {
                             if *on && this.power_hi != 0 {
@@ -814,7 +869,7 @@ impl Render for MenuView {
                             .rounded(px(8.))
                             .cursor_pointer()
                             .when(self.power_hi == hi_ix, move |d| d.bg(hover))
-                            .child(div().size(px(18.)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(power_icon(action)).size(px(16.)).text_color(text)))
+                            .child(div().size(px(18.)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(power_icon(action)).size(icon::MD).text_color(text)))
                             .child(div().flex_1().min_w_0().truncate().child(power_label(action)))
                             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                                 if *on && this.power_hi != hi_ix {
@@ -874,6 +929,10 @@ impl Render for MenuView {
                 if matches!(key, "escape" | "enter" | "space" | "down" | "up" | "left" | "right" | "backspace" | "tab" | "home" | "end") {
                     cx.stop_propagation();
                     this.key(key, ev.keystroke.modifiers.shift, window, cx);
+                } else if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt && !ev.keystroke.modifiers.platform {
+                    // (a letter: Windows' access keys, see `letter_act`)
+                    cx.stop_propagation();
+                    this.letter(key, window, cx);
                 }
             }))
             .child(body)
@@ -884,7 +943,27 @@ impl Render for MenuView {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: the toolkit's glob brings a `test` macro that would shadow `#[test]`)
-    use super::{Act, PAD, SEPARATOR_H, height, rows, scroll_child_index, step_index};
+    use super::{Act, PAD, SEPARATOR_H, height, letter_act, letter_power, rows, scroll_child_index, step_index};
+    use rf_win::dock::power::Action as PowerAction;
+
+    #[test]
+    fn windows_access_keys_reach_their_rows_and_u_u_shuts_down() {
+        let acts: Vec<Act> = rows().iter().map(|r| r.act).collect();
+        let letters = "fymwkgvianteru";
+        for k in letters.chars() {
+            let act = letter_act(&k.to_string()).unwrap_or_else(|| panic!("{k} has no row"));
+            assert!(acts.contains(&act), "{k}: {act:?} is not in the menu");
+        }
+        // (no two letters for one row)
+        let all: Vec<Act> = letters.chars().filter_map(|k| letter_act(&k.to_string())).collect();
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[..i].contains(a), "{a:?} twice");
+        }
+        assert_eq!(letter_act("u"), Some(Act::Power));
+        assert_eq!(letter_power("u"), Some(PowerAction::Shutdown));
+        assert_eq!(letter_power("r"), Some(PowerAction::Restart));
+        assert_eq!(letter_act("x"), None);
+    }
 
     #[test]
     fn the_menu_has_windows_own_tools_and_ours_in_groups_and_no_row_twice() {

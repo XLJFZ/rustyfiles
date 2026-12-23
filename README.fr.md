@@ -95,7 +95,7 @@
   <img alt="rustyfiles affichant un dossier Projects en vue détaillée, avec des onglets, une barre de chemin et des dossiers épinglés dans la barre latérale ; la fenêtre est du verre posé sur le fond d'écran du bureau" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, avec le fond expérimental HyperGlass (Paramètres › Apparence). Par défaut, c'est Mica, comme dans l'Explorateur.</sub>
+<sub>Windows, avec le fond HyperGlass, GPU uniquement (Paramètres › Apparence). Par défaut, c'est Mica, comme dans l'Explorateur.</sub>
 
 ## À quelle vitesse
 
@@ -300,7 +300,7 @@ Le gestionnaire de téléchargement de rustyfiles, un module complémentaire : P
 
 Paramètres › Modules complémentaires en propose deux autres, installés de la même façon et faits par nous (MIT) : **HyperTask**, un gestionnaire de tâches dont la fenêtre ne se fige jamais ([code source](https://github.com/gelenmedya/hypertask)), que le Dock peut ouvrir à la place du Gestionnaire des tâches de Windows, et **inalterm**, un terminal GPU pour Windows (expérimental, [code source](https://github.com/gelenmedya/inalterm)). La page est une boutique : une liste dont les lignes s'ouvrent pour les détails, chaque module marqué rustyfiles ou Communauté, avec une partie Thèmes qui installe un thème de couleurs et l'applique.
 
-## Expérimental sous Windows : HyperGlass, le Dock et le bureau
+## Sous Windows : HyperGlass (GPU uniquement), et le Dock et le bureau expérimentaux
 
 Désactivé par défaut et encore jeune : construit et essayé sur un seul PC à deux écrans. Attendez-vous à des aspérités, et signalez ce que vous trouvez. Dans trois des quatre façons de lancer rustyfiles (Paramètres › Général › Comment rustyfiles fonctionne), l'Explorateur continue de tourner en arrière-plan et rien de Windows n'est retiré ni remplacé sur le disque. La quatrième, rustyfiles comme shell de Windows, ne démarre pas l'Explorateur à l'ouverture de session ; un petit gardien rend l'Explorateur si quelque chose tourne mal, et la désinstallation remet tout en place.
 
@@ -501,7 +501,7 @@ rustyfiles repose sur le travail d'autres personnes et a emprunté beaucoup d'id
 
 [Files](https://github.com/files-community/Files) a montré à quoi peut ressembler un gestionnaire de fichiers moderne pour Windows. Son jeu de fonctionnalités nous a servi de liste de contrôle, ses paramètres et sa mise en page ont façonné les nôtres, et son approche pour remplacer l'Explorateur comme gestionnaire de fichiers par défaut a guidé la nôtre. Merci à la communauté Files.
 
-[GPUI](https://gpui.rs), le framework d'interface de l'éditeur [Zed](https://github.com/zed-industries/zed), dessine chaque pixel de rustyfiles sous Windows sur le GPU, et rend possible une fenêtre aussi rapide. Merci à l'équipe de Zed pour l'avoir construit et partagé, et à [Longbridge](https://github.com/longbridge/gpui-kit) pour gpui-kit, les composants sur lesquels nous nous appuyons.
+[GPUI](https://gpui.rs), le framework d'interface de l'éditeur [Zed](https://github.com/zed-industries/zed), dessine chaque pixel de rustyfiles sous Windows sur le GPU, et rend possible une fenêtre aussi rapide. Merci à l'équipe de Zed pour l'avoir construit et partagé, et à [Longbridge](https://github.com/longbridge) pour les composants que nous utilisions dans les versions précédentes.
 
 DirectLook reprend l'idée de Quick Look sur macOS, et [QuickLook](https://github.com/QL-Win/QuickLook) de Paddy Xu, qui l'a apporté en premier sous Windows. rarchive a appris le format RAR à partir du code source d'UnRAR d'Alexander Roshal.
 

@@ -546,6 +546,24 @@ final class SidebarListView: HoverView {
         rowIndex(at: p).flatMap { items[$0].kind == .header ? nil : $0 }
     }
 
+    override func isAccessibilityElement() -> Bool { false }
+    override func accessibilityRole() -> NSAccessibility.Role? { .list }
+    override func accessibilityLabel() -> String? { String(localized: "Sidebar") }
+    override func accessibilityChildren() -> [Any]? {
+        let rows = rects()
+        return zip(items.indices, rows).map { i, r in
+            let item = items[i]
+            let el = NSAccessibilityElement()
+            el.setAccessibilityParent(self)
+            el.setAccessibilityRole(item.kind == .header ? .group : .button)
+            el.setAccessibilityLabel(item.title)
+            if let win = window {
+                el.setAccessibilityFrame(win.convertToScreen(convert(r, to: nil)))
+            }
+            return el
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
         let hot = hoverPoint.flatMap(rowIndex(at:))

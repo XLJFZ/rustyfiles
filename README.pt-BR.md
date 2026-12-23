@@ -94,7 +94,7 @@
   <img alt="rustyfiles mostrando uma pasta Projetos na visualização de detalhes, com abas, barra de caminho e pastas fixadas na barra lateral; a janela é vidro sobre o papel de parede da área de trabalho" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, com o fundo experimental HyperGlass (Configurações › Aparência). O padrão é o Mica, como no Explorer.</sub>
+<sub>Windows, com o fundo HyperGlass, somente GPU (Configurações › Aparência). O padrão é o Mica, como no Explorer.</sub>
 
 ## Velocidade
 
@@ -351,7 +351,7 @@ Instalar, verificado pelo seu SHA-256 antes, e removível a qualquer momento.
 
 Configurações › Complementos tem mais dois, instalados do mesmo jeito e feitos por nós (MIT): o **HyperTask**, um gerenciador de tarefas cuja janela nunca trava ([código-fonte](https://github.com/gelenmedya/hypertask)), que o Dock pode abrir no lugar do Gerenciador de Tarefas do Windows, e o **inalterm**, um terminal com GPU para Windows (experimental, [código-fonte](https://github.com/gelenmedya/inalterm)). A página é uma loja: uma lista cujas linhas se abrem para os detalhes, cada complemento marcado como rustyfiles ou Comunidade, com uma parte de Temas que instala um tema de cores e o aplica.
 
-## Experimental no Windows: HyperGlass, o Dock e a área de trabalho
+## No Windows: HyperGlass (somente GPU), e o Dock e a área de trabalho experimentais
 
 Desligado por padrão e no começo: construído e testado em um PC com dois monitores. Espere arestas ásperas, e por favor
 relate o que encontrar. Em três das quatro maneiras de rodar o rustyfiles (Configurações › Geral › Como o rustyfiles roda) o Explorer continua rodando por baixo e nada do Windows é removido ou substituído no disco. A quarta, o rustyfiles como shell do Windows, não inicia o Explorer ao entrar; um pequeno guarda devolve o Explorer se algo der errado, e desinstalar põe tudo de volta.
@@ -590,8 +590,8 @@ abordagem dele para substituir o Explorer como gerenciador de arquivos padrão g
 
 [GPUI](https://gpui.rs), o framework de interface do editor [Zed](https://github.com/zed-industries/zed),
 desenha cada pixel do rustyfiles no Windows na GPU e torna possível uma janela tão rápida. Obrigado à
-equipe do Zed por construí-lo e compartilhá-lo, e à [Longbridge](https://github.com/longbridge/gpui-kit)
-pelo gpui-kit, os componentes em que nos apoiamos.
+equipe do Zed por construí-lo e compartilhá-lo, e à [Longbridge](https://github.com/longbridge)
+pelos componentes que usamos nas versões anteriores.
 
 O DirectLook segue a ideia do Quick Look do macOS, e o [QuickLook](https://github.com/QL-Win/QuickLook)
 de Paddy Xu, que o levou ao Windows primeiro. O rarchive aprendeu o formato RAR a partir do código-fonte do UnRAR

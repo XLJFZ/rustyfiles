@@ -91,7 +91,7 @@
   <img alt="rustyfiles 以詳細資料檢視顯示 Projects 資料夾，有分頁、麵包屑列，側欄有釘選的資料夾；視窗是覆蓋在桌面桌布上的玻璃" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows，使用實驗性的 HyperGlass 背景（設定 › 外觀）。預設為 Mica，與 Explorer 相同。</sub>
+<sub>Windows，使用 HyperGlass 背景（僅限 GPU，設定 › 外觀）。預設為 Mica，與 Explorer 相同。</sub>
 
 ## 速度有多快
 
@@ -293,7 +293,7 @@ rustyfiles 自己的下載管理員，是一個附加元件：設定 › 附加�
 
 設定 › 附加元件裡還有兩個，安裝方式相同，都是我們自己做的（MIT）：**HyperTask**，視窗永不卡死的工作管理員（[原始碼](https://github.com/gelenmedya/hypertask)），Dock 可以用它取代 Windows 的工作管理員；以及 **inalterm**，Windows 上的 GPU 終端機（實驗功能，[原始碼](https://github.com/gelenmedya/inalterm)）。這一頁是一個商店：一個清單，點開每一列可以看到詳細資料，每個附加元件都標明是 rustyfiles 出品或社群出品，並有一個「主題」部分，可安裝色彩主題並套用。
 
-## Windows 實驗功能：HyperGlass、Dock 與桌面
+## Windows：HyperGlass（僅限 GPU），以及實驗性的 Dock 與桌面
 
 預設關閉，且仍處於早期階段：僅在一台配有雙螢幕的電腦上建置與測試。預期會有粗糙的地方，歡迎回報你的發現。在執行 rustyfiles 的四種方式中（設定 › 一般 › rustyfiles 如何執行），前三種裡 Explorer 仍在背後執行，Windows 的任何東西都不會在磁碟上被移除或取代。第四種，把 rustyfiles 當作 Windows 殼層，登入時不會啟動 Explorer；出問題時，一個小小的守護程式會把 Explorer 還給你，解除安裝後一切恢復原狀。
 
@@ -497,7 +497,7 @@ rustyfiles 建立在其他人的成果之上，一路上借鑑了許多想法。
 
 [Files](https://github.com/files-community/Files) 展示了現代 Windows 檔案管理員可以是什麼樣子。它的功能清單是我們的核對表，它的設定與版面塑造了我們的，而它以 Files 取代 Explorer 作為預設檔案管理員的做法，也引導了我們。感謝 Files 社群。
 
-[GPUI](https://gpui.rs)，即 [Zed](https://github.com/zed-industries/zed) 編輯器的 UI 框架，在 Windows 上以 GPU 繪製 rustyfiles 的每一個像素，並讓如此快速的視窗成為可能。感謝 Zed 團隊的建置與分享，也感謝 [Longbridge](https://github.com/longbridge/gpui-kit) 提供 gpui-kit 這套我們所依賴的元件。
+[GPUI](https://gpui.rs)，即 [Zed](https://github.com/zed-industries/zed) 編輯器的 UI 框架，在 Windows 上以 GPU 繪製 rustyfiles 的每一個像素，並讓如此快速的視窗成為可能。感謝 Zed 團隊的建置與分享，也感謝 [Longbridge](https://github.com/longbridge) 提供我們在早期版本中使用的元件。
 
 DirectLook 承襲 macOS Quick Look 的理念，而 [QuickLook](https://github.com/QL-Win/QuickLook)（由 Paddy Xu 製作）率先將它帶到 Windows。rarchive 的 RAR 格式是從 Alexander Roshal 的 UnRAR 原始碼中學來的。
 

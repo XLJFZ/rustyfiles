@@ -92,7 +92,7 @@
   <img alt="Projects フォルダーを詳細表示で開いた rustyfiles。タブ、パンくずバー、サイドバーに固定されたフォルダーがあり、ウィンドウはデスクトップの壁紙の上のガラスになっている" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows、実験的な HyperGlass 背景付き（設定 › 外観）。既定は Explorer と同じ Mica です。</sub>
+<sub>Windows、HyperGlass 背景付き（GPU 専用、設定 › 外観）。既定は Explorer と同じ Mica です。</sub>
 
 ## 速さ
 
@@ -286,7 +286,7 @@ rustyfiles 独自のダウンロードマネージャーで、アドオンです
 
 設定 › アドオンには、同じ方法でインストールできる自作のアドオンがあと2つあります（MIT）。ウィンドウが固まらないタスクマネージャー **HyperTask**（[ソース](https://github.com/gelenmedya/hypertask)）は、Dock から Windows のタスクマネージャーの代わりに開けます。もう1つは Windows 用の GPU ターミナル **inalterm**（実験的、[ソース](https://github.com/gelenmedya/inalterm)）です。このページはストアです。行を開くと詳細が表示される一覧で、各アドオンには rustyfiles か Community の印が付き、カラーテーマをインストールして適用するテーマの部分もあります。
 
-## Windows での実験的機能: HyperGlass、Dock、デスクトップ
+## Windows: HyperGlass（GPU 専用）と実験的な Dock・デスクトップ
 
 既定ではオフで、まだ初期段階です。2台のモニターを持つ1台の PC で作って試しました。粗いところがあるかもしれません。見つけたことを報告してください。rustyfiles の4つの動かし方（設定 › 全般 › rustyfiles の動かし方）のうち3つでは、Explorer は下で動き続け、Windows のものはディスク上で削除も置き換えもされません。4つ目の Windows シェルとしての rustyfiles は、サインイン時に Explorer を起動しません。問題が起きたときは小さな番人が Explorer を戻し、アンインストールすればすべて元に戻ります。
 
@@ -480,7 +480,7 @@ rustyfiles は他の人々の仕事の上に立ち、その途中で多くのア
 
 [Files](https://github.com/files-community/Files) は、Windows の現代的なファイルマネージャーがどのようなものになり得るかを示しました。その機能一覧は私たちのチェックリストであり、その設定と配置は私たちのものを形作り、Explorer を既定のファイルマネージャーとして置き換えるという方針は、私たちの方向を導きました。Files コミュニティに感謝します。
 
-[GPUI](https://gpui.rs)、[Zed](https://github.com/zed-industries/zed) エディターの UI フレームワークは、Windows 上で rustyfiles のすべてのピクセルを GPU で描き、このような速さのウィンドウを可能にしています。それを作って共有してくれた Zed チームに、そして私たちが基にしている部品である gpui-kit を作った [Longbridge](https://github.com/longbridge/gpui-kit) に感謝します。
+[GPUI](https://gpui.rs)、[Zed](https://github.com/zed-industries/zed) エディターの UI フレームワークは、Windows 上で rustyfiles のすべてのピクセルを GPU で描き、このような速さのウィンドウを可能にしています。それを作って共有してくれた Zed チームに、そして以前のバージョンで使用したコンポーネントを作ってくれた [Longbridge](https://github.com/longbridge) に感謝します。
 
 DirectLook は macOS の Quick Look の考え方に従い、Windows にそれをまず持ち込んだ Paddy Xu の [QuickLook](https://github.com/QL-Win/QuickLook) に従っています。rarchive は、Alexander Roshal による UnRAR のソースから RAR 形式を学びました。
 

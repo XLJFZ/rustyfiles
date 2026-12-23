@@ -335,6 +335,12 @@ final class TileView: HoverView, NSViewToolTipOwner {
         }
     }
 
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .cell }
+    override func accessibilityLabel() -> String? {
+        facts.isHidden || facts.stringValue.isEmpty ? label.stringValue : "\(label.stringValue), \(facts.stringValue)"
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
         let r = bounds.insetBy(dx: 0.5, dy: 0.5)

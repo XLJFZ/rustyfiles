@@ -999,6 +999,24 @@ enum SelfTest {
         HyperSearch.demoKey(#selector(NSResponder.cancelOperation(_:)))
         check(open && !HyperSearch.isOpen, "Esc closes HyperSearch")
 
+        // the bar look: it opens into the whole card, without a jump at the end of the motion
+        let last = HyperSearchBar.opening(HyperSearchBar.openTime - 1, 500)
+        check(last.map { abs($0.w - HyperSearchBar.width) < 1 && abs($0.h - 500) < 1 && abs($0.dy) < 1 && $0.content == 1 } == true
+                && HyperSearchBar.opening(HyperSearchBar.openTime, 500) == nil, "HyperSearch's bar opens into its whole card")
+        let screen = NSRect(x: 100, y: 0, width: 1920, height: 1000)
+        let own = HyperSearchBar.place(screen, moved: .zero)
+        let far = HyperSearchBar.place(screen, moved: CGSize(width: 9000, height: 9000))
+        check(own == NSPoint(x: 1060, y: 720) && far.x + HyperSearchBar.width / 2 == 2004 && far.y == HyperSearchBar.gap + HyperSearchBar.leastHeight,
+              "HyperSearch's bar opens in the upper middle, and a moved one stays on the screen")
+        let look = AppSettings.hyperSearchBar
+        AppSettings.hyperSearchBar = true
+        HyperSearch.show()
+        HyperSearch.demoRows([folder, file])
+        let barOpen = HyperSearch.isOpen
+        HyperSearch.demoKey(#selector(NSResponder.cancelOperation(_:)))
+        AppSettings.hyperSearchBar = look
+        check(barOpen && !HyperSearch.isOpen, "Esc closes HyperSearch in the bar look")
+
         // Return on the first row, the folder
         HyperSearch.show()
         HyperSearch.demoRows([folder, file])
