@@ -41,9 +41,21 @@ fn wanted() -> Vec<(&'static str, PROPERTYKEY)> {
     ]
 }
 
+fn focal_length(mm: f64) -> Option<String> {
+    (mm.is_finite() && mm > 0.0).then(|| format!("{mm} mm"))
+}
+
 fn display(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
         let pv = store.GetValue(key).ok()?;
+        // The Shell formatter rounds fractional focal lengths to whole millimetres.
+        if *key == PKEY_Photo_FocalLength {
+            use windows::Win32::System::Com::StructuredStorage::PropVariantToDouble;
+
+            if let Some(value) = PropVariantToDouble(&pv).ok().and_then(focal_length) {
+                return Some(value);
+            }
+        }
         let s = PSFormatForDisplayAlloc(key, &pv, PDFF_DEFAULT).ok()?;
         let out = s.to_string().ok();
         CoTaskMemFree(Some(s.0 as *const _));
@@ -71,6 +83,20 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
         }
         if let Some(v) = display(&store, &key) {
             out.push((label, v));
+        }
+        if key == PKEY_Photo_CameraModel && rf_convert::is_picture(&rf_convert::ext_of(path)) {
+            // A handler may expose exposure data even when the camera model is absent.
+            for (label, field) in [
+                ("Lens modeli", PKEY_Photo_LensModel),
+                ("F sayısı", PKEY_Photo_FNumber),
+                ("ISO duyarlılığı", PKEY_Photo_ISOSpeed),
+                ("Pozlama süresi", PKEY_Photo_ExposureTime),
+                ("Objektif odak uzaklığı", PKEY_Photo_FocalLength),
+            ] {
+                if let Some(value) = display(&store, &field) {
+                    out.push((label, value));
+                }
+            }
         }
     }
     out
@@ -148,6 +174,15 @@ pub fn set_editable(path: &Path, old: &Editable, new: &Editable) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn focal_length_preserves_fractional_millimetres() {
+        assert_eq!(super::focal_length(18.5).as_deref(), Some("18.5 mm"));
+        assert_eq!(super::focal_length(160.0).as_deref(), Some("160 mm"));
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(super::focal_length(invalid), None);
+        }
+    }
+
     /// A JPEG's title and tags are written and read back; a text file has nothing to write.
     #[test]
     fn descriptive_fields_are_written_into_the_file() {
