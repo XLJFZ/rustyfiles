@@ -132,8 +132,8 @@ pub struct Listing {
     pub took: Timings,
 }
 
-/// The switchable windows now. Blocks for a few milliseconds (and up to [`source::DESKTOP_LIMIT`] when the shell thread is busy
-/// and a shell-cloaked window exists): call it from the thread that opens the switcher, never in a loop.
+/// The switchable windows now. Blocks for a few milliseconds (and up to [`source::DESKTOP_LIMIT`] when a shell-cloaked
+/// window exists and Windows does not answer about its desktop): call it from the thread that opens the switcher, never in a loop.
 pub fn list(route: ComRoute, opts: Options) -> Listing {
     let t0 = Instant::now();
     // (by last use, not by z-order alone: issue 2152)

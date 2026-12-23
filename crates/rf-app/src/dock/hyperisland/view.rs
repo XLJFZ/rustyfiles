@@ -6,10 +6,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::hyperisland::{self as rules, Activity, Form, TransferState};
 
 use super::super::panel_parts::Look;
@@ -36,6 +35,8 @@ pub struct HyperView {
     swap: Option<TrackSwap>,
     /// The playing program's icon as a picture, with the number it was made from.
     app_icon: Option<(u64, std::sync::Arc<RenderImage>)>,
+    /// Covers and icons that were replaced: given back to the toolkit once nothing draws them any more ([`Self::release_replaced`]).
+    replaced: Vec<std::sync::Arc<RenderImage>>,
     /// Redraws the track's bar once a second while it is shown and the music plays.
     ticker: Option<Task<()>>,
     /// The bar while the pointer is held on it: the place it shows, 0 to 1. The player is asked on release, once.
@@ -104,6 +105,7 @@ impl HyperView {
             last_music: None,
             swap: None,
             app_icon: None,
+            replaced: Vec::new(),
             ticker: None,
             scrub: None,
             bar: Rc::default(),
@@ -113,7 +115,8 @@ impl HyperView {
     fn app_icon_of(&mut self, aumid: &str) -> Option<std::sync::Arc<RenderImage>> {
         let art = super::sources::app_icon(aumid)?;
         if self.app_icon.as_ref().map(|c| c.0) != Some(art.id) {
-            self.app_icon = super::super::control_centre::art_image(&art).map(|i| (art.id, i));
+            let old = std::mem::replace(&mut self.app_icon, super::super::control_centre::art_image(&art).map(|i| (art.id, i)));
+            self.replaced.extend(old.map(|(_, i)| i));
         }
         self.app_icon.as_ref().map(|c| c.1.clone())
     }
@@ -189,9 +192,17 @@ impl HyperView {
         let Activity::Music { title, .. } = a else { return None };
         let art = super::sources::cover_for(title)?;
         if self.cover.as_ref().map(|c| c.0) != Some(art.id) {
-            self.cover = super::super::control_centre::art_image(&art).map(|i| (art.id, i));
+            let old = std::mem::replace(&mut self.cover, super::super::control_centre::art_image(&art).map(|i| (art.id, i)));
+            self.replaced.extend(old.map(|(_, i)| i));
         }
         self.cover.as_ref().map(|c| c.1.clone())
+    }
+
+    /// Gives back the replaced pictures nothing holds any more. The island's window lives as long as the dock and GPUI keeps an
+    /// uploaded picture in the window's sprite atlas until it is told to drop it, so every track's cover stayed there. One that still
+    /// slides out ([`TrackSwap`]) waits: drawn again after the drop, it would be uploaded again and stay for good.
+    fn release_replaced(&mut self, cx: &mut Context<Self>) {
+        super::super::tray_strip::retire(take_unheld(&mut self.replaced), cx);
     }
 
     /// The compact form shows `a`: a new track right after another one starts a [`TrackSwap`] (unless Windows' animation effects
@@ -214,6 +225,7 @@ impl HyperView {
     pub fn on_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.last_music = None;
         self.swap = None;
+        self.release_replaced(cx);
         self.ticker = None;
         self.scrub = None;
         self.shown = false;
@@ -316,7 +328,7 @@ impl Render for HyperView {
             quiet: look.pal.text_secondary().hsla(),
             accent: look.accent,
             // (the capsule IS the glass now: a faint deepening of it, so the island reads as one object on any wallpaper)
-            capsule: if look.dark { gpui_kit::black().opacity(0.28) } else { gpui_kit::white().opacity(0.35) },
+            capsule: if look.dark { gpui::black().opacity(0.28) } else { gpui::white().opacity(0.35) },
             track: look.pal.text_secondary().hsla().opacity(0.25),
         };
         let (form, compact, minimal) = super::model(cx).map_or((Form::Hidden, None, None), |m| (m.form(), m.compact().cloned(), m.minimal().cloned()));
@@ -356,6 +368,7 @@ impl Render for HyperView {
                 }
             }
         };
+        self.release_replaced(cx);
         div()
             .id("hyperisland")
             .relative()
@@ -475,13 +488,20 @@ fn level_line(level: f32, width: Option<f32>, ink: Ink) -> Div {
     }
 }
 
+/// Takes out of `list` what only the list still holds.
+fn take_unheld<T>(list: &mut Vec<std::sync::Arc<T>>) -> Vec<std::sync::Arc<T>> {
+    let (unheld, held) = std::mem::take(list).into_iter().partition(|p| std::sync::Arc::strong_count(p) == 1);
+    *list = held;
+    unheld
+}
+
 /// The compact form: the activity's symbol on a small round plate, then either its level as a line across the capsule with the
 /// number at its end (the volume, the brightness), or its words, centred; the activity before it as a small circle at the end.
 fn capsule(a: &Activity, cover: Option<std::sync::Arc<RenderImage>>, minimal: Option<&Activity>, ink: Ink) -> AnyElement {
     let (main, second, level) = words_of(a);
     let plate = match cover {
         // (the track's cover, when it has one, in place of the symbol)
-        Some(c) => gpui_kit::img(c).size(px(24.)).flex_shrink_0().rounded(px(6.)).into_any_element(),
+        Some(c) => gpui::img(c).size(px(24.)).flex_shrink_0().rounded(px(6.)).into_any_element(),
         None => div().size(px(24.)).flex_shrink_0().rounded_full().bg(ink.accent.opacity(0.20)).flex().items_center().justify_center().child(Icon::new(icon_of(a)).size(px(13.)).text_color(ink.accent)).into_any_element(),
     };
     let mut row = h_flex().size_full().pl(px(6.)).pr(px(14.)).gap(px(10.)).items_center().justify_center().child(plate);
@@ -585,7 +605,7 @@ fn expanded(
 ) -> AnyElement {
     let (main, second, level) = words_of(a);
     let symbol = match cover {
-        Some(c) => gpui_kit::img(c).size(px(44.)).flex_shrink_0().rounded(px(9.)).into_any_element(),
+        Some(c) => gpui::img(c).size(px(44.)).flex_shrink_0().rounded(px(9.)).into_any_element(),
         None => div().size(px(32.)).flex_shrink_0().rounded_full().bg(ink.accent.opacity(0.18)).flex().items_center().justify_center().child(Icon::new(icon_of(a)).size(px(17.)).text_color(ink.accent)).into_any_element(),
     };
     // (which program plays, small, under the artist; with more than one, "Spotify · 2/3", and a click turns to the next)
@@ -595,7 +615,7 @@ fn expanded(
             .items_center()
             .text_size(px(11.))
             .text_color(ink.quiet)
-            .children(app_icon.map(|i| gpui_kit::img(i).size(px(13.)).flex_shrink_0()))
+            .children(app_icon.map(|i| gpui::img(i).size(px(13.)).flex_shrink_0()))
             .child(div().truncate().child(super::super::cc_model::media_source_line(&p.app, p.source, p.sources)));
         if p.sources < 2 {
             return line.into_any_element();
@@ -603,7 +623,7 @@ fn expanded(
         line.id("hi-source")
             .cursor_pointer()
             .hover(move |s| s.text_color(ink.text))
-            .child(Icon::new(L::Repeat).size(px(11.)).flex_shrink_0())
+            .child(Icon::new(L::Repeat).size(px(11.)))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
                 // (not the player's click: the line turns the card, it does not open the program)
                 cx.stop_propagation();
@@ -655,11 +675,11 @@ fn expanded(
             .justify_center()
             // (play / pause: a white disc with a black symbol, as the switches' white knob, readable on any accent and any cover;
             // the accent fill with a white symbol was faint on light accents)
-            .when(big, |b| b.bg(gpui_kit::white()))
+            .when(big, |b| b.bg(gpui::white()))
             // (what the player does not allow is dimmed; it still takes the click, which would otherwise close the island)
             .when(!on, |b| b.opacity(0.35).cursor_default())
-            .when(on, |b| b.hover(move |s| s.bg(if big { gpui_kit::white().opacity(0.85) } else { ink.track })))
-            .child(Icon::new(icon).size(px(if big { 17. } else { 15. })).text_color(if big { gpui_kit::black() } else { ink.text }))
+            .when(on, |b| b.hover(move |s| s.bg(if big { gpui::white().opacity(0.85) } else { ink.track })))
+            .child(Icon::new(icon).size(px(if big { 17. } else { 15. })).text_color(if big { Hsla::black() } else { ink.text }))
             .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
                 if on {
@@ -689,7 +709,18 @@ fn expanded(
 
 #[cfg(test)]
 mod tests {
-    use super::{Activity, bar_fraction, is_new_track, swap_at};
+    use super::{Activity, bar_fraction, is_new_track, swap_at, take_unheld};
+
+    #[test]
+    fn a_replaced_cover_is_given_back_once_nothing_draws_it() {
+        let (gone, sliding) = (std::sync::Arc::new(1), std::sync::Arc::new(2));
+        let mut list = vec![gone, sliding.clone()];
+        assert_eq!(take_unheld(&mut list).iter().map(|p| **p).collect::<Vec<_>>(), [1]);
+        assert_eq!(list.len(), 1, "the one that slides out waits");
+        drop(sliding);
+        assert_eq!(take_unheld(&mut list).len(), 1);
+        assert!(list.is_empty());
+    }
 
     #[test]
     fn the_pointer_on_the_bar_is_a_place_in_the_track() {

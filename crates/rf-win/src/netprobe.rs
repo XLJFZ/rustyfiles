@@ -124,11 +124,10 @@ fn answers_by(server: &str, connect: Connect) -> bool {
     ok
 }
 
-/// The question itself, on a thread of its own so a name lookup that hangs cannot hold the caller past [`ASK_FOR`].
+/// The question itself, on a thread of its own so a name lookup that hangs cannot hold the caller past twice [`ASK_FOR`].
 fn ask(server: &str, connect: Connect) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     let host = server.to_string();
-    let started = Instant::now();
     // (set once the name is known to be a machine's: only then can "no answer in time" mean a silent server)
     let named = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let named_there = named.clone();
@@ -146,11 +145,16 @@ fn ask(server: &str, connect: Connect) -> bool {
             .iter()
             .flat_map(|&port| addrs.iter().map(move |a| std::net::SocketAddr::new(a.ip(), port)))
             .collect();
-        let _ = tx.send(any_answers(candidates, ASK_FOR.saturating_sub(started.elapsed()), connect));
+        // The connection gets its own full budget, whatever the lookup above cost: a name without a DNS entry (a plain
+        // workgroup computer, the common case for a mapped drive) resolves over NetBIOS or LLMNR broadcast, which alone can
+        // take close to ASK_FOR; taking that out of the connection's own time left as little as nothing to answer in, so a
+        // server that does answer, just not inside what was left, read as silent (reported as "accessible", #4897).
+        let _ = tx.send(any_answers(candidates, ASK_FOR, connect));
     });
     // The limit passed. With the name still being looked up nothing is known about any server: Windows takes seconds to give up
-    // on a name no machine has, and that is what a cloud drive's made-up server name is. The listing goes ahead.
-    rx.recv_timeout(ASK_FOR + Duration::from_millis(200)).unwrap_or_else(|_| !named.load(std::sync::atomic::Ordering::Relaxed))
+    // on a name no machine has, and that is what a cloud drive's made-up server name is. The listing goes ahead. The wait here
+    // covers a slow lookup (up to about ASK_FOR) and then the connection's own full ASK_FOR, so neither is shortchanged.
+    rx.recv_timeout(ASK_FOR * 2 + Duration::from_millis(200)).unwrap_or_else(|_| !named.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether any of `candidates` takes a TCP connection within `limit`, all tried at once: an address that never answers (a link-local
@@ -355,6 +359,21 @@ mod tests {
         let t = Instant::now();
         assert!(answers("rf-no-such-machine-zq7"));
         assert!(t.elapsed() < ASK_FOR + Duration::from_millis(800), "took {:?}", t.elapsed());
+    }
+
+    /// Issue 4897: the connection must not be charged for time the name lookup inside [`ask`] already spent; it gets the
+    /// full [`ASK_FOR`] of its own, so a connection that only answers close to that limit still reads as answering. (A
+    /// slow name lookup itself, as for a plain computer name resolved over NetBIOS rather than DNS, has no hook to stand
+    /// in for here: only the connection step is pluggable. This covers the connection side of the fix end to end, through
+    /// [`ask`] rather than [`any_answers`] alone, which already has its own tests above.)
+    #[test]
+    fn a_connection_close_to_the_limit_still_answers_through_ask() {
+        let t = Instant::now();
+        assert!(ask("192.0.2.1", |_, limit| {
+            std::thread::sleep(limit.saturating_sub(Duration::from_millis(100)));
+            true
+        }));
+        assert!(t.elapsed() < ASK_FOR + Duration::from_millis(500), "took {:?}", t.elapsed());
     }
 
     #[test]

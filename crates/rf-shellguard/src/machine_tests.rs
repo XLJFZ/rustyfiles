@@ -804,3 +804,35 @@ fn every_action_describes_itself() {
         assert!(!a.describe().is_empty());
     }
 }
+
+#[test]
+fn host_exiting_to_another_host_before_or_after_ready_is_not_a_crash() {
+    // Before HostReady (Starting phase): must NOT count as a crash or fall back to Explorer (issue #4861).
+    let (st, _) = boot(facts(), 0);
+    let (st, _) = step(st, Event::HostStarted { pid: 9 }, 100);
+    let (st, a) = step(st, Event::HostExited { pid: 9, code: EXIT_ANOTHER_HOST }, 200);
+    assert_eq!(st.phase, Phase::Done(Outcome::AnotherHost));
+    assert!(st.crashes.is_empty());
+    assert_eq!(a, vec![Action::ReleaseIdentity, Action::Exit { code: 0 }]);
+
+    // After HostReady (Running phase, even within FAST_CRASH_MS): still not a crash.
+    let (st, a) = step(up(0), Event::HostExited { pid: 7, code: EXIT_ANOTHER_HOST }, 50);
+    assert_eq!(st.phase, Phase::Done(Outcome::AnotherHost));
+    assert!(st.crashes.is_empty());
+    assert_eq!(a, vec![Action::ReleaseIdentity, Action::Exit { code: 0 }]);
+}
+
+#[test]
+fn a_second_guard_in_the_same_session_exits_quietly_without_starting_a_host() {
+    // Even if crashes or unresolved fallback sit in the state file, the already-running guard owns them.
+    let (st, a) = boot(
+        Facts { another_guard: true, pending_restore: true, build_changed: true, crashes: vec![crash(0, 100), crash(100, 100)], ..facts() },
+        200,
+    );
+    assert_eq!(st.phase, Phase::Done(Outcome::AnotherGuard));
+    assert_eq!(a, vec![Action::Exit { code: 0 }]);
+
+    // --panic still wins even if another_guard were set.
+    let (st, _) = boot(Facts { panic: true, another_guard: true, ..facts() }, 200);
+    assert_eq!(fallback_reason(&st), Some(Reason::Panic));
+}

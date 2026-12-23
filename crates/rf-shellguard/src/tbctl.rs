@@ -48,12 +48,14 @@ pub const RESTORE_RETRY_LIMIT: u32 = 12;
 /// A taskbar window that was hidden by us and is visible again is hidden again at the next tick: nothing in
 /// Windows announces that Explorer re-showed it. When Explorer re-shows it FASTER than the tick can hold it
 /// down, the hide and the show fight for ever: a flickering taskbar and an Explorer busy at idle (issue 2842,
-/// on a Windows 10 22H2 machine). Like the dock windows' minimize budget (`rf_win::stayup`), the fight is
+/// issue 4634, on Windows 10 22H2). Like the dock windows' minimize budget (`rf_win::stayup`), the fight is
 /// bounded: after [`FIGHT_MOST`] re-hides of one window within [`FIGHT_WINDOW_MS`] the window is left visible
-/// for good. The budget starts fresh when the screens change or Explorer restarts: those re-shows are the
-/// ordinary ones, and a taskbar made again is not the old one's fight.
+/// for good. The window must be wide enough for [`FIGHT_MOST`] + 1 passes of the 1-second timer (plus up to
+/// 500 ms spent inside `wait_hidden` when Explorer keeps the window visible), otherwise the counter resets
+/// before the budget can ever be reached. The budget starts fresh when the screens change or Explorer restarts:
+/// those re-shows are the ordinary ones, and a taskbar made again is not the old one's fight.
 pub const FIGHT_MOST: u32 = 12;
-pub const FIGHT_WINDOW_MS: u64 = 10_000;
+pub const FIGHT_WINDOW_MS: u64 = 30_000;
 
 /// The re-hides of one window within the stretch that began at `since`.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -65,7 +67,7 @@ struct Fight {
 impl Fight {
     /// May the window be hidden again at `now` (ms on any clock that only goes forward)? Counts the re-hide when it may.
     fn may(&mut self, now: u64) -> bool {
-        if now.saturating_sub(self.since) >= FIGHT_WINDOW_MS {
+        if self.count == 0 || now.saturating_sub(self.since) >= FIGHT_WINDOW_MS {
             *self = Fight { since: now, count: 0 };
         }
         if self.count >= FIGHT_MOST {

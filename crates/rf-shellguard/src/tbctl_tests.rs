@@ -392,6 +392,64 @@ fn a_window_that_keeps_coming_back_faster_than_the_tick_is_left_visible_after_th
 }
 
 #[test]
+fn the_fight_budget_trips_at_the_real_one_second_tick_rate_and_with_wait_hidden_stalls() {
+    // Issue 4634: real ticks fire every 1_000 ms (and up to ~1_500 ms when wait_hidden times out after 500 ms);
+    // the previous 10_000 ms window reset the counter after 10 (or 7) ticks so FIGHT_MOST = 12 was unreachable.
+    let (mut c, mut w) = (ctl(), world());
+    on(&mut c, &mut w);
+    for i in 0..FIGHT_MOST {
+        w.desktop.borrow_mut()[0].visible = true;
+        w.now += 1_000;
+        c.tick(&mut w);
+        assert_eq!(visible_handles(&w.desktop), Vec::<isize>::new(), "1s tick re-hide {i}");
+    }
+    w.desktop.borrow_mut()[0].visible = true;
+    w.now += 1_000;
+    let hides = w.count("hide:1001");
+    c.tick(&mut w);
+    assert_eq!(w.count("hide:1001"), hides, "budget exhausted at 1 s tick cadence");
+    assert_eq!(visible_handles(&w.desktop), vec![0x1001]);
+    assert!(w.lines.iter().any(|l| l.contains("keeps coming back")));
+
+    // Also cover windows that never finish hiding during wait_hidden (tracked in `late`, ~1_500 ms per tick).
+    let (mut c, mut w) = (ctl(), world());
+    w.hide_lost = vec![0x1001, 0x1002];
+    on(&mut c, &mut w);
+    for _ in 0..FIGHT_MOST {
+        w.now += 1_500;
+        c.tick(&mut w);
+    }
+    let hides_before = w.count("hide:");
+    w.now += 1_500;
+    c.tick(&mut w);
+    assert_eq!(w.count("hide:"), hides_before, "stops hiding windows that stay visible across wait_hidden");
+    assert_eq!(visible_handles(&w.desktop), vec![0x1001, 0x1002]);
+    assert!(w.state.hidden_taskbar().is_none(), "no given-up windows remain in the record");
+    // Following ticks stay quiet.
+    for _ in 0..3 {
+        w.now += 1_000;
+        c.tick(&mut w);
+    }
+    assert_eq!(w.count("hide:"), hides_before);
+
+    // A small clock (now < FIGHT_WINDOW_MS) still anchors the window at the first re-hide rather than 0.
+    let (mut c, mut w) = (ctl(), world());
+    w.now = 25_000;
+    on(&mut c, &mut w);
+    for _ in 0..FIGHT_MOST {
+        w.desktop.borrow_mut()[0].visible = true;
+        w.now += 1_000;
+        c.tick(&mut w);
+    }
+    w.desktop.borrow_mut()[0].visible = true;
+    w.now += 1_000;
+    let hides = w.count("hide:1001");
+    c.tick(&mut w);
+    assert_eq!(w.count("hide:1001"), hides, "first re-hide anchored window at now, not 0");
+    assert_eq!(visible_handles(&w.desktop), vec![0x1001]);
+}
+
+#[test]
 fn a_screen_change_gives_the_fight_a_fresh_start() {
     let (mut c, mut w) = (ctl(), world());
     exhaust_fight(&mut c, &mut w);

@@ -33,8 +33,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::hit;
 use rf_win::dock::island;
 use rf_win::dock::layout::{self, DockEdge, Islands, Placement, Placements, radius, Rect, Widths};
@@ -154,7 +154,7 @@ impl Prefs {
     pub fn of(s: &Settings) -> Prefs {
         let app_theme = follows_app_theme(s);
         // (the pop-ups above the icons leave room for the icon's growth: only as much as this setting lets it grow)
-        rf_win::dock::preview::set_magnify_peak(s.dock_magnify.strength().peak());
+        rf_win::dock::preview::set_magnify_peak(s.dock_hover().strength().peak());
         Prefs {
             reserve: s.dock_reserve,
             maximized_backdrop: s.dock_maximized_backdrop,
@@ -188,7 +188,7 @@ impl Prefs {
             popup_no_glass: app_theme && s.backdrop != crate::settings::BackdropPref::Glass,
             radius: s.dock_corner_radius,
             edge_gap: s.dock_edge_gap,
-            magnify: s.dock_magnify,
+            magnify: s.dock_hover(),
             // (what is not a colour, as a hand-edited "white", is the look's own colour)
             text_color: rf_win::accent::parse_hex(&s.dock_text_color),
         }
@@ -427,6 +427,8 @@ pub struct Host {
     /// The primary monitor as the last layout saw it: a layout event that comes from another monitor's change does not move the home
     /// dock, and a panel open on the home dock stays where it is for it.
     last_primary: Option<MonitorInfo>,
+    /// Incremented on each display wake so at most one delayed band-backdrop recovery retry stays active.
+    wake_gen: u64,
 }
 
 impl Global for Host {}
@@ -1643,7 +1645,50 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
                 right.update(cx, |v, cx| v.refresh_clock(cx));
             }
         }
+        SystemEvent::DisplayWake => recover_glass_after_wake(cx),
     }
+}
+
+/// Delay before one follow-up backdrop glass retry after a display wake, covering monitors whose DisplayPort/HDMI link finishes
+/// training slightly after `GUID_CONSOLE_DISPLAY_STATE` reports on (#4729).
+const WAKE_RETRY_DELAY: Duration = Duration::from_secs(3);
+
+/// Recovers dock island glass and the merged backdrop bar after a display wakes from power-off, system resume, or topology change.
+fn recover_glass_after_wake(cx: &mut App) {
+    let Some((now, wake_gen)) = host_mut(cx).map(|h| {
+        h.wake_gen = h.wake_gen.wrapping_add(1);
+        (h.now_ms(), h.wake_gen)
+    }) else {
+        return;
+    };
+    let mut recovered = false;
+    if let Some(host) = cx.try_global::<Host>() {
+        for p in host.docks.iter().flat_map(|d| &d.placed) {
+            recovered |= p.glass.borrow_mut().recover_after_wake(now);
+        }
+    }
+    if recovered {
+        crate::shell::cover::refresh_dock_windows(cx);
+    }
+    on_message_loop(cx, || {
+        let _ = rf_win::dock::band_backdrop::recover_after_wake();
+    });
+    super::band_backdrop::refresh(cx);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(WAKE_RETRY_DELAY).await;
+        cx.update(|cx| {
+            if cx.try_global::<Host>().is_none_or(|h| h.wake_gen != wake_gen) {
+                return;
+            }
+            if rf_win::dock::band_backdrop::needs_wake_retry() {
+                on_message_loop(cx, || {
+                    let _ = rf_win::dock::band_backdrop::recover_after_wake();
+                });
+                super::band_backdrop::refresh(cx);
+            }
+        });
+    })
+    .detach();
 }
 
 // ---------------------------------------------------------------- the other monitors' docks
@@ -2042,7 +2087,7 @@ fn autohide_decision(tucked: bool, at_edge: bool, near: bool, kept: bool, covere
 /// (seconds), how far behind the lead island the other two move, and how often the windows move when the display's refresh cannot
 /// be waited for (see `slide_tuck`).
 const HIDE_FOR: f32 = 0.30;
-const SHOW_FOR: f32 = 0.35;
+const SHOW_FOR: f32 = rf_ui::tokens::motion::REVEAL.as_secs_f32();
 const STAGGER: f32 = 0.04;
 const SLIDE_FRAME: Duration = Duration::from_millis(15);
 /// A wait for the display's refresh that returns faster than this did not wait for one (as `rf_glass` counts it).
@@ -2090,8 +2135,6 @@ fn slide_at(down: bool, from: f32, t: f32) -> f32 {
     if down {
         let u = (t / HIDE_FOR).min(1.0);
         from + (1.0 - from) * (2.0 * u * u * u - u * u)
-    } else if t >= SHOW_FOR {
-        0.0
     } else {
         from * spring(t)
     }
@@ -2101,9 +2144,7 @@ fn slide_at(down: bool, from: f32, t: f32) -> f32 {
 /// so a frame that comes late takes the spring where it really is): most of the way in 150 ms, and at `SHOW_FOR` what is left is under
 /// 1 % of the way, which the slide puts at 0.
 fn spring(t: f32) -> f32 {
-    const OMEGA: f32 = 20.0;
-    const SPEED: f32 = -4.0;
-    (1.0 + (OMEGA + SPEED) * t) * (-OMEGA * t).exp()
+    rf_ui::motion::reveal_remaining(t, true)
 }
 
 /// How long after the slide begins an island starts: the middle island leads the dock up and the side islands follow; going away
@@ -2119,7 +2160,7 @@ fn slide_delay(down: bool, kind: Kind) -> f32 {
 /// The windows are moved from the message loop, frame by frame; a later slide, or any show or hide at once ([`apply_visibility`]),
 /// stops this one.
 fn slide_tuck(mon: MonId, cx: &mut App) {
-    let on = cx.try_global::<Settings>().is_some_and(|s| s.dock_autohide_slide);
+    let on = cx.try_global::<Settings>().is_some_and(|s| s.dock_autohide_slide) && crate::settings::animations();
     let active = cx.try_global::<Host>().map(|h| h.active_dock().id);
     let Some(host) = host_mut(cx) else { return };
     let edge = host.prefs.position;
@@ -2645,6 +2686,10 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     fresh.apply_side_effects();
     let new = Prefs::of(&fresh);
     cx.set_global(fresh);
+    // The desktop follows the file manager's font, even while a dock panel has its own input theme.
+    if super::parts::runs(cx.global::<Settings>(), super::parts::Part::Desktop) {
+        crate::settings::refresh_interface_font(cx);
+    }
     // the accent the user chose for rustyfiles is the dock's too: its colours are read again when it changed
     if let Some(env) = cx.try_global::<Env>()
         && env.accent != rf_win::accent::color()
@@ -2675,6 +2720,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::look::set_text_color(new.text_color);
     host.prefs = new.clone();
     let left = host.home().left.clone();
+    crate::settings::apply_window_theme(cx);
     if popup_changed {
         // (an open panel keeps the surface it opened with: it opens again with the new one)
         let cause = rf_win::dock::panel::CloseCause::LayoutChanged;
@@ -3081,6 +3127,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         secondary_watch: None,
         autohide_watch: None,
         last_primary: rf_win::dock::primary_monitor(),
+        wake_gen: 0,
     };
     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass
     // is told where it is in its window now, before it starts: it never covers the whole window, not even for a frame.

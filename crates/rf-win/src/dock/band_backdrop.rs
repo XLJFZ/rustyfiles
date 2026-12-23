@@ -552,6 +552,38 @@ fn glass_refused(mon: u32) -> bool {
     GLASS_REFUSED.lock().is_ok_and(|r| r.contains(&mon))
 }
 
+/// Clears monitors remembered as glass-refused and drops any glass backdrop window already reported failed or detached so the next
+/// [`sync`] tries HyperGlass again after a display wake or topology change (#4729). Healthy running glass windows are left untouched.
+///
+/// Returns `true` when at least one refused monitor or failed glass window was reset.
+pub fn recover_after_wake() -> bool {
+    let had_refused = GLASS_REFUSED.lock().is_ok_and(|mut r| {
+        let any = !r.is_empty();
+        r.clear();
+        any
+    });
+    let failed: Vec<Win> = list()
+        .iter()
+        .copied()
+        .filter(|w| w.kind == SurfaceKind::Glass && matches!(crate::glass::state(w.hwnd), GlassState::Failed(_) | GlassState::Off))
+        .collect();
+    let had_failed = !failed.is_empty();
+    for w in failed {
+        destroy_win(w);
+    }
+    had_refused || had_failed
+}
+
+/// Returns `true` if any monitor is currently in the glass-refused list or has a glass backdrop window in a failed/detached state.
+pub fn needs_wake_retry() -> bool {
+    if GLASS_REFUSED.lock().is_ok_and(|r| !r.is_empty()) {
+        return true;
+    }
+    list()
+        .iter()
+        .any(|w| w.kind == SurfaceKind::Glass && matches!(crate::glass::state(w.hwnd), GlassState::Failed(_) | GlassState::Off))
+}
+
 fn list() -> MutexGuard<'static, Vec<Win>> {
     WINDOWS.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -923,6 +955,21 @@ mod tests {
         assert_eq!(kind_for(Style::Blur, true, true), SurfaceKind::Layered);
         assert_eq!(kind_for(Style::Solid, true, false), SurfaceKind::Layered);
         assert_eq!(kind_for(Style::MergeBar, false, false), SurfaceKind::Layered);
+    }
+
+    #[test]
+    fn wake_recovery_clears_refused_monitors_and_reports_pending_retry() {
+        let _ = recover_after_wake();
+        assert!(!needs_wake_retry());
+        if let Ok(mut r) = GLASS_REFUSED.lock() {
+            r.push(99);
+        }
+        assert!(glass_refused(99));
+        assert!(needs_wake_retry());
+        assert!(recover_after_wake());
+        assert!(!glass_refused(99));
+        assert!(!needs_wake_retry());
+        assert!(!recover_after_wake());
     }
 
     #[test]

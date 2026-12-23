@@ -10,10 +10,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::monitors::{Content, Search};
 use rf_win::weather::{Observation, Outcome};
 use rf_win::weather_location::LocatedWeather;
@@ -54,7 +53,7 @@ pub struct LeftIsland {
     icon_timer_armed: bool,
     /// A launcher that is pressed, and in the hand once the pointer has moved: what a drag to the middle island carries.
     carry: Option<Carry>,
-    carry_watch: Option<gpui_kit::Task<()>>,
+    carry_watch: Option<gpui::Task<()>>,
     /// The release that ended a carry is not a click on the launcher it began on.
     swallow_click: bool,
 }
@@ -166,6 +165,32 @@ impl LeftIsland {
     /// the screen): once the pointer has moved the launcher is in the hand, its picture follows the pointer
     /// (`rf_win::dock::ghost`), the middle island lights up under it, and letting go over that island makes the app a pin there
     /// again. Escape, or letting go anywhere else, puts it back. Not with "Lock the icons" on.
+    /// The pointer came onto a launcher (`on`) or left it: a running app's windows show in the Dock's preview, as over the middle
+    /// island's icons, with the same rules (this dock is the active one, no panel open, nothing in the hand).
+    fn launcher_hover(&mut self, on: bool, app: &rf_win::dock::DockApp, picture: &Option<std::sync::Arc<RenderImage>>, window: &Window, cx: &mut Context<Self>) {
+        if !on {
+            super::hover_preview::icon_hover(None, cx);
+            return;
+        }
+        if !app.running() || self.carry.is_some() || super::panel::is_open(cx) || !super::host::claim_active(self.mon, cx) {
+            return;
+        }
+        // (the preview stands over the pointer's place on the launcher: the launcher's box is not kept)
+        let pointer = window.mouse_position();
+        let origin = window.bounds().origin;
+        let along = if super::host::vertical(cx) { f32::from(origin.y) + f32::from(pointer.y) } else { f32::from(origin.x) + f32::from(pointer.x) };
+        super::hover_preview::icon_hover(
+            Some(super::hover_preview::IconInfo {
+                app: app.clone(),
+                icon: picture.clone(),
+                icon_small: picture.clone(),
+                anchor_x: along * window.scale_factor(),
+                glass: self.glass.clone(),
+            }),
+            cx,
+        );
+    }
+
     fn launcher_pressed(&mut self, app: rf_win::dock::DockApp, picture: Option<std::sync::Arc<RenderImage>>, cx: &mut Context<Self>) {
         self.swallow_click = false;
         if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_lock_icons) {
@@ -260,7 +285,7 @@ impl LeftIsland {
     }
 
     fn sync_hover_grow(&mut self, cx: &App) {
-        let grow = cx.try_global::<crate::settings::Settings>().is_none_or(|s| start_hover_grows(s.dock_magnify));
+        let grow = cx.try_global::<crate::settings::Settings>().is_none_or(|s| start_hover_grows(s.dock_hover()));
         self.button.set_hover_grow(grow, self.now_ms(), crate::settings::animations());
     }
 
@@ -727,7 +752,7 @@ impl Render for LeftIsland {
                     })
             })
             .when(!field_hidden, |d| d.cursor_pointer().hover(move |s| s.bg(pressed)).active(move |s| s.bg(plate)))
-            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).flex_shrink_0().text_color(secondary))
+            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).text_color(secondary))
             // what is being typed in the panel above is shown here too; the panel's own field takes the keys (this window is never
             // activated, so it cannot)
             .when(!button, |d| {
@@ -787,7 +812,7 @@ impl Render for LeftIsland {
                             cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
                         })
                 })
-                .child(Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day))).size(px(plan::WEATHER_ICON * k)).flex_shrink_0().text_color(pal.text().hsla()))
+                .child(Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day))).size(px(plan::WEATHER_ICON * k)).text_color(pal.text().hsla()))
                 .child(text)
         });
 
@@ -807,12 +832,13 @@ impl Render for LeftIsland {
                     let glass = self.glass.clone();
                     let (for_click, for_menu, menu_pic) = (app.clone(), app.clone(), picture.clone());
                     let (for_carry, carry_pic) = (app.clone(), picture.clone());
+                    let (for_preview, preview_pic) = (app.clone(), picture.clone());
                     let mon = self.mon;
                     let (running, in_front) = (app.running(), app.active);
                     let (dw, dh) = super::look::running_dot_size(in_front);
                     let dot = pal.running_dot(in_front).hsla();
                     let face: AnyElement = match picture {
-                        Some(im) => gpui_kit::img(im).size(px(24. * k)).into_any_element(),
+                        Some(im) => gpui::img(im).size(px(24. * k)).into_any_element(),
                         None => text_14(div(), k).child(plan::initial(&app.name)).into_any_element(),
                     };
                     row = row.child(
@@ -838,12 +864,17 @@ impl Render for LeftIsland {
                                         .bg(dot),
                                 )
                             })
+                            // a running app's windows, as over its icon on the middle island (the user, 2026-12-23: the left island's apps
+                            // had no preview)
+                            .on_hover(cx.listener(move |me, on: &bool, window, cx| me.launcher_hover(*on, &for_preview, &preview_pic, window, cx)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| me.launcher_pressed(for_carry.clone(), carry_pic.clone(), cx)))
-                            .on_click(cx.listener(move |me, _, _, _| {
+                            .on_click(cx.listener(move |me, _, _, cx| {
                                 // (the release that ended a drag is not a click on the launcher)
                                 if std::mem::take(&mut me.swallow_click) {
                                     return;
                                 }
+                                // (the app comes forward: its preview goes, as on the middle island)
+                                super::hover_preview::clicked(cx);
                                 super::actions::click_app_reporting(&for_click, rf_win::dock::foreground_root(), |_| {})
                             }))
                             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, window, cx| {
@@ -910,7 +941,7 @@ mod tests {
 
     #[test]
     fn only_primary_clicks_activate_start_and_search() {
-        use gpui_kit::{ClickEvent, KeyboardClickEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, TouchClickEvent};
+        use gpui::{ClickEvent, KeyboardClickEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, TouchClickEvent};
         let mouse = |down, up| {
             ClickEvent::Mouse(MouseClickEvent {
                 down: MouseDownEvent { button: down, ..Default::default() },

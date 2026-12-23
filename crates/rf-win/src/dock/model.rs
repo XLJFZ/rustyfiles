@@ -263,7 +263,7 @@ pub fn is_web_app(aumid: &str) -> bool {
 }
 
 /// Whether the text is a UUID in its plain hyphenated form.
-fn is_uuid(text: &str) -> bool {
+pub(super) fn is_uuid(text: &str) -> bool {
     let mut parts = text.split('-');
     [8, 4, 4, 4, 12].into_iter().all(|len| parts.next().is_some_and(|part| part.len() == len && part.bytes().all(|byte| byte.is_ascii_hexdigit()))) && parts.next().is_none()
 }
