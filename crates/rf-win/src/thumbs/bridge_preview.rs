@@ -38,13 +38,19 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
         _ => return None,
     };
+    // A companion ACR can change independently of both the RAW and the XMP.
+    let acr_stamp = match path.with_extension("acr").symlink_metadata() {
+        Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 => m.last_write_time(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        _ => return None,
+    };
     let hash = lookup(&store, path, src.file_size(), src.last_write_time(), revision.as_ref())?;
     let dir = cache_dir(&root.join("1024"), hash)?;
     let mut file = path.file_name()?.to_owned();
     file.push(".jpg");
     let jpg = dir.join(file);
     let meta = jpg.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > 16 << 20 || meta.last_write_time() < stamp.max(src.last_write_time()) {
+    if !meta.is_file() || meta.len() > 16 << 20 || meta.last_write_time() < stamp.max(acr_stamp).max(src.last_write_time()) {
         return None;
     }
     // Bridge's high quality previews are already oriented. Read the JPEG as its own document.
