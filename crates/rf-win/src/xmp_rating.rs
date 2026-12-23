@@ -71,6 +71,43 @@ fn header(bytes: &[u8]) -> Option<String> {
     Some(format!("{head}/></rdf:RDF></x:xmpmeta>"))
 }
 
+// Lightroom stores lookup tables as enormous attributes before HasSettings
+// and RawFileName. Keep only the opening tag and skip the quoted payloads.
+// Never splice an arbitrary file tail into the description: it can be history.
+fn compact_header(input: impl Read) -> Option<Vec<u8>> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::with_capacity(64 << 10, input.take(128 << 20));
+    let mut out = Vec::new();
+    let mut quote = None;
+    let mut description = false;
+    while out.len() < 64 << 10 {
+        let mut byte = [0];
+        reader.read_exact(&mut byte).ok()?;
+        let b = byte[0];
+        out.push(b);
+        if let Some(q) = quote {
+            if b == q { quote = None; }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                let name = out.strip_suffix(b"=\"").and_then(|s| s.rsplit(u8::is_ascii_whitespace).next());
+                let table = name.and_then(|n| n.strip_prefix(b"crs:Table_").or_else(|| n.strip_prefix(b"crss:Table_")));
+                if description && table.is_some_and(|id| id.len() == 32 && id.iter().all(u8::is_ascii_hexdigit)) {
+                    reader.skip_until(b'"').ok()?;
+                    out.push(b'"');
+                } else {
+                    quote = Some(b);
+                }
+            }
+            b'n' if out.ends_with(b"<rdf:Description") => description = true,
+            b'>' if description => return Some(out),
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(crate) fn for_raw<T>(file: std::fs::File, raw: &std::path::Path, jpeg: bool,
     read: impl Fn(&roxmltree::Document<'_>) -> T) -> Option<T> {
     let name = raw.file_name()?.to_str()?;
@@ -84,8 +121,18 @@ pub(crate) fn for_raw<T>(file: std::fs::File, raw: &std::path::Path, jpeg: bool,
     let limit = if jpeg { 8 << 20 } else { 2 << 20 };
     let large = size > limit;
     let mut bytes = Vec::new();
-    file.take(if large { 64 << 10 } else { limit }).read_to_end(&mut bytes).ok()?;
-    if large { return from_header(&bytes); }
+    if large {
+        let mut file = file;
+        (&mut file).take(64 << 10).read_to_end(&mut bytes).ok()?;
+        // Only read beyond the prefix for the known table layout.
+        if size <= 128 << 20 && bytes.windows(7).any(|s| s == b":Table_")
+            && let Some(compact) = compact_header(bytes.as_slice().chain(file))
+        {
+            return from_header(&compact);
+        }
+        return from_header(&bytes);
+    }
+    file.take(limit).read_to_end(&mut bytes).ok()?;
     let xml = std::str::from_utf8(&bytes).ok()?;
     let options = roxmltree::ParsingOptions { nodes_limit: 32_768, ..Default::default() };
     match roxmltree::Document::parse_with_options(xml, options) {
@@ -101,6 +148,25 @@ mod tests {
 
     fn header_rating(bytes: &[u8]) -> Option<i8> {
         xmp_rating(&header(bytes)?)
+    }
+
+    #[test]
+    fn tables_can_span_buffers_but_history_is_not_a_current_adjustment() {
+        let xml = format!(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="{RDF}">
+            <rdf:Description xmlns:crs="{CRS}" xmlns:crss="urn:s" xmlns:m="{}" m:Rating="2"
+            crss:Table_0123456789ABCDEF0123456789ABCDEF="{}"
+            crs:Table_0123456789ABCDEF0123456789ABCDEF="{}" crs:HasSettings="True" crs:RawFileName="a.nef">
+            <rdf:Description crs:HasSettings="False"/></rdf:Description></rdf:RDF></x:xmpmeta>"#,
+            RATING.0, "x".repeat(70000), "y".repeat(70000));
+        let compact = compact_header(xml.as_bytes()).unwrap();
+        assert!(compact.len() < 1024);
+        let packet = header(&compact).unwrap();
+        let doc = roxmltree::Document::parse(&packet).unwrap();
+        assert_eq!(metadata(&doc, "A.NEF", true, rating), Some(Some(2)));
+        assert_eq!(metadata(&doc, "other.nef", false, rating), None);
+        assert_eq!(property(&doc, (CRS, "HasSettings")), Ok(Some("True")));
+        assert!(compact_header(&xml.as_bytes()[..80000]).is_none());
+        assert!(compact_header(xml.replace("crss:Table_", "other_").as_bytes()).is_none());
     }
 
     #[test]
