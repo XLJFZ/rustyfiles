@@ -478,6 +478,19 @@ pub fn decode_raw_preview(path: &Path, max_side: u32) -> Option<Decoded> {
             }
         }
     }
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+        && raw_orientation.unwrap_or(1) == 1
+        && let Some((image, (width, height))) = crate::embedded_thumb::dng_screen(&mut file, file_len, max_side.max(1))
+    {
+        return Some(Decoded {
+            source: DecodedSource::Image,
+            frames: vec![(image, 0)],
+            orientation: 1,
+            exif: Vec::new(),
+            width,
+            height,
+        });
+    }
     None
 }
 

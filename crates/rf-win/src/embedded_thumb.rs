@@ -82,15 +82,7 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
         if found.orientation != 1 || !path.extension()?.eq_ignore_ascii_case("dng") {
             return None;
         }
-        let strip = found.jxls.iter().filter(|s| {
-            let side = s.dims.0.max(s.dims.1);
-            side >= size.max(MIN_SIDE) && side <= 4096 && (12..=4 << 20).contains(&s.len)
-                && s.at.checked_add(s.len as u64).is_some_and(|end| end <= total)
-        }).min_by_key(|s| s.dims.0.max(s.dims.1))?;
-        file.seek(SeekFrom::Start(strip.at)).ok()?;
-        let mut bytes = vec![0; strip.len];
-        file.read_exact(&mut bytes).ok()?;
-        return crate::thumbs::dng_preview(&bytes, size, strip.dims);
+        return jxl_strip(&mut file, total, &found.jxls, size.max(MIN_SIDE), size).map(|(image, _)| image);
     };
     let mut jpeg = vec![0u8; len];
     file.seek(SeekFrom::Start(at)).ok()?;
@@ -127,6 +119,30 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     })
     .ok()
     .flatten()
+}
+
+// DirectLook can show a smaller stored render while the full image loads.
+pub(crate) fn dng_screen(file: &mut File, total: u64, size: u32) -> Option<(Bgra, (u32, u32))> {
+    let mut head = vec![0; HEAD.min(total as usize)];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut head).ok()?;
+    let found = previews(&head)?;
+    if found.orientation != 1 {
+        return None;
+    }
+    jxl_strip(file, total, &found.jxls, 1024, size)
+}
+
+fn jxl_strip(file: &mut File, total: u64, strips: &[JxlStrip], minimum: u32, size: u32) -> Option<(Bgra, (u32, u32))> {
+    let strip = strips.iter().filter(|s| {
+        let side = s.dims.0.max(s.dims.1);
+        side >= minimum && side <= 4096 && (12..=4 << 20).contains(&s.len)
+            && s.at.checked_add(s.len as u64).is_some_and(|end| end <= total)
+    }).min_by_key(|s| s.dims.0.max(s.dims.1))?;
+    file.seek(SeekFrom::Start(strip.at)).ok()?;
+    let mut bytes = vec![0; strip.len];
+    file.read_exact(&mut bytes).ok()?;
+    Some((crate::thumbs::dng_preview(&bytes, size, strip.dims)?, strip.dims))
 }
 
 struct JxlStrip {
