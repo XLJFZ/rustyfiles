@@ -216,6 +216,18 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
     var onFilter: ((String) -> Void)?
     /// Enter in the filter: the folder and every folder under it are searched.
     var onSearch: ((String) -> Void)?
+    /// Typing in the filter: the search starts by itself a moment after the last key, the box stays open.
+    var onLiveSearch: ((String) -> Void)?
+    private var liveSearchWork: DispatchWorkItem?
+
+    private func scheduleLiveSearch() {
+        guard AppSettings.searchWhileTyping else { return }
+        liveSearchWork?.cancel()
+        let text = field.stringValue
+        let work = DispatchWorkItem { [weak self] in self?.onLiveSearch?(text) }
+        liveSearchWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -301,10 +313,12 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
         field.stringValue += text
         field.currentEditor()?.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
         onFilter?(field.stringValue)
+        scheduleLiveSearch()
     }
 
     /// Back to the breadcrumb (a filter is cleared).
     func end() {
+        liveSearchWork?.cancel()
         if mode == .filter { onFilter?("") }
         mode = .breadcrumb
         field.isHidden = true
@@ -315,7 +329,10 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
     }
 
     func controlTextDidChange(_ note: Notification) {
-        if mode == .filter { onFilter?(field.stringValue) }
+        if mode == .filter {
+            onFilter?(field.stringValue)
+            scheduleLiveSearch()
+        }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -345,7 +362,9 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ note: Notification) {
-        if mode == .path { end() }
+        // clicking away (the list, a tab, another field) leaves the filter / search box too; the
+        // search it started stays on the page, and Escape or Enter end the box as before
+        if mode == .path || (mode == .filter && AppSettings.searchWhileTyping) { end() }
     }
 }
 

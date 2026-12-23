@@ -83,9 +83,30 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     let orientation = found.orientation;
     // (a broken preview must not take the worker down: a decoder's panic is an answer of "none" here)
     std::panic::catch_unwind(move || {
-        let mut img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).ok()?;
+        use image::ImageDecoder;
+        let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
+        // Keep ImageReader::decode's allocation limit when reading the profile separately.
+        let mut limits = image::Limits::default();
+        limits.reserve(decoder.total_bytes()).ok()?;
+        decoder.set_limits(limits).ok()?;
+        let profile = decoder.icc_profile().ok().flatten();
+        let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
         if let Some(o) = image::metadata::Orientation::from_exif(orientation) {
             img.apply_orientation(o);
+        }
+        // A camera's JPEG can have a different profile from its container. Transform only the fitted preview.
+        if let Some(profile) = profile.filter(|p| p.get(16..20) == Some(b"RGB ")) {
+            if img.width().max(img.height()) > size {
+                img = img.resize(size, size, image::imageops::FilterType::Triangle);
+            }
+            if let Some(rgb) = img.as_rgb8() {
+                let (w, h) = rgb.dimensions();
+                if let Some(rgba) = crate::pane_picture::profile_to_srgb(&profile, w, h, rgb.as_raw(), 8)
+                    .and_then(|pixels| image::RgbaImage::from_raw(w, h, pixels))
+                {
+                    return Some(crate::look::decode::bgra_within(rgba, size));
+                }
+            }
         }
         Some(crate::look::decode::bgra_within(img.into_rgba8(), size))
     })
@@ -156,10 +177,32 @@ fn previews(head: &[u8]) -> Option<Previews> {
         return (!jpegs.is_empty() && main.is_some()).then_some(Previews { jpegs, orientation, main });
     }
     if head.starts_with(b"II\x2a\0") || head.starts_with(b"MM\0\x2a") {
-        let jpegs: Vec<(u64, usize)> = tiff_jpegs(head).into_iter().map(|(o, l)| (o as u64, l)).collect();
+        let mut jpegs: Vec<(u64, usize)> = tiff_jpegs(head).into_iter().map(|(o, l)| (o as u64, l)).collect();
+        jpegs.extend(cr2_preview(head));
         return (!jpegs.is_empty()).then(|| Previews { jpegs, orientation: tiff_orientation(head).unwrap_or(1), main: None });
     }
     None
+}
+
+// Canon CR2 stores its full JPEG in a single strip in IFD0. Later directories
+// can describe the sensor data with the same compression tag (see also #598).
+fn cr2_preview(head: &[u8]) -> Option<(u64, usize)> {
+    if !head.starts_with(b"II*\0\x10\0\0\0CR\x02\0") {
+        return None;
+    }
+    let tiff = Tiff::new(head)?;
+    let entries = tiff.entries(16);
+    let scalar = |tag, kind| {
+        let (_, at) = entries.iter().find(|(id, _)| *id == tag)?;
+        if tiff.u16(at + 2)? != kind || tiff.u32(at + 4)? != 1 {
+            return None;
+        }
+        if kind == 3 { tiff.u16(at + 8).map(u32::from) } else { tiff.u32(at + 8) }
+    };
+    if scalar(259, 3)? != 6 {
+        return None;
+    }
+    Some((u64::from(scalar(273, 4)?), scalar(279, 4)? as usize))
 }
 
 /// Reads numbers of a TIFF block in its own byte order. `None` for a block that does not begin as one.
@@ -207,20 +250,62 @@ pub(crate) fn tiff_orientation(t: &[u8]) -> Option<u8> {
     tiff.u16(at + 8).map(|v| v as u8).filter(|v| (1..=8).contains(v))
 }
 
-/// (offset, length) of each JPEG a TIFF block names (tags 0x201 and 0x202), offsets from the block's beginning: through the chain
+/// A DNG can use JPEG compression for both a rendered preview and the raw sensor data.
+/// Only accept a reduced YCbCr picture in one strip, with the default (sRGB) or explicit
+/// sRGB preview colour space. Leave raw planes, masks and other profiles to the shell.
+fn dng_strip(tiff: &Tiff<'_>, entries: &[(u16, usize)]) -> Option<(usize, usize)> {
+    let entry = |id: u16| entries.iter().find(|(tag, _)| *tag == id).map(|&(_, at)| at);
+    let scalar = |id: u16| {
+        let at = entry(id)?;
+        if tiff.u32(at + 4)? != 1 {
+            return None;
+        }
+        match tiff.u16(at + 2)? {
+            3 => Some(u32::from(tiff.u16(at + 8)?)),
+            4 => tiff.u32(at + 8),
+            _ => None,
+        }
+    };
+    if scalar(254)? != 1 || scalar(259)? != 7 || scalar(262)? != 6 || scalar(277)? != 3
+        || (entry(284).is_some() && scalar(284)? != 1)
+        || (entry(278).is_some() && scalar(278)? < scalar(257)?)
+        || (entry(50970).is_some() && scalar(50970)? != 2)
+        || entry(34675).is_some() || entry(347).is_some()
+    {
+        return None;
+    }
+    let bits = entry(258)?;
+    if tiff.u16(bits + 2)? != 3 || tiff.u32(bits + 4)? != 3 {
+        return None;
+    }
+    let at = tiff.u32(bits + 8)? as usize;
+    if (0..3).any(|i| tiff.u16(at + i * 2) != Some(8)) {
+        return None;
+    }
+    Some((scalar(273)? as usize, scalar(279)? as usize))
+}
+
+/// (offset, length) of each JPEG a TIFF block names (tags 0x201 and 0x202 or a DNG strip), offsets from the block's beginning: through the chain
 /// of directories and the sub-directories they list (tag 0x14A, where some cameras keep their previews), a bounded number of them.
 fn tiff_jpegs(t: &[u8]) -> Vec<(usize, usize)> {
     let Some(tiff) = Tiff::new(t) else { return Vec::new() };
     let mut out = Vec::new();
     let mut todo = vec![tiff.u32(4).unwrap_or(0) as usize];
     let mut seen = 0;
+    let mut dng = false;
     while let Some(ifd) = todo.pop() {
         if ifd == 0 || seen >= 16 {
             continue;
         }
         seen += 1;
         let (mut off, mut len) = (None, None);
-        for (tag, at) in tiff.entries(ifd) {
+        let entries = tiff.entries(ifd);
+        if seen == 1 {
+            // DNGVersion lives in IFD0 even when the preview is in a SubIFD.
+            dng = entries.iter().any(|&(tag, at)| tag == 50706 && tiff.u16(at + 2) == Some(1)
+                && tiff.u32(at + 4) == Some(4) && t.get(at + 8) == Some(&1));
+        }
+        for &(tag, at) in &entries {
             match tag {
                 0x201 => off = tiff.u32(at + 8),
                 0x202 => len = tiff.u32(at + 8),
@@ -238,6 +323,8 @@ fn tiff_jpegs(t: &[u8]) -> Vec<(usize, usize)> {
         }
         if let (Some(o), Some(l)) = (off, len) {
             out.push((o as usize, l as usize));
+        } else if dng {
+            out.extend(dng_strip(&tiff, &entries));
         }
         todo.push(tiff.next(ifd));
     }
@@ -306,6 +393,31 @@ mod tests {
         p
     }
 
+    #[test]
+    fn only_a_single_jpeg_strip_in_the_first_cr2_directory_is_a_preview() {
+        let jpeg = halves_jpeg(800, 600);
+        let mut file = b"II*\0\x10\0\0\0CR\x02\0\0\0\0\0".to_vec();
+        file.extend_from_slice(&3u16.to_le_bytes());
+        for (tag, kind, value) in [(259u16, 3u16, 6u32), (273, 4, 512), (279, 4, jpeg.len() as u32)] {
+            file.extend_from_slice(&tag.to_le_bytes());
+            file.extend_from_slice(&kind.to_le_bytes());
+            file.extend_from_slice(&1u32.to_le_bytes());
+            file.extend_from_slice(&value.to_le_bytes());
+        }
+        file.resize(512, 0);
+        file.extend_from_slice(&jpeg);
+        let path = temp("strip.cr2", &file);
+        let b = thumbnail(&path, 384).unwrap();
+        assert_eq!((b.width, b.height), (384, 288));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        for (at, value) in [(8, 0), (26, 1), (34, 2), (46, 2)] {
+            let mut other = file.clone();
+            other[at] = value;
+            assert!(previews(&other).is_none());
+        }
+    }
+
     /// A RAW-like file (a TIFF whose directory names a preview): the preview is found, shrunk to the size asked for and, with
     /// orientation 6, turned so that what was its left half is at the top.
     #[test]
@@ -328,6 +440,50 @@ mod tests {
         assert!(top.0 > 180 && top.1 < 80, "red (the preview's left half) is at the top: {top:?}");
         assert!(bottom.1 > 180 && bottom.0 < 80, "green is at the bottom: {bottom:?}");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_dng_subdirectory_can_hold_a_single_jpeg_strip() {
+        let jpeg = halves_jpeg(960, 640);
+        let mut file = b"II\x2a\0\x08\0\0\0".to_vec();
+        let mut directory = |at: usize, fields: &[(u16, u16, u32, u32)]| {
+            file.resize(at, 0);
+            file.extend_from_slice(&(fields.len() as u16).to_le_bytes());
+            for &(tag, kind, count, value) in fields {
+                file.extend_from_slice(&tag.to_le_bytes());
+                file.extend_from_slice(&kind.to_le_bytes());
+                file.extend_from_slice(&count.to_le_bytes());
+                file.extend_from_slice(&value.to_le_bytes());
+            }
+            file.extend_from_slice(&0u32.to_le_bytes());
+        };
+        directory(8, &[(274, 3, 1, 6), (330, 4, 1, 64), (50706, 1, 4, 0x0401)]);
+        directory(64, &[
+            (254, 4, 1, 1), (256, 4, 1, 960), (257, 4, 1, 640), (258, 3, 3, 256),
+            (259, 3, 1, 7), (262, 3, 1, 6), (273, 4, 1, 512), (277, 3, 1, 3),
+            (278, 4, 1, 640), (279, 4, 1, jpeg.len() as u32), (50970, 4, 1, 2),
+        ]);
+        file.resize(256, 0);
+        file.extend_from_slice(&[8, 0, 8, 0, 8, 0]);
+        file.resize(512, 0);
+        file.extend_from_slice(&jpeg);
+        let p = temp("strip.dng", &file);
+        let b = thumbnail(&p, 384).unwrap();
+        assert_eq!((b.width, b.height), (256, 384));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+
+        // The same JPEG must not be mistaken for a preview in another kind of directory.
+        let value = |index: usize| 64 + 2 + index * 12 + 8;
+        for (at, byte) in [
+            (value(0), 0), (value(4), 1), (value(5), 3), (value(6) - 4, 2), (value(8), 0),
+            (value(9) - 4, 2), (value(10), 3), (256, 16), (10 + 2 * 12 + 8, 0),
+        ] {
+            let mut bad = file.clone();
+            bad[at] = byte;
+            assert!(previews(&bad).is_none(), "byte {at}");
+        }
+        file[value(10) - 8..value(10) - 6].fill(0);
+        assert_eq!(tiff_jpegs(&file), [(512, jpeg.len())]);
     }
 
     /// A preview that is too small for the size asked for, or too small to be trusted at all, is not used; neither is one whose
@@ -420,5 +576,31 @@ mod tests {
     fn only_camera_types_are_handled_and_the_switch_turns_it_off() {
         assert!(handles(Path::new("a.JPG")) && handles(Path::new("b.arw")) && handles(Path::new("c.dng")));
         assert!(!handles(Path::new("d.png")) && !handles(Path::new("e.mp4")) && !handles(Path::new("noext")));
+    }
+
+    #[test]
+    fn embedded_jpeg_uses_its_own_profile_and_the_containers_orientation() {
+        use image::{ImageDecoder, ImageEncoder};
+        let png = include_bytes!("../tests/data/linear16.png");
+        let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(png)).unwrap();
+        let linear = decoder.icc_profile().unwrap().unwrap();
+        let img = image::RgbImage::from_pixel(400, 200, image::Rgb([128, 64, 32]));
+        let mut broken = vec![0; 128];
+        broken[16..20].copy_from_slice(b"RGB ");
+        for (profile, expected) in [(linear, [99, 137, 188]), (broken, [32, 64, 128])] {
+            let mut preview = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut preview, 100);
+            encoder.set_icc_profile(profile).unwrap();
+            encoder.encode_image(&img).unwrap();
+            let mut file = tiff_naming(6, 512, preview.len() as u32);
+            file.resize(512, 0);
+            file.extend_from_slice(&preview);
+            let p = temp("profile.nef", &file);
+            let b = thumbnail(&p, 200).unwrap();
+            assert_eq!((b.width, b.height), (100, 200));
+            assert!(b.data[..3].iter().zip(expected).all(|(v, e)| v.abs_diff(e) <= 5), "{:?}", &b.data[..4]);
+            assert_eq!(b.data[3], 255);
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
     }
 }

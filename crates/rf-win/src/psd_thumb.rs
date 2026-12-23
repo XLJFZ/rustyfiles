@@ -22,6 +22,8 @@ use image::RgbaImage;
 
 use crate::thumbs::Bgra;
 
+mod matrix;
+
 /// Most bytes of the image resources section read (they hold the thumbnail; a few hundred KB in practice, more with
 /// big ICC profiles or paths).
 const RESOURCES_MAX: u64 = 64 << 20;
@@ -108,7 +110,7 @@ fn read(file: File, size: u32) -> Option<RgbaImage> {
     r.seek_relative(i64::try_from(len).ok()?).ok()?;
     if res.merged != Some(false) {
         let start = r.stream_position().ok()?;
-        if let Some(img) = merged(r.get_mut(), start, &hd, size) {
+        if let Some(img) = merged(r.get_mut(), start, &hd, size, res.profile.as_deref()) {
             return Some(img);
         }
     }
@@ -120,10 +122,12 @@ struct Resources {
     /// Resource 1057's hasRealMergedData; `None` when the file has no version info.
     merged: Option<bool>,
     thumbnail: Option<RgbaImage>,
+    profile: Option<Vec<u8>>,
 }
 
 fn resources(mut b: &[u8]) -> Resources {
     let mut out = Resources::default();
+    let mut untagged = false;
     while b.len() >= 12 && &b[0..4] == b"8BIM" {
         let id = be16(&b[4..6]);
         // Pascal string name, padded to an even length (length byte included)
@@ -136,6 +140,8 @@ fn resources(mut b: &[u8]) -> Resources {
         at += 4;
         let Some(data) = b.get(at..at + size) else { break };
         match id {
+            1039 if (128..=4 << 20).contains(&size) && &data[16..20] == b"RGB " => out.profile = Some(data.to_vec()),
+            1041 => untagged = data.first() == Some(&1),
             1057 if data.len() >= 5 => out.merged = Some(data[4] != 0),
             1036 | 1033 => {
                 if let Some(img) = thumbnail_resource(data, id == 1033) {
@@ -146,6 +152,10 @@ fn resources(mut b: &[u8]) -> Resources {
         }
         let next = at + ((size + 1) & !1);
         b = b.get(next..).unwrap_or(&[]);
+    }
+    // Photoshop's "don't tag" flag overrides the profile regardless of resource order.
+    if untagged {
+        out.profile = None;
     }
     out
 }
@@ -165,7 +175,7 @@ fn thumbnail_resource(d: &[u8], bgr: bool) -> Option<RgbaImage> {
 }
 
 /// The merged image, sampled down to about twice `size` (then resized smoothly to `size` by the caller).
-fn merged(f: &mut File, start: u64, hd: &Header, size: u32) -> Option<RgbaImage> {
+fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8]>) -> Option<RgbaImage> {
     let bytes = match hd.depth {
         8 => 1usize,
         16 => 2,
@@ -179,7 +189,17 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32) -> Option<RgbaImage>
     };
     let (w, h) = (hd.width as usize, hd.height as usize);
     let step = (w.max(h) / (size as usize * 2)).max(1);
-    let (ow, oh) = (w.div_ceil(step), h.div_ceil(step));
+    // For high precision pane renders keep the original aspect ratio up to
+    // the last fit. Limit extra row reads on very large and very tall files.
+    let detailed = hd.mode == 3 && bytes == 2 && (320..=2048).contains(&size)
+        && w.max(h) > 2048 && w.max(h) <= 8192 && profile.is_some_and(matrix::supported);
+    let (ow, oh) = if detailed {
+        let long = w.max(h);
+        let fit = |n: usize| ((n * 2048 + long / 2) / long).max(1);
+        (fit(w), fit(h))
+    } else {
+        (w.div_ceil(step), h.div_ceil(step))
+    };
     let row_bytes = w * bytes;
 
     f.seek(SeekFrom::Start(start)).ok()?;
@@ -215,31 +235,71 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32) -> Option<RgbaImage>
         _ => return None,
     };
 
-    let mut out = vec![0u8; ow * oh * planes];
+    let profile = profile.filter(|_| planes == 3);
+    let wide = profile.is_some() && bytes == 2;
+    let mut out = vec![0u8; ow * oh * planes * if wide { 2 } else { 1 }];
     let mut packed = Vec::new();
     let mut row = vec![0u8; row_bytes];
+    // The detailed path reads at most 4096 rows per plane. Keep the
+    // smaller extra read budget for the ordinary sparse path.
+    let samples = if wide && size >= 320 && h >= 2 * oh && (detailed || row_bytes * oh * planes <= 32 << 20) { 2 } else { 1 };
+    let mut first = vec![0u16; ow];
     for p in 0..planes {
         for oy in 0..oh {
-            let y = oy * step;
-            let (at, len) = rows(p, y);
-            f.seek(SeekFrom::Start(at)).ok()?;
-            if compression == 0 {
-                f.read_exact(&mut row).ok()?;
-            } else {
-                if len as u64 > left {
-                    return None;
+            for r in 0..samples {
+                let y = (2 * (oy * samples + r) + 1) * h / (2 * oh * samples);
+                let (at, len) = rows(p, y);
+                f.seek(SeekFrom::Start(at)).ok()?;
+                if compression == 0 {
+                    f.read_exact(&mut row).ok()?;
+                } else {
+                    if len as u64 > left {
+                        return None;
+                    }
+                    packed.resize(len, 0);
+                    f.read_exact(&mut packed).ok()?;
+                    unpack_bits(&packed, &mut row)?;
                 }
-                packed.resize(len, 0);
-                f.read_exact(&mut packed).ok()?;
-                unpack_bits(&packed, &mut row)?;
+                if samples == 2 && r == 0 {
+                    for (x, v) in first.iter_mut().enumerate() {
+                        *v = row_sample(&row, bytes, x, ow);
+                    }
+                }
             }
             for ox in 0..ow {
-                // high byte of a 16-bit sample (big-endian)
-                out[(oy * ow + ox) * planes + p] = row[ox * step * bytes];
+                let i = (oy * ow + ox) * planes + p;
+                let mut value = row_sample(&row, bytes, ox, ow);
+                if samples == 2 {
+                    value = (u32::from(first[ox]) + u32::from(value)).div_ceil(2) as u16;
+                }
+                if wide {
+                    out[i * 2..i * 2 + 2].copy_from_slice(&value.to_le_bytes());
+                } else {
+                    out[i] = (value >> (8 * (bytes - 1))) as u8;
+                }
             }
         }
     }
 
+    if let Some(icc) = profile {
+        if wide && let Some(img) = matrix::convert(icc, &out, ow as u32, oh as u32) {
+            if detailed && size < 2048 {
+                let fit = |n: usize| ((n * size as usize + w.max(h) / 2) / w.max(h)).max(1) as u32;
+                return Some(image::imageops::resize(&img, fit(w), fit(h), image::imageops::FilterType::CatmullRom));
+            }
+            return Some(img);
+        }
+        if let Some(rgba) = crate::pane_picture::profile_to_srgb(icc, ow as u32, oh as u32, &out, hd.depth) {
+            return RgbaImage::from_raw(ow as u32, oh as u32, rgba);
+        }
+        // A damaged profile should still show the original high-byte preview.
+        if wide {
+            for i in 0..out.len() / 2 {
+                out[i] = out[2 * i + 1];
+            }
+            out.truncate(out.len() / 2);
+        }
+    }
     let mut img = RgbaImage::new(ow as u32, oh as u32);
     for (px, s) in img.pixels_mut().zip(out.chunks_exact(planes)) {
         px.0 = match planes {
@@ -253,6 +313,25 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32) -> Option<RgbaImage>
         };
     }
     Some(img)
+}
+
+// Use the full horizontal footprint of each sample. Picking just its left edge
+// aliases thin lines and biases the colours before the profile transform.
+fn row_sample(row: &[u8], bytes: usize, x: usize, width: usize) -> u16 {
+    let source = row.len() / bytes;
+    if source == width {
+        return if bytes == 1 { row[x] as u16 } else { be16(&row[2 * x..]) };
+    }
+    let edge = |i| (i * source + width / 2) / width;
+    let (start, end) = (edge(x), edge(x + 1));
+    let span = &row[start * bytes..end * bytes];
+    let sum: u64 = if bytes == 1 {
+        span.iter().map(|&v| v as u64).sum()
+    } else {
+        span.chunks_exact(2).map(|v| be16(v) as u64).sum()
+    };
+    let count = (end - start) as u64;
+    ((sum + count / 2) / count) as u16
 }
 
 /// PackBits: a header byte n, then n+1 literal bytes (n ≥ 0) or one byte repeated 1−n times (n < 0; −128 is a no-op).
@@ -283,6 +362,15 @@ fn unpack_bits(src: &[u8], dst: &mut [u8]) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_rows_keep_low_bytes_and_cover_the_last_column() {
+        let row = [0, 30, 60, 100, 255];
+        assert_eq!(row_sample(&row, 1, 0, 2), 30);
+        assert_eq!(row_sample(&row, 1, 1, 2), 178);
+        assert_eq!(row_sample(&[0, 255, 1, 1], 2, 0, 1), 256);
+        assert_eq!(row_sample(&vec![255; 600_000], 2, 0, 1), 65535);
+    }
 
     #[test]
     fn packbits() {
@@ -360,6 +448,57 @@ mod tests {
             v.extend_from_slice(&1u16.to_be_bytes()); // RLE
             v.extend_from_slice(&[0; 16]);
             assert!(decode(&v).is_none());
+        }
+    }
+
+    #[test]
+    fn merged_rgb_uses_the_profile_unless_marked_untagged() {
+        let png = png::Decoder::new(std::io::Cursor::new(include_bytes!("../tests/data/linear16.png"))).read_info().unwrap();
+        let icc = png.info().icc_profile.as_deref().unwrap();
+        for (version, depth) in [(1u16, 8u16), (2, 16)] {
+            for untagged in [false, true] {
+                let mut res = b"8BIM\x04\x11\0\0\0\0\0\x01".to_vec();
+                res.extend([untagged as u8, 0]);
+                res.extend_from_slice(b"8BIM\x04\x0f\0\0");
+                res.extend_from_slice(&(icc.len() as u32).to_be_bytes());
+                res.extend_from_slice(icc);
+                if icc.len() % 2 != 0 {
+                    res.push(0);
+                }
+                let mut v = tiny_psd(None);
+                v.truncate(30);
+                v[4..6].copy_from_slice(&version.to_be_bytes());
+                v[22..24].copy_from_slice(&depth.to_be_bytes());
+                v.extend_from_slice(&(res.len() as u32).to_be_bytes());
+                v.extend(res);
+                v.extend(vec![0; if version == 2 { 8 } else { 4 }]); // layers
+                v.extend([0, 0]); // uncompressed planes
+                for sample in [128, 64, 32] {
+                    for _ in 0..6 {
+                        v.push(sample);
+                        if depth == 16 {
+                            v.push(0);
+                        }
+                    }
+                }
+                if depth == 16 {
+                    // Same high byte, distinct low bytes. Truncating before a linear-to-sRGB
+                    // transform would incorrectly produce black for both samples.
+                    let first = v.len() - 36;
+                    v[first..first + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+                let img = decode(&v).unwrap();
+                if depth == 16 && !untagged {
+                    assert!(img.get_pixel(0, 0)[0] <= 2);
+                    assert!(img.get_pixel(1, 0)[0].abs_diff(13) <= 2);
+                }
+                let px = img.get_pixel(2, 1).0;
+                if untagged {
+                    assert_eq!(px, [128, 64, 32, 255]);
+                } else {
+                    assert!(px[0].abs_diff(188) <= 2 && px[1].abs_diff(137) <= 2 && px[2].abs_diff(99) <= 2, "{px:?}");
+                }
+            }
         }
     }
 

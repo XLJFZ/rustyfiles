@@ -236,6 +236,8 @@ pub struct MiddleIsland {
     ghost: Option<rf_win::dock::ghost::Ghost>,
     /// The apps (keys) that have a window asking for attention: their icon carries a dot (`rf_win::dock::attention`).
     wanting: Vec<String>,
+    /// `iconwatch::generation` of each lone window when its app's icon was last asked for.
+    icon_seen: std::collections::HashMap<isize, u64>,
     /// The apps with a badge on one of their windows (`rf_win::dock::badges`), each with its pictures.
     badges: Vec<BadgePics>,
     /// With the pinned apps that are not running in the left island (`Settings::dock_pins_left`): those apps, with their icon's key and
@@ -331,6 +333,7 @@ impl MiddleIsland {
             drag_watch: None,
             ghost: None,
             wanting: Vec::new(),
+            icon_seen: std::collections::HashMap::new(),
             badges: Vec::new(),
             left_pins: Vec::new(),
         };
@@ -484,6 +487,9 @@ impl MiddleIsland {
         }
         self.wanting = wanting;
         let badges_changed = self.take_badges(&items, cx);
+        if self.take_window_icons(&items) && items == self.items {
+            self.load_icons(cx);
+        }
         if (attention_changed || badges_changed) && items == self.items {
             cx.notify();
             return;
@@ -859,6 +865,32 @@ impl MiddleIsland {
             });
         }
         !same
+    }
+
+    /// Marks the icons of the apps whose lone window has another icon than the one that was read (a group is pictured after its app, see
+    /// `iconload`); the old picture stays until the new one is there. Whether there are any.
+    fn take_window_icons(&mut self, items: &[DockItem]) -> bool {
+        let mut any = false;
+        let mut seen = std::collections::HashMap::new();
+        for item in items {
+            let DockItem::App(a) = item else { continue };
+            let [hwnd] = a.windows[..] else { continue };
+            let (now, before) = (rf_win::dock::iconwatch::generation(hwnd), self.icon_seen.get(&hwnd).copied().unwrap_or(0));
+            let mut known = now;
+            if now != before {
+                let key = format!("app:{}", a.key);
+                super::icons::forget_shared(&key);
+                if self.icons.mark_stale_key(&key) {
+                    any = true;
+                } else {
+                    // (its first picture is still on its way: the next change of the list looks again)
+                    known = before;
+                }
+            }
+            seen.insert(hwnd, known);
+        }
+        self.icon_seen = seen;
+        any
     }
 
     fn icon_for(&self, ix: usize, logical_px: f32, cx: &App) -> Option<std::sync::Arc<RenderImage>> {

@@ -135,8 +135,12 @@ impl StartView {
         let w = layout.field_width(grow);
         let k = layout.field_k;
         let secondary = pal.text_secondary().hsla();
-        let word = self.input.read(cx).value().is_empty().then(|| {
-            div().absolute().left_0().top_0().bottom_0().flex().items_center().text_size(px(14. * k)).text_color(secondary).child(placeholder_for(FieldAt::Bottom))
+        // The word stands only where the field has room for it (issue 4995). As a round button
+        // the field is only as wide as the logo and the word ran out of the pill and under the
+        // pinned launchers.
+        let word_text = placeholder_for(FieldAt::Bottom);
+        let word = (self.input.read(cx).value().is_empty() && search_word_fits(w / k, word_text)).then(|| {
+            div().absolute().left_0().top_0().bottom_0().flex().items_center().text_size(px(14. * k)).text_color(secondary).child(word_text)
         });
         h_flex()
             .absolute()
@@ -148,6 +152,7 @@ impl StartView {
             .gap(px(plan::FIELD_GAP * k))
             .items_center()
             .rounded_full()
+            .overflow_hidden()
             .bg(pal.field_fill().hsla())
             .opacity(alpha)
             .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).flex_shrink_0().text_color(secondary))
@@ -160,5 +165,26 @@ impl StartView {
                         .child(gpui_kit::component::Sizable::with_size(crate::text_menu::input(&self.input).appearance(false), gpui_kit::component::Size::Size(px(16. * k)))),
                 ),
             )
+    }
+}
+
+/// Whether the search word fits in a field of `field_units` dock units (issue 4995). The room
+/// left for text is the field less its two pads and the search picture and the gap after it.
+/// A letter is counted at the full text size so the word never stands wider than its room.
+fn search_word_fits(field_units: f32, word: &str) -> bool {
+    let room = field_units - 2.0 * plan::FIELD_PAD_X - plan::FIELD_ICON - plan::FIELD_GAP;
+    word.chars().count() as f32 * 14.0 <= room
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_word_fits;
+    use crate::dock::plan;
+
+    #[test]
+    fn the_search_word_stands_in_the_field_and_not_in_the_round_button() {
+        assert!(!search_word_fits(plan::SEARCH_BUTTON, "Rechercher"), "the round button holds the picture alone");
+        assert!(!search_word_fits(120.0, "Rechercher"), "a field still widening holds no word it cannot fit");
+        assert!(search_word_fits(plan::SEARCH_W, "Rechercher"), "the full field holds the word");
     }
 }

@@ -31,7 +31,6 @@ use rf_win::dock::calendar::{self, CalendarLocale, Date, Grid, Key};
 use rf_win::dock::clock;
 use rf_win::dock::panel::{self as geo, CloseCause};
 
-use super::backdrop::IslandGlass;
 use super::panel_parts::{self, Look};
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
@@ -129,7 +128,6 @@ pub fn ms_to_next_second(millisecond: u16) -> u64 {
 }
 
 pub struct CalView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -154,9 +152,8 @@ pub struct CalView {
 }
 
 impl CalView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         CalView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
@@ -502,7 +499,7 @@ impl Render for CalView {
         if !self.shown {
             return div().size_full().into_any_element();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let look = Look::of(pal);
         let lang = calendar_lang(cx.global::<crate::settings::Settings>().language);
         self.labels.update(lang, self.model.chosen.year, self.model.chosen.month, self.model.today);

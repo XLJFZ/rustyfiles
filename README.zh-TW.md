@@ -91,7 +91,7 @@
   <img alt="rustyfiles 以詳細資料檢視顯示 Projects 資料夾，有分頁、麵包屑列，側欄有釘選的資料夾；視窗是覆蓋在桌面桌布上的玻璃" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows，使用實驗性的 HyperGlass 背景（設定 › 外觀）。預設為 Mica，與 Explorer 相同。</sub>
+<sub>Windows，使用 HyperGlass 背景（僅限 GPU，設定 › 外觀）。預設為 Mica，與 Explorer 相同。</sub>
 
 ## 速度有多快
 
@@ -293,7 +293,7 @@ rustyfiles 自己的下載管理員，是一個附加元件：設定 › 附加�
 
 設定 › 附加元件裡還有兩個，安裝方式相同，都是我們自己做的（MIT）：**HyperTask**，視窗永不卡死的工作管理員（[原始碼](https://github.com/gelenmedya/hypertask)），Dock 可以用它取代 Windows 的工作管理員；以及 **inalterm**，Windows 上的 GPU 終端機（實驗功能，[原始碼](https://github.com/gelenmedya/inalterm)）。這一頁是一個商店：一個清單，點開每一列可以看到詳細資料，每個附加元件都標明是 rustyfiles 出品或社群出品，並有一個「主題」部分，可安裝色彩主題並套用。
 
-## Windows 實驗功能：HyperGlass、Dock 與桌面
+## Windows：HyperGlass（僅限 GPU），以及實驗性的 Dock 與桌面
 
 預設關閉，且仍處於早期階段：僅在一台配有雙螢幕的電腦上建置與測試。預期會有粗糙的地方，歡迎回報你的發現。在執行 rustyfiles 的四種方式中（設定 › 一般 › rustyfiles 如何執行），前三種裡 Explorer 仍在背後執行，Windows 的任何東西都不會在磁碟上被移除或取代。第四種，把 rustyfiles 當作 Windows 殼層，登入時不會啟動 Explorer；出問題時，一個小小的守護程式會把 Explorer 還給你，解除安裝後一切恢復原狀。
 

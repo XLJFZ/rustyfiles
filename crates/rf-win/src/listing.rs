@@ -83,6 +83,34 @@ fn joined_target(dir: &Path, target: std::path::PathBuf) -> std::path::PathBuf {
     }
 }
 
+/// While it lives, this thread is shown Cloud Files placeholders as they are. Windows hides their reparse point and its tag from a
+/// program that does not ask, so a file of a connected OneDrive read as an ordinary one and the sync status column went away.
+/// For the listing only: everything else keeps seeing plain files.
+struct SeePlaceholders(i8);
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlSetThreadPlaceholderCompatibilityMode(mode: i8) -> i8;
+}
+
+impl SeePlaceholders {
+    fn new() -> Self {
+        const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
+        // SAFETY: takes and returns a mode by value, for the calling thread only
+        Self(unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) })
+    }
+}
+
+impl Drop for SeePlaceholders {
+    fn drop(&mut self) {
+        // (a negative answer is an error: there is no earlier mode to go back to)
+        if self.0 >= 0 {
+            // SAFETY: as above
+            unsafe { RtlSetThreadPlaceholderCompatibilityMode(self.0) };
+        }
+    }
+}
+
 fn list_dir_here(
     dir: &Path,
     batch_size: usize,
@@ -93,6 +121,7 @@ fn list_dir_here(
     if crate::localized::is_network(dir) && crate::netprobe::server_of(dir).is_some_and(|s| !crate::netprobe::answers(&s)) {
         return Err(ListError::ServerSilent);
     }
+    let _see = SeePlaceholders::new();
     let mut pattern = long_path(dir);
     pattern.pop(); // NUL
     if pattern.last() != Some(&(b'\\' as u16)) {
@@ -214,6 +243,7 @@ pub fn has_subfolder(dir: &Path) -> Option<bool> {
 /// `Ok(None)` when there is no such entry (deleted, renamed away), `Err` when it can't be told
 /// (no access, the folder itself gone…). The name comes back as the disk spells it.
 pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
+    let _see = SeePlaceholders::new();
     if name.is_empty() || name.contains(['*', '?', '\\', '/']) {
         return Err(ListError::InvalidName);
     }
@@ -270,6 +300,10 @@ pub(crate) fn to_entry(d: &WIN32_FIND_DATAW) -> Option<Entry> {
     // (the find data carries a reparse point's tag in `dwReserved0`)
     e.link = a & attrs::REPARSE_POINT != 0 && is_link_tag(d.dwReserved0);
     e.cloud = a & attrs::REPARSE_POINT != 0 && is_cloud_tag(d.dwReserved0);
+    // (the rest of the program goes on seeing a cloud file as the ordinary one it behaves as)
+    if e.cloud {
+        e.attrs &= !attrs::REPARSE_POINT;
+    }
     Some(e)
 }
 

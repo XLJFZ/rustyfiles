@@ -28,6 +28,8 @@ use crate::shellhost::appcmd::{Shell, shell_now};
 const HSHELL_WINDOWDESTROYED: usize = 2;
 const HSHELL_WINDOWACTIVATED: usize = 4;
 const HSHELL_GETMINRECT: usize = 5;
+/// A window's title or icon changed.
+const HSHELL_REDRAW: usize = 6;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 
@@ -155,6 +157,13 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
             crate::shellhost::shellhook::write_min_rect(lp.0, [0; 4]);
         }
         return LRESULT(1);
+    }
+    if wp.0 == HSHELL_REDRAW {
+        super::iconwatch::redrawn(lp.0);
+        return LRESULT(0);
+    }
+    if wp.0 == HSHELL_WINDOWDESTROYED {
+        super::iconwatch::destroyed(lp.0);
     }
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     let changed = {

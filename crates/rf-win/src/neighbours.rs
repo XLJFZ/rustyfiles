@@ -25,16 +25,21 @@ use crate::wide::{from_wide, wide};
 /// 0.9.4 opened it). Another packaged app may do anything with the launcher's activation, so it is started through the shell as
 /// before.
 pub fn opens_in_packaged_app(path: &Path) -> bool {
-    let Some(ext) = path.extension() else { return false };
+    default_packaged_aumid(path).is_some_and(|id| walks_its_neighbours(&id))
+}
+
+/// The AppUserModelID of the packaged app Windows opens files of this kind with (`None` when that program is not a packaged one).
+fn default_packaged_aumid(path: &Path) -> Option<String> {
+    let ext = path.extension()?;
     let ext = wide(format!(".{}", ext.to_string_lossy()));
     let mut buf = [0u16; 260];
     let mut len = buf.len() as u32;
     let ok = unsafe { AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_PROGID, PCWSTR(ext.as_ptr()), w!("open"), Some(PWSTR(buf.as_mut_ptr())), &mut len) };
     let progid = from_wide(&buf);
-    ok.is_ok()
-        && is_packaged_progid(&progid)
-        && crate::bench::reg_string(windows::Win32::System::Registry::HKEY_CLASSES_ROOT, &format!("{progid}\\Application"), "AppUserModelID")
-            .is_some_and(|id| walks_its_neighbours(&id))
+    if ok.is_err() || !is_packaged_progid(&progid) {
+        return None;
+    }
+    crate::bench::reg_string(windows::Win32::System::Registry::HKEY_CLASSES_ROOT, &format!("{progid}\\Application"), "AppUserModelID")
 }
 
 /// The packaged apps that are told about a file's neighbours: Windows' Photos (and its older version), Media Player and Movies & TV,
@@ -43,6 +48,23 @@ pub fn walks_its_neighbours(aumid: &str) -> bool {
     let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
     ["microsoft.windows.photos_", "microsoft.photoslegacy_", "microsoft.zunemusic_", "microsoft.zunevideo_"].iter().any(|f| family.starts_with(f))
 }
+
+/// The apps that read the folder through the launcher's query for as long as they play, and lose it when the process that made the
+/// query ends: Movies & TV. Photos lists the folder itself once that process is gone (see [`launch`]), so it stays out of this list;
+/// Media Player is left as it was until it is seen to need the same. Pure.
+///
+/// WHY (Films et TV, 2026-12-19, rustyfiles 1.3.1, Windows 10): opened from rustyfiles, a video had no "Vidéo précédente" /
+/// "Vidéo suivante"; the same launch from a process that stayed alive had both, and they walked every video of the folder.
+pub fn keeps_its_query(aumid: &str) -> bool {
+    let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
+    family.starts_with("microsoft.zunevideo_")
+}
+
+/// What the helper writes on its output once the app is started, when it stays alive for an app of [`keeps_its_query`].
+const LAUNCHED: &str = "launched";
+
+/// The longest the helper stays alive for an app that is still open (a film is watched in hours, not days).
+const KEEP_AT_MOST: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
 
 /// `AppX43hnxtbyyps62jhe9sqpdzxn1790zetc` is a packaged app's file type; `jpegfile` or `IrfanView.jpg` are not. Pure.
 ///
@@ -91,6 +113,8 @@ pub fn launch(path: &Path, property: &str, ascending: bool) -> anyhow::Result<()
         anyhow::bail!("not the file manager's process");
     }
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // An app of `keeps_its_query` needs the helper alive while it plays: the helper says when the app is started and stays.
+    let stays = default_packaged_aumid(path).is_some_and(|id| keeps_its_query(&id));
     let mut child = std::process::Command::new(exe)
         .arg(ARG)
         .arg(path)
@@ -98,10 +122,32 @@ pub fn launch(path: &Path, property: &str, ascending: bool) -> anyhow::Result<()
         .arg(if ascending { "1" } else { "0" })
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(if stays { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stderr(std::process::Stdio::null())
         .spawn()?;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    if let Some(out) = child.stdout.take() {
+        // the first line, or nothing when the helper ends first (then its exit code says how the launch went, below)
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(out).read_line(&mut line);
+            let _ = tx.send(line);
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            // the helper keeps running on its own (dropping a Child does not end its process)
+            Ok(line) if line.trim() == LAUNCHED => {
+                keep_only(child);
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(_) => {
+                let _ = child.kill();
+                anyhow::bail!("the helper did not start the app");
+            }
+        }
+    }
     loop {
         if let Some(status) = child.try_wait()? {
             return if status.success() { Ok(()) } else { Err(anyhow::anyhow!("the helper ended with {status}")) };
@@ -114,12 +160,28 @@ pub fn launch(path: &Path, property: &str, ascending: bool) -> anyhow::Result<()
     }
 }
 
+/// Keeps this helper as the one that stays alive, and ends the one before it: the app has one window, and the file it was just given
+/// came with a query of its own, so nothing reads the older one any more.
+///
+/// WHY: Windows may keep a closed Movies & TV suspended instead of ending it (seen 40 minutes after its window was closed), so a
+/// helper that waits for the app's process can outlive the window, and there would be one more of them for every video opened.
+fn keep_only(helper: std::process::Child) {
+    static KEPT: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+    let before = KEPT.lock().unwrap_or_else(|p| p.into_inner()).replace(helper);
+    if let Some(mut before) = before {
+        // (one that has already ended says so here, which is as good)
+        let _ = before.kill();
+    }
+}
+
 /// The helper process (`ARG`): launches and returns its exit code; the process must end right after.
 pub fn helper_main() -> i32 {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let (Some(path), Some(property), Some(asc)) = (args.get(2), args.get(3), args.get(4)) else { return 2 };
     let property = property.to_string_lossy();
-    match launch_in_this_process(Path::new(path), &property, asc.to_string_lossy() == "1") {
+    let path = Path::new(path);
+    let family = default_packaged_aumid(path).filter(|id| keeps_its_query(id)).map(|id| id.split('!').next().unwrap_or("").to_ascii_lowercase());
+    match launch_and_hold(path, &property, asc.to_string_lossy() == "1", family) {
         Ok(()) => 0,
         Err(_) => 1,
     }
@@ -127,10 +189,25 @@ pub fn helper_main() -> i32 {
 
 /// The launch itself, from this process (its query lives here: see [`launch`]).
 pub fn launch_in_this_process(path: &Path, property: &str, ascending: bool) -> anyhow::Result<()> {
+    launch_and_hold(path, property, ascending, None)
+}
+
+/// [`launch_in_this_process`]; with the package family of an app of [`keeps_its_query`], the query is then kept alive (and the
+/// launch told to the file manager, [`LAUNCHED`]) until that app has closed, or [`KEEP_AT_MOST`].
+fn launch_and_hold(path: &Path, property: &str, ascending: bool, family: Option<String>) -> anyhow::Result<()> {
     let (path, property) = (path.to_path_buf(), property.to_string());
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let r = launch_here(&path, &property, ascending).map(|_| ());
+        let r = launch_here(&path, &property, ascending).map(|held| {
+            if let Some(family) = family {
+                use std::io::Write;
+                let mut out = std::io::stdout();
+                let _ = writeln!(out, "{LAUNCHED}");
+                let _ = out.flush();
+                wait_for_app(&family);
+            }
+            drop(held);
+        });
         unsafe { CoUninitialize() };
         r
     })
@@ -138,9 +215,31 @@ pub fn launch_in_this_process(path: &Path, property: &str, ascending: bool) -> a
     .map_err(|_| anyhow::anyhow!("the launcher's thread panicked"))?
 }
 
-fn launch_here(path: &Path, property: &str, ascending: bool) -> anyhow::Result<(LauncherOptions, windows::Storage::Search::StorageFileQueryResult)> {
-    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no folder"))?;
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.join()?;
+/// The order to walk the folder in when Windows will not sort a folder by `property`. `None`: it sorts by this one. Pure.
+///
+/// WHY (2026-12-19, Windows 10): a query sorted by `System.DateCreated` or `System.ItemTypeText` is made without a word, then fails
+/// with 0x80070057 as soon as its files are read, in every folder tried. The launch then failed and the file opened alone, in a
+/// folder listed by date created. Date modified is the nearest order Windows does give.
+fn order_instead_of(property: &str) -> Option<&'static str> {
+    match property {
+        "System.DateCreated" => Some("System.DateModified"),
+        "System.ItemTypeText" => Some("System.ItemNameDisplay"),
+        _ => None,
+    }
+}
+
+/// The query over the folder's files in this order, or in the one of [`order_instead_of`] when Windows refuses it.
+fn folder_query(dir: &Path, property: &str, ascending: bool) -> anyhow::Result<windows::Storage::Search::StorageFileQueryResult> {
+    let query = query_sorted(dir, property, ascending)?;
+    let Some(instead) = order_instead_of(property) else { return Ok(query) };
+    // (only reading it tells)
+    if query.GetFilesAsync(0, 1).and_then(|files| files.join()).is_ok() {
+        return Ok(query);
+    }
+    query_sorted(dir, instead, ascending)
+}
+
+fn query_sorted(dir: &Path, property: &str, ascending: bool) -> anyhow::Result<windows::Storage::Search::StorageFileQueryResult> {
     let folder = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(dir.as_os_str()))?.join()?;
     let no_filter: IIterable<HSTRING> = Vec::<HSTRING>::new().into();
     let options = QueryOptions::CreateCommonFileQuery(windows::Storage::Search::CommonFileQuery::DefaultQuery, &no_filter)?;
@@ -148,13 +247,69 @@ fn launch_here(path: &Path, property: &str, ascending: bool) -> anyhow::Result<(
     let order = options.SortOrder()?;
     order.Clear()?;
     order.Append(&windows::Storage::Search::SortEntry { PropertyName: HSTRING::from(property), AscendingOrder: ascending })?;
-    let query = folder.CreateFileQueryWithOptions(&options)?;
+    Ok(folder.CreateFileQueryWithOptions(&options)?)
+}
+
+fn launch_here(path: &Path, property: &str, ascending: bool) -> anyhow::Result<(LauncherOptions, windows::Storage::Search::StorageFileQueryResult)> {
+    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no folder"))?;
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.join()?;
+    let query = folder_query(dir, property, ascending)?;
     let launch = LauncherOptions::new()?;
     launch.SetNeighboringFilesQuery(&query)?;
     if Launcher::LaunchFileWithOptionsAsync(&file, &launch)?.join()? {
         Ok((launch, query))
     } else {
         anyhow::bail!("the launcher said no")
+    }
+}
+
+/// Waits until the app of this package family (lower case, `name_publisherid`) has closed: finds its process (it may still be
+/// starting), then waits on it, for at most [`KEEP_AT_MOST`]. An app that cannot be found is given a minute.
+fn wait_for_app(family: &str) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    let find = || -> Option<u32> {
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut found = None;
+            let mut more = Process32FirstW(snap, &mut e).is_ok();
+            while more {
+                let pid = e.th32ProcessID;
+                if crate::dock::identity::process_aumid(pid).is_some_and(|id| id.to_ascii_lowercase().starts_with(family)) {
+                    found = Some(pid);
+                    break;
+                }
+                more = Process32NextW(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+            found
+        }
+    };
+    let looking_until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let pid = loop {
+        if let Some(pid) = find() {
+            break Some(pid);
+        }
+        if std::time::Instant::now() > looking_until {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    let Some(pid) = pid else {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        return;
+    };
+    unsafe {
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(h) => {
+                // WAIT_TIMEOUT: still open after KEEP_AT_MOST; the query goes with this process either way
+                let _ = WaitForSingleObject(h, KEEP_AT_MOST.as_millis() as u32);
+                let _ = CloseHandle(h);
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_secs(60)),
+        }
     }
 }
 
@@ -178,6 +333,45 @@ mod tests {
         assert!(walks_its_neighbours("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
         assert!(!walks_its_neighbours("57469Pictureflect.PictureflectPhotoViewer_xxxx!App"), "another app opens through the shell");
         assert!(!walks_its_neighbours(""));
+    }
+
+    #[test]
+    fn only_movies_and_tv_keeps_the_helper_alive() {
+        assert!(keeps_its_query("Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo"));
+        assert!(keeps_its_query("microsoft.zunevideo_8wekyb3d8bbwe!Microsoft.ZuneVideo"), "the id's case does not matter");
+        assert!(!keeps_its_query("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "Media Player is left as it was");
+        assert!(!keeps_its_query("Microsoft.Windows.Photos_8wekyb3d8bbwe!App"), "Photos needs the helper gone to list the folder");
+        assert!(!keeps_its_query("Microsoft.PhotosLegacy_8wekyb3d8bbwe!App"));
+        assert!(!keeps_its_query("57469Pictureflect.PictureflectPhotoViewer_xxxx!App"));
+        assert!(!keeps_its_query(""));
+        // every app that keeps the helper is one that is told about the folder
+        assert!(walks_its_neighbours("Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo"));
+    }
+
+    /// Whatever column the list is sorted by, the app is given a query it can read every file of the folder from. Opens nothing.
+    #[test]
+    fn every_sort_column_gives_a_query_with_the_whole_folder() {
+        use rf_core::sort::SortKey;
+        let dir = std::env::temp_dir().join(format!("rf-neighbours-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.mp4", "b.mp4", "c.mp4"] {
+            std::fs::write(dir.join(n), n).unwrap();
+        }
+        let at = dir.clone();
+        let counts = std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            [SortKey::Name, SortKey::Modified, SortKey::Created, SortKey::Size, SortKey::Type].map(|key| {
+                let property = sort_property(key);
+                let count = folder_query(&at, property, true).and_then(|q| Ok(q.GetFilesAsync(0, 10)?.join()?.Size()?));
+                (property, count.map_err(|e| format!("{e:#}")))
+            })
+        })
+        .join()
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        for (property, count) in counts {
+            assert_eq!(count, Ok(3), "{property}");
+        }
     }
 
     /// Opens a picture in its default app with its folder from this process, which ends right after (as the helper does)

@@ -99,6 +99,7 @@ pub mod icon_shadow;
 pub mod iconload;
 pub mod iconpick;
 pub mod icons;
+pub mod iconwatch;
 pub mod identity;
 pub mod island;
 pub mod lang_hint;

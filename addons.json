@@ -60,46 +60,46 @@
     {
       "id": "hypersnip",
       "name": "hypersnip",
-      "version": "0.1.9",
+      "version": "0.2.0",
       "license": "MIT",
       "by": "rustyfiles",
       "experimental": true,
       "source": "https://github.com/gelenmedya/hypersnip",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.1.9/hypersnip-0.1.9-x64.zip",
-          "sha256": "4b3018876b2b62a1a18d0612c995bca2d67757251afbcbb1bfab914cc5e6a917",
-          "size": 13132281
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.0/hypersnip-0.2.0-x64.zip",
+          "sha256": "35664e0aeb1aa0f7561a25b2a27742b523a5d4a1e3bc9a14166f51b5b7a67054",
+          "size": 13231406
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.1.9/hypersnip-0.1.9-arm64.zip",
-          "sha256": "42b64df5143b8a2304f872b36318a1d5e3b911a7ece2a88eaed0044b589dbc53",
-          "size": 12446481
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.0/hypersnip-0.2.0-arm64.zip",
+          "sha256": "7e06a0e6081bedf5a6d1c96a03ada0c19bfc94914205c4f3e6c3c96f93113e71",
+          "size": 12533041
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hypersnip/main/assets/hypersnip-256.png",
-      "summary": "Screen snips you can mark up before you copy them: arrows, shapes, text, numbers, blur and pixelate, spotlight, crop",
-      "description": "A region, the window under the pointer or the whole screen, over every monitor. Before it is copied or saved, the snip stays editable: arrows, lines, rectangles, ellipses, text, pencil, marker, numbered markers, censoring (pixelate, blur or solid), spotlight, crop and a colour picker, with undo. The picture is drawn at the screen's real pixels and saved as PNG, JPEG or WebP. It grows from rustyfiles' built-in snip; pinning, history and text recognition come next.",
+      "summary": "Screen snips you can mark up before you copy them: arrows, shapes, text, numbers, blur and pixelate, spotlight, crop; short GIFs",
+      "description": "A region, the window under the pointer or the whole screen, over every monitor. Before it is copied or saved, the snip stays editable: arrows, lines, rectangles, ellipses, text, pencil, marker, numbered markers, censoring (pixelate, blur or solid), spotlight, crop and a colour picker, with undo. The picture is drawn at the screen's real pixels and saved as PNG, JPEG or WebP. The toolbar's GIF button records the chosen region as a short GIF (3 to 30 seconds), saved and copied as a file. It grows from rustyfiles' built-in snip; pinning, history and text recognition come next.",
       "usage": "Its settings (the Settings button, or Open in older rustyfiles versions) hold: where snips are saved, the format, a snip after a few seconds, a hotkey of its own, a switch that copies an area as soon as it is drawn, and what follows a snip: its notice, a Windows notification (a click on it opens the snip again) or nothing. After choosing an area, pick a tool on the bar beside it, then Copy or Save."
     },
     {
       "id": "inalterm",
       "name": "inalterm",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/inalterm",
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.8/inalterm-0.1.8-x64.zip",
-          "sha256": "41d9a829aaa46cf444e4943ba7f54358f1712e6b7ff391d89c7bb9fe5208a655",
-          "size": 16986362
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.9/inalterm-0.1.9-x64.zip",
+          "sha256": "a3321670c1324a85ef021adb01941852b54cdb62d5305d98ff636eaf1a0f08bf",
+          "size": 17182971
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.8/inalterm-0.1.8-arm64.zip",
-          "sha256": "71dc77263cfd9a9d071954ecfeda2912c9b9b9317a2c41b7d223c1183abb95dd",
-          "size": 16067783
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.9/inalterm-0.1.9-arm64.zip",
+          "sha256": "bf47fb234207d346632985381e52004d77c3e1e80e9a98987594d2b77814e84d",
+          "size": 16312542
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/inalterm/main/crates/inalterm/assets/icon.svg"
@@ -149,7 +149,7 @@
     {
       "id": "rustyisland",
       "name": "rustyisland",
-      "version": "0.3.5",
+      "version": "0.7.2",
       "license": "MIT",
       "by": "community",
       "author": "CHEYCKIT",
@@ -158,9 +158,9 @@
       "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
       "files": {
         "x64": {
-          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.3.5/rustyisland-0.3.5-x64.zip",
-          "sha256": "0a2c1957375ba0fbff2450fbe3477e7905b04beaba7de7f874579c9d3e2a650d",
-          "size": 6619917
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.7.2/rustyisland-0.7.2-x64.zip",
+          "sha256": "aa308616dabb0766a04247b9af50286fcd1b17345a2276b02bbe93f58d58bc1c",
+          "size": 6927526
         }
       },
       "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",
@@ -193,6 +193,32 @@
         "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/options.png",
         "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/send.png"
       ]
+    },
+    {
+      "id": "notchi",
+      "name": "Notchi",
+      "version": "0.2.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "NiAlCa",
+      "source": "https://github.com/NiAlCa/notchi",
+      "files": {
+        "x64": {
+          "url": "https://github.com/NiAlCa/notchi/releases/download/v0.2.0/notchi-0.2.0-x64.zip",
+          "sha256": "904871797ab684ac9434ea643482beb13f555e69b8d692602d720330be5e6f9d",
+          "size": 1031100
+        },
+        "arm64": {
+          "url": "https://github.com/NiAlCa/notchi/releases/download/v0.2.0/notchi-0.2.0-arm64.zip",
+          "sha256": "228ffef40b85a4443f160898d1b6ce96c2d2fc12d1a6de84374c953436f1cbc2",
+          "size": 968111
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/NiAlCa/notchi/releases/download/v0.2.0/notchi-256.png",
+      "summary": "A living notch at the top of the screen: music and video with lyrics, clipboard history, Pomodoro, to-dos, a shelf for files and system HUDs",
+      "description": "A notch at the top edge of the screen that opens when you hover it. Music shows the cover, controls, volume and synced lyrics, looked up on LRCLIB only when you open them. A video, also one in the browser, shows its thumbnail, 10 seconds back and forward and a button that brings its window to the front. The clipboard history keeps the text you copy, with pins; copies that password managers mark as private are never recorded, and it stays in memory unless you choose to keep it. There is a Pomodoro timer, a water reminder, to-dos with a month planner, a shelf where you drop files to carry them, the battery of your wireless devices, and HUDs for volume, brightness, Caps Lock and keyboard language. It hides while a program is full screen. Frost and Liquid glass styles, or one that follows rustyfiles' own backdrop and accent. It draws nothing while nothing moves: 0 % CPU at rest. Nothing else leaves the PC. In English and Spanish, with the language and light or dark look of rustyfiles (or of Windows); both can be changed in its Settings.",
+      "usage": "Install it, then Open it. The first time it asks, on the notch, whether to start with Windows; nothing is set until you answer. Hover the top edge of the screen; the wheel or the dots change pages. Open again (or run notchi.exe --settings) for Settings; notchi.exe --quit closes it. Pressing Open after an update replaces the running version. It never updates itself: rustyfiles does. Settings and data are in %APPDATA%\\Notchi."
     }
   ]
 }

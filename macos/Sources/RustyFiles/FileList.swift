@@ -252,12 +252,12 @@ final class ListHeaderView: HoverView {
     var sortKey: ListColumn = .name { didSet { needsDisplay = true } }
     var ascending = true { didSet { needsDisplay = true } }
     var onSort: ((ListColumn) -> Void)?
-    /// A column was dragged to this width (its content width, without the list's own edge room).
-    var onResize: ((ListColumn, CGFloat) -> Void)?
+    /// Columns dragged to new content widths (without the list's own edge room).
+    var onResize: (([(ListColumn, CGFloat)]) -> Void)?
     /// A double click on a column's edge: it is automatic again.
     var onResetWidth: ((ListColumn) -> Void)?
 
-    private var resizing: (column: Int, startX: CGFloat, startWidth: CGFloat)?
+    private var resizing: (left: Int, right: Int, startX: CGFloat, leftStart: CGFloat, rightStart: CGFloat)?
 
     private var columns: [(ListColumn, NSRect)] {
         guard let table else { return [] }
@@ -325,24 +325,39 @@ final class ListHeaderView: HoverView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if let i = handle(at: pt), let table {
+        if let i = handle(at: pt), let table, i > 0, i < table.tableColumns.count {
             if event.clickCount == 2 {
-                onResetWidth?(columns[i].0)
+                // Double-clicking a divider resets the column to its left (or right when Name is on the left).
+                let target = i > 1 ? columns[i - 1].0 : columns[i].0
+                onResetWidth?(target)
                 return
             }
-            resizing = (i, event.locationInWindow.x, table.tableColumns[i].width)
+            resizing = (i - 1, i, event.locationInWindow.x, table.tableColumns[i - 1].width, table.tableColumns[i].width)
             return
         }
         if let (col, _) = columns.first(where: { $0.1.contains(pt) }) { onSort?(col) }
     }
 
-    /// Dragging a column's left edge to the left widens it; the name column gives the room.
+    /// Dragging a divider resizes the two adjacent columns together so the divider tracks
+    /// the pointer directly instead of shifting Name and unrelated columns (issue 2491).
     override func mouseDragged(with event: NSEvent) {
         guard let resizing, let table else { return }
-        let col = columns[resizing.column].0
-        let isLast = resizing.column == table.tableColumns.count - 1
-        let w = max(resizing.startWidth - (event.locationInWindow.x - resizing.startX), table.tableColumns[resizing.column].minWidth)
-        onResize?(col, w - (isLast ? geometry.trail : 0))
+        let dx = event.locationInWindow.x - resizing.startX
+        let isRightLast = resizing.right == table.tableColumns.count - 1
+        let leftMin = table.tableColumns[resizing.left].minWidth
+        let rightMin = table.tableColumns[resizing.right].minWidth + (isRightLast ? geometry.trail : 0)
+        let clampedDx = min(max(dx, leftMin - resizing.leftStart), resizing.rightStart - rightMin)
+        let newLeft = resizing.leftStart + clampedDx
+        let newRight = resizing.rightStart - clampedDx
+        let rightContent = newRight - (isRightLast ? geometry.trail : 0)
+        let leftCol = columns[resizing.left].0
+        let rightCol = columns[resizing.right].0
+        // Name takes the remaining width automatically, so only persist non-Name columns.
+        if leftCol == .name {
+            onResize?([(rightCol, rightContent)])
+        } else {
+            onResize?([(leftCol, newLeft), (rightCol, rightContent)])
+        }
         needsDisplay = true
         window?.invalidateCursorRects(for: self)
     }
@@ -427,6 +442,8 @@ final class NameCellView: NSTableCellView {
     private(set) var boxRect = NSRect.zero
     /// Room above for a group header.
     var topInset: CGFloat = 0 { didSet { needsLayout = true } }
+    /// The file this cell shows now: a thumbnail that arrives late is for it or it is dropped.
+    var thumbPath = ""
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -661,6 +678,11 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
             selectRowIndexes(IndexSet(integer: r), byExtendingSelection: false)
             return
         }
+        // Ctrl+double-click on a folder: a new tab, as a middle click does (issue 3256);
+        // a file falls through to the normal double-click open.
+        if r >= 0, event.clickCount >= 2, event.modifierFlags.contains(.control), list?.middleClicked(row: r) == true {
+            return
+        }
         if r < 0, event.clickCount == 2, !event.modifierFlags.contains(.control) {
             list?.emptySpaceDoubleClicked()
             return
@@ -704,6 +726,9 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
     override func rightMouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         let r = row(at: p)
+        // A Ctrl+double-click may arrive as a right click instead of a left one: on a folder
+        // it is the new-tab gesture, not the menu (issue 3256).
+        if event.clickCount >= 2, event.modifierFlags.contains(.control), r >= 0, list?.middleClicked(row: r) == true { return }
         guard r >= 0, !isBesideName(p, row: r), let list, list.archiveIsNil else { return super.rightMouseDown(with: event) }
         if !selectedRowIndexes.contains(r) { selectRowIndexes([r], byExtendingSelection: false) }
         if RightDrag.track(event, in: self, urls: { list.selectedURLs }) { return }

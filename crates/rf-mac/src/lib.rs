@@ -378,7 +378,8 @@ pub fn set_format_words(language: String, now: String, minute: String, hour: Str
     if WORDS.set([now, minute, hour, day]).is_err() {
         return;
     }
-    rf_core::format::set_relative_words(|kind| {
+    // (one template for each unit is all the app hands over, so the number changes nothing here)
+    rf_core::format::set_relative_words(|kind, _n| {
         let w = WORDS.get().expect("set above");
         match kind {
             Relative::Now => &w[0],

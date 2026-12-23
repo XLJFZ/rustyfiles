@@ -98,7 +98,7 @@
   <img alt="rustyfiles mostrando una carpeta Proyectos en vista de detalles, con pestañas, una barra de ruta y carpetas fijadas en la barra lateral; la ventana es de cristal sobre el fondo de pantalla del escritorio" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, con el fondo experimental HyperGlass (Configuración › Apariencia). El predeterminado es Mica, como en el Explorador.</sub>
+<sub>Windows, con el fondo HyperGlass, solo GPU (Configuración › Apariencia). El predeterminado es Mica, como en el Explorador.</sub>
 
 ## Velocidad
 
@@ -349,7 +349,7 @@ que se descarga solo cuando haces clic en Instalar, se comprueba primero con su 
 
 Configuración › Complementos tiene dos más, que se instalan igual y hacemos nosotros (MIT): **HyperTask**, un administrador de tareas cuya ventana nunca se cuelga ([código fuente](https://github.com/gelenmedya/hypertask)), que el Dock puede abrir en lugar del Administrador de tareas de Windows, e **inalterm**, un terminal con GPU para Windows (experimental, [código fuente](https://github.com/gelenmedya/inalterm)). La página es una tienda: una lista cuyas filas se abren para ver los detalles, cada complemento marcado como rustyfiles o Comunidad, con una parte de Temas que instala un tema de colores y lo aplica.
 
-## Experimental en Windows: HyperGlass, el Dock y el escritorio
+## En Windows: HyperGlass (solo GPU), y el Dock y el escritorio experimentales
 
 Desactivado por defecto y en fase temprana: construido y probado en un equipo con dos monitores. Espera asperezas y, por favor,
 cuéntanos lo que encuentres. En tres de las cuatro formas de ejecutar rustyfiles (Configuración › General › Cómo se ejecuta rustyfiles) el Explorador sigue ejecutándose por debajo y no se elimina ni se reemplaza nada de Windows en el disco. La cuarta, rustyfiles como shell de Windows, no inicia el Explorador al iniciar sesión; un pequeño guardián devuelve el Explorador si algo sale mal, y al desinstalar todo vuelve a su sitio.

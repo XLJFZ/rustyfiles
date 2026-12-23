@@ -671,8 +671,7 @@ fn open_window(cx: &mut App) {
         return;
     }
     let opened = cx.open_window(opts, move |window, cx| {
-        let hwnd = crate::look::window::hwnd_of(window);
-        rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
+        crate::theme::style_popup(window, cx, Palette::for_window(window).dark, false);
         cx.new(|cx| QuestionView::new(glass, window, cx))
     });
     cx.spawn(async move |cx| {

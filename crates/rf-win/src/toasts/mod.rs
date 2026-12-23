@@ -117,6 +117,12 @@ pub fn dot_visible(access: Access, count: usize) -> bool {
     access.may_read() && count > 0
 }
 
+/// How many of the listed notifications the panel can show. An item Windows will not hand over or will not give a number for is
+/// left out of the panel so the bell leaves it out of its count too and the two cannot disagree (issue 4843).
+pub fn readable_count(ids: impl Iterator<Item = Option<u32>>) -> usize {
+    ids.filter(|id| id.is_some()).count()
+}
+
 // ------------------------------------------------------------------ a made-up list, for trying the panel
 
 /// `RUSTYFILES_TOASTS_FAKE` makes the reader answer with a MADE-UP state instead of asking Windows, so the panel can be tried (and its
@@ -697,6 +703,13 @@ mod tests {
         }
         assert!(dot_visible(Access::Granted, 1));
         assert!(!dot_visible(Access::Granted, 0));
+    }
+
+    #[test]
+    fn the_bell_counts_only_what_the_panel_can_show() {
+        assert_eq!(readable_count([Some(1), None, Some(2)].into_iter()), 2);
+        assert_eq!(readable_count([None, None].into_iter()), 0);
+        assert_eq!(readable_count(std::iter::empty::<Option<u32>>()), 0);
     }
 
     /// The call that makes Windows show a consent prompt must not be in this module's code (it may be named in a comment, which is

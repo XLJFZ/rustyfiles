@@ -1,4 +1,4 @@
-//! The app's side of the experimental Glass backdrop (the engine is `rf_win::glass`): the switch that forces it for one run, the reason it
+//! The app's side of the Glass backdrop, HyperGlass (the engine is `rf_win::glass`): the switch that forces it for one run, the reason it
 //! was given up (for the settings page) and the one rule the app's own popups follow.
 
 use std::collections::BTreeMap;
@@ -27,6 +27,21 @@ pub fn failure() -> Option<String> {
 
 pub fn set_failure(why: Option<String>) {
     *FAILURE.lock().unwrap_or_else(|p| p.into_inner()) = why;
+}
+
+/// Whether the engine's reason means this PC has no graphics card the glass can use (no Direct3D 11 device at feature level 11_0):
+/// then no window will ever get glass in this run, and trying again only costs time.
+pub fn no_device(why: &str) -> bool {
+    why.contains("cannot create the D3D11 device")
+}
+
+/// The engine gave up on a surface: when it is because there is no usable device, HyperGlass is off for this run (the Glass backdrop
+/// shows as Acrylic, nothing asks the engine again; choosing HyperGlass again in Settings tries once more).
+pub fn note_failure(why: &str) {
+    if no_device(why) && crate::settings::glass_gpu() {
+        log::warn!("glass: no graphics device for HyperGlass on this PC; Acrylic is used in its place for this run: {why}");
+        crate::settings::set_glass_no_device(true);
+    }
 }
 
 /// The windows whose glass is on the screen right now (their scene is see-through). The palette asks for every window it paints, so a

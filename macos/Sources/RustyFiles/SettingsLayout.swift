@@ -23,6 +23,20 @@ extension AppSettings {
         set { store(newValue, "syncLayout") }
     }
 
+    /// The sort order chosen (the column and which way) is kept: for the folder it was chosen in
+    /// (`sortScope` "folder") or for every folder ("all"), and survives closing the app.
+    /// Off, a folder opens in the sort of Settings > Layout, as before. With "Same layout and sort
+    /// in every folder" off, each folder keeps its sort with its layout and this is not used.
+    static var rememberSort: Bool {
+        get { d.bool(forKey: "rememberSort") }
+        set { store(newValue, "rememberSort") }
+    }
+
+    static var sortScope: String {
+        get { d.string(forKey: "sortScope") == "all" ? "all" : "folder" }
+        set { store(newValue, "sortScope") }
+    }
+
     /// Folders that are mostly pictures and videos open as tiles.
     static var adaptiveLayout: Bool {
         get { d.bool(forKey: "adaptiveLayout") }
@@ -32,6 +46,12 @@ extension AppSettings {
             if newValue { AdaptiveManualViews.clear() }
             store(newValue, "adaptiveLayout")
         }
+    }
+
+    /// In Column view, start at the opened folder instead of showing parent columns (issue 1862).
+    static var columnViewStartAtFolder: Bool {
+        get { d.bool(forKey: "columnViewStartAtFolder") }
+        set { store(newValue, "columnViewStartAtFolder") }
     }
 
     enum GroupBy: String, CaseIterable {
@@ -135,6 +155,27 @@ enum AdaptiveManualViews {
     static func clear() { UserDefaults.standard.removeObject(forKey: key) }
 }
 
+/// What a folder remembers when Layout > Remember the sort order is on and set to each folder.
+@MainActor
+enum FolderSorts {
+    private static let key = "folderSorts"
+
+    static func get(_ url: URL) -> (sort: ListColumn, ascending: Bool)? {
+        guard let d = UserDefaults.standard.dictionary(forKey: key)?[url.standardizedFileURL.path] as? [String: String],
+            let sort = d["sort"].flatMap(ListColumn.init(rawValue:))
+        else { return nil }
+        return (sort, d["ascending"] != "false")
+    }
+
+    static func set(_ url: URL, sort: ListColumn, ascending: Bool) {
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        all[url.standardizedFileURL.path] = ["sort": sort.rawValue, "ascending": ascending ? "true" : "false"]
+        // kept to the last 2000 folders, as the layouts are
+        if all.count > 2000, let some = all.keys.first { all.removeValue(forKey: some) }
+        UserDefaults.standard.set(all, forKey: key)
+    }
+}
+
 extension SettingsContent {
     static func layoutRows() -> [SettingsRow] {
         var rows: [SettingsRow] = [
@@ -148,6 +189,15 @@ extension SettingsContent {
                 detail: String(localized: "Off: each folder remembers its own layout, sort and grouping."), icon: "folder-sync",
                 control: .toggle(get: { AppSettings.syncLayout }, set: { AppSettings.syncLayout = $0 })),
             .card(
+                title: String(localized: "Remember the sort order"),
+                detail: String(localized: "The column and the direction you sort by are kept, also after the app is closed. Not used when each folder keeps its whole layout (the switch above is off)."), icon: "arrow-down-up",
+                control: .toggle(get: { AppSettings.rememberSort }, set: { AppSettings.rememberSort = $0 })),
+            .card(
+                title: String(localized: "Remember the sort for"), detail: nil, icon: "folder-sync",
+                control: .choice(
+                    options: [("folder", String(localized: "Each folder on its own")), ("all", String(localized: "All folders the same"))],
+                    get: { AppSettings.sortScope }, set: { AppSettings.sortScope = $0 })),
+            .card(
                 title: String(localized: "Default layout"),
                 detail: String(localized: "Adaptive: folders that are mostly pictures and videos open as tiles."), icon: "layout-grid",
                 control: .choice(
@@ -157,6 +207,11 @@ extension SettingsContent {
                         AppSettings.adaptiveLayout = $0 == "adaptive"
                         if $0 != "adaptive" { AppSettings.defaultView = ViewMode(rawValue: $0) ?? .details }
                     })),
+            .card(
+                title: String(localized: "Start Column view at opened folder"),
+                detail: String(localized: "Hide parent folder columns on the left in Column view."),
+                icon: "columns-3",
+                control: .toggle(get: { AppSettings.columnViewStartAtFolder }, set: { AppSettings.columnViewStartAtFolder = $0 })),
             .section(String(localized: "Sort and group")),
             .card(
                 title: String(localized: "Sort by"), detail: nil, icon: "arrow-up-down",

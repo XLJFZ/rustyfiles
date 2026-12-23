@@ -343,7 +343,8 @@ pub fn fold_case_into(s: &str, out: &mut String) {
 /// [`fold_case`] plus the plain-letter spellings a search box accepts: the Turkish letters count
 /// as their plain ones too (ş = s, ğ = g, ü = u, ö = o, ç = c, and the circumflexed â î û), as do
 /// the accented a/e forms, so "sarki" finds "Şarkı" and "cafe" finds "café" as people type on a
-/// keyboard without them. The folder filter keeps the stricter [`fold_case`] ("sek" does not find
+/// keyboard without them, and the Arabic letters and digits people type for one another ("احمد"
+/// finds "أحمد"). The folder filter keeps the stricter [`fold_case`] ("sek" does not find
 /// "Şeker" there); every search surface folds through here so a name found in one search is found
 /// in the others, Arabic vocalization and NFD names included.
 pub fn fold_search(s: &str) -> String {
@@ -375,6 +376,16 @@ fn plain_letter(c: char) -> char {
         'î' => 'i',
         'â' | 'á' | 'à' | 'ä' => 'a',
         'é' | 'è' | 'ê' | 'ë' => 'e',
+        // Arabic as people type it: the hamza or madda on a letter is mostly left out, and a final ة / ى is written ه / ي
+        'أ' | 'إ' | 'آ' => 'ا',
+        'ؤ' => 'و',
+        'ة' => 'ه',
+        // (U+06CC and U+06A9: the Persian keyboard's yeh and kaf, which look the same)
+        'ى' | 'ئ' | '\u{06CC}' => 'ي',
+        '\u{06A9}' => 'ك',
+        // Arabic and Persian digits: "2026" finds "٢٠٢٦"
+        '\u{0660}'..='\u{0669}' => char::from(b'0' + (c as u32 - 0x0660) as u8),
+        '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (c as u32 - 0x06F0) as u8),
         c => c,
     }
 }
@@ -452,6 +463,36 @@ mod fold_tests {
         for name in ["Report (copy).DOCX", "Şarkı.mp3", "IŞIK.txt", "ٱلْكِتَاب.pdf", "cafe\u{0301}.pdf", ""] {
             assert_eq!(fold_search_chars(name).into_iter().collect::<String>(), fold_search(name), "{name:?}");
         }
+    }
+
+    #[test]
+    fn search_finds_arabic_names_as_people_type_them() {
+        for (typed, name) in [
+            ("احمد", "أحمد.pdf"),
+            ("أحمد", "احمد.pdf"),
+            ("ايصال الايجار", "إيصال الإيجار.pdf"),
+            ("اخر", "آخر تقرير.docx"),
+            ("مومن", "مؤمن.pdf"),
+            ("سوال", "سؤال.docx"),
+            ("رييس", "رئيس القسم.pdf"),
+            // (the hamza as a mark of its own, as macOS stores it)
+            ("مومن", "مو\u{0654}من.pdf"),
+            ("فاتوره", "فاتورة.pdf"),
+            ("مستشفي", "مستشفى.pdf"),
+            // Arabic and Persian digits, typed either way
+            ("2026", "تقرير ٢٠٢٦.pdf"),
+            ("٢٠٢٦", "report 2026.pdf"),
+            ("1405", "گزارش ۱۴۰۵.pdf"),
+            // the Persian keyboard's kaf and yeh
+            ("كتابي", "\u{06A9}تاب\u{06CC}.pdf"),
+        ] {
+            assert!(fold_search(name).contains(&fold_search(typed)), "{typed} -> {name}");
+        }
+        assert!(!fold_search("سعد.txt").contains(&fold_search("سعيد")));
+        // the folder filter and the organizing rules, which move files, keep these letters apart
+        assert!(!contains_ignore_case("أحمد.pdf", "احمد"));
+        assert!(!contains_ignore_case("مؤمن.pdf", "مومن"));
+        assert!(!matches_patterns("فاتوره*", "فاتورة.pdf"));
     }
 
     #[test]

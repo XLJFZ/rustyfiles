@@ -226,7 +226,24 @@ pub const ICON_GROW: f32 = 8.0;
 /// The gap above the glass at a dock size (`dock` is the size factor, 1.0 the default): the growth of the icons scales with the dock,
 /// the 8 px beyond it do not (they are the pop-up's own distance from what it comes from).
 pub fn icon_gap(dock: f32) -> f32 {
-    ICON_GROW * super::size::sane(dock) + (ICON_GAP - ICON_GROW)
+    icon_gap_with(dock, f32::from_bits(MAGNIFY_PEAK.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// The peak size factor of the icon under the pointer (Settings › Dock: off / subtle / full), set by the app when the setting
+/// changes. The room left above the glass for a grown icon follows it: it was always sized for the full 1.55 times, so with
+/// "subtle" (1.25) or no growth a menu or preview stood visibly higher above the Dock than the icon could reach (the owner,
+/// 2026-12-23).
+static MAGNIFY_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(super::magnify::MAX_PEAK.to_bits());
+
+/// Tells the pop-up placement how far the dock's icons grow. Called with `Strength::peak()`.
+pub fn set_magnify_peak(peak: f32) {
+    MAGNIFY_PEAK.store(peak.clamp(1.0, super::magnify::MAX_PEAK).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `icon_gap` for a given peak growth. Pure.
+pub fn icon_gap_with(dock: f32, peak: f32) -> f32 {
+    let share = ((peak - 1.0) / (super::magnify::MAX_PEAK - 1.0)).clamp(0.0, 1.0);
+    ICON_GROW * share * super::size::sane(dock) + (ICON_GAP - ICON_GROW)
 }
 
 /// The rectangle (device px, screen coordinates) of a pop-up of `size` logical px that sits above the dock's glass (`glass_top`, its top
@@ -504,6 +521,17 @@ pub fn to_device(r: [f32; 4], scale: f32) -> Rect {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_room_above_the_dock_follows_how_far_its_icons_grow() {
+        let full = super::icon_gap_with(1.0, 1.55);
+        assert_eq!(full, super::ICON_GAP, "full growth keeps the room it always had");
+        let subtle = super::icon_gap_with(1.0, 1.25);
+        assert!(subtle > super::ICON_GAP - super::ICON_GROW && subtle < full, "{subtle}");
+        assert_eq!(super::icon_gap_with(1.0, 1.0), super::ICON_GAP - super::ICON_GROW, "no growth: only the pop-up's own distance");
+        assert_eq!(super::icon_gap_with(1.0, 3.0), full, "clamped");
+    }
+
     use super::*;
 
     type M = Machine<&'static str>;

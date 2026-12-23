@@ -159,6 +159,7 @@ pub fn fast_tree(root: &std::path::Path, cancel: &AtomicBool, progress: &rf_win:
                 dir: l.dir,
                 names: vec![Name { parent: l.parent as u64, name: l.name.to_string() }],
                 size: l.size,
+                alloc: l.alloc,
                 has_size: !l.dir,
                 attrs: if l.dir { 0x10 } else { 0x20 },
                 ..Default::default()

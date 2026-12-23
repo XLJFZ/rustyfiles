@@ -19,7 +19,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_win::dock::panel::{self as geo, CloseCause};
 
-use super::backdrop::IslandGlass;
 use super::panel_parts::Look;
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
@@ -89,7 +88,6 @@ pub fn row_title(letter: char, label: &str) -> String {
 }
 
 pub struct EjectView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -102,7 +100,7 @@ pub struct EjectView {
 }
 
 impl EjectView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         if !cx.has_global::<Removables>() {
             cx.set_global(Removables::default());
         }
@@ -114,7 +112,6 @@ impl EjectView {
             }
         });
         EjectView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
@@ -254,7 +251,7 @@ impl Render for EjectView {
         if !self.shown {
             return div().size_full().into_any_element();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let look = Look::of(pal);
         let grown = super::grow_host::view_frame(super::panel::EJECT, cx);
         let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));

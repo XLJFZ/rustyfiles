@@ -769,7 +769,7 @@ fn raise_off_thread(hwnd: isize) {
 
 /// The selected entries of the current folder, with whether each is a folder.
 fn selection(ws: &Workspace, cx: &App) -> Vec<(PathBuf, bool)> {
-    ws.active_view().read(cx).selection_with_kind()
+    ws.active_view().read(cx).picker_selection_with_kind(cx)
 }
 
 fn names_text(paths: &[PathBuf]) -> String {

@@ -60,13 +60,11 @@ pub(super) fn create(cx: &mut App) -> bool {
     }
     let Some((scale, _)) = host::monitor_work(cx) else { return false };
     let Some(near) = host::visible_glass_rect(Kind::Right, cx) else { return false };
-    // (the tone of this panel is the right island's, as the calendar's and the bell's)
     let Some(island) = panel(cx).and_then(|p| p.right_island.clone()) else { return false };
     let display = cx.primary_display().map(|d| d.id());
-    let isl = island.clone();
     // (the window starts at the size the panel has now: its icons' grid, or the empty panel's text; it is fitted again as they change)
     let size = crate::dock::tray_strip::overflow_size(cx);
-    let Some(handle) = open_hidden(size, display, near, scale, move |window, cx| OverflowView::new(isl, window, cx), cx) else { return false };
+    let Some(handle) = open_hidden(size, display, near, scale, OverflowView::new, cx) else { return false };
     let Ok(view) = handle.entity(cx) else { return false };
     let hwnd = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0);
     if hwnd == 0 {

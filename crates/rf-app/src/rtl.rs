@@ -96,12 +96,48 @@ pub fn handle_key_down<T: 'static, M: InputModeKind>(
     if modifiers.control || modifiers.alt || modifiers.platform {
         return;
     }
-
     let key = match ev.keystroke.key.as_str() {
         "left" => VisualDirection::Left,
         "right" => VisualDirection::Right,
         _ => return,
     };
+    handle_move(state, key, modifiers.shift, cx);
+}
+
+/// Bound arrow actions are dispatched before raw key listeners.
+pub fn handle_action<M: InputModeKind>(
+    state: &Entity<InputBaseState<M>>,
+    action: &dyn gpui_kit::Action,
+    window: &Window,
+    cx: &mut App,
+) {
+    use gpui_kit::base::actions::{SelectLeft, SelectRight};
+    use gpui_kit::base::input::{MoveLeft, MoveRight};
+
+    let modifiers = window.modifiers();
+    if modifiers.control || modifiers.alt || modifiers.platform {
+        return;
+    }
+    if action.as_any().is::<MoveLeft>() {
+        handle_move(state, VisualDirection::Left, false, cx);
+    }
+    if action.as_any().is::<MoveRight>() {
+        handle_move(state, VisualDirection::Right, false, cx);
+    }
+    if action.as_any().is::<SelectLeft>() {
+        handle_move(state, VisualDirection::Left, true, cx);
+    }
+    if action.as_any().is::<SelectRight>() {
+        handle_move(state, VisualDirection::Right, true, cx);
+    }
+}
+
+fn handle_move<M: InputModeKind>(
+    state: &Entity<InputBaseState<M>>,
+    key: VisualDirection,
+    extend: bool,
+    cx: &mut App,
+) {
     let text = state.read(cx).value();
     let Some((range, reversed)) = move_selection(
         &text,
@@ -109,11 +145,10 @@ pub fn handle_key_down<T: 'static, M: InputModeKind>(
         state.read(cx).cursor(),
         state.read(cx).is_selection_reversed(),
         key,
-        modifiers.shift,
+        extend,
     ) else {
         return;
     };
-
     state.update(cx, |input, cx| {
         input.set_selected_range_with_direction(range, reversed, cx)
     });
@@ -556,5 +591,15 @@ mod tests {
             move_selection(text, 0..2, 2, false, VisualDirection::Left, false).unwrap();
         assert_eq!(collapsed, 2..2);
         assert!(!reversed);
+    }
+    #[test]
+    fn rename_selection_collapses_to_visual_edges() {
+        let (text, start) = edit_text("اختبار.txt");
+        let end = start + "اختبار".len();
+        let range = start..end;
+        let (left, _) = move_selection(&text, range.clone(), end, false, VisualDirection::Left, false).unwrap();
+        assert_eq!(left, end..end);
+        let (right, _) = move_selection(&text, range, end, false, VisualDirection::Right, false).unwrap();
+        assert_eq!(right, start..start);
     }
 }

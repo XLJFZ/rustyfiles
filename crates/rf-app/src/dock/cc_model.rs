@@ -1022,6 +1022,78 @@ pub enum BatteryTone {
     Critical,
 }
 
+/// The battery button with `dock_battery_block` on, drawn as Samsung's One UI 7 draws its status bar battery: a rounded block whose
+/// background fills from the left as far as the level, with the number in it and before the number a small picture of the state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatteryBlock {
+    /// How far the background is filled, 0..=1.
+    pub fill: f32,
+    /// The number in it ("85"), without the percent sign as on the phone; empty when Windows does not know the level.
+    pub number: String,
+    /// A bolt while it charges, an exclamation mark (`L::TriangleAlert`, drawn as a bare "!") when it is all but empty, a leaf with
+    /// battery saver.
+    pub glyph: Option<L>,
+    /// The fill's colour: the text's, green while it charges, orange and red as it runs low.
+    pub tone: BatteryTone,
+}
+
+pub fn battery_block(s: &BatterySnapshot) -> BatteryBlock {
+    let tone = battery_tone(s);
+    BatteryBlock {
+        fill: s.percent.map_or(0.0, |p| f32::from(p.min(100)) / 100.0),
+        number: s.percent.map(|p| p.to_string()).unwrap_or_default(),
+        // (the block shows no symbol, so the bolt is its picture too; and with the red fill only a sliver wide, the "!" is what
+        // says the battery is all but empty, as the plain symbol's warning battery does. It wins over battery saver's leaf, which
+        // Windows turns on by itself at 20 % and so would always be there by then.)
+        glyph: if s.charging {
+            Some(L::Zap)
+        } else if tone == BatteryTone::Critical {
+            Some(L::TriangleAlert)
+        } else {
+            s.saver.then_some(L::Leaf)
+        },
+        tone,
+    }
+}
+
+/// The outline of the battery block's fill: the block's rounded rectangle (`w` by `h`, corners `r`) cut off at `fill_w` from its
+/// left. A plain bar rounded on its left only follows the block's corners while it is at least a corner wide; at a few percent it
+/// is narrower than the corner, and its square ends stuck out over the block's rounded edge. Points clockwise from the top left
+/// corner's curve, in the block's own coordinates; empty when nothing is filled.
+pub fn battery_fill_outline(w: f32, h: f32, r: f32, fill_w: f32) -> Vec<(f32, f32)> {
+    if fill_w <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return Vec::new();
+    }
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    // the rounded rectangle, each corner a quarter circle of a few straight pieces (at 5 px no one sees the facets)
+    const STEPS: usize = 6;
+    let corners = [(w - r, r, -90.0f32), (w - r, h - r, 0.0), (r, h - r, 90.0), (r, r, 180.0)];
+    let mut shape = Vec::with_capacity(4 * (STEPS + 1));
+    for (cx, cy, start) in corners {
+        for i in 0..=STEPS {
+            let a = (start + 90.0 * i as f32 / STEPS as f32).to_radians();
+            shape.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    if fill_w >= w {
+        return shape;
+    }
+    // keep what lies left of `fill_w` (the shape is convex, so one cut along a single line is the whole clip)
+    let mut out = Vec::with_capacity(shape.len() + 2);
+    for i in 0..shape.len() {
+        let (a, b) = (shape[i], shape[(i + 1) % shape.len()]);
+        let (a_in, b_in) = (a.0 <= fill_w, b.0 <= fill_w);
+        if a_in {
+            out.push(a);
+        }
+        if a_in != b_in {
+            let t = (fill_w - a.0) / (b.0 - a.0);
+            out.push((fill_w, a.1 + t * (b.1 - a.1)));
+        }
+    }
+    out
+}
+
 /// The battery's tone, from its last reading. 25 % and 15 % are where the orange and the red start.
 pub fn battery_tone(s: &BatterySnapshot) -> BatteryTone {
     if s.charging {
@@ -1718,6 +1790,48 @@ mod tests {
     }
 
     #[test]
+    fn the_battery_blocks_fill_stays_inside_its_rounded_corners() {
+        let (w, h, r) = (32.0f32, 16.0f32, 5.0f32);
+        // whether the rounded block covers a point
+        let inside = |x: f32, y: f32| {
+            let (cx, cy) = (x.clamp(r, w - r), y.clamp(r, h - r));
+            (x - cx).powi(2) + (y - cy).powi(2) <= r * r + 0.01
+        };
+        for fill_w in [0.5, 2.9, 3.5, 5.0, 12.0, 31.0, 32.0] {
+            let pts = battery_fill_outline(w, h, r, fill_w);
+            assert!(pts.len() >= 3, "{fill_w}: a shape");
+            for &(x, y) in &pts {
+                assert!(inside(x, y), "{fill_w}: ({x}, {y}) is outside the block");
+                assert!(x <= fill_w + 0.001, "{fill_w}: ({x}, {y}) is past the level");
+            }
+        }
+        // 9 %: a sliver, starting lower than the block's top where the corner curves away
+        let sliver = battery_fill_outline(w, h, r, 32.0 * 0.09);
+        let top = sliver.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        assert!(top > 0.5, "the sliver starts below the block's top ({top})");
+        assert!(battery_fill_outline(w, h, r, 0.0).is_empty());
+    }
+
+    #[test]
+    fn the_battery_block_fills_to_the_level_and_says_the_state_before_the_number() {
+        let full = battery_block(&bat(Some(80), false, true, false));
+        assert_eq!(full, BatteryBlock { fill: 0.8, number: "80".into(), glyph: None, tone: BatteryTone::Plain });
+        let charging = battery_block(&bat(Some(45), true, true, false));
+        assert_eq!((charging.glyph, charging.tone), (Some(L::Zap), BatteryTone::Charging));
+        let low = battery_block(&bat(Some(12), false, false, false));
+        assert_eq!((low.glyph, low.tone, low.number.as_str()), (Some(L::TriangleAlert), BatteryTone::Critical, "12"));
+        assert_eq!(battery_block(&bat(Some(30), false, false, true)).glyph, Some(L::Leaf));
+        // all but empty with battery saver on (Windows turns it on by itself): the "!" and not the leaf
+        assert_eq!(battery_block(&bat(Some(9), false, false, true)).glyph, Some(L::TriangleAlert));
+        // low but not yet red keeps the leaf
+        assert_eq!(battery_block(&bat(Some(20), false, false, true)).glyph, Some(L::Leaf));
+        // charging at a low level is the bolt
+        assert_eq!(battery_block(&bat(Some(11), true, true, false)).glyph, Some(L::Zap));
+        let unknown = battery_block(&bat(None, false, true, false));
+        assert_eq!((unknown.fill, unknown.number.as_str()), (0.0, ""));
+    }
+
+    #[test]
     fn the_battery_tile_says_the_percent_and_what_it_is_doing_in_the_languages_own_order() {
         assert_eq!(battery_text(&bat(Some(63), false, false, false), TR), TileText { title: "Pil".into(), subtitle: "%63".into(), active: false });
         assert_eq!(battery_text(&bat(Some(63), false, false, false), EN), TileText { title: "Battery".into(), subtitle: "63%".into(), active: false });
@@ -1737,7 +1851,7 @@ mod tests {
         assert_eq!(sound_device_text(&s, TR), "Hoparlör");
         assert_eq!(sound_device_text(&AudioSnapshot { available: true, ..Default::default() }, TR), "Ses aygıtı");
         assert_eq!(sound_device_text(&AudioSnapshot { available: true, ..Default::default() }, EN), "Sound device");
-        let m = MediaSession { app: "Spotify".into(), title: "Şarkı".into(), artist: "Sanatçı".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, artwork: None };
+        let m = MediaSession { app: "Spotify".into(), title: "Şarkı".into(), artist: "Sanatçı".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, can_seek: true, artwork: None };
         assert_eq!(media_lines(&m, TR), ("Spotify".into(), "Şarkı".into(), "Sanatçı".into()));
         let untitled = MediaSession { title: " ".into(), artist: "x".into(), ..m.clone() };
         assert_eq!(media_lines(&untitled, TR), ("Spotify".into(), "Spotify".into(), String::new()));
@@ -1861,7 +1975,7 @@ mod tests {
             let _ = signal_word(bars, EN);
         }
         let _ = sound_device_text(&AudioSnapshot::default(), EN);
-        let _ = media_lines(&MediaSession { app: String::new(), title: String::new(), artist: String::new(), playing: false, can_previous: false, can_next: false, can_toggle: false, artwork: None }, EN);
+        let _ = media_lines(&MediaSession { app: String::new(), title: String::new(), artist: String::new(), playing: false, can_previous: false, can_next: false, can_toggle: false, can_seek: false, artwork: None }, EN);
     }
 }
 

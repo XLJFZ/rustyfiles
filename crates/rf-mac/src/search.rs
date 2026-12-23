@@ -30,8 +30,10 @@ pub struct SearchJob {
 impl SearchJob {
     /// Starts looking under `root` for names matching `query`. Hidden items (a leading dot)
     /// only with `include_hidden`; other disks mounted inside the folder are not walked.
+    /// `extra_roots` are other disks (an external one under /Volumes) walked as well, each on its
+    /// own: Settings > Files > Search external disks too, for a search from the Home folder.
     #[uniffi::constructor]
-    pub fn start(root: String, query: String, include_hidden: bool) -> Arc<Self> {
+    pub fn start(root: String, query: String, include_hidden: bool, extra_roots: Vec<String>) -> Arc<Self> {
         let job = Arc::new(SearchJob {
             hits: Arc::new(Mutex::new(Vec::new())),
             done: Arc::new(AtomicBool::new(false)),
@@ -43,10 +45,13 @@ impl SearchJob {
         std::thread::Builder::new()
             .name("rf-search".into())
             .spawn(move || {
-                let root = Path::new(&root);
-                let dev = std::fs::metadata(root).map(|m| m.dev()).unwrap_or(0);
-                let w = Walk { q, include_hidden, dev, hits, cancelled, folders };
-                w.walk(root);
+                let q = Arc::new(q);
+                for root in std::iter::once(root).chain(extra_roots) {
+                    let root = Path::new(&root);
+                    let dev = std::fs::metadata(root).map(|m| m.dev()).unwrap_or(0);
+                    let w = Walk { q: q.clone(), include_hidden, dev, hits: hits.clone(), cancelled: cancelled.clone(), folders: folders.clone() };
+                    w.walk(root);
+                }
                 done.store(true, Ordering::Release);
             })
             .ok();
@@ -80,7 +85,7 @@ impl Drop for SearchJob {
 }
 
 struct Walk {
-    q: Query,
+    q: Arc<Query>,
     include_hidden: bool,
     dev: u64,
     hits: Arc<Mutex<Vec<String>>>,
@@ -146,7 +151,7 @@ mod tests {
             std::fs::write(d.join(p), b"x").unwrap();
         }
         let run = |q: &str, hidden: bool| {
-            let job = SearchJob::start(d.display().to_string(), q.into(), hidden);
+            let job = SearchJob::start(d.display().to_string(), q.into(), hidden, Vec::new());
             while !job.is_done() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
