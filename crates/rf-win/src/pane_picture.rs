@@ -249,9 +249,17 @@ fn linear_fit(factory: &IWICImagingFactory, source: &IWICBitmapSource, (tw, th):
                 data.extend_from_slice(&to_bgra(pixel, p3));
             }
         }
-        if orientation == 1 {
-            return Some(Bgra { width: tw, height: th, data });
-        }
+        orient_fitted(factory, Bgra { width: tw, height: th, data }, orientation)
+    }
+}
+
+// Rotate the finished pixels so an EXIF tag cannot change the colour transform or filter (#2171).
+fn orient_fitted(factory: &IWICImagingFactory, image: Bgra, orientation: u16) -> Option<Bgra> {
+    if orientation == 1 {
+        return Some(image);
+    }
+    let Bgra { width: tw, height: th, data } = image;
+    unsafe {
         let bitmap = factory.CreateBitmapFromMemory(tw, th, &GUID_WICPixelFormat32bppBGRA, tw * 4, &data).ok()?;
         let rotate = factory.CreateBitmapFlipRotator().ok()?;
         rotate.Initialize(&bitmap, upright(orientation)).ok()?;
@@ -378,8 +386,8 @@ fn photo_preview(factory: &IWICImagingFactory, profile: &IWICColorContext, sourc
         let mut src = source.clone();
         let fine = w.max(h) <= 16384 && u64::from(w) * u64::from(h) <= 52_000_000
             && source.GetPixelFormat().ok()? == GUID_WICPixelFormat24bppBGR;
-        if fine && orientation == 1 && let Some(image) = rec2020_fit(profile, source, (w, h), (tw, th)) {
-            return Some(image);
+        if fine && let Some(image) = rec2020_fit(profile, source, (w, h), (tw, th)) {
+            return orient_fitted(factory, image, orientation);
         }
         if w.max(h) > 4096 {
             // Ask for full JPEG scanlines before the codec can subsample fine detail (#2171).
@@ -625,6 +633,23 @@ mod tests {
                 assert!(tap.start + tap.weights.len() <= src as usize);
                 assert!((tap.weights.iter().sum::<f32>() - 1.0).abs() < 0.00001);
             }
+        }
+    }
+
+    #[test]
+    fn fitted_colours_survive_all_eight_orientations() {
+        ensure_com();
+        let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let orders = [
+            [0, 1, 2, 3, 4, 5], [2, 1, 0, 5, 4, 3], [5, 4, 3, 2, 1, 0], [3, 4, 5, 0, 1, 2],
+            [0, 3, 1, 4, 2, 5], [3, 0, 4, 1, 5, 2], [5, 2, 4, 1, 3, 0], [2, 5, 1, 4, 0, 3],
+        ];
+        let pixel = |i: u8| [i, 80 + i, 200 - i, 255];
+        for (index, order) in orders.into_iter().enumerate() {
+            let image = Bgra { width: 3, height: 2, data: (0..6).flat_map(pixel).collect() };
+            let out = orient_fitted(&factory, image, index as u16 + 1).unwrap();
+            assert_eq!((out.width, out.height), if index < 4 { (3, 2) } else { (2, 3) });
+            assert_eq!(out.data, order.into_iter().flat_map(pixel).collect::<Vec<_>>());
         }
     }
 
