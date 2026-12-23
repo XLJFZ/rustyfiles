@@ -1,7 +1,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const FIELDS: usize = 10;
+const FIELDS: usize = 11;
+const LABEL: usize = 10;
 const EDIT: usize = 9;
 const RATING: usize = 5;
 const STARS: [&str; 5] = ["1", "2", "3", "4", "5"];
@@ -293,7 +294,8 @@ impl FolderView {
         }
         let mut id = 2;
         for (i, title) in [
-            (RATING, t!("Derecelendirme")), (EDIT, t!("XMP ayarları")), (0, t!("Kamera / Drone")), (1, t!("Lens")),
+            (RATING, t!("Derecelendirme")), (EDIT, t!("XMP ayarları")), (LABEL, t!("XMP etiketi")),
+            (0, t!("Kamera / Drone")), (1, t!("Lens")),
             (6, t!("Odak uzaklığı")), (2, t!("Diyafram")), (4, t!("Enstantane")), (3, t!("ISO")),
             (7, t!("Çekim tarihi")), (8, t!("Dosya biçimi")),
         ] {
@@ -519,6 +521,25 @@ mod tests {
         insert(&mut f, "raw.nef", "Nikon", "2");
         f.disable();
         assert_eq!(f.photo_badge("raw.nef"), None);
+    }
+
+    #[test]
+    fn xmp_labels_combine_with_stars_and_adjustments() {
+        let mut f = PhotoFilters::default();
+        for (name, label, stars, edit) in [
+            ("a", "Red", "4", "1"), ("b", "选择", "4", "1"),
+            ("c", "Red", "3", "1"), ("d", "Red", "4", "0"), ("e", "", "4", "1"),
+        ] {
+            insert(&mut f, name, "Canon", stars);
+            let row = &mut f.rows.get_mut(name).unwrap().1;
+            row[super::LABEL] = label.into();
+            row[super::EDIT] = edit.into();
+        }
+        f.selected[super::LABEL].extend(["Red".into(), "选择".into()]);
+        f.selected[RATING].insert("4".into());
+        f.selected[super::EDIT].insert("1".into());
+        assert!(f.accepts("a") && f.accepts("b"));
+        assert!(!f.accepts("c") && !f.accepts("d") && !f.accepts("e"));
     }
 
     #[test]

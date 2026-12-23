@@ -241,6 +241,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Derecelendirme", "Rating"),
     ("En az", "At least"),
     ("XMP ayarları", "XMP adjustments"),
+    ("XMP etiketi", "XMP label"),
     ("Ayarlanmış", "Adjusted"),
     ("Ayar yok", "No adjustments"),
     ("Reddedildi", "Rejected"),

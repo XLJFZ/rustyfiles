@@ -49,9 +49,25 @@ fn adjusted(doc: &roxmltree::Document<'_>) -> Option<bool> {
     }
 }
 
+#[derive(Default)]
+struct Sidecar {
+    stars: Option<i8>,
+    adjusted: Option<bool>,
+    label: String,
+}
+
+fn sidecar_fields(doc: &roxmltree::Document<'_>) -> Sidecar {
+    // Adobe label names are user-defined. Keep the text separate from local tags.
+    let label = crate::xmp_rating::property(doc, ("http://ns.adobe.com/xap/1.0/", "Label"))
+        .ok().flatten()
+        .filter(|s| s.chars().count() <= 128 && !s.contains(char::is_control))
+        .unwrap_or_default().to_owned();
+    Sidecar { stars: crate::xmp_rating::rating(doc), adjusted: adjusted(doc), label }
+}
+
 // A RAW sidecar can override even an existing rating, including when the
 // photographer cleared the stars. A same-stem JPEG must not inherit it.
-fn sidecar(path: &Path, jpeg: bool) -> Option<(Option<i8>, Option<bool>)> {
+fn sidecar(path: &Path, jpeg: bool) -> Option<Sidecar> {
     if !rf_convert::is_camera_raw(&rf_convert::ext_of(path)) {
         return None;
     }
@@ -59,19 +75,17 @@ fn sidecar(path: &Path, jpeg: bool) -> Option<(Option<i8>, Option<bool>)> {
     if !local_file(&xmp) {
         return None;
     }
-    crate::xmp_rating::for_raw(std::fs::File::open(&xmp).ok()?, path, jpeg, |doc| {
-        (crate::xmp_rating::rating(doc), adjusted(doc))
-    })
+    crate::xmp_rating::for_raw(std::fs::File::open(&xmp).ok()?, path, jpeg, sidecar_fields)
 }
 
-fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 10] {
+fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 11] {
     let number = |i: usize| match &cells.get(i)?.value {
         PropValue::Int(n) => Some(*n),
         _ => None,
     };
     let stars = sidecar.or_else(|| number(5).and_then(windows_rating))
         .or_else(|| number(6).filter(|v| (1..=5).contains(v)).map(|v| v as i8));
-    let mut values: [String; 10] = Default::default();
+    let mut values: [String; 11] = Default::default();
     for (value, cell) in values[..5].iter_mut().zip(cells) {
         *value = cell.text.trim().to_owned();
     }
@@ -122,7 +136,7 @@ fn jxl_exif(data: &[u8]) -> Option<&[u8]> {
     item.get(4..)?.get(offset..)
 }
 
-fn canon_fields(data: &[u8], values: &mut [String; 10]) -> Option<()> {
+fn canon_fields(data: &[u8], values: &mut [String; 11]) -> Option<()> {
     let canon = child_box(child_box(data, b"moov")?, b"uuid")?;
     if canon.get(..16)? != [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0,
         0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48] { return None; }
@@ -143,7 +157,7 @@ fn canon_fields(data: &[u8], values: &mut [String; 10]) -> Option<()> {
     Some(())
 }
 
-fn camera_fields(data: &[u8], values: &mut [String; 10]) {
+fn camera_fields(data: &[u8], values: &mut [String; 11]) {
     if data.get(4..12) == Some(b"ftypcrx ") {
         let _ = canon_fields(data, values);
     } else {
@@ -151,7 +165,7 @@ fn camera_fields(data: &[u8], values: &mut [String; 10]) {
     }
 }
 
-fn exif_fields(data: &[u8], values: &mut [String; 10]) {
+fn exif_fields(data: &[u8], values: &mut [String; 11]) {
     use exif::Tag;
     let data = if data.get(4..8) == Some(b"JXL ") { jxl_exif(data).unwrap_or_default() } else { data };
     // A TIFF's pixel strips and some tags can be beyond the bounded prefix.
@@ -245,7 +259,7 @@ fn photo_header(path: &Path) -> std::io::Result<(Vec<u8>, Option<i8>)> {
     Ok((data, rating))
 }
 
-pub fn read(path: &Path, paired_jpeg: Option<bool>) -> [String; 10] {
+pub fn read(path: &Path, paired_jpeg: Option<bool>) -> [String; 11] {
     static SOURCE: OnceLock<SystemSource> = OnceLock::new();
     static KEYS: OnceLock<[Arc<str>; 10]> = OnceLock::new();
     if crate::drives::is_network_path(path) || !local_file(path) {
@@ -257,13 +271,14 @@ pub fn read(path: &Path, paired_jpeg: Option<bool>) -> [String; 10] {
         "System.SimpleRating", "System.Photo.CameraManufacturer", "System.Photo.FocalLength", "System.Photo.DateTaken",
     ].map(Arc::from));
     let (data, embedded) = photo_header(path).unwrap_or_default();
-    let (stars, adjusted) = paired_jpeg.and_then(|jpeg| sidecar(path, jpeg)).unwrap_or_default();
+    let Sidecar { stars, adjusted, label } = paired_jpeg.and_then(|jpeg| sidecar(path, jpeg)).unwrap_or_default();
     let rating = stars.or(embedded);
     let mut values = fields(&[], rating);
     camera_fields(&data, &mut values);
     if let Some(edited) = adjusted {
         values[9] = u8::from(edited).to_string();
     }
+    values[10] = label;
     values[8] = rf_convert::ext_of(path).to_ascii_uppercase();
     // A complete EXIF/XMP record needs no second read by a shell handler.
     if values[..8].iter().any(String::is_empty) {
@@ -279,6 +294,22 @@ pub fn read(path: &Path, paired_jpeg: Option<bool>) -> [String; 10] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_plain_top_level_xmp_label_is_accepted() {
+        let read = |attrs: &str, body: &str| {
+            let xml = format!(r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:x="http://ns.adobe.com/xap/1.0/"><rdf:Description {attrs}>{body}</rdf:Description></rdf:RDF>"#);
+            sidecar_fields(&roxmltree::Document::parse(&xml).unwrap())
+        };
+        let red = read("x:Label=' Red '", "");
+        assert_eq!(red.label, "Red");
+        assert_eq!((red.stars, red.adjusted), (None, None));
+        assert_eq!(read("", "<x:Label>选择</x:Label>").label, "选择");
+        assert_eq!(read("Label='Red'", "").label, "");
+        assert_eq!(read("x:Label='Red'", "<x:Label>Green</x:Label>").label, "");
+        assert_eq!(read("", "<x:Label>A&#10;B</x:Label>").label, "");
+        assert_eq!(read("", &format!("<x:Label>{}</x:Label>", "a".repeat(129))).label, "");
+    }
 
     #[test]
     fn a_crop_counts_even_when_settings_are_false() {
