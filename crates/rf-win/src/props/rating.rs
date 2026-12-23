@@ -29,14 +29,54 @@ fn shell_rating(store: &IPropertyStore) -> Option<u32> {
     number(&PKEY_Rating).and_then(windows_stars).or_else(|| number(&PKEY_SimpleRating).filter(|n| (1..=5).contains(n)))
 }
 
-fn packet(path: &Path, sidecar: bool) -> Option<i8> {
+// The property worker has no folder listing. Only when an XMP exists, ask
+// Windows for stem.* and reject incomplete searches or ambiguous groups.
+// A neighbouring JPEG requires an explicit crs:RawFileName in the XMP.
+fn jpeg_companion(raw: &Path) -> Option<bool> {
+    use windows::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW};
+    use windows::core::PCWSTR;
+    use crate::wide::{from_wide, long_path};
+    use rf_core::attrs;
+
+    let stem = raw.file_stem()?.to_str()?.to_lowercase();
+    let raw_ext = rf_convert::ext_of(raw);
+    let pattern = long_path(&raw.with_extension("*"));
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileW(PCWSTR(pattern.as_ptr()), &mut data) }.ok()?;
+    let (mut owner, mut xmp, mut acr, mut jpeg) = (false, false, false, false);
+    let result = loop {
+        let name = from_wide(&data.cFileName);
+        let path = Path::new(&name);
+        // Wildcards can also match a short name or an extra extension.
+        if data.dwFileAttributes & attrs::DIRECTORY == 0
+            && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.to_lowercase() == stem)
+        {
+            if data.dwFileAttributes & attrs::REPARSE_POINT != 0 { break None; }
+            match rf_convert::ext_of(path).as_str() {
+                ext if ext == raw_ext && !owner => owner = true,
+                "xmp" if !xmp => xmp = true,
+                "acr" if !acr => acr = true,
+                "jpg" | "jpeg" if !jpeg => jpeg = true,
+                _ => break None,
+            }
+        }
+        if let Err(e) = unsafe { FindNextFileW(handle, &mut data) } {
+            break (e.code() == ERROR_NO_MORE_FILES.to_hresult() && owner && xmp).then_some(jpeg);
+        }
+    };
+    unsafe { let _ = FindClose(handle); }
+    result
+}
+
+fn packet(path: &Path, raw: Option<&Path>) -> Option<i8> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || crate::propcols::is_online_only(meta.file_attributes()) {
         return None;
     }
     let mut file = std::fs::File::open(path).ok()?;
-    if sidecar {
-        return crate::xmp_rating::sidecar(file);
+    if let Some(raw) = raw {
+        return crate::xmp_rating::for_raw(file, raw, jpeg_companion(raw)?, crate::xmp_rating::rating)?;
     }
     let limit = 256 << 10;
     let mut bytes = Vec::new();
@@ -94,8 +134,8 @@ pub(super) fn stars(path: &Path, store: Option<&IPropertyStore>) -> Option<Strin
         && !crate::drives::is_network_path(path);
     // A JPEG exported beside a NEF with the same stem must not inherit the NEF's rating.
     let sidecar = local_picture && rf_convert::is_camera_raw(&ext);
-    let xmp = (if sidecar { packet(&path.with_extension("xmp"), true) } else { None })
-        .or_else(|| if local_picture { packet(path, false) } else { None });
+    let xmp = (if sidecar { packet(&path.with_extension("xmp"), Some(path)) } else { None })
+        .or_else(|| if local_picture { packet(path, None) } else { None });
     display_rating(xmp, || store.and_then(shell_rating))
 }
 
@@ -146,12 +186,22 @@ mod tests {
         let unrated = xmp("/>");
         let embedded = [unrated.as_bytes(), b"\xff\0".as_slice(), xmp(r#"xmp:Rating="3"/>"#).as_bytes(), b"\0\xff"].concat();
         std::fs::write(&raw, &embedded).unwrap();
-        std::fs::write(&jpg, &embedded).unwrap();
         std::fs::write(&sidecar, xmp(r#"xmp:Rating="5"/>"#)).unwrap();
         assert_eq!(stars(&raw, None).as_deref(), Some("★★★★★"));
+        std::fs::write(&jpg, &embedded).unwrap();
+        assert_eq!(stars(&raw, None).as_deref(), Some("★★★"));
+        let named = xmp(r#"xmlns:c="http://ns.adobe.com/camera-raw-settings/1.0/" c:RawFileName="photo.nef" xmp:Rating="5"/>"#);
+        std::fs::write(&sidecar, &named).unwrap();
+        assert_eq!(stars(&raw, None).as_deref(), Some("★★★★★"));
         assert_eq!(stars(&jpg, None).as_deref(), Some("★★★"));
+        std::fs::write(dir.join("photo.cr3"), &embedded).unwrap();
+        assert_eq!(stars(&raw, None).as_deref(), Some("★★★"));
+        std::fs::remove_file(dir.join("photo.cr3")).unwrap();
+        std::fs::remove_file(&jpg).unwrap();
         std::fs::write(&sidecar, xmp(r#"xmp:Rating="0"/>"#)).unwrap();
         assert_eq!(stars(&raw, None).as_deref(), Some("☆☆☆☆☆"));
+        std::fs::write(&sidecar, b"<truncated").unwrap();
+        assert_eq!(stars(&raw, None).as_deref(), Some("★★★"));
         let mut tail = vec![0; 512 << 10];
         tail.extend_from_slice(&embedded);
         for ext in ["tif", "avif", "heif", "heic"] {
@@ -162,8 +212,6 @@ mod tests {
         let jxl = raw.with_extension("jxl");
         std::fs::write(&jxl, &embedded).unwrap();
         assert_eq!(stars(&jxl, None).as_deref(), Some("★★★"));
-        std::fs::write(&sidecar, b"<truncated").unwrap();
-        assert_eq!(stars(&raw, None).as_deref(), Some("★★★"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,25 +3,42 @@ use std::io::Read;
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const RATING: (&str, &str) = ("http://ns.adobe.com/xap/1.0/", "Rating");
 
-fn rating(doc: &roxmltree::Document<'_>) -> Option<i8> {
+pub(crate) const CRS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
+
+pub(crate) fn property<'a>(doc: &'a roxmltree::Document<'_>, key: (&str, &str)) -> Result<Option<&'a str>, ()> {
     let root = doc.root_element();
     let rdf = if root.has_tag_name((RDF, "RDF")) {
         root
     } else {
         let mut packets = root.children().filter(|n| n.has_tag_name((RDF, "RDF")));
-        let first = packets.next()?;
-        if packets.next().is_some() { return None; }
+        let first = packets.next().ok_or(())?;
+        if packets.next().is_some() { return Err(()); }
         first
     };
     let mut value = None;
     for desc in rdf.children().filter(|n| n.has_tag_name((RDF, "Description"))) {
         if desc.attribute((RDF, "about")).is_some_and(|s| !s.is_empty()) { continue; }
-        if let Some(v) = desc.attribute(RATING) && value.replace(v).is_some() { return None; }
-        for child in desc.children().filter(|n| n.has_tag_name(RATING)) {
-            if child.children().count() != 1 || value.replace(child.text()?).is_some() { return None; }
+        if let Some(v) = desc.attribute(key) && value.replace(v).is_some() { return Err(()); }
+        for child in desc.children().filter(|n| n.has_tag_name(key)) {
+            if child.children().count() != 1 || value.replace(child.text().ok_or(())?).is_some() { return Err(()); }
         }
     }
-    value?.trim().parse().ok().filter(|n| (-1..=5).contains(n))
+    Ok(value.map(str::trim))
+}
+
+pub(crate) fn rating(doc: &roxmltree::Document<'_>) -> Option<i8> {
+    property(doc, RATING).ok()??.parse().ok().filter(|n| (-1..=5).contains(n))
+}
+
+fn metadata<T>(doc: &roxmltree::Document<'_>, raw: &str, jpeg: bool, read: impl Fn(&roxmltree::Document<'_>) -> T) -> Option<T> {
+    // A JPEG export can share the stem. Require an explicit RAW filename
+    // in that case, and never accept a conflicting or repeated filename.
+    match property(doc, (CRS, "RawFileName")).ok()? {
+        Some(name) if name.to_lowercase() != raw.to_lowercase() => return None,
+        None if jpeg => return None,
+        _ => {}
+    }
+    Some(read(doc))
 }
 
 pub(crate) fn xmp_rating(xml: &str) -> Option<i8> {
@@ -32,8 +49,7 @@ pub(crate) fn xmp_rating(xml: &str) -> Option<i8> {
 // Lightroom can put tens of MiB of masks after a short description. Parse
 // just the opening element in its original namespace context when the full
 // document exceeds our limits. Never search mask history for rating strings.
-fn header_rating(bytes: &[u8]) -> Option<i8> {
-    let bytes = &bytes[..bytes.len().min(64 << 10)];
+fn header(bytes: &[u8]) -> Option<String> {
     let tag = b"<rdf:Description";
     let start = bytes.windows(tag.len()).position(|s| s == tag)?;
     // A single mask attribute may extend past the entire read budget.
@@ -52,21 +68,29 @@ fn header_rating(bytes: &[u8]) -> Option<i8> {
         }
     }
     let head = std::str::from_utf8(&bytes[..end?]).ok()?;
-    let xml = format!("{head}/></rdf:RDF></x:xmpmeta>");
-    xmp_rating(&xml)
+    Some(format!("{head}/></rdf:RDF></x:xmpmeta>"))
 }
 
-pub(crate) fn sidecar(file: std::fs::File) -> Option<i8> {
+pub(crate) fn for_raw<T>(file: std::fs::File, raw: &std::path::Path, jpeg: bool,
+    read: impl Fn(&roxmltree::Document<'_>) -> T) -> Option<T> {
+    let name = raw.file_name()?.to_str()?;
+    let from_header = |bytes: &[u8]| {
+        let xml = header(bytes)?;
+        metadata(&roxmltree::Document::parse(&xml).ok()?, name, jpeg, &read)
+    };
     let size = file.metadata().ok()?.len();
-    let large = size > 2 << 20;
+    // Lightroom may place RawFileName after several MiB of table data.
+    // Only spend the larger budget when needed to disambiguate a JPEG.
+    let limit = if jpeg { 8 << 20 } else { 2 << 20 };
+    let large = size > limit;
     let mut bytes = Vec::new();
-    file.take(if large { 64 << 10 } else { 2 << 20 }).read_to_end(&mut bytes).ok()?;
-    if large { return header_rating(&bytes); }
+    file.take(if large { 64 << 10 } else { limit }).read_to_end(&mut bytes).ok()?;
+    if large { return from_header(&bytes); }
     let xml = std::str::from_utf8(&bytes).ok()?;
     let options = roxmltree::ParsingOptions { nodes_limit: 32_768, ..Default::default() };
     match roxmltree::Document::parse_with_options(xml, options) {
-        Ok(doc) => rating(&doc),
-        Err(roxmltree::Error::NodesLimitReached) => header_rating(&bytes),
+        Ok(doc) => metadata(&doc, name, jpeg, &read),
+        Err(roxmltree::Error::NodesLimitReached) => from_header(&bytes),
         Err(_) => None,
     }
 }
@@ -74,6 +98,21 @@ pub(crate) fn sidecar(file: std::fs::File) -> Option<i8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn header_rating(bytes: &[u8]) -> Option<i8> {
+        xmp_rating(&header(bytes)?)
+    }
+
+    #[test]
+    fn only_a_named_raw_can_share_a_stem_with_a_jpeg() {
+        let read = |attrs: &str, jpeg| {
+            let xml = format!(r#"<rdf:RDF xmlns:rdf="{RDF}" xmlns:m="{}" xmlns:c="{CRS}"><rdf:Description m:Rating="4" {attrs}/></rdf:RDF>"#, RATING.0);
+            metadata(&roxmltree::Document::parse(&xml).unwrap(), "a.NEF", jpeg, rating)
+        };
+        assert!(read("", true).is_none());
+        assert!(read("c:RawFileName='b.nef'", false).is_none());
+        assert_eq!(read("c:RawFileName='A.nef'", true).unwrap(), Some(4));
+    }
 
     #[test]
     fn a_large_mask_does_not_hide_the_rating_in_the_header() {
