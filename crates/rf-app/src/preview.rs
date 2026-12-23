@@ -103,7 +103,7 @@ pub struct Preview {
     changed_at: std::time::Instant,
     _hold_task: Option<Task<()>>,
     #[cfg(windows)]
-    edit_listing: u64,
+    edit_listing: Option<(u64, u64)>,
     #[cfg(windows)]
     edit_task: Option<(u32, Task<()>)>,
     #[cfg(windows)]
@@ -315,6 +315,28 @@ fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Ent
     }
 }
 
+// Saving a sidecar leaves the RAW path, size and timestamp unchanged.
+// Reload its property task too, or the old rating can outlive the picture.
+#[cfg(windows)]
+fn edit_decision(decision: TargetDecision, changed: bool, target: &Option<(PathBuf, Entry)>) -> TargetDecision {
+    if changed && target.as_ref().is_some_and(|(_, e)| !e.is_dir() && !e.link && !e.is_cloud_placeholder() && rf_convert::is_camera_raw(&e.ext)) {
+        TargetDecision::New
+    } else {
+        decision
+    }
+}
+
+#[cfg(all(windows, test))]
+#[::core::prelude::v1::test]
+fn a_sidecar_save_refreshes_an_unchanged_raw_only() {
+    for (name, expected) in [("a.nef", TargetDecision::New), ("a.jpg", TargetDecision::Same)] {
+        let target = Some((PathBuf::from(name), Entry::new(name, rf_core::EntryKind::File, 100, 42, 42, 0)));
+        let same = target_decision(&target, &target);
+        assert_eq!(edit_decision(same, false, &target), TargetDecision::Same);
+        assert_eq!(edit_decision(same, true, &target), expected);
+    }
+}
+
 impl Preview {
     pub fn new(images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
@@ -350,7 +372,7 @@ impl Preview {
             changed_at: std::time::Instant::now(),
             _hold_task: None,
             #[cfg(windows)]
-            edit_listing: 0,
+            edit_listing: None,
             #[cfg(windows)]
             edit_task: None,
             #[cfg(windows)]
@@ -1093,7 +1115,19 @@ impl Preview {
 
     /// Called by the workspace whenever the focused item may have changed.
     pub fn set_target(&mut self, target: Option<(PathBuf, Entry)>, cx: &mut Context<Self>) {
-        match target_decision(&self.target, &target) {
+        let decision = target_decision(&self.target, &target);
+        self.apply_target(target, decision, cx);
+    }
+
+    #[cfg(windows)]
+    pub fn set_folder_target(&mut self, target: Option<(PathBuf, Entry)>, listing: (u64, u64), cx: &mut Context<Self>) {
+        let changed = self.edit_listing.replace(listing) != Some(listing);
+        let decision = edit_decision(target_decision(&self.target, &target), changed && !self.in_archive, &target);
+        self.apply_target(target, decision, cx);
+    }
+
+    fn apply_target(&mut self, target: Option<(PathBuf, Entry)>, decision: TargetDecision, cx: &mut Context<Self>) {
+        match decision {
             TargetDecision::Same => return,
             TargetDecision::Renamed => {
                 // The same file, but the name it is drawn under has changed: a rename whose listing has
@@ -1582,18 +1616,6 @@ impl Preview {
             });
         }));
         cx.notify();
-    }
-
-    // The selected RAW can stay the same while a sidecar is saved or removed.
-    #[cfg(windows)]
-    pub fn set_edit_listing(&mut self, generation: u64, cx: &mut Context<Self>) {
-        if self.edit_listing != generation {
-            self.edit_listing = generation;
-            self.edit = None;
-            if self.edit_task.take().is_some() {
-                cx.notify();
-            }
-        }
     }
 
     // Keep edited pixels out of the normal cache: editing just the sidecar

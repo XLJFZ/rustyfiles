@@ -1280,6 +1280,30 @@ fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, then:
     view_from_sorted(entries, Arc::new(all), filter, sort, then, group, extra)
 }
 
+// Edited previews and ratings depend on same-stem siblings. Even a JPEG
+// appearing beside the RAW can change whether its XMP has a unique owner.
+#[cfg(windows)]
+fn raw_edit_changed(e: &Entry, found: &[(String, Option<Entry>)]) -> bool {
+    if e.is_dir() || !rf_convert::is_camera_raw(&e.ext) { return false; }
+    let stem = e.name[..e.stem_len()].to_lowercase();
+    found.iter().any(|(name, _)| {
+        Path::new(name).file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.to_lowercase() == stem)
+    })
+}
+
+#[cfg(all(windows, test))]
+#[::core::prelude::v1::test]
+fn only_a_changed_sibling_invalidates_the_selected_raw() {
+    let file = |name| Entry::new(name, rf_core::EntryKind::File, 100, 42, 42, 0);
+    let raw = file("山.01.NEF");
+    for sibling in ["山.01.XmP", "山.01.ACR", "山.01.jpg", "山.01.cr3"] {
+        assert!(raw_edit_changed(&raw, &[(sibling.into(), Some(file(sibling)))]));
+        assert!(raw_edit_changed(&raw, &[(sibling.into(), None)]));
+    }
+    assert!(!raw_edit_changed(&raw, &[("山.010.xmp".into(), None), ("山.01.xmp.tmp".into(), None)]));
+    assert!(!raw_edit_changed(&file("山.01.jpg"), &[("山.01.xmp".into(), None)]));
+}
+
 /// A folder's entries after the watcher's changes (see `apply_patch`).
 struct EntryPatch {
     /// The entries that stayed, in their old order, then the new and changed ones.
@@ -1782,6 +1806,8 @@ pub struct FolderView {
     sorted_cache: Option<(SortSpec, u64, Arc<Vec<u32>>)>,
     /// Changes whenever `entries` do (cache key of `sorted_cache`).
     pub(crate) entries_gen: u64,
+    #[cfg(windows)]
+    pub(crate) raw_edit_revision: u64,
     /// The sort of a big folder made off the interface thread (see `rebuild_after_sort`) and the number it was started under: a
     /// result is used only while nothing else has started or installed a view since.
     view_task: Option<Task<()>>,
@@ -2313,6 +2339,8 @@ impl FolderView {
             entries: Vec::new(),
             sorted_cache: None,
             entries_gen: 0,
+            #[cfg(windows)]
+            raw_edit_revision: 0,
             view_task: None,
             view_job: 0,
             grouped_at: 0,
@@ -4668,6 +4696,10 @@ impl FolderView {
     /// with what is there now (None: gone). The rest of the listing is kept; the sort order is
     /// patched too (no relisting, no sort: a file added to a 100,000-file folder costs a pass).
     fn apply_patch(&mut self, found: Vec<(String, Option<Entry>)>, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if self.cursor_entry().and_then(|i| self.entries.get(i as usize)).is_some_and(|e| raw_edit_changed(e, &found)) {
+            self.raw_edit_revision += 1;
+        }
         if self.git.is_some() {
             self.refresh_git_soon(cx);
         }
@@ -4706,6 +4738,11 @@ impl FolderView {
     /// `patched`: how the new entries came from the old ones (`apply_patch`): the new index of each old one and how many of the new
     /// ones are old ones, the rest being new or changed.
     fn swap_in(&mut self, new_entries: Vec<Entry>, view: Option<View>, sorted: Option<Vec<u32>>, patched: Option<(&[u32], usize)>, cx: &mut Context<Self>) {
+        // F5 or an overflow can replace the listing without individual names.
+        #[cfg(windows)]
+        if patched.is_none() {
+            self.raw_edit_revision += 1;
+        }
         let (was_selected, applying) = (self.selected.len(), Instant::now());
         let old_selected: Vec<u32> = if patched.is_some() { self.selected.iter().copied().collect() } else { Vec::new() };
         let selected_names: HashSet<Arc<str>> =
