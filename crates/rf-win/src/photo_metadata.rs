@@ -8,6 +8,8 @@ use std::time::Duration;
 use rf_core::propcols::{PropCell, PropValue};
 use crate::propcols::{PropSource, SystemSource};
 
+use crate::xmp_rating::xmp_rating;
+
 fn windows_rating(value: i64) -> Option<i8> {
     match value {
         1..=12 => Some(1),
@@ -17,17 +19,6 @@ fn windows_rating(value: i64) -> Option<i8> {
         88..=99 => Some(5),
         _ => None,
     }
-}
-
-fn xmp_rating(xml: &str) -> Option<i8> {
-    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-    const RATING: (&str, &str) = ("http://ns.adobe.com/xap/1.0/", "Rating");
-    let options = roxmltree::ParsingOptions { nodes_limit: 32_768, ..Default::default() };
-    let doc = roxmltree::Document::parse_with_options(xml, options).ok()?;
-    let value = doc.descendants().filter(|n| n.has_tag_name((RDF, "RDF"))).flat_map(|n| n.children())
-        .filter(|n| n.has_tag_name((RDF, "Description")))
-        .find_map(|n| n.attribute(RATING).or_else(|| n.children().find(|c| c.has_tag_name(RATING))?.text()))?;
-    value.trim().parse().ok().filter(|n| (-1..=5).contains(n))
 }
 
 fn local_file(path: &Path) -> bool {
@@ -52,9 +43,7 @@ fn sidecar_rating(path: &Path) -> Option<i8> {
     if !local_file(&xmp) {
         return None;
     }
-    let mut xml = String::new();
-    std::fs::File::open(xmp).ok()?.take(2 << 20).read_to_string(&mut xml).ok()?;
-    xmp_rating(&xml)
+    crate::xmp_rating::sidecar(std::fs::File::open(&xmp).ok()?)
 }
 
 fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 9] {
