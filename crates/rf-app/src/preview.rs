@@ -102,8 +102,11 @@ pub struct Preview {
     play_wait: Option<(bool, isize)>,
     changed_at: std::time::Instant,
     _hold_task: Option<Task<()>>,
+    #[cfg(windows)]
     edit_listing: u64,
+    #[cfg(windows)]
     edit_task: Option<(u32, Task<()>)>,
+    #[cfg(windows)]
     edit: Option<(std::sync::Arc<RenderImage>, rf_win::thumbs::EditSource)>,
     _autoplay_task: Option<Task<()>>,
     /// Debounced settings write after the picture's height in the right pane is dragged (issue 1133).
@@ -346,8 +349,11 @@ impl Preview {
             play_wait: None,
             changed_at: std::time::Instant::now(),
             _hold_task: None,
+            #[cfg(windows)]
             edit_listing: 0,
+            #[cfg(windows)]
             edit_task: None,
+            #[cfg(windows)]
             edit: None,
             _autoplay_task: None,
             _picture_save: None,
@@ -1110,8 +1116,11 @@ impl Preview {
         if should_reset_scroll(&self.target, &target) {
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
-        self.edit_task = None;
-        self.edit = None;
+        #[cfg(windows)]
+        {
+            self.edit_task = None;
+            self.edit = None;
+        }
         self.target = target;
         self.changed_at = std::time::Instant::now();
         if let Some((_, e)) = &self.target {
@@ -1576,6 +1585,7 @@ impl Preview {
     }
 
     // The selected RAW can stay the same while a sidecar is saved or removed.
+    #[cfg(windows)]
     pub fn set_edit_listing(&mut self, generation: u64, cx: &mut Context<Self>) {
         if self.edit_listing != generation {
             self.edit_listing = generation;
@@ -1588,6 +1598,7 @@ impl Preview {
 
     // Keep edited pixels out of the normal cache: editing just the sidecar
     // leaves the RAW timestamp unchanged. Dropping the task cancels delivery.
+    #[cfg(windows)]
     fn request_edit(&mut self, path: &Path, size: u32, cx: &mut Context<Self>) {
         if self.edit_task.as_ref().is_some_and(|(asked, _)| *asked == size) {
             return;
@@ -1693,25 +1704,31 @@ impl Preview {
                 };
                 pane_picture_px(logical * window.scale_factor())
             };
-            let show_edits = cx.global::<crate::settings::Settings>().preview_xmp && !self.in_archive
-                && !e.is_dir() && !e.link && !e.is_cloud_placeholder() && rf_convert::is_camera_raw(&e.ext);
-            if show_edits {
-                self.request_edit(&path, want, cx);
-            } else {
-                self.edit_task = None;
-                self.edit = None;
-            }
-            let thumb = self.edit.as_ref().map(|(image, _)| image.clone()).or_else(|| self.thumb_or_hold(&dir, &e, want, cx));
-            let label = if show_edits && thumb.is_some() {
-                use rf_win::thumbs::EditSource;
-                Some(match self.edit.as_ref().map(|(_, source)| source) {
-                    Some(EditSource::Bridge) => t!("Adobe Bridge önbelleği"),
-                    Some(EditSource::Embedded) => t!("Yaklaşık XMP · Gömülü JPEG"),
-                    Some(EditSource::Windows) => t!("Yaklaşık XMP · Windows"),
-                    None => t!("Standart önizleme · XMP uygulanmadı"),
-                })
-            } else {
-                None
+            #[cfg(not(windows))]
+            let (thumb, label) = (self.thumb_or_hold(&dir, &e, want, cx), None::<String>);
+            #[cfg(windows)]
+            let (thumb, label) = {
+                let show_edits = cx.global::<crate::settings::Settings>().preview_xmp && !self.in_archive
+                    && !e.is_dir() && !e.link && !e.is_cloud_placeholder() && rf_convert::is_camera_raw(&e.ext);
+                if show_edits {
+                    self.request_edit(&path, want, cx);
+                } else {
+                    self.edit_task = None;
+                    self.edit = None;
+                }
+                let thumb = self.edit.as_ref().map(|(image, _)| image.clone()).or_else(|| self.thumb_or_hold(&dir, &e, want, cx));
+                let label = if show_edits && thumb.is_some() {
+                    use rf_win::thumbs::EditSource;
+                    Some(match self.edit.as_ref().map(|(_, source)| source) {
+                        Some(EditSource::Bridge) => t!("Adobe Bridge önbelleği"),
+                        Some(EditSource::Embedded) => t!("Yaklaşık XMP · Gömülü JPEG"),
+                        Some(EditSource::Windows) => t!("Yaklaşık XMP · Windows"),
+                        None => t!("Standart önizleme · XMP uygulanmadı"),
+                    })
+                } else {
+                    None
+                };
+                (thumb, label)
             };
             // Settings › "Windows' icons while pictures load" › "Preview pane": what has no picture shows Windows' own big icon for its
             // type (a folder's, a program's own), as Explorer's preview pane does, instead of ours

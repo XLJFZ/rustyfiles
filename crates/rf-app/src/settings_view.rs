@@ -4256,6 +4256,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("İki dosya seçiliyken (ya da bölünmüş sekmenin her panelinde birer dosya) önizleme farklarını göstermeyi önerir")),
         sw("preview-compare", p, s.preview_compare, |s, v| s.preview_compare = v),
     )));
+    #[cfg(windows)]
     v.push((ag(AppearanceGroup::Preview), card(
         p,
         L::Image,

@@ -12125,8 +12125,10 @@ impl Render for Workspace {
             // follows once the rename ends.
             if self.active_tab().read(cx).renaming.is_none() {
                 let target = self.active_tab().read(cx).preview_target();
+                #[cfg(windows)]
                 let generation = self.active_tab().read(cx).entries_gen;
                 self.preview.update(cx, |pv, cx| {
+                    #[cfg(windows)]
                     pv.set_edit_listing(generation, cx);
                     pv.set_target(target, cx);
                 });
