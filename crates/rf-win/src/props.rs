@@ -59,10 +59,7 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
     let w = wide(path);
     // BESTEFFORT: don't force slow handlers to fully parse; never hydrates cloud files by itself
     let store: Option<IPropertyStore> = unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_BESTEFFORT | GPS_OPENSLOWITEM) }.ok();
-    let mut out = Vec::new();
-    if let Some(stars) = rating::stars(path, store.as_ref()) {
-        out.push(("Derecelendirme", stars));
-    }
+    let mut out = rating::rows(path, store.as_ref());
     let Some(store) = store else { return out };
     for (label, key) in wanted() {
         if key == PKEY_Video_FrameWidth {

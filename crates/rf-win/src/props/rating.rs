@@ -69,27 +69,53 @@ fn jpeg_companion(raw: &Path) -> Option<bool> {
     result
 }
 
-fn packet(path: &Path, raw: Option<&Path>) -> Option<i8> {
+#[derive(Default, PartialEq)]
+struct Details {
+    rating: Option<i8>,
+    label: Option<String>,
+    settings: Option<bool>,
+    crop: Option<bool>,
+}
+
+fn details(doc: &roxmltree::Document<'_>) -> Details {
+    use crate::xmp_rating::{CRS, property, rating};
+    let flag = |name| match property(doc, (CRS, name)).ok()?? {
+        s if s == "1" || s.eq_ignore_ascii_case("true") => Some(true),
+        s if s == "0" || s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    };
+    let label = property(doc, ("http://ns.adobe.com/xap/1.0/", "Label")).ok().flatten()
+        .filter(|s| !s.is_empty() && s.chars().count() <= 128 && !s.contains(char::is_control))
+        .map(str::to_owned);
+    Details { rating: rating(doc), label, settings: flag("HasSettings"), crop: flag("HasCrop") }
+}
+
+fn packet(path: &Path, raw: Option<&Path>) -> Option<Details> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || crate::propcols::is_online_only(meta.file_attributes()) {
         return None;
     }
     let mut file = std::fs::File::open(path).ok()?;
     if let Some(raw) = raw {
-        return crate::xmp_rating::for_raw(file, raw, jpeg_companion(raw)?, crate::xmp_rating::rating)?;
+        return crate::xmp_rating::for_raw(file, raw, jpeg_companion(raw)?, details);
     }
     let limit = 256 << 10;
     let mut bytes = Vec::new();
     (&mut file).take(limit).read_to_end(&mut bytes).ok()?;
-    if let Some(n) = embedded_rating(&bytes) {
-        return Some(n);
+    let ext = rf_convert::ext_of(path);
+    // RAW edit flags and labels belong to the verified sidecar. Its embedded
+    // preview may describe a previous edit, so only use it for fallback stars.
+    let exported = matches!(ext.as_str(), "jpg" | "jpeg" | "jfif" | "tif" | "tiff");
+    let head = embedded(&bytes, exported);
+    if head.as_ref().is_some_and(|d| d.rating.is_some()) {
+        return head;
     }
     // Lightroom can place metadata after the image. Match the sidebar's
     // read bounds without ever scanning the intervening strips of a large TIFF.
     if bytes.len() < limit as usize {
-        return None;
+        return head;
     }
-    match rf_convert::ext_of(path).as_str() {
+    match ext.as_str() {
         "tif" | "tiff" => {
             file.seek(SeekFrom::End(-(limit as i64))).ok()?;
             bytes.clear();
@@ -98,23 +124,35 @@ fn packet(path: &Path, raw: Option<&Path>) -> Option<i8> {
         "avif" | "heic" | "heif" if meta.len() <= 4 << 20 => {
             file.take((4 << 20) - limit).read_to_end(&mut bytes).ok()?;
         }
-        _ => return None,
+        _ => return head,
     }
-    embedded_rating(&bytes)
+    embedded(&bytes, exported).or(head)
 }
 
-fn embedded_rating(mut rest: &[u8]) -> Option<i8> {
+fn embedded(mut rest: &[u8], exported: bool) -> Option<Details> {
+    let mut fallback = None;
     // An AVIF may carry a short XMP packet before the one with the photo's rating.
     let end = b"</x:xmpmeta>";
     while let Some(start) = rest.windows(10).position(|w| w == b"<x:xmpmeta") {
         let packet = &rest[start..];
-        let len = packet.windows(end.len()).position(|w| w == end)? + end.len();
-        if let Some(stars) = std::str::from_utf8(&packet[..len]).ok().and_then(xmp_rating) {
-            return Some(stars);
-        }
+        let Some(pos) = packet.windows(end.len()).position(|w| w == end) else { break };
+        let len = pos + end.len();
         rest = &packet[len..];
+        let Ok(xml) = std::str::from_utf8(&packet[..len]) else { continue };
+        if !exported {
+            if let Some(stars) = xmp_rating(xml) {
+                return Some(Details { rating: Some(stars), ..Default::default() });
+            }
+            continue;
+        }
+        let options = roxmltree::ParsingOptions { nodes_limit: 32_768, ..Default::default() };
+        if let Ok(doc) = roxmltree::Document::parse_with_options(xml, options) {
+            let d = details(&doc);
+            if d.rating.is_some() { return Some(d); }
+            if d != Details::default() && fallback.is_none() { fallback = Some(d); }
+        }
     }
-    None
+    fallback
 }
 
 fn display_rating(xmp: Option<i8>, shell: impl FnOnce() -> Option<u32>) -> Option<String> {
@@ -128,20 +166,41 @@ fn display_rating(xmp: Option<i8>, shell: impl FnOnce() -> Option<u32>) -> Optio
     }
 }
 
-pub(super) fn stars(path: &Path, store: Option<&IPropertyStore>) -> Option<String> {
+pub(super) fn rows(path: &Path, store: Option<&IPropertyStore>) -> Vec<(&'static str, String)> {
     let ext = rf_convert::ext_of(path);
     let local_picture = (rf_convert::is_picture(&ext) || matches!(ext.as_str(), "psb" | "pdd" | "jfif"))
         && !crate::drives::is_network_path(path);
     // A JPEG exported beside a NEF with the same stem must not inherit the NEF's rating.
     let sidecar = local_picture && rf_convert::is_camera_raw(&ext);
-    let xmp = (if sidecar { packet(&path.with_extension("xmp"), Some(path)) } else { None })
-        .or_else(|| if local_picture { packet(path, None) } else { None });
-    display_rating(xmp, || store.and_then(shell_rating))
+    let mut data = if sidecar { packet(&path.with_extension("xmp"), Some(path)) } else { None }.unwrap_or_default();
+    if local_picture && data.rating.is_none() {
+        if let Some(embedded) = packet(path, None) {
+            if sidecar { data.rating = embedded.rating; } else { data = embedded; }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(stars) = display_rating(data.rating, || store.and_then(shell_rating)) {
+        out.push(("Derecelendirme", stars));
+    }
+    if let Some(label) = data.label {
+        out.push(("Adobe etiketi", label));
+    }
+    // Missing flags are unknown. Keep explicit negatives separate from absent metadata.
+    for (label, flag) in [("Camera Raw ayarları", data.settings), ("Camera Raw kırpması", data.crop)] {
+        if let Some(value) = flag {
+            out.push((label, if value { "✓" } else { "✗" }.into()));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stars(path: &Path, store: Option<&IPropertyStore>) -> Option<String> {
+        rows(path, store).into_iter().find(|(key, _)| *key == "Derecelendirme").map(|(_, value)| value)
+    }
 
     #[test]
     fn shell_ratings_use_the_windows_cutoffs() {
@@ -156,6 +215,19 @@ mod tests {
     fn xmp(description: &str) -> String {
         format!(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
             <rdf:Description {description}</rdf:RDF></x:xmpmeta>"#)
+    }
+
+    #[test]
+    fn exported_labels_and_edit_flags_are_independent_of_stars() {
+        let xml = xmp(r#"xmlns:c="http://ns.adobe.com/camera-raw-settings/1.0/" c:HasSettings="False" c:HasCrop="1"><xmp:Label> 选择 </xmp:Label></rdf:Description>"#);
+        let d = embedded(xml.as_bytes(), true).unwrap();
+        assert_eq!((d.rating, d.settings, d.crop), (None, Some(false), Some(true)));
+        assert_eq!(d.label.as_deref(), Some("选择"));
+        assert!(embedded(xml.as_bytes(), false).is_none());
+        let xml = xmp(r#"xmp:Rating="3" xmp:Label="Red"><xmp:Label>Blue</xmp:Label></rdf:Description>"#);
+        let d = embedded(xml.as_bytes(), true).unwrap();
+        assert_eq!((d.rating, d.settings, d.crop, d.label), (Some(3), None, None, None));
+        assert!(embedded(xmp(r#"xmp:Label="A&#10;B"/>"#).as_bytes(), true).is_none());
     }
 
     #[test]
