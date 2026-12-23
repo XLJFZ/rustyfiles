@@ -61,7 +61,9 @@ fn stamp(e: &Entry, sidecars: &HashMap<String, Group>) -> Stamp {
 #[derive(Default)]
 pub(super) struct PhotoFilters {
     open: bool,
-    scan: Option<Task<()>>,
+    // Only this tab owns the token. Dropping the task alone cannot stop
+    // a synchronous batch that is already running on the worker.
+    scan: Option<(Arc<()>, Task<()>)>,
     rows: HashMap<Arc<str>, (Stamp, Values)>,
     counts: [BTreeMap<String, usize>; FIELDS],
     selected: [HashSet<String>; FIELDS],
@@ -222,23 +224,29 @@ impl FolderView {
             pending.swap(0, at);
         }
         let mut pending = pending.into_iter();
-        filters.scan = Some(cx.spawn(async move |this, cx| {
+        let token = Arc::new(());
+        let scan = Arc::downgrade(&token);
+        let task = cx.spawn(async move |this, cx| {
             loop {
                 #[cfg(windows)]
                 let folder = dir.clone();
+                let worker = scan.clone();
                 let (rest, batch) = cx.background_spawn(async move {
                     let started = Instant::now();
                     let mut batch = Vec::new();
                     for (index, name, key) in pending.by_ref() {
+                        if worker.strong_count() == 0 { break; }
                         #[cfg(not(windows))]
                         let values: Values = Default::default();
                         #[cfg(windows)]
-                        let values = photo_metadata::read(&folder.join(name.as_ref()), key.sidecar.map(|(_, jpeg)| jpeg));
+                        let values = photo_metadata::read(&folder.join(name.as_ref()), key.sidecar.map(|(_, jpeg)| jpeg),
+                            || worker.strong_count() != 0);
                         batch.push((index, name, key, values));
                         if batch.len() == 128 || started.elapsed() >= Duration::from_millis(100) { break; }
                     }
                     (pending, batch)
                 }).await;
+                if scan.strong_count() == 0 { break; }
                 pending = rest;
                 let done = pending.len() == 0;
                 if this.update(cx, |v, cx| {
@@ -255,7 +263,8 @@ impl FolderView {
                     cx.notify();
                 }).is_err() || done { break; }
             }
-        }));
+        });
+        filters.scan = Some((token, task));
     }
 
     pub(crate) fn photo_sidebar(&self, p: &Palette, cx: &Context<Self>) -> Div {
@@ -435,6 +444,28 @@ mod tests {
         f.collapse();
         assert_eq!(f.rows.capacity(), 0);
         assert!(f.counts.iter().all(|map| map.is_empty()));
+    }
+
+    #[test]
+    fn closing_the_sidebar_only_keeps_a_scan_needed_by_an_active_filter() {
+        let mut f = PhotoFilters::default();
+        let start = |f: &mut PhotoFilters| {
+            let token = super::Arc::new(());
+            let worker = super::Arc::downgrade(&token);
+            f.scan = Some((token, super::Task::ready(())));
+            worker
+        };
+        let previous = start(&mut f);
+        let current = start(&mut f);
+        assert_eq!(previous.strong_count(), 0);
+        f.selected[RATING].insert("4".into());
+        f.collapse();
+        assert_eq!(current.strong_count(), 1);
+        f.disable();
+        assert_eq!(current.strong_count(), 0);
+        let idle = start(&mut f);
+        f.collapse();
+        assert_eq!(idle.strong_count(), 0);
     }
 
     #[test]

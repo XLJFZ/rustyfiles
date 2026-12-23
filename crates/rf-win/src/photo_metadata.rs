@@ -259,7 +259,7 @@ fn photo_header(path: &Path) -> std::io::Result<(Vec<u8>, Option<i8>)> {
     Ok((data, rating))
 }
 
-pub fn read(path: &Path, paired_jpeg: Option<bool>) -> [String; 11] {
+pub fn read(path: &Path, paired_jpeg: Option<bool>, current: impl Fn() -> bool) -> [String; 11] {
     static SOURCE: OnceLock<SystemSource> = OnceLock::new();
     static KEYS: OnceLock<[Arc<str>; 10]> = OnceLock::new();
     if crate::drives::is_network_path(path) || !local_file(path) {
@@ -271,6 +271,9 @@ pub fn read(path: &Path, paired_jpeg: Option<bool>) -> [String; 11] {
         "System.SimpleRating", "System.Photo.CameraManufacturer", "System.Photo.FocalLength", "System.Photo.DateTaken",
     ].map(Arc::from));
     let (data, embedded) = photo_header(path).unwrap_or_default();
+    // Navigation can cancel a scan while a read is in progress. Avoid
+    // opening a sidecar or queuing a shell request for the previous folder.
+    if !current() { return Default::default(); }
     let Sidecar { stars, adjusted, label } = paired_jpeg.and_then(|jpeg| sidecar(path, jpeg)).unwrap_or_default();
     let rating = stars.or(embedded);
     let mut values = fields(&[], rating);
@@ -281,7 +284,7 @@ pub fn read(path: &Path, paired_jpeg: Option<bool>) -> [String; 11] {
     values[10] = label;
     values[8] = rf_convert::ext_of(path).to_ascii_uppercase();
     // A complete EXIF/XMP record needs no second read by a shell handler.
-    if values[..8].iter().any(String::is_empty) {
+    if values[..8].iter().any(String::is_empty) && current() {
         let source = SOURCE.get_or_init(|| SystemSource::new(Duration::from_secs(2)));
         let cells = source.read(path, names).unwrap_or_default();
         for (value, fallback) in values.iter_mut().zip(fields(&cells, rating)) {
