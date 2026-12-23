@@ -25,16 +25,20 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     }
     let src = path.metadata().ok()?;
     let sidecar = path.with_extension("xmp");
-    let (stamp, revision) = match sidecar.metadata() {
-        Ok(meta) => {
+    let (stamp, revision) = match sidecar.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.file_attributes() & 0x400 == 0 && meta.len() <= 4 << 20 => {
             let mut xml = String::new();
-            std::fs::File::open(&sidecar).ok()?.take(1 << 20).read_to_string(&mut xml).ok()?;
-            (meta.last_write_time(), instance(&xml)?)
+            std::fs::File::open(&sidecar).ok()?.take((4 << 20) + 1).read_to_string(&mut xml).ok()?;
+            let revision = instance(&xml)?;
+            if xml.len() as u64 != meta.len() {
+                return None;
+            }
+            (meta.last_write_time(), Some(revision))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, String::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
         _ => return None,
     };
-    let hash = lookup(&store, path, src.file_size(), src.last_write_time(), &revision)?;
+    let hash = lookup(&store, path, src.file_size(), src.last_write_time(), revision.as_ref())?;
     let dir = cache_dir(&root.join("1024"), hash)?;
     let mut file = path.file_name()?.to_owned();
     file.push(".jpg");
@@ -74,10 +78,74 @@ fn fit_render(full: Bgra, size: u32) -> Option<Bgra> {
     Some(Bgra { width, height, data: dst.into_vec() })
 }
 
-fn instance(xml: &str) -> Option<String> {
-    let id = xml.split_once("xmpMM:InstanceID=\"")?.1.split_once('"')?.0;
+fn instance(xml: &str) -> Option<(String, bool)> {
+    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    let doc = roxmltree::Document::parse_with_options(xml, roxmltree::ParsingOptions { nodes_limit: 65536, ..Default::default() }).ok()?;
+    let root = doc.root_element();
+    let rdf = if root.has_tag_name((RDF, "RDF")) { root } else {
+        let mut roots = root.children().filter(|n| n.has_tag_name((RDF, "RDF")));
+        let first = roots.next()?;
+        if roots.next().is_some() {
+            return None;
+        }
+        first
+    };
+    // Only top-level properties describe this revision. History and derived
+    // documents may carry perfectly valid IDs for completely different edits.
+    let mut id = None;
+    let mut settings = None;
+    for desc in rdf.children().filter(|n| n.has_tag_name((RDF, "Description"))) {
+        if desc.attribute((RDF, "about")).is_some_and(|s| !s.is_empty()) { return None; }
+        for (key, slot) in [
+            (("http://ns.adobe.com/xap/1.0/mm/", "InstanceID"), &mut id),
+            (("http://ns.adobe.com/camera-raw-settings/1.0/", "HasSettings"), &mut settings),
+        ] {
+            if let Some(value) = desc.attribute(key) && slot.replace(value).is_some() {
+                return None;
+            }
+            for child in desc.children().filter(|n| n.has_tag_name(key)) {
+                if child.children().any(|n| n.is_element()) || slot.replace(child.text()?.trim()).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    let id = id?;
+    let edited = match settings {
+        Some("True") => true,
+        None | Some("False") => false,
+        _ => return None,
+    };
     (id.len() >= 32 && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b":-.".contains(&b)))
-        .then(|| id.to_owned())
+        .then(|| (id.to_owned(), edited))
+}
+
+// Bridge v36 stores a flattened property list in a BLOB, not an XML packet.
+// Match whole top-level fields, never a bare ID from History[n]/stEvt:instanceID.
+fn same_revision(blob: &[u8], expected: Option<&(String, bool)>) -> bool {
+    let mut fields = blob.split(|b| b.is_ascii_whitespace()).filter(|s| !s.is_empty());
+    let mut id = None;
+    let mut edited = None;
+    while let Some(field) = fields.next() {
+        let slot = match field {
+            b"xmpMM:InstanceID" => &mut id,
+            b"crs:HasSettings" => &mut edited,
+            _ => continue,
+        };
+        let Some(value) = fields.next() else { return false };
+        if slot.replace(value).is_some() {
+            return false;
+        }
+    }
+    let has_edits = match edited {
+        Some(b"True") => true,
+        None | Some(b"False") => false,
+        _ => return false,
+    };
+    match expected {
+        Some((current, settings)) => id == Some(current.as_bytes()) && *settings == has_edits,
+        None => !has_edits,
+    }
 }
 
 fn cache_dir(root: &Path, hash: u32) -> Option<PathBuf> {
@@ -103,17 +171,16 @@ fn cache_dir(root: &Path, hash: u32) -> Option<PathBuf> {
 // Windows ships SQLite. Open a private read-only connection with no busy wait.
 // Use the size index and require an exact path, Windows FILETIME, current preview
 // stamp and (when a sidecar is present) the same XMP document revision.
-fn lookup(store: &Path, path: &Path, size: u64, stamp: u64, revision: &str) -> Option<u32> {
+fn lookup(store: &Path, path: &Path, size: u64, stamp: u64, revision: Option<&(String, bool)>) -> Option<u32> {
     let filename = CString::new(store.to_str()?).ok()?;
     let name = CString::new(path.to_str()?).ok()?;
-    let id = CString::new(revision).ok()?;
-    let query = c"SELECT parentPathHash FROM FileSystem_Nodes INDEXED BY index_FileSystem_Nodes_size
+    let query = c"SELECT parentPathHash, CAST(coalesce(xmpText,'') AS BLOB) FROM FileSystem_Nodes INDEXED BY index_FileSystem_Nodes_size
         WHERE size=?1 AND displayPath=?2 COLLATE BINARY AND modifiedOrig=?3
         AND CAST(previewCookie AS TEXT) LIKE CAST(modifiedOrig AS TEXT)||':%'
-        AND ((?4<>'' AND instr(xmpText,?4)>0) OR (?4='' AND instr(coalesce(xmpText,''),'crs:HasSettings=\"True\"')=0))
+        AND length(CAST(coalesce(xmpText,'') AS BLOB)) <= 4194304
         LIMIT 2";
     let mut db = null_mut();
-    // SQLite borrows name and id with SQLITE_STATIC. Both live until the statement
+    // SQLite borrows name with SQLITE_STATIC. It lives until the statement
     // is finalized. A failed open may also return a connection that needs closing.
     unsafe {
         let rc = sqlite3_open_v2(filename.as_ptr(), &mut db, 1 | 0x40000, std::ptr::null());
@@ -125,10 +192,18 @@ fn lookup(store: &Path, path: &Path, size: u64, stamp: u64, revision: &str) -> O
             && !stmt.is_null() && sqlite3_bind_int64(stmt, 1, size as i64) == 0
             && sqlite3_bind_text(stmt, 2, name.as_ptr(), -1, None) == 0
             && sqlite3_bind_int64(stmt, 3, stamp as i64) == 0
-            && sqlite3_bind_text(stmt, 4, id.as_ptr(), -1, None) == 0 && sqlite3_step(stmt) == 100
+            && sqlite3_step(stmt) == 100
         {
             let hash = sqlite3_column_int64(stmt, 0);
-            (sqlite3_step(stmt) == 101).then(|| u32::try_from(hash).ok()).flatten()
+            // SQLite owns the bytes until the next step. A zero-length BLOB has a null pointer.
+            let ptr = sqlite3_column_blob(stmt, 1);
+            let len = sqlite3_column_bytes(stmt, 1);
+            let valid = if len == 0 {
+                revision.is_none()
+            } else {
+                !ptr.is_null() && len > 0 && same_revision(std::slice::from_raw_parts(ptr, len as usize), revision)
+            };
+            (valid && sqlite3_step(stmt) == 101).then(|| u32::try_from(hash).ok()).flatten()
         } else {
             None
         };
@@ -148,6 +223,8 @@ unsafe extern "C" {
     fn sqlite3_bind_int64(stmt: Handle, i: i32, value: i64) -> i32;
     fn sqlite3_step(stmt: Handle) -> i32;
     fn sqlite3_column_int64(stmt: Handle, i: i32) -> i64;
+    fn sqlite3_column_blob(stmt: Handle, i: i32) -> *const u8;
+    fn sqlite3_column_bytes(stmt: Handle, i: i32) -> i32;
     fn sqlite3_finalize(stmt: Handle) -> i32;
     fn sqlite3_close(db: Handle) -> i32;
 }
@@ -187,6 +264,23 @@ mod tests {
         assert!(instance("xmpMM:InstanceID=\"\"").is_none());
         assert!(instance("xmpMM:InstanceID=\"short\"").is_none());
         let id = "xmp.iid:12345678-1234-1234-1234-123456789012";
-        assert_eq!(instance(&format!("xmpMM:InstanceID=\"{id}\"")).as_deref(), Some(id));
+        let packet = format!(r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+            xmlns:mm="http://ns.adobe.com/xap/1.0/mm/" xmlns:c="http://ns.adobe.com/camera-raw-settings/1.0/">
+            <r:Description mm:InstanceID="{id}"><c:HasSettings>True</c:HasSettings></r:Description></r:RDF>"#);
+        assert_eq!(instance(&packet), Some((id.to_owned(), true)));
+        assert!(instance(&packet.replace(id, "short")).is_none());
+        assert!(instance(&packet.replace("<c:HasSettings>", &format!("<mm:InstanceID>{id}</mm:InstanceID><c:HasSettings>"))).is_none());
+    }
+
+    #[test]
+    fn a_previous_edit_in_bridge_history_is_not_the_current_edit() {
+        let rev = ("xmp.iid:current".to_owned(), true);
+        let blob = b" xmpMM:InstanceID xmp.iid:current xmpMM:History[1]/stEvt:instanceID xmp.iid:old crs:HasSettings True ";
+        assert!(same_revision(blob, Some(&rev)));
+        assert!(!same_revision(blob, Some(&("xmp.iid:old".to_owned(), true))));
+        assert!(!same_revision(blob, None));
+        assert!(!same_revision(b"xmpMM:InstanceID xmp.iid:current crs:HasSettings False", Some(&rev)));
+        assert!(!same_revision(b"xmpMM:InstanceID xmp.iid:current2 crs:HasSettings True", Some(&rev)));
+        assert!(same_revision(b"crs:HasSettings False", None));
     }
 }
