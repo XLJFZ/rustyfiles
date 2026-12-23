@@ -5005,8 +5005,8 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ),
                 sub(
                     &pp,
-                    t!("Fotoğraflar görünümünde tüm XMP dosyalarını göster"),
-                    Some(t!("Kapalıyken yalnızca tek bir RAW dosyasıyla eşleşen XMP dosyaları gizlenir")),
+                    t!("Fotoğraflar görünümünde tüm XMP ve ACR dosyalarını göster"),
+                    Some(t!("Kapalıyken yalnızca tek bir RAW dosyasıyla eşleşen XMP ve ACR dosyaları gizlenir")),
                     switch("photo-xmp", &pp, xmp, move |_, cx| settings::update(cx, |s| s.show_photo_xmp = !xmp)),
                 ),
             ]

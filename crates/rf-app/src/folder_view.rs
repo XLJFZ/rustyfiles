@@ -4834,7 +4834,7 @@ impl FolderView {
     }
 
     // Results in a virtual listing may come from different folders. Keep explicit
-    // name and dialog filters usable for finding XMP files, even in Photos.
+    // name and dialog filters usable for finding XMP and ACR files, even in Photos.
     fn view_filter(&self) -> Filter {
         let fold_xmp = self.photos() && !self.show_photo_xmp && self.filter.query.is_empty()
             && self.filter.patterns.is_empty() && matches!(self.location(), Location::Path(_));

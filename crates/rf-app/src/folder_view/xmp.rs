@@ -1,33 +1,46 @@
 //! Only the Photos listing changes. The original entries and their file attributes
-//! stay available for other layouts and for an explicit XMP search.
+//! stay available for other layouts and for an explicit sidecar search.
 use rf_core::{Entry, entry::Filter};
 use std::collections::HashMap;
 
+#[derive(Default)]
+struct Group {
+    xmp: bool,
+    acr: bool,
+    raw: bool,
+    ambiguous: bool,
+}
+
+fn sidecar(e: &Entry) -> bool {
+    matches!(&*e.ext, "xmp" | "acr")
+}
+
 pub(super) fn fold(entries: &[Entry], filter: &Filter, visible: &mut Vec<u32>) {
-    // Index only sidecars. Folders without any don't need a map of every picture.
-    let mut pairs = HashMap::new();
-    for e in entries.iter().filter(|e| &*e.ext == "xmp") {
+    // A RAW may own both files. Repeated sidecars or links leave the whole group visible.
+    let mut groups = HashMap::<String, Group>::new();
+    for e in entries.iter().filter(|e| sidecar(e)) {
         let stem = &e.name[..e.stem_len()];
         if !stem.is_empty() {
-            let pair = pairs.entry(stem.to_lowercase()).or_insert((0usize, false));
-            pair.0 += 1;
+            let group = groups.entry(stem.to_lowercase()).or_default();
+            let seen = if &*e.ext == "xmp" { &mut group.xmp } else { &mut group.acr };
+            group.ambiguous |= *seen || e.link || e.is_symlink();
+            *seen = true;
         }
     }
-    if pairs.is_empty() {
+    if groups.is_empty() {
         return;
     }
-    // A hidden second RAW or another same-name image can also own the XMP.
-    // Count all of them, but fold only when the unique RAW is itself shown.
-    for e in entries.iter().filter(|e| !e.is_dir() && &*e.ext != "xmp") {
+    // Even a hidden second RAW or a same-name JPEG could own the sidecars.
+    for e in entries.iter().filter(|e| !e.is_dir() && !sidecar(e)) {
         let stem = &e.name[..e.stem_len()];
-        if let Some(pair) = pairs.get_mut(&stem.to_lowercase()) {
-            pair.0 += 1;
-            pair.1 = rf_convert::is_camera_raw(&e.ext) && !e.link && filter.accepts(e);
+        if let Some(group) = groups.get_mut(&stem.to_lowercase()) {
+            group.ambiguous |= group.raw || !rf_convert::is_camera_raw(&e.ext) || e.link || e.is_symlink() || !filter.accepts(e);
+            group.raw = true;
         }
     }
     visible.retain(|&i| {
         let e = &entries[i as usize];
-        &*e.ext != "xmp" || e.link || pairs.get(&e.name[..e.stem_len()].to_lowercase()) != Some(&(2, true))
+        !sidecar(e) || groups.get(&e.name[..e.stem_len()].to_lowercase()).is_none_or(|g| !g.raw || g.ambiguous)
     });
 }
 
@@ -46,6 +59,22 @@ mod tests {
     #[test]
     fn folds_matching_sidecars_without_changing_order() {
         assert_eq!(shown(&["山.01.XMP", "山.01.NEF", "AB.cr3", "ab.xmp", "test.arw", "test.XMP"]), [4, 2, 1]);
+    }
+
+    #[test]
+    fn one_raw_can_own_an_acr_with_or_without_an_xmp() {
+        assert_eq!(shown(&["山.01.ACR", "山.01.NEF", "AB.cr3", "ab.xmp", "ab.Acr"]), [2, 1]);
+        assert_eq!(shown(&["a.acr", "b.xmp", "b.acr", "c.acr", "c.ACR", "c.arw", "c.xmp"]), [6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(shown(&["a.nef", "a.jpg", "a.xmp", "a.acr"]), [3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn linked_acr_keeps_both_sidecars_visible() {
+        let mut entries = ["a.arw", "a.xmp", "a.acr"].map(|name| Entry::new(name, EntryKind::File, 0, 0, 0, 0));
+        entries[2].attrs = rf_core::attrs::REPARSE_POINT;
+        let mut visible = vec![0, 1, 2];
+        fold(&entries, &Filter::default(), &mut visible);
+        assert_eq!(visible, [0, 1, 2]);
     }
 
     #[test]
