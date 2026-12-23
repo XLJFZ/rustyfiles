@@ -85,22 +85,55 @@ fn embedded_rating(mut data: &[u8]) -> Option<i8> {
     None
 }
 
-// A JPEG XL container stores a big-endian TIFF offset at the front of its Exif box.
-fn jxl_exif(mut data: &[u8]) -> Option<&[u8]> {
+// Only inspect complete boxes in the bounded file prefix.
+fn child_box<'a>(mut data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     while data.len() >= 8 {
         let len = u32::from_be_bytes(data[..4].try_into().ok()?) as usize;
         if len < 8 { return None; }
         let (item, rest) = data.split_at_checked(len)?;
-        if &item[4..8] == b"Exif" {
-            let offset = u32::from_be_bytes(item.get(8..12)?.try_into().ok()?) as usize;
-            return item.get(12..)?.get(offset..);
-        }
+        if &item[4..8] == kind { return Some(&item[8..]); }
         data = rest;
     }
     None
 }
 
+// A JPEG XL container stores a big-endian TIFF offset at the front of its Exif box.
+fn jxl_exif(data: &[u8]) -> Option<&[u8]> {
+    let item = child_box(data, b"Exif")?;
+    let offset = u32::from_be_bytes(item.get(..4)?.try_into().ok()?) as usize;
+    item.get(4..)?.get(offset..)
+}
+
+fn canon_fields(data: &[u8], values: &mut [String; 9]) -> Option<()> {
+    let canon = child_box(child_box(data, b"moov")?, b"uuid")?;
+    if canon.get(..16)? != [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0,
+        0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48] { return None; }
+    let boxes = &canon[16..];
+    exif_fields(child_box(boxes, b"CMT1")?, values);
+    // CMT2 starts at the EXIF subdirectory. Append a one-entry TIFF directory
+    // pointing to it in memory so existing offsets and exposure units survive.
+    let exif = child_box(boxes, b"CMT2")?;
+    if exif.get(..4)? != b"II*\0" { return None; }
+    let offset = exif.get(4..8)?;
+    let mut copy = exif.to_vec();
+    let at = u32::try_from(copy.len()).ok()?;
+    copy.extend_from_slice(&[1, 0, 105, 135, 4, 0, 1, 0, 0, 0]);
+    copy.extend_from_slice(offset);
+    copy.extend_from_slice(&[0; 4]);
+    copy[4..8].copy_from_slice(&at.to_le_bytes());
+    exif_fields(&copy, values);
+    Some(())
+}
+
 fn camera_fields(data: &[u8], values: &mut [String; 9]) {
+    if data.get(4..12) == Some(b"ftypcrx ") {
+        let _ = canon_fields(data, values);
+    } else {
+        exif_fields(data, values);
+    }
+}
+
+fn exif_fields(data: &[u8], values: &mut [String; 9]) {
     use exif::Tag;
     let data = if data.get(4..8) == Some(b"JXL ") { jxl_exif(data).unwrap_or_default() } else { data };
     // A TIFF's pixel strips and some tags can be beyond the bounded prefix.
@@ -117,7 +150,15 @@ fn camera_fields(data: &[u8], values: &mut [String; 9]) {
     let tags = [(0, Tag::Model), (1, Tag::LensModel), (2, Tag::FNumber), (3, Tag::PhotographicSensitivity),
         (4, Tag::ExposureTime), (6, Tag::FocalLength)];
     for (index, tag) in tags {
-        if let Some(field) = exif.get_field(tag, exif::In::PRIMARY) {
+        // Some DJI DNGs record only lens specifications. Keep actual focal length separate.
+        if let Some(field) = exif.get_field(tag, exif::In::PRIMARY).or_else(|| {
+            if tag != Tag::LensModel { return None; }
+            let spec = exif.get_field(Tag::LensSpecification, exif::In::PRIMARY)?;
+            match &spec.value {
+                exif::Value::Rational(items) if items.len() == 4 && items.iter().all(|v| v.num > 0 && v.denom > 0) => Some(spec),
+                _ => None,
+            }
+        }) {
             let text = field.display_value().with_unit(&exif).to_string();
             let label = text.trim_matches('"').trim();
             if !label.is_empty() && label.len() < 200 && !label.chars().any(char::is_control) {
@@ -216,6 +257,15 @@ pub fn read(path: &Path) -> [String; 9] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_boxes_never_supply_camera_metadata() {
+        assert_eq!(child_box(b"\0\0\0\x07moov", b"moov"), None);
+        assert_eq!(child_box(b"\0\0\0\x09moov", b"moov"), None);
+        assert_eq!(child_box(b"\0\0\0\x08free\0\0\0\x09moovA", b"moov"), Some(&b"A"[..]));
+        assert_eq!(jxl_exif(b"\0\0\0\x0cExif\0\0\0\x01"), None);
+        assert_eq!(canon_fields(b"\0\0\0\x10moov\0\0\0\x08uuid", &mut Default::default()), None);
+    }
 
     #[test]
     fn a_rejected_raw_and_a_cleared_rating_override_the_camera() {
