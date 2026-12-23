@@ -133,6 +133,12 @@ impl SettingsExt for Settings {
         if std::env::var_os("RUSTYFILES_RENDERER").is_none() {
             gpui_platform_windows::hybrid::set_mode(renderer_mode(self.renderer, crate::background::DOCK_PROCESS.load(Ordering::Relaxed)));
         }
+        // HyperGlass is the graphics card's: with the CPU renderer chosen the Glass backdrop shows as Acrylic (`rf_settings::glass_gpu`)
+        let cpu = match env_renderer_pref() {
+            Some(p) => p == RendererPref::Cpu,
+            None => self.renderer == RendererPref::Cpu,
+        };
+        set_glass_cpu_renderer(cpu);
     }
 
     fn apply_text_size(&self) {
@@ -1301,6 +1307,7 @@ mod dock_tests {
     #[test]
     fn hyperisland_is_off_unless_turned_on() {
         assert!(!Settings::default().dock_hyperisland);
+        assert!(!Settings::default().dock_hyperisland_lock_keys);
         let on = Settings { dock_hyperisland: true, ..Default::default() };
         let back = Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap();
         assert!(back.dock_hyperisland, "on survives a save and a load");

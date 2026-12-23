@@ -93,7 +93,7 @@
   <img alt="Ayrıntılar görünümünde bir Projects klasörünü gösteren rustyfiles; sekmeler, bir yol çubuğu ve kenar çubuğunda sabitlenmiş klasörler var; pencere masaüstü duvar kâğıdının üzerinde cam gibi" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, deneysel HyperGlass arka planıyla (Ayarlar › Appearance). Varsayılan, Explorer'da olduğu gibi Mica'dır.</sub>
+<sub>Windows, HyperGlass arka planıyla, yalnızca GPU (Ayarlar › Görünüm). Varsayılan, Explorer'da olduğu gibi Mica'dır.</sub>
 
 ## Ne kadar hızlı
 
@@ -340,7 +340,7 @@ SHA-256 değeriyle denetlenir ve istediğiniz zaman kaldırılabilir.
 
 Ayarlar › Add-ons içinde iki tane daha var; aynı şekilde kurulurlar ve bizim yaptığımızdır (MIT): penceresi hiç donmayan bir görev yöneticisi olan **HyperTask** ([kaynak](https://github.com/gelenmedya/hypertask)), Dock bunu Windows'un Görev Yöneticisi yerine açabilir, ve Windows için bir GPU terminali olan **inalterm** (deneysel, [kaynak](https://github.com/gelenmedya/inalterm)). Sayfa bir mağazadır: satırları ayrıntılar için açılan bir liste; her eklenti rustyfiles ya da Topluluk olarak işaretlidir, Temalar bölümü bir renk temasını kurar ve uygular.
 
-## Windows'ta deneysel: HyperGlass, Dock ve masaüstü
+## Windows'ta: HyperGlass (yalnızca GPU), deneysel Dock ve masaüstü
 
 Varsayılan olarak kapalı ve erken aşamada: tek bir bilgisayarda, iki monitörle yapılıp denendi. Pürüzler bekleyin ve
 bulduklarınızı bildirin. rustyfiles'ı çalıştırmanın dört yolundan üçünde (Ayarlar › General › How rustyfiles runs) Explorer arka planda çalışmaya devam eder ve diskte Windows'tan hiçbir şey kaldırılmaz ya da değiştirilmez. Dördüncüsü, rustyfiles'ın Windows kabuğu olması, oturum açılırken Explorer'ı başlatmaz; küçük bir bekçi bir şey ters giderse Explorer'ı geri verir ve kaldırınca her şey yerine döner.

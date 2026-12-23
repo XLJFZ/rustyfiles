@@ -9,17 +9,19 @@
 //! that shell already shows its own volume bar (issue 2698).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::StreamExt as _;
 use gpui_kit::*;
-use rf_win::dock::hyperisland::{Activity, TransferState};
+use rf_win::dock::hyperisland::{Activity, LockKey, TransferState, pipe};
 use rf_win::sysstatus::bluetooth::Device;
 use rf_win::sysstatus::power::BatterySnapshot;
 use rf_win::shellhost::appcmd::{Shell, shell_now};
-use rf_win::sysstatus::media::{self, Artwork, MediaSession, Transport};
+use rf_win::sysstatus::media::{self, Artwork, MediaSession, MediaSnapshot, Timeline, Transport};
+use rf_win::dock::icons::icon_bgra_chain;
+use rf_win::dock::model::IconSource;
 use rf_win::sysstatus::{Subscription, audio, bluetooth, hyperwatch, power};
 
 use super::Event;
@@ -114,7 +116,139 @@ pub fn music_alert(before: Option<&(String, String, bool)>, now: &MediaSession, 
     }
     let new_track = b.0 != now.title || b.1 != now.artist;
     let toggled = b.2 != now.playing && user_key;
-    (new_track || toggled).then(|| Activity::Music { title: now.title.clone(), artist: now.artist.clone(), app: now.app.clone(), playing: now.playing })
+    (new_track || toggled).then(|| music_of(now))
+}
+
+/// The playing session as the island's activity. A session with no title yet goes by the program's name. Pure.
+pub fn music_of(now: &MediaSession) -> Activity {
+    let title = if now.title.is_empty() { now.app.clone() } else { now.title.clone() };
+    Activity::Music { title, artist: now.artist.clone(), app: now.app.clone(), playing: now.playing }
+}
+
+/// What the expanded music form needs of the session beside the activity's words: which program plays, which of the buttons it
+/// allows, and where the track is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Player {
+    pub can_previous: bool,
+    pub can_next: bool,
+    pub can_toggle: bool,
+    pub app: String,
+    pub aumid: String,
+    /// How many programs have a media session, and which of them (from 0) this is.
+    pub sources: usize,
+    pub source: usize,
+    pub can_seek: bool,
+    pub playing: bool,
+    /// None: the player tells no length (a live stream), so there is no bar.
+    pub timeline: Option<Timeline>,
+}
+
+/// Pure.
+pub fn player_of(s: &MediaSession, snap: &MediaSnapshot) -> Player {
+    Player {
+        app: s.app.clone(),
+        aumid: snap.aumid.clone(),
+        sources: snap.sources,
+        source: snap.source,
+        can_previous: s.can_previous,
+        can_next: s.can_next,
+        can_toggle: s.can_toggle,
+        can_seek: s.can_seek,
+        playing: s.playing,
+        timeline: snap.timeline,
+    }
+}
+
+/// The playing program's icon (its AppUserModelID, the picture once the shell has given it).
+static APP_ICON: std::sync::Mutex<Option<(String, Option<std::sync::Arc<Artwork>>)>> = std::sync::Mutex::new(None);
+const APP_ICON_PX: u32 = 32;
+
+/// The icon of the program `aumid`, when it is the one playing and it has been read.
+pub fn app_icon(aumid: &str) -> Option<std::sync::Arc<Artwork>> {
+    APP_ICON.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(id, _)| id == aumid).and_then(|(_, a)| a.clone())
+}
+
+/// Another program plays: its icon is read on a thread of its own (the shell may be slow) and the island drawn again.
+fn keep_app_icon(aumid: &str, tx: &UnboundedSender<Event>) {
+    let mut kept = APP_ICON.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.as_ref().is_some_and(|(id, _)| id == aumid) {
+        return;
+    }
+    *kept = Some((aumid.to_string(), None));
+    drop(kept);
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let (aumid, tx) = (aumid.to_string(), tx.clone());
+    let spawned = std::thread::Builder::new().name("rf-hypericon".into()).spawn(move || {
+        let Ok(icon) = icon_bgra_chain(&[IconSource::Packaged(aumid.clone())], APP_ICON_PX) else { return };
+        let art = std::sync::Arc::new(Artwork { size: APP_ICON_PX, bgra: icon.data, id: NEXT.fetch_add(1, Ordering::Relaxed) });
+        if let Some(kept) = APP_ICON.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|(id, _)| *id == aumid) {
+            kept.1 = Some(art);
+            let _ = tx.unbounded_send(Event::Cover);
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("hyperisland: the player's icon was not read: {e}");
+    }
+}
+
+/// The click on the player's name or cover: its program comes forward.
+pub fn open_player() {
+    let Some(p) = player().filter(|p| !p.aumid.is_empty()) else { return };
+    // (off the interface thread: listing the windows and starting a program both wait)
+    let spawned = std::thread::Builder::new().name("rf-hyperopen".into()).spawn(move || media::open_player(&p.aumid));
+    if let Err(e) = spawned {
+        log::warn!("hyperisland: the player was not opened: {e}");
+    }
+}
+
+/// The user jumped to `ms`: the bar stands there at once, not where the track was until the player says it moved.
+pub fn sought(ms: u64) {
+    if let Some(t) = PLAYER.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|p| p.timeline.as_mut()) {
+        t.position_ms = ms.min(t.duration_ms);
+        t.at = Instant::now();
+    }
+}
+
+static PLAYER: std::sync::Mutex<Option<Player>> = std::sync::Mutex::new(None);
+
+/// The session there is now (`None`: no program has one).
+pub fn player() -> Option<Player> {
+    PLAYER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn keep_player(p: Option<Player>) {
+    *PLAYER.lock().unwrap_or_else(|e| e.into_inner()) = p;
+}
+
+/// Whether the lock keys are shown (their switch), read by the watch's thread.
+static LOCK_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// The settings were read.
+pub fn set_lock_keys(on: bool) {
+    LOCK_KEYS.store(on, Ordering::Relaxed);
+}
+
+/// The looks at a lock's state after its key went down, ms after it: the hook hears of a key before Windows has flipped the lock.
+const LOCK_LOOKS_MS: [u64; 2] = [40, 120];
+
+/// Reads the lock a moment after its key and tells it; a second look corrects the first if the lock flipped late. Its own thread:
+/// the watch's must not sleep.
+fn tell_lock(vk: u16, tx: UnboundedSender<Event>) {
+    let Some(key) = LockKey::of(vk) else { return };
+    let spawned = std::thread::Builder::new().name("rf-hyperlock".into()).spawn(move || {
+        let mut told = None;
+        for wait in LOCK_LOOKS_MS {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            let on = hyperwatch::lock_on(vk);
+            if told != Some(on) {
+                told = Some(on);
+                let _ = tx.unbounded_send(Event::Push(Activity::LockKey { key, on }));
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("hyperisland: the lock key was not read: {e}");
+    }
 }
 
 /// The low battery levels announced once each while the battery runs down (design, "My calls").
@@ -224,6 +358,8 @@ pub fn transfer_news(
 
 /// The subscriptions; dropping them stops every source.
 pub struct Sources {
+    _pipe: Option<pipe::Server>,
+    _notices: Task<()>,
     _ops: Option<gpui_kit::Subscription>,
     _audio: Subscription,
     _watch: Subscription,
@@ -234,6 +370,16 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// The next program that has a media session.
+    pub fn next_source(&self) {
+        self.media.next_source();
+    }
+
+    /// A jump within the track, from the expanded form's bar.
+    pub fn seek(&self, ms: u64) {
+        self.media.seek(ms);
+    }
+
     /// Previous, play / pause or next, from the expanded music form.
     pub fn transport(&self, t: Transport) {
         self.media.transport(t);
@@ -247,6 +393,16 @@ pub fn push(a: Activity, cx: &mut App) {
 
 /// Starts the sources; their news reaches `super::apply` on the Dock's thread.
 pub fn start(cx: &mut App) -> Sources {
+    // A slow frame must not leave a backlog of notices or delay the other sources.
+    let (mut post, mut notices) = futures::channel::mpsc::channel(4);
+    let server = pipe::serve(move |request| {
+        let _ = post.try_send(request);
+    });
+    let notices = cx.spawn(async move |cx| {
+        while let Some(request) = notices.next().await {
+            cx.update(|cx| super::refresh_with_notice(Some(request), cx));
+        }
+    });
     let (tx, mut rx) = unbounded::<Event>();
     let audio_tx: UnboundedSender<Event> = tx.clone();
     // (the first reading is the state at the start, not a change: it is only remembered)
@@ -288,7 +444,14 @@ pub fn start(cx: &mut App) -> Sources {
     let media_tx = tx.clone();
     let last_track = std::sync::Mutex::new(None::<(String, String, bool)>);
     let media_watch = media::subscribe(move |snap| {
-        let Some(now) = snap.session.as_ref() else { return };
+        let Some(now) = snap.session.as_ref() else {
+            // (the player is gone: its buttons dim)
+            keep_player(None);
+            let _ = media_tx.unbounded_send(Event::Cover);
+            return;
+        };
+        keep_player(Some(player_of(now, snap)));
+        keep_app_icon(&snap.aumid, &media_tx);
         // (the cover first: a new track's activity finds it when it is drawn; a cover that comes later draws the island again)
         if keep_cover(now) {
             let _ = media_tx.unbounded_send(Event::Cover);
@@ -298,6 +461,9 @@ pub fn start(cx: &mut App) -> Sources {
             let _ = media_tx.unbounded_send(Event::Push(a));
         }
         *prev = Some((now.title.clone(), now.artist.clone(), now.playing));
+        // (after the news: a pause from the island's own button notes no key and is no news, yet the symbol has to follow it, and
+        // the buttons the player allows may have changed)
+        let _ = media_tx.unbounded_send(Event::Refresh(music_of(now)));
     });
     let watch_tx = tx;
     // (Windows sends the panel's brightness once when the watch registers, and again with the same value at times: only a real change
@@ -305,6 +471,11 @@ pub fn start(cx: &mut App) -> Sources {
     let last_brightness = std::sync::Mutex::new(None::<u32>);
     let watch = hyperwatch::start(move |signal| match signal {
         hyperwatch::Signal::UserKey => note_key(),
+        hyperwatch::Signal::LockKey(vk) => {
+            if LOCK_KEYS.load(Ordering::Relaxed) {
+                tell_lock(vk, watch_tx.clone());
+            }
+        }
         hyperwatch::Signal::PanelBrightness(v) => {
             let mut prev = last_brightness.lock().unwrap_or_else(|e| e.into_inner());
             if brightness_changed(*prev, v) && brightness_alert(shell_now()) {
@@ -330,7 +501,7 @@ pub fn start(cx: &mut App) -> Sources {
             }
         })
     });
-    Sources { _ops: ops, _audio: audio_sub, _watch: watch, _power: power_sub, _bluetooth: bt_sub, media: media_watch, _pump: pump }
+    Sources { _pipe: server, _notices: notices, _ops: ops, _audio: audio_sub, _watch: watch, _power: power_sub, _bluetooth: bt_sub, media: media_watch, _pump: pump }
 }
 
 #[cfg(test)]
@@ -383,7 +554,17 @@ mod tests {
     use rf_win::sysstatus::media::MediaSession;
 
     fn track(title: &str, artist: &str, playing: bool) -> MediaSession {
-        MediaSession { app: "Spotify".into(), title: title.into(), artist: artist.into(), playing, can_previous: true, can_next: true, can_toggle: true, artwork: None }
+        MediaSession { app: "Spotify".into(), title: title.into(), artist: artist.into(), playing, can_previous: true, can_next: true, can_toggle: true, can_seek: true, artwork: None }
+    }
+
+    #[test]
+    fn the_island_keeps_what_the_session_allows_and_which_of_the_players_it_is() {
+        let mut s = track("", "", false);
+        s.can_next = false;
+        let snap = rf_win::sysstatus::media::MediaSnapshot { sources: 3, source: 1, aumid: "Spotify.exe".into(), ..Default::default() };
+        let p = super::player_of(&s, &snap);
+        assert_eq!((p.sources, p.source, p.aumid.as_str(), p.can_next, p.can_previous), (3, 1, "Spotify.exe", false, true));
+        assert!(matches!(super::music_of(&s), Activity::Music { title, .. } if title == "Spotify"), "no title yet: the program's name");
     }
 
     #[test]

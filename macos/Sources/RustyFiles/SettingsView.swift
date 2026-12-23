@@ -252,7 +252,7 @@ enum SettingsContent {
         case .startup:
             return pick(generalPool(), ["When rustyfiles starts", "Specific pages"])
                 + pick(advancedRows(), ["Open rustyfiles when you log in", "Keep running when the last window closes",
-                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch",
+                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch", "Bar look", "Bar position",
                                         "Open disks when they're connected"])
         case .integration:
             return pick(advancedRows(), ["Default file manager", "Open archives with rustyfiles"])

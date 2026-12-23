@@ -90,10 +90,17 @@ pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, skip: 
     loop {
         let held = paths.clone();
         // (waited for a few seconds at most: the window must come even when Windows does not name the programs)
-        let holders = cx.background_spawn(async move { lockers::who_holds_within(&held, std::time::Duration::from_secs(4)) }).await;
-        let closable: Vec<u32> = holders.iter().filter(|l| lockers::can_close(l)).map(|l| l.pid).collect();
-        let rich = in_use_rich(&paths, &holders);
-        let msg = if holders.is_empty() { format!("{why}\n\n{}", t!("Onu kullanan programı ya da pencereyi kapatıp yeniden deneyin.")) } else { why.to_string() };
+        let holdings = cx.background_spawn(async move { lockers::holdings_within(&held, std::time::Duration::from_secs(4)) }).await;
+        // every program named for a file or for the folder as a whole can be asked to close
+        let mut all: Vec<lockers::Locker> = Vec::new();
+        for l in holdings.files.iter().flat_map(|f| f.lockers.iter()).chain(holdings.folder_lockers.iter()) {
+            if !all.iter().any(|x| x.pid == l.pid) {
+                all.push(l.clone());
+            }
+        }
+        let closable: Vec<u32> = all.iter().filter(|l| lockers::can_close(l)).map(|l| l.pid).collect();
+        let rich = in_use_rich(&paths, &holdings);
+        let msg = in_use_message(why, &holdings, single_file_target(&paths, &holdings));
         let mut labels: Vec<(SharedString, Kind)> = vec![(t!("Yeniden dene").into(), Kind::Primary)];
         let close_ix = (!closable.is_empty()).then(|| {
             labels.push(if force { (t!("Zorla kapat").into(), Kind::Danger) } else { (t!("Programları kapat").into(), Kind::Normal) });
@@ -167,8 +174,11 @@ pub(crate) async fn ask_no_room(folder: PathBuf, need: u64, free: u64, handle: A
     }
 }
 
-/// The "in use" window's layout: a big lock, the item with its icon, name and folder, and the programs that hold it.
-fn in_use_rich(paths: &[PathBuf], holders: &[rf_win::lockers::Locker]) -> crate::prompt::Rich {
+/// The "in use" window's layout: a big lock, the item with its icon, name and folder, and the programs that hold it. For a folder
+/// (or several items) each held file is a row with its path relative to the folder and the programs holding that file; programs
+/// Windows only names for the folder as a whole stay program rows (Discussion 3029). A single file is the item itself: its rows
+/// are the program rows as before.
+fn in_use_rich(paths: &[PathBuf], holdings: &rf_win::lockers::Holdings) -> crate::prompt::Rich {
     use gpui_kit::assets::IconName as L;
     let Some(path) = paths.first() else { return crate::prompt::Rich { symbol: L::Lock, item: (L::File, SharedString::default(), None), list: None } };
     let mut name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
@@ -178,14 +188,98 @@ fn in_use_rich(paths: &[PathBuf], holders: &[rf_win::lockers::Locker]) -> crate:
     }
     let place = path.parent().map(|d| SharedString::from(d.display().to_string()));
     let icon = if path.is_dir() { L::Folder } else { L::File };
-    let list = (!holders.is_empty()).then(|| {
-        let rows = holder_rows(holders)
-            .into_iter()
-            .map(|(text, end)| (L::AppWindow, SharedString::from(text), SharedString::from(end)))
-            .collect();
-        (SharedString::from(t!("Kullanan programlar")), rows)
-    });
+    let single_file = single_file_target(paths, holdings);
+    let list = if single_file {
+        let mut all = holdings.folder_lockers.clone();
+        all.extend(holdings.files.iter().flat_map(|f| f.lockers.iter().cloned()));
+        all.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        (!all.is_empty()).then(|| {
+            let rows = holder_rows(&all).into_iter().map(|(text, end)| (L::AppWindow, SharedString::from(text), SharedString::from(end))).collect();
+            (SharedString::from(t!("Kullanan programlar")), rows)
+        })
+    } else {
+        let mut rows: Vec<(gpui_kit::assets::IconName, SharedString, SharedString)> = Vec::new();
+        for f in &holdings.files {
+            rows.push((L::File, SharedString::from(blocking_display_path(paths, &f.path)), SharedString::from(file_holders_text(&f.lockers))));
+        }
+        for (text, end) in holder_rows(&holdings.folder_lockers) {
+            rows.push((L::AppWindow, SharedString::from(text), SharedString::from(end)));
+        }
+        if rows.is_empty() {
+            None
+        } else {
+            let heading = if holdings.files.is_empty() {
+                t!("Kullanan programlar")
+            } else if holdings.folder_lockers.is_empty() {
+                t!("Kullanımdaki dosyalar")
+            } else {
+                t!("Kullanımdaki dosyalar ve programlar")
+            };
+            Some((SharedString::from(heading), rows))
+        }
+    };
     crate::prompt::Rich { symbol: L::Lock, item: (icon, name.into(), place), list }
+}
+
+/// Whether the dialog is about a single file (the item itself), rather than a folder or several items. Pure: checks the found
+/// items against the target, so it does not depend on the folder still being on disk when the dialog is built.
+fn single_file_target(paths: &[PathBuf], holdings: &rf_win::lockers::Holdings) -> bool {
+    paths.len() == 1 && holdings.files.len() == 1 && holdings.files[0].path == paths[0] && holdings.folder_lockers.is_empty()
+}
+
+/// Why the operation is blocked, plus what the holder list could not tell: programs Windows only names for the folder, and a
+/// folder scan that stopped at its limits (Discussion 3029).
+fn in_use_message(why: &str, holdings: &rf_win::lockers::Holdings, single_file: bool) -> String {
+    let has_holders = !holdings.files.is_empty() || !holdings.folder_lockers.is_empty();
+    let mut msg = if has_holders { why.to_string() } else { format!("{why}\n\n{}", t!("Onu kullanan programı ya da pencereyi kapatıp yeniden deneyin.")) };
+    if !single_file && !holdings.folder_lockers.is_empty() {
+        msg.push_str("\n\n");
+        if holdings.files.is_empty() {
+            msg.push_str(t!("Windows yalnızca klasörün kullanımda olduğunu bildiriyor; tam olarak hangi öğenin engellediği belirlenemedi."));
+        } else {
+            msg.push_str(t!("Windows bazı programlar için yalnızca klasörü bildiriyor; bu programların hangi dosyayı açtığı belirlenemedi."));
+        }
+    }
+    if holdings.partial {
+        msg.push_str("\n\n");
+        msg.push_str(t!("Klasör taraması sınırlıydı; sonuçlar eksik olabilir."));
+    }
+    msg
+}
+
+/// One program with its process id: "Microsoft Word (PID 8932)", or "PID 8932" when Windows gave no name.
+fn locker_label(l: &rf_win::lockers::Locker) -> String {
+    if l.name.is_empty() { format!("PID {}", l.pid) } else { format!("{} (PID {})", l.name, l.pid) }
+}
+
+/// The right-hand text of a held file's row: every program Windows named for that file, with its process id.
+fn file_holders_text(lockers: &[rf_win::lockers::Locker]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for l in lockers {
+        let label = locker_label(l);
+        if !out.contains(&label) {
+            out.push(label);
+        }
+    }
+    out.join(", ")
+}
+
+/// A held file's path as the dialog shows it: relative to the folder being acted on, with backslashes (`logs\latest.log`). With
+/// several targets at once the target's own name comes first (`Project\logs\latest.log`); a file outside them is shown by name.
+fn blocking_display_path(targets: &[PathBuf], file: &std::path::Path) -> String {
+    let file_name = || file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
+    let Some(root) = targets.iter().filter(|t| file.starts_with(t) && file != t.as_path()).max_by_key(|t| t.components().count()) else {
+        return file_name();
+    };
+    let rel = file.strip_prefix(root).unwrap_or(file);
+    let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("\\");
+    if rel.is_empty() {
+        file_name()
+    } else if targets.len() > 1 && root.file_name().is_some() {
+        format!("{}\\{rel}", root.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+    } else {
+        rel
+    }
 }
 
 /// The "in use" window's rows: one per program (its name and its process id), the processes of one program on one row with their
@@ -888,6 +982,14 @@ impl FolderView {
             self.delete_in_shell(window, cx);
             return;
         }
+        if !permanent && matches!(self.location(), rf_core::Location::Downloads) {
+            if let Some(dv) = self.downloads.clone() {
+                dv.update(cx, |v, cx| {
+                    v.delete_selected(window, cx);
+                });
+            }
+            return;
+        }
         let paths = match (self.location(), self.analysis()) {
             (rf_core::Location::DiskUsage(_), Some(dv)) => dv.read(cx).selected_path().into_iter().collect(),
             _ => self.selection_paths(),
@@ -1456,8 +1558,8 @@ impl FolderView {
                 item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")),
                 item(MENU_NEW_TEXT, t!("Yeni metin belgesi")),
                 ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: rf_win::clipboard::can_paste() },
-                item(MENU_TERMINAL, t!("Terminalde aç")),
-                item(MENU_TERMINAL_ADMIN, t!("Terminalde yönetici olarak aç")),
+                item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0),
+                item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
                 item(MENU_COPY_NAME, t!("Adı kopyala")),
             ]
@@ -1469,8 +1571,8 @@ impl FolderView {
             if single_dir {
                 v.push(item(MENU_NEW_TAB, t!("Yeni sekmede aç")));
                 v.push(item(MENU_PIN, t!("Kenar çubuğuna sabitle")));
-                v.push(item(MENU_TERMINAL, t!("Terminalde aç")));
-                v.push(item(MENU_TERMINAL_ADMIN, t!("Terminalde yönetici olarak aç")));
+                v.push(item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0));
+                v.push(item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1));
             }
             v.push(item(MENU_COPY_PATH, t!("Yolu kopyala\tCtrl+Shift+C")));
             v.push(item(MENU_COPY_NAME, t!("Adı kopyala")));
@@ -2071,6 +2173,8 @@ impl FolderView {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     #[test]
     fn the_programs_holding_a_file_are_one_row_each() {
         let l = |pid: u32, name: &str| rf_win::lockers::Locker { pid, name: name.into() };
@@ -2080,6 +2184,85 @@ mod tests {
         assert!(rows[0].1.contains('3'), "the count of its processes: {:?}", rows[0].1);
         assert_eq!(rows[1], ("Word".to_string(), "PID 3".to_string()));
         assert_eq!(rows[2], ("PID 5".to_string(), "PID 5".to_string()));
+    }
+
+    /// Discussion 3029: a held file is shown relative to the folder being deleted, with its own name when several items are acted
+    /// on at once, and a file outside them is shown by its name.
+    #[test]
+    fn a_held_file_is_shown_relative_to_the_folder() {
+        let root = PathBuf::from(r"C:\Users\Public\Demo\Project");
+        let targets = vec![root.clone()];
+        assert_eq!(super::blocking_display_path(&targets, &root.join("logs").join("latest.log")), r"logs\latest.log");
+        assert_eq!(super::blocking_display_path(&targets, &root.join("docs").join("notes.docx")), r"docs\notes.docx");
+        let other = PathBuf::from(r"C:\Users\Public\Demo\Other");
+        let both = vec![root.clone(), other.clone()];
+        assert_eq!(super::blocking_display_path(&both, &root.join("logs").join("latest.log")), r"Project\logs\latest.log");
+        assert_eq!(super::blocking_display_path(&both, &other.join("a.txt")), r"Other\a.txt");
+        assert_eq!(super::blocking_display_path(&targets, &PathBuf::from(r"C:\Elsewhere\free.txt")), "free.txt");
+        let single = vec![root.join("logs").join("latest.log")];
+        assert_eq!(super::blocking_display_path(&single, &single[0]), "latest.log");
+    }
+
+    /// Discussion 3029: the folder dialog lists each held file with the programs Windows named for that file, keeps folder-only
+    /// programs as program rows, and says when the item could not be identified or the scan was partial.
+    #[test]
+    fn the_in_use_dialog_lists_each_file_with_its_program() {
+        use rf_win::lockers::{HeldFile, Holdings, Locker};
+        let root = PathBuf::from(r"C:\Users\Public\Demo\Project");
+        let l = |pid, name: &str| Locker { pid, name: name.into() };
+        let holdings = Holdings {
+            files: vec![
+                HeldFile { path: root.join("logs").join("latest.log"), lockers: vec![l(14280, "java.exe"), l(14281, "java.exe")] },
+                HeldFile { path: root.join("docs").join("notes.docx"), lockers: vec![l(8932, "Microsoft Word")] },
+            ],
+            folder_lockers: vec![l(77, "explorer.exe")],
+            partial: true,
+        };
+        let rich = super::in_use_rich(std::slice::from_ref(&root), &holdings);
+        let (heading, rows) = rich.list.expect("a list");
+        assert_eq!(heading.as_ref(), crate::t!("Kullanımdaki dosyalar ve programlar"));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].1.as_ref(), r"logs\latest.log");
+        assert_eq!(rows[0].2.as_ref(), "java.exe (PID 14280), java.exe (PID 14281)");
+        assert_eq!(rows[1].1.as_ref(), r"docs\notes.docx");
+        assert_eq!(rows[1].2.as_ref(), "Microsoft Word (PID 8932)");
+        assert_eq!(rows[2].1.as_ref(), "explorer.exe");
+        assert_eq!(rows[2].2.as_ref(), "PID 77");
+        let msg = super::in_use_message("It can't be deleted.", &holdings, false);
+        assert!(msg.starts_with("It can't be deleted."));
+        assert!(msg.contains(crate::t!("Windows bazı programlar için yalnızca klasörü bildiriyor; bu programların hangi dosyayı açtığı belirlenemedi.")), "{msg}");
+        assert!(msg.contains(crate::t!("Klasör taraması sınırlıydı; sonuçlar eksik olabilir.")), "{msg}");
+    }
+
+    /// Discussion 3029: when Windows only names programs for the folder, the old program rows stay and the message says the exact
+    /// item could not be identified; a single file keeps the old program rows without folder wording.
+    #[test]
+    fn a_folder_level_holder_keeps_the_program_rows_and_says_the_item_is_unknown() {
+        use rf_win::lockers::{HeldFile, Holdings, Locker};
+        let root = PathBuf::from(r"C:\Users\Public\Demo\Project");
+        let holdings = Holdings { files: Vec::new(), folder_lockers: vec![Locker { pid: 12, name: "powershell.exe".into() }], partial: false };
+        let rich = super::in_use_rich(std::slice::from_ref(&root), &holdings);
+        let (heading, rows) = rich.list.expect("a list");
+        assert_eq!(heading.as_ref(), crate::t!("Kullanan programlar"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.as_ref(), "powershell.exe");
+        assert_eq!(rows[0].2.as_ref(), "PID 12");
+        let msg = super::in_use_message("It can't be deleted.", &holdings, false);
+        assert!(msg.contains(crate::t!("Windows yalnızca klasörün kullanımda olduğunu bildiriyor; tam olarak hangi öğenin engellediği belirlenemedi.")), "{msg}");
+        // an empty partial scan still tells the user the list may be incomplete
+        let partial = Holdings { partial: true, ..Holdings::default() };
+        let msg = super::in_use_message("It can't be deleted.", &partial, false);
+        assert!(msg.contains(crate::t!("Klasör taraması sınırlıydı; sonuçlar eksik olabilir.")), "{msg}");
+        assert!(msg.contains(crate::t!("Onu kullanan programı ya da pencereyi kapatıp yeniden deneyin.")), "{msg}");
+        // a single file is the item itself: old program rows, no folder-level wording
+        let file = root.join("logs").join("latest.log");
+        let one = Holdings { files: vec![HeldFile { path: file.clone(), lockers: vec![Locker { pid: 12, name: "notepad.exe".into() }] }], ..Holdings::default() };
+        let rich = super::in_use_rich(std::slice::from_ref(&file), &one);
+        let (heading, rows) = rich.list.expect("a list");
+        assert_eq!(heading.as_ref(), crate::t!("Kullanan programlar"));
+        assert_eq!(rows[0].1.as_ref(), "notepad.exe");
+        let msg = super::in_use_message("It can't be renamed.", &one, true);
+        assert_eq!(msg, "It can't be renamed.");
     }
 
     // not `super::*`: gpui's `test` macro would shadow the built-in one

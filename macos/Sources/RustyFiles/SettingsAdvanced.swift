@@ -369,6 +369,15 @@ extension SettingsContent {
 
     static func advancedRows() -> [SettingsRow] {
         let login = SMAppService.mainApp.status == .enabled
+        // (made here and not in the list below: the list is long, and each card in it makes the compiler's work on it longer)
+        let barLook = SettingsRow.card(
+            title: String(localized: "Bar look"),
+            detail: String(localized: "HyperSearch becomes a narrow bar with round corners that opens in the upper part of the screen."), icon: "sparkles",
+            control: .toggle(get: { AppSettings.hyperSearchBar }, set: { AppSettings.hyperSearchBar = $0 }))
+        let barPosition = SettingsRow.card(
+            title: String(localized: "Bar position"),
+            detail: String(localized: "Drag the bar by its icon. A double click on the icon puts it back in its own place."), icon: "layout-panel-top",
+            control: .buttons([(String(localized: "Reset"), { AppSettings.hyperSearchBarMoved = .zero })]))
         return [
             .section(String(localized: "Starting and closing")),
             .card(
@@ -413,6 +422,8 @@ extension SettingsContent {
                 control: .choice(
                     options: GlobalHotKey.searchChoices.filter { $0.id != AppSettings.globalHotKey }.map { ($0.id, $0.title) },
                     get: { AppSettings.hyperSearchHotKey }, set: { AppSettings.hyperSearchHotKey = $0 })),
+            barLook,
+            barPosition,
             .card(
                 title: String(localized: "Open disks when they're connected"),
                 detail: String(localized: "A USB stick, a card or a disk image opens in a tab, as Finder does."), icon: "hard-drive",

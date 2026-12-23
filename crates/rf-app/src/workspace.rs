@@ -970,6 +970,8 @@ pub struct Workspace {
     /// Tab being opened with an animation: (its view, a serial so each opening animates anew).
     tab_anim: Option<(Entity<FolderView>, u64)>,
     tab_anim_serial: u64,
+    /// The tab being opened is a NEW tab the user asked for (Ctrl+T, "+"): it is opened even when another tab already shows its folder.
+    asked_new_tab: bool,
     /// Settings → "dual_pane_tab_card": the card under a dual-pane tab that names its other pane's folder (see `tab_hovered`), the
     /// tab the pointer rests on while the card waits to open, and a serial so each opening or closing animates anew.
     tab_pane_card: Option<PaneCard>,
@@ -1596,6 +1598,21 @@ fn is_device_folder(loc: &Location) -> bool {
     matches!(loc, Location::Shell { parsing, .. } if parsing.starts_with("::") && !loc.is_this_pc())
 }
 
+/// Drives appear in This PC under a localized label. Keep the root as the key for that row.
+pub(crate) fn selection_for(p: &Path) -> Option<(Location, String)> {
+    if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+        return Some((Location::Path(dir.to_path_buf()), name.to_string_lossy().into_owned()));
+    }
+    #[cfg(windows)]
+    if p.is_absolute() && p.parent().is_none()
+        && let Some(std::path::Component::Prefix(prefix)) = p.components().next()
+        && let std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) = prefix.kind()
+    {
+        return Some((Location::this_pc(), format!("{}:\\", letter as char)));
+    }
+    None
+}
+
 /// What a launch message opens: a folder (or Home), and maybe a name to select there.
 pub fn parse_launch(msg: &str) -> (Location, Option<String>) {
     let m = msg.trim();
@@ -1611,11 +1628,8 @@ pub fn parse_launch(msg: &str) -> (Location, Option<String>) {
     if m.starts_with("::") {
         return (Location::Shell { parsing: m.to_string(), name: String::new() }, None);
     }
-    if let Some(file) = m.strip_prefix(SELECT_PREFIX) {
-        let p = PathBuf::from(file);
-        if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
-            return (Location::Path(dir.to_path_buf()), Some(name.to_string_lossy().into_owned()));
-        }
+    if let Some((parent, name)) = m.strip_prefix(SELECT_PREFIX).and_then(|file| selection_for(Path::new(file))) {
+        return (parent, Some(name));
     }
     if m.is_empty() { (Location::Home, None) } else { (Location::Path(PathBuf::from(m)), None) }
 }
@@ -1960,7 +1974,7 @@ fn launch_window_start(msg: &str, has_browser_window: bool, loc: Location, prefs
         // A Win+E that names a place must not replace the saved tabs when reopening from the background (issue 1516).
         // Clicking This PC asks for the same place by another name (issue 3333): the saved tabs come back and the
         // clicked place is the tab in front, instead of the last tab standing in for it.
-        if (msg.trim() == WIN_E_ARG || loc == Location::this_pc()) && can_restore_win_e_session(prefs) {
+        if (msg.trim() == WIN_E_ARG || loc == Location::this_pc() && !msg.starts_with(SELECT_PREFIX)) && can_restore_win_e_session(prefs) {
             return WindowStart::RestoreAndAdd(loc);
         }
     }
@@ -1983,7 +1997,7 @@ pub(crate) fn names_no_folder(msg: &str) -> bool {
 /// buttons, a shortcut to `shell:MyComputerFolder` or `::{20D04FE0-...}`): This PC opens as Home then, so such a request has nothing
 /// to show that Home does not, and it got a Home tab per start.
 pub(crate) fn names_no_folder_for(msg: &str, this_pc_opens_home: bool) -> bool {
-    names_no_folder(msg) || (this_pc_opens_home && parse_launch(msg).0.is_this_pc())
+    names_no_folder(msg) || (this_pc_opens_home && !msg.starts_with(SELECT_PREFIX) && parse_launch(msg).0.is_this_pc())
 }
 
 pub fn route_ipc(msg: String, cx: &mut App) {
@@ -2666,6 +2680,11 @@ impl Workspace {
             let mut last = (gpui_platform_windows::hybrid::switch_count(), gpui_platform_windows::hybrid::mode());
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
+                // (a closed window's loop ends here: it only ended on a device switch before, so every window ever opened kept
+                // waking the process 1.25 times a second for its whole life)
+                if this.upgrade().is_none() {
+                    break;
+                }
                 let now = (gpui_platform_windows::hybrid::switch_count(), gpui_platform_windows::hybrid::mode());
                 if now != last {
                     last = now;
@@ -2848,6 +2867,7 @@ impl Workspace {
             tab_strip_w: 0.,
             tab_anim: None,
             tab_anim_serial: 0,
+            asked_new_tab: false,
             tab_pane_card: None,
             tab_card_wait: None,
             tab_card_serial: 0,
@@ -3575,7 +3595,9 @@ impl Workspace {
     pub fn open_tab(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
         // Settings, the Recycle Bin and HyperDownload's page are one tab per window: a second request goes to the tab that is there
         // (issues 281, 300, 1412). Home is not in this rule: a new tab IS a Home tab.
-        let reuse = should_reuse_tab(&loc, cx.global::<crate::settings::Settings>().reuse_existing_tab);
+        // (a new tab the user asked for is never "the tab already there": with new tabs opening the current folder, the tab in front
+        // showed it, and Ctrl+T only went back to it, Discord 2026-12-22)
+        let reuse = !std::mem::take(&mut self.asked_new_tab) && should_reuse_tab(&loc, cx.global::<crate::settings::Settings>().reuse_existing_tab);
         if reuse
             && let Some(ix) = self.tab_showing(&loc, cx)
         {
@@ -3925,7 +3947,10 @@ impl Workspace {
             .filter(|p| p.is_dir());
         let front = self.tabs.get(self.active).map(|t| t.view().read(cx).location().clone());
         let start = own.map(Location::Path).unwrap_or_else(|| new_tab_start(current, front));
+        // (Settings, the Recycle Bin and HyperDownload's page stay one tab per window even so)
+        self.asked_new_tab = !one_tab_per_window(&start);
         self.open_tab_beside(start, None, true, window, cx);
+        self.asked_new_tab = false;
         if cx.global::<crate::settings::Settings>().new_tab_address {
             // (on the next frame: the new tab's address bar is not drawn yet, and a focus target outside the frame is dropped)
             cx.on_next_frame(window, |this, window, cx| this.begin_address_edit(window, cx));
@@ -11325,7 +11350,8 @@ impl Workspace {
     /// The glass is not kept: the engine lets go of the window, the settings page gets the reason and the next render puts Mica on. The
     /// saved setting stays; choosing it again (or another one and back) tries again.
     fn give_up_glass(&mut self, why: String, cx: &mut Context<Self>) {
-        log::warn!("glass: giving up on this window, Mica is used: {why}");
+        log::warn!("glass: giving up on this window, Acrylic is used: {why}");
+        crate::glass::note_failure(&why);
         if std::mem::take(&mut self.glass_cloaked) && self.glass_hwnd != 0 {
             rf_win::glass::set_opening(self.glass_hwnd, false);
             rf_win::window::set_cloaked(self.glass_hwnd, false);
@@ -11452,7 +11478,8 @@ impl Render for Workspace {
             self.glass_failed = false;
         }
         let backdrop = if crate::glass::forced() { BackdropPref::Glass } else { backdrop };
-        let backdrop = if backdrop == BackdropPref::Glass && self.glass_failed { BackdropPref::Mica } else { backdrop };
+        // (a window whose glass failed, or HyperGlass without the graphics card: Acrylic, the nearest material, see `rf_settings::glass_gpu`)
+        let backdrop = if backdrop == BackdropPref::Glass && (self.glass_failed || !crate::settings::glass_gpu()) { BackdropPref::Acrylic } else { backdrop };
         // (and it asks for no glass, Acrylic or tinted Mica of its own: the palette paints it; so does the pure black theme, whose
         // black must not let anything through)
         let black = crate::settings::theme_override() == crate::settings::ThemePref::Black;
@@ -12926,6 +12953,16 @@ mod launch_tests {
 
     use rf_core::Location;
     use std::path::PathBuf;
+
+    #[test]
+    #[cfg(windows)]
+    fn selecting_a_drive_names_its_row_even_when_this_pc_opens_home() {
+        let msg = format!(r"{SELECT_PREFIX}D:\");
+        assert_eq!(parse_launch(&msg), (Location::this_pc(), Some(r"D:\".into())));
+        assert!(!super::names_no_folder_for(&msg, true));
+        assert_eq!(super::selection_for(std::path::Path::new(r"\\server\share")), None);
+        assert_eq!(parse_launch(&format!(r"{SELECT_PREFIX}D:\snips\")), (Location::Path(r"D:\".into()), Some("snips".into())));
+    }
 
     #[test]
     fn select_messages() {

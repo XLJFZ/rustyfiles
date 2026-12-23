@@ -70,6 +70,8 @@ pub struct OpState {
     /// The names of the items it works on, for its card's tooltip when there are several (issue 296: "aaaa + 6 more" told
     /// which seven files only of the first).
     names: Vec<String>,
+    /// How many items it works on: `names` keeps only the first [`NAMES_SHOWN`] of them, the ones its card can list.
+    names_total: usize,
     /// The user sent its card / strip away (a failure stays up until then).
     dismissed: bool,
     /// Its card is folded to a one-line pill.
@@ -121,6 +123,7 @@ impl OpState {
             bytes,
             words: None,
             names: Vec::new(),
+            names_total: 0,
             dismissed: false,
             collapsed: false,
             question: None,
@@ -544,6 +547,8 @@ pub(crate) struct OpView {
     pub can_undo: bool,
     pub action: Option<ResultAction>,
     pub brief: xfer::Brief,
+    /// How long it ran, once it has ended.
+    pub took_ms: Option<u64>,
 }
 
 impl OpState {
@@ -581,6 +586,7 @@ impl OpState {
             can_undo,
             action: self.action.clone(),
             brief: xfer::Brief { running, noticed: ran_ms >= xfer::CARD_APPEAR_MS, asking: question.is_some(), failed: matches!(self.phase, OpPhase::Failed(_)), dismissed: self.dismissed },
+            took_ms: self.ended.map(|_| ran_ms),
         }
     }
 }
@@ -1306,7 +1312,7 @@ fn transfer_now(
     };
     let title = format!("{verb}: {} → {}", named(&sources), short(&dest));
     let s = cx.global::<crate::settings::Settings>();
-    let (fast, verify, limit) = (s.fast_file_ops, s.copy_verify.engine(), u64::from(s.copy_speed_limit) << 20);
+    let (fast, verify, limit, queue_one) = (s.fast_file_ops, s.copy_verify.engine(), u64::from(s.copy_speed_limit) << 20, s.copy_queue_one);
     rf_win::fastcopy::DROP_WSL_ZONE.store(s.wsl_drop_zone, std::sync::atomic::Ordering::Relaxed);
     rf_win::fastcopy::set_disk_overrides(s.copy_disk_kinds.iter().map(|(drive, kind)| (drive.clone(), *kind)).collect());
     let arrived = Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
@@ -1338,7 +1344,14 @@ fn transfer_now(
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
     let listed = sources.clone();
+    let queue_slot = transfer_queue().reserve();
     let id = start_tracked(cx, title, move |t| {
+        let _queue_slot = queue_slot;
+        if queue_one && !_queue_slot.wait_turn(&t.cancel, || {
+            (t.on_progress)(0, 0, Some(t!("Sırada bekliyor…").to_string()));
+        }) {
+            return Ok(false);
+        }
         let _arriving = Arriving::bringing(&dest, &sources);
         noted.note(kind, &sources, &dest);
         t.set_verify(verify);
@@ -1446,22 +1459,28 @@ pub fn set_names(cx: &mut App, id: u64, paths: &[std::path::PathBuf]) {
     if paths.len() < 2 {
         return;
     }
-    let names: Vec<String> = paths.iter().map(|p| rf_core::history::display_name(p)).collect();
+    // (only the names the card can show are kept: a 100,000-file copy held all its names, about 6 MB, for as long as its card
+    // stayed in the list, and up to 30 finished ones stay)
+    let names: Vec<String> = paths.iter().take(NAMES_SHOWN).map(|p| rf_core::history::display_name(p)).collect();
+    let total = paths.len();
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, _| {
         if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
             op.names = names;
+            op.names_total = total;
         }
     });
 }
 
+/// How many of an operation's names its card lists.
+const NAMES_SHOWN: usize = 200;
+
 /// The file names of an operation, listed under its card when the card is clicked (issue 296).
-/// Shows the first 200 names and "and N more" for the rest.
-fn render_names(names: &[String], p: &Palette) -> AnyElement {
-    const MAX_SHOWN: usize = 200;
+/// Shows the first [`NAMES_SHOWN`] names and "and N more" for the rest (`total` items in all).
+fn render_names(names: &[String], total: usize, p: &Palette) -> AnyElement {
     let mut list = v_flex().gap_0p5().pt_1().text_xs().text_color(p.text_secondary);
 
-    for n in names.iter().take(MAX_SHOWN) {
+    for n in names.iter().take(NAMES_SHOWN) {
         list = list.child(
             h_flex()
                 .w_full()
@@ -1480,8 +1499,9 @@ fn render_names(names: &[String], p: &Palette) -> AnyElement {
                 ),
         );
     }
-    if names.len() > MAX_SHOWN {
-        let more = names.len() - MAX_SHOWN;
+    let shown = names.len().min(NAMES_SHOWN);
+    if total > shown {
+        let more = total - shown;
         list = list.child(
             div()
                 .pt_1()
@@ -2513,7 +2533,10 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
             };
             (text, p.text_secondary, L::LoaderCircle)
         }
-        OpPhase::Done => (t!("Tamamlandı").to_string(), p.accent, L::CircleCheck),
+        OpPhase::Done => (match op.ended {
+            Some(end) => completed_in(end.duration_since(op.started).as_millis() as u64),
+            None => t!("Tamamlandı").to_string(),
+        }, p.accent, L::CircleCheck),
         OpPhase::Cancelled => (t!("İptal edildi").to_string(), p.text_secondary, L::CircleSlash),
         OpPhase::Failed(e) => (format!("{} {}", t!("Hata:"), crate::i18n::td(e)), p.danger, L::CircleAlert),
     };
@@ -2560,7 +2583,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                         .child(op.title.clone())
                 })
                 .when(ops.read(cx).is_expanded(op.id), |d| {
-                    d.child(render_names(&op.names, &p))
+                    d.child(render_names(&op.names, op.names_total.max(op.names.len()), &p))
                 })
                 .when_some(running.then(|| crate::downloads_view::card_bar(op.id, &p)).flatten(), |d, bar| d.child(bar))
                 .when(running && crate::downloads_view::card_bar(op.id, &p).is_none(), |d| {
@@ -2662,6 +2685,35 @@ pub(crate) fn fmt_duration(secs: f32) -> String {
     fmt_duration_with(secs, (crate::t!("sn"), crate::t!("dk"), crate::t!("sa")))
 }
 
+/// "200 ms içinde tamamlandı": a finished job says how long it took (the owner, 2026-12-23), as one text with the time inside it for
+/// the same reason as `time_left`.
+pub(crate) fn completed_in(ms: u64) -> String {
+    crate::t!("{t} içinde tamamlandı").replace("{t}", &took_text_with(ms, (crate::t!("sn"), crate::t!("dk"), crate::t!("sa")), rf_core::format::decimal_mark()))
+}
+
+/// The exact time a finished job ran: milliseconds under a second, one decimal under ten seconds, then whole seconds, minutes
+/// and hours. Unlike `fmt_duration` it is a measurement, not an estimate, so no "~". Pure: unit labels and the decimal separator
+/// are parameters.
+fn took_text_with(ms: u64, (sec, min, hour): (&str, &str, &str), dec: char) -> String {
+    if ms < 1000 {
+        return format!("{ms} ms");
+    }
+    if ms < 10_000 {
+        let tenths = (ms + 50) / 100;
+        return format!("{}{dec}{} {sec}", tenths / 10, tenths % 10);
+    }
+    let s = (ms + 500) / 1000;
+    match s {
+        0..=59 => format!("{s} {sec}"),
+        60..=3599 if s % 60 == 0 => format!("{} {min}", s / 60),
+        60..=3599 => format!("{} {min} {} {sec}", s / 60, s % 60),
+        _ => {
+            let m = (s + 30) / 60;
+            if m % 60 == 0 { format!("{} {hour}", m / 60) } else { format!("{} {hour} {} {min}", m / 60, m % 60) }
+        }
+    }
+}
+
 /// "~3 dk kaldı": the time a job still needs. One text with the time inside it, so each language puts its word where it belongs
 /// ("Noch ~3 Min"). WHY (issue 314): the word alone, "left" in English, came back from the translations as the left SIDE
 /// ("3 min Gauche"), in some thirty languages.
@@ -2691,6 +2743,24 @@ mod tests {
     use rf_core::transfer::{self as xfer, Stage};
     use rf_win::fastcopy::Resolve;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_finished_job_says_how_long_it_took() {
+        let t = |ms| super::took_text_with(ms, ("s", "min", "h"), '.');
+        assert_eq!(t(0), "0 ms");
+        assert_eq!(t(200), "200 ms");
+        assert_eq!(t(999), "999 ms");
+        assert_eq!(t(1000), "1.0 s");
+        assert_eq!(t(4249), "4.2 s");
+        assert_eq!(t(9_960), "10.0 s");
+        assert_eq!(t(10_000), "10 s");
+        assert_eq!(t(42_400), "42 s");
+        assert_eq!(t(60_000), "1 min");
+        assert_eq!(t(185_000), "3 min 5 s");
+        assert_eq!(t(3_600_000), "1 h");
+        assert_eq!(t(3_720_000), "1 h 2 min");
+        assert_eq!(super::took_text_with(4249, ("sn", "dk", "sa"), ','), "4,2 sn");
+    }
 
     #[test]
     fn the_verifying_label_is_translated_and_a_file_name_is_left_alone() {
@@ -3480,6 +3550,212 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
             )
             .into_any_element(),
     )
+}
+
+/// FIFO gate used when Settings › Copy › "Queue copy and move jobs one at a time" is enabled (issue 4717).
+struct TransferQueue {
+    state: std::sync::Mutex<std::collections::VecDeque<u64>>,
+    cv: std::sync::Condvar,
+    next: std::sync::atomic::AtomicU64,
+}
+
+struct TransferSlot<'a> {
+    queue: &'a TransferQueue,
+    id: u64,
+}
+
+impl Drop for TransferSlot<'_> {
+    fn drop(&mut self) {
+        let mut q = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+        q.retain(|&x| x != self.id);
+        self.queue.cv.notify_all();
+    }
+}
+
+impl TransferSlot<'_> {
+    /// Wait until this reserved ticket is at the front of the queue.
+    /// Returns `false` if `cancel` is set while waiting (and frees the slot immediately).
+    fn wait_turn(&self, cancel: &AtomicBool, on_wait: impl FnOnce()) -> bool {
+        let q = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+        if q.front() == Some(&self.id) {
+            return true;
+        }
+        drop(q);
+        on_wait();
+        let mut q = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                q.retain(|&x| x != self.id);
+                self.queue.cv.notify_all();
+                return false;
+            }
+            if q.front() == Some(&self.id) {
+                return true;
+            }
+            let (next_q, _) = self.queue.cv.wait_timeout(q, std::time::Duration::from_millis(100)).unwrap_or_else(|p| p.into_inner());
+            q = next_q;
+        }
+    }
+}
+
+impl TransferQueue {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            cv: std::sync::Condvar::new(),
+            next: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Reserve a FIFO slot immediately on the calling thread before spawning the worker.
+    /// Every transfer holds a slot until dropped so a later queued job waits for already-running transfers too.
+    fn reserve(&self) -> TransferSlot<'_> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut q = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        q.push_back(id);
+        TransferSlot { queue: self, id }
+    }
+}
+
+fn transfer_queue() -> &'static TransferQueue {
+    static Q: std::sync::OnceLock<TransferQueue> = std::sync::OnceLock::new();
+    Q.get_or_init(TransferQueue::new)
+}
+
+#[cfg(test)]
+mod transfer_queue_tests {
+    use super::TransferQueue;
+    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+    use std::time::Duration;
+
+    #[test]
+    fn transfer_queue_serializes_in_fifo_order() {
+        let q = TransferQueue::new();
+        let cancel = AtomicBool::new(false);
+        let events = Mutex::new(Vec::<&'static str>::new());
+        let cancel_ref = &cancel;
+        let events_ref = &events;
+
+        std::thread::scope(|s| {
+            let slot1 = q.reserve();
+            assert!(slot1.wait_turn(cancel_ref, || panic!("first job must not wait")));
+            events_ref.lock().unwrap().push("1-start");
+
+            let slot2 = q.reserve();
+            let h2 = s.spawn(move || {
+                let mut waited = false;
+                assert!(slot2.wait_turn(cancel_ref, || waited = true));
+                assert!(waited, "second job must wait behind first");
+                events_ref.lock().unwrap().push("2-start");
+            });
+
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(*events_ref.lock().unwrap(), vec!["1-start"]);
+            events_ref.lock().unwrap().push("1-end");
+            drop(slot1);
+            h2.join().unwrap();
+        });
+        assert_eq!(*events.lock().unwrap(), vec!["1-start", "1-end", "2-start"]);
+    }
+
+    #[test]
+    fn transfer_queue_cancel_unblocks_waiting_job() {
+        let q = TransferQueue::new();
+        let never = AtomicBool::new(false);
+        let cancel2 = AtomicBool::new(false);
+        let cancel2_ref = &cancel2;
+
+        std::thread::scope(|s| {
+            let slot1 = q.reserve();
+            assert!(slot1.wait_turn(&never, || {}));
+
+            let slot2 = q.reserve();
+            let h2 = s.spawn(move || slot2.wait_turn(cancel2_ref, || {}));
+
+            std::thread::sleep(Duration::from_millis(40));
+            cancel2.store(true, Ordering::Relaxed);
+            assert!(!h2.join().unwrap(), "cancelled waiter must return false");
+
+            drop(slot1);
+            let slot3 = q.reserve();
+            assert!(slot3.wait_turn(&never, || panic!("subsequent job must proceed")));
+        });
+    }
+
+    #[test]
+    fn queued_job_waits_for_already_running_unqueued_job() {
+        let q = TransferQueue::new();
+        let cancel = AtomicBool::new(false);
+        let events = Mutex::new(Vec::<&'static str>::new());
+        let cancel_ref = &cancel;
+        let events_ref = &events;
+
+        std::thread::scope(|s| {
+            // Two unqueued transfers reserve slots but do not call wait_turn, so they run concurrently.
+            let unqueued1 = q.reserve();
+            let unqueued2 = q.reserve();
+            events_ref.lock().unwrap().push("u1-start");
+            events_ref.lock().unwrap().push("u2-start");
+
+            // A third transfer started after toggling queue_one ON must wait for both running transfers.
+            let queued = q.reserve();
+            let h3 = s.spawn(move || {
+                let mut waited = false;
+                assert!(queued.wait_turn(cancel_ref, || waited = true));
+                assert!(waited, "queued job must wait for running unqueued jobs");
+                events_ref.lock().unwrap().push("q-start");
+            });
+
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(*events_ref.lock().unwrap(), vec!["u1-start", "u2-start"]);
+            events_ref.lock().unwrap().push("u1-end");
+            drop(unqueued1);
+
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(*events_ref.lock().unwrap(), vec!["u1-start", "u2-start", "u1-end"]);
+            events_ref.lock().unwrap().push("u2-end");
+            drop(unqueued2);
+            h3.join().unwrap();
+        });
+        assert_eq!(*events.lock().unwrap(), vec!["u1-start", "u2-start", "u1-end", "u2-end", "q-start"]);
+    }
+
+    #[test]
+    fn fifo_order_follows_reserve_order_not_thread_start_order() {
+        let q = TransferQueue::new();
+        let cancel = AtomicBool::new(false);
+        let events = Mutex::new(Vec::<&'static str>::new());
+        let cancel_ref = &cancel;
+        let events_ref = &events;
+
+        std::thread::scope(|s| {
+            let slot1 = q.reserve();
+            let slot2 = q.reserve();
+
+            // Thread 2 reaches wait_turn before thread 1, but ticket 1 was reserved first.
+            let h2 = s.spawn(move || {
+                let mut waited = false;
+                assert!(slot2.wait_turn(cancel_ref, || waited = true));
+                assert!(waited, "ticket 2 must wait for ticket 1 even if thread 2 starts first");
+                events_ref.lock().unwrap().push("2-start");
+            });
+
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(events_ref.lock().unwrap().is_empty());
+
+            let h1 = s.spawn(move || {
+                assert!(slot1.wait_turn(cancel_ref, || panic!("ticket 1 must not wait")));
+                events_ref.lock().unwrap().push("1-start");
+                std::thread::sleep(Duration::from_millis(30));
+                events_ref.lock().unwrap().push("1-end");
+                drop(slot1);
+            });
+
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+        assert_eq!(*events.lock().unwrap(), vec!["1-start", "1-end", "2-start"]);
+    }
 }
 
 #[cfg(test)]

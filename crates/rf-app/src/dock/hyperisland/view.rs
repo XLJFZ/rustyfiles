@@ -3,11 +3,14 @@
 //! user's click opens. Each frame the glass's shape and the window's region follow the capsule (sent from the message loop, as a
 //! growing panel's are).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rf_win::dock::hyperisland::{Activity, Form, TransferState};
+use rf_win::dock::hyperisland::{self as rules, Activity, Form, TransferState};
 
 use super::super::panel_parts::Look;
 use super::Event;
@@ -20,8 +23,8 @@ pub struct HyperView {
     _watch: Option<Task<()>>,
     shown: bool,
     focus: FocusHandle,
-    /// A first click waits out the double-click time before it opens the expanded form: a double click only cycles.
-    pending_expand: Option<Task<()>>,
+    /// Wait before expanding or following a notice, since a double click only cycles.
+    pending_click: Option<Task<()>>,
     _activation: Option<Subscription>,
     /// The capsule's shape last sent to the glass and the region (window device px, x y w h): nothing is sent while it stands.
     sent: Option<[f32; 4]>,
@@ -31,6 +34,14 @@ pub struct HyperView {
     last_music: Option<(Activity, Option<std::sync::Arc<RenderImage>>)>,
     /// The track change being shown: the old track slides out to the left while the new one comes in from the right.
     swap: Option<TrackSwap>,
+    /// The playing program's icon as a picture, with the number it was made from.
+    app_icon: Option<(u64, std::sync::Arc<RenderImage>)>,
+    /// Redraws the track's bar once a second while it is shown and the music plays.
+    ticker: Option<Task<()>>,
+    /// The bar while the pointer is held on it: the place it shows, 0 to 1. The player is asked on release, once.
+    scrub: Option<f32>,
+    /// Where the bar was drawn, to turn the pointer's x into a place in the track.
+    bar: Rc<Cell<Bounds<Pixels>>>,
 }
 
 /// A track change in the compact form (the user's wish: the old title leaves to the left with a motion blur, the new one comes in
@@ -45,6 +56,16 @@ struct TrackSwap {
 const SWAP_MS: f32 = 460.0;
 /// How far behind a row its fastest trail reaches, in px.
 const TRAIL_PX: f32 = 14.0;
+/// The expanded form's side padding, the width of a time beside the track's bar and the gap between them.
+const PAD: f32 = 18.0;
+const TIME_W: f32 = 48.0;
+const TIME_GAP: f32 = 8.0;
+const BAR_W: f32 = rules::EXPANDED_W - 2.0 * (PAD + TIME_W + TIME_GAP);
+
+/// Where `x` is along a bar that starts at `left` and is `width` long, 0 to 1. Pure.
+fn bar_fraction(x: f32, left: f32, width: f32) -> f32 {
+    if width <= 0.0 { 0.0 } else { ((x - left) / width).clamp(0.0, 1.0) }
+}
 
 /// Whether `next` is another track than `prev`: the title or the artist changed (a pause or a play alone is the same track).
 fn is_new_track(prev: &Activity, next: &Activity) -> bool {
@@ -76,13 +97,58 @@ impl HyperView {
             _watch: None,
             shown: false,
             focus: cx.focus_handle(),
-            pending_expand: None,
+            pending_click: None,
             _activation: Some(activation),
             sent: None,
             cover: None,
             last_music: None,
             swap: None,
+            app_icon: None,
+            ticker: None,
+            scrub: None,
+            bar: Rc::default(),
         }
+    }
+
+    fn app_icon_of(&mut self, aumid: &str) -> Option<std::sync::Arc<RenderImage>> {
+        let art = super::sources::app_icon(aumid)?;
+        if self.app_icon.as_ref().map(|c| c.0) != Some(art.id) {
+            self.app_icon = super::super::control_centre::art_image(&art).map(|i| (art.id, i));
+        }
+        self.app_icon.as_ref().map(|c| c.1.clone())
+    }
+
+    /// Starts or ends the once-a-second redraw of the bar: nothing ticks while it is not shown or the music stands.
+    fn tick(&mut self, wanted: bool, cx: &mut Context<Self>) {
+        if !wanted {
+            self.ticker = None;
+        } else if self.ticker.is_none() {
+            self.ticker = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn scrub_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let b = self.bar.get();
+        self.scrub = Some(bar_fraction(f32::from(x), f32::from(b.origin.x), f32::from(b.size.width)));
+        cx.notify();
+    }
+
+    /// The pointer let go of the bar: the player is asked for that place.
+    fn scrub_end(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.scrub.take() else { return };
+        if let Some(t) = super::sources::player().and_then(|p| p.timeline) {
+            let ms = (t.duration_ms as f64 * f64::from(at)) as u64;
+            super::seek(ms, cx);
+            super::sources::sought(ms);
+        }
+        cx.notify();
     }
 
     pub fn hwnd(&self) -> isize {
@@ -102,13 +168,13 @@ impl HyperView {
     }
 
     /// The glass's shape and the window's region become the capsule's (device px in the window), from the message loop.
-    fn follow(&mut self, shape: [f32; 4], dark: bool, cx: &mut Context<Self>) {
+    fn follow(&mut self, shape: [f32; 4], radius: f32, dark: bool, cx: &mut Context<Self>) {
         if self.sent == Some(shape) {
             return;
         }
         self.sent = Some(shape);
         let hwnd = self.hwnd;
-        let radius = (shape[3] / 2.0).max(0.0);
+        let radius = radius.max(0.0);
         cx.spawn(async move |_, _| {
             rf_win::glass::set_options(hwnd, rf_win::glass::GlassOptions { dark, radius_px: Some(radius), cut_corners: true, shape: Some(shape), shadow: None });
             let mut rc = windows::Win32::Foundation::RECT::default();
@@ -148,6 +214,8 @@ impl HyperView {
     pub fn on_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.last_music = None;
         self.swap = None;
+        self.ticker = None;
+        self.scrub = None;
         self.shown = false;
         self.popup = None;
         self._watch = None;
@@ -157,6 +225,7 @@ impl HyperView {
 
 /// The symbol of an activity.
 fn icon_of(a: &Activity) -> L {
+    use rules::notice::Icon as NoticeIcon;
     match a {
         Activity::Volume { muted: true, .. } => L::VolumeX,
         Activity::Volume { level, .. } if *level < 0.5 => L::Volume,
@@ -171,6 +240,18 @@ fn icon_of(a: &Activity) -> L {
         Activity::Transfer { state: TransferState::Running, .. } => L::Copy,
         Activity::Transfer { state: TransferState::Done, .. } => L::CircleCheck,
         Activity::Transfer { state: TransferState::Failed(_), .. } => L::CircleAlert,
+        Activity::LockKey { on: true, .. } => L::Lock,
+        Activity::LockKey { .. } => L::LockOpen,
+        Activity::AddOn(n) => match n.icon {
+            NoticeIcon::Check => L::CircleCheck,
+            NoticeIcon::Copy => L::Copy,
+            NoticeIcon::Image => L::Image,
+            NoticeIcon::Video => L::Video,
+            NoticeIcon::Download => L::Download,
+            NoticeIcon::Info => L::Info,
+            NoticeIcon::Warning => L::TriangleAlert,
+            NoticeIcon::Error => L::CircleX,
+        },
     }
 }
 
@@ -193,6 +274,8 @@ fn words_of(a: &Activity) -> (String, Option<String>, Option<f32>) {
         Activity::Transfer { title, state: TransferState::Running, fraction: None } => (title.clone(), None, None),
         Activity::Transfer { title, state: TransferState::Done, .. } => (t!("Bitti").to_string(), Some(title.clone()), None),
         Activity::Transfer { title, state: TransferState::Failed(why), .. } => (title.clone(), Some(why.clone()), None),
+        Activity::LockKey { key, on } => (key.name().to_string(), Some(if *on { t!("Açık") } else { t!("Kapalı") }.to_string()), None),
+        Activity::AddOn(n) => (n.title.clone(), n.subtitle.clone(), None),
     }
 }
 
@@ -223,7 +306,9 @@ impl Render for HyperView {
         };
         let (pal, _) = super::super::host::frame_palette(&island, window);
         let look = Look::of(pal);
-        self.follow([cap[0] * scale, cap[1] * scale, cap[2] * scale, cap[3] * scale], look.dark, cx);
+        let kind = super::model(cx).and_then(|m| m.compact().map(Activity::kind));
+        let radius = kind.map_or(cap[3] / 2.0, |k| rules::corner_radius(k, cap[3]));
+        self.follow([cap[0] * scale, cap[1] * scale, cap[2] * scale, cap[3] * scale], radius * scale, look.dark, cx);
         let plain = self.popup.as_ref().is_none_or(|g| g.fallback());
         let fill = glass_watch::dock_panel_fill(look.dark, plain);
         let ink = Ink {
@@ -239,8 +324,23 @@ impl Render for HyperView {
             return div().size_full().into_any_element();
         };
         let cover = self.cover_of(&a);
-        let body = if form == Form::Expanded {
-            expanded(&a, cover, ink, cx)
+        let player = super::sources::player().filter(|_| form == Form::Expanded && matches!(a, Activity::Music { .. }));
+        self.tick(player.as_ref().is_some_and(|p| p.playing && p.timeline.is_some()), cx);
+        if player.is_none() {
+            self.scrub = None;
+        }
+        let app_icon = player.as_ref().and_then(|p| self.app_icon_of(&p.aumid));
+        let notice_id = match &a {
+            Activity::AddOn(n) if n.v == 2 && form != Form::Hidden => cx.global::<super::Hyper>().notice_id,
+            _ => 0,
+        };
+        // Keep the compact row until the spring has made room for both lines and their hit boxes.
+        let body = if let Activity::AddOn(n) = &a && !n.actions.is_empty() && notice_id != 0 && cap[3] >= 96.0 {
+            self.note_track(&a, None);
+            let head = capsule(&a, None, minimal.as_ref(), ink);
+            notice_card(head, notice_id, &n.actions, &look, cx)
+        } else if form == Form::Expanded {
+            expanded(&a, cover, player, app_icon, self.scrub, self.bar.clone(), ink, cx)
         } else {
             self.note_track(&a, cover.clone());
             let t = self.swap.as_ref().map(|s| s.started.elapsed().as_secs_f32() * 1000.0 / SWAP_MS);
@@ -260,10 +360,18 @@ impl Render for HyperView {
             .id("hyperisland")
             .relative()
             .size_full()
-            .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(cap[3] / 2.0)).bg(fill).bg(ink.capsule))
+            .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(fill).bg(ink.capsule))
             .text_size(px(13.))
             .text_color(ink.text)
             .track_focus(&self.focus)
+            // (a drag on the track's bar goes on wherever the pointer is, until the button comes up)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.scrub.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) { this.scrub_to(ev.position.x, cx) } else { this.scrub_end(cx) }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.scrub_end(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.scrub_end(cx)))
             .on_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
                     cx.stop_propagation();
@@ -273,26 +381,39 @@ impl Render for HyperView {
             .child(
                 // (the content fades in as the capsule opens: nothing is squeezed while it is still a pill)
                 div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).overflow_hidden().opacity(if cap[3] < 20.0 { 0.0 } else { 1.0 }).child(body)
-                .id("hyperisland-body")
+                .id(("hyperisland-body", notice_id))
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                .when(notice_id != 0, |d| d.on_hover(move |over, _, cx| super::hover_notice(notice_id, *over, cx)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if ev.click_count >= 2 {
                         // (the first click's opening is called off: a double click only brings the next activity round)
-                        this.pending_expand = None;
+                        this.pending_click = None;
                         cx.defer(|cx| super::apply(Event::Cycle, cx));
                         return;
                     }
-                    let expanded = super::model(cx).is_some_and(|m| m.form() == Form::Expanded);
-                    if expanded {
+                    // Keep what was drawn under the pointer. Another notice can arrive before the timer fires.
+                    let notice = match &a {
+                        Activity::AddOn(n) if form != Form::Hidden && cap[3] >= 20.0 && n.open.is_some() => Some(n.clone()),
+                        Activity::AddOn(_) => return,
+                        _ => None,
+                    };
+                    if notice.is_none() && form == Form::Expanded {
                         cx.defer(|cx| super::apply(Event::Collapse, cx));
                         return;
                     }
                     let wait = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
-                    this.pending_expand = Some(cx.spawn_in(window, async move |this, cx| {
+                    this.pending_click = Some(cx.spawn_in(window, async move |this, cx| {
                         cx.background_executor().timer(std::time::Duration::from_millis(u64::from(wait))).await;
                         let _ = this.update_in(cx, |this, window, cx| {
-                            this.pending_expand = None;
+                            this.pending_click = None;
+                            if let Some(n) = notice {
+                                cx.background_executor().spawn(async move { super::open::follow(n, None) }).detach();
+                                return;
+                            }
+                            if matches!(super::model(cx).and_then(|m| m.compact()), Some(Activity::AddOn(_))) {
+                                return;
+                            }
                             // (the expanded form takes the keyboard, so that Escape puts it back)
                             rf_win::window::bring_to_front_quietly(this.hwnd);
                             window.focus(&this.focus, cx);
@@ -303,6 +424,45 @@ impl Render for HyperView {
             )
             .into_any_element()
     }
+}
+
+/// Give the words and the buttons separate lines, inset from the round ends even at maximum label length.
+fn notice_card(head: AnyElement, id: usize, actions: &[rules::notice::Action], look: &Look, cx: &mut Context<HyperView>) -> AnyElement {
+    let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
+    let mut buttons = h_flex().w_full().gap(px(8.)).justify_center();
+    for (i, action) in actions.iter().enumerate() {
+        let action = action.clone();
+        let button = div()
+            // A second check can finish during a press and change which action is first.
+            .id(("hi-action", actions.len() * 2 + i))
+            .min_w_0()
+            .max_w(relative(if actions.len() == 2 { 0.48 } else { 1.0 }))
+            .h(px(28.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(look.pal.field_fill().hsla())
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
+            .child(div().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(action.label.clone()))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.pending_click = None;
+            }))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                let action = action.clone();
+                cx.defer(move |cx| super::press_notice(id, action, cx));
+            }));
+        buttons = buttons.child(button);
+    }
+    v_flex().size_full().px(px(28.)).justify_center().gap(px(10.))
+        .child(div().w_full().h(px(rules::COMPACT_H)).flex_shrink_0().child(head))
+        .child(buttons)
+        .into_any_element()
 }
 
 /// The level as a line: the part that is filled in the accent colour. `None` width: it takes the room it is given.
@@ -331,9 +491,18 @@ fn capsule(a: &Activity, cover: Option<std::sync::Arc<RenderImage>>, minimal: Op
     if let Activity::Transfer { title, state: TransferState::Running, fraction: Some(_) } = a {
         row = row.child(div().max_w(px(165.)).min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title.clone()));
     }
-    row = match level {
-        Some(l) => row.child(level_line(l, None, ink)).child(div().min_w(px(36.)).flex_shrink_0().whitespace_nowrap().text_right().font_weight(FontWeight::SEMIBOLD).child(main)),
-        None => row.child(
+    row = match (a, level) {
+        (_, Some(l)) => row.child(level_line(l, None, ink)).child(div().min_w(px(36.)).flex_shrink_0().whitespace_nowrap().text_right().font_weight(FontWeight::SEMIBOLD).child(main)),
+        (Activity::AddOn(n), None) => {
+            // The sender comes first on the quiet line so a long file name never hides it.
+            let detail = second.map_or_else(|| n.app.clone(), |s| format!("{} · {s}", n.app));
+            row.child(
+                v_flex().flex_1().min_w_0()
+                    .child(div().w_full().truncate().line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).child(main))
+                    .child(div().w_full().truncate().text_size(px(11.)).line_height(px(13.)).text_color(ink.quiet).child(detail)),
+            )
+        }
+        (_, None) => row.child(
             h_flex()
                 .flex_1()
                 .min_w_0()
@@ -346,6 +515,13 @@ fn capsule(a: &Activity, cover: Option<std::sync::Arc<RenderImage>>, minimal: Op
     };
     row.children(minimal.map(|m| {
         div().size(px(22.)).flex_shrink_0().rounded_full().bg(ink.track).flex().items_center().justify_center().child(Icon::new(icon_of(m)).size(px(11.)).text_color(ink.quiet))
+            // The circle has no label and belongs to a different activity from the words beside it.
+            .id("hi-minimal")
+            .when(matches!(a, Activity::AddOn(_)) || matches!(m, Activity::AddOn(_)), |d| d.on_mouse_down(MouseButton::Left, |ev, _, cx| {
+                if ev.click_count == 1 {
+                    cx.stop_propagation();
+                }
+            }))
     }))
     .into_any_element()
 }
@@ -367,25 +543,108 @@ fn sliding(old: impl Fn() -> AnyElement, new: impl Fn() -> AnyElement, t: f32, w
     strip.child(at(old_x, old(), old_o)).child(at(new_x, new(), new_o)).into_any_element()
 }
 
-/// The expanded form: the activity larger and centred; the music gets its three buttons, a level its full-width line.
-fn expanded(a: &Activity, cover: Option<std::sync::Arc<RenderImage>>, ink: Ink, cx: &mut Context<HyperView>) -> AnyElement {
+/// The track's bar with the time gone and the whole length, clickable where the player allows a jump.
+fn seek_bar(p: &super::sources::Player, scrub: Option<f32>, bar: Rc<Cell<Bounds<Pixels>>>, ink: Ink, cx: &mut Context<HyperView>) -> Option<Div> {
+    use rf_win::sysstatus::media::clock;
+    let t = p.timeline?;
+    let now = std::time::Instant::now();
+    let at = scrub.unwrap_or_else(|| t.fraction_at(now, p.playing));
+    let gone = scrub.map_or_else(|| t.position_at(now, p.playing), |s| (t.duration_ms as f64 * f64::from(s)) as u64);
+    let time = |ms: u64| div().w(px(TIME_W)).flex_shrink_0().text_size(px(11.)).text_color(ink.quiet).whitespace_nowrap().child(clock(ms));
+    let can = p.can_seek;
+    let line = div()
+        .id("hi-seek")
+        .relative()
+        .w(px(BAR_W))
+        .h(px(16.))
+        .flex()
+        .items_center()
+        .when(can, |d| d.cursor_pointer())
+        .child(canvas(move |bounds, _, _| bar.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+        .child(level_line(at, Some(BAR_W), ink))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+            // (a click on the bar never closes the island, whether the player takes a jump or not)
+            cx.stop_propagation();
+            if can {
+                this.scrub_to(ev.position.x, cx);
+            }
+        }));
+    Some(h_flex().gap(px(TIME_GAP)).items_center().child(time(gone).text_right()).child(line).child(time(t.duration_ms)))
+}
+
+/// The expanded form: the activity larger and centred; the music gets its track's bar and three buttons, a level its full-width line.
+fn expanded(
+    a: &Activity,
+    cover: Option<std::sync::Arc<RenderImage>>,
+    player: Option<super::sources::Player>,
+    app_icon: Option<std::sync::Arc<RenderImage>>,
+    scrub: Option<f32>,
+    bar: Rc<Cell<Bounds<Pixels>>>,
+    ink: Ink,
+    cx: &mut Context<HyperView>,
+) -> AnyElement {
     let (main, second, level) = words_of(a);
     let symbol = match cover {
         Some(c) => gpui_kit::img(c).size(px(44.)).flex_shrink_0().rounded(px(9.)).into_any_element(),
         None => div().size(px(32.)).flex_shrink_0().rounded_full().bg(ink.accent.opacity(0.18)).flex().items_center().justify_center().child(Icon::new(icon_of(a)).size(px(17.)).text_color(ink.accent)).into_any_element(),
     };
+    // (which program plays, small, under the artist; with more than one, "Spotify · 2/3", and a click turns to the next)
+    let app = player.as_ref().filter(|p| !p.app.is_empty()).map(|p| {
+        let line = h_flex()
+            .gap(px(5.))
+            .items_center()
+            .text_size(px(11.))
+            .text_color(ink.quiet)
+            .children(app_icon.map(|i| gpui_kit::img(i).size(px(13.)).flex_shrink_0()))
+            .child(div().truncate().child(super::super::cc_model::media_source_line(&p.app, p.source, p.sources)));
+        if p.sources < 2 {
+            return line.into_any_element();
+        }
+        line.id("hi-source")
+            .cursor_pointer()
+            .hover(move |s| s.text_color(ink.text))
+            .child(Icon::new(L::Repeat).size(px(11.)).flex_shrink_0())
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                // (not the player's click: the line turns the card, it does not open the program)
+                cx.stop_propagation();
+                super::next_source(cx);
+            }))
+            .into_any_element()
+    });
+    let app = match a {
+        Activity::AddOn(n) => Some(div().truncate().text_size(px(11.)).text_color(ink.quiet).child(n.app.clone()).into_any_element()),
+        _ => app,
+    };
     let head = h_flex()
         .gap(px(10.))
         .items_center()
         .justify_center()
+        .when(matches!(a, Activity::AddOn(_)), |d| d.max_w_full())
         .child(symbol)
         .child(
             v_flex()
                 .min_w_0()
                 .child(div().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(main))
-                .children(second.map(|s| div().truncate().text_size(px(12.)).text_color(ink.quiet).child(s))),
+                .children(second.map(|s| div().truncate().text_size(px(12.)).text_color(ink.quiet).child(s)))
+                .children(app),
         );
-    let button = |id: &'static str, icon: L, t: rf_win::sysstatus::media::Transport, big: bool| {
+    // (the cover and the words bring the player forward)
+    let head = match player.as_ref().is_some_and(|p| !p.aumid.is_empty()) {
+        true => head
+            .id("hi-player")
+            .max_w_full()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+                super::sources::open_player();
+                cx.defer(|cx| super::apply(Event::Collapse, cx));
+            }))
+            .into_any_element(),
+        false => head.into_any_element(),
+    };
+    // (before the buttons: their closure holds `cx`)
+    let track = player.as_ref().and_then(|p| seek_bar(p, scrub, bar, ink, cx));
+    let button = |id: &'static str, icon: L, t: rf_win::sysstatus::media::Transport, big: bool, on: bool| {
         let d = if big { 36.0 } else { 30.0 };
         div()
             .id(id)
@@ -397,23 +656,29 @@ fn expanded(a: &Activity, cover: Option<std::sync::Arc<RenderImage>>, ink: Ink, 
             // (play / pause: a white disc with a black symbol, as the switches' white knob, readable on any accent and any cover;
             // the accent fill with a white symbol was faint on light accents)
             .when(big, |b| b.bg(gpui_kit::white()))
-            .hover(move |s| s.bg(if big { gpui_kit::white().opacity(0.85) } else { ink.track }))
+            // (what the player does not allow is dimmed; it still takes the click, which would otherwise close the island)
+            .when(!on, |b| b.opacity(0.35).cursor_default())
+            .when(on, |b| b.hover(move |s| s.bg(if big { gpui_kit::white().opacity(0.85) } else { ink.track })))
             .child(Icon::new(icon).size(px(if big { 17. } else { 15. })).text_color(if big { gpui_kit::black() } else { ink.text }))
             .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
-                super::transport(t, cx);
+                if on {
+                    super::transport(t, cx);
+                }
             }))
     };
-    let mut col = v_flex().size_full().items_center().justify_center().gap(px(12.)).px(px(18.)).child(head);
+    let gap = if matches!(a, Activity::Music { .. }) { 8. } else { 12. };
+    let mut col = v_flex().size_full().items_center().justify_center().gap(px(gap)).px(px(PAD)).child(head).children(track);
     if let Activity::Music { playing, .. } = a {
         use rf_win::sysstatus::media::Transport;
+        let can = player.unwrap_or_default();
         col = col.child(
             h_flex()
                 .gap(px(14.))
                 .items_center()
-                .child(button("hi-prev", L::SkipBack, Transport::Previous, false))
-                .child(button("hi-toggle", if *playing { L::Pause } else { L::Play }, Transport::PlayPause, true))
-                .child(button("hi-next", L::SkipForward, Transport::Next, false)),
+                .child(button("hi-prev", L::SkipBack, Transport::Previous, false, can.can_previous))
+                .child(button("hi-toggle", if *playing { L::Pause } else { L::Play }, Transport::PlayPause, true, can.can_toggle))
+                .child(button("hi-next", L::SkipForward, Transport::Next, false, can.can_next)),
         );
     }
     if let Some(l) = level {
@@ -424,7 +689,15 @@ fn expanded(a: &Activity, cover: Option<std::sync::Arc<RenderImage>>, ink: Ink, 
 
 #[cfg(test)]
 mod tests {
-    use super::{Activity, is_new_track, swap_at};
+    use super::{Activity, bar_fraction, is_new_track, swap_at};
+
+    #[test]
+    fn the_pointer_on_the_bar_is_a_place_in_the_track() {
+        assert_eq!(bar_fraction(150.0, 100.0, 200.0), 0.25);
+        assert_eq!(bar_fraction(20.0, 100.0, 200.0), 0.0, "left of it: the start");
+        assert_eq!(bar_fraction(900.0, 100.0, 200.0), 1.0);
+        assert_eq!(bar_fraction(150.0, 100.0, 0.0), 0.0, "not drawn yet");
+    }
 
     fn song(title: &str, artist: &str, playing: bool) -> Activity {
         Activity::Music { title: title.into(), artist: artist.into(), app: "Spotify".into(), playing }

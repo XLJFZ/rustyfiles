@@ -614,7 +614,10 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
             let own = v.action.clone().map(|(label, run)| text_button(("card-act", id), p, label, false, move |_, cx| run(cx)));
             shell
                 .child(title(L::CircleCheck, green, v.title.clone()))
-                .child(div().text_xs().text_color(p.text_secondary).child(t!("Tamamlandı")))
+                .child(div().text_xs().text_color(p.text_secondary).child(match v.took_ms {
+                    Some(ms) => crate::status_center::completed_in(ms),
+                    None => t!("Tamamlandı").to_string(),
+                }))
                 .child(h_flex().gap_2().items_center().children(open).children(undo).children(own).child(div().flex_1()).child(dismiss))
         }
         Stage::Result(Outcome::Cancelled) => shell

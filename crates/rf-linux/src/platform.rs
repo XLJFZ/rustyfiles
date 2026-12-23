@@ -4345,6 +4345,7 @@ pub mod organize {
 pub mod osver {
     pub const SYSTEM_BACKDROP_BUILD: u32 = 22621;
     pub fn build() -> u32 { 0 }
+    pub fn is_win11() -> bool { false }
     pub fn system_backdrops() -> bool { false }
     pub fn has_system_backdrops(_build: u32) -> bool { false }
 }
@@ -5753,6 +5754,8 @@ pub mod window {
     pub fn set_rounded_no_border(_hwnd: isize) {}
     pub fn set_border_color(_hwnd: isize, _colorref: u32) {}
     pub fn set_dark_mode(_hwnd: isize, _dark: bool) {}
+    // Linux stub for the Windows-only no-activate click handling; there is no activation to suppress here.
+    pub fn answer_no_activate(_hwnd: isize) {}
     pub fn set_system_corners(_hwnd: isize) {}
     pub fn set_small_corners(_hwnd: isize) {}
     pub fn set_round_corners(_hwnd: isize) {}

@@ -50,6 +50,23 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
         }
     }
 
+    override func isAccessibilityElement() -> Bool { false }
+    override func accessibilityRole() -> NSAccessibility.Role? { .tabGroup }
+    override func accessibilityLabel() -> String? { String(localized: "Tabs") }
+    override func accessibilityChildren() -> [Any]? {
+        tabs.indices.map { i in
+            let el = NSAccessibilityElement()
+            el.setAccessibilityParent(self)
+            el.setAccessibilityRole(.radioButton)
+            el.setAccessibilitySubrole(NSAccessibility.Subrole(rawValue: "AXTabButton"))
+            el.setAccessibilityLabel(tabs[i].title)
+            if let win = window {
+                el.setAccessibilityFrame(win.convertToScreen(convert(tabRect(i), to: nil)))
+            }
+            return el
+        }
+    }
+
     override func layout() {
         super.layout()
         removeAllToolTips()

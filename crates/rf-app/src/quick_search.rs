@@ -26,6 +26,8 @@ use crate::settings::{BackdropPref, Settings, WebSearch};
 use crate::t;
 use crate::theme::{self, Palette};
 
+mod bar_look;
+
 /// The shortcut editor records into the quick-search hotkey under this name (keymap_editor).
 pub const CAPTURE_ACTION: &str = "@quick-search";
 /// `rustyfiles.exe --quick-search` opens it too (in the running rustyfiles).
@@ -1259,7 +1261,14 @@ fn host(cx: &mut App) -> &mut Host {
 
 pub fn close(cx: &mut App) {
     if let Some(w) = host(cx).window.take() {
-        let _ = w.update(cx, |_, window, _| window.remove_window());
+        let moved = w.update(cx, |this, window, cx| {
+            let moved = this.moved_to(window, cx);
+            window.remove_window();
+            moved
+        });
+        if let Ok(Some(to)) = moved {
+            crate::settings::update(cx, |s| s.quick_search_bar_moved = Some(to));
+        }
     }
 }
 
@@ -1310,8 +1319,15 @@ pub fn toggle(cx: &mut App) {
     };
     // centered on the screen under the pointer, in its upper part (where the eyes are)
     let work = rf_win::look::win::work_area_at_cursor();
-    let origin = point(px(work[0] + (work[2] - WIDTH) / 2.), px(work[1] + work[3] * 0.22));
-    let max_h = (work[3] * 0.78 - 24.).max(200.);
+    let bar = cx.try_global::<Settings>().is_some_and(|s| s.quick_search_bar);
+    let (origin, max_h) = if bar {
+        let moved = cx.global::<Settings>().quick_search_bar_moved.unwrap_or_default();
+        let (x, y, max_h) = bar_look::place(work, moved);
+        (point(px(x - bar_look::MARGIN), px(y - bar_look::MARGIN)), max_h)
+    } else {
+        (point(px(work[0] + (work[2] - WIDTH) / 2.), px(work[1] + work[3] * 0.22)), (work[3] * 0.78 - 24.).max(200.))
+    };
+    let first = if bar { size(px(bar_look::WIDTH + 2. * bar_look::MARGIN), px(bar_look::FIELD_H + 2. * bar_look::MARGIN)) } else { size(px(WIDTH), px(64.)) };
     let display_id = cx
         .displays()
         .into_iter()
@@ -1325,24 +1341,33 @@ pub fn toggle(cx: &mut App) {
     // Match the file manager's material and tint (issue 1796).
     let backdrop = cx.try_global::<Settings>().map_or(BackdropPref::Mica, Settings::backdrop_in_use);
     let black = theme::black_popups();
-    let glassy = backdrop == BackdropPref::Glass && crate::settings::glass_available() && !black;
-    let opaque = black || theme::cleartype_solid();
+    // (the bar look is a card of its own in a transparent window: no material, no glass)
+    let glassy = backdrop == BackdropPref::Glass && crate::settings::glass_available() && !black && !bar;
+    let opaque = (black || theme::cleartype_solid()) && !bar;
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(WIDTH), px(64.))))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, first))),
         display_id,
         titlebar: None,
         focus: !test,
         show: true,
         kind: WindowKind::PopUp,
-        is_movable: false,
+        is_movable: bar,
         is_resizable: false,
         is_minimizable: false,
         // (opaque with "ClearType text" while the material is Solid; Windows rounds its corners)
-        window_background: theme::window_material(search_background(backdrop, glassy, opaque)),
+        window_background: if bar { WindowBackgroundAppearance::Transparent } else { theme::window_material(search_background(backdrop, glassy, opaque)) },
         ..Default::default()
     };
     match cx.open_window_sync(opts, move |window, cx| {
-        let hwnd = theme::style_popup(window, cx, Palette::for_window(window).dark, false);
+        let hwnd = if bar {
+            // the card draws its own corners and edge: the system's would be around the transparent margin
+            let hwnd = crate::look::window::hwnd_of(window);
+            #[cfg(windows)]
+            rf_win::window::set_no_system_frame(hwnd);
+            hwnd
+        } else {
+            theme::style_popup(window, cx, Palette::for_window(window).dark, false)
+        };
         if opaque {
             rf_win::window::set_rounded_no_border(hwnd);
             if black {
@@ -1355,7 +1380,7 @@ pub fn toggle(cx: &mut App) {
         if !test {
             rf_win::window::bring_to_front(hwnd);
         }
-        cx.new(|cx| QuickSearch::new(images, max_h, glassy, window, cx))
+        cx.new(|cx| QuickSearch::new(images, max_h, glassy, bar, origin, window, cx))
     }) {
         Ok(w) => host(cx).window = Some(w),
         Err(e) => log::warn!("quick search window: {e:#}"),
@@ -1393,16 +1418,29 @@ pub struct QuickSearch {
     glass: Option<crate::glass_watch::PopupGlass>,
     /// The search window: a preview asked from it is let above it (issue 4399).
     hwnd: isize,
+    /// The "bar" look (`bar_look`), as the setting was when the window opened.
+    bar: bool,
+    /// When the bar began to open; `None` at rest (or with the animations off).
+    opening: Option<Instant>,
+    /// Where the bar's window was put: it is elsewhere when the user has moved it.
+    placed: Point<Pixels>,
+    /// From the window's own corner ([`Self::corner`]) to `placed`, which leaves out Windows' invisible resize frame. Measured when the
+    /// bar is first taken by its icon: the window does not have its place yet when this view is made.
+    frame: Option<Point<Pixels>>,
+    /// Where the pointer was last seen over the bar's rows: a row that comes to lie under a pointer at rest is not picked.
+    pointer: Option<Point<Pixels>>,
     _glass_watch: Option<Task<()>>,
     _search: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl QuickSearch {
-    fn new(images: Entity<ImageCache>, max_h: f32, glassy: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(images: Entity<ImageCache>, max_h: f32, glassy: bool, bar: bool, asked: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Uygulama, dosya ya da web'de ara")));
         let mut subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
+                // typed into while it still opens: the card is there at once, so that the letters are seen
+                this.opening = None;
                 this.run_search(cx);
             }
         })];
@@ -1470,12 +1508,61 @@ impl QuickSearch {
             suppress_click: false,
             glass,
             hwnd: crate::look::window::hwnd_of(window),
+            bar,
+            opening: (bar && crate::settings::animations()).then(Instant::now),
+            placed: asked,
+            frame: None,
+            pointer: None,
             _glass_watch: glass_watch,
             _search: None,
             _subs: subs,
         };
         this.run_search(cx);
         this
+    }
+
+    /// The window's top left corner, logical px.
+    fn corner(&self, window: &Window) -> Point<Pixels> {
+        #[cfg(windows)]
+        if let Some(([l, t, ..], _)) = rf_win::window::rect(self.hwnd) {
+            return point(px(l as f32 / window.scale_factor()), px(t as f32 / window.scale_factor()));
+        }
+        window.bounds().origin
+    }
+
+    /// How far the user has moved the bar from its own place on the screen it is on now; `None` when it was not moved.
+    fn moved_to(&self, window: &Window, cx: &App) -> Option<[f32; 2]> {
+        let at = self.corner(window) + self.frame?;
+        let still = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() < 2.;
+        if still(at.x, self.placed.x) && still(at.y, self.placed.y) {
+            return None;
+        }
+        let b = window.display(cx)?.visible_bounds();
+        let work = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
+        let (x, y, _) = bar_look::place(work, [0., 0.]);
+        Some([f32::from(at.x) + bar_look::MARGIN - x, f32::from(at.y) + bar_look::MARGIN - y].map(f32::round))
+    }
+
+    /// A double click on the bar's icon: back to its own place, now and from now on.
+    fn move_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(display) = window.display(cx) else { return };
+        let b = display.visible_bounds();
+        let (x, y, _) = bar_look::place([b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from), [0., 0.]);
+        let home = point(px(x - bar_look::MARGIN), px(y - bar_look::MARGIN));
+        #[cfg(windows)]
+        if let Some(([l, t, r, b], _)) = rf_win::window::rect(self.hwnd) {
+            let by = (home - self.corner(window) - self.frame.unwrap_or_default()).map(|d| (f32::from(d) * window.scale_factor()).round() as i32);
+            let hwnd = self.hwnd;
+            // (outside the update: moving the window calls back into GPUI)
+            cx.spawn(async move |_, _| rf_win::window::place_quietly(hwnd, [l + by.x, t + by.y, r + by.x, b + by.y])).detach();
+        }
+        self.placed = home;
+        // (elsewhere an open window cannot be moved from here: it stays until it closes, and opens in its own place the next time)
+        #[cfg(not(windows))]
+        {
+            self.placed = self.corner(window) + self.frame.unwrap_or_default();
+        }
+        cx.defer(|cx| crate::settings::update(cx, |s| s.quick_search_bar_moved = None));
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
@@ -1794,15 +1881,17 @@ impl QuickSearch {
             Target::Calc { .. } => L::Copy,
             Target::RecycleBin => L::Trash,
         };
+        let bar = self.bar;
         div()
-            .size(px(28.))
+            .size(px(if bar { 30. } else { 28. }))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
+            .when(bar && img.is_none(), |d| d.rounded(px(8.)).bg(bar_look::tile(p)))
             .map(|d| match img {
                 Some(i) => d.child(img_el(i)).into_any_element(),
-                None => d.child(Icon::new(fallback).size(px(20.)).text_color(p.text_secondary)).into_any_element(),
+                None => d.child(Icon::new(fallback).size(px(if bar { 16. } else { 20. })).text_color(p.text_secondary)).into_any_element(),
             })
     }
 }
@@ -1815,7 +1904,12 @@ fn img_el(i: Arc<RenderImage>) -> impl IntoElement {
 /// section titles get room on top of the rows, so a raised entry count still shows [`LIST_ROWS`]
 /// results instead of fewer (issue 2287).
 fn list_height(max_h: f32, notes: f32, titles: usize) -> f32 {
-    (max_h - 61. - 31. - notes).min(ROW_H * LIST_ROWS + TITLE_H * titles as f32).max(ROW_H * 2.)
+    list_height_under(max_h - 61. - 31., notes, titles)
+}
+
+/// [`list_height`] with `room` left under the search box and over the key hints.
+fn list_height_under(room: f32, notes: f32, titles: usize) -> f32 {
+    (room - notes).min(ROW_H * LIST_ROWS + TITLE_H * titles as f32).max(ROW_H * 2.)
 }
 
 /// Small rustyfiles mark shown in the HyperSearch box so users know which app owns the Alt+Space overlay (issue 2295).
@@ -1836,8 +1930,11 @@ fn hypersearch_logo() -> Option<AnyElement> {
 impl Render for QuickSearch {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        let bar = self.bar;
+        let query = self.input.read(cx).value().to_string();
         let n = self.items.len();
-        let mut list = v_flex().px_2().pb_2();
+        // (the bar: no empty strip under the field, and room above an answer, which has no title over it)
+        let mut list = v_flex().px_2().when(!bar || n > 0, |d| d.pb_2()).when(bar && self.items.first().is_some_and(|i| i.section == Section::Calc), |d| d.pt_2());
         let mut last: Option<Section> = None;
         let items = self.items.clone();
         // the selected row's place among the list's children (section headers in between)
@@ -1882,7 +1979,9 @@ impl Render for QuickSearch {
                 Target::Web { query } => format!("\u{201c}{query}\u{201d} {}", t!("için webde ara")).into(),
                 _ => item.title.clone().into(),
             };
-            let hint = if sel {
+            let hint = if sel && bar {
+                "\u{21b5}"
+            } else if sel {
                 match &item.target {
                     Target::Path { .. } => t!("Ctrl+Enter: klasörde göster"),
                     _ => "Enter",
@@ -1904,18 +2003,31 @@ impl Render for QuickSearch {
                     .px_2()
                     .gap_3()
                     .items_center()
-                    .rounded(theme::RADIUS_SM)
-                    .when(sel, |d| d.bg(p.selection).child(theme::selection_pill(&p)))
+                    .rounded(if bar { px(bar_look::ROW_RADIUS) } else { theme::RADIUS_SM })
+                    .when(sel && !bar, |d| d.bg(p.selection).child(theme::selection_pill(&p)))
+                    .when(bar, |d| d.border_1().border_color(if sel { p.accent.opacity(0.45) } else { transparent_black() }))
+                    .when(sel && bar, |d| d.bg(p.accent.opacity(0.14)))
+                    // the bar has one marked row: the pointer moves the selection
+                    .when(bar, |d| {
+                        d.on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                            let moved = this.pointer.replace(ev.position).is_some_and(|at| at != ev.position);
+                            if moved && this.selected != ix {
+                                this.selected = ix;
+                                cx.notify();
+                            }
+                        }))
+                    })
                     .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
                     .child(icon)
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(title))
+                            .when(bar, |d| d.child(bar_look::title(title.clone(), &query, &p)))
+                            .when(!bar, |d| d.child(div().text_sm().truncate().child(title)))
                             .when(!item.detail.is_empty(), |d| d.child(div().text_xs().text_color(p.text_tertiary).truncate().child(item.detail.clone()))),
                     )
-                    .when(!hint.is_empty(), |d| d.child(div().flex_shrink_0().text_xs().text_color(p.text_tertiary).child(hint)))
+                    .when(!hint.is_empty(), |d| d.child(div().flex_shrink_0().map(|d| if bar { d.text_base() } else { d.text_xs() }).text_color(p.text_tertiary).child(hint)))
                     // a recent item can be taken off the list: its × under the pointer, Shift+Delete on the selected row (issue 1230)
                     .when(recent, |d| {
                         d.child(
@@ -1969,14 +2081,15 @@ impl Render for QuickSearch {
         // the section titles are list children too: the height they take is not a result row's
         let titles = child - n;
         let on_answer = matches!(self.items.get(self.selected), Some(Item { target: Target::Calc { .. }, .. }));
-        let width = WIDTH;
+        let margin = if bar { bar_look::MARGIN } else { 0. };
+        let width = if bar { bar_look::WIDTH + 2. * margin } else { WIDTH };
         let vh = window.viewport_size().height;
         let max_h = self.max_h;
         // what is left for the list under the search box, the notes and the key hints
         let notes = if self.index_building || self.index_off { 26. } else { 0. };
         // (at most LIST_ROWS rows tall, then it scrolls: with the number of files raised to 60 the window grew to most of the
         // screen's height, issue 2287)
-        let list_max = list_height(max_h, notes, titles);
+        let list_max = if bar { list_height_under(max_h - bar_look::FIELD_H - bar_look::FOOTER_H - 3., notes, titles).min(bar_look::LIST_MAX) } else { list_height(max_h, notes, titles) };
         if std::mem::take(&mut self.reveal) {
             self.scroll.scroll_to_item(selected_child);
         }
@@ -1986,9 +2099,28 @@ impl Render for QuickSearch {
             tint.a = 1.;
         }
         let fill = self.glass.as_ref().map_or(tint, |g| crate::glass_watch::panel_fill(p.dark, g.fallback()));
+        // the opening bar: the shape of this frame, for the height the window has by now
+        let card_h = f32::from(vh) - 2. * margin;
+        let shape = self.opening.and_then(|t| bar_look::opening(t.elapsed().as_secs_f32() * 1000., card_h));
+        if shape.is_some() {
+            window.request_animation_frame();
+        } else {
+            self.opening = None;
+        }
+        let keys = cx.global::<Settings>().quick_search_keys.clone();
         v_flex()
             .size_full()
-            .bg(fill)
+            .when(!bar, |d| d.bg(fill))
+            // the transparent margin around the card is not the search: a click there closes it, as a click beside it does
+            .when(bar, |d| {
+                d.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    let all = window.viewport_size();
+                    let m = px(margin);
+                    if ev.position.x < m || ev.position.y < m || ev.position.x > all.width - m || ev.position.y > all.height - m {
+                        cx.defer(close);
+                    }
+                })
+            })
             .text_color(p.text)
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 if this.dragging {
@@ -2035,25 +2167,58 @@ impl Render for QuickSearch {
                     _ => {}
                 }
             }))
-            .child(
-                div().relative().w_full().child(
+            .child({
+                let content = div().relative().w_full().child(
                     v_flex()
                         .w_full()
                         .child(
                             h_flex()
-                                .h(px(60.))
+                                .h(px(if bar { bar_look::FIELD_H } else { 60. }))
                                 .px_4()
                                 .gap_3()
                                 .items_center()
                                 .relative()
                                 // the New Year's frost (seasonal.rs), rounded like the window's top (8 px on Windows 11, none on 10)
                                 .when(crate::seasonal::on(cx), |d| {
-                                    let corner = if rf_win::osver::build() >= 22000 { f32::from(theme::RADIUS) } else { 0. };
+                                    let corner = if bar {
+                                        bar_look::RADIUS
+                                    } else if rf_win::osver::build() >= 22000 { f32::from(theme::RADIUS) } else { 0. };
                                     d.child(crate::seasonal::frost_corners(corner, 0., p.dark))
                                 })
-                                .child(Icon::new(L::Search).size(px(20.)).text_color(p.text_secondary))
-                                .child(div().flex_1().text_lg().child(crate::text_menu::input(&self.input).appearance(false)))
-                                .children(hypersearch_logo()),
+                                .when(!bar, |d| d.child(Icon::new(L::Search).size(px(20.)).text_color(p.text_secondary)))
+                                .when(bar, |d| {
+                                    // the icon is the bar's handle: a drag moves the bar, a double click puts it back
+                                    d.child(div().id("qs-handle").flex_shrink_0().cursor_grab().children(hypersearch_logo()).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            if this.frame.is_none() {
+                                                this.frame = Some(this.placed - this.corner(window));
+                                            }
+                                            if ev.click_count >= 2 { this.move_home(window, cx) } else { window.start_window_move() }
+                                        }),
+                                    ))
+                                })
+                                .child(div().flex_1().map(|d| if bar { d.ml(px(-10.)).text_size(px(16.)) } else { d.text_lg() }).child(crate::text_menu::input(&self.input).appearance(false)))
+                                .when(!bar, |d| d.children(hypersearch_logo()))
+                                .when(bar && !query.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .id("qs-clear")
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .opacity(0.7)
+                                            .hover(|s| s.opacity(1.))
+                                            .child(Icon::new(L::CircleX).size(px(15.)).text_color(p.text_tertiary))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx);
+                                                    s.focus(window, cx);
+                                                });
+                                                this.run_search(cx);
+                                            })),
+                                    )
+                                }),
                         )
                         .when(n > 0 || self.index_building, |d| d.child(div().h(px(1.)).w_full().bg(p.divider)))
                         .when(self.index_building, |d| {
@@ -2065,7 +2230,18 @@ impl Render for QuickSearch {
                         // (the list itself is the scrolled element: the scroll handle indexes its children, the section
                         // titles and the rows, so bringing the selected row into view works past the first one, issue 2287)
                         .child(list.id("qs-list").max_h(px(list_max)).overflow_y_scroll().track_scroll(&self.scroll))
-                        .when(n > 0, |d| {
+                        .when(n > 0 && bar, |d| {
+                            let mut hints: Vec<SharedString> = Vec::new();
+                            if on_answer {
+                                hints.push(format!("\u{21b5} {}", t!("Panoya kopyala")).into());
+                            } else {
+                                hints.push(t!("Ctrl+Enter: klasörde göster").into());
+                                hints.push(t!("Shift+Enter: önizle").into());
+                            }
+                            hints.push("\u{2191}\u{2193}  \u{21b5}  Esc".into());
+                            d.child(bar_look::footer(crate::keymap_editor::pretty(&keys), hints, &p))
+                        })
+                        .when(n > 0 && !bar, |d| {
                             d.child(
                                 h_flex()
                                     .h(px(30.))
@@ -2087,7 +2263,9 @@ impl Render for QuickSearch {
                     let me = cx.entity().downgrade();
                     canvas(
                         move |b, window, _| {
-                            let h = b.size.height.ceil().min(px(max_h));
+                            // (the bar's card has an edge of 1 px above and below its content)
+                            let edge = if bar { 2. } else { 0. };
+                            let h = (b.size.height + px(edge)).ceil().min(px(max_h)) + px(2. * margin);
                             if (f32::from(h) - f32::from(vh)).abs() > 1. {
                                 window.on_next_frame(move |w, _| w.resize(size(px(width), h)));
                             }
@@ -2115,8 +2293,9 @@ impl Render for QuickSearch {
                     )
                     .absolute()
                     .inset_0()
-                }),
-            )
+                });
+                if bar { bar_look::card(shape, &p, content.into_any_element()) } else { content }
+            })
     }
 }
 

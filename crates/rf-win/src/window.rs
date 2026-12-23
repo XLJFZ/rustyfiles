@@ -147,6 +147,20 @@ pub fn set_rounded_no_border(hwnd: isize) {
     }
 }
 
+/// Windows draws nothing of its own around this window (no border, no rounding, no shadow): for a transparent window whose content is
+/// a card with edges of its own. Without it the frame's top line showed above the card. Unlike `dock::island::make_popup` the window
+/// still takes the keyboard.
+pub fn set_no_system_frame(hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute};
+    let h = HWND(hwnd as *mut _);
+    let set = |attr, value: u32| unsafe {
+        let _ = DwmSetWindowAttribute(h, attr, &value as *const u32 as _, std::mem::size_of::<u32>() as u32);
+    };
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
+    set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+    set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
+}
+
 /// The colour of the thin border Windows 11 draws around this window, as a COLORREF (0x00BBGGRR).
 pub fn set_border_color(hwnd: isize, colorref: u32) {
     use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute};
@@ -601,6 +615,72 @@ pub fn scale_at_screen(x: i32, y: i32) -> f32 {
     }
 }
 
+/// `MA_NOACTIVATE`: the reply to `WM_MOUSEACTIVATE` that delivers the click without activating the window.
+const MA_NOACTIVATE: isize = 3;
+
+/// The reply a no-activate window gives to a message itself, before its own procedure sees it. GPUI answers
+/// `WM_MOUSEACTIVATE` with `MA_ACTIVATE` for every window, so a click on such a window would take the foreground
+/// from the program behind the overlay (a full-screen game, when the switcher is hooked) at the press itself.
+pub fn no_activate_reply(msg: u32) -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
+    (msg == WM_MOUSEACTIVATE).then_some(MA_NOACTIVATE)
+}
+
+/// The procedures the no-activate windows had before [`answer_no_activate`] put its own in front.
+static NOACTIVATE_PREVIOUS: std::sync::Mutex<Vec<(isize, isize)>> = std::sync::Mutex::new(Vec::new());
+
+fn no_activate_previous(hwnd: isize) -> Option<isize> {
+    NOACTIVATE_PREVIOUS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p)
+}
+
+unsafe extern "system" fn no_activate_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{CallWindowProcW, DefWindowProcW, WM_NCDESTROY, WNDPROC};
+    let key = hwnd.0 as isize;
+    let Some(prev) = no_activate_previous(key) else { return unsafe { DefWindowProcW(hwnd, msg, wp, lp) } };
+    if let Some(reply) = no_activate_reply(msg) {
+        return LRESULT(reply);
+    }
+    if msg == WM_NCDESTROY {
+        // the window is going: forget it (a handle may be reused by another window later)
+        NOACTIVATE_PREVIOUS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(h, _)| *h != key);
+    }
+    // SAFETY: `prev` is the procedure `SetWindowLongPtrW(GWLP_WNDPROC)` returned for this very window
+    unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(prev), hwnd, msg, wp, lp) }
+}
+
+/// Puts a procedure in front of the window's own that refuses activation by a click (once per window; the click
+/// itself is still delivered). Must run on the thread that owns the window, after the window exists. A failure is
+/// logged and otherwise quiet, like the dock island's own mouse-activation answer.
+pub fn answer_no_activate(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE};
+    if hwnd == 0 || no_activate_previous(hwnd).is_some() {
+        return;
+    }
+    let h = HWND(hwnd as *mut _);
+    // The style first: answering MA_NOACTIVATE alone is not enough over a borderless full-screen
+    // game — the press still takes the foreground away and the game minimizes (seen live). With
+    // WS_EX_NOACTIVATE Windows delivers the click without any activation attempt at all.
+    let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+    if ex & WS_EX_NOACTIVATE.0 as isize == 0 {
+        unsafe {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+            let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        }
+    }
+    let old = unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, no_activate_proc as *const () as usize as isize) };
+    if old == 0 {
+        log::warn!("window: the clicks on {hwnd:#x} could not be kept from activating it");
+        return;
+    }
+    NOACTIVATE_PREVIOUS.lock().unwrap_or_else(|p| p.into_inner()).push((hwnd, old));
+}
+
 /// Raises `hwnd` to the top of the Z-order without activating it or stealing keyboard/mouse capture.
 pub fn raise_no_activate(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
@@ -772,5 +852,20 @@ mod hide_tests {
             assert!(!visible, "window must be hidden immediately");
             assert_eq!((moves, sizes), (0, 0), "hide must not synchronously dispatch WM_MOVE or WM_SIZE");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
+
+    #[test]
+    fn only_mouse_activation_is_refused_and_everything_else_goes_to_the_window() {
+        assert_eq!(no_activate_reply(WM_MOUSEACTIVATE), Some(3));
+        assert_eq!(no_activate_reply(0x0200 /* WM_MOUSEMOVE */), None);
+        assert_eq!(no_activate_reply(0x0201 /* WM_LBUTTONDOWN */), None);
+        assert_eq!(no_activate_reply(0x0204 /* WM_RBUTTONDOWN */), None);
+        assert_eq!(no_activate_reply(0), None);
     }
 }
