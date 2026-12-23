@@ -6989,6 +6989,11 @@ impl FolderView {
         let show_checkboxes = cx.global::<crate::settings::Settings>().show_checkboxes;
         let corner_check = (show_checkboxes && !renaming_here).then(|| self.selection_check(vi, selected, "cellgrp", &p, cx));
         let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
+        let badge = if !renaming_here && cat != Category::Video && cx.global::<crate::settings::Settings>().sidebar_photo_filters {
+            self.photo_filters.photo_badge(&self.entries[ei as usize].name)
+        } else {
+            None
+        };
         let base = div()
             .relative()
             .overflow_hidden()
@@ -7011,6 +7016,15 @@ impl FolderView {
             })
             // (the picture hides the cell's own fill: the selection is drawn over it)
             .when(selected && !renaming_here, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(p.accent).bg(p.selection)))
+            // A compact count keeps five stars and the adjustment icon on narrow portraits.
+            .when_some(badge.filter(|_| w >= px(64.) && h >= px(52.)), |d, (stars, adjusted)| {
+                d.child(div().absolute().left(px(6.)).bottom(px(6.)).flex().items_center().gap(px(4.))
+                    .rounded(px(4.)).bg(gpui_kit::black().opacity(0.7)).px(px(5.)).h(px(19.))
+                    .text_size(px(11.)).text_color(gpui_kit::white())
+                    .when(stars > 0, |d| d.child(format!("{stars}★")))
+                    .when(stars == -1, |d| d.child("✕"))
+                    .when(adjusted, |d| d.child(Icon::new(L::SlidersHorizontal).size(px(12.)).text_color(gpui_kit::white()))))
+            })
             // F2: the name box sits along the picture's bottom edge
             .when_some(rename_input, |d, inp| {
                 d.child(
@@ -7038,7 +7052,17 @@ impl FolderView {
         let a11y = {
             let e = &self.entries[ei as usize];
             let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
-            (crate::rtl::display_text(&self.row_label(e, ext, self.renamed.as_ref())), g.a11y.then(|| a11y_item_description(e, None)))
+            let description = g.a11y.then(|| {
+                let file = a11y_item_description(e, None);
+                let Some((stars, adjusted)) = badge else { return file };
+                let rating = match stars {
+                    -1 => Some(t!("Reddedildi").to_owned()),
+                    0 => None,
+                    n => Some(format!("{} {n}", t!("Derecelendirme"))),
+                };
+                join_description(&[Some(file), rating, adjusted.then(|| t!("Ayarlanmış").to_owned())])
+            });
+            (crate::rtl::display_text(&self.row_label(e, ext, self.renamed.as_ref())), description)
         };
         self.finish_cell(base, vi, ei, part, g, corner_check, true, renaming_here, a11y, cx).flex_shrink_0()
     }

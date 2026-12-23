@@ -142,6 +142,15 @@ impl PhotoFilters {
         self.selected.iter().any(|s| !s.is_empty())
     }
 
+    // Photos draws only what the sidebar has already read. Unknown and
+    // cleared ratings leave the picture unobstructed unless it has edits.
+    pub(super) fn photo_badge(&self, name: &str) -> Option<(i8, bool)> {
+        let (_, values) = self.rows.get(name)?;
+        let stars = values[RATING].parse::<i8>().ok().filter(|n| (-1..=5).contains(n)).unwrap_or(0);
+        let adjusted = values[EDIT] == "1";
+        (stars != 0 || adjusted).then_some((stars, adjusted))
+    }
+
     pub(super) fn accepts(&self, name: &str) -> bool {
         self.rows.get(name).is_some_and(|(_, row)| {
             self.selected.iter().zip(row).all(|(s, value)| s.is_empty() || s.contains(value))
@@ -478,6 +487,25 @@ mod tests {
         f.invalidate_xmp(&[("A.b.XMP".into(), Some(entry("A.b.XMP")))]);
         assert!(!f.rows.contains_key("a.b.NEF"));
         assert!(f.rows.contains_key("a.b.jpg") && f.rows.contains_key("other.NEF"));
+    }
+
+    #[test]
+    fn badges_follow_the_cached_row_and_disappear_when_disabled() {
+        let mut f = PhotoFilters::default();
+        assert_eq!(f.photo_badge("raw.nef"), None);
+        for (rating, edit, want) in [
+            ("0", "0", None), ("", "", None), ("6", "", None), ("-1", "", Some((-1, false))),
+            ("4", "0", Some((4, false))), ("", "1", Some((0, true))), ("5", "1", Some((5, true))),
+        ] {
+            insert(&mut f, "raw.nef", "Nikon", rating);
+            f.rows.get_mut("raw.nef").unwrap().1[super::EDIT] = edit.into();
+            assert_eq!(f.photo_badge("raw.nef"), want);
+        }
+        f.invalidate_xmp(&[("raw.xmp".into(), None)]);
+        assert_eq!(f.photo_badge("raw.nef"), None);
+        insert(&mut f, "raw.nef", "Nikon", "2");
+        f.disable();
+        assert_eq!(f.photo_badge("raw.nef"), None);
     }
 
     #[test]
