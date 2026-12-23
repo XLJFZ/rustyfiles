@@ -16,7 +16,7 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     if file.metadata().ok()?.len() > MAX_BYTES {
         return None;
     }
-    let image = std::panic::catch_unwind(|| decode(file.take(MAX_BYTES), size)).ok()??;
+    let image = std::panic::catch_unwind(|| decode(file.take(MAX_BYTES), size, None)).ok()??;
     Some(crate::look::decode::bgra_within(image, size.max(1)))
 }
 
@@ -26,15 +26,29 @@ fn fitted(w: u32, h: u32, side: u32) -> (u32, u32) {
     (fit(w), fit(h))
 }
 
-fn decode(reader: impl Read, size: u32) -> Option<RgbaImage> {
+pub(crate) fn dng_preview(bytes: &[u8], size: u32, dims: (u32, u32)) -> Option<Bgra> {
+    let image = std::panic::catch_unwind(|| decode(bytes, size, Some(dims))).ok()??;
+    Some(crate::look::decode::bgra_within(image, size))
+}
+
+fn decode(reader: impl Read, size: u32, strip: Option<(u32, u32)>) -> Option<RgbaImage> {
     // This decoder renders at the original resolution. Bound its working grids separately from
     // the outgoing RGBA buffer, and let the shell handle pictures beyond the pane's budget.
-    let mut picture = JxlImage::builder().alloc_tracker(AllocTracker::with_limit(768 << 20)).read(reader).ok()?;
+    let budget = if strip.is_some() { 64 << 20 } else { 768 << 20 };
+    let mut picture = JxlImage::builder().alloc_tracker(AllocTracker::with_limit(budget)).read(reader).ok()?;
     let (w, h) = (picture.width(), picture.height());
     if !picture.is_loading_done() || w.max(h) > 32768 || u64::from(w) * u64::from(h) > 50_000_000 {
         return None;
     }
     let metadata = &picture.image_header().metadata;
+    // A DNG preview strip must describe the same upright RGB image as its directory.
+    if let Some(dims) = strip {
+        if dims != (w, h) || metadata.orientation != 1 || metadata.grayscale() || metadata.bit_depth.bits_per_sample() != 8
+            || !metadata.ec_info.is_empty() || metadata.animation.is_some()
+        {
+            return None;
+        }
+    }
     // The pane expects straight alpha. Do not reinterpret associated colour samples as straight.
     if metadata.ec_info.iter().any(|c| c.alpha_associated() == Some(true)) {
         return None;
@@ -235,14 +249,18 @@ mod tests {
             let rgba = [210, 96, 45, alpha].repeat(64 * 32);
             let picture = Picture { width: 64, height: 32, rgba: &rgba };
             let bytes = encode_picture(picture, PictureFormat::Jxl, &PictureOptions::default()).unwrap();
-            let image = decode(bytes.as_slice(), 32).unwrap();
+            let image = decode(bytes.as_slice(), 32, None).unwrap();
+            assert!(dng_preview(&bytes, 32, (64, 33)).is_none());
+            if alpha == 128 {
+                assert!(dng_preview(&bytes, 32, (64, 32)).is_none());
+            }
             assert_eq!(image.dimensions(), (32, 16));
             let b = crate::look::decode::bgra_within(image, 32);
             assert_eq!((b.width, b.height), (32, 16));
             let px = &b.data[..4];
             assert_eq!(px[3], alpha);
             assert!(px[0].abs_diff(45) <= 8 && px[1].abs_diff(96) <= 8 && px[2].abs_diff(210) <= 8, "{px:?}");
-            assert!(decode(&bytes[..4], 32).is_none());
+            assert!(decode(&bytes[..4], 32, None).is_none());
         }
     }
 }

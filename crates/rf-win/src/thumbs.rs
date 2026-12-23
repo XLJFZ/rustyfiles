@@ -23,6 +23,7 @@ use crate::thumb_limit;
 use crate::wide::wide;
 
 mod jxl;
+pub(crate) use jxl::dng_preview;
 
 /// Straight-alpha BGRA, top-down rows.
 #[derive(Clone)]
