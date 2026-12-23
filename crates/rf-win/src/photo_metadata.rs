@@ -231,13 +231,30 @@ fn tiff_directory(head: &mut Vec<u8>, tail: &[u8], start: u64) -> Option<()> {
     Some(())
 }
 
-fn photo_header(path: &Path) -> std::io::Result<(Vec<u8>, Option<i8>)> {
+fn header_fields(data: &[u8], rating: Option<i8>) -> [String; 11] {
+    let mut values = fields(&[], rating);
+    camera_fields(data, &mut values);
+    values
+}
+
+fn photo_header(path: &Path) -> std::io::Result<([String; 11], Option<i8>)> {
     use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let mut data = Vec::new();
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
     let limit = 256 << 10;
-    (&mut file).take(limit).read_to_end(&mut data)?;
+    // Most Nikon files have the complete filter record in the first 64 KiB.
+    // Keep the original budget for later EXIF tags and embedded XMP ratings.
+    if ext == "nef" {
+        let first = 64 << 10;
+        (&mut file).take(first).read_to_end(&mut data)?;
+        let rating = embedded_rating(&data);
+        let values = header_fields(&data, rating);
+        if data.len() < first as usize || values[..8].iter().all(|v| !v.is_empty()) {
+            return Ok((values, rating));
+        }
+    }
+    (&mut file).take(limit - data.len() as u64).read_to_end(&mut data)?;
     let mut rating = embedded_rating(&data);
     // Some exports put EXIF and XMP after the compressed image.
     if data.len() == limit as usize {
@@ -256,7 +273,7 @@ fn photo_header(path: &Path) -> std::io::Result<(Vec<u8>, Option<i8>)> {
             _ => {}
         }
     }
-    Ok((data, rating))
+    Ok((header_fields(&data, rating), rating))
 }
 
 pub fn read(path: &Path, paired_jpeg: Option<bool>, current: impl Fn() -> bool) -> [String; 11] {
@@ -270,14 +287,13 @@ pub fn read(path: &Path, paired_jpeg: Option<bool>, current: impl Fn() -> bool) 
         "System.Photo.ISOSpeed", "System.Photo.ExposureTime", "System.Rating",
         "System.SimpleRating", "System.Photo.CameraManufacturer", "System.Photo.FocalLength", "System.Photo.DateTaken",
     ].map(Arc::from));
-    let (data, embedded) = photo_header(path).unwrap_or_default();
+    let (mut values, embedded) = photo_header(path).unwrap_or_default();
     // Navigation can cancel a scan while a read is in progress. Avoid
     // opening a sidecar or queuing a shell request for the previous folder.
     if !current() { return Default::default(); }
     let Sidecar { stars, adjusted, label } = paired_jpeg.and_then(|jpeg| sidecar(path, jpeg)).unwrap_or_default();
     let rating = stars.or(embedded);
-    let mut values = fields(&[], rating);
-    camera_fields(&data, &mut values);
+    if let Some(n) = stars { values[5] = n.to_string(); }
     if let Some(edited) = adjusted {
         values[9] = u8::from(edited).to_string();
     }
