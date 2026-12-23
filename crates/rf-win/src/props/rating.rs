@@ -8,6 +8,8 @@ use std::path::Path;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
+use crate::xmp_rating::xmp_rating;
+
 fn windows_stars(rating: u32) -> Option<u32> {
     match rating {
         RATING_ONE_STAR_MIN..=RATING_ONE_STAR_MAX => Some(1),
@@ -27,30 +29,18 @@ fn shell_rating(store: &IPropertyStore) -> Option<u32> {
     number(&PKEY_Rating).and_then(windows_stars).or_else(|| number(&PKEY_SimpleRating).filter(|n| (1..=5).contains(n)))
 }
 
-fn xmp_rating(xml: &str) -> Option<i8> {
-    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-    const RATING: (&str, &str) = ("http://ns.adobe.com/xap/1.0/", "Rating");
-    let options = roxmltree::ParsingOptions { nodes_limit: 32_768, ..Default::default() };
-    let doc = roxmltree::Document::parse_with_options(xml, options).ok()?;
-    let value = doc.descendants().filter(|n| n.has_tag_name((RDF, "RDF"))).flat_map(|n| n.children())
-        .filter(|n| n.has_tag_name((RDF, "Description")))
-        .find_map(|n| n.attribute(RATING).or_else(|| n.children().find(|c| c.has_tag_name(RATING))?.text()))?;
-    // An explicit zero (unrated) or -1 (rejected) in a sidecar supersedes any older stars in the RAW.
-    value.trim().parse().ok().filter(|n| (-1..=5).contains(n))
-}
-
 fn packet(path: &Path, sidecar: bool) -> Option<i8> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || crate::propcols::is_online_only(meta.file_attributes()) {
         return None;
     }
-    let mut bytes = Vec::new();
-    let limit = if sidecar { 2 << 20 } else { 256 << 10 };
     let mut file = std::fs::File::open(path).ok()?;
-    (&mut file).take(limit).read_to_end(&mut bytes).ok()?;
     if sidecar {
-        return xmp_rating(std::str::from_utf8(&bytes).ok()?);
+        return crate::xmp_rating::sidecar(file);
     }
+    let limit = 256 << 10;
+    let mut bytes = Vec::new();
+    (&mut file).take(limit).read_to_end(&mut bytes).ok()?;
     if let Some(n) = embedded_rating(&bytes) {
         return Some(n);
     }
