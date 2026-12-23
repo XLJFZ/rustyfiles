@@ -63,6 +63,7 @@ pub struct Preview {
     /// Media/document properties (duration, resolution, …) for the current target.
     media: Option<(PathBuf, Vec<(&'static str, String)>)>,
     _media_task: Option<Task<()>>,
+    raw_properties_dirty: bool,
     size_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     images: Entity<ImageCache>,
     _task: Option<Task<()>>,
@@ -325,6 +326,7 @@ impl Preview {
             folder_size: None,
             media: None,
             _media_task: None,
+            raw_properties_dirty: false,
             size_cancel: Default::default(),
             images,
             _task: None,
@@ -1085,9 +1087,43 @@ impl Preview {
         }
     }
 
+    // Defer the read until the pane is drawn. A hidden pane may have a different target by then.
+    pub(crate) fn invalidate_raw_properties(&mut self, path: &Path) {
+        if !self.in_archive && self.target.as_ref().is_some_and(|(current, _)| current == path) {
+            self.raw_properties_dirty = true;
+        }
+    }
+
+    fn load_media(&mut self, cx: &mut Context<Self>) {
+        self._media_task = None;
+        self.media = None;
+        if let Some((path, e)) = &self.target {
+            // (an item inside an archive: from its copy, in `copy_arrived`)
+            if is_rich(e) && !e.is_dir() && !e.is_cloud_placeholder() && !self.in_archive {
+                let p = path.clone();
+                let p2 = path.clone();
+                let work = cx.background_spawn(async move { rf_win::props::media_props(&p2) });
+                self._media_task = Some(cx.spawn(async move |this, cx| {
+                    let props = work.await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.target.as_ref().is_some_and(|(tp, _)| *tp == p) {
+                            v.media = Some((p, props));
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }
+    }
+
     /// Called by the workspace whenever the focused item may have changed.
     pub fn set_target(&mut self, target: Option<(PathBuf, Entry)>, cx: &mut Context<Self>) {
-        match target_decision(&self.target, &target) {
+        let decision = target_decision(&self.target, &target);
+        if std::mem::take(&mut self.raw_properties_dirty) && !matches!(decision, TargetDecision::New) {
+            self.load_media(cx);
+            cx.notify();
+        }
+        match decision {
             TargetDecision::Same => return,
             TargetDecision::Renamed => {
                 // The same file, but the name it is drawn under has changed: a rename whose listing has
@@ -1125,8 +1161,6 @@ impl Preview {
         self._task = None;
         self.ts_video = None;
         self.spans = None;
-        self.media = None;
-        self._media_task = None;
         self.extra = None;
         self._extra_task = None;
         // (an extraction still running for the previous target stops)
@@ -1175,23 +1209,7 @@ impl Preview {
                 }));
             }
         }
-        if let Some((path, e)) = &self.target {
-            // (an item inside an archive: from its copy, in `copy_arrived`)
-            if is_rich(e) && !e.is_dir() && !e.is_cloud_placeholder() && !in_archive {
-                let p = path.clone();
-                let p2 = path.clone();
-                let work = cx.background_spawn(async move { rf_win::props::media_props(&p2) });
-                self._media_task = Some(cx.spawn(async move |this, cx| {
-                    let props = work.await;
-                    let _ = this.update(cx, |v, cx| {
-                        if v.target.as_ref().is_some_and(|(tp, _)| *tp == p) {
-                            v.media = Some((p, props));
-                            cx.notify();
-                        }
-                    });
-                }));
-            }
-        }
+        self.load_media(cx);
         self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.folder_size = None;
         if let Some((path, e)) = &self.target {
