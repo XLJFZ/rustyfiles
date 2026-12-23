@@ -228,6 +228,13 @@ pub struct Shown {
     pub enabled: bool,
     /// The commands under it (a submenu).
     pub sub: Vec<Shown>,
+    /// The package family it came from (`Name_publisherid`), empty when unknown.
+    pub family: String,
+}
+
+/// Windows Terminal's packages (stable, Preview, Canary): their "Open in Terminal" is left out where inalterm is the terminal.
+pub fn is_windows_terminal_family(family: &str) -> bool {
+    family.to_ascii_lowercase().starts_with("microsoft.windowsterminal")
 }
 
 thread_local! {
@@ -470,7 +477,8 @@ fn shown(
         }
     }
     keep.push(cmd.clone());
-    Some(Shown { id: keep.len() - 1, title, icon, enabled: state & ECS_DISABLED == 0, sub })
+    let family = family_and_version(package_full).map(|(f, _)| f).unwrap_or_default();
+    Some(Shown { id: keep.len() - 1, title, icon, enabled: state & ECS_DISABLED == 0, sub, family })
 }
 
 /// Windows Terminal's "Open in Terminal" (its release, Preview and Canary builds): the menu has its own, which opens the terminal
@@ -723,5 +731,13 @@ mod manual {
             println!("{what}: {line:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn windows_terminal_s_packages_are_known_by_family() {
+        assert!(super::is_windows_terminal_family("Microsoft.WindowsTerminal_8wekyb3d8bbwe"));
+        assert!(super::is_windows_terminal_family("Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe"));
+        assert!(!super::is_windows_terminal_family("Microsoft.WindowsNotepad_8wekyb3d8bbwe"));
+        assert!(!super::is_windows_terminal_family(""));
     }
 }

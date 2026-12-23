@@ -5,7 +5,8 @@
 //! Minecraft mod pack with its own) was never asked again. Windows' taskbar shows both.
 //!
 //! HOW. Whoever asks a window for its icon says here what came back ([`read`]). Windows sends `HSHELL_REDRAW` to every shell hook window
-//! when a window's title or icon changes (seen on Windows 11 26300 for `WM_SETICON`); `attention`'s hook hands it on ([`redrawn`]).
+//! when a window's title or icon changes (seen on Windows 11 26300 for `WM_SETICON`), and `HSHELL_WINDOWDESTROYED` when it is gone;
+//! `attention`'s hook hands both on ([`redrawn`], [`destroyed`]).
 //! A worker then asks the window again, at most once a second however often a title changes, and only a window that now has another icon
 //! is news. A window that did not answer is asked again every few seconds, for a while. Nothing runs when no window waits.
 
@@ -49,6 +50,13 @@ pub(super) fn redrawn(hwnd: isize) {
     if with(|m| m.contains_key(&hwnd)) {
         wake(hwnd);
     }
+}
+
+/// Windows says `hwnd` is gone: drop its entry so closed windows do not stay in `SEEN` and a recycled handle starts fresh.
+pub(super) fn destroyed(hwnd: isize) {
+    with(|m| {
+        m.remove(&hwnd);
+    });
 }
 
 /// How many times the icon of `hwnd` was found changed (0: never).
@@ -101,6 +109,10 @@ fn run(rx: &Receiver<isize>, changed: impl Fn()) {
         }
         let mut any = false;
         for hwnd in due {
+            if !with(|m| m.contains_key(&hwnd)) {
+                silent.remove(&hwnd);
+                continue;
+            }
             let answer = super::icons::asked_icon(hwnd);
             let alive = answer.is_some() || super::winops::WinRef::of(hwnd).is_some();
             match with(|m| looked(m, hwnd, answer, alive)) {
@@ -195,5 +207,24 @@ mod tests {
         assert_eq!(looked(&mut m, 8, Some(1), true), Look::Same);
         assert_eq!(looked(&mut m, 7, None, false), Look::Same);
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn a_destroyed_window_is_forgotten_before_its_handle_is_reused() {
+        const HWND: isize = -0x4283_0001;
+        read(HWND, None);
+        with(|m| {
+            let s = m.get_mut(&HWND).unwrap();
+            s.asks = MAX_ASKS;
+            s.generation = 2;
+        });
+        destroyed(HWND);
+        assert_eq!(generation(HWND), 0);
+        assert!(!with(|m| m.contains_key(&HWND)));
+        // Windows recycles the handle for a new window that is busy at startup.
+        read(HWND, None);
+        assert_eq!(generation(HWND), 0);
+        assert_eq!(with(|m| looked(m, HWND, None, true)), Look::AskAgain);
+        destroyed(HWND);
     }
 }

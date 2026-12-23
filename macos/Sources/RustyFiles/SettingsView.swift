@@ -252,7 +252,7 @@ enum SettingsContent {
         case .startup:
             return pick(generalPool(), ["When rustyfiles starts", "Specific pages"])
                 + pick(advancedRows(), ["Open rustyfiles when you log in", "Keep running when the last window closes",
-                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch",
+                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch", "Bar look", "Bar position",
                                         "Open disks when they're connected"])
         case .integration:
             return pick(advancedRows(), ["Default file manager", "Open archives with rustyfiles"])
@@ -281,11 +281,11 @@ enum SettingsContent {
                 "Tabs as wide as their names", "Folders opened from other apps open in a new window",
             ])
         case .twinPane:
-            return pick(generalPool(), ["Dual pane orientation", "Dual pane: each pane shows its path"])
+            return pick(generalPool(), ["Dual pane orientation", "Dual pane: each pane shows its path", "Dual pane: both panes' folders on the tab"])
         case .view:
             return pick(filesPool(), [
                 "Show hidden items", "Show macOS system files", "Show file extensions", "Show thumbnails", "Mark videos",
-                "Name lines in the grid", "Show selection check boxes", "Show details on hover",
+                "Name lines in the grid", "Show selection check boxes", "Show details on hover", "Thumbnails in the Details list",
             ])
         case .layout:
             return layoutRows()
@@ -293,7 +293,7 @@ enum SettingsContent {
             return pick(filesPool(), [
                 "Open items with a single click", "Open folders in a new tab", "Double-click empty space to go up", "Typing in a folder",
                 "Select the folder you came from when going up", "Select on hover", "Run programs from the address bar",
-                "Folders in the command palette", "Folder history",
+                "Folders in the command palette", "Folder history", "Search subfolders while typing", "Search external disks too",
             ])
         case .delete:
             return pick(filesPool(), ["Ask before deleting", "Rename with a slow second click", "Warn when an extension changes"])

@@ -479,6 +479,13 @@ pub fn main_window_material(wanted: WindowBackgroundAppearance) -> WindowBackgro
 pub fn style_popup(window: &Window, cx: &mut App, dark: bool, small_corners: bool) -> isize {
     let hwnd = crate::look::window::hwnd_of(window);
     rf_win::window::set_dark_mode(hwnd, dark);
+    // GPUI 0.3.0 switches off the system border of every popup (`DWMWA_COLOR_NONE`). On Windows 11 that took the top line and the
+    // visible rounding off menus and flyouts, which had the system's border before. A popup that wants none sets it again after this
+    // call (issue 4925).
+    #[cfg(windows)]
+    if hwnd != 0 && rf_win::osver::build() >= 22000 {
+        rf_win::window::set_border_color(hwnd, 0xFFFF_FFFF);
+    }
     #[cfg(windows)]
     if hwnd != 0 && matches!(rf_win::osver::build(), 1..22000) {
         let handle = window.window_handle();

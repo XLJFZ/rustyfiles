@@ -43,6 +43,46 @@ pub fn who_holds_within(paths: &[PathBuf], _limit: std::time::Duration) -> Vec<L
     who_holds(paths).unwrap_or_default()
 }
 
+/// One held file and the programs holding it (the same shape Windows' [`holdings`] reports).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldFile {
+    pub path: PathBuf,
+    pub lockers: Vec<Locker>,
+}
+
+/// Who holds `paths`, split by file where one can be named: a file as its own entry, a folder's
+/// holders as folder-level (Linux names a folder's holders only as a whole here).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Holdings {
+    pub files: Vec<HeldFile>,
+    pub folder_lockers: Vec<Locker>,
+    pub partial: bool,
+}
+
+pub fn holdings(paths: &[PathBuf]) -> anyhow::Result<Holdings> {
+    let mut out = Holdings::default();
+    for p in paths {
+        let lockers = who_holds(std::slice::from_ref(p))?;
+        if lockers.is_empty() {
+            continue;
+        }
+        if p.is_dir() {
+            for l in lockers {
+                if !out.folder_lockers.iter().any(|x| x.pid == l.pid) {
+                    out.folder_lockers.push(l);
+                }
+            }
+        } else {
+            out.files.push(HeldFile { path: p.clone(), lockers });
+        }
+    }
+    Ok(out)
+}
+
+pub fn holdings_within(paths: &[PathBuf], _limit: std::time::Duration) -> Holdings {
+    holdings(paths).unwrap_or_default()
+}
+
 fn holding_files(paths: &[PathBuf]) -> Vec<Locker> {
     // `/proc/<pid>/fd` links name the real path of the open file, so the files asked about are
     // compared by theirs: a path through a linked folder still matches.

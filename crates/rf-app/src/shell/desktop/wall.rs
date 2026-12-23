@@ -75,6 +75,12 @@ pub fn same_for_monitor(a: &Wallpaper, b: &Wallpaper, target_rect: Rect, target_
     true
 }
 
+/// Whether the rendered wallpaper bitmap for this monitor can be kept when a new snapshot arrives.
+/// Always `false` when a picture file was rewritten in place (`rewritten`) even though its path stayed the same (issue 4842).
+pub fn keep_rendered(a: &Wallpaper, b: &Wallpaper, target_rect: Rect, target_device: &str, fallback_canvas: usize, cover: bool, rewritten: bool) -> bool {
+    !rewritten && same_for_monitor(a, b, target_rect, target_device, fallback_canvas, cover)
+}
+
 /// The wallpaper as it applies to all monitors in cover mode: pictures are resolved once across the virtual screen, and each
 /// monitor keeps its real virtual-screen rectangle so `Span` and `Tile` (`TileAnchor::VirtualScreen`) align across displays.
 /// Returns the resolved wallpaper and the matching index in `monitors` for the target monitor.
@@ -281,5 +287,14 @@ mod tests {
         let mut changed_self = wp([Some(r"C:\a.png"), Some(r"C:\new_b.png")]);
         changed_self.position = Position::Fill;
         assert!(!same_for_monitor(&a, &changed_self, rect_b, "B", 1, true));
+    }
+
+    #[test]
+    fn in_place_rewrite_invalidates_rendered_wallpaper_even_with_same_path() {
+        let mut a = wp([Some(r"C:\ActiveBackground.jpg"), Some(r"C:\b.png")]);
+        a.position = Position::Fill;
+        let rect_a = Rect::new(0, 0, 2560, 1440);
+        assert!(keep_rendered(&a, &a, rect_a, "A", 0, true, false));
+        assert!(!keep_rendered(&a, &a, rect_a, "A", 0, true, true));
     }
 }

@@ -366,6 +366,10 @@ struct HostState {
     /// menu's own handlers never has to read the view being updated.
     restore: Option<FocusHandle>,
     popup: bool,
+    /// Opened without taking the foreground (the hooked Alt+Tab switcher over a full-screen
+    /// game): its windows show without activation, and the watches must not treat another
+    /// program in front as a reason to put it away.
+    passive: bool,
     wins: Wins,
     on_dismiss: Rc<RefCell<Option<Box<dyn FnOnce(&mut App)>>>>,
 }
@@ -379,37 +383,43 @@ fn host(cx: &App) -> Option<HostState> {
 
 /// Opens `menu` at `pos` (window coordinates), replacing any open menu.
 pub fn show(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, None, false, false, None, 0., window, cx)
+    show_ex(menu, pos, None, false, false, None, 0., false, window, cx)
 }
 
 /// Opens a file-list context menu with Explorer-style icons when its theme is enabled.
 pub fn show_context(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, false, None, 0., window, cx)
+    show_ex(menu, pos, None, explorer_context, false, None, 0., false, window, cx)
 }
 
 /// [`show_context`] with the lazy submenu `hold` held back from the start (see [`MenuView::hold_back`]): taken out before the menu's
 /// window is made, so the window does not open with the row's height and then shrink (issue 368).
 pub fn show_context_holding(menu: Menu, pos: Point<Pixels>, hold: &'static str, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, false, Some(hold), 0., window, cx)
+    show_ex(menu, pos, None, explorer_context, false, Some(hold), 0., false, window, cx)
 }
 
 /// Opens a file-list context menu with the original app icons.
 pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, true, None, 0., window, cx)
+    show_ex(menu, pos, None, explorer_context, true, None, 0., false, window, cx)
 }
 
 /// Desktop menus match the Dock's glass in Automatic mode, even when their own window has no glass.
 pub fn show_on_glass(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., window, cx)
+    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., false, window, cx)
+}
+
+/// [`show_on_glass`] without taking the foreground: while Alt is held, the hooked switcher
+/// never activates, so a focused menu would steal the foreground from whatever is behind it.
+pub fn show_on_glass_passive(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
+    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., true, window, cx)
 }
 
 /// [`show`] at least `width` wide: a menu of long names (Windows Terminal's profiles, "Developer Command Prompt for VS 18") that
 /// the usual width would cut short. Its submenus are as wide.
 pub fn show_wide(menu: Menu, pos: Point<Pixels>, width: f32, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, None, false, false, None, width, window, cx)
+    show_ex(menu, pos, None, false, false, None, width, false, window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -421,6 +431,7 @@ fn show_ex(
     original_icons: bool,
     hold: Option<&'static str>,
     min_w: f32,
+    passive: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<MenuView> {
@@ -472,7 +483,7 @@ fn show_ex(
         let display = crate::theme::popup_display(window, cx);
         let wins: Wins = Default::default();
         view.update(cx, |m, _| m.popup = Some(PopupState { anchor, area, display, wins: wins.clone() }));
-        cx.set_global(Host(Some(HostState { main, view: view.clone(), restore: restore.clone(), popup: true, wins, on_dismiss: Default::default() })));
+        cx.set_global(Host(Some(HostState { main, view: view.clone(), restore: restore.clone(), popup: true, passive, wins, on_dismiss: Default::default() })));
         gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
         if sync_popups(&view, cx) {
             // follow level changes (submenus opening, shell items arriving)
@@ -489,8 +500,10 @@ fn show_ex(
         gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
         view.update(cx, |m, _| m.popup = None);
     }
-    cx.set_global(Host(Some(HostState { main, view: view.clone(), restore, popup: false, wins: Default::default(), on_dismiss: Default::default() })));
-    window.focus(&view.read(cx).focus.clone(), cx);
+    cx.set_global(Host(Some(HostState { main, view: view.clone(), restore, popup: false, passive, wins: Default::default(), on_dismiss: Default::default() })));
+    if !passive {
+        window.focus(&view.read(cx).focus.clone(), cx);
+    }
     window.refresh();
     view
 }
@@ -614,6 +627,17 @@ fn front_is_ours() -> bool {
     true
 }
 
+/// Whether the orphan watch should put this menu away. A passive menu is never in front on
+/// purpose (a full-screen game may be), so another program in front is not a reason to put
+/// it away; only a press outside its windows is.
+fn menu_put_away(passive: bool, outside: bool, front_is_ours: bool, open_ms: u64) -> bool {
+    if passive {
+        outside
+    } else {
+        rf_win::dock::panel::menu_orphaned(outside, front_is_ours, open_ms)
+    }
+}
+
 /// Watches an open pop-up menu from outside and puts it away when the usual way cannot (`geo::menu_orphaned`: a menu whose window
 /// never got the foreground is never told that it lost it). A look every [`ORPHAN_LOOK`] while this menu is the open one; nothing
 /// runs once it is closed.
@@ -641,7 +665,7 @@ fn watch_orphan(view: Entity<MenuView>, cx: &mut App) {
                         rects.len() == wins.len() && !rects.iter().any(|r| r.contains(c.0, c.1))
                     });
                 // (a screenshot is being taken: the overlay is in front and the user drags over it, see `capture_in_front`)
-                if geo::menu_orphaned(outside, front_is_ours(), opened.elapsed().as_millis() as u64) && !capture_in_front() {
+                if menu_put_away(h.passive, outside, front_is_ours(), opened.elapsed().as_millis() as u64) && !capture_in_front() {
                     log::info!("menu: put away by its watch (it was not the window in front)");
                     let _ = h.main.update(cx, |_, window, cx| close_inner(false, window, cx));
                     return false;
@@ -683,8 +707,10 @@ fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
     let Some(h) = host(cx) else { return };
     cx.set_global(Host(None));
     if !h.popup {
-        if let Some(f) = h.restore {
-            window.focus(&f, cx);
+        if !h.passive {
+            if let Some(f) = h.restore {
+                window.focus(&f, cx);
+            }
         }
         window.refresh();
         return;
@@ -702,8 +728,11 @@ fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
         if host(cx).is_some() {
             return;
         }
+        let passive = h.passive;
         match after_close(restore_window, cx.active_window() == Some(h.main)) {
-            AfterClose::Restore => {
+            // a passive menu never took the foreground, so closing it must not take it back
+            // either: its owner is only refreshed, and brings itself to front when it chooses
+            AfterClose::Restore if !passive => {
                 let hwnd = h.main
                     .update(cx, |_, window, cx| {
                         if let Some(f) = &h.restore {
@@ -717,7 +746,7 @@ fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
                     cx.spawn(async move |_| rf_win::window::bring_to_front_quietly(hwnd)).detach();
                 }
             }
-            AfterClose::RefreshMain => {
+            AfterClose::Restore | AfterClose::RefreshMain => {
                 let _ = h.main.update(cx, |_, window, _| window.refresh());
             }
             AfterClose::DismissOwner => {
@@ -732,9 +761,11 @@ fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
 /// Whether closing a menu after running a command should re-activate the window that owned the menu.
 /// Skipped if another menu opened meanwhile (issue 203) or if the command opened a new window
 /// (issue 658: GPUI's `activate_window()` runs asynchronously on the next loop turn and would pull
-/// focus back from the newly opened window).
-fn should_reactivate_menu_owner<T: PartialEq>(menu_reopened: bool, before: &[T], now: &[T]) -> bool {
-    !menu_reopened && !now.iter().any(|id| !before.contains(id))
+/// focus back from the newly opened window). A passive menu's owner is never brought to the
+/// foreground either: the press that ran the item is the user's explicit action, and the
+/// program behind (a full-screen game) stays in front until the switcher chooses a window.
+fn should_reactivate_menu_owner<T: PartialEq>(menu_reopened: bool, before: &[T], now: &[T], passive: bool) -> bool {
+    !passive && !menu_reopened && !now.iter().any(|id| !before.contains(id))
 }
 
 /// Runs a menu command in the app window (never in a popup), after the menu is gone.
@@ -749,6 +780,7 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
         return;
     }
     let before: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
+    let passive = h.passive;
     cx.set_global(Host(None));
     gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
     let wins: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
@@ -759,8 +791,10 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
             let _ = w.update(cx, |_, window, _| window.remove_window());
         }
         let _ = main.update(cx, |_, window, cx| {
-            if let Some(f) = &restore {
-                window.focus(f, cx);
+            if !passive {
+                if let Some(f) = &restore {
+                    window.focus(f, cx);
+                }
             }
             window.refresh();
             run(window, cx);
@@ -770,7 +804,7 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
         cx.defer(move |cx| {
             cx.defer(move |cx| {
                 let now: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
-                if should_reactivate_menu_owner(host(cx).is_some(), &before, &now) {
+                if should_reactivate_menu_owner(host(cx).is_some(), &before, &now, passive) {
                     let hwnd = main.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0);
                     if hwnd != 0 {
                         cx.spawn(async move |_| rf_win::window::bring_to_front_quietly(hwnd)).detach();
@@ -811,10 +845,12 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
     };
     let keep = have.iter().zip(&wanted).take_while(|(h, w)| h.1 == **w).count();
     let mut wins: Vec<(AnyWindowHandle, LevelKey)> = have[..keep].to_vec();
-    // open the new ones first (so focus moves to a menu window, never to nothing), then drop
+    let passive = host(cx).map(|h| h.passive).unwrap_or(false);
+    // open the new ones first (so focus moves to a menu window, never to nothing — a passive
+    // menu never takes it, so its first level opens unfocused like a submenu), then drop
     // the stale ones
     for (lv, key) in wanted.iter().enumerate().skip(keep) {
-        match open_level(view.clone(), lv, key.bounds, lv == 0, dark, liquid, display, background, cx) {
+        match open_level(view.clone(), lv, key.bounds, lv == 0 && !passive, dark, liquid, display, background, passive, cx) {
             Some(h) => wins.push((h, key.clone())),
             None if lv == 0 => return false,
             None => break,
@@ -844,6 +880,7 @@ fn open_level(
     liquid: bool,
     display: Option<DisplayId>,
     background: WindowBackgroundAppearance,
+    passive: bool,
     cx: &mut App,
 ) -> Option<AnyWindowHandle> {
     let opaque = matches!(background, WindowBackgroundAppearance::Opaque);
@@ -883,12 +920,17 @@ fn open_level(
         if opaque && os_corners {
             rf_win::window::set_rounded_no_border(hwnd);
         }
+        if passive {
+            // a passive menu stands over a full-screen program: a click must reach the menu without
+            // activating its window and taking the foreground at the press
+            rf_win::window::answer_no_activate(hwnd);
+        }
         crate::glass::keep_out_of_capture(hwnd);
         // A submenu never takes the focus, and Windows draws an inactive window's Acrylic flat grey.
         if !focus {
             rf_win::window::look_active(hwnd);
         }
-        cx.new(|cx| LevelView::new(view, level, liquid.then_some(dark), opaque, w, cx))
+        cx.new(|cx| LevelView::new(view, level, liquid.then_some(dark), opaque, passive, w, cx))
     });
     match r {
         Ok(h) => Some(h.into()),
@@ -904,6 +946,7 @@ struct LevelView {
     menu: Entity<MenuView>,
     level: usize,
     opaque: bool,
+    passive: bool,
     focus: FocusHandle,
     /// The glass behind this level's window, in the liquid look.
     glass: Option<PopupGlass>,
@@ -918,6 +961,7 @@ impl LevelView {
         level: usize,
         liquid: Option<bool>,
         opaque: bool,
+        passive: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -927,6 +971,11 @@ impl LevelView {
             cx.observe(&menu, |_, _, cx| cx.notify()),
             // clicking anywhere outside the menu's windows closes it
             observe_lost(window, cx, |this: &mut Self, _, cx| {
+                // a passive menu never is the active window by design, so losing (or never
+                // getting) activation is normal and must not put it away
+                if this.passive {
+                    return;
+                }
                 let menu = this.menu.clone();
                 cx.defer(move |cx| {
                     let Some(h) = host(cx).filter(|h| h.view == menu) else { return };
@@ -939,12 +988,12 @@ impl LevelView {
             }),
         ];
         let focus = cx.focus_handle();
-        if level == 0 {
+        if level == 0 && !passive {
             window.focus(&focus, cx);
         }
         let glass = liquid.map(|dark| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
         let watch = glass.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        Self { menu, level, opaque, focus, glass, _watch: watch, _subs: subs }
+        Self { menu, level, opaque, passive, focus, glass, _watch: watch, _subs: subs }
     }
 }
 
@@ -2135,7 +2184,7 @@ fn mnemonic_match(items: &[Item], current_hl: Option<usize>, ch: char) -> Mnemon
 
 #[cfg(test)]
 mod tests {
-    use super::{AfterClose, Capsule, Item, Menu, MenuIcon, Quick, quick_into_rows, split_tip, MnemonicMatch, after_close, capsule_target, expand_sides, level_height, level_scrolls, mnemonic_candidates, mnemonic_match, popup_height, should_reactivate_menu_owner, without_stray_separators};
+    use super::{AfterClose, Capsule, Item, Menu, MenuIcon, Quick, quick_into_rows, split_tip, MnemonicMatch, after_close, capsule_target, expand_sides, level_height, level_scrolls, menu_put_away, mnemonic_candidates, mnemonic_match, popup_height, should_reactivate_menu_owner, without_stray_separators};
 
     /// Issue 1400: with the side buttons shown as rows, "Copy in quotation marks (Ctrl+Alt+C)" was the row's name; the shortcut
     /// belongs in the row's shortcut column, as the row above it has its own.
@@ -2290,10 +2339,24 @@ mod tests {
 
     #[test]
     fn menu_owner_is_not_reactivated_when_command_opens_a_new_window() {
-        assert!(should_reactivate_menu_owner(false, &[1u64, 2], &[1]), "popup closed, no new window opened");
-        assert!(should_reactivate_menu_owner(false, &[1u64], &[1]));
-        assert!(!should_reactivate_menu_owner(true, &[1u64], &[1]), "another menu opened meanwhile");
-        assert!(!should_reactivate_menu_owner(false, &[1u64, 2], &[1, 3]), "new window opened: keep focus on it");
+        assert!(should_reactivate_menu_owner(false, &[1u64, 2], &[1], false), "popup closed, no new window opened");
+        assert!(should_reactivate_menu_owner(false, &[1u64], &[1], false));
+        assert!(!should_reactivate_menu_owner(true, &[1u64], &[1], false), "another menu opened meanwhile");
+        assert!(!should_reactivate_menu_owner(false, &[1u64, 2], &[1, 3], false), "new window opened: keep focus on it");
+        assert!(!should_reactivate_menu_owner(false, &[1u64], &[1], true), "a passive menu's owner is never brought to the foreground, even when nothing changed");
+        assert!(!should_reactivate_menu_owner(false, &[1u64, 2], &[1], true), "a passive menu's owner stays behind the program in front");
+    }
+
+    #[test]
+    fn a_passive_menu_is_put_away_only_by_a_press_outside_it() {
+        assert!(menu_put_away(true, true, true, 0), "a press outside a passive menu puts it away");
+        assert!(menu_put_away(true, true, false, 5000), "a press outside a passive menu puts it away even with another program in front");
+        assert!(!menu_put_away(true, false, false, 5000), "a passive menu is not put away just because another program (a full-screen game) is in front");
+        assert!(!menu_put_away(true, false, true, 5000), "no press outside: a passive menu stays");
+        assert!(menu_put_away(false, false, false, 5000), "a normal menu whose window never got the foreground is put away");
+        assert!(!menu_put_away(false, false, true, 5000), "a normal menu in front stays");
+        assert!(!menu_put_away(false, false, false, 100), "a normal menu still gets its grace period in front of another program");
+        assert!(menu_put_away(false, true, true, 0), "a normal menu is put away by a press outside it");
     }
 
     #[test]

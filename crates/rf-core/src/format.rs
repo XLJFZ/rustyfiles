@@ -177,6 +177,16 @@ pub fn ago(kind: Relative, n: i64) -> String {
     relative(kind, n, ENGLISH.load(Ordering::Relaxed))
 }
 
+/// The decimal mark sizes are written with in the interface language, for other numbers that should match them ("4,2 sn" beside
+/// "34,5 MB"): the language's own mark when it has one, a point in English, a comma otherwise (Turkish).
+pub fn decimal_mark() -> char {
+    match UNITS.read().ok().and_then(|g| g.as_ref().map(|u| u.mark)) {
+        Some(m) => m,
+        None if ENGLISH.load(Ordering::Relaxed) => '.',
+        None => ',',
+    }
+}
+
 /// "0 bayt", "512 bayt", "1,2 KB", "34,5 MB", "1,02 GB" (Turkish decimal comma).
 pub fn size(bytes: u64) -> String {
     let decimal = DECIMAL.load(Ordering::Relaxed);

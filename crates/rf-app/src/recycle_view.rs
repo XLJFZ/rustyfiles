@@ -22,7 +22,7 @@ use gpui_kit::*;
 use rf_core::format;
 use rf_win::recycle::RecycleItem;
 
-use crate::actions::{CutItems, DeleteItems, DeletePermanently, InvertSelection, SelectAll};
+use crate::actions::{CutItems, DeleteItems, DeletePermanently, ExtendFirst, ExtendLast, ExtendLeft, ExtendNext, ExtendPageDown, ExtendPageUp, ExtendPrev, ExtendRight, InvertSelection, PageDown, PageUp, SelectAll, SelectFirst, SelectLast, SelectLeft, SelectNext, SelectPrev, SelectRight};
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::image_cache::ImageCache;
 use crate::recycle_settings_view::{BinDialogEvent, BinSettingsDialog, Store};
@@ -96,6 +96,9 @@ pub struct RecycleView {
     selected: HashSet<usize>,
     /// The row a Shift+click counts from (the last row clicked plainly or with Ctrl).
     anchor: Option<usize>,
+    /// The row the keyboard is on (issue 4440): the last row clicked or landed on by an arrow key. A Shift+arrow counts
+    /// its step from here while the anchor stays where the run began.
+    cursor: Option<usize>,
     /// A plain press on a row, while the button is held: the place in `order` it was on. Moving over other rows selects the run
     /// between (`rf_core::recycle_bin::sweep_selection`).
     sweep: Option<usize>,
@@ -246,6 +249,7 @@ impl RecycleView {
             order: Vec::new(),
             selected: HashSet::new(),
             anchor: None,
+            cursor: None,
             sweep: None,
             drag_from: None,
             band: None,
@@ -386,6 +390,7 @@ impl RecycleView {
 
     fn reset_gesture(&mut self) {
         self.anchor = None;
+        self.cursor = None;
         self.sweep = None;
         self.drag_from = None;
         self.band = None;
@@ -475,6 +480,62 @@ impl RecycleView {
             total: self.items.total,
             status: self.display_status(),
         }
+    }
+
+    /// An arrow key on this page (issue 4440): the selection moves over the shown rows and the row it lands on is
+    /// brought into view. The folder list behind the page has the same actions for its own rows; the page is asked
+    /// first through `FolderView::bin_key_move` and through its own handlers below, whichever of the two has the
+    /// keyboard.
+    pub(crate) fn key_move(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        if self.activity.blocked() {
+            return;
+        }
+        if let Some((selected, anchor, cursor, place)) = rf_core::recycle_bin::key_selection(&self.order, &self.selected, self.anchor, self.cursor, delta, extend) {
+            self.selected = selected;
+            self.anchor = anchor;
+            self.cursor = Some(cursor);
+            self.scroll.scroll_to_item(place, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    /// The keyboard came to the list with Tab (issue 4440, as in a folder): the row it is on is brought into view and
+    /// with nothing picked the first row is selected so the move of the keyboard can be seen.
+    pub(crate) fn keyboard_entered(&mut self, cx: &mut Context<Self>) {
+        if self.order.is_empty() {
+            return;
+        }
+        let place = self.cursor.and_then(|row| self.order.iter().position(|r| *r == row)).or_else(|| self.anchor.and_then(|row| self.order.iter().position(|r| *r == row))).or_else(|| self.order.iter().position(|r| self.selected.contains(r)));
+        let place = match place {
+            Some(place) => place,
+            None => {
+                let row = self.order[0];
+                self.selected = HashSet::from([row]);
+                self.anchor = Some(row);
+                self.cursor = Some(row);
+                0
+            }
+        };
+        self.scroll.scroll_to_item(place, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Ctrl+A on this page: every row that is shown (what the search box hides is left alone).
+    pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
+        if self.activity.blocked() {
+            return;
+        }
+        self.selected = self.order.iter().copied().collect();
+        cx.notify();
+    }
+
+    /// Invert selection on this page: every shown row that is not selected.
+    pub(crate) fn invert_selection(&mut self, cx: &mut Context<Self>) {
+        if self.activity.blocked() {
+            return;
+        }
+        self.selected = rf_core::recycle_bin::inverted(&self.order, &self.selected);
+        cx.notify();
     }
 
     /// A click on a column's header: sorts by it; again for the other direction (dates and
@@ -963,6 +1024,7 @@ impl RecycleView {
         // a press on a selected row that never became a drag: a plain click, the row alone
         if let Some((i, _)) = self.drag_from.take() {
             (self.selected, self.anchor) = rf_core::recycle_bin::click_selection(&self.order, &self.selected, self.anchor, i, false, false);
+            self.cursor = Some(i);
             cx.notify();
         }
         if self.band.take().is_some() {
@@ -1227,6 +1289,7 @@ impl Render for RecycleView {
                                         // plain, Ctrl (one more or one less) and Shift (the run from the last clicked row), as in the folder list
                                         let (selected, anchor) = rf_core::recycle_bin::click_selection(&this.order, &this.selected, this.anchor, i, ev.modifiers.control, ev.modifiers.shift);
                                         (this.selected, this.anchor) = (selected, anchor);
+                                        this.cursor = Some(i);
                                         this.sweep = (!ev.modifiers.control && !ev.modifiers.shift).then_some(row);
                                         cx.notify();
                                     }),
@@ -1311,16 +1374,26 @@ impl Render for RecycleView {
             .on_action(cx.listener(|this, _: &CutItems, _, cx| this.cut_selected(cx)))
             .on_action(cx.listener(|this, _: &DeletePermanently, window, cx| this.delete_key(window, cx)))
             // Ctrl+A and "invert selection": every row that is shown (what the search box hides is left alone)
-            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
-                if this.activity.blocked() { return; }
-                this.selected = this.order.iter().copied().collect();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &InvertSelection, _, cx| {
-                if this.activity.blocked() { return; }
-                this.selected = rf_core::recycle_bin::inverted(&this.order, &this.selected);
-                cx.notify();
-            }))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &InvertSelection, _, cx| this.invert_selection(cx)))
+            // The arrow keys move this page's own selection (issue 4440). The list is one column so Left and Right step
+            // through it as Up and Down do. A page step is the folder list's twenty rows.
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.key_move(1, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.key_move(-1, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.key_move(1, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.key_move(-1, false, cx)))
+            .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.key_move(1, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| this.key_move(-1, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendRight, _, cx| this.key_move(1, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| this.key_move(-1, true, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.key_move(20, false, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.key_move(-20, false, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| this.key_move(20, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| this.key_move(-20, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.key_move(isize::MIN / 2, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.key_move(isize::MAX / 2, false, cx)))
+            .on_action(cx.listener(|this, _: &ExtendFirst, _, cx| this.key_move(isize::MIN / 2, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendLast, _, cx| this.key_move(isize::MAX / 2, true, cx)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {

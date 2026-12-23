@@ -69,6 +69,36 @@ pub fn band_selection(shown: &[usize], base: &HashSet<usize>, top: f32, bottom: 
     out
 }
 
+/// What an arrow key makes of the selection (issue 4440: the keys moved the folder list behind the bin page and the bin
+/// selection never moved): the new selection and anchor and cursor row and the place of the cursor in `shown`, for the
+/// scroll. `delta` is rows to move by; the extreme values are Home and End. A plain move selects the row it lands on and
+/// makes it the anchor; a Shift move selects every shown row from the anchor to the row it lands on and the anchor stays.
+/// With no cursor and no anchor and nothing selected that is shown a move down lands on the first row and a move up on
+/// the last one. `None` when nothing is shown.
+pub fn key_selection(shown: &[usize], selected: &HashSet<usize>, anchor: Option<usize>, cursor: Option<usize>, delta: isize, extend: bool) -> Option<(HashSet<usize>, Option<usize>, usize, usize)> {
+    let last = shown.len().checked_sub(1)?;
+    let place = |row: usize| shown.iter().position(|r| *r == row);
+    let here = cursor.and_then(place).or_else(|| anchor.and_then(place)).or_else(|| shown.iter().position(|r| selected.contains(r)));
+    let next = if delta <= isize::MIN / 4 {
+        0
+    } else if delta >= isize::MAX / 4 {
+        last
+    } else {
+        match here {
+            Some(c) => (c as isize + delta).clamp(0, last as isize) as usize,
+            None if delta >= 0 => 0,
+            None => last,
+        }
+    };
+    if extend {
+        let from = anchor.and_then(place).or(here).unwrap_or(next);
+        let out = shown[from.min(next)..=from.max(next)].iter().copied().collect();
+        Some((out, Some(shown[from]), shown[next], next))
+    } else {
+        Some((HashSet::from([shown[next]]), Some(shown[next]), shown[next], next))
+    }
+}
+
 /// Every shown row that is not selected, for "invert selection".
 pub fn inverted(shown: &[usize], selected: &HashSet<usize>) -> HashSet<usize> {
     shown.iter().copied().filter(|r| !selected.contains(r)).collect()
@@ -78,7 +108,7 @@ pub fn inverted(shown: &[usize], selected: &HashSet<usize>) -> HashSet<usize> {
 mod selection_tests {
     use std::collections::HashSet;
 
-    use super::{band_selection, click_selection, inverted, sweep_selection};
+    use super::{band_selection, click_selection, inverted, key_selection, sweep_selection};
 
     #[test]
     fn a_box_from_the_empty_space_selects_the_rows_it_meets() {
@@ -131,6 +161,37 @@ mod selection_tests {
         assert_eq!(click_selection(&SHOWN, &set(&[]), None, 4, false, true), (set(&[4]), Some(4)));
         // the anchor was filtered away by the search box
         assert_eq!(click_selection(&SHOWN, &set(&[]), Some(33), 4, false, true), (set(&[4]), Some(4)));
+    }
+
+    #[test]
+    fn an_arrow_key_moves_the_selection_over_the_shown_rows() {
+        // down from the second shown row lands on the third one alone and makes it the anchor and the cursor
+        assert_eq!(key_selection(&SHOWN, &set(&[2]), Some(2), Some(2), 1, false), Some((set(&[9]), Some(9), 9, 2)));
+        // up from the first row and down from the last one stay where they are
+        assert_eq!(key_selection(&SHOWN, &set(&[7]), Some(7), Some(7), -1, false), Some((set(&[7]), Some(7), 7, 0)));
+        assert_eq!(key_selection(&SHOWN, &set(&[5]), Some(5), Some(5), 1, false), Some((set(&[5]), Some(5), 5, 5)));
+        // with nothing picked a move down takes the first row and a move up the last one
+        assert_eq!(key_selection(&SHOWN, &set(&[]), None, None, 1, false), Some((set(&[7]), Some(7), 7, 0)));
+        assert_eq!(key_selection(&SHOWN, &set(&[]), None, None, -1, false), Some((set(&[5]), Some(5), 5, 5)));
+        // Home and End and a page step that runs past the end
+        assert_eq!(key_selection(&SHOWN, &set(&[4]), Some(4), Some(4), isize::MIN / 2, false), Some((set(&[7]), Some(7), 7, 0)));
+        assert_eq!(key_selection(&SHOWN, &set(&[4]), Some(4), Some(4), isize::MAX / 2, false), Some((set(&[5]), Some(5), 5, 5)));
+        assert_eq!(key_selection(&SHOWN, &set(&[2]), Some(2), Some(2), 20, false), Some((set(&[5]), Some(5), 5, 5)));
+        // a cursor the search box hid falls back to the first selected row that is shown
+        assert_eq!(key_selection(&SHOWN, &set(&[9]), Some(33), Some(33), 1, false), Some((set(&[4]), Some(4), 4, 3)));
+        assert_eq!(key_selection(&[], &set(&[]), None, None, 1, false), None);
+    }
+
+    #[test]
+    fn a_shift_arrow_grows_and_shrinks_the_run_from_the_anchor() {
+        // Shift+Down from the anchor takes the next row in and the anchor stays
+        assert_eq!(key_selection(&SHOWN, &set(&[2]), Some(2), Some(2), 1, true), Some((set(&[2, 9]), Some(2), 9, 2)));
+        // and again from the new cursor
+        assert_eq!(key_selection(&SHOWN, &set(&[2, 9]), Some(2), Some(9), 1, true), Some((set(&[2, 9, 4]), Some(2), 4, 3)));
+        // Shift+Up gives the last row of the run back
+        assert_eq!(key_selection(&SHOWN, &set(&[2, 9, 4]), Some(2), Some(4), -1, true), Some((set(&[2, 9]), Some(2), 9, 2)));
+        // Shift+End takes every row from the anchor to the end
+        assert_eq!(key_selection(&SHOWN, &set(&[9]), Some(9), Some(9), isize::MAX / 2, true), Some((set(&[9, 4, 0, 5]), Some(9), 5, 5)));
     }
 
     #[test]

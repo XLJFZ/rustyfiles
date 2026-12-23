@@ -891,9 +891,18 @@ fn marquee_selection(base: &HashSet<u32>, band: HashSet<u32>, toggle: bool) -> H
     if toggle { base.symmetric_difference(&band).copied().collect() } else { base.union(&band).copied().collect() }
 }
 
+/// The pitch the list itself lays its lines out at, from its measured contents height over `lines` lines. The list puts
+/// line i at i times its height in whole device pixels, so at 125 % a 210 px grid row stands 209.6 px from the next and
+/// the nominal height drifted by 0.4 px a row: a box over the last of 750 rows selected rows above it (issue 5105, as
+/// issue 807 for Details). A measured pitch far from the nominal height is a stale measure from another view and the
+/// nominal height stands.
+fn marquee_pitch(contents_h: Option<f32>, lines: usize, nominal: f32) -> f32 {
+    contents_h.map(|h| h / lines.max(1) as f32).filter(|h| *h > 1.0 && (*h - nominal).abs() <= 1.0).unwrap_or(nominal)
+}
+
 #[cfg(test)]
 mod marquee_ctrl_tests {
-    use super::marquee_selection;
+    use super::{marquee_pitch, marquee_selection};
     use std::collections::HashSet;
 
     #[test]
@@ -903,6 +912,16 @@ mod marquee_ctrl_tests {
         assert_eq!(marquee_selection(&base, band.clone(), true), [1, 2, 5].into());
         assert_eq!(marquee_selection(&base, band, false), [1, 2, 3, 4, 5].into(), "without Ctrl the box adds");
         assert_eq!(marquee_selection(&base, HashSet::new(), true), base, "a box over nothing changes nothing");
+    }
+
+    #[test]
+    fn the_grid_box_uses_the_list_pitch_at_125_percent() {
+        // 3000 tiles in 4 columns at 125 %: 750 rows of a nominal 210 px stand 262 device px apart, 209.6 px here
+        let pitch = marquee_pitch(Some(750.0 * 209.6), 750, 210.0);
+        assert!((pitch - 209.6).abs() < 0.01);
+        assert_eq!((749.0 * pitch / pitch) as usize, 749, "a box over the last row names the last row");
+        assert_eq!(marquee_pitch(None, 750, 210.0), 210.0, "no measure yet: the nominal height");
+        assert_eq!(marquee_pitch(Some(750.0 * 30.0), 750, 210.0), 210.0, "a stale measure from Details is refused");
     }
 }
 
@@ -1976,7 +1995,7 @@ pub struct FolderView {
     /// The disk usage page of this tab (kept while the tab stays on that folder).
     disk_usage: Option<Entity<crate::disk_usage::DiskUsageView>>,
     /// HyperDownload's page, while this view shows it.
-    downloads: Option<Entity<crate::downloads_view::DownloadsView>>,
+    pub(crate) downloads: Option<Entity<crate::downloads_view::DownloadsView>>,
     /// Git status of the repository containing this folder (if any).
     pub git: Option<Arc<rf_win::git::GitStatus>>,
     /// Last commit per child of the current folder (commit columns), keyed by name.
@@ -3088,7 +3107,7 @@ impl FolderView {
                 .border_color(p.divider)
                 .relative()
                 .child(
-                    uniform_list("col-cur", count, cx.processor(|this, range, window, cx| this.render_col_rows(range, window, cx)))
+                    restrict_column_scroll(uniform_list("col-cur", count, cx.processor(|this, range, window, cx| this.render_col_rows(range, window, cx))))
                         .track_scroll(&self.scroll)
                         .size_full()
                         .p_1(),
@@ -3130,6 +3149,19 @@ impl FolderView {
         self._bin_sub = Some(cx.observe(&rv, |_, _, cx| cx.notify()));
         self.recycle = Some(rv.clone());
         rv
+    }
+
+    /// An arrow key while the Recycle Bin page is shown (issue 4440): the bin page moves its own selection. The page
+    /// has handlers of its own for when it has the keyboard; this is for when this list has it (after Tab or the
+    /// address bar). `false` anywhere else.
+    fn bin_key_move(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) -> bool {
+        match (self.location(), self.recycle.clone()) {
+            (Location::RecycleBin, Some(rv)) => {
+                rv.update(cx, |r, cx| r.key_move(delta, extend, cx));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Delete / Shift+Delete while the Recycle Bin page is shown (the folder list has the keyboard, e.g. after the address bar):
@@ -4492,7 +4524,15 @@ impl FolderView {
             self.reselect = None;
         }
         if let Some(name) = self.reselect.take() {
-            if let Some(vi) = self.visible.iter().position(|&i| &*self.entries[i as usize].name == name) {
+            // A drive selected from HyperIsland is identified by its root, independent of its label.
+            let drive = self.location().is_this_pc() && Path::new(&name).is_absolute();
+            if let Some(vi) = self.visible.iter().position(|&i| {
+                if drive {
+                    self.shell_items.get(i as usize).and_then(|item| item.fs_path.as_deref()) == Some(Path::new(&name))
+                } else {
+                    &*self.entries[i as usize].name == name
+                }
+            }) {
                 self.select_only(vi);
                 let place = self.place_row.take().filter(|(n, _)| *n == name && self.view_mode == ViewMode::Details && !self.grouped());
                 if let Some((_, from_top)) = place {
@@ -5642,6 +5682,12 @@ impl FolderView {
     /// The keyboard came to the list with Tab (issue 38): the item it is on (else the first selected) is brought into view; with
     /// nothing selected the first item is selected, so the move of the keyboard can be seen.
     pub(crate) fn keyboard_entered(&mut self, cx: &mut Context<Self>) {
+        // the bin page keeps its own rows and selection (issue 4440): Tab lands there and not on this list
+        if matches!(self.location(), Location::RecycleBin) {
+            let rv = self.bin_view(cx);
+            rv.update(cx, |r, cx| r.keyboard_entered(cx));
+            return;
+        }
         if self.visible.is_empty() || self.view_mode == ViewMode::Columns {
             return;
         }
@@ -7115,6 +7161,21 @@ impl FolderView {
             self.properties(cx);
             return;
         }
+        // Ctrl+double-click on a folder opens a new tab through the middle-click path (discussion 3256); on a file it is the
+        // ordinary double-click open. Computed before any &mut call, so the borrow of the entry stays before them.
+        let folderish = self.path_of(ei).is_some_and(|p| self.entries[ei as usize].is_dir() || is_lnk(&p));
+        match ctrl_double_action(cx.global::<crate::settings::Settings>().ctrl_double_new_tab, ev.modifiers.control, double, self.picking, folderish) {
+            CtrlDouble::NewTab => {
+                self.middle_open(vi, ev.modifiers.shift, ev.position, cx);
+                return;
+            }
+            CtrlDouble::OpenEntry => {
+                self.select_only(vi);
+                self.open_entry(ei, cx);
+                return;
+            }
+            CtrlDouble::Ordinary => {}
+        }
         if plain && double {
             // with "open with a single click" the first release has opened it already: a double click out of habit must not start
             // a program twice
@@ -7522,8 +7583,12 @@ impl FolderView {
     }
 
     /// A click on a row of a column beside the list's own (`second`: the second of a double click).
-    fn column_row_click(&mut self, dir: PathBuf, name: String, is_dir: bool, second: bool, cx: &mut Context<Self>) {
-        if second {
+    fn column_row_click(&mut self, dir: PathBuf, name: String, is_dir: bool, second: bool, ctrl: bool, cx: &mut Context<Self>) {
+        // Ctrl+double-click on a folder opens a new tab (discussion 3256), as the column's middle click does: always in front
+        if second && ctrl && is_dir {
+            self.col_pick = None;
+            cx.emit(FolderEvent::OpenInNewTab(Location::Path(dir.join(name))));
+        } else if second {
             self.finish_col_pick(cx);
         } else if hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir) {
             // Settings → "Open items with a single click": a folder opens, as it does in the list
@@ -7551,7 +7616,7 @@ impl FolderView {
             self.navigate(Location::Path(dir), cx);
         } else if !double {
             self.finish_col_pick(cx);
-        } else if cx.global::<crate::settings::Settings>().double_click_up {
+        } else if cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && cx.global::<crate::settings::Settings>().ctrl_double_new_tab) {
             self.up(cx);
         }
     }
@@ -7755,9 +7820,12 @@ impl FolderView {
                     let cw = f32::from(self.grid_tile_w() + GRID_GAP);
                     let rh = f32::from(self.grid_row_h());
                     let cols = self.grid_cols.max(1);
+                    // the list's own pitch for its lines, as Details takes it (issue 5105)
+                    let contents_h = self.scroll.0.borrow().last_item_size.map(|s| f32::from(s.contents.height));
                     if self.list_rows > 0 {
                         // the List filled column by column: the rows and the columns the band touches
                         let rows = self.list_rows;
+                        let rh = marquee_pitch(contents_h, rows, rh);
                         let (pt, pl) = (LIST_PAD_TOP, LIST_PAD_LEFT);
                         if y1 >= pt && x1 >= pl {
                             let r0 = ((y0 - pt).max(0.0) / rh) as usize;
@@ -7782,7 +7850,7 @@ impl FolderView {
                     } else if self.grid_grouped() && y1 >= pt && x1 >= pl {
                         // lines one slice high: every row of tiles a slice of the band touches
                         let units = self.grid_units_now();
-                        let unit = f32::from(self.grid_slices().1);
+                        let unit = marquee_pitch(contents_h, units.0.len(), f32::from(self.grid_slices().1));
                         let u0 = ((y0 - pt).max(0.0) / unit) as usize;
                         let u1 = (((y1 - pt) / unit) as usize).min(units.0.len().saturating_sub(1));
                         let c0 = ((x0 - pl).max(0.0) / cw) as usize;
@@ -7797,6 +7865,7 @@ impl FolderView {
                             }
                         }
                     } else if y1 >= pt && x1 >= pl {
+                        let rh = marquee_pitch(contents_h, n.div_ceil(cols), rh);
                         let r0 = ((y0 - pt).max(0.0) / rh) as usize;
                         let r1 = ((y1 - pt) / rh) as usize;
                         let c0 = ((x0 - pl).max(0.0) / cw) as usize;
@@ -8575,6 +8644,12 @@ impl FolderView {
     }
 
     pub(crate) fn set_reselect(&mut self, name: String) {
+        // When This PC opens Home, the drive is a tile and there is no row listing to wait for.
+        if matches!(self.location(), Location::Home) && Path::new(&name).is_absolute() {
+            self.home_tile = None;
+            self.home_selected = Some(PathBuf::from(name));
+            return;
+        }
         self.reselect = Some(name);
         self.reselect_renamed = false;
     }
@@ -8588,7 +8663,7 @@ impl FolderView {
 
     /// Selects `name` and scrolls to it: now when the folder is listed, or once it is.
     pub(crate) fn select_now(&mut self, name: String, cx: &mut Context<Self>) {
-        self.reselect = Some(name);
+        self.set_reselect(name);
         if !self.loading {
             self.apply_reselect(cx);
         }
@@ -10687,7 +10762,7 @@ impl FolderView {
                             } else if !double && this.finish_col_pick(cx) {
                                 return;
                             }
-                            if double && cx.global::<crate::settings::Settings>().double_click_up {
+                            if double && cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && cx.global::<crate::settings::Settings>().ctrl_double_new_tab) {
                                 this.up(cx);
                                 return;
                             }
@@ -13060,6 +13135,13 @@ fn column_ancestors(cur: &Path, root: Option<&Path>) -> Vec<PathBuf> {
     chain[..keep].iter().rev().map(|p| p.to_path_buf()).collect()
 }
 
+/// Locks a Columns-view list to vertical scrolling so sideways wheel / touchpad input scrolls
+/// only the outer Columns strip and does not also scroll the column under the pointer (issue 4914).
+fn restrict_column_scroll(mut list: UniformList) -> UniformList {
+    list.style().restrict_scroll_to_axis = Some(true);
+    list
+}
+
 /// A read-only column (ancestor or next folder) in the columns view.
 fn static_column(
     id: ElementId,
@@ -13090,7 +13172,7 @@ fn static_column(
         Some(list) => {
             let n = list.len();
             let pal = *p;
-            uniform_list(id.clone(), n, move |range: std::ops::Range<usize>, _, cx: &mut App| {
+            restrict_column_scroll(uniform_list(id.clone(), n, move |range: std::ops::Range<usize>, _, cx: &mut App| {
                 // the same name and icon as the current column's rows: hidden extensions stay hidden (issue 242) and the icons are
                 // the ones the list uses, not the app's own beside the system's (issues 225, 265)
                 let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
@@ -13159,13 +13241,14 @@ fn static_column(
                                 let (dir, name) = (dir.clone(), e.name.to_string());
                                 move |ev: &ClickEvent, _, cx| {
                                     let second = is_second_click(ev.click_count());
-                                    view.update(cx, |v, cx| v.column_row_click(dir.clone(), name.clone(), is_dir, second, cx));
+                                    let ctrl = ev.modifiers().control && cx.global::<crate::settings::Settings>().ctrl_double_new_tab;
+                                    view.update(cx, |v, cx| v.column_row_click(dir.clone(), name.clone(), is_dir, second, ctrl, cx));
                                 }
                             });
                         file_drop_target(row, drop_path, is_dir, &pal, None).into_any_element()
                     })
                     .collect::<Vec<_>>()
-            })
+            }))
             .when_some(scroll.clone(), |l, h| l.track_scroll(&h))
             .size_full()
             .p_1()
@@ -13599,14 +13682,16 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
-                if !this.home_arrow(HomeMove::Down, cx) {
+                if this.bin_key_move(1, false, cx) {
+                } else if !this.home_arrow(HomeMove::Down, cx) {
                     // (from the ".." row the keyboard comes down onto the first item: with no cursor a move down goes there)
                     this.parent_focus = false;
                     this.key_move(this.row_step(), cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
-                if !this.home_arrow(HomeMove::Up, cx) {
+                if this.bin_key_move(-1, false, cx) {
+                } else if !this.home_arrow(HomeMove::Up, cx) {
                     // Settings → "parent_row": Up from the first row goes onto the ".." row, as in Total Commander, and Up there
                     // stays there (with no cursor a move up would go to the last item)
                     if this.parent_row_focused(cx) {
@@ -13619,9 +13704,14 @@ impl Render for FolderView {
                     this.key_move(-this.row_step(), cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.move_cursor(this.row_step(), true, cx)))
-            .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| this.move_cursor(-this.row_step(), true, cx)))
-            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| match this.view_mode {
+            .on_action(cx.listener(|this, _: &ExtendNext, _, cx| if !this.bin_key_move(1, true, cx) { this.move_cursor(this.row_step(), true, cx) }))
+            .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| if !this.bin_key_move(-1, true, cx) { this.move_cursor(-this.row_step(), true, cx) }))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| {
+                // the Recycle Bin's own list takes the arrow first
+                if this.bin_key_move(-1, false, cx) {
+                    return;
+                }
+                match this.view_mode {
                 _ if this.renaming.is_some() => {}
                 _ if matches!(this.location(), Location::Home) => {
                     this.home_arrow(HomeMove::Left, cx);
@@ -13629,8 +13719,14 @@ impl Render for FolderView {
                 ViewMode::Grid => this.key_move(-this.side_step(), cx),
                 ViewMode::Columns => this.up(cx),
                 ViewMode::Details => {}
+            }
             }))
-            .on_action(cx.listener(|this, _: &SelectRight, _, cx| match this.view_mode {
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| {
+                // the Recycle Bin's own list takes the arrow first
+                if this.bin_key_move(1, false, cx) {
+                    return;
+                }
+                match this.view_mode {
                 _ if this.renaming.is_some() => {}
                 _ if matches!(this.location(), Location::Home) => {
                     this.home_arrow(HomeMove::Right, cx);
@@ -13642,48 +13738,67 @@ impl Render for FolderView {
                     }
                 }
                 ViewMode::Details => {}
+            }
             }))
             .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
-                if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
+                if this.bin_key_move(-1, true, cx) {
+                } else if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
                     this.move_cursor(-this.side_step(), true, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ExtendRight, _, cx| {
-                if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
+                if this.bin_key_move(1, true, cx) {
+                } else if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
                     this.move_cursor(this.side_step(), true, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                if !this.home_arrow(HomeMove::PageDown, cx) {
+                if this.bin_key_move(PAGE_STEP, false, cx) {
+                } else if !this.home_arrow(HomeMove::PageDown, cx) {
                     this.key_move(PAGE_STEP, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                if !this.home_arrow(HomeMove::PageUp, cx) {
+                if this.bin_key_move(-PAGE_STEP, false, cx) {
+                } else if !this.home_arrow(HomeMove::PageUp, cx) {
                     this.key_move(-PAGE_STEP, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| this.move_cursor(PAGE_STEP, true, cx)))
-            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| this.move_cursor(-PAGE_STEP, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| if !this.bin_key_move(PAGE_STEP, true, cx) { this.move_cursor(PAGE_STEP, true, cx) }))
+            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| if !this.bin_key_move(-PAGE_STEP, true, cx) { this.move_cursor(-PAGE_STEP, true, cx) }))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| {
-                if !this.home_arrow(HomeMove::First, cx) {
+                if this.bin_key_move(isize::MIN / 2, false, cx) {
+                } else if !this.home_arrow(HomeMove::First, cx) {
                     this.key_move(isize::MIN / 2, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
-                if !this.home_arrow(HomeMove::Last, cx) {
+                if this.bin_key_move(isize::MAX / 2, false, cx) {
+                } else if !this.home_arrow(HomeMove::Last, cx) {
                     this.key_move(isize::MAX / 2, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &ExtendFirst, _, cx| this.move_cursor(isize::MIN / 2, true, cx)))
-            .on_action(cx.listener(|this, _: &ExtendLast, _, cx| this.move_cursor(isize::MAX / 2, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendFirst, _, cx| if !this.bin_key_move(isize::MIN / 2, true, cx) { this.move_cursor(isize::MIN / 2, true, cx) }))
+            .on_action(cx.listener(|this, _: &ExtendLast, _, cx| if !this.bin_key_move(isize::MAX / 2, true, cx) { this.move_cursor(isize::MAX / 2, true, cx) }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                if matches!(this.location(), Location::RecycleBin) {
+                    if let Some(rv) = this.recycle.clone() {
+                        rv.update(cx, |r, cx| r.select_all(cx));
+                    }
+                    return;
+                }
                 this.selected = this.visible.iter().copied().collect();
                 this.focus_walk = false;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleAllGroups, _, cx| this.toggle_all_groups(cx)))
             .on_action(cx.listener(|this, _: &InvertSelection, _, cx| {
+                if matches!(this.location(), Location::RecycleBin) {
+                    if let Some(rv) = this.recycle.clone() {
+                        rv.update(cx, |r, cx| r.invert_selection(cx));
+                    }
+                    return;
+                }
                 let next: HashSet<u32> = this.visible.iter().copied().filter(|i| !this.selected.contains(i)).collect();
                 this.selected = next;
                 this.focus_walk = false;
@@ -14594,6 +14709,30 @@ mod insert_key_tests {
     }
 }
 
+/// What a press does under Ctrl, decided before any state changes (discussion 3256).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtrlDouble {
+    /// A folder: open it in a new tab, as a middle click does.
+    NewTab,
+    /// A file: fall through to the ordinary double-click open.
+    OpenEntry,
+    /// Not a Ctrl double click at all: the ordinary press handling applies.
+    Ordinary,
+}
+
+/// Ctrl alone only picks items, as in Explorer, so the tab gesture is the second click of a pair (discussion 3256): a folder
+/// opens in a new tab, while a file falls through to the ordinary open. An Open/Save picker is never intercepted, and neither
+/// is the gesture when the user turned it off in Settings: then Ctrl keeps picking only, as in Explorer.
+fn ctrl_double_action(enabled: bool, control: bool, double: bool, picking: bool, folderish: bool) -> CtrlDouble {
+    if !(enabled && control && double && !picking) {
+        CtrlDouble::Ordinary
+    } else if folderish {
+        CtrlDouble::NewTab
+    } else {
+        CtrlDouble::OpenEntry
+    }
+}
+
 #[cfg(test)]
 mod marquee_tests {
     use super::{can_marquee, marquee_reach, marquee_scroll_speed};
@@ -14730,7 +14869,7 @@ mod column_tests {
 
 #[cfg(test)]
 mod double_click_tests {
-    use super::{FirstClick, completes_double, is_second_click};
+    use super::{CtrlDouble, FirstClick, completes_double, ctrl_double_action, is_second_click};
 
     #[test]
     fn quick_clicks_pair_up_as_windows_counts_them() {
@@ -14755,6 +14894,40 @@ mod double_click_tests {
         assert!(completes_double(Some(&on_empty), 7, None));
         assert!(!completes_double(Some(&on_empty), 8, None), "the folder was just opened: it is not left again");
         assert!(!completes_double(Some(&on_msi), 7, None) && !completes_double(Some(&on_empty), 7, Some("MSI")), "a row and the empty area are not the same thing");
+    }
+
+    #[test]
+    fn ctrl_double_on_a_folder_opens_a_new_tab_discussion_3256() {
+        assert_eq!(ctrl_double_action(true, true, true, false, true), CtrlDouble::NewTab, "discussion 3256: Ctrl+double-click on a folder opens a new tab");
+    }
+
+    #[test]
+    fn ctrl_double_on_a_file_falls_through_to_the_ordinary_open_discussion_3256() {
+        assert_eq!(ctrl_double_action(true, true, true, false, false), CtrlDouble::OpenEntry, "discussion 3256: Ctrl+double-click on a file is the ordinary open");
+    }
+
+    #[test]
+    fn ctrl_double_in_a_picker_is_not_intercepted_discussion_3256() {
+        assert_eq!(ctrl_double_action(true, true, true, true, true), CtrlDouble::Ordinary, "discussion 3256: an Open/Save picker keeps its ordinary behaviour");
+        assert_eq!(ctrl_double_action(true, true, true, true, false), CtrlDouble::Ordinary, "discussion 3256: an Open/Save picker keeps its ordinary behaviour");
+    }
+
+    #[test]
+    fn without_ctrl_there_is_no_ctrl_double_gesture_discussion_3256() {
+        assert_eq!(ctrl_double_action(true, false, true, false, true), CtrlDouble::Ordinary, "discussion 3256: a plain double-click is not a Ctrl gesture");
+        assert_eq!(ctrl_double_action(true, false, true, false, false), CtrlDouble::Ordinary, "discussion 3256: a plain double-click is not a Ctrl gesture");
+    }
+
+    #[test]
+    fn ctrl_double_needs_the_second_click_a_single_ctrl_click_only_picks_discussion_3256() {
+        assert_eq!(ctrl_double_action(true, true, false, false, true), CtrlDouble::Ordinary, "discussion 3256: Ctrl alone only picks items, as in Explorer");
+        assert_eq!(ctrl_double_action(true, true, false, false, false), CtrlDouble::Ordinary, "discussion 3256: Ctrl alone only picks items, as in Explorer");
+    }
+
+    #[test]
+    fn ctrl_double_turned_off_in_settings_is_no_gesture_discussion_3256() {
+        assert_eq!(ctrl_double_action(false, true, true, false, true), CtrlDouble::Ordinary, "discussion 3256: with the gesture off, Ctrl+double-click on a folder only picks, as in Explorer");
+        assert_eq!(ctrl_double_action(false, true, true, false, false), CtrlDouble::Ordinary, "discussion 3256: with the gesture off, Ctrl+double-click on a file is not intercepted either");
     }
 }
 
@@ -16030,5 +16203,22 @@ mod refresh_keeps_place_tests {
         }
         assert!(!reread_is_hard(&Location::Path(PathBuf::from(r"\\nas\share")), true));
         assert!(!reread_is_hard(&Location::Home, true));
+    }
+}
+
+#[cfg(test)]
+mod column_scroll_tests {
+    // (no `use super::*`: it brings gpui's own `test` attribute in and `#[test]` then recurses)
+    use super::restrict_column_scroll;
+    use gpui_kit::{Styled, div, uniform_list};
+
+    /// Issue 4914: a column list inside the horizontal Columns strip must stay on its vertical
+    /// axis so sideways wheel / touchpad scrolling moves only the strip.
+    #[test]
+    fn column_lists_restrict_scrolling_to_their_vertical_axis() {
+        let mut list = restrict_column_scroll(uniform_list("col-test", 10, |range, _, _| {
+            range.map(|_| div()).collect::<Vec<_>>()
+        }));
+        assert_eq!(list.style().restrict_scroll_to_axis, Some(true));
     }
 }

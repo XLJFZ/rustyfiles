@@ -162,6 +162,9 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
         super::iconwatch::redrawn(lp.0);
         return LRESULT(0);
     }
+    if wp.0 == HSHELL_WINDOWDESTROYED {
+        super::iconwatch::destroyed(lp.0);
+    }
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     let changed = {
         let mut guard = WANTING.lock().unwrap_or_else(|e| e.into_inner());

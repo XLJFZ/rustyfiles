@@ -35,7 +35,8 @@ pub mod mft;
 /// 6: the `deleteshared` request (items of the Public Desktop, after the helper's own question).
 /// 7: the `usbstop` and `usbresume` requests (force-stopping an in-use USB drive and bringing it back, #3065).
 /// 8: `usbstop` and `usbresume` are confirmed by the helper itself, as `deleteshared` and shortcut changes are.
-pub const HELPER_VERSION: u32 = 8;
+/// 9: the `mft` answer says each file's size on disk (wire version 2, #1155).
+pub const HELPER_VERSION: u32 = 9;
 
 /// The helper's file name, beside `rustyfiles.exe` in the app's folder and in Program Files.
 pub const EXE_NAME: &str = "rustyfiles-elevated.exe";
@@ -443,7 +444,8 @@ pub fn send_table<W: std::io::Write>(t: &mft::Table, letter: char, shown: &[bool
         if !e.used() || l.record < FIRST_USER_RECORD || e.attrs & REPARSE != 0 || !shown.get(l.parent as usize).copied().unwrap_or(false) {
             continue;
         }
-        w.link(&wire::WireLink { record: l.record, parent: l.parent, dir: e.dir(), size: if e.dir() { 0 } else { e.size }, name: t.name(l) })?;
+        let (size, alloc) = if e.dir() { (0, 0) } else { (e.size, e.alloc) };
+        w.link(&wire::WireLink { record: l.record, parent: l.parent, dir: e.dir(), size, alloc, name: t.name(l) })?;
     }
     w.end()
 }
@@ -520,8 +522,9 @@ mod tests {
 
     #[test]
     fn the_helper_version_was_raised_for_the_usb_requests() {
-        // 7 brought the USB requests, 8 the helper's own question before them: an installed copy older than that is replaced
-        assert_eq!(HELPER_VERSION, 8);
+        // 7 brought the USB requests, 8 the helper's own question before them, 9 the size on disk in the file table answer: an
+        // installed copy older than that is replaced
+        assert_eq!(HELPER_VERSION, 9);
     }
 
     #[test]
