@@ -49,7 +49,7 @@ fn sidecars(entries: &[Entry]) -> HashMap<String, Group> {
 }
 
 fn stamp(e: &Entry, sidecars: &HashMap<String, Group>) -> Stamp {
-    let sidecar = if rf_convert::is_camera_raw(&e.ext) {
+    let sidecar = if !sidecars.is_empty() && rf_convert::is_camera_raw(&e.ext) {
         sidecars.get(&e.name[..e.stem_len()].to_lowercase()).and_then(|g| Some((g.file?, g.jpeg)))
     } else {
         None
@@ -157,13 +157,17 @@ impl PhotoFilters {
         })
     }
 
+    fn reset_counts(&mut self) {
+        // Keep checked values even after the last matching file disappears.
+        self.counts = std::array::from_fn(|i| self.selected[i].iter().map(|v| (v.clone(), 0)).collect());
+    }
+
     pub(super) fn recount(&mut self, entries: &[Entry], filter: &Filter) {
         if self.rows.is_empty() && !self.active() {
             self.counts = Default::default();
             return;
         }
-        // Keep checked values even after the last matching file disappears.
-        self.counts = std::array::from_fn(|i| self.selected[i].iter().map(|v| (v.clone(), 0)).collect());
+        self.reset_counts();
         for entry in entries {
             if let Some((_, row)) = self.rows.get(&entry.name) && filter.accepts(entry) {
                 count(row, &self.selected, &mut self.counts);
@@ -184,22 +188,31 @@ impl FolderView {
         let filters = &mut self.photo_filters;
         filters.scan = None;
         let sidecars = sidecars(&self.entries);
-        let mut old = std::mem::take(&mut filters.rows);
+        // A watcher refresh normally changes only one picture. Count hits
+        // in place instead of moving every cached row into a new hash table.
+        let eligible = |e: &Entry| !e.is_dir() && !e.is_cloud_placeholder() && !e.link && !e.is_hidden() && !e.is_system()
+            && (matches!(icons::category(e), Category::Image) || rf_convert::is_camera_raw(&e.ext));
+        filters.reset_counts();
+        let mut hits = 0;
         let mut pending = Vec::new();
         for (index, e) in self.entries.iter().enumerate() {
-            if e.is_dir() || e.is_cloud_placeholder() || e.link || e.is_hidden() || e.is_system()
-                || !(matches!(icons::category(e), Category::Image) || rf_convert::is_camera_raw(&e.ext))
-            {
-                continue;
-            }
+            if !eligible(e) { continue; }
             let key = stamp(e, &sidecars);
-            if let Some(cached) = old.remove(&e.name) && cached.0 == key {
-                filters.rows.insert(e.name.clone(), cached);
+            if let Some((cached, values)) = filters.rows.get(&e.name) && *cached == key {
+                hits += 1;
+                if self.filter.accepts(e) {
+                    count(values, &filters.selected, &mut filters.counts);
+                }
             } else {
+                filters.rows.remove(&e.name);
                 pending.push((index, e.name.clone(), key));
             }
         }
-        filters.recount(&self.entries, &self.filter);
+        // Only a removed or newly ineligible entry can still be in the cache.
+        if hits < filters.rows.len() {
+            let live: HashSet<_> = self.entries.iter().filter(|e| eligible(e)).map(|e| e.name.as_ref()).collect();
+            filters.rows.retain(|name, _| live.contains(name.as_ref()));
+        }
         if pending.is_empty() { return; }
         // Show the selected photograph's metadata in the first batch.
         if let Some(selected) = self.cursor.and_then(|i| self.visible.get(i))
