@@ -4979,6 +4979,7 @@ pub fn group_ix(g: &str) -> usize {
 fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let mut v = vec![section(p, t!("Görünüm"))];
     let (h, sys, dot) = (s.show_hidden, s.show_system_files, s.show_dot_files);
+    let xmp = s.show_photo_xmp;
     let pp = *p;
     v.push(expander(
         "hidden",
@@ -5001,6 +5002,12 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     t!("Nokta ile başlayan dosyaları göster"),
                     Some(t!("Kapalıyken .git, .config gibi öğeler gizli sayılır")),
                     switch("h3", &pp, dot, move |_, cx| settings::update(cx, |s| s.show_dot_files = !dot)),
+                ),
+                sub(
+                    &pp,
+                    t!("Fotoğraflar görünümünde tüm XMP dosyalarını göster"),
+                    Some(t!("Kapalıyken yalnızca tek bir RAW dosyasıyla eşleşen XMP dosyaları gizlenir")),
+                    switch("photo-xmp", &pp, xmp, move |_, cx| settings::update(cx, |s| s.show_photo_xmp = !xmp)),
                 ),
             ]
         },

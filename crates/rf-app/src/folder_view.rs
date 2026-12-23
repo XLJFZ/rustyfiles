@@ -38,6 +38,7 @@ mod fold_memory;
 pub(crate) mod prop_cols;
 /// The Photos layout: justified rows of pictures under month headers.
 mod photos;
+mod xmp;
 /// Combined duration of selected media files for the status bar.
 mod sel_duration;
 pub(crate) use sel_duration::SelectionDuration;
@@ -1378,6 +1379,9 @@ type Extra<'a> = Option<&'a dyn Fn(u32) -> (u32, String)>;
 /// box of a 100,000-file folder costs a pass over the names, not a sort per keystroke).
 fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
     let mut v: Vec<u32> = sorted.iter().copied().filter(|&i| filter.accepts(&entries[i as usize])).collect();
+    if filter.fold_xmp {
+        xmp::fold(entries, filter, &mut v);
+    }
     let mut rows = Vec::new();
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
@@ -1736,6 +1740,7 @@ pub struct FolderView {
     /// The user turned grouping off in Photos (issue 3848): entering Photos again must not put Month back.
     /// Kept in the remembered layout, so a new tab and the next start keep the choice too.
     photo_group_off: bool,
+    show_photo_xmp: bool,
     /// The Name column's width while a divider is dragged (`NAME_COL`), before it is saved.
     name_live: Option<f32>,
     /// The Location column's width while its divider is dragged (`LOCATION_COL`), before it is saved.
@@ -2232,7 +2237,8 @@ impl FolderView {
             this.follow_settings_columns(cx);
             let s = cx.global::<crate::settings::Settings>();
             let (hidden, system, dot) = (s.show_hidden, s.show_system_files, !s.show_dot_files);
-            if (this.filter.show_hidden, this.filter.show_system, this.filter.dot_hidden) != (hidden, system, dot) {
+            let xmp_changed = std::mem::replace(&mut this.show_photo_xmp, s.show_photo_xmp) != s.show_photo_xmp;
+            if (this.filter.show_hidden, this.filter.show_system, this.filter.dot_hidden) != (hidden, system, dot) || (xmp_changed && this.photos()) {
                 this.filter.show_hidden = hidden;
                 this.filter.show_system = system;
                 this.filter.dot_hidden = dot;
@@ -2291,6 +2297,7 @@ impl FolderView {
             photo_aspect_gen: 0,
             photo_group: false,
             photo_group_off: false,
+            show_photo_xmp: prefs.show_photo_xmp,
             name_live: None,
             location_live: None,
             h_off: 0.,
@@ -4273,7 +4280,7 @@ impl FolderView {
                 })
                 .ok();
         } else {
-        let spec = (self.filter.clone(), self.sort, self.group, self.sort_then);
+        let spec = (self.view_filter(), self.sort, self.group, self.sort_then);
         // a folder another launch handed over is being read already, since its line arrived (launch_prefetch)
         let ahead = if soft { None } else { crate::launch_prefetch::take(&path) };
         std::thread::Builder::new()
@@ -4749,6 +4756,11 @@ impl FolderView {
                 .map(|(i, _)| i as u32)
                 .collect(),
         };
+        // A watcher update can turn a selected orphan into a folded sidecar.
+        if self.view_filter().fold_xmp && !self.selected.is_empty() {
+            let shown: HashSet<u32> = self.visible.iter().copied().collect();
+            self.selected.retain(|i| shown.contains(i));
+        }
         self.focus_walk = false;
         if trace_live() {
             log::info!(
@@ -4802,7 +4814,7 @@ impl FolderView {
         }
         self.view_job += 1;
         let (job, entries_gen) = (self.view_job, self.entries_gen);
-        let (entries, filter, sort, then, group) = (self.entries.clone(), self.filter.clone(), self.sort, self.sort_then, self.group);
+        let (entries, filter, sort, then, group) = (self.entries.clone(), self.view_filter(), self.sort, self.sort_then, self.group);
         self.view_task = Some(cx.spawn(async move |this, cx| {
             let view = cx.background_spawn(async move { compute_view(&entries, &filter, sort, then, group, None) }).await;
             let _ = this.update(cx, |v, cx| {
@@ -4821,7 +4833,18 @@ impl FolderView {
         }));
     }
 
+    // Results in a virtual listing may come from different folders. Keep explicit
+    // name and dialog filters usable for finding XMP files, even in Photos.
+    fn view_filter(&self) -> Filter {
+        let fold_xmp = self.photos() && !self.show_photo_xmp && self.filter.query.is_empty()
+            && self.filter.patterns.is_empty() && matches!(self.location(), Location::Path(_));
+        Filter { fold_xmp, ..self.filter.clone() }
+    }
+
     fn rebuild_visible(&mut self) {
+        let mut filter = self.view_filter();
+        // A later batch may add a second RAW with the same stem.
+        filter.fold_xmp &= !self.loading && self.error.is_none();
         let view = {
             let tags = self.tag_snap.clone();
             let win = self.win_tags.clone();
@@ -4845,12 +4868,12 @@ impl FolderView {
             match &self.sorted_cache {
                 // the same entries in the same order: only the filter or grouping changed
                 Some((sort, generation, sorted)) if *sort == self.sort && *generation == self.entries_gen && sorted.len() == self.entries.len() => {
-                    view_from_sorted(&self.entries, sorted.clone(), &self.filter, self.sort, self.sort_then, self.group, extra)
+                    view_from_sorted(&self.entries, sorted.clone(), &filter, self.sort, self.sort_then, self.group, extra)
                 }
                 _ => {
                     // (ranks for a sort by tag or path; None for every other key)
                     let ranks = self.sortx_ranks();
-                    compute_view_ranked(&self.entries, &self.filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
+                    compute_view_ranked(&self.entries, &filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
                 }
             }
         };
@@ -4985,7 +5008,7 @@ impl FolderView {
     fn try_install_view(&mut self, view: Option<View>) -> bool {
         match view {
             // (a grouping that needs the tag store or the parents was not computed off this thread)
-            Some(v) if v.len == self.entries.len() && v.spec == (self.filter.clone(), self.sort, self.group, self.sort_then) && !self.group.needs_extra() => {
+            Some(v) if v.len == self.entries.len() && v.spec == (self.view_filter(), self.sort, self.group, self.sort_then) && !self.group.needs_extra() => {
                 self.install_view(v);
                 true
             }
@@ -6352,6 +6375,8 @@ impl FolderView {
                 self.rebuild_visible();
             } else if was_photos && !self.photos() && std::mem::take(&mut self.photo_group) && self.group == GroupBy::Month {
                 self.group = GroupBy::None;
+                self.rebuild_visible();
+            } else if was_photos != self.photos() && !self.show_photo_xmp {
                 self.rebuild_visible();
             }
             // (folding is the details list's: every item is back in the other views)

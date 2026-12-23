@@ -1266,6 +1266,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Korunan işletim sistemi dosyalarını göster", "Show protected operating system files"),
     ("desktop.ini, thumbs.db gibi sistem dosyaları", "System files such as desktop.ini and thumbs.db"),
     ("Nokta ile başlayan dosyaları göster", "Show files that start with a dot"),
+    ("Fotoğraflar görünümünde tüm XMP dosyalarını göster", "Show all XMP files in Photos view"),
+    ("Kapalıyken yalnızca tek bir RAW dosyasıyla eşleşen XMP dosyaları gizlenir", "When off, only XMP files matching a single RAW file are hidden"),
     ("Kapalıyken .git, .config gibi öğeler gizli sayılır", "When off, items such as .git and .config are treated as hidden"),
     ("Küçük resimleri göster", "Show thumbnails"),
     ("Küçük resimler", "Thumbnails"),

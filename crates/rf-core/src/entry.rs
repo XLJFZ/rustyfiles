@@ -98,6 +98,8 @@ pub struct Filter {
     pub show_system: bool,
     /// Names starting with "." count as hidden (Settings: "show dot files" off).
     pub dot_hidden: bool,
+    /// Applied to the whole directory by Photos, since one entry cannot establish a unique match.
+    pub fold_xmp: bool,
     /// Case-insensitive substring on the name; empty = no filter.
     pub query: String,
     /// Open/Save dialog: files are shown only when they match these patterns ("*.txt;*.md");
