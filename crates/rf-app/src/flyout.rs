@@ -99,13 +99,8 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
     // the app window keeps its active look (Mica, caption) while the flyout has focus
     gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
     let r = cx.open_window_sync(opts, move |w, cx| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(h) = w.window_handle() {
-            if let RawWindowHandle::Win32(h) = h.as_raw() {
-                rf_win::window::set_dark_mode(h.hwnd.get(), dark);
-                crate::glass::keep_out_of_capture(h.hwnd.get());
-            }
-        }
+        let hwnd = crate::theme::style_popup(w, cx, dark, liquid);
+        crate::glass::keep_out_of_capture(hwnd);
         cx.new(|cx| FlyoutView::new(key, width, body, liquid.then_some(dark), explorer_style, w, cx))
     });
     match r {

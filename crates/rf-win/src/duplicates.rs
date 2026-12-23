@@ -126,24 +126,30 @@ pub fn size_groups(tree: &DiskTree, under: u32, min: u64, cancel: &AtomicBool) -
     let min = min.max(1);
     let mut files = Vec::new();
     let mut stack = vec![under];
+    // a further name of a hard link reads 0 in the tree (its file is counted at another name, issue 1155), but it is still a
+    // name of that file: its size is asked for here, so that the link is found and noted on the file and not taken for a copy
+    let size_of = |f: u32| if tree.is_extra_link(f) { std::fs::metadata(tree.path(f)).map_or(0, |m| m.len()) } else { tree.size(f) };
     while let Some(d) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Vec::new();
         }
         if !tree.is_dir(d) {
-            files.push(d);
+            files.push((d, size_of(d)));
             continue;
         }
         for c in tree.children(d) {
             if tree.is_dir(c) {
                 stack.push(c);
-            } else if tree.size(c) >= min {
-                files.push(c);
+            } else {
+                let size = size_of(c);
+                if size >= min {
+                    files.push((c, size));
+                }
             }
         }
     }
-    files.retain(|&f| tree.size(f) >= min);
-    group_sizes(files.into_iter().map(|f| (f, tree.size(f))))
+    files.retain(|&(_, size)| size >= min);
+    group_sizes(files.into_iter())
         .into_iter()
         .map(|g| g.into_iter().map(|(f, size)| Candidate { path: tree.path(f), size }).collect())
         .collect()

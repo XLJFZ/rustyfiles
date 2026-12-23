@@ -1140,6 +1140,18 @@ pub(crate) fn start_mark(step: &str) {
 }
 
 pub fn main() {
+    // Only the Dock's fixed switch takes this value. Remove it before starting any other process.
+    #[cfg(windows)]
+    let island_select = if std::env::args().nth(1).as_deref() == Some(dock::hyperisland::open::SELECT_ARG) {
+        let Ok(file) = std::env::var(dock::hyperisland::open::SELECT_ENV) else { return };
+        unsafe { std::env::remove_var(dock::hyperisland::open::SELECT_ENV) };
+        let path = std::path::Path::new(&file);
+        if !path.is_absolute() || file.chars().any(char::is_control) { return }
+        let Some((parent, name)) = workspace::selection_for(path) else { return };
+        Some((file, parent, name))
+    } else {
+        None
+    };
     // `--directlook ...`: DirectLook, the preview, which runs in this program since it stopped being a copy of it of its own (63 MB
     // of the Setup). Before everything else: it is a program of its own with its own start-up (look::app::main).
     if std::env::args().nth(1).as_deref() == Some(look::app::DISPATCH_ARG) {
@@ -1363,12 +1375,18 @@ pub fn main() {
         log::warn!("--select: no such folder: {:?}", all_args.get(1..));
         std::process::exit(2);
     }
-    let arg = if select.is_some() { None } else { arg };
     if let Some(file) = &select {
         let p = PathBuf::from(file);
         start = p.parent().map(|d| Location::Path(d.to_path_buf()));
         *workspace::START_SELECT.lock().unwrap() = p.file_name().map(|n| n.to_string_lossy().into_owned());
     }
+    #[cfg(windows)]
+    if let Some((file, parent, name)) = island_select {
+        select = Some(file);
+        start = Some(parent);
+        *workspace::START_SELECT.lock().unwrap() = Some(name);
+    }
+    let arg = if select.is_some() { None } else { arg };
     // desktop icons (This PC, Recycle Bin) arrive as shell namespaces: those we show ourselves
     if let Some(loc) = arg.as_deref().and_then(Location::from_shell_name) {
         start = Some(loc);

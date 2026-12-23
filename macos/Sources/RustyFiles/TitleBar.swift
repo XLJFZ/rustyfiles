@@ -8,6 +8,11 @@ struct TabInfo {
     var path: String?
     /// The folder above that tells this tab from another of the same name.
     var hint: String?
+    /// Settings › General › Dual pane: both panes' folders on the tab (issue 2893): the left
+    /// and right pane labels, and whether the right pane has the keyboard.
+    var leftTitle: String?
+    var rightTitle: String?
+    var rightActive: Bool = false
 }
 
 /// The tabs, drawn as in the Windows app (workspace.rs `tab_strip`): one width for all,
@@ -42,6 +47,23 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
                 if others.allSatisfy({ level($0, up)?.lowercased() != here.lowercased() }) { return here }
             }
             return nil
+        }
+    }
+
+    override func isAccessibilityElement() -> Bool { false }
+    override func accessibilityRole() -> NSAccessibility.Role? { .tabGroup }
+    override func accessibilityLabel() -> String? { String(localized: "Tabs") }
+    override func accessibilityChildren() -> [Any]? {
+        tabs.indices.map { i in
+            let el = NSAccessibilityElement()
+            el.setAccessibilityParent(self)
+            el.setAccessibilityRole(.radioButton)
+            el.setAccessibilitySubrole(NSAccessibility.Subrole(rawValue: "AXTabButton"))
+            el.setAccessibilityLabel(tabs[i].title)
+            if let win = window {
+                el.setAccessibilityFrame(win.convertToScreen(convert(tabRect(i), to: nil)))
+            }
+            return el
         }
     }
 
@@ -95,7 +117,7 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
     var widths: [CGFloat] {
         guard AppSettings.tabsFitNames else { return Array(repeating: tabWidth, count: tabs.count) }
         // measured once per change (every rect, hover and drag asks for it)
-        let key = "\(bounds.width)|\(active)|\(AppSettings.tabCloseButtons)|\(AppSettings.tabTerminal)|\(AppSettings.tabPath)|" + tabs.map { "\($0.title)@\($0.hint ?? "")@\($0.path ?? "")" }.joined(separator: "|")
+        let key = "\(bounds.width)|\(active)|\(AppSettings.tabCloseButtons)|\(AppSettings.tabTerminal)|\(AppSettings.tabPath)|" + tabs.map { "\($0.title)@\($0.hint ?? "")@\($0.path ?? "")@\($0.leftTitle ?? "")@\($0.rightTitle ?? "")@\($0.rightActive ? 1 : 0)" }.joined(separator: "|")
         if key == widthsKey { return widthsCache }
         widthsKey = key
         widthsCache = measuredWidths()
@@ -108,9 +130,15 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
         let close: CGFloat = (AppSettings.tabCloseButtons ? 22 + 8 : 0) + (AppSettings.tabTerminal ? 22 + 2 : 0)
         let want = tabs.enumerated().map { i, t -> CGFloat in
             let font = i == active ? Metrics.textSmMedium : Metrics.textSm
+            let pathFont = i == active ? Metrics.textXsSemibold : Metrics.textXs
             var text = Draw.textWidth(t.title, font: font)
-            if AppSettings.tabPath, let path = t.path { text = Draw.textWidth(path, font: Metrics.textXs) }
-            else if let hint = t.hint { text += 4 + Draw.textWidth("@" + hint, font: Metrics.textSm) }
+            if let left = t.leftTitle, let right = t.rightTitle {
+                text = Draw.textWidth(left + " | " + right, font: AppSettings.tabPath ? pathFont : font)
+            } else if AppSettings.tabPath, let path = t.path {
+                text = Draw.textWidth(path, font: pathFont)
+            } else if let hint = t.hint {
+                text += 4 + Draw.textWidth("@" + hint, font: Metrics.textSm)
+            }
             return min(max(ceil(12 + 14 + 8 + text + 8 + close + 4), Self.minW), Self.maxW)
         }
         let room = max(bounds.width, 120) - 4 - CGFloat(tabs.count) * 4
@@ -199,7 +227,25 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
             let room = NSRect(x: x, y: r.minY, width: max(textEnd - x, 0), height: r.height)
             let color = isActive ? p.text : p.textSecondary
             let font = isActive ? Metrics.textSmMedium : Metrics.textSm
-            if AppSettings.tabPath, let path = t.path {
+            if let left = t.leftTitle, let right = t.rightTitle {
+                // both panes' folders (Windows issue 915): the focused pane's part is in the
+                // tab's colour, the other and the bar between them are lighter
+                let labelFont = AppSettings.tabPath ? (isActive ? Metrics.textXsSemibold : Metrics.textXs) : font
+                let sepW = Draw.textWidth("|", font: labelFont)
+                let gap: CGFloat = 4
+                let parts = room.width - sepW - gap * 2
+                if parts > 1 {
+                    let leftW = floor(parts / 2)
+                    Draw.text(left, in: NSRect(x: room.minX, y: room.minY, width: leftW, height: room.height),
+                              font: labelFont, color: t.rightActive ? p.textTertiary : color, truncation: .byTruncatingTail)
+                    let sx = room.minX + leftW + gap
+                    Draw.text("|", in: NSRect(x: sx, y: room.minY, width: sepW + 1, height: room.height),
+                              font: labelFont, color: p.textTertiary)
+                    let rx = sx + sepW + gap
+                    Draw.text(right, in: NSRect(x: rx, y: room.minY, width: max(room.maxX - rx, 0), height: room.height),
+                              font: labelFont, color: t.rightActive ? color : p.textTertiary, truncation: .byTruncatingTail)
+                }
+            } else if AppSettings.tabPath, let path = t.path {
                 Draw.text(path, in: room, font: isActive ? Metrics.textXsSemibold : Metrics.textXs, color: color, truncation: .byTruncatingTail)
             } else if let hint = t.hint {
                 // the name first (never more than 70 % of the room), the telling folder after it, lighter

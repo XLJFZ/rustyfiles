@@ -38,6 +38,18 @@ enum SelfTest {
               "a sidebar drop can move a section to either end or leave it in place")
 
         do {
+            let fakeLib = root.appendingPathComponent("Library")
+            let cloud = fakeLib.appendingPathComponent("CloudStorage")
+            try fm.createDirectory(at: cloud.appendingPathComponent("GoogleDrive-work"), withIntermediateDirectories: true)
+            try Data().write(to: cloud.appendingPathComponent("stray-deck.pptx"))
+            let places = SidebarView.cloudPlaces(in: fakeLib)
+            check(places.count == 1 && places[0].title == "Google Drive",
+                  "cloudPlaces lists only folders in CloudStorage and skips stray files")
+        } catch {
+            check(false, "cloudPlaces fixture failed: \(error)")
+        }
+
+        do {
             let folder = try Folder.open(path: a.path, column: .name, ascending: true, foldersFirst: true, showHidden: false)
             let tab = BrowserTab(url: a)
             tab.folder = folder
@@ -62,6 +74,24 @@ enum SelfTest {
                   "the loading state clears the held rows")
         } catch {
             check(false, "directory loading regression fixture opens: \(error)")
+        }
+
+        do {
+            let gestureList = FileListController()
+            var tabs: [URL] = []
+            gestureList.onOpenInNewTab = { tabs.append($0) }
+            let listing = try Folder.open(path: a.path, column: .name, ascending: true, foldersFirst: true, showHidden: false)
+            gestureList.show(listing, at: a, selecting: [])
+            let folderRow = listing.rowOf(name: "folder").map(Int.init) ?? -1
+            let fileRow = listing.rowOf(name: "big.bin").map(Int.init) ?? -1
+            check(gestureList.middleClicked(row: folderRow) && tabs.first?.path == a.appendingPathComponent("folder").path,
+                  "Ctrl+double-click takes the middle-click path: a folder opens in a new tab (issue 3256)")
+            check(!gestureList.middleClicked(row: fileRow) && tabs.count == 1,
+                  "Ctrl+double-click on a file opens no tab (issue 3256)")
+            check(!gestureList.middleClicked(row: -1) && tabs.count == 1,
+                  "Ctrl+double-click on empty space opens no tab (issue 3256)")
+        } catch {
+            check(false, "the Ctrl+double-click gesture fixture opens: \(error)")
         }
 
         let permissionList = FileListController()
@@ -98,6 +128,45 @@ enum SelfTest {
         tileItem.tile.hovered = true
         tileItem.prepareForReuse()
         check(!tileItem.tile.hovered && tileItem.tile.hoverPoint == nil, "a reused grid tile forgets the old item's hover")
+
+        // Folder previews in Tiles (issue 3249): the collage the tile gate asks for, and the
+        // signals the gate itself reads (a package, a custom icon) where they live.
+        do {
+            func pngData(_ color: NSColor) -> Data {
+                let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32, bitsPerSample: 8, samplesPerPixel: 4,
+                                           hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                color.setFill()
+                NSRect(x: 0, y: 0, width: 32, height: 32).fill()
+                NSGraphicsContext.restoreGraphicsState()
+                return rep.representation(using: .png, properties: [:])!
+            }
+            let pics = root.appendingPathComponent("folder-preview")
+            try? fm.createDirectory(at: pics, withIntermediateDirectories: true)
+            try? pngData(.blue).write(to: pics.appendingPathComponent("a.png"))
+            try? pngData(.red).write(to: pics.appendingPathComponent("b.png"))
+            try? "text".write(to: pics.appendingPathComponent("c.txt"), atomically: true, encoding: .utf8)
+            let preview = ThumbnailCache.folderCollage(pics.path, side: 96, scale: 2)
+            check(preview != nil && preview!.width == 192 && preview!.height == 192,
+                  "a folder with pictures gets a preview collage (issue 3249)")
+            let empty = root.appendingPathComponent("folder-preview-empty")
+            try? fm.createDirectory(at: empty, withIntermediateDirectories: true)
+            check(ThumbnailCache.folderCollage(empty.path, side: 96, scale: 2) == nil,
+                  "an empty folder gets no preview and keeps the folder icon (issue 3249)")
+            let plain = root.appendingPathComponent("folder-preview-plain")
+            try? fm.createDirectory(at: plain, withIntermediateDirectories: true)
+            try? "text".write(to: plain.appendingPathComponent("only.txt"), atomically: true, encoding: .utf8)
+            check(ThumbnailCache.folderCollage(plain.path, side: 96, scale: 2) == nil,
+                  "a folder with no picturable children gets no preview (issue 3249)")
+            check(ItemDisplay.isPackageDirectory(named: "Demo.app", extraExtensions: [])
+                    && !ItemDisplay.isPackageDirectory(named: "Demo", extraExtensions: []),
+                  "a package is detected as one, so its tile keeps the package icon (issue 3249)")
+            let icon = NSImage(size: NSSize(width: 32, height: 32), flipped: false) { r in NSColor.systemPink.setFill(); r.fill(); return true }
+            let set = NSWorkspace.shared.setIcon(icon, forFile: pics.path, options: [])
+            check(set && ItemDisplay.hasOwnIcon(pics.path),
+                  "a folder with an icon of its own is detected, so its tile keeps that icon (issue 3249)")
+        }
 
         var crc = CRC32()
         crc.update(Data("123456789".utf8))
@@ -879,10 +948,39 @@ enum SelfTest {
         check(HyperSearchMatch.merge([], with: (0..<200).map { home + "/report \($0).txt" }, words: ["report"], home: home) { _ in false }.count == HyperSearchMatch.kept,
               "HyperSearch keeps the best results only")
 
+        // apps (discussion 3314: "plus apps")
+        let apps = root.appendingPathComponent("apps").path
+        for folder in ["Zen.app", "Utilities/Term.app", "Big.app/Contents/Helper.app", ".hidden/Old.app", "Chrome Apps.localized/Docs.app"] {
+            try? FileManager.default.createDirectory(atPath: apps + "/" + folder, withIntermediateDirectories: true)
+        }
+        FileManager.default.createFile(atPath: apps + "/notes.txt", contents: Data("1".utf8))
+        check(Set(HyperSearchApps.scan([apps]).keys) == [apps + "/Zen.app", apps + "/Utilities/Term.app", apps + "/Big.app", apps + "/Chrome Apps.localized/Docs.app"],
+              "HyperSearch lists the apps in the app folders and the folders inside them, not inside an app or a hidden folder")
+        let installed = HyperSearchApps.all(home: NSHomeDirectory())
+        check(installed["/System/Applications/Calculator.app"] != nil && installed["/System/Library/CoreServices/Finder.app"] != nil
+                && !installed.keys.contains { $0.hasPrefix("/System/Library/CoreServices/Finder.app/") || $0.contains("/Library/Application Support/") },
+              "HyperSearch knows this Mac's apps and Finder, and not the helpers inside apps")
+        let mixed = HyperSearchMatch.merge(
+            [], with: [home + "/notes.txt", home + "/Downloads"], apps: ["/System/Applications/Notes.app", "/Applications/Shadow Do.app"],
+            words: ["no"], home: home, appName: { $0.hasSuffix("Notes.app") ? "Bilješke" : (($0 as NSString).lastPathComponent as NSString).deletingPathExtension }) { $0.hasSuffix(".app") }
+        check(mixed.map(\.path) == ["/System/Applications/Notes.app", home + "/notes.txt"] && mixed.first?.name == "Bilješke" && mixed.first?.isApp == true,
+              "HyperSearch lists an app before a file that has the words as well, under the name macOS shows")
+        check(HyperSearchMatch.merge([], with: [home + "/Documents"], apps: ["/Applications/Shadowdo.app"], words: ["do"], home: home) { $0.hasSuffix(".app") }
+                .map(\.path) == [home + "/Documents", "/Applications/Shadowdo.app"],
+              "a name that starts with the words comes before an app that only has them inside a word")
+        check(HyperSearchMatch.merge([], with: [home + "/settings.gradle.kts", home + "/settings"], apps: ["/System/Applications/System Settings.app"],
+                                     words: ["settings"], home: home) { $0.hasSuffix(".app") }.first?.path == "/System/Applications/System Settings.app",
+              "an app with a word of its name starting with the typed word comes before the files")
+
         let dir = root.appendingPathComponent("hyper")
         let folder = dir.appendingPathComponent("Found Folder"), file = dir.appendingPathComponent("found.txt")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: file.path, contents: Data("1".utf8))
+        let tool = dir.appendingPathComponent("Tool.app")
+        try? FileManager.default.createDirectory(at: tool, withIntermediateDirectories: true)
+        let toolRow = HyperSearchRow(tool.path, name: "Tool")
+        check(toolRow?.isFolder == false && toolRow?.name == "Tool" && HyperSearchRow(file.path)?.name == "found.txt",
+              "an app in HyperSearch is started, not opened as a folder, and shows the name macOS shows")
         func waitUntil(_ ready: @escaping () -> Bool, then next: @escaping (Bool) -> Void) {
             let deadline = Date().addingTimeInterval(5)
             func poll() {
@@ -900,6 +998,24 @@ enum SelfTest {
         let open = HyperSearch.isOpen
         HyperSearch.demoKey(#selector(NSResponder.cancelOperation(_:)))
         check(open && !HyperSearch.isOpen, "Esc closes HyperSearch")
+
+        // the bar look: it opens into the whole card, without a jump at the end of the motion
+        let last = HyperSearchBar.opening(HyperSearchBar.openTime - 1, 500)
+        check(last.map { abs($0.w - HyperSearchBar.width) < 1 && abs($0.h - 500) < 1 && abs($0.dy) < 1 && $0.content == 1 } == true
+                && HyperSearchBar.opening(HyperSearchBar.openTime, 500) == nil, "HyperSearch's bar opens into its whole card")
+        let screen = NSRect(x: 100, y: 0, width: 1920, height: 1000)
+        let own = HyperSearchBar.place(screen, moved: .zero)
+        let far = HyperSearchBar.place(screen, moved: CGSize(width: 9000, height: 9000))
+        check(own == NSPoint(x: 1060, y: 720) && far.x + HyperSearchBar.width / 2 == 2004 && far.y == HyperSearchBar.gap + HyperSearchBar.leastHeight,
+              "HyperSearch's bar opens in the upper middle, and a moved one stays on the screen")
+        let look = AppSettings.hyperSearchBar
+        AppSettings.hyperSearchBar = true
+        HyperSearch.show()
+        HyperSearch.demoRows([folder, file])
+        let barOpen = HyperSearch.isOpen
+        HyperSearch.demoKey(#selector(NSResponder.cancelOperation(_:)))
+        AppSettings.hyperSearchBar = look
+        check(barOpen && !HyperSearch.isOpen, "Esc closes HyperSearch in the bar look")
 
         // Return on the first row, the folder
         HyperSearch.show()

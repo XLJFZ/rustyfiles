@@ -436,7 +436,7 @@ impl DesktopView {
             self.say(crate::t!("Dosyalar salt okunur önizlemeden sürüklenip çıkarılamaz"), cx);
             return;
         }
-        let paths = self.paths_of(&d.ids);
+        let paths = self.paths_of(&crate::ops::from_grabbed(d.ids, Some(&d.grabbed)));
         if paths.is_empty() {
             return;
         }

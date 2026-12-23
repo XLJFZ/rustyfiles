@@ -16,6 +16,7 @@ use std::path::Path;
 
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
+    IWICBitmapFrameDecode, IWICColorContext, WICColorContextProfile,
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
     WICBitmapTransformOptions, WICBitmapTransformRotate0, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
@@ -60,6 +61,206 @@ fn fitted(w: u32, h: u32, size: u32) -> (u32, u32) {
     (((f64::from(w) * s).round() as u32).max(1), ((f64::from(h) * s).round() as u32).max(1))
 }
 
+// Some Windows WebP codecs expose the pixels but no colour contexts. In an extended
+// WebP the optional ICCP chunk immediately follows VP8X. Never read the compressed image.
+fn webp_profile(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0; 38];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != b"RIFF" || &header[8..16] != b"WEBPVP8X" || header[16..20] != 10u32.to_le_bytes()
+        || header[20] & 0x20 == 0 || &header[30..34] != b"ICCP"
+    {
+        return None;
+    }
+    let len = u32::from_le_bytes(header[34..38].try_into().ok()?);
+    if !(128..=4 << 20).contains(&len) || len + 30 > u32::from_le_bytes(header[4..8].try_into().ok()?) {
+        return None;
+    }
+    let mut bytes = vec![0; len as usize];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn embedded_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> windows::core::Result<Option<IWICColorContext>> {
+    unsafe {
+        let mut count = 0;
+        frame.GetColorContexts(&mut [], &mut count)?;
+        if !(1..=8).contains(&count) {
+            return Ok(None);
+        }
+        let mut contexts = Vec::new();
+        for _ in 0..count {
+            contexts.push(Some(factory.CreateColorContext()?));
+        }
+        frame.GetColorContexts(&mut contexts, &mut count)?;
+
+        // EXIF sRGB is useful for selecting the photo scaler, but never overrides an ICC.
+        let mut exif = None;
+        for context in contexts.into_iter().take(count as usize).flatten() {
+            if context.GetType() == Ok(WICColorContextProfile) {
+                return Ok(Some(context));
+            }
+            if context.GetType() == Ok(windows::Win32::Graphics::Imaging::WICColorContextExifColorSpace)
+                && context.GetExifColorSpace() == Ok(1)
+            {
+                exif = Some(context);
+            }
+        }
+        Ok(exif)
+    }
+}
+
+// WIC can change channel values even when converting the Windows standard
+// sRGB profile to EXIF sRGB. Match the whole profile, never its display name.
+fn already_srgb(profile: &IWICColorContext) -> bool {
+    use sha2::{Digest, Sha256};
+    unsafe {
+        if profile.GetType() == Ok(windows::Win32::Graphics::Imaging::WICColorContextExifColorSpace) {
+            return profile.GetExifColorSpace() == Ok(1);
+        }
+        let mut bytes = [0; 3144];
+        let mut len = 0;
+        profile.GetProfileBytes(&mut bytes, &mut len).is_ok() && len as usize == bytes.len()
+            && format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e"
+    }
+}
+
+fn document_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, path: &Path) -> Option<IWICColorContext> {
+    let embedded = embedded_profile(factory, frame).ok().flatten();
+    if embedded.as_ref().is_some_and(|c| unsafe { c.GetType() == Ok(WICColorContextProfile) }) {
+        return embedded;
+    }
+    (|| unsafe {
+        if !path.extension()?.eq_ignore_ascii_case("webp") {
+            return None;
+        }
+        let profile = factory.CreateColorContext().ok()?;
+        profile.InitializeFromMemory(&webp_profile(path)?).ok()?;
+        Some(profile)
+    })().or(embedded)
+}
+
+// The camera and Photoshop readers have already unpacked their pixels. Keep the source
+// precision until WIC has applied the document profile, then return straight RGBA.
+pub(crate) fn profile_to_srgb(bytes: &[u8], width: u32, height: u32, rgb: &[u8], bits: u16) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat48bppRGB};
+    let format = match bits {
+        8 => GUID_WICPixelFormat24bppRGB,
+        16 => GUID_WICPixelFormat48bppRGB,
+        _ => return None,
+    };
+    let stride = width.checked_mul(3 * u32::from(bits / 8))?;
+    if !(128..=4 << 20).contains(&bytes.len()) || &bytes[16..20] != b"RGB "
+        || rgb.is_empty() || stride.checked_mul(height)? as usize != rgb.len()
+    {
+        return None;
+    }
+    ensure_com();
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let profile = factory.CreateColorContext().ok()?;
+        profile.InitializeFromMemory(bytes).ok()?;
+        let bitmap = factory.CreateBitmapFromMemory(width, height, &format, stride, rgb).ok()?;
+        let src = bitmap.cast().ok()?;
+        let wide = || -> Option<Bgra> {
+            use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat64bppRGBA;
+            let converted = srgb_source(&factory, &profile, &src, &GUID_WICPixelFormat64bppRGBA)?;
+            let conv = factory.CreateFormatConverter().ok()?;
+            conv.Initialize(&converted, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            copy_bgra(&conv.cast().ok()?, width, height)
+        };
+        let mut data = (if bits == 16 { wide() } else { None })
+            .or_else(|| transform_to_srgb(&factory, &profile, &src, width, height))?.data;
+        for pixel in data.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        Some(data)
+    }
+}
+
+fn transform_to_srgb(factory: &IWICImagingFactory, profile: &IWICColorContext,
+    src: &IWICBitmapSource, width: u32, height: u32) -> Option<Bgra> {
+    let source = srgb_source(factory, profile, src, &GUID_WICPixelFormat32bppBGRA)?;
+    copy_bgra(&source, width, height)
+}
+
+fn srgb_source(factory: &IWICImagingFactory, profile: &IWICColorContext, src: &IWICBitmapSource, output: &windows::core::GUID) -> Option<IWICBitmapSource> {
+    unsafe {
+        let srgb = factory.CreateColorContext().ok()?;
+        srgb.InitializeFromExifColorSpace(1).ok()?;
+        // WIC's scaler can return premultiplied float pixels for a 16-bit PNG. The
+        // colour transform needs straight channels and does not accept that float layout.
+        use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat128bppPRGBAFloat, GUID_WICPixelFormat48bppRGB, GUID_WICPixelFormat64bppRGBA};
+        let straight;
+        // WIC also supports 48bpp BGR but not 48bpp RGB as a transform input.
+        let format = src.GetPixelFormat().ok()?;
+        let src = if format == GUID_WICPixelFormat128bppPRGBAFloat || format == GUID_WICPixelFormat48bppRGB {
+            let converter = factory.CreateFormatConverter().ok()?;
+            converter.Initialize(src, &GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            straight = converter.cast::<IWICBitmapSource>().ok()?;
+            &straight
+        } else {
+            src
+        };
+        let transform = factory.CreateColorTransformer().ok()?;
+        transform.Initialize(src, profile, &srgb, output).ok()?;
+        transform.cast().ok()
+    }
+}
+
+// Filtering encoded RGB darkens small highlights. Let the codec do the coarse
+// reduction, then form a 2K preview in premultiplied linear scRGB. WIC pulls
+// scanlines through this chain, without a full-size float bitmap.
+fn photo_preview(factory: &IWICImagingFactory, profile: &IWICColorContext, source: &IWICBitmapSource,
+    (w, h): (u32, u32), (tw, th): (u32, u32), orientation: u16) -> Option<Bgra> {
+    use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat128bppPRGBAFloat;
+    unsafe {
+        let scale = |src: &IWICBitmapSource, (x, y): (u32, u32)| -> Option<IWICBitmapSource> {
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler.Initialize(src, x, y, WICBitmapInterpolationModeFant).ok()?;
+            scaler.cast().ok()
+        };
+        let convert = |src: &IWICBitmapSource, format: &windows::core::GUID| -> Option<IWICBitmapSource> {
+            let conv = factory.CreateFormatConverter().ok()?;
+            conv.Initialize(src, format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            conv.cast().ok()
+        };
+        let mut src = source.clone();
+        if w.max(h) > 4096 {
+            src = scale(&src, fitted(w, h, 4096))?;
+        }
+        src = srgb_source(factory, profile, &src, &GUID_WICPixelFormat32bppBGRA)?;
+        src = convert(&src, &GUID_WICPixelFormat128bppPRGBAFloat)?;
+        src = scale(&src, fitted(w, h, 2048))?;
+        src = convert(&src, &GUID_WICPixelFormat32bppBGRA)?;
+        if tw.max(th) < 2048 {
+            // Fant averages the last fractional pixel footprints unevenly on
+            // fine textures. Use the high quality cubic filter for the pane fit.
+            let fit = factory.CreateBitmapScaler().ok()?;
+            fit.Initialize(&src, tw, th, windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeHighQualityCubic).ok()?;
+            src = fit.cast().ok()?;
+        }
+        if orientation != 1 {
+            let rotator = factory.CreateBitmapFlipRotator().ok()?;
+            rotator.Initialize(&src, upright(orientation)).ok()?;
+            src = rotator.cast().ok()?;
+        }
+        let out = convert(&src, &GUID_WICPixelFormat32bppBGRA)?;
+        let (width, height) = if orientation >= 5 { (th, tw) } else { (tw, th) };
+        copy_bgra(&out, width, height)
+    }
+}
+
+fn copy_bgra(src: &IWICBitmapSource, width: u32, height: u32) -> Option<Bgra> {
+    unsafe {
+        let stride = width.checked_mul(4)?;
+        let mut data = vec![0; stride.checked_mul(height)? as usize];
+        src.CopyPixels(std::ptr::null(), stride, &mut data).ok()?;
+        Some(Bgra { width, height, data })
+    }
+}
+
 /// The picture at `size` pixels on its long side (turned upright by its EXIF orientation), straight-alpha BGRA.
 /// Blocking, COM: for a worker thread, never the UI thread.
 pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
@@ -88,15 +289,47 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         let (sw, sh) = fitted(dw, dh, size);
         let (tw, th) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
         let mut src: IWICBitmapSource = frame.cast()?;
+        let profile = document_profile(&factory, &frame, path);
+        let srgb = profile.as_ref().is_some_and(already_srgb);
+        let profile = profile.filter(|_| !srgb);
+        if fw.max(fh) > 2048 && size <= 2048
+            && let Some(profile) = &profile
+            && let Some(picture) = photo_preview(&factory, profile, &src, (fw, fh), (tw, th), orientation)
+        {
+            return Ok(picture);
+        }
         if (tw, th) != (fw, fh) {
-            let scaler = factory.CreateBitmapScaler()?;
-            scaler.Initialize(&src, tw, th, WICBitmapInterpolationModeFant)?;
-            src = scaler.cast()?;
+            // A JPEG decoder can subsample before WIC filters the image. For ordinary
+            // sRGB photos, request full resolution scanlines before the final fit.
+            let fine = || -> Option<IWICBitmapSource> {
+                use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat24bppRGB};
+                let format = src.GetPixelFormat().ok()?;
+                if !srgb || (format != GUID_WICPixelFormat24bppBGR && format != GUID_WICPixelFormat24bppRGB)
+                    || fw.max(fh) > 16384 || u64::from(fw) * u64::from(fh) > 52_000_000 {
+                    return None;
+                }
+                let rgb = factory.CreateFormatConverter().ok()?;
+                rgb.Initialize(&src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+                let fit = factory.CreateBitmapScaler().ok()?;
+                fit.Initialize(&rgb, tw, th, windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeHighQualityCubic).ok()?;
+                fit.cast().ok()
+            };
+            src = if let Some(fitted) = fine() {
+                fitted
+            } else {
+                let scaler = factory.CreateBitmapScaler()?;
+                scaler.Initialize(&src, tw, th, WICBitmapInterpolationModeFant)?;
+                scaler.cast()?
+            };
         }
         if orientation != 1 {
             let rotator = factory.CreateBitmapFlipRotator()?;
             rotator.Initialize(&src, upright(orientation))?;
             src = rotator.cast()?;
+        }
+        // A bad or unsupported profile can fail as late as CopyPixels. Keep the ordinary preview.
+        if let Some(picture) = profile.and_then(|p| transform_to_srgb(&factory, &p, &src, sw, sh)) {
+            return Ok(picture);
         }
         let conv = factory.CreateFormatConverter()?;
         conv.Initialize(&src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
@@ -209,6 +442,66 @@ mod tests {
         assert!(handles(Path::new("a.JPG")) && handles(Path::new("a.png")));
         assert!(!handles(Path::new("a.mp4")) && !handles(Path::new("a.pdf")) && !handles(Path::new("a.heic")) && !handles(Path::new("noext")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_linear_photo_keeps_highlight_energy() {
+        use image::ImageEncoder;
+        let png = png::Decoder::new(std::io::Cursor::new(include_bytes!("../tests/data/linear16.png"))).read_info().unwrap();
+        let path = std::env::temp_dir().join(format!("rf-stripes-{}.png", std::process::id()));
+        {
+            let mut enc = image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
+            enc.set_icc_profile(png.info().icc_profile.as_ref().unwrap().to_vec()).unwrap();
+            let data = [0, 0, 0, 255, 255, 255].repeat(2048 * 4);
+            enc.write_image(&data, 4096, 4, image::ExtendedColorType::Rgb8).unwrap();
+        }
+        let b = decode(&path, 1024).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!((b.width, b.height), (1024, 1));
+        assert!(at(&b, 512, 0).0.abs_diff(188) <= 2);
+    }
+
+    #[test]
+    fn exif_srgb_is_an_identity_but_uncalibrated_is_not() {
+        ensure_com();
+        unsafe {
+            let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            for space in [1, 65535] {
+                let context = factory.CreateColorContext().unwrap();
+                context.InitializeFromExifColorSpace(space).unwrap();
+                assert_eq!(already_srgb(&context), space == 1);
+            }
+        }
+    }
+
+    #[test]
+    fn linear_rgb_is_converted_to_srgb_without_changing_alpha() {
+        // Synthetic 16-bit RGBA, linear sRGB primaries, half red, quarter green, eighth blue, half alpha.
+        let path = std::env::temp_dir().join(format!("rf-linear-{}.png", std::process::id()));
+        std::fs::write(&path, include_bytes!("../tests/data/linear16.png")).unwrap();
+        for size in [8, 4] {
+            let b = decode(&path, size).unwrap();
+            assert_eq!((b.width, b.height), (size, size));
+            let (r, g, b_channel) = at(&b, 0, 0);
+            assert!(r.abs_diff(188) <= 2 && g.abs_diff(137) <= 2 && b_channel.abs_diff(99) <= 2, "{r} {g} {b_channel}");
+            assert!(b.data[3].abs_diff(128) <= 1);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn webp_profile_is_bounded_and_must_be_complete() {
+        let path = std::env::temp_dir().join(format!("rf-icc-{}.webp", std::process::id()));
+        let mut bytes = b"RIFF\x9e\0\0\0WEBPVP8X\x0a\0\0\0\x20\0\0\0\0\0\0\0\0\0ICCP\x80\0\0\0".to_vec();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(webp_profile(&path).is_none());
+        bytes.extend([7; 128]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(webp_profile(&path).unwrap(), [7; 128]);
+        bytes[34..38].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(webp_profile(&path).is_none());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

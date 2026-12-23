@@ -719,9 +719,26 @@ fn install(info: AddonInfo, cx: &mut App) {
 /// stayed and the button only showed an error under the card. The add-on is asked to end (HyperDownload's own shutdown call, which
 /// saves its list), and whatever still runs from its folder a moment later is ended.
 fn remove(id: String, cx: &mut App) {
+    // the add-on's own undoing, when its list entry names one (an argument, never a command line)
+    let undo = state(cx)
+        .manifest
+        .as_ref()
+        .and_then(|m| m.as_ref().ok())
+        .and_then(|m| m.addons.iter().find(|a| a.id == id))
+        .and_then(|a| a.uninstall.clone())
+        .filter(|a| a.starts_with("--") && !a.contains(char::is_whitespace));
     let task = cx.background_spawn({
         let id = id.clone();
         async move {
+            // (it may end the running copy itself, and saves what it has; it is not waited on for more than 5 s)
+            if let (Some(arg), Some(exe)) = (&undo, addons::program(&id))
+                && let Ok(mut child) = std::process::Command::new(&exe).arg(arg).spawn()
+            {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
             if id == crate::hyperdownload::ID {
                 crate::hyperdownload::unregister_host();
                 if let Some(rpc) = crate::hyperdownload::running() {

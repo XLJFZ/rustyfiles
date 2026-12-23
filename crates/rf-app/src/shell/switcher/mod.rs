@@ -146,6 +146,11 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     };
     let created_at = started.elapsed();
     let Ok(hwnd) = handle.update(cx, |v, _, _| v.hwnd()) else { return false };
+    if hooked {
+        // a hooked switcher stands over a full-screen program: a click on a card must still choose, never activate
+        // the switcher and take the foreground at the press (choosing activates the target itself)
+        rf_win::window::answer_no_activate(hwnd);
+    }
     cx.set_global(Active { handle, on_closed: req.on_closed });
     let counts = listing.counts;
     let took = listing.took;

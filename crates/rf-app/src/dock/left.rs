@@ -596,6 +596,8 @@ impl Render for LeftIsland {
         // only the island whose Start panel is open shows what is typed in it (the others keep their word)
         let typed = (super::host::active(cx) == self.mon).then(|| super::panel::typed_text(cx)).flatten();
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
+        // (while this row stands on the Start panel's grown glass it takes the panel's tone, not its own; issue 4160)
+        let pal = if super::grow_host::island_fade(self.mon, Kind::Left, cx).is_some() { super::panel::palette(cx) } else { pal };
         let pressed = pal.pressed_fill().hsla();
         // (a button held down on the search field: a plate stronger than the hover's, so that the press can be seen)
         let plate = pal.press_plate().hsla();

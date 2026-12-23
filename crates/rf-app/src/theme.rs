@@ -475,6 +475,32 @@ pub fn main_window_material(wanted: WindowBackgroundAppearance) -> WindowBackgro
     }
 }
 
+/// Style an interactive popup. On Windows 10 the system cannot hide its border or round its corners (issue 4333).
+pub fn style_popup(window: &Window, cx: &mut App, dark: bool, small_corners: bool) -> isize {
+    let hwnd = crate::look::window::hwnd_of(window);
+    rf_win::window::set_dark_mode(hwnd, dark);
+    // GPUI 0.3.0 switches off the system border of every popup (`DWMWA_COLOR_NONE`). On Windows 11 that took the top line and the
+    // visible rounding off menus and flyouts, which had the system's border before. A popup that wants none sets it again after this
+    // call (issue 4925).
+    #[cfg(windows)]
+    if hwnd != 0 && rf_win::osver::build() >= 22000 {
+        rf_win::window::set_border_color(hwnd, 0xFFFF_FFFF);
+    }
+    #[cfg(windows)]
+    if hwnd != 0 && matches!(rf_win::osver::build(), 1..22000) {
+        let handle = window.window_handle();
+        // A frame change can call back into GPUI. Do it outside the update, and only while this popup is still open.
+        cx.spawn(async move |cx| {
+            if handle.update(cx, |_, w, _| crate::look::window::hwnd_of(w)).ok() == Some(hwnd) {
+                if let Err(e) = rf_win::window::fit_popup_frame(hwnd, if small_corners { 4 } else { 8 }) {
+                    log::warn!("popup frame: {e}");
+                }
+            }
+        }).detach();
+    }
+    hwnd
+}
+
 /// The material of a popup (a menu, a flyout, a drop-down list): real glass when it was opened from a window that shows glass,
 /// else Windows' Acrylic, else none (and then [`popup_fill`] is its surface).
 pub fn popup_material(liquid: bool) -> WindowBackgroundAppearance {

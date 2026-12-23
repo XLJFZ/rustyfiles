@@ -507,13 +507,15 @@ pub struct WinFacts {
     pub shell: bool,
     /// On the monitor the dock is on.
     pub on_dock_monitor: bool,
+    /// Layered and click-through, or drawn fully transparent: an overlay, nothing the user sees (`zoomwatch::see_through`).
+    pub see_through: bool,
 }
 
 /// Whether this window is a window the user can see that stands on the band on the dock's monitor, maximised or docked to the edge
 /// under the dock: the windows a taskbar button belongs to, by the same style rules as the task list (`tasklist::style_is_task`),
-/// visible, not minimised, not cloaked, not ours, not the shell's.
+/// visible, not minimised, not cloaked, not see-through, not ours, not the shell's.
 pub fn counts_as_maximized(f: &WinFacts) -> bool {
-    (f.zoomed || f.docked) && f.visible && !f.minimized && !f.cloaked && !f.own && !f.shell && f.on_dock_monitor && crate::tasklist::style_is_task(f.has_owner, f.ex_style)
+    (f.zoomed || f.docked) && f.visible && !f.minimized && !f.cloaked && !f.see_through && !f.own && !f.shell && f.on_dock_monitor && crate::tasklist::style_is_task(f.has_owner, f.ex_style)
 }
 
 /// Whether a window that is not maximised is DOCKED TO THE BAND'S EDGE UNDER THE DOCK: its rectangle ends at the work area's bottom
@@ -1128,6 +1130,8 @@ mod tests {
             WinFacts { visible: false, ..win() },
             WinFacts { minimized: true, ..win() },
             WinFacts { cloaked: true, ..win() },
+            // an overlay spread over the screen (a tester's dock stayed thin over an empty desktop, 1.3.3-beta.1)
+            WinFacts { see_through: true, ..win() },
             WinFacts { on_dock_monitor: false, ..win() },
             WinFacts { own: true, ..win() },
             WinFacts { shell: true, ..win() },

@@ -728,7 +728,13 @@ impl Win {
             return false;
         }
         let relook = before.shape != opts.shape && (self.covered || shape_is_empty(before.shape));
-        let cheap = before.only_the_shape_differs(&opts) || before.only_the_shape_and_radius_differ(&opts);
+        let shape_grew_to_full = self.geo.is_some_and(|g| {
+            let full = (g.w as f32) * (g.h as f32);
+            full > 0.0
+                && before.shape.is_some_and(|s| s[2].max(0.0) * s[3].max(0.0) < 0.95 * full)
+                && opts.shape.is_some_and(|s| s[2].max(0.0) * s[3].max(0.0) >= 0.95 * full)
+        });
+        let cheap = !shape_grew_to_full && (before.only_the_shape_differs(&opts) || before.only_the_shape_and_radius_differ(&opts));
         self.dark = opts.dark;
         self.radius_px = opts.radius_px;
         self.cut_corners = opts.cut_corners;
@@ -1176,10 +1182,15 @@ impl Engine {
                 watch::start();
                 self.cover_due = true;
                 self.excl.attach(hwnd);
+                let is_new = !self.wins.contains_key(&hwnd);
                 if self.mode == CaptureMode::Affinity && self.reveal_until.is_none() {
-                    // The caller set the flag already; set again here because a Detach of an earlier attach of the same window may have
-                    // been handled since (it lifts the flag) and this command comes after it in the queue.
-                    let _ = super::set_affinity(hwnd, true);
+                    // The caller set the flag already; re-apply here in case a Detach or hide/show transition left stale affinity.
+                    let _ = super::reapply_affinity(hwnd);
+                    if is_new {
+                        unsafe {
+                            let _ = DwmFlush();
+                        }
+                    }
                 }
                 let w = self.wins.entry(hwnd).or_insert_with(|| Win::new(hwnd, opts));
                 w.set_options(opts);
@@ -1235,8 +1246,11 @@ impl Engine {
                 self.excl.detach(hwnd);
                 if let Some(w) = self.wins.remove(&hwnd) {
                     self.teardown(w);
-                    // only now may the window be captured again: its target is off it
-                    super::clear_affinity(hwnd);
+                    // Only lift capture exclusion if the window was not already re-attached on the UI thread (e.g. a
+                    // Start menu closed and quickly reopened before this queued Detach ran).
+                    if !super::is_active(hwnd) {
+                        super::clear_affinity(hwnd);
+                    }
                 }
             }
             Cmd::ExtrasChanged => self.excl.set_extras(super::extras_snapshot()),

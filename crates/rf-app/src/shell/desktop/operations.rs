@@ -778,7 +778,7 @@ impl DesktopView {
         std::thread::spawn(move || {
             b.items.rescan();
             b.items.refresh_virtuals();
-            let _ = tx.unbounded_send(Msg::Wallpaper(Box::new(source::read_wallpaper(&b.infos))));
+            let _ = tx.unbounded_send(Msg::Wallpaper { wp: Box::new(source::read_wallpaper(&b.infos)), force: true });
             let _ = tx.unbounded_send(Msg::Changed(Vec::new()));
         });
         cx.notify();

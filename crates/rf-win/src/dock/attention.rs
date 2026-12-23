@@ -28,6 +28,8 @@ use crate::shellhost::appcmd::{Shell, shell_now};
 const HSHELL_WINDOWDESTROYED: usize = 2;
 const HSHELL_WINDOWACTIVATED: usize = 4;
 const HSHELL_GETMINRECT: usize = 5;
+/// A window's title or icon changed.
+const HSHELL_REDRAW: usize = 6;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 
@@ -55,9 +57,14 @@ pub fn wants(hwnd: isize) -> bool {
 /// Does any still-live background window currently want attention?
 /// Prunes destroyed windows and the current foreground window so a missed shell-hook message
 /// cannot keep an auto-hidden dock pinned up.
+///
+/// Only a window the user can see raises the dock: one that flashed and was then hidden (a chat app closed to its tray icon
+/// after a message) or cloaked (moved to another virtual desktop, a suspended app) keeps its dot but does not hold the dock up,
+/// as Windows' taskbar shows no button for it (issues 4809 and 4796: the auto-hidden dock stayed up with the pointer away).
 pub fn any_wanting() -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, IsWindowVisible};
     let mut guard = WANTING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(set) = guard.as_mut() else { return false };
     if set.is_empty() {
@@ -65,7 +72,19 @@ pub fn any_wanting() -> bool {
     }
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     set.retain(|&h| h != front && unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
-    !set.is_empty()
+    set.iter().any(|&h| {
+        let hwnd = HWND(h as *mut _);
+        let mut cloaked: u32 = 0;
+        // SAFETY: plain reads of a window that may be gone already (then they fail and the window does not count)
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let is_cloaked = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4) }.is_ok() && cloaked != 0;
+        raises_dock(visible, is_cloaked)
+    })
+}
+
+/// Whether a window that wants attention holds an auto-hidden dock up: only while the user could see it ([`any_wanting`]).
+fn raises_dock(visible: bool, cloaked: bool) -> bool {
+    visible && !cloaked
 }
 
 /// While Explorer's taskbar is hidden: answer `HSHELL_GETMINRECT` with TRUE so that Windows drops the minimize flight
@@ -139,6 +158,13 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
         }
         return LRESULT(1);
     }
+    if wp.0 == HSHELL_REDRAW {
+        super::iconwatch::redrawn(lp.0);
+        return LRESULT(0);
+    }
+    if wp.0 == HSHELL_WINDOWDESTROYED {
+        super::iconwatch::destroyed(lp.0);
+    }
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     let changed = {
         let mut guard = WANTING.lock().unwrap_or_else(|e| e.into_inner());
@@ -158,6 +184,15 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issues 4809 and 4796: a window that flashed and then went to its tray icon, or to another desktop, kept an auto-hidden dock
+    /// up for good. Only a window the user can see holds it up.
+    #[test]
+    fn only_a_window_the_user_can_see_holds_the_dock_up() {
+        assert!(raises_dock(true, false));
+        assert!(!raises_dock(false, false), "hidden to its tray icon");
+        assert!(!raises_dock(true, true), "cloaked: another virtual desktop, a suspended app");
+    }
 
     #[test]
     fn a_window_wants_attention_from_its_flash_until_it_comes_to_the_front_or_goes() {

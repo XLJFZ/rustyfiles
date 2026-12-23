@@ -349,6 +349,11 @@ impl FolderView {
                     }
                 };
                 let _ = _open_with;
+                // (inalterm as the terminal: Windows Terminal's packaged "Open in Terminal" goes; our row, named inalterm, stays)
+                let mut packaged = packaged;
+                if rf_win::shell::is_inalterm_selected() {
+                    packaged.retain(|p| !rf_win::pkgverbs::is_windows_terminal_family(&p.family));
+                }
                 let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
                 let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
                 if let Some(m) = menu_weak.upgrade() {
@@ -905,7 +910,7 @@ impl FolderView {
             v.push(Item::Separator);
             let d = target_dir.clone();
             v.push(with_admin_terminal(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), {
+                Item::action(terminal_labels().0, icon(L::SquareTerminal), {
                     let d = d.clone();
                     move |_, _| open_terminal(d.clone())
                 })
@@ -1017,10 +1022,15 @@ impl FolderView {
             v.push(Item::action(t!("Bağlantıdan indir…"), icon(L::Download), act(me, |v, w, cx| v.download_from_link(w, cx))));
         }
         let d = dir.to_path_buf();
-        v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
-        v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
-        let folder = dir.to_path_buf();
-        v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
+        // (the switches that take these out of an item's menu take them out of the empty space's too)
+        if mp.pin {
+            v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
+        }
+        if mp.copy_path {
+            v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
+            let folder = dir.to_path_buf();
+            v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
+        }
         if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
             let d = dir.to_path_buf();
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
@@ -1036,7 +1046,7 @@ impl FolderView {
         if mp.terminal && can_open_terminal(dir) {
             let d = dir.to_path_buf();
             v.push(with_admin_terminal(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), {
+                Item::action(terminal_labels().0, icon(L::SquareTerminal), {
                     let d = d.clone();
                     move |_, _| open_terminal(d.clone())
                 })
@@ -1103,7 +1113,17 @@ fn with_admin_terminal(row: Item, dir: &std::path::Path) -> Item {
         return row;
     }
     let d = dir.to_path_buf();
-    row.side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(d.clone()))
+    row.side(L::ShieldCheck, terminal_labels().1, true, move |_, _| open_terminal_admin(d.clone()))
+}
+
+/// The terminal rows' names: "Open in inalterm" while inalterm is rustyfiles' terminal (it replaces Windows Terminal's own row in
+/// the menus, user 2026-12-23), else "Open in terminal". (open, as administrator)
+pub(crate) fn terminal_labels() -> (&'static str, &'static str) {
+    #[cfg(windows)]
+    if rf_win::shell::is_inalterm_selected() {
+        return (t!("inalterm'de aç"), t!("inalterm'de yönetici olarak aç"));
+    }
+    (t!("Terminalde aç"), t!("Terminalde yönetici olarak aç"))
 }
 
 /// "Geri al: Silme", or plain "Geri al" when there is nothing to undo.
@@ -2262,6 +2282,8 @@ struct Packaged {
     icon: Option<rf_win::thumbs::Bgra>,
     enabled: bool,
     sub: Vec<Packaged>,
+    /// The package family it came from.
+    family: String,
 }
 
 /// The packaged commands with their icons (on the shell STA).
@@ -2278,6 +2300,7 @@ fn packaged_commands(shown: Vec<rf_win::pkgverbs::Shown>) -> Vec<Packaged> {
                 icon: s.icon.as_ref().and_then(|spec| rf_win::pkgverbs::load_icon(spec, 32)),
                 enabled: s.enabled,
                 sub: packaged_commands(s.sub),
+                family: s.family,
             }
         })
         .collect()
@@ -2635,7 +2658,7 @@ mod program_commands_tests {
 
     #[test]
     fn the_menu_lists_the_programs_commands_settings_asks_for() {
-        let new = || vec![Packaged { id: 0, title: "Bandizip".into(), mnemonic: None, icon: None, enabled: true, sub: Vec::new() }];
+        let new = || vec![Packaged { id: 0, title: "Bandizip".into(), mnemonic: None, icon: None, enabled: true, sub: Vec::new(), family: String::new() }];
         let classic = || Pending::Ready(Rc::new(vec![Item::action("&Hashes", MenuIcon::None, |_, _| {}), Item::action("Extract here...", MenuIcon::None, |_, _| {})]));
         let mut prefs = MenuPrefs::default();
         assert_eq!(titles(&with_packaged(new(), classic(), &prefs, &[])), ["Bandizip", "-", "&Hashes", "Extract here..."]);

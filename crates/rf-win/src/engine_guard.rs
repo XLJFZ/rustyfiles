@@ -31,9 +31,14 @@
 //! the suite always ends. [`with_no_shell`] makes the calling thread believe there is no shell window, so that the no-shell paths run for
 //! real (on files the test creates in a temp folder) while Explorer is running.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW, IsWindowVisible, PostMessageW, WM_CLOSE};
+use windows::core::BOOL;
 
 /// The kinds of operation the shell engine does for the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,11 +204,13 @@ pub struct Life {
     /// When the job last made progress of its own, in ms after `born`.
     beat_ms: AtomicU64,
     born: Instant,
+    /// The thread the engine works on and the operation's cancel flag, while it works (see [`Life::close_questions`]).
+    working: Mutex<Option<(u32, Arc<AtomicBool>)>>,
 }
 
 impl Life {
     pub fn new() -> Arc<Life> {
-        Arc::new(Life { started: AtomicBool::new(false), beat_ms: AtomicU64::new(0), born: Instant::now() })
+        Arc::new(Life { started: AtomicBool::new(false), beat_ms: AtomicU64::new(0), born: Instant::now(), working: Mutex::new(None) })
     }
 
     /// The engine did something.
@@ -227,6 +234,34 @@ impl Life {
     fn quiet_for(&self) -> Duration {
         self.born.elapsed().saturating_sub(Duration::from_millis(self.beat_ms.load(Ordering::Acquire)))
     }
+
+    /// Runs the engine's work on this thread. Meanwhile `cancel` also takes away what Windows asks (see [`Life::close_questions`]).
+    pub fn while_working<R>(&self, cancel: &Arc<AtomicBool>, work: impl FnOnce() -> R) -> R {
+        *self.working.lock().unwrap() = Some((unsafe { GetCurrentThreadId() }, cancel.clone()));
+        let r = work();
+        *self.working.lock().unwrap() = None;
+        r
+    }
+
+    /// Closes the questions Windows shows for an operation that was cancelled. WHY (issue 3489): "delete permanently?" for a file too
+    /// large for the Recycle Bin holds the engine until it is answered, and the engine calls its sink, where the cancel is read, only
+    /// after that. So the × in the Status Center did nothing, and the row stayed until the program was restarted. Closing the window
+    /// is its "No": the item stays where it is. Only dialogs of the engine's own thread are closed, never answered with a "yes".
+    fn close_questions(&self) {
+        // (held while the windows are looked for: the work cannot end and its thread show another window in between)
+        let working = self.working.lock().unwrap();
+        let Some((thread, _)) = working.as_ref().filter(|(_, cancel)| cancel.load(Ordering::Relaxed)) else { return };
+        unsafe extern "system" fn close(h: HWND, _: LPARAM) -> BOOL {
+            let mut class = [0u16; 16];
+            let n = unsafe { GetClassNameW(h, &mut class) }.max(0) as usize;
+            // (the class of every dialog box)
+            if unsafe { IsWindowVisible(h) }.as_bool() && String::from_utf16_lossy(&class[..n]) == "#32770" {
+                let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            true.into()
+        }
+        let _ = unsafe { EnumThreadWindows(*thread, Some(close), LPARAM(0)) };
+    }
 }
 
 /// Runs `job` on a thread of its own and waits for its result, but gives up with [`EngineStalled`] when `life` has not been signalled
@@ -246,6 +281,8 @@ pub fn supervise_with<T: Send + 'static>(op: Op, life: Arc<Life>, limit: Duratio
         match rx.recv_timeout(poll) {
             Ok(r) => return r,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // (at every look: the question may come up after the cancel)
+                life.close_questions();
                 if !life.alive() && began.elapsed() >= limit && life.quiet_for() >= limit {
                     let waited = began.elapsed();
                     log::warn!("shell engine: {} did not start in {} s; the caller is told, the engine's thread is left", op.what(), waited.as_secs());
@@ -342,6 +379,54 @@ mod tests {
             Ok(7)
         });
         assert_eq!(r.expect("no stall while the items keep coming"), 7);
+    }
+
+    /// Issue 3489: a dialog on the engine's thread, as the "delete permanently?" of Windows, holds the job until it is closed.
+    /// `cancelled`: whether the cancel comes. Gives back whether the dialog was closed before it went by itself after `patience`.
+    fn a_question_during(cancelled: bool, patience: Duration) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        let (life, cancel) = (Life::new(), Arc::new(AtomicBool::new(false)));
+        let (of_job, flag) = (life.clone(), cancel.clone());
+        supervise_with(Op::RecycleDelete, life, Duration::from_secs(5), Duration::from_millis(5), move || {
+            of_job.signal();
+            Ok(of_job.while_working(&flag.clone(), || unsafe {
+                // (off the screen, and it takes no focus)
+                let h = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    windows::core::w!("#32770"),
+                    windows::core::w!("rf test question"),
+                    WS_POPUP | WS_VISIBLE,
+                    -30000, -30000, 10, 10, None, None, None, None,
+                )
+                .unwrap();
+                flag.store(cancelled, Ordering::Relaxed);
+                let shown = Instant::now();
+                let mut closed = false;
+                while !closed && shown.elapsed() < patience {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, Some(h), 0, 0, PM_REMOVE).as_bool() {
+                        closed |= m.message == WM_CLOSE;
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let _ = DestroyWindow(h);
+                closed
+            }))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_cancel_closes_the_question_windows_asks() {
+        assert!(a_question_during(true, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_question_is_left_alone_without_a_cancel() {
+        assert!(!a_question_during(false, Duration::from_millis(200)));
     }
 
     #[test]

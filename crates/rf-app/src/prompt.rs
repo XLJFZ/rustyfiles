@@ -363,8 +363,7 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let made: Rc<std::cell::RefCell<Option<Entity<DialogView>>>> = Rc::default();
     let got = made.clone();
     let opened = cx.open_window_sync(opts, move |w, cx| {
-        let hwnd = crate::look::window::hwnd_of(w);
-        rf_win::window::set_dark_mode(hwnd, dark);
+        let hwnd = crate::theme::style_popup(w, cx, dark, false);
         rf_win::window::set_owner(hwnd, owner_hwnd);
         crate::glass::keep_out_of_capture(hwnd);
         let view = make_view(parts, Some(owner), w, cx);

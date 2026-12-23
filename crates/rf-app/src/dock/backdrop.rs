@@ -76,9 +76,9 @@ pub struct IslandGlass {
     backdrop_dark: Option<bool>,
 }
 
-/// Settings › Dock: the glass's tone follows what is behind it (`Settings::dock_adaptive_tone`, on by default). Set by the host when
+/// Settings › Dock: the glass's tone follows what is behind it (`Settings::dock_adaptive_tone`, off by default). Set by the host when
 /// the dock starts and whenever its settings change.
-static ADAPTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ADAPTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_adaptive(on: bool) {
     ADAPTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -368,6 +368,7 @@ impl IslandGlass {
             Act::Nothing => {}
             Act::GiveUp(why) => {
                 log::warn!("dock glass: giving up on this island for now, it paints its own fill: {why}");
+                crate::glass::note_failure(&why);
                 self.release();
             }
             Act::Retry => {

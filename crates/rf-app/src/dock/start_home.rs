@@ -10,6 +10,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::scroll::Scrollbar;
+use rf_core::format::Relative;
 use rf_win::dock::clock;
 use rf_win::dock::startrecent::{self, Pick, Source, When};
 use rf_win::toasts::{self, Ago};
@@ -44,15 +45,16 @@ pub(super) fn avatar_px(scale: f32) -> u32 {
     (AVATAR * scale.max(1.0)).ceil() as u32
 }
 
-/// The second line of a recommended entry: how long ago a document was opened ("5 dk önce", "dün", the date), "Son eklenen" for an
-/// app. `date` is the date already written in the user's own format.
+/// The second line of a recommended entry: how long ago a document was opened ("5 dakika önce", "dün", the date), "Son eklenen" for
+/// an app. `date` is the date already written in the user's own format. The counted ones are the file list's own texts
+/// ([`rf_core::format::ago`]): the place of the number and of "ago" differs between languages ("vor 5 Min.", "منذ 5 دقائق").
 pub(super) fn rec_line(when: When, date: &str, w: Words) -> String {
     let tr = w.tr;
     match when {
         When::Added => tr("Son eklenen").to_string(),
         When::Ago(Ago::Now) => tr("Az önce").to_string(),
-        When::Ago(Ago::Minutes(n)) => format!("{n} {} {}", tr("dk"), tr("önce")),
-        When::Ago(Ago::Hours(n)) => format!("{n} {} {}", tr("sa"), tr("önce")),
+        When::Ago(Ago::Minutes(n)) => rf_core::format::ago(Relative::Minute, i64::from(n)),
+        When::Ago(Ago::Hours(n)) => rf_core::format::ago(Relative::Hour, i64::from(n)),
         When::Ago(Ago::Yesterday) => tr("dün").to_string(),
         When::Ago(Ago::Date) => date.to_string(),
     }
@@ -444,7 +446,7 @@ impl StartView {
             "start-all-apps",
             n,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                let pal = this.island.borrow().palette(super::super::backdrop::now_ms());
+                let pal = super::super::panel::palette(cx);
                 let theme = theme_of(pal);
                 let (hover, sel_fill) = (pal.hover_fill().hsla(), theme.selection);
                 let wanted: Vec<(usize, Row)> = range.filter_map(|r| this.rows.get(r).cloned().map(|row| (r, row))).collect();
@@ -582,10 +584,6 @@ mod tests {
     #[test]
     fn the_second_line_of_a_recommended_entry_is_said_in_both_languages() {
         let say = |w, lang: Words| rec_line(w, "12.11.2026", lang);
-        assert_eq!(say(When::Ago(Ago::Minutes(5)), TR), "5 dk önce");
-        assert_eq!(say(When::Ago(Ago::Minutes(5)), EN), "5 min ago");
-        assert_eq!(say(When::Ago(Ago::Hours(3)), TR), "3 sa önce");
-        assert_eq!(say(When::Ago(Ago::Hours(3)), EN), "3 h ago");
         assert_eq!(say(When::Ago(Ago::Now), TR), "Az önce");
         assert_eq!(say(When::Ago(Ago::Now), EN), "Just now");
         assert_eq!(say(When::Ago(Ago::Yesterday), TR), "dün");
@@ -596,9 +594,38 @@ mod tests {
         assert_eq!(say(When::Added, EN), "Recently added");
     }
 
+    /// The counted lines are the file list's own "… ago" texts, because the place of the number and of "ago" is the language's: the
+    /// translated words in the Turkish order said "5 Min. her" in German and "5 د منذ" in Arabic.
+    #[test]
+    fn a_counted_line_puts_the_number_where_the_language_does() {
+        let mut wrong = Vec::new();
+        for (code, ago, want) in [
+            ("tr", Ago::Minutes(5), "5 dakika önce"),
+            ("tr", Ago::Hours(3), "3 saat önce"),
+            ("en", Ago::Minutes(5), "5 min ago"),
+            ("en", Ago::Hours(3), "3 h ago"),
+            ("ar", Ago::Minutes(1), "منذ دقيقة"),
+            ("ar", Ago::Minutes(5), "منذ 5 دقائق"),
+            ("ar", Ago::Hours(2), "منذ ساعتين"),
+            ("ar", Ago::Hours(15), "منذ 15 ساعة"),
+            ("de-DE", Ago::Minutes(5), "vor 5 Min."),
+            ("fr-FR", Ago::Hours(3), "il y a 3 h"),
+            ("he-IL", Ago::Minutes(5), "לפני 5 דק׳"),
+            ("ja-JP", Ago::Minutes(5), "5 分前"),
+        ] {
+            crate::i18n::set(crate::i18n::Lang::from_code(code));
+            let got = rec_line(When::Ago(ago), "12.11.2026", Words::current());
+            if got != want {
+                wrong.push(format!("{code} {ago:?}: {got:?}, not {want:?}"));
+            }
+        }
+        crate::i18n::set(crate::i18n::Lang::Tr);
+        assert!(wrong.is_empty(), "the Start panel's counted lines:\n{}", wrong.join("\n"));
+    }
+
     #[test]
     fn the_panels_words_have_english_pairs() {
-        for key in ["Önerilenler", "Tümü", "Geri", "Sabitlenenler", "Tüm uygulamalar", "Son eklenen", "Az önce", "önce", "dk", "sa", "dün", "Başlat'ta önerilenler"] {
+        for key in ["Önerilenler", "Tümü", "Geri", "Sabitlenenler", "Tüm uygulamalar", "Son eklenen", "Az önce", "dk", "sa", "dün", "Başlat'ta önerilenler"] {
             assert!(crate::i18n_en::EN.iter().any(|(k, _)| *k == key), "no English pair for {key:?}");
         }
     }

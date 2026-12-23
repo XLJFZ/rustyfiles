@@ -44,7 +44,6 @@ use rf_win::dock::startapps;
 use rf_win::toasts::listener::{self, Watch};
 use rf_win::toasts::{self, Access, Group, Snapshot, Toast};
 
-use super::backdrop::IslandGlass;
 use super::cc_model::Words;
 use super::icons::{self, IconCache};
 use super::look::Env;
@@ -62,7 +61,6 @@ const ICON: f32 = 22.0;
 const AGE_EVERY: Duration = Duration::from_secs(20);
 
 pub struct NotifView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -110,9 +108,8 @@ enum Gone {
 }
 
 impl NotifView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         NotifView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
@@ -698,7 +695,7 @@ impl Render for NotifView {
         if !self.shown {
             return div().size_full().into_any_element();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let look = Look::of(pal);
         let words = Words::current();
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.

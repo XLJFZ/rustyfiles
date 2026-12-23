@@ -540,9 +540,9 @@ while there is a secondary dock or a second monitor in the list); the list of do
   work area of that monitor is written down before the first change and put back on every way out, by the code that already did it for
   every monitor whose taskbar we hid (nothing new in the restore, and the guard process restores from the same state file). The dock's
   islands stand on the monitor's bottom edge inside the band (`monitors::placement_area` puts the band back into the area, from the
-  bands the host told lately, only while the hide is in force). Without the hide, the monitor's own taskbar (if it has one) reserves its
-  strip and the dock stands above it inside the work area; NO band is reserved and NO desktop toolbar is registered on a second monitor,
-  so a maximised window there runs under the dock. Not done either: the band in a session with no Explorer (`shell::live`'s own work-area
+  bands the host told lately, whether or not the hide is in force). Without the hide, the monitor's own taskbar (if it has one) reserves
+  its strip and the dock keeps a band of its own registered with Explorer on that monitor (issue 2191), so a maximised window there stops
+  above the dock as on the primary one. Not done either: the band in a session with no Explorer (`shell::live`'s own work-area
   keeper), and the glass-grown panels' field on a secondary monitor whose search is a button (the panel's field is laid out for the
   field's width).
 * ONE MONITOR OF ANOTHER SCALE: the app menu, the previews and the dock's own islands use that monitor's scale and size; the PANELS'
@@ -575,7 +575,7 @@ the monitor, its scale or its work area changes (the islands move; a panel left 
 only put away: a destroyed panel window is never opened again) and when its button is clicked again. Opening and closing ease over
 120 ms (opacity and a 6 px rise; at once with animations off). The panel's glass is the popups' (`glass_watch::PopupGlass`: a plain
 fill until the engine has drawn, for good if it fails) but with the system's ordinary round corners (`DWMWCP_ROUND`, 8 px at 100 %,
-`PopupGlass::start_panel`; menus and dropdowns keep the small 4 px ones), dark or light with the tone its island has at the moment the panel opens (`IslandGlass::dark`, the island's target tone: the brightness behind its glass with the system's theme as the fallback); the panel's own views paint with the island's palette (`host::frame_palette`). The panel is brought
+`PopupGlass::start_panel`; menus and dropdowns keep the small 4 px ones), dark or light with Windows' theme at the moment the panel opens, not with the island's tone (issue 4160: a bright strip of wallpaper behind the island turned the panel white over a dark window); the panel's own views, and the island's row while it stands on the grown glass, paint with `panel::palette`. The panel is brought
 to the front without the last-resort tap of the Alt key that `bring_to_front` has (that tap goes into whatever window is in front and
 can light up its menu bar); if Windows refuses the foreground the panel closes itself by the 1.2 s foreground rule.
 

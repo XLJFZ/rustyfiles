@@ -66,6 +66,11 @@ pub struct AddonInfo {
     /// on disk for when there is no connection.
     #[serde(default)]
     pub screenshots: Vec<String>,
+    /// The argument its program is started with just before Remove (a community add-on: "--uninstall"), so it can undo what it put
+    /// outside its folder and end by itself. Notchi's sign-in entry pointed at the removed folder afterwards (Discord, 2026-12-21).
+    /// Without it nothing is started: an add-on that does not know the argument would only open.
+    #[serde(default)]
+    pub uninstall: Option<String>,
 }
 
 /// Who made an add-on or a theme, for the badge on its card.
@@ -1357,6 +1362,9 @@ mod tests {
         // a list from a later version with fields this one does not know is still read
         let later: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"X","version":"1","license":"MIT","source":"s","new":1}],"more":true}"#).unwrap();
         assert!(later.addons[0].file().is_none());
+        assert_eq!(a.uninstall, None);
+        let undo: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"X","version":"1","license":"MIT","source":"s","uninstall":"--uninstall"}]}"#).unwrap();
+        assert_eq!(undo.addons[0].uninstall.as_deref(), Some("--uninstall"));
     }
 
     #[test]
@@ -1373,7 +1381,7 @@ mod tests {
         let zip = tmp.join("demo.zip");
         rf_archive::compress(&[src.join("demo.exe")], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let sha: String = Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new() };
+        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
         info.files.insert(arch().into(), FileRef { url: zip.display().to_string(), sha256: "00".into(), size: 0 });
         let err = install(&info, &|_, _| {}, &|| false).unwrap_err();
         assert!(err.contains("SHA-256"), "{err}");

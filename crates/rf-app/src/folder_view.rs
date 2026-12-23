@@ -32,6 +32,8 @@ use crate::theme::{self, Palette};
 mod auto_cols;
 /// The text of the heatmap's age column.
 mod file_age;
+/// The folded groups of the folders left lately, for Back and Up.
+mod fold_memory;
 /// Columns for any Windows property (the "Diğer sütunlar…" columns).
 pub(crate) mod prop_cols;
 /// The Photos layout: justified rows of pictures under month headers.
@@ -91,6 +93,33 @@ impl RenameInput {
             Self::Single(s) => crate::rtl::handle_key_down(s, ev, cx),
             Self::Multi(s) => crate::rtl::handle_key_down(s, ev, cx),
         }
+    }
+    pub(crate) fn handle_rtl_action(&self, action: &dyn Action, window: &Window, cx: &mut App) {
+        match self {
+            Self::Single(s) => crate::rtl::handle_action(s, action, window, cx),
+            Self::Multi(s) => crate::rtl::handle_action(s, action, window, cx),
+        }
+    }
+
+    fn capture_rtl_actions(&self, div: Div) -> Div {
+        use gpui_kit::base::actions::{SelectLeft, SelectRight};
+        use gpui_kit::base::input::{MoveLeft, MoveRight};
+        div.capture_action({
+            let input = self.clone();
+            move |action: &MoveLeft, window, cx| input.handle_rtl_action(action, window, cx)
+        })
+        .capture_action({
+            let input = self.clone();
+            move |action: &MoveRight, window, cx| input.handle_rtl_action(action, window, cx)
+        })
+        .capture_action({
+            let input = self.clone();
+            move |action: &SelectLeft, window, cx| input.handle_rtl_action(action, window, cx)
+        })
+        .capture_action({
+            let input = self.clone();
+            move |action: &SelectRight, window, cx| input.handle_rtl_action(action, window, cx)
+        })
     }
 
     /// Renders this editor for single-line rename slots (Details, Columns, List, Cards, Photos).
@@ -862,9 +891,18 @@ fn marquee_selection(base: &HashSet<u32>, band: HashSet<u32>, toggle: bool) -> H
     if toggle { base.symmetric_difference(&band).copied().collect() } else { base.union(&band).copied().collect() }
 }
 
+/// The pitch the list itself lays its lines out at, from its measured contents height over `lines` lines. The list puts
+/// line i at i times its height in whole device pixels, so at 125 % a 210 px grid row stands 209.6 px from the next and
+/// the nominal height drifted by 0.4 px a row: a box over the last of 750 rows selected rows above it (issue 5105, as
+/// issue 807 for Details). A measured pitch far from the nominal height is a stale measure from another view and the
+/// nominal height stands.
+fn marquee_pitch(contents_h: Option<f32>, lines: usize, nominal: f32) -> f32 {
+    contents_h.map(|h| h / lines.max(1) as f32).filter(|h| *h > 1.0 && (*h - nominal).abs() <= 1.0).unwrap_or(nominal)
+}
+
 #[cfg(test)]
 mod marquee_ctrl_tests {
-    use super::marquee_selection;
+    use super::{marquee_pitch, marquee_selection};
     use std::collections::HashSet;
 
     #[test]
@@ -874,6 +912,16 @@ mod marquee_ctrl_tests {
         assert_eq!(marquee_selection(&base, band.clone(), true), [1, 2, 5].into());
         assert_eq!(marquee_selection(&base, band, false), [1, 2, 3, 4, 5].into(), "without Ctrl the box adds");
         assert_eq!(marquee_selection(&base, HashSet::new(), true), base, "a box over nothing changes nothing");
+    }
+
+    #[test]
+    fn the_grid_box_uses_the_list_pitch_at_125_percent() {
+        // 3000 tiles in 4 columns at 125 %: 750 rows of a nominal 210 px stand 262 device px apart, 209.6 px here
+        let pitch = marquee_pitch(Some(750.0 * 209.6), 750, 210.0);
+        assert!((pitch - 209.6).abs() < 0.01);
+        assert_eq!((749.0 * pitch / pitch) as usize, 749, "a box over the last row names the last row");
+        assert_eq!(marquee_pitch(None, 750, 210.0), 210.0, "no measure yet: the nominal height");
+        assert_eq!(marquee_pitch(Some(750.0 * 30.0), 750, 210.0), 210.0, "a stale measure from Details is refused");
     }
 }
 
@@ -1841,7 +1889,8 @@ pub struct FolderView {
     /// Where the right button went down on an item of the details or grid list: a move from there starts a drag with the right button
     /// (dropped on Explorer or the desktop, Windows asks Copy here / Move here), a release without one opens the menu (issue 557: the
     /// menu opened on the press, so a right-button drag never started). The columns layout still opens it on the press.
-    right_press: Option<Point<Pixels>>,
+    /// With the entry it was on.
+    right_press: Option<(Point<Pixels>, u32)>,
     /// The item of Home's recent list that a click selected: shown in the preview pane, given to the menu (issue 440).
     home_selected: Option<PathBuf>,
     /// Home's tiles that a click can select, group by group as drawn, for the arrow keys (issue 2072); set by `render_home`.
@@ -1911,6 +1960,10 @@ pub struct FolderView {
     /// puts that row exactly there again (`place_row`), whatever moved in between: sorted by size, the folder sizes measured again
     /// after the return reorder the rows, and the pixel place alone then showed other folders (a user on Discord, 2026-12-05).
     row_memory: Vec<(PathBuf, String, Pixels)>,
+    /// And the groups folded in them (issue 4828). `fold_back` carries what Back or Up returns to past `load`, whose layout step
+    /// opens every group.
+    fold_memory: fold_memory::FoldMemory,
+    fold_back: Option<(PathBuf, GroupBy, HashSet<String>)>,
     /// The row of `row_memory` the folder being returned to puts back in its place, once it is listed (see `apply_reselect`).
     place_row: Option<(String, Pixels)>,
     /// The row Back put back in its place (`place_row`): later size re-sorts keep it there while it is on the screen, selected or
@@ -1942,7 +1995,7 @@ pub struct FolderView {
     /// The disk usage page of this tab (kept while the tab stays on that folder).
     disk_usage: Option<Entity<crate::disk_usage::DiskUsageView>>,
     /// HyperDownload's page, while this view shows it.
-    downloads: Option<Entity<crate::downloads_view::DownloadsView>>,
+    pub(crate) downloads: Option<Entity<crate::downloads_view::DownloadsView>>,
     /// Git status of the repository containing this folder (if any).
     pub git: Option<Arc<rf_win::git::GitStatus>>,
     /// Last commit per child of the current folder (commit columns), keyed by name.
@@ -2122,6 +2175,12 @@ mod running_scan_tests {
 /// way and a place showing an error take the hard load, as before.
 fn refresh_keeps_place(location: &Location, loading: bool, has_error: bool) -> bool {
     !loading && !has_error && matches!(location, Location::Path(p) if !rf_win::ftp::is_remote(p) && !crate::archive_view::is_browsable_path(p))
+}
+
+/// Whether reading a pane again after a transfer takes the hard load: a server's folder that shows an error. The soft swap leaves
+/// the error on the screen, over the list that is there again.
+fn reread_is_hard(location: &Location, has_error: bool) -> bool {
+    has_error && location.path().is_some_and(|p| rf_win::ftp::is_remote(p))
 }
 
 impl FolderView {
@@ -2353,6 +2412,8 @@ impl FolderView {
             place_back: None,
             col_no_autoselect: None,
             scroll_memory: Vec::new(),
+            fold_memory: Default::default(),
+            fold_back: None,
             row_memory: Vec::new(),
             place_row: None,
             back_row: None,
@@ -2630,6 +2691,7 @@ impl FolderView {
     fn remember_scroll(&mut self) {
         const KEPT: usize = 64;
         let Some(path) = self.location().path().map(Path::to_path_buf) else { return };
+        self.fold_memory.keep(&path, self.group, &self.collapsed);
         let y = self.scroll.0.borrow().base_handle.offset().y;
         self.scroll_memory.retain(|(p, _)| *p != path);
         self.scroll_memory.push((path.clone(), y));
@@ -2665,6 +2727,7 @@ impl FolderView {
         if self.view_mode == ViewMode::Columns {
             return;
         }
+        self.fold_back = to.path().and_then(|p| self.fold_memory.of(p).map(|(group, folded)| (p.to_path_buf(), group, folded)));
         let remembered = to.path().and_then(|p| self.scroll_memory.iter().rev().find(|(q, _)| q == p)).map(|(_, y)| *y);
         self.place_row = to.path().and_then(|p| self.row_memory.iter().rev().find(|(q, ..)| q == p)).map(|(_, name, at)| (name.clone(), *at));
         if self.reselect.is_some() {
@@ -2868,7 +2931,7 @@ impl FolderView {
             // went to a box that was not on the screen)
             let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
             let name_el: AnyElement = match rename_input {
-                Some(inp) => div()
+                Some(inp) => inp.capture_rtl_actions(div())
                     .capture_key_down({
                         let input = inp.clone();
                         cx.listener(move |_, ev: &KeyDownEvent, _, cx| input.handle_rtl_key_down(ev, cx))
@@ -3044,7 +3107,7 @@ impl FolderView {
                 .border_color(p.divider)
                 .relative()
                 .child(
-                    uniform_list("col-cur", count, cx.processor(|this, range, window, cx| this.render_col_rows(range, window, cx)))
+                    restrict_column_scroll(uniform_list("col-cur", count, cx.processor(|this, range, window, cx| this.render_col_rows(range, window, cx))))
                         .track_scroll(&self.scroll)
                         .size_full()
                         .p_1(),
@@ -3086,6 +3149,19 @@ impl FolderView {
         self._bin_sub = Some(cx.observe(&rv, |_, _, cx| cx.notify()));
         self.recycle = Some(rv.clone());
         rv
+    }
+
+    /// An arrow key while the Recycle Bin page is shown (issue 4440): the bin page moves its own selection. The page
+    /// has handlers of its own for when it has the keyboard; this is for when this list has it (after Tab or the
+    /// address bar). `false` anywhere else.
+    fn bin_key_move(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) -> bool {
+        match (self.location(), self.recycle.clone()) {
+            (Location::RecycleBin, Some(rv)) => {
+                rv.update(cx, |r, cx| r.key_move(delta, extend, cx));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Delete / Shift+Delete while the Recycle Bin page is shown (the folder list has the keyboard, e.g. after the address bar):
@@ -3431,6 +3507,14 @@ impl FolderView {
             self.places.update(cx, |p, cx| p.ensure_recent(cx));
         }
         self.apply_folder_layout(cx);
+        // Back or Up: the groups that were folded there are folded again, under the same grouping only (issue 4828); the rows
+        // take them as they are built
+        if let Some((path, group, folded)) = self.fold_back.take()
+            && self.location().path() == Some(path.as_path())
+            && self.group == group
+        {
+            self.collapsed = folded;
+        }
         self.images.update(cx, |c, _| c.cancel_pending());
         self.git = None;
         self.git_commits = None;
@@ -3487,8 +3571,9 @@ impl FolderView {
     }
 
     /// A transfer or a deletion is over. Read again when it changed what is shown here and no notice of that can be relied on: the folder is on a
-    /// network drive or in a WSL distribution, or its watcher could not be started. (FTP is left out: what goes there reads the
-    /// server again itself.) The side columns of the columns layout have no watcher at all.
+    /// network drive or in a WSL distribution, or its watcher could not be started. A server's folder (FTP, SFTP) never has a watcher:
+    /// it was left out here, as a paste read it again itself, but a drop did not, and what it brought stayed unlisted until F5
+    /// (issue 3412). The side columns of the columns layout have no watcher at all.
     pub(crate) fn reread_touched(&mut self, touched: &rf_core::touched::Touched, cx: &mut Context<Self>) {
         // Results from many folders (search, a tag, a library) have no watcher and are never read again: a file deleted or moved away
         // from them stayed listed until F5, and a second delete said "The system cannot find the file" (issues 1756, 1722). The items
@@ -3514,13 +3599,13 @@ impl FolderView {
         if self.column_cache.len() != columns {
             cx.notify();
         }
-        let Some(path) = self.location().path().filter(|p| !rf_win::ftp::is_remote(p)) else { return };
+        let Some(path) = self.location().path() else { return };
         let Some(remote) = touched.changed(path) else { return };
         if !remote && self._watch.is_some() {
             return;
         }
         if !self.loading {
-            self.soft_reload(cx);
+            self.reread(cx);
             return;
         }
         // It is being listed right now (a slow share, F5 during the move): that listing may have read the folder before the last item
@@ -3532,7 +3617,7 @@ impl FolderView {
                 let over = this.update(cx, |v, cx| {
                     let over = v.load_serial != serial || !v.loading;
                     if v.load_serial == serial && !v.loading {
-                        v.soft_reload(cx);
+                        v.reread(cx);
                     }
                     over
                 });
@@ -3542,6 +3627,10 @@ impl FolderView {
             }
         })
         .detach();
+    }
+
+    fn reread(&mut self, cx: &mut Context<Self>) {
+        if reread_is_hard(self.location(), self.error.is_some()) { self.load(cx) } else { self.soft_reload(cx) }
     }
 
     /// The results (search, tag, library) in folders `touched` changed that no longer exist on the disk leave the list (see
@@ -4435,7 +4524,15 @@ impl FolderView {
             self.reselect = None;
         }
         if let Some(name) = self.reselect.take() {
-            if let Some(vi) = self.visible.iter().position(|&i| &*self.entries[i as usize].name == name) {
+            // A drive selected from HyperIsland is identified by its root, independent of its label.
+            let drive = self.location().is_this_pc() && Path::new(&name).is_absolute();
+            if let Some(vi) = self.visible.iter().position(|&i| {
+                if drive {
+                    self.shell_items.get(i as usize).and_then(|item| item.fs_path.as_deref()) == Some(Path::new(&name))
+                } else {
+                    &*self.entries[i as usize].name == name
+                }
+            }) {
                 self.select_only(vi);
                 let place = self.place_row.take().filter(|(n, _)| *n == name && self.view_mode == ViewMode::Details && !self.grouped());
                 if let Some((_, from_top)) = place {
@@ -4543,6 +4640,12 @@ impl FolderView {
                     }
                 }
                 Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) | Msg::LibrarySave(..) => {}
+                // A server that does not answer has not become an empty folder: the hard load says what is wrong, or asks for the
+                // password, as it did when a paste read the folder again itself (issue 3412).
+                Msg::Done(Err(_)) if self.location().path().is_some_and(|p| rf_win::ftp::is_remote(p)) => {
+                    self.load(cx);
+                    return;
+                }
                 Msg::Done(Err(e)) if e.contains("bulunamadı") => {
                     // The folder we are showing was deleted/renamed away: step up.
                     self.soft_pending = None;
@@ -5579,6 +5682,12 @@ impl FolderView {
     /// The keyboard came to the list with Tab (issue 38): the item it is on (else the first selected) is brought into view; with
     /// nothing selected the first item is selected, so the move of the keyboard can be seen.
     pub(crate) fn keyboard_entered(&mut self, cx: &mut Context<Self>) {
+        // the bin page keeps its own rows and selection (issue 4440): Tab lands there and not on this list
+        if matches!(self.location(), Location::RecycleBin) {
+            let rv = self.bin_view(cx);
+            rv.update(cx, |r, cx| r.keyboard_entered(cx));
+            return;
+        }
         if self.visible.is_empty() || self.view_mode == ViewMode::Columns {
             return;
         }
@@ -6601,7 +6710,7 @@ impl FolderView {
             // Auto-growing multi-line rename box in Grid Tiles (issue 1700): floats over the bottom of the tile
             // (and any row below) without shifting neighbouring tiles.
             Some(RenameInput::Multi(inp)) => {
-                let box_el = div()
+                let box_el = RenameInput::Multi(inp.clone()).capture_rtl_actions(div()
                     .absolute()
                     .top(px(-2.))
                     .left_0()
@@ -6627,7 +6736,7 @@ impl FolderView {
                             }
                             crate::rtl::handle_key_down(&input, ev, cx);
                         })
-                    })
+                    }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // several items renamed at once: the right button inserts a number or a date (issue 435)
                     .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -6647,11 +6756,11 @@ impl FolderView {
                 div().w_full().min_h(px(self.name_line)).relative().child(deferred(box_el).with_priority(1)).into_any_element()
             }
             // the text stays where the label was: centered, the label's size
-            Some(RenameInput::Single(inp)) => div()
+            Some(RenameInput::Single(inp)) => RenameInput::Single(inp.clone()).capture_rtl_actions(div()
                 .capture_key_down({
                     let input = inp.clone();
                     cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
-                })
+                }))
                 .w_full()
                 .h(px(24.))
                 // the label's line is shorter than the box: center the box on it
@@ -6751,7 +6860,7 @@ impl FolderView {
                 .child(
                 // the box grows both ways, by its border and padding, so the text keeps the name's place and the name's width
                 // (grown only to the left, it was 5 px too narrow and the box scrolled a name that still fitted: issue 1778)
-                div()
+                inp.capture_rtl_actions(div())
                     .flex_1()
                     .h(px(24.))
                     .ml(px(-RENAME_INSET))
@@ -6886,7 +6995,7 @@ impl FolderView {
             // F2: the name box sits along the picture's bottom edge
             .when_some(rename_input, |d, inp| {
                 d.child(
-                    div()
+                    inp.capture_rtl_actions(div()
                         .absolute()
                         .left_0()
                         .right_0()
@@ -6899,7 +7008,7 @@ impl FolderView {
                         .capture_key_down({
                             let input = inp.clone();
                             cx.listener(move |_, ev: &KeyDownEvent, _, cx| input.handle_rtl_key_down(ev, cx))
-                        })
+                        }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         // a press anywhere else applies the new name, as in Explorer (issue 180)
                         .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
@@ -7052,6 +7161,21 @@ impl FolderView {
             self.properties(cx);
             return;
         }
+        // Ctrl+double-click on a folder opens a new tab through the middle-click path (discussion 3256); on a file it is the
+        // ordinary double-click open. Computed before any &mut call, so the borrow of the entry stays before them.
+        let folderish = self.path_of(ei).is_some_and(|p| self.entries[ei as usize].is_dir() || is_lnk(&p));
+        match ctrl_double_action(cx.global::<crate::settings::Settings>().ctrl_double_new_tab, ev.modifiers.control, double, self.picking, folderish) {
+            CtrlDouble::NewTab => {
+                self.middle_open(vi, ev.modifiers.shift, ev.position, cx);
+                return;
+            }
+            CtrlDouble::OpenEntry => {
+                self.select_only(vi);
+                self.open_entry(ei, cx);
+                return;
+            }
+            CtrlDouble::Ordinary => {}
+        }
         if plain && double {
             // with "open with a single click" the first release has opened it already: a double click out of habit must not start
             // a program twice
@@ -7102,7 +7226,7 @@ impl FolderView {
             }
         }
         let band = row_press_band(self.view_mode, on_name || on_icon || on_text, was_selected, cx.global::<crate::settings::Settings>().row_selection_box, plain);
-        self.drag_origin = Some(RowPress { origin: ev.position, open_on_release: plain && single && !second, on_release, band });
+        self.drag_origin = Some(RowPress { origin: ev.position, item: ei, open_on_release: plain && single && !second, on_release, band });
         // Explorer: a click on the name of the item that was already the only one selected
         // renames it, once the double-click time passes without a second click or a drag
         if plain && !single && ev.click_count == 1 && on_name && was_only && had_focus && !was_renaming {
@@ -7459,8 +7583,12 @@ impl FolderView {
     }
 
     /// A click on a row of a column beside the list's own (`second`: the second of a double click).
-    fn column_row_click(&mut self, dir: PathBuf, name: String, is_dir: bool, second: bool, cx: &mut Context<Self>) {
-        if second {
+    fn column_row_click(&mut self, dir: PathBuf, name: String, is_dir: bool, second: bool, ctrl: bool, cx: &mut Context<Self>) {
+        // Ctrl+double-click on a folder opens a new tab (discussion 3256), as the column's middle click does: always in front
+        if second && ctrl && is_dir {
+            self.col_pick = None;
+            cx.emit(FolderEvent::OpenInNewTab(Location::Path(dir.join(name))));
+        } else if second {
             self.finish_col_pick(cx);
         } else if hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir) {
             // Settings → "Open items with a single click": a folder opens, as it does in the list
@@ -7488,7 +7616,7 @@ impl FolderView {
             self.navigate(Location::Path(dir), cx);
         } else if !double {
             self.finish_col_pick(cx);
-        } else if cx.global::<crate::settings::Settings>().double_click_up {
+        } else if cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && cx.global::<crate::settings::Settings>().ctrl_double_new_tab) {
             self.up(cx);
         }
     }
@@ -7560,10 +7688,11 @@ impl FolderView {
             return;
         }
         if d.x.abs() + d.y.abs() > px(8.) {
+            let grabbed = press.item;
             self.drag_origin = None;
             self.slow_click = None;
             self.hover_pick = None;
-            self.start_drag_out(window, cx);
+            self.start_drag_out(grabbed, window, cx);
         }
     }
 
@@ -7691,9 +7820,12 @@ impl FolderView {
                     let cw = f32::from(self.grid_tile_w() + GRID_GAP);
                     let rh = f32::from(self.grid_row_h());
                     let cols = self.grid_cols.max(1);
+                    // the list's own pitch for its lines, as Details takes it (issue 5105)
+                    let contents_h = self.scroll.0.borrow().last_item_size.map(|s| f32::from(s.contents.height));
                     if self.list_rows > 0 {
                         // the List filled column by column: the rows and the columns the band touches
                         let rows = self.list_rows;
+                        let rh = marquee_pitch(contents_h, rows, rh);
                         let (pt, pl) = (LIST_PAD_TOP, LIST_PAD_LEFT);
                         if y1 >= pt && x1 >= pl {
                             let r0 = ((y0 - pt).max(0.0) / rh) as usize;
@@ -7718,7 +7850,7 @@ impl FolderView {
                     } else if self.grid_grouped() && y1 >= pt && x1 >= pl {
                         // lines one slice high: every row of tiles a slice of the band touches
                         let units = self.grid_units_now();
-                        let unit = f32::from(self.grid_slices().1);
+                        let unit = marquee_pitch(contents_h, units.0.len(), f32::from(self.grid_slices().1));
                         let u0 = ((y0 - pt).max(0.0) / unit) as usize;
                         let u1 = (((y1 - pt) / unit) as usize).min(units.0.len().saturating_sub(1));
                         let c0 = ((x0 - pl).max(0.0) / cw) as usize;
@@ -7733,6 +7865,7 @@ impl FolderView {
                             }
                         }
                     } else if y1 >= pt && x1 >= pl {
+                        let rh = marquee_pitch(contents_h, n.div_ceil(cols), rh);
                         let r0 = ((y0 - pt).max(0.0) / rh) as usize;
                         let r1 = ((y1 - pt) / rh) as usize;
                         let c0 = ((x0 - pl).max(0.0) / cw) as usize;
@@ -7978,6 +8111,11 @@ impl FolderView {
     }
 
     pub fn selection_paths(&self) -> Vec<PathBuf> {
+        // Checked recent items on Home count as the selection regardless of `home_recent_own_menu`
+        // so commands like copy act on the whole checked group.
+        if matches!(self.location(), Location::Home) && !self.recent_selected.is_empty() {
+            return sorted_recent_paths(&self.recent_selected);
+        }
         if let Some(p) = self.home_target() {
             return vec![p];
         }
@@ -8013,6 +8151,18 @@ impl FolderView {
     /// The selection, each with whether it is a folder (no disk access).
     pub fn selection_with_kind(&self) -> Vec<(PathBuf, bool)> {
         self.acted_on().into_iter().filter_map(|i| self.path_of(i).map(|p| (p, self.entries[i as usize].is_dir()))).collect()
+    }
+
+    /// Selection as the Open/Attach picker sees it: on Home, checked recent items (with their
+    /// cached kind) take precedence when present so users can attach them directly.
+    pub fn picker_selection_with_kind(&self, cx: &App) -> Vec<(PathBuf, bool)> {
+        if matches!(self.location(), Location::Home) && !self.recent_selected.is_empty() {
+            let items = recent_items_with_kind(&self.places.read(cx).recent, &self.recent_selected);
+            if !items.is_empty() {
+                return items;
+            }
+        }
+        self.selection_with_kind()
     }
 
     /// Home has no listing. Its selection is a recent item or a folder tile (issue 1737).
@@ -8494,6 +8644,12 @@ impl FolderView {
     }
 
     pub(crate) fn set_reselect(&mut self, name: String) {
+        // When This PC opens Home, the drive is a tile and there is no row listing to wait for.
+        if matches!(self.location(), Location::Home) && Path::new(&name).is_absolute() {
+            self.home_tile = None;
+            self.home_selected = Some(PathBuf::from(name));
+            return;
+        }
         self.reselect = Some(name);
         self.reselect_renamed = false;
     }
@@ -8507,7 +8663,7 @@ impl FolderView {
 
     /// Selects `name` and scrolls to it: now when the folder is listed, or once it is.
     pub(crate) fn select_now(&mut self, name: String, cx: &mut Context<Self>) {
-        self.reselect = Some(name);
+        self.set_reselect(name);
         if !self.loading {
             self.apply_reselect(cx);
         }
@@ -8900,7 +9056,8 @@ impl FolderView {
             return;
         }
         window.focus(&self.focus, cx);
-        if let Some(&ei) = self.visible.get(vi) {
+        let on = self.visible.get(vi).copied();
+        if let Some(ei) = on {
             if !self.selected.contains(&ei) {
                 self.select_only(vi);
                 self.reveal_item(vi);
@@ -8908,7 +9065,7 @@ impl FolderView {
         }
         cx.notify();
         match at {
-            Some(at) => self.right_press = Some(at),
+            Some(at) => self.right_press = on.map(|ei| (at, ei)),
             None => self.show_context_menu(false, window, cx),
         }
     }
@@ -10115,7 +10272,7 @@ impl FolderView {
             let hand = hand_cursor(single_click, e.is_dir());
             let name_el: AnyElement = match rename_input {
                 // the box grows to the left (border + padding) so the text keeps its place
-                Some(inp) => div()
+                Some(inp) => inp.capture_rtl_actions(div())
                     .capture_key_down({
                         let input = inp.clone();
                         cx.listener(move |_, ev: &KeyDownEvent, _, cx| input.handle_rtl_key_down(ev, cx))
@@ -10605,7 +10762,7 @@ impl FolderView {
                             } else if !double && this.finish_col_pick(cx) {
                                 return;
                             }
-                            if double && cx.global::<crate::settings::Settings>().double_click_up {
+                            if double && cx.global::<crate::settings::Settings>().double_click_up && !(ev.modifiers.control && cx.global::<crate::settings::Settings>().ctrl_double_new_tab) {
                                 this.up(cx);
                                 return;
                             }
@@ -10672,13 +10829,13 @@ impl FolderView {
                                         if std::mem::take(&mut v.pointer_away) {
                                             cx.notify();
                                         }
-                                        if let Some(at) = v.right_press {
+                                        if let Some((at, grabbed)) = v.right_press {
                                             if ev.pressed_button != Some(MouseButton::Right) {
                                                 v.right_press = None;
                                             } else if (ev.position - at).x.abs() + (ev.position - at).y.abs() > px(8.) {
                                                 // Windows follows the right button too, so the drop asks what to do.
                                                 v.right_press = None;
-                                                v.start_drag_out(window, cx);
+                                                v.start_drag_out(grabbed, window, cx);
                                             }
                                             return;
                                         }
@@ -11640,8 +11797,13 @@ impl FolderView {
                                 cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
                                     this.recent_chk_at = Some(Instant::now());
-                                    if !this.recent_selected.remove(&target) {
+                                    if this.recent_selected.remove(&target) {
+                                        if this.home_selected.as_deref() == Some(target.as_path()) {
+                                            this.home_selected = this.recent_selected.iter().next().cloned();
+                                        }
+                                    } else {
                                         this.recent_selected.insert(target.clone());
+                                        this.home_selected = Some(target.clone());
                                     }
                                     cx.notify();
                                 })
@@ -11699,7 +11861,7 @@ impl FolderView {
                         if dx * dx + dy * dy > 36.0 {
                             let path = path.clone();
                             this.home_press = None;
-                            crate::ops::drag_paths_out(vec![path]);
+                            crate::ops::drag_paths_out(recent_drag_paths(&path, &this.recent_selected));
                         }
                     }))
                     // a right click: the item selected and Windows' menu for it (copy, delete, Open with, Properties…), issue 440
@@ -12066,6 +12228,35 @@ fn recent_time_width(widest: f32) -> f32 {
     (widest.ceil() + 4.).clamp(130., 260.)
 }
 
+/// Returns checked recent-item paths in deterministic sorted order (HashSet iteration is random).
+fn sorted_recent_paths(selected: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = selected.iter().cloned().collect();
+    paths.sort();
+    paths
+}
+
+/// Dragging a checked recent row drags the whole checked group; dragging an unchecked row drags
+/// only that row.
+fn recent_drag_paths(pressed: &Path, selected: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    if !selected.is_empty() && selected.contains(pressed) {
+        sorted_recent_paths(selected)
+    } else {
+        vec![pressed.to_path_buf()]
+    }
+}
+
+/// Checked recent items in list order, deduplicated by target path, carrying each item's `is_dir`.
+fn recent_items_with_kind(recent: &[places::Recent], selected: &HashSet<PathBuf>) -> Vec<(PathBuf, bool)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for r in recent {
+        if selected.contains(&r.target) && seen.insert(r.target.clone()) {
+            out.push((r.target.clone(), r.is_dir));
+        }
+    }
+    out
+}
+
 thread_local! {
     /// The width of the list or page last measured in any folder view: where a new one starts (`content_width`).
     static LAST_CONTENT_WIDTH: std::cell::Cell<Pixels> = const { std::cell::Cell::new(px(900.)) };
@@ -12243,6 +12434,75 @@ fn home_step(groups: &[(usize, usize)], at: Option<(usize, usize)>, step: HomeMo
 
 #[cfg(test)]
 mod tile_tests {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    fn recent_entry(target: &str, is_dir: bool) -> crate::places::Recent {
+        crate::places::Recent {
+            name: target.to_string(),
+            target: PathBuf::from(target),
+            used_ms: 0,
+            is_dir,
+            size: None,
+            created_ms: None,
+        }
+    }
+
+    #[test]
+    fn sorted_recent_paths_is_deterministic() {
+        let mut selected = HashSet::new();
+        selected.insert(PathBuf::from("c.txt"));
+        selected.insert(PathBuf::from("a.txt"));
+        selected.insert(PathBuf::from("b.txt"));
+        assert_eq!(
+            super::sorted_recent_paths(&selected),
+            vec![PathBuf::from("a.txt"), PathBuf::from("b.txt"), PathBuf::from("c.txt")]
+        );
+    }
+
+    #[test]
+    fn recent_drag_paths_uses_checked_group_only_when_pressed_is_checked() {
+        let mut selected = HashSet::new();
+        selected.insert(PathBuf::from("b.txt"));
+        selected.insert(PathBuf::from("a.txt"));
+
+        assert_eq!(
+            super::recent_drag_paths(Path::new("b.txt"), &selected),
+            vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+        );
+        assert_eq!(
+            super::recent_drag_paths(Path::new("c.txt"), &selected),
+            vec![PathBuf::from("c.txt")]
+        );
+        assert_eq!(
+            super::recent_drag_paths(Path::new("a.txt"), &HashSet::new()),
+            vec![PathBuf::from("a.txt")]
+        );
+    }
+
+    #[test]
+    fn recent_items_with_kind_preserves_order_and_deduplicates() {
+        let recent = vec![
+            recent_entry("b.txt", false),
+            recent_entry("folder", true),
+            recent_entry("b.txt", false),
+            recent_entry("skip.txt", false),
+            recent_entry("a.txt", false),
+        ];
+        let selected: HashSet<PathBuf> = [PathBuf::from("a.txt"), PathBuf::from("b.txt"), PathBuf::from("folder")]
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            super::recent_items_with_kind(&recent, &selected),
+            vec![
+                (PathBuf::from("b.txt"), false),
+                (PathBuf::from("folder"), true),
+                (PathBuf::from("a.txt"), false),
+            ]
+        );
+    }
+
     /// An arrow key must bring the selected tile fully into view with the least scrolling.
     #[test]
     fn reveal_shift_scrolls_the_least() {
@@ -12875,6 +13135,13 @@ fn column_ancestors(cur: &Path, root: Option<&Path>) -> Vec<PathBuf> {
     chain[..keep].iter().rev().map(|p| p.to_path_buf()).collect()
 }
 
+/// Locks a Columns-view list to vertical scrolling so sideways wheel / touchpad input scrolls
+/// only the outer Columns strip and does not also scroll the column under the pointer (issue 4914).
+fn restrict_column_scroll(mut list: UniformList) -> UniformList {
+    list.style().restrict_scroll_to_axis = Some(true);
+    list
+}
+
 /// A read-only column (ancestor or next folder) in the columns view.
 fn static_column(
     id: ElementId,
@@ -12905,7 +13172,7 @@ fn static_column(
         Some(list) => {
             let n = list.len();
             let pal = *p;
-            uniform_list(id.clone(), n, move |range: std::ops::Range<usize>, _, cx: &mut App| {
+            restrict_column_scroll(uniform_list(id.clone(), n, move |range: std::ops::Range<usize>, _, cx: &mut App| {
                 // the same name and icon as the current column's rows: hidden extensions stay hidden (issue 242) and the icons are
                 // the ones the list uses, not the app's own beside the system's (issues 225, 265)
                 let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
@@ -12974,13 +13241,14 @@ fn static_column(
                                 let (dir, name) = (dir.clone(), e.name.to_string());
                                 move |ev: &ClickEvent, _, cx| {
                                     let second = is_second_click(ev.click_count());
-                                    view.update(cx, |v, cx| v.column_row_click(dir.clone(), name.clone(), is_dir, second, cx));
+                                    let ctrl = ev.modifiers().control && cx.global::<crate::settings::Settings>().ctrl_double_new_tab;
+                                    view.update(cx, |v, cx| v.column_row_click(dir.clone(), name.clone(), is_dir, second, ctrl, cx));
                                 }
                             });
                         file_drop_target(row, drop_path, is_dir, &pal, None).into_any_element()
                     })
                     .collect::<Vec<_>>()
-            })
+            }))
             .when_some(scroll.clone(), |l, h| l.track_scroll(&h))
             .size_full()
             .p_1()
@@ -13414,14 +13682,16 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
-                if !this.home_arrow(HomeMove::Down, cx) {
+                if this.bin_key_move(1, false, cx) {
+                } else if !this.home_arrow(HomeMove::Down, cx) {
                     // (from the ".." row the keyboard comes down onto the first item: with no cursor a move down goes there)
                     this.parent_focus = false;
                     this.key_move(this.row_step(), cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
-                if !this.home_arrow(HomeMove::Up, cx) {
+                if this.bin_key_move(-1, false, cx) {
+                } else if !this.home_arrow(HomeMove::Up, cx) {
                     // Settings → "parent_row": Up from the first row goes onto the ".." row, as in Total Commander, and Up there
                     // stays there (with no cursor a move up would go to the last item)
                     if this.parent_row_focused(cx) {
@@ -13434,9 +13704,14 @@ impl Render for FolderView {
                     this.key_move(-this.row_step(), cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.move_cursor(this.row_step(), true, cx)))
-            .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| this.move_cursor(-this.row_step(), true, cx)))
-            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| match this.view_mode {
+            .on_action(cx.listener(|this, _: &ExtendNext, _, cx| if !this.bin_key_move(1, true, cx) { this.move_cursor(this.row_step(), true, cx) }))
+            .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| if !this.bin_key_move(-1, true, cx) { this.move_cursor(-this.row_step(), true, cx) }))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| {
+                // the Recycle Bin's own list takes the arrow first
+                if this.bin_key_move(-1, false, cx) {
+                    return;
+                }
+                match this.view_mode {
                 _ if this.renaming.is_some() => {}
                 _ if matches!(this.location(), Location::Home) => {
                     this.home_arrow(HomeMove::Left, cx);
@@ -13444,8 +13719,14 @@ impl Render for FolderView {
                 ViewMode::Grid => this.key_move(-this.side_step(), cx),
                 ViewMode::Columns => this.up(cx),
                 ViewMode::Details => {}
+            }
             }))
-            .on_action(cx.listener(|this, _: &SelectRight, _, cx| match this.view_mode {
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| {
+                // the Recycle Bin's own list takes the arrow first
+                if this.bin_key_move(1, false, cx) {
+                    return;
+                }
+                match this.view_mode {
                 _ if this.renaming.is_some() => {}
                 _ if matches!(this.location(), Location::Home) => {
                     this.home_arrow(HomeMove::Right, cx);
@@ -13457,48 +13738,67 @@ impl Render for FolderView {
                     }
                 }
                 ViewMode::Details => {}
+            }
             }))
             .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
-                if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
+                if this.bin_key_move(-1, true, cx) {
+                } else if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
                     this.move_cursor(-this.side_step(), true, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ExtendRight, _, cx| {
-                if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
+                if this.bin_key_move(1, true, cx) {
+                } else if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
                     this.move_cursor(this.side_step(), true, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                if !this.home_arrow(HomeMove::PageDown, cx) {
+                if this.bin_key_move(PAGE_STEP, false, cx) {
+                } else if !this.home_arrow(HomeMove::PageDown, cx) {
                     this.key_move(PAGE_STEP, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                if !this.home_arrow(HomeMove::PageUp, cx) {
+                if this.bin_key_move(-PAGE_STEP, false, cx) {
+                } else if !this.home_arrow(HomeMove::PageUp, cx) {
                     this.key_move(-PAGE_STEP, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| this.move_cursor(PAGE_STEP, true, cx)))
-            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| this.move_cursor(-PAGE_STEP, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| if !this.bin_key_move(PAGE_STEP, true, cx) { this.move_cursor(PAGE_STEP, true, cx) }))
+            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| if !this.bin_key_move(-PAGE_STEP, true, cx) { this.move_cursor(-PAGE_STEP, true, cx) }))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| {
-                if !this.home_arrow(HomeMove::First, cx) {
+                if this.bin_key_move(isize::MIN / 2, false, cx) {
+                } else if !this.home_arrow(HomeMove::First, cx) {
                     this.key_move(isize::MIN / 2, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
-                if !this.home_arrow(HomeMove::Last, cx) {
+                if this.bin_key_move(isize::MAX / 2, false, cx) {
+                } else if !this.home_arrow(HomeMove::Last, cx) {
                     this.key_move(isize::MAX / 2, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &ExtendFirst, _, cx| this.move_cursor(isize::MIN / 2, true, cx)))
-            .on_action(cx.listener(|this, _: &ExtendLast, _, cx| this.move_cursor(isize::MAX / 2, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendFirst, _, cx| if !this.bin_key_move(isize::MIN / 2, true, cx) { this.move_cursor(isize::MIN / 2, true, cx) }))
+            .on_action(cx.listener(|this, _: &ExtendLast, _, cx| if !this.bin_key_move(isize::MAX / 2, true, cx) { this.move_cursor(isize::MAX / 2, true, cx) }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                if matches!(this.location(), Location::RecycleBin) {
+                    if let Some(rv) = this.recycle.clone() {
+                        rv.update(cx, |r, cx| r.select_all(cx));
+                    }
+                    return;
+                }
                 this.selected = this.visible.iter().copied().collect();
                 this.focus_walk = false;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleAllGroups, _, cx| this.toggle_all_groups(cx)))
             .on_action(cx.listener(|this, _: &InvertSelection, _, cx| {
+                if matches!(this.location(), Location::RecycleBin) {
+                    if let Some(rv) = this.recycle.clone() {
+                        rv.update(cx, |r, cx| r.invert_selection(cx));
+                    }
+                    return;
+                }
                 let next: HashSet<u32> = this.visible.iter().copied().filter(|i| !this.selected.contains(i)).collect();
                 this.selected = next;
                 this.focus_walk = false;
@@ -13795,6 +14095,8 @@ struct ColPick {
 
 struct RowPress {
     origin: Point<Pixels>,
+    /// The entry the press was on: a drag hands the selection over starting from it.
+    item: u32,
     open_on_release: bool,
     on_release: Release,
     /// Pressed beside the item's icon and name (Details and Columns, whose rows are as wide as the list): moved, the press draws a
@@ -14407,6 +14709,30 @@ mod insert_key_tests {
     }
 }
 
+/// What a press does under Ctrl, decided before any state changes (discussion 3256).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtrlDouble {
+    /// A folder: open it in a new tab, as a middle click does.
+    NewTab,
+    /// A file: fall through to the ordinary double-click open.
+    OpenEntry,
+    /// Not a Ctrl double click at all: the ordinary press handling applies.
+    Ordinary,
+}
+
+/// Ctrl alone only picks items, as in Explorer, so the tab gesture is the second click of a pair (discussion 3256): a folder
+/// opens in a new tab, while a file falls through to the ordinary open. An Open/Save picker is never intercepted, and neither
+/// is the gesture when the user turned it off in Settings: then Ctrl keeps picking only, as in Explorer.
+fn ctrl_double_action(enabled: bool, control: bool, double: bool, picking: bool, folderish: bool) -> CtrlDouble {
+    if !(enabled && control && double && !picking) {
+        CtrlDouble::Ordinary
+    } else if folderish {
+        CtrlDouble::NewTab
+    } else {
+        CtrlDouble::OpenEntry
+    }
+}
+
 #[cfg(test)]
 mod marquee_tests {
     use super::{can_marquee, marquee_reach, marquee_scroll_speed};
@@ -14543,7 +14869,7 @@ mod column_tests {
 
 #[cfg(test)]
 mod double_click_tests {
-    use super::{FirstClick, completes_double, is_second_click};
+    use super::{CtrlDouble, FirstClick, completes_double, ctrl_double_action, is_second_click};
 
     #[test]
     fn quick_clicks_pair_up_as_windows_counts_them() {
@@ -14568,6 +14894,40 @@ mod double_click_tests {
         assert!(completes_double(Some(&on_empty), 7, None));
         assert!(!completes_double(Some(&on_empty), 8, None), "the folder was just opened: it is not left again");
         assert!(!completes_double(Some(&on_msi), 7, None) && !completes_double(Some(&on_empty), 7, Some("MSI")), "a row and the empty area are not the same thing");
+    }
+
+    #[test]
+    fn ctrl_double_on_a_folder_opens_a_new_tab_discussion_3256() {
+        assert_eq!(ctrl_double_action(true, true, true, false, true), CtrlDouble::NewTab, "discussion 3256: Ctrl+double-click on a folder opens a new tab");
+    }
+
+    #[test]
+    fn ctrl_double_on_a_file_falls_through_to_the_ordinary_open_discussion_3256() {
+        assert_eq!(ctrl_double_action(true, true, true, false, false), CtrlDouble::OpenEntry, "discussion 3256: Ctrl+double-click on a file is the ordinary open");
+    }
+
+    #[test]
+    fn ctrl_double_in_a_picker_is_not_intercepted_discussion_3256() {
+        assert_eq!(ctrl_double_action(true, true, true, true, true), CtrlDouble::Ordinary, "discussion 3256: an Open/Save picker keeps its ordinary behaviour");
+        assert_eq!(ctrl_double_action(true, true, true, true, false), CtrlDouble::Ordinary, "discussion 3256: an Open/Save picker keeps its ordinary behaviour");
+    }
+
+    #[test]
+    fn without_ctrl_there_is_no_ctrl_double_gesture_discussion_3256() {
+        assert_eq!(ctrl_double_action(true, false, true, false, true), CtrlDouble::Ordinary, "discussion 3256: a plain double-click is not a Ctrl gesture");
+        assert_eq!(ctrl_double_action(true, false, true, false, false), CtrlDouble::Ordinary, "discussion 3256: a plain double-click is not a Ctrl gesture");
+    }
+
+    #[test]
+    fn ctrl_double_needs_the_second_click_a_single_ctrl_click_only_picks_discussion_3256() {
+        assert_eq!(ctrl_double_action(true, true, false, false, true), CtrlDouble::Ordinary, "discussion 3256: Ctrl alone only picks items, as in Explorer");
+        assert_eq!(ctrl_double_action(true, true, false, false, false), CtrlDouble::Ordinary, "discussion 3256: Ctrl alone only picks items, as in Explorer");
+    }
+
+    #[test]
+    fn ctrl_double_turned_off_in_settings_is_no_gesture_discussion_3256() {
+        assert_eq!(ctrl_double_action(false, true, true, false, true), CtrlDouble::Ordinary, "discussion 3256: with the gesture off, Ctrl+double-click on a folder only picks, as in Explorer");
+        assert_eq!(ctrl_double_action(false, true, true, false, false), CtrlDouble::Ordinary, "discussion 3256: with the gesture off, Ctrl+double-click on a file is not intercepted either");
     }
 }
 
@@ -15816,7 +16176,7 @@ mod rtl_lines_tests {
 #[cfg(test)]
 mod refresh_keeps_place_tests {
     // (no `use super::*`: it brings gpui's own `test` attribute in and `#[test]` then recurses)
-    use super::refresh_keeps_place;
+    use super::{refresh_keeps_place, reread_is_hard};
     use rf_core::Location;
     use std::path::PathBuf;
 
@@ -15830,5 +16190,35 @@ mod refresh_keeps_place_tests {
         assert!(!refresh_keeps_place(&folder, false, true));
         assert!(!refresh_keeps_place(&Location::Home, false, false));
         assert!(!refresh_keeps_place(&Location::RecycleBin, false, false));
+    }
+
+    /// Issue 3412: a server's folder is read again softly after an upload, so the selection stays, unless it shows an error, which
+    /// only the hard load takes away. Folders on this PC are read again as before.
+    #[test]
+    fn only_a_servers_error_makes_the_reread_after_a_transfer_a_hard_one() {
+        for server in ["ftp://h:2121/in", r"sftp://me@h\srv"] {
+            let server = Location::Path(PathBuf::from(server));
+            assert!(!reread_is_hard(&server, false));
+            assert!(reread_is_hard(&server, true));
+        }
+        assert!(!reread_is_hard(&Location::Path(PathBuf::from(r"\\nas\share")), true));
+        assert!(!reread_is_hard(&Location::Home, true));
+    }
+}
+
+#[cfg(test)]
+mod column_scroll_tests {
+    // (no `use super::*`: it brings gpui's own `test` attribute in and `#[test]` then recurses)
+    use super::restrict_column_scroll;
+    use gpui_kit::{Styled, div, uniform_list};
+
+    /// Issue 4914: a column list inside the horizontal Columns strip must stay on its vertical
+    /// axis so sideways wheel / touchpad scrolling moves only the strip.
+    #[test]
+    fn column_lists_restrict_scrolling_to_their_vertical_axis() {
+        let mut list = restrict_column_scroll(uniform_list("col-test", 10, |range, _, _| {
+            range.map(|_| div()).collect::<Vec<_>>()
+        }));
+        assert_eq!(list.style().restrict_scroll_to_axis, Some(true));
     }
 }

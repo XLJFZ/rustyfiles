@@ -811,6 +811,26 @@ pub fn invoke_default(owner: HWND, target: &ShellTarget) -> anyhow::Result<()> {
     }
 }
 
+/// Windows Terminal's "Open in Terminal" in the classic menu: its stable and Preview builds' command classes.
+pub fn is_windows_terminal_verb(verb: &str) -> bool {
+    const WT: [&str; 2] = ["{9f156763-7844-4dc4-b2b1-901f640f5155}", "{02db545a-3e20-46de-83a5-1329b1e88b6b}"];
+    WT.iter().any(|v| v.eq_ignore_ascii_case(verb.trim()))
+}
+
+/// Takes the shell's top-level rows whose verb `hide` names out of `hmenu` (the shell's ids are 1..=0x7FFF, offset id - 1).
+fn remove_verbs(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, cm: &IContextMenu, hide: fn(&str) -> bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, GetMenuItemCount, GetMenuItemID, MF_BYPOSITION};
+    unsafe {
+        let n = GetMenuItemCount(Some(hmenu));
+        for pos in (0..n.max(0)).rev() {
+            let id = GetMenuItemID(hmenu, pos);
+            if (1..=0x7FFF).contains(&id) && hide(&verb_of(cm, (id - 1) as usize)) {
+                let _ = DeleteMenu(hmenu, pos as u32, MF_BYPOSITION);
+            }
+        }
+    }
+}
+
 fn verb_of(cm: &IContextMenu, offset: usize) -> String {
     let mut buf = [0u16; 256];
     unsafe {
@@ -1178,6 +1198,11 @@ fn run_menu(
             return Err(e.into());
         }
         insert_extras(hmenu, extra);
+        // inalterm chosen as rustyfiles' terminal: Windows Terminal's own "Open in Terminal" goes, our row (named inalterm) stays
+        // (user, 2026-12-23: "the old context menu should not show Terminal when inalterm is the default, inalterm instead")
+        if crate::shell::is_inalterm_selected() {
+            remove_verbs(hmenu, cm, is_windows_terminal_verb);
+        }
         crate::extpin::pin_loaded();
 
         let cm2: Option<IContextMenu2> = cm.cast().ok();
@@ -2230,5 +2255,12 @@ mod background_cascading_menus {
         assert_eq!(made.parent(), Some(dir_guard.0.as_path()));
         assert_ne!(made.file_name().unwrap(), "New Text Document.txt", "the file that was there before is not the new one");
         assert!(made.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")));
+    }
+
+    #[test]
+    fn windows_terminal_s_classic_verb_is_known() {
+        assert!(super::is_windows_terminal_verb("{9F156763-7844-4DC4-B2B1-901F640F5155}"));
+        assert!(super::is_windows_terminal_verb("{02db545a-3e20-46de-83a5-1329b1e88b6b}"));
+        assert!(!super::is_windows_terminal_verb("open"));
     }
 }

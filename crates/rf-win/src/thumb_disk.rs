@@ -444,6 +444,9 @@ pub fn key_for(path: &Path, px: u32, fit: u32, kind: u8) -> Option<(Arc<Store>, 
 fn folder_facts(dir: &Path) -> Option<(u64, u64)> {
     let mut bytes = 0u64;
     let mut newest = fs::metadata(dir).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos().min(u64::MAX as u128) as u64;
+    if let Some(facts) = listed_without_access_stamp(dir, newest) {
+        return facts;
+    }
     let mut entries = 0usize;
     for e in fs::read_dir(dir).ok()? {
         let Ok(e) = e else { return None };
@@ -461,6 +464,64 @@ fn folder_facts(dir: &Path) -> Option<(u64, u64)> {
         }
     }
     Some((bytes, newest))
+}
+
+/// `folder_facts` read through a handle of the folder whose Last Access time is held (issue 3297): a folder listed in the file
+/// list or pinned in the sidebar had its Last Access set to now, because its picture's key reads its entries and Windows stamps a
+/// folder whose entries are read. `SetFileTime` with 0xFFFFFFFF keeps reads through that handle from stamping it, so the entries
+/// are read through the same handle (`FileIdExtdDirectoryInfo`, as `fastcopy::listed_ids`). `None` when the folder can't be read
+/// this way (no right to hold the time, as on a read-only share; a file system without the class): `folder_facts` then reads it
+/// as before. `Some(None)` is `folder_facts`' own `None`.
+fn listed_without_access_stamp(dir: &Path, mut newest: u64) -> Option<Option<(u64, u64)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, FILETIME, HANDLE};
+    use windows::Win32::Storage::FileSystem::{FILE_ID_EXTD_DIR_INFO, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, GetFileInformationByHandleEx, SetFileTime};
+    const FILE_LIST_DIRECTORY: u32 = 1;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // 100 ns ticks from 1601 to 1970
+    const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+    let f = fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY | FILE_WRITE_ATTRIBUTES).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).ok()?;
+    let h = HANDLE(f.as_raw_handle());
+    let hold = FILETIME { dwLowDateTime: u32::MAX, dwHighDateTime: u32::MAX };
+    unsafe { SetFileTime(h, None, Some(&hold), None) }.ok()?;
+    let mut bytes = 0u64;
+    let mut entries = 0usize;
+    // u64 elements: the records hold 8-byte fields
+    let mut buf = vec![0u64; 8 * 1024];
+    let mut class = FileIdExtdDirectoryRestartInfo;
+    loop {
+        if let Err(e) = unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) } {
+            if class == FileIdExtdDirectoryInfo && e.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                return Some(Some((bytes, newest)));
+            }
+            // (on the first call: the class is not offered here, so the folder is read the old way)
+            return (class == FileIdExtdDirectoryInfo).then_some(None);
+        }
+        class = FileIdExtdDirectoryInfo;
+        let base = buf.as_ptr().cast::<u8>();
+        let mut off = 0;
+        loop {
+            let e = unsafe { &*base.add(off).cast::<FILE_ID_EXTD_DIR_INFO>() };
+            let name = unsafe { std::slice::from_raw_parts(e.FileName.as_ptr(), e.FileNameLength as usize / 2) };
+            // ("." and ".." are listed here; `read_dir` leaves them out, and the key must not change with the way it was read)
+            if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+                entries += 1;
+                if entries > MAX_FOLDER_ENTRIES {
+                    return Some(None);
+                }
+                bytes += e.EndOfFile.max(0) as u64;
+                if e.LastWriteTime >= UNIX_EPOCH_TICKS {
+                    newest = newest.max(((e.LastWriteTime - UNIX_EPOCH_TICKS) as u64).saturating_mul(100));
+                }
+            }
+            if e.NextEntryOffset == 0 {
+                break;
+            }
+            off += e.NextEntryOffset as usize;
+        }
+    }
 }
 
 /// `get` that cannot take its caller down.
@@ -752,6 +813,34 @@ mod tests {
         fs::remove_file(album.join(format!("f{MAX_FOLDER_ENTRIES}.bin"))).unwrap();
         configure(Some(dir.join("cache")), true, 64);
         assert!(key_for(&album, 256, 0, 3).is_some(), "a folder at the cap is kept");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Issue 3297: a folder's picture key is read without setting the folder's Last Access time, and is the same key `read_dir`
+    /// gives, so the pictures kept before still match.
+    #[test]
+    fn a_folder_key_leaves_last_access_alone_and_matches_read_dir() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("folderatime");
+        let album = dir.join("album");
+        fs::create_dir_all(album.join("inner")).unwrap();
+        fs::write(album.join("a.jpg"), vec![0u8; 1234]).unwrap();
+        fs::write(album.join("b.jpg"), vec![0u8; 56]).unwrap();
+        let ns = |t: std::time::SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+        let own = ns(fs::metadata(&album).unwrap().modified().unwrap());
+        let mut want = (0u64, own);
+        for e in fs::read_dir(&album).unwrap().flatten() {
+            let m = e.metadata().unwrap();
+            want.0 += m.len();
+            want.1 = want.1.max(ns(m.modified().unwrap()));
+        }
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        // (FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS: a folder's times are set through a handle of it)
+        let f = fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(&album).unwrap();
+        f.set_times(fs::FileTimes::new().set_accessed(old)).unwrap();
+        drop(f);
+        assert_eq!(listed_without_access_stamp(&album, own), Some(Some(want)), "the same facts as read_dir");
+        assert_eq!(fs::metadata(&album).unwrap().accessed().unwrap(), old, "Last Access untouched");
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -94,6 +94,22 @@ final class QuickRowView: NSView {
 /// The macOS counterparts of the Windows menus' own commands.
 @MainActor
 enum MenuActions {
+    static func googleDriveLink(_ url: URL, _ b: MenuBuilder) {
+        // Visibility is path-based and synchronous, so the item is always there for
+        // Drive items. The link itself resolves on click: File Provider may block on
+        // metadata while a menu is opening (#2804).
+        guard url.isFileURL, url.path.contains("/Library/CloudStorage/GoogleDrive") else { return }
+        b.add(String(localized: "Copy Link to Clipboard"), "link") {
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let link = GoogleDriveLink.item(url) else { return }
+                DispatchQueue.main.async {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(link, forType: .string)
+                }
+            }
+        }
+    }
+
     static func copyPaths(_ urls: [URL]) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(urls.map(\.path).joined(separator: "\n"), forType: .string)

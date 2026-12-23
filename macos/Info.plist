@@ -171,11 +171,13 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_rustyfiles._udp</string>
+		<string>_smb._tcp</string>
+		<string>_afp._tcp</string>
 	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Ferry finds rustyfiles on your other devices on this network, to send files to them.</string>
+	<string>Ferry finds rustyfiles on your other devices on this network, to send files to them, and lists file servers there for Connect to Server.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSSupportsAutomaticTermination</key>

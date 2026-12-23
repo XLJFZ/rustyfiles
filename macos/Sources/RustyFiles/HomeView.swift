@@ -6,6 +6,7 @@ import AppKit
 @MainActor
 final class HomeView: FlippedView {
     var onOpenFolder: ((URL) -> Void)?
+    var onDiskUsage: ((URL) -> Void)?
 
     /// Home's own scroll view: a swipe goes back and forward here too (issue 430).
     let scroll = SwipeScrollView()
@@ -53,7 +54,12 @@ final class HomeView: FlippedView {
             HomeTile(kind: .folder(icon: place.icon), title: place.title, url: place.url) { [weak self] in self?.onOpenFolder?(place.url) }
         }
         drives = !AppSettings.showsHome(.drives) ? [] : Self.volumes().map { v in
-            HomeTile(kind: .drive(icon: v.icon, used: v.used, detail: v.detail), title: v.title, url: v.url) { [weak self] in self?.onOpenFolder?(v.url) }
+            HomeTile(
+                kind: .drive(icon: v.icon, used: v.used, detail: v.detail),
+                title: v.title,
+                url: v.url,
+                onDiskUsage: { [weak self] in self?.onDiskUsage?(v.url) }
+            ) { [weak self] in self?.onOpenFolder?(v.url) }
         }
         tagTiles = !AppSettings.showsHome(.tags) ? [] : TagStore.all.map { t in
             HomeTile(kind: .tag(color: TagStore.color(t.color)), title: t.name, url: TagStore.url(t.name)) { [weak self] in self?.onOpenFolder?(TagStore.url(t.name)) }
@@ -315,14 +321,28 @@ final class HomeTile: HoverView {
     let title: String
     let url: URL
     let action: () -> Void
+    private var diskButton: IconButton?
 
-    init(kind: Kind, title: String, url: URL, action: @escaping () -> Void) {
+    init(kind: Kind, title: String, url: URL, onDiskUsage: (() -> Void)? = nil, action: @escaping () -> Void) {
         self.kind = kind
         self.title = title
         self.url = url
         self.action = action
         super.init(frame: .zero)
         toolTip = url.path
+        if let onDiskUsage {
+            let b = IconButton(icon: "chart-pie", size: NSSize(width: 28, height: 28), iconSize: 16, tooltip: String(localized: "Disk usage"))
+            b.action = { _ in onDiskUsage() }
+            addSubview(b)
+            diskButton = b
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if let b = diskButton {
+            b.frame = NSRect(x: bounds.width - 12 - 28, y: (bounds.height - 28) / 2, width: 28, height: 28)
+        }
     }
 
     @available(*, unavailable)
@@ -360,7 +380,8 @@ final class HomeTile: HoverView {
         case .drive(let icon, let used, let detail):
             Draw.icon(icon, in: NSRect(x: inner.minX, y: inner.minY, width: 28, height: inner.height), size: 28, color: p.textSecondary)
             let x = inner.minX + 28 + 12
-            let w = inner.width - 28 - 12
+            let buttonRoom: CGFloat = diskButton == nil ? 0 : 28 + 8
+            let w = inner.width - 28 - 12 - buttonRoom
             Draw.text(title, in: NSRect(x: x, y: inner.minY, width: w, height: 18), font: Metrics.textSm, color: p.text)
             let bar = NSRect(x: x, y: inner.minY + 18 + 4, width: w, height: 6)
             Draw.roundedRect(bar, radius: 3, fill: p.pressed)

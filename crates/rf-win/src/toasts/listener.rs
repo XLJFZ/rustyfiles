@@ -18,7 +18,7 @@ use windows::UI::Notifications::{NotificationKinds, UserNotification};
 use windows::core::HSTRING;
 
 use super::hint::{db_stamp, log_notice, notifications_dir};
-use super::{Access, Fake, HintTimer, MAX_BODY, MAX_TITLE, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, fake_from_env, fake_toasts, now_unix, panel_wait, removal_enabled, take_turn, unix_from_ticks};
+use super::{Access, Fake, HintTimer, MAX_BODY, MAX_TITLE, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, fake_from_env, fake_toasts, now_unix, panel_wait, readable_count, removal_enabled, take_turn, unix_from_ticks};
 use crate::sysstatus::{Subscription, init_mta};
 use crate::watch::DirWatch;
 
@@ -289,5 +289,8 @@ pub fn count_now() -> Option<(Access, usize)> {
         return Some((access, 0));
     }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
-    Some((access, list.Size().ok()? as usize))
+    let n = list.Size().ok()?;
+    // The panel leaves out an item it cannot read or cannot get a number for. The badge counts those same items and no others
+    // so a list the panel shows as empty wears no count (issue 4843). Only the numbers are read here. No text is touched.
+    Some((access, readable_count((0..n).map(|i| list.GetAt(i).ok().and_then(|item| item.Id().ok())))))
 }

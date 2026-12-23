@@ -1,6 +1,8 @@
 import AppKit
 import Quartz
 import QuickLookThumbnailing
+import ImageIO
+import UniformTypeIdentifiers
 
 /// The grid view's Tiles style, sized as on Windows at its default size (folder_view.rs
 /// `GRID_SIZES[2]`): tiles 124 wide in rows 150 high with 4 between them, the picture asked
@@ -86,6 +88,103 @@ final class ThumbnailCache {
         }
     }
 
+    /// A folder's preview (issue 3249): a collage of its picturable children's thumbnails,
+    /// kept under the folder's own `key` like a file's thumbnail, so `cached(_:)` and the
+    /// tile's late-arrival guard work for it unchanged. Quick Look returns nothing for a
+    /// folder path, so the collage is composed here, off the main thread. A folder with no
+    /// picturable direct children lands in `failed` (no retry loop), as a file Quick Look
+    /// can't picture does; a child added or removed bumps the folder's `modifiedMs`, hence
+    /// its key, so it is asked again then. A child picture replaced in place does not bump
+    /// the folder's time: the old collage stays until something forgets it (issue 1976's
+    /// file case has no such gap, because the file's own time changes).
+    func requestFolderPreview(_ path: String, key: String, scale: CGFloat, done: @escaping (NSImage) -> Void) {
+        if let image = cached(key) { return done(image) }
+        guard !failed.contains(key) else { return }
+        if pending[key] != nil {
+            pending[key]?.append(done)
+            return
+        }
+        pending[key] = [done]
+        let side = TileMetrics.visual
+        Task.detached(priority: .utility) {
+            let cg = ThumbnailCache.folderCollage(path, side: side, scale: scale)
+            Task { @MainActor in
+                let waiting = ThumbnailCache.shared.pending.removeValue(forKey: key) ?? []
+                guard let cg else {
+                    ThumbnailCache.shared.failed.insert(key)
+                    return
+                }
+                let image = NSImage(cgImage: cg, size: NSSize(width: side, height: side))
+                ThumbnailCache.shared.images.setObject(image, forKey: key as NSString, cost: cg.bytesPerRow * cg.height)
+                ThumbnailCache.shared.keys.insert(key)
+                waiting.forEach { $0(image) }
+            }
+        }
+    }
+
+    /// Up to four direct children, by name, their thumbnails in one square: the listing is
+    /// cut short after this many entries so a huge folder cannot stall it (issue 3249).
+    nonisolated static func folderCollage(_ path: String, side: CGFloat, scale: CGFloat) -> CGImage? {
+        // (scan cap, pictures taken) — bounds the work a folder tile can cause
+        let scanCap = 64, take = 4
+        guard let children = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
+        var images: [CGImage] = []
+        for name in children.sorted().prefix(scanCap) {
+            guard images.count < take else { break }
+            let child = (path as NSString).appendingPathComponent(name)
+            // only plain files: a subfolder (or a package, which is a directory) is not pictured
+            guard (try? FileManager.default.attributesOfItem(atPath: child)[.type] as? FileAttributeType) == .typeRegular else { continue }
+            guard let type = UTType(filenameExtension: (name as NSString).pathExtension),
+                  type.conforms(to: .image) || type.conforms(to: .movie) else { continue }
+            if let cg = childThumbnail(child, side: side, scale: scale) { images.append(cg) }
+        }
+        guard !images.isEmpty else { return nil }
+        let px = Int((side * scale).rounded())
+        guard px > 0,
+              let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.setFillColor(CGColor(gray: 0.92, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: px, height: px))
+        let cols = images.count == 1 ? 1 : 2
+        let rows = (images.count + cols - 1) / cols
+        let cellW = px / cols, cellH = px / rows
+        for (i, cg) in images.enumerated() {
+            // first child top-left: CG draws from the bottom, so row 0 is the top band
+            let cell = CGRect(x: (i % cols) * cellW, y: px - (i / cols + 1) * cellH, width: cellW, height: cellH)
+            let cover = max(CGFloat(cellW) / CGFloat(cg.width), CGFloat(cellH) / CGFloat(cg.height))
+            let drawn = CGRect(x: cell.midX - CGFloat(cg.width) * cover / 2, y: cell.midY - CGFloat(cg.height) * cover / 2,
+                               width: CGFloat(cg.width) * cover, height: CGFloat(cg.height) * cover)
+            ctx.saveGState()
+            ctx.clip(to: cell)
+            ctx.draw(cg, in: drawn)
+            ctx.restoreGState()
+        }
+        return ctx.makeImage()
+    }
+
+    /// One child's thumbnail: ImageIO for a still picture (no generator startup), Quick Look
+    /// for what ImageIO cannot read (a video) — waited for here, on a background thread (issue 3249).
+    nonisolated static func childThumbnail(_ path: String, side: CGFloat, scale: CGFloat) -> CGImage? {
+        let maxPx = Int((side * scale).rounded())
+        if let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) {
+            let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                           kCGImageSourceCreateThumbnailWithTransform: true,
+                           kCGImageSourceThumbnailMaxPixelSize: maxPx] as CFDictionary
+            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options) { return cg }
+        }
+        let done = DispatchSemaphore(value: 0)
+        var result: CGImage?
+        let request = QLThumbnailGenerator.Request(fileAt: URL(fileURLWithPath: path),
+                                                   size: CGSize(width: side, height: side), scale: scale, representationTypes: .thumbnail)
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
+            result = rep?.cgImage
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 10)
+        return result
+    }
+
     /// Forgets every thumbnail (Advanced › Cache › Clear).
     func clear() {
         images.removeAllObjects()
@@ -97,10 +196,12 @@ final class ThumbnailCache {
     /// folder is not listed again, which on a slow share held up the window (issue 1693).
     func forget(under dir: String) {
         let prefix = dir.hasSuffix("/") ? dir : dir + "/"
-        let gone = keys.filter { $0.hasPrefix(prefix) }
+        // a folder's own preview is kept under its path itself, not under `dir + "/"` (issue 3249)
+        let own = dir + "\u{0}"
+        let gone = keys.filter { $0.hasPrefix(prefix) || $0.hasPrefix(own) }
         for path in gone { images.removeObject(forKey: path as NSString) }
         keys.subtract(gone)
-        failed = failed.filter { !$0.hasPrefix(prefix) }
+        failed = failed.filter { !$0.hasPrefix(prefix) && !$0.hasPrefix(own) }
     }
 }
 
@@ -127,6 +228,9 @@ final class TileView: HoverView, NSViewToolTipOwner {
         }
     }
     var isSelected = false { didSet { needsDisplay = true } }
+    /// Tiles: a selected tile shows its full name, wrapped over the tiles below like Finder,
+    /// instead of the two-line "…" clamp (issue 2586). The tile frames do not move.
+    var showsFullName = false { didSet { needsLayout = true } }
     /// Appearance › Alternating row colors, in List: whether the tile stands on a shaded line.
     /// Asked when the tile draws, since the line a tile is on changes with the layout.
     var onStripedLine: (() -> Bool)?
@@ -219,7 +323,22 @@ final class TileView: HoverView, NSViewToolTipOwner {
         let b = max(16, min(28, TileMetrics.visual / 4))
         badge.frame = NSRect(x: picture.frame.minX + 4, y: picture.frame.maxY - b - 4, width: b, height: b)
         let under: CGFloat = TileMetrics.compact ? 1 : 4
-        label.frame = NSRect(x: 4, y: 4 + box + under, width: bounds.width - 8, height: bounds.height - (4 + box + under) - 4)
+        let lw = bounds.width - 8
+        if showsFullName && style == .tiles {
+            // selected: no clamp, the label grows to its full height over the tiles below (issue 2586)
+            label.maximumNumberOfLines = 0
+            let fit = label.sizeThatFits(NSSize(width: lw, height: .greatestFiniteMagnitude)).height
+            label.frame = NSRect(x: 4, y: 4 + box + under, width: lw, height: fit)
+        } else {
+            label.maximumNumberOfLines = TileMetrics.nameLines
+            label.frame = NSRect(x: 4, y: 4 + box + under, width: lw, height: bounds.height - (4 + box + under) - 4)
+        }
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .cell }
+    override func accessibilityLabel() -> String? {
+        facts.isHidden || facts.stringValue.isEmpty ? label.stringValue : "\(label.stringValue), \(facts.stringValue)"
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -261,9 +380,17 @@ final class TileItem: NSCollectionViewItem {
         super.prepareForReuse()
         tile.hoverPoint = nil
         tile.hovered = false
+        tile.showsFullName = false
     }
 
-    override var isSelected: Bool { didSet { tile.isSelected = isSelected } }
+    override var isSelected: Bool {
+        didSet {
+            tile.isSelected = isSelected
+            tile.showsFullName = isSelected
+            // the grown label paints over the tiles below, so the cell draws above them
+            if isSelected { view.superview?.addSubview(view, positioned: .above, relativeTo: nil) }
+        }
+    }
 }
 
 /// The grid itself, with the same keys as the list.
@@ -362,11 +489,15 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
             }
             return
         }
+        // Ctrl+double-click on a folder: a new tab, as a middle click does (issue 3256);
+        // a file falls through to the normal double-click open below.
+        if event.clickCount >= 2, event.modifierFlags.contains(.control), let at = downItem, let list,
+           list.middleClicked(row: list.gridRow(at)) { return }
         super.mouseDown(with: event)
         if event.clickCount == 2 {
             if indexPathForItem(at: convert(event.locationInWindow, from: nil)) != nil {
                 list?.openSelected()
-            } else {
+            } else if !event.modifierFlags.contains(.control) {
                 // Files › Double-click empty space to go up (issue 439)
                 list?.emptySpaceDoubleClicked()
             }
@@ -389,6 +520,11 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
 
     /// Right button on a tile: a drag with it asks Move / Copy / Alias on the drop (RightDrag).
     override func rightMouseDown(with event: NSEvent) {
+        // A Ctrl+double-click may arrive as a right click instead of a left one: on a folder
+        // it is the new-tab gesture, not the menu (issue 3256).
+        if event.clickCount >= 2, event.modifierFlags.contains(.control),
+           let at = indexPathForItem(at: convert(event.locationInWindow, from: nil)), let list,
+           list.middleClicked(row: list.gridRow(at)) { return }
         guard let at = indexPathForItem(at: convert(event.locationInWindow, from: nil)), let list, list.archiveIsNil else {
             return super.rightMouseDown(with: event)
         }

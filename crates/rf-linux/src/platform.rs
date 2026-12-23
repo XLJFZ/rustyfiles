@@ -4345,6 +4345,7 @@ pub mod organize {
 pub mod osver {
     pub const SYSTEM_BACKDROP_BUILD: u32 = 22621;
     pub fn build() -> u32 { 0 }
+    pub fn is_win11() -> bool { false }
     pub fn system_backdrops() -> bool { false }
     pub fn has_system_backdrops(_build: u32) -> bool { false }
 }
@@ -4426,7 +4427,7 @@ pub mod recycle {
 
     #[derive(Debug, Clone, Default)]
     pub struct Restored {
-        pub done: usize,
+        pub done: Vec<(PathBuf, PathBuf)>,
         pub gone: usize,
         pub taken: Vec<(PathBuf, PathBuf)>,
     }
@@ -4637,7 +4638,7 @@ pub mod recycle {
                 None => crate::fileops::rename_no_replace(bin, orig).map(|()| orig.clone()),
             };
             match r {
-                Ok(_) => out.done += 1,
+                Ok(dest) => out.done.push((dest, bin.clone())),
                 Err(e) => {
                     log::warn!("restore {}: {e}", orig.display());
                     out.taken.push((orig.clone(), bin.clone()));
@@ -4779,7 +4780,7 @@ pub mod recycle {
             let dest = trash.trash(std::slice::from_ref(&f)).pop().unwrap().1.unwrap();
             assert!(!f.exists() && dest.exists());
             let r = restore_moved_into(Some(&trash), &[(f.clone(), dest.clone())], &|| false);
-            assert_eq!((r.done, r.gone, r.taken.len()), (1, 0, 0));
+            assert_eq!((r.done.len(), r.gone, r.taken.len()), (1, 0, 0));
             assert_eq!(std::fs::read(&f).unwrap(), b"hello");
             assert!(!dest.exists());
             assert!(trash.list().unwrap().is_empty(), "the .trashinfo record goes too");
@@ -4795,7 +4796,7 @@ pub mod recycle {
             let dest = trash.trash(std::slice::from_ref(&f)).pop().unwrap().1.unwrap();
             std::fs::write(&f, b"new").unwrap();
             let r = restore_moved_into(Some(&trash), &[(f.clone(), dest.clone())], &|| false);
-            assert_eq!((r.done, r.taken.len()), (0, 1));
+            assert_eq!((r.done.len(), r.taken.len()), (0, 1));
             assert_eq!(std::fs::read(&f).unwrap(), b"new", "the file there is not written over");
             assert_eq!(std::fs::read(&dest).unwrap(), b"old");
             let _ = std::fs::remove_dir_all(&d);
@@ -4806,7 +4807,7 @@ pub mod recycle {
             let d = scratch("undo-gone");
             let gone = d.join("Trash/files/notes.txt");
             let r = restore_moved_into(None, &[(d.join("notes.txt"), gone)], &|| false);
-            assert_eq!((r.done, r.gone, r.taken.len()), (0, 1, 0));
+            assert_eq!((r.done.len(), r.gone, r.taken.len()), (0, 1, 0));
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -5753,6 +5754,8 @@ pub mod window {
     pub fn set_rounded_no_border(_hwnd: isize) {}
     pub fn set_border_color(_hwnd: isize, _colorref: u32) {}
     pub fn set_dark_mode(_hwnd: isize, _dark: bool) {}
+    // Linux stub for the Windows-only no-activate click handling; there is no activation to suppress here.
+    pub fn answer_no_activate(_hwnd: isize) {}
     pub fn set_system_corners(_hwnd: isize) {}
     pub fn set_small_corners(_hwnd: isize) {}
     pub fn set_round_corners(_hwnd: isize) {}

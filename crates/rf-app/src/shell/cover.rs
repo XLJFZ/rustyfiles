@@ -187,7 +187,7 @@ struct Ready {
 enum Event {
     Loaded(Box<Ready>),
     Items(Vec<ItemChange>),
-    Wallpaper(Box<Wallpaper>),
+    Wallpaper { wp: Box<Wallpaper>, rewritten: bool },
     /// The z-order may have changed under us (a foreground change, a minimize).
     ZMoved,
 }
@@ -653,8 +653,8 @@ fn start(cx: &mut App) {
     crate::dock::parts_status::note(crate::dock::parts::Part::Desktop, None);
 
     let wall_tx = parking_lot::Mutex::new(tx.clone());
-    let follower = Follower::start(&SystemWatch::standard(), Arc::new(SystemWallpaper::default()), Arc::new(rf_win::desktop::wallpaper::DiskStamper), Duration::from_millis(400), move |wp, _| {
-        let _ = wall_tx.lock().unbounded_send(Event::Wallpaper(Box::new(wp)));
+    let follower = Follower::start(&SystemWatch::standard(), Arc::new(SystemWallpaper::default()), Arc::new(rf_win::desktop::wallpaper::DiskStamper), Duration::from_millis(400), move |wp, changed| {
+        let _ = wall_tx.lock().unbounded_send(Event::Wallpaper { wp: Box::new(wp), rewritten: changed.rewritten });
     });
     let z_tx = parking_lot::Mutex::new(tx.clone());
     let zwatch = match rf_win::desktop::cover::ZWatch::start(move || {
@@ -743,11 +743,11 @@ fn on_event(ev: Event, cx: &mut App) {
                 v.update(cx, |v, cx| v.items_changed(changes.clone(), cx));
             }
         }
-        Event::Wallpaper(wp) => {
+        Event::Wallpaper { wp, rewritten } => {
             let wp = *wp;
             cx.global_mut::<CoverHost>().wallpaper = Some(wp.clone());
             for v in views(cx) {
-                v.update(cx, |v, cx| v.wallpaper_changed(wp.clone(), cx));
+                v.update(cx, |v, cx| v.wallpaper_changed(wp.clone(), rewritten, cx));
             }
         }
         // (from the message loop, with the app not borrowed: moving a window answers messages the toolkit must be able to take)
