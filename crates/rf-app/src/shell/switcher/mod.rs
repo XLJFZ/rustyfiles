@@ -9,7 +9,7 @@
 //! that runs here. The shell host, later, calls [`open`] when its chord fires and feeds the chord's effects to [`apply_effect`]
 //! (the chord and the hook are `rf_win::switcher::{chord, hook}`).
 //!
-//! WHAT EXISTS WHEN. Nothing while the switcher is closed: no window, no thumbnails, no timer, no thread of its own. [`open`] makes
+//! WHAT EXISTS WHEN. Nothing while the switcher is closed: no window, no thumbnails, no timer (one idle thread stays: `sta::call_desktops`). [`open`] makes
 //! the window (a transparent pop-up, created when needed, not kept hidden: creating it is the cost, measured live and logged at
 //! info level as "switcher: opened in ..."), lists the windows once, and registers one DWM picture per live card; [`close`] removes
 //! all of it. Only a few dozen small icon bitmaps are kept in memory between two openings (`view::forget_icons` lets go of them).
@@ -111,7 +111,7 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         log::warn!("switcher: no monitor under the pointer");
         return false;
     };
-    let listing = rf_win::switcher::list(ComRoute::ShellThread, Options::default());
+    let listing = rf_win::switcher::list(ComRoute::OwnThread, Options::default());
     let listed_at = started.elapsed();
     let previous = rf_win::dock::foreground_root();
     let mut session = Session::open_from(listing.items, req.scope, req.backwards, listing.front_listed);

@@ -845,13 +845,14 @@ impl FolderView {
         // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own, listing the items by name
         if self.tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
             let names: Vec<String> = items.iter().map(|c| c.name.clone()).collect();
+            let gone: std::collections::HashSet<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             crate::tc_confirm::show_delete_named(
                 names,
                 true,
                 move |cx| {
-                    let view = view.clone();
-                    crate::status_center::delete_in_shell(cx, paths.clone(), move |cx| {
-                        let _ = view.update(cx, |v, cx| v.refresh(cx));
+                    let (view, gone) = (view.clone(), gone.clone());
+                    crate::status_center::delete_in_shell(cx, paths.clone(), move |ok, cx| {
+                        let _ = view.update(cx, |v, cx| if ok { v.remove_shell_items(&gone, cx) } else { v.refresh(cx) });
                     });
                 },
                 window,
@@ -866,8 +867,11 @@ impl FolderView {
             vec![
                 crate::prompt::Button::new(t!("Sil"), crate::prompt::Kind::Danger, move |_, _, cx| {
                     let view = view.clone();
-                    crate::status_center::delete_in_shell(cx, paths.clone(), move |cx| {
-                        let _ = view.update(cx, |v, cx| v.refresh(cx));
+                    let gone: std::collections::HashSet<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    crate::status_center::delete_in_shell(cx, paths.clone(), move |ok, cx| {
+                        // done: the items leave the list as it stands, nothing is read again; not done (stopped, an item the device
+                        // kept): the folder is read again in the background and merged (see `folder_view::shell_merge`)
+                        let _ = view.update(cx, |v, cx| if ok { v.remove_shell_items(&gone, cx) } else { v.refresh(cx) });
                     });
                     Ok(())
                 }),
@@ -1524,7 +1528,8 @@ impl FolderView {
         // the box holds the name in the isolate the row shows it in (issue 3527: the extension stood on the other side in the box)
         let (name, name_at) = crate::rtl::edit_text(&name);
         let (input, sub) = if self.uses_multiline_rename() {
-            let inp = cx.new(|cx| crate::text_menu::rename_area(name, window, cx));
+            let max_rows = self.grid_rename_max_rows();
+            let inp = cx.new(|cx| crate::text_menu::rename_area(name, max_rows, window, cx));
             let sub = cx.subscribe_in(&inp, window, |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     crate::rtl::keep_edit_isolate(state, window, cx);

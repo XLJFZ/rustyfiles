@@ -1474,10 +1474,11 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                         .child(badges)
                         .children(stats.filter(|_| !open).map(|s| stats_marks(p, s, false))),
                 )
-                // (one line with an ellipsis while the row is closed; opened, the whole sentence, on as many lines as it takes: issue 3643)
+                // (up to three lines with an ellipsis while the row is closed: one, then two, cut most summaries short (the user,
+                // 2026-12-23); opened, the whole sentence, on as many lines as it takes: issue 3643)
                 .child({
                     let line = div().text_xs().text_color(p.text_secondary);
-                    if open { line } else { line.truncate() }.child(summary(info))
+                    if open { line } else { line.line_clamp(3).text_ellipsis() }.child(summary(info))
                 }),
         )
         .on_click(toggle);
@@ -2181,12 +2182,14 @@ mod tests {
         let info = list.addons.iter().find(|i| i.id == "hyperdrive").unwrap();
         assert_eq!(info.name, "hyperdrive");
         assert_eq!(info.license, "MIT");
-        assert_eq!(info.maker(), crate::addons::Maker::Community);
+        // (rustyfiles' own add-on: rclone is the program it downloads and runs)
+        assert_eq!(info.maker(), crate::addons::Maker::Rustyfiles);
         assert!(info.file().is_some());
-        for (arch, cpu) in [("x64", "amd64"), ("arm64", "arm64")] {
+        // (its own releases, each with rclone's build inside: the version is hyperdrive's, not rclone's)
+        for arch in ["x64", "arm64"] {
             let file = &info.files[arch];
             let v = &info.version;
-            assert_eq!(file.url, format!("https://downloads.rclone.org/v{v}/rclone-v{v}-windows-{cpu}.zip"));
+            assert_eq!(file.url, format!("https://github.com/gelenmedya/hyperdrive/releases/download/v{v}/hyperdrive-{v}-{arch}.zip"));
             assert!(file.size > 0);
             assert!(file.sha256.len() == 64 && file.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
         }

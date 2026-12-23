@@ -695,7 +695,12 @@ fn collect_shortcuts(dir: &Path, depth: u32, out: &mut Vec<Listed>) {
         let p = e.path();
         match e.file_type() {
             Ok(t) if t.is_dir() && depth > 0 => collect_shortcuts(&p, depth - 1, out),
-            Ok(t) if t.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) => here.push(Listed { path: p, shown: None }),
+            Ok(t)
+                if t.is_file()
+                    && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk") || x.eq_ignore_ascii_case("url")) =>
+            {
+                here.push(Listed { path: p, shown: None })
+            }
             _ => {}
         }
     }

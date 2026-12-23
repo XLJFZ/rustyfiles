@@ -39,6 +39,24 @@ use std::time::{Duration, Instant};
 
 /// How often the open panel reads the list again. Windows has no event for a program without package identity.
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
+/// How long the listener waits after a `Remove` before reading the list back, so rapid clicks batch into one read.
+pub const REMOVE_SETTLE: Duration = Duration::from_millis(250);
+/// Longest a burst of rapid removals may delay the follow-up read from the first click in the burst.
+pub const REMOVE_MAX_WAIT: Duration = Duration::from_millis(750);
+/// Windows HRESULT when a notification is already gone (`ERROR_NOT_FOUND`).
+pub const HR_NOT_FOUND: i32 = 0x80070490u32 as i32;
+
+/// Whether a batch of `RemoveNotification` calls should hide removal buttons globally.
+/// An already-gone notification (`ERROR_NOT_FOUND`) is not treated as a refusal.
+pub fn batch_refused(total: usize, succeeded: usize, non_not_found_failed: usize) -> bool {
+    total > 0 && succeeded == 0 && non_not_found_failed > 0
+}
+
+/// When the listener should run its debounced follow-up read after one or more queued `Remove` calls:
+/// `REMOVE_SETTLE` after the last click, capped at `REMOVE_MAX_WAIT` after the first click in the burst.
+pub fn remove_burst_due(burst: Option<(Instant, Instant)>) -> Option<Instant> {
+    burst.map(|(first, last)| (last + REMOVE_SETTLE).min(first + REMOVE_MAX_WAIT))
+}
 
 /// The page of Windows' settings where the user allows notification access.
 pub const PRIVACY_PAGE: &str = "ms-settings:privacy-notifications";
@@ -230,7 +248,7 @@ pub struct Group {
     pub items: Vec<usize>,
 }
 
-fn group_key(t: &Toast) -> String {
+pub fn group_key(t: &Toast) -> String {
     if t.app_id.trim().is_empty() { t.app.trim().to_lowercase() } else { t.app_id.trim().to_lowercase() }
 }
 
@@ -1184,6 +1202,32 @@ mod tests {
         assert_eq!(read_worker_count(64), 8);
         assert_eq!(read_worker_count(103), 8);
         assert_eq!(read_worker_count(500), 8);
+    }
+
+    #[test]
+    fn already_gone_notifications_do_not_hide_remove_buttons() {
+        assert!(!batch_refused(0, 0, 0));
+        // only ERROR_NOT_FOUND (0x80070490): item was already gone, not refused
+        assert!(!batch_refused(1, 0, 0));
+        // partial success: removal still works
+        assert!(!batch_refused(3, 1, 2));
+        // nothing succeeded and a real error occurred: refuse
+        assert!(batch_refused(2, 0, 1));
+        assert_eq!(HR_NOT_FOUND as u32, 0x80070490);
+    }
+
+    #[test]
+    fn remove_burst_debounces_and_caps_at_max_wait() {
+        let base = Instant::now();
+        assert_eq!(remove_burst_due(None), None);
+        // Single click settles after REMOVE_SETTLE.
+        assert_eq!(remove_burst_due(Some((base, base))), Some(base + REMOVE_SETTLE));
+        // Second click 150 ms later extends the settle window.
+        let second = base + Duration::from_millis(150);
+        assert_eq!(remove_burst_due(Some((base, second))), Some(second + REMOVE_SETTLE));
+        // Click at 600 ms is capped at REMOVE_MAX_WAIT (750 ms) from the first click.
+        let late = base + Duration::from_millis(600);
+        assert_eq!(remove_burst_due(Some((base, late))), Some(base + REMOVE_MAX_WAIT));
     }
 
     /// Read-only: the clock functions agree with each other.

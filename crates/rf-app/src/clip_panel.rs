@@ -106,6 +106,50 @@ pub struct Row {
     pub id: u64,
     pub pinned: bool,
     pub shown: Preview,
+    /// A picture's small copy for its row (the user, 2026-12-23: the list said only "Image 1920 x 1080").
+    pub thumb: Option<Arc<gpui::RenderImage>>,
+}
+
+/// The picture rows' small copies, by entry id: made once, off the interface thread, and dropped with their entry.
+static THUMBS: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, Arc<gpui::RenderImage>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// The longest side of a row's picture, in pixels: twice what the row shows, for a 2x screen.
+const THUMB_SIDE: u32 = 128;
+
+/// A small copy of a copied picture for its row. The clipboard holds a PNG or a bitmap without its file header (CF_DIB): the header
+/// is put in front so the BMP reader takes it.
+pub fn thumbnail(bytes: &[u8], is_png: bool) -> Option<Arc<gpui::RenderImage>> {
+    let img = if is_png { image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()? } else {
+        image::load_from_memory_with_format(&dib_as_bmp(bytes)?, image::ImageFormat::Bmp).ok()?
+    };
+    let mut buf = img.thumbnail(THUMB_SIDE, THUMB_SIDE).to_rgba8();
+    crate::icon_theme::to_bgra(buf.as_mut());
+    Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+/// A clipboard bitmap (BITMAPINFOHEADER or a later one, then its masks and colours, then the pixels) as a BMP file.
+pub fn dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    let u32_at = |at: usize| dib.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let header = u32_at(0)? as usize;
+    let bits = u16::from_le_bytes([*dib.get(14)?, *dib.get(15)?]) as u32;
+    let compression = u32_at(16)?;
+    let used = u32_at(32)?;
+    // BI_BITFIELDS / BI_ALPHABITFIELDS after a plain 40-byte header carry their masks there; later headers hold them inside
+    let masks = if header == 40 { match compression { 3 => 12, 6 => 16, _ => 0 } } else { 0 };
+    let colours = if used > 0 { used } else if bits <= 8 { 1 << bits } else { 0 };
+    let offset = 14 + header + masks + colours as usize * 4;
+    if header < 40 || offset - 14 > dib.len() {
+        return None;
+    }
+    let size = 14 + dib.len();
+    let mut bmp = Vec::with_capacity(size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(size as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&(offset as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -196,7 +240,26 @@ pub fn revision(cx: &App) -> u64 {
 pub fn snapshot(cx: &App) -> Option<gpui::Task<Vec<Row>>> {
     let store = cx.try_global::<Recording>()?.store.clone();
     Some(cx.background_executor().spawn(async move {
-        store.lock().entries().map(|e| Row { id: e.id, pinned: e.pinned, shown: preview(&e.kept) }).collect()
+        // (the pictures' bytes are copied out under the lock; the small copies are made after it, once per entry)
+        let mut new: Vec<(u64, Vec<u8>, bool)> = Vec::new();
+        let mut rows: Vec<Row> = {
+            let store = store.lock();
+            let known = THUMBS.lock();
+            store.entries().map(|e| {
+                if let Kept::Image { png_or_dib, is_png } = &e.kept && !known.contains_key(&e.id) {
+                    new.push((e.id, png_or_dib.clone(), *is_png));
+                }
+                Row { id: e.id, pinned: e.pinned, shown: preview(&e.kept), thumb: None }
+            }).collect()
+        };
+        let made: Vec<(u64, Arc<gpui::RenderImage>)> = new.into_iter().filter_map(|(id, bytes, png)| thumbnail(&bytes, png).map(|t| (id, t))).collect();
+        let mut thumbs = THUMBS.lock();
+        thumbs.extend(made);
+        thumbs.retain(|id, _| rows.iter().any(|r| r.id == *id));
+        for r in &mut rows {
+            r.thumb = thumbs.get(&r.id).cloned();
+        }
+        rows
     }))
 }
 
@@ -226,7 +289,34 @@ pub fn paste_entry(id: u64, target: isize, cx: &App) -> Option<gpui::Task<PasteR
 #[cfg(test)]
 mod tests {
     // (explicit names: `super::*` would bring the toolkit's own `test` attribute along and shadow the standard one)
-    use super::{ClipKey, Kept, Preview, page_size, image_size, move_selection, note_for, preview, selected_index, visible_rows};
+    use super::{ClipKey, Kept, Preview, page_size, image_size, dib_as_bmp, thumbnail, move_selection, note_for, preview, selected_index, visible_rows};
+
+    #[test]
+    fn a_copied_picture_gets_a_small_copy_for_its_row() {
+        // a 2 x 2, 32-bit bitmap as the clipboard holds it (no file header)
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40;
+        dib[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 32;
+        dib.extend_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+        let bmp = dib_as_bmp(&dib).unwrap();
+        assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(u32::from_le_bytes([bmp[10], bmp[11], bmp[12], bmp[13]]), 54, "the pixels start after the two headers");
+        // (a 32-bit bitmap's fourth byte is padding unless masks say otherwise: the picture stays opaque, not invisible)
+        let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0)[3], 255);
+        assert!(thumbnail(&dib, false).is_some());
+        // a big PNG comes down to the row's size, its shape kept
+        let mut png = Vec::new();
+        image::RgbaImage::new(600, 200).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let t = thumbnail(&png, true).unwrap();
+        let size = t.size(0);
+        assert_eq!((size.width.0, size.height.0), (128, 43));
+        assert!(dib_as_bmp(&[0u8; 8]).is_none(), "too short to be a bitmap");
+        assert!(thumbnail(b"not a picture", true).is_none());
+    }
     use rf_win::cliphist::paste::PasteResult;
     use std::path::PathBuf;
 

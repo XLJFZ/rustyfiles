@@ -979,12 +979,11 @@ impl CcView {
             Ev::Media(m) => {
                 // the picture GPUI draws is made once per artwork, here (the pixels were decoded and cut down on the media thread)
                 let id = m.session.as_ref().and_then(|s| s.artwork.as_ref()).map(|a| a.id);
-                match (id, self.art.as_ref().map(|a| a.0)) {
-                    (None, _) => self.art = None,
-                    (Some(id), cur) if cur != Some(id) => {
-                        self.art = m.session.as_ref().and_then(|s| s.artwork.as_deref()).and_then(art_image).map(|i| (id, i));
-                    }
-                    _ => {}
+                if id != self.art.as_ref().map(|a| a.0) {
+                    let new = id.and_then(|id| m.session.as_ref().and_then(|s| s.artwork.as_deref()).and_then(art_image).map(|i| (id, i)));
+                    // (this window is hidden and used again, never closed: every track's artwork stayed in its sprite atlas)
+                    let old = std::mem::replace(&mut self.art, new);
+                    super::tray_strip::retire(old.map(|(_, i)| i).into_iter().collect(), cx);
                 }
                 self.media = Some(m);
             }
@@ -1167,11 +1166,7 @@ impl CcView {
         }
         self.closing = true;
         std::thread::spawn(move || {
-            let shown = url.clone();
-            let ok = rf_win::sta::call(Duration::from_secs(15), move || rf_win::shell::open(Path::new(&url))).and_then(Result::ok);
-            if ok.is_none() {
-                log::warn!("control centre: cannot open {shown}");
-            }
+            super::panel_parts::open_now(&format!("control centre: cannot open {url}"), move || rf_win::shell::open(Path::new(&url)));
         });
         cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
     }
@@ -2373,10 +2368,7 @@ fn wants_sign_in(cx: &App) -> bool {
 /// Opens a Windows page (`ms-settings:...`) through the shell, on the one shell thread and from a thread that may wait for it.
 fn open_uri(uri: &'static str) {
     std::thread::spawn(move || {
-        let ok = rf_win::sta::call(Duration::from_secs(15), move || rf_win::shell::open(Path::new(uri))).and_then(Result::ok);
-        if ok.is_none() {
-            log::warn!("control centre: cannot open {uri}");
-        }
+        super::panel_parts::open_now(&format!("control centre: cannot open {uri}"), move || rf_win::shell::open(Path::new(uri)));
     });
 }
 

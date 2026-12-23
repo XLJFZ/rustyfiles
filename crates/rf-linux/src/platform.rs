@@ -1694,6 +1694,9 @@ pub mod fileops {
         }
     }
 
+    /// New names for some items of a transfer, by their path before it (see [`Tracker::names`]).
+    pub type Names = std::collections::HashMap<PathBuf, std::ffi::OsString>;
+
     pub struct Tracker {
         pub bytes: Arc<ByteProgress>,
         pub on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>,
@@ -1707,6 +1710,9 @@ pub mod fileops {
         pub in_use: Option<Box<dyn Fn(&[PathBuf], Held) -> bool + Send + Sync>>,
         pub no_room: Option<Box<dyn Fn(&Path, u64, u64) -> NoRoom + Send + Sync>>,
         pub retitle: Option<Box<dyn Fn(String) + Send + Sync>>,
+        /// The names items arrive under when that is not the name they have now, by where they are now (issue 5266: Undo of a move that
+        /// kept both). A name that is taken is a conflict like any other.
+        pub names: Mutex<Names>,
     }
 
     impl Tracker {
@@ -1725,6 +1731,11 @@ pub mod fileops {
                 _ => crate::fastcopy::Verify::Off,
             }
         }
+        /// The name `src` arrives under: the one asked for, else its own.
+        pub fn arriving_name(&self, src: &Path) -> Option<std::ffi::OsString> {
+            self.names.lock().unwrap().get(src).cloned().or_else(|| src.file_name().map(Into::into))
+        }
+
         pub fn new(on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>, cancel: Arc<AtomicBool>) -> Self {
             Self {
                 bytes: Arc::new(ByteProgress::default()),
@@ -1739,6 +1750,7 @@ pub mod fileops {
                 in_use: None,
                 no_room: None,
                 retitle: None,
+                names: Default::default(),
             }
         }
     }
@@ -4189,6 +4201,8 @@ pub mod look {
             }
         }
         impl std::error::Error for PdfError {}
+
+        pub fn end_process_after_use(_code: i32) {}
 
         pub struct Pdf;
         impl Pdf {

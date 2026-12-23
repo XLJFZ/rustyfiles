@@ -29,7 +29,7 @@
 //! service over a fake feed. The real [`GpuiActions`] is exercised only in a live run.
 
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -496,23 +496,39 @@ impl Actions for GpuiActions<'_> {
 /// of its own (it enumerates every window and asks each to minimize or restore, without waiting).
 pub(crate) fn toggle_show_desktop() {
     use rf_win::desktop::showdesktop::{Driver, SystemOps};
-    static DRIVER: parking_lot::Mutex<Option<Driver<SystemOps>>> = parking_lot::Mutex::new(None);
-    let spawned = std::thread::Builder::new().name("rf-show-desktop".into()).spawn(|| {
-        // Over Explorer's own desktop (no cover of ours): Explorer's Show Desktop. Ours minimizes the windows that have a minimize box
-        // and then raises OUR desktop above the rest; without our desktop there was nothing to raise, so a program with no minimize
-        // box (a game launcher drawing its own frame) stayed in front (issue 1811). Explorer's puts its desktop above those too.
-        let driver_busy = DRIVER.lock().as_ref().is_some_and(|d| d.showing());
-        if !driver_busy && !rf_win::desktop::cover::has_covers() && rf_win::desktop::showdesktop::explorer_running() {
-            match rf_win::desktop::showdesktop::explorer_toggle_desktop() {
-                Ok(()) => return,
-                Err(e) => log::info!("show desktop: Explorer's did not answer ({e}), ours instead"),
+    static QUEUE: OnceLock<Option<std::sync::mpsc::Sender<()>>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("rf-show-desktop".into()).spawn(move || {
+            let mut driver = Driver::new(SystemOps);
+            while rx.recv().is_ok() {
+                toggle_show_desktop_once(&mut driver);
+            }
+        });
+        match spawned {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                log::warn!("win+d: the worker did not start: {e}");
+                None
             }
         }
-        DRIVER.lock().get_or_insert_with(|| Driver::new(SystemOps)).toggle_show_desktop();
     });
-    if let Err(e) = spawned {
-        log::warn!("win+d: the thread did not start: {e}");
+    if queue.as_ref().is_some_and(|tx| tx.send(()).is_err()) {
+        log::warn!("win+d: the worker stopped before handling the request");
     }
+}
+
+fn toggle_show_desktop_once(driver: &mut rf_win::desktop::showdesktop::Driver<rf_win::desktop::showdesktop::SystemOps>) {
+    // Keep toggles on one worker: Explorer's operation and ours both invert desktop state, so overlapping requests can undo each
+    // other out of order (issue 1811).
+    let driver_busy = driver.showing();
+    if !driver_busy && !rf_win::desktop::cover::has_covers() && rf_win::desktop::showdesktop::explorer_running() {
+        match rf_win::desktop::showdesktop::explorer_toggle_desktop() {
+            Ok(()) => return,
+            Err(e) => log::info!("show desktop: Explorer's did not answer ({e}), ours instead"),
+        }
+    }
+    driver.toggle_show_desktop();
 }
 
 struct KeysHost {

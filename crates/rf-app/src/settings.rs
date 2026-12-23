@@ -1586,6 +1586,16 @@ dock_own_notifications = 3
     }
 
     #[test]
+    fn performance_mode_shows_a_plate_instead_of_magnifying() {
+        use super::DockMagnify::{self, Full, Highlight, Off, Subtle};
+        let hover = |dock_magnify: DockMagnify, dock_performance| Settings { dock_magnify, dock_performance, ..Default::default() }.dock_hover();
+        for (chosen, in_performance) in [(Off, Off), (Highlight, Highlight), (Subtle, Highlight), (Full, Highlight)] {
+            assert_eq!(hover(chosen, false), chosen);
+            assert_eq!(hover(chosen, true), in_performance);
+        }
+    }
+
+    #[test]
     fn a_wrong_dock_value_falls_back_without_costing_the_other_settings() {
         let s = Settings::parse_lenient("dock_enabled = \"evet\"\ndock_reserve = false\nshow_hidden = true\n").unwrap();
         assert!(!s.dock_enabled);

@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
+    COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_REQUIRES_ELEVATION, COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
     FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation,
-    IShellItem, SHCreateItemFromParsingName,
+    IShellItem, IShellItemArray, SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
 
@@ -38,16 +38,21 @@ fn item(p: &Path) -> anyhow::Result<IShellItem> {
     }
 }
 
+pub(crate) fn dialog_owner() -> Option<windows::Win32::Foundation::HWND> {
+    let owner = DIALOG_OWNER.load(std::sync::atomic::Ordering::Relaxed);
+    if owner == 0 {
+        return None;
+    }
+    let hwnd = windows::Win32::Foundation::HWND(owner as *mut _);
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool().then_some(hwnd)
+}
+
 pub(crate) fn new_op(flags: u32) -> anyhow::Result<IFileOperation> {
     ensure_com();
     let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
     unsafe { op.SetOperationFlags(FILEOPERATION_FLAGS(flags))? };
-    let owner = DIALOG_OWNER.load(std::sync::atomic::Ordering::Relaxed);
-    if owner != 0 {
-        let hwnd = windows::Win32::Foundation::HWND(owner as *mut _);
-        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() {
-            let _ = unsafe { op.SetOwnerWindow(hwnd) };
-        }
+    if let Some(hwnd) = dialog_owner() {
+        let _ = unsafe { op.SetOwnerWindow(hwnd) };
     }
     Ok(op)
 }
@@ -165,8 +170,10 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow:
 fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let op_kind = if kind == Transfer::Copy { Op::Copy } else { Op::Move };
     needs_shell(op_kind)?;
+    // (taken here: a quiet pass runs with a tracker of its own)
+    let names = tracker.names.lock().unwrap().clone();
     let run = move |sources: &[PathBuf], extra: u32, tracker: Arc<Tracker>| {
-        let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
+        let (sources, dest_dir, names) = (sources.to_vec(), dest_dir.to_path_buf(), names.clone());
         engine(op_kind, move |life| {
             let op = new_op(flags | extra)?;
             let dest = item(&dest_dir)?;
@@ -176,10 +183,12 @@ fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], dest_dir: &Path,
                 }
                 let it = item(s)?;
                 life.beat();
+                let name = names.get(s).map(|n| windows::core::HSTRING::from(n.as_os_str()));
+                let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
                 unsafe {
                     match kind {
-                        Transfer::Copy => op.CopyItem(&it, &dest, PCWSTR::null(), None)?,
-                        Transfer::Move => op.MoveItem(&it, &dest, PCWSTR::null(), None)?,
+                        Transfer::Copy => op.CopyItem(&it, &dest, name, None)?,
+                        Transfer::Move => op.MoveItem(&it, &dest, name, None)?,
                     }
                 }
             }
@@ -213,9 +222,52 @@ fn declined(hr: HRESULT) -> bool {
 }
 
 /// The item needs rights this process does not have: the pass with the engine's own windows asks for them (the administrator
-/// window, then UAC). `COPYENGINE_E_ACCESS_DENIED_SRC` is what a file in Program Files gets in the quiet pass.
-fn needs_rights(hr: HRESULT) -> bool {
-    hr == COPYENGINE_E_ACCESS_DENIED_SRC || hr == COPYENGINE_E_ACCESS_DENIED_DEST || hr == HRESULT(0x80070005_u32 as i32) || hr == HRESULT(0x800702E4_u32 as i32)
+/// window, then UAC). `COPYENGINE_E_ACCESS_DENIED_SRC` is what a file in Program Files gets in the quiet pass;
+/// `COPYENGINE_E_REQUIRES_ELEVATION` is returned when elevation is explicitly required.
+pub(crate) fn needs_rights(hr: HRESULT) -> bool {
+    hr == COPYENGINE_E_ACCESS_DENIED_SRC
+        || hr == COPYENGINE_E_ACCESS_DENIED_DEST
+        || hr == COPYENGINE_E_REQUIRES_ELEVATION
+        || hr == HRESULT(0x80070005_u32 as i32)
+        || hr == HRESULT(0x800702E4_u32 as i32)
+}
+
+/// Outcome of one `IFileOperation::DeleteItems` pass over an `IShellItemArray` (used by `recycle::delete_by_keys`).
+pub(crate) struct DeleteArrayPass {
+    pub aborted: bool,
+    pub failures: Vec<HRESULT>,
+    pub perform_err: Option<windows::core::Error>,
+}
+
+/// Runs one `IFileOperation::DeleteItems` pass on `items` with `flags`, capturing per-item `PostDeleteItem` failure
+/// `HRESULT`s alongside any top-level `PerformOperations` error so callers can detect elevation-required failures
+/// suppressed by `FOF_NOERRORUI` (issue #4819).
+pub(crate) fn delete_array_pass(items: &IShellItemArray, flags: u32) -> anyhow::Result<DeleteArrayPass> {
+    let op = new_op(flags)?;
+    let tracker = quiet_tracker();
+    let life = Life::new();
+    let sink: IFileOperationProgressSink = Sink { tracker: tracker.clone(), last: std::sync::Mutex::new((0, 0)), life }.into();
+    let cookie = unsafe { op.Advise(&sink)? };
+    let res = (|| -> anyhow::Result<DeleteArrayPass> {
+        unsafe { op.DeleteItems(items)? };
+        let perform_res = unsafe { op.PerformOperations() };
+        let aborted = unsafe { op.GetAnyOperationsAborted() }.map(|b| b.as_bool()).unwrap_or(false);
+        let mut failures: Vec<HRESULT> = tracker.failures.lock().unwrap().iter().map(|(h, _)| *h).collect();
+        let perform_err = match perform_res {
+            Ok(()) => None,
+            Err(e) => {
+                if !failures.contains(&e.code()) {
+                    failures.push(e.code());
+                }
+                Some(e)
+            }
+        };
+        Ok(DeleteArrayPass { aborted, failures, perform_err })
+    })();
+    unsafe {
+        let _ = op.Unadvise(cookie);
+    }
+    res
 }
 
 /// Whether the quiet pass's outcome is final, so that nothing is tried again: the user declined a question of the engine's, or
@@ -676,6 +728,9 @@ impl ByteProgress {
     }
 }
 
+/// New names for some items of a transfer, by their path before it (see [`Tracker::names`]).
+pub type Names = std::collections::HashMap<PathBuf, std::ffi::OsString>;
+
 /// Progress reporting for one operation. `on_progress(total, done, current_item)`;
 /// `total`/`done` are the shell's abstract work units (use done/total as a fraction).
 pub struct Tracker {
@@ -713,6 +768,9 @@ pub struct Tracker {
     /// stopped at.
     pub spare_unrecyclable: AtomicBool,
     pub unrecyclable: std::sync::Mutex<Vec<PathBuf>>,
+    /// The names items arrive under when that is not the name they have now, by where they are now (issue 5266: Undo of a move that
+    /// kept both). A name that is taken is a conflict like any other.
+    pub names: std::sync::Mutex<Names>,
 }
 
 /// A delete or a move whose items another program held were skipped in the app's "in use" window: everything else was done.
@@ -777,6 +835,7 @@ impl Tracker {
             retitle: None,
             spare_unrecyclable: AtomicBool::new(false),
             unrecyclable: Default::default(),
+            names: Default::default(),
         }
     }
 }
@@ -1215,6 +1274,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Issue 5266: Windows' engine too gives an item the name asked for, by a copy as by a move, and leaves the others theirs.
+    #[test]
+    fn the_shell_engine_gives_an_item_the_name_asked_for() {
+        let d = scratch("names");
+        std::fs::create_dir_all(d.join("dst")).unwrap();
+        std::fs::write(d.join("photo (2).jpg"), b"mine").unwrap();
+        std::fs::write(d.join("other.jpg"), b"other").unwrap();
+        for kind in [Transfer::Copy, Transfer::Move] {
+            let t = quiet_tracker();
+            t.names.lock().unwrap().insert(d.join("photo (2).jpg"), "photo.jpg".into());
+            assert!(transfer_tracked(kind, &[d.join("photo (2).jpg"), d.join("other.jpg")], &d.join("dst"), t.clone()).unwrap());
+            assert_eq!(std::fs::read(d.join("dst").join("photo.jpg")).unwrap(), b"mine", "{kind:?}");
+            assert!(d.join("dst").join("other.jpg").exists() && !d.join("dst").join("photo (2).jpg").exists(), "{kind:?}");
+            assert!(t.results.lock().unwrap().iter().any(|(_, made)| made.ends_with("photo.jpg")), "{kind:?}");
+            assert_eq!(d.join("photo (2).jpg").exists(), kind == Transfer::Copy);
+            std::fs::remove_dir_all(d.join("dst")).unwrap();
+            std::fs::create_dir_all(d.join("dst")).unwrap();
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// A file called `nul` (made by its `\\?\` name) was listed and could not be deleted: its plain path means the NUL device.

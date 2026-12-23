@@ -578,9 +578,7 @@ impl MenuView {
     fn open_in_shell(path: PathBuf) {
         rf_win::look::win::allow_any_foreground();
         std::thread::spawn(move || {
-            if rf_win::sta::call(Duration::from_secs(15), move || rf_win::openrules::open(&path)).and_then(Result::ok).is_none() {
-                log::warn!("dock: a system tool could not be opened");
-            }
+            super::panel_parts::open_now("dock: a system tool could not be opened", move || rf_win::openrules::open(&path));
         });
     }
 
@@ -615,7 +613,15 @@ impl MenuView {
                 self.finish_chosen(cx);
             }
             Act::TaskManager => {
-                super::actions::open_task_manager();
+                if crate::settings::dock_hypertask() {
+                    // The menu has the foreground until its closing animation finishes.
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;
+                        super::actions::open_task_manager();
+                    }).detach();
+                } else {
+                    super::actions::open_task_manager();
+                }
                 self.finish_chosen(cx);
             }
             Act::OwnSettings => {

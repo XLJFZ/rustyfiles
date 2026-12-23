@@ -1,7 +1,8 @@
 //! Folder size calculation: the details view's Size column ("Boyutu hesapla" / Settings →
 //! "Klasör boyutlarını hesapla"), the preview pane and Properties.
 //!
-//! Directories are listed with `FindFirstFileExW` (basic info, large fetch) by a few shared
+//! Directories are listed without setting their Last Access time (`for_each_held`), or where that
+//! is not possible with `FindFirstFileExW` (basic info, large fetch), by a few shared
 //! worker threads at below-normal CPU priority (the UI thread always wins; I/O priority stays
 //! normal, background mode throttles the disk so hard that a column of folders crawls).
 //! The workers serve all requested folders **round-robin**, one directory at a time: a small
@@ -26,7 +27,7 @@ use std::time::{Duration, SystemTime};
 
 use parking_lot::{Condvar, Mutex};
 use rf_core::attrs;
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumePathNameW};
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumePathNameW, WIN32_FIND_DATAW};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 use windows::core::PCWSTR;
 
@@ -125,6 +126,8 @@ struct Job {
     /// The disk's limit on directories listed at once (`None`: not limited). Looked up by the
     /// worker that lists the folder itself, never on the caller's thread.
     lane: OnceLock<Option<Arc<Lane>>>,
+    /// Whether the folders are read without setting their Last Access time ([`on_local_drive`]).
+    hold: OnceLock<bool>,
 }
 
 /// Spinning disks get this many directories listed at once: with eight readers the head spends
@@ -273,6 +276,81 @@ fn wsl_not_on_disk(dir: &Path) -> bool {
     }
 }
 
+/// Whether `root` is on a drive of this PC. Holding the Last Access time asks for more round trips per folder, which on a
+/// network share would make the whole measurement slower.
+fn on_local_drive(root: &Path) -> bool {
+    use crate::drives::DriveKind;
+    let s = root.to_string_lossy();
+    let mut c = s.strip_prefix(r"\\?\").unwrap_or(&s).chars();
+    match (c.next(), c.next()) {
+        (Some(l), Some(':')) if l.is_ascii_alphabetic() => matches!(crate::drives::kind_of(l), DriveKind::Fixed | DriveKind::Removable | DriveKind::RamDisk),
+        _ => false,
+    }
+}
+
+/// Whether `dir` is in Windows' own folder or a Program Files folder. A program without administrator rights may not hold the
+/// time there: asking for it in every folder first made listing Program Files 33 to 45 % slower, for nothing.
+fn in_system_folder(dir: &Path) -> bool {
+    static ROOTS: OnceLock<Vec<String>> = OnceLock::new();
+    let roots = ROOTS.get_or_init(|| ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].iter().filter_map(|v| std::env::var(v).ok()).filter(|r| r.len() > 3).collect());
+    let s = dir.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    roots.iter().any(|r| s.get(..r.len()).is_some_and(|h| h.eq_ignore_ascii_case(r)) && matches!(s.as_bytes().get(r.len()), None | Some(b'\\')))
+}
+
+/// `for_each_raw` without setting the folder's Last Access time (issue 3297): a folder that was only selected had its own Last
+/// Access and that of every folder below it set to now, because its size is measured by reading them and Windows stamps a folder
+/// whose entries are read. `SetFileTime` with 0xFFFFFFFF keeps reads through that handle from stamping it, and unlike writing the
+/// old time back it leaves the change time and the USN journal alone. `None`, with `f` not called, when the folder can't be read
+/// this way (no right to hold the time, a file system without the class).
+fn for_each_held(dir: &Path, f: &mut impl FnMut(&WIN32_FIND_DATAW)) -> Option<Result<(), u32>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE};
+    use windows::Win32::Storage::FileSystem::{FILE_ID_EXTD_DIR_INFO, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, GetFileInformationByHandleEx, SetFileTime};
+    const FILE_LIST_DIRECTORY: u32 = 1;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    thread_local! {
+        // one per worker, not one per folder; u64 elements: the records hold 8-byte fields
+        static BUF: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(vec![0; 8 * 1024]);
+    }
+    let folder = std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY | FILE_WRITE_ATTRIBUTES).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).ok()?;
+    let h = HANDLE(folder.as_raw_handle());
+    let hold = FILETIME { dwLowDateTime: u32::MAX, dwHighDateTime: u32::MAX };
+    unsafe { SetFileTime(h, None, Some(&hold), None) }.ok()?;
+    BUF.with_borrow_mut(|buf| {
+        let mut d = WIN32_FIND_DATAW::default();
+        let mut class = FileIdExtdDirectoryRestartInfo;
+        loop {
+            if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) }.is_err() {
+                let e = unsafe { GetLastError() };
+                // (on the first call: the class is not offered here)
+                return (class == FileIdExtdDirectoryInfo).then_some(if e == ERROR_NO_MORE_FILES { Ok(()) } else { Err(e.0) });
+            }
+            class = FileIdExtdDirectoryInfo;
+            let base = buf.as_ptr().cast::<u8>();
+            let mut off = 0;
+            loop {
+                let e = unsafe { &*base.add(off).cast::<FILE_ID_EXTD_DIR_INFO>() };
+                let name = unsafe { std::slice::from_raw_parts(e.FileName.as_ptr(), e.FileNameLength as usize / 2) };
+                let n = name.len().min(d.cFileName.len() - 1);
+                d.cFileName[..n].copy_from_slice(&name[..n]);
+                d.cFileName[n] = 0;
+                d.dwFileAttributes = e.FileAttributes;
+                d.dwReserved0 = e.ReparsePointTag;
+                d.nFileSizeHigh = (e.EndOfFile >> 32) as u32;
+                d.nFileSizeLow = e.EndOfFile as u32;
+                f(&d);
+                if e.NextEntryOffset == 0 {
+                    break;
+                }
+                off += e.NextEntryOffset as usize;
+            }
+        }
+    })
+}
+
 fn process(s: &Sched, job: &Job, dir: PathBuf) {
     let slot = &job.batch.slots[job.i];
     if job.batch.stop.load(Ordering::Relaxed) {
@@ -299,6 +377,7 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
         let _ = slot.mtime.set(dir_mtime(&job.root));
         // from now on the folder's sub-directories share its disk's lanes
         job.lane.get_or_init(|| lane_for(&job.root));
+        job.hold.get_or_init(|| on_local_drive(&job.root));
         let _ = slot.cluster.set(cluster_size(&job.root));
     }
     let cluster = slot.cluster.get().copied().flatten();
@@ -308,7 +387,7 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
     // compacted folder is compacted as a whole (compact /exe, CompactGUI), so its first larger files tell: two that hold
     // their full size and the rest of the folder is taken by its sizes; one that holds less and every larger file is asked.
     let (mut probes_left, mut compacted_here) = (2u8, false);
-    let r = for_each_raw(&dir, |d| {
+    let mut count = |d: &WIN32_FIND_DATAW| {
         let n = &d.cFileName;
         if n[0] == b'.' as u16 && (n[1] == 0 || (n[1] == b'.' as u16 && n[2] == 0)) {
             return;
@@ -351,7 +430,9 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
                 alloc += held.div_ceil(cl) * cl;
             }
         }
-    });
+    };
+    let held = if job.hold.get().copied().unwrap_or(false) && !in_system_folder(&dir) { for_each_held(&dir, &mut count) } else { None };
+    let r = held.unwrap_or_else(|| for_each_raw(&dir, &mut count));
     if let Err(code) = r {
         log::debug!("foldersize: {} failed ({code})", dir.display());
     }
@@ -416,7 +497,7 @@ impl SizeBatch {
         let mut jobs = s.jobs.lock();
         for (i, dir) in dirs.into_iter().enumerate() {
             b.slots[i].pending.store(1, Ordering::Relaxed);
-            jobs.push(Arc::new(Job { batch: b.clone(), i, root: dir.clone(), todo: Mutex::new(vec![dir]), started: AtomicBool::new(false), lane: OnceLock::new() }));
+            jobs.push(Arc::new(Job { batch: b.clone(), i, root: dir.clone(), todo: Mutex::new(vec![dir]), started: AtomicBool::new(false), lane: OnceLock::new(), hold: OnceLock::new() }));
         }
         drop(jobs);
         s.cv.notify_all();
@@ -765,6 +846,7 @@ mod tests {
                 todo: Mutex::new(dirs.iter().map(PathBuf::from).collect()),
                 started: AtomicBool::new(true),
                 lane: OnceLock::new(),
+                hold: OnceLock::new(),
             };
             let _ = j.lane.set(lane);
             Arc::new(j)
@@ -805,6 +887,59 @@ mod tests {
         assert_eq!((s.bytes, s.files, s.dirs), (76_000, 3, 3));
         let alloc = s.allocated.expect("cluster size");
         assert!(alloc >= s.bytes && alloc < s.bytes + 3 * 64 * 1024);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Issue 3297: measuring a folder leaves its Last Access time and those of the folders below it alone.
+    #[test]
+    fn measuring_leaves_last_access_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tree("atime");
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        let dirs = [root.clone(), root.join("a"), root.join("a/b"), root.join("empty")];
+        for d in &dirs {
+            // (FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS: a folder's times are set through a handle of it)
+            let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(d).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_accessed(old)).unwrap();
+        }
+        let s = folder_size(&root, &|| false, &mut |_| {}).unwrap();
+        assert_eq!((s.bytes, s.files, s.dirs), (76_000, 3, 3));
+        for d in &dirs {
+            assert_eq!(std::fs::metadata(d).unwrap().accessed().unwrap(), old, "{}", d.display());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn system_folders_are_read_the_plain_way() {
+        let windows = std::env::var("SystemRoot").unwrap();
+        let programs = std::env::var("ProgramFiles").unwrap();
+        for p in [windows.clone(), windows.to_uppercase(), format!(r"{windows}\System32"), format!(r"\\?\{programs}\Common Files")] {
+            assert!(in_system_folder(Path::new(&p)), "{p}");
+        }
+        for p in [format!("{windows}.old"), format!("{programs} 2"), windows[..3].to_string(), r"D:\Windows\x".into(), r"\\nas\media".into()] {
+            assert!(!in_system_folder(Path::new(&p)), "{p}");
+        }
+    }
+
+    /// The held listing hands over the same records as `for_each_raw`, also past one buffer.
+    #[test]
+    fn held_listing_matches_the_plain_one() {
+        let root = tree("held");
+        for i in 0..900 {
+            std::fs::write(root.join(format!("a file with a fairly long name, çğü {i:04}.txt")), vec![0u8; i]).unwrap();
+        }
+        let read = |held: bool| {
+            let mut out = Vec::new();
+            let mut f = |d: &WIN32_FIND_DATAW| {
+                let tag = if d.dwFileAttributes & attrs::REPARSE_POINT != 0 { d.dwReserved0 } else { 0 };
+                out.push((from_wide(&d.cFileName), d.dwFileAttributes, tag, d.nFileSizeHigh, d.nFileSizeLow));
+            };
+            if held { for_each_held(&root, &mut f).expect("held").unwrap() } else { for_each_raw(&root, &mut f).unwrap() }
+            out.sort();
+            out
+        };
+        assert_eq!(read(true), read(false));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

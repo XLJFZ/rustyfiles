@@ -682,6 +682,8 @@ pub fn restart_to_update() {
         Ok(()) => {
             // a launch in the next moments must not be forwarded to a process that ends now (see rf_win::handover)
             rf_win::handover::GATE.leave_now();
+            // (Velopack waits for this process: one that hangs while it ends would hold the update back)
+            crate::end_after_pdf(0);
             std::process::exit(0)
         }
         Err(e) => {

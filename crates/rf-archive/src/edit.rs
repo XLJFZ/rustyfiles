@@ -80,6 +80,7 @@ pub fn add(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<EditStats> {
     ensure_editable(archive)?;
+    let _editing = Editing::wait(archive, cancelled)?;
     if sources.is_empty() {
         bail!(crate::tr::tr("Eklenecek öğe yok"));
     }
@@ -153,6 +154,7 @@ pub fn delete(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<EditStats> {
     ensure_editable(archive)?;
+    let _editing = Editing::wait(archive, cancelled)?;
     let paths: Vec<String> = inner_paths.iter().map(|p| norm(p)).filter(|p| !p.is_empty()).collect();
     if paths.is_empty() {
         bail!(crate::tr::tr("Silinecek öğe yok"));
@@ -208,6 +210,7 @@ pub fn rename(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<EditStats> {
     ensure_editable(archive)?;
+    let _editing = Editing::wait(archive, cancelled)?;
     valid_name(to_name)?;
     let from = norm(from);
     if from.is_empty() {
@@ -251,6 +254,7 @@ pub fn create_dir(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<EditStats> {
     ensure_editable(archive)?;
+    let _editing = Editing::wait(archive, cancelled)?;
     valid_name(name)?;
     let inner = norm(inner_dir);
     if !inner.is_empty() {
@@ -282,6 +286,43 @@ fn ensure_editable(archive: &Path) -> Result<()> {
         bail!(crate::tr::tr("Bu arşiv biçimi düzenlenemez"));
     }
     Ok(())
+}
+
+/// One edit of an archive at a time (issue 5264). A second edit of the same archive waits until the first
+/// one is done. Both edits would otherwise share the same `.part` file. The second edit would
+/// remove the first edit part file as a stale leftover. The first edit would then rename the
+/// half written second part file over the archive and report success. Each edit also has to
+/// read the entries the edit before it left behind. A waiting edit can still be cancelled.
+struct Editing(PathBuf);
+
+static EDITING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl Editing {
+    fn wait(archive: &Path, cancelled: &dyn Fn() -> bool) -> Result<Editing> {
+        let key = fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf());
+        // Windows paths name the same file in any letter case.
+        #[cfg(windows)]
+        let key = PathBuf::from(key.to_string_lossy().to_lowercase());
+        loop {
+            {
+                let mut busy = EDITING.lock().unwrap_or_else(|e| e.into_inner());
+                if !busy.contains(&key) {
+                    busy.push(key.clone());
+                    return Ok(Editing(key));
+                }
+            }
+            if cancelled() {
+                return Err(Cancelled.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Editing {
+    fn drop(&mut self) {
+        EDITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != self.0);
+    }
 }
 
 fn part_path(archive: &Path) -> PathBuf {
@@ -881,6 +922,50 @@ mod tests {
 
     fn err(r: Result<EditStats>) -> String {
         format!("{:#}", r.unwrap_err())
+    }
+
+    /// A second edit of the same archive waits for the first. Cancelling it leaves what the
+    /// first one wrote. The archive keeps its old entries and gains the first file.
+    #[test]
+    fn two_edits_of_one_archive_do_not_mix() {
+        let (out, arch) = build(Some(Format::Zip), "two.zip", None);
+        let part = part_path(&arch);
+        // Each edit stops once after its part file exists until the test lets it go on.
+        let edit = |name: &'static str, cancel: bool| {
+            let file = out.join(name);
+            fs::write(&file, vec![b'x'; 200_000]).unwrap();
+            let (arch, part) = (arch.clone(), part.clone());
+            let ((started, has_started), (go, may_go)) = (mpsc::channel(), mpsc::channel::<()>());
+            let t = std::thread::spawn(move || {
+                let stopped = Cell::new(false);
+                add(&arch, &[file], "", &opts(None), &mut |_| {}, &|| {
+                    if !stopped.get() && part.exists() {
+                        stopped.set(true);
+                        let _ = started.send(());
+                        let _ = may_go.recv();
+                    }
+                    cancel && stopped.get()
+                })
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+            });
+            (has_started, go, t)
+        };
+        let (a_started, a_go, a) = edit("a.bin", false);
+        a_started.recv().unwrap();
+        let (b_started, b_go, b) = edit("b.bin", true);
+        let _ = b_started.recv_timeout(std::time::Duration::from_secs(3));
+        a_go.send(()).unwrap();
+        let a = a.join().unwrap();
+        let _ = b_go.send(());
+        let b = b.join().unwrap();
+        assert_eq!(a, Ok(()));
+        assert!(b.is_err(), "{b:?}");
+        let n = names(&arch, &opts(None));
+        assert!(n.contains(&"a.bin".to_string()), "{n:?}");
+        assert!(n.contains(&"proje/a.txt".to_string()), "{n:?}");
+        assert!(!n.contains(&"b.bin".to_string()), "{n:?}");
+        let _ = fs::remove_dir_all(&out);
     }
 
     fn check_format(format: Option<Format>, name: &str) {

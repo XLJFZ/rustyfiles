@@ -70,9 +70,19 @@ pub fn round_button(id: impl Into<ElementId>, icon: L, size: f32, look: &Look, f
 pub fn open_uri(uri: &'static str) {
     rf_win::look::win::allow_any_foreground();
     std::thread::spawn(move || {
-        let ok = rf_win::sta::call(Duration::from_secs(15), move || rf_win::shell::open(Path::new(uri))).and_then(Result::ok);
-        if ok.is_none() {
-            log::warn!("dock panel: cannot open {uri}");
-        }
+        open_now(&format!("dock panel: cannot open {uri}"), move || rf_win::shell::open(Path::new(uri)));
     });
+}
+
+/// Runs `f`, which opens what the user just clicked, on the one shell thread: before the jobs that wait there, as the start of an app
+/// does (`sta::call_first`), or the click waited behind the hundreds of icons Start's "All apps" asks for. Blocks: from a thread that
+/// may wait. When it does not work the log says why after `failed` (issue 4703: "could not be opened" alone told a refusal of Windows'
+/// from a shell that never answered to nobody).
+pub fn open_now<R: Send + 'static>(failed: &str, f: impl FnOnce() -> anyhow::Result<R> + Send + 'static) {
+    const LIMIT: Duration = Duration::from_secs(15);
+    match rf_win::sta::call_first(LIMIT, f) {
+        Some(Ok(_)) => {}
+        Some(Err(e)) => log::warn!("{failed}: {e:#}"),
+        None => log::warn!("{failed}: the shell did not answer in {LIMIT:?}"),
+    }
 }

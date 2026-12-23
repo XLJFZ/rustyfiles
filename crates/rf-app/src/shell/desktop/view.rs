@@ -58,6 +58,8 @@ pub(super) enum Msg {
 pub(super) struct Press {
     pub id: ItemId,
     pub at: Point<Pixels>,
+    /// The item opens when the button comes up, if the press did not become a drag (the single-click setting, issue 5013).
+    pub open_on_release: bool,
 }
 
 pub(super) struct Band {

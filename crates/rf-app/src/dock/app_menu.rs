@@ -457,7 +457,8 @@ impl MenuView {
         self.active = None;
         self._tasks.clear();
         self.asked.clear();
-        self.entry_icons.clear();
+        // (the window is kept for the next menu: its sprite atlas would keep these pictures for good)
+        super::tray_strip::retire(self.entry_icons.drain().map(|(_, i)| i).collect(), cx);
         self.failed.clear();
         cx.notify();
     }

@@ -37,6 +37,8 @@ static DRAG_THREAD: OnceLock<ShellThread> = OnceLock::new();
 static PREVIEW_THREAD: OnceLock<ShellThread> = OnceLock::new();
 /// The thread of [`run_clipboard`]: copy, cut and paste only.
 static CLIPBOARD_THREAD: OnceLock<ShellThread> = OnceLock::new();
+/// The thread of [`call_desktops`]: the window switcher's questions about virtual desktops only.
+static DESKTOPS_THREAD: OnceLock<ShellThread> = OnceLock::new();
 /// The threads of [`run_menu`]: context menus' own STA, where their sessions live. The last one is the one in use; the ones before
 /// it got stuck in a job and were left behind (they still finish their own queue if their job ever returns).
 static MENU_THREADS: Mutex<Vec<&'static ShellThread>> = Mutex::new(Vec::new());
@@ -64,7 +66,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn drain(hwnd: HWND) {
     // (all STA threads share this window procedure: the window says whose queue it is)
-    let fixed = [THREAD.get(), DRAG_THREAD.get(), PREVIEW_THREAD.get(), CLIPBOARD_THREAD.get()].into_iter().flatten().find(|t| t.hwnd == hwnd.0 as isize);
+    let fixed = [THREAD.get(), DRAG_THREAD.get(), PREVIEW_THREAD.get(), CLIPBOARD_THREAD.get(), DESKTOPS_THREAD.get()].into_iter().flatten().find(|t| t.hwnd == hwnd.0 as isize);
     let Some(t) = fixed.or_else(|| MENU_THREADS.lock().iter().copied().find(|t| t.hwnd == hwnd.0 as isize)) else { return };
     loop {
         let job = t.queue.lock().pop_front();
@@ -239,6 +241,24 @@ pub fn call<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> R
     rx.recv_timeout(limit).ok()
 }
 
+/// [`call`] on a thread that answers the window switcher's questions about virtual desktops and does nothing else.
+///
+/// WHY: Alt+Tab asks on the interface thread, before its panel is made. On the shell thread the question waited behind whatever was
+/// queued there (Start's "All apps" puts hundreds of icons on it, the listing of the apps runs there too), so the switcher came up
+/// late by the whole `limit`, and then without the Store apps the question was about. While an earlier question is still running past
+/// `limit` (an Explorer that hangs) the answer is `None` at once: the next Alt+Tab does not wait for it again.
+pub fn call_desktops<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    let t = DESKTOPS_THREAD.get_or_init(|| start("rf-desktops-sta", false));
+    if is_stuck(*t.busy_since.lock(), std::time::Instant::now(), limit) {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    post(t, Box::new(move |_| {
+        let _ = tx.send(f());
+    }));
+    rx.recv_timeout(limit).ok()
+}
+
 /// [`call`] for something the user just asked for (starting an app): the job goes before every job that waits on the shell thread.
 ///
 /// WHY (Discord, 2026-12-16: "when i try to open an app with a missing icon, it takes about 1min or 2 to open"): Start's "All apps"
@@ -267,6 +287,15 @@ pub fn call_first<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce(
 /// seconds of work failed before it was even tried, its answer (made later anyway) was dropped, and after a few such tries it stayed
 /// a letter for the rest of the session. A shell call that hangs is still caught: once it starts, it has `limit`.
 pub fn call_from_start<R: Send + 'static>(limit: std::time::Duration, wait_cap: std::time::Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    from_start(limit, wait_cap, false, f)
+}
+
+/// [`call_from_start`] for what the user is looking at now (the cards of Alt+Tab): the job goes before every job that waits.
+pub fn call_first_from_start<R: Send + 'static>(limit: std::time::Duration, wait_cap: std::time::Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    from_start(limit, wait_cap, true, f)
+}
+
+fn from_start<R: Send + 'static>(limit: std::time::Duration, wait_cap: std::time::Duration, first: bool, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
     if ON_SHELL_THREAD.with(|c| c.get()) {
         return Some(f());
     }
@@ -275,13 +304,14 @@ pub fn call_from_start<R: Send + 'static>(limit: std::time::Duration, wait_cap: 
     let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let asked = std::time::Instant::now();
-    run(move |_| {
+    let job = move |_| {
         if job_given_up.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let _ = started_tx.send(());
         let _ = tx.send(f());
-    });
+    };
+    post_at(THREAD.get_or_init(|| start("rf-shell-sta", true)), Box::new(job), first);
     if started_rx.recv_timeout(wait_cap).is_err() {
         given_up.store(true, std::sync::atomic::Ordering::Release);
         return None;
@@ -329,6 +359,38 @@ mod tests {
         assert_eq!(super::call_from_start(Duration::from_millis(100), Duration::from_secs(10), || { std::thread::sleep(Duration::from_millis(400)); 1 }), None);
     }
 
+
+    #[test]
+    fn alt_tab_does_not_wait_for_the_work_of_the_shell_thread() {
+        // the shell thread is held, with icons waiting behind that (Start's "All apps")
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        super::run(move |_| {
+            let _ = held.recv_timeout(Duration::from_secs(30));
+        });
+        let order = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        for i in 0..20 {
+            let o = order.clone();
+            super::run(move |_| o.lock().push(i));
+        }
+        // the question about the desktops is answered meanwhile
+        assert_eq!(super::call_desktops(Duration::from_secs(5), || 7), Some(7));
+        // and a card's icon is the next job of the shell thread, not the twenty-first
+        let o = order.clone();
+        let icon = std::thread::spawn(move || super::call_first_from_start(Duration::from_secs(5), Duration::from_secs(10), move || o.lock().push(99)));
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = release.send(());
+        assert_eq!(icon.join().unwrap(), Some(()));
+        assert_eq!(order.lock().first(), Some(&99));
+        // a question that hangs costs one opening its limit; the next is told at once
+        let limit = Duration::from_millis(200);
+        let (free, stuck) = std::sync::mpsc::channel::<()>();
+        assert_eq!(super::call_desktops(limit, move || drop(stuck.recv_timeout(Duration::from_secs(30)))), None);
+        std::thread::sleep(Duration::from_millis(50));
+        let asked = std::time::Instant::now();
+        assert_eq!(super::call_desktops(limit, || 7), None);
+        assert!(asked.elapsed() < limit, "it did not wait again: {:?}", asked.elapsed());
+        let _ = free.send(());
+    }
 
     #[test]
     fn a_clipboard_job_does_not_wait_for_the_work_of_the_shell_thread() {

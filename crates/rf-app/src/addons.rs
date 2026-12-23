@@ -823,14 +823,10 @@ fn download_within(body_limit: std::time::Duration, url: &str, to: &Path, total:
     Ok(sink.hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-// The upstream rclone ZIP keeps the executable and its documentation together in a versioned folder.
-fn package_layout(staging: &Path, id: &str, version: &str, arch: &str) -> (PathBuf, String) {
-    if id == "hyperdrive" {
-        let cpu = if arch == "x64" { "amd64" } else { arch };
-        (staging.join(format!("rclone-v{version}-windows-{cpu}")), "rclone.exe".into())
-    } else {
-        (staging.to_owned(), format!("{id}.exe"))
-    }
+// hyperdrive's zip (gelenmedya/hyperdrive's release) carries rclone's own build at its top, as rclone.exe; every other add-on's
+// program is named after it.
+fn package_layout(staging: &Path, id: &str) -> (PathBuf, String) {
+    if id == "hyperdrive" { (staging.to_owned(), "rclone.exe".into()) } else { (staging.to_owned(), format!("{id}.exe")) }
 }
 
 /// Installs (or updates to) `info`'s version for this machine: download, SHA-256 check, unpack beside any older version, switch
@@ -867,7 +863,7 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e.to_string());
     }
-    let (package, exe) = package_layout(&staging, &info.id, &info.version, arch());
+    let (package, exe) = package_layout(&staging, &info.id);
     if !program_file(&package, &info.id, &exe) {
         let _ = std::fs::remove_dir_all(&staging);
         if info.id == "hyperdrive" {
@@ -1168,14 +1164,10 @@ mod tests {
     }
 
     #[test]
-    fn hyperdrive_uses_the_upstream_windows_zip_layout() {
+    fn hyperdrive_runs_the_rclone_at_the_top_of_its_zip() {
         let root = std::path::Path::new("staging");
-        for (arch, cpu) in [("x64", "amd64"), ("arm64", "arm64")] {
-            let (dir, exe) = super::package_layout(root, "hyperdrive", "1.76.1", arch);
-            assert_eq!(dir, root.join(format!("rclone-v1.76.1-windows-{cpu}")));
-            assert_eq!(exe, "rclone.exe");
-        }
-        assert_eq!(super::package_layout(root, "demo", "1", "x64"), (root.to_owned(), "demo.exe".into()));
+        assert_eq!(super::package_layout(root, "hyperdrive"), (root.to_owned(), "rclone.exe".into()));
+        assert_eq!(super::package_layout(root, "demo"), (root.to_owned(), "demo.exe".into()));
     }
 
     #[test]
@@ -1449,13 +1441,13 @@ mod tests {
         std::fs::write(&config, b"[work]\ntype = memory\n").unwrap();
         let list: Manifest = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json")).unwrap()).unwrap();
         let mut info = list.addons.into_iter().find(|i| i.id == "hyperdrive").unwrap();
-        let cpu = if arch() == "x64" { "amd64" } else { "arm64" };
-        let folder = tmp.join(format!("rclone-v{}-windows-{cpu}", info.version));
+        let folder = tmp.join("hyperdrive-package");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("rclone.exe"), b"MZ sample").unwrap();
         std::fs::write(folder.join("README.txt"), b"sample").unwrap();
         let zip = tmp.join("hyperdrive.zip");
-        rf_archive::compress(&[folder], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
+        let files: Vec<PathBuf> = ["rclone.exe", "README.txt"].iter().map(|n| folder.join(n)).collect();
+        rf_archive::compress(&files, &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let bytes = std::fs::read(&zip).unwrap();
         let file = info.files.get_mut(arch()).unwrap();
         file.url = zip.display().to_string();
@@ -1472,9 +1464,6 @@ mod tests {
         std::fs::write(&zip, b"bad download").unwrap();
         assert!(install(&info, &|_, _| {}, &|| false).unwrap_err().contains("SHA-256"));
         assert_eq!(program("hyperdrive").as_ref(), Some(&exe));
-        // The hash is right for this ZIP, but its folder belongs to the older release.
-        std::fs::write(&zip, bytes).unwrap();
-        assert!(install(&info, &|_, _| {}, &|| false).is_err());
         assert_eq!(installed("hyperdrive"), Some(first));
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ sample");
         std::fs::write(&exe, b"").unwrap();

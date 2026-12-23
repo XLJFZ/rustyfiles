@@ -796,6 +796,10 @@ pub fn clean_temp() {
     clean_temp_in(&temp_root(), TEMP_MAX_BYTES);
 }
 
+/// A file beside the temp copies of a cut that waits for its paste (`shell_view::delete_once_moved`). The size limit leaves such a
+/// folder alone, whichever running rustyfiles cleans. The age limit does not: a mark left by a crash must not keep it for ever.
+pub(crate) const CUT_WAITS: &str = ".rustyfiles-cut-waits";
+
 fn clean_temp_in(root: &Path, max_bytes: u64) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let old = std::time::Duration::from_secs(2 * 24 * 3600);
@@ -808,7 +812,7 @@ fn clean_temp_in(root: &Path, max_bytes: u64) {
         let made = m.created().or_else(|_| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         if made.elapsed().is_ok_and(|a| a > old) {
             let _ = std::fs::remove_dir_all(e.path());
-        } else {
+        } else if !e.path().join(CUT_WAITS).exists() {
             folders.push((made, e.path(), folder_bytes(&e.path())));
         }
     }
@@ -1408,6 +1412,27 @@ mod tests {
         assert!(!base.join("oldest").exists());
         assert!(base.join("middle").join("inner").join("copy.bin").exists());
         assert!(base.join("newest").join("inner").join("copy.bin").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue 5263: a cut's copies were cleaned up before they were pasted.
+    #[test]
+    fn temp_clean_leaves_a_cut_that_waits_for_its_paste() {
+        let base = std::env::temp_dir().join(format!("rf-av-clean-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for name in ["cut", "middle", "newest"] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            std::fs::write(base.join(name).join("copy.bin"), vec![7u8; 40]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::write(base.join("cut").join(CUT_WAITS), b"").unwrap();
+        clean_temp_in(&base, 40);
+        assert!(base.join("cut").join("copy.bin").exists());
+        assert!(!base.join("middle").exists());
+        assert!(base.join("newest").join("copy.bin").exists());
+        std::fs::remove_file(base.join("cut").join(CUT_WAITS)).unwrap();
+        clean_temp_in(&base, 40);
+        assert!(!base.join("cut").exists(), "an ended cut is cleaned as before");
         let _ = std::fs::remove_dir_all(&base);
     }
 

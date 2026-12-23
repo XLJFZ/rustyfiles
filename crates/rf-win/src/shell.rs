@@ -64,10 +64,11 @@ fn off_ui<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
-    off_ui(|| exec_here(path, verb, args))
+    off_ui(|| exec_here(path, verb, args, SEE_MASK_FLAG_NO_UI))
 }
 
-fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
+/// `no_ui`: `SEE_MASK_FLAG_NO_UI` for no window of the shell's own when it fails, 0 to let it show one.
+fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>, no_ui: u32) -> anyhow::Result<()> {
     ensure_com();
     let file = wide(path);
     let verb_w = verb.map(wide);
@@ -79,7 +80,7 @@ fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Res
     let (mon_mask, monitor) = launch_monitor();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: mon_mask | if launch.address { SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI } else { SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI },
+        fMask: mon_mask | SEE_MASK_NOASYNC | no_ui | if launch.address { 0 } else { SEE_MASK_INVOKEIDLIST },
         lpVerb: verb_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: args_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
@@ -213,8 +214,37 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
             }
             open_with(path)
         }
+        // A shortcut whose target is gone: Explorer shows Windows' "Missing Shortcut" window, which offers to delete it. Without a
+        // window of its own the shell answers "cancelled" instead, and a double click did nothing at all (issue 3737). The window is
+        // modal and the target may be on a server that does not answer, so both are on a thread of their own.
+        Err(e) if cancelled(&e) && is_shortcut(path) => {
+            let p = path.to_path_buf();
+            std::thread::spawn(move || {
+                if target_is_gone(&p) {
+                    let _ = exec_here(&p, None, None, 0);
+                }
+            });
+            Err(e)
+        }
         r => r,
     }
+}
+
+/// Whether the shell answered "cancelled" (`ERROR_CANCELLED`): the user said no at the consent prompt, or it had a question and was
+/// told to show no window.
+fn cancelled(e: &anyhow::Error) -> bool {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    e.chain().filter_map(|c| c.downcast_ref::<windows::core::Error>()).any(|w| w.code() == ERROR_CANCELLED.to_hresult())
+}
+
+fn is_shortcut(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
+}
+
+/// Whether the shortcut names a file or folder that is not there. One to something without a path (a packaged app, a Control Panel
+/// page) is not told to be gone.
+fn target_is_gone(link: &Path) -> bool {
+    crate::shortcut::resolve(link).is_ok_and(|s| !s.target.as_os_str().is_empty() && !s.target.exists())
 }
 
 /// Whether an open failed because the program the file's type names cannot be found or the type has no program: `CO_E_APPNOTFOUND`
@@ -1129,6 +1159,27 @@ mod tests {
             assert_eq!(mask, windows::Win32::UI::Shell::SEE_MASK_HMONITOR);
             assert!(!unsafe { mon.hMonitor }.is_invalid());
         }
+    }
+
+    /// Issue 3737: only a shortcut whose target is gone brings up Windows' own question, not one whose program was refused at the
+    /// consent prompt (the same answer of the shell's).
+    #[test]
+    fn a_shortcut_without_its_target_is_told_from_a_refused_one() {
+        use windows::core::{Error, HRESULT};
+        let answer = |hr: u32| anyhow::Error::new(Error::from_hresult(HRESULT(hr as i32))).context("open");
+        assert!(super::cancelled(&answer(0x8007_04C7)));
+        assert!(!super::cancelled(&answer(0x8007_0002)));
+        assert!(super::is_shortcut(Path::new(r"C:\a\App.LNK")) && !super::is_shortcut(Path::new(r"C:\a\lnk")));
+        let dir = std::env::temp_dir().join(format!("rf-missing-shortcut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (target, link) = (dir.join("target.txt"), dir.join("a.lnk"));
+        std::fs::write(&target, "x").unwrap();
+        crate::shortcut::create(&link, &target).unwrap();
+        assert!(!super::target_is_gone(&link), "the target is there");
+        std::fs::remove_file(&target).unwrap();
+        assert!(super::target_is_gone(&link), "the target was deleted");
+        assert!(!super::target_is_gone(&dir.join("none.lnk")), "a shortcut that cannot be read says nothing");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Issue 1520: "no application" from a type whose program is gone leads to the chooser; other failures stay errors.

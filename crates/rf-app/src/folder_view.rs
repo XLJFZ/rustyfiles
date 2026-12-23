@@ -47,6 +47,8 @@ pub(crate) use sel_duration::SelectionDuration;
 pub(crate) mod sort_ext;
 /// The marks of a compared split tab ("Panelleri karşılaştır").
 pub(crate) mod compare;
+// (a phone's folder read again by a merge, not from nothing)
+mod shell_merge;
 
 #[derive(Clone)]
 pub(crate) enum RenameInput {
@@ -884,6 +886,9 @@ pub enum FolderEvent {
     CloseDirectLook,
     /// Escape with nothing of the list's own to undo (no rename, no DirectLook): an Open / Save dialog closes on it (issue 389).
     Escape,
+    /// Escape in the list with a name filter on and nothing selected: the filter goes, with the bar or box that holds its text
+    /// (issue 5204).
+    ClearFilter,
     /// Browsing into a protected archive: (archive, the given password was wrong).
     NeedPassword(PathBuf, bool),
     /// An SFTP server's listing waits for the user: its key to trust, or a password (issue 1379).
@@ -1573,6 +1578,15 @@ fn remapped_place(at: Option<(usize, Option<u32>)>, visible: &[u32]) -> Option<u
     Some(entry.and_then(|ei| visible.iter().position(|&i| i == ei)).unwrap_or_else(|| index.min(last)))
 }
 
+/// Restores a cursor or anchor row after `entries` have been swapped for a new listing (issue 3659).
+///
+/// Follows the item by `name` when it is still visible; otherwise keeps the pre-swap `old_index` clamped to the new list
+/// length, rather than matching a stale entry index from the previous `entries` vector against the new one.
+fn restored_place(name: Option<&str>, old_index: Option<usize>, entries: &[Entry], visible: &[u32]) -> Option<usize> {
+    name.and_then(|n| visible.iter().position(|&i| &*entries[i as usize].name == n))
+        .or_else(|| old_index.filter(|_| !visible.is_empty()).map(|i| i.min(visible.len() - 1)))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum FilterEnter {
     SelectFirst,
@@ -1647,6 +1661,9 @@ pub struct FolderView {
     grid_size: u8,
     /// The height of one line of a tile's name as drawn last (`tile_name_line`): it grows with the text size, and the tiles with it.
     name_line: f32,
+    /// The rows the open Grid Tiles rename box may grow to: the room from its name to the bottom of the shown list, as last drawn
+    /// (issue 4857).
+    rename_rows: usize,
     /// Index into ROW_SIZES (Details row height), the "Size" slider in Details.
     row_size: u8,
     /// Column resize in progress: (column, mouse x at start, width at start), live widths.
@@ -1707,6 +1724,13 @@ pub struct FolderView {
     pub(crate) shell_items: Vec<rf_win::shellfolder::ShellChild>,
     /// Parsing names of the items shown from a kept list that the listing now running has not found again (Msg::ShellKept).
     shell_kept: std::collections::HashSet<String>,
+    /// Where each item shown from a kept list stands (`shell_items`), so the listing's fresher reading of it replaces it there.
+    shell_kept_ix: HashMap<String, usize>,
+    /// A phone's folder read again by a merge (`shell_merge`): the wait that gathers the asks, the reading under way, and how many
+    /// merges this view made (for the log).
+    shell_merge_wait: Option<Task<()>>,
+    shell_merge_task: Option<Task<()>>,
+    shell_merges: u64,
     /// Shell folders only: the shell's name for the folder (when the location carries none).
     shell_title: Option<String>,
     /// [`Msg::ShellTrail`]: the folders above a shell folder (a phone's storage, DCIM...) for the address bar's segments.
@@ -2233,6 +2257,7 @@ impl FolderView {
             list_fit: None,
             grid_size: DEFAULT_GRID_SIZE,
             name_line: TILE_NAME_LINE,
+            rename_rows: 0,
             row_size: DEFAULT_ROW_SIZE,
             col_drag: None,
             grid_units: Default::default(),
@@ -2273,6 +2298,10 @@ impl FolderView {
             tag_paths: Vec::new(),
             shell_items: Vec::new(),
             shell_kept: std::collections::HashSet::new(),
+            shell_kept_ix: HashMap::new(),
+            shell_merge_wait: None,
+            shell_merge_task: None,
+            shell_merges: 0,
             shell_title: None,
             shell_trail: Vec::new(),
             search_stage: None,
@@ -3182,10 +3211,18 @@ impl FolderView {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        // (a customised folder's icon may have changed without its time or attributes: ask for those again)
+        // A phone's folder (any shell folder that is listed): read again in the background and merged, the list and its pictures
+        // staying on the screen; asks close together are one reading (see `shell_merge`). Read from nothing, every picture was
+        // asked of the phone again after deleting one photo.
+        // (a customised folder's icon may have changed without its time or attributes: ask for those again; a phone's pictures
+        // are kept by keys of their own, which this does not move)
         crate::image_cache::refresh_folder_icons();
         if let Some(p) = self.location().path() {
             rf_win::thumbs::refresh_pictures_of(p);
+        }
+        if self.shell_merge_applies() {
+            self.shell_merge_soon(cx);
+            return;
         }
         self.invalidate_columns();
         // F5 measures folder sizes afresh (deep changes don't move a folder's own date)
@@ -3792,6 +3829,9 @@ impl FolderView {
             self.parents.clear();
             self.shell_items.clear();
             self.shell_kept.clear();
+            self.shell_kept_ix.clear();
+            self.shell_merge_wait = None;
+            self.shell_merge_task = None;
             self.shell_title = None;
             self.shell_trail.clear();
             self.search_stage = None;
@@ -3913,6 +3953,13 @@ impl FolderView {
                     if let Some(kept) = kept_file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| sf::from_lines(&t)).filter(|k| !k.is_empty()) {
                         let _ = tx.unbounded_send(Msg::ShellKept(entries_of(&kept), kept));
                     }
+                    // a folder read before in this process (a phone's, coming back to it): its last listing at once, with the pictures
+                    // the cache kept for it, while it is read again (see `shell_merge`)
+                    if kept_file.is_none() && let Some(kept) = shell_merge::kept_listing(&parsing).filter(|k| !k.is_empty()) {
+                        log::debug!("shell list: {} items of {parsing} shown from the last listing while it is read again", kept.len());
+                        let _ = tx.unbounded_send(Msg::ShellKept(kept.iter().map(shell_merge::entry_of).collect(), kept.to_vec()));
+                    }
+                    log::debug!("shell list: reading {parsing} (a full listing)");
                     let mut found = Vec::new();
                     let r = sf::list(&parsing, &|| cancel.load(Ordering::Relaxed), &mut |batch| {
                         if kept_file.is_some() {
@@ -4393,8 +4440,16 @@ impl FolderView {
                 }
                 Msg::Shell(es, items) => {
                     for (e, item) in es.into_iter().zip(items) {
-                        // (already shown from the kept list: now it is found again)
+                        // (already shown from the kept list: now it is found again, and the fresher reading takes its place when
+                        // the item changed meanwhile)
                         if self.shell_kept.remove(&item.parsing) {
+                            if let Some(&i) = self.shell_kept_ix.get(&item.parsing)
+                                && self.shell_items.get(i).is_some_and(|old| *old != item)
+                                && i < self.entries.len()
+                            {
+                                self.entries[i] = e;
+                                self.shell_items[i] = item;
+                            }
                             continue;
                         }
                         self.entries.push(e);
@@ -4404,6 +4459,8 @@ impl FolderView {
                 }
                 Msg::ShellKept(es, items) => {
                     self.shell_kept.extend(items.iter().map(|c| c.parsing.clone()));
+                    let at = self.shell_items.len();
+                    self.shell_kept_ix.extend(items.iter().enumerate().map(|(i, c)| (c.parsing.clone(), at + i)));
                     self.entries.extend(es);
                     self.entries_gen += 1;
                     self.shell_items.extend(items);
@@ -4426,6 +4483,11 @@ impl FolderView {
                         let mut k = keep.iter();
                         self.entries.retain(|_| *k.next().unwrap_or(&true));
                         self.entries_gen += 1;
+                    }
+                    self.shell_kept_ix.clear();
+                    // a shell folder's listing, kept for coming back to it (see `shell_merge`)
+                    if r.is_ok() && !self.cancel.load(Ordering::Relaxed) && let Location::Shell { parsing, .. } = self.location() {
+                        shell_merge::remember_listing(parsing, &self.shell_items);
                     }
                     self.measure_all_for_size_sort(cx);
                     self.search_stage = None;
@@ -4723,6 +4785,8 @@ impl FolderView {
         let old_selected: Vec<u32> = if patched.is_some() { self.selected.iter().copied().collect() } else { Vec::new() };
         let selected_names: HashSet<Arc<str>> =
             self.selected.iter().map(|&i| self.entries[i as usize].name.clone()).collect();
+        let old_cursor = self.cursor;
+        let old_anchor = self.anchor;
         let cursor_name = self.cursor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
         let anchor_name = self.anchor.and_then(|a| self.visible.get(a)).map(|&i| self.entries[i as usize].name.clone());
         let renaming_name = self.renaming.as_ref().map(|(i, _)| self.entries[*i as usize].name.clone());
@@ -4763,6 +4827,9 @@ impl FolderView {
                 .collect(),
         };
         self.focus_walk = false;
+        // the cursor's file renamed or deleted in the background: keep the pre-swap place, not the stale-index remap from `install_view` (issue 3659)
+        self.cursor = restored_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible);
+        self.anchor = restored_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible);
         if trace_live() {
             log::info!(
                 "live: update of {} entries, relisted in {} ms, applied in {} ms; selected {} of {}, cursor {:?}",
@@ -4774,15 +4841,6 @@ impl FolderView {
                 self.cursor
             );
         }
-        // the cursor's file renamed or deleted in the background: keep the place, not lose it
-        let old_cursor = self.cursor;
-        self.cursor = cursor_name
-            .and_then(|n| self.visible.iter().position(|&i| self.entries[i as usize].name == n))
-            .or_else(|| old_cursor.filter(|_| !self.visible.is_empty()).map(|c| c.min(self.visible.len() - 1)));
-        let old_anchor = self.anchor;
-        self.anchor = anchor_name
-            .and_then(|n| self.visible.iter().position(|&i| self.entries[i as usize].name == n))
-            .or_else(|| old_anchor.filter(|_| !self.visible.is_empty()).map(|a| a.min(self.visible.len() - 1)));
         if let Some(n) = renaming_name {
             match self.entries.iter().position(|e| e.name == n) {
                 Some(i) => {
@@ -6601,8 +6659,9 @@ impl FolderView {
                 return None;
             }
             let item = self.shell_items.get(ei as usize).filter(|it| it.fs_path.is_none())?;
-            let parsing = item.parsing.clone();
-            self.images.update(cx, |c, cx| c.shell_icon_ui(&parsing, thumb_px, cx))
+            let (parsing, size, modified) = (item.parsing.clone(), item.size.unwrap_or(0), item.modified_ms.unwrap_or(0));
+            // (kept by the item's object id, size and time: a refresh of the folder keeps it, see `image_cache::device_thumb_key`)
+            self.images.update(cx, |c, cx| c.device_thumb(&parsing, size, modified, crate::image_cache::ui_px(thumb_px), cx))
         });
         // Settings › "Windows' icons while pictures load": until the tile's own picture comes, Windows' icon for the type (one for
         // every plain folder, one per file type) instead of ours
@@ -6756,7 +6815,29 @@ impl FolderView {
                     // a press anywhere else applies the new name, as in Explorer (issue 180)
                     .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
                     .child(rf_ui::input::Textarea::rename(&inp, crate::text_menu::show_at, RenameSize::label(list_text), Some(px(self.name_line)), px(0.)));
-                div().w_full().min_h(px(self.name_line)).relative().child(deferred(box_el).with_priority(1)).into_any_element()
+                // the box grows down to the bottom of the shown list and no further: below it the end of a long name was cut off
+                // where it could not be reached (issue 4857). The room is measured where the name line is drawn; a box whose rows
+                // change is drawn again.
+                let probe = {
+                    let (this, inp, line, extra) = (cx.entity(), inp.clone(), self.name_line, extra_name_lines());
+                    canvas(
+                        move |b, window, cx| {
+                            this.update(cx, |v, cx| {
+                                let list = v.scroll.0.borrow().base_handle.bounds();
+                                let rows = grid_rename_rows_at(extra, f32::from(b.origin.y), f32::from(list.bottom()), line);
+                                if v.rename_rows != rows {
+                                    v.rename_rows = rows;
+                                    inp.update(cx, |s, cx| s.set_name_rows(rows, cx));
+                                    window.request_animation_frame();
+                                }
+                            })
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full()
+                };
+                div().w_full().min_h(px(self.name_line)).relative().child(probe).child(deferred(box_el).with_priority(1)).into_any_element()
             }
             // the text stays where the label was: centered, the label's size
             Some(RenameInput::Single(inp)) => rename_frame(p.card_bg, p.accent)
@@ -8623,6 +8704,13 @@ impl FolderView {
 
     pub(crate) fn uses_multiline_rename(&self) -> bool {
         self.view_mode == ViewMode::Grid && self.grid_style == GridStyle::Tiles
+    }
+
+    /// The rows a new Grid Tiles rename box starts with: the old fixed ones, until the box is drawn and the room under its name is
+    /// known (`rename_rows`, issue 4857).
+    pub(crate) fn grid_rename_max_rows(&mut self) -> usize {
+        self.rename_rows = grid_rename_max_rows_for(extra_name_lines(), 0., self.name_line);
+        self.rename_rows
     }
 
     pub(crate) fn set_renaming(
@@ -12991,6 +13079,17 @@ mod tile_tests {
         assert!(!tags_col_shown(true, false, true, false));
         assert!(!tags_col_shown(true, true, true, true));
     }
+
+    #[test]
+    fn escape_in_the_list_clears_a_filter_once_nothing_is_selected() {
+        use super::escape_clears_filter;
+
+        // issue 5204: the filter box is out of reach once a click put the keyboard in the list
+        assert!(escape_clears_filter(0, "AB"));
+        // a selection goes first, as before; the next press finds nothing selected
+        assert!(!escape_clears_filter(2, "AB"));
+        assert!(!escape_clears_filter(0, ""));
+    }
 }
 
 /// Key under which a folder keeps its own layout and Details columns (`layouts.json`, `folder-columns.json`; issue 1084).
@@ -13038,6 +13137,12 @@ fn typing_starts_search(to_search: bool, to_filter: bool, has_path: bool, in_she
         return None;
     }
     Some(to_search && !in_shell)
+}
+
+/// Does Escape in the list take the folder's name filter away (issue 5204)? Only the filter box used to, and a click or a drop
+/// into the list leaves that box. A selection goes first, the filter with the next press. Pure.
+fn escape_clears_filter(selected: usize, query: &str) -> bool {
+    selected == 0 && !query.is_empty()
 }
 
 /// The entry numbers a command acts on, in the order the list shows them (`visible`): the marked ones, else (`cursor_acts`: Total
@@ -13463,13 +13568,22 @@ fn extra_name_lines() -> usize {
     crate::settings::tile_name_lines().clamp(2, 4) as usize - 2
 }
 
-/// Maximum rows the Grid Tiles rename box can auto-grow to (at least 3, or 2 + extra lines from Settings, issue 1700).
-pub(crate) fn grid_rename_max_rows_for(extra_lines: usize) -> usize {
-    (2 + extra_lines).max(3)
+/// Maximum rows the Grid Tiles rename box can auto-grow to: as many lines of `line` px as `room` px under the name hold, less one for
+/// the box's border and padding, so that a long name is seen whole while it is edited, as in Explorer (issue 4857: it stopped at
+/// three lines and the rest had to be scrolled inside the box). Never fewer than 3, or 2 + extra lines from Settings (issue 1700):
+/// with less room than that the box scrolls as before.
+pub(crate) fn grid_rename_max_rows_for(extra_lines: usize, room: f32, line: f32) -> usize {
+    let least = (2 + extra_lines).max(3);
+    if line <= 0. || !room.is_finite() || room <= 0. {
+        return least;
+    }
+    ((room / line).floor() as usize).saturating_sub(1).max(least)
 }
 
-pub(crate) fn grid_rename_max_rows() -> usize {
-    grid_rename_max_rows_for(extra_name_lines())
+/// The rows of [`grid_rename_max_rows_for`] for a rename box whose name line starts at `name_top`, in a list whose shown part ends at
+/// `list_bottom` (both from the window's top): the box grows down from the name, so only the room under it counts.
+fn grid_rename_rows_at(extra_lines: usize, name_top: f32, list_bottom: f32, line: f32) -> usize {
+    grid_rename_max_rows_for(extra_lines, list_bottom - name_top, line)
 }
 
 pub(crate) fn strip_rename_newlines(s: &str) -> String {
@@ -13940,6 +14054,11 @@ impl Render for FolderView {
                 // moved, and the selection stays for whatever comes next; a second Esc clears it
                 if crate::ops::cancel_cloud_cut() || crate::cut_marks::cancel() {
                     cx.notify();
+                    return;
+                }
+                // with nothing selected, a live filter is what Esc takes back next (issue 5204)
+                if escape_clears_filter(this.selected.len(), &this.filter.query) {
+                    cx.emit(FolderEvent::ClearFilter);
                     return;
                 }
                 this.selected.clear();
@@ -14590,7 +14709,7 @@ mod filter_enter_tests {
 mod extend_selection_tests {
     use std::collections::HashSet;
 
-    use super::{add_between, extend_range, remapped_place, select_between};
+    use super::{Entry, add_between, extend_range, patch_entries, remapped_place, restored_place, select_between};
 
     #[test]
     fn ctrl_shift_adds_a_second_run_to_the_first() {
@@ -14647,6 +14766,30 @@ mod extend_selection_tests {
         assert_eq!(remapped_place(Some((2, Some(2))), &[0, 1]), Some(1));
         assert_eq!(remapped_place(Some((2, Some(2))), &[]), None);
         assert_eq!(remapped_place(None, &[0, 1]), None);
+    }
+
+    #[test]
+    fn deleting_a_focused_file_keeps_the_pre_swap_row_instead_of_following_the_reused_entry_index() {
+        // Issue 3659: `old_entries` is in disk order ("a.txt" at 0, "z.txt" at 1, "b.txt" at 2, "c.txt" at 3),
+        // sorted by name as visible = [0 ("a.txt"), 2 ("b.txt"), 3 ("c.txt"), 1 ("z.txt")].
+        // Removing "a.txt" shifts "z.txt" into entry index 0, which stands at the END of `new_visible`.
+        let file = |name| Entry::new(name, rf_core::EntryKind::File, 1, 1, 0, 0);
+        let old_entries = vec![file("a.txt"), file("z.txt"), file("b.txt"), file("c.txt")];
+        let patch = patch_entries(&old_entries, vec![("a.txt".into(), None)], None);
+        // Sorted by name after patch: "b.txt" (1), "c.txt" (2), "z.txt" (0).
+        let new_visible = [1u32, 2, 0];
+        // Looking up the old entry index (0) in `new_visible` via `remapped_place` jumps to the end (row 2, "z.txt").
+        assert_eq!(remapped_place(Some((0, Some(0))), &new_visible), Some(2));
+        // Restoring from the pre-swap row stays at row 0 ("b.txt").
+        assert_eq!(restored_place(Some("a.txt"), Some(0), &patch.fresh, &new_visible), Some(0));
+        // Deleting the last visible item clamps to the new last row.
+        assert_eq!(restored_place(Some("removed.txt"), Some(3), &patch.fresh, &new_visible), Some(2));
+        // A surviving item follows its name even when its row shifts.
+        assert_eq!(restored_place(Some("z.txt"), Some(3), &patch.fresh, &new_visible), Some(2));
+        assert_eq!(restored_place(Some("b.txt"), Some(1), &patch.fresh, &new_visible), Some(0));
+        // Empty new list or absent prior cursor yields None.
+        assert_eq!(restored_place(Some("a.txt"), Some(0), &patch.fresh, &[]), None);
+        assert_eq!(restored_place(None, None, &patch.fresh, &new_visible), None);
     }
 
     #[test]
@@ -15984,13 +16127,34 @@ mod remote_open_dir_tests {
 }
 #[cfg(test)]
 mod grid_rename_tests {
-    use super::{archive_destination, grid_rename_max_rows_for, strip_rename_newlines};
+    use super::{archive_destination, grid_rename_max_rows_for, grid_rename_rows_at, strip_rename_newlines};
 
     #[test]
     fn grid_rename_grows_to_at_least_three_lines_or_tile_setting() {
-        assert_eq!(grid_rename_max_rows_for(0), 3);
-        assert_eq!(grid_rename_max_rows_for(1), 3);
-        assert_eq!(grid_rename_max_rows_for(2), 4);
+        // a view too low for more (or not laid out yet) still gives the box its old rows
+        assert_eq!(grid_rename_max_rows_for(0, 0., 17.), 3);
+        assert_eq!(grid_rename_max_rows_for(1, 40., 17.), 3);
+        assert_eq!(grid_rename_max_rows_for(2, 40., 17.), 4);
+    }
+
+    #[test]
+    fn grid_rename_box_grows_to_the_room_under_the_name() {
+        // issue 4857: a long name stopped at three lines and had to be scrolled inside the box; the box now takes as many lines
+        // as the room under the name holds, less one for its border and padding
+        assert_eq!(grid_rename_max_rows_for(0, 600., 17.), 34);
+        assert_eq!(grid_rename_max_rows_for(2, 340., 20.), 16);
+        assert_eq!(grid_rename_max_rows_for(0, 600., 0.), 3, "no line height: the old rows");
+        assert_eq!(grid_rename_max_rows_for(0, -30., 17.), 3, "no room: the old rows");
+    }
+
+    #[test]
+    fn grid_rename_box_stops_at_the_bottom_of_the_list() {
+        // the box grows down from the tile's name: only the room under the name to the list's bottom edge counts, or the end of a
+        // long name was cut off below the list (a list from y 100 to 700, lines of 17 px)
+        assert_eq!(grid_rename_rows_at(0, 120., 700., 17.), 33, "a tile at the top has the whole list");
+        assert_eq!(grid_rename_rows_at(0, 400., 700., 17.), 16, "a tile in the middle has the half below it");
+        assert_eq!(grid_rename_rows_at(0, 640., 700., 17.), 3, "a tile at the bottom keeps the old three rows and scrolls");
+        assert_eq!(grid_rename_rows_at(1, 720., 700., 17.), 3, "a name under the edge: the old rows");
     }
 
     #[test]

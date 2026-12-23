@@ -258,7 +258,7 @@ fn to_image(pic: &tray_source::Bitmap) -> Option<Arc<RenderImage>> {
 
 /// Gives retired pictures back to the toolkit, after the current update (a window being updated is out of the app's window list for a
 /// moment, so an immediate call would miss it), as `image_cache.rs` does.
-fn retire(images: Vec<Arc<RenderImage>>, cx: &mut App) {
+pub(super) fn retire(images: Vec<Arc<RenderImage>>, cx: &mut App) {
     if images.is_empty() {
         return;
     }

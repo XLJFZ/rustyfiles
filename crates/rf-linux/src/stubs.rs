@@ -204,6 +204,7 @@ pub mod ctxmenu {
         pub verb: String,
         pub icon: Option<ShellIcon>,
         pub enabled: bool,
+        pub checked: bool,
         pub separator: bool,
         pub children: Vec<ShellItem>,
         pub deferred: Option<u8>,

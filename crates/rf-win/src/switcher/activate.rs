@@ -120,16 +120,16 @@ impl ActivateOps for Win32Ops {
     }
 
     fn is_minimized(&mut self, hwnd: isize) -> bool {
-        unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(h(hwnd)).as_bool() }
+        crate::dock::launch::is_minimized_target(h(hwnd))
     }
 
     fn restore(&mut self, hwnd: isize) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
-        unsafe { ShowWindowAsync(h(hwnd), SW_RESTORE).as_bool() }
+        crate::dock::launch::restore_target_async(h(hwnd)).2
     }
 
     fn switch_to(&mut self, hwnd: isize) {
-        unsafe { windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(h(hwnd), true) }
+        let target = crate::dock::launch::restore_target(h(hwnd));
+        unsafe { windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(target, true) }
     }
 
     fn is_cloaked(&mut self, hwnd: isize) -> bool {
@@ -143,7 +143,8 @@ impl ActivateOps for Win32Ops {
     }
 
     fn set_foreground(&mut self, hwnd: isize) -> bool {
-        unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h(hwnd)).as_bool() }
+        let target = crate::dock::launch::focus_target(h(hwnd));
+        unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(target).as_bool() }
     }
 
     fn foreground_root(&mut self) -> isize {
@@ -164,8 +165,9 @@ impl ActivateOps for Win32Ops {
             let theirs = GetWindowThreadProcessId(front, None);
             let mine = GetCurrentThreadId();
             let attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, true).as_bool();
-            let _ = BringWindowToTop(h(hwnd));
-            let _ = SetForegroundWindow(h(hwnd));
+            let target = crate::dock::launch::focus_target(h(hwnd));
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
             if attached {
                 let _ = AttachThreadInput(mine, theirs, false);
             }
