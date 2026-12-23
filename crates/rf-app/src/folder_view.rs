@@ -7006,11 +7006,11 @@ impl FolderView {
             // A compact count keeps five stars and the adjustment icon on narrow portraits.
             .when_some(badge.filter(|_| w >= px(64.) && h >= px(52.)), |d, (stars, adjusted)| {
                 d.child(div().absolute().left(px(6.)).bottom(px(6.)).flex().items_center().gap(px(4.))
-                    .rounded(px(4.)).bg(gpui_kit::black().opacity(0.7)).px(px(5.)).h(px(19.))
-                    .text_size(px(11.)).text_color(gpui_kit::white())
+                    .rounded(px(4.)).bg(gpui::black().opacity(0.7)).px(px(5.)).h(px(19.))
+                    .text_size(px(11.)).text_color(gpui::white())
                     .when(stars > 0, |d| d.child(format!("{stars}★")))
                     .when(stars == -1, |d| d.child("✕"))
-                    .when(adjusted, |d| d.child(Icon::new(L::SlidersHorizontal).size(px(12.)).text_color(gpui_kit::white()))))
+                    .when(adjusted, |d| d.child(Icon::new(L::SlidersHorizontal).size(px(12.)).text_color(gpui::white()))))
             })
             // F2: the name box sits along the picture's bottom edge
             .when_some(rename_input, |d, inp| {
