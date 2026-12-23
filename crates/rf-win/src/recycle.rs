@@ -199,7 +199,7 @@ pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Restored {
     /// Put back where they were deleted from.
-    pub done: usize,
+    pub done: Vec<(std::path::PathBuf, std::path::PathBuf)>,
     /// No longer in the bin (emptied, restored, or deleted for good meanwhile).
     pub gone: usize,
     /// Their old place is taken: left in the bin for the shell's restore, which asks what to do (original, item in the bin).
@@ -231,7 +231,7 @@ pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel:
         }
         match std::fs::rename(bin, orig) {
             Ok(()) => {
-                out.done += 1;
+                out.done.push((orig.clone(), bin.clone()));
                 if let Some(info) = info_record_of(bin) {
                     let _ = std::fs::remove_file(info);
                 }
@@ -243,7 +243,7 @@ pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel:
             }
         }
     }
-    if out.done > 0 {
+    if !out.done.is_empty() {
         // (the bin may be empty now: its icon and views are told, as after a fast recycle)
         crate::fastrecycle::notify_bin();
     }
@@ -888,7 +888,8 @@ mod tests {
             (root.join("gone").join("d.txt"), bin.join("$RD4.txt")),
         ];
         let r = restore_moved(&pairs, &|| false);
-        assert_eq!((r.done, r.gone), (2, 1));
+        assert_eq!(r.done, vec![pairs[0].clone(), pairs[3].clone()]);
+        assert_eq!(r.gone, 1);
         assert_eq!(r.taken, vec![(root.join("here").join("c.txt"), bin.join("$RC3.txt"))]);
         assert_eq!(std::fs::read(root.join("here").join("a.txt")).unwrap(), b"a");
         assert!(!bin.join("$IA1.txt").exists(), "the record goes with it");

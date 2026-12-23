@@ -39,7 +39,7 @@ extension AppSettings {
 /// names or about HyperSearch, so a search in file contents can use it the same way.
 final class SpotlightQuery: NSObject, @unchecked Sendable {
     private let query = NSMetadataQuery()
-    private let queue = OperationQueue()
+    private let queue: OperationQueue
     private let limit: Int
     private let found: ([String], Bool) -> Void
     // both on the queue only
@@ -49,11 +49,15 @@ final class SpotlightQuery: NSObject, @unchecked Sendable {
     /// `found` gets the paths that are new and whether that was all, on the query's queue. The
     /// search ends by itself after `limit` paths. The scope to start with is the local disks;
     /// the "indexed" one (NSMetadataQueryIndexedLocalComputerScope) finds nothing on macOS 27.2.
-    init(_ predicate: NSPredicate, scopes: [Any] = [NSMetadataQueryLocalComputerScope], limit: Int, found: @escaping ([String], Bool) -> Void) {
+    /// Two questions can share one `queue` (it must run one operation at a time), so the one who
+    /// asked gets both answers on the same queue.
+    init(_ predicate: NSPredicate, scopes: [Any] = [NSMetadataQueryLocalComputerScope], limit: Int, queue: OperationQueue? = nil,
+         found: @escaping ([String], Bool) -> Void) {
         self.limit = limit
         self.found = found
+        self.queue = queue ?? OperationQueue()
         super.init()
-        queue.maxConcurrentOperationCount = 1
+        self.queue.maxConcurrentOperationCount = 1
         query.predicate = predicate
         query.searchScopes = scopes
         query.operationQueue = queue
@@ -119,17 +123,19 @@ enum HyperSearchMatch {
     /// The condition: every typed word somewhere in the name, whatever its case and accents.
     /// nil when nothing is typed.
     static func predicate(_ typed: String) -> NSPredicate? {
-        let each = words(typed).map { word -> NSPredicate in
-            // a typed * or ? is that character, not a wildcard
-            var plain = ""
-            for c in word {
-                if c == "\\" || c == "*" || c == "?" { plain.append("\\") }
-                plain.append(c)
-            }
-            return NSPredicate(format: "kMDItemFSName LIKE[cd] %@", "*" + plain + "*")
-        }
+        let each = words(typed).map { NSPredicate(format: "kMDItemFSName LIKE[cd] %@", pattern($0)) }
         // NSMetadataQuery throws on an AND of one condition
         return each.isEmpty ? nil : each.count == 1 ? each[0] : NSCompoundPredicate(andPredicateWithSubpredicates: each)
+    }
+
+    /// The word anywhere in a name: a typed * or ? is that character, not a wildcard.
+    private static func pattern(_ word: String) -> String {
+        var plain = ""
+        for c in word {
+            if c == "\\" || c == "*" || c == "?" { plain.append("\\") }
+            plain.append(c)
+        }
+        return "*" + plain + "*"
     }
 
     private static func fold(_ s: String) -> String { s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
@@ -202,6 +208,11 @@ enum HyperSearchMatch {
     /// One kept answer with what its place in the list depends on.
     struct Ranked {
         let path: String
+        /// The name that is shown: an app's is the one macOS shows.
+        let name: String
+        let isApp: Bool
+        /// An app with each word at the start of a word of its name: it goes above the files.
+        let appFirst: Bool
         /// `match` for each word, added up.
         let match: Int
         let depth: Int
@@ -211,100 +222,208 @@ enum HyperSearchMatch {
         let score: Int
     }
 
-    /// Best first: how the name has the words, then the item nearer the top of the disk, then
-    /// a word that is the whole name, then the palette's measure, then by path so that the
-    /// order holds still from one batch to the next. Nearness comes before the finer measures:
+    /// Best first: an app whose words of its name start with the typed words, then how the name
+    /// has the words, then an app before a file, then the item nearer the top of the disk, then
+    /// a word that is the whole name, then the palette's measure, then by path so that the order
+    /// holds still from one batch to the next. Apps go first as in Spotlight: with "settings"
+    /// typed, System Settings was behind every settings.gradle.kts, because the file's name
+    /// starts with the word and the app's second word does. An app with the word only inside
+    /// a word ("do" in "Shadowdo") is not put first. Nearness comes before the finer measures:
     /// with "do" typed, Documents and Downloads in the home folder were behind every "DO.js"
     /// and "docs" deep inside the projects, and out of the list.
     static func before(_ a: Ranked, _ b: Ranked) -> Bool {
+        if a.appFirst != b.appFirst { return a.appFirst }
         if a.match != b.match { return a.match > b.match }
+        if a.isApp != b.isApp { return a.isApp }
         if a.depth != b.depth { return a.depth < b.depth }
         if a.whole != b.whole { return a.whole > b.whole }
         if a.score != b.score { return a.score > b.score }
         return a.path.localizedStandardCompare(b.path) == .orderedAscending
     }
 
-    /// The list after a batch: the batch's paths that are kept join the best so far, in order,
-    /// and the list is cut to `kept`.
-    static func merge(_ best: [Ranked], with paths: [String], words: [String], home: String, isPackage: (String) -> Bool) -> [Ranked] {
+    /// The list after a batch: the batch's paths and apps that are kept join the best so far,
+    /// in order, and the list is cut to `kept`. `appName` is the name macOS shows for an app.
+    static func merge(_ best: [Ranked], with paths: [String], apps: [String] = [], words: [String], home: String,
+                      appName: (String) -> String = { ($0 as NSString).lastPathComponent }, isPackage: (String) -> Bool) -> [Ranked] {
         var all = best
-        for path in paths where keeps(path, home: home, isPackage: isPackage) {
-            let name = (path as NSString).lastPathComponent
-            guard named(name, words) else { continue }
+        // `name` is measured against the words, `shown` is listed
+        func add(_ path: String, _ name: String, isApp: Bool, shown: String? = nil) {
             all.append(Ranked(
-                path: path, match: words.reduce(0) { $0 + match(name, $1) }, depth: path.split(separator: "/").count,
+                path: path, name: shown ?? name, isApp: isApp, appFirst: isApp && words.allSatisfy { match(name, $0) >= 2 }, match: words.reduce(0) { $0 + match(name, $1) }, depth: path.split(separator: "/").count,
                 whole: words.filter { isName(name, $0) }.count,
                 score: words.reduce(0) { $0 + (CommandPalette.score($1, name) ?? 0) }))
+        }
+        for path in paths where keeps(path, home: home, isPackage: isPackage) {
+            let name = (path as NSString).lastPathComponent
+            if named(name, words) { add(path, name, isApp: false) }
+        }
+        for path in apps {
+            // measured by the name macOS shows, or by the file's name when only that one has the
+            // words ("calc" finds Calculator.app when macOS shows it as "Kalkulator"); listed by
+            // the name macOS shows either way
+            let shown = appName(path), file = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+            if named(shown, words) { add(path, shown, isApp: true) } else if named(file, words) { add(path, file, isApp: true, shown: shown) }
         }
         all.sort(by: before)
         return Array(all.prefix(kept))
     }
 }
 
+/// The apps HyperSearch lists, kept in memory as the Windows app keeps the Start menu's
+/// (quick_search.rs): every typed letter is matched against them at once, and they are in the
+/// first list drawn. Asking Spotlight for them on each letter took up to 0.1 s more than the
+/// first files did, so the app came in above files that were already on the screen. The
+/// folders are read again each time the panel opens, so an app installed since is there.
+enum HyperSearchApps {
+    private static let lock = NSLock()
+    /// Path to the name macOS shows; nil until the folders were read once.
+    nonisolated(unsafe) private static var known: [String: String]?
+
+    /// The folders a person starts apps from (what Launchpad lists). Spotlight knows many more
+    /// apps (367 on one Mac): helpers inside apps and copies that apps keep in the Library
+    /// (Discord, updaters, test builds), 236 of them in /System/Library alone.
+    static func roots(home: String) -> [String] {
+        ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications", home + "/Applications"]
+    }
+
+    /// The apps in `roots` and in the plain folders inside them (Utilities, "Chrome Apps"), not
+    /// inside an app or another package, not in hidden folders. 104 apps in 0.06 s on one Mac.
+    static func scan(_ roots: [String], depth: Int = 2) -> [String: String] {
+        var found: [String: String] = [:]
+        let fm = FileManager.default
+        func walk(_ folder: String, _ depth: Int) {
+            for name in (try? fm.contentsOfDirectory(atPath: folder)) ?? [] where !name.hasPrefix(".") {
+                let path = folder + "/" + name
+                if name.lowercased().hasSuffix(".app") {
+                    found[path] = fm.displayName(atPath: path)
+                } else if depth > 0, let v = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
+                    v.isDirectory == true, v.isPackage != true {
+                    walk(path, depth - 1)
+                }
+            }
+        }
+        for root in roots { walk(root, depth) }
+        return found
+    }
+
+    /// The apps of this Mac: the folders' and Finder.
+    static func all(home: String) -> [String: String] {
+        var apps = scan(roots(home: home))
+        let finder = "/System/Library/CoreServices/Finder.app"
+        if FileManager.default.fileExists(atPath: finder) { apps[finder] = FileManager.default.displayName(atPath: finder) }
+        return apps
+    }
+
+    /// The apps as last read; read now (off the main thread) the first time.
+    static func current() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        if let known { return known }
+        let apps = all(home: NSHomeDirectory())
+        known = apps
+        return apps
+    }
+
+    /// Reads the folders again in the background (the panel opened).
+    static func refresh() {
+        DispatchQueue.global(qos: .utility).async {
+            let apps = all(home: NSHomeDirectory())
+            lock.lock()
+            known = apps
+            lock.unlock()
+        }
+    }
+}
+
 /// One row of HyperSearch's list.
 struct HyperSearchRow {
     let url: URL
-    /// A folder that opens as one (a package is one item).
+    /// What the row shows: the file's name, or for an app the name macOS shows.
+    let name: String
+    /// A folder that opens as one (a package is one item, so an app starts with Return).
     let isFolder: Bool
     let icon: NSImage
 
     /// nil when the item is gone.
-    init?(_ path: String) {
+    init?(_ path: String, name: String? = nil) {
         let url = URL(fileURLWithPath: path)
         guard let v = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]) else { return nil }
         self.url = url
+        self.name = name ?? url.lastPathComponent
         isFolder = v.isDirectory == true && v.isPackage != true
         icon = NSWorkspace.shared.icon(forFile: path)
     }
 }
 
-/// The search for one typed text: Spotlight's batches are filtered, put in order and made into
-/// rows (is it a folder, its icon) on the query's queue, and `show` gets each finished list
-/// there, with whether it is the last one.
+/// The search for one typed text: the apps kept in memory first, then Spotlight's batches of
+/// files and folders, on one queue. They are filtered, put in order and made into rows (is it a
+/// folder, its icon) there, and `show` gets each finished list there, with whether it is the
+/// last one.
 private final class HyperSearchRun: @unchecked Sendable {
     private var query: SpotlightQuery?
+    private let queue = OperationQueue()
     private let extra: Set<String>
-    // the rest on the query's queue only
+    private let words: [String]
+    private let home = NSHomeDirectory()
+    private let show: ([HyperSearchRow], Bool) -> Void
+    // the rest on the queue only
     private var best: [HyperSearchMatch.Ranked] = []
     private var rows: [String: HyperSearchRow?] = [:]
     private var packages: [String: Bool] = [:]
     private var shown: [String]?
     private var seen: Set<String> = []
+    private var appNames: [String: String] = [:]
+    private var listedHome = false
 
     /// nil when nothing is typed. `packageExtensions` is Settings' list of package extensions.
     init?(_ typed: String, packageExtensions: Set<String>, show: @escaping ([HyperSearchRow], Bool) -> Void) {
         guard let predicate = HyperSearchMatch.predicate(typed) else { return nil }
         extra = packageExtensions
-        let words = HyperSearchMatch.words(typed)
-        let home = NSHomeDirectory()
-        query = SpotlightQuery(predicate, limit: HyperSearchMatch.limit) { [weak self] paths, done in
-            guard let self else { return }
-            var paths = paths
-            // The home folder's own items come from the disk as well, with the first batch.
-            // Spotlight leaves Desktop, Documents and Downloads out for an app that macOS
-            // has not let into them, and after the user allows it, an app that is already
-            // running still does not get those three folders themselves until it starts again
-            // (measured on macOS 27.2.1: what is inside them arrives a few seconds later).
-            if seen.isEmpty {
-                paths += ((try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []).map { home + "/" + $0 }
-            }
-            paths = paths.filter { self.seen.insert($0).inserted }
-            best = HyperSearchMatch.merge(best, with: paths, words: words, home: home) { self.isPackage($0) }
-            // a batch that changed nothing in the list is not drawn again
-            let now = best.map(\.path)
-            guard done || now != shown else { return }
-            shown = now
-            show(now.compactMap { self.row($0) }, done)
+        words = HyperSearchMatch.words(typed)
+        self.show = show
+        query = SpotlightQuery(predicate, limit: HyperSearchMatch.limit, queue: queue) { [weak self] paths, done in
+            self?.take(paths, apps: false, done: done)
         }
     }
 
-    func start() { query?.start() }
+    /// The apps go first on the queue, so the first list drawn has them.
+    func start() {
+        queue.addOperation { [weak self] in
+            guard let self else { return }
+            appNames = HyperSearchApps.current()
+            take(Array(appNames.keys), apps: true, done: false)
+        }
+        query?.start()
+    }
+
     func stop() { query?.stop() }
 
-    private func row(_ path: String) -> HyperSearchRow? {
-        if let known = rows[path] { return known }
-        let row = HyperSearchRow(path)
-        rows[path] = row
+    /// The apps, or a batch from Spotlight; the list is done when Spotlight is.
+    private func take(_ found: [String], apps: Bool, done: Bool) {
+        var paths = found
+        // The home folder's own items come from the disk as well, with the first batch.
+        // Spotlight leaves Desktop, Documents and Downloads out for an app that macOS
+        // has not let into them, and after the user allows it, an app that is already
+        // running still does not get those three folders themselves until it starts again
+        // (measured on macOS 27.2.1: what is inside them arrives a few seconds later).
+        if !apps, !listedHome {
+            listedHome = true
+            paths += ((try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []).map { home + "/" + $0 }
+        }
+        if !apps { paths = paths.filter { seen.insert($0).inserted } }
+        best = HyperSearchMatch.merge(best, with: apps ? [] : paths, apps: apps ? paths : [], words: words, home: home,
+                                      appName: { self.appNames[$0] ?? ($0 as NSString).lastPathComponent }) { self.isPackage($0) }
+        // a batch that changed nothing in the list is not drawn again
+        let now = best.map(\.path)
+        guard done || now != shown else { return }
+        shown = now
+        show(best.compactMap { row($0) }, done)
+    }
+
+    private func row(_ ranked: HyperSearchMatch.Ranked) -> HyperSearchRow? {
+        if let known = rows[ranked.path] { return known }
+        let row = HyperSearchRow(ranked.path, name: ranked.isApp ? ranked.name : nil)
+        rows[ranked.path] = row
         return row
     }
 
@@ -355,8 +474,9 @@ enum HyperSearchAccess {
 
 /// HyperSearch (the Windows app's quick search, Alt+Space there): a field and a list over
 /// whatever app is in front, opened by a shortcut of its own (Settings › General › Startup). It finds
-/// files and folders by name in the index macOS keeps. Return opens: a folder in rustyfiles,
-/// anything else with its app; ⌘Return shows the item in its folder, in rustyfiles. Esc, the
+/// apps, files and folders by name in the index macOS keeps. Return opens: a folder in rustyfiles,
+/// an app by starting it, anything else with its app; ⌘Return shows the item in its folder, in
+/// rustyfiles. Esc, the
 /// shortcut again or a click elsewhere closes it. The panel takes the keyboard without bringing
 /// rustyfiles forward, so the app in front stays in front and has the keyboard back after Esc
 /// (discussion 3314).
@@ -376,6 +496,7 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
 
     static func show() {
         current?.close()
+        HyperSearchApps.refresh()
         let s = HyperSearch()
         current = s
         s.present()
@@ -407,12 +528,27 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
 
     private let panel: HyperSearchPanel
     private let field = NSTextField()
-    private let table = NSTableView()
+    private let table: NSTableView
     private let scroll = NSScrollView()
-    private let nothing = NSTextField(labelWithString: String(localized: "No files or folders found"))
-    private let width: CGFloat = 680
-    private let rowHeight: CGFloat = 44
+    private let nothing = NSTextField(labelWithString: String(localized: "Nothing found"))
+    private let width: CGFloat
+    private let rowHeight: CGFloat
     private let maxRows = 10
+
+    /// The "bar" look (HyperSearchBar), as the setting was when the panel opened, and what only it has.
+    private let bar: Bool
+    private let card = HyperSearchCard()
+    private let logo = HyperSearchHandle()
+    private let clear = NSButton()
+    private let shortcut = NSTextField(labelWithString: "")
+    private let keys = NSTextField(labelWithString: "↑↓   ↩   ⌘↩   Esc")
+    /// The bar's top edge and middle, and the lowest place its list may reach.
+    private var top: CGFloat = 0
+    private var middle: CGFloat = 0
+    private var floor: CGFloat = 0
+    /// When the bar began to open; nil at rest.
+    private var opening: Date?
+    private var ticks: Timer?
 
     private var rows: [HyperSearchRow] = []
     private var run: HyperSearchRun?
@@ -424,6 +560,10 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
     private var moved = false
 
     private override init() {
+        bar = AppSettings.hyperSearchBar
+        width = bar ? HyperSearchBar.width : 680
+        rowHeight = bar ? HyperSearchBar.rowHeight : 44
+        table = bar ? HyperSearchBarTable() : NSTableView()
         panel = HyperSearchPanel(
             contentRect: NSRect(x: 0, y: 0, width: width, height: 56), styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered, defer: false)
@@ -434,7 +574,7 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
     // MARK: view
 
     private func build() {
-        let root = PaletteBackground()
+        let root: NSView = bar ? card : PaletteBackground()
         panel.contentView = root
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -451,7 +591,7 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         field.drawsBackground = false
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 17)
-        field.placeholderString = String(localized: "Search files and folders")
+        field.placeholderString = String(localized: "Search apps, files and folders")
         field.delegate = self
         field.cell?.isScrollable = true
         field.cell?.wraps = false
@@ -482,6 +622,58 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         nothing.alignment = .center
         nothing.isHidden = true
         root.addSubview(nothing)
+        if bar { buildBar(root) }
+    }
+
+    /// What only the bar has: rustyfiles' icon before the field, the button that empties it, and the footer.
+    private func buildBar(_ root: NSView) {
+        field.font = .systemFont(ofSize: 16)
+        // a scroll bar that takes room (System Settings: always shown) would cut off the end of the selected row
+        scroll.scrollerStyle = .overlay
+        logo.image = NSApp.applicationIconImage
+        logo.imageScaling = .scaleProportionallyUpOrDown
+        logo.onMoved = { [weak self] in self?.barMoved() }
+        logo.onHome = { [weak self] in self?.barHome() }
+        clear.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: String(localized: "Clear"))
+        clear.isBordered = false
+        clear.contentTintColor = .tertiaryLabelColor
+        clear.refusesFirstResponder = true
+        clear.target = self
+        clear.action = #selector(empties)
+        shortcut.stringValue = GlobalHotKey.searchChoices.first { $0.id == AppSettings.hyperSearchHotKey }?.title ?? ""
+        shortcut.font = .systemFont(ofSize: 10, weight: .semibold)
+        keys.font = .systemFont(ofSize: 10, weight: .semibold)
+        keys.alignment = .right
+        for label in [shortcut, keys] { label.textColor = .tertiaryLabelColor }
+        for view in [logo, clear, shortcut, keys] { root.addSubview(view) }
+    }
+
+    /// The bar was let go somewhere else: it opens there from now on, on whatever screen it opens.
+    private func barMoved() {
+        guard let area = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let own = HyperSearchBar.place(area, moved: .zero)
+        AppSettings.hyperSearchBarMoved = CGSize(width: panel.frame.midX - own.x, height: own.y - panel.frame.maxY)
+        putBar(on: area)
+        layoutBar()
+    }
+
+    private func barHome() {
+        AppSettings.hyperSearchBarMoved = .zero
+        guard let area = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+        putBar(on: area)
+        layoutBar()
+    }
+
+    private func putBar(on area: NSRect) {
+        let at = HyperSearchBar.place(area, moved: AppSettings.hyperSearchBarMoved)
+        top = at.y
+        middle = at.x
+        floor = area.minY + HyperSearchBar.gap
+    }
+
+    @objc private func empties() {
+        field.stringValue = ""
+        search()
     }
 
     /// On the screen the pointer is on, a fifth of the way down, where the eye already is.
@@ -489,6 +681,12 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         let area = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let h = panel.frame.height
+        if bar {
+            putBar(on: area)
+            // the panel moves by itself: macOS' own fade would lie over it
+            panel.animationBehavior = .none
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { open() }
+        }
         panel.setFrame(NSRect(x: area.midX - width / 2, y: area.maxY - area.height * 0.2 - h, width: width, height: h), display: true)
         resize()
         // in front of the other app's windows, and key, without rustyfiles becoming the app in front
@@ -500,6 +698,7 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
     /// The panel grows downwards from its top edge: the field alone, or with the list (or the
     /// line that says nothing was found) under it.
     private func resize() {
+        if bar { return layoutBar() }
         let listH = !rows.isEmpty ? CGFloat(min(rows.count, maxRows)) * rowHeight + 8 : empty ? rowHeight + 8 : 0
         let h = 56 + listH
         var f = panel.frame
@@ -515,8 +714,59 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         table.tableColumns.first?.width = scroll.frame.width
     }
 
+    /// Starts the motion the bar opens with (HyperSearchBar.opening). The field has the keyboard all the while.
+    private func open() {
+        opening = Date()
+        let timer = Timer(timeInterval: 1 / 120, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, self.opening != nil else { return timer.invalidate() }
+                self.layoutBar()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        ticks = timer
+    }
+
+    /// The bar's `resize`: its top edge and its middle stay where they are. While it opens the
+    /// panel is the shape of the moment, and what is in it keeps its place under that shape.
+    private func layoutBar() {
+        let room = top - floor - HyperSearchBar.fieldHeight - HyperSearchBar.footerHeight - 2 * HyperSearchBar.listInset
+        let shown = max(min(CGFloat(rows.count) * rowHeight, room, HyperSearchBar.listMax), 0)
+        let open = !rows.isEmpty || empty
+        let listH = !rows.isEmpty ? shown : empty ? rowHeight : 0
+        let under = open ? listH + 2 * HyperSearchBar.listInset + HyperSearchBar.footerHeight : 0
+        let h = HyperSearchBar.fieldHeight + under
+        let moving = opening.flatMap { HyperSearchBar.opening(CGFloat(Date().timeIntervalSince($0) * 1000), h) }
+        if moving == nil { opening = nil }
+        let s = moving ?? HyperSearchBar.Shape(w: width, h: h, dy: 0, content: 1)
+        panel.setFrame(NSRect(x: middle - s.w / 2, y: top - s.dy - s.h, width: s.w, height: s.h), display: true)
+        card.open = open
+        // from the resting card's left and top edge to the panel's own
+        func place(_ view: NSView, _ x: CGFloat, _ fromTop: CGFloat, _ w: CGFloat, _ height: CGFloat) {
+            view.frame = NSRect(x: x + (s.w - width) / 2, y: s.h - fromTop - height, width: w, height: height)
+            view.alphaValue = s.content
+        }
+        place(logo, 16, 14, 22, 22)
+        place(field, 48, 14, width - 48 - 44, 22)
+        place(clear, width - 34, 16, 18, 18)
+        clear.isHidden = field.stringValue.isEmpty
+        let list = HyperSearchBar.fieldHeight + HyperSearchBar.listInset
+        place(scroll, 8, list, width - 16, listH)
+        scroll.isHidden = rows.isEmpty
+        place(nothing, 18, list + (rowHeight - 18) / 2, width - 36, 18)
+        nothing.isHidden = !(rows.isEmpty && empty)
+        place(shortcut, 16, h - 21, 160, 14)
+        place(keys, width - 216, h - 21, 200, 14)
+        shortcut.isHidden = !open
+        keys.isHidden = !open
+        table.tableColumns.first?.width = scroll.frame.width
+        panel.invalidateShadow()
+    }
+
     func close() {
         guard Self.current === self else { return }
+        ticks?.invalidate()
+        ticks = nil
         Self.current = nil
         run?.stop()
         run = nil
@@ -533,6 +783,9 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         run = nil
         asked += 1
         moved = false
+        // typed into while it still opens: the bar is there at once, so that the letters are seen
+        opening = nil
+        if bar { layoutBar() }
         let id = asked
         run = HyperSearchRun(field.stringValue, packageExtensions: AppSettings.packageExtensionSet) { [weak self] rows, done in
             DispatchQueue.main.async {
@@ -616,9 +869,12 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = (tableView.makeView(withIdentifier: HyperSearchRowView.id, owner: nil) as? HyperSearchRowView) ?? HyperSearchRowView()
+        cell.words = bar ? HyperSearchMatch.words(field.stringValue) : nil
         cell.row = rows[row]
         return cell
     }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { bar ? HyperSearchBarRow() : nil }
 }
 
 /// A panel that takes the keyboard while another app stays in front.
@@ -644,11 +900,13 @@ private final class HyperSearchPanel: NSPanel {
     }
 }
 
-/// A found item: its icon, its name, and the folder it is in under the name.
+/// A found item: its icon, its name (an app's as macOS shows it), and the folder it is in under the name.
 private final class HyperSearchRowView: NSTableCellView {
     static let id = NSUserInterfaceItemIdentifier("hyperSearchRow")
 
     var row: HyperSearchRow? { didSet { needsDisplay = true } }
+    /// The typed words, marked in the name in the bar look; nil in the ordinary one.
+    var words: [String]?
 
     init() {
         super.init(frame: .zero)
@@ -664,10 +922,14 @@ private final class HyperSearchRowView: NSTableCellView {
         row.icon.draw(in: NSRect(x: 10, y: (h - 26) / 2, width: 26, height: 26))
         let para = NSMutableParagraphStyle()
         para.lineBreakMode = .byTruncatingMiddle
-        let textW = bounds.width - 48 - 12
-        (row.url.lastPathComponent as NSString).draw(
-            in: NSRect(x: 48, y: h / 2 - 1, width: textW, height: 18),
-            withAttributes: [.font: NSFont.systemFont(ofSize: 13.5), .foregroundColor: p.text, .paragraphStyle: para])
+        // (the bar's selected row has the Return sign at its end)
+        let textW = bounds.width - 48 - (words == nil ? 12 : 32)
+        let nameRect = NSRect(x: 48, y: h / 2 - 1, width: textW, height: 18)
+        if let words {
+            HyperSearchBar.title(row.name, words: words, p, para).draw(in: nameRect)
+        } else {
+            (row.name as NSString).draw(in: nameRect, withAttributes: [.font: NSFont.systemFont(ofSize: 13.5), .foregroundColor: p.text, .paragraphStyle: para])
+        }
         // the folder, with ~ for the home folder
         let folder = row.url.deletingLastPathComponent().path
         let home = NSHomeDirectory()

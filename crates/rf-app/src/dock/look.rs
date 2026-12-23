@@ -41,7 +41,6 @@ pub struct Palette {
 
 impl Palette {
     /// A palette at rest in the dark look (`true`) or the light one.
-    #[cfg(test)]
     pub fn of(dark: bool) -> Palette {
         Palette { mix: if dark { 0.0 } else { 1.0 } }
     }

@@ -53,6 +53,11 @@ pub struct TrayShape {
 /// wider), the island's own `buttons` (network, volume, Windows Security, safe removal: as many as it shows now, whichever they are),
 /// the clock and the bell, in the order and at the distances `right.rs` builds them.
 pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, buttons: usize) -> Vec<Box4> {
+    right_controls_with(clock_width, tray, tray_extra, &vec![plan::BUTTON; buttons])
+}
+
+/// As [`right_controls`], with each of the island's own buttons as wide as `widths` says (the battery block's is wider).
+pub fn right_controls_with(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, widths: &[f32]) -> Vec<Box4> {
     let y = |h: f32| (SIDE_HEIGHT - h) / 2.0;
     let mut out = Vec::new();
     let mut x = plan::SIDE_PAD;
@@ -68,10 +73,12 @@ pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32
         x += tray_extra;
     }
     // the island's own buttons, a gap between two of them, then (when there is any) the separator between its gaps: `right.rs`
-    for i in 0..buttons {
-        out.push([x + i as f32 * (plan::BUTTON + plan::RIGHT_GAP), y(plan::BUTTON), plan::BUTTON, plan::BUTTON]);
+    let mut at = x;
+    for w in widths {
+        out.push([at, y(plan::BUTTON), *w, plan::BUTTON]);
+        at += w + plan::RIGHT_GAP;
     }
-    let clock = x + plan::status_block(buttons);
+    let clock = x + plan::status_block_of(widths);
     let bell = clock + clock_width + plan::RIGHT_GAP;
     out.push([clock, y(plan::CLOCK_H), clock_width, plan::CLOCK_H]);
     out.push([bell, y(plan::BUTTON), plan::BUTTON, plan::BUTTON]);
@@ -376,6 +383,23 @@ mod tests {
         assert_eq!(plan::status_block(0), 0.0, "no button: no separator either");
         assert_eq!(plan::status_block(3) - plan::status_block(2), step);
         assert_eq!(plan::right_width(&lines), plan::right_width_for(&lines, 2), "the usual two");
+    }
+
+    /// The battery block's wider button: the buttons after it, the clock and the bell move by what it adds, and the island is that
+    /// much wider.
+    #[test]
+    fn a_wider_battery_button_moves_what_comes_after_it() {
+        let lines = ClockLines { time: "14:05".into(), date: "12.11.2026".into() };
+        let cw = plan::clock_width(&lines);
+        let extra = plan::BATTERY_BLOCK_BUTTON - plan::BUTTON;
+        let plain = right_controls(cw, None, 0.0, 3);
+        let wide = right_controls_with(cw, None, 0.0, &[plan::BUTTON, plan::BATTERY_BLOCK_BUTTON, plan::BUTTON]);
+        assert_eq!(wide[0], plain[0]);
+        assert_eq!((wide[1][0], wide[1][2]), (plain[1][0], plan::BATTERY_BLOCK_BUTTON));
+        for i in 2..5 {
+            assert_eq!(wide[i][0], plain[i][0] + extra, "box {i}");
+        }
+        assert_eq!(plan::right_width_with(&lines, &[plan::BUTTON, plan::BATTERY_BLOCK_BUTTON, plan::BUTTON]), plan::right_width_for(&lines, 3) + extra);
     }
 
     /// In a glass taller than the usual one the controls are centred all the same: a point that was on a control is on it half the

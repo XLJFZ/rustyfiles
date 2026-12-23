@@ -116,8 +116,9 @@ pub fn units_for(code: &str) -> Option<Units> {
 ///
 /// This crate has no translation table of its own (the texts live in `rf-app`), so the app hands the words over instead of a
 /// flag: `set_english` alone made every language but Turkish say "3 h ago". The function is asked for a template ("{n} min ago",
-/// "vor {n} Min.", "3 分钟前") and puts the number in where `{n}` stands.
-pub type RelativeWords = fn(Relative) -> &'static str;
+/// "vor {n} Min.", "3 分钟前") and puts the number in where `{n}` stands. It is given the number too, because in some languages
+/// the word changes with it (Arabic), and a template without `{n}` is shown as it is.
+pub type RelativeWords = fn(Relative, i64) -> &'static str;
 
 static RELATIVE_WORDS: std::sync::OnceLock<RelativeWords> = std::sync::OnceLock::new();
 
@@ -163,11 +164,27 @@ fn turkish_relative(kind: Relative) -> &'static str {
 /// Turkish by `en` (the flag `set_english` sets).
 fn relative(kind: Relative, n: i64, en: bool) -> String {
     let template = match RELATIVE_WORDS.get() {
-        Some(f) => f(kind),
+        Some(f) => f(kind, n),
         None if en => english_relative(kind),
         None => turkish_relative(kind),
     };
     template.replace("{n}", &n.to_string())
+}
+
+/// A relative time in the UI language's words, for a place that counts the time itself (the Start panel's recent documents): the
+/// same text as the file list's, "5 min ago", "vor 5 Min.", "منذ 5 دقائق", so the number and "ago" stand where the language puts them.
+pub fn ago(kind: Relative, n: i64) -> String {
+    relative(kind, n, ENGLISH.load(Ordering::Relaxed))
+}
+
+/// The decimal mark sizes are written with in the interface language, for other numbers that should match them ("4,2 sn" beside
+/// "34,5 MB"): the language's own mark when it has one, a point in English, a comma otherwise (Turkish).
+pub fn decimal_mark() -> char {
+    match UNITS.read().ok().and_then(|g| g.as_ref().map(|u| u.mark)) {
+        Some(m) => m,
+        None if ENGLISH.load(Ordering::Relaxed) => '.',
+        None => ',',
+    }
 }
 
 /// "0 bayt", "512 bayt", "1,2 KB", "34,5 MB", "1,02 GB" (Turkish decimal comma).
@@ -425,8 +442,10 @@ mod tests {
         assert_eq!(datetime_with(now, DateStyle::Universal, now, false).len(), 16);
         // and once the UI language hands its words over, they are the ones every relative time says, whatever `en` holds.
         // (one value for the whole process, so the fallback above is asked for first, in this same test)
-        fn german(kind: Relative) -> &'static str {
+        // (they are asked with the number: a word may change with it)
+        fn german(kind: Relative, n: i64) -> &'static str {
             match kind {
+                Relative::Day if n == 1 => "gestern",
                 Relative::Now => "gerade eben",
                 Relative::Minute => "vor {n} Min.",
                 Relative::Hour => "vor {n} Std.",
@@ -439,6 +458,7 @@ mod tests {
             assert_eq!(datetime_with(now - 5 * 60_000, DateStyle::Relative, now, en), "vor 5 Min.");
             assert_eq!(datetime_with(now - 3 * 3_600_000, DateStyle::Relative, now, en), "vor 3 Std.");
             assert_eq!(datetime_with(now - 2 * 86_400_000, DateStyle::Relative, now, en), "vor 2 Tagen");
+            assert_eq!(datetime_with(now - 86_400_000, DateStyle::Relative, now, en), "gestern");
         }
         assert_eq!(size_with(1500, false, true, false), "1,50 KB");
         assert_eq!(size_with(1500, false, false, false), "1,46 KB");

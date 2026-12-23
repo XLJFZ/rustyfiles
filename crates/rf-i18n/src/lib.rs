@@ -260,14 +260,38 @@ pub fn set(lang: Lang) {
 ///
 /// "Just now" is the Start panel's own text. The three counted ones are templates ("{n} min ago", "vor {n} Min.", "3 分钟前"),
 /// because the place of the number differs: Turkish puts it first ("5 dakika önce"), German and Chinese do not. A language
-/// that has not translated them falls back to English, as every other missing text does.
-fn relative_words(kind: rf_core::format::Relative) -> &'static str {
+/// that has not translated them falls back to English, as every other missing text does. A locale file has one template for
+/// each unit, so the forms Arabic needs for the small numbers come from [`arabic_ago`].
+fn relative_words(kind: rf_core::format::Relative, n: i64) -> &'static str {
     use rf_core::format::Relative;
+    if active().code() == "ar"
+        && let Some(words) = arabic_ago(kind, n)
+    {
+        return words;
+    }
     match kind {
         Relative::Now => t("Az önce"),
         Relative::Minute => ago_template("@ago_minute", "{n} dakika önce", "{n} min ago"),
         Relative::Hour => ago_template("@ago_hour", "{n} saat önce", "{n} h ago"),
         Relative::Day => ago_template("@ago_day", "{n} gün önce", "{n} d ago"),
+    }
+}
+
+/// Arabic's own forms of a relative time, where the word follows the number: one and two are said by the word alone, 3 to 10
+/// (and 103 to 110, ...) take the plural. `None`: the locale file's template, which is right for every other number.
+fn arabic_ago(kind: rf_core::format::Relative, n: i64) -> Option<&'static str> {
+    use rf_core::format::Relative;
+    let (one, two, few) = match kind {
+        Relative::Now => return None,
+        Relative::Minute => ("منذ دقيقة", "منذ دقيقتين", "منذ {n} دقائق"),
+        Relative::Hour => ("منذ ساعة", "منذ ساعتين", "منذ {n} ساعات"),
+        Relative::Day => ("منذ يوم", "منذ يومين", "منذ {n} أيام"),
+    };
+    match n {
+        1 => Some(one),
+        2 => Some(two),
+        _ if (3..=10).contains(&(n % 100)) => Some(few),
+        _ => None,
     }
 }
 
@@ -454,12 +478,23 @@ pub fn pct(v: f32) -> String {
     }
 }
 
+/// Does `n` take the singular text in this language (Unicode CLDR's plural rules)? Not everywhere is that 1 alone: Russian says
+/// "21 элемент", and Arabic has its plural after 3 to 10 only ("5 عناصر", but "25 عنصر").
+fn takes_singular(code: &str, n: usize) -> bool {
+    match code {
+        "ar" => !(3..=10).contains(&(n % 100)),
+        "ru-RU" | "uk-UA" | "be-BY" | "hr-HR" | "sr-Cyrl" | "lt-LT" | "lv-LV" => n % 10 == 1 && n % 100 != 11,
+        "fr-FR" => n < 2,
+        _ => n == 1,
+    }
+}
+
 fn counted(n: usize, tr: &str, one: &str, other: &str, en_one: &str, en_other: &str) -> String {
     match active() {
         Lang::Tr | Lang::System => tr.replace("{n}", &n.to_string()),
-        _ => {
+        lang => {
             let fallback = if n == 1 { en_one } else { en_other };
-            template(if n == 1 { one } else { other }).unwrap_or(fallback).replace("{n}", &n.to_string())
+            template(if takes_singular(lang.code(), n) { one } else { other }).unwrap_or(fallback).replace("{n}", &n.to_string())
         }
     }
 }
@@ -548,6 +583,21 @@ mod tests {
     }
 
     #[test]
+    fn arabic_relative_times_follow_the_number() {
+        use rf_core::format::Relative::{Day, Hour, Minute, Now};
+        assert_eq!(arabic_ago(Minute, 1), Some("منذ دقيقة"));
+        assert_eq!(arabic_ago(Hour, 2), Some("منذ ساعتين"));
+        for n in [3, 10, 103, 110] {
+            assert_eq!(arabic_ago(Day, n), Some("منذ {n} أيام"), "{n}");
+        }
+        // the locale file's template
+        for n in [0, 11, 59, 99, 100, 101, 102, 111] {
+            assert_eq!(arabic_ago(Minute, n), None, "{n}");
+        }
+        assert_eq!(arabic_ago(Now, 0), None);
+    }
+
+    #[test]
     fn turkish_is_identity_and_english_translates() {
         // One test mutates the global language; keep everything in it.
         set(Lang::Tr);
@@ -578,12 +628,12 @@ mod tests {
         assert_eq!(td("kullanıcı dosyası.txt"), "kullanıcı dosyası.txt");
         assert_eq!(rf_core::format::size(1536), "1.50 KB");
         // the relative times of the file list follow the UI language, not just "Turkish or not"
-        assert_eq!(relative_words(rf_core::format::Relative::Now), "Just now");
+        assert_eq!(relative_words(rf_core::format::Relative::Now, 0), "Just now");
         assert_eq!(
-            relative_words(rf_core::format::Relative::Minute),
+            relative_words(rf_core::format::Relative::Minute, 5),
             "{n} min ago"
         );
-        assert_eq!(relative_words(rf_core::format::Relative::Day), "{n} d ago");
+        assert_eq!(relative_words(rf_core::format::Relative::Day, 5), "{n} d ago");
         // every locale file: readable, and a missing text falls back to English
         for i in 0..LOCALES.len() as u16 {
             set(Lang::Other(i));
@@ -593,13 +643,14 @@ mod tests {
             // issue 381: a shown name leads to its English one (the settings search)
             let shown = t("Yeni klasör");
             assert!(shown == "New folder" || english_of(shown) == Some("New folder"), "{}: {shown}", LOCALES[i as usize].0);
-            // every locale has the three counted relative times, and the number is in them
+            // every locale has the three counted relative times, and the number is in them (asked with one that every language
+            // writes: Arabic says 1 and 2 by the word alone)
             for kind in [
                 rf_core::format::Relative::Minute,
                 rf_core::format::Relative::Hour,
                 rf_core::format::Relative::Day,
             ] {
-                let words = relative_words(kind);
+                let words = relative_words(kind, 11);
                 assert!(
                     words.contains("{n}"),
                     "{}: {words:?} has no number",
@@ -607,26 +658,116 @@ mod tests {
                 );
             }
         }
+        // the finished text, as the file list shows it; Arabic changes the word with the number, the others keep their template.
+        // (a thread for each: rf-core keeps a drawn text for a second without the language in its key)
+        let ago = |lang: Lang, kind: rf_core::format::Relative, n: i64| {
+            let unit = match kind {
+                rf_core::format::Relative::Now => 0,
+                rf_core::format::Relative::Minute => 60_000,
+                rf_core::format::Relative::Hour => 3_600_000,
+                rf_core::format::Relative::Day => 86_400_000,
+            };
+            let show = move || {
+                set(lang);
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+                rf_core::format::datetime(now - n * unit)
+            };
+            std::thread::spawn(show).join().unwrap()
+        };
+        use rf_core::format::Relative::{Day, Hour, Minute, Now};
+        let mut wrong = Vec::new();
+        for (code, kind, n, want) in [
+            ("ar", Now, 0, "الآن"),
+            ("ar", Minute, 1, "منذ دقيقة"),
+            ("ar", Minute, 2, "منذ دقيقتين"),
+            ("ar", Minute, 3, "منذ 3 دقائق"),
+            ("ar", Minute, 10, "منذ 10 دقائق"),
+            ("ar", Minute, 11, "منذ 11 دقيقة"),
+            ("ar", Minute, 59, "منذ 59 دقيقة"),
+            ("ar", Hour, 1, "منذ ساعة"),
+            ("ar", Hour, 2, "منذ ساعتين"),
+            ("ar", Hour, 5, "منذ 5 ساعات"),
+            ("ar", Hour, 11, "منذ 11 ساعة"),
+            ("ar", Hour, 23, "منذ 23 ساعة"),
+            ("ar", Day, 1, "منذ يوم"),
+            ("ar", Day, 2, "منذ يومين"),
+            ("ar", Day, 5, "منذ 5 أيام"),
+            ("de-DE", Minute, 1, "vor 1 Min."),
+            ("de-DE", Minute, 5, "vor 5 Min."),
+            ("de-DE", Hour, 2, "vor 2 Std."),
+            ("de-DE", Day, 5, "vor 5 Tagen"),
+            ("ru-RU", Minute, 1, "1 мин назад"),
+            ("ru-RU", Minute, 5, "5 мин назад"),
+            ("ru-RU", Hour, 2, "2 ч назад"),
+            ("ru-RU", Day, 5, "5 дн. назад"),
+            ("en", Minute, 1, "1 min ago"),
+            ("en", Minute, 5, "5 min ago"),
+            ("en", Hour, 2, "2 h ago"),
+            ("en", Day, 5, "5 d ago"),
+            ("tr", Minute, 1, "1 dakika önce"),
+            ("tr", Minute, 5, "5 dakika önce"),
+            ("tr", Hour, 2, "2 saat önce"),
+            ("tr", Day, 5, "5 gün önce"),
+        ] {
+            let got = ago(Lang::from_code(code), kind, n);
+            if got != want {
+                wrong.push(format!("{code}: {got:?}, not {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "relative times:\n{}", wrong.join("\n"));
         if let Some(i) = LOCALES.iter().position(|l| l.0 == "zh-Hans") {
             set(Lang::Other(i as u16));
             assert_eq!(
-                relative_words(rf_core::format::Relative::Minute),
+                relative_words(rf_core::format::Relative::Minute, 5),
                 "{n} 分钟前"
             );
             assert_eq!(
-                relative_words(rf_core::format::Relative::Hour),
+                relative_words(rf_core::format::Relative::Hour, 5),
                 "{n} 小时前"
             );
-            assert_eq!(relative_words(rf_core::format::Relative::Day), "{n} 天前");
+            assert_eq!(relative_words(rf_core::format::Relative::Day, 5), "{n} 天前");
+        }
+        // the word after a number: not every language has its singular for 1 alone
+        for (code, n, shown) in [
+            ("ar", 0, "0 عنصر"),
+            ("ar", 1, "1 عنصر"),
+            ("ar", 3, "3 عناصر"),
+            ("ar", 10, "10 عناصر"),
+            ("ar", 11, "11 عنصر"),
+            ("ar", 25, "25 عنصر"),
+            ("ar", 100, "100 عنصر"),
+            ("ar", 103, "103 عناصر"),
+            ("ru-RU", 5, "5 элементов"),
+            ("ru-RU", 11, "11 элементов"),
+            ("ru-RU", 21, "21 элемент"),
+            ("ru-RU", 111, "111 элементов"),
+            ("fr-FR", 0, "0 élément"),
+            ("fr-FR", 2, "2 éléments"),
+            // one form for 1 alone, as before
+            ("de-DE", 21, "21 Elemente"),
+            ("pl-PL", 21, "21 elementów"),
+        ] {
+            set(Lang::from_code(code));
+            assert_eq!(items(n), shown, "{code}");
+        }
+        set(Lang::from_code("ar"));
+        assert_eq!(items_selected(25), "تم تحديد 25 عنصر");
+        assert_eq!(items_selected(4), "تم تحديد 4 عناصر");
+        // the singular text is shown with other numbers too, so the number has to be in it in every language
+        for i in 0..LOCALES.len() as u16 {
+            set(Lang::Other(i));
+            for key in ["@items_one", "@selected_one"] {
+                assert!(template(key).is_none_or(|s| s.contains("{n}")), "{} {key}", LOCALES[i as usize].0);
+            }
         }
         set(Lang::Tr);
         assert_eq!(td("Listeleme hatası (kod 87)"), "Listeleme hatası (kod 87)", "Turkish is the text itself");
         assert_eq!(english_of("Yeni klasör"), Some("New folder"));
         assert_eq!(english_of("bambaşka bir metin"), None);
         assert_eq!(rf_core::format::size(1536), "1,50 KB");
-        assert_eq!(relative_words(rf_core::format::Relative::Now), "Az önce");
+        assert_eq!(relative_words(rf_core::format::Relative::Now, 0), "Az önce");
         assert_eq!(
-            relative_words(rf_core::format::Relative::Minute),
+            relative_words(rf_core::format::Relative::Minute, 5),
             "{n} dakika önce"
         );
     }

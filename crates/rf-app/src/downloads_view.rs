@@ -10,7 +10,7 @@
 //! changes, with which files are still there and the free space of the Downloads folder's drive looked at off the UI thread.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as L;
@@ -20,6 +20,7 @@ use gpui_kit::*;
 use rf_core::format;
 use serde_json::{Value, json};
 
+use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::hd_history::{self, Entry};
 use crate::hyperdownload::Rpc;
 use crate::t;
@@ -177,15 +178,18 @@ pub struct DownloadsView {
     speeds: VecDeque<u64>,
     history: Vec<Entry>,
     there: Vec<bool>,
+    selected: Option<PathBuf>,
     free: Option<u64>,
     history_gen: u64,
     /// In a window of its own (no "open in window" button then).
     windowed: bool,
+    focus: FocusHandle,
     _watch: Task<()>,
 }
 
 impl DownloadsView {
     pub fn new(windowed: bool, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
         let watch = cx.spawn(async move |this, cx| {
             loop {
                 let Ok(rpc) = this.update(cx, |v, _| v.rpc.clone()) else { break };
@@ -224,6 +228,9 @@ impl DownloadsView {
                         let _ = this.update(cx, |v, cx| {
                             v.history = list;
                             v.there = there;
+                            if v.selected.as_ref().is_some_and(|s| !v.history.iter().any(|e| &e.path == s)) {
+                                v.selected = None;
+                            }
                             v.free = free;
                             v.history_gen = generation;
                             cx.notify();
@@ -235,7 +242,113 @@ impl DownloadsView {
                 cx.background_executor().timer(EVERY).await;
             }
         });
-        DownloadsView { rpc: None, live: None, speeds: VecDeque::new(), history: Vec::new(), there: Vec::new(), free: None, history_gen: 0, windowed, _watch: watch }
+        DownloadsView { rpc: None, live: None, speeds: VecDeque::new(), history: Vec::new(), there: Vec::new(), selected: None, free: None, history_gen: 0, windowed, focus, _watch: watch }
+    }
+
+    /// Selects a finished download row and moves keyboard focus to this view so Delete works right away.
+    fn select_row(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(path);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Removes one finished download from the list (leaving the file on disk).
+    fn forget_entry(&mut self, path: &Path, cx: &mut Context<Self>) {
+        hd_history::forget(path);
+        remove_entry(&mut self.history, &mut self.there, &mut self.selected, path);
+        cx.notify();
+    }
+
+    /// Removes a finished download's row and sends its file to the Recycle Bin, asking first per Settings → "Confirm before deleting".
+    fn delete_entry(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // (what the last look at the disk found: no file check on the interface thread)
+        let there = self.history.iter().position(|e| e.path == path).and_then(|i| self.there.get(i).copied()).unwrap_or(true);
+        if !there {
+            self.forget_entry(&path, cx);
+            return;
+        }
+        let pref = cx.global::<crate::settings::Settings>().confirm_delete;
+        if !should_ask_recycle(pref, rf_win::recycle_settings::windows_asks_before_recycling()) {
+            // reuse rustyfiles' Recycle Bin path so progress, undo and bin refresh behave like every other view
+            crate::status_center::delete(cx, vec![path.clone()], false);
+            self.forget_when_gone(path, cx);
+            return;
+        }
+        let me = cx.entity().downgrade();
+        let what = format!("\"{}\"", rf_core::history::display_name(&path));
+        crate::prompt::show(
+            t!("Geri dönüşüm kutusuna taşınsın mı?"),
+            Some(format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak."))),
+            None,
+            vec![
+                crate::prompt::Button::new(t!("Sil"), crate::prompt::Kind::Primary, move |_, _, cx| {
+                    crate::status_center::delete(cx, vec![path.clone()], false);
+                    let _ = me.update(cx, |v, cx| v.forget_when_gone(path.clone(), cx));
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
+    /// Takes the row away once its file has really left the disk. The recycle runs in the Status Center and can fail or be
+    /// cancelled; forgetting the row first lost a file that was still there. Looked at off the interface thread for a while; a
+    /// file still there after that keeps its row.
+    fn forget_when_gone(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for _ in 0..240 {
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                let p = path.clone();
+                if !cx.background_executor().spawn(async move { p.exists() }).await {
+                    let _ = this.update(cx, |v, cx| v.forget_entry(&path, cx));
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Deletes the currently selected finished download to the Recycle Bin (returns false if nothing is selected).
+    pub(crate) fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.selected.clone() else { return false };
+        self.delete_entry(path, window, cx);
+        true
+    }
+
+    /// Opens the right-click menu for a finished download row.
+    fn done_context_menu(&mut self, path: PathBuf, there: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_row(path.clone(), window, cx);
+        let me = cx.entity().downgrade();
+        let mut items = Vec::new();
+        if there {
+            let open = path.clone();
+            items.push(Item::action(t!("Aç"), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |_, cx| {
+                crate::folder_view::open_in_background(open.clone(), cx);
+            }));
+            let show = path.clone();
+            items.push(Item::action(t!("Klasörde göster"), MenuIcon::Lucide(L::FolderSearch), move |window, cx| {
+                let (from, file) = (window.window_handle(), show.clone());
+                cx.defer(move |cx| crate::workspace::show_in_folder_from(from, &file, cx));
+            }));
+            items.push(Item::Separator);
+        }
+        let forget = path.clone();
+        let me_forget = me.clone();
+        items.push(Item::action(t!("Listeden kaldır"), MenuIcon::Lucide(L::X), move |_, cx| {
+            if me_forget.update(cx, |v, cx| v.forget_entry(&forget, cx)).is_err() {
+                hd_history::forget(&forget);
+            }
+        }));
+        if there {
+            let del = path;
+            let delete = Item::action(t!("Dosyayı sil"), MenuIcon::Lucide(L::Trash), move |window, cx| {
+                let _ = me.update(cx, |v, cx| v.delete_entry(del.clone(), window, cx));
+            });
+            items.push(delete.hint("Del"));
+        }
+        fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
     /// Pauses, resumes or cancels one download (off the UI thread).
@@ -425,10 +538,24 @@ impl Render for DownloadsView {
         }
         for (i, e) in self.history.iter().enumerate() {
             let there = self.there.get(i).copied().unwrap_or(true);
-            list = list.child(done_row(i, e, there, &p));
+            let selected = self.selected.as_ref() == Some(&e.path);
+            list = list.child(done_row(i, e, there, selected, &p, me.clone()));
         }
 
-        v_flex().size_full().text_color(p.text).child(self.render_header_el(&p, cx)).child(div().h(px(1.)).bg(p.divider)).child(list)
+        v_flex()
+            .id("dl-view")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                // plain Delete removes the selected finished download to the Recycle Bin, matching file views
+                if ev.keystroke.key == "delete" && !ev.keystroke.modifiers.modified() && this.delete_selected(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .size_full()
+            .text_color(p.text)
+            .child(self.render_header_el(&p, cx))
+            .child(div().h(px(1.)).bg(p.divider))
+            .child(list)
     }
 }
 
@@ -630,22 +757,57 @@ fn is_gid(source: &str) -> bool {
     source.len() == 16 && source.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn done_row(i: usize, e: &Entry, there: bool, p: &Palette) -> AnyElement {
-    let (open, show, forget) = (e.path.clone(), e.path.clone(), e.path.clone());
+/// Whether recycling a finished download should ask first, matching `ops.rs`'s Recycle Bin rule. Pure.
+fn should_ask_recycle(pref: crate::settings::DeletePref, windows_asks: bool) -> bool {
+    match pref {
+        crate::settings::DeletePref::Always => true,
+        crate::settings::DeletePref::PermanentOnly => windows_asks,
+        crate::settings::DeletePref::Never => false,
+    }
+}
+
+/// Removes `path` from the in-memory finished list while keeping `there` aligned and clearing `selected` when it matched. Pure.
+fn remove_entry(history: &mut Vec<Entry>, there: &mut Vec<bool>, selected: &mut Option<PathBuf>, path: &Path) {
+    let mut i = 0;
+    while i < history.len() {
+        if history[i].path == path {
+            history.remove(i);
+            if i < there.len() {
+                there.remove(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if selected.as_deref() == Some(path) {
+        *selected = None;
+    }
+}
+
+fn done_row(i: usize, e: &Entry, there: bool, selected: bool, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
+    let (select, open, show, forget, menu_path) = (e.path.clone(), e.path.clone(), e.path.clone(), e.path.clone(), e.path.clone());
+    let (me_click, me_menu, me_forget) = (me.clone(), me.clone(), me);
     let when = format::datetime(e.finished_ms);
     h_flex()
         .id(("dl-done", i))
+        .relative()
         .px_2()
         .py_1p5()
         .gap_3()
         .items_center()
         .rounded(theme::RADIUS_SM)
-        .hover(|s| s.bg(p.hover))
-        .when(there, |d| d.cursor_pointer().on_click(move |ev, _, cx| {
-            if ev.click_count() >= 2 {
+        .cursor_pointer()
+        .when(selected, |d| d.bg(p.selection).child(theme::selection_pill(p)))
+        .when(!selected, |d| d.hover(|s| s.bg(p.hover)))
+        .on_click(move |ev, window, cx| {
+            let _ = me_click.update(cx, |v, cx| v.select_row(select.clone(), window, cx));
+            if there && ev.click_count() >= 2 {
                 crate::folder_view::open_in_background(open.clone(), cx);
             }
-        }))
+        })
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            let _ = me_menu.update(cx, |v, cx| v.done_context_menu(menu_path.clone(), there, window, cx));
+        })
         .child(div().size(px(32.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(8.)).bg(p.card_bg).child(Icon::new(if e.torrent { L::FolderDown } else { L::FileCheck }).size(px(16.)).text_color(if there { ember() } else { p.text_tertiary })))
         // where it came from is the name's tooltip, not the row's: the row stays hovered over its buttons, and its tooltip came up
         // there before theirs (hyperdownload issue 8)
@@ -677,7 +839,11 @@ fn done_row(i: usize, e: &Entry, there: bool, p: &Palette) -> AnyElement {
                         cx.defer(move |cx| crate::workspace::show_in_folder_from(from, &file, cx));
                     }))
                 })
-                .child(icon_button(("dl-forget", i), L::X, t!("Listeden kaldır"), p).on_click(move |_, _, _| hd_history::forget(&forget))),
+                .child(icon_button(("dl-forget", i), L::X, t!("Listeden kaldır"), p).on_click(move |_, _, cx| {
+                    if me_forget.update(cx, |v, cx| v.forget_entry(&forget, cx)).is_err() {
+                        hd_history::forget(&forget);
+                    }
+                })),
         )
         .into_any_element()
 }
@@ -842,5 +1008,40 @@ mod source_tip_tests {
         assert!(!super::is_gid("https://example.com/a.jpg"));
         assert!(!super::is_gid(r"C:\Users\a\file.torrent"));
         assert!(!super::is_gid("000000000000006"));
+    }
+
+    #[test]
+    fn removing_a_finished_entry_keeps_there_and_selection_in_sync() {
+        use std::path::{Path, PathBuf};
+        let entry = |p: &str| crate::hd_history::Entry { name: p.into(), path: PathBuf::from(p), size: 10, source: String::new(), torrent: false, finished_ms: 0 };
+        let mut history = vec![entry("a.zip"), entry("b.zip"), entry("c.zip")];
+        let mut there = vec![true, false, true];
+        let mut selected = Some(PathBuf::from("b.zip"));
+
+        super::remove_entry(&mut history, &mut there, &mut selected, Path::new("b.zip"));
+        assert_eq!(history.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a.zip", "c.zip"]);
+        assert_eq!(there, vec![true, true]);
+        assert_eq!(selected, None);
+
+        selected = Some(PathBuf::from("c.zip"));
+        super::remove_entry(&mut history, &mut there, &mut selected, Path::new("a.zip"));
+        assert_eq!(history.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["c.zip"]);
+        assert_eq!(there, vec![true]);
+        assert_eq!(selected, Some(PathBuf::from("c.zip")));
+
+        super::remove_entry(&mut history, &mut there, &mut selected, Path::new("missing.zip"));
+        assert_eq!(history.len(), 1);
+        assert_eq!(there, vec![true]);
+    }
+
+    #[test]
+    fn should_ask_recycle_matches_confirm_delete_setting() {
+        use crate::settings::DeletePref;
+        assert!(super::should_ask_recycle(DeletePref::Always, false));
+        assert!(super::should_ask_recycle(DeletePref::Always, true));
+        assert!(!super::should_ask_recycle(DeletePref::PermanentOnly, false));
+        assert!(super::should_ask_recycle(DeletePref::PermanentOnly, true));
+        assert!(!super::should_ask_recycle(DeletePref::Never, false));
+        assert!(!super::should_ask_recycle(DeletePref::Never, true));
     }
 }

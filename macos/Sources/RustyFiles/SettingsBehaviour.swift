@@ -72,6 +72,13 @@ extension AppSettings {
         set { store(newValue, "dualPanePaths") }
     }
 
+    /// Dual pane: a tab's title shows both panes' folders, left pane first, with the focused
+    /// pane's part highlighted (Windows' dual_pane_tab_titles, issue 2893).
+    static var dualPaneTabTitles: Bool {
+        get { flag("dualPaneTabTitles", false) }
+        set { store(newValue, "dualPaneTabTitles") }
+    }
+
     /// A click on the name of the item already selected renames it once the double-click time is
     /// over, as in Finder and Explorer.
     static var slowClickRename: Bool {
@@ -269,9 +276,23 @@ extension AppSettings {
         set { store(newValue, "folderSizesOnNetwork") }
     }
 
+    /// Typing in the filter box searches the subfolders too after a moment (and a click elsewhere
+    /// closes the box). Off: the box filters this folder and Enter searches, as before.
+    static var searchWhileTyping: Bool {
+        get { flag("searchWhileTyping", false) }
+        set { store(newValue, "searchWhileTyping") }
+    }
+
     static var autoFolderSizes: Bool {
         get { flag("autoFolderSizes", false) }
         set { store(newValue, "autoFolderSizes") }
+    }
+
+    /// A search from the Home folder looks through the external disks too (those under /Volumes).
+    /// Off: only what lies under the folder searched.
+    static var searchOtherDisks: Bool {
+        get { flag("searchOtherDisks", false) }
+        set { store(newValue, "searchOtherDisks") }
     }
 
     /// Folder sizes count what they take on the disk instead of their bytes.

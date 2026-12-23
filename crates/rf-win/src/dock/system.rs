@@ -376,6 +376,13 @@ struct Ctx {
     other_register_tries: u8,
     /// Whether `TIMER_RETRY` is currently armed (issue 777: pairs with `PROBE_PAUSED` so one retry round probes at most once).
     retry_armed: bool,
+    /// The apply running now was started by `TIMER_RETRY`, not by a change of the screen or of the taskbar.
+    retry_round: bool,
+    /// The home band / the other monitors' bands gave up after [`MAX_REGISTER_TRIES`]: a retry round (armed by the other kind) does not
+    /// start them over, only a real change does. Before this the two kinds shared the one timer and kept starting each other again
+    /// every 16 s for good (seen after a Remote Desktop session changed the monitors, 2026-12-22).
+    home_gave_up: bool,
+    others_gave_up: bool,
     /// Whether the shell window is still the one the host saw (see `shellhost/watch.rs`).
     shell: ModeWatch,
     started: std::time::Instant,
@@ -423,6 +430,9 @@ impl DockSystem {
                 register_tries: 0,
                 other_register_tries: 0,
                 retry_armed: false,
+                retry_round: false,
+                home_gave_up: false,
+                others_gave_up: false,
                 shell: ModeWatch::new(&SystemLook),
                 started: std::time::Instant::now(),
                 last_monitor: None,
@@ -931,10 +941,20 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
     // If a previous probe already timed out and `TIMER_RETRY` is waiting, skip consuming extra retries on intervening events.
     let paused_before = probe_paused() && ctx.retry_armed;
     // While the host owns the bottom edge no band is registered (the host sets the work area itself): the wish is "none".
+    // Nor while the host keeps the band itself with no shell at all (`set_own_band`): there is no taskbar to register with, our tray
+    // host passes the message on to an Explorer that is not there, and every `ABM_NEW` was refused (and retried) for nothing.
+    let host_owns = own_band().is_some();
     let (want, edge) = {
         let shared = ctx.shared();
-        (if APPBAR_SUPPRESSED.load(Ordering::SeqCst) { None } else { shared.want }, shared.edge)
+        (if APPBAR_SUPPRESSED.load(Ordering::SeqCst) || host_owns { None } else { shared.want }, shared.edge)
     };
+    if !ctx.retry_round {
+        ctx.home_gave_up = false;
+        ctx.others_gave_up = false;
+    }
+    if want.is_none() {
+        ctx.register_tries = 0;
+    }
     let view = primary_monitor().map(|m| (m.rect, m.work));
     let applied = ctx.band.apply_on(&mut RealBar::home(hwnd, edge), want, view, edge);
     APPBAR_HELD.store(ctx.band.registered(), Ordering::SeqCst);
@@ -963,7 +983,7 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
             ctx.emit(SystemEvent::LayoutChanged);
         }
         Applied::RegisterFailed => {
-            if !paused_before {
+            if !paused_before && !(ctx.retry_round && ctx.home_gave_up) {
                 ctx.register_tries += 1;
                 if ctx.register_tries < MAX_REGISTER_TRIES {
                     let delay = retry_delay_ms(ctx.register_tries);
@@ -975,6 +995,7 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
                 } else {
                     log::warn!("dock: the desktop toolbar could not be registered ({} tries); it is tried again at the next change of the screen or of the taskbar", ctx.register_tries);
                     ctx.register_tries = 0;
+                    ctx.home_gave_up = true;
                 }
             }
         }
@@ -994,7 +1015,10 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
 unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut Ctx, edge: DockEdge, paused_before: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SetTimer};
     // While the host owns the edges it sets these monitors' work areas itself: no band is registered.
-    let want = if APPBAR_SUPPRESSED.load(Ordering::SeqCst) { Vec::new() } else { other_want() };
+    let want = if APPBAR_SUPPRESSED.load(Ordering::SeqCst) || own_band().is_some() { Vec::new() } else { other_want() };
+    if want.is_empty() {
+        ctx.other_register_tries = 0;
+    }
     if want.is_empty() && ctx.others.is_empty() {
         return;
     }
@@ -1041,7 +1065,7 @@ unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut 
         ctx.emit(SystemEvent::LayoutChanged);
     }
     if refused {
-        if !paused_before {
+        if !paused_before && !(ctx.retry_round && ctx.others_gave_up) {
             ctx.other_register_tries += 1;
             if ctx.other_register_tries < MAX_REGISTER_TRIES {
                 let delay = retry_delay_ms(ctx.other_register_tries);
@@ -1052,6 +1076,7 @@ unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut 
             } else {
                 log::warn!("dock: a secondary monitor's toolbar could not be registered ({} tries); it is tried again at the next change of the screen or of the taskbar", ctx.other_register_tries);
                 ctx.other_register_tries = 0;
+                ctx.others_gave_up = true;
             }
         }
     } else {
@@ -1389,7 +1414,9 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                         let _ = KillTimer(Some(hwnd), TIMER_RETRY);
                         ctx.retry_armed = false;
                         set_probe_paused(false);
+                        ctx.retry_round = true;
                         apply_reservation(hwnd, ctx);
+                        ctx.retry_round = false;
                     }
 
                     TIMER_POLL => {

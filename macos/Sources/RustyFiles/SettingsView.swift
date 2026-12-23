@@ -252,7 +252,7 @@ enum SettingsContent {
         case .startup:
             return pick(generalPool(), ["When rustyfiles starts", "Specific pages"])
                 + pick(advancedRows(), ["Open rustyfiles when you log in", "Keep running when the last window closes",
-                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch",
+                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch", "Bar look", "Bar position",
                                         "Open disks when they're connected"])
         case .integration:
             return pick(advancedRows(), ["Default file manager", "Open archives with rustyfiles"])
@@ -281,11 +281,11 @@ enum SettingsContent {
                 "Tabs as wide as their names", "Folders opened from other apps open in a new window",
             ])
         case .twinPane:
-            return pick(generalPool(), ["Dual pane orientation", "Dual pane: each pane shows its path"])
+            return pick(generalPool(), ["Dual pane orientation", "Dual pane: each pane shows its path", "Dual pane: both panes' folders on the tab"])
         case .view:
             return pick(filesPool(), [
                 "Show hidden items", "Show macOS system files", "Show file extensions", "Show thumbnails", "Mark videos",
-                "Name lines in the grid", "Show selection check boxes", "Show details on hover",
+                "Name lines in the grid", "Show selection check boxes", "Show details on hover", "Thumbnails in the Details list",
             ])
         case .layout:
             return layoutRows()
@@ -293,7 +293,7 @@ enum SettingsContent {
             return pick(filesPool(), [
                 "Open items with a single click", "Open folders in a new tab", "Double-click empty space to go up", "Typing in a folder",
                 "Select the folder you came from when going up", "Select on hover", "Run programs from the address bar",
-                "Folders in the command palette", "Folder history",
+                "Folders in the command palette", "Folder history", "Search subfolders while typing", "Search external disks too",
             ])
         case .delete:
             return pick(filesPool(), ["Ask before deleting", "Rename with a slow second click", "Warn when an extension changes"])
@@ -418,6 +418,9 @@ enum SettingsContent {
                 .card(
                     title: String(localized: "Show thumbnails"), detail: String(localized: "Pictures of the files themselves in the Tiles layout."), icon: "image",
                     control: .toggle(get: { AppSettings.showThumbnails }, set: { AppSettings.showThumbnails = $0 })),
+                .card(
+                    title: String(localized: "Thumbnails in the Details list"), detail: String(localized: "A picture or video shows itself in the name column of the Details list too (needs Show thumbnails)."), icon: "image",
+                    control: .toggle(get: { AppSettings.detailsThumbnails }, set: { AppSettings.detailsThumbnails = $0 })),
                 .card(
                     title: String(localized: "Mark videos"), detail: String(localized: "A small play mark on a video's picture in the grid, so it is told from a photo."), icon: "circle-play",
                     control: .toggle(get: { AppSettings.videoBadge }, set: { AppSettings.videoBadge = $0 })),
@@ -552,6 +555,11 @@ extension SettingsContent {
                 title: String(localized: "Dual pane: each pane shows its path"), detail: nil, icon: "columns-2",
                 control: .toggle(get: { AppSettings.dualPanePaths }, set: { AppSettings.dualPanePaths = $0 })),
             .card(
+                title: String(localized: "Dual pane: both panes' folders on the tab"),
+                detail: String(localized: "A dual-pane tab shows both panes' folders in its title, left pane first; the focused pane's part is highlighted"),
+                icon: "columns-2",
+                control: .toggle(get: { AppSettings.dualPaneTabTitles }, set: { AppSettings.dualPaneTabTitles = $0 })),
+            .card(
                 title: String(localized: "Closing the last tab"), detail: nil, icon: "square-x",
                 control: .choice(
                     options: [("window", String(localized: "Closes the window")), ("home", String(localized: "Keeps the window and shows Home"))],
@@ -622,6 +630,9 @@ extension SettingsContent {
                 title: String(localized: "Double-click empty space to go up"), detail: nil, icon: "arrow-up",
                 control: .toggle(get: { AppSettings.doubleClickEmptyGoesUp }, set: { AppSettings.doubleClickEmptyGoesUp = $0 })),
             .card(
+                title: String(localized: "Search external disks too"), detail: String(localized: "A search from the Home folder also looks through the disks connected to this Mac (not network shares)."), icon: "hard-drive",
+                control: .toggle(get: { AppSettings.searchOtherDisks }, set: { AppSettings.searchOtherDisks = $0 })),
+            .card(
                 title: String(localized: "Rename with a slow second click"), detail: String(localized: "A click on the name of the item already selected starts renaming it, as in Finder."), icon: "text-cursor-input",
                 control: .toggle(get: { AppSettings.slowClickRename }, set: { AppSettings.slowClickRename = $0 })),
             .card(
@@ -629,6 +640,9 @@ extension SettingsContent {
                 control: .choice(
                     options: [("select", String(localized: "Selects the item whose name starts with those letters")), ("filter", String(localized: "Filters this folder"))],
                     get: { AppSettings.typeToFilter ? "filter" : "select" }, set: { AppSettings.typeToFilter = $0 == "filter" })),
+            .card(
+                title: String(localized: "Search subfolders while typing"), detail: String(localized: "Typing in the search box also searches the subfolders after a moment, and a click elsewhere closes the box. Off, it filters this folder and Enter searches the subfolders."), icon: "search",
+                control: .toggle(get: { AppSettings.searchWhileTyping }, set: { AppSettings.searchWhileTyping = $0 })),
             .card(
                 title: String(localized: "Select the folder you came from when going up"), detail: nil, icon: "corner-left-up",
                 control: .toggle(get: { AppSettings.upSelectsPrevious }, set: { AppSettings.upSelectsPrevious = $0 })),

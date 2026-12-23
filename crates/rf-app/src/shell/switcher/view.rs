@@ -460,7 +460,15 @@ impl SwitcherView {
                 }
             })
             .collect();
-        fluent_menu::show_on_glass(Menu { quick: Vec::new(), items }, pos, window, cx);
+        // While Alt is held the switcher never takes the foreground (the keys come from the
+        // hook); a focused menu would take it instead, and a full-screen program behind would
+        // lose focus and leave full screen just to show the menu. Once Alt is released
+        // (sticky), the menu may focus as usual.
+        if self.hooked {
+            fluent_menu::show_on_glass_passive(Menu { quick: Vec::new(), items }, pos, window, cx);
+        } else {
+            fluent_menu::show_on_glass(Menu { quick: Vec::new(), items }, pos, window, cx);
+        }
         let me2 = me;
         fluent_menu::on_dismiss_for(
             self.wid,

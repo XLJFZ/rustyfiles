@@ -9,11 +9,11 @@ fn main() {
 fn locales() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rf-app/locales");
     println!("cargo:rerun-if-changed={}", dir.display());
-    let mut found: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
+    // A folder that cannot be read fails the build instead of embedding no translations: a quiet empty list built a program that
+    // fell back to Turkish in every language, and the locale tests failed only on the machines whose build had hit it (2026-12-23).
+    let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("cannot read the locale folder {}: {e}", dir.display()));
+    let mut found: Vec<(String, std::path::PathBuf)> = entries
+        .map(|e| e.unwrap_or_else(|e| panic!("cannot read the locale folder {}: {e}", dir.display())).path())
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .filter_map(|p| {
             let code = p.file_stem()?.to_str()?.to_string();
@@ -21,6 +21,12 @@ fn locales() {
         })
         .collect();
     found.sort();
+    assert!(found.len() > 10, "only {} locale files in {}: the translations would be missing from the program", found.len(), dir.display());
+    // Each file is watched by itself: a folder is only seen as changed when a file is added or removed, not when one's text changes
+    // (on Windows a folder's time stays put then), so an edited translation was not embedded until something else rebuilt this crate.
+    for (_, path) in &found {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     // A `static`, not a `const`: a const is written out again where it is used, and the release build came to hold every translation
     // twice (6.8 MB more in rustyfiles.exe and in directlook.exe, seen in 0.9.8 against 0.9.4, and a start some 14 ms longer: issue 289).
     // Each file is stored DEFLATED and opened when its language is first used: 13 MB of JSON took that much of the program, which is

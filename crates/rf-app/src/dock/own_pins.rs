@@ -28,7 +28,7 @@ pub fn path() -> Option<PathBuf> {
 pub fn effective_pins() -> Vec<PinnedApp> {
     // the list the island showed last; it stays while the file cannot be read for a moment
     static LAST_OWN: std::sync::Mutex<Option<Vec<PinnedApp>>> = std::sync::Mutex::new(None);
-    let Some(p) = path() else { return rf_win::dock::pins::read_pins() };
+    let Some(p) = path() else { return taskbar_pins() };
     // (a pinned app that updated itself into a new version folder is followed there first, or it would drop off the island)
     ownpins::heal(&p);
     let mut last = LAST_OWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -39,11 +39,29 @@ pub fn effective_pins() -> Vec<PinnedApp> {
         }
         ownpins::Effective::Unreadable => {
             log::warn!("dock: {} could not be read; the pins shown before stay", p.display());
-            last.clone().unwrap_or_else(rf_win::dock::pins::read_pins)
+            last.clone().unwrap_or_else(taskbar_pins)
         }
         ownpins::Effective::Taskbar => {
             *last = None;
-            rf_win::dock::pins::read_pins()
+            taskbar_pins()
+        }
+    }
+}
+
+/// The Windows taskbar's pins, or the ones read last when the shell thread gave no answer in time. "No answer" was taken for "no
+/// pins": the island dropped every app that was not running and kept only the running ones, until the dock was switched off and on
+/// (a tester, with the merged glass bar: "around 20 icons ... reduced to 5-6, only the running ones").
+fn taskbar_pins() -> Vec<PinnedApp> {
+    static LAST: std::sync::Mutex<Option<Vec<PinnedApp>>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match rf_win::dock::pins::read_pins_checked() {
+        Some(pins) => {
+            *last = Some(pins.clone());
+            pins
+        }
+        None => {
+            log::warn!("dock: the taskbar's pins could not be read in time; the pins shown before stay");
+            last.clone().unwrap_or_default()
         }
     }
 }

@@ -13,6 +13,7 @@
 //!
 //! WHAT RUNS. Nothing while nothing is shown: one timer to the model's next deadline, frames only while the capsule moves.
 
+pub(crate) mod open;
 pub(crate) mod sources;
 mod view;
 
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 use gpui_kit::*;
 use rf_win::dock::hyperisland::{self as rules, Activity, Form, Island};
+use rf_win::dock::hyperisland::notice::{Action, Notice};
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;
 
@@ -33,6 +35,8 @@ pub use view::HyperView;
 pub enum Event {
     /// Something happened: it takes the compact place.
     Push(Activity),
+    /// Something goes on (a running operation's progress): it keeps its place (`Island::update`).
+    Update(Activity),
     /// The double click: the next activity comes round (closed included).
     Cycle,
     /// The click: the compact activity opens.
@@ -41,12 +45,15 @@ pub enum Event {
     Collapse,
     /// The playing track's cover came or changed: only drawn again.
     Cover,
+    /// The media session changed with nothing to announce: a live activity says the new state (`Island::refresh`).
+    Refresh(Activity),
 }
 
 struct Hyper {
     window: WindowHandle<HyperView>,
     hwnd: isize,
     model: Island,
+    notice_id: usize,
     /// The window is on the screen (or on its way out).
     shown: bool,
     /// The closing motion is running: the window is hidden when it ends.
@@ -73,6 +80,7 @@ fn hyper_mut(cx: &mut App) -> Option<&mut Hyper> {
 /// The settings were read (at the Dock's start, and whenever the file is read again): HyperIsland starts or stops with its switch.
 pub(crate) fn on_settings(cx: &mut App) {
     let want = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland);
+    sources::set_lock_keys(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland_lock_keys));
     match (want, cx.has_global::<Hyper>()) {
         (true, false) => start(cx),
         (false, true) => stop(cx),
@@ -104,6 +112,7 @@ fn start(cx: &mut App) {
         window,
         hwnd,
         model: Island::new(),
+        notice_id: 0,
         shown: false,
         closing: false,
         timer: None,
@@ -122,7 +131,7 @@ fn start(cx: &mut App) {
 }
 
 /// Stops HyperIsland (the switch turned off, the Dock closing): the window goes.
-fn stop(cx: &mut App) {
+pub(super) fn stop(cx: &mut App) {
     if !cx.has_global::<Hyper>() {
         return;
     }
@@ -135,6 +144,20 @@ fn stop(cx: &mut App) {
 pub(crate) fn transport(t: rf_win::sysstatus::media::Transport, cx: &App) {
     if let Some(s) = cx.try_global::<Hyper>().and_then(|h| h._sources.as_ref()) {
         s.transport(t);
+    }
+}
+
+/// The next program that has a media session (the expanded music form's program line).
+pub(crate) fn next_source(cx: &App) {
+    if let Some(s) = cx.try_global::<Hyper>().and_then(|h| h._sources.as_ref()) {
+        s.next_source();
+    }
+}
+
+/// A jump within the track (the expanded music form's bar).
+pub(crate) fn seek(ms: u64, cx: &App) {
+    if let Some(s) = cx.try_global::<Hyper>().and_then(|h| h._sources.as_ref()) {
+        s.seek(ms);
     }
 }
 
@@ -165,10 +188,18 @@ pub fn apply(event: Event, cx: &mut App) {
     let Some(h) = hyper_mut(cx) else { return };
     match event {
         Event::Push(a) => h.model.push(a, now),
+        Event::Update(a) => h.model.update(a, now),
         Event::Cycle => h.model.cycle(now),
         Event::Expand => h.model.expand(),
         Event::Collapse => h.model.collapse(now),
         Event::Cover => {}
+        Event::Refresh(a) => {
+            // (nothing changed in the model: the buttons may have, so the view only draws again)
+            if !h.model.refresh(a) {
+                redraw(cx);
+                return;
+            }
+        }
     }
     refresh(cx);
 }
@@ -182,19 +213,81 @@ fn seed_of(target: Rect, scale: f32) -> Rect {
 
 /// Shows what the model says: rises, changes size, or shrinks back.
 fn refresh(cx: &mut App) {
-    let now = backdrop::now_ms();
+    refresh_with_notice(None, cx);
+}
+
+fn show_notice(mut notice: Notice, now: u64, cx: &mut App) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A lookup can outlive even the Dock window. Never attach its result to a later snip.
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let actions = std::mem::take(&mut notice.actions);
+    let app = notice.app.clone();
     let Some(h) = hyper_mut(cx) else { return };
+    h.notice_id = id;
     h.model.tick(now);
-    let form = h.model.form();
-    let compact = h.model.compact().cloned();
-    let (hwnd, shown, closing) = (h.hwnd, h.shown, h.closing);
-    if form == Form::Hidden {
-        if shown && !closing {
-            close(cx);
-        }
+    h.model.push(Activity::AddOn(notice), now);
+
+    // The pipe has its answer already. A slow share must not hold up the other button.
+    for (index, action) in actions.into_iter().enumerate() {
+        let app = app.clone();
+        cx.spawn(async move |cx| {
+            let checked = cx.background_executor().spawn(async move {
+                open::available(&app, &action).then_some(action)
+            }).await;
+            let Some(action) = checked else { return };
+            cx.update(|cx| {
+                let Some(h) = hyper_mut(cx) else { return };
+                if h.notice_id != id || !h.model.add_notice_action(index, action) {
+                    return;
+                }
+                // Only the first button changes the size. Let the spring finish its trip.
+                if let Some(Activity::AddOn(n)) = h.model.compact() && h.model.form() != Form::Hidden {
+                    if n.actions.len() == 1 { refresh(cx) } else { redraw(cx) }
+                }
+            });
+        }).detach();
+    }
+}
+
+fn hover_notice(id: usize, over: bool, cx: &mut App) {
+    if let Some(h) = hyper_mut(cx) && h.notice_id == id {
+        h.model.hover_notice(over, backdrop::now_ms());
+        schedule(cx);
+    }
+}
+
+fn press_notice(id: usize, action: Action, cx: &mut App) {
+    let Some(h) = hyper_mut(cx) else { return };
+    let Some(Activity::AddOn(n)) = h.model.compact() else { return };
+    if h.notice_id != id || h.model.form() == Form::Hidden || !n.actions.contains(&action) {
         return;
     }
-    let Some(a) = compact else { return };
+    let notice = n.clone();
+    h.model.dismiss_notice(backdrop::now_ms());
+    cx.background_executor().spawn(async move { open::follow(notice, Some(action)) }).detach();
+    refresh(cx);
+}
+
+/// Decide on the same monitor and full-screen rule as the other alerts. Dropping a request
+/// before accepting it answers "off" and leaves nothing to pop up later.
+fn refresh_with_notice(request: Option<rules::pipe::Request>, cx: &mut App) {
+    let now = backdrop::now_ms();
+    let Some(h) = hyper_mut(cx) else { return };
+    let (hwnd, shown, closing) = (h.hwnd, h.shown, h.closing);
+    if request.is_some() {
+        if hwnd == 0 || h.model.form() == Form::Expanded {
+            return;
+        }
+    } else {
+        h.model.tick(now);
+        if h.model.form() == Form::Hidden {
+            if shown && !closing {
+                close(cx);
+            }
+            return;
+        }
+    }
     // the monitor the user is looking at: the one of the window in front (unless a panel is open on another monitor's dock)
     let docks: Vec<(host::MonId, Rect)> = host::dock_monitors(cx).into_iter().map(|(m, info)| (m, info.rect)).collect();
     let rects: Vec<Rect> = docks.iter().map(|(_, r)| *r).collect();
@@ -217,7 +310,18 @@ fn refresh(cx: &mut App) {
         let Some(glass) = host::visible_glass_rect(Kind::Middle, cx) else { return };
         glass
     };
-    let target = rules::rect_sized(form, a.kind(), rules::content_width(&a), anchor, scale, full_screen);
+    if let Some(request) = request {
+        if host::island_glass(Kind::Middle, cx).is_none() {
+            return;
+        }
+        let Some(notice) = request.accept() else { return };
+        show_notice(notice, now, cx);
+    }
+    let Some(model) = model(cx) else { return };
+    let Some(a) = model.compact() else { return };
+    // Borrow the expanded form's space for the button row without taking focus or freezing all timers.
+    let size = if matches!(a, Activity::AddOn(n) if !n.actions.is_empty()) { Form::Expanded } else { model.form() };
+    let target = rules::rect_sized(size, a.kind(), rules::content_width(a), anchor, scale, full_screen);
     // the window: centred on the capsule's place, as large as the largest capsule, standing on the same bottom edge
     let (fw, fh) = frame_size();
     let (fw, fh) = ((fw * scale).round() as i32, (fh * scale).round() as i32);
@@ -296,6 +400,23 @@ fn hide_now(cx: &mut App) {
     let _ = window.update(cx, |v, window, cx| v.on_hidden(window, cx));
 }
 
+/// How often a held notice checks that the pointer is still on it.
+const HOVER_CHECK_MS: u64 = 400;
+
+/// A notice held by the pointer lets go when the pointer is no longer over the capsule.
+fn release_unheld_hover(cx: &mut App) {
+    let now = backdrop::now_ms();
+    let Some(h) = hyper_mut(cx) else { return };
+    if !h.model.notice_hovered() {
+        return;
+    }
+    let cap = h.motion.at(now);
+    let over = rf_win::dock::panel::cursor().is_some_and(|(x, y)| x >= cap.left && x < cap.right && y >= cap.top && y < cap.bottom);
+    if !over {
+        h.model.hover_notice(false, now);
+    }
+}
+
 /// One timer, to the model's next deadline (none while nothing will change by itself).
 fn schedule(cx: &mut App) {
     let Some(h) = cx.try_global::<Hyper>() else { return };
@@ -305,10 +426,21 @@ fn schedule(cx: &mut App) {
         }
         return;
     };
-    let wait = at.saturating_sub(backdrop::now_ms()) + 5;
+    let mut wait = at.saturating_sub(backdrop::now_ms()) + 5;
+    // While a notice waits for the pointer resting on it, look where the pointer really is now and then: the island never takes
+    // the focus, and a quick move off it can leave no "pointer out" behind, which held the notice on the screen.
+    let held = h.model.notice_hovered();
+    if held {
+        wait = wait.min(HOVER_CHECK_MS);
+    }
     let task = cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_millis(wait)).await;
-        cx.update(refresh);
+        cx.update(|cx| {
+            if held {
+                release_unheld_hover(cx);
+            }
+            refresh(cx);
+        });
     });
     if let Some(h) = hyper_mut(cx) {
         h.timer = Some(task);

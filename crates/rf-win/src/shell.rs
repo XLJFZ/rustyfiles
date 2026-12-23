@@ -366,6 +366,19 @@ pub fn is_inalterm_selected() -> bool {
     is_inalterm(chosen)
 }
 
+/// The profile Windows Terminal opens `dir` with; empty for its default one. `profile`, the one chosen in Settings, counts only when
+/// Windows Terminal is the terminal `chosen`; the automatic one opens the default profile.
+///
+/// WHY a folder of a WSL distribution gets that distribution's own profile instead: any other one came up as a Windows shell on
+/// `\\wsl.localhost\...`, where Linux's programs are not there and cmd.exe does not even stay in the folder.
+fn wt_profile_in(dir: &Path, chosen: &str, profile: String) -> String {
+    let profile = if is_windows_terminal(chosen) { profile } else { String::new() };
+    if !chosen.is_empty() && !is_windows_terminal(chosen) {
+        return profile;
+    }
+    crate::wt_profiles::for_wsl_folder(dir, &profile).unwrap_or(profile)
+}
+
 /// `-p <profile>` for Windows Terminal, before its other arguments; nothing for the default profile. (`;` is escaped as in a folder:
 /// Windows Terminal splits its command line there.)
 fn wt_profile_args(profile: &str) -> Vec<String> {
@@ -520,8 +533,7 @@ pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
 
 fn open_terminal_here(dir: &Path) -> anyhow::Result<()> {
     let (chosen, profile, custom) = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    // the profile counts only when Windows Terminal is the terminal chosen; the automatic one opens the default profile
-    let profile = if is_windows_terminal(&chosen) { profile } else { String::new() };
+    let profile = wt_profile_in(dir, &chosen, profile);
     let custom = (is_windows_terminal(&chosen) && !custom.is_empty()).then(|| wt_custom_args(&custom, &dir.to_string_lossy(), &wt_default_is_windows_powershell));
     let wt_ps = ps_misreads(&dir.to_string_lossy()) && wt_profile_is_windows_powershell(&profile);
     if !chosen.is_empty() {
@@ -593,7 +605,7 @@ fn wt_start_args(dir: &str, wt_ps: bool) -> Vec<String> {
 const WT_WINDOWS_POWERSHELL: &str = "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}";
 
 /// `defaultProfile` out of the text of Windows Terminal's settings.json (an id, or a profile's name). Pure.
-fn wt_default_profile(settings: &str) -> Option<&str> {
+pub(crate) fn wt_default_profile(settings: &str) -> Option<&str> {
     const KEY: &str = "\"defaultProfile\"";
     let rest = &settings[settings.find(KEY)? + KEY.len()..];
     let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
@@ -731,7 +743,7 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
     let declined = |e: &windows::core::Error| e.code().0 as u32 == 0x8007_04C7;
     // the profile or the arguments chosen for Windows Terminal, when Windows Terminal is the terminal chosen
     let (chosen, profile, custom) = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let profile = if is_windows_terminal(&chosen) { profile } else { String::new() };
+    let profile = wt_profile_in(dir, &chosen, profile);
     let custom = (is_windows_terminal(&chosen) && !custom.is_empty()).then(|| command_line(&wt_custom_args(&custom, &dir.to_string_lossy(), &wt_default_is_windows_powershell)));
     // a terminal chosen in Settings that is not Windows Terminal starts as administrator itself (issue 4635); one that
     // is gone falls through to Windows Terminal rather than nothing, as the plain row does

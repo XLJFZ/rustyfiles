@@ -304,13 +304,8 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
     let opaque = matches!(background, WindowBackgroundAppearance::Opaque);
     let key_open = key.clone();
     let opened = cx.open_window_sync(opts, move |w, cx| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(h) = w.window_handle() {
-            if let RawWindowHandle::Win32(h) = h.as_raw() {
-                rf_win::window::set_dark_mode(h.hwnd.get(), dark);
-                crate::glass::keep_out_of_capture(h.hwnd.get());
-            }
-        }
+        let hwnd = theme::style_popup(w, cx, dark, liquid);
+        crate::glass::keep_out_of_capture(hwnd);
         cx.new(|cx| SelectView::new(key_open, choices, search, main, liquid.then_some(dark), opaque, w, cx))
     });
     match opened {

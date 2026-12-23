@@ -573,6 +573,18 @@ fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut _)
 }
 
+pub(crate) fn is_active(hwnd: isize) -> bool {
+    matches!(state(hwnd), GlassState::Starting | GlassState::Running)
+}
+
+pub(crate) fn reapply_affinity(hwnd: isize) -> windows::core::Result<()> {
+    let mut a = 0u32;
+    if unsafe { GetWindowDisplayAffinity(hwnd_of(hwnd), &mut a) }.is_ok() && a == WDA_EXCLUDEFROMCAPTURE.0 {
+        let _ = set_affinity(hwnd, false);
+    }
+    set_affinity(hwnd, true)
+}
+
 fn set_affinity(hwnd: isize, exclude: bool) -> windows::core::Result<()> {
     unsafe { SetWindowDisplayAffinity(hwnd_of(hwnd), if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) }
 }

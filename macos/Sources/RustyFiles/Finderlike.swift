@@ -214,3 +214,23 @@ extension AppSettings {
         }
     }
 }
+
+
+/// Recently used files in the user's home folder via Spotlight (`mdfind`), backing the sidebar's Recents view.
+enum RecentFiles {
+    nonisolated static func paths(limit: Int = 200) -> [String] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+        p.arguments = ["-onlyin", NSHomeDirectory(), "kMDItemLastUsedDate >= $time.today(-30) && kMDItemContentType != 'public.folder'"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return [] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let out = String(data: data, encoding: .utf8) else { return [] }
+        let fm = FileManager.default
+        let raw = out.split(separator: "\n").map(String.init).filter { !$0.isEmpty && fm.fileExists(atPath: $0) }
+        return Array(raw.prefix(limit))
+    }
+}

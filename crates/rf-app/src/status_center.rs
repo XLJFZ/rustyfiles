@@ -70,20 +70,24 @@ pub struct OpState {
     /// The names of the items it works on, for its card's tooltip when there are several (issue 296: "aaaa + 6 more" told
     /// which seven files only of the first).
     names: Vec<String>,
+    /// How many items it works on: `names` keeps only the first [`NAMES_SHOWN`] of them, the ones its card can list.
+    names_total: usize,
     /// The user sent its card / strip away (a failure stays up until then).
     dismissed: bool,
     /// Its card is folded to a one-line pill.
     collapsed: bool,
     /// Names that already exist, waiting for an answer.
     question: Option<Question>,
+    /// The window that issued a paste, even if focus moved while reading the clipboard (issue 1814).
+    paste_window: Option<AnyWindowHandle>,
     /// A folder the finished card offers to open.
     open_dest: Option<std::path::PathBuf>,
     /// What the undo stack's top must hold for this operation to be undone from its card: a path it made.
     undo_mark: Option<Arc<std::sync::Mutex<Option<std::path::PathBuf>>>>,
 }
 
-/// A question from the copy engine, kept here so every window's strip or card can ask it, not
-/// only the dialog in the window the copy began in. Whoever answers first takes the reply.
+/// A question from the copy engine. The strip, card, or dialog can answer it.
+/// Whoever answers first takes the reply.
 #[derive(Clone)]
 pub struct Question {
     count: usize,
@@ -119,9 +123,11 @@ impl OpState {
             bytes,
             words: None,
             names: Vec::new(),
+            names_total: 0,
             dismissed: false,
             collapsed: false,
             question: None,
+            paste_window: None,
             open_dest: None,
             undo_mark: None,
         }
@@ -285,6 +291,11 @@ impl Ops {
         self.ops.iter().find(|o| o.id == id).map(|o| (o.title.clone(), o.phase.clone(), o.started.elapsed()))
     }
 
+    /// The newest running operation for HyperIsland: its id, title and how far it is in percent (`None` before the first report).
+    pub fn newest_running(&self) -> Option<(u64, String, Option<u32>)> {
+        self.ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.id, o.title.clone(), percent_of(o.done, o.total, o.bytes.get())))
+    }
+
     pub fn running(&self) -> usize {
         self.ops.iter().filter(|o| o.phase == OpPhase::Running).count()
     }
@@ -376,9 +387,10 @@ impl Ops {
 
     /// The operations as the strip and the cards see them, oldest first: the running ones, the
     /// ones that ended lately and the failures nobody has looked at.
-    pub(crate) fn views(&self) -> Vec<OpView> {
+    fn views(&self, visible: impl Fn(&OpState) -> bool) -> Vec<OpView> {
         self.ops
             .iter()
+            .filter(|op| visible(op))
             .filter(|o| match &o.phase {
                 OpPhase::Running => true,
                 OpPhase::Failed(_) => !o.dismissed,
@@ -386,6 +398,10 @@ impl Ops {
             })
             .map(OpState::view)
             .collect()
+    }
+
+    pub(crate) fn views_for(&self, window: AnyWindowHandle, browsers: &[AnyWindowHandle]) -> Vec<OpView> {
+        self.views(|op| shown_in(op.paste_window, window, browsers))
     }
 
     // The state changes below take no window or context so they can be tested; the methods after
@@ -531,6 +547,8 @@ pub(crate) struct OpView {
     pub can_undo: bool,
     pub action: Option<ResultAction>,
     pub brief: xfer::Brief,
+    /// How long it ran, once it has ended.
+    pub took_ms: Option<u64>,
 }
 
 impl OpState {
@@ -568,6 +586,7 @@ impl OpState {
             can_undo,
             action: self.action.clone(),
             brief: xfer::Brief { running, noticed: ran_ms >= xfer::CARD_APPEAR_MS, asking: question.is_some(), failed: matches!(self.phase, OpPhase::Failed(_)), dismissed: self.dismissed },
+            took_ms: self.ended.map(|_| ran_ms),
         }
     }
 }
@@ -646,6 +665,13 @@ pub fn start_with(
     start_with_id(cx, title, work, on_done);
 }
 
+/// Whether `window` shows an operation whose paste began in `owner` (issue 1814), `open` being the browser windows: every window
+/// shows an operation that is not a paste, only its own window shows a paste, and once that window is closed the windows that are
+/// left show it. A paste begun where no strip or card is drawn (not a browser window) is shown in all of them, as before.
+fn shown_in<W: PartialEq>(owner: Option<W>, window: W, open: &[W]) -> bool {
+    owner.is_none_or(|owner| owner == window || !open.contains(&owner))
+}
+
 /// [`start_with`] giving the operation's id (0 when there is no Status Center), for
 /// [`set_result`].
 pub fn start_with_id(
@@ -654,13 +680,28 @@ pub fn start_with_id(
     work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static,
     on_done: Option<OnDone>,
 ) -> u64 {
+    start_tracked(cx, title, work, on_done, None)
+}
+
+fn start_tracked(
+    cx: &mut App,
+    title: String,
+    work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static,
+    on_done: Option<OnDone>,
+    paste_window: Option<AnyWindowHandle>,
+) -> u64 {
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return 0 };
     let cancel = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
     let asking = Arc::new(AtomicBool::new(false));
     let bytes = Arc::new(ByteProgress::default());
-    // questions about the operation go to the window it was started from
+    // questions about the operation go to the window it was started from; a paste names its own window, the one that was active
+    // when the paste was asked for, since focus can move while the clipboard is read (issue 1814)
     let origin = cx.active_window();
+    let asking_window = move |cx: &App| match paste_window {
+        Some(window) => paste_prompt_window(window, cx),
+        None => origin,
+    };
     let (tx, mut rx) = mpsc::unbounded::<Ev>();
     let (id, tick) = entity.update(cx, |ops, cx| {
         let id = ops.next;
@@ -668,6 +709,7 @@ pub fn start_with_id(
         ops.drop_old(cx);
         let mut op = OpState::new(id, title, cancel.clone(), paused.clone(), bytes.clone());
         op.asking = asking.clone();
+        op.paste_window = paste_window;
         ops.ops.push(op);
         let tick = ops.began();
         // ring pictures an earlier colour left behind are given back to the toolkit now and then (see `transfer_view::release_retired`)
@@ -783,7 +825,7 @@ pub fn start_with_id(
                         match e {
                             Ev::Ask(list, reply) => {
                                 op.current = Some(t!("Hedefte aynı adlı öğeler var").to_string());
-                                // shared with the dialog: the strip or card of any window can answer too, the first answer wins
+                                // shared with the dialog: the strip or card can answer too, the first answer wins
                                 let reply = std::rc::Rc::new(std::cell::RefCell::new(Some(reply)));
                                 op.question = Some(Question { count: list.len(), list: list.clone(), reply: reply.clone() });
                                 asks.push((list, reply));
@@ -843,7 +885,7 @@ pub fn start_with_id(
                 cx.notify();
             });
             for (items, held, reply) in helds {
-                let Some(w) = cx.update(|cx| origin.or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied())) else {
+                let Some(w) = cx.update(|cx| asking_window(cx).or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied())) else {
                     let _ = reply.send(false);
                     continue;
                 };
@@ -859,7 +901,7 @@ pub fn start_with_id(
             }
             for (folder, need, free, reply) in full {
                 // (no window to ask in: the dropped reply cancels)
-                let Some(w) = cx.update(|cx| origin.or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied())) else { continue };
+                let Some(w) = cx.update(|cx| asking_window(cx).or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied())) else { continue };
                 cx.spawn(async move |cx| {
                     let _ = reply.send(crate::ops::ask_no_room(folder, need, free, w, cx).await);
                 })
@@ -873,6 +915,7 @@ pub fn start_with_id(
                     // asks in the dialog instead. The dialog goes to a browser window when
                     // one is open and otherwise to the window the work started from.
                     let browsers = crate::workspace::browser_windows(cx);
+                    let origin = asking_window(cx);
                     let asking = origin
                         .filter(|o| browsers.iter().any(|b| b.window_id() == o.window_id()))
                         .or_else(|| origin.is_none().then(|| browsers.first().copied()).flatten());
@@ -966,7 +1009,27 @@ pub fn transfer(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, 
 /// Like [`transfer`], then `after` on the UI thread with the items that arrived at the top of
 /// `dest` (new copies, merged folders), e.g. to select them.
 pub fn transfer_then(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
-    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)));
+    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)), None);
+}
+
+pub(crate) fn transfer_paste(
+    cx: &mut App,
+    window: AnyWindowHandle,
+    kind: Transfer,
+    sources: Vec<std::path::PathBuf>,
+    dest: std::path::PathBuf,
+    after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static,
+) {
+    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)), Some(window));
+}
+
+/// The window a paste's questions go to: the one it was started from while that is open, else a browser window that is left
+/// (issue 1814: the window that started a copy can be closed before the copy asks).
+fn paste_prompt_window(origin: AnyWindowHandle, cx: &App) -> Option<AnyWindowHandle> {
+    if cx.windows().iter().any(|w| w.window_id() == origin.window_id()) {
+        return Some(origin);
+    }
+    crate::workspace::browser_windows(cx).first().copied().or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied())
 }
 
 /// Pastes the clipboard's VIRTUAL files into `dest`: files that exist only in the program that copied them, which hands their bytes
@@ -977,6 +1040,15 @@ pub fn transfer_then(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathB
 /// Names already in the folder are asked about first, as Explorer asks (issue 673: files copied in a Remote Desktop window were
 /// pasted as "test (2).txt" where Explorer offers to replace them): replace, skip, keep both, or cancel the paste.
 pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
+    paste_virtual_with_owner(cx, None, dest, after);
+}
+
+pub(crate) fn paste_virtual_with_owner(
+    cx: &mut App,
+    paste_window: Option<AnyWindowHandle>,
+    dest: std::path::PathBuf,
+    after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static,
+) {
     if crate::archive_view::split(&dest).is_some() {
         return;
     }
@@ -992,7 +1064,10 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
             Some(rf_win::vfiles::Clash::KeepBoth)
         } else {
             let asked = cx.update(|cx| {
-                let window = cx.active_window()?;
+                let window = match paste_window {
+                    Some(origin) => paste_prompt_window(origin, cx),
+                    None => cx.active_window(),
+                }?;
                 window
                     .update(cx, |_, window, cx| {
                         let message = if clashes.len() == 1 {
@@ -1022,18 +1097,24 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
             }
         };
         if let Some(clash) = choice {
-            cx.update(|cx| paste_virtual_as(cx, dest, clash, after));
+            cx.update(|cx| paste_virtual_as(cx, paste_window, dest, clash, after));
         }
     })
     .detach();
 }
 
-fn paste_virtual_as(cx: &mut App, dest: std::path::PathBuf, clash: rf_win::vfiles::Clash, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
+fn paste_virtual_as(
+    cx: &mut App,
+    paste_window: Option<AnyWindowHandle>,
+    dest: std::path::PathBuf,
+    clash: rf_win::vfiles::Clash,
+    after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static,
+) {
     let title = format!("{}: {}", t!("Yapıştırılıyor"), short(&dest));
     let unread = t!("Kaynaktan okunamadı").to_string();
     let arrived = Arc::new(std::sync::Mutex::new(Vec::new()));
     let out = arrived.clone();
-    start_with(
+    start_tracked(
         cx,
         title,
         move |t| {
@@ -1061,6 +1142,7 @@ fn paste_virtual_as(cx: &mut App, dest: std::path::PathBuf, clash: rf_win::vfile
             let list = std::mem::take(&mut *arrived.lock().unwrap());
             after(list, cx)
         })),
+        paste_window,
     );
 }
 
@@ -1110,7 +1192,7 @@ pub fn still_arriving(item: &std::path::Path) -> bool {
 }
 
 pub fn transfer_ex(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, record: bool) {
-    transfer_inner(cx, kind, sources, dest, record, None);
+    transfer_inner(cx, kind, sources, dest, record, None, None);
 }
 
 #[allow(clippy::type_complexity)]
@@ -1121,16 +1203,17 @@ fn transfer_inner(
     dest: std::path::PathBuf,
     record: bool,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
+    paste_window: Option<AnyWindowHandle>,
 ) {
     // a move takes the folders away: nothing of ours may hold one under them first (issue 1236; see `delete_ex`)
     if kind == Transfer::Move {
         cx.defer(move |cx| {
             crate::workspace::release_paths(&sources, cx);
-            transfer_now(cx, kind, sources, dest, record, after);
+            transfer_now(cx, kind, sources, dest, record, after, paste_window);
         });
         return;
     }
-    transfer_now(cx, kind, sources, dest, record, after);
+    transfer_now(cx, kind, sources, dest, record, after, paste_window);
 }
 
 /// Entries of an archive into the folder `dest`: extracted (only those entries) with progress, then copied into place. WHY
@@ -1168,6 +1251,7 @@ fn transfer_now(
     dest: std::path::PathBuf,
     record: bool,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
+    paste_window: Option<AnyWindowHandle>,
 ) {
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
@@ -1193,7 +1277,7 @@ fn transfer_now(
             }
             reread(cx);
         });
-        start_with(
+        start_tracked(
             cx,
             title,
             move |t| {
@@ -1218,6 +1302,7 @@ fn transfer_now(
                 Ok(true)
             },
             Some(on_done),
+            paste_window,
         );
         return;
     }
@@ -1227,7 +1312,7 @@ fn transfer_now(
     };
     let title = format!("{verb}: {} → {}", named(&sources), short(&dest));
     let s = cx.global::<crate::settings::Settings>();
-    let (fast, verify, limit) = (s.fast_file_ops, s.copy_verify.engine(), u64::from(s.copy_speed_limit) << 20);
+    let (fast, verify, limit, queue_one) = (s.fast_file_ops, s.copy_verify.engine(), u64::from(s.copy_speed_limit) << 20, s.copy_queue_one);
     rf_win::fastcopy::DROP_WSL_ZONE.store(s.wsl_drop_zone, std::sync::atomic::Ordering::Relaxed);
     rf_win::fastcopy::set_disk_overrides(s.copy_disk_kinds.iter().map(|(drive, kind)| (drive.clone(), *kind)).collect());
     let arrived = Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
@@ -1259,7 +1344,14 @@ fn transfer_now(
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
     let listed = sources.clone();
-    let id = start_with_id(cx, title, move |t| {
+    let queue_slot = transfer_queue().reserve();
+    let id = start_tracked(cx, title, move |t| {
+        let _queue_slot = queue_slot;
+        if queue_one && !_queue_slot.wait_turn(&t.cancel, || {
+            (t.on_progress)(0, 0, Some(t!("Sırada bekliyor…").to_string()));
+        }) {
+            return Ok(false);
+        }
         let _arriving = Arriving::bringing(&dest, &sources);
         noted.note(kind, &sources, &dest);
         t.set_verify(verify);
@@ -1294,7 +1386,7 @@ fn transfer_now(
             crate::undo::push(crate::undo::UndoOp::Transferred { kind, pairs });
         }
         r
-    }, Some(on_done));
+    }, Some(on_done), paste_window);
     set_extras(cx, id, Some(words), Some(open_dest), record.then_some(mark));
     set_names(cx, id, &listed);
 }
@@ -1367,22 +1459,28 @@ pub fn set_names(cx: &mut App, id: u64, paths: &[std::path::PathBuf]) {
     if paths.len() < 2 {
         return;
     }
-    let names: Vec<String> = paths.iter().map(|p| rf_core::history::display_name(p)).collect();
+    // (only the names the card can show are kept: a 100,000-file copy held all its names, about 6 MB, for as long as its card
+    // stayed in the list, and up to 30 finished ones stay)
+    let names: Vec<String> = paths.iter().take(NAMES_SHOWN).map(|p| rf_core::history::display_name(p)).collect();
+    let total = paths.len();
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, _| {
         if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
             op.names = names;
+            op.names_total = total;
         }
     });
 }
 
+/// How many of an operation's names its card lists.
+const NAMES_SHOWN: usize = 200;
+
 /// The file names of an operation, listed under its card when the card is clicked (issue 296).
-/// Shows the first 200 names and "and N more" for the rest.
-fn render_names(names: &[String], p: &Palette) -> AnyElement {
-    const MAX_SHOWN: usize = 200;
+/// Shows the first [`NAMES_SHOWN`] names and "and N more" for the rest (`total` items in all).
+fn render_names(names: &[String], total: usize, p: &Palette) -> AnyElement {
     let mut list = v_flex().gap_0p5().pt_1().text_xs().text_color(p.text_secondary);
 
-    for n in names.iter().take(MAX_SHOWN) {
+    for n in names.iter().take(NAMES_SHOWN) {
         list = list.child(
             h_flex()
                 .w_full()
@@ -1401,8 +1499,9 @@ fn render_names(names: &[String], p: &Palette) -> AnyElement {
                 ),
         );
     }
-    if names.len() > MAX_SHOWN {
-        let more = names.len() - MAX_SHOWN;
+    let shown = names.len().min(NAMES_SHOWN);
+    if total > shown {
+        let more = total - shown;
         list = list.child(
             div()
                 .pt_1()
@@ -2087,7 +2186,7 @@ fn delete_in_shell_now(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl
 }
 
 pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
-    delete_ex(cx, paths, permanent, true)
+    delete_ex(cx, paths, permanent, DeleteHistory::Record)
 }
 
 /// What an operation works on, by name: the one item's name, or the first item's name and how many more ("photo1.jpg + 4 more").
@@ -2113,16 +2212,23 @@ fn short_name(name: &str, most: usize) -> String {
     chars[..head].iter().chain(std::iter::once(&'…')).chain(chars[chars.len() - tail..].iter()).collect()
 }
 
-pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool) {
+pub(crate) enum DeleteHistory {
+    Record,
+    Ignore,
+    Redo(crate::undo::RecycleReplay),
+}
+
+pub(crate) fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
     // first nothing of ours may hold a folder under these (issue 1236): after the update that asked for the delete, as it updates
     // every window
     cx.defer(move |cx| {
         crate::workspace::release_paths(&paths, cx);
-        delete_now(cx, paths, permanent, record);
+        delete_now(cx, paths, permanent, history);
     });
 }
 
-fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool) {
+fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
+    let record = matches!(history, DeleteHistory::Record);
     // a pinned folder that is deleted leaves the sidebar (its question was answered before this)
     for p in &paths {
         crate::places::pins_follow(cx, p, None);
@@ -2174,7 +2280,10 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, rec
             fileops::delete_tracked(&paths, permanent, t.clone())
         };
         let pairs = t.results.lock().unwrap().clone();
-        if record && !permanent && !pairs.is_empty() {
+        if let DeleteHistory::Redo(mut replay) = history {
+            // Each delete allocates new bin names, even for the same paths.
+            replay.moved(pairs);
+        } else if record && !permanent && !pairs.is_empty() {
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
             crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
         }
@@ -2424,7 +2533,10 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
             };
             (text, p.text_secondary, L::LoaderCircle)
         }
-        OpPhase::Done => (t!("Tamamlandı").to_string(), p.accent, L::CircleCheck),
+        OpPhase::Done => (match op.ended {
+            Some(end) => completed_in(end.duration_since(op.started).as_millis() as u64),
+            None => t!("Tamamlandı").to_string(),
+        }, p.accent, L::CircleCheck),
         OpPhase::Cancelled => (t!("İptal edildi").to_string(), p.text_secondary, L::CircleSlash),
         OpPhase::Failed(e) => (format!("{} {}", t!("Hata:"), crate::i18n::td(e)), p.danger, L::CircleAlert),
     };
@@ -2471,7 +2583,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                         .child(op.title.clone())
                 })
                 .when(ops.read(cx).is_expanded(op.id), |d| {
-                    d.child(render_names(&op.names, &p))
+                    d.child(render_names(&op.names, op.names_total.max(op.names.len()), &p))
                 })
                 .when_some(running.then(|| crate::downloads_view::card_bar(op.id, &p)).flatten(), |d, bar| d.child(bar))
                 .when(running && crate::downloads_view::card_bar(op.id, &p).is_none(), |d| {
@@ -2573,6 +2685,35 @@ pub(crate) fn fmt_duration(secs: f32) -> String {
     fmt_duration_with(secs, (crate::t!("sn"), crate::t!("dk"), crate::t!("sa")))
 }
 
+/// "200 ms içinde tamamlandı": a finished job says how long it took (the owner, 2026-12-23), as one text with the time inside it for
+/// the same reason as `time_left`.
+pub(crate) fn completed_in(ms: u64) -> String {
+    crate::t!("{t} içinde tamamlandı").replace("{t}", &took_text_with(ms, (crate::t!("sn"), crate::t!("dk"), crate::t!("sa")), rf_core::format::decimal_mark()))
+}
+
+/// The exact time a finished job ran: milliseconds under a second, one decimal under ten seconds, then whole seconds, minutes
+/// and hours. Unlike `fmt_duration` it is a measurement, not an estimate, so no "~". Pure: unit labels and the decimal separator
+/// are parameters.
+fn took_text_with(ms: u64, (sec, min, hour): (&str, &str, &str), dec: char) -> String {
+    if ms < 1000 {
+        return format!("{ms} ms");
+    }
+    if ms < 10_000 {
+        let tenths = (ms + 50) / 100;
+        return format!("{}{dec}{} {sec}", tenths / 10, tenths % 10);
+    }
+    let s = (ms + 500) / 1000;
+    match s {
+        0..=59 => format!("{s} {sec}"),
+        60..=3599 if s % 60 == 0 => format!("{} {min}", s / 60),
+        60..=3599 => format!("{} {min} {} {sec}", s / 60, s % 60),
+        _ => {
+            let m = (s + 30) / 60;
+            if m % 60 == 0 { format!("{} {hour}", m / 60) } else { format!("{} {hour} {} {min}", m / 60, m % 60) }
+        }
+    }
+}
+
 /// "~3 dk kaldı": the time a job still needs. One text with the time inside it, so each language puts its word where it belongs
 /// ("Noch ~3 Min"). WHY (issue 314): the word alone, "left" in English, came back from the translations as the left SIDE
 /// ("3 min Gauche"), in some thirty languages.
@@ -2598,10 +2739,28 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 #[cfg(test)]
 mod tests {
     use super::plan_upload;
-    use super::{Glance, OpPhase, OpState, Ops, Ordering, Question, fmt_duration_with, glance_of};
+    use super::{Glance, OpPhase, OpState, Ops, Ordering, Question, fmt_duration_with, glance_of, shown_in};
     use rf_core::transfer::{self as xfer, Stage};
     use rf_win::fastcopy::Resolve;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_finished_job_says_how_long_it_took() {
+        let t = |ms| super::took_text_with(ms, ("s", "min", "h"), '.');
+        assert_eq!(t(0), "0 ms");
+        assert_eq!(t(200), "200 ms");
+        assert_eq!(t(999), "999 ms");
+        assert_eq!(t(1000), "1.0 s");
+        assert_eq!(t(4249), "4.2 s");
+        assert_eq!(t(9_960), "10.0 s");
+        assert_eq!(t(10_000), "10 s");
+        assert_eq!(t(42_400), "42 s");
+        assert_eq!(t(60_000), "1 min");
+        assert_eq!(t(185_000), "3 min 5 s");
+        assert_eq!(t(3_600_000), "1 h");
+        assert_eq!(t(3_720_000), "1 h 2 min");
+        assert_eq!(super::took_text_with(4249, ("sn", "dk", "sa"), ','), "4,2 sn");
+    }
 
     #[test]
     fn the_verifying_label_is_translated_and_a_file_name_is_left_alone() {
@@ -2750,11 +2909,24 @@ mod tests {
         seen.dismissed = true;
         let running = op(5, "running", OpPhase::Running, 1, 3);
         o.ops = vec![old, recent, failed, seen, running];
-        let ids: Vec<u64> = o.views().iter().map(|v| v.id).collect();
+        let ids: Vec<u64> = o.views(|_| true).iter().map(|v| v.id).collect();
         assert_eq!(ids, [2, 3, 5]);
         // the real thing the button calls
         o.dismissed(3);
-        assert_eq!(o.views().iter().map(|v| v.id).collect::<Vec<_>>(), [2, 5]);
+        assert_eq!(o.views(|_| true).iter().map(|v| v.id).collect::<Vec<_>>(), [2, 5]);
+    }
+
+    #[test]
+    fn a_paste_shows_in_its_own_window_until_that_closes() {
+        // issue 1814: windows 1 and 2 are open, a paste began in 1
+        let open = [1, 2];
+        assert!(shown_in(Some(1), 1, &open));
+        assert!(!shown_in(Some(1), 2, &open));
+        // not a paste (a delete, an extraction): every window shows it
+        assert!(shown_in(None, 1, &open));
+        assert!(shown_in(None, 2, &open));
+        // window 1 closed mid-copy: the window that is left shows the paste
+        assert!(shown_in(Some(1), 2, &[2]));
     }
 
     type Replies = std::sync::mpsc::Receiver<Option<Vec<Resolve>>>;
@@ -3071,13 +3243,8 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
     };
     let ops = ops.clone();
     let r = cx.open_window_sync(opts, move |w, cx| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(h) = w.window_handle() {
-            if let RawWindowHandle::Win32(h) = h.as_raw() {
-                rf_win::window::set_dark_mode(h.hwnd.get(), dark);
-                crate::glass::keep_out_of_capture(h.hwnd.get());
-            }
-        }
+        let hwnd = theme::style_popup(w, cx, dark, false);
+        crate::glass::keep_out_of_capture(hwnd);
         cx.new(|cx| ScView::new(ops, explorer_style, liquid, dark, w, cx))
     });
     match r {
@@ -3383,6 +3550,212 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
             )
             .into_any_element(),
     )
+}
+
+/// FIFO gate used when Settings › Copy › "Queue copy and move jobs one at a time" is enabled (issue 4717).
+struct TransferQueue {
+    state: std::sync::Mutex<std::collections::VecDeque<u64>>,
+    cv: std::sync::Condvar,
+    next: std::sync::atomic::AtomicU64,
+}
+
+struct TransferSlot<'a> {
+    queue: &'a TransferQueue,
+    id: u64,
+}
+
+impl Drop for TransferSlot<'_> {
+    fn drop(&mut self) {
+        let mut q = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+        q.retain(|&x| x != self.id);
+        self.queue.cv.notify_all();
+    }
+}
+
+impl TransferSlot<'_> {
+    /// Wait until this reserved ticket is at the front of the queue.
+    /// Returns `false` if `cancel` is set while waiting (and frees the slot immediately).
+    fn wait_turn(&self, cancel: &AtomicBool, on_wait: impl FnOnce()) -> bool {
+        let q = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+        if q.front() == Some(&self.id) {
+            return true;
+        }
+        drop(q);
+        on_wait();
+        let mut q = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                q.retain(|&x| x != self.id);
+                self.queue.cv.notify_all();
+                return false;
+            }
+            if q.front() == Some(&self.id) {
+                return true;
+            }
+            let (next_q, _) = self.queue.cv.wait_timeout(q, std::time::Duration::from_millis(100)).unwrap_or_else(|p| p.into_inner());
+            q = next_q;
+        }
+    }
+}
+
+impl TransferQueue {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            cv: std::sync::Condvar::new(),
+            next: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Reserve a FIFO slot immediately on the calling thread before spawning the worker.
+    /// Every transfer holds a slot until dropped so a later queued job waits for already-running transfers too.
+    fn reserve(&self) -> TransferSlot<'_> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut q = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        q.push_back(id);
+        TransferSlot { queue: self, id }
+    }
+}
+
+fn transfer_queue() -> &'static TransferQueue {
+    static Q: std::sync::OnceLock<TransferQueue> = std::sync::OnceLock::new();
+    Q.get_or_init(TransferQueue::new)
+}
+
+#[cfg(test)]
+mod transfer_queue_tests {
+    use super::TransferQueue;
+    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+    use std::time::Duration;
+
+    #[test]
+    fn transfer_queue_serializes_in_fifo_order() {
+        let q = TransferQueue::new();
+        let cancel = AtomicBool::new(false);
+        let events = Mutex::new(Vec::<&'static str>::new());
+        let cancel_ref = &cancel;
+        let events_ref = &events;
+
+        std::thread::scope(|s| {
+            let slot1 = q.reserve();
+            assert!(slot1.wait_turn(cancel_ref, || panic!("first job must not wait")));
+            events_ref.lock().unwrap().push("1-start");
+
+            let slot2 = q.reserve();
+            let h2 = s.spawn(move || {
+                let mut waited = false;
+                assert!(slot2.wait_turn(cancel_ref, || waited = true));
+                assert!(waited, "second job must wait behind first");
+                events_ref.lock().unwrap().push("2-start");
+            });
+
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(*events_ref.lock().unwrap(), vec!["1-start"]);
+            events_ref.lock().unwrap().push("1-end");
+            drop(slot1);
+            h2.join().unwrap();
+        });
+        assert_eq!(*events.lock().unwrap(), vec!["1-start", "1-end", "2-start"]);
+    }
+
+    #[test]
+    fn transfer_queue_cancel_unblocks_waiting_job() {
+        let q = TransferQueue::new();
+        let never = AtomicBool::new(false);
+        let cancel2 = AtomicBool::new(false);
+        let cancel2_ref = &cancel2;
+
+        std::thread::scope(|s| {
+            let slot1 = q.reserve();
+            assert!(slot1.wait_turn(&never, || {}));
+
+            let slot2 = q.reserve();
+            let h2 = s.spawn(move || slot2.wait_turn(cancel2_ref, || {}));
+
+            std::thread::sleep(Duration::from_millis(40));
+            cancel2.store(true, Ordering::Relaxed);
+            assert!(!h2.join().unwrap(), "cancelled waiter must return false");
+
+            drop(slot1);
+            let slot3 = q.reserve();
+            assert!(slot3.wait_turn(&never, || panic!("subsequent job must proceed")));
+        });
+    }
+
+    #[test]
+    fn queued_job_waits_for_already_running_unqueued_job() {
+        let q = TransferQueue::new();
+        let cancel = AtomicBool::new(false);
+        let events = Mutex::new(Vec::<&'static str>::new());
+        let cancel_ref = &cancel;
+        let events_ref = &events;
+
+        std::thread::scope(|s| {
+            // Two unqueued transfers reserve slots but do not call wait_turn, so they run concurrently.
+            let unqueued1 = q.reserve();
+            let unqueued2 = q.reserve();
+            events_ref.lock().unwrap().push("u1-start");
+            events_ref.lock().unwrap().push("u2-start");
+
+            // A third transfer started after toggling queue_one ON must wait for both running transfers.
+            let queued = q.reserve();
+            let h3 = s.spawn(move || {
+                let mut waited = false;
+                assert!(queued.wait_turn(cancel_ref, || waited = true));
+                assert!(waited, "queued job must wait for running unqueued jobs");
+                events_ref.lock().unwrap().push("q-start");
+            });
+
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(*events_ref.lock().unwrap(), vec!["u1-start", "u2-start"]);
+            events_ref.lock().unwrap().push("u1-end");
+            drop(unqueued1);
+
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(*events_ref.lock().unwrap(), vec!["u1-start", "u2-start", "u1-end"]);
+            events_ref.lock().unwrap().push("u2-end");
+            drop(unqueued2);
+            h3.join().unwrap();
+        });
+        assert_eq!(*events.lock().unwrap(), vec!["u1-start", "u2-start", "u1-end", "u2-end", "q-start"]);
+    }
+
+    #[test]
+    fn fifo_order_follows_reserve_order_not_thread_start_order() {
+        let q = TransferQueue::new();
+        let cancel = AtomicBool::new(false);
+        let events = Mutex::new(Vec::<&'static str>::new());
+        let cancel_ref = &cancel;
+        let events_ref = &events;
+
+        std::thread::scope(|s| {
+            let slot1 = q.reserve();
+            let slot2 = q.reserve();
+
+            // Thread 2 reaches wait_turn before thread 1, but ticket 1 was reserved first.
+            let h2 = s.spawn(move || {
+                let mut waited = false;
+                assert!(slot2.wait_turn(cancel_ref, || waited = true));
+                assert!(waited, "ticket 2 must wait for ticket 1 even if thread 2 starts first");
+                events_ref.lock().unwrap().push("2-start");
+            });
+
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(events_ref.lock().unwrap().is_empty());
+
+            let h1 = s.spawn(move || {
+                assert!(slot1.wait_turn(cancel_ref, || panic!("ticket 1 must not wait")));
+                events_ref.lock().unwrap().push("1-start");
+                std::thread::sleep(Duration::from_millis(30));
+                events_ref.lock().unwrap().push("1-end");
+                drop(slot1);
+            });
+
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+        assert_eq!(*events.lock().unwrap(), vec!["1-start", "1-end", "2-start"]);
+    }
 }
 
 #[cfg(test)]

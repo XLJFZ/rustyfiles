@@ -275,19 +275,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
             let asFolder = isDir.boolValue || (isArchive(path: url.path) && AppSettings.archivesAsFolders)
-            guard asFolder else {
-                openWindow(at: url.deletingLastPathComponent(), selecting: url.lastPathComponent)
-                continue
-            }
+            // A revealed file shows its parent folder with the file selected. It follows the same
+            // window setting as a folder instead of always opening a new window (issue 4587).
+            let shown = asFolder ? url : url.deletingLastPathComponent()
+            let selecting: String? = asFolder ? nil : url.lastPathComponent
             if let t = target {
-                t.openTab(url, activate: true)
+                t.openTab(shown, activate: true, selecting: selecting)
             } else if !AppSettings.externalInNewWindow, let front = frontController {
                 // General › Folders opened from other apps open in a new window; off: a tab
-                front.openTab(url, activate: true)
+                front.openTab(shown, activate: true, selecting: selecting)
                 front.window?.makeKeyAndOrderFront(nil)
                 target = front
             } else {
-                target = openWindow(at: url)
+                target = openWindow(at: shown, selecting: selecting)
             }
         }
     }
@@ -337,6 +337,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controllers.append(wc)
         return wc
+    }
+
+    /// Combines all open browser windows' tabs into the active window (Finder's Window › Merge All Windows).
+    @objc func mergeAllBrowserWindows(_ sender: Any?) {
+        guard controllers.count > 1,
+            let target = controllers.first(where: { $0.window?.isKeyWindow == true }) ?? controllers.first
+        else { return }
+        let others = controllers.filter { $0 !== target }
+        for other in others {
+            for url in other.tabURLs { target.openTab(url, activate: false) }
+            other.window?.close()
+        }
+        target.window?.makeKeyAndOrderFront(nil)
     }
 
     @objc func newWindow(_ sender: Any?) {
