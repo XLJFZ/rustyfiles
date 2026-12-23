@@ -239,6 +239,7 @@ pub const EN: &[(&str, &str)] = &[
     ("ISO", "ISO"),
     ("Enstantane", "Shutter speed"),
     ("Derecelendirme", "Rating"),
+    ("En az", "At least"),
     ("Reddedildi", "Rejected"),
     ("Derecelendirilmedi", "Unrated"),
     ("Filtreleri temizle", "Clear filters"),

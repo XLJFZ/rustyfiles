@@ -2,6 +2,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 const FIELDS: usize = 9;
+const RATING: usize = 5;
+const STARS: [&str; 5] = ["1", "2", "3", "4", "5"];
 type Values = [String; FIELDS];
 type FileStamp = (u64, i64);
 
@@ -50,7 +52,26 @@ fn count(row: &Values, selected: &[HashSet<String>; FIELDS], counts: &mut [BTree
     }
 }
 
+fn range_selected(selected: &HashSet<String>, range: &[&str]) -> bool {
+    selected.len() == range.len() && range.iter().all(|s| selected.contains(*s))
+}
+
 impl PhotoFilters {
+    // Select the entire range even if some ratings have not been scanned yet.
+    // Exact checkboxes can then refine it without a separate filter state.
+    fn toggle_minimum(&mut self, range: &[&str]) {
+        let selected = &mut self.selected[RATING];
+        let clear = range_selected(selected, range);
+        selected.clear();
+        if !clear {
+            selected.extend(range.iter().map(|s| (*s).to_owned()));
+        }
+    }
+
+    fn minimum_count(&self, range: &[&str]) -> usize {
+        range.iter().filter_map(|s| self.counts[RATING].get(*s)).sum()
+    }
+
     // Hiding the controls must never leave a tab silently filtered.
     pub(super) fn disable(&mut self) -> bool {
         let active = self.active();
@@ -203,8 +224,11 @@ impl FolderView {
             return panel.child(t!("Eşleşen öğe yok"));
         }
         let mut id = 2;
-        for (i, title) in [t!("Kamera / Drone"), t!("Lens"), t!("Diyafram"), t!("ISO"), t!("Enstantane"), t!("Derecelendirme"),
-            t!("Odak uzaklığı"), t!("Çekim tarihi"), t!("Dosya biçimi")].into_iter().enumerate() {
+        for (i, title) in [
+            (RATING, t!("Derecelendirme")), (0, t!("Kamera / Drone")), (1, t!("Lens")),
+            (6, t!("Odak uzaklığı")), (2, t!("Diyafram")), (4, t!("Enstantane")), (3, t!("ISO")),
+            (7, t!("Çekim tarihi")), (8, t!("Dosya biçimi")),
+        ] {
             let open = filters.expanded[i];
             let chosen = &filters.selected[i];
             panel = panel.child(row(id, format!("{}  {title}", arrow(open))).pl_4()
@@ -215,12 +239,29 @@ impl FolderView {
                 })));
             id += 1;
             if !open { continue; }
+            if i == RATING {
+                // Five stars already has an exact checkbox.
+                for first in (0..STARS.len() - 1).rev() {
+                    let range = &STARS[first..];
+                    let active = range_selected(chosen, range);
+                    let label = format!("{} {}  ({})", t!("En az"), "★".repeat(first + 1), filters.minimum_count(range));
+                    panel = panel.child(row(id, label).pl_6()
+                        .when(active, |d| d.text_color(p.accent))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.photo_filters.toggle_minimum(&STARS[first..]);
+                            v.photo_filters.recount(&v.entries, &v.filter);
+                            v.rebuild_visible();
+                            cx.notify();
+                        })));
+                    id += 1;
+                }
+            }
             for (value, count) in &filters.counts[i] {
                 let label = match (i, value.as_str()) {
                     (_, "") => t!("Bilinmiyor").to_owned(),
-                    (5, "-1") => t!("Reddedildi").to_owned(),
-                    (5, "0") => t!("Derecelendirilmedi").to_owned(),
-                    (5, n) => "★".repeat(n.parse::<usize>().unwrap_or(0).min(5)),
+                    (RATING, "-1") => t!("Reddedildi").to_owned(),
+                    (RATING, "0") => t!("Derecelendirilmedi").to_owned(),
+                    (RATING, n) => "★".repeat(n.parse::<usize>().unwrap_or(0).min(5)),
                     _ => value.clone(),
                 };
                 let check = if chosen.contains(value) { "☑" } else { "☐" };
@@ -242,7 +283,7 @@ impl FolderView {
 
 #[cfg(test)]
 mod tests {
-    use super::{PhotoFilters, Stamp, Values, stamp};
+    use super::{PhotoFilters, Stamp, Values, stamp, STARS, RATING, range_selected};
     use rf_core::{Entry, entry::{EntryKind, Filter}};
 
     fn entry(name: &str) -> Entry {
@@ -254,6 +295,46 @@ mod tests {
         values[0] = camera.into();
         values[5] = rating.into();
         f.rows.insert(name.into(), (Stamp { photo: (123, 1000), sidecar: None }, values));
+    }
+
+    #[test]
+    fn minimum_stars_excludes_unknown_unrated_and_rejected() {
+        let mut f = PhotoFilters::default();
+        let ratings = ["", "-1", "0", "1", "2", "3", "4", "5"];
+        for rating in ratings { insert(&mut f, rating, "Nikon", rating); }
+        f.selected[RATING].insert("-1".into());
+        for first in 0..4 {
+            let range = &STARS[first..];
+            f.toggle_minimum(range);
+            assert!(range_selected(&f.selected[RATING], range));
+            for rating in ratings {
+                assert_eq!(f.accepts(rating), range.contains(&rating));
+            }
+            f.toggle_minimum(range);
+            assert!(!f.active());
+        }
+    }
+
+    #[test]
+    fn a_later_five_star_photo_counts_only_for_the_selected_camera() {
+        let mut f = PhotoFilters::default();
+        insert(&mut f, "a", "Nikon", "4");
+        insert(&mut f, "b", "DJI", "5");
+        f.selected[0].insert("Nikon".into());
+        let range = &STARS[3..];
+        f.toggle_minimum(range);
+        f.recount(&[entry("a"), entry("b")], &Filter::default());
+        assert_eq!(f.minimum_count(range), 1);
+        insert(&mut f, "c", "Nikon", "5");
+        f.recount(&[entry("a"), entry("b"), entry("c")], &Filter::default());
+        assert!(f.accepts("a") && !f.accepts("b") && f.accepts("c"));
+        assert_eq!(f.minimum_count(range), 2);
+        f.selected[RATING].remove("4");
+        assert!(!range_selected(&f.selected[RATING], range));
+        assert!(!f.accepts("a") && f.accepts("c"));
+        f.toggle_minimum(range);
+        f.toggle_minimum(range);
+        assert!(f.active() && !f.accepts("b"));
     }
 
     #[test]

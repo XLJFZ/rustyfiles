@@ -9535,14 +9535,6 @@ impl Workspace {
             }
             col = col.children(net_drive_rows);
         }
-        #[cfg(windows)]
-        if !rail && cx.global::<crate::settings::Settings>().sidebar_photo_filters {
-            let tab = self.active_view();
-            let v = tab.read(cx);
-            if matches!(v.location(), Location::Path(_)) && !v.loading {
-                col = col.child(tab.update(cx, |v, cx| v.photo_sidebar(p, cx)));
-            }
-        }
         // The tags are known at once, the pins and drives above them a moment later: drawn before those, the coloured tag rows stood
         // at the top of the sidebar for the first 90 ms of a cold start and then jumped down (seen frame by frame:
         // a red and blue flash when a folder is opened with the app closed). They wait for the places.
@@ -9567,6 +9559,14 @@ impl Workspace {
                 cx,
                 &[],
             ));
+        }
+        #[cfg(windows)]
+        if !rail && cx.global::<crate::settings::Settings>().sidebar_photo_filters {
+            let tab = self.active_view();
+            let v = tab.read(cx);
+            if matches!(v.location(), Location::Path(_)) && !v.loading {
+                col = col.child(tab.update(cx, |v, cx| v.photo_sidebar(p, cx)));
+            }
         }
         col = col.child(div().h(px(if extra_compact { 4. } else { 8. })).when(explorer_look, |d| d.flex_shrink_0()));
         // HyperDownload and the Recycle Bin: at the bottom above Settings, in the list under the tags, or the Recycle Bin pinned
