@@ -33,9 +33,25 @@ fn local_file(path: &Path) -> bool {
     meta.is_file()
 }
 
+fn adjusted(doc: &roxmltree::Document<'_>) -> Option<bool> {
+    use crate::xmp_rating::{CRS, property};
+    let flag = |name| match property(doc, (CRS, name)).ok()?? {
+        v if v == "1" || v.eq_ignore_ascii_case("true") => Some(true),
+        v if v == "0" || v.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    };
+    // A crop can be present even when Camera Raw reports no settings.
+    // A rating or a label alone says nothing about adjustments.
+    match (flag("HasSettings"), flag("HasCrop")) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
 // A RAW sidecar can override even an existing rating, including when the
 // photographer cleared the stars. A same-stem JPEG must not inherit it.
-fn sidecar_rating(path: &Path) -> Option<i8> {
+fn sidecar(path: &Path, jpeg: bool) -> Option<(Option<i8>, Option<bool>)> {
     if !rf_convert::is_camera_raw(&rf_convert::ext_of(path)) {
         return None;
     }
@@ -43,17 +59,19 @@ fn sidecar_rating(path: &Path) -> Option<i8> {
     if !local_file(&xmp) {
         return None;
     }
-    crate::xmp_rating::sidecar(std::fs::File::open(&xmp).ok()?)
+    crate::xmp_rating::for_raw(std::fs::File::open(&xmp).ok()?, path, jpeg, |doc| {
+        (crate::xmp_rating::rating(doc), adjusted(doc))
+    })
 }
 
-fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 9] {
+fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 10] {
     let number = |i: usize| match &cells.get(i)?.value {
         PropValue::Int(n) => Some(*n),
         _ => None,
     };
     let stars = sidecar.or_else(|| number(5).and_then(windows_rating))
         .or_else(|| number(6).filter(|v| (1..=5).contains(v)).map(|v| v as i8));
-    let mut values: [String; 9] = Default::default();
+    let mut values: [String; 10] = Default::default();
     for (value, cell) in values[..5].iter_mut().zip(cells) {
         *value = cell.text.trim().to_owned();
     }
@@ -104,7 +122,7 @@ fn jxl_exif(data: &[u8]) -> Option<&[u8]> {
     item.get(4..)?.get(offset..)
 }
 
-fn canon_fields(data: &[u8], values: &mut [String; 9]) -> Option<()> {
+fn canon_fields(data: &[u8], values: &mut [String; 10]) -> Option<()> {
     let canon = child_box(child_box(data, b"moov")?, b"uuid")?;
     if canon.get(..16)? != [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0,
         0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48] { return None; }
@@ -125,7 +143,7 @@ fn canon_fields(data: &[u8], values: &mut [String; 9]) -> Option<()> {
     Some(())
 }
 
-fn camera_fields(data: &[u8], values: &mut [String; 9]) {
+fn camera_fields(data: &[u8], values: &mut [String; 10]) {
     if data.get(4..12) == Some(b"ftypcrx ") {
         let _ = canon_fields(data, values);
     } else {
@@ -133,7 +151,7 @@ fn camera_fields(data: &[u8], values: &mut [String; 9]) {
     }
 }
 
-fn exif_fields(data: &[u8], values: &mut [String; 9]) {
+fn exif_fields(data: &[u8], values: &mut [String; 10]) {
     use exif::Tag;
     let data = if data.get(4..8) == Some(b"JXL ") { jxl_exif(data).unwrap_or_default() } else { data };
     // A TIFF's pixel strips and some tags can be beyond the bounded prefix.
@@ -227,7 +245,7 @@ fn photo_header(path: &Path) -> std::io::Result<(Vec<u8>, Option<i8>)> {
     Ok((data, rating))
 }
 
-pub fn read(path: &Path) -> [String; 9] {
+pub fn read(path: &Path, paired_jpeg: Option<bool>) -> [String; 10] {
     static SOURCE: OnceLock<SystemSource> = OnceLock::new();
     static KEYS: OnceLock<[Arc<str>; 10]> = OnceLock::new();
     if crate::drives::is_network_path(path) || !local_file(path) {
@@ -239,9 +257,13 @@ pub fn read(path: &Path) -> [String; 9] {
         "System.SimpleRating", "System.Photo.CameraManufacturer", "System.Photo.FocalLength", "System.Photo.DateTaken",
     ].map(Arc::from));
     let (data, embedded) = photo_header(path).unwrap_or_default();
-    let rating = sidecar_rating(path).or(embedded);
+    let (stars, adjusted) = paired_jpeg.and_then(|jpeg| sidecar(path, jpeg)).unwrap_or_default();
+    let rating = stars.or(embedded);
     let mut values = fields(&[], rating);
     camera_fields(&data, &mut values);
+    if let Some(edited) = adjusted {
+        values[9] = u8::from(edited).to_string();
+    }
     values[8] = rf_convert::ext_of(path).to_ascii_uppercase();
     // A complete EXIF/XMP record needs no second read by a shell handler.
     if values[..8].iter().any(String::is_empty) {
@@ -257,6 +279,18 @@ pub fn read(path: &Path) -> [String; 9] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crop_counts_even_when_settings_are_false() {
+        let check = |attrs: &str| {
+            let xml = format!(r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:c="{}"><rdf:Description {attrs}/></rdf:RDF>"#, crate::xmp_rating::CRS);
+            adjusted(&roxmltree::Document::parse(&xml).unwrap())
+        };
+        assert_eq!(check(""), None);
+        assert_eq!(check("c:HasSettings='False' c:HasCrop='True'"), Some(true));
+        assert_eq!(check("c:HasSettings='0' c:HasCrop='0'"), Some(false));
+        assert_eq!(check("c:HasSettings='false'"), None);
+    }
 
     #[test]
     fn incomplete_boxes_never_supply_camera_metadata() {

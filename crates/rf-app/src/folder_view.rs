@@ -4685,6 +4685,7 @@ impl FolderView {
         // (a sort by tag keeps the ranks of the changed files, so that a modified tagged file stays where it was)
         let old_ranks = self.sortx_fresh_ranks();
         let old_n = self.entries.len();
+        self.photo_filters.invalidate_xmp(&found);
         let EntryPatch { fresh, remap, kept, gone_ranks } = patch_entries(&self.entries, found, old_ranks.as_deref().map(|r| r.as_slice()));
         let sorted = match &self.sorted_cache {
             // (a sort by tag or path has its ranks by entry index: the order is made again, not patched)

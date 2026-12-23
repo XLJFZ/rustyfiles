@@ -1,7 +1,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const FIELDS: usize = 9;
+const FIELDS: usize = 10;
+const EDIT: usize = 9;
 const RATING: usize = 5;
 const STARS: [&str; 5] = ["1", "2", "3", "4", "5"];
 type Values = [String; FIELDS];
@@ -10,12 +11,46 @@ type FileStamp = (u64, i64);
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     photo: FileStamp,
-    sidecar: Option<FileStamp>,
+    sidecar: Option<(FileStamp, bool)>,
 }
 
-fn stamp(e: &Entry, sidecars: &HashMap<String, FileStamp>) -> Stamp {
+#[derive(Default)]
+struct Group {
+    file: Option<FileStamp>,
+    raw: bool,
+    jpeg: bool,
+    acr: bool,
+    ambiguous: bool,
+}
+
+// Use the whole listing, including hidden siblings. A JPEG needs a matching
+// crs:RawFileName in the packet, so its arrival also invalidates a cached row.
+fn sidecars(entries: &[Entry]) -> HashMap<String, Group> {
+    let mut groups = HashMap::<String, Group>::new();
+    for e in entries.iter().filter(|e| &*e.ext == "xmp" && !e.is_dir()) {
+        let group = groups.entry(e.name[..e.stem_len()].to_lowercase()).or_default();
+        group.ambiguous |= group.file.is_some() || e.link || e.is_symlink() || e.is_cloud_placeholder();
+        group.file = Some((e.size, e.modified_ms));
+    }
+    if groups.is_empty() { return groups; }
+    for e in entries.iter().filter(|e| &*e.ext != "xmp" && !e.is_dir()) {
+        let Some(group) = groups.get_mut(&e.name[..e.stem_len()].to_lowercase()) else { continue };
+        let seen = match &*e.ext {
+            "acr" => &mut group.acr,
+            "jpg" | "jpeg" => &mut group.jpeg,
+            ext if rf_convert::is_camera_raw(ext) => &mut group.raw,
+            _ => { group.ambiguous = true; continue; }
+        };
+        group.ambiguous |= *seen || e.link || e.is_symlink();
+        *seen = true;
+    }
+    groups.retain(|_, g| g.raw && !g.ambiguous);
+    groups
+}
+
+fn stamp(e: &Entry, sidecars: &HashMap<String, Group>) -> Stamp {
     let sidecar = if rf_convert::is_camera_raw(&e.ext) {
-        sidecars.get(&e.name[..e.stem_len()].to_lowercase()).copied()
+        sidecars.get(&e.name[..e.stem_len()].to_lowercase()).and_then(|g| Some((g.file?, g.jpeg)))
     } else {
         None
     };
@@ -72,6 +107,19 @@ impl PhotoFilters {
         range.iter().filter_map(|s| self.counts[RATING].get(*s)).sum()
     }
 
+    // A one-character rating change can preserve the file size and timestamp.
+    pub(super) fn invalidate_xmp(&mut self, found: &[(String, Option<Entry>)]) {
+        if self.rows.is_empty() { return; }
+        let changed: HashSet<_> = found.iter().filter_map(|(name, _)| {
+            let (stem, ext) = name.rsplit_once('.')?;
+            ext.eq_ignore_ascii_case("xmp").then(|| stem.to_lowercase())
+        }).collect();
+        if changed.is_empty() { return; }
+        self.rows.retain(|name, _| !name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            rf_convert::is_camera_raw(&ext.to_ascii_lowercase()) && changed.contains(&stem.to_lowercase())
+        }));
+    }
+
     // Hiding the controls must never leave a tab silently filtered.
     pub(super) fn disable(&mut self) -> bool {
         let active = self.active();
@@ -126,9 +174,7 @@ impl FolderView {
         // Replacing the task drops its receiver before a watcher update can reuse an index.
         let filters = &mut self.photo_filters;
         filters.scan = None;
-        let sidecars: HashMap<_, _> = self.entries.iter()
-            .filter(|e| &*e.ext == "xmp" && !e.is_dir())
-            .map(|e| (e.name[..e.stem_len()].to_lowercase(), (e.size, e.modified_ms))).collect();
+        let sidecars = sidecars(&self.entries);
         let mut old = std::mem::take(&mut filters.rows);
         let mut pending = Vec::new();
         for (index, e) in self.entries.iter().enumerate() {
@@ -164,7 +210,7 @@ impl FolderView {
                         #[cfg(not(windows))]
                         let values: Values = Default::default();
                         #[cfg(windows)]
-                        let values = photo_metadata::read(&folder.join(name.as_ref()));
+                        let values = photo_metadata::read(&folder.join(name.as_ref()), key.sidecar.map(|(_, jpeg)| jpeg));
                         batch.push((index, name, key, values));
                         if batch.len() == 128 || started.elapsed() >= Duration::from_millis(100) { break; }
                     }
@@ -225,7 +271,7 @@ impl FolderView {
         }
         let mut id = 2;
         for (i, title) in [
-            (RATING, t!("Derecelendirme")), (0, t!("Kamera / Drone")), (1, t!("Lens")),
+            (RATING, t!("Derecelendirme")), (EDIT, t!("XMP ayarları")), (0, t!("Kamera / Drone")), (1, t!("Lens")),
             (6, t!("Odak uzaklığı")), (2, t!("Diyafram")), (4, t!("Enstantane")), (3, t!("ISO")),
             (7, t!("Çekim tarihi")), (8, t!("Dosya biçimi")),
         ] {
@@ -259,6 +305,8 @@ impl FolderView {
             for (value, count) in &filters.counts[i] {
                 let label = match (i, value.as_str()) {
                     (_, "") => t!("Bilinmiyor").to_owned(),
+                    (EDIT, "1") => t!("Ayarlanmış").to_owned(),
+                    (EDIT, "0") => t!("Ayar yok").to_owned(),
                     (RATING, "-1") => t!("Reddedildi").to_owned(),
                     (RATING, "0") => t!("Derecelendirilmedi").to_owned(),
                     (RATING, n) => "★".repeat(n.parse::<usize>().unwrap_or(0).min(5)),
@@ -400,12 +448,46 @@ mod tests {
 
     #[test]
     fn a_sidecar_change_invalidates_the_raw_only() {
-        let sidecars = std::collections::HashMap::from([("photo".to_owned(), (32, 1))]);
+        let sidecars = super::sidecars(&[entry("Photo.NEF"), entry("photo.xmp")]);
         for (name, changes) in [("Photo.NEF", true), ("Photo.jpg", false)] {
             let file = entry(name);
             let before = stamp(&file, &Default::default());
             let after = stamp(&file, &sidecars);
             assert_eq!(before != after, changes);
         }
+    }
+
+    #[test]
+    fn only_one_raw_and_optional_jpeg_and_acr_can_use_an_xmp() {
+        let raw = entry("a.b.NEF");
+        let check = |names: &[&str]| {
+            let files: Vec<_> = names.iter().map(|n| entry(n)).collect();
+            stamp(&raw, &super::sidecars(&files)).sidecar.map(|(_, jpeg)| jpeg)
+        };
+        assert_eq!(check(&["a.b.NEF", "A.b.XMP", "a.b.acr"]), Some(false));
+        assert_eq!(check(&["a.b.NEF", "a.b.xmp", "a.b.jpg"]), Some(true));
+        for other in ["a.b.cr3", "a.b.tif", "A.B.XMP", "a.b.jpeg"] {
+            assert_eq!(check(&["a.b.NEF", "a.b.xmp", "a.b.jpg", other]), None);
+        }
+    }
+
+    #[test]
+    fn an_xmp_event_evicts_only_its_raw_even_with_an_unchanged_stamp() {
+        let mut f = PhotoFilters::default();
+        for name in ["a.b.NEF", "a.b.jpg", "other.NEF"] { insert(&mut f, name, "Nikon", "3"); }
+        f.invalidate_xmp(&[("A.b.XMP".into(), Some(entry("A.b.XMP")))]);
+        assert!(!f.rows.contains_key("a.b.NEF"));
+        assert!(f.rows.contains_key("a.b.jpg") && f.rows.contains_key("other.NEF"));
+    }
+
+    #[test]
+    fn missing_settings_are_not_an_explicit_negative() {
+        let mut f = PhotoFilters::default();
+        for (name, value) in [("yes", "1"), ("no", "0"), ("unknown", "")] {
+            insert(&mut f, name, "Nikon", "3");
+            f.rows.get_mut(name).unwrap().1[super::EDIT] = value.into();
+        }
+        f.selected[super::EDIT].insert("0".into());
+        assert!(f.accepts("no") && !f.accepts("unknown") && !f.accepts("yes"));
     }
 }
