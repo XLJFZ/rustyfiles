@@ -1519,6 +1519,9 @@ impl FolderView {
             BarMenu::View { dual, shelf } => {
                 let mut v = layout_items(&me, self.view_mode, self.grid_style, cx);
                 v.push(Item::Separator);
+                if let Some(fold) = self.photo_pair_switch() {
+                    v.push(Item::action(t!("RAW ve JPEG çiftlerini grupla"), icon(L::Images), act(&me, |v, _, cx| v.toggle_photo_pairs(cx))).checked(fold));
+                }
                 // (an item pinned to the command bar is left out here, so it is not offered twice: discussion 2971)
                 let pinned = {
                     let st = cx.global::<crate::settings::Settings>();

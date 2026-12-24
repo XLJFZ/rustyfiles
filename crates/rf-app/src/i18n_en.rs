@@ -1637,6 +1637,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Liste görünümü", "List view"),
     ("Fotoğraf görünümü", "Photos view"),
     ("Fotoğraflar", "Photos"),
+    ("RAW ve JPEG çiftlerini grupla", "Group RAW and JPEG pairs"),
     ("Biçim", "Format"),
     ("Sıkıştırma düzeyi", "Compression level"),
     ("Hızlı", "Fast"),
