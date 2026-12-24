@@ -671,6 +671,35 @@ fn urgent_overflow(waiting: usize) -> usize {
 /// handler hangs (a share that does not answer) must not keep the other from being made.
 const LANE_THREADS: usize = 2;
 
+#[cfg(feature = "bridge-previews")]
+mod bridge_preview;
+mod xmp_adjust;
+mod edited_raw;
+pub use edited_raw::{EditSource, EditedRawPreview, edited_raw, edited_raw_pair};
+
+/// Whether a pane request can use Bridge and must recheck its external data.
+pub fn may_use_bridge_preview(path: &Path) -> bool {
+    #[cfg(feature = "bridge-previews")]
+    return bridge_preview::handles(path);
+    #[cfg(not(feature = "bridge-previews"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn pane_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
+    #[cfg(feature = "bridge-previews")]
+    if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        // RAW edits have their own labelled pane and never enter the shared image cache.
+        && !crate::look::decode::is_raw(&rf_convert::ext_of(path))
+        && let Some(b) = bridge_preview::preview(path, size)
+    {
+        return Some(b);
+    }
+    urgent_image(path, size, kind)
+}
+
 /// The picture of an urgent request. An ordinary picture file is decoded in this process (`pane_picture`) and not by the
 /// shell: with every core of a 16-thread machine busy, the shell's way of making a 1920 x 1080 JPEG's thumbnail took 63 ms
 /// to 2.5 s on a warm thread (up to 30 s on a lane thread while the list's workers made their tiles through the shell
@@ -938,7 +967,7 @@ impl Lane {
                             let req = q.lock().pop();
                             let Some(req) = req else { break };
                             let started = std::time::Instant::now();
-                            let image = urgent_image(&req.path, req.size, req.kind).map(Arc::new);
+                            let image = pane_image(&req.path, req.size, req.kind).map(Arc::new);
                             on_done(Response { key: req.key, image, dropped: false, waited: started - req.queued, took: started.elapsed(), urgent: true });
                         }
                     }

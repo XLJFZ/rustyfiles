@@ -682,6 +682,14 @@ pub fn same_raw_aspect((w, h): (u32, u32), (nw, nh): (u32, u32)) -> bool {
     a != 0 && b != 0 && a.abs_diff(b) <= a.max(b) / 100
 }
 
+// No shell fallback or whole-file scan for the optional sidecar preview.
+pub(crate) fn raw_preview_for_edits(path: &Path, size: u32) -> Option<Decoded> {
+    decode_raw_preview(path, size).or_else(|| {
+        let orientation = raw_container_orientation(path).unwrap_or(1);
+        orient_raw_wic(wic(path, size).ok()?, orientation, None).ok()
+    })
+}
+
 fn raw_container_orientation(path: &Path) -> Option<u8> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut header = [0; 16];

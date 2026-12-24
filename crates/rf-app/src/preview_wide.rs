@@ -93,7 +93,8 @@ impl Preview {
                 .into_any_element()
         } else {
             self.hide_host();
-            let thumb = self.thumb_or_hold(&dir, &e, PREVIEW_PX, cx);
+            let want = pane_picture_px(vw.max(vh) * window.scale_factor());
+            let (thumb, label) = self.pane_thumbnail(&path, &dir, &e, want, cx);
             let inside: AnyElement = match thumb {
                 Some(im) => img(im).w_full().h_full().object_fit(ObjectFit::Contain).into_any_element(),
                 None => Icon::new(icons::icon_for(cat)).size(px((vh * 0.5).clamp(32., 72.))).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
@@ -108,7 +109,10 @@ impl Preview {
                 .overflow_hidden()
                 .rounded(theme::RADIUS)
                 .bg(p.hover)
+                .relative()
                 .child(inside)
+                .when_some(label, |d, text| d.child(Self::edit_label(&p, text)))
+                .when_some(self.edit_toggle(&p, cx), |d, toggle| d.child(toggle))
                 .into_any_element()
         };
         let visual_col = v_flex()
