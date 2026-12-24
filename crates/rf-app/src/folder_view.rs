@@ -1658,6 +1658,45 @@ fn retain_visible_selection(selected: &mut HashSet<u32>, visible: &[u32]) {
     }
 }
 
+fn adjacent_photo<'a>(entries: &'a [Entry], shown: &[u32], reference: Option<&std::ffi::OsStr>, current: &std::ffi::OsStr, forward: bool) -> Option<&'a str> {
+    let photo = |i: u32| {
+        let entry = &entries[i as usize];
+        let name = &*entry.name;
+        (!entry.is_dir() && Some(std::ffi::OsStr::new(name)) != reference && !entry.is_cloud_placeholder()
+            && crate::look::viewers::image::EXTENSIONS.contains(&&*entry.ext)).then_some(name)
+    };
+    // After a filter, the displayed candidate can be absent from the list. In that case
+    // restart at the corresponding edge of the current order.
+    let at = shown.iter().position(|&i| std::ffi::OsStr::new(&*entries[i as usize].name) == current);
+    if forward {
+        shown[at.map_or(0, |i| i + 1)..].iter().copied().find_map(photo)
+    } else {
+        shown[..at.unwrap_or(shown.len())].iter().rev().copied().find_map(photo)
+    }
+}
+
+#[cfg(test)]
+mod photo_candidate_tests {
+    use super::adjacent_photo;
+    use rf_core::{Entry, EntryKind};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn photo_candidates_follow_the_visible_order_without_wrapping() {
+        let entries: Vec<_> = ["skip-hidden.jpg", "current.PNG", "note.txt", "reference.jpeg", "earlier.nef", "later.tif"]
+            .into_iter().map(|name| Entry::new(name, EntryKind::File, 0, 0, 0, 0)).collect();
+        let shown = [4, 3, 1, 2, 5];
+        let reference = Some(OsStr::new("reference.jpeg"));
+        let next = |current: &str, forward| adjacent_photo(&entries, &shown, reference, OsStr::new(current), forward);
+        assert_eq!(next("current.PNG", true), Some("later.tif"));
+        assert_eq!(next("current.PNG", false), Some("earlier.nef"));
+        assert_eq!(next("earlier.nef", false), None);
+        assert_eq!(next("later.tif", true), None);
+        assert_eq!(next("skip-hidden.jpg", true), Some("earlier.nef"));
+        assert_eq!(next("skip-hidden.jpg", false), Some("later.tif"));
+    }
+}
+
 #[cfg(test)]
 mod visible_selection_tests {
     use super::retain_visible_selection;
@@ -1880,6 +1919,8 @@ pub struct FolderView {
     /// result is used only while nothing else has started or installed a view since.
     view_task: Option<Task<()>>,
     view_job: u64,
+    #[cfg(windows)]
+    photo_revision_event: Option<crate::look::ipc::photo_event::Revision>,
     /// Entries when the grouped view was last rebuilt during a listing (see `apply`).
     grouped_at: usize,
     /// Whether any entry is a cloud file, for the entries generation it was worked out for (the
@@ -2434,6 +2475,8 @@ impl FolderView {
             raw_edit_revision: 0,
             view_task: None,
             view_job: 0,
+            #[cfg(windows)]
+            photo_revision_event: None,
             grouped_at: 0,
             cloud_cache: Default::default(),
             parents: Vec::new(),
@@ -3947,6 +3990,7 @@ impl FolderView {
         }
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
+        self.invalidate_photo_revision();
         self.generation += 1;
         self._load_task = None;
         // a soft reload (watcher) keeps sizes and running walks; a real load starts over
@@ -5040,6 +5084,7 @@ impl FolderView {
             self.rebuild_visible();
             return;
         }
+        self.invalidate_photo_revision();
         self.view_job += 1;
         let (job, entries_gen) = (self.view_job, self.entries_gen);
         let (entries, filter, sort, then, group) = (self.entries.clone(), self.current_view_filter(), self.sort, self.sort_then, self.group);
@@ -5269,6 +5314,7 @@ impl FolderView {
         let anchor_at = self.anchor.map(|a| (a, self.visible.get(a).copied()));
         self.sorted_cache = Some((view.spec.1, self.entries_gen, view.sorted));
         // (a sort still being made off the thread is older than this view now)
+        self.invalidate_photo_revision();
         self.view_job += 1;
         self.view_task = None;
         self.view_gen += 1;
@@ -8503,6 +8549,44 @@ impl FolderView {
     /// filter hides is left out).
     pub fn selection_shown_with_kind(&self) -> Vec<(PathBuf, bool)> {
         self.visible.iter().filter(|ei| self.selected.contains(ei)).filter_map(|&ei| self.path_of(ei).map(|p| (p, self.entries[ei as usize].is_dir()))).collect()
+    }
+
+    /// The visible order of a file-system folder can supply candidates for this photo.
+    pub(crate) fn photo_sequence_for(&self, path: &Path) -> bool {
+        let Location::Path(folder) = self.location() else { return false };
+        cfg!(windows) && path.parent() == Some(folder.as_path()) && self.location().cloud_address().is_none()
+            && !rf_win::ftp::is_remote(folder) && !crate::nav_touch::may_hold_archive(folder)
+    }
+
+    /// Changes when navigation or a new sort, filter, or listing invalidates candidate order.
+    pub(crate) fn photo_sequence_revision(&self) -> crate::look::ipc::PhotoSequenceRevision {
+        (self.generation, self.view_job)
+    }
+
+    fn invalidate_photo_revision(&mut self) {
+        #[cfg(windows)]
+        {
+            self.photo_revision_event = None;
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn photo_revision_event(&mut self, session: u64, request: u64) -> Option<crate::look::ipc::PhotoRevisionEvent> {
+        use crate::look::ipc::photo_event::{Revision, create};
+        if self.photo_revision_event.is_none() {
+            self.photo_revision_event = Some(Revision((session, request), create(session, Some(request))?));
+        }
+        self.photo_revision_event.as_ref().map(|event| event.0)
+    }
+
+    /// The next photo in the visible order, without moving the file list's selection.
+    pub(crate) fn photo_candidate(&self, reference: &Path, current: &Path, forward: bool) -> Option<PathBuf> {
+        let Location::Path(folder) = self.location() else { return None };
+        if !self.photo_sequence_for(current) || self.loading || self.view_task.is_some() {
+            return None;
+        }
+        let reference_name = (reference.parent() == Some(folder.as_path())).then(|| reference.file_name()).flatten();
+        Some(folder.join(adjacent_photo(&self.entries, &self.visible, reference_name, current.file_name()?, forward)?))
     }
 
     pub fn item_count(&self) -> usize {
@@ -15108,6 +15192,26 @@ mod extend_selection_tests {
         assert_eq!(remapped_place(Some((0, Some(0))), &view.visible, jpegs), None);
         assert_eq!(restored_place(Some("image.jpg"), Some(0), &entries, &view.visible, jpegs), None);
         assert_eq!(restored_place(Some("other.txt"), Some(2), &entries, &view.visible, jpegs), Some(1));
+    }
+
+    #[test]
+    fn photo_folds_keep_ambiguous_sidecars_visible_and_clear_hidden_focus() {
+        use super::{Filter, GroupBy, SortSpec, SortThen, adjacent_photo, view_from_sorted};
+        use std::ffi::OsStr;
+
+        let entries = ["pair.nef", "pair.jpg", "pair.xmp", "single.nef", "single.xmp", "tail.jpg"]
+            .map(|name| Entry::new(name, rf_core::EntryKind::File, 1, 1, 0, 0));
+        let filter = Filter { fold_xmp: true, ..Filter::default() };
+        let view = view_from_sorted(&entries, vec![0, 1, 2, 3, 4, 5].into(), &filter,
+            SortSpec::default(), SortThen::NONE, GroupBy::None, None, true);
+        assert_eq!(view.visible, [0, 2, 3, 5]);
+        assert_eq!(view.folded_files, HashSet::from([1, 4]));
+        for i in [1, 4] {
+            assert_eq!(remapped_place(Some((i as usize, Some(i))), &view.visible, &view.folded_files), None);
+            assert_eq!(restored_place(Some(&entries[i as usize].name), Some(i as usize), &entries, &view.visible, &view.folded_files), None);
+        }
+        assert_eq!(adjacent_photo(&entries, &view.visible, Some(OsStr::new("pair.nef")), OsStr::new("pair.jpg"), true),
+            Some("single.nef"));
     }
 
     #[test]

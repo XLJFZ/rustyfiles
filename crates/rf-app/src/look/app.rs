@@ -145,7 +145,15 @@ fn handle(msg: Msg, cx: &mut App) {
         Msg::Compare(a, b) => {
             // (the type filter is not asked: two files were chosen to be compared, whatever they are)
             super::system::app_source(cx);
-            LookManager::compare(a, b, cx);
+            LookManager::compare(a, b, None, cx);
+        }
+        Msg::ComparePhotos(reference, candidate, session) => {
+            super::system::app_source(cx);
+            LookManager::compare(reference, candidate, Some(session), cx);
+        }
+        Msg::PhotoCandidate(session, request, candidate) => {
+            let candidate = candidate.map(|(path, revision, event)| (super::native(path), revision, event));
+            super::viewers::compare::receive_candidate(session, request, candidate, cx);
         }
         Msg::Close => LookManager::close(cx),
         Msg::Reload => {

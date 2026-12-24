@@ -716,6 +716,31 @@ fn orient_raw_wic(mut decoded: Decoded, orientation: u8, preview_size: Option<(u
     Ok(decoded)
 }
 
+/// One frame per side. Use the pane's orientation and colour handling for ordinary photos.
+/// Large TIFFs can go straight through WIC without reading the entire file into a buffer.
+pub fn comparison_picture(path: &Path, size: u32) -> Option<Bgra> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !is_raw(&ext) {
+        if crate::pane_picture::handles(path) {
+            return crate::pane_picture::decode(path, size).ok();
+        }
+        return own_picture_thumbnail(path, size);
+    }
+
+    // Prefer the camera preview. If unavailable, try the installed codec without
+    // buffering the whole RAW or mistaking a shell icon for a photograph.
+    if ext == "cr3" {
+        if let Some(b) = crate::embedded_thumb::thumbnail(path, size) {
+            return Some(b);
+        }
+    } else if let Some(d) = decode_raw_preview(path, size) {
+        return d.frames.into_iter().next().map(|(b, _)| b);
+    }
+    let orientation = raw_container_orientation(path).unwrap_or(1);
+    let d = orient_raw_wic(wic(path, size).ok()?, orientation, None).ok()?;
+    d.frames.into_iter().next().map(|(b, _)| b)
+}
+
 /// A picture's thumbnail from our own decoders alone, its longer side at most `size`, turned upright: for when the shell gives none.
 ///
 /// Bounded on purpose (a private security report, 2026-12-15): this runs for every row of a folder nobody clicked in, so a file is

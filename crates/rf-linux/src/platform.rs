@@ -4272,6 +4272,7 @@ pub mod look {
         pub fn decode_picture(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
             anyhow::bail!("image decode not implemented on Linux yet")
         }
+        pub fn comparison_picture(_path: &Path, _max_side: u32) -> Option<Bgra> { None }
         pub fn decode_raw_detail(
             _path: &Path,
             _max_side: u32,

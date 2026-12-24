@@ -46,10 +46,18 @@ pub(crate) fn hwnd_of(window: &Window) -> isize {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct CompareOther {
+    pub(super) path: PathBuf,
+    pub(super) session: Option<u64>,
+    #[cfg(windows)]
+    pub(super) _session_event: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
+}
+
 pub struct LookWindow {
     pub(crate) path: PathBuf,
     /// The second file when two are compared (`path` is then the left one).
-    pub(crate) other: Option<PathBuf>,
+    pub(super) other: Option<CompareOther>,
     pub(crate) title: SharedString,
     pub(crate) pinned: bool,
     pub(crate) topmost: bool,
@@ -73,8 +81,9 @@ pub struct LookWindow {
     fade_gen: u64,
     last_load: Option<std::time::Instant>,
     /// Otomatik yeniden yükleme: dosyanın klasörü izlenir.
-    _watch: Option<rf_win::watch::DirWatch>,
+    _watch: Vec<rf_win::watch::DirWatch>,
     _watch_task: Option<Task<()>>,
+    _candidate_watch: Option<Subscription>,
     focus: FocusHandle,
     _hide: Option<Task<()>>,
     /// The file being opened off the UI thread (a slow place, see `load_in_background`).
@@ -218,8 +227,9 @@ pub(crate) fn prepare_viewer(path: &std::path::Path, cx: &mut App) -> (Box<dyn V
 }
 
 impl LookWindow {
-    pub(crate) fn new(
+    pub(super) fn new(
         path: PathBuf,
+        other: Option<CompareOther>,
         topmost: bool,
         viewer: Box<dyn Viewer>,
         prepared: Prepared,
@@ -301,10 +311,11 @@ impl LookWindow {
             })
             .detach();
         }
+        cx.on_release(|v: &mut Self, _| v.end_photo_session()).detach();
         let title = file_title(&path);
         let mut v = Self {
             path,
-            other: None,
+            other,
             title,
             pinned: false,
             topmost,
@@ -319,8 +330,9 @@ impl LookWindow {
             load_gen: 0,
             fade_gen: 0,
             last_load: None,
-            _watch: None,
+            _watch: Vec::new(),
             _watch_task: None,
+            _candidate_watch: None,
             focus,
             _hide: None,
             _loading: None,
@@ -339,13 +351,18 @@ impl LookWindow {
 
     /// Dosyayı yeniden okur ve gösterir. `resize`: yeni dosya, pencere içeriğe göre boyutlanır.
     fn reload_viewer(&mut self, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(other) = self.other.as_mut()
+            && let Some(path) = other.session.and_then(|session| super::viewers::compare::current_candidate(session, cx))
+        {
+            other.path = path;
+        }
         self.viewer.cleanup();
         self._loading = None;
         self._load_abort = None;
         self.busy = false;
         // two files: the comparison reads them off the UI thread itself, wherever they are
         if let Some(other) = &self.other {
-            let (viewer, prepared) = super::viewers::compare::open(&self.path, other, cx);
+            let (viewer, prepared) = super::viewers::compare::open(&self.path, &other.path, other.session, cx);
             self.viewer = viewer;
             self.apply(prepared, resize, window, cx);
             return;
@@ -456,6 +473,15 @@ impl LookWindow {
         }
         self.last_load = Some(now);
         self.watch(window, cx);
+        self._candidate_watch = self.other.as_ref().and_then(|other| other.session)
+            .and_then(|session| super::viewers::compare::session_view(session, cx))
+            .map(|view| cx.observe_in(&view, window, move |this, view, window, cx| {
+                let path = view.read(cx).right_path();
+                if let Some(other) = this.other.as_mut().filter(|other| other.path != path) {
+                    other.path = path.to_path_buf();
+                    this.watch(window, cx);
+                }
+            }));
         if draw_now {
             cx.notify();
         }
@@ -463,29 +489,38 @@ impl LookWindow {
 
     /// Ayar açıksa dosya değişince yeniden yükler (klasör izlenir, dosyanın zamanı ve boyutu karşılaştırılır).
     fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self._watch = None;
+        self._watch.clear();
         self._watch_task = None;
-        let Some(dir) = self.path.parent().map(|d| d.to_path_buf()) else { return };
+        let paths: Vec<_> = std::iter::once(self.path.clone()).chain(self.other.iter().map(|other| other.path.clone())).collect();
+        let dirs: std::collections::HashSet<_> = paths.iter().filter_map(|path| path.parent()).collect();
         let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
-        let Ok(w) = rf_win::watch::watch_dir(&dir, Duration::from_millis(300), move || {
-            let _ = tx.unbounded_send(());
-        }) else {
+        for dir in dirs {
+            let tx = tx.clone();
+            if let Ok(w) = rf_win::watch::watch_dir(dir, Duration::from_millis(300), move || {
+                let _ = tx.unbounded_send(());
+            }) {
+                self._watch.push(w);
+            }
+        }
+        drop(tx);
+        if self._watch.is_empty() {
             return;
-        };
-        self._watch = Some(w);
-        let path = self.path.clone();
-        let mut last = stamp(&path);
+        }
+        let mut last: Vec<_> = paths.iter().map(|path| stamp(path)).collect();
         self._watch_task = Some(cx.spawn_in(window, async move |this, cx| {
             use futures::StreamExt;
             while rx.next().await.is_some() {
-                let now = stamp(&path);
                 let auto = this.update(cx, |_, cx| cx.global::<LookSettings>().look_auto_reload).unwrap_or(false);
-                let reload = should_reload(auto, last.is_some(), now.is_some(), now != last);
-                last = now;
+                let mut reload = false;
+                for (path, last) in paths.iter().zip(&mut last) {
+                    let now = stamp(path);
+                    reload |= should_reload(auto, last.is_some(), now.is_some(), now != *last);
+                    *last = now;
+                }
                 if reload {
                     let _ = this.update_in(cx, |v, window, cx| {
-                        if v.path == path {
+                        if v.path == paths[0] && v.other.as_ref().map(|other| &other.path) == paths.get(1) {
                             v.reload_viewer(false, window, cx);
                         }
                     });
@@ -496,6 +531,7 @@ impl LookWindow {
 
     pub(crate) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.path = path;
+        self.end_photo_session();
         self.other = None;
         // Another picture in the same window keeps the window as it is: stepping through a folder resized (and re-centred) it on every
         // file, so the full screen the user had shrank to the size of the next picture.
@@ -503,10 +539,20 @@ impl LookWindow {
     }
 
     /// Shows two files side by side; the next `set_path` goes back to one.
-    pub(crate) fn set_pair(&mut self, left: PathBuf, right: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_pair(&mut self, left: PathBuf, other: CompareOther, window: &mut Window, cx: &mut Context<Self>) {
         self.path = left;
-        self.other = Some(right);
+        self.end_photo_session();
+        self.other = Some(other);
         self.reload_viewer(true, window, cx);
+    }
+
+    fn end_photo_session(&mut self) {
+        if let Some(session) = self.other.as_mut().and_then(|other| other.session.take()) {
+            std::thread::spawn(move || {
+                let msg = super::ipc::ToApp::PhotoEnd(session).encode();
+                let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &msg);
+            });
+        }
     }
 
     /// F5 / Yeniden yükle: aynı dosya, aynı boyut.

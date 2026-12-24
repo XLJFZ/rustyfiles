@@ -11,7 +11,9 @@ use rf_core::{Entry, format};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::icons::{self, Category};
+use crate::folder_view::FolderView;
 use crate::image_cache::ImageCache;
+use crate::look::viewers::compare::{CompareView, PhotoSource};
 use crate::theme::{self, Palette};
 
 // the same pane laid out for a wide and low box (setting preview_position = bottom)
@@ -20,6 +22,12 @@ mod wide;
 
 const TEXT_LIMIT: usize = 48 * 1024;
 const PREVIEW_PX: u32 = 384;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PreviewPair {
+    pub(crate) files: (PathBuf, PathBuf),
+    pub(crate) candidates: Option<WeakEntity<FolderView>>,
+}
 
 /// The picture size the pane asks for, for a pane `device_px` wide: the next of a few steps up (so a resize by a few pixels asks for
 /// no new picture), never under [`PREVIEW_PX`] and never over 2048.
@@ -128,10 +136,10 @@ pub struct Preview {
     /// Sniffed `.ts` classification for the current target (`true` = MPEG transport stream, `false` = text/TypeScript).
     ts_video: Option<(PathBuf, bool)>,
     /// Two files selected in the list, or one in each pane of a split tab (issue 1915): the upper (or left pane's) one first.
-    pair: Option<(PathBuf, PathBuf)>,
+    pair: Option<PreviewPair>,
     /// Their diff, shown in place of one file's preview once "Karşılaştır" is pressed. It is never made unasked: two files that
     /// have nothing to do with each other would fill the pane with red and green. It goes when the selection changes.
-    diff: Option<((PathBuf, PathBuf), Entity<crate::look::viewers::compare::CompareView>)>,
+    diff: Option<Entity<CompareView>>,
 }
 
 /// How long the previous picture may stand in for one that is still loading.
@@ -443,17 +451,19 @@ impl Preview {
     }
 
     /// The two files selected in the list, or none (issue 1915). A diff that was asked for stays only while the same two are.
-    pub fn set_pair(&mut self, pair: Option<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
+    pub(crate) fn set_pair(&mut self, pair: Option<PreviewPair>, cx: &mut Context<Self>) {
         // only with the setting on (off by default): the bar would come up for any two files
         let pair = pair.filter(|_| cx.global::<crate::settings::Settings>().preview_compare);
         if self.pair == pair {
             return;
         }
-        if self.diff.as_ref().is_some_and(|(shown, _)| Some(shown) != pair.as_ref()) {
-            self.diff = None;
-        }
+        self.diff = None;
         self.pair = pair;
         cx.notify();
+    }
+
+    pub(crate) fn photo_compare_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        self.diff.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.photo_key(key, cx)))
     }
 
     /// The thumbnail to draw for `e`, with a short hold between files of one kind.
@@ -1596,7 +1606,7 @@ impl Render for Preview {
         // two files selected: a bar over the pane offers their diff (issue 1915); Quick Look's pane is never given a pair
         let Some(pair) = self.pair.clone() else { return self.render_pane(window, cx) };
         let p = Palette::for_window(window);
-        let diff = self.diff.as_ref().map(|(_, v)| v.clone());
+        let diff = self.diff.clone();
         let body = match &diff {
             Some(v) => {
                 // a Windows preview handler's own window would stay over the diff
@@ -1622,10 +1632,14 @@ impl Render for Preview {
 
 impl Preview {
     /// "2 files selected · Compare", or the two names and "Back to the preview" while their diff is shown.
-    fn pair_bar(&self, pair: (PathBuf, PathBuf), shown: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn pair_bar(&self, pair: PreviewPair, shown: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let name = |x: &Path| x.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (label, words) =
-            if shown { (format!("{}  ↔  {}", name(&pair.0), name(&pair.1)), t!("Önizlemeye dön")) } else { (t!("2 dosya seçili").to_string(), t!("Karşılaştır")) };
+        let (label, words) = if shown {
+            let label = if pair.candidates.is_some() { t!("Karşılaştır").to_string() } else { format!("{}  ↔  {}", name(&pair.files.0), name(&pair.files.1)) };
+            (label, t!("Önizlemeye dön"))
+        } else {
+            (t!("2 dosya seçili").to_string(), t!("Karşılaştır"))
+        };
         h_flex()
             .w_full()
             .flex_shrink_0()
@@ -1652,9 +1666,9 @@ impl Preview {
                         if this.diff.take().is_none() {
                             // a song or a video of the file under the cursor stops: the pane no longer shows it
                             this.stop_player();
-                            let (left, right) = pair.clone();
-                            let view = cx.new(|cx| crate::look::viewers::compare::CompareView::new(left, right, cx));
-                            this.diff = Some((pair.clone(), view));
+                            let (left, right) = pair.files.clone();
+                            let source = pair.candidates.clone().map(PhotoSource::Folder);
+                            this.diff = Some(cx.new(|cx| CompareView::with_candidates(left, right, source, cx)));
                         }
                         cx.notify();
                     })),
