@@ -1014,7 +1014,7 @@ impl ImageCache {
     }
 
     pub fn thumbnail(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        self.thumbnail_as(dir, e, size, false, None, cx)
+        self.thumbnail_as(dir, e, size, false, None, cx).0
     }
 
     /// `thumbnail` for an asker that knows how many of the screen's pixels its box has (`box_px`): a picture Windows hands over
@@ -1022,21 +1022,16 @@ impl ImageCache {
     /// comes at 256 px, and squeezed into a tile by the graphics card it was soft and jagged (issue 253). The grid's tiles ask
     /// this way. `size` is what Windows is asked for, as in `thumbnail`.
     pub fn thumbnail_fit(&mut self, dir: &Path, e: &Entry, size: u32, box_px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        self.thumbnail_as(dir, e, size, false, Some(box_px), cx)
+        self.thumbnail_as(dir, e, size, false, Some(box_px), cx).0
     }
 
     /// The picture the user is looking at right now (the preview pane's, Quick Look's): made by the pool's urgent lane,
     /// at normal priority and not behind the list's own tiles. The list's tiles use `thumbnail`.
     pub fn pane_picture(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> (Option<Arc<RenderImage>>, Option<PictureSource>) {
-        let image = self.thumbnail_as(dir, e, size, true, None, cx);
-        // A theme or type icon can be returned instead. Only trust the source of
-        // the exact pixels served from this file's pane slot.
-        let key = file_picture_key(true, dir, &e.name, &e.modified_ms, e.size, (size, None::<u32>));
-        let source = image.as_ref().and_then(|im| self.map.get(&key)?.source_for(im));
-        (image, source)
+        self.thumbnail_as(dir, e, size, true, None, cx)
     }
 
-    fn thumbnail_as(&mut self, dir: &Path, e: &Entry, size: u32, urgent: bool, fit: Option<u32>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    fn thumbnail_as(&mut self, dir: &Path, e: &Entry, size: u32, urgent: bool, fit: Option<u32>, cx: &mut Context<Self>) -> (Option<Arc<RenderImage>>, Option<PictureSource>) {
         // (a picture made to fit a box is another picture than the one left as it came: its own place in the cache)
         let key_size = (size, fit);
         // A type outside our own list that a thumbnail provider is registered for (a sound file, a font, what an installed extension
@@ -1057,9 +1052,10 @@ impl ImageCache {
                 true,
             );
             if own.is_some() || urgent {
+                let source = self.pane_source(key, urgent, &own);
                 self.evict_over_budget();
                 self.release_evicted(cx);
-                return own;
+                return (own, source);
             }
         }
         let sure_thumb = crate::icons::has_sure_thumbnail(e)
@@ -1069,13 +1065,13 @@ impl ImageCache {
         if !sure_thumb
             && let Some(f) = crate::themes::icon_file(e.is_dir(), ext, shell_own_picture(e))
         {
-            return self.theme_icon(f, size, cx);
+            return (self.theme_icon(f, size, cx), None);
         }
         // When a freedesktop pack is active, folders and non-thumbnail files take the pack's artwork at `size`
         // unless the user gave a folder its own custom `desktop.ini` icon; real content thumbnails still win.
         match self.themed_picture_async(dir, e, true, size, cx) {
-            PackPicture::Ready(icon) => return Some(icon),
-            PackPicture::Pending => return None,
+            PackPicture::Ready(icon) => return (Some(icon), None),
+            PackPicture::Pending => return (None, None),
             PackPicture::Native => {}
         }
         // An SFTP item: no content picture (the file is on the server) and no icon of its own, only its type's, from a local stand-in
@@ -1117,9 +1113,16 @@ impl ImageCache {
             },
             per_file,
         );
+        let source = self.pane_source(key, urgent && wants_thumb, &r);
         self.evict_over_budget();
         self.release_evicted(cx);
-        r
+        (r, source)
+    }
+
+    // Use the slot that returned these pixels before eviction can remove it.
+    fn pane_source(&self, key: u64, pane: bool, image: &Option<Arc<RenderImage>>) -> Option<PictureSource> {
+        if !pane { return None; }
+        self.map.get(&key)?.source_for(image.as_ref()?)
     }
 
     /// Settings › "Windows' icons while pictures load". Windows' own icon for what `e` is, at `size`: a plain folder's, or a file
