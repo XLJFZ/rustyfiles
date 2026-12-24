@@ -33,6 +33,10 @@ pub enum Msg {
     Follow(PathBuf),
     /// Two files side by side (Space on two selected files): left, right.
     Compare(PathBuf, PathBuf),
+    /// Start a photo comparison whose candidate order is owned by the file list.
+    ComparePhotos(PathBuf, PathBuf, u64),
+    /// Answer to a candidate request (comparison session, request, nearest path).
+    PhotoCandidate(u64, u64, Option<PathBuf>),
     Close,
     /// Ayar dosyası değişti.
     Reload,
@@ -49,7 +53,7 @@ impl Msg {
     /// Messages that may open or raise a preview window in the DirectLook process and need Windows
     /// foreground permission when "Focus the window when it opens" is on (issue 4445).
     pub fn grants_foreground(&self) -> bool {
-        matches!(self, Msg::Show(..) | Msg::Toggle(..) | Msg::Compare(..))
+        matches!(self, Msg::Show(..) | Msg::Toggle(..) | Msg::Compare(..) | Msg::ComparePhotos(..))
     }
 
     pub fn encode(&self) -> String {
@@ -60,6 +64,10 @@ impl Msg {
             Msg::Follow(p) => format!("{PREFIX}follow|{}", p.display()),
             // (U+001F, which no Windows path holds, parts the two)
             Msg::Compare(a, b) => format!("{PREFIX}compare|{}{PAIR}{}", a.display(), b.display()),
+            Msg::ComparePhotos(a, b, session) => format!("{PREFIX}compare-photos|{}", serde_json::json!([a.to_string_lossy(), b.to_string_lossy(), session])),
+            Msg::PhotoCandidate(session, request, path) => {
+                format!("{PREFIX}photo-candidate|{}", serde_json::json!([session, request, path.as_ref().map(|p| p.to_string_lossy())]))
+            }
             Msg::Close => format!("{PREFIX}close"),
             Msg::Reload => format!("{PREFIX}reload"),
             Msg::Quit => format!("{PREFIX}quit"),
@@ -94,6 +102,14 @@ impl Msg {
                 let (a, b) = arg.split_once(PAIR)?;
                 Msg::Compare(PathBuf::from(a), PathBuf::from(b))
             }
+            "compare-photos" => {
+                let (a, b, session) = serde_json::from_str(arg).ok()?;
+                Msg::ComparePhotos(a, b, session)
+            }
+            "photo-candidate" => {
+                let (session, request, path) = serde_json::from_str(arg).ok()?;
+                Msg::PhotoCandidate(session, request, path)
+            }
             "close" => Msg::Close,
             "reload" => Msg::Reload,
             "quit" => Msg::Quit,
@@ -105,7 +121,7 @@ impl Msg {
 }
 
 /// DirectLook'tan rustyfiles'a giden ileti.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToApp {
     /// Önizleme penceresi kapandı (rustyfiles "açık" bilgisini bırakır).
     LookClosed,
@@ -113,6 +129,10 @@ pub enum ToApp {
     OpenSettings,
     /// An arrow key in DirectLook: the list's selection moves to the next (true) or the previous item, and DirectLook shows that.
     Step(bool),
+    /// Find a photo beside the candidate without changing the file list's selection.
+    PhotoStep(u64, u64, PathBuf, bool),
+    /// The comparison that was using the list is gone.
+    PhotoEnd(u64),
 }
 
 impl ToApp {
@@ -122,15 +142,26 @@ impl ToApp {
             ToApp::OpenSettings => format!("{TO_APP_PREFIX}settings"),
             ToApp::Step(true) => format!("{TO_APP_PREFIX}next"),
             ToApp::Step(false) => format!("{TO_APP_PREFIX}prev"),
+            ToApp::PhotoStep(session, request, path, forward) => {
+                format!("{TO_APP_PREFIX}photo-step|{}", serde_json::json!([session, request, path.to_string_lossy(), forward]))
+            }
+            ToApp::PhotoEnd(session) => format!("{TO_APP_PREFIX}photo-end|{session}"),
         }
     }
 
     pub fn decode(s: &str) -> Option<ToApp> {
-        match s.strip_prefix(TO_APP_PREFIX)? {
-            "closed" => Some(ToApp::LookClosed),
-            "settings" => Some(ToApp::OpenSettings),
-            "next" => Some(ToApp::Step(true)),
-            "prev" => Some(ToApp::Step(false)),
+        let rest = s.strip_prefix(TO_APP_PREFIX)?;
+        let (verb, arg) = rest.split_once('|').unwrap_or((rest, ""));
+        match verb {
+            "closed" if arg.is_empty() => Some(ToApp::LookClosed),
+            "settings" if arg.is_empty() => Some(ToApp::OpenSettings),
+            "next" if arg.is_empty() => Some(ToApp::Step(true)),
+            "prev" if arg.is_empty() => Some(ToApp::Step(false)),
+            "photo-step" => {
+                let (session, request, path, forward) = serde_json::from_str(arg).ok()?;
+                Some(ToApp::PhotoStep(session, request, path, forward))
+            }
+            "photo-end" => Some(ToApp::PhotoEnd(arg.parse().ok()?)),
             _ => None,
         }
     }
@@ -228,6 +259,22 @@ mod tests {
         // a pair without its second path is no message
         assert_eq!(Msg::decode("\u{1}dl:compare|C:\\a.txt"), None);
         assert_eq!(Msg::decode(""), Some(Msg::Wake));
+    }
+
+    #[test]
+    fn photo_steps_round_trip_with_their_session_and_request() {
+        let path = PathBuf::from("img/看线井|edit\n1.png");
+        let replies = [Msg::ComparePhotos(path.clone(), "img/ref.nef".into(), 8), Msg::PhotoCandidate(8, 13, Some(path.clone())), Msg::PhotoCandidate(8, 14, None)];
+        for reply in replies {
+            let encoded = reply.encode();
+            assert!(!encoded.contains('\n'));
+            assert_eq!(Msg::decode(&encoded), Some(reply));
+        }
+        for request in [ToApp::PhotoStep(8, 13, path, true), ToApp::PhotoEnd(8)] {
+            let encoded = request.encode();
+            assert!(!encoded.contains('\n'));
+            assert_eq!(ToApp::decode(&encoded), Some(request));
+        }
     }
 
     #[test]

@@ -46,10 +46,16 @@ pub(crate) fn hwnd_of(window: &Window) -> isize {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct CompareOther {
+    pub(super) path: PathBuf,
+    pub(super) session: Option<u64>,
+}
+
 pub struct LookWindow {
     pub(crate) path: PathBuf,
     /// The second file when two are compared (`path` is then the left one).
-    pub(crate) other: Option<PathBuf>,
+    pub(super) other: Option<CompareOther>,
     pub(crate) title: SharedString,
     pub(crate) pinned: bool,
     pub(crate) topmost: bool,
@@ -301,6 +307,7 @@ impl LookWindow {
             })
             .detach();
         }
+        cx.on_release(|v: &mut Self, _| v.end_photo_session()).detach();
         let title = file_title(&path);
         let mut v = Self {
             path,
@@ -339,13 +346,18 @@ impl LookWindow {
 
     /// Dosyayı yeniden okur ve gösterir. `resize`: yeni dosya, pencere içeriğe göre boyutlanır.
     fn reload_viewer(&mut self, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(other) = self.other.as_mut()
+            && let Some(path) = other.session.and_then(|session| super::viewers::compare::current_candidate(session, cx))
+        {
+            other.path = path;
+        }
         self.viewer.cleanup();
         self._loading = None;
         self._load_abort = None;
         self.busy = false;
         // two files: the comparison reads them off the UI thread itself, wherever they are
         if let Some(other) = &self.other {
-            let (viewer, prepared) = super::viewers::compare::open(&self.path, other, cx);
+            let (viewer, prepared) = super::viewers::compare::open(&self.path, &other.path, other.session, cx);
             self.viewer = viewer;
             self.apply(prepared, resize, window, cx);
             return;
@@ -496,6 +508,7 @@ impl LookWindow {
 
     pub(crate) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.path = path;
+        self.end_photo_session();
         self.other = None;
         // Another picture in the same window keeps the window as it is: stepping through a folder resized (and re-centred) it on every
         // file, so the full screen the user had shrank to the size of the next picture.
@@ -503,10 +516,20 @@ impl LookWindow {
     }
 
     /// Shows two files side by side; the next `set_path` goes back to one.
-    pub(crate) fn set_pair(&mut self, left: PathBuf, right: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_pair(&mut self, left: PathBuf, other: CompareOther, window: &mut Window, cx: &mut Context<Self>) {
         self.path = left;
-        self.other = Some(right);
+        self.end_photo_session();
+        self.other = Some(other);
         self.reload_viewer(true, window, cx);
+    }
+
+    fn end_photo_session(&mut self) {
+        if let Some(session) = self.other.as_mut().and_then(|other| other.session.take()) {
+            std::thread::spawn(move || {
+                let msg = super::ipc::ToApp::PhotoEnd(session).encode();
+                let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &msg);
+            });
+        }
     }
 
     /// F5 / Yeniden yükle: aynı dosya, aynı boyut.

@@ -140,13 +140,13 @@ impl LookManager {
     }
 
     /// `other`: a second file, compared with `path` (see [`LookManager::compare`]).
-    fn open(path: PathBuf, opts: ShowOpts, other: Option<PathBuf>, cx: &mut App) {
+    fn open(path: PathBuf, opts: ShowOpts, other: Option<window::CompareOther>, cx: &mut App) {
         let s = cx.global::<LookSettings>().clone();
         let work = rect(rf_win::look::win::work_area_at_cursor());
         // a file in a slow place (a network drive) opens off the UI thread, in the window (two compared files always do)
         let slow = other.is_none() && rf_win::drives::slow_to_read(&path);
         let (viewer, prepared): (Box<dyn viewer::Viewer>, _) = match &other {
-            Some(o) => viewers::compare::open(&path, o, cx),
+            Some(o) => viewers::compare::open(&path, &o.path, o.session, cx),
             None if slow => (Box::new(window::Opening), window::Opening::prepared(&path)),
             None => window::prepare_viewer(&path, cx),
         };
@@ -216,12 +216,13 @@ impl LookManager {
 
     /// Two files side by side (Space on two selected files in rustyfiles): in the open window,
     /// else in a new one.
-    pub fn compare(left: PathBuf, right: PathBuf, cx: &mut App) {
+    pub fn compare(left: PathBuf, right: PathBuf, session: Option<u64>, cx: &mut App) {
         trace::start();
         let (left, right) = (native(left), native(right));
+        let other = window::CompareOther { path: right, session };
         let focus_on_open = cx.global::<LookSettings>().look_focus_on_open;
         if Self::with_active(cx, |v, w, cx| {
-            v.set_pair(left.clone(), right.clone(), w, cx);
+            v.set_pair(left.clone(), other.clone(), w, cx);
             if focus_on_open {
                 w.activate_window();
             }
@@ -233,7 +234,7 @@ impl LookManager {
         {
             return;
         }
-        Self::open(left, ShowOpts::default(), Some(right), cx);
+        Self::open(left, ShowOpts::default(), Some(other), cx);
     }
 
     pub fn close(cx: &mut App) {

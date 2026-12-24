@@ -1898,6 +1898,27 @@ pub static START_SELECT: std::sync::Mutex<Option<String>> = std::sync::Mutex::ne
 /// DirectLook'a en son gönderilen dosya (seçim değişince yalnız yenisi gider).
 static LOOK_FOLLOWED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
+#[derive(Default)]
+struct LookPhotoOrigins(std::collections::HashMap<u64, (WeakEntity<FolderView>, PathBuf)>);
+impl Global for LookPhotoOrigins {}
+
+fn compare_in_direct_look(left: PathBuf, right: PathBuf, pane: &Entity<FolderView>, cx: &mut App) {
+    use crate::look::ipc::{self, Msg};
+    use crate::look::viewers::compare::is_photo;
+    let msg = if is_photo(&left) && is_photo(&right) && pane.read(cx).photo_sequence_for(&right) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+        let session = (u64::from(std::process::id()) << 32) | u64::from(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        let origins = &mut cx.default_global::<LookPhotoOrigins>().0;
+        origins.retain(|_, (folder, _)| folder.upgrade().is_some());
+        origins.insert(session, (pane.downgrade(), left.clone()));
+        Msg::ComparePhotos(left, right, session)
+    } else {
+        Msg::Compare(left, right)
+    };
+    ipc::send(msg, true);
+}
+
 /// The two files Space compares: exactly two selected, both files. A folder is not compared, nor
 /// an item inside an archive (`inside_archive`: it has no path of its own to open).
 fn look_pair(selection: &[(PathBuf, bool)], inside_archive: impl Fn(&Path) -> bool) -> Option<(PathBuf, PathBuf)> {
@@ -2088,6 +2109,18 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         }
         Some(crate::look::ipc::ToApp::Step(forward)) => {
             step_quick_look(forward, cx);
+            return true;
+        }
+        Some(crate::look::ipc::ToApp::PhotoStep(session, request, current, forward)) => {
+            use crate::look::ipc::{self, Msg};
+            let candidate = cx.try_global::<LookPhotoOrigins>().and_then(|origins| origins.0.get(&session)).and_then(|(folder, left)| {
+                folder.upgrade()?.read(cx).photo_candidate(left, &current, forward)
+            });
+            ipc::send(Msg::PhotoCandidate(session, request, candidate), false);
+            return true;
+        }
+        Some(crate::look::ipc::ToApp::PhotoEnd(session)) => {
+            cx.default_global::<LookPhotoOrigins>().0.remove(&session);
             return true;
         }
         Some(crate::look::ipc::ToApp::OpenSettings) => {
@@ -3275,14 +3308,19 @@ impl Workspace {
 
     /// The two files the preview pane offers to compare (issue 1915): two selected in the active pane, or, in a split tab, one
     /// selected in each pane, the left (or top) pane's first, as the panes are laid out.
-    pub(crate) fn preview_pair(&self, cx: &App) -> Option<(PathBuf, PathBuf)> {
-        let here = self.active_tab().read(cx);
-        if here.selected.len() != 1 {
-            return two_selected_files(here);
-        }
-        let tab = &self.tabs[self.active];
-        let (left, right) = (one_selected_file(tab.left.read(cx))?, one_selected_file(tab.right.as_ref()?.read(cx))?);
-        look_pair(&[(left, false), (right, false)], |p| crate::archive_view::split_inside(p).is_some())
+    pub(crate) fn preview_pair(&self, cx: &App) -> Option<crate::preview::PreviewPair> {
+        let here = self.active_tab();
+        let (files, right_pane) = if here.read(cx).selected.len() != 1 {
+            (two_selected_files(here.read(cx))?, here)
+        } else {
+            let tab = &self.tabs[self.active];
+            let pane = tab.right.as_ref()?;
+            let (left, right) = (one_selected_file(tab.left.read(cx))?, one_selected_file(pane.read(cx))?);
+            (look_pair(&[(left, false), (right, false)], |p| crate::archive_view::split_inside(p).is_some())?, pane)
+        };
+        let is_photo = crate::look::viewers::compare::is_photo;
+        let candidates = (is_photo(&files.0) && is_photo(&files.1) && right_pane.read(cx).photo_sequence_for(&files.1)).then(|| right_pane.downgrade());
+        Some(crate::preview::PreviewPair { files, candidates })
     }
 
     /// Tab (`forward`) and Shift+Tab: the keyboard goes round the window's panes, the address bar, the folder tree (when it is on
@@ -4455,6 +4493,9 @@ impl Workspace {
             return;
         }
         cx.stop_propagation();
+        if self.preview.update(cx, |preview, cx| preview.photo_compare_key(&k.key, cx)) {
+            return;
+        }
         let list = self.active_tab().clone();
         window.focus(&list.read(cx).focus.clone(), cx);
         if moves {
@@ -4505,13 +4546,14 @@ impl Workspace {
         let open = crate::folder_view::QUICK_LOOK_OPEN.load(Ordering::Relaxed);
         // two files selected: DirectLook shows them side by side
         if !open {
-            let tab = self.active_tab().read(cx);
+            let pane = self.active_tab().clone();
+            let tab = pane.read(cx);
             // (the upper one on the left; a selection of thousands is not walked for this)
             let two = if tab.selected.len() == 2 { tab.selection_shown_with_kind() } else { Vec::new() };
             if let Some((left, right)) = look_pair(&two, |p| crate::archive_view::split_inside(p).is_some()) {
-                // the item under the cursor is one of the two: moving off it shows that next item alone, as before
+                // Explicit selection changes still end the comparison. Candidate arrows keep the selection in place.
                 *LOOK_FOLLOWED.lock().unwrap() = tab.preview_target().map(|(p, _)| p);
-                crate::look::ipc::send(crate::look::ipc::Msg::Compare(left, right), true);
+                compare_in_direct_look(left, right, &pane, cx);
                 crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
                 cx.notify();
                 return;

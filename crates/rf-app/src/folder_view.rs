@@ -1618,6 +1618,38 @@ fn retain_visible_selection(selected: &mut HashSet<u32>, visible: &[u32]) {
     }
 }
 
+fn adjacent_photo<'a>(entries: &'a [Entry], shown: &[u32], reference: Option<&std::ffi::OsStr>, current: &std::ffi::OsStr, forward: bool) -> Option<&'a str> {
+    let at = shown.iter().position(|&i| std::ffi::OsStr::new(&*entries[i as usize].name) == current)?;
+    let photo = |i: u32| {
+        let entry = &entries[i as usize];
+        let name = &*entry.name;
+        (!entry.is_dir() && Some(std::ffi::OsStr::new(name)) != reference && !entry.is_cloud_placeholder()
+            && crate::look::viewers::image::EXTENSIONS.contains(&&*entry.ext)).then_some(name)
+    };
+    if forward { shown[at + 1..].iter().copied().find_map(photo) } else { shown[..at].iter().rev().copied().find_map(photo) }
+}
+
+#[cfg(test)]
+mod photo_candidate_tests {
+    use super::adjacent_photo;
+    use rf_core::{Entry, EntryKind};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn photo_candidates_follow_the_visible_order_without_wrapping() {
+        let entries: Vec<_> = ["skip-hidden.jpg", "current.PNG", "note.txt", "reference.jpeg", "earlier.nef", "later.tif"]
+            .into_iter().map(|name| Entry::new(name, EntryKind::File, 0, 0, 0, 0)).collect();
+        let shown = [4, 3, 1, 2, 5];
+        let reference = Some(OsStr::new("reference.jpeg"));
+        let next = |current: &str, forward| adjacent_photo(&entries, &shown, reference, OsStr::new(current), forward);
+        assert_eq!(next("current.PNG", true), Some("later.tif"));
+        assert_eq!(next("current.PNG", false), Some("earlier.nef"));
+        assert_eq!(next("earlier.nef", false), None);
+        assert_eq!(next("later.tif", true), None);
+        assert_eq!(next("skip-hidden.jpg", true), None);
+    }
+}
+
 #[cfg(test)]
 mod visible_selection_tests {
     use super::retain_visible_selection;
@@ -8360,6 +8392,23 @@ impl FolderView {
     /// filter hides is left out).
     pub fn selection_shown_with_kind(&self) -> Vec<(PathBuf, bool)> {
         self.visible.iter().filter(|ei| self.selected.contains(ei)).filter_map(|&ei| self.path_of(ei).map(|p| (p, self.entries[ei as usize].is_dir()))).collect()
+    }
+
+    /// The visible order of a file-system folder can supply candidates for this photo.
+    pub(crate) fn photo_sequence_for(&self, path: &Path) -> bool {
+        let Location::Path(folder) = self.location() else { return false };
+        cfg!(windows) && path.parent() == Some(folder.as_path()) && self.location().cloud_address().is_none()
+            && !rf_win::ftp::is_remote(folder) && !crate::nav_touch::may_hold_archive(folder)
+    }
+
+    /// The next photo in the visible order, without moving the file list's selection.
+    pub(crate) fn photo_candidate(&self, reference: &Path, current: &Path, forward: bool) -> Option<PathBuf> {
+        let Location::Path(folder) = self.location() else { return None };
+        if !self.photo_sequence_for(current) || self.loading {
+            return None;
+        }
+        let reference_name = (reference.parent() == Some(folder.as_path())).then(|| reference.file_name()).flatten();
+        Some(folder.join(adjacent_photo(&self.entries, &self.visible, reference_name, current.file_name()?, forward)?))
     }
 
     pub fn item_count(&self) -> usize {

@@ -3,13 +3,14 @@
 //! compared off the UI thread.
 
 use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
@@ -33,16 +34,70 @@ const BYTE_ROWS: u64 = 64;
 /// Rows above the difference in that window.
 const ROWS_BEFORE: u64 = 4;
 const ROW: usize = 16;
+const PHOTO_SIDE: u32 = 2048;
+const MAX_QUEUED_PHOTO_STEPS: usize = 16;
+
+/// Where to ask for the candidate after the one being compared.
+#[derive(Clone)]
+pub(crate) enum PhotoSource {
+    Folder(WeakEntity<crate::folder_view::FolderView>),
+    DirectLook(u64),
+}
+
+struct PhotoCandidates {
+    source: PhotoSource,
+    /// Follows key presses even if the previous decode is still running or failed.
+    cursor: PathBuf,
+    lookup: Option<(u64, Task<()>)>,
+    queued_steps: VecDeque<bool>,
+    decoding: Option<Arc<AtomicBool>>,
+    _task: Option<Task<()>>,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct DirectLookPhotos(HashMap<u64, WeakEntity<CompareView>>);
+impl Global for DirectLookPhotos {}
+
+fn session_view(session: u64, cx: &App) -> Option<Entity<CompareView>> {
+    cx.try_global::<DirectLookPhotos>()?.0.get(&session)?.upgrade()
+}
+
+pub(crate) fn current_candidate(session: u64, cx: &App) -> Option<PathBuf> {
+    Some(session_view(session, cx)?.read(cx).right.clone())
+}
+
+pub(crate) fn receive_candidate(session: u64, request: u64, path: Option<PathBuf>, cx: &mut App) {
+    if let Some(view) = session_view(session, cx) {
+        view.update(cx, |v, cx| v.finish_lookup(request, path, cx));
+    }
+}
+
+impl PhotoCandidates {
+    fn cancel_decode(&mut self) {
+        if let Some(cancel) = self.decoding.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self._task = None;
+    }
+}
+
+impl Drop for PhotoCandidates {
+    fn drop(&mut self) {
+        self.cancel_decode();
+    }
+}
 
 pub struct CompareViewer {
     left: PathBuf,
     right: PathBuf,
+    session: Option<u64>,
     view: Option<Entity<CompareView>>,
 }
 
 /// The viewer for two files and what the window needs to show it.
-pub(crate) fn open(left: &Path, right: &Path, cx: &mut App) -> (Box<dyn Viewer>, Prepared) {
-    let mut v = CompareViewer { left: left.to_path_buf(), right: right.to_path_buf(), view: None };
+pub(crate) fn open(left: &Path, right: &Path, session: Option<u64>, cx: &mut App) -> (Box<dyn Viewer>, Prepared) {
+    let mut v = CompareViewer { left: left.to_path_buf(), right: right.to_path_buf(), session, view: None };
     let prepared = v.prepare_pair(cx);
     (Box::new(v), prepared)
 }
@@ -51,8 +106,15 @@ impl CompareViewer {
     fn prepare_pair(&mut self, cx: &mut App) -> Prepared {
         self.cleanup();
         let (left, right) = (self.left.clone(), self.right.clone());
-        let title = format!("{}  ↔  {}", super::file_name(&left), super::file_name(&right));
-        self.view = Some(cx.new(|cx| CompareView::new(left, right, cx)));
+        let title = if self.session.is_some() { t!("Fotoğraf karşılaştırması").to_string() } else { format!("{}  ↔  {}", super::file_name(&left), super::file_name(&right)) };
+        let source = self.session.map(PhotoSource::DirectLook);
+        let view = cx.new(|cx| CompareView::with_candidates(left, right, source, cx));
+        if let Some(session) = self.session {
+            let photos = &mut cx.default_global::<DirectLookPhotos>().0;
+            photos.retain(|_, view| view.upgrade().is_some());
+            photos.insert(session, view.downgrade());
+        }
+        self.view = Some(view);
         let mut p = Prepared::new((1200.0, 760.0), title);
         p.fit_ratio = 0.9;
         // two files: a drag does not take one of them out of the window
@@ -171,6 +233,7 @@ pub struct CompareView {
     photo_zoom: PhotoZoom,
     photo_areas: [Rc<Cell<Option<Bounds<Pixels>>>>; 2],
     photo_drag: Option<(usize, Point<Pixels>)>,
+    candidates: Option<PhotoCandidates>,
     // text
     scroll: UniformListScrollHandle,
     byte_scroll: UniformListScrollHandle,
@@ -183,7 +246,7 @@ pub struct CompareView {
 
 impl CompareView {
     /// (also made by rustyfiles' preview pane for two selected files, issue 1915)
-    pub(crate) fn new(left: PathBuf, right: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn with_candidates(left: PathBuf, right: PathBuf, source: Option<PhotoSource>, cx: &mut Context<Self>) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
         cx.on_release(|v: &mut Self, cx| {
             v.cancelled.store(true, Ordering::Relaxed);
@@ -196,6 +259,15 @@ impl CompareView {
             let loaded = work.await;
             let _ = this.update(cx, |v, cx| v.loaded(loaded, cx));
         });
+        let candidates = source.map(|source| PhotoCandidates {
+            source,
+            cursor: right.clone(),
+            lookup: None,
+            queued_steps: VecDeque::new(),
+            decoding: None,
+            _task: None,
+            failed: false,
+        });
         Self {
             left,
             right,
@@ -205,6 +277,7 @@ impl CompareView {
             photo_zoom: PhotoZoom::default(),
             photo_areas: Default::default(),
             photo_drag: None,
+            candidates,
             scroll: UniformListScrollHandle::new(),
             byte_scroll: UniformListScrollHandle::new(),
             hunk: None,
@@ -244,12 +317,121 @@ impl CompareView {
         if !matches!(self.state, State::Photos(_)) {
             return;
         }
+        self.candidates = None;
         self.release_photos(cx);
         let (l, r, c) = (self.left.clone(), self.right.clone(), self.cancelled.clone());
         let work = cx.background_spawn(async move { load_bytes(&l, &r, &c) });
         self._task = Some(cx.spawn(async move |this, cx| {
             let loaded = work.await;
             let _ = this.update(cx, |v, cx| v.loaded(loaded, cx));
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn photo_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if self.candidates.is_none() || !matches!(self.state, State::Photos(_)) {
+            return false;
+        }
+        match key {
+            "left" => self.step_photo(false, cx),
+            "right" => self.step_photo(true, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn step_photo(&mut self, forward: bool, cx: &mut Context<Self>) {
+        use crate::look::ipc::ToApp;
+        let Some(candidates) = &mut self.candidates else { return };
+        match &candidates.source {
+            PhotoSource::Folder(folder) => {
+                if let Some(path) = folder.upgrade().and_then(|v| v.read(cx).photo_candidate(&self.left, &candidates.cursor, forward)) {
+                    self.decode_candidate(path, cx);
+                }
+            }
+            PhotoSource::DirectLook(session) if candidates.lookup.is_none() => {
+                // The original list decides the next path. A late response to a closed window
+                // or another comparison must never update whichever preview is active now.
+                static REQUEST: AtomicU64 = AtomicU64::new(0);
+                let request = REQUEST.fetch_add(1, Ordering::Relaxed);
+                let message = ToApp::PhotoStep(*session, request, candidates.cursor.clone(), forward);
+                let sending = cx.background_spawn(async move {
+                    rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &message.encode())
+                });
+                let task = cx.spawn(async move |this, cx| {
+                    if sending.await {
+                        cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                    }
+                    let _ = this.update(cx, |v, cx| v.lookup_timed_out(request, cx));
+                });
+                candidates.lookup = Some((request, task));
+                cx.notify();
+            }
+            PhotoSource::DirectLook(_) => {
+                if candidates.queued_steps.len() < MAX_QUEUED_PHOTO_STEPS {
+                    candidates.queued_steps.push_back(forward);
+                }
+            }
+        }
+    }
+
+    fn lookup_timed_out(&mut self, request: u64, cx: &mut Context<Self>) {
+        let Some(candidates) = &mut self.candidates else { return };
+        if candidates.lookup.as_ref().map(|(id, _)| *id) == Some(request) {
+            candidates.lookup = None;
+            candidates.queued_steps.clear();
+            cx.notify();
+        }
+    }
+
+    fn finish_lookup(&mut self, request: u64, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(candidates) = &mut self.candidates else { return };
+        if candidates.lookup.as_ref().map(|(id, _)| *id) != Some(request) {
+            return;
+        }
+        candidates.lookup = None;
+        let queued = candidates.queued_steps.pop_front();
+        if let Some(path) = path {
+            self.decode_candidate(path, cx);
+        } else {
+            cx.notify();
+        }
+        if let Some(forward) = queued {
+            self.step_photo(forward, cx);
+        }
+    }
+
+    fn decode_candidate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(candidates) = &mut self.candidates else { return };
+        candidates.cancel_decode();
+        candidates.cursor = path.clone();
+        candidates.failed = false;
+        if path == self.right {
+            cx.notify();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (decode_path, worker_cancel) = (path.clone(), cancel.clone());
+        let work = cx.background_spawn(async move {
+            if worker_cancel.load(Ordering::Relaxed) { None } else { load_photo(&decode_path) }
+        });
+        candidates.decoding = Some(cancel.clone());
+        candidates._task = Some(cx.spawn(async move |this, cx| {
+            let image = work.await;
+            let _ = this.update(cx, |v, cx| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (Some(candidates), State::Photos(pair)) = (&mut v.candidates, &mut v.state) else { return };
+                candidates.decoding = None;
+                candidates.failed = image.is_none();
+                if let Some(image) = image {
+                    cx.drop_image(std::mem::replace(&mut pair[1], image), None);
+                    v.right = path;
+                    v.photo_drag = None;
+                }
+                cx.notify();
+            });
         }));
         cx.notify();
     }
@@ -339,6 +521,9 @@ impl CompareView {
     /// An arrow key. Every arrow is taken: in rustyfiles it would move the list's selection, and
     /// the window would leave the comparison for that one file.
     fn key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if self.photo_key(key, cx) {
+            return true;
+        }
         if !matches!(key, "up" | "down" | "left" | "right") {
             return false;
         }
@@ -433,11 +618,19 @@ fn kind_of(probe: &Probe) -> Kind {
 // A mixed pair still gets the normal comparison. Decode in order so only one
 // full-size input is in memory at a time and a change of selection can stop the second.
 fn photo_pair<T>(paths: [&Path; 2], cancelled: &AtomicBool, decode: impl Fn(&Path) -> Option<T>) -> Option<[T; 2]> {
-    if !paths.iter().all(|p| super::image::EXTENSIONS.contains(&Probe::ext_of(p).as_str())) {
+    if !paths.into_iter().all(is_photo) {
         return None;
     }
     let read = |p: &Path| if cancelled.load(Ordering::Relaxed) { None } else { decode(p) };
     Some([read(paths[0])?, read(paths[1])?])
+}
+
+pub(crate) fn is_photo(path: &Path) -> bool {
+    super::image::EXTENSIONS.contains(&Probe::ext_of(path).as_str())
+}
+
+fn load_photo(path: &Path) -> Option<Arc<RenderImage>> {
+    super::image::render_image_owned(rf_win::look::decode::comparison_picture(path, PHOTO_SIDE)?)
 }
 
 /// Reads and compares the two files (the background executor). `None` when given up.
@@ -451,10 +644,7 @@ fn load(left: &Path, right: &Path, cancelled: &AtomicBool) -> Option<Loaded> {
             return Some(Loaded::Failed(format!("{}: {}", super::file_name(&p.path), t!("dosya yok"))));
         }
     }
-    let photos = photo_pair([left, right], cancelled, |path| {
-        let frame = rf_win::look::decode::comparison_picture(path, 2048)?;
-        super::image::render_image_owned(frame)
-    });
+    let photos = photo_pair([left, right], cancelled, load_photo);
     if cancelled.load(Ordering::Relaxed) {
         return None;
     }
@@ -888,6 +1078,21 @@ impl Render for CompareView {
                     )
                     .child(
                         bar(&p).justify_end()
+                            .when_some(self.candidates.as_ref(), |bar, candidates| {
+                                bar.child(
+                                    h_flex().mr_auto().min_w_0()
+                                        .child(tool_button("cmp-photo-prev", L::ChevronLeft, t!("Önceki aday fotoğraf (←)").into(), true, &p)
+                                            .on_click(cx.listener(|v, _, _, cx| v.step_photo(false, cx))))
+                                        .child(tool_button("cmp-photo-next", L::ChevronRight, t!("Sonraki aday fotoğraf (→)").into(), true, &p)
+                                            .on_click(cx.listener(|v, _, _, cx| v.step_photo(true, cx))))
+                                        .when(candidates.decoding.is_some() || candidates.lookup.is_some(), |d| {
+                                            d.child(Icon::new(L::LoaderCircle).size(icon::XS).text_color(p.text_secondary))
+                                        })
+                                        .when(candidates.failed, |d| {
+                                            d.child(div().min_w_0().truncate().text_color(p.danger).child(t!("Aday fotoğraf açılamadı")))
+                                        }),
+                                )
+                            })
                             .when(self.photo_zoom.at_native_size(), |bar| {
                                 bar.child(div().mr_auto().min_w_0().truncate().child(t!("%100 (önizleme pikselleri)")))
                             })
