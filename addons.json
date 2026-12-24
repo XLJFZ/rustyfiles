@@ -3,20 +3,20 @@
     {
       "id": "hyperdownload",
       "name": "HyperDownload",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/hyperdownload",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.1/hyperdownload-0.2.1-x64.zip",
-          "sha256": "0779ffed9e0d0930eabe5405fd5c88f9eb9806bed1a697372a1c05aac85bb412",
-          "size": 7046214
+          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.2/hyperdownload-0.2.2-x64.zip",
+          "sha256": "2e018338b24ff821b284397850be0e417df96f97a4cd4cb868c52b3dae27c05d",
+          "size": 7052513
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.1/hyperdownload-0.2.1-arm64.zip",
-          "sha256": "e05199f63ede378f740eeda253b02c2c891d0b35c4d68aa6f8176abefe48264c",
-          "size": 6808769
+          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.2/hyperdownload-0.2.2-arm64.zip",
+          "sha256": "0d2c8c995d7141961f40097cf8f802d29c941df244968a5dae85145d12ef50c3",
+          "size": 6814127
         },
         "macos-arm64": {
           "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.0/hyperdownload-0.2.0-macos-arm64.zip",
@@ -30,9 +30,9 @@
         }
       },
       "extension": {
-        "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.1/hyperdownload-0.2.1-extension.zip",
-        "sha256": "596732d4aee175ddafb7b14421a74686f8e9f7d2b04a4cb6bfebd6679304f187",
-        "size": 24124
+        "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.2/hyperdownload-0.2.2-extension.zip",
+        "sha256": "3f50d50b0a73f7bf5b5330cb20f458091b0cc700409520230de10dafe66cc4ee",
+        "size": 24612
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hyperdownload/main/assets/hyperdownload-256.png"
     },
@@ -85,21 +85,21 @@
     {
       "id": "hypersnip",
       "name": "hypersnip",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "license": "MIT",
       "by": "rustyfiles",
       "experimental": true,
       "source": "https://github.com/gelenmedya/hypersnip",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.0/hypersnip-0.2.0-x64.zip",
-          "sha256": "35664e0aeb1aa0f7561a25b2a27742b523a5d4a1e3bc9a14166f51b5b7a67054",
-          "size": 13231406
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.1/hypersnip-0.2.1-x64.zip",
+          "sha256": "747f34f0c0fca7f965fb337810d40d9a70b2743bd6229f0f07c8acd129a23829",
+          "size": 13815679
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.0/hypersnip-0.2.0-arm64.zip",
-          "sha256": "7e06a0e6081bedf5a6d1c96a03ada0c19bfc94914205c4f3e6c3c96f93113e71",
-          "size": 12533041
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.1/hypersnip-0.2.1-arm64.zip",
+          "sha256": "6835cb59b1196469066ee5c72b7f45e3f6c274c3dae231d2a46f2bdf76f81ba1",
+          "size": 13080808
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hypersnip/main/assets/hypersnip-256.png",
@@ -110,21 +110,21 @@
     {
       "id": "inalterm",
       "name": "inalterm",
-      "version": "0.1.9",
+      "version": "0.2.0",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/inalterm",
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.9/inalterm-0.1.9-x64.zip",
-          "sha256": "a3321670c1324a85ef021adb01941852b54cdb62d5305d98ff636eaf1a0f08bf",
-          "size": 17182971
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.0/inalterm-0.2.0-x64.zip",
+          "sha256": "a9354517fdd9feb990a9d724d325c38097fbb9af8e6ce626caa58d430e012219",
+          "size": 17261757
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.9/inalterm-0.1.9-arm64.zip",
-          "sha256": "bf47fb234207d346632985381e52004d77c3e1e80e9a98987594d2b77814e84d",
-          "size": 16312542
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.0/inalterm-0.2.0-arm64.zip",
+          "sha256": "d964dd982bc7dc9dedc6edc4913eac854e7694e272260b8b5865a6b6746dfcfa",
+          "size": 16397554
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/inalterm/main/crates/inalterm/assets/icon.svg"

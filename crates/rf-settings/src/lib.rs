@@ -2096,8 +2096,9 @@ pub struct Settings {
     /// With auto-hide on: how long the pointer may be away before the dock goes down, in tenths of a second (9 = 0.9 s, as before;
     /// 0 = at once). Pa.One1 on Discord, 2026-12-05: "remove the 1 sec wait after moving cursor away from the taskbar".
     pub dock_autohide_delay: u8,
-    /// With auto-hide on: the dock slides down over the screen's edge and back up instead of vanishing and appearing at once (off).
-    /// Pa.One1 on Discord, 2026-12-05: "Transitions (slide down) in autohide".
+    /// With auto-hide on: the dock slides down over the screen's edge and back up instead of vanishing and appearing at once. On by
+    /// default since 2026-12-24 (the owner: with auto-hide on, the motion should be there). Pa.One1 on Discord, 2026-12-05:
+    /// "Transitions (slide down) in autohide".
     pub dock_autohide_slide: bool,
     /// With a dock on every monitor: the Start button is on the main screen's dock only, and Start (its button, the Windows key, the
     /// corner, a search) always opens there (off; issue 907, as Windows' taskbar can be set).
@@ -2820,7 +2821,7 @@ impl Default for Settings {
             dock_autohide: false,
             dock_autohide_windows: false,
             dock_autohide_delay: 9,
-            dock_autohide_slide: false,
+            dock_autohide_slide: true,
             dock_start_main_only: false,
             dock_calendar_url: String::new(),
             dock_reveal_delay: 0,
