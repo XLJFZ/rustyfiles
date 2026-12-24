@@ -33,9 +33,11 @@ pub(super) fn fold(entries: &[Entry], filter: &Filter, visible: &mut Vec<u32>) -
         pair.ambiguous |= slot.replace(i as u32).is_some();
     }
 
+    // Photo metadata filters can leave only one of the two files visible.
+    let shown: HashSet<u32> = visible.iter().copied().collect();
     let can_fold = |i: u32| {
         let e = &entries[i as usize];
-        !e.link && !e.is_symlink() && !e.cloud && !e.is_cloud_placeholder() && filter.accepts(e)
+        shown.contains(&i) && !e.link && !e.is_symlink() && !e.cloud && !e.is_cloud_placeholder() && filter.accepts(e)
     };
     let mut folded = Folded::default();
     for pair in stems.into_values() {
@@ -73,6 +75,17 @@ mod tests {
         assert_eq!(folded.jpegs, HashSet::from([1]));
         assert_eq!(visible, [8, 7, 6, 5, 4, 3, 2, 0]);
         assert_eq!(&*entries[1].name, "a.01.JpEg");
+    }
+
+    #[test]
+    fn only_folds_when_both_members_are_visible() {
+        let entries = [file("a.nef"), file("a.jpg")];
+        for member in [0, 1] {
+            let mut visible = vec![member];
+            let folded = fold(&entries, &Filter::default(), &mut visible);
+            assert!(folded.raws.is_empty() && folded.jpegs.is_empty());
+            assert_eq!(visible, [member]);
+        }
     }
 
     #[test]
