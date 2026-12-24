@@ -57,6 +57,6 @@ pub fn open_hidden<V: Render + 'static>(
 /// `None` before the dock has a layout.
 pub fn anchor_basis(cx: &App) -> Option<(f32, Rect, Rect)> {
     let (scale, work) = super::host::monitor_work(cx)?;
-    let glass = super::host::visible_glass_rect(super::host::Kind::Middle, cx)?;
+    let glass = super::host::popup_glass_rect_on(super::host::active(cx), cx)?;
     Some((scale, work, glass))
 }

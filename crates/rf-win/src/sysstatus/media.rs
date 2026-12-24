@@ -21,6 +21,7 @@
 //! both sent to the session that is shown.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
@@ -160,12 +161,16 @@ pub struct ArtState {
     fresh: bool,
     /// Looks at `key` that found no picture.
     misses: u8,
-    next_id: u64,
 }
+
+/// Picture numbers are handed out for the whole process, never per subscription: the panel keeps the picture it drew
+/// while it is hidden, and a fresh subscription numbering from 1 again made a new song's cover look like the kept one,
+/// so the old cover stayed on the new title (#5343).
+static NEXT_ART_ID: AtomicU64 = AtomicU64::new(1);
 
 impl ArtState {
     pub fn new() -> Self {
-        ArtState { next_id: 1, ..Default::default() }
+        ArtState::default()
     }
 
     /// The picture to show now.
@@ -196,8 +201,7 @@ impl ArtState {
         self.key = Some(key);
         match decoded {
             Some((bgra, size)) => {
-                let id = self.next_id;
-                self.next_id += 1;
+                let id = NEXT_ART_ID.fetch_add(1, Ordering::Relaxed);
                 self.art = Some(Arc::new(Artwork { size, bgra, id }));
                 self.fresh = true;
                 self.misses = 0;
@@ -737,6 +741,18 @@ mod tests {
         a.clear();
         assert!(a.picture().is_none());
         assert!(a.needs_decode(&key("Chrome", "Video")));
+    }
+
+    #[test]
+    fn a_reopened_panel_never_gets_the_picture_number_it_kept_from_before() {
+        // the panel hides with a cover drawn, the song changes, the panel opens on a fresh subscription (#5343):
+        // the new cover must not carry the number of the kept one, or the panel sees no change and keeps drawing it
+        let mut before = ArtState::new();
+        before.offer(key("Spotify", "Bir"), pic(1));
+        let kept = before.picture().unwrap().id;
+        let mut after = ArtState::new();
+        after.offer(key("Spotify", "Iki"), pic(2));
+        assert_ne!(after.picture().unwrap().id, kept);
     }
 
     #[test]

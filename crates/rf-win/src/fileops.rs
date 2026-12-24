@@ -308,6 +308,17 @@ fn quietly(
         // `final_after_quiet`).
         let codes: Vec<HRESULT> = failures.iter().map(|(h, _)| *h).collect();
         if final_after_quiet(matches!(&r, Ok(false)), &codes) {
+            // Nobody said no: the engine gave up by itself, and with its error windows off only we can say so (a move into a
+            // place that refuses it ended as "Cancelled", with nothing moved and nothing in the log, as issue 5084 tells of a phone).
+            if matches!(&r, Ok(false)) && !codes.iter().any(|h| declined(*h)) {
+                let (hr, item) = &failures[0];
+                log::warn!("{held:?}: the engine gave up: {} failure(s) {:?}", failures.len(), codes);
+                let e = anyhow::Error::from(windows::core::Error::from_hresult(*hr));
+                return Err(match item.as_ref().and_then(|p| p.file_name()) {
+                    Some(name) => e.context(name.to_string_lossy().into_owned()),
+                    None => e,
+                });
+            }
             return r;
         }
         let left: Vec<PathBuf> = items.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).cloned().collect();
@@ -1213,6 +1224,23 @@ mod tests {
         assert!(final_after_quiet(false, &[ERROR_CANCELLED.to_hresult()]));
         assert!(final_after_quiet(true, &[HRESULT(0x80004005_u32 as i32)]), "aborted for a reason no second pass cures");
         assert!(!final_after_quiet(false, &[HRESULT(0x80004005_u32 as i32)]));
+    }
+
+    /// A move the engine gave up on ended as "Cancelled", with nothing moved, no error and no log line (see issue 5084).
+    #[test]
+    fn a_move_the_engine_gave_up_on_is_an_error_and_a_decline_is_not() {
+        use windows::Win32::Foundation::E_FAIL;
+        let ends_with = |hr: HRESULT| {
+            let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))));
+            quietly(vec![r"C:\music\a.mp3".into()], Held::Move, 0, t, |items, _, t| {
+                t.failures.lock().unwrap().push((hr, Some(items[0].clone())));
+                Ok(false)
+            })
+        };
+        let e = ends_with(E_FAIL).unwrap_err();
+        assert_eq!(e.downcast_ref::<windows::core::Error>().map(|e| e.code()), Some(E_FAIL));
+        assert!(format!("{e:#}").contains("a.mp3"), "{e:#}");
+        assert!(!ends_with(COPYENGINE_E_USER_CANCELLED).unwrap(), "the user said No");
     }
 
     /// Issue 2832: the engine's "permanently delete?" answered "No" must be known from a failure worth retrying (an item another

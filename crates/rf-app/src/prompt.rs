@@ -613,6 +613,17 @@ impl DialogView {
         self.input.as_ref().map(|i| i.read(cx).value().to_string())
     }
 
+    /// Closes this dialog. `close` closes the one [`Host`] remembers, the last one asked. An earlier one that is a window of its own
+    /// is still up beside it, and its buttons closed the other dialog, or nothing once that was gone (issue 5371).
+    fn put_away(&self, window: &mut Window, cx: &mut App) {
+        let last = cx.try_global::<Host>().and_then(|h| h.0.as_ref()).and_then(|h| h.3);
+        if self.owner.is_some() && last != Some(window.window_handle()) {
+            window.remove_window();
+        } else {
+            close(window, cx);
+        }
+    }
+
     fn press(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = self.buttons.get(ix) else { return };
         let (run, value) = (b.run.clone(), self.value(cx));
@@ -622,7 +633,7 @@ impl DialogView {
             None => run(value, window, cx),
         };
         match r {
-            Ok(()) => close(window, cx),
+            Ok(()) => self.put_away(window, cx),
             Err(e) => {
                 self.error = (!e.is_empty()).then(|| e.into());
                 cx.notify();
@@ -811,7 +822,7 @@ impl Render for DialogView {
                     || this.body.as_ref().is_some_and(|b| (b.has_keys)(window, cx));
                 match ev.keystroke.key.as_str() {
                     "escape" => {
-                        close(window, cx);
+                        this.put_away(window, cx);
                         cx.stop_propagation();
                     }
                     "left" | "up" if !in_box => {

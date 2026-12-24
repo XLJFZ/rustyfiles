@@ -635,11 +635,13 @@ impl FolderView {
                     // (its keys apart from its name: as a row of its own they go to the shortcut column, issue 1400)
                     .side_keys("Ctrl+Alt+C"),
             );
-            let mut row = Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_names(false, cx)));
-            if has_files {
-                row = row.side(L::TextCursorInput, t!("Adı uzantısız kopyala"), false, act(me, |v, _, cx| v.copy_names(true, cx)));
+            if mp.copy_name {
+                let mut row = Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_names(false, cx)));
+                if has_files {
+                    row = row.side(L::TextCursorInput, t!("Adı uzantısız kopyala"), false, act(me, |v, _, cx| v.copy_names(true, cx)));
+                }
+                v.push(row);
             }
-            v.push(row);
         }
         // The commands seldom needed come with Shift held (Shift+right-click, Shift+F10), as Explorer's extended commands do, or always
         // with Settings › General › "Always show every command" (the full menus are long).
@@ -663,7 +665,7 @@ impl FolderView {
             let sel = items.to_vec();
             v.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))));
         }
-        if full && single_dir && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_remote(&target_dir) {
+        if mp.disk_usage && full && single_dir && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_remote(&target_dir) {
             let d = target_dir.clone();
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
@@ -1019,10 +1021,14 @@ impl FolderView {
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         let mut v: Vec<Item> = Vec::new();
         v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
-        v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx))));
-        let mut group_menu = group_items(me, group, self.items_have_paths());
-        group_menu.extend(self.property_group_items(me, cx));
-        v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
+        if mp.sort {
+            v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx))));
+        }
+        if mp.group_by {
+            let mut group_menu = group_items(me, group, self.items_have_paths());
+            group_menu.extend(self.property_group_items(me, cx));
+            v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
+        }
         if mp.refresh {
             v.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(me, |v, _, cx| v.refresh(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+R", cx)));
         }
@@ -1056,10 +1062,12 @@ impl FolderView {
         }
         if mp.copy_path {
             v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
-            let folder = dir.to_path_buf();
-            v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
+            if mp.copy_name {
+                let folder = dir.to_path_buf();
+                v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
+            }
         }
-        if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
+        if mp.disk_usage && !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
             let d = dir.to_path_buf();
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
@@ -1643,6 +1651,10 @@ fn archive_stem(items: &[PathBuf]) -> Option<(PathBuf, String)> {
             first.file_stem().map(|s| s.to_string_lossy().into_owned())
         }
         .unwrap_or_else(|| t!("Arşiv").into())
+    } else if dir.file_name().is_none() {
+        // a drive or filesystem root has no folder name to borrow: "A:" is not a file name, and the
+        // archive came out as a bare ".zip" (issue 5380), so it takes the same fallback as one item
+        t!("Arşiv").into()
     } else {
         rf_core::history::display_name(&dir)
     };
@@ -2414,9 +2426,8 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings
         ProgramCommands::NewMenu => classic.clear(),
         ProgramCommands::Classic => items.clear(),
     }
-    let hidden = |it: &Item| item_title(it).is_some_and(|t| prefs.hidden_commands.contains(&command_key(&t, names).0));
-    items.retain(|it| !hidden(it));
-    classic.retain(|it| !hidden(it));
+    items.retain(|it| !is_hidden_command(it, prefs, names));
+    classic.retain(|it| !is_hidden_command(it, prefs, names));
     if items.is_empty() {
         // (what was not ready yet stays so: its rows come later)
         return if ready { Pending::Ready(Rc::new(tidy_separators(classic))) } else { rest };
@@ -2448,6 +2459,20 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings
         items.extend(classic);
     }
     Pending::Ready(Rc::new(items))
+}
+
+/// Whether `it` is one of the commands hidden one by one in Settings › Menu (`hidden_commands`).
+fn is_hidden_command(it: &Item, prefs: &crate::settings::MenuPrefs, names: &[String]) -> bool {
+    item_title(it).is_some_and(|t| prefs.hidden_commands.contains(&command_key(&t, names).0))
+}
+
+/// The shell's rows of a sidebar entry's menu without the commands hidden one by one. WHY (Discord thread 1581357513176125450): a
+/// folder pinned in the sidebar listed the commands hidden in Settings › Menu, which its menu in the file list leaves out.
+fn without_hidden_commands(items: Vec<Item>, prefs: &crate::settings::MenuPrefs, names: &[String]) -> Vec<Item> {
+    if prefs.hidden_commands.is_empty() {
+        return items;
+    }
+    tidy_separators(items.into_iter().filter(|it| !is_hidden_command(it, prefs, names)).collect())
 }
 
 /// Explorer's access keys on our own rows (Discussion 721: "delete with D, new with W"), the letters of Windows' English menu, which
@@ -2706,7 +2731,7 @@ mod terminal_tests {
 
 #[cfg(test)]
 mod program_commands_tests {
-    use super::{Packaged, item_title, plain_title, with_packaged};
+    use super::{Packaged, item_title, plain_title, with_packaged, without_hidden_commands};
     use crate::fluent_menu::{Item, MenuIcon, Pending};
     use crate::settings::{MenuPrefs, ProgramCommands};
     use std::rc::Rc;
@@ -2733,6 +2758,9 @@ mod program_commands_tests {
         prefs.hidden_commands = vec![plain_title("Hashes"), plain_title("bandizip")];
         assert_eq!(titles(&with_packaged(new(), classic(), &prefs, &[])), ["Extract here..."]);
         assert_eq!(plain_title("E&xtract here…"), "extract here");
+        // the sidebar's menu leaves them out too, and no separator is left hanging where one was
+        let rows = vec![Item::action("&Hashes", MenuIcon::None, |_, _| {}), Item::Separator, Item::action("Extract here...", MenuIcon::None, |_, _| {})];
+        assert_eq!(titles(&Pending::Ready(Rc::new(without_hidden_commands(rows, &prefs, &[])))), ["Extract here..."]);
     }
 
     #[test]
@@ -3037,6 +3065,11 @@ fn tidy(items: Vec<ShellItem>) -> Vec<ShellItem> {
 /// Fills the "more" submenu of an open menu with the shell's items for `target` (sidebar,
 /// drives…); `me` receives "Rename" if the shell asks for it.
 pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, me: Me, cx: &mut App) {
+    // the item's own names, which programs write into their commands, as the file list's menu takes them out (`variable_names`)
+    let names = match &target {
+        ShellTarget::One(p) | ShellTarget::Background(p) => variable_names(std::slice::from_ref(p), p.parent().unwrap_or(p)),
+        ShellTarget::Items(list) => variable_names(list, list.first().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(""))),
+    };
     let (tx, rx) = oneshot::channel();
     rf_win::sta::run_menu(move |owner| {
         let _ = tx.send(rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
@@ -3048,7 +3081,8 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
                 Ok((session, shell)) => {
                     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
                     let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it)).collect();
-                    Pending::Ready(Rc::new(to_items(&me, session, &tidy(keep), cx)))
+                    let items = to_items(&me, session, &tidy(keep), cx);
+                    Pending::Ready(Rc::new(without_hidden_commands(items, &cx.global::<crate::settings::Settings>().menu, &names)))
                 }
                 Err(e) => {
                     log::warn!("shell menu: {e}");
@@ -3487,6 +3521,17 @@ mod shell_group_menu_tests {
         assert!(super::inalterm_row_wanted(true, false));
         assert!(!super::inalterm_row_wanted(true, true));
         assert!(!super::inalterm_row_wanted(false, false));
+    }
+
+    #[test]
+    fn several_items_at_a_root_get_a_real_archive_name() {
+        // issue 5380: the root has no folder name, so the stem must not be the root itself
+        let items = [std::path::PathBuf::from("/1"), std::path::PathBuf::from("/2.txt")];
+        let (dir, stem) = super::archive_stem(&items).unwrap();
+        assert_eq!(dir, std::path::PathBuf::from("/"));
+        assert!(!stem.is_empty() && !stem.contains(['\\', '/', ':']), "{stem}");
+        let items = [std::path::PathBuf::from("/x/1"), std::path::PathBuf::from("/x/2.txt")];
+        assert_eq!(super::archive_stem(&items).unwrap().1, "x");
     }
 
     use super::group_keys;

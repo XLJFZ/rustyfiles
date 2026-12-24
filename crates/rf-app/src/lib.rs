@@ -49,6 +49,7 @@ mod ui_font;
 mod settings_transfer;
 mod donate;
 mod ferry;
+mod addon_look;
 mod addons;
 mod addons_page;
 mod hyperdownload;
@@ -691,6 +692,7 @@ fn open_main_window_handle(
         Ok((handle, ws)) => {
             // (the first main window after an update opens the "What's new" tab; a window of a picker or a side process never comes here)
             whats_new::offer(cx);
+            app_icon::on_window_opened(cx);
             Some((handle, ws))
         }
         Err(e) => {
@@ -993,8 +995,38 @@ mod elevated_handoff_tests {
 
 /// The file a command line asks to be shown selected: Explorer's `/select,<file>` (or `-select,`, and `/select, <file>` with the path as
 /// the next argument), or `--select <file>` / `--select=<file>` (issue 848). Quotes and spaces around the path are dropped.
+/// Decodes a `file://` URI (as passed by desktop `%U` launchers, `xdg-open`, and browsers on Linux)
+/// into a local filesystem path; non-`file://` arguments are returned unchanged.
+fn decode_file_uri_arg(s: &str) -> String {
+    let Some(rest) = s.get(..7).filter(|p| p.eq_ignore_ascii_case("file://")).map(|_| &s[7..]) else {
+        return s.to_string();
+    };
+    let path_part = if rest.starts_with('/') {
+        rest
+    } else if rest.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("localhost/")) {
+        &rest[9..]
+    } else {
+        return s.to_string();
+    };
+    let bytes = path_part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16)) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn select_arg(args: &[String]) -> Option<String> {
-    let clean = |s: &str| Some(s.trim().trim_matches('"').to_string()).filter(|s| !s.is_empty());
+    let clean = |s: &str| Some(decode_file_uri_arg(s.trim().trim_matches('"'))).filter(|s| !s.is_empty());
     let first = args.first()?;
     let lower = first.to_ascii_lowercase();
     if lower == "--select" {
@@ -1170,6 +1202,9 @@ fn run_ui(interface: rf_ui::Interface, launch: impl FnOnce(&mut App) + 'static) 
 }
 
 pub fn main() {
+    // (a Dock started in a process group of its own passed "Ctrl+C off" on to every cmd it opened, issue 3318)
+    #[cfg(windows)]
+    rf_win::shell_switch::allow_ctrl_c();
     // Only the Dock's fixed switch takes this value. Remove it before starting any other process.
     #[cfg(windows)]
     let island_select = if std::env::args().nth(1).as_deref() == Some(dock::hyperisland::open::SELECT_ARG) {
@@ -1309,7 +1344,7 @@ pub fn main() {
     // rustyfiles is this session's shell but its guard is gone (an update ends it): started again first (see `shell::lost_guard`).
     // Only a start the user means (Velopack starts the app with no argument): never the background start, which a guard (or
     // Explorer) makes, and never a test copy.
-    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !std::env::args().nth(1).is_some_and(|a| a.starts_with("--")) {
+    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && shell::lost_guard::looks_at_start(std::env::args().nth(1).as_deref()) {
         std::thread::spawn(shell::lost_guard::restart_if_lost);
     }
 
@@ -1353,7 +1388,10 @@ pub fn main() {
         // which mode it runs in: found by looking at the shell window (read-only); only logged for now
         shell::note_host_start(&std::env::args().skip(1).collect::<Vec<_>>());
     }
-    let arg = std::env::args().nth(1).map(|a| a.trim().trim_matches('"').to_string()).filter(|a| !a.is_empty());
+    let arg = std::env::args()
+        .nth(1)
+        .map(|a| decode_file_uri_arg(a.trim().trim_matches('"')))
+        .filter(|a| !a.is_empty());
     let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !dock && !no_window && !background_start && !snip_only);
     // jump list task "New window"
     let new_window = arg.as_deref() == Some(rf_win::jumplist::NEW_WINDOW_ARG);
@@ -1373,7 +1411,7 @@ pub fn main() {
             let later = std::env::args()
                 .enumerate()
                 .skip(2)
-                .map(|(i, x)| (i, x.trim().trim_matches('"').to_string()))
+                .map(|(i, x)| (i, decode_file_uri_arg(x.trim().trim_matches('"'))))
                 .find(|(_, x)| !x.is_empty() && !x.starts_with("--") && is_dir_bounded(PathBuf::from(x), std::time::Duration::from_secs(2)) == Some(true));
             match later {
                 Some((i, x)) => {
@@ -1452,30 +1490,33 @@ pub fn main() {
             // a browsable archive (DirectLook's "rustyfiles'ta aç") opens like a folder, here
             let archive = !cloud && !shell_namespace && archive_view::is_browsable(std::path::Path::new(&arg));
             if is_dir == Some(false) && !archive {
-                // Explorer opens folders through the verb we took over: what we just handed it may
-                // come straight back. Never ping-pong; a path is then shown here (with its error).
-                rf_win::handover::trace("main: not a folder for us (or a namespace we do not list): to Explorer unless it just came from there");
-                // A place of the shell (Control Panel, Fonts) goes through Explorer's own verb, which never comes back here
-                // (issue 2273: handed over as `explorer.exe ::{CLSID}`, it came back through our verb and the guard dropped it)
-                if rf_win::default_fm::is_shell_place(&arg) {
-                    rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
-                    if rf_win::default_fm::open_place_in_explorer(&arg) {
-                        rf_win::handover::trace("main: a place of the shell, opened by Explorer's own verb; this process ends");
+                #[cfg(windows)]
+                {
+                    // Explorer opens folders through the verb we took over: what we just handed it may
+                    // come straight back. Never ping-pong; a path is then shown here (with its error).
+                    rf_win::handover::trace("main: not a folder for us (or a namespace we do not list): to Explorer unless it just came from there");
+                    // A place of the shell (Control Panel, Fonts) goes through Explorer's own verb, which never comes back here
+                    // (issue 2273: handed over as `explorer.exe ::{CLSID}`, it came back through our verb and the guard dropped it)
+                    if rf_win::default_fm::is_shell_place(&arg) {
+                        rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
+                        if rf_win::default_fm::open_place_in_explorer(&arg) {
+                            rf_win::handover::trace("main: a place of the shell, opened by Explorer's own verb; this process ends");
+                            return;
+                        }
+                    }
+                    if !rf_win::default_fm::forwarded_recently(&arg) {
+                        rf_win::default_fm::note_forward(&arg);
+                        rf_win::handover::trace("main: handed to Explorer, this process ends");
+                        rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
+                        let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
                         return;
                     }
-                }
-                if !rf_win::default_fm::forwarded_recently(&arg) {
-                    rf_win::default_fm::note_forward(&arg);
-                    rf_win::handover::trace("main: handed to Explorer, this process ends");
-                    rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
-                    let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
-                    return;
                 }
                 if shell_namespace {
                     return;
                 }
-                // a file that came back (an archive type Windows browses but we don't, e.g. .cpio):
-                // its folder, with the file selected
+                // a file path (or an archive type Windows browses but we don't, e.g. .cpio):
+                // open its folder, with the file selected
                 let p = PathBuf::from(&arg);
                 if let (Some(dir), Some(name)) = (p.parent().filter(|_| p.is_file()), p.file_name()) {
                     start = Some(Location::Path(dir.to_path_buf()));
@@ -1794,7 +1835,14 @@ pub fn main() {
         }
         match pick.clone() {
             // started only to answer a dialog: no main window
-            Some(pipe) => picker::begin(pipe, cx),
+            Some(pipe) => {
+                picker::begin(pipe, cx);
+                // On Linux the picker is a stub that only logs the request (issue 5411), so this
+                // process has nothing to show and ends here instead of lingering with no window.
+                // A forwarded `--pick` never reaches this site, so the running instance stays.
+                #[cfg(target_os = "linux")]
+                cx.quit();
+            }
             None if desktop_preview => {
                 let args: Vec<String> = std::env::args().skip(1).collect();
                 shell::desktop::open_preview(shell::desktop::args::parse(&args, std::env::var(shell::desktop::args::ENV_DIR).ok().as_deref()), cx)

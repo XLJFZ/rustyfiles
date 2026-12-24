@@ -279,6 +279,7 @@ impl DesktopView {
             icons_forced_hidden: super::choices::hidden_by_settings(),
             slideshow: self.slideshow_running(),
             hide_refresh: !cx.global::<crate::settings::Settings>().menu.refresh,
+            hide_sort: !cx.global::<crate::settings::Settings>().menu.sort,
             hide_terminal: !cx.global::<crate::settings::Settings>().menu.terminal,
         };
         let p = crate::theme::Palette::for_window(window);

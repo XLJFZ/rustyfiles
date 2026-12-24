@@ -1,6 +1,7 @@
 //! The packed data is also tested on hosts without the Windows keyboard layer.
 
 pub(crate) mod data;
+mod coverage;
 mod search;
 mod history;
 #[cfg(windows)]

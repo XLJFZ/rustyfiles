@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Storage::EnhancedStorage::{PKEY_DateCreated, PKEY_DateModified, PKEY_Size};
+use windows::Win32::Storage::EnhancedStorage::{PKEY_DateCreated, PKEY_DateModified, PKEY_FileName, PKEY_Size};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_STREAM};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -211,9 +211,16 @@ fn leads_to(name: &str, target: &str) -> bool {
     t == n || t.strip_prefix(&n).is_some_and(|rest| rest.starts_with('\\'))
 }
 
+/// The name of a file with no path on disk when its display name is its file name less a hidden extension: `IMG_0542` and
+/// `IMG_0542.JPG` give `IMG_0542.JPG`. Anything else keeps the display name.
+fn name_with_extension(display: &str, file_name: &str) -> Option<String> {
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    (!ext.is_empty() && !ext.contains(['\\', '/']) && stem == display).then(|| file_name.to_string())
+}
+
 fn child_of(item: &IShellItem) -> Option<ShellChild> {
     let parsing = display(item, SIGDN_DESKTOPABSOLUTEPARSING)?;
-    let name = display(item, SIGDN_NORMALDISPLAY).unwrap_or_else(|| parsing.clone());
+    let mut name = display(item, SIGDN_NORMALDISPLAY).unwrap_or_else(|| parsing.clone());
     let a = attrs(item, SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_STREAM);
     let is_folder = a.contains(SFGAO_FOLDER) && !a.contains(SFGAO_STREAM);
     let fs_path = a.contains(SFGAO_FILESYSTEM).then(|| display(item, SIGDN_FILESYSPATH)).flatten().map(PathBuf::from);
@@ -225,6 +232,19 @@ fn child_of(item: &IShellItem) -> Option<ShellChild> {
     if let Ok(i2) = item.cast::<IShellItem2>() {
         if !is_folder {
             size = unsafe { i2.GetUInt64(&PKEY_Size).ok() };
+        }
+        // A phone's file is shown by Windows without its extension while "Hide extensions for known file types" is on (the display
+        // name follows Explorer's setting), so a photo of an iPhone had no type: no thumbnail, and IMG_0543 twice for its HEIC and
+        // its MOV (issue 4503). Its file name (System.FileName) has the extension.
+        if !is_folder && fs_path.is_none() {
+            let file_name = unsafe { i2.GetString(&PKEY_FileName) }.ok().and_then(|p| unsafe {
+                let s = p.to_string().ok();
+                CoTaskMemFree(Some(p.0 as *const _));
+                s
+            });
+            if let Some(full) = file_name.as_deref().and_then(|f| name_with_extension(&name, f)) {
+                name = full;
+            }
         }
         modified_ms = unsafe { i2.GetFileTime(&PKEY_DateModified).ok() }.map(filetime_ms).filter(|&m| m > 0);
         // devices and shell folders that report a creation time fill Date created for sorting and grouping (issue 1084)
@@ -478,6 +498,18 @@ mod tests {
     use super::*;
 
     const LIBRARIES: &str = "::{031E4825-7B94-4DC3-B131-E946B44C8DD5}";
+
+    /// Issue 4503: a phone's photo shown as `IMG_0542` gets its file name back, `IMG_0542.JPG`; a name that is not the file name less
+    /// its extension is left as Windows shows it.
+    #[test]
+    fn a_hidden_extension_comes_back_from_the_file_name() {
+        assert_eq!(name_with_extension("IMG_0542", "IMG_0542.JPG").as_deref(), Some("IMG_0542.JPG"));
+        assert_eq!(name_with_extension("IMG_0543", "IMG_0543.HEIC").as_deref(), Some("IMG_0543.HEIC"));
+        assert_eq!(name_with_extension("IMG_0542.JPG", "IMG_0542.JPG"), None, "already shown with it");
+        assert_eq!(name_with_extension("Camera", "DCIM_100.JPG"), None, "another name entirely");
+        assert_eq!(name_with_extension("notes", "notes"), None);
+        assert_eq!(name_with_extension("notes", "notes."), None);
+    }
 
     #[test]
     fn a_kept_list_reads_back() {

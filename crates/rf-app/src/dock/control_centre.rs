@@ -910,7 +910,8 @@ impl CcView {
                 let _ = t_bat.unbounded_send(Ev::Battery(b));
             })
         });
-        let brightness = brightness::open_all(move |list| {
+        let external = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_monitor_brightness);
+        let brightness = brightness::open_all(external, move |list| {
             let _ = t_br.unbounded_send(Ev::Brightness(list.to_vec()));
         });
         self.live = Some(Live { media, _mic: mic, wifi, _bluetooth: bluetooth, _battery: battery, brightness });
@@ -1026,6 +1027,8 @@ impl CcView {
             // (DDC/CI misses a transfer now and then even after the retries: a monitor that answered before and does not now keeps its
             // row rather than losing it for one opening)
             Ev::Brightness(list) => {
+                // (fewer displays than last time: a monitor unplugged, or external ones switched off in Settings)
+                self.brightness.truncate(list.len());
                 for (i, b) in list.into_iter().enumerate() {
                     let old = self.brightness.get(i).copied();
                     if self.drag != Some(SL_SCREEN + i) && (b.available || !old.is_some_and(|o| o.available)) {

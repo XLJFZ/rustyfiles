@@ -39,44 +39,45 @@
     {
       "id": "hyperdrive",
       "name": "hyperdrive",
-      "version": "0.1.0",
+      "version": "1.76.1",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/hyperdrive",
       "icon": "https://rclone.org/img/rclone-120x120.png",
       "summary": "Browse cloud folders and transfer files with Google Drive, OneDrive, Dropbox and other providers, through rclone.",
-      "description": "hyperdrive is rustyfiles' cloud add-on; it runs rclone (MIT, by Nick Craig-Wood and the rclone contributors), whose own Windows build each hyperdrive release carries unchanged (0.1.0: rclone 1.76.1). Open cloud folders in tabs and follow transfers in the Status Center. Removing hyperdrive keeps your accounts in the separate rclone configuration.",
+      "description": "hyperdrive is rustyfiles' cloud add-on; it runs rclone (MIT, by Nick Craig-Wood and the rclone contributors), downloaded from rclone.org. Open cloud folders in tabs and follow transfers in the Status Center. Removing hyperdrive keeps your accounts in the separate rclone configuration.",
       "usage": "After installation, turn on Show hyperdrive accounts here. Add an account, then select it in the sidebar.",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hyperdrive/releases/download/v0.1.0/hyperdrive-0.1.0-x64.zip",
-          "sha256": "a04d440fb7005bdbeb782f4e8c1c048ddc2706bb9aeba6bbc30d189d234192ce",
-          "size": 29221755
+          "url": "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-amd64.zip",
+          "sha256": "dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8",
+          "size": 31728496
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hyperdrive/releases/download/v0.1.0/hyperdrive-0.1.0-arm64.zip",
-          "sha256": "6cf6b40264f93b62135e6abbaa3a5878e42536890581a983c47a6f23a777a15c",
-          "size": 26015919
+          "url": "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-arm64.zip",
+          "sha256": "66b5f01604aa913284689a6b0c1111523c4d8317d47650232cf995a9fe50f805",
+          "size": 28584004
         }
       }
     },
     {
       "id": "hypertask",
       "name": "HyperTask",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "license": "MIT",
       "by": "rustyfiles",
+      "uninstall": "--uninstall",
       "source": "https://github.com/gelenmedya/hypertask",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.0/hypertask-0.3.0-x64.zip",
-          "sha256": "190418fbc4d6ac6d4bd418b87cf335697d1065abcaa6664b05046e606e03c321",
-          "size": 14276621
+          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.1/hypertask-0.3.1-x64.zip",
+          "sha256": "2142bf9b6c1c6e4132f14cdd695248a179b3ea2cff2774b63d69c8c2f6ff8915",
+          "size": 14449053
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.0/hypertask-0.3.0-arm64.zip",
-          "sha256": "cd79106bcbdd9282978d555a3dd1aa9108d2c6abb5d2c2c060ab55d5c933969e",
-          "size": 13490761
+          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.1/hypertask-0.3.1-arm64.zip",
+          "sha256": "3cc04b05ffe01e7f372df113a04672341058c52cbd7e1808f35a24b1cf02779f",
+          "size": 13671770
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hypertask/main/assets/hypertask-256.png"
@@ -173,7 +174,7 @@
     {
       "id": "rustyisland",
       "name": "rustyisland",
-      "version": "0.7.2",
+      "version": "0.7.3",
       "license": "MIT",
       "by": "community",
       "author": "CHEYCKIT",
@@ -182,14 +183,14 @@
       "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
       "files": {
         "x64": {
-          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.7.2/rustyisland-0.7.2-x64.zip",
-          "sha256": "aa308616dabb0766a04247b9af50286fcd1b17345a2276b02bbe93f58d58bc1c",
-          "size": 6927526
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.7.3/rustyisland-0.7.3-x64.zip",
+          "sha256": "225a1f35074055903a7c33dfdb071df669d7b4bcb77fb7d3165daa14a4320a95",
+          "size": 6992855
         }
       },
       "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",
-      "description": "A notch or pill at the top edge of the screen that opens when you hover it. Windows toasts appear in it, what is playing shows with play/pause, previous, next and a progress bar, and the clipboard history lives there with pins (click an entry to copy it again). It hides while a program is full screen, and optionally while a window is maximized. The clipboard history stays in memory unless you turn on keeping it, and copies that password managers mark as sensitive are never recorded. Nothing leaves the PC.",
-      "usage": "Install it, then Open it. Hover the top edge of the screen. To avoid seeing each notification twice, turn off Windows' own banners: Settings > System > Notifications. Windows asks once to let it read notifications. Settings are in %APPDATA%\\rustyisland\\settings.toml."
+      "description": "A notch or pill at the top edge of the screen that opens when you hover it. Windows toasts appear in it, what is playing shows with play/pause, previous, next and a progress bar, and the clipboard history lives there with pins (click an entry to copy it again). It hides while a program is full screen, and optionally while a window is maximized. The clipboard history stays in memory unless you turn on keeping it, and copies that password managers mark as sensitive are never recorded. For a website's notification it looks up the site and the browser's saved icon in Windows' notification database, and only fetches the icon from the site if none was saved. Nothing you copy, play or receive is sent anywhere.",
+      "usage": "Install it, then Open it. Hover the top edge of the screen. To avoid seeing each notification twice, turn off Windows' own banners: Settings > System > Notifications; the island's own settings have a Sound switch if you still want to hear them. Windows asks once to let it read notifications. Settings are in %APPDATA%\\rustyisland\\settings.toml."
     },
     {
       "id": "rfquickshare",
@@ -268,6 +269,56 @@
       "screenshots": [
         "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.9.0/assets/zones.png"
       ]
+    },
+    {
+      "id": "rustywallpaper",
+      "name": "RustyWallpaper",
+      "version": "0.5.1",
+      "license": "MIT",
+      "by": "community",
+      "author": "pham-noah",
+      "experimental": true,
+      "source": "https://github.com/pham-noah/rustywallpaper",
+      "files": {
+        "x64": {
+          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.5.1/rustywallpaper-0.5.1-x64.zip",
+          "sha256": "fa938dbbde1b1697cdb4fb42043cdaf9de3b03271143e8065d9e03b1bf7f71c2",
+          "size": 22966564
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/assets-logo/png/mark-256.png",
+      "summary": "Live wallpapers behind the desktop icons: video, pictures, GIFs, web pages and Wallpaper Engine scenes, with a studio to pick and tune them",
+      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.5.1 is the current release.",
+      "usage": "Install it, then press Open to start the studio: the engine starts with it and picks up the wallpapers in your library. Press \"+ Add\" or drop files or folders on the window, then Apply to put the selected wallpaper on screen. The update check in Preferences only reports a newer release; nothing downloads by itself.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-installed.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-widgets.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-displays.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-performance.png"
+      ],
+      "uninstall": "--uninstall"
+    },
+    {
+      "id": "rustycursor",
+      "name": "rustycursor",
+      "version": "0.1.1",
+      "license": "MIT",
+      "by": "community",
+      "author": "LQuatre",
+      "experimental": true,
+      "source": "https://github.com/LQuatre/rustycursor",
+      "files": {
+        "x64": {
+          "url": "https://github.com/LQuatre/rustycursor/releases/download/v0.1.1/rustycursor-0.1.1-x64.zip",
+          "sha256": "e2298559239a5db46e62ed1980a4f1cce8ab1cbc16f5b18a4672387759cd0d4a",
+          "size": 10859919
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/LQuatre/rustycursor/releases/download/v0.1.1/rustycursor-256.png",
+      "summary": "Cursor packs for Windows in one click, with their authors and sources",
+      "description": "A gallery of cursor packs, each with its author, licence and source. Hover a pack to try its arrow before you install it. Applies a pack without administrator rights, imports your own from a zip or a folder, puts your earlier cursors back, and can follow Windows' light and dark theme. Packs are downloaded from their authors' GitHub releases and checked by SHA-256. The program is unsigned.",
+      "usage": "Install it, then Open it. Removing it restores your earlier cursors automatically (or use Restore at any time)."
     }
   ]
 }

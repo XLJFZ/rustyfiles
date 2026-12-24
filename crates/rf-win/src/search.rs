@@ -316,6 +316,16 @@ mod tests {
     }
 
     #[test]
+    fn persian_names_are_found_with_and_without_the_half_space() {
+        let root = tree("fa");
+        std::fs::write(root.join("d/می\u{200C}خواهم.txt"), b"x").unwrap();
+        for typed in ["میخواهم", "می\u{200C}خواهم", "می*م.txt"] {
+            assert_eq!(run(&root, typed, 100).0, vec!["می\u{200C}خواهم.txt"], "{typed}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn max_results_and_cancel() {
         let root = tree("max");
         let (n, st) = run(&root, "*.txt", 2);

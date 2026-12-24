@@ -1999,14 +1999,16 @@ fn forwarded_launch(msg: &str, prefs: &crate::settings::Settings) -> (Location, 
 }
 
 pub(crate) fn startup_folder(prefs: &crate::settings::Settings) -> Option<PathBuf> {
-    if prefs.startup != crate::settings::StartupPref::NewTab
-        || prefs.new_tab_opens != crate::settings::NewTabOpens::Folder
-        || prefs.new_tab_folder.is_empty()
-    {
-        return None;
-    }
-    let raw = prefs.new_tab_folder.as_str();
-    if raw.starts_with(r"\\") || raw.starts_with("//") {
+    use crate::settings::{NewTabOpens, StartupPref};
+    let raw = match prefs.startup {
+        StartupPref::NewTab if prefs.new_tab_opens == NewTabOpens::Folder => prefs.new_tab_folder.as_str(),
+        // "Open specific pages" with one folder is the place rustyfiles starts in too: Win+E opened Home with Downloads as the only
+        // page (Discord, 2026-12-23: "tabs and startup, both are set to downloads folder ... but Win+E still takes me to homepage").
+        // With several pages Win+E has no one folder to open, and keeps Explorer's Home/This PC.
+        StartupPref::Pages if prefs.startup_pages.len() == 1 => prefs.startup_pages[0].as_str(),
+        _ => return None,
+    };
+    if raw.is_empty() || raw.starts_with(r"\\") || raw.starts_with("//") {
         return None;
     }
     let p = PathBuf::from(raw);
@@ -3658,6 +3660,18 @@ impl Workspace {
     pub(crate) fn open_tab_as_set(&mut self, loc: Location, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
         let front = cx.global::<crate::settings::Settings>().focus_new_tab != shift;
         self.open_tab_beside(loc, None, front, window, cx);
+    }
+
+    /// A place of the sidebar in a tab of its own (the middle button or Ctrl+click).
+    fn open_place_tab(&mut self, loc: Location, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Home and the Recycle Bin that are open already: their tab comes forward, no second one (issue 300)
+        if matches!(loc, Location::Home | Location::RecycleBin)
+            && let Some(ix) = self.tab_showing(&loc, cx)
+        {
+            self.activate(ix, window, cx);
+            return;
+        }
+        self.open_tab_as_set(loc, shift, window, cx);
     }
 
     /// A tab the user opens in this window, shown at once (`front`) or left behind, with `select` selected in it. "New tabs open
@@ -5646,7 +5660,9 @@ impl Workspace {
             // A path on a tab is shortened from the front by hand (issue 3323): the text layout only cuts at the end, which hid
             // the folder the tab is in and left tabs under one parent reading the same.
             let outer_w = if pinned { pinned_ws[i] } else if fit_names { TAB_MAX_W } else { tab_w };
-            let chrome_w = TAB_CHROME_W - if close_buttons && !pinned { 0. } else { TAB_CLOSE_W } - if roomy { 0. } else { 22. } + if term_dir.is_some() && roomy { TAB_TERMINAL_W } else { 0. };
+            // the room after the title of a tab with no button at its end (see TAB_END_ROOM)
+            let end_room = if !close_buttons && !pinned && term_dir.is_none() { TAB_END_ROOM } else { 0. };
+            let chrome_w = TAB_CHROME_W - if close_buttons && !pinned { 0. } else { TAB_CLOSE_W } + end_room - if roomy { 0. } else { 22. } + if term_dir.is_some() && roomy { TAB_TERMINAL_W } else { 0. };
             let path_w = (outer_w - chrome_w).max(0.);
             let path_px = rems(0.75).to_pixels(window.rem_size());
             let measure_path = |text: &str| f32::from(window.text_system().layout_line(text, path_px, &[name_style.to_run(text.len())], None).width);
@@ -5683,7 +5699,7 @@ impl Workspace {
                 };
                 let name = window.text_system().layout_line(measured.as_str(), name_px, &[name_style.to_run(measured.len())], None).width;
                 let close = if close_buttons { 0. } else { TAB_CLOSE_W };
-                (f32::from(name) + TAB_CHROME_W - close + if term_dir.is_some() { TAB_TERMINAL_W } else { 0. }).clamp(TAB_MIN_W, TAB_MAX_W)
+                (f32::from(name) + TAB_CHROME_W - close + end_room + if term_dir.is_some() { TAB_TERMINAL_W } else { 0. }).clamp(TAB_MIN_W, TAB_MAX_W)
             } else {
                 tab_w
             };
@@ -5719,7 +5735,7 @@ impl Workspace {
                     .h(px(tab_h))
                     .w(px(tab_w))
                     .pl_3()
-                    .pr_1()
+                    .pr(px(4. + end_room))
                     .gap_2()
                     .items_center()
                     .when(pinned && !named_pin, |d| d.px(px(0.)).justify_center())
@@ -6122,7 +6138,17 @@ impl Workspace {
                     )
                     .children(session_label)
                     .children(tabs)
-                    .children(new_tab),
+                    .children(new_tab)
+                    // a tab let go of on the bar's empty part, after the last tab, goes to the end (Discord, 2026-12-23: it did
+                    // nothing). A tab under the pointer takes the drop first; this is no window-moving hitbox (no occlude). Not with
+                    // the tabs in a column: those are not on this bar.
+                    .when(!vertical_tabs, |d| {
+                        d.on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
+                            hide_tab_drag_popup(cx);
+                            let last = this.tabs.len().saturating_sub(1);
+                            this.move_tab(d.ix, last, window, cx)
+                        }))
+                    }),
         )
     }
 
@@ -8857,7 +8883,15 @@ impl Workspace {
                         .child(Icon::new(L::Eject).size(icon::SM).text_color(p.text_tertiary)),
                 )
             })
-            .on_click(cx.listener(move |this, _, window, cx| this.navigate(target.clone(), window, cx)))
+            // Ctrl: in a new tab, as in Explorer, the folder tree and the bookmarks bar (issue 5400)
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                if !ev.modifiers().control {
+                    this.navigate(target.clone(), window, cx);
+                } else if ev.click_count() < 2 {
+                    // (not for the second click of a double click: the first one's tab is enough)
+                    this.open_place_tab(target.clone(), ev.modifiers().shift, window, cx);
+                }
+            }))
             .when(recycle_icon_watch, |d| {
                 d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.places.update(cx, |places, cx| places.set_recycle_icon_hovered(*hovered, cx));
@@ -8892,16 +8926,7 @@ impl Workspace {
             })
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    // Home and the Recycle Bin that are open already: their tab comes forward, no second one (issue 300)
-                    if matches!(target2, Location::Home | Location::RecycleBin)
-                        && let Some(ix) = this.tab_showing(&target2, cx)
-                    {
-                        this.activate(ix, window, cx);
-                        return;
-                    }
-                    this.open_tab_as_set(target2.clone(), ev.modifiers.shift, window, cx);
-                }),
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.open_place_tab(target2.clone(), ev.modifiers.shift, window, cx)),
             )
             .when_some(drop_dir, |d, dir| {
                 let row = dir.clone();
@@ -9375,7 +9400,9 @@ impl Workspace {
             }
         }
         let pins_apart = self.shows_tree(rail) && !explorer_look;
-        if explorer_look && !pins_apart {
+        // (not on the rail: there every section after the pins starts with a line of its own, its heading, and this one made two
+        // lines between the pins and the drives; Discord thread 1583420830069690378, the Open / Save dialog's sidebar)
+        if explorer_look && !pins_apart && !rail {
             head = head.child(div().mx_2().mt(px(if extra_compact { 4. } else { 8. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
         }
         let pins_top = if pins_apart {
@@ -9940,7 +9967,8 @@ impl Workspace {
     fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, window: AnyWindowHandle, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let in_folder = {
             let loc = self.active_tab().read(cx).location();
-            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Tag(_) | Location::Library { .. })
+            // (a search started on Home has no folder, and its results had no count, issue 5208)
+            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Tag(_) | Location::Library { .. } | Location::Search { .. })
         };
         let dur_enabled = cx.global::<crate::settings::Settings>().statusbar_media_duration;
         self.active_tab().update(cx, |tab, cx| tab.sync_selection_duration(in_folder && dur_enabled, cx));
@@ -10205,6 +10233,10 @@ fn vertical_tabs_width(setting: f32, collapsed: bool) -> f32 {
 const TAB_CHROME_W: f32 = 12. + 14. + 8. + 8. + 22. + 4. + 2.;
 /// The close button and its gap, in [`TAB_CHROME_W`]: taken off when the setting hides the button.
 const TAB_CLOSE_W: f32 = 22. + 8.;
+/// What a tab with no button after its title (no close button, no terminal button) adds to its 4 px right padding, so the title ends
+/// as far from the right edge as the icon starts from the left one (12 px). WHY (Discord thread 1584888481451081818): with "Close
+/// buttons on tabs" off the title ran up to 4 px from the edge while the icon stood 12 px in, and the pill looked lopsided.
+const TAB_END_ROOM: f32 = 8.;
 /// The terminal button and its gap, on a tab that has one.
 const TAB_TERMINAL_W: f32 = 22. + 8.;
 const SIDEBAR_MIN: f32 = 160.;
@@ -12862,6 +12894,7 @@ impl Render for Workspace {
             .children(self.palette.clone())
             .children(self.quick_jump.clone())
             .children(if self.dialog.is_none() { menu.take() } else { None })
+            .children(crate::select_box::overlay(window, cx))
             .children(crate::prompt::current(window, cx))
             .children(crate::prop_chooser::overlay(window, cx))
             .children(crate::torrent_choice::overlay(window, cx))
@@ -13358,6 +13391,15 @@ mod launch_tests {
         prefs.startup = StartupPref::Continue;
         assert_eq!(startup_folder(&prefs), None);
         assert_eq!(super::win_e_folder(WIN_E_ARG, &prefs), None);
+
+        // "Open specific pages" with one local folder: Win+E opens it; with two, nothing changes
+        prefs.startup = StartupPref::Pages;
+        prefs.startup_pages = vec![dir.to_string_lossy().into_owned()];
+        assert_eq!(super::forwarded_launch(WIN_E_ARG, &prefs), (Location::Path(dir.clone()), None));
+        prefs.startup_pages.push(std::env::temp_dir().to_string_lossy().into_owned());
+        assert_eq!(super::win_e_folder(WIN_E_ARG, &prefs), None);
+        prefs.startup_pages = vec![r"\\server\share".into()];
+        assert_eq!(startup_folder(&prefs), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

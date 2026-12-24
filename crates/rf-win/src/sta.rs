@@ -19,7 +19,8 @@ use windows::core::w;
 type Job = Box<dyn FnOnce(HWND) + Send>;
 
 struct ShellThread {
-    hwnd: isize,
+    /// Its hidden owner window; 0 while a menu thread is still starting ([`start_menu`]): jobs posted then wait in `queue`.
+    hwnd: std::sync::atomic::AtomicIsize,
     queue: Mutex<VecDeque<Job>>,
     /// When the job running there began; `None` between jobs. Read by [`run_menu`] to tell a menu thread that is stuck.
     busy_since: Mutex<Option<std::time::Instant>>,
@@ -66,8 +67,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn drain(hwnd: HWND) {
     // (all STA threads share this window procedure: the window says whose queue it is)
-    let fixed = [THREAD.get(), DRAG_THREAD.get(), PREVIEW_THREAD.get(), CLIPBOARD_THREAD.get(), DESKTOPS_THREAD.get()].into_iter().flatten().find(|t| t.hwnd == hwnd.0 as isize);
-    let Some(t) = fixed.or_else(|| MENU_THREADS.lock().iter().copied().find(|t| t.hwnd == hwnd.0 as isize)) else { return };
+    let mine = |t: &&ShellThread| t.hwnd.load(std::sync::atomic::Ordering::SeqCst) == hwnd.0 as isize;
+    let fixed = [THREAD.get(), DRAG_THREAD.get(), PREVIEW_THREAD.get(), CLIPBOARD_THREAD.get(), DESKTOPS_THREAD.get()].into_iter().flatten().find(mine);
+    let Some(t) = fixed.or_else(|| MENU_THREADS.lock().iter().copied().find(mine)) else { return };
+    run_queue(t, hwnd);
+}
+
+/// Runs `t`'s jobs until its queue is empty.
+fn run_queue(t: &ShellThread, hwnd: HWND) {
     loop {
         let job = t.queue.lock().pop_front();
         match job {
@@ -81,54 +88,92 @@ fn drain(hwnd: HWND) {
     }
 }
 
+/// A shell thread's own set-up, on that thread: OLE and its hidden owner window.
+unsafe fn set_up(shell_thread: bool) -> isize {
+    unsafe {
+        ON_SHELL_THREAD.with(|c| c.set(shell_thread));
+        let _ = OleInitialize(None);
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let class = w!("rustyfiles.ShellOwner");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .unwrap_or_default();
+        hwnd.0 as isize
+    }
+}
+
+/// A shell thread's message pump, until the process ends.
+unsafe fn pump() {
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 fn start(name: &str, shell_thread: bool) -> ShellThread {
     let (tx, rx) = std::sync::mpsc::channel::<isize>();
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || unsafe {
-            ON_SHELL_THREAD.with(|c| c.set(shell_thread));
-            let _ = OleInitialize(None);
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let class = w!("rustyfiles.ShellOwner");
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(wndproc),
-                hInstance: hinst.into(),
-                lpszClassName: class,
-                ..Default::default()
-            };
-            RegisterClassW(&wc);
-            let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                class,
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-            .unwrap_or_default();
-            let _ = tx.send(hwnd.0 as isize);
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            let _ = tx.send(set_up(shell_thread));
+            pump();
         })
         .expect("spawn shell thread");
-    // the caller waits here for the thread's OLE set-up and window (a menu asks on the interface thread): a start that takes long
-    // is said, so a reported freeze on a right-click can be matched to it (issue 3523: a dump of the UI thread waiting there)
+    // the caller waits here for the thread's OLE set-up and window: a start that takes long is said (issue 3523: a dump of the UI
+    // thread waiting here for a menu thread, which now starts without a wait, `start_menu`)
     let asked = std::time::Instant::now();
     let hwnd = rx.recv().unwrap_or(0);
     let took = asked.elapsed();
     if took >= std::time::Duration::from_millis(200) {
         log::warn!("sta: starting a shell thread took {} ms (the caller waited for it)", took.as_millis());
     }
-    ShellThread { hwnd, queue: Mutex::new(VecDeque::new()), busy_since: Mutex::new(None) }
+    ShellThread { hwnd: std::sync::atomic::AtomicIsize::new(hwnd), queue: Mutex::new(VecDeque::new()), busy_since: Mutex::new(None) }
+}
+
+/// A new menu thread, not waited for. A menu thread is started from the interface thread, after the last one got stuck in a shell
+/// extension's call, and the new thread's start can wait on what that extension holds: [`start`]'s wait then froze the whole window
+/// (issue 3523: its log has "starting a shell thread took", then the interface thread held; repeated right-clicks, issue 5331).
+/// Jobs posted while it starts wait in its queue and run once its window is there; until then it counts as busy, so a start that
+/// never ends is left behind like a stuck job.
+fn start_menu() -> &'static ShellThread {
+    let t: &'static ShellThread = Box::leak(Box::new(ShellThread {
+        hwnd: std::sync::atomic::AtomicIsize::new(0),
+        queue: Mutex::new(VecDeque::new()),
+        busy_since: Mutex::new(Some(std::time::Instant::now())),
+    }));
+    std::thread::Builder::new()
+        .name("rf-menu-sta".into())
+        .spawn(move || unsafe {
+            let hwnd = set_up(true);
+            t.hwnd.store(hwnd, std::sync::atomic::Ordering::SeqCst);
+            *t.busy_since.lock() = None;
+            run_queue(t, HWND(hwnd as *mut _));
+            pump();
+        })
+        .expect("spawn menu thread");
+    t
 }
 
 /// Runs `f` on the shell STA thread. `f` receives the hidden owner window.
@@ -189,7 +234,7 @@ pub fn run_menu(f: impl FnOnce(HWND) + Send + 'static) {
                 if last.is_some() {
                     log::warn!("menus: the menu thread has been busy with one job for over {} s; a new one takes the menus", MENU_STUCK_AFTER.as_secs());
                 }
-                let fresh: &'static ShellThread = Box::leak(Box::new(start("rf-menu-sta", true)));
+                let fresh = start_menu();
                 threads.push(fresh);
                 fresh
             }
@@ -214,8 +259,12 @@ fn post_at(t: &ShellThread, job: Job, first: bool) {
     } else {
         t.queue.lock().push_back(job);
     }
-    unsafe {
-        let _ = PostMessageW(Some(HWND(t.hwnd as *mut _)), WM_RUN, WPARAM(0), LPARAM(0));
+    // (a menu thread still starting has no window yet: it runs its queue itself once it has one)
+    let hwnd = t.hwnd.load(std::sync::atomic::Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_RUN, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -323,6 +372,21 @@ fn from_start<R: Send + 'static>(limit: std::time::Duration, wait_cap: std::time
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+    /// Issue 3523: a menu thread is not waited for as it starts; the jobs posted meanwhile run once it is up, in order.
+    #[test]
+    fn jobs_posted_while_a_menu_thread_starts_run_in_order() {
+        let fresh = super::start_menu();
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        for i in 0..3 {
+            let tx = tx.clone();
+            super::post(fresh, Box::new(move |_| {
+                let _ = tx.send(i);
+            }));
+        }
+        let got: Vec<u32> = (0..3).filter_map(|_| rx.recv_timeout(Duration::from_secs(5)).ok()).collect();
+        assert_eq!(got, [0, 1, 2]);
+    }
+
     #[test]
     fn a_job_asked_first_runs_before_the_jobs_that_wait() {
         let (release, held) = std::sync::mpsc::channel::<()>();

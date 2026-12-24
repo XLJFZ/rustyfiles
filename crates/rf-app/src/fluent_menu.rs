@@ -1511,7 +1511,7 @@ impl MenuView {
                     .tooltip(move |_, cx| menu_tooltip(tip.clone(), cx))
                     .text_color(if q.enabled { p.text } else { p.text_tertiary })
                     .when(q.enabled, |d| {
-                        d.hover(|s| s.bg(p.hover))
+                        d.hover(|s| s.bg(p.menu_hover_fill()).text_color(p.menu_hover_ink()))
                             .active(|s| s.bg(p.pressed))
                             .on_click(cx.listener(move |_, _, window, cx| run_in_main(run.clone(), window, cx)))
                     })
@@ -1576,6 +1576,10 @@ impl MenuView {
     fn render_row(&self, level: usize, ix: usize, item: &Item, column: bool, side_col: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let highlighted = self.hl == Some((level, ix)) || self.open.get(level) == Some(&ix);
         let m = liquid::metrics(self.surface.glass());
+        // (a row that cannot be chosen is drawn with the dimmed colour, highlighted or not)
+        let mut lit = *p;
+        lit.text = p.menu_hover_ink();
+        let ink = if highlighted { &lit } else { p };
         match item {
             // (no row shrinks: in a level that scrolls, the list squeezed its rows to fit instead, and a submenu then opened beside
             // where its row would have been; issue 175)
@@ -1599,7 +1603,7 @@ impl MenuView {
                         enabled,
                         liquid::tick_slot(column, *checked),
                         side,
-                        p,
+                        ink,
                         self.windows_icons,
                         self.original_icons,
                         cx,
@@ -1613,7 +1617,7 @@ impl MenuView {
                         enabled,
                         liquid::TickSlot::None,
                         side,
-                        p,
+                        ink,
                         self.windows_icons,
                         self.original_icons,
                         cx,
@@ -1624,7 +1628,7 @@ impl MenuView {
                     .h(px(m.row_h))
                     .flex_shrink_0()
                     // (the liquid highlight is the capsule behind the rows, not a fill of the row)
-                    .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted && enabled, |d| d.bg(p.hover)).when(enabled, |d| d.active(|s| s.bg(p.pressed))))
+                    .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted && enabled, |d| d.bg(p.menu_hover_fill())).when(enabled, |d| d.active(|s| s.bg(p.pressed))))
                     .on_hover(cx.listener(move |m, on: &bool, _, cx| {
                         if *on {
                             m.hover_row(level, ix, false, cx)
@@ -1646,7 +1650,7 @@ impl MenuView {
                         .map(|d| if crate::settings::compact_menus() { d.gap_2() } else { d.gap_3() })
                         .items_center()
                         .rounded(px(if self.surface.glass() { m.hl_h / 2.0 } else { 4.0 }))
-                        .hover(|d| d.bg(p.hover))
+                        .hover(|d| d.bg(p.menu_hover_fill()).text_color(p.menu_hover_ink()))
                         .active(|d| d.bg(p.pressed))
                         .map(|d| if crate::settings::compact_menus() { d.text_size(compact_text()) } else { d.text_sm() })
                         .text_color(p.text)
@@ -1686,7 +1690,7 @@ impl MenuView {
                 .id(("mr", level * 1000 + ix))
                 .h(px(m.row_h))
                 .flex_shrink_0()
-                .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.hover)))
+                .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.menu_hover_fill())))
                 .on_hover(cx.listener(move |m, on: &bool, _, cx| {
                     if *on {
                         m.hover_row(level, ix, true, cx)
@@ -1701,7 +1705,7 @@ impl MenuView {
                     true,
                     liquid::tick_slot(column, false),
                     side_col.then_some(None),
-                    p,
+                    ink,
                     self.windows_icons,
                     self.original_icons,
                     cx,
@@ -2008,7 +2012,7 @@ impl MenuView {
         if self.surface.glass() {
             // one capsule behind the rows (the list's first child), gliding from row to row
             if let Some(top) = self.capsule_top(lv, items, &m) {
-                list = list.child(liquid::highlight_capsule(top, &m, p.dark));
+                list = list.child(liquid::highlight_capsule(top, &m, p.dark, p.menu_hover_bg));
             }
         }
         for (ix, item) in items.iter().enumerate() {
