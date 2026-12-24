@@ -29,6 +29,10 @@ mod preview_dock;
 #[cfg(windows)]
 #[path = "cloud_preview.rs"]
 mod cloud_preview;
+// the preview pane in a phone's folder: a copy of the focused file
+#[cfg(windows)]
+#[path = "device_preview.rs"]
+mod device_preview;
 // commands typed into the address field (setting `address_commands`): what the Enter handler does with text that is not a place
 #[path = "address_cmd.rs"]
 mod address_cmd;
@@ -858,6 +862,8 @@ pub struct Workspace {
     preview: Entity<Preview>,
     #[cfg(windows)]
     cloud_preview: Option<cloud_preview::CloudPreview>,
+    #[cfg(windows)]
+    device_preview: Option<device_preview::DevicePreview>,
     preview_open: bool,
     /// The window has no room for the open preview pane, which then hides (`preview_room`): the toolbar's button shows it off, and a
     /// press closes the preview (issue 1458: the button stayed lit while the pane was gone).
@@ -2852,6 +2858,8 @@ impl Workspace {
             preview,
             #[cfg(windows)]
             cloud_preview: None,
+            #[cfg(windows)]
+            device_preview: None,
             quick_look: None,
             preview_open: prefs.preview_open,
             preview_no_room: false,
@@ -3262,12 +3270,18 @@ impl Workspace {
     fn pane_target(&self, cx: &App) -> Option<(PathBuf, rf_core::Entry)> {
         #[cfg(windows)]
         if let Some(preview) = &self.cloud_preview { return preview.target(); }
+        #[cfg(windows)]
+        if let Some(preview) = &self.device_preview { return preview.target(); }
         self.active_tab().read(cx).preview_target()
     }
 
     fn pane_content(&self, _p: &Palette, _cx: &Context<Self>) -> AnyElement {
         #[cfg(windows)]
         if let Some(panel) = self.cloud_preview.as_ref().and_then(|pv| pv.placeholder(_p, _cx)) {
+            return panel;
+        }
+        #[cfg(windows)]
+        if let Some(panel) = self.device_preview.as_ref().and_then(|pv| pv.placeholder(_p)) {
             return panel;
         }
         self.preview.clone().into_any_element()
@@ -12267,10 +12281,11 @@ impl Render for Workspace {
             }
         };
         // (a search started on Home has no folder (`Location::path` is None, issue 377), but its results are files like any other:
-        // the pane shows them too, issue 2351)
+        // the pane shows them too, issue 2351; a phone's folder is a shell folder with no path, and its files are previewed from a
+        // copy, see device_preview.rs)
         let previewable = {
             let loc = self.active_tab().read(cx).location();
-            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Search { .. })
+            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Search { .. } | Location::Shell { .. })
         };
         let content_left_border_w = if windows_theme { 0. } else { CONTENT_BORDER_W };
         let content_right_inset_w = if !windows_theme && !compact { CONTENT_BORDER_W + CONTENT_CARD_RIGHT_MARGIN_W } else { 0. };
@@ -12283,6 +12298,8 @@ impl Render for Workspace {
         let pane_shown = self.preview_open && self.compact.is_none() && has_room && previewable;
         #[cfg(windows)]
         self.sync_cloud_preview(pane_shown, window.is_window_active(), cx);
+        #[cfg(windows)]
+        self.sync_device_preview(pane_shown, cx);
         let right_preview_width = docked_right_preview_width(
             pane_shown,
             preview_bottom,

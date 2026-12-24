@@ -291,15 +291,18 @@ pub fn room_above(glass_top: i32, scale: f32, dock: f32, work: Rect) -> f32 {
     room as f32 / scale.max(0.01)
 }
 
-/// Whether the pointer (`cursor`, device px, screen coordinates) is on NEITHER the open preview (`preview`) NOR the dock's middle glass
-/// (`glass`, with the part an icon grows over its top edge). The pointer's leaving is otherwise only known from the toolkit's hover
-/// events, and Windows tells a window that the pointer left it without a last move event: a pointer that goes from a card straight out
-/// of the preview, or from an icon up out of the dock's window, would leave the machine believing it is still there. The caller asks
-/// this while a preview is open and, when it is true, tells the machine that the pointer left both. Inside the dock's glass the toolkit's
-/// own events are reliable (the pointer moves inside that window), so the glass counts as "not away" whatever icon is under it.
-pub fn pointer_away(cursor: (i32, i32), preview: Rect, glass: Rect, scale: f32, dock: f32) -> bool {
-    let dock = Rect::new(glass.left, glass.top - px(ICON_GROW * super::size::sane(dock), scale), glass.right, glass.bottom);
-    !preview.contains(cursor.0, cursor.1) && !dock.contains(cursor.0, cursor.1)
+/// Whether the pointer (`cursor`, device px, screen coordinates) is on NEITHER the open preview (`preview`) NOR any island glass of
+/// the dock (`glasses` with the part an icon grows over its top edge). Every island counts here. A running app on the left island
+/// opens the same preview as one in the middle. Counting only the middle glass read a pointer still resting on the left island as
+/// away and the preview closed under it (issue 5443). The pointer leaving is otherwise only known from the toolkit hover events and
+/// Windows tells a window that the pointer left it without a last move event. A pointer that goes from a card straight out of the
+/// preview or from an icon up out of the dock window would leave the machine believing it is still there. The caller asks this while
+/// a preview is open and tells the machine that the pointer left both when it is true. Inside an island glass the toolkit events are
+/// reliable because the pointer moves inside that window. The glass counts as not away whatever icon is under it.
+pub fn pointer_away(cursor: (i32, i32), preview: Rect, glasses: &[Rect], scale: f32, dock: f32) -> bool {
+    let grow = px(ICON_GROW * super::size::sane(dock), scale);
+    !preview.contains(cursor.0, cursor.1)
+        && !glasses.iter().any(|glass| Rect::new(glass.left, glass.top - grow, glass.right, glass.bottom).contains(cursor.0, cursor.1))
 }
 
 // ---------------------------------------------------------------- the preview's cards
@@ -875,19 +878,24 @@ mod tests {
         let preview = Rect::new(1000, 900, 1400, 1100);
         let glass = Rect::new(900, 1134, 1500, 1206);
         // on a card, on the dock's glass, on an icon grown over the glass's top edge (8 px at 100 %)
-        assert!(!pointer_away((1200, 1000), preview, glass, 1.0, 1.0));
-        assert!(!pointer_away((1200, 1170), preview, glass, 1.0, 1.0));
-        assert!(!pointer_away((1200, 1127), preview, glass, 1.0, 1.0), "the grown icon is the dock");
-        // the 16 px gap between them, beside the preview, above it, on another island, off the screen's work area
-        assert!(pointer_away((1200, 1115), preview, glass, 1.0, 1.0), "the gap is neither");
-        assert!(pointer_away((1450, 1000), preview, glass, 1.0, 1.0));
-        assert!(pointer_away((1200, 850), preview, glass, 1.0, 1.0));
-        assert!(pointer_away((300, 1170), preview, glass, 1.0, 1.0));
+        assert!(!pointer_away((1200, 1000), preview, &[glass], 1.0, 1.0));
+        assert!(!pointer_away((1200, 1170), preview, &[glass], 1.0, 1.0));
+        assert!(!pointer_away((1200, 1127), preview, &[glass], 1.0, 1.0), "the grown icon is the dock");
+        // the 16 px gap between them and beside the preview and above it and off the screen work area
+        assert!(pointer_away((1200, 1115), preview, &[glass], 1.0, 1.0), "the gap is neither");
+        assert!(pointer_away((1450, 1000), preview, &[glass], 1.0, 1.0));
+        assert!(pointer_away((1200, 850), preview, &[glass], 1.0, 1.0));
+        assert!(pointer_away((300, 1170), preview, &[glass], 1.0, 1.0));
+        // issue 5443: the left island glass counts as the dock too and the gap between the islands does not
+        let left = Rect::new(100, 1134, 500, 1206);
+        assert!(!pointer_away((300, 1170), preview, &[left, glass], 1.0, 1.0), "the left island is the dock");
+        assert!(!pointer_away((300, 1127), preview, &[left, glass], 1.0, 1.0), "the grown icon is the dock");
+        assert!(pointer_away((700, 1170), preview, &[left, glass], 1.0, 1.0), "between the islands is away");
         // the right/bottom edge is outside, as everywhere else
-        assert!(pointer_away((1400, 1000), preview, glass, 1.0, 1.0));
+        assert!(pointer_away((1400, 1000), preview, &[glass], 1.0, 1.0));
         // the growth is scaled with the monitor: 8 px at 100 % is 12 px at 150 %
-        assert!(!pointer_away((1200, 1123), preview, glass, 1.5, 1.0));
-        assert!(pointer_away((1200, 1123), preview, glass, 1.0, 1.0));
+        assert!(!pointer_away((1200, 1123), preview, &[glass], 1.5, 1.0));
+        assert!(pointer_away((1200, 1123), preview, &[glass], 1.0, 1.0));
     }
 
     #[test]

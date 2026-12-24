@@ -678,6 +678,14 @@ pub fn empty_read_is_believable(folder_listed: bool, unreadable_links: usize) ->
     folder_listed && unreadable_links == 0
 }
 
+/// Whether the shortcuts that could not be read (`first`, their file names) are broken rather than held for a moment: the same ones
+/// could not be read again (`again`) a little later. A broken shortcut is left out of the seeding, as it is when other pins are read
+/// beside it. Without this a single broken shortcut in the pin folder, with no other pin, made every "Pin to the dock" fail for good
+/// (Discord, 1.3.4-beta.3: "TaskbarUnavailable" on every try, for days).
+pub fn unreadable_lasts(first: &[String], again: &[String]) -> bool {
+    !first.is_empty() && first == again
+}
+
 /// Applies `edit` to the list (seeding it first from `taskbar`, which is asked for only when the list is not seeded yet) and writes the
 /// result. When the list was seeded by this very change, the shortcuts of the seeded pins are COPIED by `copy_links` (see
 /// [`localize_links`]) after `edit` has said it changed something: a change that changes nothing copies and writes nothing. Blocks (disk,
@@ -1159,6 +1167,15 @@ mod tests {
         assert!(empty_read_is_believable(true, 0), "a folder with no pins in it, or none at all");
         assert!(!empty_read_is_believable(false, 0), "the folder could not be listed: not 'no pins'");
         assert!(!empty_read_is_believable(true, 2), "shortcuts were there and could not be read");
+    }
+
+    #[test]
+    fn a_shortcut_that_cannot_be_read_twice_in_a_row_is_taken_for_broken() {
+        let a = vec!["Broken.lnk".to_string()];
+        assert!(unreadable_lasts(&a, &a.clone()), "the same shortcut failed again: broken, left out");
+        assert!(!unreadable_lasts(&a, &[]), "it could be read the second time: it was held for a moment");
+        assert!(!unreadable_lasts(&a, &["Other.lnk".to_string()]), "another one failed: still a passing failure");
+        assert!(!unreadable_lasts(&[], &[]), "nothing was unreadable: nothing to decide here");
     }
 
     #[test]

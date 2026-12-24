@@ -1,0 +1,69 @@
+# The "What's new" page of 1.3.4 (src/whats_new.rs), for someone coming from 1.3.3. One file per release, betas included; a new
+# file is listed in `FILES` there. `icon` is a name from the `icon_named` table, `action` (optional) a Settings page from `action_place`.
+version = "1.3.4"
+
+[title]
+en = "What's new in 1.3.4"
+tr = "1.3.4'te neler yeni"
+
+[subtitle]
+en = "Our own emoji panel and clipboard pictures, cloud storage, a HyperIsland that follows your copies, a lighter interface, and hundreds of fixes from contributors."
+tr = "Kendi emoji panelimiz ve panoda resimler, bulut depolama, kopyalarınızı izleyen HyperIsland, daha hafif bir arayüz ve katkıcılardan yüzlerce düzeltme."
+
+[[card]]
+icon = "sparkles"
+action = "shortcuts"
+[card.title]
+en = "Our own emoji panel and clipboard history"
+tr = "Kendi emoji panelimiz ve pano geçmişi"
+[card.text]
+en = "Win+. opens emoji, kaomoji and symbols with a search in your language, in the theme and window material you chose. In shell mode Win+V shows your clipboard history, with a small picture of each copied image. Turn them on in Settings › Keyboard and mouse › Shortcuts."
+tr = "Win+. emoji, kaomoji ve sembolleri kendi dilinizde aramayla, seçtiğiniz tema ve pencere malzemesiyle açıyor. Kabuk modunda Win+V pano geçmişini, kopyaladığınız her resmin küçük görüntüsüyle gösteriyor. Ayarlar › Klavye ve fare › Kısayollar'dan açabilirsiniz."
+
+[[card]]
+icon = "hard-drive"
+action = "addons"
+[card.title]
+en = "Cloud storage with hyperdrive"
+tr = "hyperdrive ile bulut depolama"
+[card.text]
+en = "Google Drive, OneDrive, Dropbox and the other services rclone knows open as places in the sidebar and in tabs, with their copies in the Status Center. Install hyperdrive from Settings › Add-ons."
+tr = "Google Drive, OneDrive, Dropbox ve rclone'un tanıdığı diğer servisler kenar çubuğunda ve sekmelerde birer konum olarak açılıyor, kopyaları Durum Merkezi'nde görünüyor. hyperdrive'ı Ayarlar › Eklentiler'den kurabilirsiniz."
+
+[[card]]
+icon = "panel-bottom"
+action = "dock"
+[card.title]
+en = "HyperIsland and a Dock that answers sooner"
+tr = "HyperIsland ve daha çabuk yanıt veren Dock"
+[card.text]
+en = "HyperIsland shows long copies, moves and downloads with their progress, and a seek bar for your music. The left island shows window previews, apps you start open in front, Start shows its apps at once, and an auto-hidden Dock slides away and back."
+tr = "HyperIsland uzun kopyalamaları, taşımaları ve indirmeleri ilerlemesiyle, müziğinizi de ilerleme çubuğuyla gösteriyor. Sol ada pencere önizlemesi gösteriyor, başlattığınız uygulamalar öne açılıyor, Başlat uygulamalarını hemen gösteriyor ve otomatik gizlenen Dock kayarak gidip geliyor."
+
+[[card]]
+icon = "zap"
+[card.title]
+en = "A lighter interface"
+tr = "Daha hafif bir arayüz"
+[card.text]
+en = "rustyfiles draws its windows with a library of its own: the first window comes about 9 % sooner, the program is 8.5 MB smaller, and an idle window no longer uses the processor at all."
+tr = "rustyfiles pencerelerini kendi kitaplığıyla çiziyor: ilk pencere yaklaşık %9 daha erken geliyor, program 8,5 MB küçüldü ve boşta duran bir pencere artık işlemciyi hiç kullanmıyor."
+
+[[card]]
+icon = "archive"
+action = "addons"
+[card.title]
+en = "Downloads you can watch, and a clearer add-on list"
+tr = "İzlenebilen indirmeler ve daha derli toplu eklenti listesi"
+[card.text]
+en = "A video torrent in hyperdownload can be watched while it downloads, and torrents tell you when they start and finish. Each add-on shows its name, its tags and what it does, with its version and an update check beside it."
+tr = "hyperdownload'da bir video torrenti inerken izlenebiliyor; torrentler başlayınca ve bitince haber veriyor. Her eklenti adını, etiketlerini ve ne yaptığını, yanında sürümü ve güncelleme denetimiyle gösteriyor."
+
+[[card]]
+icon = "refresh"
+[card.title]
+en = "Hundreds of fixes"
+tr = "Yüzlerce düzeltme"
+[card.text]
+en = "A right-click no longer freezes the window, Undo brings files back after a repeated delete, archives ask before they overwrite, and contributors fixed the Dock, tabs, search, previews and much more. Thank you all."
+tr = "Sağ tık artık pencereyi dondurmuyor, tekrar silmeden sonra Geri al dosyaları getiriyor, arşivler üzerine yazmadan önce soruyor; katkıcılar Dock'ta, sekmelerde, aramada, önizlemelerde ve daha birçok yerde düzeltme yaptı. Hepinize teşekkürler."

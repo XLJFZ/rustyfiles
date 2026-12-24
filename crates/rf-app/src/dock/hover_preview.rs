@@ -415,7 +415,16 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
     // the preview, or from an icon up out of the dock's window, is never reported by the toolkit's hover events. Read it here; the
     // machine ignores a repeat of what it already knows.
     if let (Some(cursor), Some((scale, _, glass))) = (geo::cursor(), popup_win::anchor_basis(cx))
-        && { let edge = host::dock_edge(cx); let axes = |r| rf_win::dock::layout::edge_axes(r, edge); let pointer = if host::vertical(cx) { (cursor.1, cursor.0) } else { cursor }; preview::pointer_away(pointer, axes(rect), axes(glass), scale, host::size_on(host::active(cx), cx)) }
+        && {
+            let edge = host::dock_edge(cx);
+            let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
+            let pointer = if host::vertical(cx) { (cursor.1, cursor.0) } else { cursor };
+            // Every island glass counts as the dock here. A running app on the left island opens this same preview and
+            // counting only the middle glass closed it while the pointer still rested on that icon (issue 5443).
+            let mut glasses = vec![axes(glass)];
+            glasses.extend([host::Kind::Left, host::Kind::Right].into_iter().filter_map(|kind| host::current_glass_rect(kind, cx)).map(|r| axes(r)));
+            preview::pointer_away(pointer, axes(rect), &glasses, scale, host::size_on(host::active(cx), cx))
+        }
     {
         feed(Input::Icon(None), cx);
         feed(Input::Preview(false), cx);

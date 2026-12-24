@@ -8832,6 +8832,15 @@ impl FolderView {
         Some((service, self.generation, folder.child(&e.name)?, size, e.clone()))
     }
 
+    /// The focused file of a shell folder that is no folder on a disk (a phone's, a camera's): its parsing name, its size when the
+    /// device gave one, and its row. `None` for a folder, an item with a real path (`preview_target` has it) and anywhere else.
+    pub(crate) fn device_file(&self) -> Option<(String, Option<u64>, Entry)> {
+        if self.picking || !matches!(self.location(), Location::Shell { .. }) { return None; }
+        let ei = self.cursor_entry()?;
+        let item = self.shell_items.get(ei as usize).filter(|c| !c.is_folder && c.fs_path.is_none())?;
+        Some((item.parsing.clone(), item.size, self.entries.get(ei as usize)?.clone()))
+    }
+
     pub(crate) fn can_preview(&self) -> bool {
         #[cfg(windows)]
         if self.location().cloud_address().is_some() { return self.cloud_file().is_some(); }

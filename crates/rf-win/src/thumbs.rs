@@ -162,7 +162,11 @@ fn design_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     if &head != b"%PDF-" {
         return None;
     }
-    // Windows' PDF engine on a thread of its own (it wants a multithreaded apartment)
+    pdf_first_page(path, size)
+}
+
+/// The first page of a PDF, drawn by Windows' PDF engine on a thread of its own (it wants a multithreaded apartment).
+fn pdf_first_page(path: &Path, size: u32) -> Option<Bgra> {
     let p = path.to_path_buf();
     std::thread::spawn(move || -> Option<Bgra> {
         let pdf = crate::look::pdf::Pdf::open(&p, None).ok()?;
@@ -270,6 +274,15 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         && is_common_picture(path)
         && path.extension().and_then(|e| e.to_str()).is_some_and(foreign_picture_provider)
         && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size)
+    {
+        return Ok(b);
+    }
+    // The same for a PDF with a provider from outside Windows: Adobe's PDFShell64.dll ended the program seven times on one folder
+    // of PDFs (issue 5483). A PDF Windows cannot draw (a password) still goes to the shell.
+    if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        && foreign_picture_provider("pdf")
+        && let Some(b) = pdf_first_page(path, size)
     {
         return Ok(b);
     }

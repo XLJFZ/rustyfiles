@@ -835,7 +835,9 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
     // menu never takes it, so its first level opens unfocused like a submenu), then drop
     // the stale ones
     for (lv, key) in wanted.iter().enumerate().skip(keep) {
-        match open_level(view.clone(), lv, key.bounds, lv == 0 && !passive, dark, display, surface, passive, cx) {
+        // a level that only changed its size or place (rows that came late) takes its old window's spot without a fade
+        let replaces = lv < have.len() && have[lv].1.root_gen == key.root_gen && have[lv].1.path == key.path;
+        match open_level(view.clone(), lv, key.bounds, lv == 0 && !passive, replaces, dark, display, surface, passive, cx) {
             Some(h) => wins.push((h, key.clone())),
             None if lv == 0 => return false,
             None => break,
@@ -861,6 +863,7 @@ fn open_level(
     level: usize,
     bounds: Bounds<Pixels>,
     focus: bool,
+    replaces: bool,
     dark: bool,
     display: Option<DisplayId>,
     surface: Popup,
@@ -892,6 +895,11 @@ fn open_level(
     };
     let r = cx.open_window_sync(opts, move |w, cx| {
         let hwnd = theme::style_popup(w, cx, dark, liquid);
+        // DWM faded the new window in over the list although its menu was already on the screen: the menu flickered when the
+        // shell's rows came after it had opened (issue 5499).
+        if replaces {
+            rf_win::window::set_no_transitions(hwnd);
+        }
         if surface == Popup::Card && os_corners {
             rf_win::window::set_rounded_no_border(hwnd);
         }
