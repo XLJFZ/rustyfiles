@@ -4,7 +4,8 @@
 //!
 //! THE CONTENT is written per release in `whats_new/<version>.toml` (title, subtitle, cards with an icon, a title, a text, and
 //! optionally a Settings page the card links to), in English and Turkish, and compiled into the program (`FILES`). A release with no
-//! file shows nothing. The page speaks Turkish when the interface is Turkish and English otherwise.
+//! file shows nothing. The page speaks Turkish when the interface is Turkish and English otherwise. A beta has a page of its own
+//! (`1.3.4-beta.3.toml`): the user, 2026-12-24, after 1.3.4-beta.1 to beta.3 went out without one, every beta shows its own page.
 //!
 //! WHEN IT SHOWS (`decide`, pure): `Settings::whats_new_seen` holds the last version the page was decided for. A copy whose version is
 //! newer gets the page (if the switch is on and the version has a file) and records the version either way, so turning the switch
@@ -33,7 +34,7 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 /// The bundled pages, one file per release. A new release's file is listed here (a test fails for a file in the folder that is not).
-const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml")];
+const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml")];
 
 const NOTES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases/tag/v";
 
@@ -88,16 +89,36 @@ pub fn releases() -> &'static [Release] {
     })
 }
 
-/// A version's x.y.z (a pre-release or build part is dropped: a beta of 1.3.3 and 1.3.3 itself are one page, shown once).
-pub type Core = (u32, u32, u32);
+/// A version in order: x, y, z, then 0 for a pre-release (with its number: beta.3 is 3) or 1 for the release itself, so
+/// 1.3.4-beta.2 < 1.3.4-beta.3 < 1.3.4. A build part (`+abc`) is dropped. Each beta is a version of its own, with its own page.
+pub type Core = (u32, u32, u32, u32, u32);
 
 pub fn core_of(version: &str) -> Option<Core> {
-    let core = version.trim().trim_start_matches('v').split(['-', '+']).next()?;
+    let v = version.trim().trim_start_matches('v').split('+').next()?;
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
-    parts.next().is_none().then_some((major, minor, patch))
+    if parts.next().is_some() {
+        return None;
+    }
+    let (stage, n) = match pre {
+        None => (1, 0),
+        Some(p) => {
+            let digits: String = p.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+            (0, digits.parse().unwrap_or(0))
+        }
+    };
+    Some((major, minor, patch, stage, n))
+}
+
+/// The version as it is recorded: without a leading `v` or a build part.
+fn recorded_form(version: &str) -> String {
+    version.trim().trim_start_matches('v').split('+').next().unwrap_or_default().to_string()
 }
 
 /// What to do at the first main window of a start.
@@ -124,8 +145,10 @@ pub fn is_existing_install(first_start_ms: i64, now_ms: i64) -> bool {
 pub fn decide(seen: &str, current: &str, enabled: bool, existing_install: bool, releases: &[Release]) -> Decision {
     let nothing = Decision { record: None, show: false, since: None };
     let Some(now) = core_of(current) else { return nothing };
-    let record = Some(format!("{}.{}.{}", now.0, now.1, now.2));
-    let since = core_of(seen);
+    let record = Some(recorded_form(current));
+    // Before betas had pages of their own the record held only x.y.z, written by its betas too: a record "1.3.4" seen by a beta of
+    // 1.3.4 is that old form, so it counts as before the betas' pages.
+    let since = core_of(seen).map(|was| if was.3 == 1 && now.3 == 0 && (was.0, was.1, was.2) == (now.0, now.1, now.2) { (was.0, was.1, was.2, 0, 0) } else { was });
     let updated = match since {
         // same or older than the record (a downgrade): nothing to tell, and the record stays so the next update still counts
         Some(was) if was >= now => return nothing,
@@ -250,6 +273,9 @@ fn icon_named(name: &str) -> Option<L> {
         "sparkles" => L::Sparkles,
         "eye" => L::Eye,
         "panel-bottom" => L::PanelBottom,
+        "archive" => L::Archive,
+        "hard-drive" => L::HardDrive,
+        "zap" => L::Zap,
         _ => return None,
     })
 }
@@ -262,6 +288,8 @@ fn action_place(name: &str) -> Option<Place> {
         "desktop" => Sub::Desktop,
         "about" => Sub::About,
         "language" => Sub::GeneralLanguage,
+        "shortcuts" => Sub::Shortcuts,
+        "addons" => Sub::Addons,
         _ => return None,
     }))
 }
@@ -452,10 +480,13 @@ mod tests {
     }
 
     #[test]
-    fn versions_compare_by_x_y_z_and_ignore_the_pre_release_part() {
-        assert_eq!(core_of("1.3.3"), Some((1, 3, 3)));
-        assert_eq!(core_of("v1.3.3-beta.2"), Some((1, 3, 3)));
-        assert_eq!(core_of("1.3.3+abc"), Some((1, 3, 3)));
+    fn versions_compare_by_x_y_z_then_their_beta_before_the_release() {
+        assert_eq!(core_of("1.3.3"), Some((1, 3, 3, 1, 0)));
+        assert_eq!(core_of("v1.3.3-beta.2"), Some((1, 3, 3, 0, 2)));
+        assert_eq!(core_of("1.3.3+abc"), Some((1, 3, 3, 1, 0)));
+        assert!(core_of("1.3.4-beta.2") < core_of("1.3.4-beta.3"));
+        assert!(core_of("1.3.4-beta.3") < core_of("1.3.4"));
+        assert!(core_of("1.3.4-beta.10") > core_of("1.3.4-beta.9"), "numbers, not text");
         assert_eq!(core_of("1.3"), None);
         assert_eq!(core_of("1.3.3.4"), None);
         assert_eq!(core_of(""), None);
@@ -476,7 +507,7 @@ mod tests {
         let d = decide("1.3.2", "1.3.3", true, true, &all);
         assert!(d.show);
         assert_eq!(d.record.as_deref(), Some("1.3.3"));
-        assert_eq!(d.since, Some((1, 3, 2)));
+        assert_eq!(d.since, Some((1, 3, 2, 1, 0)));
         // the next start has the record: nothing
         assert_eq!(decide("1.3.3", "1.3.3", true, true, &all), Decision { record: None, show: false, since: None });
     }
@@ -494,7 +525,7 @@ mod tests {
     {
         let all = [page("1.3.3")];
         let d = decide("1.3.3", "1.3.4", true, true, &all);
-        assert_eq!(d, Decision { record: Some("1.3.4".into()), show: false, since: Some((1, 3, 3)) });
+        assert_eq!(d, Decision { record: Some("1.3.4".into()), show: false, since: Some((1, 3, 3, 1, 0)) });
     }
     // the_switch_off_records_without_showing
     {
@@ -507,7 +538,7 @@ mod tests {
     {
         let all = [page("1.3.3")];
         assert_eq!(decide("1.3.3", "1.3.2", true, true, &all), Decision { record: None, show: false, since: None });
-        assert_eq!(decide("1.3.3", "1.3.3-beta.1", true, true, &all), Decision { record: None, show: false, since: None });
+        assert_eq!(decide("1.3.3-beta.2", "1.3.3-beta.1", true, true, &all), Decision { record: None, show: false, since: None });
         assert_eq!(decide("1.3.3", "not a version", true, true, &all), Decision { record: None, show: false, since: None });
     }
     // skipped_versions_with_a_page_come_after_the_newest_one
@@ -515,11 +546,30 @@ mod tests {
         let all = [page("1.4.0"), page("1.3.5"), page("1.3.3"), page("1.3.1")];
         let d = decide("1.3.2", "1.4.0", true, true, &all);
         assert!(d.show);
-        let shown: Vec<&str> = pages(&all, (1, 4, 0), d.since).iter().map(|r| r.version.as_str()).collect();
+        let shown: Vec<&str> = pages(&all, (1, 4, 0, 1, 0), d.since).iter().map(|r| r.version.as_str()).collect();
         assert_eq!(shown, ["1.4.0", "1.3.5", "1.3.3"], "1.3.1 was seen already");
-        let alone: Vec<&str> = pages(&all, (1, 4, 0), None).iter().map(|r| r.version.as_str()).collect();
+        let alone: Vec<&str> = pages(&all, (1, 4, 0, 1, 0), None).iter().map(|r| r.version.as_str()).collect();
         assert_eq!(alone, ["1.4.0"]);
     }
+    }
+
+    #[test]
+    fn every_beta_shows_its_own_page() {
+        let all = [page("1.3.4-beta.3"), page("1.3.3")];
+        // the old record ("1.3.4", written by beta.1 and beta.2 before betas had pages) counts as before beta.3
+        let d = decide("1.3.4", "1.3.4-beta.3", true, true, &all);
+        assert!(d.show);
+        assert_eq!(d.record.as_deref(), Some("1.3.4-beta.3"));
+        // the next start: nothing again
+        assert_eq!(decide("1.3.4-beta.3", "1.3.4-beta.3", true, true, &all), Decision { record: None, show: false, since: None });
+        // the next beta without a page records itself and shows nothing; the release after it lists beta.3 only if skipped
+        let d = decide("1.3.4-beta.3", "1.3.4-beta.4", true, true, &all);
+        assert_eq!(d, Decision { record: Some("1.3.4-beta.4".into()), show: false, since: Some((1, 3, 4, 0, 3)) });
+        let from_beta2 = decide("1.3.4-beta.2", "1.3.4-beta.3", true, true, &all);
+        assert!(from_beta2.show);
+        let all2 = [page("1.3.4"), page("1.3.4-beta.3")];
+        let shown: Vec<&str> = pages(&all2, (1, 3, 4, 1, 0), Some((1, 3, 4, 0, 2))).iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(shown, ["1.3.4", "1.3.4-beta.3"], "a beta page skipped on the way is listed under the release's");
     }
 
     #[test]
