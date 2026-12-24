@@ -590,7 +590,7 @@ impl MiddleIsland {
         let env = host::env_on(self.mon, cx);
         let scale = env.unit();
         // the sizes the icons are kept at: the rest size, the peak of the magnification in force, the steps between
-        let peak = cx.global::<Settings>().dock_magnify.strength().peak();
+        let peak = cx.global::<Settings>().dock_hover().strength().peak();
         if self.scale_changed(cx) || peak > self.levels_peak + 0.001 {
             // the bitmaps were made for another unit (the monitor's scale or the dock's size changed) or for a weaker magnification:
             // ask again for all of them, and keep drawing the old ones until the new arrive
@@ -1030,7 +1030,7 @@ impl MiddleIsland {
             return;
         }
         // (with "Highlight" the plate follows the pointer: the island is drawn again)
-        if cx.global::<Settings>().dock_magnify.highlights() {
+        if cx.global::<Settings>().dock_hover().highlights() {
             cx.notify();
         }
         if on {
@@ -1661,9 +1661,9 @@ impl Render for MiddleIsland {
         self.glass.borrow_mut().set_hidden(empty);
         // the palette follows the tone (what is behind the glass), the fill below it is the island's own while the glass is not running
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
-        let strength = cx.global::<Settings>().dock_magnify.strength();
+        let strength = cx.global::<Settings>().dock_hover().strength();
         // "Highlight": the icons do not grow, the one under the pointer stands on a plate as on Windows' taskbar
-        let highlight = cx.global::<Settings>().dock_magnify.highlights();
+        let highlight = cx.global::<Settings>().dock_hover().highlights();
         // (a file drag that ended or left the window without a drop on an icon: the magnification it held goes)
         if self.drag_over && !cx.has_active_drag() {
             self.drag_over = false;
@@ -1934,10 +1934,11 @@ impl Render for MiddleIsland {
                         .w(u(icon_side))
                         .h(u(icon_side))
                         .child(picture)
-                        .when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(side))))
+                        // (the badge at the top right, the attention dot at the bottom right, as on the big icons: issue 3215)
+                        .when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().top(u(-1.0)).right(u(-1.0)).size(u(side))))
                         .when(wants, |d| {
                             let r = (icon_side * 0.34).clamp(6.0, 9.0);
-                            d.child(div().absolute().top(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
+                            d.child(div().absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
                         });
                     let hover_bg = pal.hover_fill().hsla();
                     div()
@@ -2067,10 +2068,12 @@ impl Render for MiddleIsland {
                     // The badge and the attention dot are drawn on the picture as it is posed (grown, raised, moved), so they grow and move
                     // with the icon under the pointer; on the resting box they stayed behind while the icon rose over them.
                     let posed = w + 2.0 * grow * w;
-                    // an app whose window asks for attention (Discord on a message): a dot at the icon's top right, inside its box
+                    // an app whose window asks for attention (Discord on a message): a dot at the icon's bottom right, inside its box
                     let wants = matches!(item, DockItem::App(a) if self.wanting.contains(&a.key));
                     let dot = wants.then(|| (w * 0.26).clamp(7.0, 14.0) * posed / w);
-                    // the badge the app put on its taskbar button (a chat's unread count), at the icon's bottom right as on the taskbar
+                    // the badge the app put on its taskbar button (a chat's unread count), at the icon's top right: the outer side of the
+                    // icon on a dock at the bottom and on one at the right, as macOS draws it (issue 3215). The attention dot took the
+                    // bottom right in its place, so an app with both (Discord with an unread count, flashing) shows both
                     let badge = match item {
                         DockItem::App(a) => self.badges.iter().find(|p| p.key == a.key).and_then(|p| {
                             let (k, side) = rf_win::dock::badges::drawn(p.src, posed * scale, p.images.len() as u32);
@@ -2080,12 +2083,12 @@ impl Render for MiddleIsland {
                     };
                     let has_marks = badge.is_some() || dot.is_some();
                     let marks = |d: gpui::Div| {
-                        d.when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().bottom(u(0.0)).right(u(0.0)).size(u(side))))
+                        d.when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().top(u(0.0)).right(u(0.0)).size(u(side))))
                             .when_some(dot, |d, r| {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .top(u(0.0))
+                                        .bottom(u(0.0))
                                         .right(u(0.0))
                                         .size(u(r))
                                         .rounded_full()
@@ -2258,7 +2261,7 @@ impl Render for MiddleIsland {
                             super::thin::pointer_on_island(mon, cx);
                             return;
                         }
-                        let strength = cx.global::<Settings>().dock_magnify.strength();
+                        let strength = cx.global::<Settings>().dock_hover().strength();
                         // (dock units from the rest island's left edge)
                         let k = host::size_on(mon, cx);
                         // (the pointer is on the dock: a thin dock grows now, not at the next look at the cursor)
@@ -2285,7 +2288,7 @@ impl Render for MiddleIsland {
                             return;
                         }
                         me.drag_over = true;
-                        let strength = cx.global::<Settings>().dock_magnify.strength();
+                        let strength = cx.global::<Settings>().dock_hover().strength();
                         let k = host::size_on(mon, cx);
                         super::thin::pointer_on_island(mon, cx);
                         let (p, margin) = if vertical { (ev.event.position.y, 1) } else { (ev.event.position.x, 0) };

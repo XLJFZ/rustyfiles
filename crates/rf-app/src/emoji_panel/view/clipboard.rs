@@ -235,7 +235,11 @@ impl Panel {
                 .when(selected, |d| d.bg(p.selection))
                 .when(selected && focused(Stop::List), |d| d.border_2().border_color(p.accent))
                 .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
-                .child(Icon::new(icon).size(icon::MD).text_color(p.text_secondary))
+                .child(match row.thumb.clone() {
+                    // a picture shows itself, at the row's height (its size stays in the label)
+                    Some(t) => img(t).flex_none().w(px(64.)).h(px(36.)).object_fit(ObjectFit::Contain).rounded(radius::SMALL).into_any_element(),
+                    None => Icon::new(icon).size(icon::MD).text_color(p.text_secondary).into_any_element(),
+                })
                 .child(div().flex_1().min_w_0().truncate().child(label))
                 .child(small("clip-pin", pin, hint, Stop::Pin, Edit::Pin(id), cx))
                 .child(small("clip-delete", L::X, t!("Sil"), Stop::Delete, Edit::Delete(id), cx))
@@ -261,7 +265,7 @@ mod tests {
     }
 
     fn rows(ids: &[u64]) -> Vec<Row> {
-        ids.iter().map(|&id| Row { id, pinned: id == 1, shown: clip::Preview::Text(id.to_string()) }).collect()
+        ids.iter().map(|&id| Row { id, pinned: id == 1, shown: clip::Preview::Text(id.to_string()), thumb: None }).collect()
     }
 
     #[test]

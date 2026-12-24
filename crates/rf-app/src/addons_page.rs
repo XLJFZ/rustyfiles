@@ -792,11 +792,13 @@ fn remove(id: String, cx: &mut App) {
             if id == crate::hyperdrive::ID {
                 return crate::hyperdrive::change_files(|| addons::remove(&id), true);
             }
-            // (it may end the running copy itself, and saves what it has; it is not waited on for more than 5 s)
+            // (it may end the running copy itself, and saves what it has. It is waited on for up to 2 minutes: undoing a change
+            // under HKLM asks through the UAC prompt (HyperTask's Task Manager replacement), and the folder's programs are ended
+            // right after this wait, which ended the prompt's helper before the person had answered it)
             if let (Some(arg), Some(exe)) = (&undo, addons::program(&id))
                 && let Ok(mut child) = std::process::Command::new(&exe).arg(arg).spawn()
             {
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
                 while std::time::Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
@@ -860,8 +862,16 @@ fn start_program(exe: std::path::PathBuf, extra: Option<&'static str>, cx: &mut 
     };
     let mut args = vec!["--theme".to_string(), theme.to_string(), "--lang".to_string(), s.language.code().to_string()];
     args.extend(extra.map(str::to_string));
+    // where the whole look is, kept up to date while it runs (docs/addons.md)
+    crate::addon_look::refresh(cx);
+    let look = crate::addon_look::path();
     std::thread::spawn(move || {
-        if let Err(e) = std::process::Command::new(&exe).args(&args).spawn() {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args);
+        if let Some(look) = look {
+            cmd.env("RUSTYFILES_LOOK", look);
+        }
+        if let Err(e) = cmd.spawn() {
             log::warn!("add-on: could not start {}: {e}", exe.display());
         }
     });
@@ -1474,10 +1484,11 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                         .child(badges)
                         .children(stats.filter(|_| !open).map(|s| stats_marks(p, s, false))),
                 )
-                // (one line with an ellipsis while the row is closed; opened, the whole sentence, on as many lines as it takes: issue 3643)
+                // (up to three lines with an ellipsis while the row is closed: one, then two, cut most summaries short (the user,
+                // 2026-12-23); opened, the whole sentence, on as many lines as it takes: issue 3643)
                 .child({
                     let line = div().text_xs().text_color(p.text_secondary);
-                    if open { line } else { line.truncate() }.child(summary(info))
+                    if open { line } else { line.line_clamp(3).text_ellipsis() }.child(summary(info))
                 }),
         )
         .on_click(toggle);
@@ -2181,8 +2192,10 @@ mod tests {
         let info = list.addons.iter().find(|i| i.id == "hyperdrive").unwrap();
         assert_eq!(info.name, "hyperdrive");
         assert_eq!(info.license, "MIT");
-        assert_eq!(info.maker(), crate::addons::Maker::Community);
+        // (rustyfiles' own add-on: rclone is the program it downloads and runs)
+        assert_eq!(info.maker(), crate::addons::Maker::Rustyfiles);
         assert!(info.file().is_some());
+        // (rclone.org's own zip: 1.3.4-beta.2 reads this list too and knows only that layout, see addons::package_layout)
         for (arch, cpu) in [("x64", "amd64"), ("arm64", "arm64")] {
             let file = &info.files[arch];
             let v = &info.version;

@@ -35,6 +35,8 @@ pub struct HyperView {
     swap: Option<TrackSwap>,
     /// The playing program's icon as a picture, with the number it was made from.
     app_icon: Option<(u64, std::sync::Arc<RenderImage>)>,
+    /// Covers and icons that were replaced: given back to the toolkit once nothing draws them any more ([`Self::release_replaced`]).
+    replaced: Vec<std::sync::Arc<RenderImage>>,
     /// Redraws the track's bar once a second while it is shown and the music plays.
     ticker: Option<Task<()>>,
     /// The bar while the pointer is held on it: the place it shows, 0 to 1. The player is asked on release, once.
@@ -82,6 +84,10 @@ fn swap_at(t: f32) -> (f32, f32) {
     (moved, speed / 3.0)
 }
 
+fn capsule_background(fill: Hsla, glass_tint: Hsla, fallback: bool) -> Hsla {
+    if fallback { fill } else { glass_tint }
+}
+
 impl HyperView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // a click elsewhere (another program takes the foreground) puts the expanded form back
@@ -103,6 +109,7 @@ impl HyperView {
             last_music: None,
             swap: None,
             app_icon: None,
+            replaced: Vec::new(),
             ticker: None,
             scrub: None,
             bar: Rc::default(),
@@ -112,7 +119,8 @@ impl HyperView {
     fn app_icon_of(&mut self, aumid: &str) -> Option<std::sync::Arc<RenderImage>> {
         let art = super::sources::app_icon(aumid)?;
         if self.app_icon.as_ref().map(|c| c.0) != Some(art.id) {
-            self.app_icon = super::super::control_centre::art_image(&art).map(|i| (art.id, i));
+            let old = std::mem::replace(&mut self.app_icon, super::super::control_centre::art_image(&art).map(|i| (art.id, i)));
+            self.replaced.extend(old.map(|(_, i)| i));
         }
         self.app_icon.as_ref().map(|c| c.1.clone())
     }
@@ -188,9 +196,17 @@ impl HyperView {
         let Activity::Music { title, .. } = a else { return None };
         let art = super::sources::cover_for(title)?;
         if self.cover.as_ref().map(|c| c.0) != Some(art.id) {
-            self.cover = super::super::control_centre::art_image(&art).map(|i| (art.id, i));
+            let old = std::mem::replace(&mut self.cover, super::super::control_centre::art_image(&art).map(|i| (art.id, i)));
+            self.replaced.extend(old.map(|(_, i)| i));
         }
         self.cover.as_ref().map(|c| c.1.clone())
+    }
+
+    /// Gives back the replaced pictures nothing holds any more. The island's window lives as long as the dock and GPUI keeps an
+    /// uploaded picture in the window's sprite atlas until it is told to drop it, so every track's cover stayed there. One that still
+    /// slides out ([`TrackSwap`]) waits: drawn again after the drop, it would be uploaded again and stay for good.
+    fn release_replaced(&mut self, cx: &mut Context<Self>) {
+        super::super::tray_strip::retire(take_unheld(&mut self.replaced), cx);
     }
 
     /// The compact form shows `a`: a new track right after another one starts a [`TrackSwap`] (unless Windows' animation effects
@@ -213,6 +229,7 @@ impl HyperView {
     pub fn on_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.last_music = None;
         self.swap = None;
+        self.release_replaced(cx);
         self.ticker = None;
         self.scrub = None;
         self.shown = false;
@@ -308,8 +325,8 @@ impl Render for HyperView {
         let kind = super::model(cx).and_then(|m| m.compact().map(Activity::kind));
         let radius = kind.map_or(cap[3] / 2.0, |k| rules::corner_radius(k, cap[3]));
         self.follow([cap[0] * scale, cap[1] * scale, cap[2] * scale, cap[3] * scale], radius * scale, look.dark, cx);
-        let plain = self.popup.as_ref().is_none_or(|g| g.fallback());
-        let fill = glass_watch::dock_panel_fill(look.dark, plain);
+        let fallback = self.popup.as_ref().is_none_or(|g| g.fallback());
+        let fill = glass_watch::dock_panel_fill(look.dark, fallback);
         let ink = Ink {
             text: look.pal.text().hsla(),
             quiet: look.pal.text_secondary().hsla(),
@@ -355,11 +372,12 @@ impl Render for HyperView {
                 }
             }
         };
+        self.release_replaced(cx);
         div()
             .id("hyperisland")
             .relative()
             .size_full()
-            .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(fill).bg(ink.capsule))
+            .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(capsule_background(fill, ink.capsule, fallback)))
             .text_size(px(13.))
             .text_color(ink.text)
             .track_focus(&self.focus)
@@ -472,6 +490,13 @@ fn level_line(level: f32, width: Option<f32>, ink: Ink) -> Div {
         Some(w) => line.w(px(w)).child(fill.w(px(w * level.clamp(0.0, 1.0)))),
         None => line.flex_1().min_w(px(40.)).child(fill.w(relative(level.clamp(0.0, 1.0)))),
     }
+}
+
+/// Takes out of `list` what only the list still holds.
+fn take_unheld<T>(list: &mut Vec<std::sync::Arc<T>>) -> Vec<std::sync::Arc<T>> {
+    let (unheld, held) = std::mem::take(list).into_iter().partition(|p| std::sync::Arc::strong_count(p) == 1);
+    *list = held;
+    unheld
 }
 
 /// The compact form: the activity's symbol on a small round plate, then either its level as a line across the capsule with the
@@ -688,7 +713,18 @@ fn expanded(
 
 #[cfg(test)]
 mod tests {
-    use super::{Activity, bar_fraction, is_new_track, swap_at};
+    use super::{Activity, bar_fraction, capsule_background, is_new_track, swap_at, take_unheld};
+
+    #[test]
+    fn a_replaced_cover_is_given_back_once_nothing_draws_it() {
+        let (gone, sliding) = (std::sync::Arc::new(1), std::sync::Arc::new(2));
+        let mut list = vec![gone, sliding.clone()];
+        assert_eq!(take_unheld(&mut list).iter().map(|p| **p).collect::<Vec<_>>(), [1]);
+        assert_eq!(list.len(), 1, "the one that slides out waits");
+        drop(sliding);
+        assert_eq!(take_unheld(&mut list).len(), 1);
+        assert!(list.is_empty());
+    }
 
     #[test]
     fn the_pointer_on_the_bar_is_a_place_in_the_track() {
@@ -724,5 +760,14 @@ mod tests {
             assert!(m >= last, "the rows never move back");
             last = m;
         }
+    }
+
+    #[test]
+    fn the_capsule_uses_its_solid_fill_without_glass() {
+        let fill = gpui::white();
+        let glass_tint = gpui::black().opacity(0.28);
+
+        assert_eq!(capsule_background(fill, glass_tint, true), fill);
+        assert_eq!(capsule_background(fill, glass_tint, false), glass_tint);
     }
 }

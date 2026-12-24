@@ -2,7 +2,7 @@
 //! character and drops Shift (Turkish Q: Shift+2 → `'`, US: Shift+2 → `@`), so a binding written
 //! as `ctrl-shift-2` never matches. `shifted_char` tells the app which key to bind instead.
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW, ToUnicode, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC, MapVirtualKeyW, ToUnicode, VK_SHIFT};
 
 /// Whether the left mouse button is down right now (the button itself, not what a message says).
 pub fn left_button_down() -> bool {
@@ -27,6 +27,14 @@ pub fn shifted_char(vk: u16) -> Option<String> {
     let s = String::from_utf16(&buf[..len]).ok()?;
     let c = s.chars().next()?;
     (!c.is_control() && !c.is_whitespace()).then(|| s.to_lowercase())
+}
+
+/// The key name GPUI gives `vk` pressed with Ctrl and without Shift on the current layout: the layout's unshifted character, read the
+/// way GPUI reads it (`MapVirtualKeyW(MAPVK_VK_TO_CHAR)`, lower case). On French AZERTY the top row's 2 is `é`, not `2`.
+pub fn unshifted_char(vk: u16) -> Option<String> {
+    let data = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_CHAR) };
+    let c = char::from_u32(data & 0xFFFF).filter(|c| *c != '\0' && !c.is_control() && !c.is_whitespace())?;
+    Some(c.to_ascii_lowercase().to_string())
 }
 
 #[cfg(test)]

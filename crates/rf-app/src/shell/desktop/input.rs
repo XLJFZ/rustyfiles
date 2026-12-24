@@ -240,15 +240,23 @@ impl DesktopView {
         }
         window.focus(&self.focus, cx);
         let mods = Mods { ctrl: ev.modifiers.control, shift: ev.modifiers.shift };
+        // Settings, "Open items with a single click": the desktop follows it as the file list does (issue 5013)
+        let single = opens_on_single_click(cx.global::<crate::settings::Settings>().single_click, self.item(id).is_some_and(|it| it.is_dir));
         if !mods.ctrl && !mods.shift && ev.click_count >= 2 {
             self.sel.only(id);
-            self.open_item(id, cx);
+            // with the single-click setting the first release has opened it already: a double click out of habit must not
+            // start a program twice, as in the file list
+            if !single {
+                self.open_item(id, cx);
+            }
             cx.notify();
             return;
         }
         self.sel.press(id, mods, &self.placed);
-        self.press = Some(Press { id: id.clone(), at: ev.position });
-        if slow.arms() {
+        // open on release, so the press can still become a drag, as in the file list
+        let open_on_release = slow.plain && single && ev.click_count == 1;
+        self.press = Some(Press { id: id.clone(), at: ev.position, open_on_release });
+        if !single && slow.arms() {
             self.arm_slow_click(id.clone(), window, cx);
         }
         cx.notify();
@@ -484,8 +492,12 @@ impl DesktopView {
             cx.notify();
             return;
         }
-        if self.press.take().is_some() {
+        if let Some(press) = self.press.take() {
             self.sel.release();
+            if press.open_on_release {
+                self.sel.only(&press.id);
+                self.open_item(&press.id, cx);
+            }
             cx.notify();
         }
     }
@@ -674,6 +686,32 @@ impl SlowClick {
     /// Whether this press may rename once the double-click time passes. Pure.
     fn arms(self) -> bool {
         self.plain && self.clicks == 1 && self.was_only && self.on_label && self.had_focus && !self.was_renaming
+    }
+}
+
+/// Whether a desktop item opens on one click under the single-click setting (issue 5013): the same choices as the file
+/// list's `hand_cursor`, so "Home only" leaves the desktop on double click. Pure.
+fn opens_on_single_click(pref: crate::settings::ClickPref, is_dir: bool) -> bool {
+    match pref {
+        crate::settings::ClickPref::Never | crate::settings::ClickPref::Home => false,
+        crate::settings::ClickPref::Folders => is_dir,
+        crate::settings::ClickPref::Always => true,
+    }
+}
+
+#[cfg(test)]
+mod single_click_tests {
+    use super::opens_on_single_click;
+    use crate::settings::ClickPref;
+
+    #[test]
+    fn the_desktop_follows_the_single_click_setting() {
+        assert!(opens_on_single_click(ClickPref::Always, false));
+        assert!(opens_on_single_click(ClickPref::Always, true));
+        assert!(opens_on_single_click(ClickPref::Folders, true), "a folder on the desktop");
+        assert!(!opens_on_single_click(ClickPref::Folders, false), "a file still takes two clicks");
+        assert!(!opens_on_single_click(ClickPref::Never, true));
+        assert!(!opens_on_single_click(ClickPref::Home, true), "Home only leaves the desktop alone");
     }
 }
 

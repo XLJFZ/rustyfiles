@@ -417,7 +417,7 @@ pub fn open(req: MenuRequest, cx: &mut App) {
 /// What the menu is placed from: the island's monitor's scale and work area and the island's glass.
 fn basis_of(mon: MonId, kind: host::Kind, cx: &App) -> Option<(f32, Rect, i32)> {
     let (scale, work) = host::monitor_work(cx)?;
-    let glass = host::current_glass_rect_on(mon, kind, cx)?;
+    let glass = if kind == host::Kind::Middle { host::popup_glass_rect_on(mon, cx)? } else { host::current_glass_rect_on(mon, kind, cx)? };
     Some((scale, work, if host::vertical(cx) { glass.left } else { glass.top }))
 }
 
@@ -679,7 +679,17 @@ impl MenuView {
         }
         let before = super::control::MenuSettings::of(cx.global::<crate::settings::Settings>());
         match row {
-            Row::TaskManager => super::actions::open_task_manager(),
+            Row::TaskManager => {
+                if crate::settings::dock_hypertask() {
+                    // Wait for the menu to give up the foreground before opening HyperTask.
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;
+                        super::actions::open_task_manager();
+                    }).detach();
+                } else {
+                    super::actions::open_task_manager();
+                }
+            }
             Row::ShowDesktop => {
                 // (after the menu is away: it is in front now, and the windows are counted as they are when it is gone)
                 cx.spawn(async move |_, cx| {

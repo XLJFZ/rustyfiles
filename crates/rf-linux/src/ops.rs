@@ -246,8 +246,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
     for src in &sources {
-        let Some(name) = src.file_name() else { continue };
-        let dst = dest_dir.join(name);
+        let Some(name) = tracker.arriving_name(src) else { continue };
+        let dst = dest_dir.join(&name);
         if dst == *src {
             if kind == Transfer::Move {
                 continue;
@@ -504,6 +504,20 @@ mod tests {
         let t = tracker();
         assert!(transfer(Transfer::Copy, &[d.join("a.txt")], &d, &t).unwrap());
         assert_eq!(std::fs::read(d.join("a (2).txt")).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 5266: Undo of a move that kept both gives the item its own name back.
+    #[test]
+    fn an_item_arrives_under_the_name_asked_for() {
+        let d = scratch("names5266");
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::fs::write(d.join("photo (2).jpg"), b"mine").unwrap();
+        let t = tracker();
+        t.names.lock().unwrap().insert(d.join("photo (2).jpg"), "photo.jpg".into());
+        assert!(transfer(Transfer::Move, &[d.join("photo (2).jpg")], &d.join("out"), &t).unwrap());
+        assert_eq!(std::fs::read(d.join("out/photo.jpg")).unwrap(), b"mine");
+        assert!(!d.join("photo (2).jpg").exists() && !d.join("out/photo (2).jpg").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

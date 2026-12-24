@@ -3,7 +3,11 @@
 //! the folder's own disk and does not follow links. The tree is kept here; the app asks for a
 //! folder's children (biggest first) and for treemap rectangles (`rf_core::treemap`).
 
+use std::cell::RefCell;
+use std::ffi::{OsStr, c_int, c_void};
+use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt as _;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -83,9 +87,16 @@ impl DiskScan {
             .spawn(move || {
                 let root = Path::new(&root);
                 let dev = std::fs::metadata(root).map(|m| m.dev()).unwrap_or(0);
-                let w = Walk { dev, cancelled, entries, bytes, unreadable, linked: Mutex::new(HashSet::new()) };
+                let firmlinks = std::fs::read_to_string("/usr/share/firmlinks").unwrap_or_default();
+                let skip = data_copies(&firmlinks, root);
+                let w = Walk { dev, skip, cancelled, entries, bytes, unreadable, linked: Mutex::new(HashSet::new()) };
                 let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
-                let mut node = w.dir(root, name);
+                // the walk's threads wait on the disk more than they compute, and it must not
+                // take the threads the rest of the app uses
+                let mut node = match rayon::ThreadPoolBuilder::new().num_threads(THREADS).thread_name(|i| format!("rf-diskusage-{i}")).build() {
+                    Ok(pool) => pool.install(|| w.dir(root, name)),
+                    Err(_) => w.dir(root, name),
+                };
                 if !w.cancelled.load(Ordering::Relaxed) {
                     sort(&mut node, &w.cancelled);
                     let mut result = tree.lock().unwrap();
@@ -204,8 +215,26 @@ fn sort(n: &mut Node, cancelled: &AtomicBool) {
     n.children.par_iter_mut().for_each(|child| sort(child, cancelled));
 }
 
+/// The Data volume's own paths to folders the walk already reaches under `root` through a
+/// firmlink: /Users is also /System/Volumes/Data/Users, on the same device as far as `stat`
+/// says, and counting both doubled the disk. `firmlinks` is /usr/share/firmlinks,
+/// "path<TAB>path on the Data volume" per line.
+fn data_copies(firmlinks: &str, root: &Path) -> HashSet<PathBuf> {
+    firmlinks
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(link, _)| Path::new(link).starts_with(root))
+        .map(|(_, target)| Path::new("/System/Volumes/Data").join(target))
+        .collect()
+}
+
+/// Threads of the walk.
+const THREADS: usize = 12;
+
 struct Walk {
     dev: u64,
+    /// Folders not walked: the second paths of firmlinked folders (`data_copies`).
+    skip: HashSet<PathBuf>,
     cancelled: Arc<AtomicBool>,
     entries: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
@@ -219,14 +248,21 @@ struct Walk {
 /// the other File Providers): reading such a folder makes macOS download it.
 const SF_DATALESS: u32 = 0x4000_0000;
 
+/// What a folder's listing found.
+#[derive(Default)]
+struct Listing {
+    dirs: Vec<String>,
+    files: Vec<(String, u64)>,
+}
+
 impl Walk {
     fn dir(&self, path: &Path, name: String) -> Node {
         let mut node = Node { name, size: 0, files: 0, is_dir: true, is_rest: false, children: Vec::new() };
         if self.cancelled.load(Ordering::Relaxed) {
             return node;
         }
-        let rd = match std::fs::read_dir(path) {
-            Ok(rd) => rd,
+        let listing = match self.list(path) {
+            Ok(l) => l,
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     self.unreadable.fetch_add(1, Ordering::Relaxed);
@@ -234,24 +270,11 @@ impl Walk {
                 return node;
             }
         };
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-        for e in rd.flatten() {
-            if self.cancelled.load(Ordering::Relaxed) { return node; }
-            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
-            let n = e.file_name().to_string_lossy().into_owned();
-            if m.is_dir() {
-                // a folder still in the cloud is not walked: that would download it
-                if m.dev() == self.dev && m.st_flags() & SF_DATALESS == 0 {
-                    dirs.push((e.path(), n));
-                }
-            } else {
-                let size = if m.nlink() > 1 && !self.linked.lock().unwrap().insert(m.ino()) { 0 } else { m.blocks() * 512 };
-                self.entries.fetch_add(1, Ordering::Relaxed);
-                self.bytes.fetch_add(size, Ordering::Relaxed);
-                files.push(Node { name: n, size, files: 1, is_dir: false, is_rest: false, children: Vec::new() });
-            }
-        }
+        let dirs: Vec<(PathBuf, String)> = listing.dirs.into_iter().map(|n| (path.join(&n), n)).collect();
+        self.entries.fetch_add(listing.files.len() as u64, Ordering::Relaxed);
+        self.bytes.fetch_add(listing.files.iter().map(|f| f.1).sum(), Ordering::Relaxed);
+        let mut files: Vec<Node> =
+            listing.files.into_iter().map(|(name, size)| Node { name, size, files: 1, is_dir: false, is_rest: false, children: Vec::new() }).collect();
         let sub: Vec<Node> = dirs.par_iter().map(|(p, n)| self.dir(p, n.clone())).collect();
         node.size = files.iter().map(|f| f.size).sum::<u64>() + sub.iter().map(|d| d.size).sum::<u64>();
         node.files = files.len() as u64 + sub.iter().map(|d| d.files).sum::<u64>();
@@ -265,7 +288,195 @@ impl Walk {
         node.children.extend(files);
         node
     }
+
+    /// The folders and files directly in `path`. One `getattrlistbulk` call gives the names
+    /// and sizes of a few hundred items, where `lstat` needs a call for each; a disk that does
+    /// not support it is read the slow way.
+    fn list(&self, path: &Path) -> std::io::Result<Listing> {
+        match self.list_bulk(path) {
+            Err(e) if matches!(e.raw_os_error(), Some(ENOTSUP | EINVAL)) => self.list_each(path),
+            other => other,
+        }
+    }
+
+    /// Whether the folder at `path` is one to walk (its contents here, not counted elsewhere).
+    fn walks(&self, path: &Path, flags: u32) -> bool {
+        flags & SF_DATALESS == 0 && !self.skip.contains(path)
+    }
+
+    fn file_size(&self, links: u32, inode: u64, allocated: u64) -> u64 {
+        if links > 1 && !self.linked.lock().unwrap().insert(inode) { 0 } else { allocated }
+    }
+
+    fn list_each(&self, path: &Path) -> std::io::Result<Listing> {
+        let mut out = Listing::default();
+        for e in std::fs::read_dir(path)?.flatten() {
+            if self.cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
+            let n = e.file_name().to_string_lossy().into_owned();
+            if m.is_dir() {
+                // a folder still in the cloud is not walked: that would download it
+                if m.dev() == self.dev && self.walks(&e.path(), m.st_flags()) {
+                    out.dirs.push(n);
+                }
+            } else {
+                out.files.push((n, self.file_size(m.nlink() as u32, m.ino(), m.blocks() * 512)));
+            }
+        }
+        Ok(out)
+    }
+
+    fn list_bulk(&self, path: &Path) -> std::io::Result<Listing> {
+        thread_local! {
+            // u64s: the records are 8-byte aligned
+            static BUF: RefCell<Vec<u64>> = RefCell::new(vec![0; 16 * 1024]);
+        }
+        let folder = std::fs::File::open(path)?;
+        let mut want = AttrList {
+            bitmapcount: 5,
+            reserved: 0,
+            commonattr: CMN_RETURNED_ATTRS | CMN_ERROR | CMN_NAME | CMN_OBJTYPE | CMN_FLAGS | CMN_FILEID,
+            volattr: 0,
+            dirattr: DIR_MOUNTSTATUS,
+            fileattr: FILE_LINKCOUNT | FILE_ALLOCSIZE,
+            forkattr: 0,
+        };
+        let mut out = Listing::default();
+        BUF.with_borrow_mut(|buf| {
+            while !self.cancelled.load(Ordering::Relaxed) {
+                let len = std::mem::size_of_val(buf.as_slice());
+                // SAFETY: `want` and `buf` are valid for the sizes given, `folder` is open
+                let n = unsafe { getattrlistbulk(folder.as_raw_fd(), (&raw mut want).cast(), buf.as_mut_ptr().cast(), len, 0) };
+                if n < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if n == 0 {
+                    break;
+                }
+                // SAFETY: the same memory, read as bytes
+                let mut bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+                for _ in 0..n {
+                    let Some(entry) = parse(bytes) else { break };
+                    bytes = &bytes[entry.length..];
+                    self.take(path, entry, &mut out);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    fn take(&self, parent: &Path, e: Entry, out: &mut Listing) {
+        if e.error != 0 || e.name.is_empty() {
+            return;
+        }
+        let name = OsStr::from_bytes(e.name);
+        if e.kind == VDIR {
+            let path = parent.join(name);
+            // a mount point's attributes are those of the folder under it: ask for its disk
+            let here = e.mount_status & MNTSTATUS_MNTPOINT == 0 || std::fs::symlink_metadata(&path).is_ok_and(|m| m.dev() == self.dev);
+            if here && self.walks(&path, e.flags) {
+                out.dirs.push(name.to_string_lossy().into_owned());
+            }
+        } else {
+            out.files.push((name.to_string_lossy().into_owned(), self.file_size(e.links, e.inode, e.allocated)));
+        }
+    }
 }
+
+// getattrlistbulk(2) and <sys/attr.h>
+#[repr(C)]
+struct AttrList {
+    bitmapcount: u16,
+    reserved: u16,
+    commonattr: u32,
+    volattr: u32,
+    dirattr: u32,
+    fileattr: u32,
+    forkattr: u32,
+}
+
+unsafe extern "C" {
+    fn getattrlistbulk(dirfd: c_int, list: *mut c_void, buf: *mut c_void, size: usize, options: u64) -> c_int;
+}
+
+const CMN_NAME: u32 = 0x0000_0001;
+const CMN_OBJTYPE: u32 = 0x0000_0008;
+const CMN_FLAGS: u32 = 0x0004_0000;
+const CMN_FILEID: u32 = 0x0200_0000;
+const CMN_ERROR: u32 = 0x2000_0000;
+const CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+const DIR_MOUNTSTATUS: u32 = 0x0000_0004;
+const FILE_LINKCOUNT: u32 = 0x0000_0001;
+const FILE_ALLOCSIZE: u32 = 0x0000_0004;
+const MNTSTATUS_MNTPOINT: u32 = 0x0000_0001;
+const VDIR: u32 = 2;
+const EINVAL: i32 = 22;
+const ENOTSUP: i32 = 45;
+
+/// One record of a bulk listing.
+#[derive(Default)]
+struct Entry<'a> {
+    length: usize,
+    error: u32,
+    name: &'a [u8],
+    kind: u32,
+    flags: u32,
+    inode: u64,
+    mount_status: u32,
+    links: u32,
+    allocated: u64,
+}
+
+/// Reads the record at the start of `b`: its length, the bits of what it holds, then those
+/// attributes in the order of their bits (the error first), packed at 4 bytes.
+fn parse(b: &[u8]) -> Option<Entry<'_>> {
+    let u32_at = |at: usize| Some(u32::from_ne_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    let u64_at = |at: usize| Some(u64::from_ne_bytes(b.get(at..at + 8)?.try_into().ok()?));
+    let mut e = Entry { length: u32_at(0)? as usize, ..Entry::default() };
+    if e.length < 24 || e.length > b.len() {
+        return None;
+    }
+    let (common, dir, file) = (u32_at(4)?, u32_at(12)?, u32_at(16)?);
+    let mut at = 24;
+    let mut next = |size: usize| {
+        let here = at;
+        at += size;
+        here
+    };
+    if common & CMN_ERROR != 0 {
+        e.error = u32_at(next(4))?;
+    }
+    if common & CMN_NAME != 0 {
+        let reference = next(8);
+        let start = reference.checked_add_signed(u32_at(reference)? as i32 as isize)?;
+        let len = u32_at(reference + 4)? as usize;
+        // the length counts the NUL at the end
+        e.name = b.get(start..start + len.saturating_sub(1))?;
+    }
+    if common & CMN_OBJTYPE != 0 {
+        e.kind = u32_at(next(4))?;
+    }
+    if common & CMN_FLAGS != 0 {
+        e.flags = u32_at(next(4))?;
+    }
+    if common & CMN_FILEID != 0 {
+        e.inode = u64_at(next(8))?;
+    }
+    if dir & DIR_MOUNTSTATUS != 0 {
+        e.mount_status = u32_at(next(4))?;
+    }
+    if file & FILE_LINKCOUNT != 0 {
+        e.links = u32_at(next(4))?;
+    }
+    if file & FILE_ALLOCSIZE != 0 {
+        e.allocated = u64_at(next(8))?;
+    }
+    Some(e)
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -337,6 +548,51 @@ mod tests {
         std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(root.size, single);
         assert_eq!(s.unreadable(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_data_volume_is_not_counted_twice() {
+        let links = "/Users\tUsers\n/usr/local\tusr/local\n";
+        let skipped = |root: &str| {
+            let mut v: Vec<String> = data_copies(links, Path::new(root)).iter().map(|p| p.display().to_string()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(skipped("/"), ["/System/Volumes/Data/Users", "/System/Volumes/Data/usr/local"]);
+        assert_eq!(skipped("/usr"), ["/System/Volumes/Data/usr/local"]);
+        assert!(skipped("/System").is_empty());
+        assert!(skipped("/System/Volumes/Data").is_empty());
+    }
+
+    #[test]
+    fn the_bulk_listing_matches_lstat() {
+        let d = std::env::temp_dir().join(format!("rf-mac-du-bulk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        // enough names for more than one call
+        for n in 0..3_000 {
+            std::fs::write(d.join(format!("a rather long file name, number {n}")), vec![1u8; n % 7 * 1000]).unwrap();
+        }
+        // a second fork takes blocks too
+        std::fs::write(d.join("forked"), b"x").unwrap();
+        std::fs::write(d.join("forked/..namedfork/rsrc"), vec![2u8; 100_000]).unwrap();
+        std::os::unix::fs::symlink("/usr", d.join("link")).unwrap();
+        let w = Walk {
+            dev: std::fs::metadata(&d).unwrap().dev(),
+            skip: HashSet::new(),
+            cancelled: Default::default(),
+            entries: Default::default(),
+            bytes: Default::default(),
+            unreadable: Default::default(),
+            linked: Default::default(),
+        };
+        let sorted = |mut l: Listing| {
+            l.dirs.sort();
+            l.files.sort();
+            (l.dirs, l.files)
+        };
+        assert_eq!(sorted(w.list_bulk(&d).unwrap()), sorted(w.list_each(&d).unwrap()));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

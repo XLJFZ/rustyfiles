@@ -229,8 +229,18 @@ impl BulkRename {
     }
 }
 
-/// Executes the swap-safe plan; returns one message per failure.
+/// Renames the batch and records it for Ctrl+Z; returns one message per failure.
 pub(crate) fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec<String> {
+    let (done, errors) = rename_all(dir, pairs);
+    if !done.is_empty() {
+        crate::undo::push(crate::undo::UndoOp::RenamedAll { dir: dir.to_path_buf(), pairs: done });
+    }
+    errors
+}
+
+/// Executes the swap-safe plan without recording it (undo and redo of a batch run it too); returns the (old, new) pairs that were
+/// renamed and one message per failure.
+pub(crate) fn rename_all(dir: &std::path::Path, pairs: &[(String, String)]) -> (Vec<(String, String)>, Vec<String>) {
     let pid = std::process::id();
     let tmp = |i: usize| {
         let mut n = 0;
@@ -251,7 +261,7 @@ pub(crate) fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec
             orig_of_tmp.insert(s.to.clone(), s.from.clone());
         }
     }
-    let mut errors = Vec::new();
+    let (mut done, mut errors) = (Vec::new(), Vec::new());
     let mut dead: HashSet<String> = HashSet::new(); // temp names that never got created
     for s in steps {
         if dead.contains(&s.from) {
@@ -270,10 +280,10 @@ pub(crate) fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec
             }
         } else if !temp_names.contains(&s.to) {
             let from = orig_of_tmp.get(&s.from).cloned().unwrap_or_else(|| s.from.clone());
-            crate::undo::push(crate::undo::UndoOp::Renamed { from: dir.join(from), to: dir.join(&s.to) });
+            done.push((from, s.to));
         }
     }
-    errors
+    (done, errors)
 }
 
 fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
@@ -627,7 +637,7 @@ impl Render for BulkRename {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{can_bulk_rename, run_plan};
+    use super::{can_bulk_rename, rename_all, run_plan};
 
     #[test]
     fn can_bulk_rename_requires_at_least_two_same_plain_parent_items() {
@@ -637,6 +647,37 @@ mod tests {
         assert!(!can_bulk_rename(&[PathBuf::from(r"C:\a\one.txt"), PathBuf::from(r"C:\b\two.txt")]));
         assert!(!can_bulk_rename(&[PathBuf::from("ftp://host/a/one.txt"), PathBuf::from("ftp://host/a/two.txt")]));
         assert!(!can_bulk_rename(&[PathBuf::from(r"C:\a\pack.zip\one.txt"), PathBuf::from(r"C:\a\pack.zip\two.txt")]));
+    }
+
+    /// Issue 5265: undone one file at a time, shifted numbers ran into the next file's name, and only the last 50 files came back.
+    #[test]
+    fn a_batch_of_shifted_numbers_goes_back_and_forth_whole() {
+        let dir = std::env::temp_dir().join(format!("rf-bulkrename-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = |i: usize| format!("img {i:03}.jpg");
+        for i in 1..=80 {
+            std::fs::write(dir.join(name(i)), i.to_string()).unwrap();
+        }
+        // which file (by its text) each name holds
+        let holds = |shift: usize| (1..=80).all(|i| std::fs::read_to_string(dir.join(name(i + shift))).is_ok_and(|t| t == i.to_string()));
+        let pairs: Vec<_> = (1..=80).map(|i| (name(i), name(i + 1))).collect();
+
+        let (done, errors) = rename_all(&dir, &pairs);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(done.len(), 80);
+        assert!(holds(1));
+
+        let (undone, errors) = rename_all(&dir, &crate::undo::reversed(&done));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(undone.len(), 80);
+        assert!(holds(0));
+
+        let (_, errors) = rename_all(&dir, &done);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(holds(1));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 80, "no temporary name is left");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

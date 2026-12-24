@@ -296,14 +296,31 @@ pub fn take_server_cut(pasted: &[PathBuf], dir_url: &str) -> Option<Vec<String>>
 
 /// Waits (up to an hour) for a paste to move the temp `copies` of a cut away, then deletes the originals (`delete_originals`). Gives up
 /// when something that is no files was copied while the copies are still there.
+///
+/// Copies that are gone were not always pasted: a clean of the temp folder takes them too, and the originals were then deleted with
+/// no copy left (issue 5263). So a mark is put beside them: a paste takes the copies and leaves the mark, a clean takes both.
+/// Without the mark the originals stay.
 fn delete_once_moved(copies: Vec<PathBuf>, ours: u32, delete_originals: impl FnOnce() -> anyhow::Result<()>) {
-    if copies.is_empty() {
+    let Some(mark) = copies.first().and_then(|p| p.parent()).map(|d| d.join(crate::archive_view::CUT_WAITS)) else { return };
+    if let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).open(&mark) {
+        log::warn!("move: the originals stay, the copies could not be marked: {e}");
         return;
     }
+    wait_for_paste(&copies, ours, &mark, delete_originals);
+    let _ = std::fs::remove_file(&mark);
+}
+
+fn wait_for_paste(copies: &[PathBuf], ours: u32, mark: &Path, delete_originals: impl FnOnce() -> anyhow::Result<()>) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(3600);
     while std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_secs(2));
         if copies.iter().all(|p| !p.exists()) {
+            // (a clean still under way may not have come to the mark yet)
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if !mark.exists() {
+                log::warn!("move: the originals stay, the copies were cleaned up and not pasted");
+                return;
+            }
             if let Err(e) = delete_originals() {
                 log::warn!("move: deleting the originals: {e:#}");
             }
@@ -359,6 +376,51 @@ mod tests {
         assert_eq!(take_pending_server_cut("sftp://me@pending-test/b"), None, "taken once");
         pending_cuts().lock().unwrap().retain(|c| !Arc::ptr_eq(&c.moved, &stale));
         assert!(!stale.load(Ordering::SeqCst));
+    }
+
+    /// Issue 5263: the originals of a cut go when its copies were pasted, not when the temp folder was cleaned.
+    #[test]
+    fn only_a_paste_deletes_the_originals_of_a_cut() {
+        let base = std::env::temp_dir().join(format!("rf-shellview-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // the copies are gone before the first look at them, so what other tests put on the clipboard does not matter
+        let originals_deleted = |name: &str, take: &dyn Fn(&Path)| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let copies = vec![dir.join("one.bin"), dir.join("two.bin")];
+            for c in &copies {
+                std::fs::write(c, b"x").unwrap();
+            }
+            let deleted = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    delete_once_moved(copies.clone(), 0, || {
+                        deleted.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                });
+                while !dir.join(crate::archive_view::CUT_WAITS).exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                take(&dir);
+            });
+            assert!(!dir.join(crate::archive_view::CUT_WAITS).exists(), "{name}: the mark goes with the wait");
+            deleted.load(Ordering::SeqCst)
+        };
+        let paste = |dir: &Path| {
+            for n in ["one.bin", "two.bin"] {
+                std::fs::rename(dir.join(n), base.join(n)).unwrap();
+            }
+        };
+        assert!(originals_deleted("pasted", &paste));
+        assert!(!originals_deleted("folder cleaned", &|dir| std::fs::remove_dir_all(dir).unwrap()));
+        // (some cleaners take the files and leave the folders)
+        assert!(!originals_deleted("files cleaned", &|dir| {
+            for e in std::fs::read_dir(dir).unwrap() {
+                std::fs::remove_file(e.unwrap().path()).unwrap();
+            }
+        }));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Items inside a `.zip` have no file-system path, like a phone's: `copy_to_temp` pulls them

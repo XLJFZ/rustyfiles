@@ -7,7 +7,9 @@ fn main() {
 /// `locales/<code>.json` (UI translations, `{"<id>": "text"}`) embedded as
 /// `LOCALES: &[(code, json)]`, sorted by code. Files starting with "_" are not locales.
 fn locales() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rf-app/locales");
+    // (read when the script runs, not baked in when it is built: in a build folder shared by several checkouts of the repository,
+    // a script built in one checkout ran for another and read the first one's locales, or a deleted folder)
+    let dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("../rf-app/locales");
     println!("cargo:rerun-if-changed={}", dir.display());
     // A folder that cannot be read fails the build instead of embedding no translations: a quiet empty list built a program that
     // fell back to Turkish in every language, and the locale tests failed only on the machines whose build had hit it (2026-12-23).

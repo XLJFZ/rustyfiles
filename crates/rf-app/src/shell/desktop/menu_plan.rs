@@ -170,6 +170,8 @@ pub struct BgCtx {
     pub slideshow: bool,
     /// Settings › Context menu turned "Refresh" off.
     pub hide_refresh: bool,
+    /// The same for its "Sort" switch (issue 5203).
+    pub hide_sort: bool,
     /// Settings › Context menu turned "Open in terminal" off.
     pub hide_terminal: bool,
 }
@@ -223,7 +225,10 @@ pub enum BgCmd {
 /// "more options".
 pub fn background_menu(ctx: &BgCtx) -> Vec<Row<BgCmd>> {
     use BgCmd::*;
-    let mut view = vec![Row::Cmd(View, true), Row::Cmd(SortBy, true)];
+    let mut view = vec![Row::Cmd(View, true)];
+    if !ctx.hide_sort {
+        view.push(Row::Cmd(SortBy, true));
+    }
     // (the menu's own switches reach the empty desktop too)
     if !ctx.hide_refresh {
         view.push(Row::Cmd(Refresh, true));
@@ -606,6 +611,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Issue 5203: the menus' "Sort" switch takes the row out here too, and nothing else with it.
+    #[test]
+    fn the_sort_switch_takes_only_sort_out() {
+        let menu = |hide_sort: bool| bg_cmds(&background_menu(&BgCtx { has_folder: true, hide_sort, ..Default::default() }));
+        let mut all = menu(false);
+        assert!(all.iter().any(|(c, _)| *c == BgCmd::SortBy));
+        all.retain(|(c, _)| *c != BgCmd::SortBy);
+        assert_eq!(menu(true), all);
     }
 
     #[test]

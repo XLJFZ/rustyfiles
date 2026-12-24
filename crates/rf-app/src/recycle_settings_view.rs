@@ -302,6 +302,8 @@ impl Render for BinSettingsDialog {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.35))
+            // Keep wheel and hover hit-testing from bleeding through to the Recycle Bin list behind (issue 5157).
+            .occlude()
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {

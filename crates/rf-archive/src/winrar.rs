@@ -9,10 +9,12 @@
 //! session while the child runs. The child is never started through a shell.
 
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -117,10 +119,11 @@ fn method(level: u32) -> u32 {
     level.min(9).div_ceil(2)
 }
 
-/// Arguments (without the program) of `Rar.exe a -ep1 -r -idq -y -m<n> [-hp<pw>] -- dest sources...`.
+/// Arguments (without the program) of `Rar.exe a -ep1 -r -idcdn -y -m<n> [-hp<pw>] -- dest sources...`.
+/// `-idcdn` leaves out the copyright line, "Done" and the file names, so what it prints is the percentage (issue 5106).
 /// `-hp` encrypts file data and names. Every item is a separate argv entry.
 fn rar_args(sources: &[PathBuf], dest: &Path, level: u32, password: Option<&str>) -> Vec<OsString> {
-    let mut a: Vec<OsString> = ["a", "-ep1", "-r", "-idq", "-y"].iter().map(OsString::from).collect();
+    let mut a: Vec<OsString> = ["a", "-ep1", "-r", "-idcdn", "-y"].iter().map(OsString::from).collect();
     a.push(format!("-m{}", method(level)).into());
     if let Some(pw) = password.filter(|p| !p.is_empty()) {
         a.push(format!("-hp{pw}").into());
@@ -152,7 +155,7 @@ fn exit_message(code: i32) -> &'static str {
 /// Creates a RAR archive with WinRAR's `Rar.exe`. `level` 0-9 maps to `-m0`..`-m5`. Never
 /// overwrites `dest` ("Dosya zaten var"). `cancelled` is polled every ~100 ms; on cancel the
 /// child is killed, the partial `dest` deleted and [`Cancelled`] returned. While the child
-/// works the progress follows the size of the archive on disk (issue 4437). Fails with
+/// works the progress follows the percentage it prints (issues 4437 and 5106). Fails with
 /// "WinRAR bulunamadı" when WinRAR is not installed.
 pub fn compress_rar(
     sources: &[PathBuf],
@@ -166,15 +169,35 @@ pub fn compress_rar(
     run_rar(&exe, sources, dest, level, password, progress, cancelled)
 }
 
-/// How far a running RAR creation reads as done: the archive bytes written so far. The child
-/// tool reports no progress of its own here so the growing archive is the only measure there
-/// is (issue 4437). It never reads as the whole total before the child has finished since the
-/// archive can pass the total with its own headers, and it never steps back.
-fn progress_done(archive_len: u64, total: u64, previous: u64) -> u64 {
+/// How far a running RAR creation reads as done. `Rar.exe` says how much of the sources it has read, in percent. The size of the
+/// archive is no measure of that: files that compress well leave it far behind, and the card stood at 2% when the work was over
+/// (issue 5106). It only stands in while there is no percentage. It never reads as the whole total before the child has finished,
+/// and it never steps back.
+fn progress_done(percent: Option<u64>, archive_len: u64, total: u64, previous: u64) -> u64 {
     if total == 0 {
         return 0;
     }
-    archive_len.min(total - 1).max(previous)
+    let done = percent.map_or(archive_len, |p| (total as u128 * p as u128 / 100) as u64);
+    done.min(total - 1).max(previous)
+}
+
+/// The percentage at the end of `out`, which ends with a `%`. `Rar.exe` goes back over the last one with backspaces and writes three
+/// characters; a `%` in the archive's own name, printed before them, has no backspace there.
+fn percent_at_end(out: &[u8]) -> Option<u64> {
+    let [.., 8, a, b, c, b'%'] = out else { return None };
+    std::str::from_utf8(&[*a, *b, *c]).ok()?.trim().parse().ok().filter(|p| *p <= 100)
+}
+
+/// Sends every percentage `Rar.exe` prints, until it closes its output.
+fn read_percents(out: impl Read, percents: mpsc::Sender<u64>) {
+    let mut out = BufReader::new(out);
+    let mut buf = Vec::new();
+    while out.read_until(b'%', &mut buf).is_ok_and(|n| n > 0) {
+        if let Some(p) = percent_at_end(&buf) {
+            let _ = percents.send(p);
+        }
+        buf.clear();
+    }
 }
 
 fn run_rar(
@@ -207,12 +230,18 @@ fn run_rar(
     ctx.emit(true);
 
     let mut cmd = Command::new(exe);
-    cmd.args(rar_args(sources, dest, level, password)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.args(rar_args(sources, dest, level, password)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd
         .spawn()
         .context(crate::tr::tr("Rar.exe başlatılamadı"))?;
+    // (read on a thread of its own: a full pipe would hold the child, and a read here would hold a cancel)
+    let (tx, percents) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || read_percents(out, tx));
+    }
+    let mut percent = None;
     let status = loop {
         if cancelled() {
             let _ = child.kill();
@@ -224,12 +253,11 @@ fn run_rar(
             Ok(Some(s)) => break s,
             Ok(None) => {
                 // The card stood at nothing until the end because only the start and the end
-                // were reported (issue 4437). The archive grows while the child writes it so
-                // its size on disk is reported as the work goes on.
-                if let Ok(m) = std::fs::metadata(dest) {
-                    ctx.done = progress_done(m.len(), total, ctx.done);
-                    ctx.emit(false);
-                }
+                // were reported (issue 4437).
+                percent = percents.try_iter().last().or(percent);
+                let archive_len = std::fs::metadata(dest).map_or(0, |m| m.len());
+                ctx.done = progress_done(percent, archive_len, total, ctx.done);
+                ctx.emit(false);
                 std::thread::sleep(Duration::from_millis(100));
             }
             Err(e) => {
@@ -266,7 +294,7 @@ mod tests {
         let s: Vec<String> = a.iter().map(|x| x.to_string_lossy().into_owned()).collect();
         assert_eq!(
             s,
-            ["a", "-ep1", "-r", "-idq", "-y", "-m3", "-hpp w", "--", r"C:\o\o.rar", r"C:\a b\x.txt", r"C:\d"]
+            ["a", "-ep1", "-r", "-idcdn", "-y", "-m3", "-hpp w", "--", r"C:\o\o.rar", r"C:\a b\x.txt", r"C:\d"]
         );
         let s: Vec<String> =
             rar_args(&[PathBuf::from("x")], Path::new("o.rar"), 0, None).iter().map(|x| x.to_string_lossy().into_owned()).collect();
@@ -278,12 +306,22 @@ mod tests {
     }
 
     #[test]
-    fn progress_follows_the_archive_without_claiming_the_end() {
-        assert_eq!(progress_done(0, 1000, 0), 0);
-        assert_eq!(progress_done(400, 1000, 0), 400);
-        assert_eq!(progress_done(1500, 1000, 400), 999, "headers can push the archive past the total");
-        assert_eq!(progress_done(300, 1000, 400), 400, "the reading never steps back");
-        assert_eq!(progress_done(10, 0, 0), 0);
+    fn progress_follows_the_percentage_without_claiming_the_end() {
+        assert_eq!(progress_done(Some(40), 7, 1000, 0), 400, "not the archive's size (issue 5106)");
+        assert_eq!(progress_done(Some(100), 7, 1000, 400), 999, "the child has not finished yet");
+        assert_eq!(progress_done(Some(30), 7, 1000, 400), 400, "the reading never steps back");
+        assert_eq!(progress_done(Some(50), 0, u64::MAX, 0), u64::MAX / 2);
+        assert_eq!(progress_done(None, 400, 1000, 0), 400, "without a percentage, the archive's size");
+        assert_eq!(progress_done(None, 1500, 1000, 400), 999, "headers can push the archive past the total");
+        assert_eq!(progress_done(Some(50), 10, 0, 0), 0);
+    }
+
+    #[test]
+    fn percentages_are_read_from_the_output_and_not_from_names() {
+        let (tx, rx) = mpsc::channel();
+        let out = b"\r\nCreating archive C:\\o\\a 50%.rar\r\n\x08\x08\x08\x08  0%\x08\x08\x08\x08 42%\x08\x08\x08\x08100%\r\n";
+        read_percents(&out[..], tx);
+        assert_eq!(rx.iter().collect::<Vec<_>>(), [0, 42, 100]);
     }
 
     #[test]
@@ -322,6 +360,27 @@ mod tests {
         let dest = d.join("y.rar");
         assert!(run_rar(Path::new("nonexistent-rar.exe"), &[src], &dest, 3, None, &mut |_| {}, &|| false).is_err());
         assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Needs a real WinRAR. Files that shrink to almost nothing: the progress still goes with the work (issue 5106).
+    #[test]
+    #[ignore]
+    fn real_rar_progress_goes_with_the_work() {
+        let Some(_) = rar_exe() else { return };
+        let d = scratch("percent 50%");
+        std::fs::create_dir_all(d.join("p")).unwrap();
+        for i in 0..5000 {
+            std::fs::write(d.join("p").join(format!("{i}.txt")), format!("line {i} of a text\r\n").repeat(400)).unwrap();
+        }
+        let dest = d.join("o 50%.rar");
+        let mut seen = Vec::new();
+        let st = compress_rar(&[d.join("p")], &dest, 5, None, &mut |p| seen.push(p.done_bytes * 100 / p.total_bytes), &|| false).unwrap();
+        println!("archive is {}% of the files, progress {seen:?}", st.archive_bytes * 100 / st.bytes);
+        assert!(st.archive_bytes < st.bytes / 10);
+        assert!(seen.is_sorted());
+        assert!(seen.iter().any(|p| (30..70).contains(p)), "{seen:?}");
+        assert!(seen[seen.len() - 2] >= 80, "{seen:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

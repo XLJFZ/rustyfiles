@@ -246,6 +246,9 @@ final class TileView: HoverView, NSViewToolTipOwner {
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.wantsLayer = true
         picture.layer?.masksToBounds = true
+        // an image view takes dragged pictures and files itself, so a drop on it never reached
+        // the folder under it (issue 3800); once taken off, a new picture does not put them back
+        picture.unregisterDraggedTypes()
         label.font = Metrics.textXs
         label.alignment = .center
         // two lines at most (Settings › Name lines in the grid), the last ending in "…"
@@ -263,6 +266,7 @@ final class TileView: HoverView, NSViewToolTipOwner {
             .withSymbolConfiguration(.init(paletteColors: [.white, NSColor.black.withAlphaComponent(0.55)]))
         badge.imageScaling = .scaleProportionallyUpOrDown
         badge.isHidden = true
+        badge.unregisterDraggedTypes()
         addSubview(badge)
     }
 

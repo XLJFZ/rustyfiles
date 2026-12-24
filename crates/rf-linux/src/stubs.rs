@@ -204,6 +204,7 @@ pub mod ctxmenu {
         pub verb: String,
         pub icon: Option<ShellIcon>,
         pub enabled: bool,
+        pub checked: bool,
         pub separator: bool,
         pub children: Vec<ShellItem>,
         pub deferred: Option<u8>,
@@ -304,10 +305,12 @@ pub mod default_fm {
     }
 
     pub fn enable(exe: &str, _classes: &str) -> anyhow::Result<()> {
-        if !installed_entry() {
+        let appimage = std::env::var("APPIMAGE").ok().filter(|v| !v.is_empty());
+        let launch = appimage.as_deref().unwrap_or(exe);
+        if appimage.is_some() || !installed_entry() {
             let dir = dirs::data_dir().ok_or_else(|| anyhow::anyhow!("no data folder"))?.join("applications");
             std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(DESKTOP_ID), entry_text(exe))?;
+            std::fs::write(dir.join(DESKTOP_ID), entry_text(launch))?;
         }
         let ok = std::process::Command::new("xdg-mime")
             .args(["default", DESKTOP_ID, "inode/directory"])
@@ -781,6 +784,7 @@ pub mod keys {
     pub fn alt_down() -> bool { false }
     pub fn left_button_down() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
+    pub fn unshifted_char(_vk: u16) -> Option<String> { None }
 }
 
 pub mod libraries {

@@ -169,7 +169,8 @@ pub(crate) fn classic_extra_shown(id: u32, background: bool, mp: &crate::setting
     match id {
         MENU_NEW_TAB => mp.open_in_new_tab,
         MENU_PIN => mp.pin,
-        MENU_COPY_PATH | MENU_COPY_NAME | MENU_COPY_STEM => background || mp.copy_path,
+        MENU_COPY_PATH => background || mp.copy_path,
+        MENU_COPY_NAME | MENU_COPY_STEM => mp.copy_name && (background || mp.copy_path),
         MENU_TERMINAL | MENU_TERMINAL_ADMIN => mp.terminal,
         MENU_EXTRACT_HERE | MENU_EXTRACT_SMART | MENU_EXTRACT_TO | MENU_EXTRACT_PICK | MENU_ZIP | MENU_7Z => mp.compress,
         MENU_TAGS | MENU_REMOVE_TAG => mp.tags,
@@ -845,13 +846,14 @@ impl FolderView {
         // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own, listing the items by name
         if self.tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
             let names: Vec<String> = items.iter().map(|c| c.name.clone()).collect();
+            let gone: std::collections::HashSet<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             crate::tc_confirm::show_delete_named(
                 names,
                 true,
                 move |cx| {
-                    let view = view.clone();
-                    crate::status_center::delete_in_shell(cx, paths.clone(), move |cx| {
-                        let _ = view.update(cx, |v, cx| v.refresh(cx));
+                    let (view, gone) = (view.clone(), gone.clone());
+                    crate::status_center::delete_in_shell(cx, paths.clone(), move |ok, cx| {
+                        let _ = view.update(cx, |v, cx| if ok { v.remove_shell_items(&gone, cx) } else { v.refresh(cx) });
                     });
                 },
                 window,
@@ -866,8 +868,11 @@ impl FolderView {
             vec![
                 crate::prompt::Button::new(t!("Sil"), crate::prompt::Kind::Danger, move |_, _, cx| {
                     let view = view.clone();
-                    crate::status_center::delete_in_shell(cx, paths.clone(), move |cx| {
-                        let _ = view.update(cx, |v, cx| v.refresh(cx));
+                    let gone: std::collections::HashSet<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    crate::status_center::delete_in_shell(cx, paths.clone(), move |ok, cx| {
+                        // done: the items leave the list as it stands, nothing is read again; not done (stopped, an item the device
+                        // kept): the folder is read again in the background and merged (see `folder_view::shell_merge`)
+                        let _ = view.update(cx, |v, cx| if ok { v.remove_shell_items(&gone, cx) } else { v.refresh(cx) });
                     });
                     Ok(())
                 }),
@@ -1524,7 +1529,8 @@ impl FolderView {
         // the box holds the name in the isolate the row shows it in (issue 3527: the extension stood on the other side in the box)
         let (name, name_at) = crate::rtl::edit_text(&name);
         let (input, sub) = if self.uses_multiline_rename() {
-            let inp = cx.new(|cx| crate::text_menu::rename_area(name, window, cx));
+            let max_rows = self.grid_rename_max_rows();
+            let inp = cx.new(|cx| crate::text_menu::rename_area(name, max_rows, window, cx));
             let sub = cx.subscribe_in(&inp, window, |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     crate::rtl::keep_edit_isolate(state, window, cx);
@@ -1948,6 +1954,9 @@ impl FolderView {
                         let dir = first.parent().map(|p| p.to_path_buf()).unwrap_or_default();
                         let stem = if tag_items.len() == 1 {
                             first.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Arşiv").into())
+                        } else if dir.file_name().is_none() {
+                            // (a drive's root has no name of its own: "A:" made a bare ".zip", issue 5380, as in ctx_menu::archive_stem)
+                            t!("Arşiv").into()
                         } else {
                             rf_core::history::display_name(&dir)
                         };
@@ -2689,6 +2698,9 @@ mod tests {
         assert_eq!(one(|m| m.pin = false), vec![MENU_PIN]);
         assert_eq!(one(|m| m.terminal = false), vec![MENU_TERMINAL, MENU_TERMINAL_ADMIN]);
         assert_eq!(one(|m| m.copy_path = false), vec![MENU_COPY_PATH, MENU_COPY_NAME, MENU_COPY_STEM]);
+        // Copy name has a switch of its own too, on the empty space as well (issue 5203)
+        assert_eq!(one(|m| m.copy_name = false), vec![MENU_COPY_NAME, MENU_COPY_STEM]);
+        assert!(!classic_extra_shown(MENU_COPY_NAME, true, &MenuPrefs { copy_name: false, ..MenuPrefs::default() }));
         assert_eq!(
             one(|m| m.compress = false),
             vec![MENU_EXTRACT_HERE, MENU_EXTRACT_SMART, MENU_EXTRACT_TO, MENU_EXTRACT_PICK, MENU_ZIP, MENU_7Z]

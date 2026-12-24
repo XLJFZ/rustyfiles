@@ -670,8 +670,26 @@ impl RecycleView {
                     return;
                 }
                 v.status = None;
-                // (asked already: no Windows dialog, no progress window; `run` is off the interface thread)
-                v.run(cx, || rf_win::recycle::empty(false));
+                v.activity.busy = true;
+                // (asked already: no Windows dialog, no progress window; verify counts before/after off the UI thread, issue 5160)
+                let work = cx.background_spawn(async move {
+                    rf_win::shell::ensure_com();
+                    rf_win::recycle::empty_verified(false)
+                });
+                let me = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let report = work.await;
+                    if !report.all_done() {
+                        log::warn!("recycle empty: before {}, deleted {}, left {}, unknown {}, error {:?}", report.before, report.deleted, report.left, report.unknown, report.error);
+                    }
+                    let _ = me.update(cx, |v, cx| {
+                        v.activity.busy = false;
+                        v.status = recycle_text::empty_status(&report);
+                        v.reload(cx);
+                    });
+                })
+                .detach();
+                cx.notify();
             });
         });
     }

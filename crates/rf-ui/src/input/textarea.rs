@@ -33,6 +33,12 @@ impl InputState {
         self.rows = Some(Rows::Name { max });
         self
     }
+
+    /// A rename box learns the room under its name only once it is drawn (issue 4857).
+    pub fn set_name_rows(&mut self, max: usize, cx: &mut gpui::Context<Self>) {
+        self.rows = Some(Rows::Name { max });
+        cx.notify();
+    }
 }
 
 enum Surface {

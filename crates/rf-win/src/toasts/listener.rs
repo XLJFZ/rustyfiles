@@ -10,6 +10,7 @@
 //! prompt is never made (see the notes in `super`). Every property of every item is read with its own error check: a program whose
 //! package cannot be described (a known failure of this API for programs without identity) still shows, under its AppUserModelID.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,7 @@ use windows::UI::Notifications::{NotificationKinds, UserNotification};
 use windows::core::HSTRING;
 
 use super::hint::{db_stamp, log_notice, notifications_dir};
-use super::{Access, Fake, HintTimer, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, fake_from_env, fake_toasts, now_unix, panel_wait, readable_count, removal_enabled, take_turn, unix_from_ticks};
+use super::{Access, Fake, HR_NOT_FOUND, HintTimer, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, batch_refused, fake_from_env, fake_toasts, now_unix, panel_wait, readable_count, removal_enabled, remove_burst_due, take_turn, unix_from_ticks};
 use crate::sysstatus::{Subscription, init_mta};
 
 enum Msg {
@@ -90,9 +91,14 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
         let mut timer = HintTimer::default();
         let mut last_read: Option<Instant> = None;
         let mut need_read = true;
+        // Pending non-remove messages pushed back while draining queued `Msg::Remove`s.
+        let mut pending_msgs: VecDeque<Msg> = VecDeque::new();
+        // Burst window for debouncing follow-up reads after rapid individual removals: (first, last).
+        let mut remove_burst: Option<(Instant, Instant)> = None;
         loop {
             if need_read {
                 need_read = false;
+                remove_burst = None;
                 let (reading, finished, wrote_self) = match fake {
                     Some(f) => (Some(fake_snapshot(f, fake_list.as_deref().unwrap_or_default())), Instant::now(), false),
                     None => {
@@ -117,27 +123,37 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
                     log_notice("panel", timer.read_done(changed, finished, wrote_self));
                 }
             }
-            let deadline = match panel_wait(fake.is_some(), removal.pending(), last.as_ref().map(|s| s.access), hinted, timer.self_writes(), timer.due(last_read), poll) {
-                PanelWait::Poll(p) => Some(last_read.unwrap_or_else(Instant::now) + p),
-                PanelWait::Until(at) => at,
+            let remove_due = remove_burst_due(remove_burst);
+            let deadline = if remove_due.is_some() {
+                remove_due
+            } else {
+                match panel_wait(fake.is_some(), removal.pending(), last.as_ref().map(|s| s.access), hinted, timer.self_writes(), timer.due(last_read), poll) {
+                    PanelWait::Poll(p) => Some(last_read.unwrap_or_else(Instant::now) + p),
+                    PanelWait::Until(at) => at,
+                }
             };
-            let msg = match deadline {
-                None => match rx.recv() {
-                    Ok(m) => Some(m),
-                    Err(_) => break,
-                },
-                Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                    Ok(m) => Some(m),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                },
+            let msg = if let Some(m) = pending_msgs.pop_front() {
+                Some(m)
+            } else {
+                match deadline {
+                    None => match rx.recv() {
+                        Ok(m) => Some(m),
+                        Err(_) => break,
+                    },
+                    Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(m) => Some(m),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    },
+                }
             };
             match msg {
                 Some(Msg::Quit) => break,
                 Some(Msg::Read) => need_read = true,
                 Some(Msg::Hint(at)) => timer.hint(at),
                 None => {
-                    if let Some(list) = fake_list.as_mut()
+                    if remove_burst.is_none()
+                        && let Some(list) = fake_list.as_mut()
                         && !to_arrive.is_empty()
                     {
                         list.push(to_arrive.remove(0));
@@ -145,18 +161,55 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
                     need_read = true;
                 }
                 Some(Msg::Remove(id)) if removal_on => {
+                    // Drain queued individual removals so rapid clicks batch into one follow-up read (issue 5158).
+                    let mut batch = vec![id];
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            Msg::Remove(other) => {
+                                if !batch.contains(&other) {
+                                    batch.push(other);
+                                }
+                            }
+                            other => pending_msgs.push_back(other),
+                        }
+                    }
+                    removal.asked(batch.iter().copied());
                     if let Some(list) = fake_list.as_mut() {
-                        removal.asked([id]);
-                        list.retain(|t| t.id != id);
+                        list.retain(|t| !batch.contains(&t.id));
                     } else if let Some(l) = &listener {
                         // (a documented call; it is made only as the answer to the user's own click)
-                        removal.asked([id]);
-                        if let Err(e) = l.RemoveNotification(id) {
-                            log::warn!("notifications: RemoveNotification failed ({:#010x})", e.code().0);
+                        let mut succeeded = 0usize;
+                        let mut non_not_found_failed = 0usize;
+                        let mut first_error = None;
+                        for &rid in &batch {
+                            match l.RemoveNotification(rid) {
+                                Ok(()) => succeeded += 1,
+                                Err(e) => {
+                                    let code = e.code().0;
+                                    if code != HR_NOT_FOUND {
+                                        non_not_found_failed += 1;
+                                        first_error.get_or_insert(code);
+                                    }
+                                }
+                            }
+                        }
+                        if non_not_found_failed > 0 {
+                            log::warn!(
+                                "notifications: RemoveNotification removed {} of {}; first error {:#010x}",
+                                succeeded,
+                                batch.len(),
+                                first_error.unwrap_or(0)
+                            );
+                        }
+                        if batch_refused(batch.len(), succeeded, non_not_found_failed) {
                             refused = true;
                         }
                     }
-                    need_read = true;
+                    let now = Instant::now();
+                    remove_burst = Some(match remove_burst {
+                        Some((first, _)) => (first, now),
+                        None => (now, now),
+                    });
                 }
                 Some(Msg::Clear) if removal_on => {
                     let ids: Vec<u32> = last.iter().flat_map(|s| s.toasts.iter().map(|t| t.id)).collect();

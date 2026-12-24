@@ -1,8 +1,10 @@
 //! Shell icons and thumbnails via IShellItemImageFactory, decoded to BGRA pixels.
 //! Blocking + COM: call from the worker pool (`ThumbPool`), never the UI thread.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::Mutex;
@@ -680,13 +682,99 @@ fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
 /// 1.5 s after the shell host had started. Read back from a file, an icon costs well under a millisecond. A shortcut's icon can
 /// change while the shortcut file does not (its program was updated), so an icon served from the file is made again once the
 /// workers have nothing else to do (`REFRESH`), and the file then holds the new one: a changed icon is late by one start at most.
-/// The folders refreshed (F5) since the start: the pictures of their programs and shortcuts are made again, not read back.
-static REFRESHED: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+/// Normalised folder/file key for per-folder F5 refresh tracking (case-insensitive on Windows, without trailing slash).
+fn refresh_path_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let trimmed = if s.len() > 3 { s.trim_end_matches(['\\', '/']) } else { s.as_ref() };
+    trimmed.to_ascii_lowercase()
+}
 
-/// F5 in `dir`. A program or a shortcut replaced by another of the same name can keep its old icon twice over: in our kept
-/// pictures and in Windows' own icon cache.
+/// The folders refreshed (F5) since the start -> monotonic refresh generation counter.
+static REFRESHED: Mutex<Option<std::collections::HashMap<String, u32>>> = Mutex::new(None);
+/// Global monotonic epoch bumped under `REFRESHED` on every F5 refresh so hot-path callers (`file_picture_key`)
+/// skip both the mutex and string allocation when no folder has been refreshed (or when the current folder is cached).
+static REFRESH_EPOCH: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Per-thread 1-entry cache of `(epoch, dir, dir_gen)` for [`refresh_generation`].
+    static REFRESH_GEN_CACHE: RefCell<(u64, PathBuf, u32)> = const { RefCell::new((0, PathBuf::new(), 0)) };
+}
+/// Requests `(normalised path, size, fit, kind)` already rebuilt for a given folder refresh generation so F5 forces a fresh
+/// decode once without permanently bypassing the on-disk thumbnail cache on subsequent scrolls.
+static REBUILT_FOR_GEN: Mutex<Option<std::collections::HashMap<(String, u32, u32, u8), u32>>> = Mutex::new(None);
+const REBUILT_FOR_GEN_LIMIT: usize = 8192;
+
+/// F5 in `dir`. Invalidates cached thumbnails and per-file icons for `dir` so images rewritten externally (even when
+/// `Date Modified` is preserved, issue #4192) and replaced programs/shortcuts are decoded freshly from disk.
 pub fn refresh_pictures_of(dir: &Path) {
-    REFRESHED.lock().get_or_insert_with(Default::default).insert(dir.to_path_buf());
+    let mut map = REFRESHED.lock();
+    let entry = map.get_or_insert_with(Default::default).entry(refresh_path_key(dir)).or_insert(0);
+    *entry = entry.wrapping_add(1).max(1);
+    REFRESH_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// The manual-refresh (F5) generation for `dir` (`0` until [`refresh_pictures_of`] is called on `dir`).
+///
+/// Uses a lock-free atomic fast path (`0` refreshes) plus a per-thread single-folder cache so per-tile render calls
+/// incur zero mutex locks and zero heap allocations during scrolling.
+pub fn refresh_generation(dir: &Path) -> u32 {
+    let epoch = REFRESH_EPOCH.load(Ordering::Acquire);
+    if epoch == 0 {
+        return 0;
+    }
+    if let Ok(Some(cached)) = REFRESH_GEN_CACHE.try_with(|cell| {
+        let c = cell.borrow();
+        (c.0 == epoch && c.1.as_path() == dir).then_some(c.2)
+    }) {
+        return cached;
+    }
+    let (generation, snap_epoch) = {
+        let map = REFRESHED.lock();
+        let snap = REFRESH_EPOCH.load(Ordering::Acquire);
+        let generation = map.as_ref().and_then(|m| m.get(&refresh_path_key(dir)).copied()).unwrap_or(0);
+        (generation, snap)
+    };
+    let _ = REFRESH_GEN_CACHE.try_with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.0 = snap_epoch;
+        c.1.clear();
+        c.1.push(dir);
+        c.2 = generation;
+    });
+    generation
+}
+
+/// Whether `(path, size, fit, kind)` still needs a forced rebuild for `dir_gen`.
+fn needs_rebuild_for_gen(path: &Path, size: u32, fit: u32, kind: u8, dir_gen: u32) -> bool {
+    if dir_gen == 0 {
+        return false;
+    }
+    let rk = (refresh_path_key(path), size, fit, kind);
+    REBUILT_FOR_GEN.lock().as_ref().and_then(|m| m.get(&rk).copied()) != Some(dir_gen)
+}
+
+/// Marks `(path, size, fit, kind)` as rebuilt for `dir_gen`.
+fn mark_rebuilt_for_gen(path: &Path, size: u32, fit: u32, kind: u8, dir_gen: u32) {
+    let mut g = REBUILT_FOR_GEN.lock();
+    let map = g.get_or_insert_with(Default::default);
+    if map.len() >= REBUILT_FOR_GEN_LIMIT {
+        map.clear();
+    }
+    map.insert((refresh_path_key(path), size, fit, kind), dir_gen);
+}
+
+/// Decodes a picture directly from disk on a manual F5 refresh, bypassing Windows' thumbnail cache and any stale EXIF
+/// embedded thumbnail for common image formats before falling back to [`get_image`].
+fn remade_thumbnail(req: &Request) -> Option<Arc<Bgra>> {
+    use windows::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify};
+    let w = crate::wide::wide(&req.path);
+    unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(w.as_ptr().cast()), None) };
+    let direct = (!req.path.is_dir()
+        && matches!(req.kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        && is_common_picture(&req.path))
+        .then(|| crate::look::decode::own_picture_thumbnail(&req.path, req.size))
+        .flatten();
+    let made = direct.or_else(|| get_image(&req.path, req.size, req.kind).ok())?;
+    Some(Arc::new(fit_to(made, kept_px(req.size, req.fit))))
 }
 
 /// Whether `name` is a file whose picture is its own (a program, an icon, a shortcut).
@@ -718,10 +806,20 @@ fn remade(req: &Request) -> Option<Arc<Bgra>> {
 }
 
 fn make_or_read(req: &Request) -> Option<Arc<Bgra>> {
+    make_or_read_with_cache(req, |path, size, fit, kind| crate::thumb_disk::key_for(path, size, fit, kind))
+}
+
+/// Shared implementation of [`make_or_read`] accepting a disk-cache lookup closure so tests can exercise F5 cache bypass
+/// against an isolated [`crate::thumb_disk::Store`] without mutating the process-wide store.
+fn make_or_read_with_cache(
+    req: &Request,
+    disk_key: impl FnOnce(&Path, u32, u32, u8) -> Option<(Arc<crate::thumb_disk::Store>, crate::thumb_disk::Key)>,
+) -> Option<Arc<Bgra>> {
     let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+    let dir_gen = req.path.parent().map(refresh_generation).unwrap_or(0);
     if !matches!(req.kind, Kind::ThumbnailOnly)
         && req.path.to_str().is_some_and(has_own_picture)
-        && req.path.parent().is_some_and(|d| REFRESHED.lock().as_ref().is_some_and(|r| r.contains(d)))
+        && dir_gen > 0
     {
         return remade(req);
     }
@@ -734,7 +832,20 @@ fn make_or_read(req: &Request) -> Option<Arc<Bgra>> {
     // a folder is not a file: the shell keeps no picture of it, so a tile of a folder of albums was drawn again on every
     // visit, 43 ms a tile against 1.7 ms read back (issue 1342)
     let kind = if req.path.is_dir() { KEPT_FOLDER } else { kind };
-    let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) else { return make() };
+    let fit = req.fit.unwrap_or(0);
+    let force_rebuild = needs_rebuild_for_gen(&req.path, req.size, fit, kind, dir_gen);
+    let cache_entry = disk_key(&req.path, req.size, fit, kind);
+    if force_rebuild {
+        let made = remade_thumbnail(req);
+        if let Some(b) = &made {
+            if let Some((store, key)) = cache_entry {
+                crate::thumb_disk::put_safe(&store, &key, b);
+            }
+            mark_rebuilt_for_gen(&req.path, req.size, fit, kind, dir_gen);
+        }
+        return made;
+    }
+    let Some((store, key)) = cache_entry else { return make() };
     if let Some(b) = crate::thumb_disk::get_safe(&store, &key) {
         if kind == KEPT_ICON {
             let mut r = REFRESH.lock();
@@ -1446,5 +1557,93 @@ mod tests {
         assert!(img.data.chunks_exact(4).any(|p| p[3] > 0));
         let dir = get_image(Path::new(r"C:\Windows"), 32, Kind::Icon).unwrap();
         assert!(dir.width > 0);
+    }
+
+    /// Builds a valid uncompressed 16x16 24-bit BMP filled with a solid `(r, g, b)` colour (always 822 bytes).
+    fn solid_bmp_16x16(r: u8, g: u8, b: u8) -> Vec<u8> {
+        let pixel_bytes = 16 * 16 * 3u32;
+        let file_size = 54 + pixel_bytes;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+        out.extend_from_slice(&16i32.to_le_bytes());
+        out.extend_from_slice(&16i32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&pixel_bytes.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..(16 * 16) {
+            out.extend_from_slice(&[b, g, r]);
+        }
+        out
+    }
+
+    /// Issue #4192: pressing F5 bumps the generation only for the refreshed folder (case-insensitive, trailing-slash safe).
+    #[test]
+    fn refresh_pictures_of_bumps_generation_for_that_folder_only() {
+        let a = PathBuf::from(format!(r"C:\rf-refresh-gen-{}\AlbumA", std::process::id()));
+        let a_slash = PathBuf::from(format!(r"c:\rf-refresh-gen-{}\albuma\", std::process::id()));
+        let b = PathBuf::from(format!(r"C:\rf-refresh-gen-{}\AlbumB", std::process::id()));
+        assert_eq!(refresh_generation(&a), 0);
+        assert_eq!(refresh_generation(&b), 0);
+        refresh_pictures_of(&a);
+        let g1 = refresh_generation(&a);
+        assert!(g1 >= 1);
+        assert_eq!(refresh_generation(&a_slash), g1);
+        assert_eq!(refresh_generation(&b), 0, "unrelated folders stay untouched");
+        refresh_pictures_of(&a_slash);
+        assert!(refresh_generation(&a) > g1);
+    }
+
+    /// Issue #4192: pressing F5 rebuilds an image thumbnail directly from disk and refreshes the disk cache entry even
+    /// when an external batch tool overwrote the image while preserving both `Date Modified` and exact byte size.
+    #[test]
+    fn refresh_pictures_of_bypasses_stale_disk_cache_and_rebuilds_same_mtime_image() {
+        let base = std::env::temp_dir().join(format!(
+            "rf-thumb-f5-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let folder = base.join("photos");
+        let cache_dir = base.join("cache");
+        std::fs::create_dir_all(&folder).unwrap();
+        let img_path = folder.join("shot.bmp");
+        std::fs::write(&img_path, solid_bmp_16x16(240, 10, 10)).unwrap();
+        let preserved_mtime = std::fs::metadata(&img_path).unwrap().modified().unwrap();
+        let size = std::fs::metadata(&img_path).unwrap().len();
+        let mtime_ns = preserved_mtime.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+
+        let store = Arc::new(crate::thumb_disk::Store::new(cache_dir, 16 << 20));
+        let key = crate::thumb_disk::Key::new(&img_path, size, mtime_ns, 64, 0, 1);
+        // Seed the disk cache with the initial red thumbnail.
+        let red = crate::look::decode::own_picture_thumbnail(&img_path, 64).unwrap();
+        assert!(store.put(&key, &red));
+
+        // External tool overwrites the file with a blue image of identical byte size while preserving mtime.
+        std::fs::write(&img_path, solid_bmp_16x16(10, 10, 240)).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&img_path).unwrap().set_modified(preserved_mtime).unwrap();
+        assert_eq!(std::fs::metadata(&img_path).unwrap().len(), size);
+
+        let req = Request::new(1, img_path.clone(), 64, Kind::Thumbnail);
+        // Before F5, same path + size + mtime hits the disk cache and returns the red image.
+        let before = make_or_read_with_cache(&req, |_, _, _, _| Some((store.clone(), key.clone()))).unwrap();
+        assert!(before.data[2] > 180 && before.data[0] < 80, "expected cached red BGRA, got {:?}", &before.data[..4]);
+
+        // After F5, make_or_read bypasses the stale cache, decodes the new blue image, and updates the disk cache.
+        refresh_pictures_of(&folder);
+        let after = make_or_read_with_cache(&req, |_, _, _, _| Some((store.clone(), key.clone()))).unwrap();
+        assert!(after.data[0] > 180 && after.data[2] < 80, "expected rebuilt blue BGRA, got {:?}", &after.data[..4]);
+
+        // Subsequent reads for the same generation hit the updated disk cache and still return blue.
+        let cached_again = store.get(&key).unwrap();
+        assert!(cached_again.data[0] > 180 && cached_again.data[2] < 80, "disk cache should hold the rebuilt blue image");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

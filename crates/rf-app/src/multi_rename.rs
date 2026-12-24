@@ -104,7 +104,8 @@ impl FolderView {
         // the leading box holds the name in the isolate the row shows it in (issue 3527)
         let (lead_shown, name_at) = crate::rtl::edit_text(&lead_text);
         let (input, sub) = if self.uses_multiline_rename() {
-            let inp = cx.new(|cx| crate::text_menu::rename_area(lead_shown.clone(), window, cx));
+            let max_rows = self.grid_rename_max_rows();
+            let inp = cx.new(|cx| crate::text_menu::rename_area(lead_shown.clone(), max_rows, window, cx));
             let sub = cx.subscribe_in(&inp, window, |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     crate::rtl::keep_edit_isolate(state, window, cx);

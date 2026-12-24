@@ -154,7 +154,7 @@ impl Prefs {
     pub fn of(s: &Settings) -> Prefs {
         let app_theme = follows_app_theme(s);
         // (the pop-ups above the icons leave room for the icon's growth: only as much as this setting lets it grow)
-        rf_win::dock::preview::set_magnify_peak(s.dock_magnify.strength().peak());
+        rf_win::dock::preview::set_magnify_peak(s.dock_hover().strength().peak());
         Prefs {
             reserve: s.dock_reserve,
             maximized_backdrop: s.dock_maximized_backdrop,
@@ -188,7 +188,7 @@ impl Prefs {
             popup_no_glass: app_theme && s.backdrop != crate::settings::BackdropPref::Glass,
             radius: s.dock_corner_radius,
             edge_gap: s.dock_edge_gap,
-            magnify: s.dock_magnify,
+            magnify: s.dock_hover(),
             // (what is not a colour, as a hand-edited "white", is the look's own colour)
             text_color: rf_win::accent::parse_hex(&s.dock_text_color),
         }
@@ -427,6 +427,8 @@ pub struct Host {
     /// The primary monitor as the last layout saw it: a layout event that comes from another monitor's change does not move the home
     /// dock, and a panel open on the home dock stays where it is for it.
     last_primary: Option<MonitorInfo>,
+    /// Incremented on each display wake so at most one delayed band-backdrop recovery retry stays active.
+    wake_gen: u64,
 }
 
 impl Global for Host {}
@@ -614,6 +616,17 @@ pub fn visible_glass_rect(kind: Kind, cx: &App) -> Option<Rect> {
 /// [`visible_glass_rect`] for the dock on this monitor.
 pub fn visible_glass_rect_on(mon: MonId, kind: Kind, cx: &App) -> Option<Rect> {
     cx.try_global::<Host>()?.dock(mon)?.geo.map(|g| g.glass(kind))
+}
+
+/// The middle glass a pop-up of this monitor's dock is placed from: [`visible_glass_rect_on`], as low as it is drawn while the dock
+/// stays low under the pointer (`rf_win::dock::thin::popup_glass`).
+pub fn popup_glass_rect_on(mon: MonId, cx: &App) -> Option<Rect> {
+    let (glass, unit, edge) = (visible_glass_rect_on(mon, Kind::Middle, cx)?, dock_unit_on(mon, cx)?, dock_edge(cx));
+    // (task buttons with titles are drawn thin for good, see the middle island's `render`)
+    let titles = super::thin::window_titles();
+    let sq = if titles { Squeeze::at(0.0) } else { super::thin::squeeze(mon, cx) };
+    let stays_low = titles || super::thin::keep_thin_on_hover(mon, cx);
+    Some(layout::edge_axes(rf_win::dock::thin::popup_glass(layout::edge_axes(glass, edge), stays_low, &sq, unit), edge))
 }
 
 /// Whether this monitor's dock is away from the screen (auto-hide tucked, or hidden for a full-screen program): no icon of it is on
@@ -1643,7 +1656,50 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
                 right.update(cx, |v, cx| v.refresh_clock(cx));
             }
         }
+        SystemEvent::DisplayWake => recover_glass_after_wake(cx),
     }
+}
+
+/// Delay before one follow-up backdrop glass retry after a display wake, covering monitors whose DisplayPort/HDMI link finishes
+/// training slightly after `GUID_CONSOLE_DISPLAY_STATE` reports on (#4729).
+const WAKE_RETRY_DELAY: Duration = Duration::from_secs(3);
+
+/// Recovers dock island glass and the merged backdrop bar after a display wakes from power-off, system resume, or topology change.
+fn recover_glass_after_wake(cx: &mut App) {
+    let Some((now, wake_gen)) = host_mut(cx).map(|h| {
+        h.wake_gen = h.wake_gen.wrapping_add(1);
+        (h.now_ms(), h.wake_gen)
+    }) else {
+        return;
+    };
+    let mut recovered = false;
+    if let Some(host) = cx.try_global::<Host>() {
+        for p in host.docks.iter().flat_map(|d| &d.placed) {
+            recovered |= p.glass.borrow_mut().recover_after_wake(now);
+        }
+    }
+    if recovered {
+        crate::shell::cover::refresh_dock_windows(cx);
+    }
+    on_message_loop(cx, || {
+        let _ = rf_win::dock::band_backdrop::recover_after_wake();
+    });
+    super::band_backdrop::refresh(cx);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(WAKE_RETRY_DELAY).await;
+        cx.update(|cx| {
+            if cx.try_global::<Host>().is_none_or(|h| h.wake_gen != wake_gen) {
+                return;
+            }
+            if rf_win::dock::band_backdrop::needs_wake_retry() {
+                on_message_loop(cx, || {
+                    let _ = rf_win::dock::band_backdrop::recover_after_wake();
+                });
+                super::band_backdrop::refresh(cx);
+            }
+        });
+    })
+    .detach();
 }
 
 // ---------------------------------------------------------------- the other monitors' docks
@@ -3082,6 +3138,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         secondary_watch: None,
         autohide_watch: None,
         last_primary: rf_win::dock::primary_monitor(),
+        wake_gen: 0,
     };
     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass
     // is told where it is in its window now, before it starts: it never covers the whole window, not even for a frame.

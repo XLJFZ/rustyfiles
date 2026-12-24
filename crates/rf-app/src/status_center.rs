@@ -1008,13 +1008,13 @@ fn short(p: &Path) -> String {
 
 /// Copy/move with progress in the Status Center.
 pub fn transfer(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
-    transfer_ex(cx, kind, sources, dest, true)
+    transfer_inner(cx, kind, sources, dest, None, None, None);
 }
 
 /// Like [`transfer`], then `after` on the UI thread with the items that arrived at the top of
 /// `dest` (new copies, merged folders), e.g. to select them.
 pub fn transfer_then(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
-    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)), None);
+    transfer_inner(cx, kind, sources, dest, None, Some(Box::new(after)), None);
 }
 
 pub(crate) fn transfer_paste(
@@ -1025,7 +1025,7 @@ pub(crate) fn transfer_paste(
     dest: std::path::PathBuf,
     after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static,
 ) {
-    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)), Some(window));
+    transfer_inner(cx, kind, sources, dest, None, Some(Box::new(after)), Some(window));
 }
 
 /// The window a paste's questions go to: the one it was started from while that is open, else a browser window that is left
@@ -1196,8 +1196,9 @@ pub fn still_arriving(item: &std::path::Path) -> bool {
     made.is_some_and(|m| jobs.iter().any(|t| m + std::time::Duration::from_secs(1) >= *t))
 }
 
-pub fn transfer_ex(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, record: bool) {
-    transfer_inner(cx, kind, sources, dest, record, None, None);
+/// [`transfer`] for Undo and Redo: it makes no undo record of its own, and the items in `names` arrive under those names.
+pub fn transfer_replayed(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, names: fileops::Names) {
+    transfer_inner(cx, kind, sources, dest, Some(names), None, None);
 }
 
 #[allow(clippy::type_complexity)]
@@ -1206,7 +1207,7 @@ fn transfer_inner(
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
-    record: bool,
+    replay: Option<fileops::Names>,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
@@ -1214,11 +1215,11 @@ fn transfer_inner(
     if kind == Transfer::Move && !sources.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) {
         cx.defer(move |cx| {
             crate::workspace::release_paths(&sources, cx);
-            transfer_now(cx, kind, sources, dest, record, after, paste_window);
+            transfer_now(cx, kind, sources, dest, replay, after, paste_window);
         });
         return;
     }
-    transfer_now(cx, kind, sources, dest, record, after, paste_window);
+    transfer_now(cx, kind, sources, dest, replay, after, paste_window);
 }
 
 /// Entries of an archive into the folder `dest`: extracted (only those entries) with progress, then copied into place. WHY
@@ -1254,7 +1255,7 @@ fn transfer_now(
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
-    record: bool,
+    replay: Option<fileops::Names>,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
@@ -1264,6 +1265,7 @@ fn transfer_now(
         cloud_transfer(cx, kind, sources, dest, after, paste_window);
         return;
     }
+    let record = replay.is_none();
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
         crate::archive_view::add_into(cx, archive, inner, sources);
@@ -1367,9 +1369,11 @@ fn transfer_now(
         noted.note(kind, &sources, &dest);
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
+        *t.names.lock().unwrap() = replay.unwrap_or_default();
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
-        // (a phone's folder or an FTP server on either side: only Windows' engine reaches them)
-        let r = if fast && !is_shell_name(&dest) && !sources.iter().any(|s| is_shell_name(s)) {
+        // (a phone's folder or an FTP server on either side: only Windows' engine reaches them; so does the drag of a remote
+        // client that waits for Windows' engine to tell it where its empty stand-in folder was dropped)
+        let r = if fast && !is_shell_name(&dest) && !sources.iter().any(|s| is_shell_name(s)) && !copy_hook_stand_ins(&sources, &std::env::temp_dir()) {
             rf_win::fastcopy::transfer(kind, &sources, &dest, t.clone())
         } else {
             fileops::transfer_tracked(kind, &sources, &dest, t.clone())
@@ -2251,21 +2255,37 @@ pub fn convert_tables(cx: &mut App, sources: Vec<std::path::PathBuf>, format: rf
 }
 
 /// A place only Windows' own engine reaches: an item of a shell folder (a phone's, `::{...}`) or of an FTP server.
-fn is_shell_name(p: &std::path::Path) -> bool {
+pub(crate) fn is_shell_name(p: &std::path::Path) -> bool {
     p.to_string_lossy().starts_with("::") || rf_win::ftp::is_remote(p)
 }
 
+/// Whether every source is an empty folder inside the temp folder `temp`: what FileZilla and WinSCP drag out of a server. They
+/// learn where it was dropped from their shell copy hook, which only Windows' copy engine calls, and then download there; our engine
+/// copied the empty folder and nothing came (issues 5064 and 4376). Such a copy goes to Windows' engine.
+pub(crate) fn copy_hook_stand_ins(sources: &[std::path::PathBuf], temp: &std::path::Path) -> bool {
+    let temp = temp.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    !temp.is_empty()
+        && !sources.is_empty()
+        && sources.iter().all(|s| {
+            let p = s.to_string_lossy().to_lowercase();
+            p.strip_prefix(&temp).is_some_and(|rest| rest.starts_with('\\') && rest.len() > 1)
+                && std::fs::read_dir(s).is_ok_and(|mut entries| entries.next().is_none())
+        })
+}
+
 /// Items of a shell folder (a phone's) deleted for good by Windows' engine (the device has no recycle bin), then `after`.
-pub fn delete_in_shell(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(&mut App) + 'static) {
+pub fn delete_in_shell(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
     cx.defer(move |cx| {
         crate::workspace::release_paths(&paths, cx);
         delete_in_shell_now(cx, paths, after);
     });
 }
 
-fn delete_in_shell_now(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(&mut App) + 'static) {
+/// `after` is told whether the delete went well (`true`): the phone's folder then takes the items out of its list as it stands
+/// instead of reading the phone again.
+fn delete_in_shell_now(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
     let title = format!("{} {}", t!("Kalıcı olarak siliniyor:"), named(&paths));
-    start_with_id(cx, title, move |t| fileops::delete_tracked(&paths, true, t), Some(Box::new(move |_, cx| after(cx))));
+    start_with_id(cx, title, move |t| fileops::delete_tracked(&paths, true, t), Some(Box::new(move |ok, cx| after(ok, cx))));
 }
 
 pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
@@ -2821,6 +2841,26 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    /// Issues 5064 and 4376: an empty folder of the temp folder (FileZilla's and WinSCP's drag) goes to Windows' engine; a folder
+    /// with something in it, or one outside the temp folder, does not.
+    #[test]
+    fn empty_temp_folders_of_a_remote_drag_go_to_windows_engine() {
+        let temp = std::env::temp_dir().join(format!("rf-stand-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let (empty, full) = (temp.join("fz3temp-2"), temp.join("photos"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("a.jpg"), b"x").unwrap();
+        assert!(super::copy_hook_stand_ins(&[empty.clone()], &temp));
+        assert!(super::copy_hook_stand_ins(&[empty.clone()], std::path::Path::new(&format!("{}\\", temp.display().to_string().to_uppercase()))), "any case, a closing backslash");
+        assert!(!super::copy_hook_stand_ins(&[full.clone()], &temp));
+        assert!(!super::copy_hook_stand_ins(&[empty.clone(), full.join("a.jpg")], &temp));
+        assert!(!super::copy_hook_stand_ins(&[temp.clone()], &temp), "the temp folder itself");
+        assert!(!super::copy_hook_stand_ins(&[empty.clone()], &empty.join("deeper")));
+        assert!(!super::copy_hook_stand_ins(&[], &temp));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
     use super::plan_upload;
     use super::{Glance, OpPhase, OpState, Ops, Ordering, Question, fmt_duration_with, glance_of, shown_in};
     use rf_core::transfer::{self as xfer, Stage};

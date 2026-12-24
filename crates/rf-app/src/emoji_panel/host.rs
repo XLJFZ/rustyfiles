@@ -160,8 +160,7 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
                 futures::future::Either::Left((prefs, _)) => prefs,
                 futures::future::Either::Right(_) => Default::default(),
             };
-            let grid = Grid::new(layout, prefs.recent, index.entries().iter().enumerate()
-                .filter(|(id, e)| *id == e.family).map(|(id, e)| (id, usize::from(e.group))))?;
+            let grid = Grid::browse(layout, prefs.recent, &index)?;
             Some((index, grid, prefs.tone, keyboard?))
         }).await;
         cx.update(|cx| {

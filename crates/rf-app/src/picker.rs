@@ -370,10 +370,15 @@ pub(crate) fn pasted_text(ws: &mut Workspace, text: &str, window: &mut Window, c
     if name.is_empty() {
         return;
     }
+    if let Some(u) = &s.uia {
+        u.set_name(&name);
+    }
     s.name.update(cx, |st, cx| {
         st.set_value(name, window, cx);
         st.focus(window, cx);
     });
+    // (a value set from here sends the box no Change, so the names that begin with it were never offered as when typed, issue 4350)
+    suggest(ws, cx);
 }
 
 #[cfg(test)]
@@ -823,6 +828,15 @@ pub(crate) fn save_ext(spec: &str, default_ext: &str) -> Option<String> {
     first_ext(spec).or_else(|| (!default_ext.is_empty()).then(|| default_ext.to_string()))
 }
 
+/// Whether a name being saved gets the file type's extension: it has none, or what follows its last dot is neither one of the chosen
+/// type's extensions nor a type Windows knows (`known`). Outlook's "…_v2.0.xlsx" came to the box as "…_v2.0", whose ".0" counted as
+/// an extension, and the attachment was saved with none (issue 2567).
+pub(crate) fn adds_type_ext(typed: Option<&str>, spec: &str, known: impl Fn(&str) -> bool) -> bool {
+    let Some(ext) = typed.filter(|e| !e.is_empty()) else { return true };
+    let of_type = spec.split(';').map(str::trim).filter_map(|p| p.strip_prefix("*.")).any(|e| e.eq_ignore_ascii_case(ext));
+    !of_type && !known(ext)
+}
+
 /// The name box's text after the file type changed from `old` to `new`, as Windows' own dialog does it: a name ending in one of the
 /// old type's extensions gets the new type's first one ("photo.png" → "photo.jpg"). `None`: the text stays (no extension, one of
 /// another type, or a type with no extension of its own such as "All files").
@@ -1159,11 +1173,14 @@ fn accept_as_typed(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wor
             if !valid_save_target(&target) {
                 return tell(t!("Dosya adı şu karakterleri içeremez: \\ / : * ? \" < > | ve nokta ile bitemez."), window, cx);
             }
-            if target.extension().is_none() {
-                let ext = save_ext(&s.patterns(), &s.req.default_ext);
-                if let Some(ext) = ext {
-                    target.set_extension(ext);
-                }
+            let typed_ext = target.extension().map(|e| e.to_string_lossy().into_owned());
+            if adds_type_ext(typed_ext.as_deref(), &s.patterns(), rf_win::shell::is_known_ext)
+                && let Some(ext) = save_ext(&s.patterns(), &s.req.default_ext)
+            {
+                // (added after the whole name: "report_v2.0" becomes "report_v2.0.xlsx", not "report_v2.xlsx")
+                let mut name = target.file_name().unwrap_or_default().to_os_string();
+                name.push(format!(".{ext}"));
+                target.set_file_name(name);
             }
             if target.exists() && s.req.overwrite_prompt {
                 confirm_overwrite(target, window, cx);
@@ -1391,7 +1408,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{SUGGESTED, folder_choice, name_after_folder, names_text, parse_names, renamed_for_type, resolve, save_ext, suggested, typed_shortcut, valid_save_target};
+    use super::{SUGGESTED, adds_type_ext, folder_choice, name_after_folder, names_text, parse_names, renamed_for_type, resolve, save_ext, suggested, typed_shortcut, valid_save_target};
 
     /// A name typed into the file name box may be a shortcut's (a folder of shortcuts to get around with, as in Windows' own
     /// dialog): "Projects" names "Projects.lnk" when there is one, and "Projects.lnk" itself; a path too.
@@ -1431,6 +1448,17 @@ mod tests {
         assert!(!valid_save_target(Path::new(r"C:\Users\me\Downloads\rapor.")));
         assert!(valid_save_target(Path::new(r"C:\Users\me\Downloads\Paper title - subtitle.pdf")));
         assert!(valid_save_target(Path::new(r"\\server\share\a b.pdf")));
+    }
+
+    /// Issue 2567: a last part that is no file type is part of the name, and the type's extension goes after it.
+    #[test]
+    fn a_version_number_at_the_end_of_a_name_is_not_its_extension() {
+        let known = |e: &str| ["xlsx", "txt", "png"].contains(&e);
+        assert!(adds_type_ext(Some("0"), "*.xlsx", known), "report_v2.0");
+        assert!(adds_type_ext(None, "*.xlsx", known));
+        assert!(!adds_type_ext(Some("XLSX"), "*.xlsx", known), "the type's own extension stays");
+        assert!(!adds_type_ext(Some("txt"), "*.xlsx", known), "a known type typed on purpose stays");
+        assert!(!adds_type_ext(Some("prproj"), "*.prproj", |_| false), "the chosen type's own, even unregistered");
     }
 
     /// Issue 424: the chosen file type decides the extension, as in Windows' own dialog.

@@ -253,6 +253,8 @@ pub fn apply_window_theme(cx: &mut App) {
     let mut p = crate::theme::Palette::for_appearance(cx.global::<Settings>().theme, || cx.window_appearance());
     crate::themes::apply(&mut p);
     p.install(family, cx);
+    // (the add-ons follow the same look: docs/addons.md)
+    crate::addon_look::refresh(cx);
 }
 
 /// The dock can change the component theme for its own panels. Keep the desktop's copy of the interface font independent of it.
@@ -357,6 +359,8 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         crate::icon_theme::refresh_packs();
         prewarm_icon_pack(cx);
     }
+    // (the material, HyperGlass' values and the language are in the add-ons' look too)
+    crate::addon_look::refresh(cx);
     cx.refresh_windows();
 }
 
@@ -374,6 +378,7 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         crate::image_cache::clear_for_pack_change(cx);
         prewarm_icon_pack(cx);
     }
+    crate::addon_look::refresh(cx);
     cx.refresh_windows();
     let mine = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
     cx.spawn(async move |cx| {
@@ -914,6 +919,9 @@ show_hidden = true").unwrap();
         assert!(prefs.properties, "Properties should be visible by default");
         assert!(prefs.refresh, "Refresh should be visible by default");
         assert!(prefs.show_hidden, "Show hidden items should be visible by default");
+        // issue 5203: a settings file from before these switches shows the rows as it did
+        let old: MenuPrefs = toml::from_str("refresh = false").unwrap();
+        assert!(!old.refresh && old.sort && old.group_by && old.disk_usage && old.copy_name);
         assert!(!prefs.open_in_background_tab, "Open in new tab in background is off by default: \"Open in new tab\" stays a side button");
     }
 
@@ -1583,6 +1591,16 @@ dock_own_notifications = 3
         let s = Settings::parse_lenient("dock_magnify = \"huge\"\nshow_hidden = true\n").unwrap();
         assert_eq!(s.dock_magnify, DockMagnify::Full);
         assert!(s.show_hidden);
+    }
+
+    #[test]
+    fn performance_mode_shows_a_plate_instead_of_magnifying() {
+        use super::DockMagnify::{self, Full, Highlight, Off, Subtle};
+        let hover = |dock_magnify: DockMagnify, dock_performance| Settings { dock_magnify, dock_performance, ..Default::default() }.dock_hover();
+        for (chosen, in_performance) in [(Off, Off), (Highlight, Highlight), (Subtle, Highlight), (Full, Highlight)] {
+            assert_eq!(hover(chosen, false), chosen);
+            assert_eq!(hover(chosen, true), in_performance);
+        }
     }
 
     #[test]

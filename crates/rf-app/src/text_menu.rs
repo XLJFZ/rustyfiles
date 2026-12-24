@@ -37,9 +37,9 @@ pub(crate) fn textarea(state: &Entity<InputState>, p: &Palette, border: Option<H
     Textarea::dialog(state, show_at, p.content_bg, border)
 }
 
-pub(crate) fn rename_area(name: String, window: &mut Window, cx: &mut Context<InputState>) -> InputState {
+pub(crate) fn rename_area(name: String, max_rows: usize, window: &mut Window, cx: &mut Context<InputState>) -> InputState {
     InputState::new(window, cx)
-        .wrapped_name(crate::folder_view::grid_rename_max_rows())
+        .wrapped_name(max_rows)
         .default_value(name)
 }
 

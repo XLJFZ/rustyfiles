@@ -823,9 +823,15 @@ fn download_within(body_limit: std::time::Duration, url: &str, to: &Path, total:
     Ok(sink.hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-// The upstream rclone ZIP keeps the executable and its documentation together in a versioned folder.
+// hyperdrive comes in two shapes: gelenmedya/hyperdrive's own release carries rclone's build at the zip's top as rclone.exe, and
+// rclone.org's upstream zip keeps it in a versioned folder. addons.json is read live by every released version, and 1.3.4-beta.2
+// knows only the upstream shape, so the list keeps pointing at that one until it can say which versions a file needs; this side
+// takes both. Every other add-on's program is named after it, at the top.
 fn package_layout(staging: &Path, id: &str, version: &str, arch: &str) -> (PathBuf, String) {
     if id == "hyperdrive" {
+        if staging.join("rclone.exe").is_file() {
+            return (staging.to_owned(), "rclone.exe".into());
+        }
         let cpu = if arch == "x64" { "amd64" } else { arch };
         (staging.join(format!("rclone-v{version}-windows-{cpu}")), "rclone.exe".into())
     } else {
@@ -1168,13 +1174,18 @@ mod tests {
     }
 
     #[test]
-    fn hyperdrive_uses_the_upstream_windows_zip_layout() {
-        let root = std::path::Path::new("staging");
+    fn hyperdrive_takes_both_its_own_and_the_upstream_zip_layout() {
+        let root = std::path::Path::new("staging-that-does-not-exist");
         for (arch, cpu) in [("x64", "amd64"), ("arm64", "arm64")] {
             let (dir, exe) = super::package_layout(root, "hyperdrive", "1.76.1", arch);
             assert_eq!(dir, root.join(format!("rclone-v1.76.1-windows-{cpu}")));
             assert_eq!(exe, "rclone.exe");
         }
+        let tmp = std::env::temp_dir().join(format!("rf-hd-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("rclone.exe"), b"MZ").unwrap();
+        assert_eq!(super::package_layout(&tmp, "hyperdrive", "0.1.0", "x64"), (tmp.clone(), "rclone.exe".into()));
+        let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(super::package_layout(root, "demo", "1", "x64"), (root.to_owned(), "demo.exe".into()));
     }
 
@@ -1449,13 +1460,13 @@ mod tests {
         std::fs::write(&config, b"[work]\ntype = memory\n").unwrap();
         let list: Manifest = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json")).unwrap()).unwrap();
         let mut info = list.addons.into_iter().find(|i| i.id == "hyperdrive").unwrap();
-        let cpu = if arch() == "x64" { "amd64" } else { "arm64" };
-        let folder = tmp.join(format!("rclone-v{}-windows-{cpu}", info.version));
+        let folder = tmp.join("hyperdrive-package");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("rclone.exe"), b"MZ sample").unwrap();
         std::fs::write(folder.join("README.txt"), b"sample").unwrap();
         let zip = tmp.join("hyperdrive.zip");
-        rf_archive::compress(&[folder], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
+        let files: Vec<PathBuf> = ["rclone.exe", "README.txt"].iter().map(|n| folder.join(n)).collect();
+        rf_archive::compress(&files, &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let bytes = std::fs::read(&zip).unwrap();
         let file = info.files.get_mut(arch()).unwrap();
         file.url = zip.display().to_string();
@@ -1472,9 +1483,6 @@ mod tests {
         std::fs::write(&zip, b"bad download").unwrap();
         assert!(install(&info, &|_, _| {}, &|| false).unwrap_err().contains("SHA-256"));
         assert_eq!(program("hyperdrive").as_ref(), Some(&exe));
-        // The hash is right for this ZIP, but its folder belongs to the older release.
-        std::fs::write(&zip, bytes).unwrap();
-        assert!(install(&info, &|_, _| {}, &|| false).is_err());
         assert_eq!(installed("hyperdrive"), Some(first));
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ sample");
         std::fs::write(&exe, b"").unwrap();

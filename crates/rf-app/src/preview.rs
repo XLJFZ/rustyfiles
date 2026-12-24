@@ -224,9 +224,9 @@ fn is_playable_entry(path: &Path, e: &Entry, ts_video: Option<&(PathBuf, bool)>)
 }
 
 fn is_text_like(e: &Entry) -> bool {
-    matches!(icons::category(e), Category::Code | Category::Text)
-        || is_table(e)
-        || matches!(&*e.ext, "gitignore" | "env" | "editorconfig" | "gitattributes" | "srt")
+    // code and text by their kind, and every other type DirectLook knows as text (a `.conf`, a `.diff`, a `.csproj`): those showed
+    // an icon here and their text there
+    matches!(icons::category(e), Category::Code | Category::Text) || is_table(e) || crate::look::viewers::text::EXTENSIONS.contains(&&*e.ext)
 }
 
 /// Separated values, shown as a table (the user, 2026-12-10: "our preview pane doesn't support CSV": it showed the raw lines).
@@ -2079,6 +2079,17 @@ mod tests {
         assert_eq!(left_at(239.0, 240.0), None, "it was at its end");
         assert_eq!(left_at(240.0, 240.0), None);
         assert_eq!(left_at(30.0, 0.0), None, "a length that is not known yet");
+    }
+
+    #[test]
+    fn the_pane_shows_every_type_directlook_shows_as_text() {
+        let entry = |ext: &str| Entry::new(format!("a.{ext}").as_str(), EntryKind::File, 10, 0, 0, 0);
+        for ext in crate::look::viewers::text::EXTENSIONS {
+            assert!(super::is_text_like(&entry(ext)), "{ext}");
+        }
+        for ext in ["exe", "docx", "png", "zip", "mp4"] {
+            assert!(!super::is_text_like(&entry(ext)), "{ext}");
+        }
     }
 
     #[test]
