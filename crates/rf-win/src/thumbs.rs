@@ -661,6 +661,17 @@ const LANE_THREADS: usize = 2;
 #[cfg(feature = "bridge-previews")]
 mod bridge_preview;
 
+/// Whether a pane request can use Bridge and must recheck its external data.
+pub fn may_use_bridge_preview(path: &Path) -> bool {
+    #[cfg(feature = "bridge-previews")]
+    return bridge_preview::handles(path);
+    #[cfg(not(feature = "bridge-previews"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn pane_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
     #[cfg(feature = "bridge-previews")]
     if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
