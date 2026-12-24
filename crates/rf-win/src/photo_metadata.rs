@@ -104,17 +104,36 @@ fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 11] {
 }
 
 // Lightroom can store the rating in an XMP packet the Windows handler omits.
-fn embedded_rating(mut data: &[u8]) -> Option<i8> {
+fn embedded_rating(data: &[u8]) -> Option<i8> {
+    embedded_fields(data, false)?.stars
+}
+
+fn embedded_fields(mut data: &[u8], exported: bool) -> Option<Sidecar> {
+    let mut fallback = None;
     let end = b"</x:xmpmeta>";
     while let Some(start) = data.windows(10).position(|w| w == b"<x:xmpmeta") {
         let packet = &data[start..];
-        let len = packet.windows(end.len()).position(|w| w == end)? + end.len();
-        if let Some(stars) = std::str::from_utf8(&packet[..len]).ok().and_then(xmp_rating) {
-            return Some(stars);
-        }
+        let Some(pos) = packet.windows(end.len()).position(|w| w == end) else { break };
+        let len = pos + end.len();
         data = &packet[len..];
+        let Ok(xml) = std::str::from_utf8(&packet[..len]) else { continue };
+        // A RAW preview can contain an earlier edit. Only its rating is a fallback.
+        if !exported {
+            if let Some(stars) = xmp_rating(xml) {
+                return Some(Sidecar { stars: Some(stars), ..Default::default() });
+            }
+            continue;
+        }
+        let options = roxmltree::ParsingOptions { nodes_limit: 32_768, ..Default::default() };
+        if let Ok(doc) = roxmltree::Document::parse_with_options(xml, options) {
+            let fields = sidecar_fields(&doc);
+            if fields.stars.is_some() { return Some(fields); }
+            if fallback.is_none() && (fields.adjusted.is_some() || !fields.label.is_empty()) {
+                fallback = Some(fields);
+            }
+        }
     }
-    None
+    fallback
 }
 
 // Only inspect complete boxes in the bounded file prefix.
@@ -237,7 +256,7 @@ fn header_fields(data: &[u8], rating: Option<i8>) -> [String; 11] {
     values
 }
 
-fn photo_header(path: &Path) -> std::io::Result<([String; 11], Option<i8>)> {
+fn photo_header(path: &Path) -> std::io::Result<([String; 11], Sidecar)> {
     use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let mut data = Vec::new();
@@ -251,11 +270,12 @@ fn photo_header(path: &Path) -> std::io::Result<([String; 11], Option<i8>)> {
         let rating = embedded_rating(&data);
         let values = header_fields(&data, rating);
         if data.len() < first as usize || values[..8].iter().all(|v| !v.is_empty()) {
-            return Ok((values, rating));
+            return Ok((values, Sidecar { stars: rating, ..Default::default() }));
         }
     }
     (&mut file).take(limit - data.len() as u64).read_to_end(&mut data)?;
-    let mut rating = embedded_rating(&data);
+    let exported = matches!(ext.as_str(), "jpg" | "jpeg" | "jfif" | "tif" | "tiff");
+    let mut embedded = embedded_fields(&data, exported).unwrap_or_default();
     // Some exports put EXIF and XMP after the compressed image.
     if data.len() == limit as usize {
         match ext.as_str() {
@@ -263,17 +283,19 @@ fn photo_header(path: &Path) -> std::io::Result<([String; 11], Option<i8>)> {
                 let start = file.seek(SeekFrom::End(-(limit as i64)))?;
                 let mut tail = Vec::new();
                 file.take(limit).read_to_end(&mut tail)?;
-                rating = rating.or_else(|| embedded_rating(&tail));
+                if embedded.stars.is_none() && let Some(fields) = embedded_fields(&tail, true) {
+                    embedded = fields;
+                }
                 let _ = tiff_directory(&mut data, &tail, start);
             }
-            "avif" | "heic" | "heif" if rating.is_none() && file.metadata()?.len() <= 4 << 20 => {
+            "avif" | "heic" | "heif" if embedded.stars.is_none() && file.metadata()?.len() <= 4 << 20 => {
                 file.take((4 << 20) - limit).read_to_end(&mut data)?;
-                rating = embedded_rating(&data);
+                embedded.stars = embedded_rating(&data);
             }
             _ => {}
         }
     }
-    Ok((header_fields(&data, rating), rating))
+    Ok((header_fields(&data, embedded.stars), embedded))
 }
 
 pub fn read(path: &Path, paired_jpeg: Option<bool>, current: impl Fn() -> bool) -> [String; 11] {
@@ -291,9 +313,10 @@ pub fn read(path: &Path, paired_jpeg: Option<bool>, current: impl Fn() -> bool) 
     // Navigation can cancel a scan while a read is in progress. Avoid
     // opening a sidecar or queuing a shell request for the previous folder.
     if !current() { return Default::default(); }
-    let Sidecar { stars, adjusted, label } = paired_jpeg.and_then(|jpeg| sidecar(path, jpeg)).unwrap_or_default();
-    let rating = stars.or(embedded);
-    if let Some(n) = stars { values[5] = n.to_string(); }
+    let fallback = embedded.stars;
+    let Sidecar { stars, adjusted, label } = paired_jpeg.and_then(|jpeg| sidecar(path, jpeg)).unwrap_or(embedded);
+    let rating = stars.or(fallback);
+    if let Some(n) = rating { values[5] = n.to_string(); }
     if let Some(edited) = adjusted {
         values[9] = u8::from(edited).to_string();
     }
@@ -380,6 +403,20 @@ mod tests {
         assert!(tiff_directory(&mut head, &tail, 100).is_some());
         assert_eq!(&head[8..14], b"Model\0");
         assert_eq!(head[4], 14);
+    }
+
+    #[test]
+    fn only_exports_inherit_edits_and_labels_from_embedded_xmp() {
+        let packet = |attrs: &str| format!(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:m="http://ns.adobe.com/xap/1.0/" xmlns:c="{}"><rdf:Description {attrs}/></rdf:RDF></x:xmpmeta>"#, crate::xmp_rating::CRS);
+        let first = packet("m:Label='Blue' c:HasCrop='True'");
+        let export = embedded_fields(first.as_bytes(), true).unwrap();
+        assert_eq!((export.stars, export.adjusted, export.label.as_str()), (None, Some(true), "Blue"));
+        assert!(embedded_fields(first.as_bytes(), false).is_none());
+        let both = first + &packet("m:Rating='0' m:Label='Red' c:HasSettings='False' c:HasCrop='False'");
+        let export = embedded_fields(both.as_bytes(), true).unwrap();
+        assert_eq!((export.stars, export.adjusted, export.label.as_str()), (Some(0), Some(false), "Red"));
+        let raw = embedded_fields(both.as_bytes(), false).unwrap();
+        assert_eq!((raw.stars, raw.adjusted, raw.label.as_str()), (Some(0), None, ""));
     }
 
     #[test]
