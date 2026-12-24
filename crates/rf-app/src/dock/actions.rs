@@ -123,9 +123,10 @@ pub fn open_task_manager_using(hypertask: bool) {
     }
     let addon = if hypertask { crate::addons::program(HYPERTASK_ADDON) } else { None };
     let addon = addon.map(|path| addon_launch(path, crate::i18n::active().code(), crate::settings::theme_override()));
+    let front = rf_win::dock::foreground_root();
     rf_win::sta::run(move |_| {
         let started = match addon {
-            Some(launch) => rf_win::dock::launch::start(&launch).or_else(|e| {
+            Some(launch) => rf_win::dock::launch::start_and_activate(&launch, front).or_else(|e| {
                 log::warn!("dock: cannot start HyperTask, starting Windows' Task Manager: {e:#}");
                 rf_win::dock::launch::start(&rf_win::dock::taskmgr::launch())
             }),

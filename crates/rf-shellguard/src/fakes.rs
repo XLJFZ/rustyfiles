@@ -205,6 +205,8 @@ pub struct FakeSession {
     pub shift: bool,
     pub build: Option<String>,
     pub delegate_ok: bool,
+    /// Whether `claim_guard_instance` succeeds (`false` simulates another guard already holding the session mutex).
+    pub guard_claimed: bool,
     pub ending: VecDeque<bool>,
     pub ready_event_ok: bool,
     rec: Rec,
@@ -212,7 +214,7 @@ pub struct FakeSession {
 
 impl FakeSession {
     pub fn new(rec: Rec) -> FakeSession {
-        FakeSession { safe_mode: false, shift: false, build: Some("26300.9974".into()), delegate_ok: false, ending: VecDeque::new(), ready_event_ok: true, rec }
+        FakeSession { safe_mode: false, shift: false, build: Some("26300.9974".into()), delegate_ok: false, guard_claimed: true, ending: VecDeque::new(), ready_event_ok: true, rec }
     }
 }
 
@@ -240,6 +242,10 @@ impl Session for FakeSession {
     fn signal_running_guard_panic(&mut self) -> bool {
         self.rec.borrow_mut().push("session.signal_running_guard_panic".into());
         self.delegate_ok
+    }
+    fn claim_guard_instance(&mut self) -> bool {
+        self.rec.borrow_mut().push("session.claim_guard_instance".into());
+        self.guard_claimed
     }
     fn session_ending(&mut self) -> bool {
         self.ending.pop_front().unwrap_or(false)

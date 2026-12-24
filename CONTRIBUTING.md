@@ -11,6 +11,7 @@ Everyone who takes part, here, on Discord and in the add-ons' repositories, foll
 - **Bugs and requests:** [open an issue](https://github.com/gelenmedya/rustyfiles/issues/new/choose).
   Ideas and questions go to [Discussions](https://github.com/gelenmedya/rustyfiles/discussions).
 - **Security problems:** never in public: see [SECURITY.md](SECURITY.md).
+- **An add-on or an add-on's update:** [docs/addons.md](docs/addons.md) has the rules for the list, the package, the look it has to follow (`look.json`) and the pull request.
 - **Something to work on:** any open issue is fair game. If it is big, say in the issue that you
   are on it, so two people don't build the same thing.
 

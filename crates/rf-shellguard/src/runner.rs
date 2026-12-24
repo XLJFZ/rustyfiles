@@ -29,6 +29,7 @@ pub fn make_facts(
     shift_held: bool,
     panic: bool,
     panic_delegated: bool,
+    another_guard: bool,
     value_present: Option<bool>,
     explorer_is_shell: bool,
 ) -> Facts {
@@ -38,6 +39,7 @@ pub fn make_facts(
         shift_held,
         panic,
         panic_delegated,
+        another_guard,
         // A state file we could not read may have hidden a pending restore: restoring twice is harmless.
         pending_restore: file.pending_restore() || file.is_corrupt(),
         // The first run, an unknown build and a changed build all get the self-test.
@@ -53,11 +55,13 @@ pub fn make_facts(
 pub fn gather_facts(sys: &mut Sys, cfg: &RunConfig, file: &ShellStateFile) -> Facts {
     let build = sys.session.build();
     let panic_delegated = cfg.panic && sys.session.signal_running_guard_panic();
+    // --panic never yields to another guard (if the running guard is hung, --panic must fall back itself).
+    let another_guard = !cfg.panic && !sys.session.claim_guard_instance();
     let value_present = sys.registry.read_shell_value().ok().map(|v| v.is_some());
     let (safe_mode, shift_held) = (sys.session.safe_mode(), sys.session.shift_held());
-    // --panic wants Explorer whatever is running, so it does not ask.
-    let explorer_is_shell = !cfg.panic && sys.procs.explorer_owns_shell_window();
-    make_facts(file, build, safe_mode, shift_held, cfg.panic, panic_delegated, value_present, explorer_is_shell)
+    // --panic wants Explorer whatever is running, and a duplicate guard exits immediately without probing.
+    let explorer_is_shell = !cfg.panic && !another_guard && sys.procs.explorer_owns_shell_window();
+    make_facts(file, build, safe_mode, shift_held, cfg.panic, panic_delegated, another_guard, value_present, explorer_is_shell)
 }
 
 struct Runner<'s, 'a> {
@@ -196,7 +200,7 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
     (log)(&format!("state file: {:?}", file.status));
     let facts = gather_facts(sys, cfg, &file);
     (log)(&format!("facts: {facts:?}"));
-    if !cfg.panic && let Err(e) = sys.hotkey.arm() {
+    if !cfg.panic && !facts.another_guard && let Err(e) = sys.hotkey.arm() {
         // Not fatal: the Shift-at-sign-in route and --panic remain.
         (log)(&format!("the escape chord could not be armed: {e}"));
     }

@@ -14,7 +14,7 @@ use windows::Win32::UI::Shell::{
     CMF_NORMAL, CMINVOKECOMMANDINFO, FOLDERID_RecycleBinFolder, IContextMenu, IEnumIDList, IShellFolder, IShellFolder2,
     KF_FLAG_DEFAULT, SHBindToObject, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS,
     SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHGDN_FORPARSING, SHGDN_NORMAL,
-    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHCreateShellItemArray, SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW, StrRetToBufW,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_SHOWELEVATIONPROMPT, SHCreateShellItemArray, SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW, StrRetToBufW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 use windows::core::{GUID, Interface, PCSTR, PCWSTR, s};
@@ -367,6 +367,16 @@ pub fn items_by_keys(keys: &[String]) -> anyhow::Result<Vec<RecycleItem>> {
     Ok(found.iter().map(|p| read_item(&folder, p.0)).collect())
 }
 
+/// Flags for the first (quiet) pass of deleting items from the Recycle Bin: suppresses duplicate confirmations and
+/// keeps the empty, frozen shell progress window away (issue #870).
+const BIN_DELETE_QUIET_FLAGS: u32 = FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0;
+
+/// Flags for the elevation retry pass when the quiet pass hit an access-denied / elevation-required error on a
+/// protected item (such as a folder originally from `C:\ProgramData`, issue #4819): keeps `FOF_NOCONFIRMATION`
+/// because rustyfiles already confirmed, enables `FOFX_SHOWELEVATIONPROMPT`, and omits `FOF_NOERRORUI`/`FOF_SILENT`
+/// so Windows can present its administrator / UAC elevation prompt.
+const BIN_DELETE_ELEVATE_FLAGS: u32 = FOF_NOCONFIRMATION.0 | FOFX_SHOWELEVATIONPROMPT.0;
+
 /// Deletes exactly the items whose keys are given, for good: the shell's file engine deletes the bin's own items (built from the
 /// bin's ID list and theirs), so the item's `$R` data and `$I` record go together, and its scope is only the items found by key.
 /// No keys, or none found: an error, nothing is deleted.
@@ -382,16 +392,57 @@ pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
     // could open behind rustyfiles and look like an empty, frozen dialog (issue 870). The engine's own progress window is left out
     // too (FOF_SILENT): it still came up empty and frozen, as it opened on the shell thread, which does not paint while the engine
     // works, and it took the foreground from rustyfiles (issue 870 again in 1.1.6; measured with the test below).
-    let aborted = unsafe {
-        let root = Pidl(SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)?);
-        let children: Vec<*const ITEMIDLIST> = found.iter().map(|p| p.0 as *const _).collect();
-        let items = SHCreateShellItemArray(Some(root.0), None, Some(&children))?;
-        let op = crate::fileops::new_op(FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0)?;
-        op.DeleteItems(&items)?;
-        op.PerformOperations()?;
-        op.GetAnyOperationsAborted()?.as_bool()
+    // If that quiet pass hits an access-denied / elevation-required failure (e.g. a folder from ProgramData, issue #4819),
+    // retry only the remaining items with `BIN_DELETE_ELEVATE_FLAGS` so Windows can ask for administrator rights.
+    let root = Pidl(unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)? });
+    let mut initial = Some(found);
+    run_delete_passes(
+        |flags| {
+            let pidls = match initial.take() {
+                Some(first) => first,
+                None => {
+                    let remaining = find_by_keys(&folder, keys)?;
+                    if remaining.is_empty() {
+                        return Ok(None);
+                    }
+                    remaining
+                }
+            };
+            let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| p.0 as *const _).collect();
+            let items = unsafe { SHCreateShellItemArray(Some(root.0), None, Some(&children))? };
+            crate::fileops::delete_array_pass(&items, flags).map(Some)
+        },
+        crate::fastrecycle::notify_bin,
+    )
+}
+
+/// Runs the quiet Recycle Bin delete pass first, retrying remaining items with [`BIN_DELETE_ELEVATE_FLAGS`] only when
+/// the quiet pass recorded an access-denied or elevation-required error (issue #4819).
+fn run_delete_passes(
+    mut run_pass: impl FnMut(u32) -> anyhow::Result<Option<crate::fileops::DeleteArrayPass>>,
+    notify: impl FnOnce(),
+) -> anyhow::Result<()> {
+    let Some(first) = run_pass(BIN_DELETE_QUIET_FLAGS)? else {
+        return finish_delete_items(false, notify);
     };
-    finish_delete_items(aborted, crate::fastrecycle::notify_bin)
+    let needs_elevation = first.failures.iter().any(|&hr| crate::fileops::needs_rights(hr));
+    if !needs_elevation {
+        if let Some(err) = first.perform_err {
+            notify();
+            return Err(err.into());
+        }
+        return finish_delete_items(first.aborted, notify);
+    }
+    match run_pass(BIN_DELETE_ELEVATE_FLAGS)? {
+        Some(second) => {
+            if let Some(err) = second.perform_err {
+                notify();
+                return Err(err.into());
+            }
+            finish_delete_items(second.aborted, notify)
+        }
+        None => finish_delete_items(false, notify),
+    }
 }
 
 fn finish_delete_items(aborted: bool, notify: impl FnOnce()) -> anyhow::Result<()> {
@@ -434,8 +485,24 @@ impl rf_core::recycle_bin::BinBackend for ShellBin {
 pub fn empty(confirm: bool) -> anyhow::Result<()> {
     ensure_com();
     let flags = if confirm { 0 } else { SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND };
-    unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), flags)? };
+    unsafe { SHEmptyRecycleBinW(crate::fileops::dialog_owner(), PCWSTR::null(), flags)? };
     Ok(())
+}
+
+/// Empties the bin on all drives and verifies the remaining item count before and after (issue 5160).
+pub fn empty_verified(confirm: bool) -> rf_core::recycle_bin::EmptyReport {
+    struct SystemEmpty {
+        confirm: bool,
+    }
+    impl rf_core::recycle_bin::EmptyBackend for SystemEmpty {
+        fn count(&self) -> anyhow::Result<u64> {
+            info().map(|(n, _)| n)
+        }
+        fn empty(&self) -> anyhow::Result<()> {
+            empty(self.confirm)
+        }
+    }
+    rf_core::recycle_bin::empty_through(&SystemEmpty { confirm })
 }
 
 /// `(item_count, total_bytes)` across all drives.
@@ -954,6 +1021,88 @@ mod tests {
         let err = super::finish_delete_items(true, || aborted_notified = true).expect_err("aborted returns error");
         assert!(err.to_string().contains("cancelled"));
         assert!(aborted_notified);
+    }
+
+    /// Issue #4819: normal Recycle Bin deletes stay strictly on the single quiet pass (keeping issue #870's silent flags),
+    /// while access-denied / elevation-required failures retry remaining items with `FOFX_SHOWELEVATIONPROMPT`.
+    #[test]
+    fn bin_delete_retries_with_elevation_only_on_access_denied_or_elevation_required() {
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::UI::Shell::{COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_REQUIRES_ELEVATION};
+        use crate::fileops::DeleteArrayPass;
+
+        // 1. Clean delete: only the quiet pass runs.
+        let mut seen = Vec::new();
+        let mut notified = false;
+        run_delete_passes(
+            |flags| {
+                seen.push(flags);
+                Ok(Some(DeleteArrayPass { aborted: false, failures: Vec::new(), perform_err: None }))
+            },
+            || notified = true,
+        )
+        .unwrap();
+        assert_eq!(seen, vec![BIN_DELETE_QUIET_FLAGS]);
+        assert!(notified);
+
+        // 2. Protected folder from ProgramData: quiet pass hits COPYENGINE_E_ACCESS_DENIED_SRC (and aborts),
+        //    so a second pass runs with FOF_NOCONFIRMATION | FOFX_SHOWELEVATIONPROMPT (without FOF_NOERRORUI / FOF_SILENT).
+        for rights_hr in [COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_REQUIRES_ELEVATION, windows::core::HRESULT(0x80070005_u32 as i32)] {
+            let mut seen = Vec::new();
+            let mut notified = false;
+            run_delete_passes(
+                |flags| {
+                    seen.push(flags);
+                    if seen.len() == 1 {
+                        Ok(Some(DeleteArrayPass { aborted: true, failures: vec![rights_hr], perform_err: None }))
+                    } else {
+                        Ok(Some(DeleteArrayPass { aborted: false, failures: Vec::new(), perform_err: None }))
+                    }
+                },
+                || notified = true,
+            )
+            .unwrap();
+            assert_eq!(seen, vec![BIN_DELETE_QUIET_FLAGS, BIN_DELETE_ELEVATE_FLAGS]);
+            assert_eq!(BIN_DELETE_ELEVATE_FLAGS & FOF_NOERRORUI.0, 0);
+            assert_eq!(BIN_DELETE_ELEVATE_FLAGS & FOF_SILENT.0, 0);
+            assert_ne!(BIN_DELETE_ELEVATE_FLAGS & FOFX_SHOWELEVATIONPROMPT.0, 0);
+            assert_ne!(BIN_DELETE_ELEVATE_FLAGS & FOF_NOCONFIRMATION.0, 0);
+            assert!(notified);
+        }
+
+        // 3. User cancels the UAC prompt on the elevation pass: returns cancellation error and still notifies bin state.
+        let mut seen = Vec::new();
+        let mut notified = false;
+        let err = run_delete_passes(
+            |flags| {
+                seen.push(flags);
+                if seen.len() == 1 {
+                    Ok(Some(DeleteArrayPass { aborted: true, failures: vec![COPYENGINE_E_ACCESS_DENIED_SRC], perform_err: None }))
+                } else {
+                    Ok(Some(DeleteArrayPass { aborted: true, failures: Vec::new(), perform_err: None }))
+                }
+            },
+            || notified = true,
+        )
+        .expect_err("declined UAC must return cancelled");
+        assert_eq!(seen, vec![BIN_DELETE_QUIET_FLAGS, BIN_DELETE_ELEVATE_FLAGS]);
+        assert!(err.to_string().contains("cancelled"));
+        assert!(notified);
+
+        // 4. Non-rights failure does NOT run an elevation pass and propagates the error.
+        let mut seen = Vec::new();
+        let mut notified = false;
+        let err = run_delete_passes(
+            |flags| {
+                seen.push(flags);
+                Ok(Some(DeleteArrayPass { aborted: false, failures: vec![E_FAIL], perform_err: Some(windows::core::Error::from(E_FAIL)) }))
+            },
+            || notified = true,
+        )
+        .expect_err("non-rights error propagates");
+        assert_eq!(seen, vec![BIN_DELETE_QUIET_FLAGS]);
+        assert!(notified);
+        let _ = err;
     }
 
     #[test]

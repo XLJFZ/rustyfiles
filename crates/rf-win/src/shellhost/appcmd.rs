@@ -32,7 +32,7 @@ pub enum AppCommand {
     MediaPrevious,
     MediaStop,
     MediaPlayPause,
-    /// Any other command (browser keys, mail, launch keys ...): never touched.
+    /// Any other command (browser keys, mail, launch keys ...): what Explorer's `AppKey` table says for it, if anything ([`app_key_launch`]).
     Other(u16),
 }
 
@@ -77,6 +77,9 @@ pub enum Do {
     Nothing,
     Media(MediaAction),
     Volume(VolumeAction),
+    /// An application command Explorer answers from its `AppKey` table (mail, browser home, This PC, calculator): carried out by
+    /// [`Outputs::app_key`], which does nothing for a command the table has no entry for.
+    AppKey(u16),
 }
 
 /// Who answers the keys right now.
@@ -124,8 +127,79 @@ pub fn decide(command: AppCommand, shell: Shell) -> Do {
         AppCommand::VolumeUp => Do::Volume(VolumeAction::Up),
         AppCommand::VolumeDown => Do::Volume(VolumeAction::Down),
         AppCommand::VolumeMute => Do::Volume(VolumeAction::ToggleMute),
-        AppCommand::Other(_) => Do::Nothing,
+        // As the shell, the launch keys are ours too: Fn+F9 to F12 (mail, browser home, This PC, calculator) did nothing while the
+        // media and volume keys worked (issue 3733)
+        AppCommand::Other(n) => Do::AppKey(n),
     }
+}
+
+/// What one `AppKey\<command>` key holds (`HKCU` or `HKLM` `Software\Microsoft\Windows\CurrentVersion\Explorer\AppKey`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppKeyValues {
+    /// `ShellExecute`: a program or a shell place to open (`calc.exe`, `::{20D04FE0-...}`).
+    pub shell_execute: Option<String>,
+    /// `Association`: a protocol or a file type whose program is started (`http`, `mailto`, `.cda`).
+    pub association: Option<String>,
+}
+
+/// What a launch key starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppKeyLaunch {
+    /// A program or a shell place (`::{CLSID}`, `shell:...`), as `ShellExecute` takes it.
+    Run(String),
+    /// The program registered for a protocol or a file type.
+    Association(String),
+}
+
+/// This PC, as Explorer's own table named it for `APPCOMMAND_LAUNCH_APP1`.
+pub const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+
+/// What Explorer does for application command `code`: the user's `AppKey` entry first, then the machine's, and for the four keys
+/// Windows answers out of the box with an empty table (Windows 11 keeps the keys `7`, `15`, `17` and `18` with no values) the values
+/// earlier Windows versions wrote there. `None`: nothing is started.
+pub fn app_key_launch(code: u16, user: &AppKeyValues, machine: &AppKeyValues) -> Option<AppKeyLaunch> {
+    let given = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    for v in [user, machine] {
+        if let Some(s) = given(&v.shell_execute) {
+            return Some(AppKeyLaunch::Run(s));
+        }
+        if let Some(a) = given(&v.association) {
+            return Some(AppKeyLaunch::Association(a));
+        }
+    }
+    match code {
+        7 => Some(AppKeyLaunch::Association("http".into())),
+        15 => Some(AppKeyLaunch::Association("mailto".into())),
+        17 => Some(AppKeyLaunch::Run(THIS_PC.into())),
+        18 => Some(AppKeyLaunch::Run("calc.exe".into())),
+        _ => None,
+    }
+}
+
+/// Whether a `ShellExecute` value is a place of the shell (`::{CLSID}`, `shell:...`): rustyfiles opens it, as Explorer would.
+pub fn is_shell_place(s: &str) -> bool {
+    s.starts_with("::") || s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
+}
+
+fn app_key_values(root: &windows_registry::Key, code: u16) -> AppKeyValues {
+    match root.open(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\AppKey\{code}")) {
+        Ok(k) => AppKeyValues { shell_execute: k.get_string("ShellExecute").ok(), association: k.get_string("Association").ok() },
+        Err(_) => AppKeyValues::default(),
+    }
+}
+
+/// The program registered for a protocol (`http`) or a file type (`.cda`), when it is a program file that can be started.
+fn associated_program(assoc: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCF_NONE, ASSOCSTR_EXECUTABLE, AssocQueryStringW};
+    let flags = if assoc.starts_with('.') { ASSOCF_NONE } else { ASSOCF_IS_PROTOCOL };
+    let (a, verb) = (crate::wide::wide(assoc), crate::wide::wide("open"));
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: both strings end in a zero and `len` is the buffer's size in characters
+    let hr = unsafe { AssocQueryStringW(flags, ASSOCSTR_EXECUTABLE, windows::core::PCWSTR(a.as_ptr()), windows::core::PCWSTR(verb.as_ptr()), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len) };
+    let path = std::path::PathBuf::from(crate::wide::from_wide(&buf));
+    // (a packaged app's program inside WindowsApps cannot be started by its path)
+    (hr.is_ok() && path.is_file() && !path.to_string_lossy().to_ascii_lowercase().contains(r"\windowsapps\")).then_some(path)
 }
 
 /// What the output device is now.
@@ -177,6 +251,8 @@ pub trait Outputs {
     fn level(&mut self) -> Option<Level>;
     fn set_volume(&mut self, fraction: f32);
     fn set_muted(&mut self, muted: bool);
+    /// Starts what Explorer's `AppKey` table says for application command `code`; false when there is nothing to start.
+    fn app_key(&mut self, code: u16) -> bool;
 }
 
 /// Carries decisions out; remembers the last volume it asked for.
@@ -194,6 +270,7 @@ impl Executor {
     pub fn run(&mut self, d: Do, now: Instant, out: &mut dyn Outputs) -> bool {
         match d {
             Do::Nothing => false,
+            Do::AppKey(code) => out.app_key(code),
             Do::Media(a) => {
                 out.media(a);
                 true
@@ -257,6 +334,32 @@ impl Outputs for SystemOutputs {
     fn set_muted(&mut self, muted: bool) {
         crate::sysstatus::audio::set_muted(muted);
     }
+
+    fn app_key(&mut self, code: u16) -> bool {
+        let user = app_key_values(windows_registry::CURRENT_USER, code);
+        let machine = app_key_values(windows_registry::LOCAL_MACHINE, code);
+        let Some(launch) = app_key_launch(code, &user, &machine) else { return false };
+        let started = match &launch {
+            // This PC and the other places of the shell open in rustyfiles, the file manager of this shell
+            AppKeyLaunch::Run(place) if is_shell_place(place) => {
+                std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| std::process::Command::new(exe).arg(place).spawn().map(drop).map_err(Into::into))
+            }
+            AppKeyLaunch::Run(program) => crate::shell::run_program(std::path::Path::new(program), "", None),
+            AppKeyLaunch::Association(assoc) => match associated_program(assoc) {
+                Some(program) => crate::shell::run_program(&program, "", None),
+                // a mail program that is a Store app: its protocol opens it (a new message, as a mail key of a keyboard's own
+                // software does)
+                None if !assoc.starts_with('.') && !assoc.eq_ignore_ascii_case("http") && !assoc.eq_ignore_ascii_case("https") => {
+                    crate::shell::run_program(std::path::Path::new(&format!("{assoc}:")), "", None)
+                }
+                None => Err(anyhow::anyhow!("no program is registered for {assoc}")),
+            },
+        };
+        if let Err(e) = &started {
+            log::warn!("application command {code} ({launch:?}): {e:#}");
+        }
+        started.is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +372,7 @@ mod tests {
         level: Option<Level>,
         volumes: Vec<f32>,
         mutes: Vec<bool>,
+        keys: Vec<u16>,
     }
 
     impl Outputs for Fake {
@@ -286,6 +390,10 @@ mod tests {
         }
         fn set_muted(&mut self, m: bool) {
             self.mutes.push(m);
+        }
+        fn app_key(&mut self, code: u16) -> bool {
+            self.keys.push(code);
+            true
         }
     }
 
@@ -342,21 +450,43 @@ mod tests {
         let mut out = Fake { level: Some(Level { volume: 0.5, muted: false, steps: 51 }), ..Default::default() };
         assert_eq!(act(11, Shell::Nobody, &mut ex, Instant::now(), &mut out), Do::Media(MediaAction::Next));
         assert_eq!(act(10, Shell::Nobody, &mut ex, Instant::now(), &mut out), Do::Volume(VolumeAction::Up));
-        assert_eq!(act(7, Shell::Nobody, &mut ex, Instant::now(), &mut out), Do::Nothing);
+        assert_eq!(act(7, Shell::Nobody, &mut ex, Instant::now(), &mut out), Do::AppKey(7));
         assert_eq!(out.media, [MediaAction::Next]);
+        assert_eq!(out.keys, [7]);
         assert_eq!(out.volumes.len(), 1);
     }
 
     #[test]
-    fn without_explorer_the_seven_commands_are_taken_and_all_others_left() {
+    fn without_explorer_the_seven_commands_are_taken_and_all_others_go_to_the_app_key_table() {
         use {MediaAction as M, VolumeAction as V};
         let want = [Do::Volume(V::ToggleMute), Do::Volume(V::Down), Do::Volume(V::Up), Do::Media(M::Next), Do::Media(M::Previous), Do::Media(M::Stop), Do::Media(M::PlayPause)];
         for (code, d) in ALL.iter().zip(want) {
             assert_eq!(decide(AppCommand::from_code(*code), Shell::Nobody), d, "command {code}");
         }
         for code in (0..=60u16).filter(|c| !ALL.contains(c)) {
-            assert_eq!(decide(AppCommand::from_code(code), Shell::Nobody), Do::Nothing, "command {code}");
+            assert_eq!(decide(AppCommand::from_code(code), Shell::Nobody), Do::AppKey(code), "command {code}");
         }
+    }
+
+    /// Issue 3733: with rustyfiles as the shell, Fn+F9 to F12 (mail, browser home, This PC, calculator) start what Explorer starts.
+    #[test]
+    fn launch_keys_follow_the_app_key_table_and_windows_defaults() {
+        let none = AppKeyValues::default();
+        let run = |s: &str| AppKeyValues { shell_execute: Some(s.into()), association: None };
+        let assoc = |s: &str| AppKeyValues { shell_execute: None, association: Some(s.into()) };
+        // the empty table of Windows 11
+        assert_eq!(app_key_launch(7, &none, &none), Some(AppKeyLaunch::Association("http".into())));
+        assert_eq!(app_key_launch(15, &none, &none), Some(AppKeyLaunch::Association("mailto".into())));
+        assert_eq!(app_key_launch(17, &none, &none), Some(AppKeyLaunch::Run(THIS_PC.into())));
+        assert_eq!(app_key_launch(18, &none, &none), Some(AppKeyLaunch::Run("calc.exe".into())));
+        assert_eq!(app_key_launch(1, &none, &none), None, "browser back belongs to the program in front");
+        assert_eq!(app_key_launch(16, &none, &none), None);
+        // the user's entry before the machine's, a program before an association, empty values count as none
+        assert_eq!(app_key_launch(18, &run(r"C:\Tools\SpeedCrunch.exe"), &run("calc.exe")), Some(AppKeyLaunch::Run(r"C:\Tools\SpeedCrunch.exe".into())));
+        assert_eq!(app_key_launch(16, &none, &assoc(".cda")), Some(AppKeyLaunch::Association(".cda".into())));
+        assert_eq!(app_key_launch(15, &AppKeyValues { shell_execute: Some("  ".into()), association: Some("mailto".into()) }, &none), Some(AppKeyLaunch::Association("mailto".into())));
+        assert_eq!(app_key_launch(40, &assoc("http"), &none), Some(AppKeyLaunch::Association("http".into())));
+        assert!(is_shell_place(THIS_PC) && is_shell_place("Shell:Downloads") && !is_shell_place("calc.exe"));
     }
 
     #[test]
@@ -401,6 +531,9 @@ mod tests {
             }
             fn set_muted(&mut self, m: bool) {
                 self.0.mutes.push(m)
+            }
+            fn app_key(&mut self, code: u16) -> bool {
+                self.0.app_key(code)
             }
         }
         let mut out = Slow(Fake::default());

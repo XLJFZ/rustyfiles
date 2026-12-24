@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::band_backdrop::{
     self, Spec, Style, blur_under_weights, merge_bar_frame, morph_rect, pill_wipe_effects, to_local_shape,
 };
@@ -365,6 +365,8 @@ fn stop_live(cx: &mut App) {
     if cx.has_global::<BackdropHost>() {
         drop(cx.remove_global::<BackdropHost>());
     }
+    // the bar's snow goes with it: with the host gone `refresh` returns early and would never close the strip
+    super::snow_strip::stop(cx);
     host::on_message_loop(cx, || {
         if !ON.load(Ordering::Relaxed) {
             band_backdrop::clear();
@@ -616,7 +618,6 @@ pub(super) fn refresh(cx: &mut App) {
     };
 
     let Some((specs, handovers, effects, need_anim, finished_stopping, tone_refresh, snow)) = step else {
-        super::snow_strip::stop(cx);
         stop_live(cx);
         return;
     };

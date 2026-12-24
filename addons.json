@@ -2,21 +2,21 @@
   "addons": [
     {
       "id": "hyperdownload",
-      "name": "HyperDownload",
-      "version": "0.2.1",
+      "name": "hyperdownload",
+      "version": "0.2.2",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/hyperdownload",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.1/hyperdownload-0.2.1-x64.zip",
-          "sha256": "0779ffed9e0d0930eabe5405fd5c88f9eb9806bed1a697372a1c05aac85bb412",
-          "size": 7046214
+          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.2/hyperdownload-0.2.2-x64.zip",
+          "sha256": "2e018338b24ff821b284397850be0e417df96f97a4cd4cb868c52b3dae27c05d",
+          "size": 7052513
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.1/hyperdownload-0.2.1-arm64.zip",
-          "sha256": "e05199f63ede378f740eeda253b02c2c891d0b35c4d68aa6f8176abefe48264c",
-          "size": 6808769
+          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.2/hyperdownload-0.2.2-arm64.zip",
+          "sha256": "0d2c8c995d7141961f40097cf8f802d29c941df244968a5dae85145d12ef50c3",
+          "size": 6814127
         },
         "macos-arm64": {
           "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.0/hyperdownload-0.2.0-macos-arm64.zip",
@@ -30,29 +30,54 @@
         }
       },
       "extension": {
-        "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.1/hyperdownload-0.2.1-extension.zip",
-        "sha256": "596732d4aee175ddafb7b14421a74686f8e9f7d2b04a4cb6bfebd6679304f187",
-        "size": 24124
+        "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.2/hyperdownload-0.2.2-extension.zip",
+        "sha256": "3f50d50b0a73f7bf5b5330cb20f458091b0cc700409520230de10dafe66cc4ee",
+        "size": 24612
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hyperdownload/main/assets/hyperdownload-256.png"
     },
     {
-      "id": "hypertask",
-      "name": "HyperTask",
-      "version": "0.3.0",
+      "id": "hyperdrive",
+      "name": "hyperdrive",
+      "version": "1.76.1",
       "license": "MIT",
       "by": "rustyfiles",
+      "source": "https://github.com/gelenmedya/hyperdrive",
+      "icon": "https://rclone.org/img/rclone-120x120.png",
+      "summary": "Browse cloud folders and transfer files with Google Drive, OneDrive, Dropbox and other providers, through rclone.",
+      "description": "hyperdrive is rustyfiles' cloud add-on; it runs rclone (MIT, by Nick Craig-Wood and the rclone contributors), downloaded from rclone.org. Open cloud folders in tabs and follow transfers in the Status Center. Removing hyperdrive keeps your accounts in the separate rclone configuration.",
+      "usage": "After installation, turn on Show hyperdrive accounts here. Add an account, then select it in the sidebar.",
+      "files": {
+        "x64": {
+          "url": "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-amd64.zip",
+          "sha256": "dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8",
+          "size": 31728496
+        },
+        "arm64": {
+          "url": "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-arm64.zip",
+          "sha256": "66b5f01604aa913284689a6b0c1111523c4d8317d47650232cf995a9fe50f805",
+          "size": 28584004
+        }
+      }
+    },
+    {
+      "id": "hypertask",
+      "name": "HyperTask",
+      "version": "0.3.1",
+      "license": "MIT",
+      "by": "rustyfiles",
+      "uninstall": "--uninstall",
       "source": "https://github.com/gelenmedya/hypertask",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.0/hypertask-0.3.0-x64.zip",
-          "sha256": "190418fbc4d6ac6d4bd418b87cf335697d1065abcaa6664b05046e606e03c321",
-          "size": 14276621
+          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.1/hypertask-0.3.1-x64.zip",
+          "sha256": "2142bf9b6c1c6e4132f14cdd695248a179b3ea2cff2774b63d69c8c2f6ff8915",
+          "size": 14449053
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.0/hypertask-0.3.0-arm64.zip",
-          "sha256": "cd79106bcbdd9282978d555a3dd1aa9108d2c6abb5d2c2c060ab55d5c933969e",
-          "size": 13490761
+          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.1/hypertask-0.3.1-arm64.zip",
+          "sha256": "3cc04b05ffe01e7f372df113a04672341058c52cbd7e1808f35a24b1cf02779f",
+          "size": 13671770
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hypertask/main/assets/hypertask-256.png"
@@ -60,21 +85,21 @@
     {
       "id": "hypersnip",
       "name": "hypersnip",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "license": "MIT",
       "by": "rustyfiles",
       "experimental": true,
       "source": "https://github.com/gelenmedya/hypersnip",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.0/hypersnip-0.2.0-x64.zip",
-          "sha256": "35664e0aeb1aa0f7561a25b2a27742b523a5d4a1e3bc9a14166f51b5b7a67054",
-          "size": 13231406
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.2/hypersnip-0.2.2-x64.zip",
+          "sha256": "c02e787d358350bfb353e397a20eefe3f33abd4dc8acabf9a96cfb32b101a08c",
+          "size": 13817820
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.0/hypersnip-0.2.0-arm64.zip",
-          "sha256": "7e06a0e6081bedf5a6d1c96a03ada0c19bfc94914205c4f3e6c3c96f93113e71",
-          "size": 12533041
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.2/hypersnip-0.2.2-arm64.zip",
+          "sha256": "149a10880fe489f42463ec497a2f97933f79ad0bae6451f893754ae1929004c3",
+          "size": 13086440
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hypersnip/main/assets/hypersnip-256.png",
@@ -85,21 +110,21 @@
     {
       "id": "inalterm",
       "name": "inalterm",
-      "version": "0.1.9",
+      "version": "0.2.0",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/inalterm",
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.9/inalterm-0.1.9-x64.zip",
-          "sha256": "a3321670c1324a85ef021adb01941852b54cdb62d5305d98ff636eaf1a0f08bf",
-          "size": 17182971
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.0/inalterm-0.2.0-x64.zip",
+          "sha256": "a9354517fdd9feb990a9d724d325c38097fbb9af8e6ce626caa58d430e012219",
+          "size": 17261757
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.1.9/inalterm-0.1.9-arm64.zip",
-          "sha256": "bf47fb234207d346632985381e52004d77c3e1e80e9a98987594d2b77814e84d",
-          "size": 16312542
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.0/inalterm-0.2.0-arm64.zip",
+          "sha256": "d964dd982bc7dc9dedc6edc4913eac854e7694e272260b8b5865a6b6746dfcfa",
+          "size": 16397554
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/inalterm/main/crates/inalterm/assets/icon.svg"
@@ -149,7 +174,7 @@
     {
       "id": "rustyisland",
       "name": "rustyisland",
-      "version": "0.7.2",
+      "version": "0.7.3",
       "license": "MIT",
       "by": "community",
       "author": "CHEYCKIT",
@@ -158,14 +183,14 @@
       "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
       "files": {
         "x64": {
-          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.7.2/rustyisland-0.7.2-x64.zip",
-          "sha256": "aa308616dabb0766a04247b9af50286fcd1b17345a2276b02bbe93f58d58bc1c",
-          "size": 6927526
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.7.3/rustyisland-0.7.3-x64.zip",
+          "sha256": "225a1f35074055903a7c33dfdb071df669d7b4bcb77fb7d3165daa14a4320a95",
+          "size": 6992855
         }
       },
       "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",
-      "description": "A notch or pill at the top edge of the screen that opens when you hover it. Windows toasts appear in it, what is playing shows with play/pause, previous, next and a progress bar, and the clipboard history lives there with pins (click an entry to copy it again). It hides while a program is full screen, and optionally while a window is maximized. The clipboard history stays in memory unless you turn on keeping it, and copies that password managers mark as sensitive are never recorded. Nothing leaves the PC.",
-      "usage": "Install it, then Open it. Hover the top edge of the screen. To avoid seeing each notification twice, turn off Windows' own banners: Settings > System > Notifications. Windows asks once to let it read notifications. Settings are in %APPDATA%\\rustyisland\\settings.toml."
+      "description": "A notch or pill at the top edge of the screen that opens when you hover it. Windows toasts appear in it, what is playing shows with play/pause, previous, next and a progress bar, and the clipboard history lives there with pins (click an entry to copy it again). It hides while a program is full screen, and optionally while a window is maximized. The clipboard history stays in memory unless you turn on keeping it, and copies that password managers mark as sensitive are never recorded. For a website's notification it looks up the site and the browser's saved icon in Windows' notification database, and only fetches the icon from the site if none was saved. Nothing you copy, play or receive is sent anywhere.",
+      "usage": "Install it, then Open it. Hover the top edge of the screen. To avoid seeing each notification twice, turn off Windows' own banners: Settings > System > Notifications; the island's own settings have a Sound switch if you still want to hear them. Windows asks once to let it read notifications. Settings are in %APPDATA%\\rustyisland\\settings.toml."
     },
     {
       "id": "rfquickshare",
@@ -219,6 +244,81 @@
       "summary": "A living notch at the top of the screen: music and video with lyrics, clipboard history, Pomodoro, to-dos, a shelf for files and system HUDs",
       "description": "A notch at the top edge of the screen that opens when you hover it. Music shows the cover, controls, volume and synced lyrics, looked up on LRCLIB only when you open them. A video, also one in the browser, shows its thumbnail, 10 seconds back and forward and a button that brings its window to the front. The clipboard history keeps the text you copy, with pins; copies that password managers mark as private are never recorded, and it stays in memory unless you choose to keep it. There is a Pomodoro timer, a water reminder, to-dos with a month planner, a shelf where you drop files to carry them, the battery of your wireless devices, and HUDs for volume, brightness, Caps Lock and keyboard language. It hides while a program is full screen. Frost and Liquid glass styles, or one that follows rustyfiles' own backdrop and accent. It draws nothing while nothing moves: 0 % CPU at rest. Nothing else leaves the PC. In English and Spanish, with the language and light or dark look of rustyfiles (or of Windows); both can be changed in its Settings.",
       "usage": "Install it, then Open it. The first time it asks, on the notch, whether to start with Windows; nothing is set until you answer. Hover the top edge of the screen; the wheel or the dots change pages. Open again (or run notchi.exe --settings) for Settings; notchi.exe --quit closes it. Pressing Open after an update replaces the running version. It never updates itself: rustyfiles does. Settings and data are in %APPDATA%\\Notchi."
+    },
+    {
+      "id": "rustygroups",
+      "name": "RustyGroups",
+      "version": "0.9.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "k1rkman",
+      "experimental": true,
+      "source": "https://github.com/k1rkman/rustygroups",
+      "files": {
+        "x64": {
+          "url": "https://github.com/k1rkman/rustygroups/releases/download/v0.9.0/rustygroups-0.9.0-x64.zip",
+          "sha256": "20a169b2da4a8b0ffc20382639afedbe2268758d84a70069dd59c220357adfd0",
+          "size": 322008
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/k1rkman/rustygroups/releases/download/v0.9.0/rustygroups-256.png",
+      "summary": "Named zones that group the icons of your desktop, or show a folder",
+      "description": "Named zones on the desktop that group its shortcuts, files and system icons, or show a folder. Grouped files stay in the Desktop folder: a zone only hides them on the desktop while it shows them, and they are back when it closes. Each zone has its own name, opacity and place, sticks to the screen's edges and to other zones, can roll up to its title and can stay hidden until the pointer comes over it. Icons have the size of the desktop's and go in the order you drag them to. Zones stay just above the desktop of rustyfiles (or Explorer) and under every window, also after Win+D. It uses no network. In English and Romanian.",
+      "usage": "Install it, then Open it: a first, empty zone shows. Drag icons from the desktop into it; This PC, the Recycle Bin and the shortcuts of all users are under right click, Add from the desktop. Drag the title to move a zone and the edges to size it; double click the title to roll it up. Right click has everything else: new zone, rename, opacity, show a folder, start with Windows (off until you turn it on) and close. Open again shows where hidden zones are. A shortcut of all users needs the administrator's consent once. Settings are in %APPDATA%\\rustygroups.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.9.0/assets/zones.png"
+      ]
+    },
+    {
+      "id": "rustywallpaper",
+      "name": "RustyWallpaper",
+      "version": "0.5.1",
+      "license": "MIT",
+      "by": "community",
+      "author": "pham-noah",
+      "experimental": true,
+      "source": "https://github.com/pham-noah/rustywallpaper",
+      "files": {
+        "x64": {
+          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.5.1/rustywallpaper-0.5.1-x64.zip",
+          "sha256": "fa938dbbde1b1697cdb4fb42043cdaf9de3b03271143e8065d9e03b1bf7f71c2",
+          "size": 22966564
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/assets-logo/png/mark-256.png",
+      "summary": "Live wallpapers behind the desktop icons: video, pictures, GIFs, web pages and Wallpaper Engine scenes, with a studio to pick and tune them",
+      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.5.1 is the current release.",
+      "usage": "Install it, then press Open to start the studio: the engine starts with it and picks up the wallpapers in your library. Press \"+ Add\" or drop files or folders on the window, then Apply to put the selected wallpaper on screen. The update check in Preferences only reports a newer release; nothing downloads by itself.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-installed.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-widgets.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-displays.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-performance.png"
+      ],
+      "uninstall": "--uninstall"
+    },
+    {
+      "id": "rustycursor",
+      "name": "rustycursor",
+      "version": "0.1.1",
+      "license": "MIT",
+      "by": "community",
+      "author": "LQuatre",
+      "experimental": true,
+      "source": "https://github.com/LQuatre/rustycursor",
+      "files": {
+        "x64": {
+          "url": "https://github.com/LQuatre/rustycursor/releases/download/v0.1.1/rustycursor-0.1.1-x64.zip",
+          "sha256": "e2298559239a5db46e62ed1980a4f1cce8ab1cbc16f5b18a4672387759cd0d4a",
+          "size": 10859919
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/LQuatre/rustycursor/releases/download/v0.1.1/rustycursor-256.png",
+      "summary": "Cursor packs for Windows in one click, with their authors and sources",
+      "description": "A gallery of cursor packs, each with its author, licence and source. Hover a pack to try its arrow before you install it. Applies a pack without administrator rights, imports your own from a zip or a folder, puts your earlier cursors back, and can follow Windows' light and dark theme. Packs are downloaded from their authors' GitHub releases and checked by SHA-256. The program is unsigned.",
+      "usage": "Install it, then Open it. Removing it restores your earlier cursors automatically (or use Restore at any time)."
     }
   ]
 }

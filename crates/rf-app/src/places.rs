@@ -2,13 +2,12 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_win::{Drive, DriveKind, KnownFolder};
 
 /// The pictures a folder of the Drives section can have instead of the folder's (issue 408): key, picture, name.
-pub const DRIVE_PLACE_ICONS: [(&str, gpui_kit::assets::IconName, &str); 11] = {
-    use gpui_kit::assets::IconName as L;
+pub const DRIVE_PLACE_ICONS: [(&str, L, &str); 11] = {
     [
         ("folder", L::Folder, "Klasör"),
         ("drive", L::HardDrive, "Disk"),
@@ -25,13 +24,13 @@ pub const DRIVE_PLACE_ICONS: [(&str, gpui_kit::assets::IconName, &str); 11] = {
 };
 
 /// The picture chosen for a folder of the Drives section, when one is.
-pub fn drive_place_icon(path: &std::path::Path, cx: &gpui_kit::App) -> Option<gpui_kit::assets::IconName> {
+pub fn drive_place_icon(path: &std::path::Path, cx: &gpui::App) -> Option<L> {
     let key = cx.global::<crate::settings::Settings>().drive_place_icons.iter().find(|(p, _)| p == path).map(|(_, k)| k.clone())?;
     DRIVE_PLACE_ICONS.iter().find(|(k, _, _)| *k == key).map(|(_, icon, _)| *icon)
 }
 
 /// Gives a folder of the Drives section the picture `key` ("folder": its own again).
-pub fn set_drive_place_icon(path: std::path::PathBuf, key: &'static str, cx: &mut gpui_kit::App) {
+pub fn set_drive_place_icon(path: std::path::PathBuf, key: &'static str, cx: &mut gpui::App) {
     crate::settings::update(cx, move |s| {
         s.drive_place_icons.retain(|(p, _)| *p != path);
         if key != "folder" {
@@ -181,7 +180,7 @@ pub struct Recent {
 }
 
 /// Adds `path` to the sidebar's Drives section, or takes it out when it is there (issue 408).
-pub fn toggle_drive_place(path: PathBuf, cx: &mut gpui_kit::App) {
+pub fn toggle_drive_place(path: PathBuf, cx: &mut gpui::App) {
     crate::settings::update(cx, |s| {
         if let Some(i) = s.drive_places.iter().position(|p| *p == path) {
             s.drive_places.remove(i);
@@ -741,20 +740,27 @@ impl Places {
         let mut pins = cx.global::<crate::settings::Settings>().pinned.clone();
         let mut recycle_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let mut show_libraries = cx.global::<crate::settings::Settings>().show_libraries;
+        // (a pinned hidden folder leaves and comes back with "Show hidden items": issue 5075)
+        let mut show_hidden = cx.global::<crate::settings::Settings>().show_hidden;
+        let mut show_system = cx.global::<crate::settings::Settings>().show_system_files;
         cx.observe_global::<crate::settings::Settings>(move |p, cx| {
             let now = rf_win::drives::hidden();
             let settings = cx.global::<crate::settings::Settings>();
             let now_pins = settings.pinned.clone();
             let now_libraries = settings.show_libraries;
             let now_recycle_theme = settings.windows_file_explorer_theme;
+            let now_hidden = settings.show_hidden;
+            let now_system = settings.show_system_files;
             if recycle_theme && !now_recycle_theme {
                 p.set_recycle_icon_hovered(false, cx);
             }
             recycle_theme = now_recycle_theme;
-            if now != hidden || now_pins != pins || now_libraries != show_libraries {
+            if now != hidden || now_pins != pins || now_libraries != show_libraries || now_hidden != show_hidden || now_system != show_system {
                 hidden = now;
                 pins = now_pins;
                 show_libraries = now_libraries;
+                show_hidden = now_hidden;
+                show_system = now_system;
                 p.refresh(cx);
             }
         })
@@ -987,6 +993,9 @@ impl Places {
         // (the libraries are listed in the sidebar only when the setting is on; reading them costs 30 to 50 ms of CPU at a start, and a
         // library that is opened some other way is read by its own listing: `Msg::LibrarySave`)
         let want_libraries = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.show_libraries);
+        let (show_hidden, show_system) = cx
+            .try_global::<crate::settings::Settings>()
+            .map_or((false, false), |s| (s.show_hidden, s.show_system_files));
         // Two pieces of work, so that the sidebar does not wait for the slow one. The recent items ask the disk about the place each
         // one names (a stat each), and so do the cloud entries (OneDrive, Dropbox, Google Drive...); a place that has to wake up first
         // (an offline share, a sleeping disk, a WSL folder opened lately) answers after seconds. The WSL distributions are read from
@@ -1019,6 +1028,10 @@ impl Places {
                     })
                     .collect(),
             };
+            // A pinned folder with the Hidden attribute is not listed while hidden items are off, as in
+            // Explorer's Quick access; the pin itself stays in the settings and returns in its place
+            // when they are shown again (issue 5075). The attribute is read here, off the UI thread.
+            let pinned: Vec<Pinned> = pinned.into_iter().filter(|p| pin_shown(path_attrs(&p.path), show_hidden, show_system)).collect();
             // (less the drives the user hides and the ones Explorer hides)
             let drives = rf_win::drives::visible_drives();
             let libraries = if want_libraries { rf_win::libraries::list() } else { Vec::new() };
@@ -1185,6 +1198,29 @@ pub fn pins_after(pins: &[std::path::PathBuf], from: &std::path::Path, to: Optio
             })
             .collect(),
     )
+}
+
+/// Whether a pinned folder with these Windows attributes is listed: the same rule a folder listing
+/// applies (`rf_core::Filter`), so a hidden pin follows "Show hidden items" and a hidden system pin
+/// also follows "Show protected operating system files" (issue 5075). Pure.
+fn pin_shown(attrs: u32, show_hidden: bool, show_system: bool) -> bool {
+    let hidden = attrs & rf_core::entry::attrs::HIDDEN != 0;
+    if hidden && !show_hidden {
+        return false;
+    }
+    !(hidden && attrs & rf_core::entry::attrs::SYSTEM != 0 && !show_system)
+}
+
+/// The Windows attributes of a pinned folder (0 when they cannot be read, so the pin stays listed).
+#[cfg(windows)]
+fn path_attrs(path: &std::path::Path) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(path).map_or(0, |m| m.file_attributes())
+}
+
+#[cfg(not(windows))]
+fn path_attrs(_path: &std::path::Path) -> u32 {
+    0
 }
 
 /// Applies [`pins_after`] to the user's own pin list (the default pins, when the user never changed them, are the known folders and
@@ -1460,5 +1496,24 @@ mod steady_device_tests {
         assert!(!super::apply_recycle_full(&mut full, true));
         assert!(super::apply_recycle_full(&mut full, false));
         assert_eq!(super::recycle_icon_state(full), 1);
+    }
+}
+
+#[cfg(test)]
+mod pin_visibility_tests {
+    use super::pin_shown;
+    use rf_core::entry::attrs;
+
+    /// Issue 5075: a pinned hidden folder follows "Show hidden items"; a plain pin always shows.
+    #[test]
+    fn a_pinned_hidden_folder_follows_show_hidden() {
+        assert!(pin_shown(attrs::DIRECTORY, false, false));
+        assert!(!pin_shown(attrs::DIRECTORY | attrs::HIDDEN, false, false));
+        assert!(pin_shown(attrs::DIRECTORY | attrs::HIDDEN, true, false));
+        // hidden and system together also need the system files setting, as in a folder listing
+        assert!(!pin_shown(attrs::DIRECTORY | attrs::HIDDEN | attrs::SYSTEM, true, false));
+        assert!(pin_shown(attrs::DIRECTORY | attrs::HIDDEN | attrs::SYSTEM, true, true));
+        // attributes that cannot be read (0) keep the pin listed
+        assert!(pin_shown(0, false, false));
     }
 }

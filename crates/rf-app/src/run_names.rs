@@ -40,6 +40,13 @@ pub fn app_file_stem(id: &str) -> Option<String> {
     (id.contains(['\\', '/']) && !stem.is_empty()).then(|| stem.to_string())
 }
 
+/// The short names an app is known by when its id does not say its program: Windows lists Remote Desktop Connection as
+/// `Microsoft.Windows.RemoteDesktop`, so neither its program (`mstsc`) nor the name everyone types (`rdp`, also the extension
+/// of its files) led to it. Told by the id, which is the same in every language of Windows. Lower case.
+pub fn known_names(id: &str) -> &'static [&'static str] {
+    if id.eq_ignore_ascii_case("Microsoft.Windows.RemoteDesktop") { &["mstsc", "rdp"] } else { &[] }
+}
+
 /// The file names a bare name stands for, lower case: the name itself and, when it has no extension of its own, the name with
 /// `.exe` (what an app's program is compared with, so that `cmd` and `cmd.exe` both mean the app whose program is `cmd.exe`).
 pub fn stem_of(q: &str) -> String {

@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::ownpins::{self, Changed};
 use rf_win::dock::pinorder::Placed;
 use rf_win::dock::{DockApp, PinnedApp};
@@ -140,30 +140,44 @@ pub fn set_order(placed: Vec<Placed>, before: Vec<String>, cx: &mut App) {
     .detach();
 }
 
-/// Whether an app of the Start panel is on the dock (the middle island's effective pins or the left island's launchers).
-/// Blocks (disk, the shell): a worker thread.
-pub fn is_start_app_pinned(app: &rf_win::apps::App) -> bool {
+/// Returns `(can_pin, is_pinned)` for an app of the Start panel on the dock (the middle island's effective pins or the left island's
+/// launchers). Blocks (disk, the shell): a worker thread.
+pub fn start_app_dock_state(app: &rf_win::apps::App) -> (bool, bool) {
     use rf_win::dock::startdrag;
     let shortcut = startdrag::shortcut_of(app);
-    let Some(pin) = startdrag::dock_pin_of(app, shortcut.as_deref()) else { return false };
+    let Some(pin) = startdrag::dock_pin_of(app, shortcut.as_deref()) else { return (false, false) };
     let pins = effective_pins();
     let left = left_launchers();
-    startdrag::on_dock_lists(&pins, &left, &pin)
+    (true, startdrag::on_dock_lists(&pins, &left, &pin))
 }
 
 /// An app of the Start panel was dropped on the dock: it is added to the END of the dock's own list (a drop at a chosen place among the
 /// icons is not built), unless it is on it already, which is not said. On a worker thread; the island reads the list when it is written.
 pub fn pin_start_app(app: rf_win::apps::App, cx: &mut App) {
+    pin_start_app_then(app, cx, |_, _| {});
+}
+
+/// Same as [`pin_start_app`], invoking `on_done(pinned, cx)` once the write finishes so callers only report success when the pin was
+/// actually added.
+pub fn pin_start_app_then(app: rf_win::apps::App, cx: &mut App, on_done: impl FnOnce(bool, &mut App) + 'static) {
     cx.spawn(async move |cx| {
         let done = cx.background_executor().spawn(async move { apply_start_app(&app) }).await;
-        match done {
+        let pinned = match done {
             Ok(Changed::Written) => {
                 log::info!("dock: an app of the Start panel was added to the dock's own pin list");
                 cx.update(reload_islands);
+                true
             }
-            Ok(Changed::Same) => log::info!("dock: the app dropped on the dock is on the pin list already, or cannot be started again"),
-            Err(e) => log::warn!("dock: cannot add the dropped app to the pin list: {e:?}"),
-        }
+            Ok(Changed::Same) => {
+                log::info!("dock: the app dropped on the dock is on the pin list already, or cannot be started again");
+                false
+            }
+            Err(e) => {
+                log::warn!("dock: cannot add the dropped app to the pin list: {e:?}");
+                false
+            }
+        };
+        let _ = cx.update(|cx| on_done(pinned, cx));
     })
     .detach();
 }
@@ -258,7 +272,7 @@ pub fn pin_left_start_app(app: rf_win::apps::App, cx: &mut App) {
     .detach();
 }
 
-fn left_done(done: Result<Changed, ownpins::ChangeError>, cx: &mut gpui_kit::AsyncApp) {
+fn left_done(done: Result<Changed, ownpins::ChangeError>, cx: &mut gpui::AsyncApp) {
     match done {
         Ok(Changed::Written) => {
             log::info!("dock: the left island got a launcher of its own");
@@ -380,8 +394,8 @@ fn apply_desktop_path(path: &std::path::Path, is_dir: bool, name: String) -> Res
     }
 }
 
-/// The pin a shortcut (`.lnk`), a program (`.exe`) or a folder makes; `None` for any other file. A shortcut is copied into the dock's
-/// own folder here.
+/// The pin a shortcut (`.lnk` or `.url`), a program (`.exe`) or a folder makes; `None` for any other file. A shortcut is copied into
+/// the dock's own folder here.
 fn desktop_path_pin(path: &std::path::Path, is_dir: bool, name: String) -> Result<Option<ownpins::OwnPin>, ownpins::ChangeError> {
     use ownpins::{IconRec, LaunchRec, OwnPin};
     if is_dir {
@@ -408,6 +422,18 @@ fn desktop_path_pin(path: &std::path::Path, is_dir: bool, name: String) -> Resul
             icon: IconRec::File { path: target },
         };
         return Ok(Some(pin));
+    }
+    if ext == "url" {
+        let Some(parsed) = rf_win::dock::pins::pinned_from_shortcut(path, &name) else {
+            return Ok(None);
+        };
+        let Some(cfg_path) = self::path() else { return Err(ownpins::ChangeError::Disk("no config folder".into())) };
+        let copies = cfg_path.parent().map(|d| d.join(COPIES));
+        let pinned = match copies.as_deref() {
+            Some(dir) => rf_win::dock::startdrag::localized(parsed, dir),
+            None => parsed,
+        };
+        return Ok(Some(OwnPin::from_pinned(&pinned)));
     }
     if ext == "exe" {
         let pin = OwnPin {

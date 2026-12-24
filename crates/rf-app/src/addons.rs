@@ -3,7 +3,7 @@
 //! folder, so its licence and its crashes stay apart.
 //!
 //! WHERE THEY COME FROM. The list is `addons.json` in rustyfiles' own repository: each add-on's version and, for each processor,
-//! the URL of its zip (a GitHub release of the add-on's repository) and that zip's SHA-256. A zip whose SHA-256 is not the listed one
+//! the URL of its release zip and that zip's SHA-256. A zip whose SHA-256 is not the listed one
 //! is not installed. Nothing is downloaded until the user clicks Install or Update.
 //!
 //! WHERE THEY GO. `<local data>\addons\<id>\<version>\` (local data: `%LOCALAPPDATA%\rustyfiles`, or the portable copy's own
@@ -373,11 +373,24 @@ pub(crate) fn valid_version(v: &str) -> bool {
         && v.split('.').all(|part| !part.is_empty())
 }
 
+// The card and the launcher must agree even if installed.json names another
+// program or the helper is empty. Check the staged package the same way.
+fn program_file(dir: &Path, id: &str, exe: &str) -> bool {
+    if exe.contains(['/', '\\', ':']) {
+        return false;
+    }
+    let path = dir.join(exe);
+    if id == "hyperdrive" {
+        return exe.eq_ignore_ascii_case("rclone.exe") && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    }
+    path.is_file()
+}
+
 /// The version of `id` that is installed, if one is.
 pub fn installed(id: &str) -> Option<Installed> {
     let d = dir_of(id)?;
     let i: Installed = serde_json::from_slice(&std::fs::read(d.join(INSTALLED)).ok()?).ok()?;
-    (valid_version(&i.version) && !i.exe.contains(['/', '\\', ':']) && d.join(&i.version).join(&i.exe).is_file()).then_some(i)
+    (valid_version(&i.version) && program_file(&d.join(&i.version), id, &i.exe)).then_some(i)
 }
 
 /// Whether any add-on at all is installed (a folder with its `installed.json` in the add-ons' folder, or in the one they were kept
@@ -810,6 +823,22 @@ fn download_within(body_limit: std::time::Duration, url: &str, to: &Path, total:
     Ok(sink.hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+// hyperdrive comes in two shapes: gelenmedya/hyperdrive's own release carries rclone's build at the zip's top as rclone.exe, and
+// rclone.org's upstream zip keeps it in a versioned folder. addons.json is read live by every released version, and 1.3.4-beta.2
+// knows only the upstream shape, so the list keeps pointing at that one until it can say which versions a file needs; this side
+// takes both. Every other add-on's program is named after it, at the top.
+fn package_layout(staging: &Path, id: &str, version: &str, arch: &str) -> (PathBuf, String) {
+    if id == "hyperdrive" {
+        if staging.join("rclone.exe").is_file() {
+            return (staging.to_owned(), "rclone.exe".into());
+        }
+        let cpu = if arch == "x64" { "amd64" } else { arch };
+        (staging.join(format!("rclone-v{version}-windows-{cpu}")), "rclone.exe".into())
+    } else {
+        (staging.to_owned(), format!("{id}.exe"))
+    }
+}
+
 /// Installs (or updates to) `info`'s version for this machine: download, SHA-256 check, unpack beside any older version, switch
 /// `installed.json`, remove the older versions. Blocking.
 pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn() -> bool) -> Result<Installed, String> {
@@ -844,14 +873,20 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e.to_string());
     }
-    let exe = format!("{}.exe", info.id);
-    if !staging.join(&exe).is_file() {
+    let (package, exe) = package_layout(&staging, &info.id, &info.version, arch());
+    if !program_file(&package, &info.id, &exe) {
         let _ = std::fs::remove_dir_all(&staging);
+        if info.id == "hyperdrive" {
+            return Err(crate::t!("hyperdrive paketinde rclone.exe eksik veya boş.").into());
+        }
         return Err(format!("{exe} is not in the zip"));
     }
     let target = dir.join(&info.version);
     let _ = std::fs::remove_dir_all(&target);
-    std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+    std::fs::rename(&package, &target).map_err(|e| e.to_string())?;
+    if package != staging {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
     let now = Installed { version: info.version.clone(), exe };
     std::fs::write(dir.join(INSTALLED), serde_json::to_vec_pretty(&now).unwrap_or_default()).map_err(|e| e.to_string())?;
     // the older versions (one still running keeps its files until it ends: what cannot be removed now is left)
@@ -1029,7 +1064,7 @@ mod tests {
         std::fs::create_dir_all(root.join("hypertask")).unwrap();
         assert!(!super::holds_an_addon(&root), "a folder without its installed file is no add-on");
         std::fs::write(root.join("hypertask").join(super::INSTALLED), b"{}").unwrap();
-        assert!(super::holds_an_addon(&root), "HyperTask alone is enough: not only HyperDownload");
+        assert!(super::holds_an_addon(&root), "HyperTask alone is enough: not only hyperdownload");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1136,6 +1171,22 @@ mod tests {
         let real: Manifest = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json")).unwrap()).unwrap();
         // (a community add-on says "community" and names its author)
         assert!(real.addons.iter().all(|a| a.by.as_deref() == Some("rustyfiles") || a.by.as_deref().is_some_and(|b| b.eq_ignore_ascii_case("community") && a.author.is_some())));
+    }
+
+    #[test]
+    fn hyperdrive_takes_both_its_own_and_the_upstream_zip_layout() {
+        let root = std::path::Path::new("staging-that-does-not-exist");
+        for (arch, cpu) in [("x64", "amd64"), ("arm64", "arm64")] {
+            let (dir, exe) = super::package_layout(root, "hyperdrive", "1.76.1", arch);
+            assert_eq!(dir, root.join(format!("rclone-v1.76.1-windows-{cpu}")));
+            assert_eq!(exe, "rclone.exe");
+        }
+        let tmp = std::env::temp_dir().join(format!("rf-hd-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("rclone.exe"), b"MZ").unwrap();
+        assert_eq!(super::package_layout(&tmp, "hyperdrive", "0.1.0", "x64"), (tmp.clone(), "rclone.exe".into()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(super::package_layout(root, "demo", "1", "x64"), (root.to_owned(), "demo.exe".into()));
     }
 
     #[test]
@@ -1397,9 +1448,50 @@ mod tests {
         assert!(!root().unwrap().join("demo").join("0.1.0").exists());
         remove("demo").unwrap();
         assert!(installed("demo").is_none());
+        // Share the isolated settings folder so two tests never race to set the environment.
+        try_hyperdrive_package(&tmp);
         unsafe { std::env::remove_var("RUSTYFILES_CONFIG_DIR") };
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    fn try_hyperdrive_package(tmp: &Path) {
+        let config = tmp.join("cfg/rclone/rclone.conf");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, b"[work]\ntype = memory\n").unwrap();
+        let list: Manifest = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json")).unwrap()).unwrap();
+        let mut info = list.addons.into_iter().find(|i| i.id == "hyperdrive").unwrap();
+        let folder = tmp.join("hyperdrive-package");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("rclone.exe"), b"MZ sample").unwrap();
+        std::fs::write(folder.join("README.txt"), b"sample").unwrap();
+        let zip = tmp.join("hyperdrive.zip");
+        let files: Vec<PathBuf> = ["rclone.exe", "README.txt"].iter().map(|n| folder.join(n)).collect();
+        rf_archive::compress(&files, &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
+        let bytes = std::fs::read(&zip).unwrap();
+        let file = info.files.get_mut(arch()).unwrap();
+        file.url = zip.display().to_string();
+        file.size = bytes.len() as u64;
+        file.sha256 = sha_of(&bytes);
+        let first = install(&info, &|_, _| {}, &|| false).unwrap();
+        assert_eq!(first.exe, "rclone.exe");
+        let exe = root().unwrap().join("hyperdrive").join(&first.version).join("rclone.exe");
+        assert_eq!(program("hyperdrive").as_ref(), Some(&exe));
+        assert!(exe.with_file_name("README.txt").is_file());
+        assert!(!program_file(exe.parent().unwrap(), "hyperdrive", "README.txt"));
+
+        info.version = "99.0.0".into();
+        std::fs::write(&zip, b"bad download").unwrap();
+        assert!(install(&info, &|_, _| {}, &|| false).unwrap_err().contains("SHA-256"));
+        assert_eq!(program("hyperdrive").as_ref(), Some(&exe));
+        assert_eq!(installed("hyperdrive"), Some(first));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ sample");
+        std::fs::write(&exe, b"").unwrap();
+        assert!(installed("hyperdrive").is_none());
+        remove("hyperdrive").unwrap();
+        assert!(!exe.exists());
+        assert_eq!(std::fs::read(config).unwrap(), b"[work]\ntype = memory\n");
+    }
+
     /// The store's opened row: a list may say what an add-on is, how it is used and show pictures of it; an older list says none.
     #[test]
     fn the_list_can_describe_an_add_on_and_an_older_list_still_reads() {

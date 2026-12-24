@@ -19,7 +19,7 @@ mod view;
 
 use std::time::Duration;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::hyperisland::{self as rules, Activity, Form, Island};
 use rf_win::dock::hyperisland::notice::{Action, Notice};
 use rf_win::dock::layout::Rect;
@@ -298,7 +298,7 @@ fn refresh_with_notice(request: Option<rules::pipe::Request>, cx: &mut App) {
     }
     let mon = host::active(cx);
     let full_screen = host::is_fullscreen_on(mon, cx);
-    if full_screen && rf_win::dock::fullscreen::exclusive_d3d() {
+    if full_screen && rf_win::dock::fullscreen::exclusive_full_screen() {
         // (never over exclusive full screen: a game drawing straight to the screen would break or drop out of it; the times still run)
         schedule(cx);
         return;

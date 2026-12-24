@@ -549,6 +549,13 @@ pub mod apps {
 }
 
 
+/// The emoji panel asks which emojis Windows' emoji font draws; Linux has no such check yet, so every emoji is kept.
+pub mod emoji {
+    pub fn mapped(_characters: impl Iterator<Item = char>) -> Option<std::collections::HashSet<char>> {
+        None
+    }
+}
+
 pub mod clipboard {
     use std::path::PathBuf;
     use crate::fileops::Transfer;
@@ -1606,7 +1613,8 @@ pub mod fileinfo {
 
     pub fn info(path: &Path) -> std::io::Result<Info> {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(path)?;
+        // Follow symlinks so a symlink to a folder reports `is_dir: true`, falling back to `symlink_metadata` for broken links.
+        let meta = std::fs::metadata(path).or_else(|_| std::fs::symlink_metadata(path))?;
         let is_dir = meta.is_dir();
         Ok(Info {
             is_dir,
@@ -1694,6 +1702,9 @@ pub mod fileops {
         }
     }
 
+    /// New names for some items of a transfer, by their path before it (see [`Tracker::names`]).
+    pub type Names = std::collections::HashMap<PathBuf, std::ffi::OsString>;
+
     pub struct Tracker {
         pub bytes: Arc<ByteProgress>,
         pub on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>,
@@ -1707,6 +1718,9 @@ pub mod fileops {
         pub in_use: Option<Box<dyn Fn(&[PathBuf], Held) -> bool + Send + Sync>>,
         pub no_room: Option<Box<dyn Fn(&Path, u64, u64) -> NoRoom + Send + Sync>>,
         pub retitle: Option<Box<dyn Fn(String) + Send + Sync>>,
+        /// The names items arrive under when that is not the name they have now, by where they are now (issue 5266: Undo of a move that
+        /// kept both). A name that is taken is a conflict like any other.
+        pub names: Mutex<Names>,
     }
 
     impl Tracker {
@@ -1725,6 +1739,11 @@ pub mod fileops {
                 _ => crate::fastcopy::Verify::Off,
             }
         }
+        /// The name `src` arrives under: the one asked for, else its own.
+        pub fn arriving_name(&self, src: &Path) -> Option<std::ffi::OsString> {
+            self.names.lock().unwrap().get(src).cloned().or_else(|| src.file_name().map(Into::into))
+        }
+
         pub fn new(on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>, cancel: Arc<AtomicBool>) -> Self {
             Self {
                 bytes: Arc::new(ByteProgress::default()),
@@ -1739,6 +1758,7 @@ pub mod fileops {
                 in_use: None,
                 no_room: None,
                 retitle: None,
+                names: Default::default(),
             }
         }
     }
@@ -2026,8 +2046,21 @@ pub mod foldersize {
     impl SizeBatch {
         /// Starts at once and returns immediately: nothing touches the disk on the calling thread.
         pub fn start(dirs: Vec<PathBuf>) -> Arc<Self> {
+            let slots: Vec<Slot> = dirs
+                .iter()
+                .map(|d| {
+                    if let Some(hit) = shared_cache().get(d) {
+                        let s = Slot::default();
+                        s.fill(hit);
+                        s.done.store(true, Ordering::Release);
+                        s
+                    } else {
+                        Slot { seed: shared_cache().provisional(d), ..Default::default() }
+                    }
+                })
+                .collect();
             let b = Arc::new(SizeBatch {
-                slots: dirs.iter().map(|d| Slot { seed: shared_cache().provisional(d), ..Default::default() }).collect(),
+                slots,
                 roots: dirs,
                 next: AtomicUsize::new(0),
                 stop: AtomicBool::new(false),
@@ -2040,9 +2073,18 @@ pub mod foldersize {
                         let i = b.next.fetch_add(1, Ordering::Relaxed);
                         let Some(root) = b.roots.get(i) else { break };
                         let slot = &b.slots[i];
+                        if slot.done.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let stop = || b.stop.load(Ordering::Relaxed);
-                        slot.fill(walk(root, &stop, &mut |_| {}));
-                        slot.done.store(true, Ordering::Release);
+                        let total = walk(root, &stop, &mut |s| {
+                            slot.bytes.store(s.bytes, Ordering::Relaxed);
+                        });
+                        if !stop() {
+                            slot.fill(total);
+                            shared_cache().insert(root, total);
+                            slot.done.store(true, Ordering::Release);
+                        }
                     }
                 });
             }
@@ -2119,11 +2161,25 @@ pub mod foldersize {
     pub struct FolderSizeCache {
         capacity: usize,
         inner: Mutex<Inner>,
+        dirty: Mutex<bool>,
+        dirty_cv: std::sync::Condvar,
     }
 
     impl FolderSizeCache {
         pub fn new(capacity: usize) -> Self {
-            Self { capacity: capacity.max(1), inner: Mutex::new(Inner::default()) }
+            Self {
+                capacity: capacity.max(1),
+                inner: Mutex::new(Inner::default()),
+                dirty: Mutex::new(false),
+                dirty_cv: std::sync::Condvar::new(),
+            }
+        }
+
+        fn mark_dirty(&self) {
+            if let Ok(mut d) = self.dirty.lock() {
+                *d = true;
+                self.dirty_cv.notify_one();
+            }
         }
 
         fn trim(g: &mut Inner, capacity: usize) {
@@ -2149,25 +2205,39 @@ pub mod foldersize {
             let seq = g.seq;
             g.map.insert(dir.to_path_buf(), CacheEntry { size, seq, provisional: false });
             Self::trim(&mut g, self.capacity);
+            drop(g);
+            self.mark_dirty();
         }
 
         pub fn invalidate(&self, dir: &Path) {
-            if let Ok(mut g) = self.inner.lock() {
-                g.map.remove(dir);
+            let removed = self.inner.lock().ok().and_then(|mut g| g.map.remove(dir)).is_some();
+            if removed {
+                self.mark_dirty();
             }
         }
 
         /// Forgets `dir` and every folder above it (a change inside one moves all their sizes), not the ones beside them.
         pub fn invalidate_up(&self, dir: &Path) {
-            let Ok(mut g) = self.inner.lock() else { return };
-            for a in dir.ancestors() {
-                g.map.remove(a);
+            let mut removed = false;
+            if let Ok(mut g) = self.inner.lock() {
+                for a in dir.ancestors() {
+                    if g.map.remove(a).is_some() {
+                        removed = true;
+                    }
+                }
+            }
+            if removed {
+                self.mark_dirty();
             }
         }
 
         pub fn clear(&self) {
             if let Ok(mut g) = self.inner.lock() {
-                g.map.clear();
+                if !g.map.is_empty() {
+                    g.map.clear();
+                    drop(g);
+                    self.mark_dirty();
+                }
             }
         }
 
@@ -2202,7 +2272,9 @@ pub mod foldersize {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(path, out)
+            let tmp = path.with_extension("bin.tmp");
+            std::fs::write(&tmp, out)?;
+            std::fs::rename(&tmp, path)
         }
 
         pub fn load_from(&self, path: &Path) -> usize {
@@ -2250,10 +2322,28 @@ pub mod foldersize {
             loaded
         }
 
-        /// Writes the cache in the background (called when the app ends).
+        /// Keeps this cache in `path`: loads remembered sizes immediately on a background thread,
+        /// then writes updated entries a few seconds after each change (matching `rf-win`).
         pub fn persist(&'static self, path: PathBuf) {
-            std::thread::spawn(move || {
-                let _ = self.save_to(&path, PERSIST_LIMIT);
+            let _ = std::thread::Builder::new().name("rf-dirsize-save".into()).spawn(move || {
+                let n = self.load_from(&path);
+                log::debug!("foldersize: {n} remembered sizes from {}", path.display());
+                loop {
+                    {
+                        let Ok(mut d) = self.dirty.lock() else { return };
+                        while !*d {
+                            let Ok(guard) = self.dirty_cv.wait(d) else { return };
+                            d = guard;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(3));
+                    if let Ok(mut d) = self.dirty.lock() {
+                        *d = false;
+                    }
+                    if let Err(e) = self.save_to(&path, PERSIST_LIMIT) {
+                        log::debug!("foldersize: could not write {}: {e}", path.display());
+                    }
+                }
             });
         }
     }
@@ -2352,6 +2442,21 @@ pub mod foldersize {
             assert!(d.load_from(&file) >= 1);
             assert_eq!(d.get(&root), None);
             assert_eq!(d.provisional(&root), Some(s));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn a_batch_populates_and_reuses_shared_cache() {
+            let root = tree("batch_cache");
+            shared_cache().invalidate(&root);
+            let b1 = SizeBatch::start(vec![root.clone()]);
+            wait(&b1);
+            assert_eq!(shared_cache().get(&root).map(|s| s.bytes), Some(76_000));
+            // Second batch resolves immediately from shared_cache without re-walking.
+            let b2 = SizeBatch::start(vec![root.clone()]);
+            assert!(b2.finished());
+            assert!(matches!(b2.state(0), SizeState::Done(s) if s.bytes == 76_000));
+            shared_cache().invalidate(&root);
             std::fs::remove_dir_all(&root).unwrap();
         }
     }
@@ -4017,7 +4122,10 @@ pub mod listing {
             let Ok(de) = item else { continue };
             let name = de.file_name().to_string_lossy().into_owned();
             let link = de.file_type().map_or(false, |ft| ft.is_symlink());
-            let Ok(meta) = de.metadata().or_else(|_| std::fs::symlink_metadata(de.path())) else { continue };
+            // On Unix `DirEntry::metadata()` calls `lstat` and never follows symlinks, so a symlink to a folder
+            // had `is_dir() == false` and opened via `xdg-open` instead of navigating inside rustyfiles. Follow
+            // symlinks via `fs::metadata` (matching `stat_entry`) and fall back to `de.metadata()` for broken links.
+            let Ok(meta) = (if link { std::fs::metadata(de.path()).or_else(|_| de.metadata()) } else { de.metadata() }) else { continue };
             batch.push(entry_from(&name, &meta, link));
             total += 1;
             if batch.len() >= cap {
@@ -4189,6 +4297,8 @@ pub mod look {
             }
         }
         impl std::error::Error for PdfError {}
+
+        pub fn end_process_after_use(_code: i32) {}
 
         pub struct Pdf;
         impl Pdf {
@@ -4583,6 +4693,21 @@ pub mod recycle {
 
     pub fn empty(_confirm: bool) -> anyhow::Result<()> {
         empty_in(trash().as_ref())
+    }
+
+    /// Empties the trash and says what was left, as the Windows side does (issue 5160's checked emptying): the count before and
+    /// after comes from the same listing the Recycle Bin view shows.
+    pub fn empty_verified(_confirm: bool) -> rf_core::recycle_bin::EmptyReport {
+        struct LinuxTrash;
+        impl rf_core::recycle_bin::EmptyBackend for LinuxTrash {
+            fn count(&self) -> anyhow::Result<u64> {
+                Ok(info_in(trash().as_ref())?.0)
+            }
+            fn empty(&self) -> anyhow::Result<()> {
+                empty_in(trash().as_ref())
+            }
+        }
+        rf_core::recycle_bin::empty_through(&LinuxTrash)
     }
 
     fn info_in(trash: Option<&Trash>) -> anyhow::Result<(u64, u64)> {
@@ -5088,6 +5213,8 @@ pub mod shell {
 
     pub fn ensure_com() {}
     pub fn mark_ui_thread() {}
+    pub fn own_foreground_window() -> isize { 0 }
+    pub fn set_open_owner(_hwnd: isize) {}
     pub fn suppress_critical_error_dialogs() {}
     pub fn notify_updated(_dir: &Path) {}
     pub fn note_recent(_path: &Path) {}
@@ -5397,9 +5524,43 @@ pub mod single_instance {
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "second");
             crate::handover::unbind(&app);
         }
+
+        #[test]
+        fn waiting_for_a_process_lasts_until_it_ends() {
+            let mut child = std::process::Command::new("sleep").arg("0.3").spawn().unwrap();
+            let began = std::time::Instant::now();
+            assert!(wait_for_process(child.id()));
+            assert!(began.elapsed() >= Duration::from_millis(250), "returned after {:?}", began.elapsed());
+            let _ = child.wait();
+            // (reaped now: nothing is left to wait for)
+            assert!(!wait_for_process(child.id()));
+        }
     }
 
-    pub fn wait_for_process(_pid: u32) -> bool { false }
+    /// Blocks until the process `pid` has ended. `false` at once when it cannot be watched (already gone, or not ours to wait for).
+    /// DirectLook waits here for the rustyfiles that started it (`look::app::watch_parent`). As a stub that returned `false` at
+    /// once, DirectLook took every start as "rustyfiles has ended": the one started in the background left right away, so the
+    /// first Space never found it ready, and it stayed behind as a zombie of rustyfiles.
+    pub fn wait_for_process(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+        // A pidfd (Linux 5.3) becomes readable when the process ends, with no polling and no risk of a reused pid.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd >= 0 {
+            let fd = fd as libc::c_int;
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            while unsafe { libc::poll(&mut p, 1, -1) } < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
+            unsafe { libc::close(fd) };
+            return true;
+        }
+        // (an older kernel: look twice a second)
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        true
+    }
 }
 
 pub mod sta {
@@ -5433,8 +5594,47 @@ pub mod thumbs {
     pub fn has_provider(ext: &str) -> bool { crate::thumbnails::has_provider(ext) }
     pub fn stand_in(_is_dir: bool, _ext: &str) -> PathBuf { PathBuf::new() }
     pub fn keep_gdiplus_alive() {}
-    // (Windows keeps a program's old icon after it is replaced; nothing of the kind is kept here)
-    pub fn refresh_pictures_of(_dir: &Path) {}
+    static REFRESHED: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, u32>>> = std::sync::Mutex::new(None);
+    static REFRESH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    thread_local! {
+        static REFRESH_GEN_CACHE: std::cell::RefCell<(u64, PathBuf, u32)> = const { std::cell::RefCell::new((0, PathBuf::new(), 0)) };
+    }
+
+    /// F5 in `dir`: bumps the per-folder refresh generation so cached thumbnails and previews reload from disk (issue #4192).
+    pub fn refresh_pictures_of(dir: &Path) {
+        let mut map = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get_or_insert_with(std::collections::HashMap::new).entry(dir.to_path_buf()).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        REFRESH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Manual-refresh (F5) generation for `dir` (`0` until [`refresh_pictures_of`] is called on `dir`).
+    pub fn refresh_generation(dir: &Path) -> u32 {
+        let epoch = REFRESH_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if epoch == 0 {
+            return 0;
+        }
+        if let Ok(Some(cached)) = REFRESH_GEN_CACHE.try_with(|cell| {
+            let c = cell.borrow();
+            (c.0 == epoch && c.1.as_path() == dir).then_some(c.2)
+        }) {
+            return cached;
+        }
+        let (generation, snap_epoch) = {
+            let map = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = REFRESH_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+            let generation = map.as_ref().and_then(|m| m.get(dir).copied()).unwrap_or(0);
+            (generation, snap)
+        };
+        let _ = REFRESH_GEN_CACHE.try_with(|cell| {
+            let mut c = cell.borrow_mut();
+            c.0 = snap_epoch;
+            c.1.clear();
+            c.1.push(dir);
+            c.2 = generation;
+        });
+        generation
+    }
     pub fn has_own_picture(_name: &str) -> bool { false }
     pub fn folder_has_own_icon(_attrs: u32) -> bool { false }
     pub fn has_unique_icon(_ext: &str) -> bool { false }

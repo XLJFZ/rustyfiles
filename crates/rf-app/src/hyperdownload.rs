@@ -57,7 +57,7 @@ pub fn register_host_with(settings: &crate::settings::Settings) {
     let host = host_file(settings, &data, me.as_deref());
     let _ = std::fs::write(dir.join("host.json"), serde_json::to_vec_pretty(&host).unwrap_or_default());
     let origins: Vec<String> = EXTENSION_IDS.iter().map(|id| format!("chrome-extension://{id}/")).collect();
-    let manifest = json!({ "name": HOST_NAME, "description": "HyperDownload, the download manager of rustyfiles", "path": exe, "type": "stdio", "allowed_origins": origins });
+    let manifest = json!({ "name": HOST_NAME, "description": "hyperdownload, the download manager of rustyfiles", "path": exe, "type": "stdio", "allowed_origins": origins });
     let manifest_path = dir.join("native-host.json");
     // a copy with settings of its own (a test copy) never points the user's browsers at its add-on
     let test_copy = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some_and(|d| !d.is_empty());
@@ -197,8 +197,74 @@ fn app_path(_exe: &str) -> Option<PathBuf> {
     None
 }
 
+/// hyperdownload's own window program, beside its engine, when the installed version has one (0.3 and later).
+pub fn window_exe() -> Option<PathBuf> {
+    crate::addons::program(ID).map(|e| e.with_file_name("hyperdownload-window.exe")).filter(|p| p.is_file())
+}
+
+/// Starts hyperdownload's window with `args` (none: its list; `--settings`; `--watch <gid> <file from 1>`), with rustyfiles'
+/// theme, language and look. False when the installed hyperdownload has no window (an older version): the caller does what it
+/// did before (the owner's choice, 2026-12-24: hyperdownload's own window, inalterm-like, with rustyfiles' page kept behind a switch).
+pub fn open_window(args: Vec<String>, cx: &mut gpui::App) -> bool {
+    let Some(exe) = window_exe() else { return false };
+    crate::addons_page::start_program_with(exe, args, cx);
+    true
+}
+
+/// Watch a torrent's file: hyperdownload's own player when it has one (buffering, tracks, subtitles, resume), else DirectLook on
+/// the engine's stream.
+pub fn watch(gid: &str, file: usize, stream: PathBuf, cx: &mut gpui::App) {
+    if open_window(vec!["--watch".into(), gid.to_string(), file.to_string()], cx) {
+        return;
+    }
+    crate::look::ipc::send(crate::look::ipc::Msg::Show(stream, crate::look::ShowOpts::default()), true);
+}
+
+/// A torrent's start or end as a Windows notification (when `hd_torrent_notices` is on): Watch for a video while it downloads, Show
+/// in folder once it is done; a click on the notification itself does the same. The start and the end share one tag, so the end
+/// replaces the start. Called on the download's own thread; the notification is posted on a thread of its own (toast_post::show).
+/// (the owner, 2026-12-24: "torrent indirmesi başlayınca bir de bildirim versin, bitince vs.")
+#[cfg(windows)]
+fn torrent_notice(gid: &str, title: &str, name: &str, watch: Option<(PathBuf, String, usize)>, done: Option<PathBuf>) {
+    let tag = format!("hd-{gid}");
+    let mut buttons = Vec::new();
+    if watch.is_some() {
+        buttons.push(rf_win::toast_post::Button { label: crate::t!("İzle").to_string(), argument: "watch".into() });
+    }
+    if done.is_some() {
+        buttons.push(rf_win::toast_post::Button { label: crate::t!("Klasörde göster").to_string(), argument: "show".into() });
+    }
+    let launch = if watch.is_some() { "watch" } else if done.is_some() { "show" } else { "" };
+    let toast = rf_win::toast_post::Toast { tag: &tag, title, lines: &[name], launch, buttons: &buttons, stays: false };
+    let r = rf_win::toast_post::show(crate::installer::APP_ID, &toast, move |arg| match arg.as_str() {
+        "watch" => {
+            if let Some((p, live, file)) = &watch {
+                // hyperdownload's own player when it has one, else DirectLook (this runs on Windows' thread: no app context here)
+                match window_exe() {
+                    Some(exe) => {
+                        let _ = std::process::Command::new(exe).arg("--watch").arg(live).arg(file.to_string()).spawn();
+                    }
+                    None => crate::look::ipc::send(crate::look::ipc::Msg::Show(p.clone(), crate::look::ShowOpts::default()), true),
+                }
+            }
+        }
+        "show" => {
+            if let Some(p) = &done {
+                crate::dock::actions::run_rustyfiles(crate::dock::actions::show_in_folder_args(p));
+            }
+        }
+        _ => {}
+    });
+    if let Err(e) = r {
+        log::debug!("hyperdownload: the torrent notification was not shown: {e}");
+    }
+}
+
+#[cfg(not(windows))]
+fn torrent_notice(_gid: &str, _title: &str, _name: &str, _watch: Option<(PathBuf, String, usize)>, _done: Option<PathBuf>) {}
+
 /// Shows a download HyperDownload already has (handed over by the browser) as a card, into the Downloads folder.
-pub fn follow(gid: String, cx: &mut gpui_kit::App) {
+pub fn follow(gid: String, cx: &mut gpui::App) {
     let dir = download_folder(cx.global::<crate::settings::Settings>()).unwrap_or_default();
     download_source(Source::Follow(gid), dir, cx)
 }
@@ -269,7 +335,7 @@ pub fn running() -> Option<Rpc> {
 }
 
 /// "Bağlantıdan indir…": asks for a link (one on the clipboard is filled in) and downloads it into `dir` with HyperDownload.
-pub fn ask_link(dir: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+pub fn ask_link(dir: PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
     use crate::prompt::{Button, Kind};
     let initial = cx.read_from_clipboard().and_then(|c| c.text()).map(|t| t.trim().to_string()).filter(|t| is_link(t)).unwrap_or_default();
     crate::prompt::show(
@@ -324,7 +390,7 @@ pub fn connect() -> Result<Rpc, Unavailable> {
             return Ok(r);
         }
     }
-    Err(Unavailable::NoAnswer("HyperDownload did not start".into()))
+    Err(Unavailable::NoAnswer("hyperdownload did not start".into()))
 }
 
 /// Downloads in progress by their unfinished file (`<file>.hdpart`): the share done, for that file's icon in its folder.
@@ -415,7 +481,7 @@ type Ask = (String, Vec<(String, u64)>, Vec<usize>, std::sync::mpsc::Sender<Opti
 
 /// Shows the torrent's files as a folder tree with check boxes over a main window (the one in front when it is one); "İndir" sends
 /// the ticked ones (`torrent_choice`). Without a main window the suggested files are taken.
-fn ask_files(name: String, files: Vec<(String, u64)>, suggested: Vec<usize>, reply: std::sync::mpsc::Sender<Option<Vec<usize>>>, cx: &mut gpui_kit::App) {
+fn ask_files(name: String, files: Vec<(String, u64)>, suggested: Vec<usize>, reply: std::sync::mpsc::Sender<Option<Vec<usize>>>, cx: &mut gpui::App) {
     let mains = crate::workspace::main_windows(cx);
     // (only a main window paints the choice: one in front that is Settings or DirectLook would leave the download waiting)
     let win = cx.active_window().filter(|w| mains.iter().any(|m| m.window_id() == w.window_id())).or_else(|| mains.first().copied());
@@ -464,7 +530,7 @@ pub fn base64(data: &[u8]) -> String {
 }
 
 /// A link pasted into a folder (Ctrl+V with a link and no files on the clipboard): asks whether to download it there.
-pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui::App) {
     use crate::prompt::{Button, Kind};
     let Some(win) = cx.active_window() else { return };
     let _ = win.update(cx, move |_, window, cx| {
@@ -486,16 +552,16 @@ pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
 }
 
 /// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
-pub fn download(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn download(url: String, dir: PathBuf, cx: &mut gpui::App) {
     download_source(Source::Link(url), dir, cx)
 }
 
 /// A `.torrent` file's download, into `dir`.
-pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui::App) {
     download_source(Source::TorrentFile(file), dir, cx)
 }
 
-pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
     let label = match &source {
         Source::Link(u) => label_of(u),
         Source::TorrentFile(p) => p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -512,18 +578,16 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
     let (ask_tx, mut ask_rx) = futures::channel::mpsc::unbounded::<Ask>();
     // a video of a torrent can be watched while it downloads: the card gets an "İzle" button (its id is known once it is made)
     let card = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (watch_tx, mut watch_rx) = futures::channel::mpsc::unbounded::<PathBuf>();
+    let (watch_tx, mut watch_rx) = futures::channel::mpsc::unbounded::<(PathBuf, String, usize)>();
     {
         let card = card.clone();
         cx.spawn(async move |cx| {
             use futures::StreamExt;
-            while let Some(path) = watch_rx.next().await {
+            while let Some((path, live, file)) = watch_rx.next().await {
                 let id = card.load(std::sync::atomic::Ordering::Relaxed);
                 let _ = cx.update(|cx| {
                     let p = path.clone();
-                    let run: std::rc::Rc<dyn Fn(&mut gpui_kit::App)> = std::rc::Rc::new(move |_cx| {
-                        crate::look::ipc::send(crate::look::ipc::Msg::Show(p.clone(), crate::look::ShowOpts::default()), true);
-                    });
+                    let run: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(move |cx| watch(&live, file, p.clone(), cx));
                     crate::status_center::set_live_action(cx, id, (crate::t!("İzle").to_string(), run));
                 });
             }
@@ -538,6 +602,8 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
     })
     .detach();
     let card_of_thread = card.clone();
+    // (read here, on the interface thread: the download's own thread has no settings of its own)
+    let notices = cx.global::<crate::settings::Settings>().hd_torrent_notices;
     let id = crate::status_center::start_with_id(
         cx,
         title,
@@ -545,7 +611,7 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
             let card = card_of_thread;
             let rpc = match connect() {
                 Ok(r) => r,
-                Err(Unavailable::NotInstalled) => anyhow::bail!("{}", crate::t!("HyperDownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz")),
+                Err(Unavailable::NotInstalled) => anyhow::bail!("{}", crate::t!("hyperdownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz")),
                 Err(Unavailable::NoAnswer(e)) => anyhow::bail!("{e}"),
             };
             let options = json!({ "dir": dir.display().to_string() });
@@ -562,6 +628,8 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
             let mut paused = false;
             let mut asked = false;
             let mut offered = false;
+            let mut told_start = false;
+            let mut watch_path: Option<(PathBuf, String, usize)> = None;
             let mut mark = PartMark(None);
             loop {
                 std::thread::sleep(Duration::from_millis(300));
@@ -654,9 +722,16 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
                         && let Some(url) = url.as_str()
                     {
                         let name = Path::new(&file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        let _ = watch_tx.unbounded_send(crate::look::stream::path(url, &name));
+                        let _ = watch_tx.unbounded_send((crate::look::stream::path(url, &name), live.to_string(), m));
                         offered = true;
+                        watch_path = Some((crate::look::stream::path(url, &name), live.to_string(), m));
                     }
+                }
+                // a torrent says it started, once, as a Windows notification (with Watch when its main file plays)
+                if notices && !told_start && s.status == "active" && v.get("hdKind").and_then(Value::as_str) == Some("torrent") && !crate::downloads_view::is_searching(&v) {
+                    told_start = true;
+                    let tname = v.get("hdTitle").and_then(Value::as_str).filter(|n| !n.is_empty()).or_else(|| v.pointer("/bittorrent/info/name").and_then(Value::as_str)).unwrap_or_default().to_string();
+                    torrent_notice(&gid, crate::t!("Torrent indiriliyor"), &tname, watch_path.clone(), None);
                 }
                 match s.status.as_str() {
                     "complete" => {
@@ -668,6 +743,9 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
                             (true, Some(n), Some(d)) => Some(d.join(n)),
                             _ => s.path.clone(),
                         };
+                        if notices && torrent && let Some(place) = &place {
+                            torrent_notice(&gid, crate::t!("Torrent indirildi"), tname.as_deref().unwrap_or_default(), None, Some(place.clone()));
+                        }
                         if let Some(place) = place {
                             let name = if torrent { tname.unwrap_or_default() } else { place.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
                             crate::hd_history::record(crate::hd_history::Entry {
@@ -812,7 +890,7 @@ mod e2e {
         // the add-on, installed as the Add-ons page does it
         use sha2::Digest;
         let sha: String = sha2::Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "HyperDownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
+        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "hyperdownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
         info.files.insert(crate::addons::arch().into(), crate::addons::FileRef { url: zip.display().to_string(), sha256: sha, size: 0 });
         crate::addons::install(&info, &|_, _| {}, &|| false).unwrap();
         // a server: 3 MB with ranges

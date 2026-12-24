@@ -450,7 +450,8 @@ pub struct DockPicture {
     pub glass: [f32; 4],
     /// Every slot: x, width (the icons stand on one baseline, the viewer places them from the bottom).
     pub items: Vec<(f32, f32)>,
-    /// The boxes (x, y, w, h) of the icons that stand out over the glass's top edge; they are the island's too, for the pointer.
+    /// The boxes (x, y, w, h) of the icons that stand out over the glass's top edge, and of the space between two such neighbours; they
+    /// are the island's too, for the pointer.
     pub out_of_glass: Vec<[f32; 4]>,
 }
 
@@ -460,13 +461,15 @@ pub fn picture(frame: &Frame, slots: &[Slot], margins: [f32; 4], baseline: f32) 
     let glass = [ml + frame.left, mt, frame.width, MIDDLE_HEIGHT];
     let items: Vec<(f32, f32)> = frame.spans.iter().map(|&(x, w)| (ml + x, w)).collect();
     let bottom = mt + MIDDLE_HEIGHT - baseline;
-    let out_of_glass = slots
-        .iter()
-        .zip(&items)
-        .filter(|(s, _)| **s == Slot::Icon)
-        .map(|(_, &(x, w))| [x, bottom - w, w, w])
-        .filter(|b| b[1] < mt)
-        .collect();
+    let icons = slots.iter().zip(&items).filter(|(s, _)| **s == Slot::Icon).map(|(_, &(x, w))| [x, bottom - w, w, w]);
+    // The space between two neighbours, up to the lower one's top. Without it a pointer going from one icon to the next above the glass
+    // left the window in the gap: the icons shrank, and grew again on the next icon. Nothing is added outside the outermost icons.
+    let between = icons.clone().zip(icons.clone().skip(1)).map(|(a, b)| {
+        let x = a[0] + a[2];
+        let h = a[3].min(b[3]);
+        [x, bottom - h, b[0] - x, h]
+    });
+    let out_of_glass = icons.chain(between).filter(|b| b[1] < mt).collect();
     DockPicture { glass, items, out_of_glass }
 }
 
@@ -1005,6 +1008,38 @@ mod tests {
         assert!((big - 44.0 * 1.55).abs() < 0.01);
         // the device rectangle at 150 %
         assert_eq!(to_device([10.0, 20.0, 30.0, 40.0], 1.5), [15.0, 30.0, 45.0, 60.0]);
+    }
+
+    /// A pointer that goes from icon to icon above the glass stays on the dock all the way: in a gap it would leave the window, and the
+    /// icons would shrink and grow again at every step. Beyond the outermost icons that stand out nothing is taken.
+    #[test]
+    fn the_pointer_stays_on_the_dock_between_two_grown_icons() {
+        // (icons only, and with a separator among the icons the pointer passes)
+        for s in [slots(7, None), slots(7, Some(3))] {
+            let w = middle_width_at_rest(7, s.len() - 7);
+            let rest = rest_layout(&s, w);
+            let margins = [68.0, 28.0, 68.0, 28.0];
+            let (first, last) = (rest[2].0 + rest[2].1 / 2.0, rest[5].0 + rest[5].1 / 2.0);
+            // 5 px over the glass: under the tops of both icons when the pointer is half way between them
+            let y = margins[1] - 5.0;
+            for step in 0..=(last - first) as i32 {
+                let x = first + step as f32;
+                let f = magnify::frame(&s, &rest, w, x, 1.0, magnify::Strength::Full, w + 80.0);
+                let pic = picture(&f, &s, margins, 14.0);
+                let at = margins[0] + x;
+                assert!(
+                    pic.out_of_glass.iter().any(|b| b[0] <= at && at <= b[0] + b[2] && b[1] <= y && y <= b[1] + b[3]),
+                    "the pointer left the dock at {at}: {:?}",
+                    pic.out_of_glass
+                );
+                // the icons over the glass's top edge are the ones bigger than 72 - 14
+                let out: Vec<(f32, f32)> = pic.items.iter().copied().filter(|&(_, w)| w > 58.0).collect();
+                let left = pic.out_of_glass.iter().map(|b| b[0]).fold(f32::INFINITY, f32::min);
+                let right = pic.out_of_glass.iter().map(|b| b[0] + b[2]).fold(0.0, f32::max);
+                assert!((left - out[0].0).abs() < 0.01, "nothing left of the first icon that stands out");
+                assert!((right - out[out.len() - 1].0 - out[out.len() - 1].1).abs() < 0.01, "nothing right of the last one");
+            }
+        }
     }
 
     #[test]

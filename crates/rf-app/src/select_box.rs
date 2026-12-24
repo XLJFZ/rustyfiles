@@ -10,11 +10,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::look::Popup;
+use rf_ui::tokens::{radius, space, typography};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::glass_watch::{self, PopupGlass};
 #[cfg(target_os = "linux")]
@@ -75,6 +76,8 @@ struct OpenPopup {
     key: SharedString,
     field: Bounds<Pixels>,
     owner_origin: Point<Pixels>,
+    in_window: Option<(Entity<SelectView>, Bounds<Pixels>)>,
+    restore: Option<FocusHandle>,
 }
 
 /// The open popup (one at a time), and which field closed one last: a click on the field that
@@ -145,7 +148,7 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
     let key_seen = key.clone();
     field
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label.into()))
-        .child(Icon::new(chevron).size(px(14.)).text_color(p.text_secondary))
+        .child(Icon::new(chevron).size(icon::SM).text_color(p.text_secondary))
         .child(
             canvas(
                 move |b, window, cx| {
@@ -251,23 +254,36 @@ fn nearest_enabled(shown: &[usize], choices: &[Choice], target: usize, forward: 
     }
 }
 
+/// Reserve the badge and its padding too, so it doesn't push the recommendation into the ellipsis.
+fn label_width(label: &str, badge: Option<&str>) -> f32 {
+    let extra = badge.map_or(0., |s| {
+        let padding = (space::SM.0 + 2. * space::BADGE_X.0) * 16.;
+        let caption = typography::CAPTION.size.0 / typography::BODY.size.0;
+        padding + 7.4 * caption * s.chars().count() as f32
+    });
+    7.4 * label.chars().count() as f32 + extra
+}
+
 fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: &mut Window, cx: &mut App) {
     if choices.is_empty() {
         return;
     }
     close_open(cx);
     let search = choices.len() > SEARCH_FROM;
-    let material = cx.global::<crate::settings::Settings>().menu_material;
-    let auto_liquid = crate::glass::liquid(crate::look::window::hwnd_of(window));
-    let (liquid, background) = material.resolve(auto_liquid, false, crate::settings::materials_available(), crate::settings::glass_available());
+    let palette = Palette::for_window(window);
+    let surface = theme::popup(cx, palette.liquid, false);
+    let liquid = surface.glass();
     let m = liquid::metrics(liquid);
     // wide enough for the longest label (estimated: the popup is sized before it is drawn); the leading tick column adds its width
-    let longest = choices.iter().map(|c| c.label.chars().count()).max().unwrap_or(0) as f32;
+    let longest = choices.iter().map(|c| {
+        let badge = (c.featured.is_some() && !c.disabled).then(|| t!("Yerleşik"));
+        label_width(&c.label, badge)
+    }).fold(0., f32::max);
     let column = liquid::has_tick_column(liquid, choices.iter().any(|c| c.selected));
     let fw = f32::from(field.size.width);
     // (the text, and so the letters' width, follows Settings › Appearance › "Text size")
     let scale = crate::settings::text_scale();
-    let w = ((longest * 7.4 + 64.) * scale + if column { liquid::TICK_COL } else { 0. }).clamp(fw.max(180.), fw.max(440. * scale));
+    let w = ((longest + 64.) * scale + if column { liquid::TICK_COL } else { 0. }).clamp(fw.max(180.), fw.max(440. * scale));
     let list_h = (choices.len() as f32 * m.row_h).min(LIST_MAX);
     let h = list_h + 2. * m.pad_y + if search { search_h() } else { 0. };
 
@@ -281,12 +297,28 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
     let x = fx.clamp(ax + EDGE, (right - EDGE - w).max(ax + EDGE));
     let y = if fbottom + 4. + h <= bottom - EDGE { fbottom + 4. } else { (ftop - 4. - h).max(ay + EDGE) };
 
-    let dark = match crate::settings::theme_override() {
-        crate::settings::ThemePref::Light => false,
-        crate::settings::ThemePref::Dark | crate::settings::ThemePref::Black => true,
-        crate::settings::ThemePref::System => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
-    };
+    let dark = palette.dark;
     let main = window.window_handle();
+    if crate::fluent_menu::in_window_menus() {
+        let (ww, wh) = (f32::from(win.size.width), f32::from(win.size.height));
+        let (fx, ftop) = (f32::from(field.origin.x), f32::from(field.origin.y));
+        let fbottom = ftop + f32::from(field.size.height);
+        let x = fx.clamp(EDGE, (ww - EDGE - w).max(EDGE));
+        let y = if fbottom + 4. + h <= wh - EDGE { fbottom + 4. } else { (ftop - 4. - h).max(EDGE) };
+        let restore = window.focused(cx);
+        let view = cx.new(|cx| SelectView::new(key.clone(), choices, search, main, Popup::Card, dark, true, window, cx));
+        cx.default_global::<Host>().open = Some(OpenPopup {
+            window: main,
+            owner: main,
+            key,
+            field,
+            owner_origin: win.origin,
+            in_window: Some((view, Bounds::new(point(px(x), px(y)), size(px(w), px(h))))),
+            restore,
+        });
+        window.refresh();
+        return;
+    }
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h))))),
         display_id: crate::theme::popup_display(window, cx),
@@ -298,15 +330,14 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
         is_resizable: false,
         is_minimizable: false,
         // over glass the window is see-through and the glass engine draws behind it (the view paints its own fill until it does)
-        window_background: theme::window_material(background),
+        window_background: surface.background(false),
         ..Default::default()
     };
-    let opaque = matches!(background, WindowBackgroundAppearance::Opaque);
     let key_open = key.clone();
     let opened = cx.open_window_sync(opts, move |w, cx| {
         let hwnd = theme::style_popup(w, cx, dark, liquid);
         crate::glass::keep_out_of_capture(hwnd);
-        cx.new(|cx| SelectView::new(key_open, choices, search, main, liquid.then_some(dark), opaque, w, cx))
+        cx.new(|cx| SelectView::new(key_open, choices, search, main, surface, dark, false, w, cx))
     });
     match opened {
         Ok(h) => {
@@ -318,6 +349,8 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
                 key,
                 field,
                 owner_origin: win.origin,
+                in_window: None,
+                restore: None,
             });
         }
         Err(e) => log::warn!("select popup: {e:#}"),
@@ -331,9 +364,57 @@ pub(crate) fn close_open_for(owner: AnyWindowHandle, cx: &mut App) {
     }
 }
 
+pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
+    let p = cx.try_global::<Host>()?.open.as_ref()?;
+    if p.owner != window.window_handle() {
+        return None;
+    }
+    let (view, b) = p.in_window.clone()?;
+    let close = view.clone();
+    Some(
+        div()
+            .id("select-veil")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                close.update(cx, |v, cx| v.dismiss(cx));
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(f32::from(b.origin.x)))
+                    .top(px(f32::from(b.origin.y)))
+                    .w(px(f32::from(b.size.width)))
+                    .h(px(f32::from(b.size.height)))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(view),
+            )
+            .into_any_element(),
+    )
+}
+
 /// Closes the open popup (if any), after the current update.
 fn close_open(cx: &mut App) {
     let Some(p) = cx.default_global::<Host>().open.take() else { return };
+    if p.in_window.is_some() {
+        let (owner, restore) = (p.owner, p.restore);
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |_, window, cx| {
+                if let Some(f) = restore {
+                    window.focus(&f, cx);
+                }
+                window.refresh();
+            });
+        });
+        return;
+    }
     let w = p.window;
     gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
     cx.defer(move |cx| {
@@ -355,40 +436,43 @@ struct SelectView {
     main: AnyWindowHandle,
     done: bool,
     /// The liquid look: the list sits on real glass (`glass`), its rows are 34 high and one capsule (`glide`) is the highlight.
-    liquid: bool,
+    surface: Popup,
     glass: Option<PopupGlass>,
-    opaque: bool,
     glide: Glide,
     _watch: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl SelectView {
-    /// `liquid`: `Some(dark)` for the liquid look over glass (and which tint), `None` otherwise.
     #[allow(clippy::too_many_arguments)]
-    fn new(key: SharedString, choices: Vec<Choice>, search: bool, main: AnyWindowHandle, liquid: Option<bool>, opaque: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(key: SharedString, choices: Vec<Choice>, search: bool, main: AnyWindowHandle, surface: Popup, dark: bool, in_window: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let labels: Vec<SharedString> = choices.iter().map(|c| c.label.clone()).collect();
         let shown: Vec<usize> = (0..choices.len()).collect();
         let hl = initial_hl(&shown, &choices);
         let focus = cx.focus_handle();
         // Settings › Appearance › "Text size": a window of its own does not get the main window's base size, which its texts are given in
-        window.set_rem_size(px(crate::settings::text_rem()));
+        if !in_window {
+            window.set_rem_size(px(crate::settings::text_rem()));
+        }
+        let mut subs = Vec::new();
         // (not while a screenshot is being taken: see `fluent_menu::observe_lost`)
-        let mut subs = vec![crate::fluent_menu::observe_lost(window, cx, |this: &mut Self, window, cx| {
-            let wid = window.window_handle().window_id();
-            if crate::fluent_menu::is_open_for(wid, cx) {
-                let weak = cx.entity().downgrade();
-                crate::fluent_menu::on_dismiss_for(
-                    wid,
-                    move |cx| {
-                        let _ = weak.update(cx, |this, cx| this.dismiss(cx));
-                    },
-                    cx,
-                );
-                return;
-            }
-            this.dismiss(cx);
-        })];
+        if !in_window {
+            subs.push(crate::fluent_menu::observe_lost(window, cx, |this: &mut Self, window, cx| {
+                let wid = window.window_handle().window_id();
+                if crate::fluent_menu::is_open_for(wid, cx) {
+                    let weak = cx.entity().downgrade();
+                    crate::fluent_menu::on_dismiss_for(
+                        wid,
+                        move |cx| {
+                            let _ = weak.update(cx, |this, cx| this.dismiss(cx));
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                this.dismiss(cx);
+            }));
+        }
         let search = search.then(|| {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ara")));
             subs.push(cx.subscribe_in(&input, window, |this: &mut Self, input, ev: &InputEvent, _, cx| {
@@ -398,7 +482,7 @@ impl SelectView {
                     this.hl = first_enabled_index(&this.shown, &this.choices);
                     this.scroll.scroll_to_item(this.item_ix(this.hl));
                     // the list changed under the capsule: it appears at the first enabled row, it does not glide there
-                    let m = liquid::metrics(this.liquid);
+                    let m = liquid::metrics(this.surface.glass());
                     this.glide.jump(liquid::highlight_top(this.hl as f32 * m.row_h, &m));
                     cx.notify();
                 }
@@ -410,14 +494,14 @@ impl SelectView {
             None => window.focus(&focus, cx),
         }
         let scroll = ScrollHandle::new();
-        let is_liquid = liquid.is_some();
+        let is_liquid = surface.glass();
         let has_capsule = is_liquid && shown.get(hl).is_some_and(|&ix| !choices[ix].disabled);
         // (the highlight capsule is the list's first child in the liquid look: the rows come one place later)
         scroll.scroll_to_item(hl + usize::from(has_capsule));
         let m = liquid::metrics(is_liquid);
         let glide = Glide::at(liquid::highlight_top(hl as f32 * m.row_h, &m));
         // the glass of the popup: attached to its window, which is marked as a liquid one so its controls look the part
-        let glass = liquid.map(|dark| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
+        let glass = (is_liquid && !in_window).then(|| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
         let watch = glass.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
         Self {
             key,
@@ -430,9 +514,8 @@ impl SelectView {
             scroll,
             main,
             done: false,
-            liquid: is_liquid,
+            surface,
             glass,
-            opaque,
             glide,
             _watch: watch,
             _subs: subs,
@@ -440,7 +523,7 @@ impl SelectView {
     }
 
     fn has_capsule(&self) -> bool {
-        self.liquid && self.shown.get(self.hl).is_some_and(|&ix| !self.choices[ix].disabled)
+        self.surface.glass() && self.shown.get(self.hl).is_some_and(|&ix| !self.choices[ix].disabled)
     }
 
     /// The scroll handle's index of the list's child for the row at `pos` (the highlight capsule is the first child in the liquid look).
@@ -481,7 +564,7 @@ impl SelectView {
         }
         self.hl = to.min(self.shown.len() - 1);
         let ix = self.item_ix(self.hl);
-        if self.liquid {
+        if self.surface.glass() {
             // A row that is not wholly in view scrolls the list under the capsule at once; a capsule that glided from the old row
             // would start a row away from where its row now is. So it goes there without gliding (a row in view gets the glide).
             let (view, row) = (self.scroll.bounds(), self.scroll.bounds_for_item(ix));
@@ -540,7 +623,7 @@ impl SelectView {
 impl Render for SelectView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        let liquid = self.liquid;
+        let liquid = self.surface.glass();
         let m = liquid::metrics(liquid);
         let mut list = v_flex().id("select-list").relative().flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll);
         if self.shown.is_empty() {
@@ -556,7 +639,7 @@ impl Render for SelectView {
             if self.glide.running(now, animate) {
                 window.request_animation_frame();
             }
-            list = list.child(liquid::highlight_capsule(y, &m, p.dark));
+            list = list.child(liquid::highlight_capsule(y, &m, p.dark, None));
         }
         for (pos, &ix) in self.shown.iter().enumerate() {
             let c = &self.choices[ix];
@@ -578,7 +661,6 @@ impl Render for SelectView {
                     .on_click(cx.listener(move |this, _, _, cx| this.pick(pos, cx)))
                 });
             let label = div()
-                .flex_1()
                 .min_w_0()
                 .overflow_hidden()
                 .text_ellipsis()
@@ -590,21 +672,19 @@ impl Render for SelectView {
                 Some(face) if !disabled => h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().font_family(face.clone()).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(c.label.clone()))
+                    .gap(space::SM)
+                    .child(typography::LABEL.apply(label).font_family(face.clone()).text_color(p.accent))
                     .child(
-                        div()
+                        typography::CAPTION.apply(div())
                             .flex_shrink_0()
-                            .px_1p5()
-                            .rounded_full()
+                            .px(space::BADGE_X)
+                            .rounded(radius::PILL)
                             .bg(p.accent.opacity(0.14))
-                            .text_xs()
                             .text_color(p.accent)
                             .child(crate::t!("Yerleşik")),
                     )
                     .into_any_element(),
-                _ => label.into_any_element(),
+                _ => label.flex_1().into_any_element(),
             };
             list = list.child(if liquid {
                 // the tick at the leading edge, the others make room for it; no fill of its own: the capsule behind is the highlight
@@ -625,19 +705,13 @@ impl Render for SelectView {
                     )
             });
         }
-        // the panel: over glass a wash (or the plain fill until the glass runs); over the Acrylic the menus' dense fill (`popup_fill`)
-        let fill = if self.opaque {
-            Some(p.card_bg)
-        } else {
-            self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| theme::popup_fill(&p))
-        };
         v_flex()
             .size_full()
             .px(px(m.pad_x))
             .py(px(m.pad_y))
-            .when_some(fill, |d, f| d.bg(f))
+            .bg(p.popup_fill(self.surface, self.glass.as_ref()))
             // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
-            .font_family(gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+            .font_family(cx.global::<rf_ui::Theme>().font_family.clone())
             .text_color(p.text)
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
@@ -655,7 +729,14 @@ impl Render for SelectView {
 #[cfg(test)]
 mod tests {
     use super::{Choice, anchor_moved, filter, first_enabled_index, fold, initial_hl, nearest_enabled, next_enabled};
-    use gpui_kit::SharedString;
+    use gpui::SharedString;
+
+    #[test]
+    fn featured_label_has_room_for_its_badge() {
+        let name = "Inal Sans (önerilen)";
+        assert!(super::label_width(name, Some("Yerleşik")) > super::label_width(name, None) + super::label_width("Yerleşik", None));
+        assert_eq!(super::label_width("İ", None), super::label_width("I", None));
+    }
 
     #[test]
     fn search_ignores_case_and_turkish_letters() {
@@ -732,7 +813,7 @@ mod tests {
 
     #[test]
     fn anchor_moved_ignores_subpixel_jitter_and_catches_scroll_or_move() {
-        use gpui_kit::{Bounds, point, px, size};
+        use gpui::{Bounds, point, px, size};
         let field = Bounds::new(point(px(600.), px(220.)), size(px(180.), px(32.)));
         let origin = point(px(100.), px(80.));
         assert!(!anchor_moved(field, field, origin, origin));

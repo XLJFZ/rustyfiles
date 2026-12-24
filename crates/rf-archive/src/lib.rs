@@ -67,7 +67,7 @@ mod volume;
 mod winrar;
 mod zipwrite;
 
-pub use edit::{EditStats, add, create_dir, delete, is_editable, rename};
+pub use edit::{EditStats, add, add_clashes, add_with, create_dir, delete, is_editable, rename};
 pub use volume::volume_set;
 pub use winrar::{compress_rar, rar_exe};
 use volume::{open_source, source_len};
@@ -703,11 +703,13 @@ fn nt_mtime(e: &sevenz_rust2::ArchiveEntry) -> Option<SystemTime> {
         return None;
     }
     let ticks: u64 = e.last_modified_date.into();
-    (ticks > 0).then(|| SystemTime::from(e.last_modified_date))
+    // (from 2^63 on it is no date for Windows, and `SystemTime::from` panics)
+    (1..=i64::MAX as u64).contains(&ticks).then(|| SystemTime::from(e.last_modified_date))
 }
 
 fn tar_mtime(secs: u64) -> Option<SystemTime> {
-    (secs > 0).then(|| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+    // the tar reader gives a date before 1970 as the same 64 bits without their sign
+    (secs != 0).then(|| timeconv::from_unix_secs(secs as i64)).flatten()
 }
 
 fn sz_password(opts: &Options) -> sevenz_rust2::Password {
@@ -3419,6 +3421,45 @@ mod tests {
         let _ = fs::remove_dir_all(&out);
     }
 
+    /// A date outside the system's range closed the whole app (issue 5394): the entry is shown and extracted without one. A date
+    /// before 1970, which tar stores as a negative number, is a real one and is kept.
+    #[test]
+    fn dates_out_of_range_do_not_stop_an_archive() {
+        let d = tmp("tardates");
+        let tgz = d.join("a.tar.gz");
+        let enc = flate2::write::GzEncoder::new(File::create(&tgz).unwrap(), flate2::Compression::default());
+        let mut tb = tar::Builder::new(enc);
+        for (name, secs) in [("far.txt", i64::MAX), ("long_ago.txt", i64::MIN), ("1969.txt", -86_400), ("2020.txt", 1_600_000_000)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(3);
+            h.set_mode(0o644);
+            // GNU tar's binary form, two's complement: twelve bytes, the first with its high bit set
+            h.as_old_mut().mtime[..4].fill(if secs < 0 { 0xff } else { 0 });
+            h.as_old_mut().mtime[0] |= 0x80;
+            h.as_old_mut().mtime[4..].copy_from_slice(&secs.to_be_bytes());
+            tb.append_data(&mut h, name, &b"abc"[..]).unwrap();
+        }
+        tb.into_inner().unwrap().finish().unwrap();
+        let dates: Vec<i64> = list(&tgz).unwrap().iter().map(|e| e.modified_ms).collect();
+        assert_eq!(dates, [0, 0, -86_400_000, 1_600_000_000_000]);
+        let out = d.join("out");
+        extract(&tgz, &out, &mut |_| {}, &|| false).unwrap();
+        for e in list(&tgz).unwrap() {
+            let f = out.join(&e.path);
+            assert_eq!(fs::read(&f).unwrap(), b"abc", "{}", e.path);
+            if e.modified_ms != 0 {
+                assert_eq!(mtime_ms(fs::metadata(&f).unwrap().modified().unwrap()), e.modified_ms, "{}", e.path);
+            }
+        }
+
+        // a 7z stores Windows file times: 64 bits, and only half of them are dates
+        let mut e = sevenz_rust2::ArchiveEntry::new_file("a.txt");
+        e.has_last_modified_date = true;
+        e.last_modified_date = u64::MAX.into();
+        assert_eq!(nt_mtime(&e), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// `tar -cf a.tar ./a.log` stores the names with a leading "./", plus a "./" root entry: the listing must not show a "." folder.
     #[test]
     fn tar_listing_drops_dot_slash() {
@@ -4080,6 +4121,25 @@ mod tests {
         assert_eq!(fs::read(dest.join("proje/sifir.txt")).unwrap(), b"");
         assert_eq!(fs::read(dest.join("proje/sub/deep/c.txt")).unwrap(), "çğüşiö unicode içerik".as_bytes());
         assert!(dest.join("proje/empty").is_dir());
+
+        // 4b. asked: a replaced file takes the old one's place, a replaced folder takes all of the old one's, a skipped one stays out
+        let clashes = add_clashes(&arch, &[src.join("b.txt"), src.join("ek"), src.join("yok.txt")], "proje/sub", opts).unwrap();
+        let names: Vec<(&str, bool)> = clashes.iter().map(|(n, e)| (n.as_str(), e.is_dir)).collect();
+        assert_eq!(names, [("b.txt", false), ("ek", true)], "{name}");
+        fs::write(src.join("b.txt"), "yerine b").unwrap();
+        fs::remove_file(src.join("ek/a.txt")).unwrap();
+        let count = paths_of(&arch, opts).len();
+        let st = add_with(&arch, &[src.join("b.txt"), src.join("ek")], "proje/sub", opts, &|_| Taken::Replace, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st.renamed, 0, "{name}: {st:?}");
+        let now = paths_of(&arch, opts);
+        assert!(now.iter().any(|p| p == "proje/sub/ek/x.txt") && !now.iter().any(|p| p == "proje/sub/ek/a.txt"), "{name}: {now:?}");
+        assert_eq!(now.len(), count - 1, "{name}: the old ek/a.txt went, nothing was doubled: {now:?}");
+        let st = add_with(&arch, &[src.join("b.txt")], "proje/sub", opts, &|_| Taken::Skip, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st.added_files, 0, "{name}");
+        let dest = out.join("d1b");
+        extract_with(&arch, &dest, opts, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(dest.join("proje/sub/b.txt")).unwrap(), b"yerine b", "{name}");
+        fs::write(src.join("ek/a.txt"), "yeni a").unwrap();
 
         // 5. delete a folder (everything below) and a file
         let bytes_before = fs::read(&arch).unwrap();

@@ -19,6 +19,7 @@
 use rf_win::dock::startpane::{self as pane, Act, Facts, Kind};
 
 use super::*;
+use rf_ui::tokens::icon;
 use crate::dock::jump_source::{self, JumpApp};
 
 /// How long a selection rests before its facts are read.
@@ -33,6 +34,8 @@ pub(super) struct Detail {
     pub loaded: bool,
     /// An app's program, when the shell names one.
     pub program: Option<PathBuf>,
+    /// Whether the app can be pinned to the dock.
+    pub can_pin_dock: bool,
     /// Whether the app is currently pinned on the dock (middle island or left island launchers).
     pub pinned_dock: bool,
     pub company: Option<String>,
@@ -49,6 +52,7 @@ pub(super) struct Detail {
 #[derive(Default)]
 struct Read {
     program: Option<PathBuf>,
+    can_pin_dock: bool,
     pinned_dock: bool,
     company: Option<String>,
     version: Option<String>,
@@ -70,12 +74,13 @@ fn read(entry: &Entry) -> Read {
             let program = startapps::location(&app);
             let exe = program.clone().filter(|p| is_program(p));
             let info = exe.as_deref().and_then(rf_win::pe::info);
-            let pinned_dock = crate::dock::own_pins::is_start_app_pinned(&app);
+            let (can_pin_dock, pinned_dock) = crate::dock::own_pins::start_app_dock_state(&app);
             // (the app is named by the panel already: `pinned` keeps that name)
             let jump_app = JumpApp { key: id.to_lowercase(), name: name.clone(), pinned: true, aumid: Some(id.clone()), exe };
             let jump = jump_source::sections(&jump_app);
             Read {
                 program,
+                can_pin_dock,
                 pinned_dock,
                 company: info.as_ref().and_then(|i| i.company.clone()).filter(|s| !s.trim().is_empty()),
                 version: info.and_then(|i| i.product_version.or(i.version)).filter(|s| !s.trim().is_empty()),
@@ -181,7 +186,7 @@ impl StartView {
                 if me.detail.key != key {
                     return;
                 }
-                me.detail = Detail { key, loaded: true, program: got.program, pinned_dock: got.pinned_dock, company: got.company, version: got.version, jump_app: got.jump_app, jump: got.jump, size: got.size, modified_ms: got.modified_ms };
+                me.detail = Detail { key, loaded: true, program: got.program, can_pin_dock: got.can_pin_dock, pinned_dock: got.pinned_dock, company: got.company, version: got.version, jump_app: got.jump_app, jump: got.jump, size: got.size, modified_ms: got.modified_ms };
                 cx.notify();
             });
         }));
@@ -194,6 +199,7 @@ impl StartView {
                 has_program: !self.detail.loaded || self.detail.program.is_some(),
                 pinned_start: self.pins.is_pinned(id),
                 pinned_dock: self.detail.pinned_dock,
+                no_dock_pin: self.detail.loaded && !self.detail.can_pin_dock,
                 ..Default::default()
             },
             // (a file, a folder or a program file that is an installed app's own program: the pin a Start tile can hold
@@ -323,9 +329,22 @@ impl StartView {
             }
             Act::PinDock => {
                 if let Some(app) = app {
-                    crate::dock::own_pins::pin_start_app(app, cx);
-                    self.detail.pinned_dock = true;
-                    self.say(t!("Dock'a sabitlendi"), cx);
+                    let id = app.id.clone();
+                    let this = cx.entity().downgrade();
+                    crate::dock::own_pins::pin_start_app_then(app, cx, move |pinned, cx| {
+                        if !pinned {
+                            return;
+                        }
+                        let _ = this.update(cx, |me, cx| {
+                            if let Some(Entry::Item(Item { target: Target::App { id: sel, .. }, .. })) = me.entries.get(me.sel_ix)
+                                && sel.eq_ignore_ascii_case(&id)
+                            {
+                                me.detail.pinned_dock = true;
+                            }
+                            me.say(t!("Dock'a sabitlendi"), cx);
+                            cx.notify();
+                        });
+                    });
                 }
             }
             Act::UnpinDock => {
@@ -343,9 +362,7 @@ impl StartView {
                 if let Some(path) = path {
                     Self::let_it_come_forward();
                     std::thread::spawn(move || {
-                        if rf_win::sta::call(Duration::from_secs(15), move || rf_win::shell::open_with(&path)).and_then(Result::ok).is_none() {
-                            log::warn!("start: the open-with dialog could not be shown");
-                        }
+                        crate::dock::panel_parts::open_now("start: the open-with dialog could not be shown", move || rf_win::shell::open_with(&path));
                     });
                     self.finish(cx);
                 }
@@ -482,7 +499,7 @@ impl StartView {
                     // (opening is the first thing asked for: its row carries a plate of its own, so the eye finds it)
                     .when(!on && i == 0, |d| d.bg(hover))
                     .when(!on, |d| d.hover(move |s| s.bg(sel_fill)))
-                    .child(Icon::new(icon).size(px(16.)).flex_shrink_0().text_color(if i == 0 { pal.text().hsla() } else { secondary }))
+                    .child(Icon::new(icon).size(icon::MD).text_color(if i == 0 { pal.text().hsla() } else { secondary }))
                     .child(div().flex_1().min_w_0().text_sm().truncate().when(i == 0, |d| d.font_weight(FontWeight::MEDIUM)).child(label))
                     .when_some(pane::shortcut(act), |d, keys| d.child(div().flex_shrink_0().text_xs().text_color(secondary).child(keys)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pane_do(act, cx))),
@@ -497,7 +514,7 @@ impl StartView {
             let on = cursor == Some(row);
             let picture = match &e.icon {
                 Some(src) => self.picture(format!("jump:{}", e.action.0.to_lowercase()), src.clone(), &e.title, 18.0, pal, cx),
-                None => Icon::new(L::File).size(px(16.)).text_color(secondary).into_any_element(),
+                None => Icon::new(L::File).size(icon::MD).text_color(secondary).into_any_element(),
             };
             let action = e.action.clone();
             col = col.child(
@@ -548,7 +565,7 @@ mod tests {
     fn the_actions_of_a_kind_can_be_told_apart() {
         crate::dock_page::while_turkish(|| {
             for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::StartMain] {
-                for f in [pane::Facts::default(), pane::Facts { has_program: true, pinned_start: true, pinned_dock: true, pin_start: true }] {
+                for f in [pane::Facts::default(), pane::Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, pin_start: true }] {
                     let acts = pane::actions(kind, f);
                     let labels: std::collections::HashSet<&str> = acts.iter().map(|a| face(*a, kind).1).collect();
                     assert_eq!(labels.len(), acts.len(), "{kind:?}");
