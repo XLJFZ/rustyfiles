@@ -181,8 +181,7 @@ impl LookManager {
                 rf_win::look::win::set_topmost(hwnd, true);
             }
             cx.new(|cx| {
-                let mut w = LookWindow::new(path, topmost, viewer, prepared, window, cx);
-                w.other = other;
+                let w = LookWindow::new(path, other, topmost, viewer, prepared, window, cx);
                 w
             })
         }) {
@@ -219,7 +218,12 @@ impl LookManager {
     pub fn compare(left: PathBuf, right: PathBuf, session: Option<u64>, cx: &mut App) {
         trace::start();
         let (left, right) = (native(left), native(right));
-        let other = window::CompareOther { path: right, session };
+        let other = window::CompareOther {
+            path: right,
+            session,
+            #[cfg(windows)]
+            _session_event: session.and_then(|id| ipc::photo_event::create(id, None)).map(std::sync::Arc::new),
+        };
         let focus_on_open = cx.global::<LookSettings>().look_focus_on_open;
         if Self::with_active(cx, |v, w, cx| {
             v.set_pair(left.clone(), other.clone(), w, cx);

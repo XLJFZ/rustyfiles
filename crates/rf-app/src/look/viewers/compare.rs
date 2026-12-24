@@ -12,14 +12,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use futures::{channel::oneshot, future::{Either, select}};
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
 use rf_core::filediff::{self, LineDiff, RowKind};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::look::config::LookSettings;
-use crate::look::ipc::{PhotoSequenceRevision, ToApp, candidate_is_current, photo_cursor};
+use crate::look::ipc::{PhotoRevisionEvent, PhotoSequenceRevision, ToApp, candidate_is_current, photo_cursor};
 use crate::look::viewer::{Prepared, Probe, Viewer, looks_like_text};
 use crate::t;
 use crate::theme::{self, Palette};
@@ -54,7 +53,6 @@ struct PhotoCandidates {
     lookup: Option<(u64, Task<()>)>,
     queued_steps: VecDeque<bool>,
     decoding: Option<Arc<AtomicBool>>,
-    check: Option<(u64, oneshot::Sender<bool>)>,
     _task: Option<Task<()>>,
     failed: bool,
 }
@@ -63,7 +61,7 @@ struct PhotoCandidates {
 struct DirectLookPhotos(HashMap<u64, WeakEntity<CompareView>>);
 impl Global for DirectLookPhotos {}
 
-fn session_view(session: u64, cx: &App) -> Option<Entity<CompareView>> {
+pub(in crate::look) fn session_view(session: u64, cx: &App) -> Option<Entity<CompareView>> {
     cx.try_global::<DirectLookPhotos>()?.0.get(&session)?.upgrade()
 }
 
@@ -71,22 +69,9 @@ pub(crate) fn current_candidate(session: u64, cx: &App) -> Option<PathBuf> {
     Some(session_view(session, cx)?.read(cx).right.clone())
 }
 
-pub(crate) fn receive_candidate(session: u64, request: u64, candidate: Option<(PathBuf, PhotoSequenceRevision)>, cx: &mut App) {
+pub(crate) fn receive_candidate(session: u64, request: u64, candidate: Option<(PathBuf, PhotoSequenceRevision, PhotoRevisionEvent)>, cx: &mut App) {
     if let Some(view) = session_view(session, cx) {
         view.update(cx, |v, cx| v.finish_lookup(request, candidate, cx));
-    }
-}
-
-pub(crate) fn receive_candidate_check(session: u64, request: u64, current: bool, cx: &mut App) {
-    if let Some(view) = session_view(session, cx) {
-        view.update(cx, |v, _| {
-            if let Some(candidates) = &mut v.candidates
-                && candidates.check.as_ref().is_some_and(|(id, _)| *id == request)
-                && let Some((_, reply)) = candidates.check.take()
-            {
-                let _ = reply.send(current);
-            }
-        });
     }
 }
 
@@ -95,7 +80,6 @@ impl PhotoCandidates {
         if let Some(cancel) = self.decoding.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        self.check = None;
         self._task = None;
     }
 }
@@ -263,6 +247,10 @@ pub struct CompareView {
 }
 
 impl CompareView {
+    pub(in crate::look) fn right_path(&self) -> &Path {
+        &self.right
+    }
+
     /// (also made by rustyfiles' preview pane for two selected files, issue 1915)
     pub(crate) fn with_candidates(left: PathBuf, right: PathBuf, source: Option<PhotoSource>, cx: &mut Context<Self>) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -283,7 +271,6 @@ impl CompareView {
             lookup: None,
             queued_steps: VecDeque::new(),
             decoding: None,
-            check: None,
             _task: None,
             failed: false,
         });
@@ -368,7 +355,7 @@ impl CompareView {
                     let revision = folder.photo_sequence_revision();
                     let current = photo_cursor(&self.right, candidates.cursor.as_ref(), revision);
                     if let Some(path) = folder.photo_candidate(&self.left, current, forward) {
-                        self.decode_candidate(path, revision, cx);
+                        self.decode_candidate(path, revision, None, cx);
                     }
                 }
             }
@@ -406,15 +393,15 @@ impl CompareView {
         }
     }
 
-    fn finish_lookup(&mut self, request: u64, candidate: Option<(PathBuf, PhotoSequenceRevision)>, cx: &mut Context<Self>) {
+    fn finish_lookup(&mut self, request: u64, candidate: Option<(PathBuf, PhotoSequenceRevision, PhotoRevisionEvent)>, cx: &mut Context<Self>) {
         let Some(candidates) = &mut self.candidates else { return };
         if candidates.lookup.as_ref().map(|(id, _)| *id) != Some(request) {
             return;
         }
         candidates.lookup = None;
         let queued = candidates.queued_steps.pop_front();
-        if let Some((path, revision)) = candidate {
-            self.decode_candidate(path, revision, cx);
+        if let Some((path, revision, event)) = candidate {
+            self.decode_candidate(path, revision, Some(event), cx);
         } else {
             cx.notify();
         }
@@ -423,7 +410,7 @@ impl CompareView {
         }
     }
 
-    fn decode_candidate(&mut self, path: PathBuf, revision: PhotoSequenceRevision, cx: &mut Context<Self>) {
+    fn decode_candidate(&mut self, path: PathBuf, revision: PhotoSequenceRevision, event: Option<PhotoRevisionEvent>, cx: &mut Context<Self>) {
         let Some(candidates) = &mut self.candidates else { return };
         candidates.cancel_decode();
         candidates.cursor = Some((path.clone(), revision));
@@ -440,37 +427,26 @@ impl CompareView {
         candidates.decoding = Some(cancel.clone());
         candidates._task = Some(cx.spawn(async move |this, cx| {
             let image = work.await;
-            let check = this.update(cx, |v, cx| {
+            let _ = this.update(cx, |v, cx| {
                 if cancel.load(Ordering::Relaxed) {
-                    return None;
+                    return;
                 }
-                let candidates = v.candidates.as_mut()?;
-                match &candidates.source {
+                let Some(candidates) = v.candidates.as_ref() else { return };
+                let current = match &candidates.source {
                     PhotoSource::Folder(folder) => {
                         let current = folder.upgrade().map(|folder| folder.read(cx).photo_sequence_revision());
-                        let current = candidate_is_current(revision, current);
-                        v.finish_decode(path.clone(), image.clone(), current, cx);
-                        None
+                        candidate_is_current(revision, current)
                     }
-                    PhotoSource::DirectLook(session) => {
-                        let request = PHOTO_REQUEST.fetch_add(1, Ordering::Relaxed);
-                        let message = ToApp::PhotoCheck(*session, request, revision);
-                        let (tx, rx) = oneshot::channel();
-                        candidates.check = Some((request, tx));
-                        Some((message, rx))
+                    #[cfg(windows)]
+                    PhotoSource::DirectLook(_) => {
+                        // Read the live revision in the update that commits the candidate.
+                        event.and_then(|(session, request)| crate::look::ipc::photo_event::open(session, Some(request)))
+                            .is_some_and(|event| crate::look::ipc::photo_event::current(&event))
                     }
-                }
-            });
-            let Ok(Some((message, reply))) = check else { return };
-            let sending = cx.background_spawn(async move {
-                rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &message.encode())
-            });
-            let timeout = cx.background_executor().timer(std::time::Duration::from_secs(2));
-            let current = sending.await && matches!(select(reply, timeout).await, Either::Left((Ok(true), _)));
-            let _ = this.update(cx, |v, cx| {
-                if !cancel.load(Ordering::Relaxed) {
-                    v.finish_decode(path, image, current, cx);
-                }
+                    #[cfg(not(windows))]
+                    PhotoSource::DirectLook(_) => { let _ = event; false }
+                };
+                v.finish_decode(path, image, current, cx);
             });
         }));
         cx.notify();
@@ -478,7 +454,6 @@ impl CompareView {
 
     fn finish_decode(&mut self, path: PathBuf, image: Option<Arc<RenderImage>>, current: bool, cx: &mut Context<Self>) {
         let (Some(candidates), State::Photos(pair)) = (&mut self.candidates, &mut self.state) else { return };
-        candidates.check = None;
         candidates.decoding = None;
         candidates.failed = current && image.is_none();
         if !current {

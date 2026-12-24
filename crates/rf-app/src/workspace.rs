@@ -1899,8 +1899,46 @@ pub static START_SELECT: std::sync::Mutex<Option<String>> = std::sync::Mutex::ne
 static LOOK_FOLLOWED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 #[derive(Default)]
-struct LookPhotoOrigins(std::collections::HashMap<u64, (WeakEntity<FolderView>, PathBuf)>);
+struct LookPhotoOrigins {
+    sessions: std::collections::HashMap<u64, LookPhotoOrigin>,
+    #[cfg(windows)]
+    pruning: bool,
+}
 impl Global for LookPhotoOrigins {}
+
+struct LookPhotoOrigin {
+    folder: WeakEntity<FolderView>,
+    left: PathBuf,
+    #[cfg(windows)]
+    launched: std::time::Instant,
+}
+
+#[cfg(windows)]
+fn prune_look_photo_origins(cx: &mut App) {
+    use std::time::Duration;
+    let origins = cx.default_global::<LookPhotoOrigins>();
+    if origins.pruning {
+        return;
+    }
+    origins.pruning = true;
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(Duration::from_secs(15)).await;
+        let more = cx.update(|cx| {
+            let origins = cx.default_global::<LookPhotoOrigins>();
+            origins.sessions.retain(|&session, origin| {
+                // The preview window owns this handle. Closing or crashing releases it even
+                // if the normal PhotoEnd message never arrives. Allow time for initial launch.
+                origin.folder.upgrade().is_some() && (origin.launched.elapsed() < Duration::from_secs(30)
+                    || crate::look::ipc::photo_event::open(session, None).is_some())
+            });
+            origins.pruning = !origins.sessions.is_empty();
+            origins.pruning
+        });
+        if !more {
+            break;
+        }
+    }).detach();
+}
 
 fn compare_in_direct_look(left: PathBuf, right: PathBuf, pane: &Entity<FolderView>, cx: &mut App) {
     use crate::look::ipc::{self, Msg};
@@ -1909,9 +1947,16 @@ fn compare_in_direct_look(left: PathBuf, right: PathBuf, pane: &Entity<FolderVie
         use std::sync::atomic::{AtomicU32, Ordering};
         static SEQUENCE: AtomicU32 = AtomicU32::new(0);
         let session = (u64::from(std::process::id()) << 32) | u64::from(SEQUENCE.fetch_add(1, Ordering::Relaxed));
-        let origins = &mut cx.default_global::<LookPhotoOrigins>().0;
-        origins.retain(|_, (folder, _)| folder.upgrade().is_some());
-        origins.insert(session, (pane.downgrade(), left.clone()));
+        let origins = &mut cx.default_global::<LookPhotoOrigins>().sessions;
+        origins.retain(|_, origin| origin.folder.upgrade().is_some());
+        origins.insert(session, LookPhotoOrigin {
+            folder: pane.downgrade(),
+            left: left.clone(),
+            #[cfg(windows)]
+            launched: std::time::Instant::now(),
+        });
+        #[cfg(windows)]
+        prune_look_photo_origins(cx);
         Msg::ComparePhotos(left, right, session)
     } else {
         Msg::Compare(left, right)
@@ -2113,27 +2158,24 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         }
         Some(crate::look::ipc::ToApp::PhotoStep(session, request, shown, cursor, forward)) => {
             use crate::look::ipc::{self, Msg};
-            let candidate = cx.try_global::<LookPhotoOrigins>().and_then(|origins| origins.0.get(&session)).and_then(|(folder, left)| {
-                let folder = folder.upgrade()?;
-                let folder = folder.read(cx);
-                let revision = folder.photo_sequence_revision();
-                let current = ipc::photo_cursor(&shown, cursor.as_ref(), revision);
-                Some((folder.photo_candidate(left, current, forward)?, revision))
-            });
+            #[cfg(windows)]
+            let candidate = {
+                let origin = cx.try_global::<LookPhotoOrigins>().and_then(|origins| origins.sessions.get(&session))
+                    .and_then(|origin| Some((origin.folder.upgrade()?, origin.left.clone())));
+                origin.and_then(|(folder, left)| folder.update(cx, |folder, _| {
+                    let revision = folder.photo_sequence_revision();
+                    let current = ipc::photo_cursor(&shown, cursor.as_ref(), revision);
+                    let path = folder.photo_candidate(&left, current, forward)?;
+                    Some((path, revision, folder.photo_revision_event(session, request)?))
+                }))
+            };
+            #[cfg(not(windows))]
+            let candidate = { let _ = (shown, cursor, forward); None };
             ipc::send(Msg::PhotoCandidate(session, request, candidate), false);
             return true;
         }
-        Some(crate::look::ipc::ToApp::PhotoCheck(session, request, revision)) => {
-            use crate::look::ipc::{self, Msg};
-            let current = cx.try_global::<LookPhotoOrigins>().and_then(|origins| origins.0.get(&session))
-                .and_then(|(folder, _)| folder.upgrade())
-                .map(|folder| folder.read(cx).photo_sequence_revision());
-            let current = ipc::candidate_is_current(revision, current);
-            ipc::send(Msg::PhotoChecked(session, request, current), false);
-            return true;
-        }
         Some(crate::look::ipc::ToApp::PhotoEnd(session)) => {
-            cx.default_global::<LookPhotoOrigins>().0.remove(&session);
+            cx.default_global::<LookPhotoOrigins>().sessions.remove(&session);
             return true;
         }
         Some(crate::look::ipc::ToApp::OpenSettings) => {

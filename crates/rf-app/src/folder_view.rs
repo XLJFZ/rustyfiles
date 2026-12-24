@@ -1619,14 +1619,20 @@ fn retain_visible_selection(selected: &mut HashSet<u32>, visible: &[u32]) {
 }
 
 fn adjacent_photo<'a>(entries: &'a [Entry], shown: &[u32], reference: Option<&std::ffi::OsStr>, current: &std::ffi::OsStr, forward: bool) -> Option<&'a str> {
-    let at = shown.iter().position(|&i| std::ffi::OsStr::new(&*entries[i as usize].name) == current)?;
     let photo = |i: u32| {
         let entry = &entries[i as usize];
         let name = &*entry.name;
         (!entry.is_dir() && Some(std::ffi::OsStr::new(name)) != reference && !entry.is_cloud_placeholder()
             && crate::look::viewers::image::EXTENSIONS.contains(&&*entry.ext)).then_some(name)
     };
-    if forward { shown[at + 1..].iter().copied().find_map(photo) } else { shown[..at].iter().rev().copied().find_map(photo) }
+    // After a filter, the displayed candidate can be absent from the list. In that case
+    // restart at the corresponding edge of the current order.
+    let at = shown.iter().position(|&i| std::ffi::OsStr::new(&*entries[i as usize].name) == current);
+    if forward {
+        shown[at.map_or(0, |i| i + 1)..].iter().copied().find_map(photo)
+    } else {
+        shown[..at.unwrap_or(shown.len())].iter().rev().copied().find_map(photo)
+    }
 }
 
 #[cfg(test)]
@@ -1646,7 +1652,8 @@ mod photo_candidate_tests {
         assert_eq!(next("current.PNG", false), Some("earlier.nef"));
         assert_eq!(next("earlier.nef", false), None);
         assert_eq!(next("later.tif", true), None);
-        assert_eq!(next("skip-hidden.jpg", true), None);
+        assert_eq!(next("skip-hidden.jpg", true), Some("earlier.nef"));
+        assert_eq!(next("skip-hidden.jpg", false), Some("later.tif"));
     }
 }
 
@@ -1855,6 +1862,8 @@ pub struct FolderView {
     /// result is used only while nothing else has started or installed a view since.
     view_task: Option<Task<()>>,
     view_job: u64,
+    #[cfg(windows)]
+    photo_revision_event: Option<crate::look::ipc::photo_event::Revision>,
     /// Entries when the grouped view was last rebuilt during a listing (see `apply`).
     grouped_at: usize,
     /// Whether any entry is a cloud file, for the entries generation it was worked out for (the
@@ -2401,6 +2410,8 @@ impl FolderView {
             entries_gen: 0,
             view_task: None,
             view_job: 0,
+            #[cfg(windows)]
+            photo_revision_event: None,
             grouped_at: 0,
             cloud_cache: Default::default(),
             parents: Vec::new(),
@@ -3914,6 +3925,7 @@ impl FolderView {
         }
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
+        self.invalidate_photo_revision();
         self.generation += 1;
         self._load_task = None;
         // a soft reload (watcher) keeps sizes and running walks; a real load starts over
@@ -4993,6 +5005,7 @@ impl FolderView {
             self.rebuild_visible();
             return;
         }
+        self.invalidate_photo_revision();
         self.view_job += 1;
         let (job, entries_gen) = (self.view_job, self.entries_gen);
         let (entries, filter, sort, then, group) = (self.entries.clone(), self.filter.clone(), self.sort, self.sort_then, self.group);
@@ -5192,6 +5205,7 @@ impl FolderView {
         let anchor_at = self.anchor.map(|a| (a, self.visible.get(a).copied()));
         self.sorted_cache = Some((view.spec.1, self.entries_gen, view.sorted));
         // (a sort still being made off the thread is older than this view now)
+        self.invalidate_photo_revision();
         self.view_job += 1;
         self.view_task = None;
         self.view_gen += 1;
@@ -8404,6 +8418,22 @@ impl FolderView {
     /// Changes when navigation or a new sort, filter, or listing invalidates candidate order.
     pub(crate) fn photo_sequence_revision(&self) -> crate::look::ipc::PhotoSequenceRevision {
         (self.generation, self.view_job)
+    }
+
+    fn invalidate_photo_revision(&mut self) {
+        #[cfg(windows)]
+        {
+            self.photo_revision_event = None;
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn photo_revision_event(&mut self, session: u64, request: u64) -> Option<crate::look::ipc::PhotoRevisionEvent> {
+        use crate::look::ipc::photo_event::{Revision, create};
+        if self.photo_revision_event.is_none() {
+            self.photo_revision_event = Some(Revision((session, request), create(session, Some(request))?));
+        }
+        self.photo_revision_event.as_ref().map(|event| event.0)
     }
 
     /// The next photo in the visible order, without moving the file list's selection.

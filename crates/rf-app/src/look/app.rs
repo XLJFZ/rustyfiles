@@ -152,11 +152,8 @@ fn handle(msg: Msg, cx: &mut App) {
             LookManager::compare(reference, candidate, Some(session), cx);
         }
         Msg::PhotoCandidate(session, request, candidate) => {
-            let candidate = candidate.map(|(path, revision)| (super::native(path), revision));
+            let candidate = candidate.map(|(path, revision, event)| (super::native(path), revision, event));
             super::viewers::compare::receive_candidate(session, request, candidate, cx);
-        }
-        Msg::PhotoChecked(session, request, current) => {
-            super::viewers::compare::receive_candidate_check(session, request, current, cx);
         }
         Msg::Close => LookManager::close(cx),
         Msg::Reload => {
