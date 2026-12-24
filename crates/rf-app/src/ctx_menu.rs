@@ -21,6 +21,8 @@ use crate::folder_view::{FolderEvent, FolderView, GroupBy, ViewMode};
 use crate::t;
 
 mod sidecars;
+#[cfg(windows)]
+mod sidecar_commands;
 
 /// Shell verbs we show as our own commands (or that make no sense here), hidden from
 /// "Show more options" — the same idea as Files' filter list.
@@ -583,6 +585,15 @@ impl FolderView {
                     });
                 }).detach();
             })));
+            #[cfg(windows)]
+            if sidecars::operations::supports_raw(&items[0]) {
+                let raw = items[0].clone();
+                v.push(Item::action(t!("RAW ve yan dosyalarını birlikte işle"), icon(L::Files), act(me, move |view, window, cx| {
+                    if view.selection_paths().as_slice() == [raw.clone()] {
+                        sidecar_commands::start(raw.clone(), window, cx);
+                    }
+                })));
+            }
             type_at = v.len();
         }
         if single_dir || single_archive {

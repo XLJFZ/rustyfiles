@@ -2,6 +2,12 @@
 
 pub const EN: &[(&str, &str)] = &[
     ("Fotoğraf yan dosyalarını denetle", "Inspect photo sidecars"),
+    ("RAW ve yan dosyalarını birlikte işle", "Copy, move, or rename RAW with sidecars"),
+    ("Yalnızca kesin eşleşen RAW ve yan dosyalar birlikte işlenebilir.", "Only a RAW file with unambiguous sidecars can be handled together."),
+    ("Hedefte aynı kök ada sahip bir öğe var.", "The destination already contains an item with the same base name."),
+    ("Geri alma tamamlanamadı.", "Rollback could not finish."),
+    ("Yeni kök ad", "New base name"),
+    ("Dosya grubu değişti. İşlemi yeniden başlatın.", "The file group changed. Start the operation again."),
     ("Yan dosyalar yalnızca yerel klasörlerde denetlenir.", "Sidecar inspection is available for local folders."),
     ("Yan dosyalar denetlenemedi.", "Could not inspect sidecars."),
     ("Bulunamadı", "Missing"),

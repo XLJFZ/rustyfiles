@@ -5,6 +5,10 @@ use std::path::Path;
 
 use crate::t;
 
+#[cfg(windows)]
+#[path = "sidecars/operations.rs"]
+pub(super) mod operations;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Raw,
