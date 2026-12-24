@@ -2,7 +2,8 @@
 //! pane reads it. Never start Bridge or copy these pictures into the tile cache.
 use super::Bgra;
 use std::ffi::{CString, c_char, c_void};
-use std::io::Read;
+use std::fs::Metadata;
+use std::io::{self, Read};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -25,7 +26,7 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     }
     let src = path.metadata().ok()?;
     let sidecar = path.with_extension("xmp");
-    let (stamp, revision) = match sidecar.symlink_metadata() {
+    let (xmp_meta, revision) = match sidecar.symlink_metadata() {
         Ok(meta) if meta.is_file() && meta.file_attributes() & 0x400 == 0 && meta.len() <= 4 << 20 => {
             let mut xml = String::new();
             std::fs::File::open(&sidecar).ok()?.take((4 << 20) + 1).read_to_string(&mut xml).ok()?;
@@ -33,15 +34,16 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
             if xml.len() as u64 != meta.len() {
                 return None;
             }
-            (meta.last_write_time().max(meta.creation_time()), Some(revision))
+            (Some(meta), Some(revision))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
         _ => return None,
     };
     // A companion ACR can change independently of both the RAW and the XMP.
-    let acr_stamp = match path.with_extension("acr").symlink_metadata() {
-        Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 => m.last_write_time().max(m.creation_time()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+    let acr = path.with_extension("acr");
+    let acr_meta = match acr.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.file_attributes() & 0x400 == 0 => Some(meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         _ => return None,
     };
     let hash = lookup(&store, path, src.file_size(), src.last_write_time(), revision.as_ref())?;
@@ -50,8 +52,10 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     file.push(".jpg");
     let jpg = dir.join(file);
     let meta = jpg.symlink_metadata().ok()?;
-    let source_stamp = src.last_write_time().max(src.creation_time());
-    if !meta.is_file() || meta.len() > 16 << 20 || !fresh(meta.last_write_time(), source_stamp, stamp, acr_stamp) {
+    let stamp = |meta: &Metadata| meta.last_write_time().max(meta.creation_time());
+    if !meta.is_file() || meta.len() > 16 << 20
+        || !fresh(meta.last_write_time(), stamp(&src), xmp_meta.as_ref().map_or(0, stamp), acr_meta.as_ref().map_or(0, stamp))
+    {
         return None;
     }
     // Bridge's high quality previews are already oriented. Read the JPEG as its own document.
@@ -62,7 +66,26 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     // The cache is already reduced. Letting the JPEG decoder subsample it
     // again loses fine detail before the pane gets to filter it.
     let full = crate::pane_picture::decode(&jpg, w.max(h)).ok()?;
-    fit_render(full, size.max(1))
+    let image = fit_render(full, size.max(1))?;
+    // Bridge can rewrite the render while an editor saves a new photo or edit.
+    // Check again before delivering the decoded pixels (#4192).
+    if !unchanged(Some(&src), path.metadata()) || !unchanged(xmp_meta.as_ref(), sidecar.symlink_metadata())
+        || !unchanged(acr_meta.as_ref(), acr.symlink_metadata()) || !unchanged(Some(&meta), jpg.symlink_metadata())
+    {
+        return None;
+    }
+    Some(image)
+}
+
+fn unchanged(before: Option<&Metadata>, after: io::Result<Metadata>) -> bool {
+    match (before, after) {
+        (Some(before), Ok(after)) => before.len() == after.len()
+            && before.file_attributes() == after.file_attributes()
+            && before.last_write_time() == after.last_write_time()
+            && before.creation_time() == after.creation_time(),
+        (None, Err(err)) => err.kind() == io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 // A replacement may preserve the original modification time (#4192). A render
