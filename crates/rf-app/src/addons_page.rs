@@ -1469,11 +1469,14 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         .focus_visible(move |s| s.border_color(ring))
         .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(icon::SM).text_color(p.text_tertiary))
         .child(mark)
+        // three lines (the user, 2026-12-24: "isim, altında taglar, altında açıklama"): the name, with its downloads; under it its
+        // tags (who makes it, experimental, the systems it runs on); under them what it does, two lines with an ellipsis while the
+        // row is closed, the whole sentence when it is open (issue 3643)
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_0p5()
+                .gap_1()
                 .child(
                     h_flex()
                         .gap_2()
@@ -1481,19 +1484,18 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                         // (a narrow window cuts the numbers at the line's end off; nothing runs under the buttons)
                         .overflow_hidden()
                         .child(div().flex_shrink_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(info.name.clone()))
-                        .child(badges)
                         .children(stats.filter(|_| !open).map(|s| stats_marks(p, s, false))),
                 )
-                // (up to three lines with an ellipsis while the row is closed: one, then two, cut most summaries short (the user,
-                // 2026-12-23); opened, the whole sentence, on as many lines as it takes: issue 3643)
+                .child(badges.flex_wrap())
                 .child({
                     let line = div().text_xs().text_color(p.text_secondary);
-                    if open { line } else { line.line_clamp(3).text_ellipsis() }.child(summary(info))
+                    if open { line } else { line.line_clamp(2).text_ellipsis() }.child(summary(info))
                 }),
         )
         .on_click(toggle);
 
-    // where it stands, in a word, and the one thing to do next
+    // At the right, where it stands and what to do with it: installed, its version, its settings and a check for a new version
+    // (or the update itself when there is one); not installed, Install (the user, 2026-12-24).
     let mut stand = h_flex().flex_shrink_0().gap_2().items_center();
     if update {
         stand = stand.child(pill(p, Some(L::ArrowUp), format!("{} {}", t!("Yeni sürüm:"), info.version), true));
@@ -1502,10 +1504,36 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     }
     // (closed only: the opened row has every button at its foot)
     if busy.is_none() && !open {
+        if have.is_some() && has_settings(&id) {
+            let sid = id.clone();
+            stand = stand.child(action(SharedString::from(format!("addon-quick-settings-{id}")), p, t!("Ayarlar"), false, move |_, cx| {
+                // hypersnip has a settings window of its own; every other add-on's settings are in its opened row here
+                if sid == "hypersnip" {
+                    if let Some(exe) = addons::program(&sid) {
+                        start_program(exe, Some("--settings"), cx);
+                    }
+                } else {
+                    state(cx).open = Some(sid.clone());
+                    cx.refresh_windows();
+                }
+            }));
+        }
         if update {
             let i = info.clone();
             stand = stand.child(action(SharedString::from(format!("addon-quick-update-{id}")), p, t!("Güncelle"), true, move |_, cx| install(i.clone(), true, cx)));
-        } else if have.is_none() && available {
+        } else if have.is_some() {
+            // a small round button beside the version, its word in the tooltip (the user: "sadece ikon da olabilir")
+            let checking = state(cx).checking.contains(&id);
+            let up_to_date = state(cx).up_to_date.contains(&id);
+            let cid = id.clone();
+            stand = stand.child(crate::settings_view::icon_button(
+                SharedString::from(format!("addon-quick-check-{id}")),
+                p,
+                if up_to_date && !checking { L::Check } else { L::RefreshCw },
+                if checking { t!("Denetleniyor…") } else if up_to_date { t!("Güncel") } else { t!("Güncellemeleri denetle") },
+                move |_, cx| check_one(cid.clone(), cx),
+            ));
+        } else if available {
             let i = info.clone();
             stand = stand.child(action(SharedString::from(format!("addon-quick-install-{id}")), p, t!("Kur"), true, move |_, cx| install(i.clone(), false, cx)));
         }
