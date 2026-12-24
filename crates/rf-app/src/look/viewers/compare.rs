@@ -12,12 +12,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use futures::{channel::oneshot, future::{Either, select}};
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
 use rf_core::filediff::{self, LineDiff, RowKind};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::look::config::LookSettings;
+use crate::look::ipc::{PhotoSequenceRevision, ToApp, candidate_is_current, photo_cursor};
 use crate::look::viewer::{Prepared, Probe, Viewer, looks_like_text};
 use crate::t;
 use crate::theme::{self, Palette};
@@ -36,6 +38,7 @@ const ROWS_BEFORE: u64 = 4;
 const ROW: usize = 16;
 const PHOTO_SIDE: u32 = 2048;
 const MAX_QUEUED_PHOTO_STEPS: usize = 16;
+static PHOTO_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 /// Where to ask for the candidate after the one being compared.
 #[derive(Clone)]
@@ -47,10 +50,11 @@ pub(crate) enum PhotoSource {
 struct PhotoCandidates {
     source: PhotoSource,
     /// Follows key presses even if the previous decode is still running or failed.
-    cursor: PathBuf,
+    cursor: Option<(PathBuf, PhotoSequenceRevision)>,
     lookup: Option<(u64, Task<()>)>,
     queued_steps: VecDeque<bool>,
     decoding: Option<Arc<AtomicBool>>,
+    check: Option<(u64, oneshot::Sender<bool>)>,
     _task: Option<Task<()>>,
     failed: bool,
 }
@@ -67,9 +71,22 @@ pub(crate) fn current_candidate(session: u64, cx: &App) -> Option<PathBuf> {
     Some(session_view(session, cx)?.read(cx).right.clone())
 }
 
-pub(crate) fn receive_candidate(session: u64, request: u64, path: Option<PathBuf>, cx: &mut App) {
+pub(crate) fn receive_candidate(session: u64, request: u64, candidate: Option<(PathBuf, PhotoSequenceRevision)>, cx: &mut App) {
     if let Some(view) = session_view(session, cx) {
-        view.update(cx, |v, cx| v.finish_lookup(request, path, cx));
+        view.update(cx, |v, cx| v.finish_lookup(request, candidate, cx));
+    }
+}
+
+pub(crate) fn receive_candidate_check(session: u64, request: u64, current: bool, cx: &mut App) {
+    if let Some(view) = session_view(session, cx) {
+        view.update(cx, |v, _| {
+            if let Some(candidates) = &mut v.candidates
+                && candidates.check.as_ref().is_some_and(|(id, _)| *id == request)
+                && let Some((_, reply)) = candidates.check.take()
+            {
+                let _ = reply.send(current);
+            }
+        });
     }
 }
 
@@ -78,6 +95,7 @@ impl PhotoCandidates {
         if let Some(cancel) = self.decoding.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        self.check = None;
         self._task = None;
     }
 }
@@ -261,10 +279,11 @@ impl CompareView {
         });
         let candidates = source.map(|source| PhotoCandidates {
             source,
-            cursor: right.clone(),
+            cursor: None,
             lookup: None,
             queued_steps: VecDeque::new(),
             decoding: None,
+            check: None,
             _task: None,
             failed: false,
         });
@@ -341,20 +360,23 @@ impl CompareView {
     }
 
     fn step_photo(&mut self, forward: bool, cx: &mut Context<Self>) {
-        use crate::look::ipc::ToApp;
         let Some(candidates) = &mut self.candidates else { return };
         match &candidates.source {
             PhotoSource::Folder(folder) => {
-                if let Some(path) = folder.upgrade().and_then(|v| v.read(cx).photo_candidate(&self.left, &candidates.cursor, forward)) {
-                    self.decode_candidate(path, cx);
+                if let Some(folder) = folder.upgrade() {
+                    let folder = folder.read(cx);
+                    let revision = folder.photo_sequence_revision();
+                    let current = photo_cursor(&self.right, candidates.cursor.as_ref(), revision);
+                    if let Some(path) = folder.photo_candidate(&self.left, current, forward) {
+                        self.decode_candidate(path, revision, cx);
+                    }
                 }
             }
             PhotoSource::DirectLook(session) if candidates.lookup.is_none() => {
                 // The original list decides the next path. A late response to a closed window
                 // or another comparison must never update whichever preview is active now.
-                static REQUEST: AtomicU64 = AtomicU64::new(0);
-                let request = REQUEST.fetch_add(1, Ordering::Relaxed);
-                let message = ToApp::PhotoStep(*session, request, candidates.cursor.clone(), forward);
+                let request = PHOTO_REQUEST.fetch_add(1, Ordering::Relaxed);
+                let message = ToApp::PhotoStep(*session, request, self.right.clone(), candidates.cursor.clone(), forward);
                 let sending = cx.background_spawn(async move {
                     rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &message.encode())
                 });
@@ -384,15 +406,15 @@ impl CompareView {
         }
     }
 
-    fn finish_lookup(&mut self, request: u64, path: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn finish_lookup(&mut self, request: u64, candidate: Option<(PathBuf, PhotoSequenceRevision)>, cx: &mut Context<Self>) {
         let Some(candidates) = &mut self.candidates else { return };
         if candidates.lookup.as_ref().map(|(id, _)| *id) != Some(request) {
             return;
         }
         candidates.lookup = None;
         let queued = candidates.queued_steps.pop_front();
-        if let Some(path) = path {
-            self.decode_candidate(path, cx);
+        if let Some((path, revision)) = candidate {
+            self.decode_candidate(path, revision, cx);
         } else {
             cx.notify();
         }
@@ -401,10 +423,10 @@ impl CompareView {
         }
     }
 
-    fn decode_candidate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn decode_candidate(&mut self, path: PathBuf, revision: PhotoSequenceRevision, cx: &mut Context<Self>) {
         let Some(candidates) = &mut self.candidates else { return };
         candidates.cancel_decode();
-        candidates.cursor = path.clone();
+        candidates.cursor = Some((path.clone(), revision));
         candidates.failed = false;
         if path == self.right {
             cx.notify();
@@ -418,21 +440,54 @@ impl CompareView {
         candidates.decoding = Some(cancel.clone());
         candidates._task = Some(cx.spawn(async move |this, cx| {
             let image = work.await;
-            let _ = this.update(cx, |v, cx| {
+            let check = this.update(cx, |v, cx| {
                 if cancel.load(Ordering::Relaxed) {
-                    return;
+                    return None;
                 }
-                let (Some(candidates), State::Photos(pair)) = (&mut v.candidates, &mut v.state) else { return };
-                candidates.decoding = None;
-                candidates.failed = image.is_none();
-                if let Some(image) = image {
-                    cx.drop_image(std::mem::replace(&mut pair[1], image), None);
-                    v.right = path;
-                    v.photo_drag = None;
+                let candidates = v.candidates.as_mut()?;
+                match &candidates.source {
+                    PhotoSource::Folder(folder) => {
+                        let current = folder.upgrade().map(|folder| folder.read(cx).photo_sequence_revision());
+                        let current = candidate_is_current(revision, current);
+                        v.finish_decode(path.clone(), image.clone(), current, cx);
+                        None
+                    }
+                    PhotoSource::DirectLook(session) => {
+                        let request = PHOTO_REQUEST.fetch_add(1, Ordering::Relaxed);
+                        let message = ToApp::PhotoCheck(*session, request, revision);
+                        let (tx, rx) = oneshot::channel();
+                        candidates.check = Some((request, tx));
+                        Some((message, rx))
+                    }
                 }
-                cx.notify();
+            });
+            let Ok(Some((message, reply))) = check else { return };
+            let sending = cx.background_spawn(async move {
+                rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &message.encode())
+            });
+            let timeout = cx.background_executor().timer(std::time::Duration::from_secs(2));
+            let current = sending.await && matches!(select(reply, timeout).await, Either::Left((Ok(true), _)));
+            let _ = this.update(cx, |v, cx| {
+                if !cancel.load(Ordering::Relaxed) {
+                    v.finish_decode(path, image, current, cx);
+                }
             });
         }));
+        cx.notify();
+    }
+
+    fn finish_decode(&mut self, path: PathBuf, image: Option<Arc<RenderImage>>, current: bool, cx: &mut Context<Self>) {
+        let (Some(candidates), State::Photos(pair)) = (&mut self.candidates, &mut self.state) else { return };
+        candidates.check = None;
+        candidates.decoding = None;
+        candidates.failed = current && image.is_none();
+        if !current {
+            candidates.cursor = None;
+        } else if let Some(image) = image {
+            cx.drop_image(std::mem::replace(&mut pair[1], image), None);
+            self.right = path;
+            self.photo_drag = None;
+        }
         cx.notify();
     }
 
@@ -1113,6 +1168,15 @@ impl Render for CompareView {
 #[cfg(test)]
 mod tests {
     use super::{hex_row, shown_line};
+
+    #[test]
+    fn delayed_decode_is_accepted_only_for_the_same_listing_and_order() {
+        let requested = (64, 19);
+        assert!(super::candidate_is_current(requested, Some(requested)));
+        assert!(!super::candidate_is_current(requested, Some((64, 20))));
+        assert!(!super::candidate_is_current(requested, Some((65, 19))));
+        assert!(!super::candidate_is_current(requested, None));
+    }
 
     #[test]
     fn photos_need_two_decodable_images_in_selection_order() {

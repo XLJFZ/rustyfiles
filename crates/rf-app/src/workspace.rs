@@ -2111,12 +2111,25 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
             step_quick_look(forward, cx);
             return true;
         }
-        Some(crate::look::ipc::ToApp::PhotoStep(session, request, current, forward)) => {
+        Some(crate::look::ipc::ToApp::PhotoStep(session, request, shown, cursor, forward)) => {
             use crate::look::ipc::{self, Msg};
             let candidate = cx.try_global::<LookPhotoOrigins>().and_then(|origins| origins.0.get(&session)).and_then(|(folder, left)| {
-                folder.upgrade()?.read(cx).photo_candidate(left, &current, forward)
+                let folder = folder.upgrade()?;
+                let folder = folder.read(cx);
+                let revision = folder.photo_sequence_revision();
+                let current = ipc::photo_cursor(&shown, cursor.as_ref(), revision);
+                Some((folder.photo_candidate(left, current, forward)?, revision))
             });
             ipc::send(Msg::PhotoCandidate(session, request, candidate), false);
+            return true;
+        }
+        Some(crate::look::ipc::ToApp::PhotoCheck(session, request, revision)) => {
+            use crate::look::ipc::{self, Msg};
+            let current = cx.try_global::<LookPhotoOrigins>().and_then(|origins| origins.0.get(&session))
+                .and_then(|(folder, _)| folder.upgrade())
+                .map(|folder| folder.read(cx).photo_sequence_revision());
+            let current = ipc::candidate_is_current(revision, current);
+            ipc::send(Msg::PhotoChecked(session, request, current), false);
             return true;
         }
         Some(crate::look::ipc::ToApp::PhotoEnd(session)) => {

@@ -1,6 +1,6 @@
 //! rustyfiles ↔ DirectLook iletileri (tek örnek borusu üzerinden, satır başına bir ileti).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::ShowOpts;
 
@@ -22,6 +22,22 @@ const TO_APP_PREFIX: &str = "\u{1}directlook:";
 /// Between the two paths of [`Msg::Compare`].
 const PAIR: char = '\u{1F}';
 
+pub(crate) type PhotoSequenceRevision = (u64, u64);
+
+/// A decoded candidate still belongs to the order in which it was requested.
+pub(crate) fn candidate_is_current(revision: PhotoSequenceRevision, current: Option<PhotoSequenceRevision>) -> bool {
+    current == Some(revision)
+}
+
+/// A pending or failed candidate is a stepping cursor only while it still belongs to the same order.
+pub(crate) fn photo_cursor<'a>(
+    shown: &'a Path,
+    cursor: Option<&'a (PathBuf, PhotoSequenceRevision)>,
+    revision: PhotoSequenceRevision,
+) -> &'a Path {
+    cursor.filter(|(_, at)| *at == revision).map_or(shown, |(path, _)| path.as_path())
+}
+
 /// DirectLook'a giden ileti.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
@@ -35,8 +51,10 @@ pub enum Msg {
     Compare(PathBuf, PathBuf),
     /// Start a photo comparison whose candidate order is owned by the file list.
     ComparePhotos(PathBuf, PathBuf, u64),
-    /// Answer to a candidate request (comparison session, request, nearest path).
-    PhotoCandidate(u64, u64, Option<PathBuf>),
+    /// Answer to a candidate request (comparison session, request, nearest path and list revision).
+    PhotoCandidate(u64, u64, Option<(PathBuf, PhotoSequenceRevision)>),
+    /// Whether the candidate order is still current after decoding.
+    PhotoChecked(u64, u64, bool),
     Close,
     /// Ayar dosyası değişti.
     Reload,
@@ -65,8 +83,12 @@ impl Msg {
             // (U+001F, which no Windows path holds, parts the two)
             Msg::Compare(a, b) => format!("{PREFIX}compare|{}{PAIR}{}", a.display(), b.display()),
             Msg::ComparePhotos(a, b, session) => format!("{PREFIX}compare-photos|{}", serde_json::json!([a.to_string_lossy(), b.to_string_lossy(), session])),
-            Msg::PhotoCandidate(session, request, path) => {
-                format!("{PREFIX}photo-candidate|{}", serde_json::json!([session, request, path.as_ref().map(|p| p.to_string_lossy())]))
+            Msg::PhotoCandidate(session, request, candidate) => {
+                let candidate = candidate.as_ref().map(|(path, revision)| (path.to_string_lossy(), revision));
+                format!("{PREFIX}photo-candidate|{}", serde_json::json!([session, request, candidate]))
+            }
+            Msg::PhotoChecked(session, request, current) => {
+                format!("{PREFIX}photo-checked|{}", serde_json::json!([session, request, current]))
             }
             Msg::Close => format!("{PREFIX}close"),
             Msg::Reload => format!("{PREFIX}reload"),
@@ -110,6 +132,10 @@ impl Msg {
                 let (session, request, path) = serde_json::from_str(arg).ok()?;
                 Msg::PhotoCandidate(session, request, path)
             }
+            "photo-checked" => {
+                let (session, request, current) = serde_json::from_str(arg).ok()?;
+                Msg::PhotoChecked(session, request, current)
+            }
             "close" => Msg::Close,
             "reload" => Msg::Reload,
             "quit" => Msg::Quit,
@@ -130,7 +156,9 @@ pub enum ToApp {
     /// An arrow key in DirectLook: the list's selection moves to the next (true) or the previous item, and DirectLook shows that.
     Step(bool),
     /// Find a photo beside the candidate without changing the file list's selection.
-    PhotoStep(u64, u64, PathBuf, bool),
+    PhotoStep(u64, u64, PathBuf, Option<(PathBuf, PhotoSequenceRevision)>, bool),
+    /// Recheck the list revision before showing a decoded photo.
+    PhotoCheck(u64, u64, PhotoSequenceRevision),
     /// The comparison that was using the list is gone.
     PhotoEnd(u64),
 }
@@ -142,8 +170,12 @@ impl ToApp {
             ToApp::OpenSettings => format!("{TO_APP_PREFIX}settings"),
             ToApp::Step(true) => format!("{TO_APP_PREFIX}next"),
             ToApp::Step(false) => format!("{TO_APP_PREFIX}prev"),
-            ToApp::PhotoStep(session, request, path, forward) => {
-                format!("{TO_APP_PREFIX}photo-step|{}", serde_json::json!([session, request, path.to_string_lossy(), forward]))
+            ToApp::PhotoStep(session, request, shown, cursor, forward) => {
+                let cursor = cursor.as_ref().map(|(path, revision)| (path.to_string_lossy(), revision));
+                format!("{TO_APP_PREFIX}photo-step|{}", serde_json::json!([session, request, shown.to_string_lossy(), cursor, forward]))
+            }
+            ToApp::PhotoCheck(session, request, revision) => {
+                format!("{TO_APP_PREFIX}photo-check|{}", serde_json::json!([session, request, revision]))
             }
             ToApp::PhotoEnd(session) => format!("{TO_APP_PREFIX}photo-end|{session}"),
         }
@@ -158,8 +190,12 @@ impl ToApp {
             "next" if arg.is_empty() => Some(ToApp::Step(true)),
             "prev" if arg.is_empty() => Some(ToApp::Step(false)),
             "photo-step" => {
-                let (session, request, path, forward) = serde_json::from_str(arg).ok()?;
-                Some(ToApp::PhotoStep(session, request, path, forward))
+                let (session, request, shown, cursor, forward) = serde_json::from_str(arg).ok()?;
+                Some(ToApp::PhotoStep(session, request, shown, cursor, forward))
+            }
+            "photo-check" => {
+                let (session, request, revision) = serde_json::from_str(arg).ok()?;
+                Some(ToApp::PhotoCheck(session, request, revision))
             }
             "photo-end" => Some(ToApp::PhotoEnd(arg.parse().ok()?)),
             _ => None,
@@ -264,17 +300,31 @@ mod tests {
     #[test]
     fn photo_steps_round_trip_with_their_session_and_request() {
         let path = PathBuf::from("img/看线井|edit\n1.png");
-        let replies = [Msg::ComparePhotos(path.clone(), "img/ref.nef".into(), 8), Msg::PhotoCandidate(8, 13, Some(path.clone())), Msg::PhotoCandidate(8, 14, None)];
+        let replies = [
+            Msg::ComparePhotos(path.clone(), "img/ref.nef".into(), 8),
+            Msg::PhotoCandidate(8, 13, Some((path.clone(), (4, 57)))),
+            Msg::PhotoCandidate(8, 14, None),
+            Msg::PhotoChecked(8, 15, false),
+        ];
         for reply in replies {
             let encoded = reply.encode();
             assert!(!encoded.contains('\n'));
             assert_eq!(Msg::decode(&encoded), Some(reply));
         }
-        for request in [ToApp::PhotoStep(8, 13, path, true), ToApp::PhotoEnd(8)] {
+        for request in [ToApp::PhotoStep(8, 13, path.clone(), Some((path, (4, 57))), true), ToApp::PhotoCheck(8, 15, (4, 57)), ToApp::PhotoEnd(8)] {
             let encoded = request.encode();
             assert!(!encoded.contains('\n'));
             assert_eq!(ToApp::decode(&encoded), Some(request));
         }
+    }
+
+    #[test]
+    fn a_new_order_restarts_at_the_photo_still_on_screen() {
+        let shown = PathBuf::from("shown.nef");
+        let pending = (PathBuf::from("pending.tif"), (4, 57));
+        assert_eq!(super::photo_cursor(&shown, Some(&pending), (4, 57)), pending.0.as_path());
+        assert_eq!(super::photo_cursor(&shown, Some(&pending), (4, 58)), shown.as_path());
+        assert_eq!(super::photo_cursor(&shown, Some(&pending), (5, 57)), shown.as_path());
     }
 
     #[test]

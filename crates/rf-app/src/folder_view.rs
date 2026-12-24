@@ -8401,10 +8401,15 @@ impl FolderView {
             && !rf_win::ftp::is_remote(folder) && !crate::nav_touch::may_hold_archive(folder)
     }
 
+    /// Changes when navigation or a new sort, filter, or listing invalidates candidate order.
+    pub(crate) fn photo_sequence_revision(&self) -> crate::look::ipc::PhotoSequenceRevision {
+        (self.generation, self.view_job)
+    }
+
     /// The next photo in the visible order, without moving the file list's selection.
     pub(crate) fn photo_candidate(&self, reference: &Path, current: &Path, forward: bool) -> Option<PathBuf> {
         let Location::Path(folder) = self.location() else { return None };
-        if !self.photo_sequence_for(current) || self.loading {
+        if !self.photo_sequence_for(current) || self.loading || self.view_task.is_some() {
             return None;
         }
         let reference_name = (reference.parent() == Some(folder.as_path())).then(|| reference.file_name()).flatten();
