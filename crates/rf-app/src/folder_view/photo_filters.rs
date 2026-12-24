@@ -110,17 +110,38 @@ impl PhotoFilters {
         range.iter().filter_map(|s| self.counts[RATING].get(*s)).sum()
     }
 
-    // A one-character rating change can preserve the file size and timestamp.
-    pub(super) fn invalidate_xmp(&mut self, found: &[(String, Option<Entry>)]) {
+    // Overwriting an export or changing a single star can preserve both size and time (#4192).
+    // Cancel the old batch before it can put an invalidated row back during a relist.
+    pub(super) fn invalidate_photos(&mut self, found: Option<&[(String, Option<Entry>)]>) {
+        self.scan = None;
         if self.rows.is_empty() { return; }
-        let changed: HashSet<_> = found.iter().filter_map(|(name, _)| {
-            let (stem, ext) = name.rsplit_once('.')?;
-            ext.eq_ignore_ascii_case("xmp").then(|| stem.to_lowercase())
-        }).collect();
-        if changed.is_empty() { return; }
-        self.rows.retain(|name, _| !name.rsplit_once('.').is_some_and(|(stem, ext)| {
-            rf_convert::is_camera_raw(&ext.to_ascii_lowercase()) && changed.contains(&stem.to_lowercase())
-        }));
+        let Some(found) = found else {
+            self.rows.clear();
+            self.reset_counts();
+            return;
+        };
+        let mut sidecars = HashSet::new();
+        let mut photos = HashSet::new();
+        for (name, _) in found {
+            let Some((stem, ext)) = name.rsplit_once('.') else { continue };
+            if ext.eq_ignore_ascii_case("xmp") {
+                sidecars.insert(stem.to_lowercase());
+            } else if self.rows.remove(name.as_str()).is_none() {
+                // Most notifications spell the name exactly as listed. Only walk the
+                // cache for a possible case mismatch or a sidecar with a different suffix.
+                let ext = ext.to_ascii_lowercase();
+                if matches!(icons::category_for_ext(&ext), Category::Image) || rf_convert::is_camera_raw(&ext) {
+                    photos.insert(name.to_lowercase());
+                }
+            }
+        }
+        if photos.is_empty() && sidecars.is_empty() { return; }
+        self.rows.retain(|name, _| {
+            if !photos.is_empty() && photos.contains(&name.to_lowercase()) { return false; }
+            sidecars.is_empty() || !name.rsplit_once('.').is_some_and(|(stem, ext)| {
+                rf_convert::is_camera_raw(&ext.to_ascii_lowercase()) && sidecars.contains(&stem.to_lowercase())
+            })
+        });
     }
 
     // Hiding the controls must never leave a tab silently filtered.
@@ -530,9 +551,42 @@ mod tests {
     fn an_xmp_event_evicts_only_its_raw_even_with_an_unchanged_stamp() {
         let mut f = PhotoFilters::default();
         for name in ["a.b.NEF", "a.b.jpg", "other.NEF"] { insert(&mut f, name, "Nikon", "3"); }
-        f.invalidate_xmp(&[("A.b.XMP".into(), Some(entry("A.b.XMP")))]);
+        f.invalidate_photos(Some(&[("A.b.XMP".into(), Some(entry("A.b.XMP")))]));
         assert!(!f.rows.contains_key("a.b.NEF"));
         assert!(f.rows.contains_key("a.b.jpg") && f.rows.contains_key("other.NEF"));
+    }
+
+    #[test]
+    fn exported_rating_changes_without_a_new_stamp() {
+        let mut f = PhotoFilters::default();
+        for name in ["Ä.b.JPG", "Ä.b.NEF", "other.tif"] { insert(&mut f, name, "Nikon", "3"); }
+        f.invalidate_photos(Some(&[("ä.B.jpg".into(), Some(entry("Ä.b.JPG")))]));
+        assert_eq!(f.photo_badge("Ä.b.JPG"), None);
+        assert_eq!(f.rows.len(), 2);
+        f.invalidate_photos(Some(&[("other.tif".into(), None), ("unrelated.txt".into(), None)]));
+        assert_eq!(f.photo_badge("Ä.b.NEF"), Some((3, false)));
+        assert_eq!(f.rows.len(), 1);
+    }
+
+    #[test]
+    fn a_refresh_drops_old_badges_and_pending_work_but_keeps_checked_stars() {
+        let mut f = PhotoFilters::default();
+        insert(&mut f, "a.jpg", "Nikon", "3");
+        f.selected[RATING].insert("5".into());
+        f.recount(&[entry("a.jpg")], &Filter::default());
+        let token = super::Arc::new(());
+        let worker = super::Arc::downgrade(&token);
+        f.scan = Some((token, super::Task::ready(())));
+        f.invalidate_photos(None);
+        assert_eq!(worker.strong_count(), 0);
+        assert_eq!(f.photo_badge("a.jpg"), None);
+        assert_eq!(f.counts[RATING]["5"], 0);
+        assert!(!f.counts[RATING].contains_key("3"));
+        insert(&mut f, "a.jpg", "Nikon", "5");
+        f.recount(&[entry("a.jpg")], &Filter::default());
+        assert!(f.active() && f.accepts("a.jpg"));
+        assert_eq!(f.counts[RATING]["5"], 1);
+        assert_eq!(f.photo_badge("a.jpg"), Some((5, false)));
     }
 
     #[test]
@@ -547,7 +601,7 @@ mod tests {
             f.rows.get_mut("raw.nef").unwrap().1[super::EDIT] = edit.into();
             assert_eq!(f.photo_badge("raw.nef"), want);
         }
-        f.invalidate_xmp(&[("raw.xmp".into(), None)]);
+        f.invalidate_photos(Some(&[("raw.xmp".into(), None)]));
         assert_eq!(f.photo_badge("raw.nef"), None);
         insert(&mut f, "raw.nef", "Nikon", "2");
         f.disable();

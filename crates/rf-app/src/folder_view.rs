@@ -3347,6 +3347,7 @@ impl FolderView {
             }
             self.refresh_git(cx);
             self.refresh_overlays(cx);
+            self.photo_filters.invalidate_photos(None);
             self.load_inner(true, cx);
         } else {
             self.load(cx);
@@ -3851,7 +3852,10 @@ impl FolderView {
             while let Some(patch) = rx.next().await {
                 let r = this.update(cx, |v, cx| match patch {
                     Some(p) if !v.loading && v.soft_pending.is_none() && !v.is_search() => v.apply_patch(p, cx),
-                    _ => v.soft_reload(cx),
+                    changes => {
+                        v.photo_filters.invalidate_photos(changes.as_deref());
+                        v.soft_reload(cx);
+                    }
                 });
                 if r.is_err() {
                     break;
@@ -4624,6 +4628,8 @@ impl FolderView {
                 }
             }
         }
+        // The sidebar may have opened before the last batch of photos arrived.
+        if done { self.scan_photos(cx); }
         // Small folders: keep fully sorted while streaming. Huge folders: append now, sort once at the end.
         if done && self.try_install_view(view) {
             // sorted on the listing thread
@@ -4850,7 +4856,7 @@ impl FolderView {
         // (a sort by tag keeps the ranks of the changed files, so that a modified tagged file stays where it was)
         let old_ranks = self.sortx_fresh_ranks();
         let old_n = self.entries.len();
-        self.photo_filters.invalidate_xmp(&found);
+        self.photo_filters.invalidate_photos(Some(&found));
         let EntryPatch { fresh, remap, kept, gone_ranks } = patch_entries(&self.entries, found, old_ranks.as_deref().map(|r| r.as_slice()));
         let sorted = match &self.sorted_cache {
             // (a sort by tag or path has its ranks by entry index: the order is made again, not patched)
