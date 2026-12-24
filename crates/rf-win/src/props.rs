@@ -63,28 +63,82 @@ fn display(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     }
 }
 
+// Windows can shorten the camera model and omit the lens on TIFF-based RAWs.
+// Keep the names in the file, even when a handler supplies only some properties.
+fn raw_names(path: &Path, ext: &str) -> Option<exif::Exif> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::windows::fs::MetadataExt;
+
+    if !matches!(ext, "nef" | "arw" | "cr2" | "dng") || crate::drives::is_network_path(path) { return None; }
+    let info = std::fs::symlink_metadata(path).ok()?;
+    if !info.is_file() || crate::propcols::is_online_only(info.file_attributes()) { return None; }
+    let mut prefix = Vec::new();
+    let mut file = std::fs::File::open(path).ok()?;
+    (&mut file).take(256 << 10).read_to_end(&mut prefix).ok()?;
+    // Some DNGs leave their first directory after the pixels. Only relocate
+    // the directory in memory. The name and EXIF offsets still point into the prefix.
+    if ext == "dng" && prefix.starts_with(b"II*\0") {
+        let offset = u32::from_le_bytes(prefix.get(4..8)?.try_into().ok()?) as u64;
+        let end = prefix.len() as u32;
+        if offset >= end as u64 && offset < info.len() {
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            file.take(4096).read_to_end(&mut prefix).ok()?;
+            prefix[4..8].copy_from_slice(&end.to_le_bytes());
+        }
+    }
+    exif::Reader::new().continue_on_error(true).read_from_container(&mut std::io::Cursor::new(prefix))
+        .or_else(|e| e.distill_partial_result(|_| {})).ok()
+}
+
+fn camera_name(data: &exif::Exif, key: &PROPERTYKEY) -> Option<String> {
+    let tag = if *key == PKEY_Photo_CameraModel { exif::Tag::Model }
+        else if *key == PKEY_Photo_CameraManufacturer { exif::Tag::Make }
+        else if *key == PKEY_Photo_LensModel { exif::Tag::LensModel }
+        else { return None };
+    let exif::Value::Ascii(parts) = &data.get_field(tag, exif::In::PRIMARY)?.value else { return None };
+    // Some Nikon files pad the name with many empty strings.
+    let name = std::str::from_utf8(parts.first()?).ok()?.trim();
+    (!name.is_empty() && name.len() < 200 && !name.chars().any(char::is_control)).then(|| name.to_owned())
+}
+
+// A drone may record only the lens specification. It is neither a model
+// name nor necessarily the focal length used for this exposure.
+fn lens_spec(data: &exif::Exif) -> Option<String> {
+    let field = data.get_field(exif::Tag::LensSpecification, exif::In::PRIMARY)?;
+    let exif::Value::Rational(v) = &field.value else { return None };
+    if v.len() != 4 || v.iter().any(|n| n.num == 0 || n.denom == 0) { return None; }
+    let mm = v[0].to_f64();
+    if mm == v[1].to_f64() && v[2].to_f64() == v[3].to_f64() {
+        let suffix = if mm.fract() == 0.0 { ".0" } else { "" };
+        return Some(format!("{mm}{suffix} mm f/{}", v[2].to_f64()));
+    }
+    Some(field.display_value().with_unit(data).to_string())
+}
+
 /// Returns non-empty properties as (label, value).
 pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
     ensure_com();
     let w = wide(path);
     // BESTEFFORT: don't force slow handlers to fully parse; never hydrates cloud files by itself
-    let store: IPropertyStore =
-        match unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_BESTEFFORT | GPS_OPENSLOWITEM) } {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
+    let store: Option<IPropertyStore> =
+        unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_BESTEFFORT | GPS_OPENSLOWITEM) }.ok();
+    let ext = rf_convert::ext_of(path);
+    let raw = raw_names(path, &ext);
+    if raw.is_none() && store.is_none() { return Vec::new(); }
+    let property = |key: &PROPERTYKEY| raw.as_ref().and_then(|data| camera_name(data, key))
+        .or_else(|| display(store.as_ref()?, key));
     let mut out = Vec::new();
     for (label, key) in wanted() {
         if key == PKEY_Video_FrameWidth {
-            if let (Some(wd), Some(h)) = (display(&store, &PKEY_Video_FrameWidth), display(&store, &PKEY_Video_FrameHeight)) {
+            if let (Some(wd), Some(h)) = (property(&PKEY_Video_FrameWidth), property(&PKEY_Video_FrameHeight)) {
                 out.push((label, format!("{wd} × {h}")));
             }
             continue;
         }
-        if let Some(v) = display(&store, &key) {
+        if let Some(v) = property(&key) {
             out.push((label, v));
         }
-        if key == PKEY_Photo_CameraModel && rf_convert::is_picture(&rf_convert::ext_of(path)) {
+        if key == PKEY_Photo_CameraModel && rf_convert::is_picture(&ext) {
             // A handler may expose exposure data even when the camera model is absent.
             for (label, field) in [
                 ("Kamera markası", PKEY_Photo_CameraManufacturer),
@@ -94,8 +148,10 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
                 ("Pozlama süresi", PKEY_Photo_ExposureTime),
                 ("Objektif odak uzaklığı", PKEY_Photo_FocalLength),
             ] {
-                if let Some(value) = display(&store, &field) {
+                if let Some(value) = property(&field) {
                     out.push((label, value));
+                } else if field == PKEY_Photo_LensModel && let Some(spec) = raw.as_ref().and_then(lens_spec) {
+                    out.push(("Lens özellikleri", spec));
                 }
             }
         }
@@ -175,6 +231,16 @@ pub fn set_editable(path: &Path, old: &Editable, new: &Editable) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn camera_names_ignore_padding_and_missing_fields() {
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        tiff.extend_from_slice(&[1, 0, 16, 1, 2, 0, 8, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0]);
+        tiff.extend_from_slice(b"Z 8\0\0\0\0\0");
+        let data = exif::Reader::new().read_raw(tiff).unwrap();
+        assert_eq!(super::camera_name(&data, &super::PKEY_Photo_CameraModel).as_deref(), Some("Z 8"));
+        assert_eq!(super::camera_name(&data, &super::PKEY_Photo_LensModel), None);
+    }
+
     #[test]
     fn focal_length_preserves_fractional_millimetres() {
         assert_eq!(super::focal_length(18.5).as_deref(), Some("18.5 mm"));
