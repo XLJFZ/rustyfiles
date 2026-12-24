@@ -22,10 +22,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::appmenu::{self as model, Fixed, Item, Menu, RowId, Shape};
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel::{self as geo, CloseCause};
@@ -458,7 +457,8 @@ impl MenuView {
         self.active = None;
         self._tasks.clear();
         self.asked.clear();
-        self.entry_icons.clear();
+        // (the window is kept for the next menu: its sprite atlas would keep these pictures for good)
+        super::tray_strip::retire(self.entry_icons.drain().map(|(_, i)| i).collect(), cx);
         self.failed.clear();
         cx.notify();
     }
@@ -722,8 +722,8 @@ impl MenuView {
         let (image, glyph, label) = self.row_content(id);
         let name_row = id == RowId::Fixed(Fixed::Open);
         let lead: AnyElement = match (image, glyph) {
-            (Some(img), _) => gpui_kit::img(img).size(px(18.)).into_any_element(),
-            (None, Some(g)) => Icon::new(g).size(px(16.)).text_color(text).into_any_element(),
+            (Some(img), _) => gpui::img(img).size(px(18.)).into_any_element(),
+            (None, Some(g)) => Icon::new(g).size(icon::MD).text_color(text).into_any_element(),
             (None, None) => div().size(px(16.)).into_any_element(),
         };
         h_flex()

@@ -12,7 +12,7 @@ enum ColumnMetrics {
 
 /// One side column: a folder's items, the one on the way marked.
 @MainActor
-final class MillerColumn: NSScrollView {
+final class MillerColumn: OverlayScrollView {
     /// A folder clicked: go there.
     var onOpenFolder: ((URL) -> Void)?
     /// A file clicked: its folder, with it selected.

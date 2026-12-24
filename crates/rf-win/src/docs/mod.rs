@@ -23,6 +23,8 @@ pub enum Kind {
     Docx,
     Xlsx,
     Pptx,
+    /// EPUB book chapters as Markdown text.
+    Epub,
     /// OpenDocument text, spreadsheet or presentation (their text).
     Odf,
     /// A UYAP document, the Turkish courts' own format (`udf`).
@@ -45,6 +47,7 @@ pub fn kind_of(ext: &str, head: &[u8]) -> Option<Kind> {
         "docx" | "docm" | "dotx" if zip => Some(Kind::Docx),
         "xlsx" | "xlsm" | "xltx" if zip => Some(Kind::Xlsx),
         "pptx" | "pptm" | "ppsx" | "potx" if zip => Some(Kind::Pptx),
+        "epub" if zip => Some(Kind::Epub),
         "odt" | "ods" | "odp" | "ott" if zip => Some(Kind::Odf),
         "udf" if zip => Some(Kind::Udf),
         "rtf" if head.starts_with(b"{\\rtf") => Some(Kind::Rtf),
@@ -62,6 +65,7 @@ pub fn read(path: &Path, kind: Kind, tr: Tr) -> Result<Doc> {
         Kind::Docx => Doc::Markdown(docx(path)?),
         Kind::Xlsx => Doc::Markdown(xlsx(path)?),
         Kind::Pptx => Doc::Markdown(pptx(path)?),
+        Kind::Epub => Doc::Markdown(epub(path)?),
         Kind::Odf => Doc::Markdown(odf(path)?),
         Kind::Udf => Doc::Markdown(udf(path)?),
         Kind::Rtf => Doc::Markdown(rtf(&read_limited(path, 16 << 20)?)),
@@ -79,6 +83,13 @@ fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     std::fs::File::open(path)?.take(max).read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+/// Reads an EPUB through the converter's spine-aware parser and keeps its Markdown text.
+fn epub(path: &Path) -> Result<String> {
+    let mut notes = Vec::new();
+    let doc = rf_convert::read_document(path)?;
+    Ok(String::from_utf8(rf_convert::write_document(&doc, rf_convert::DocFormat::Md, &mut notes)?)?)
 }
 
 /// One member of a zip container as text (UTF-8, as OOXML and ODF parts are); None if absent.
@@ -896,6 +907,12 @@ mod tests {
         assert!(md.contains("Bu **önemli bir** *not*: 2\\*3\n\n"), "{md}");
         assert!(md.contains("- madde\n\n"), "{md}");
         assert!(md.contains("| Ad | Tutar |\n| --- | --- |\n| a\\|b | 5 |\n"), "{md}");
+    }
+
+    #[test]
+    fn epub_is_a_document() {
+        assert_eq!(kind_of("epub", b"PK\x03\x04"), Some(Kind::Epub));
+        assert_eq!(kind_of("epub", b"not a zip"), None);
     }
 
     #[test]

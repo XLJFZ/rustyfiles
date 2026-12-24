@@ -197,8 +197,45 @@ fn app_path(_exe: &str) -> Option<PathBuf> {
     None
 }
 
+/// A torrent's start or end as a Windows notification (when `hd_torrent_notices` is on): Watch for a video while it downloads, Show
+/// in folder once it is done; a click on the notification itself does the same. The start and the end share one tag, so the end
+/// replaces the start. Called on the download's own thread; the notification is posted on a thread of its own (toast_post::show).
+/// (the owner, 2026-12-24: "torrent indirmesi başlayınca bir de bildirim versin, bitince vs.")
+#[cfg(windows)]
+fn torrent_notice(gid: &str, title: &str, name: &str, watch: Option<PathBuf>, done: Option<PathBuf>) {
+    let tag = format!("hd-{gid}");
+    let mut buttons = Vec::new();
+    if watch.is_some() {
+        buttons.push(rf_win::toast_post::Button { label: crate::t!("İzle").to_string(), argument: "watch".into() });
+    }
+    if done.is_some() {
+        buttons.push(rf_win::toast_post::Button { label: crate::t!("Klasörde göster").to_string(), argument: "show".into() });
+    }
+    let launch = if watch.is_some() { "watch" } else if done.is_some() { "show" } else { "" };
+    let toast = rf_win::toast_post::Toast { tag: &tag, title, lines: &[name], launch, buttons: &buttons, stays: false };
+    let r = rf_win::toast_post::show(crate::installer::APP_ID, &toast, move |arg| match arg.as_str() {
+        "watch" => {
+            if let Some(p) = &watch {
+                crate::look::ipc::send(crate::look::ipc::Msg::Show(p.clone(), crate::look::ShowOpts::default()), true);
+            }
+        }
+        "show" => {
+            if let Some(p) = &done {
+                crate::dock::actions::run_rustyfiles(crate::dock::actions::show_in_folder_args(p));
+            }
+        }
+        _ => {}
+    });
+    if let Err(e) = r {
+        log::debug!("hyperdownload: the torrent notification was not shown: {e}");
+    }
+}
+
+#[cfg(not(windows))]
+fn torrent_notice(_gid: &str, _title: &str, _name: &str, _watch: Option<PathBuf>, _done: Option<PathBuf>) {}
+
 /// Shows a download HyperDownload already has (handed over by the browser) as a card, into the Downloads folder.
-pub fn follow(gid: String, cx: &mut gpui_kit::App) {
+pub fn follow(gid: String, cx: &mut gpui::App) {
     let dir = download_folder(cx.global::<crate::settings::Settings>()).unwrap_or_default();
     download_source(Source::Follow(gid), dir, cx)
 }
@@ -269,7 +306,7 @@ pub fn running() -> Option<Rpc> {
 }
 
 /// "Bağlantıdan indir…": asks for a link (one on the clipboard is filled in) and downloads it into `dir` with HyperDownload.
-pub fn ask_link(dir: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+pub fn ask_link(dir: PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
     use crate::prompt::{Button, Kind};
     let initial = cx.read_from_clipboard().and_then(|c| c.text()).map(|t| t.trim().to_string()).filter(|t| is_link(t)).unwrap_or_default();
     crate::prompt::show(
@@ -415,7 +452,7 @@ type Ask = (String, Vec<(String, u64)>, Vec<usize>, std::sync::mpsc::Sender<Opti
 
 /// Shows the torrent's files as a folder tree with check boxes over a main window (the one in front when it is one); "İndir" sends
 /// the ticked ones (`torrent_choice`). Without a main window the suggested files are taken.
-fn ask_files(name: String, files: Vec<(String, u64)>, suggested: Vec<usize>, reply: std::sync::mpsc::Sender<Option<Vec<usize>>>, cx: &mut gpui_kit::App) {
+fn ask_files(name: String, files: Vec<(String, u64)>, suggested: Vec<usize>, reply: std::sync::mpsc::Sender<Option<Vec<usize>>>, cx: &mut gpui::App) {
     let mains = crate::workspace::main_windows(cx);
     // (only a main window paints the choice: one in front that is Settings or DirectLook would leave the download waiting)
     let win = cx.active_window().filter(|w| mains.iter().any(|m| m.window_id() == w.window_id())).or_else(|| mains.first().copied());
@@ -464,7 +501,7 @@ pub fn base64(data: &[u8]) -> String {
 }
 
 /// A link pasted into a folder (Ctrl+V with a link and no files on the clipboard): asks whether to download it there.
-pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui::App) {
     use crate::prompt::{Button, Kind};
     let Some(win) = cx.active_window() else { return };
     let _ = win.update(cx, move |_, window, cx| {
@@ -486,16 +523,16 @@ pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
 }
 
 /// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
-pub fn download(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn download(url: String, dir: PathBuf, cx: &mut gpui::App) {
     download_source(Source::Link(url), dir, cx)
 }
 
 /// A `.torrent` file's download, into `dir`.
-pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui::App) {
     download_source(Source::TorrentFile(file), dir, cx)
 }
 
-pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
     let label = match &source {
         Source::Link(u) => label_of(u),
         Source::TorrentFile(p) => p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -521,7 +558,7 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
                 let id = card.load(std::sync::atomic::Ordering::Relaxed);
                 let _ = cx.update(|cx| {
                     let p = path.clone();
-                    let run: std::rc::Rc<dyn Fn(&mut gpui_kit::App)> = std::rc::Rc::new(move |_cx| {
+                    let run: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(move |_cx| {
                         crate::look::ipc::send(crate::look::ipc::Msg::Show(p.clone(), crate::look::ShowOpts::default()), true);
                     });
                     crate::status_center::set_live_action(cx, id, (crate::t!("İzle").to_string(), run));
@@ -538,6 +575,8 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
     })
     .detach();
     let card_of_thread = card.clone();
+    // (read here, on the interface thread: the download's own thread has no settings of its own)
+    let notices = cx.global::<crate::settings::Settings>().hd_torrent_notices;
     let id = crate::status_center::start_with_id(
         cx,
         title,
@@ -562,6 +601,8 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
             let mut paused = false;
             let mut asked = false;
             let mut offered = false;
+            let mut told_start = false;
+            let mut watch_path: Option<PathBuf> = None;
             let mut mark = PartMark(None);
             loop {
                 std::thread::sleep(Duration::from_millis(300));
@@ -656,7 +697,14 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
                         let name = Path::new(&file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         let _ = watch_tx.unbounded_send(crate::look::stream::path(url, &name));
                         offered = true;
+                        watch_path = Some(crate::look::stream::path(url, &name));
                     }
+                }
+                // a torrent says it started, once, as a Windows notification (with Watch when its main file plays)
+                if notices && !told_start && s.status == "active" && v.get("hdKind").and_then(Value::as_str) == Some("torrent") && !crate::downloads_view::is_searching(&v) {
+                    told_start = true;
+                    let tname = v.get("hdTitle").and_then(Value::as_str).filter(|n| !n.is_empty()).or_else(|| v.pointer("/bittorrent/info/name").and_then(Value::as_str)).unwrap_or_default().to_string();
+                    torrent_notice(&gid, crate::t!("Torrent indiriliyor"), &tname, watch_path.clone(), None);
                 }
                 match s.status.as_str() {
                     "complete" => {
@@ -668,6 +716,9 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
                             (true, Some(n), Some(d)) => Some(d.join(n)),
                             _ => s.path.clone(),
                         };
+                        if notices && torrent && let Some(place) = &place {
+                            torrent_notice(&gid, crate::t!("Torrent indirildi"), tname.as_deref().unwrap_or_default(), None, Some(place.clone()));
+                        }
                         if let Some(place) = place {
                             let name = if torrent { tname.unwrap_or_default() } else { place.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
                             crate::hd_history::record(crate::hd_history::Entry {

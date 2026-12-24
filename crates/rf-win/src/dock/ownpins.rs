@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{DockApp, IconSource, Launch, PinnedApp, looks_packaged};
+use super::model::{DockApp, IconSource, Launch, PinnedApp, is_uuid, is_web_app, looks_packaged};
 
 /// The file's name in the config folder.
 pub const FILE: &str = "dock-pins.json";
@@ -103,13 +103,27 @@ impl OwnPin {
     }
 }
 
+/// The AppUserModelID in a dock app's key, for a pin that starts the program `exe` (lower case); `None` when the key is a path or a
+/// process. WHY a classic app's id is kept too: its jump list is named by it, and with the app closed there is no window left to ask
+/// (Visual Studio, pinned from its window, lost Pinned and Recent from its menu each time it was closed). A browser's site is left
+/// out: the pin starts the browser, and with the site's id it would no longer take the browser's windows (issues 150 and 2687).
+fn app_id_of(key: &str, exe: &str) -> Option<String> {
+    let key = key.to_lowercase();
+    let program = key == exe || key.contains(['\\', '/']) || key.starts_with("pid:");
+    (!key.is_empty() && !program && !is_web_app(&key) && !is_uuid(&key)).then_some(key)
+}
+
 /// The pin for a dock app that is not pinned yet. `None` when the app cannot be started again (no known way to start it): a pin that
 /// does nothing is no pin.
 pub fn pin_from_app(app: &DockApp) -> Option<OwnPin> {
     let launch = app.launch.as_ref()?;
     let (launch_rec, exe, aumid) = match launch {
         Launch::Link(path) => (LaunchRec::Link { path: path.clone() }, None, None),
-        Launch::Exe { path, args } => (LaunchRec::Exe { path: path.clone(), args: args.clone() }, Some(path.to_string_lossy().to_lowercase()), looks_packaged(&app.key).then(|| app.key.to_lowercase())),
+        Launch::Exe { path, args } => {
+            let exe = path.to_string_lossy().to_lowercase();
+            let id = app_id_of(&app.key, &exe);
+            (LaunchRec::Exe { path: path.clone(), args: args.clone() }, Some(exe), id)
+        }
         Launch::Packaged(id) => (LaunchRec::Packaged { id: id.clone() }, None, Some(id.to_lowercase())),
     };
     // the icon: the app's own; a running window's own icon cannot be kept, so the program's (or the package's) is used
@@ -566,6 +580,20 @@ pub fn heal(path: &Path) -> usize {
         }
         let LaunchRec::Exe { path: old, .. } = &pin.launch else { continue };
         if old.exists() {
+            // the program is still there but the installer folder its icon was taken from is gone (an MSI update removes the
+            // folder named after the old product code, issue 5128): the program's own icon stands in for it. Only that folder:
+            // a picture the user chose himself may be on a drive that is away for now and must not be replaced
+            let icon_gone = match &pin.icon {
+                IconRec::File { path } | IconRec::Resource { file: path, .. } => {
+                    path != old && !path.exists() && path.to_string_lossy().replace('/', "\\").to_lowercase().contains("\\microsoft\\installer\\")
+                }
+                _ => false,
+            };
+            if icon_gone {
+                pin.icon = IconRec::File { path: old.clone() };
+                log::info!("dock: the pin of {} lost its icon file, the program's own icon stands in", pin.name);
+                changed += 1;
+            }
             continue;
         }
         let Some(new) = relocated(old, list_dirs, |f| f.exists()) else { continue };
@@ -595,6 +623,7 @@ pub fn heal(path: &Path) -> usize {
 
 /// Older pins made from a running Store window kept its versioned executable and lost the window icon on close (#3961).
 /// Only repair plain executable pins. If Start already supplied the same pin, keep its position and picture.
+/// An id the window set at run time is no package's, so it does not make the pin another app's.
 fn repair_store_pins(pins: &mut Vec<OwnPin>, resolve: impl Fn(&Path) -> Option<String>) -> usize {
     let mut known: Vec<String> = pins.iter().filter_map(|p| match &p.launch {
         LaunchRec::Packaged { id } => Some(id.to_lowercase()),
@@ -603,7 +632,7 @@ fn repair_store_pins(pins: &mut Vec<OwnPin>, resolve: impl Fn(&Path) -> Option<S
     let mut count = 0;
     pins.retain_mut(|pin| {
         let LaunchRec::Exe { path, args } = &pin.launch else { return true };
-        if !args.is_empty() || pin.aumid.is_some() || !matches!(&pin.icon, IconRec::File { path: icon } if icon == path) {
+        if !args.is_empty() || pin.aumid.as_deref().is_some_and(|id| looks_packaged(id) || is_web_app(id) || is_uuid(id)) || !matches!(&pin.icon, IconRec::File { path: icon } if icon == path) {
             return true;
         }
         let Some(id) = resolve(path) else { return true };
@@ -748,6 +777,13 @@ mod tests {
         assert_eq!(repair_store_pins(&mut pins, |_| Some(id.into())), 1);
         assert_eq!(pins, [custom, start, args]);
         assert_eq!(repair_store_pins(&mut pins, |_| panic!("nothing to repair")), 0);
+        // the id a Store app's window set at run time does not stand in the way, a package's own id does
+        let named = |id: &str| OwnPin { aumid: Some(id.into()), exe: Some(r"c:\apps\sample.exe".into()), launch: LaunchRec::Exe { path: r"C:\Apps\sample.exe".into(), args: String::new() },
+            icon: IconRec::File { path: r"C:\Apps\sample.exe".into() }, name: "Sample".into() };
+        let mut pins = vec![named("desktop.runtime"), named("other_family!app")];
+        assert_eq!(repair_store_pins(&mut pins, |_| Some(id.into())), 1);
+        assert_eq!(pins[0].launch, LaunchRec::Packaged { id: id.into() });
+        assert_eq!(pins[1], named("other_family!app"));
     }
 
     #[test]
@@ -926,6 +962,35 @@ mod tests {
         assert_eq!(p.icon, IconSource::File(PathBuf::from(r"C:\N\notepad.exe")));
         // and it is found again as a running app with the same key
         assert!(f.is_pinned(&app));
+    }
+
+    #[test]
+    fn a_classic_app_pinned_from_its_window_keeps_its_id_when_it_is_closed() {
+        // Visual Studio's jump list is named by the id its windows carry. The pin kept only the program, so with the app closed the
+        // menu looked for a list named by the program's path, which does not exist, and showed no Pinned and no Recent.
+        const DEVENV: &str = r"C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\devenv.exe";
+        let mut f = PinFile { seeded: true, ..PinFile::default() };
+        let running = dock_app("Devenv", "VisualStudio.e4cb6bf8", Some(Launch::Exe { path: PathBuf::from(DEVENV), args: String::new() }), false);
+        assert!(f.pin(&running));
+        assert_eq!(f.pins[0].aumid.as_deref(), Some("visualstudio.e4cb6bf8"));
+        assert_eq!(f.pins[0].exe, Some(DEVENV.to_lowercase()), "a window that names itself otherwise is still matched by its program");
+        assert!(f.is_pinned(&running));
+        let items = super::super::model::merge(&[f.pins[0].to_pinned()], vec![], 0);
+        let super::super::model::DockItem::App(closed) = &items[0] else { panic!("the pin is not shown") };
+        assert!(!closed.running());
+        assert_eq!(crate::jumplists::AppKey::from_dock_app(closed).aumid.as_deref(), Some("visualstudio.e4cb6bf8"));
+    }
+
+    #[test]
+    fn a_pin_that_starts_the_program_takes_no_id_from_a_path_a_process_or_a_site() {
+        let exe = r"C:\B\browser.exe";
+        for key in [r"c:\b\browser.exe", r"c:\b\helper.exe", "pid:5", "", "chrome._crx_abc", "firefox:taskbartab", "0b0e4c1a-1111-2222-3333-444455556666"] {
+            let app = dock_app("Browser", key, Some(Launch::Exe { path: PathBuf::from(exe), args: String::new() }), false);
+            assert_eq!(pin_from_app(&app).unwrap().aumid, None, "{key}");
+        }
+        // (a program with no folder in its name is its own key too)
+        let bare = dock_app("Notepad", "n.exe", Some(Launch::Exe { path: PathBuf::from("n.exe"), args: String::new() }), false);
+        assert_eq!(pin_from_app(&bare).unwrap().aumid, None);
     }
 
     #[test]
@@ -1181,6 +1246,37 @@ mod relocate_tests {
         assert_eq!(f.pins[0].icon, IconRec::File { path: firefox });
         assert_eq!(f.pins[1].icon, IconRec::File { path: custom }, "a chosen picture stays");
         assert!(matches!(&f.pins[2].icon, IconRec::File { path } if path.to_string_lossy().ends_with("site.ico")), "another program is left alone");
+        assert_eq!(heal(&file_path), 0, "nothing more to repair");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn heal_stands_the_program_in_for_a_missing_icon_file() {
+        // issue 5128: an MSI update removed the installer folder the pin's icon lived in, the program itself stayed
+        use super::{IconRec, LaunchRec, Loaded, OwnPin, PinFile, heal, load_checked, save};
+        let root = std::env::temp_dir().join(format!("rf-heal-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let program = root.join("frame-rust.exe");
+        std::fs::write(&program, b"x").unwrap();
+        let kept_icon = root.join("mine.ico");
+        std::fs::write(&kept_icon, b"x").unwrap();
+        let pin = |name: &str, icon: PathBuf| OwnPin {
+            name: name.into(),
+            aumid: None,
+            exe: Some(program.to_string_lossy().to_lowercase()),
+            launch: LaunchRec::Exe { path: program.clone(), args: String::new() },
+            icon: IconRec::File { path: icon },
+        };
+        let gone = root.join("Microsoft").join("Installer").join("{old-product}").join("AppIcon.ico");
+        let pins = vec![pin("Gone", gone), pin("Kept", kept_icon.clone()), pin("Chosen", root.join("mine-gone.ico"))];
+        let file_path = root.join("dock-pins.json");
+        save(&file_path, &PinFile { version: 1, seeded: true, pins, left: Vec::new() }).unwrap();
+        assert_eq!(heal(&file_path), 1);
+        let Loaded::Found(f) = load_checked(&file_path) else { panic!("the file is gone") };
+        assert_eq!(f.pins[0].icon, IconRec::File { path: program });
+        assert_eq!(f.pins[1].icon, IconRec::File { path: kept_icon }, "an icon file that is still there stays");
+        assert!(matches!(&f.pins[2].icon, IconRec::File { path } if path.ends_with("mine-gone.ico")), "a chosen picture that is away for now stays");
         assert_eq!(heal(&file_path), 0, "nothing more to repair");
         let _ = std::fs::remove_dir_all(&root);
     }

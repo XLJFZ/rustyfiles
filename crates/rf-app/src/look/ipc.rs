@@ -185,8 +185,17 @@ pub fn send(msg: Msg, start: bool) {
         }
         // (DirectLook leaves with this process when nothing else needs it, a crash included: see `app::watch_parent`)
         cmd.args([PARENT_ARG, &std::process::id().to_string()]);
-        if let Err(e) = cmd.spawn() {
-            log::warn!("directlook başlatılamadı: {e}");
+        match cmd.spawn() {
+            // On Linux a child that ends stays a zombie until its parent waits for it, so a DirectLook that left (Quit from
+            // Settings, a crash) stayed in the process list for as long as rustyfiles ran. This thread exists only for the start,
+            // so it is the one that waits. (Windows keeps no such entry: dropping the handle is enough there.)
+            #[cfg(unix)]
+            Ok(mut child) => {
+                let _ = child.wait();
+            }
+            #[cfg(not(unix))]
+            Ok(_) => {}
+            Err(e) => log::warn!("directlook başlatılamadı: {e}"),
         }
     });
 }

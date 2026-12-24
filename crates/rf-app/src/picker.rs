@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use futures::StreamExt;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, tokens::icon};
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
 use rf_core::Location;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rustyfiles_dialog::proto::{Mode, Request, Response, first_ext, read_msg, write_msg};
 
 use crate::folder_view::FolderView;
@@ -189,7 +189,7 @@ fn use_windows_dialog(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
 
 /// The button for it, beside the pin; only when the dialog named its app.
 fn windows_dialog_button(s: &PickSession, p: &Palette, cx: &mut Context<Workspace>) -> Option<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     if app_key(&s.req).is_empty() {
         return None;
     }
@@ -209,8 +209,8 @@ fn windows_dialog_button(s: &PickSession, p: &Palette, cx: &mut Context<Workspac
             .border_color(p.border)
             .bg(p.card_bg)
             .hover(|d| d.bg(p.hover))
-            .child(Icon::new(L::AppWindow).size(px(16.)).text_color(p.text_secondary))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(Icon::new(L::AppWindow).size(icon::MD).text_color(p.text_secondary))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
             .on_click(cx.listener(|ws, _, window, cx| use_windows_dialog(ws, window, cx)))
             .into_any_element(),
     )
@@ -224,7 +224,7 @@ fn app_key(req: &Request) -> String {
 /// The pin button of the dialog's strip: the app's Open / Save window always starts in the folder shown now, or (pressed again
 /// there) starts where the app asks again. Only when the dialog named its app.
 fn start_pin(ws: &Workspace, s: &PickSession, p: &Palette, cx: &mut Context<Workspace>) -> Option<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     let key = app_key(&s.req);
     if key.is_empty() {
         return None;
@@ -253,8 +253,8 @@ fn start_pin(ws: &Workspace, s: &PickSession, p: &Palette, cx: &mut Context<Work
             .border_color(p.border)
             .bg(p.card_bg)
             .hover(|d| d.bg(p.hover))
-            .child(Icon::new(L::Pin).size(px(16.)).text_color(if here { accent } else { icon_color }))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(Icon::new(L::Pin).size(icon::MD).text_color(if here { accent } else { icon_color }))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
             .on_click(move |_, _, cx| {
                 let (key, dir) = (key.clone(), dir.clone());
                 crate::settings::update(cx, move |st| {
@@ -370,10 +370,15 @@ pub(crate) fn pasted_text(ws: &mut Workspace, text: &str, window: &mut Window, c
     if name.is_empty() {
         return;
     }
+    if let Some(u) = &s.uia {
+        u.set_name(&name);
+    }
     s.name.update(cx, |st, cx| {
         st.set_value(name, window, cx);
         st.focus(window, cx);
     });
+    // (a value set from here sends the box no Change, so the names that begin with it were never offered as when typed, issue 4350)
+    suggest(ws, cx);
 }
 
 #[cfg(test)]
@@ -401,7 +406,7 @@ mod size_tests {
 
     // (not `super::*`: GPUI's own `test` attribute would come with it)
     use super::{picker_size_for, placement_bounds};
-    use gpui_kit::{Bounds, point, px, size};
+    use gpui::{Bounds, point, px, size};
 
     #[test]
     fn the_pointer_snaps_only_in_the_save_dialog() {
@@ -493,12 +498,12 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
     // The user's placement preference decides where on that monitor's work area the dialog sits (issue 1022).
     let placement = cx.try_global::<crate::settings::Settings>().map(|s| s.dialog_placement).unwrap_or_default();
     let bounds = placement_bounds(placement, display_area(display, cx), picker_size(display, cx));
-    let options = WindowOptions {
+    let options = gpui::WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display,
         window_min_size: Some(size(px(640.), px(400.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
-        ..gpui_kit::component::TitleBar::window_options()
+        ..rf_ui::title_bar::window_options()
     };
     // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in
     let start_path = start.path().map(Path::to_path_buf);
@@ -510,7 +515,7 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
     let pipe = RefCell::new(Some(pipe));
     let shown_hwnd = Rc::new(Cell::new(0isize));
     let sh = shown_hwnd.clone();
-    let opened = crate::look::window::open_root_window_now(options, cx, move |window, cx| {
+    let opened = rf_ui::root::open(options, cx, move |window, cx| {
         window.set_window_title(&title);
         let hwnd = crate::look::window::hwnd_of(window);
         sh.set(hwnd);
@@ -823,6 +828,15 @@ pub(crate) fn save_ext(spec: &str, default_ext: &str) -> Option<String> {
     first_ext(spec).or_else(|| (!default_ext.is_empty()).then(|| default_ext.to_string()))
 }
 
+/// Whether a name being saved gets the file type's extension: it has none, or what follows its last dot is neither one of the chosen
+/// type's extensions nor a type Windows knows (`known`). Outlook's "…_v2.0.xlsx" came to the box as "…_v2.0", whose ".0" counted as
+/// an extension, and the attachment was saved with none (issue 2567).
+pub(crate) fn adds_type_ext(typed: Option<&str>, spec: &str, known: impl Fn(&str) -> bool) -> bool {
+    let Some(ext) = typed.filter(|e| !e.is_empty()) else { return true };
+    let of_type = spec.split(';').map(str::trim).filter_map(|p| p.strip_prefix("*.")).any(|e| e.eq_ignore_ascii_case(ext));
+    !of_type && !known(ext)
+}
+
 /// The name box's text after the file type changed from `old` to `new`, as Windows' own dialog does it: a name ending in one of the
 /// old type's extensions gets the new type's first one ("photo.png" → "photo.jpg"). `None`: the text stays (no extension, one of
 /// another type, or a type with no extension of its own such as "All files").
@@ -909,7 +923,7 @@ pub(crate) fn suggest_key(s: &PickSession, ev: &KeyDownEvent, window: &mut Windo
 
 /// The list of suggestions, over the name box (the box is at the window's bottom).
 fn suggestions(s: &Rc<PickSession>, p: &Palette) -> Option<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     let shown = s.suggest.borrow();
     if shown.names.is_empty() {
         return None;
@@ -928,7 +942,7 @@ fn suggestions(s: &Rc<PickSession>, p: &Palette) -> Option<AnyElement> {
             .when(shown.at == Some(i), |d| d.bg(p.selection))
             .hover(|d| d.bg(p.hover))
             .cursor_pointer()
-            .child(Icon::new(if *dir { L::Folder } else { L::File }).size(px(14.)).text_color(if *dir { p.accent } else { p.text_secondary }))
+            .child(Icon::new(if *dir { L::Folder } else { L::File }).size(icon::SM).text_color(if *dir { p.accent } else { p.text_secondary }))
             .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name.clone()))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
@@ -1159,11 +1173,14 @@ fn accept_as_typed(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wor
             if !valid_save_target(&target) {
                 return tell(t!("Dosya adı şu karakterleri içeremez: \\ / : * ? \" < > | ve nokta ile bitemez."), window, cx);
             }
-            if target.extension().is_none() {
-                let ext = save_ext(&s.patterns(), &s.req.default_ext);
-                if let Some(ext) = ext {
-                    target.set_extension(ext);
-                }
+            let typed_ext = target.extension().map(|e| e.to_string_lossy().into_owned());
+            if adds_type_ext(typed_ext.as_deref(), &s.patterns(), rf_win::shell::is_known_ext)
+                && let Some(ext) = save_ext(&s.patterns(), &s.req.default_ext)
+            {
+                // (added after the whole name: "report_v2.0" becomes "report_v2.0.xlsx", not "report_v2.xlsx")
+                let mut name = target.file_name().unwrap_or_default().to_os_string();
+                name.push(format!(".{ext}"));
+                target.set_file_name(name);
             }
             if target.exists() && s.req.overwrite_prompt {
                 confirm_overwrite(target, window, cx);
@@ -1313,7 +1330,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
     // less its label), then the window's switches, the file type, and the buttons at the right.
     //   [ 🗎 name ……………………………………………………… ]
     //   [pin][Windows]  [ file type ▾ ]        [ Save ] [ Cancel ]
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     let icon = if s.req.mode == Mode::Folder { L::Folder } else { L::File };
     let prefix = div().pl_1().pr_1().text_color(p.text_secondary).child(Icon::new(icon).size(px(15.)));
     let name_row = h_flex()
@@ -1327,7 +1344,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .border_color(p.border)
         .child(div().flex_1().min_w_0().child(
             // (right-to-left names: the selection lit where the letters are, as in the other boxes, #2015)
-            crate::rtl::selection(&s.name, rems(0.875), crate::text_menu::input(&s.name).appearance(false).prefix(prefix)),
+            crate::text_menu::input(&s.name).appearance(false).prefix(prefix),
         ))
         .relative()
         .key_context(crate::actions::PICK_NAME_CTX)
@@ -1346,8 +1363,8 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .border_color(p.border)
         .bg(p.card_bg)
         .hover(|d| d.bg(p.hover))
-        .child(Icon::new(L::FolderOpen).size(px(16.)).text_color(p.text_secondary))
-        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Quick jump (Ctrl+G)")).build(w, cx))
+        .child(Icon::new(L::FolderOpen).size(icon::MD).text_color(p.text_secondary))
+        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Quick jump (Ctrl+G)"), cx))
         .on_click(cx.listener(|ws, _, window, cx| ws.toggle_quick_jump(window, cx)));
     let action_row = h_flex()
         .w_full()
@@ -1391,7 +1408,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{SUGGESTED, folder_choice, name_after_folder, names_text, parse_names, renamed_for_type, resolve, save_ext, suggested, typed_shortcut, valid_save_target};
+    use super::{SUGGESTED, adds_type_ext, folder_choice, name_after_folder, names_text, parse_names, renamed_for_type, resolve, save_ext, suggested, typed_shortcut, valid_save_target};
 
     /// A name typed into the file name box may be a shortcut's (a folder of shortcuts to get around with, as in Windows' own
     /// dialog): "Projects" names "Projects.lnk" when there is one, and "Projects.lnk" itself; a path too.
@@ -1431,6 +1448,17 @@ mod tests {
         assert!(!valid_save_target(Path::new(r"C:\Users\me\Downloads\rapor.")));
         assert!(valid_save_target(Path::new(r"C:\Users\me\Downloads\Paper title - subtitle.pdf")));
         assert!(valid_save_target(Path::new(r"\\server\share\a b.pdf")));
+    }
+
+    /// Issue 2567: a last part that is no file type is part of the name, and the type's extension goes after it.
+    #[test]
+    fn a_version_number_at_the_end_of_a_name_is_not_its_extension() {
+        let known = |e: &str| ["xlsx", "txt", "png"].contains(&e);
+        assert!(adds_type_ext(Some("0"), "*.xlsx", known), "report_v2.0");
+        assert!(adds_type_ext(None, "*.xlsx", known));
+        assert!(!adds_type_ext(Some("XLSX"), "*.xlsx", known), "the type's own extension stays");
+        assert!(!adds_type_ext(Some("txt"), "*.xlsx", known), "a known type typed on purpose stays");
+        assert!(!adds_type_ext(Some("prproj"), "*.prproj", |_| false), "the chosen type's own, even unregistered");
     }
 
     /// Issue 424: the chosen file type decides the extension, as in Windows' own dialog.

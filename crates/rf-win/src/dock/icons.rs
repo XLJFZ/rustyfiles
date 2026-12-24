@@ -26,8 +26,13 @@ pub fn icon_bgra(src: &IconSource, px: u32) -> anyhow::Result<Bgra> {
 /// What the system gives for `src` when about `px` is wanted, at the size it came in (not fitted to a square). The dock's own loader
 /// (`iconload`) takes it from here and does the resampling itself, from this picture, once for every size it keeps.
 pub(super) fn raw_icon(src: &IconSource, px: u32) -> anyhow::Result<Bgra> {
+    raw_icon_in(src, px, false)
+}
+
+/// [`raw_icon`]; `first`: the shell is asked before everything that waits for it.
+fn raw_icon_in(src: &IconSource, px: u32, first: bool) -> anyhow::Result<Bgra> {
     anyhow::ensure!((1..=1024).contains(&px), "icon size {px} out of range");
-    let shell = |p: &Path| on_shell_thread(p.to_path_buf(), request_size(px));
+    let shell = |p: &Path| on_shell_thread(p.to_path_buf(), request_size(px), first);
     let got = match src {
         IconSource::File(p) => shell(p)?,
         IconSource::Shell(name) => shell(Path::new(name))?,
@@ -49,6 +54,9 @@ pub(super) fn raw_icon(src: &IconSource, px: u32) -> anyhow::Result<Bgra> {
 /// The first of `srcs` that gives a picture (see [`crate::dock::DockApp::icon_chain`]): the app's own icon, then what its windows have
 /// set themselves, then its package's logo. The error is the first source's, which is the one that says why the app has no icon of its
 /// own. An empty list is an error too.
+///
+/// For what the user is looking at now (the cards of Alt+Tab): the shell is asked before the icons that wait for it, or a card would
+/// stay empty behind the hundreds Start's "All apps" asks for.
 pub fn icon_bgra_chain(srcs: &[IconSource], px: u32) -> anyhow::Result<Bgra> {
     let mut first_error = None;
     for src in srcs {
@@ -63,7 +71,7 @@ pub fn icon_bgra_chain(srcs: &[IconSource], px: u32) -> anyhow::Result<Bgra> {
             log::debug!("dock icon: {src:?} gave its package's logo in {:?}", t.elapsed());
             return Ok(fit_square(&logo.bgra, px));
         }
-        match icon_bgra(src, px) {
+        match raw_icon_in(src, px, true).map(|b| fit_square(&b, px)) {
             Ok(b) => {
                 log::debug!("dock icon: {src:?} gave a picture in {:?}", t.elapsed());
                 return Ok(b);
@@ -101,8 +109,10 @@ const SHELL_QUEUE_CAP: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The shell's icon for `p`, asked on the shell thread and waited for here, with a limit (see [`crate::sta::call`] for what happened
 /// when the dock's worker threads asked the shell themselves).
-fn on_shell_thread(p: std::path::PathBuf, size: u32) -> anyhow::Result<Bgra> {
-    match crate::sta::call_from_start(SHELL_TIMEOUT, SHELL_QUEUE_CAP, move || shell_icon(&p, size)) {
+fn on_shell_thread(p: std::path::PathBuf, size: u32, first: bool) -> anyhow::Result<Bgra> {
+    let ask = move || shell_icon(&p, size);
+    let got = if first { crate::sta::call_first_from_start(SHELL_TIMEOUT, SHELL_QUEUE_CAP, ask) } else { crate::sta::call_from_start(SHELL_TIMEOUT, SHELL_QUEUE_CAP, ask) };
+    match got {
         Some(r) => r,
         None => anyhow::bail!("the shell did not give the icon in {SHELL_TIMEOUT:?}"),
     }

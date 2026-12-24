@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui_kit::*;
+use gpui::*;
 use rf_core::Entry;
 use rf_win::thumbs::{Bgra, Kind, Request, Response, ThumbPool, folder_has_own_icon, has_unique_icon};
 
@@ -76,8 +76,24 @@ pub struct ImageCache {
     budget: usize,
     /// What the settings page shows about this cache (see `thumb_cache`).
     stats: Arc<crate::thumb_cache::CacheStats>,
+    /// The keys of the pictures of a phone's items asked for so far ([`Self::device_thumb`]): the ones that failed are asked again
+    /// after the folder is read again ([`Self::retry_failed_device_thumbs`]).
+    device_keys: std::collections::HashSet<u64>,
     _task: Task<()>,
     _settings_sub: Subscription,
+}
+
+/// How many pictures of a phone's items were asked of the shell in this process ([`ImageCache::device_thumb`]); the log of a folder
+/// read again says how many were asked since, so a test can tell that the unchanged items' pictures were kept.
+pub static DEVICE_THUMB_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The cache key of the picture of a phone's item (an item of a shell folder with no file on disk): its parsing name, which holds the
+/// phone's object id and stays the same while the object is there, its size and time, and the pixels asked for. WHY not the
+/// `"shell"` key of [`ImageCache::shell_icon`]: that one holds the folder icons' generation, which every F5 moves on, so a refresh of
+/// a phone's folder asked the phone again for every picture in it, one by one over USB, and the user waited for the whole folder
+/// again after deleting one photo. A changed item (another size or time) gets a new picture; an unchanged one keeps its own.
+pub(crate) fn device_thumb_key(parsing: &str, size: u64, modified_ms: i64, px: u32) -> u64 {
+    key_of(&[&"device-thumb", &parsing, &size, &modified_ms, &px])
 }
 
 fn cost(bytes: usize) -> usize {
@@ -122,10 +138,17 @@ const FOLDER_PREVIEW_MIN: u32 = ICON_PX;
 /// The key of a file's picture. The preview pane's picture (made by the pool's urgent lane) has a key space of its own:
 /// were it the list's key, a tile the list had already queued at the same size would answer the pane's request
 /// "pending" and the pane would wait behind the list again (no size is shared today; this keeps it so).
-fn file_picture_key(pane: bool, dir: &Path, name: &str, modified_ms: &impl Hash, size: impl Hash) -> u64 {
+/// Includes both `file_size` and the folder's F5 refresh generation alongside `modified_ms` so external tools that
+/// rewrite images while preserving `Date Modified` (issue #4192) get fresh thumbnails and previews.
+fn file_picture_key(pane: bool, dir: &Path, name: &str, modified_ms: &impl Hash, file_size: u64, size: impl Hash) -> u64 {
     // (a program's or a shortcut's picture is asked for again after F5, as its row icon is)
     let generation = if rf_win::thumbs::has_own_picture(name) { FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
-    key_of(&[&(if pane { "pane" } else { "thumb" }), &dir, &name, modified_ms, &size, &generation])
+    let dir_gen = rf_win::thumbs::refresh_generation(dir);
+    key_of(&[&(if pane { "pane" } else { "thumb" }), &dir, &name, modified_ms, &file_size, &size, &generation, &dir_gen])
+}
+
+fn shell_state_key(parsing: &str, px: u32, state: u8, fit: Option<u32>) -> u64 {
+    key_of(&[&"shell-state", &parsing, &px, &state, &fit])
 }
 
 /// Changes when the icons of customised folders are to be asked for again (`refresh_folder_icons`).
@@ -275,9 +298,20 @@ impl<T: Hash> HashPart for T {
     }
 }
 
-pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
-    let buf = image::RgbaImage::from_raw(b.width, b.height, b.data.clone())?;
+fn render_pixels(width: u32, height: u32, data: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let buf = image::RgbaImage::from_raw(width, height, data)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
+    render_pixels(b.width, b.height, b.data.clone())
+}
+
+/// A worker's completed picture can usually hand its pixels to GPUI without a second allocation.
+/// If the disk-cache writer still holds the same picture, clone exactly as the borrowed path does.
+fn into_render_image(b: Arc<Bgra>) -> Option<Arc<RenderImage>> {
+    let b = Arc::unwrap_or_clone(b);
+    render_pixels(b.width, b.height, b.data)
 }
 
 impl ImageCache {
@@ -319,10 +353,10 @@ impl ImageCache {
                             if !matches!(c.map.get(&r.key), Some(Slot::Pending)) {
                                 continue;
                             }
-                            let slot = match r.image.as_deref().and_then(to_render_image) {
+                            let bytes = r.image.as_ref().map_or(0, |b| b.data.len());
+                            let slot = match r.image.and_then(into_render_image) {
                                 Some(img) => {
                                     if let Some(u) = c.thumb_use.get_mut(&r.key) {
-                                        let bytes = r.image.as_ref().map_or(0, |b| b.data.len());
                                         c.thumb_cost = c.thumb_cost - cost(u.1) + cost(bytes);
                                         u.1 = bytes;
                                         c.thumb_ready += 1;
@@ -383,6 +417,7 @@ impl ImageCache {
             retried: HashSet::new(),
             budget: crate::thumb_cache::budget(cx),
             stats,
+            device_keys: std::collections::HashSet::new(),
             _task: task,
             _settings_sub: sub,
         }
@@ -555,7 +590,10 @@ impl ImageCache {
         // an SFTP item: its type's icon, from a local stand-in (its address is a web one to the shell: a globe, which went into the
         // picture every plain folder and every file of its type shares, issue 1379)
         let remote = rf_win::sftp::is_sftp(dir);
-        let unique = shell_own_picture(e) && !remote;
+        // a server's printer share is listed as a file without an extension: under the "ext" key its printer picture was every
+        // extensionless file's icon, and theirs its (issue 1884). It gets a picture of its own.
+        let printer = !e.is_dir() && rf_win::network::server_root(dir).is_some();
+        let unique = (shell_own_picture(e) || printer) && !remote;
         let key = if unique && e.is_dir() {
             // (with the folder's time and attributes: an icon chosen later changes one of them, and the old picture is not kept)
             let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
@@ -907,16 +945,47 @@ impl ImageCache {
 
     /// [`shell_icon_state`](Self::shell_icon_state) for a picture drawn `px` big in the interface's pixels (see [`Self::shell_icon_ui`]).
     pub fn shell_icon_state_ui(&mut self, parsing: &str, px: u32, state: u8, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        self.shell_icon_state(parsing, ui_px(px), state, cx)
+        self.shell_icon_state(parsing, ui_px(px), state, None, cx)
+    }
+
+    /// The thumbnail of a phone's photo or video in the file list, by its parsing name (see [`device_thumb_key`]): kept across the
+    /// folder's listings, so that reading the folder again after a delete or F5 asks the phone only for new or changed items.
+    pub fn device_thumb(&mut self, parsing: &str, size: u64, modified_ms: i64, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let key = device_thumb_key(parsing, size, modified_ms, px);
+        self.device_keys.insert(key);
+        let asked = !self.map.contains_key(&key);
+        let path = std::path::PathBuf::from(parsing);
+        let r = self.lookup(key, || Request::new(key, path, px, Kind::Thumbnail), true);
+        if asked && matches!(self.map.get(&key), Some(Slot::Pending)) {
+            let n = DEVICE_THUMB_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            log::debug!("device thumb: asked the shell for {parsing} at {px} px ({n} so far)");
+        }
+        self.evict_over_budget();
+        self.release_evicted(cx);
+        r
+    }
+
+    /// The phone's pictures that could not be made are asked again when they are drawn next: called after the folder was read again
+    /// (a picture that failed while the phone was busy stayed an icon for good). The ones that were made are kept. The limits of
+    /// `rf_win::thumb_limit` still apply to the new asks. How many were let go.
+    pub fn retry_failed_device_thumbs(&mut self) -> usize {
+        let before = self.map.len();
+        let keys = &self.device_keys;
+        self.map.retain(|k, s| !(keys.contains(k) && matches!(s, Slot::Failed | Slot::FailedAt(_))));
+        before - self.map.len()
     }
 
     /// [`shell_icon`](Self::shell_icon) for a place whose picture depends on a state the shell keeps (the Recycle Bin: full or empty).
     /// The state is part of the key, so a picture made for one state is never shown for the other and a change of state asks the
     /// shell again; `shell_icon` itself keeps one picture for ever.
-    pub fn shell_icon_state(&mut self, parsing: &str, px: u32, state: u8, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        let key = key_of(&[&"shell-state", &parsing, &px, &state]);
-        let path = std::path::PathBuf::from(parsing);
-        let r = self.lookup(key, || Request::new(key, path, px, Kind::Thumbnail), true);
+    /// The desktop gives the box in physical pixels so even a larger shell bitmap is filtered before painting.
+    pub fn shell_icon_state(&mut self, parsing: &str, px: u32, state: u8, fit: Option<u32>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let key = shell_state_key(parsing, px, state, fit);
+        let r = self.lookup(key, || {
+            let mut req = Request::new(key, PathBuf::from(parsing), px, Kind::Thumbnail);
+            req.fit = fit;
+            req
+        }, true);
         self.evict_over_budget();
         self.release_evicted(cx);
         r
@@ -960,7 +1029,7 @@ impl ImageCache {
         // for any other file (the theme's, the pack's or the type's icon, below); the pane, which asks urgently, shows its own.
         // (not on an FTP server: every file would be downloaded to look for a picture in it)
         if crate::icons::may_have_thumbnail(e) && !rf_win::ftp::is_remote(dir) {
-            let key = file_picture_key(urgent, dir, &e.name, &e.modified_ms, key_size);
+            let key = file_picture_key(urgent, dir, &e.name, &e.modified_ms, e.size, key_size);
             let path = dir.join(&*e.name);
             let own = self.lookup(
                 key,
@@ -1010,7 +1079,7 @@ impl ImageCache {
             let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
             key_of(&[&"dirpathL", &dir, &&*e.name, &e.modified_ms, &e.attrs, &key_size, &generation])
         } else if per_file {
-            file_picture_key(urgent && wants_thumb, dir, &e.name, &e.modified_ms, key_size)
+            file_picture_key(urgent && wants_thumb, dir, &e.name, &e.modified_ms, e.size, key_size)
         } else if e.is_dir() {
             key_of(&[&"dirL", &key_size])
         } else {
@@ -1201,6 +1270,38 @@ mod tests {
     use super::{FAILED_RETRY_AFTER, cost, failed_retry_due, file_picture_key, folder_icon_is_real, folder_icon_shows_on_pin, folder_keeps_shell_icon, forget_pending, refresh_folder_icons, row_icon_px, set_ui_scale, shell_own_picture};
     use crate::settings::IconThemePref;
 
+    #[test]
+    fn moving_or_sharing_a_worker_picture_keeps_the_pixels() {
+        use std::sync::Arc;
+        use super::{Bgra, into_render_image, to_render_image};
+
+        let picture = Bgra { width: 2, height: 1, data: vec![10, 20, 30, 40, 50, 60, 70, 80] };
+        let expected = to_render_image(&picture).unwrap();
+        let moved = into_render_image(Arc::new(picture.clone())).unwrap();
+        let shared = Arc::new(picture);
+        let copied = into_render_image(shared.clone()).unwrap();
+        assert_eq!(moved.as_bytes(0), expected.as_bytes(0));
+        assert_eq!(copied.as_bytes(0), expected.as_bytes(0));
+        assert_eq!(shared.data, vec![10, 20, 30, 40, 50, 60, 70, 80]);
+        assert!(into_render_image(Arc::new(Bgra { width: 2, height: 1, data: vec![1] })).is_none());
+    }
+
+    /// A phone's picture keeps its key across the folder's listings and across F5 (the folder icons' generation is not in it), and
+    /// gets a new one when the item changed or another size is asked.
+    #[test]
+    fn a_phones_picture_keeps_its_key_until_the_item_changes() {
+        use super::device_thumb_key;
+        let photo = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\usb#phone\SID-{10001,,114154254336}\{88C035FA-0000-0000-0000-000000000000}";
+        let k = device_thumb_key(photo, 2_048_000, 1_700_000_000_000, 160);
+        refresh_folder_icons();
+        assert_eq!(device_thumb_key(photo, 2_048_000, 1_700_000_000_000, 160), k, "F5 keeps it");
+        assert_ne!(device_thumb_key(photo, 2_048_001, 1_700_000_000_000, 160), k, "another size: changed");
+        assert_ne!(device_thumb_key(photo, 2_048_000, 1_700_000_000_001, 160), k, "another time: changed");
+        assert_ne!(device_thumb_key(photo, 2_048_000, 1_700_000_000_000, 256), k, "another size of picture");
+        let other = photo.replace("88C035FA", "88C035FB");
+        assert_ne!(device_thumb_key(&other, 2_048_000, 1_700_000_000_000, 160), k, "another object");
+    }
+
     /// Native mode keeps per-folder keys for any READONLY/SYSTEM folder so `Music`, `Videos` and custom folders
     /// never share or poison the plain folder slot (`"dir"` / `"dirL"`).
     #[test]
@@ -1216,6 +1317,17 @@ mod tests {
     }
     use std::collections::HashMap;
     use std::path::Path;
+
+    #[test]
+    fn a_fitted_system_icon_keeps_its_own_size_and_state() {
+        use super::shell_state_key;
+        let key = shell_state_key("bin", 48, 1, Some(48));
+        assert_eq!(key, shell_state_key("bin", 48, 1, Some(48)));
+        assert_ne!(key, shell_state_key("bin", 48, 1, None));
+        assert_ne!(key, shell_state_key("bin", 48, 1, Some(36)));
+        assert_ne!(key, shell_state_key("bin", 60, 1, Some(60)));
+        assert_ne!(key, shell_state_key("bin", 48, 2, Some(48)));
+    }
 
     /// A row's icon is asked at the pixels it is drawn at, so that Windows hands over the drawing made for that size.
     #[test]
@@ -1253,12 +1365,30 @@ mod tests {
     #[test]
     fn the_pane_has_keys_of_its_own() {
         let dir = Path::new(r"C:\pics");
-        let list = file_picture_key(false, dir, "a.jpg", &5u64, 384);
-        let pane = file_picture_key(true, dir, "a.jpg", &5u64, 384);
+        let list = file_picture_key(false, dir, "a.jpg", &5u64, 1024, 384);
+        let pane = file_picture_key(true, dir, "a.jpg", &5u64, 1024, 384);
         assert_ne!(list, pane);
-        assert_eq!(pane, file_picture_key(true, dir, "a.jpg", &5u64, 384));
-        assert_ne!(pane, file_picture_key(true, dir, "a.jpg", &6u64, 384), "a changed file is a new picture");
-        assert_ne!(pane, file_picture_key(true, dir, "a.jpg", &5u64, 1280), "another size is another picture");
+        assert_eq!(pane, file_picture_key(true, dir, "a.jpg", &5u64, 1024, 384));
+        assert_ne!(pane, file_picture_key(true, dir, "a.jpg", &6u64, 1024, 384), "a changed mtime is a new picture");
+        assert_ne!(pane, file_picture_key(true, dir, "a.jpg", &5u64, 2048, 384), "a changed file size is a new picture");
+        assert_ne!(pane, file_picture_key(true, dir, "a.jpg", &5u64, 1024, 1280), "another size is another picture");
+    }
+
+    /// Issue #4192: pressing F5 invalidates in-memory thumbnail and preview keys for that folder even when both mtime
+    /// and byte size stay unchanged, without disturbing unrelated folders.
+    #[test]
+    fn f5_refresh_invalidates_picture_keys_for_that_folder_only() {
+        let dir = std::path::PathBuf::from(format!(r"C:\rf-key-f5-{}\output", std::process::id()));
+        let other = std::path::PathBuf::from(format!(r"C:\rf-key-f5-{}\other", std::process::id()));
+        let list_before = file_picture_key(false, &dir, "photo.jpg", &100u64, 4096, (256u32, Some(256u32)));
+        let pane_before = file_picture_key(true, &dir, "photo.jpg", &100u64, 4096, (640u32, None::<u32>));
+        let other_before = file_picture_key(false, &other, "photo.jpg", &100u64, 4096, (256u32, Some(256u32)));
+
+        rf_win::thumbs::refresh_pictures_of(&dir);
+
+        assert_ne!(list_before, file_picture_key(false, &dir, "photo.jpg", &100u64, 4096, (256u32, Some(256u32))));
+        assert_ne!(pane_before, file_picture_key(true, &dir, "photo.jpg", &100u64, 4096, (640u32, None::<u32>)));
+        assert_eq!(other_before, file_picture_key(false, &other, "photo.jpg", &100u64, 4096, (256u32, Some(256u32))));
     }
     /// A preview picture that failed once is asked for again after its rest (issue 2494). Before the rest ends it
     /// stays failed so a picture that cannot be made is not queued again on every draw.

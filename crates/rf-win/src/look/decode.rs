@@ -738,6 +738,14 @@ fn decode_full_with_orientation(
             return Ok(d);
         }
     }
+    // (before reading the file: a PSB can be multi-GB on NAS and the `psd` crate only decodes PSD v1;
+    // stream header/merged rows for .psb while keeping ordinary .psd files on the full-resolution path below)
+    if ext == "psb" {
+        if let Some(b) = crate::psd_thumb::thumbnail(path, max_side.min(2048)) {
+            let (width, height) = (b.width, b.height);
+            return Ok(Decoded { source: DecodedSource::Image, frames: vec![(b, 0)], orientation: 1, exif: Vec::new(), width, height });
+        }
+    }
     let raw = is_raw(&ext);
     let mut raw_orientation = 1;
     if raw {

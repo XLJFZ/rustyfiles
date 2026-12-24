@@ -1,13 +1,26 @@
 //! Time conversions. ZIP stores DOS local time (no zone), so we convert through the Windows
 //! time-zone APIs to match what Explorer shows.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn unix_ms(t: SystemTime) -> i64 {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_millis() as i64,
         Err(e) => -(e.duration().as_millis() as i64),
     }
+}
+
+/// Seconds since 1970 (negative before it) as an archive stores them, or `None` for a date the system cannot hold or that is
+/// further from 1970 than the year 9999: the number comes from the file, and plain `+` and `-` panic on such a one, which closes
+/// the app (issue 5394). (Linux holds any 64-bit number of seconds, but the calendar functions do not.)
+pub fn from_unix_secs(secs: i64) -> Option<SystemTime> {
+    const YEAR_9999_END: u64 = 253_402_300_799;
+    let away = secs.unsigned_abs();
+    if away > YEAR_9999_END {
+        return None;
+    }
+    let away = Duration::from_secs(away);
+    if secs < 0 { UNIX_EPOCH.checked_sub(away) } else { UNIX_EPOCH.checked_add(away) }
 }
 
 #[cfg(windows)]

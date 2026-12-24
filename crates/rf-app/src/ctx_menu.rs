@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use futures::channel::oneshot;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_core::{Location, SortDir, SortKey};
 use rf_win::ctxmenu::{MenuOutcome, ShellItem, ShellTarget};
 use rf_win::fileops::Transfer;
@@ -161,6 +161,33 @@ fn cursor() -> (i32, i32) {
 impl FolderView {
     /// Opens our context menu for the selection (or the folder background) at the mouse.
     pub fn show_context_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.location().cloud_address().is_some() {
+            if self.loading || self.error.is_some() { return }
+            // Never ask a shell extension for verbs on a cloud address.
+            let me = cx.entity().downgrade();
+            let mut menu = Menu::default();
+            if background {
+                menu.items.extend([own_new_folder(&me), own_new_text(&me)]);
+            } else {
+                menu.items.push(Item::action(t!("Aç"), icon(L::FolderOpen), act(&me, |v, _, cx| v.open_from_menu(cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)));
+                menu.items.push(Item::action(t!("Kes"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))));
+                menu.items.push(Item::action(t!("Kopyala"), icon(L::Copy), act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
+                if self.selected.len() == 1 {
+                    menu.items.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(&me, |v, w, cx| v.begin_rename(w, cx))).hint("F2"));
+                }
+                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(false, w, cx))).hint("Del"));
+            }
+            if background || self.selected_is_single_dir() {
+                menu.items.push(Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(&me, move |v, w, cx| {
+                    if background { v.paste(w, cx); } else { v.paste_into_selected(w, cx); }
+                })).enabled(crate::ops::cloud_clipboard() || rf_win::clipboard::has_files()));
+            }
+            if background {
+                menu.items.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))));
+            }
+            fluent_menu::show_context(menu, window.mouse_position(), window, cx);
+            return;
+        }
         if matches!(self.location(), rf_core::history::Location::Shell { .. }) {
             if shift_down() {
                 self.show_shell_folder_menu(background, cx);
@@ -433,7 +460,7 @@ impl FolderView {
     }
 
     fn quick_clipboard(&self, me: &Me, with_items: bool) -> Vec<Quick> {
-        let paste_ok = rf_win::clipboard::can_paste();
+        let paste_ok = crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste();
         if !with_items {
             return vec![
                 Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))).key('p'),
@@ -578,7 +605,7 @@ impl FolderView {
                 click: None,
             });
         }
-        if explorer_theme && rf_win::clipboard::can_paste() {
+        if explorer_theme && (crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste()) {
             v.push(
                 Item::action(
                     t!("Yapıştır"),
@@ -608,11 +635,13 @@ impl FolderView {
                     // (its keys apart from its name: as a row of its own they go to the shortcut column, issue 1400)
                     .side_keys("Ctrl+Alt+C"),
             );
-            let mut row = Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_names(false, cx)));
-            if has_files {
-                row = row.side(L::TextCursorInput, t!("Adı uzantısız kopyala"), false, act(me, |v, _, cx| v.copy_names(true, cx)));
+            if mp.copy_name {
+                let mut row = Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_names(false, cx)));
+                if has_files {
+                    row = row.side(L::TextCursorInput, t!("Adı uzantısız kopyala"), false, act(me, |v, _, cx| v.copy_names(true, cx)));
+                }
+                v.push(row);
             }
-            v.push(row);
         }
         // The commands seldom needed come with Shift held (Shift+right-click, Shift+F10), as Explorer's extended commands do, or always
         // with Settings › General › "Always show every command" (the full menus are long).
@@ -636,7 +665,7 @@ impl FolderView {
             let sel = items.to_vec();
             v.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))));
         }
-        if full && single_dir && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_remote(&target_dir) {
+        if mp.disk_usage && full && single_dir && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_remote(&target_dir) {
             let d = target_dir.clone();
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
@@ -918,9 +947,10 @@ impl FolderView {
                 &d,
             ));
         }
-        if single_dir && can_open_terminal(&target_dir) && crate::addons::installed(INALTERM).is_some() {
-            let d = target_dir.clone();
-            v.push(Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone())));
+        if single_dir && can_open_terminal(&target_dir) {
+            if let Some(row) = inalterm_row(&target_dir) {
+                v.push(row);
+            }
         }
         if self.home_target().is_some() {
             // Home's recent items: take one off this list (issue 2360). The file stays, and Windows' own recent items are left
@@ -991,10 +1021,14 @@ impl FolderView {
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         let mut v: Vec<Item> = Vec::new();
         v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
-        v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx))));
-        let mut group_menu = group_items(me, group, self.items_have_paths());
-        group_menu.extend(self.property_group_items(me, cx));
-        v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
+        if mp.sort {
+            v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx))));
+        }
+        if mp.group_by {
+            let mut group_menu = group_items(me, group, self.items_have_paths());
+            group_menu.extend(self.property_group_items(me, cx));
+            v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
+        }
         if mp.refresh {
             v.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(me, |v, _, cx| v.refresh(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+R", cx)));
         }
@@ -1028,10 +1062,12 @@ impl FolderView {
         }
         if mp.copy_path {
             v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
-            let folder = dir.to_path_buf();
-            v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
+            if mp.copy_name {
+                let folder = dir.to_path_buf();
+                v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
+            }
         }
-        if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
+        if mp.disk_usage && !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
             let d = dir.to_path_buf();
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
@@ -1053,9 +1089,8 @@ impl FolderView {
                 .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx)),
                 &d,
             ));
-            if crate::addons::installed(INALTERM).is_some() {
-                let d = dir.to_path_buf();
-                v.push(Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone())));
+            if let Some(row) = inalterm_row(dir) {
+                v.push(row);
             }
         }
         // the folder organizer: only where the folder has rules
@@ -1114,6 +1149,35 @@ fn with_admin_terminal(row: Item, dir: &std::path::Path) -> Item {
     }
     let d = dir.to_path_buf();
     row.side(L::ShieldCheck, terminal_labels().1, true, move |_, _| open_terminal_admin(d.clone()))
+}
+
+/// The terminal rows of a menu for `dir`: "Open in terminal" (named for the terminal chosen) with "as administrator" as its side
+/// button, and inalterm's own row where `inalterm_row` wants it. For the menus that are not the file list's (the sidebar), which
+/// had two rows of their own, always named for Windows Terminal (the user, 2026-12-23).
+pub(crate) fn terminal_rows(dir: &std::path::Path) -> Vec<Item> {
+    let d = dir.to_path_buf();
+    let mut rows = vec![with_admin_terminal(Item::action(terminal_labels().0, icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())), dir)];
+    rows.extend(inalterm_row(dir));
+    rows
+}
+
+/// The "Open in inalterm" row beside the terminal's own, with its administrator button: only while inalterm is installed and is NOT
+/// the terminal chosen. When it is, the terminal row itself is inalterm's (`terminal_labels`) and a second one showed the same row
+/// twice (the user, 2026-12-23); and the row had no way to start inalterm as administrator.
+fn inalterm_row(dir: &std::path::Path) -> Option<Item> {
+    if !inalterm_row_wanted(crate::addons::installed(INALTERM).is_some(), rf_win::shell::is_inalterm_selected()) {
+        return None;
+    }
+    let (d, a) = (dir.to_path_buf(), dir.to_path_buf());
+    Some(
+        Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone()))
+            .side(L::ShieldCheck, t!("inalterm'de yönetici olarak aç"), true, move |_, _| open_in_inalterm_admin(a.clone())),
+    )
+}
+
+/// Whether the menus get a row of inalterm's own next to the terminal row (see `inalterm_row`).
+fn inalterm_row_wanted(installed: bool, chosen_terminal: bool) -> bool {
+    installed && !chosen_terminal
 }
 
 /// The terminal rows' names: "Open in inalterm" while inalterm is rustyfiles' terminal (it replaces Windows Terminal's own row in
@@ -1299,6 +1363,7 @@ impl FolderView {
         let original_icons = explorer_theme && (new_menu || sort_menu || layout_menu);
         let context_style = matches!(&which, BarMenu::More) || original_icons;
         let items = match which {
+            BarMenu::New if self.location().cloud_address().is_some() => vec![own_new_folder(&me), own_new_text(&me)],
             BarMenu::New => {
                 let Some(dir) = self.current_dir() else { return };
                 let menu = Menu { quick: Vec::new(), items: own_new_items(&me) };
@@ -1586,6 +1651,10 @@ fn archive_stem(items: &[PathBuf]) -> Option<(PathBuf, String)> {
             first.file_stem().map(|s| s.to_string_lossy().into_owned())
         }
         .unwrap_or_else(|| t!("Arşiv").into())
+    } else if dir.file_name().is_none() {
+        // a drive or filesystem root has no folder name to borrow: "A:" is not a file name, and the
+        // archive came out as a bare ".zip" (issue 5380), so it takes the same fallback as one item
+        t!("Arşiv").into()
     } else {
         rf_core::history::display_name(&dir)
     };
@@ -2208,21 +2277,26 @@ pub(crate) fn open_in_inalterm(d: PathBuf) {
     });
 }
 
+/// "Open in inalterm as administrator" (Windows asks for permission). Off the UI thread, as [`open_in_inalterm`].
+pub(crate) fn open_in_inalterm_admin(d: PathBuf) {
+    let args: Vec<String> = inalterm_args(&d, crate::i18n::active().code(), crate::settings::theme_override()).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    std::thread::spawn(move || {
+        if !can_open_terminal(&d) {
+            return;
+        }
+        let Some(exe) = crate::addons::program(INALTERM) else { return };
+        if let Err(e) = rf_win::shell::run_elevated(&exe, &args, &d) {
+            log::warn!("inalterm (admin): could not start {}: {e:#}", exe.display());
+        }
+    });
+}
+
 /// "Open in Terminal as administrator" (Windows asks for permission). Off the UI thread, as [`open_terminal`].
 pub(crate) fn open_terminal_admin(d: PathBuf) {
     // inalterm as the terminal chosen: it is the one that starts as administrator (the user, 2026-12-18: the row opened Windows
     // Terminal whatever was chosen)
     if rf_win::shell::is_inalterm_selected() && crate::addons::installed(INALTERM).is_some() {
-        let args: Vec<String> = inalterm_args(&d, crate::i18n::active().code(), crate::settings::theme_override()).iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        std::thread::spawn(move || {
-            if !can_open_terminal(&d) {
-                return;
-            }
-            let Some(exe) = crate::addons::program(INALTERM) else { return };
-            if let Err(e) = rf_win::shell::run_elevated(&exe, &args, &d) {
-                log::warn!("inalterm (admin): could not start {}: {e:#}", exe.display());
-            }
-        });
+        open_in_inalterm_admin(d);
         return;
     }
     std::thread::spawn(move || {
@@ -2352,9 +2426,8 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings
         ProgramCommands::NewMenu => classic.clear(),
         ProgramCommands::Classic => items.clear(),
     }
-    let hidden = |it: &Item| item_title(it).is_some_and(|t| prefs.hidden_commands.contains(&command_key(&t, names).0));
-    items.retain(|it| !hidden(it));
-    classic.retain(|it| !hidden(it));
+    items.retain(|it| !is_hidden_command(it, prefs, names));
+    classic.retain(|it| !is_hidden_command(it, prefs, names));
     if items.is_empty() {
         // (what was not ready yet stays so: its rows come later)
         return if ready { Pending::Ready(Rc::new(tidy_separators(classic))) } else { rest };
@@ -2386,6 +2459,20 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings
         items.extend(classic);
     }
     Pending::Ready(Rc::new(items))
+}
+
+/// Whether `it` is one of the commands hidden one by one in Settings › Menu (`hidden_commands`).
+fn is_hidden_command(it: &Item, prefs: &crate::settings::MenuPrefs, names: &[String]) -> bool {
+    item_title(it).is_some_and(|t| prefs.hidden_commands.contains(&command_key(&t, names).0))
+}
+
+/// The shell's rows of a sidebar entry's menu without the commands hidden one by one. WHY (Discord thread 1581357513176125450): a
+/// folder pinned in the sidebar listed the commands hidden in Settings › Menu, which its menu in the file list leaves out.
+fn without_hidden_commands(items: Vec<Item>, prefs: &crate::settings::MenuPrefs, names: &[String]) -> Vec<Item> {
+    if prefs.hidden_commands.is_empty() {
+        return items;
+    }
+    tidy_separators(items.into_iter().filter(|it| !is_hidden_command(it, prefs, names)).collect())
 }
 
 /// Explorer's access keys on our own rows (Discussion 721: "delete with D, new with W"), the letters of Windows' English menu, which
@@ -2631,7 +2718,7 @@ mod terminal_tests {
 
     #[test]
     fn only_ctrl_shift_click_opens_the_terminal_as_administrator() {
-        use gpui_kit::Modifiers;
+        use gpui::Modifiers;
         let held = |control, shift, alt| Modifiers { control, shift, alt, ..Default::default() };
         assert_eq!(super::wants_admin_terminal(&held(true, true, false)), !cfg!(target_os = "linux"));
         assert_eq!(super::wants_admin_terminal(&held(true, true, true)), !cfg!(target_os = "linux"));
@@ -2644,7 +2731,7 @@ mod terminal_tests {
 
 #[cfg(test)]
 mod program_commands_tests {
-    use super::{Packaged, item_title, plain_title, with_packaged};
+    use super::{Packaged, item_title, plain_title, with_packaged, without_hidden_commands};
     use crate::fluent_menu::{Item, MenuIcon, Pending};
     use crate::settings::{MenuPrefs, ProgramCommands};
     use std::rc::Rc;
@@ -2671,6 +2758,9 @@ mod program_commands_tests {
         prefs.hidden_commands = vec![plain_title("Hashes"), plain_title("bandizip")];
         assert_eq!(titles(&with_packaged(new(), classic(), &prefs, &[])), ["Extract here..."]);
         assert_eq!(plain_title("E&xtract here…"), "extract here");
+        // the sidebar's menu leaves them out too, and no separator is left hanging where one was
+        let rows = vec![Item::action("&Hashes", MenuIcon::None, |_, _| {}), Item::Separator, Item::action("Extract here...", MenuIcon::None, |_, _| {})];
+        assert_eq!(titles(&Pending::Ready(Rc::new(without_hidden_commands(rows, &prefs, &[])))), ["Extract here..."]);
     }
 
     #[test]
@@ -2885,7 +2975,7 @@ mod send_to_tests {
     use super::{ShellItem, is_shells_send_to};
 
     fn item(label: &str, verb: &str, children: Vec<ShellItem>) -> ShellItem {
-        ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, separator: false, children, deferred: None }
+        ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, checked: false, separator: false, children, deferred: None }
     }
 
     #[test]
@@ -2975,6 +3065,11 @@ fn tidy(items: Vec<ShellItem>) -> Vec<ShellItem> {
 /// Fills the "more" submenu of an open menu with the shell's items for `target` (sidebar,
 /// drives…); `me` receives "Rename" if the shell asks for it.
 pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, me: Me, cx: &mut App) {
+    // the item's own names, which programs write into their commands, as the file list's menu takes them out (`variable_names`)
+    let names = match &target {
+        ShellTarget::One(p) | ShellTarget::Background(p) => variable_names(std::slice::from_ref(p), p.parent().unwrap_or(p)),
+        ShellTarget::Items(list) => variable_names(list, list.first().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(""))),
+    };
     let (tx, rx) = oneshot::channel();
     rf_win::sta::run_menu(move |owner| {
         let _ = tx.send(rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
@@ -2986,7 +3081,8 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
                 Ok((session, shell)) => {
                     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
                     let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it)).collect();
-                    Pending::Ready(Rc::new(to_items(&me, session, &tidy(keep), cx)))
+                    let items = to_items(&me, session, &tidy(keep), cx);
+                    Pending::Ready(Rc::new(without_hidden_commands(items, &cx.global::<crate::settings::Settings>().menu, &names)))
                 }
                 Err(e) => {
                     log::warn!("shell menu: {e}");
@@ -3017,7 +3113,7 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
                 return Item::Sub { hint: None, mnemonic: it.mnemonic, label: it.label.clone().into(), icon, items: Sub::Items(Rc::new(to_items(me, session, &tidy(it.children.clone()), cx))), click: None };
             }
             let (id, me) = (it.id, me.clone());
-            let mut item = Item::action(it.label.clone(), icon, move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled).mnemonic(it.mnemonic);
+            let mut item = Item::action(it.label.clone(), icon, move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled).checked(it.checked).mnemonic(it.mnemonic);
             if let Some(h) = &it.hint {
                 item = item.hint(h.clone());
             }
@@ -3419,6 +3515,25 @@ mod first_wait_tests {
 
 #[cfg(test)]
 mod shell_group_menu_tests {
+    #[test]
+    fn inalterm_gets_a_row_of_its_own_only_when_it_is_not_the_terminal() {
+        // (when it is the terminal chosen, the terminal row already is inalterm's: a second one doubled it, the user 2026-12-23)
+        assert!(super::inalterm_row_wanted(true, false));
+        assert!(!super::inalterm_row_wanted(true, true));
+        assert!(!super::inalterm_row_wanted(false, false));
+    }
+
+    #[test]
+    fn several_items_at_a_root_get_a_real_archive_name() {
+        // issue 5380: the root has no folder name, so the stem must not be the root itself
+        let items = [std::path::PathBuf::from("/1"), std::path::PathBuf::from("/2.txt")];
+        let (dir, stem) = super::archive_stem(&items).unwrap();
+        assert_eq!(dir, std::path::PathBuf::from("/"));
+        assert!(!stem.is_empty() && !stem.contains(['\\', '/', ':']), "{stem}");
+        let items = [std::path::PathBuf::from("/x/1"), std::path::PathBuf::from("/x/2.txt")];
+        assert_eq!(super::archive_stem(&items).unwrap().1, "x");
+    }
+
     use super::group_keys;
     use crate::folder_view::GroupBy;
 

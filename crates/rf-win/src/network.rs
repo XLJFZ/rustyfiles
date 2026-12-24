@@ -206,6 +206,13 @@ pub fn sign_in_wanted(path: &Path, text: &str) -> bool {
     if sign_in_error(text) {
         return true;
     }
+    // A remembered mapping that is not connected (its letter is not in the system yet) is connected on open, as Explorer does for
+    // a drive with a red cross (issues 2294 and 5215): whatever the listing answered, the sign in below restores it.
+    if let Some(SignInPlace::Drive(letter)) = sign_in_place(path) {
+        if crate::drives::waiting_mapping(letter) {
+            return true;
+        }
+    }
     if text != crate::listing::ListError::AccessDenied.to_string() {
         return false;
     }

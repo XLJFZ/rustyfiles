@@ -204,6 +204,7 @@ pub mod ctxmenu {
         pub verb: String,
         pub icon: Option<ShellIcon>,
         pub enabled: bool,
+        pub checked: bool,
         pub separator: bool,
         pub children: Vec<ShellItem>,
         pub deferred: Option<u8>,
@@ -304,10 +305,12 @@ pub mod default_fm {
     }
 
     pub fn enable(exe: &str, _classes: &str) -> anyhow::Result<()> {
-        if !installed_entry() {
+        let appimage = std::env::var("APPIMAGE").ok().filter(|v| !v.is_empty());
+        let launch = appimage.as_deref().unwrap_or(exe);
+        if appimage.is_some() || !installed_entry() {
             let dir = dirs::data_dir().ok_or_else(|| anyhow::anyhow!("no data folder"))?.join("applications");
             std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(DESKTOP_ID), entry_text(exe))?;
+            std::fs::write(dir.join(DESKTOP_ID), entry_text(launch))?;
         }
         let ok = std::process::Command::new("xdg-mime")
             .args(["default", DESKTOP_ID, "inode/directory"])
@@ -640,6 +643,18 @@ pub mod ftp {
         is_ftp(p) || crate::sftp::is_sftp(p)
     }
     pub fn list(_url: &str) -> anyhow::Result<Vec<rf_core::Entry>> { anyhow::bail!("FTP not enabled yet") }
+    pub fn list_or_ask(url: &str) -> anyhow::Result<Vec<rf_core::Entry>> { list(url) }
+    #[derive(Debug, Clone)]
+    pub struct Question {
+        pub url: String,
+        pub server: String,
+        pub user: Option<String>,
+        pub refused: Option<String>,
+    }
+    impl Question {
+        pub fn decode(_error: &str, _url: &str) -> Option<Question> { None }
+    }
+    pub fn set_login(_url: &str, _user: String, _password: String) {}
     pub fn download(_url: &str, _dest: &Path) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
     pub fn download_into(_url: &str, _is_dir: bool, _dest_dir: &Path) -> std::io::Result<std::path::PathBuf> {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "FTP not enabled yet"))
@@ -769,6 +784,7 @@ pub mod keys {
     pub fn alt_down() -> bool { false }
     pub fn left_button_down() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
+    pub fn unshifted_char(_vk: u16) -> Option<String> { None }
 }
 
 pub mod libraries {

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
-use gpui_kit::*;
+use gpui::*;
 use rf_core::desktop::corners;
 use rf_core::desktop::cover::geometry::{TRIMMED_ROWS, cover_rect};
 use rf_core::desktop::cover::plan::{self, Debounce, Have, Op, Want};
@@ -46,6 +46,10 @@ use crate::settings::Settings;
 const QUIET_MS: u64 = 400;
 const MAX_MS: u64 = 2_500;
 
+/// How often Explorer is asked for its positions when the screens change while it is being asked, and the wait before asking again.
+const IMPORT_TRIES: u32 = 3;
+const IMPORT_RETRY: Duration = Duration::from_millis(QUIET_MS);
+
 // ---------------------------------------------------------------- the pure parts
 
 /// What came of the one-time import of Explorer's icon positions.
@@ -55,8 +59,8 @@ pub enum ImportOutcome {
     NotNeeded(&'static str),
     /// The positions were taken: this many of that many fit the monitors.
     Imported { fit: usize, total: usize },
-    /// Explorer could not be asked, or its numbers did not fit. The store is untouched and NOT marked as imported, so that a later start
-    /// tries again (until the user arranges something, which settles it for good).
+    /// Explorer could not be asked, the screens would not hold still, or its numbers did not fit. The layout is as it was and NOT newly
+    /// marked as imported, so that a later start tries again (until the user arranges something, which settles it for good).
     Failed(String),
 }
 
@@ -68,20 +72,67 @@ pub fn import_once(store: &mut Store, scratch: bool, specs: &[MonitorSpec], read
 
 /// [`import_once`] with everything the view said: its positions and the spacing and icon size it reports for itself.
 pub fn import_view_once(store: &mut Store, scratch: bool, specs: &[MonitorSpec], read: impl FnOnce() -> Result<RawView, ImportFailure>) -> ImportOutcome {
+    if let Some(why) = no_import(store, scratch) {
+        return ImportOutcome::NotNeeded(why);
+    }
+    match read() {
+        Ok(view) => take_view(store, specs, &view),
+        Err(e) => ImportOutcome::Failed(e.to_string()),
+    }
+}
+
+/// The import as a start of cover mode makes it: on the screens that are connected while Explorer is asked. `asked`: the user wants
+/// Windows' layout copied again; a copy that does not happen leaves the store marked as it was. `screens` lists the monitors as they are
+/// now, `wait` pauses before another try (fakes in the tests). It blocks: call it off the UI thread.
+pub fn import_at_start(store: &mut Store, scratch: bool, asked: bool, screens: impl FnMut() -> Vec<MonitorSpec>, read: impl FnMut() -> Result<RawView, ImportFailure>, wait: impl FnMut()) -> ImportOutcome {
+    let was_imported = store.imported_from_explorer;
+    if asked {
+        store.imported_from_explorer = false;
+    }
+    let outcome = match no_import(store, scratch) {
+        Some(why) => ImportOutcome::NotNeeded(why),
+        None => match read_on_steady_screens(screens, read, wait) {
+            Ok((specs, view)) => take_view(store, &specs, &view),
+            Err(why) => ImportOutcome::Failed(why),
+        },
+    };
+    if asked && !matches!(outcome, ImportOutcome::Imported { .. }) {
+        store.imported_from_explorer = was_imported;
+    }
+    outcome
+}
+
+/// Why nothing is to be imported, when that is so.
+fn no_import(store: &Store, scratch: bool) -> Option<&'static str> {
     if scratch {
-        return ImportOutcome::NotNeeded("a scratch folder (or a protected Desktop) has nothing to import");
+        return Some("a scratch folder (or a protected Desktop) has nothing to import");
     }
     if store.imported_from_explorer {
-        return ImportOutcome::NotNeeded("already imported (or the layout was arranged here)");
+        return Some("already imported (or the layout was arranged here)");
     }
-    if store.blocked().is_some() {
-        // a layout file we may not write: importing into it would be lost, and the user's file is not ours to replace
-        return ImportOutcome::NotNeeded("the layout file is not writable");
+    // a layout file we may not write: importing into it would be lost, and the user's file is not ours to replace
+    store.blocked().map(|_| "the layout file is not writable")
+}
+
+/// Explorer's positions together with the screens they belong to. Its numbers count from the corner of all the screens together, so
+/// with a screen list from before a screen arrived (or moved, or changed size) the icons would be put on the wrong one. The screens are
+/// therefore listed right before and right after Explorer answers, and it is asked again when the two differ.
+fn read_on_steady_screens(mut screens: impl FnMut() -> Vec<MonitorSpec>, mut read: impl FnMut() -> Result<RawView, ImportFailure>, mut wait: impl FnMut()) -> Result<(Vec<MonitorSpec>, RawView), String> {
+    for attempt in 0..IMPORT_TRIES {
+        if attempt > 0 {
+            wait();
+        }
+        let before = screens();
+        let view = read().map_err(|e| e.to_string())?;
+        if !before.is_empty() && screens() == before {
+            return Ok((before, view));
+        }
     }
-    let view = match read() {
-        Ok(r) => r,
-        Err(e) => return ImportOutcome::Failed(e.to_string()),
-    };
+    Err("the screens did not hold still while Explorer was asked".to_string())
+}
+
+/// Turns what the view said into cells of the screens `specs` and writes them into the store.
+fn take_view(store: &mut Store, specs: &[MonitorSpec], view: &RawView) -> ImportOutcome {
     // The grid the positions are turned into cells of is EXPLORER'S: the spacing its view reports for itself (75 across and 99 down
     // for medium icons on a default Windows 11; other numbers when the user changed Windows' icon spacing). Cells of a grid with
     // another row height would put the icons in uneven rows. The view's numbers are in the primary display's pixels. A view that
@@ -182,6 +233,8 @@ fn want_of(m: &MonitorInfo) -> Want {
 struct Ready {
     loaded: Loaded,
     names: Vec<(VirtualKind, String)>,
+    /// The copy of Windows' layout that the user asked for was made.
+    copied: bool,
 }
 
 enum Event {
@@ -612,14 +665,12 @@ fn start(cx: &mut App) {
     let mut args = super::desktop::args::parse(&[], env_dir.as_deref());
     args.writable = guard.is_none();
     let settings = cx.global::<Settings>();
-    // "Copy Windows' desktop layout" (Settings > Masaüstü): taken once, here, and cleared; the loader below imports again for it
+    // "Copy Windows' desktop layout" (Settings > Masaüstü): the loader below imports again for it. It is cleared only once that copy was
+    // made (`on_event`), so that one that fails is tried again at the next start
     let copy_windows = settings.desktop_copy_windows;
     let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false };
     let config_dir = crate::settings::app_dir();
 
-    if copy_windows {
-        crate::settings::update(cx, |s| s.desktop_copy_windows = false);
-    }
     let load_tx = tx.clone();
     let spawned = std::thread::Builder::new().name("rf-cover-load".into()).spawn(move || {
         let change_tx = parking_lot::Mutex::new(load_tx.clone());
@@ -630,12 +681,12 @@ fn start(cx: &mut App) {
         // items (the first placement would otherwise claim cells for all of them), so that the icons stand where the user left them.
         let scratch = loaded.backend.is_scratch();
         let (user, public) = (rf_win::desktop::items::user_desktop_dir(), rf_win::desktop::items::public_desktop_dir());
-        let specs = loaded.backend.specs.clone();
+        // (the screens are listed anew around the question to Explorer, not taken from the list the load made before it listed the folders)
+        let screens = || monitors::list().iter().map(|m| m.spec()).collect::<Vec<_>>();
+        let read = || rf_win::desktop::import::read_explorer_positions(user.clone(), public.clone()).map(|p| RawView { positions: p.positions, spacing: p.spacing, icon_px: p.icon_px });
         // (a protected Desktop imports nothing either: it is not meant to be touched, and the layout file is not ours to settle yet)
-        if copy_windows {
-            loaded.store.imported_from_explorer = false;
-        }
-        let outcome = import_view_once(&mut loaded.store, scratch || loaded.backend.read_only, &specs, || rf_win::desktop::import::read_explorer_positions(user, public).map(|p| RawView { positions: p.positions, spacing: p.spacing, icon_px: p.icon_px }));
+        let outcome = import_at_start(&mut loaded.store, scratch || loaded.backend.read_only, copy_windows, screens, read, || std::thread::sleep(IMPORT_RETRY));
+        let copied = copy_windows && matches!(outcome, ImportOutcome::Imported { .. });
         match &outcome {
             ImportOutcome::Imported { fit, total } => log::info!("cover: imported the positions of {fit} of {total} icons from Explorer"),
             ImportOutcome::Failed(why) => log::warn!("cover: Explorer's icon positions were not imported: {why}"),
@@ -643,7 +694,7 @@ fn start(cx: &mut App) {
         }
         // (also for a scratch folder: its system icons, when the user chose to show them, carry the shell's own names too)
         let names = rf_win::sta::call(Duration::from_secs(5), || VirtualKind::ALL.iter().filter_map(|k| rf_win::shellfolder::display_name(&k.parsing_name()).map(|n| (*k, n))).collect::<Vec<_>>()).unwrap_or_default();
-        let _ = load_tx.unbounded_send(Event::Loaded(Box::new(Ready { loaded, names })));
+        let _ = load_tx.unbounded_send(Event::Loaded(Box::new(Ready { loaded, names, copied })));
     });
     if let Err(e) = spawned {
         log::error!("cover: could not start the loader: {e}");
@@ -718,7 +769,7 @@ fn drive(mut rx: UnboundedReceiver<Event>, generation: u64, cx: &mut App) {
 fn on_event(ev: Event, cx: &mut App) {
     match ev {
         Event::Loaded(r) => {
-            let Ready { loaded, names } = *r;
+            let Ready { loaded, names, copied } = *r;
             let Loaded { backend, store, outcome, note } = loaded;
             let layout_note = match outcome {
                 rf_core::desktop::store::LoadOutcome::Recovered { .. } => Some(crate::t!("Yerleşim dosyası okunamadı; yenisi kullanılıyor").to_string()),
@@ -737,6 +788,10 @@ fn on_event(ev: Event, cx: &mut App) {
             let host = cx.global_mut::<CoverHost>();
             host.shared = Some(Shared { template: backend, store: SharedStore::new(store), peers: Peers::default(), note, names });
             reconcile(cx);
+            // (only now that the copied layout is the one in use)
+            if copied {
+                crate::settings::update(cx, |s| s.desktop_copy_windows = false);
+            }
         }
         Event::Items(changes) => {
             for v in views(cx) {
@@ -1008,7 +1063,7 @@ pub fn stop(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (explicit names: `use super::*` would bring in the toolkit's own `test` attribute through its glob and break `#[test]`)
-    use super::{ImportOutcome, MonitorInfo, MonitorSpec, Rect, RawPosition, RawView, ImportFailure, RowPatch, Spacing, Store, Settings, app_watch_wait, import_once, import_view_once, is_same_display, logical_bounds, row_patch};
+    use super::{ImportOutcome, MonitorInfo, MonitorSpec, Rect, RawPosition, RawView, ImportFailure, RowPatch, Spacing, Store, Settings, app_watch_wait, import_at_start, import_once, import_view_once, is_same_display, logical_bounds, row_patch};
     use super::source::Mode;
     use rf_core::desktop::geom::Size;
     use rf_core::desktop::items::ItemId;
@@ -1118,6 +1173,46 @@ mod tests {
         // a second time (the next start, or a replayed path) does nothing and does not even ask Explorer
         let out = import_once(&mut s, false, &specs, || panic!("must not ask Explorer again"));
         assert!(matches!(out, ImportOutcome::NotNeeded(_)));
+    }
+
+    #[test]
+    fn a_screen_that_arrives_while_explorer_is_asked_gets_its_icons() {
+        let one = vec![spec("A", 1920, 1080)];
+        let mut second = spec("B", 1920, 1080);
+        second.primary = false;
+        second.rect = Rect::new(1920, 0, 3840, 1080);
+        let two = vec![spec("A", 1920, 1080), second];
+        let view = || RawView::from(vec![raw("a", 0, 0), raw("b", 1920, 0)]);
+        // the second screen appears during the first answer
+        let mut lists = vec![one.clone(), two.clone(), two.clone(), two.clone()].into_iter();
+        let mut reads = 0;
+        let mut s = Store::default();
+        let out = import_at_start(&mut s, false, false, || lists.next().unwrap(), || { reads += 1; Ok(view()) }, || {});
+        assert!(matches!(out, ImportOutcome::Imported { fit: 2, total: 2 }), "{out:?}");
+        assert_eq!(reads, 2);
+        assert!(s.layouts.contains_key("B"));
+
+        // screens that never hold still: nothing is taken, and a later start tries again
+        let mut n = 0;
+        let mut s = Store::default();
+        let out = import_at_start(&mut s, false, false, || { n += 1; if n % 2 == 0 { two.clone() } else { one.clone() } }, || Ok(view()), || {});
+        assert!(matches!(out, ImportOutcome::Failed(_)), "{out:?}");
+        assert!(s.layouts.is_empty() && !s.imported_from_explorer && !s.is_dirty());
+    }
+
+    #[test]
+    fn a_requested_copy_that_fails_leaves_the_layout_as_it_was() {
+        let specs = vec![spec("A", 1920, 1080)];
+        let mut s = Store::default();
+        import_once(&mut s, false, &specs, || Ok(vec![raw("a", 75, 0)]));
+        let before = s.clone();
+        let out = import_at_start(&mut s, false, true, || specs.clone(), || Err(ImportFailure::TimedOut), || {});
+        assert!(matches!(out, ImportOutcome::Failed(_)), "{out:?}");
+        assert_eq!(s, before);
+        // the next start: the request still stands and this time it works
+        let out = import_at_start(&mut s, false, true, || specs.clone(), || Ok(RawView::from(vec![raw("a", 150, 150)])), || {});
+        assert!(matches!(out, ImportOutcome::Imported { .. }), "{out:?}");
+        assert!(s.imported_from_explorer && s.layouts != before.layouts);
     }
 
     #[test]
@@ -1275,7 +1370,7 @@ mod tests {
 
     #[test]
     fn live_wallpaper_setting_defaults_off_and_controls_cover_transparency() {
-        use gpui_kit::WindowBackgroundAppearance;
+        use gpui::WindowBackgroundAppearance;
         let def = Settings::default();
         assert!(!def.desktop_live_wallpaper, "off by default so static desktops stay opaque");
         assert_eq!(super::cover_background(false), WindowBackgroundAppearance::Opaque);
