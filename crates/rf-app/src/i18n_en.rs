@@ -1,6 +1,13 @@
 //! English translations: (Turkish source string, English). Generated table; keep keys unique.
 
 pub const EN: &[(&str, &str)] = &[
+    ("Fotoğraf yan dosyalarını denetle", "Inspect photo sidecars"),
+    ("Yan dosyalar yalnızca yerel klasörlerde denetlenir.", "Sidecar inspection is available for local folders."),
+    ("Yan dosyalar denetlenemedi.", "Could not inspect sidecars."),
+    ("Bulunamadı", "Missing"),
+    ("Birden çok öğe", "Multiple entries"),
+    ("Aynı adlı dosyaların ilişkisi kesin değil.", "Same-stem files have an ambiguous association."),
+    ("Aynı kök ada sahip diğer dosyalar", "Other files with the same stem"),
     ("Win+. ile rustyfiles emoji panelini aç", "Open the rustyfiles emoji panel with Win+."),
     ("rustyfiles çalışırken Dosya Gezgini ile birlikte de kullanabilirsiniz. Pano geçmişini açmaz.", "Works while rustyfiles is running, including alongside File Explorer. Does not turn on clipboard history."),
     ("Yüzler ve duygular", "Smileys & emotion"),
