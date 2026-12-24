@@ -3262,6 +3262,21 @@ impl Workspace {
         self.active_tab().read(cx).preview_target()
     }
 
+    fn sync_preview_target(&mut self, cx: &mut Context<Self>) {
+        if self.active_tab().read(cx).renaming.is_some() {
+            return;
+        }
+        let target = self.pane_target(cx);
+        #[cfg(windows)]
+        let listing = (self.active_tab().entity_id().as_u64(), self.active_tab().read(cx).raw_edit_revision);
+        self.preview.update(cx, |pv, cx| {
+            #[cfg(windows)]
+            pv.set_folder_target(target, listing, cx);
+            #[cfg(not(windows))]
+            pv.set_target(target, cx);
+        });
+    }
+
     fn pane_content(&self, _p: &Palette, _cx: &Context<Self>) -> AnyElement {
         #[cfg(windows)]
         if let Some(panel) = self.cloud_preview.as_ref().and_then(|pv| pv.placeholder(_p, _cx)) {
@@ -12374,17 +12389,7 @@ impl Render for Workspace {
             // The pane keeps what it shows while a name is edited: a preview handler loading the next item (Tab goes on to its
             // name) takes the keyboard, and the rename box closed (issue 653: Tab renaming stopped with the preview pane open). It
             // follows once the rename ends.
-            if self.active_tab().read(cx).renaming.is_none() {
-                let target = self.pane_target(cx);
-                #[cfg(windows)]
-                let listing = (self.active_tab().entity_id().as_u64(), self.active_tab().read(cx).raw_edit_revision);
-                self.preview.update(cx, |pv, cx| {
-                    #[cfg(windows)]
-                    pv.set_folder_target(target, listing, cx);
-                    #[cfg(not(windows))]
-                    pv.set_target(target, cx);
-                });
-            }
+            self.sync_preview_target(cx);
             let pair = self.preview_pair(cx);
             self.preview.update(cx, |pv, cx| pv.set_pair(pair, cx));
             if floating_preview {

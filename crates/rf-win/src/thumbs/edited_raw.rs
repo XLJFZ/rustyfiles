@@ -11,6 +11,13 @@ pub enum EditSource {
     Windows,
 }
 
+pub struct EditedRawPreview {
+    pub image: Bgra,
+    pub source: EditSource,
+    /// The camera's embedded JPEG, without the Adobe sidecar applied.
+    pub original: Option<Bgra>,
+}
+
 type FileStamp = (u64, u64, u64);
 
 fn stamp(path: &Path) -> Option<FileStamp> {
@@ -48,6 +55,15 @@ fn unique(path: &Path) -> Option<Option<FileStamp>> {
 /// A read-only preview, never the thumbnail or the converter's input.
 /// The caller runs this on a worker and keeps the source alongside the pixels.
 pub fn edited_raw(path: &Path, size: u32) -> Option<(Bgra, EditSource)> {
+    let preview = load_edited_raw(path, size, false)?;
+    Some((preview.image, preview.source))
+}
+
+pub fn edited_raw_pair(path: &Path, size: u32) -> Option<EditedRawPreview> {
+    load_edited_raw(path, size, true)
+}
+
+fn load_edited_raw(path: &Path, size: u32, include_original: bool) -> Option<EditedRawPreview> {
     if !path.is_absolute() || !matches!(path.components().next()?, Component::Prefix(p) if matches!(p.kind(), Prefix::Disk(_)))
         || !decode::is_raw(&path.extension()?.to_str()?.to_ascii_lowercase()) {
         return None;
@@ -64,8 +80,20 @@ pub fn edited_raw(path: &Path, size: u32) -> Option<(Bgra, EditSource)> {
     let size = size.clamp(16, 2048);
     #[cfg(feature = "bridge-previews")]
     if let Some(image) = super::bridge_preview::edited(path, size) {
-        return current().then_some((image, EditSource::Bridge));
+        if !current() {
+            return None;
+        }
+        let original = if include_original {
+            decode::decode_raw_preview(path, size)
+                .filter(|decoded| decoded.source == decode::DecodedSource::EmbeddedJpeg)
+                .and_then(|decoded| decoded.frames.into_iter().next().map(|(frame, _)| frame))
+        } else {
+            None
+        };
+        return current().then_some(EditedRawPreview { image, source: EditSource::Bridge, original });
     }
+    #[cfg(not(feature = "bridge-previews"))]
+    let _ = include_original;
     let mut xml = String::new();
     std::fs::File::open(sidecar.as_path()).ok()?.take(before.0 + 1).read_to_string(&mut xml).ok()?;
     if xml.len() as u64 != before.0 {
@@ -80,5 +108,5 @@ pub fn edited_raw(path: &Path, size: u32) -> Option<(Bgra, EditSource)> {
     };
     let mut image = decoded.frames.into_iter().next()?.0;
     xmp_adjust::apply(&mut image, edits);
-    current().then_some((image, source))
+    current().then_some(EditedRawPreview { image, source, original: None })
 }

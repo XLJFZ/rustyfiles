@@ -4862,7 +4862,7 @@ impl FolderView {
     /// patched too (no relisting, no sort: a file added to a 100,000-file folder costs a pass).
     fn apply_patch(&mut self, found: Vec<(String, Option<Entry>)>, cx: &mut Context<Self>) {
         #[cfg(windows)]
-        if self.cursor_entry().and_then(|i| self.entries.get(i as usize)).is_some_and(|e| raw_edit_changed(e, &found)) {
+        if self.preview_entry_index().and_then(|i| self.entries.get(i as usize)).is_some_and(|e| raw_edit_changed(e, &found)) {
             self.raw_edit_revision += 1;
         }
         if self.git.is_some() {
@@ -8810,10 +8810,7 @@ impl FolderView {
             let name = path.file_name()?.to_string_lossy().into_owned();
             return Some((path, Entry::new(&name, rf_core::EntryKind::File, 0, 0, 0, 0)));
         }
-        let ei = self.cursor_entry().or_else(|| {
-            let row = selected_picture_row(&self.visible, &self.selected, &self.entries)?;
-            self.visible.get(row).copied()
-        })?;
+        let ei = self.preview_entry_index()?;
         let e = self.entries.get(ei as usize)?;
         // (a rename that has landed on the disk but not yet in the listing: the row already shows
         // the new name, so the pane carries it too instead of Entry.name's old one — issue 3526)
@@ -8824,6 +8821,13 @@ impl FolderView {
             e.name = new.clone();
         }
         Some((self.path_of(ei)?, e))
+    }
+
+    fn preview_entry_index(&self) -> Option<u32> {
+        self.cursor_entry().or_else(|| {
+            let row = selected_picture_row(&self.visible, &self.selected, &self.entries)?;
+            self.visible.get(row).copied()
+        })
     }
 
     pub(crate) fn entry(&self, ei: u32) -> &Entry {

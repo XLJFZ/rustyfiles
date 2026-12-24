@@ -662,7 +662,7 @@ const LANE_THREADS: usize = 2;
 mod bridge_preview;
 mod xmp_adjust;
 mod edited_raw;
-pub use edited_raw::{EditSource, edited_raw};
+pub use edited_raw::{EditSource, EditedRawPreview, edited_raw, edited_raw_pair};
 
 fn pane_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
     #[cfg(feature = "bridge-previews")]

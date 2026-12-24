@@ -113,7 +113,7 @@ pub struct Preview {
     #[cfg(windows)]
     edit_task: Option<(u32, Task<()>)>,
     #[cfg(windows)]
-    edit: Option<(std::sync::Arc<RenderImage>, rf_win::thumbs::EditSource)>,
+    edit: Option<EditedPicture>,
     _autoplay_task: Option<Task<()>>,
     /// Debounced settings write after the picture's height in the right pane is dragged (issue 1133).
     _picture_save: Option<Task<()>>,
@@ -330,6 +330,51 @@ fn edit_decision(decision: TargetDecision, changed: bool, target: &Option<(PathB
     } else {
         decision
     }
+}
+
+#[cfg(windows)]
+struct EditedPicture {
+    edited: std::sync::Arc<RenderImage>,
+    original: Option<std::sync::Arc<RenderImage>>,
+    source: rf_win::thumbs::EditSource,
+    show_original: bool,
+}
+
+#[cfg(windows)]
+impl EditedPicture {
+    fn original_shown(&self) -> bool {
+        self.show_original && self.original.is_some()
+    }
+
+    fn shown(&self) -> std::sync::Arc<RenderImage> {
+        if self.show_original && let Some(original) = &self.original {
+            return original.clone();
+        }
+        self.edited.clone()
+    }
+
+    fn toggle_original(&mut self) {
+        self.show_original = self.original.is_some() && !self.show_original;
+    }
+}
+
+#[cfg(all(windows, test))]
+#[::core::prelude::v1::test]
+fn edited_preview_switches_only_between_available_pictures() {
+    use rf_win::thumbs::EditSource;
+    use std::sync::Arc;
+    let image = |channel| Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([channel, 0, 0, 255])))]));
+    let edited = image(255);
+    let original = image(0);
+    let mut picture = EditedPicture { edited: edited.clone(), original: Some(original.clone()), source: EditSource::Bridge, show_original: false };
+    assert!(Arc::ptr_eq(&picture.shown(), &edited));
+    picture.toggle_original();
+    assert!(picture.original_shown() && Arc::ptr_eq(&picture.shown(), &original));
+    picture.toggle_original();
+    assert!(!picture.original_shown() && Arc::ptr_eq(&picture.shown(), &edited));
+    picture.original = None;
+    picture.toggle_original();
+    assert!(!picture.original_shown() && Arc::ptr_eq(&picture.shown(), &edited));
 }
 
 #[cfg(all(windows, test))]
@@ -1634,11 +1679,20 @@ impl Preview {
         self.edit_task = Some((size, cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
             let result = cx.background_spawn(async move {
-                let (image, source) = rf_win::thumbs::edited_raw(&path, size)?;
-                Some((crate::image_cache::to_render_image(&image)?, source))
+                let preview = rf_win::thumbs::edited_raw_pair(&path, size)?;
+                Some(EditedPicture {
+                    edited: crate::image_cache::to_render_image(&preview.image)?,
+                    original: preview.original.as_ref().and_then(crate::image_cache::to_render_image),
+                    source: preview.source,
+                    show_original: false,
+                })
             }).await;
             let _ = this.update(cx, |v, cx| {
-                v.edit = result;
+                v.edit = result.map(|mut picture| {
+                    picture.show_original = picture.original.is_some()
+                        && v.edit.as_ref().is_some_and(EditedPicture::original_shown);
+                    picture
+                });
                 cx.notify();
             });
         })));
@@ -1732,7 +1786,7 @@ impl Preview {
                 pane_picture_px(logical * window.scale_factor())
             };
             #[cfg(not(windows))]
-            let (thumb, label) = (self.thumb_or_hold(&dir, &e, want, cx), None::<String>);
+            let (thumb, label): (_, Option<&str>) = (self.thumb_or_hold(&dir, &e, want, cx), None);
             #[cfg(windows)]
             let (thumb, label) = {
                 let show_edits = cx.global::<crate::settings::Settings>().preview_xmp && !self.in_archive
@@ -1743,13 +1797,16 @@ impl Preview {
                     self.edit_task = None;
                     self.edit = None;
                 }
-                let thumb = self.edit.as_ref().map(|(image, _)| image.clone()).or_else(|| self.thumb_or_hold(&dir, &e, want, cx));
+                let thumb = self.edit.as_ref().map(EditedPicture::shown).or_else(|| self.thumb_or_hold(&dir, &e, want, cx));
                 let label = if show_edits && thumb.is_some() {
                     use rf_win::thumbs::EditSource;
-                    Some(match self.edit.as_ref().map(|(_, source)| source) {
-                        Some(EditSource::Bridge) => t!("Adobe Bridge önbelleği"),
-                        Some(EditSource::Embedded) => t!("Yaklaşık XMP · Gömülü JPEG"),
-                        Some(EditSource::Windows) => t!("Yaklaşık XMP · Windows"),
+                    Some(match &self.edit {
+                        Some(picture) if picture.original_shown() => t!("Kamera önizlemesi · Gömülü JPEG"),
+                        Some(picture) => match picture.source {
+                            EditSource::Bridge => t!("Adobe Bridge önbelleği"),
+                            EditSource::Embedded => t!("Yaklaşık XMP · Gömülü JPEG"),
+                            EditSource::Windows => t!("Yaklaşık XMP · Windows"),
+                        },
                         None => t!("Standart önizleme · XMP uygulanmadı"),
                     })
                 } else {
@@ -1757,6 +1814,23 @@ impl Preview {
                 };
                 (thumb, label)
             };
+            #[cfg(windows)]
+            let edit_toggle = self.edit.as_ref().filter(|picture| picture.original.is_some()).map(|picture| {
+                let label = if picture.original_shown() { t!("Düzenlenmiş önizlemeyi göster") } else { t!("Kamera önizlemesini göster") };
+                div()
+                    .id("raw-edit-toggle")
+                    .absolute().top_1().right_1().px_2().py_1()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.content_bg).hover(|s| s.bg(p.pressed))
+                    .text_color(p.text).text_xs().cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(picture) = this.edit.as_mut().filter(|picture| picture.original.is_some()) {
+                            picture.toggle_original();
+                            cx.notify();
+                        }
+                    }))
+            });
             // Settings › "Windows' icons while pictures load" › "Preview pane": what has no picture shows Windows' own big icon for its
             // type (a folder's, a program's own), as Explorer's preview pane does, instead of ours
             let preview_win_icons = cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
@@ -1785,6 +1859,11 @@ impl Preview {
                 .bg(p.hover)
                 .relative()
                 .child(visual)
+                .map(|d| {
+                    #[cfg(windows)]
+                    let d = d.when_some(edit_toggle, |d, toggle| d.child(toggle));
+                    d
+                })
                 .when_some(label, |d, text| d.child(
                     div().absolute().bottom_1().left_1().px_1().bg(p.content_bg).text_color(p.text_secondary).text_xs().child(text)
                 ))
