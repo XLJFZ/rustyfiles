@@ -113,7 +113,7 @@ impl Plan {
     }
 
     pub(in crate::ctx_menu) fn execute(&self) -> Result<(), String> {
-        let mut completed = Vec::<(&Path, &Path, File)>::with_capacity(self.files.len());
+        let mut completed = Vec::<(&Path, &Path, Pending)>::with_capacity(self.files.len());
         for ((from, to), id) in self.files.iter().zip(&self.ids) {
             let moving = !matches!(self.operation, Operation::Copy);
             // Keep the source stable through copy and, on a cross-volume move, deletion.
@@ -123,7 +123,7 @@ impl Plan {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, t!("Dosya grubu değişti. İşlemi yeniden başlatın.")));
                 }
                 match self.operation {
-                    Operation::Copy => copy_no_replace(from, to),
+                    Operation::Copy => copy_no_replace(from, to).map(Pending::Copy),
                     Operation::Move | Operation::Rename => move_no_replace(file, from, to),
                 }
             });
@@ -134,9 +134,13 @@ impl Plan {
                     // Each handle was acquired before publishing its file and denies shared deletion.
                     // Roll back that object even if other programs are working in the folder.
                     for (previous_from, previous_to, file) in completed.into_iter().rev() {
-                        let undo = match self.operation {
-                            Operation::Copy => remove_copy(&file),
-                            Operation::Move | Operation::Rename => move_no_replace(file, previous_to, previous_from).map(drop),
+                        let undo = match file {
+                            Pending::Copy(copy) => remove_copy(&copy),
+                            Pending::Rename(source) => rename_handle(&source, previous_from),
+                            Pending::Transfer { source, copy } => {
+                                // Keep the destination if we cannot restore the source.
+                                set_delete_pending(&source, false).and_then(|_| remove_copy(&copy))
+                            }
                         };
                         if let Err(error) = undo {
                             report.push_str(&format!("\n\n{}\n{}\n{error}", t!("Geri alma tamamlanamadı."), previous_to.display()));
@@ -191,9 +195,15 @@ fn rename_handle(file: &File, to: &Path) -> io::Result<()> {
     }.map_err(win_error)
 }
 
-fn remove_source(file: &File) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: The file owns the handle and the structure is valid for the duration of the call.
+enum Pending {
+    Copy(File),
+    Rename(File),
+    Transfer { source: File, copy: File },
+}
+
+fn set_delete_pending(file: &File, delete: bool) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+    // SAFETY: The file owns the handle for the duration of the call.
     unsafe {
         SetFileInformationByHandle(handle(file), FileDispositionInfo, std::ptr::from_ref(&info).cast(), size_of_val(&info) as u32)
     }.map_err(win_error)
@@ -208,15 +218,17 @@ fn remove_copy(file: &File) -> io::Result<()> {
     }.map_err(win_error)
 }
 
-fn move_no_replace(file: File, from: &Path, to: &Path) -> io::Result<File> {
+fn move_no_replace(file: File, from: &Path, to: &Path) -> io::Result<Pending> {
     match rename_handle(&file, to) {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(Pending::Rename(file)),
         Err(error) if error.raw_os_error() == Some(17) => {
             let copy = copy_no_replace(from, to)?;
-            if let Err(error) = remove_source(&file) {
+            // Keep the source handle until the whole group commits. Cancelling
+            // deletion also works when a reader still holds the old name (#5612).
+            if let Err(error) = set_delete_pending(&file, true) {
                 return Err(with_cleanup(error, to, remove_copy(&copy)));
             }
-            Ok(copy)
+            Ok(Pending::Transfer { source: file, copy })
         }
         Err(error) => Err(error),
     }
@@ -235,34 +247,48 @@ static STAGE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn copy_no_replace(from: &Path, to: &Path) -> io::Result<File> {
     let parent = to.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let stage = loop {
-        let id = STAGE_ID.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(".rf-sidecars-{}-{id}", std::process::id()));
-        match fs::create_dir(&path) {
-            Ok(()) => break path,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
+    let id = STAGE_ID.fetch_add(1, Ordering::Relaxed);
+    let stage = parent.join(format!(".rf-sidecars-{}-{id}", std::process::id()));
+    copy_via_stage(from, to, &stage)
+}
+
+fn copy_via_stage(from: &Path, to: &Path, stage: &Path) -> io::Result<File> {
+    use windows::Win32::Storage::FileSystem::{
+        COPY_FILE_FAIL_IF_EXISTS, COPYPROGRESSROUTINE_PROGRESS, CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        PROGRESS_CANCEL, PROGRESS_QUIET,
     };
-    let partial = stage.join("copy.part");
-    let copy = fs::copy(from, &partial);
-    let opened = open_file(&partial, DELETE.0, FILE_SHARE_READ.0);
-    let result = match (copy, opened) {
-        (Ok(_), Ok(file)) => match rename_handle(&file, to) {
-            Ok(()) => Ok(file),
-            Err(error) => Err(with_cleanup(error, &partial, remove_copy(&file))),
-        },
-        (Err(error), Ok(file)) => Err(with_cleanup(error, &partial, remove_copy(&file))),
-        (Err(error), Err(open)) if open.kind() == io::ErrorKind::NotFound => Err(error),
-        (Err(error), Err(open)) => Err(with_cleanup(error, &partial, Err(open))),
-        (Ok(_), Err(error)) => Err(error),
+    use windows::core::PCWSTR;
+
+    // Retain the destination before CopyFileEx releases it. Reopening by
+    // name could publish or remove another file after a replacement (#5612).
+    unsafe extern "system" fn retain_copy(
+        _: i64, _: i64, _: i64, _: i64, _: u32, _: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _: HANDLE, destination: HANDLE, data: *const std::ffi::c_void,
+    ) -> COPYPROGRESSROUTINE_PROGRESS {
+        use std::os::windows::io::BorrowedHandle;
+        // SAFETY: CopyFileEx supplies a live destination and the caller's
+        // exclusive result slot for this synchronous callback.
+        let slot = unsafe { &mut *data.cast_mut().cast::<io::Result<File>>() };
+        let borrowed = unsafe { BorrowedHandle::borrow_raw(destination.0) };
+        *slot = borrowed.try_clone_to_owned().map(File::from);
+        if slot.is_ok() { PROGRESS_QUIET } else { PROGRESS_CANCEL }
+    }
+
+    let source: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = stage.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut retained: io::Result<File> = Err(io::ErrorKind::Other.into());
+    // SAFETY: Both paths are nul-terminated and retained outlives the call.
+    let result = unsafe {
+        CopyFileExW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr()), Some(retain_copy),
+            Some(std::ptr::from_mut(&mut retained).cast()), None, COPY_FILE_FAIL_IF_EXISTS)
+    }.map_err(win_error);
+    let file = match retained {
+        Ok(file) => file,
+        Err(error) => return Err(result.err().unwrap_or(error)),
     };
-    match result {
-        Ok(file) => match fs::remove_dir(&stage) {
-            Ok(()) => Ok(file),
-            Err(error) => Err(with_cleanup(error, to, remove_copy(&file))),
-        },
-        Err(error) => Err(with_cleanup(error, &stage, fs::remove_dir(&stage))),
+    match result.and_then(|_| rename_handle(&file, to)) {
+        Ok(()) => Ok(file),
+        Err(error) => Err(with_cleanup(error, stage, remove_copy(&file))),
     }
 }
 
@@ -342,6 +368,41 @@ mod tests {
             assert_eq!(fs::read(raw).unwrap(), b"raw");
             assert_eq!(fs::read(sidecar).unwrap(), b"xmp");
             assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+        });
+    }
+
+    #[test]
+    fn a_reader_does_not_prevent_cancelling_source_deletion() {
+        fixture(|raw, _, _| {
+            let reader = OpenOptions::new().read(true).share_mode(SHARE_READ_WRITE | FILE_SHARE_DELETE.0).open(raw).unwrap();
+            let source = open_file(raw, DELETE.0, FILE_SHARE_READ.0).unwrap();
+            set_delete_pending(&source, true).unwrap();
+            set_delete_pending(&source, false).unwrap();
+            drop(source);
+            assert_eq!(fs::read(raw).unwrap(), b"raw");
+            drop(reader);
+            assert_eq!(fs::read(raw).unwrap(), b"raw");
+        });
+    }
+
+    #[test]
+    fn a_foreign_stage_is_neither_overwritten_nor_published() {
+        fixture(|raw, _, target| {
+            let stage = target.join("stage");
+            let to = target.join("山.NEF");
+            fs::write(&stage, b"another owner").unwrap();
+            assert!(copy_via_stage(raw, &to, &stage).is_err());
+            assert_eq!(fs::read(stage).unwrap(), b"another owner");
+            assert!(!to.exists());
+        });
+    }
+
+    #[test]
+    fn empty_sidecars_are_copied() {
+        fixture(|raw, source, target| {
+            fs::write(source.join("山.XMP"), b"").unwrap();
+            Plan::new(raw, Operation::Copy, target.to_str().unwrap()).unwrap().execute().unwrap();
+            assert!(fs::read(target.join("山.XMP")).unwrap().is_empty());
         });
     }
 
