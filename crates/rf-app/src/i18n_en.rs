@@ -290,6 +290,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Kamera", "Camera"),
     ("Fotoğraf filtreleri", "Photo filters"),
     ("Fotoğraf bilgilerini okumak için kenar çubuğundaki filtreleri genişletin", "Expand the filters in the sidebar to read photo metadata"),
+    ("Marka", "Make"),
     ("Kamera / Drone", "Camera / drone"),
     ("Odak uzaklığı", "Focal length"),
     ("Dosya biçimi", "File format"),

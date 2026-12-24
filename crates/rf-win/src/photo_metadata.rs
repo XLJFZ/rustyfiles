@@ -78,14 +78,14 @@ fn sidecar(path: &Path, jpeg: bool) -> Option<Sidecar> {
     crate::xmp_rating::for_raw(std::fs::File::open(&xmp).ok()?, path, jpeg, sidecar_fields)
 }
 
-fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 11] {
+fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 12] {
     let number = |i: usize| match &cells.get(i)?.value {
         PropValue::Int(n) => Some(*n),
         _ => None,
     };
     let stars = sidecar.or_else(|| number(5).and_then(windows_rating))
         .or_else(|| number(6).filter(|v| (1..=5).contains(v)).map(|v| v as i8));
-    let mut values: [String; 11] = Default::default();
+    let mut values: [String; 12] = Default::default();
     for (value, cell) in values[..5].iter_mut().zip(cells) {
         *value = cell.text.trim().to_owned();
     }
@@ -100,8 +100,9 @@ fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 11] {
     }
     values[7] = number(9).and_then(chrono::DateTime::from_timestamp_millis)
         .map(|time| time.with_timezone(&chrono::Local).date_naive().to_string()).unwrap_or_default();
-    if values[0].is_empty() {
-        values[0] = cells.get(7).map(|c| c.text.trim().to_owned()).unwrap_or_default();
+    // A make can cover several drone models. Never count it as a model.
+    if let Some(make) = cells.get(7) {
+        values[11] = make.text.trim().to_owned();
     }
     values[5] = match stars {
         Some(n) => n.to_string(),
@@ -163,7 +164,7 @@ fn jxl_exif(data: &[u8]) -> Option<&[u8]> {
     item.get(4..)?.get(offset..)
 }
 
-fn canon_fields(data: &[u8], values: &mut [String; 11]) -> Option<()> {
+fn canon_fields(data: &[u8], values: &mut [String; 12]) -> Option<()> {
     let canon = child_box(child_box(data, b"moov")?, b"uuid")?;
     if canon.get(..16)? != [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0,
         0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48] { return None; }
@@ -184,7 +185,7 @@ fn canon_fields(data: &[u8], values: &mut [String; 11]) -> Option<()> {
     Some(())
 }
 
-fn camera_fields(data: &[u8], values: &mut [String; 11]) {
+fn camera_fields(data: &[u8], values: &mut [String; 12]) {
     if data.get(4..12) == Some(b"ftypcrx ") {
         let _ = canon_fields(data, values);
     } else {
@@ -192,7 +193,7 @@ fn camera_fields(data: &[u8], values: &mut [String; 11]) {
     }
 }
 
-fn exif_fields(data: &[u8], values: &mut [String; 11]) {
+fn exif_fields(data: &[u8], values: &mut [String; 12]) {
     use exif::Tag;
     let data = if data.get(4..8) == Some(b"JXL ") { jxl_exif(data).unwrap_or_default() } else { data };
     // A TIFF's pixel strips and some tags can be beyond the bounded prefix.
@@ -206,7 +207,7 @@ fn exif_fields(data: &[u8], values: &mut [String; 11]) {
     {
         values[7] = date.to_string();
     }
-    let tags = [(0, Tag::Model), (1, Tag::LensModel), (2, Tag::FNumber), (3, Tag::PhotographicSensitivity),
+    let tags = [(11, Tag::Make), (0, Tag::Model), (1, Tag::LensModel), (2, Tag::FNumber), (3, Tag::PhotographicSensitivity),
         (4, Tag::ExposureTime), (6, Tag::FocalLength)];
     for (index, tag) in tags {
         // Some DJI DNGs record only lens specifications. Keep actual focal length separate.
@@ -218,7 +219,21 @@ fn exif_fields(data: &[u8], values: &mut [String; 11]) {
                 _ => None,
             }
         }) {
-            let text = field.display_value().with_unit(&exif).to_string();
+            let text = match &field.value {
+                // Nikon pads LensModel with NULs. Formatting the full list adds empty names.
+                exif::Value::Ascii(parts) if matches!(tag, Tag::Make | Tag::Model | Tag::LensModel) => {
+                    let Some(name) = parts.first().and_then(|part| std::str::from_utf8(part).ok()) else { continue };
+                    name.to_owned()
+                }
+                // Match DJI fixed-lens descriptions without rounding the focal length.
+                exif::Value::Rational(v) if field.tag == Tag::LensSpecification && v.len() == 4
+                    && v[0].to_f64() == v[1].to_f64() && v[2].to_f64() == v[3].to_f64() => {
+                    let mm = v[0].to_f64();
+                    let suffix = if mm.fract() == 0.0 { ".0" } else { "" };
+                    format!("{mm}{suffix} mm f/{}", v[2].to_f64())
+                }
+                _ => field.display_value().with_unit(&exif).to_string(),
+            };
             let label = text.trim_matches('"').trim();
             if !label.is_empty() && label.len() < 200 && !label.chars().any(char::is_control) {
                 values[index] = label.to_owned();
@@ -228,7 +243,7 @@ fn exif_fields(data: &[u8], values: &mut [String; 11]) {
 }
 
 // Lightroom writes the main directory after the strips but the EXIF subdirectory
-// before them. Keep the original EXIF offsets and copy just the model and pointer.
+// before them. Keep the original EXIF offsets and copy the camera names and pointer.
 fn tiff_directory(head: &mut Vec<u8>, tail: &[u8], start: u64) -> Option<()> {
     if head.get(..4)? != b"II*\0" { return None; }
     let offset = |b: &[u8]| Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as u64);
@@ -237,34 +252,43 @@ fn tiff_directory(head: &mut Vec<u8>, tail: &[u8], start: u64) -> Option<()> {
     let directory = tail.get(pos.checked_sub(start)? as usize..)?;
     let count = u16::from_le_bytes(directory.get(..2)?.try_into().ok()?) as usize;
     let entries = directory.get(2..2 + count * 12)?;
-    let mut model = entries.chunks_exact(12).find(|e| e[..4] == [16, 1, 2, 0])?.to_vec();
     let exif = entries.chunks_exact(12).find(|e| e[..4] == [105, 135, 4, 0] && offset(&e[4..]) == Some(1))?;
-    let len = offset(&model[4..])? as usize;
-    if len > 256 { return None; }
-    if len > 4 {
-        let at = offset(&model[8..])?;
-        if at >= start {
-            let name = tail.get((at - start) as usize..)?.get(..len)?;
-            model[8..].copy_from_slice(&(head.len() as u32).to_le_bytes());
-            head.extend_from_slice(name);
+    let prefix = head.len() as u64;
+    let mut camera = |tag: u8| -> Option<[u8; 12]> {
+        let mut field: [u8; 12] = entries.chunks_exact(12).find(|e| e[..4] == [tag, 1, 2, 0])?.try_into().ok()?;
+        let len = offset(&field[4..])? as usize;
+        if len > 256 { return None; }
+        if len > 4 {
+            let at = offset(&field[8..])?;
+            if at >= start {
+                let name = tail.get((at - start) as usize..)?.get(..len)?;
+                field[8..].copy_from_slice(&(head.len() as u32).to_le_bytes());
+                head.extend_from_slice(name);
+            } else if at.checked_add(len as u64)? > prefix {
+                return None;
+            }
         }
-    }
+        Some(field)
+    };
+    let model = camera(16)?;
+    let make = camera(15);
     let index = head.len() as u32;
     head[4..8].copy_from_slice(&index.to_le_bytes());
-    head.extend_from_slice(&2u16.to_le_bytes());
+    head.extend_from_slice(&(2 + u16::from(make.is_some())).to_le_bytes());
+    if let Some(make) = make { head.extend_from_slice(&make); }
     head.extend_from_slice(&model);
     head.extend_from_slice(exif);
     head.extend_from_slice(&[0; 4]);
     Some(())
 }
 
-fn header_fields(data: &[u8], rating: Option<i8>) -> [String; 11] {
+fn header_fields(data: &[u8], rating: Option<i8>) -> [String; 12] {
     let mut values = fields(&[], rating);
     camera_fields(data, &mut values);
     values
 }
 
-fn photo_header(path: &Path) -> std::io::Result<([String; 11], Sidecar)> {
+fn photo_header(path: &Path) -> std::io::Result<([String; 12], Sidecar)> {
     use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let mut data = Vec::new();
@@ -287,6 +311,16 @@ fn photo_header(path: &Path) -> std::io::Result<([String; 11], Sidecar)> {
     // Some exports put EXIF and XMP after the compressed image.
     if data.len() == limit as usize {
         match ext.as_str() {
+            // Some DNGs put IFD0 after the image but keep names and EXIF in the prefix.
+            "dng" if data.starts_with(b"II*\0") => {
+                let start = u32::from_le_bytes(data[4..8].try_into().unwrap()) as u64;
+                if start >= limit && start < file.metadata()?.len() {
+                    file.seek(SeekFrom::Start(start))?;
+                    let mut directory = Vec::new();
+                    file.take(4096).read_to_end(&mut directory)?;
+                    let _ = tiff_directory(&mut data, &directory, start);
+                }
+            }
             "tiff" | "tif" => {
                 let start = file.seek(SeekFrom::End(-(limit as i64)))?;
                 let mut tail = Vec::new();
@@ -306,7 +340,7 @@ fn photo_header(path: &Path) -> std::io::Result<([String; 11], Sidecar)> {
     Ok((header_fields(&data, embedded.stars), embedded))
 }
 
-pub fn read(path: &Path, paired_jpeg: Option<bool>, current: impl Fn() -> bool) -> [String; 11] {
+pub fn read(path: &Path, paired_jpeg: Option<bool>, current: impl Fn() -> bool) -> [String; 12] {
     static SOURCE: OnceLock<SystemSource> = OnceLock::new();
     static KEYS: OnceLock<[Arc<str>; 10]> = OnceLock::new();
     if crate::drives::is_network_path(path) || !local_file(path) {
@@ -403,7 +437,11 @@ mod tests {
         let mut cells = vec![PropCell::empty(); 8];
         cells[5] = PropCell::new("5 stars", PropValue::Int(99));
         cells[7] = PropCell::new("DJI", PropValue::text("DJI"));
-        assert_eq!(fields(&cells, None)[0], "DJI");
+        assert_eq!(fields(&cells, None)[0], "");
+        assert_eq!(fields(&cells, None)[11], "DJI");
+        cells[0] = PropCell::new(" FC9113 ", PropValue::text("FC9113"));
+        assert_eq!(fields(&cells, None)[0], "FC9113");
+        assert_eq!(fields(&cells, None)[11], "DJI");
         assert_eq!(fields(&cells, None)[5], "5");
         assert_eq!(fields(&cells, Some(3))[5], "3");
         assert_eq!(fields(&cells, None)[6], "");
@@ -414,6 +452,15 @@ mod tests {
         assert_eq!(windows_rating(37), Some(2));
         assert_eq!(windows_rating(38), Some(3));
         assert_eq!(windows_rating(100), None);
+    }
+
+    #[test]
+    fn padded_lens_names_keep_only_the_name() {
+        let mut data = b"II*\0\x08\0\0\0".to_vec();
+        data.extend_from_slice(&[1, 0, 105, 135, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0]);
+        data.extend_from_slice(&[1, 0, 52, 164, 2, 0, 8, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0]);
+        data.extend_from_slice(b"Lens\0\0\0\0");
+        assert_eq!(header_fields(&data, None)[1], "Lens");
     }
 
     #[test]

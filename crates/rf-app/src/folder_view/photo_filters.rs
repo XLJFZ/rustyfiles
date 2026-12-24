@@ -1,7 +1,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const FIELDS: usize = 11;
+const FIELDS: usize = 12;
+const MAKE: usize = 11;
 const LABEL: usize = 10;
 const EDIT: usize = 9;
 const RATING: usize = 5;
@@ -355,7 +356,7 @@ impl FolderView {
         let mut id = 2;
         for (i, title) in [
             (RATING, t!("Derecelendirme")), (EDIT, t!("XMP ayarları")), (LABEL, t!("XMP etiketi")),
-            (0, t!("Kamera / Drone")), (1, t!("Lens")),
+            (MAKE, t!("Marka")), (0, t!("Kamera / Drone")), (1, t!("Lens")),
             (6, t!("Odak uzaklığı")), (2, t!("Diyafram")), (4, t!("Enstantane")), (3, t!("ISO")),
             (7, t!("Çekim tarihi")), (8, t!("Dosya biçimi")),
         ] {
@@ -428,6 +429,25 @@ mod tests {
         values[0] = camera.into();
         values[5] = rating.into();
         f.rows.insert(name.into(), (Stamp { photo: (123, 1000), sidecar: None }, values));
+    }
+
+    #[test]
+    fn one_make_can_include_several_models_and_still_filter_by_rating() {
+        let mut f = PhotoFilters::default();
+        for (name, make, model, rating) in [
+            ("a", "DJI", "FC9113", "4"), ("b", "DJI", "FC9184", "5"),
+            ("c", "Other", "FC9184", "5"), ("d", "", "FC9184", "5"),
+        ] {
+            insert(&mut f, name, model, rating);
+            f.rows.get_mut(name).unwrap().1[super::MAKE] = make.into();
+        }
+        f.selected[super::MAKE].insert("DJI".into());
+        assert!(f.accepts("a") && f.accepts("b"));
+        assert!(!f.accepts("c") && !f.accepts("d"));
+        f.selected[0].insert("FC9184".into());
+        assert!(!f.accepts("a") && f.accepts("b"));
+        f.selected[RATING].insert("4".into());
+        assert!(!f.accepts("b"));
     }
 
     #[test]
