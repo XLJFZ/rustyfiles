@@ -89,7 +89,15 @@ fn fields(cells: &[PropCell], sidecar: Option<i8>) -> [String; 11] {
     for (value, cell) in values[..5].iter_mut().zip(cells) {
         *value = cell.text.trim().to_owned();
     }
-    values[6] = cells.get(8).map(|c| c.text.trim().to_owned()).unwrap_or_default();
+    // The Shell display string rounds 18.5 mm to 18 and can split one focal length
+    // across localized and EXIF units. Use the number already in the same cell.
+    if let Some(cell) = cells.get(8) {
+        values[6] = match &cell.value {
+            PropValue::Float(mm) if mm.is_finite() && *mm > 0.0 => format!("{mm} mm"),
+            PropValue::Int(mm) if *mm > 0 => format!("{mm} mm"),
+            _ => cell.text.trim().to_owned(),
+        };
+    }
     values[7] = number(9).and_then(chrono::DateTime::from_timestamp_millis)
         .map(|time| time.with_timezone(&chrono::Local).date_naive().to_string()).unwrap_or_default();
     if values[0].is_empty() {
@@ -372,6 +380,22 @@ mod tests {
         assert_eq!(child_box(b"\0\0\0\x08free\0\0\0\x09moovA", b"moov"), Some(&b"A"[..]));
         assert_eq!(jxl_exif(b"\0\0\0\x0cExif\0\0\0\x01"), None);
         assert_eq!(canon_fields(b"\0\0\0\x10moov\0\0\0\x08uuid", &mut Default::default()), None);
+    }
+
+    #[test]
+    fn focal_length_filters_keep_fractional_millimetres_and_match_exif_units() {
+        let mut cells = vec![PropCell::empty(); 9];
+        for (value, expected) in [
+            (PropValue::Float(18.5), "18.5 mm"),
+            (PropValue::Float(18.0), "18 mm"),
+            (PropValue::Int(18), "18 mm"),
+            (PropValue::Float(f64::INFINITY), "18"),
+            (PropValue::Int(0), "18"),
+            (PropValue::Empty, "18"),
+        ] {
+            cells[8] = PropCell::new(" 18 ", value);
+            assert_eq!(fields(&cells, None)[6], expected);
+        }
     }
 
     #[test]
