@@ -1934,10 +1934,11 @@ impl Render for MiddleIsland {
                         .w(u(icon_side))
                         .h(u(icon_side))
                         .child(picture)
-                        .when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(side))))
+                        // (the badge at the top right, the attention dot at the bottom right, as on the big icons: issue 3215)
+                        .when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().top(u(-1.0)).right(u(-1.0)).size(u(side))))
                         .when(wants, |d| {
                             let r = (icon_side * 0.34).clamp(6.0, 9.0);
-                            d.child(div().absolute().top(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
+                            d.child(div().absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
                         });
                     let hover_bg = pal.hover_fill().hsla();
                     div()
@@ -2067,10 +2068,12 @@ impl Render for MiddleIsland {
                     // The badge and the attention dot are drawn on the picture as it is posed (grown, raised, moved), so they grow and move
                     // with the icon under the pointer; on the resting box they stayed behind while the icon rose over them.
                     let posed = w + 2.0 * grow * w;
-                    // an app whose window asks for attention (Discord on a message): a dot at the icon's top right, inside its box
+                    // an app whose window asks for attention (Discord on a message): a dot at the icon's bottom right, inside its box
                     let wants = matches!(item, DockItem::App(a) if self.wanting.contains(&a.key));
                     let dot = wants.then(|| (w * 0.26).clamp(7.0, 14.0) * posed / w);
-                    // the badge the app put on its taskbar button (a chat's unread count), at the icon's bottom right as on the taskbar
+                    // the badge the app put on its taskbar button (a chat's unread count), at the icon's top right: the outer side of the
+                    // icon on a dock at the bottom and on one at the right, as macOS draws it (issue 3215). The attention dot took the
+                    // bottom right in its place, so an app with both (Discord with an unread count, flashing) shows both
                     let badge = match item {
                         DockItem::App(a) => self.badges.iter().find(|p| p.key == a.key).and_then(|p| {
                             let (k, side) = rf_win::dock::badges::drawn(p.src, posed * scale, p.images.len() as u32);
@@ -2080,12 +2083,12 @@ impl Render for MiddleIsland {
                     };
                     let has_marks = badge.is_some() || dot.is_some();
                     let marks = |d: gpui::Div| {
-                        d.when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().bottom(u(0.0)).right(u(0.0)).size(u(side))))
+                        d.when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().top(u(0.0)).right(u(0.0)).size(u(side))))
                             .when_some(dot, |d, r| {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .top(u(0.0))
+                                        .bottom(u(0.0))
                                         .right(u(0.0))
                                         .size(u(r))
                                         .rounded_full()

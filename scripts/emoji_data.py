@@ -6,6 +6,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +29,16 @@ def key(text):
     return text.replace("\ufe0f", "")
 
 
+def emoji_version(comment):
+    # Tenths fit in one byte in the index and keep E0.6 and E12.1 distinct.
+    match = re.match(r"\s*\S+\s+E([0-9]+)\.([0-9])(?=\s|$)", comment)
+    if match:
+        value = int(match[1]) * 10 + int(match[2])
+        if 0 < value <= 255:
+            return value
+    raise ValueError(f"Invalid emoji version: {comment}")
+
+
 def parse_list(lines):
     version = group = None
     subgroup = -1
@@ -41,13 +52,14 @@ def parse_list(lines):
         elif line.startswith("# subgroup: "):
             subgroup += 1
         elif line.strip() and not line.startswith("#"):
-            points, status = line.partition("#")[0].split(";")
+            record, _, comment = line.partition("#")
+            points, status = record.split(";")
             if status.strip() != "fully-qualified":
                 continue
             sequence = "".join(chr(int(p, 16)) for p in points.split())
             if not sequence or subgroup < 0 or key(sequence) in rows:
                 raise ValueError(f"Invalid or duplicate emoji: {line}")
-            rows[key(sequence)] = (sequence, GROUPS.index(group), subgroup)
+            rows[key(sequence)] = (sequence, GROUPS.index(group), subgroup, emoji_version(comment))
     if not version or not rows:
         raise ValueError("Missing Unicode version or emoji list")
     return version, rows
@@ -56,11 +68,11 @@ def parse_list(lines):
 def list_body(rows):
     ids = {k: i for i, k in enumerate(rows)}
     lines = []
-    for k, (sequence, group, subgroup) in rows.items():
+    for k, (sequence, group, subgroup, version) in rows.items():
         base = "".join(c for c in k if not 0x1f3fb <= ord(c) <= 0x1f3ff)
         family = ids[PAIRS.get(base, base)]
         link = "" if family == ids[k] else f"\t{family}"
-        lines.append(f"{sequence}\t{group}\t{subgroup}{link}\n")
+        lines.append(f"{sequence}\t{group}\t{subgroup}\t{version}{link}\n")
     return "".join(lines).encode()
 
 

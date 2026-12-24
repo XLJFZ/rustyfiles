@@ -51,7 +51,7 @@ pub(super) fn find(index: &Index, input: &str) -> Vec<usize> {
     let entries = index.entries();
     let literal = input.trim().replace('\u{fe0f}', "");
     if let Some(id) = entries.iter().position(|e| e.sequence.chars().filter(|c| *c != '\u{fe0f}').eq(literal.chars())) {
-        return vec![id];
+        return if entries[id].supported { vec![id] } else { Vec::new() };
     }
     let query = fold(input);
     if query.is_empty() {
@@ -65,6 +65,7 @@ pub(super) fn find(index: &Index, input: &str) -> Vec<usize> {
     // Multiple tone spellings can be far from their base in Unicode order.
     let mut best = vec![None; entries.len()];
     for (id, terms) in search.0.iter().enumerate() {
+        if !entries[id].supported { continue; }
         let family = entries[id].family;
         // A short prefix such as "a" would otherwise turn hundreds of people
         // into their light variant ("açık"). The list always puts the base first.
@@ -91,6 +92,15 @@ pub(super) fn find(index: &Index, input: &str) -> Vec<usize> {
 mod tests {
     use super::*;
     use super::super::data::cached;
+
+    #[test]
+    fn hidden_entries_are_absent_from_literal_and_word_matches() {
+        let index = super::super::data::emoji_13();
+        for q in ["🫠", "melting face", "😵‍💫", "🤝🏿"] {
+            assert!(find(&index, q).is_empty(), "{q}");
+        }
+        assert_eq!(find(&index, "🤝")[0], find(&index, "handshake")[0]);
+    }
 
     #[test]
     fn either_language_and_mixed_prefixes_find_the_same_local_choice() {

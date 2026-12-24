@@ -820,6 +820,11 @@ struct Marquee {
 
 /// The selection a box gives: the items under it (`band`) join `base`, or with Ctrl (`toggle`) flip against it (issue 4633).
 fn marquee_selection(base: &HashSet<u32>, band: HashSet<u32>, toggle: bool) -> HashSet<u32> {
+    // With no initial selection the box's set is already the result, with or without Ctrl.
+    // Keep it rather than allocating and hashing every item a second time on each mouse move.
+    if base.is_empty() {
+        return band;
+    }
     if toggle { base.symmetric_difference(&band).copied().collect() } else { base.union(&band).copied().collect() }
 }
 
@@ -836,6 +841,16 @@ fn marquee_pitch(contents_h: Option<f32>, lines: usize, nominal: f32) -> f32 {
 mod marquee_ctrl_tests {
     use super::{marquee_pitch, marquee_selection};
     use std::collections::HashSet;
+
+    #[test]
+    fn a_box_with_no_initial_selection_keeps_just_the_items_it_touches() {
+        let base = HashSet::new();
+        for band in [HashSet::new(), [4, 17, 99, u32::MAX].into(), (0..10_000).map(|i| i * 3).collect()] {
+            assert_eq!(marquee_selection(&base, band.clone(), false), band);
+            assert_eq!(marquee_selection(&base, band.clone(), true), band);
+        }
+        assert!(base.is_empty());
+    }
 
     #[test]
     fn a_ctrl_box_over_selected_items_takes_them_off() {
@@ -1096,6 +1111,20 @@ fn in_col_order(order: &[ColKey], mut cells: Vec<(ColKey, AnyElement)>) -> Vec<A
         }
     }
     out
+}
+
+#[cfg(test)]
+mod photo_wash_tests {
+    use super::photo_wash;
+    use gpui::Hsla;
+
+    #[test]
+    fn a_solid_theme_selection_lets_the_picture_show_and_a_light_one_is_kept() {
+        let solid = Hsla { h: 0.6, s: 0.2, l: 0.2, a: 1.0 };
+        assert_eq!(photo_wash(solid), Hsla { a: 0.45, ..solid });
+        let light = Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.085 };
+        assert_eq!(photo_wash(light), light);
+    }
 }
 
 #[cfg(test)]
@@ -1553,6 +1582,15 @@ fn extend_range(anchor: usize, to: usize) -> std::ops::RangeInclusive<usize> {
     }
 }
 
+// A marquee or Select All can leave the cursor outside the selection.
+// Keep the preview in display order without moving the keyboard cursor.
+fn selected_picture_row(visible: &[u32], selected: &HashSet<u32>, entries: &[Entry]) -> Option<usize> {
+    if selected.len() < 2 { return None; }
+    visible.iter().position(|i| {
+        selected.contains(i) && entries.get(*i as usize).is_some_and(|e| matches!(icons::category(e), Category::Image))
+    })
+}
+
 /// Selects `visible[from..=to]` (either way round) in place of everything else, and gives back the index the keyboard is left on.
 fn select_between(selected: &mut HashSet<u32>, visible: &[u32], from: usize, to: usize) -> usize {
     selected.clear();
@@ -1567,6 +1605,45 @@ fn add_between(selected: &mut HashSet<u32>, visible: &[u32], from: usize, to: us
         selected.insert(visible[vi]);
     }
     to.min(last)
+}
+
+fn retain_visible_selection(selected: &mut HashSet<u32>, visible: &[u32]) {
+    // One selected item is a single membership test, not a reason to hash the whole list.
+    // Retain the original set intersection for multiple selected items.
+    if selected.len() == 1 {
+        selected.retain(|e| visible.contains(e));
+    } else if !selected.is_empty() {
+        let vis: HashSet<u32> = visible.iter().copied().collect();
+        selected.retain(|e| vis.contains(e));
+    }
+}
+
+#[cfg(test)]
+mod visible_selection_tests {
+    use super::retain_visible_selection;
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_single_selected_entry_is_kept_only_when_visible() {
+        for visible in [&[][..], &[1, 3, 9][..], &[9, 5, 3, 5][..], &[5][..]] {
+            let mut selected = HashSet::from([5]);
+            retain_visible_selection(&mut selected, visible);
+            assert_eq!(selected, visible.iter().copied().filter(|&i| i == 5).collect());
+        }
+        let mut selected = HashSet::from([u32::MAX]);
+        retain_visible_selection(&mut selected, &[0, 5, 7]);
+        assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn no_selection_and_multiple_selections_keep_the_old_intersection() {
+        let mut selected = HashSet::new();
+        retain_visible_selection(&mut selected, &[1, 2]);
+        assert!(selected.is_empty());
+        let mut selected = HashSet::from([1, 5, 7, u32::MAX]);
+        retain_visible_selection(&mut selected, &[9, 5, 1, 5]);
+        assert_eq!(selected, HashSet::from([1, 5]));
+    }
 }
 
 /// Where a place in the old shown order stands in the new one: with its file when that file is still shown and at the same
@@ -3224,6 +3301,10 @@ impl FolderView {
             self.shell_merge_soon(cx);
             return;
         }
+        // Re-notify observers (such as the preview pane) and drop cached Photos aspect ratios so images edited in place
+        // (even with preserved mtime/size, issue #4192) re-request fresh thumbnails and previews immediately on F5.
+        self.photo_aspects.clear();
+        self.images.update(cx, |_, cx| cx.notify());
         self.invalidate_columns();
         // F5 measures folder sizes afresh (deep changes don't move a folder's own date)
         if let Some(p) = self.location().path() {
@@ -4000,7 +4081,12 @@ impl FolderView {
                 let mut es = Vec::new();
                 let mut ps: Vec<Arc<std::path::Path>> = Vec::new();
                 for p in paths {
-                    let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+                    let Ok(lmeta) = std::fs::symlink_metadata(&p) else { continue };
+                    let is_link = lmeta.file_type().is_symlink();
+                    #[cfg(not(windows))]
+                    let m = if is_link { std::fs::metadata(&p).unwrap_or(lmeta) } else { lmeta };
+                    #[cfg(windows)]
+                    let m = lmeta;
                     let kind = if m.is_dir() { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
                     #[cfg(windows)]
                     let (size, mod_ms, cre_ms, attrs) = (
@@ -4014,9 +4100,13 @@ impl FolderView {
                         let ms = |t: std::io::Result<std::time::SystemTime>| {
                             t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
                         };
-                        (if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), 0u32)
+                        let mut a = 0u32;
+                        if m.is_dir() { a |= rf_core::entry::attrs::DIRECTORY; }
+                        if is_link { a |= rf_core::entry::attrs::REPARSE_POINT; }
+                        (if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), a)
                     };
-                    let (entry, parent) = tagged_hit(&p, kind, size, mod_ms, cre_ms, attrs);
+                    let (mut entry, parent) = tagged_hit(&p, kind, size, mod_ms, cre_ms, attrs);
+                    entry.link = is_link;
                     es.push(entry);
                     ps.push(parent);
                 }
@@ -5097,10 +5187,7 @@ impl FolderView {
             (self.rows, self.row_of_vi, self.visible) = (rows, row_of_vi, visible);
         }
         // Never act on items the user can't see (filtered out / hidden).
-        if !self.selected.is_empty() {
-            let vis: HashSet<u32> = self.visible.iter().copied().collect();
-            self.selected.retain(|e| vis.contains(e));
-        }
+        retain_visible_selection(&mut self.selected, &self.visible);
         self.cursor = remapped_place(cursor_at, &self.visible);
         self.anchor = remapped_place(anchor_at, &self.visible);
         if self.cursor.is_none() {
@@ -5778,6 +5865,12 @@ impl FolderView {
 
     /// The selection moves to the next or the previous item (DirectLook's arrow keys, see `workspace::step_quick_look`).
     pub(crate) fn step_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        // Start DirectLook at the picture the pane picked, even after a marquee left the cursor elsewhere.
+        if self.renaming.is_none() && self.cursor_entry().is_none()
+            && let Some(row) = selected_picture_row(&self.visible, &self.selected, &self.entries)
+        {
+            self.cursor = Some(row);
+        }
         self.move_cursor(if forward { 1 } else { -1 }, false, cx);
     }
 
@@ -7058,8 +7151,10 @@ impl FolderView {
                         .child(Icon::new(L::Play).size(icon::XS).text_color(Hsla::white())),
                 )
             })
-            // (the picture hides the cell's own fill: the selection is drawn over it)
-            .when(selected && !renaming_here, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(p.accent).bg(p.selection)))
+            // (the picture hides the cell's own fill: the selection is drawn over it, never more opaque than a theme's own accent wash.
+            // WHY: a theme may set `selection` to a solid colour (theme.toml), fine under a row's text, but laid over a picture it hid
+            // the picture: the selected one drew as an empty box, Discord thread 1584598267558232173)
+            .when(selected && !renaming_here, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(p.accent).bg(photo_wash(p.selection))))
             // F2: the name box sits along the picture's bottom edge
             .when_some(rename_input, |d, inp| {
                 d.child(
@@ -7114,8 +7209,11 @@ impl FolderView {
             .when(selected && !renaming_here, |d| d.bg(p.selection).border_1().border_color(p.selection_border))
             .when(selected && renaming_here, |d| d.bg(p.selection).border_1().border_color(transparent_black()))
             .when(!selected, |d| d.border_1().border_color(transparent_black()))
-            // the keyboard focus walked off the selection (Ctrl+arrows): the outline alone
-            .when(is_cursor && !selected && self.focus_walk, |d| d.border_1().border_color(p.selection_border))
+            // the keyboard cursor during a Ctrl+arrow walk: an inner accent ring, and a stronger accent wash on a selected item (see
+            // `focus_ring`); laid inside the tile, so nothing in it moves
+            .when(is_cursor && self.focus_walk && !renaming_here, |d| {
+                d.when(selected, |d| d.bg(focus_walk_fill(&p))).relative().child(focus_ring(&p, theme::RADIUS))
+            })
             // the "Recent changes heatmap" (Sort and group menu): the tile's whole box, under the hover
             .when_some(g.heat_now.filter(|_| !selected).and_then(|now| entry_heat(e, now, p.dark)), |d, h| d.bg(h))
             .when(!selected && part.is_none(), |d| d.hover(|s| s.bg(hover)))
@@ -8675,7 +8773,10 @@ impl FolderView {
             let name = path.file_name()?.to_string_lossy().into_owned();
             return Some((path, Entry::new(&name, rf_core::EntryKind::File, 0, 0, 0, 0)));
         }
-        let ei = self.cursor_entry()?;
+        let ei = self.cursor_entry().or_else(|| {
+            let row = selected_picture_row(&self.visible, &self.selected, &self.entries)?;
+            self.visible.get(row).copied()
+        })?;
         let e = self.entries.get(ei as usize)?;
         // (a rename that has landed on the disk but not yet in the listing: the row already shows
         // the new name, so the pane carries it too instead of Entry.name's old one — issue 3526)
@@ -10347,12 +10448,12 @@ impl FolderView {
                 let store = &cx.global::<crate::tags::Tags>().0;
                 let ids: Vec<u32> = self.path_of(ei).map(|path| store.tags_of(&path).to_vec()).unwrap_or_default();
                 let mut cell = h_flex().w(px(cw[4])).flex_shrink_0().px_2().gap_1().items_center().overflow_hidden().text_color(p.text_secondary);
-                for (i, id) in ids.iter().enumerate() {
+                // every tag with its name: only the first one's was written and the others were bare dots (issue 5034); what does not
+                // fit the column is cut by the cell
+                for id in &ids {
                     if let Some(d) = store.def(*id) {
                         cell = cell.child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(crate::tags::color(d.color)));
-                        if i == 0 {
-                            cell = cell.child(Self::held_text(crate::i18n::td(&d.name), cx));
-                        }
+                        cell = cell.child(Self::held_text(crate::i18n::td(&d.name), cx));
                     }
                 }
                 cell
@@ -10503,9 +10604,14 @@ impl FolderView {
                 // the "Recent changes heatmap" (Sort and group menu): over the stripe, under the hover
                 .when_some(heat.filter(|_| !selected), |d, h| d.bg(h))
                 .when(!selected, |d| d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover })))
-                // the focused one of several: an outline laid over the row, not a border of it, which moved the row's content and its
-                // pill a pixel (issue 276)
-                .when(cursor_outline(is_cursor, selected, self.selected.len(), self.focus_walk, self.tc_on), |d| {
+                // the keyboard cursor during a Ctrl+arrow walk: an inner accent ring laid over the row, so it never shifts the row's
+                // content or pill (issue 276), and a stronger accent wash on a selected row (see `focus_ring`)
+                .when(is_cursor && self.focus_walk, |d| {
+                    d.when(selected, |d| d.bg(focus_walk_fill(&p))).child(focus_ring(&p, theme::RADIUS_SM))
+                })
+                // the focused one of several outside a focus walk: quiet accent outline, an overlay as above (issue 276)
+                // (with Total Commander's keys the arrows walk too, so the ring above covers its cursor)
+                .when(!self.focus_walk && cursor_outline(is_cursor, selected, self.selected.len(), false, self.tc_on), |d| {
                     d.child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_1().border_color(p.selection_border))
                 })
                 .on_mouse_down(
@@ -13663,6 +13769,19 @@ fn empty_state(p: &Palette, icon: L, title: String, sub: &'static str) -> impl I
         .when(!sub.is_empty(), |d| d.child(div().text_xs().text_color(p.text_tertiary).child(sub)))
 }
 
+/// The keyboard cursor of a Ctrl+arrow walk: a 2 px ring in the accent, 2 px inside the item's edge, so after Ctrl+A it reads apart
+/// from the selection's own thin outline (and from a Photos picture's 2 px selection ring at the edge), and it follows the user's
+/// accent and the light and dark themes. Absolutely placed: the item's content does not move.
+fn focus_ring(p: &Palette, radius: Pixels) -> Div {
+    div().absolute().top(px(2.)).bottom(px(2.)).left(px(2.)).right(px(2.)).rounded(radius - px(2.)).border_2().border_color(p.accent)
+}
+
+/// A selected item under the walking cursor: the selection's fill with a little more of the accent, a step above its selected
+/// neighbours (a little more in the dark theme, where a pale wash disappears, as in `theme::accent_wash_amount`).
+fn focus_walk_fill(p: &Palette) -> Hsla {
+    theme::wash(p.selection, p.accent, if p.dark { 0.16 } else { 0.12 })
+}
+
 /// How far the rename field is lifted: the field's line sat 2 px lower than the row drew the same name, so the
 /// name jumped down when F2 opened the box (issue 1146). Measured in Details (rows of 22 to 52 px), List and Columns.
 const RENAME_TEXT_LIFT: f32 = 2.;
@@ -13767,7 +13886,10 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
         crate::archive_view::open_items(cx, vec![path]);
         return;
     }
+    // (the window clicked in owns the open, so Windows can show its download window for an online-only file: issue 4867)
+    let owner = rf_win::shell::own_foreground_window();
     std::thread::spawn(move || {
+        rf_win::shell::set_open_owner(owner);
         // FTP: download to a temp copy, then open that
         let own = !rf_win::ftp::is_remote(&path);
         let path = if !own {
@@ -14033,6 +14155,7 @@ impl Render for FolderView {
                     if !this.selected.remove(&ei) {
                         this.selected.insert(ei);
                     }
+                    this.focus_walk = true;
                     cx.notify();
                 }
             }))
@@ -15272,15 +15395,27 @@ fn send_index_hits(paths: &[PathBuf], tx: &mpsc::UnboundedSender<Msg>, cancel: &
     use std::os::windows::fs::MetadataExt;
     let ms = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
     let row = |p: &PathBuf| -> Option<(Entry, Arc<std::path::Path>)> {
-        let m = std::fs::symlink_metadata(p).ok()?;
+        let lmeta = std::fs::symlink_metadata(p).ok()?;
+        let is_link = lmeta.file_type().is_symlink();
+        #[cfg(not(windows))]
+        let m = if is_link { std::fs::metadata(p).unwrap_or(lmeta) } else { lmeta };
+        #[cfg(windows)]
+        let m = lmeta;
         let kind = if m.is_dir() { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
         let name = p.file_name()?.to_string_lossy().into_owned();
         let parent: Arc<std::path::Path> = p.parent().unwrap_or(p).into();
         #[cfg(windows)]
         let attrs = m.file_attributes();
         #[cfg(not(windows))]
-        let attrs = 0u32;
-        Some((Entry::new(&name, kind, if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), attrs), parent))
+        let attrs = {
+            let mut a = 0u32;
+            if m.is_dir() { a |= rf_core::entry::attrs::DIRECTORY; }
+            if is_link { a |= rf_core::entry::attrs::REPARSE_POINT; }
+            a
+        };
+        let mut entry = Entry::new(&name, kind, if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), attrs);
+        entry.link = is_link;
+        Some((entry, parent))
     };
     let mut sent = 0usize;
     for batch in paths.chunks(2000) {
@@ -15375,6 +15510,12 @@ fn overlay_box(size: Pixels) -> Pixels {
 /// The icon of a hidden, online-only or cut item, drawn faded as Explorer draws it (issue 201: only the name was faded). `size` is
 /// the square the icon is drawn in: the box that fades it is exactly that square. (Without a size of its own the box let a picture
 /// that is taller than wide grow out of its tile, over the names and the row below: issue 298.)
+/// The selection's colour as a wash over a Photos picture: at most as opaque as the built-in themes' accent wash (0.45), so a solid
+/// selection colour from a theme does not hide the picture under it.
+fn photo_wash(selection: Hsla) -> Hsla {
+    Hsla { a: selection.a.min(0.45), ..selection }
+}
+
 fn faded(icon: AnyElement, dim: bool, size: Pixels) -> AnyElement {
     if !dim {
         return icon;
@@ -15753,6 +15894,35 @@ fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'st
         let _ = tx.send(f());
     }).ok()?;
     rx.recv_timeout(limit).ok()
+}
+
+#[cfg(test)]
+mod selected_picture_tests {
+    use super::selected_picture_row;
+    use rf_core::{Entry, EntryKind};
+
+    #[test]
+    fn directlook_steps_from_the_displayed_row_even_in_reverse_order() {
+        let entries = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+            .map(|name| Entry::new(name, EntryKind::File, 1, 1, 1, 0));
+        let visible = [4, 3, 2, 1, 0];
+        let row = selected_picture_row(&visible, &[0, 3].into_iter().collect(), &entries).unwrap();
+        assert_eq!(visible[row], 3);
+        assert_eq!((visible[row - 1], visible[row + 1]), (4, 2));
+    }
+
+    #[test]
+    fn a_selection_without_a_cursor_previews_the_first_visible_picture() {
+        let entries = ["first.jpg", "note.txt", "last.JPG", "hidden.jpg"].map(|name| {
+            Entry::new(name, EntryKind::File, 1, 1, 1, 0)
+        });
+        let selected = [0, 1, 2, 3].into_iter().collect();
+        assert_eq!(selected_picture_row(&[1, 2, 0], &selected, &entries), Some(1));
+        assert_eq!(selected_picture_row(&[0, 2], &selected, &entries), Some(0));
+        assert_eq!(selected_picture_row(&[1], &selected, &entries), None);
+        assert_eq!(selected_picture_row(&[0, 2], &[0, 3].into_iter().collect(), &entries), Some(0));
+        assert_eq!(selected_picture_row(&[0, 2], &Default::default(), &entries), None);
+    }
 }
 
 #[cfg(test)]

@@ -823,10 +823,20 @@ fn download_within(body_limit: std::time::Duration, url: &str, to: &Path, total:
     Ok(sink.hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-// hyperdrive's zip (gelenmedya/hyperdrive's release) carries rclone's own build at its top, as rclone.exe; every other add-on's
-// program is named after it.
-fn package_layout(staging: &Path, id: &str) -> (PathBuf, String) {
-    if id == "hyperdrive" { (staging.to_owned(), "rclone.exe".into()) } else { (staging.to_owned(), format!("{id}.exe")) }
+// hyperdrive comes in two shapes: gelenmedya/hyperdrive's own release carries rclone's build at the zip's top as rclone.exe, and
+// rclone.org's upstream zip keeps it in a versioned folder. addons.json is read live by every released version, and 1.3.4-beta.2
+// knows only the upstream shape, so the list keeps pointing at that one until it can say which versions a file needs; this side
+// takes both. Every other add-on's program is named after it, at the top.
+fn package_layout(staging: &Path, id: &str, version: &str, arch: &str) -> (PathBuf, String) {
+    if id == "hyperdrive" {
+        if staging.join("rclone.exe").is_file() {
+            return (staging.to_owned(), "rclone.exe".into());
+        }
+        let cpu = if arch == "x64" { "amd64" } else { arch };
+        (staging.join(format!("rclone-v{version}-windows-{cpu}")), "rclone.exe".into())
+    } else {
+        (staging.to_owned(), format!("{id}.exe"))
+    }
 }
 
 /// Installs (or updates to) `info`'s version for this machine: download, SHA-256 check, unpack beside any older version, switch
@@ -863,7 +873,7 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e.to_string());
     }
-    let (package, exe) = package_layout(&staging, &info.id);
+    let (package, exe) = package_layout(&staging, &info.id, &info.version, arch());
     if !program_file(&package, &info.id, &exe) {
         let _ = std::fs::remove_dir_all(&staging);
         if info.id == "hyperdrive" {
@@ -1164,10 +1174,19 @@ mod tests {
     }
 
     #[test]
-    fn hyperdrive_runs_the_rclone_at_the_top_of_its_zip() {
-        let root = std::path::Path::new("staging");
-        assert_eq!(super::package_layout(root, "hyperdrive"), (root.to_owned(), "rclone.exe".into()));
-        assert_eq!(super::package_layout(root, "demo"), (root.to_owned(), "demo.exe".into()));
+    fn hyperdrive_takes_both_its_own_and_the_upstream_zip_layout() {
+        let root = std::path::Path::new("staging-that-does-not-exist");
+        for (arch, cpu) in [("x64", "amd64"), ("arm64", "arm64")] {
+            let (dir, exe) = super::package_layout(root, "hyperdrive", "1.76.1", arch);
+            assert_eq!(dir, root.join(format!("rclone-v1.76.1-windows-{cpu}")));
+            assert_eq!(exe, "rclone.exe");
+        }
+        let tmp = std::env::temp_dir().join(format!("rf-hd-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("rclone.exe"), b"MZ").unwrap();
+        assert_eq!(super::package_layout(&tmp, "hyperdrive", "0.1.0", "x64"), (tmp.clone(), "rclone.exe".into()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(super::package_layout(root, "demo", "1", "x64"), (root.to_owned(), "demo.exe".into()));
     }
 
     #[test]

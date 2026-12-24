@@ -169,7 +169,8 @@ pub(crate) fn classic_extra_shown(id: u32, background: bool, mp: &crate::setting
     match id {
         MENU_NEW_TAB => mp.open_in_new_tab,
         MENU_PIN => mp.pin,
-        MENU_COPY_PATH | MENU_COPY_NAME | MENU_COPY_STEM => background || mp.copy_path,
+        MENU_COPY_PATH => background || mp.copy_path,
+        MENU_COPY_NAME | MENU_COPY_STEM => mp.copy_name && (background || mp.copy_path),
         MENU_TERMINAL | MENU_TERMINAL_ADMIN => mp.terminal,
         MENU_EXTRACT_HERE | MENU_EXTRACT_SMART | MENU_EXTRACT_TO | MENU_EXTRACT_PICK | MENU_ZIP | MENU_7Z => mp.compress,
         MENU_TAGS | MENU_REMOVE_TAG => mp.tags,
@@ -1953,6 +1954,9 @@ impl FolderView {
                         let dir = first.parent().map(|p| p.to_path_buf()).unwrap_or_default();
                         let stem = if tag_items.len() == 1 {
                             first.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Arşiv").into())
+                        } else if dir.file_name().is_none() {
+                            // (a drive's root has no name of its own: "A:" made a bare ".zip", issue 5380, as in ctx_menu::archive_stem)
+                            t!("Arşiv").into()
                         } else {
                             rf_core::history::display_name(&dir)
                         };
@@ -2694,6 +2698,9 @@ mod tests {
         assert_eq!(one(|m| m.pin = false), vec![MENU_PIN]);
         assert_eq!(one(|m| m.terminal = false), vec![MENU_TERMINAL, MENU_TERMINAL_ADMIN]);
         assert_eq!(one(|m| m.copy_path = false), vec![MENU_COPY_PATH, MENU_COPY_NAME, MENU_COPY_STEM]);
+        // Copy name has a switch of its own too, on the empty space as well (issue 5203)
+        assert_eq!(one(|m| m.copy_name = false), vec![MENU_COPY_NAME, MENU_COPY_STEM]);
+        assert!(!classic_extra_shown(MENU_COPY_NAME, true, &MenuPrefs { copy_name: false, ..MenuPrefs::default() }));
         assert_eq!(
             one(|m| m.compress = false),
             vec![MENU_EXTRACT_HERE, MENU_EXTRACT_SMART, MENU_EXTRACT_TO, MENU_EXTRACT_PICK, MENU_ZIP, MENU_7Z]

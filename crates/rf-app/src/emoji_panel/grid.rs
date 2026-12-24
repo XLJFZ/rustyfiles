@@ -73,49 +73,64 @@ pub struct Grid {
     pub strip: bool,
     pub scroll: f32,
     starts: Vec<usize>,
+    pub categories: Vec<usize>,
+    recent: bool,
 }
 
 impl Grid {
-    pub fn new(layout: Layout, recent: Vec<usize>, items: impl Iterator<Item = (usize, usize)>) -> Option<Self> {
-        let offset = usize::from(!recent.is_empty());
-        let items = recent.into_iter().map(|id| (id, 0)).chain(items.map(|(id, group)| (id, group + offset)));
-        Self::sections(layout, items, GROUPS + offset)
+    pub fn browse(layout: Layout, mut recent: Vec<usize>, index: &super::data::Index) -> Option<Self> {
+        // Only filter the display copy. Saved choices may work again after a font update.
+        recent.retain(|&id| index.entries()[id].supported);
+        Self::new(layout, recent, index.entries().iter().enumerate()
+            .filter(|(id, e)| *id == e.family && e.supported).map(|(id, e)| (id, usize::from(e.group))))
+    }
+
+    fn new(layout: Layout, recent: Vec<usize>, items: impl Iterator<Item = (usize, usize)>) -> Option<Self> {
+        let has_recent = !recent.is_empty();
+        let items = recent.into_iter().map(|id| (id, 0)).chain(items.map(|(id, group)| (id, group + 1)));
+        let mut grid = Self::sections(layout, items, GROUPS + 1)?;
+        if grid.starts.len() <= usize::from(has_recent) { return None; }
+        grid.recent = has_recent;
+        Some(grid)
     }
 
     pub(super) fn sections(layout: Layout, items: impl Iterator<Item = (usize, usize)>, groups: usize) -> Option<Self> {
         let mut ids = Vec::new();
         let mut rows = Vec::new();
-        let mut starts = vec![0; groups];
+        let mut starts = Vec::with_capacity(groups);
+        let mut categories = Vec::with_capacity(groups);
         let mut items = items.peekable();
         let mut y = 0.;
-        for (group, start) in starts.iter_mut().enumerate() {
-            *start = rows.len();
+        for category in 0..groups {
             let begin = ids.len();
-            while let Some(&(id, g)) = items.peek() && g == group {
+            while let Some(&(id, g)) = items.peek() && g == category {
                 ids.push(id);
                 items.next();
             }
-            if ids.len() == begin {
-                return None;
-            }
+            // A font can leave a category empty. Keep the strip and keyboard stops in sync.
+            if ids.len() == begin { continue; }
+            let group = starts.len();
+            starts.push(rows.len());
+            categories.push(category);
             y += TITLE;
             for first in (begin..ids.len()).step_by(layout.cols) {
                 rows.push(Row { group, first, len: (ids.len() - first).min(layout.cols), y, heading: first == begin });
                 y += CELL;
             }
         }
-        Some(Self { layout, ids, rows, starts, selected: 0, strip: false, scroll: 0. })
+        if ids.is_empty() { return None; }
+        Some(Self { layout, ids, rows, starts, categories, recent: false, selected: 0, strip: false, scroll: 0. })
     }
 
     pub fn results(layout: Layout, ids: Vec<usize>) -> Self {
         let rows = (0..ids.len()).step_by(layout.cols).enumerate().map(|(i, first)| Row {
             group: 0, first, len: (ids.len() - first).min(layout.cols), y: i as f32 * CELL, heading: false,
         }).collect();
-        Self { layout, ids, rows, starts: Vec::new(), selected: 0, strip: false, scroll: 0. }
+        Self { layout, ids, rows, starts: Vec::new(), categories: Vec::new(), recent: false, selected: 0, strip: false, scroll: 0. }
     }
 
     pub fn has_recent(&self) -> bool {
-        self.starts.len() > GROUPS
+        self.recent
     }
 
     pub fn recent(&self, pos: usize) -> bool {
@@ -135,6 +150,8 @@ impl Grid {
         self.ids.drain(..first);
         self.rows.drain(..end);
         self.starts.remove(0);
+        self.categories.remove(0);
+        self.recent = false;
         for start in &mut self.starts { *start -= end; }
         for row in &mut self.rows {
             row.first -= first;
@@ -311,6 +328,30 @@ mod tests {
         assert_eq!(g.choice(&index, 0, 3), id("👋🏽"));
         assert_eq!(g.choice(&index, 1, 3), id("👋🏻"));
         assert_eq!(index.words(g.choice(&index, 0, 3)).unwrap().0.name, "el sallama: orta cilt tonu");
+    }
+
+    #[test]
+    fn recent_and_browse_keep_original_ids_and_hide_unsupported_choices() {
+        let index = crate::emoji_panel::data::emoji_13();
+        let id = |s: &str| index.entries().iter().position(|e| e.sequence.as_ref() == s).unwrap();
+        let g = Grid::browse(fit(1.), vec![id("🫠"), id("👋🏽")], &index).unwrap();
+        assert!(g.recent(0) && !g.recent(1));
+        assert_eq!(g.ids[0], id("👋🏽"));
+        assert!(g.ids.contains(&id("👋")) && !g.ids.contains(&id("🫠")));
+        assert!(!Grid::browse(fit(1.), vec![id("🤝🏿")], &index).unwrap().has_recent());
+    }
+
+    #[test]
+    fn empty_categories_leave_no_keyboard_stops_after_filtering() {
+        let l = fit(1.);
+        let mut g = Grid::new(l, vec![42], [(7, 1), (42, 8)].into_iter()).unwrap();
+        assert_eq!(g.categories, [0, 2, 9]);
+        g.resize(Layout::at(&l.anchor, 2., (-400, 0, 0, 560)).unwrap());
+        g.clear_recent();
+        assert_eq!(g.categories, [2, 9]);
+        g.navigate(ClipKey::Tab);
+        g.navigate(ClipKey::Right);
+        assert_eq!((g.active(), g.ids[g.selected]), (1, 42));
     }
 
     #[test]

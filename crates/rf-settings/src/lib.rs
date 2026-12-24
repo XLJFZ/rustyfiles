@@ -888,6 +888,15 @@ pub struct MenuPrefs {
     pub refresh: bool,
     /// Show the "Show hidden items" item in the context menu.
     pub show_hidden: bool,
+    /// Show "Sort" in the empty space's menu (issue 5203); the toolbar's sort button and the column headers stay.
+    pub sort: bool,
+    /// Show "Group by" there.
+    pub group_by: bool,
+    /// Show "Show disk usage", there and in a folder's own menu.
+    pub disk_usage: bool,
+    /// Show "Copy name" there and in an item's menu. It went with `copy_path` before it had a switch and still does, so whoever
+    /// turned that one off does not get the row back.
+    pub copy_name: bool,
 }
 
 impl Default for MenuPrefs {
@@ -923,6 +932,10 @@ impl Default for MenuPrefs {
             properties: true,
             refresh: true,
             show_hidden: true,
+            sort: true,
+            group_by: true,
+            disk_usage: true,
+            copy_name: true,
         }
     }
 }
@@ -2037,6 +2050,9 @@ pub struct Settings {
     /// The dock's network and volume symbols open our own control centre (on). Off: the old behaviour, they send Win+A (Windows' quick
     /// settings).
     pub dock_own_control_centre: bool,
+    /// Our control centre has a brightness slider for each external monitor (on). Off: external monitors are sent nothing (some
+    /// go black or reconnect when asked over DDC/CI); a laptop's own panel keeps its slider.
+    pub dock_monitor_brightness: bool,
     /// Our control centre's volume slider plays Windows' Default Beep when the volume is changed, as Windows 10's taskbar slider did
     /// (off; PR 1435).
     pub dock_volume_preview_sound: bool,
@@ -2788,6 +2804,7 @@ impl Default for Settings {
             dock_own_start: true,
             dock_start_icon: String::new(),
             dock_own_control_centre: true,
+            dock_monitor_brightness: true,
             dock_volume_preview_sound: false,
             dock_volume_mixer: false,
             dock_volume_right_click_menu: false,

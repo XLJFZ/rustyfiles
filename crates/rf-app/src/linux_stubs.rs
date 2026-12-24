@@ -177,6 +177,8 @@ pub mod shell {
     }
     pub mod lost_guard {
         pub fn restart_if_lost() {}
+        // (no shell guard on Linux: no start looks for one)
+        pub fn looks_at_start(_first_arg: Option<&str>) -> bool { false }
     }
     pub fn is_host_arg(_arg: Option<&str>) -> bool { false }
     pub fn note_host_start(_args: &[String]) {}
@@ -323,7 +325,12 @@ pub mod picker {
         pub fn folders_only(&self) -> bool { self.req.mode == Mode::Folder }
     }
 
-    pub fn begin(_pipe: String, cx: &mut App) { cx.quit(); }
+    // The picker does not run on Linux yet, so the request is only logged: a forwarded `--pick` must
+    // never quit the instance that is already running (issue 5411). A lone `--pick` process ends at
+    // its start-up site instead, where there is no window to keep.
+    pub fn begin(pipe: String, _cx: &mut App) {
+        log::warn!("picker request: the picker does not run on Linux yet, ignored: {pipe:?}");
+    }
     pub(crate) fn mirror_windows_apps(_apps: Vec<String>) {}
     pub(crate) fn renamed_for_type(_name: &str, _old: &str, _new: &str) -> Option<String> { None }
     pub(crate) fn cancel(_ws: &mut Workspace, _window: &mut Window) {}

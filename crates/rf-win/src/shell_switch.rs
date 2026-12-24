@@ -136,6 +136,18 @@ pub fn guard_running() -> bool {
     }
 }
 
+/// Lets this process, and every program it starts, take Ctrl+C again. A process started in a process group of its own (the Dock's,
+/// started by the main app; the guard, when [`start_guard`] starts it again) has Ctrl+C turned off, and what it starts inherits
+/// that: `ping -t` in a cmd opened from there could not be stopped (issue 3318; PowerShell and Windows Terminal turn it back on for
+/// themselves, cmd does not).
+pub fn allow_ctrl_c() {
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    // SAFETY: no handler is added; this only clears the process's "ignore Ctrl+C" mark.
+    unsafe {
+        let _ = SetConsoleCtrlHandler(None, false);
+    }
+}
+
 /// Starts `guard` as this session's shell, the way Winlogon starts it at sign-in: its own process, no console, its working folder
 /// the user's profile (one inside the install folder would keep the next update from replacing it), and without the shell host's
 /// ready event in its environment (the guard makes its own).

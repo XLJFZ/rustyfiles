@@ -14,6 +14,9 @@ pub(crate) struct Emoji {
     pub sequence: Box<str>,
     pub group: u8,
     pub subgroup: u8,
+    /// Emoji version in tenths, independent of the version of the whole list.
+    pub(super) version: u8,
+    pub(super) supported: bool,
     /// The unmodified row, including for pairs whose base has a different spelling.
     pub family: usize,
 }
@@ -57,7 +60,7 @@ impl Index {
     /// Only base choices follow the preference. An explicit search hit keeps its spelling.
     pub fn toned(&self, id: usize, tone: u8) -> usize {
         if tone == 0 { return id; }
-        self.shared.tones.get(&(id, tone)).copied().unwrap_or(id)
+        self.shared.tones.get(&(id, tone)).copied().filter(|&i| self.entries()[i].supported).unwrap_or(id)
     }
 
     /// The display name is always in the first result. Search both sets of words.
@@ -93,7 +96,11 @@ fn packed(code: &str) -> Option<&'static [u8]> {
 pub(super) fn cached(code: &'static str) -> Option<Arc<Index>> {
     static SHARED: OnceLock<Option<Shared>> = OnceLock::new();
     static CURRENT: Mutex<Option<Arc<Index>>> = Mutex::new(None);
-    let shared = SHARED.get_or_init(|| Shared::read(packed("list")?, packed("en")?)).as_ref()?;
+    let shared = SHARED.get_or_init(|| {
+        let mut shared = Shared::read(packed("list")?, packed("en")?)?;
+        super::coverage::detect(&mut shared.entries);
+        Some(shared)
+    }).as_ref()?;
     let mut current = CURRENT.lock();
     if let Some(index) = &*current && index.code == code {
         return Some(index.clone());
@@ -161,6 +168,7 @@ impl Shared {
             let sequence = fields.next()?;
             let group = fields.next()?.parse().ok()?;
             let subgroup = fields.next()?.parse().ok()?;
+            let version = fields.next()?.parse().ok()?;
             let family = match fields.next() {
                 Some(link) => {
                     let base: usize = link.parse().ok()?;
@@ -172,11 +180,11 @@ impl Shared {
                 }
                 None => id,
             };
-            if sequence.is_empty() || group >= 9 || fields.next().is_some()
+            if sequence.is_empty() || group >= 9 || version == 0 || fields.next().is_some()
                 || entries.last().is_some_and(|prev| (prev.group, prev.subgroup) > (group, subgroup)) {
                 return None;
             }
-            entries.push(Emoji { sequence: sequence.into(), group, subgroup, family });
+            entries.push(Emoji { sequence: sequence.into(), group, subgroup, version, supported: true, family });
         }
         let english = language(en, "en", identity, count)?;
         let mut tones = HashMap::new();
@@ -197,6 +205,17 @@ impl Shared {
             .and_then(|data| language(data, code, &self.identity, self.entries.len()));
         Index { code, shared: self, local, search: OnceLock::new() }
     }
+}
+
+#[cfg(test)]
+pub(super) fn emoji_13() -> Index {
+    static DATA: OnceLock<Shared> = OnceLock::new();
+    DATA.get_or_init(|| {
+        let mut shared = Shared::read(packed("list").unwrap(), packed("en").unwrap()).unwrap();
+        let mapped = shared.entries.iter().filter(|e| e.version <= 130).flat_map(|e| e.sequence.chars()).collect();
+        super::coverage::filter(&mut shared.entries, &mapped);
+        shared
+    }).translated("en", None)
 }
 
 #[cfg(test)]
@@ -231,6 +250,9 @@ mod tests {
         assert_eq!(rows.len(), 3963);
         assert_eq!(rows.iter().enumerate().filter(|(i, row)| *i == row.family).count(), 1923);
         assert_eq!(rows[id(&index, "🇹🇷")].group, 8);
+        assert_eq!(rows[id(&index, "❤️")].version, 6);
+        assert_eq!(rows[id(&index, "😵‍💫")].version, 131);
+        assert_eq!(rows[id(&index, "🫠")].version, 140);
         for (variant, base) in [("🫱🏿‍🫲🏼", "🤝"), ("👩🏽‍💻", "👩‍💻"), ("👩🏻‍🤝‍👨🏿", "👫"), ("✌🏽", "✌️")] {
             assert_eq!(rows[id(&index, variant)].family, id(&index, base));
         }
@@ -238,7 +260,10 @@ mod tests {
 
     #[test]
     fn preference_uses_only_listed_variants_with_one_uniform_tone() {
-        let index = cached("en").unwrap();
+        // The list includes choices newer than the font on the test machine.
+        static DATA: OnceLock<Shared> = OnceLock::new();
+        let index = DATA.get_or_init(|| Shared::read(packed("list").unwrap(), packed("en").unwrap()).unwrap())
+            .translated("en", None);
         for (source, result) in [
             ("👋", "👋🏿"), ("✌️", "✌🏿"), ("👩‍💻", "👩🏿‍💻"), ("🤝", "🤝🏿"),
             ("🧑‍🤝‍🧑", "🧑🏿‍🤝‍🧑🏿"), ("🇹🇷", "🇹🇷"), ("👨‍👩‍👧", "👨‍👩‍👧"),
@@ -248,6 +273,14 @@ mod tests {
             assert_eq!(index.toned(base, 0), base);
             assert_eq!(index.toned(base, 5), id(&index, result));
         }
+    }
+
+    #[test]
+    fn a_saved_tone_cannot_restore_an_unsupported_variant() {
+        let index = emoji_13();
+        let handshake = id(&index, "🤝");
+        assert_eq!(index.toned(handshake, 5), handshake);
+        assert_eq!(index.toned(id(&index, "👋"), 5), id(&index, "👋🏿"));
     }
 
     #[test]
@@ -294,7 +327,7 @@ mod tests {
         assert_eq!(fallback.words(id(&fallback, "❤️")).unwrap().0.name, "red heart");
         assert!(Shared::read(b"broken", packed("en").unwrap()).is_none());
         assert!(Shared::read(packed("list").unwrap(), packed("tr").unwrap()).is_none());
-        for row in ["a\t9\t0\n", "a\t0\t0\t7\n"] {
+        for row in ["a\t9\t0\t10\n", "a\t0\t0\t10\t7\n", "a\t0\t0\n", "a\t0\t0\t0\n", "a\t0\t0\t256\n"] {
             let mut crc = Crc::new();
             crc.update(row.as_bytes());
             let identity = format!("18.0\t1\t{:08x}", crc.sum());

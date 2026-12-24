@@ -138,10 +138,13 @@ const FOLDER_PREVIEW_MIN: u32 = ICON_PX;
 /// The key of a file's picture. The preview pane's picture (made by the pool's urgent lane) has a key space of its own:
 /// were it the list's key, a tile the list had already queued at the same size would answer the pane's request
 /// "pending" and the pane would wait behind the list again (no size is shared today; this keeps it so).
-fn file_picture_key(pane: bool, dir: &Path, name: &str, modified_ms: &impl Hash, size: impl Hash) -> u64 {
+/// Includes both `file_size` and the folder's F5 refresh generation alongside `modified_ms` so external tools that
+/// rewrite images while preserving `Date Modified` (issue #4192) get fresh thumbnails and previews.
+fn file_picture_key(pane: bool, dir: &Path, name: &str, modified_ms: &impl Hash, file_size: u64, size: impl Hash) -> u64 {
     // (a program's or a shortcut's picture is asked for again after F5, as its row icon is)
     let generation = if rf_win::thumbs::has_own_picture(name) { FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
-    key_of(&[&(if pane { "pane" } else { "thumb" }), &dir, &name, modified_ms, &size, &generation])
+    let dir_gen = rf_win::thumbs::refresh_generation(dir);
+    key_of(&[&(if pane { "pane" } else { "thumb" }), &dir, &name, modified_ms, &file_size, &size, &generation, &dir_gen])
 }
 
 fn shell_state_key(parsing: &str, px: u32, state: u8, fit: Option<u32>) -> u64 {
@@ -295,9 +298,20 @@ impl<T: Hash> HashPart for T {
     }
 }
 
-pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
-    let buf = image::RgbaImage::from_raw(b.width, b.height, b.data.clone())?;
+fn render_pixels(width: u32, height: u32, data: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let buf = image::RgbaImage::from_raw(width, height, data)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
+    render_pixels(b.width, b.height, b.data.clone())
+}
+
+/// A worker's completed picture can usually hand its pixels to GPUI without a second allocation.
+/// If the disk-cache writer still holds the same picture, clone exactly as the borrowed path does.
+fn into_render_image(b: Arc<Bgra>) -> Option<Arc<RenderImage>> {
+    let b = Arc::unwrap_or_clone(b);
+    render_pixels(b.width, b.height, b.data)
 }
 
 impl ImageCache {
@@ -339,10 +353,10 @@ impl ImageCache {
                             if !matches!(c.map.get(&r.key), Some(Slot::Pending)) {
                                 continue;
                             }
-                            let slot = match r.image.as_deref().and_then(to_render_image) {
+                            let bytes = r.image.as_ref().map_or(0, |b| b.data.len());
+                            let slot = match r.image.and_then(into_render_image) {
                                 Some(img) => {
                                     if let Some(u) = c.thumb_use.get_mut(&r.key) {
-                                        let bytes = r.image.as_ref().map_or(0, |b| b.data.len());
                                         c.thumb_cost = c.thumb_cost - cost(u.1) + cost(bytes);
                                         u.1 = bytes;
                                         c.thumb_ready += 1;
@@ -576,7 +590,10 @@ impl ImageCache {
         // an SFTP item: its type's icon, from a local stand-in (its address is a web one to the shell: a globe, which went into the
         // picture every plain folder and every file of its type shares, issue 1379)
         let remote = rf_win::sftp::is_sftp(dir);
-        let unique = shell_own_picture(e) && !remote;
+        // a server's printer share is listed as a file without an extension: under the "ext" key its printer picture was every
+        // extensionless file's icon, and theirs its (issue 1884). It gets a picture of its own.
+        let printer = !e.is_dir() && rf_win::network::server_root(dir).is_some();
+        let unique = (shell_own_picture(e) || printer) && !remote;
         let key = if unique && e.is_dir() {
             // (with the folder's time and attributes: an icon chosen later changes one of them, and the old picture is not kept)
             let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
@@ -1012,7 +1029,7 @@ impl ImageCache {
         // for any other file (the theme's, the pack's or the type's icon, below); the pane, which asks urgently, shows its own.
         // (not on an FTP server: every file would be downloaded to look for a picture in it)
         if crate::icons::may_have_thumbnail(e) && !rf_win::ftp::is_remote(dir) {
-            let key = file_picture_key(urgent, dir, &e.name, &e.modified_ms, key_size);
+            let key = file_picture_key(urgent, dir, &e.name, &e.modified_ms, e.size, key_size);
             let path = dir.join(&*e.name);
             let own = self.lookup(
                 key,
@@ -1062,7 +1079,7 @@ impl ImageCache {
             let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
             key_of(&[&"dirpathL", &dir, &&*e.name, &e.modified_ms, &e.attrs, &key_size, &generation])
         } else if per_file {
-            file_picture_key(urgent && wants_thumb, dir, &e.name, &e.modified_ms, key_size)
+            file_picture_key(urgent && wants_thumb, dir, &e.name, &e.modified_ms, e.size, key_size)
         } else if e.is_dir() {
             key_of(&[&"dirL", &key_size])
         } else {
@@ -1253,6 +1270,22 @@ mod tests {
     use super::{FAILED_RETRY_AFTER, cost, failed_retry_due, file_picture_key, folder_icon_is_real, folder_icon_shows_on_pin, folder_keeps_shell_icon, forget_pending, refresh_folder_icons, row_icon_px, set_ui_scale, shell_own_picture};
     use crate::settings::IconThemePref;
 
+    #[test]
+    fn moving_or_sharing_a_worker_picture_keeps_the_pixels() {
+        use std::sync::Arc;
+        use super::{Bgra, into_render_image, to_render_image};
+
+        let picture = Bgra { width: 2, height: 1, data: vec![10, 20, 30, 40, 50, 60, 70, 80] };
+        let expected = to_render_image(&picture).unwrap();
+        let moved = into_render_image(Arc::new(picture.clone())).unwrap();
+        let shared = Arc::new(picture);
+        let copied = into_render_image(shared.clone()).unwrap();
+        assert_eq!(moved.as_bytes(0), expected.as_bytes(0));
+        assert_eq!(copied.as_bytes(0), expected.as_bytes(0));
+        assert_eq!(shared.data, vec![10, 20, 30, 40, 50, 60, 70, 80]);
+        assert!(into_render_image(Arc::new(Bgra { width: 2, height: 1, data: vec![1] })).is_none());
+    }
+
     /// A phone's picture keeps its key across the folder's listings and across F5 (the folder icons' generation is not in it), and
     /// gets a new one when the item changed or another size is asked.
     #[test]
@@ -1332,12 +1365,30 @@ mod tests {
     #[test]
     fn the_pane_has_keys_of_its_own() {
         let dir = Path::new(r"C:\pics");
-        let list = file_picture_key(false, dir, "a.jpg", &5u64, 384);
-        let pane = file_picture_key(true, dir, "a.jpg", &5u64, 384);
+        let list = file_picture_key(false, dir, "a.jpg", &5u64, 1024, 384);
+        let pane = file_picture_key(true, dir, "a.jpg", &5u64, 1024, 384);
         assert_ne!(list, pane);
-        assert_eq!(pane, file_picture_key(true, dir, "a.jpg", &5u64, 384));
-        assert_ne!(pane, file_picture_key(true, dir, "a.jpg", &6u64, 384), "a changed file is a new picture");
-        assert_ne!(pane, file_picture_key(true, dir, "a.jpg", &5u64, 1280), "another size is another picture");
+        assert_eq!(pane, file_picture_key(true, dir, "a.jpg", &5u64, 1024, 384));
+        assert_ne!(pane, file_picture_key(true, dir, "a.jpg", &6u64, 1024, 384), "a changed mtime is a new picture");
+        assert_ne!(pane, file_picture_key(true, dir, "a.jpg", &5u64, 2048, 384), "a changed file size is a new picture");
+        assert_ne!(pane, file_picture_key(true, dir, "a.jpg", &5u64, 1024, 1280), "another size is another picture");
+    }
+
+    /// Issue #4192: pressing F5 invalidates in-memory thumbnail and preview keys for that folder even when both mtime
+    /// and byte size stay unchanged, without disturbing unrelated folders.
+    #[test]
+    fn f5_refresh_invalidates_picture_keys_for_that_folder_only() {
+        let dir = std::path::PathBuf::from(format!(r"C:\rf-key-f5-{}\output", std::process::id()));
+        let other = std::path::PathBuf::from(format!(r"C:\rf-key-f5-{}\other", std::process::id()));
+        let list_before = file_picture_key(false, &dir, "photo.jpg", &100u64, 4096, (256u32, Some(256u32)));
+        let pane_before = file_picture_key(true, &dir, "photo.jpg", &100u64, 4096, (640u32, None::<u32>));
+        let other_before = file_picture_key(false, &other, "photo.jpg", &100u64, 4096, (256u32, Some(256u32)));
+
+        rf_win::thumbs::refresh_pictures_of(&dir);
+
+        assert_ne!(list_before, file_picture_key(false, &dir, "photo.jpg", &100u64, 4096, (256u32, Some(256u32))));
+        assert_ne!(pane_before, file_picture_key(true, &dir, "photo.jpg", &100u64, 4096, (640u32, None::<u32>)));
+        assert_eq!(other_before, file_picture_key(false, &other, "photo.jpg", &100u64, 4096, (256u32, Some(256u32))));
     }
     /// A preview picture that failed once is asked for again after its rest (issue 2494). Before the rest ends it
     /// stays failed so a picture that cannot be made is not queued again on every draw.
