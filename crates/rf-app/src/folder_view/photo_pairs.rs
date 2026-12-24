@@ -17,8 +17,8 @@ pub(super) struct Folded {
     pub jpegs: HashSet<u32>,
 }
 
-/// Drops only the JPEG from each unique pair. The original indices identify both members.
-pub(super) fn fold(entries: &[Entry], filter: &Filter, visible: &mut Vec<u32>) -> Folded {
+/// Identifies the members of unique pairs from the visible (entry, group) indices.
+pub(super) fn fold(entries: &[Entry], filter: &Filter, visible: impl IntoIterator<Item = (u32, u32)>) -> Folded {
     let mut stems: HashMap<String, Matches> = HashMap::new();
     for (i, entry) in entries.iter().enumerate() {
         let raw = rf_convert::is_camera_raw(&entry.ext);
@@ -33,23 +33,24 @@ pub(super) fn fold(entries: &[Entry], filter: &Filter, visible: &mut Vec<u32>) -
         pair.ambiguous |= slot.replace(i as u32).is_some();
     }
 
-    // Photo metadata filters can leave only one of the two files visible.
-    let shown: HashSet<u32> = visible.iter().copied().collect();
-    let can_fold = |i: u32| {
+    // Both files must survive filtering and share a group, so collapsing one group
+    // cannot hide the other group's only representative of the pair.
+    let shown: HashMap<u32, u32> = visible.into_iter().collect();
+    let group_of = |i: u32| {
         let e = &entries[i as usize];
-        shown.contains(&i) && !e.link && !e.is_symlink() && !e.cloud && !e.is_cloud_placeholder() && filter.accepts(e)
+        if e.link || e.is_symlink() || e.cloud || e.is_cloud_placeholder() || !filter.accepts(e) {
+            return None;
+        }
+        shown.get(&i).copied()
     };
     let mut folded = Folded::default();
     for pair in stems.into_values() {
         if let (Some(raw), Some(jpeg)) = (pair.raw, pair.jpeg)
-            && !pair.ambiguous && can_fold(raw) && can_fold(jpeg)
+            && !pair.ambiguous && let Some(group) = group_of(raw) && group_of(jpeg) == Some(group)
         {
             folded.raws.insert(raw);
             folded.jpegs.insert(jpeg);
         }
-    }
-    if !folded.jpegs.is_empty() {
-        visible.retain(|i| !folded.jpegs.contains(i));
     }
     folded
 }
@@ -63,6 +64,12 @@ mod tests {
         Entry::new(name, EntryKind::File, 0, 0, 0, 0)
     }
 
+    fn fold_ungrouped(entries: &[Entry], visible: &mut Vec<u32>) -> Folded {
+        let folded = fold(entries, &Filter::default(), visible.iter().map(|&i| (i, 0)));
+        visible.retain(|i| !folded.jpegs.contains(i));
+        folded
+    }
+
     #[test]
     fn folds_only_unique_pairs_without_changing_the_listing_or_order() {
         let entries = [
@@ -70,7 +77,7 @@ mod tests {
             file("x.nEf"), file("x.arw"), file("two.nef"), file("TWO.jpeg"), file("two.jpg"),
         ];
         let mut visible: Vec<u32> = (0..entries.len() as u32).rev().collect();
-        let folded = fold(&entries, &Filter::default(), &mut visible);
+        let folded = fold_ungrouped(&entries, &mut visible);
         assert_eq!(folded.raws, HashSet::from([0]));
         assert_eq!(folded.jpegs, HashSet::from([1]));
         assert_eq!(visible, [8, 7, 6, 5, 4, 3, 2, 0]);
@@ -82,7 +89,7 @@ mod tests {
         let entries = [file("a.nef"), file("a.jpg")];
         for member in [0, 1] {
             let mut visible = vec![member];
-            let folded = fold(&entries, &Filter::default(), &mut visible);
+            let folded = fold_ungrouped(&entries, &mut visible);
             assert!(folded.raws.is_empty() && folded.jpegs.is_empty());
             assert_eq!(visible, [member]);
         }
@@ -95,7 +102,7 @@ mod tests {
         entries[4].link = true;
         entries[5].attrs = rf_core::entry::attrs::HIDDEN;
         let mut visible = vec![0, 1, 3, 4, 6];
-        let folded = fold(&entries, &Filter::default(), &mut visible);
+        let folded = fold_ungrouped(&entries, &mut visible);
         assert!(folded.raws.is_empty());
         assert!(folded.jpegs.is_empty());
         assert_eq!(visible, [0, 1, 3, 4, 6]);

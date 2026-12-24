@@ -1350,23 +1350,29 @@ type Extra<'a> = Option<&'a dyn Fn(u32) -> (u32, String)>;
 /// box of a 100,000-file folder costs a pass over the names, not a sort per keystroke).
 fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, fold_photo_jpeg: bool) -> View {
     let mut v: Vec<u32> = sorted.iter().copied().filter(|&i| filter.accepts(&entries[i as usize])).collect();
-    let folded_photos = if fold_photo_jpeg { photo_pairs::fold(entries, filter, &mut v) } else { photo_pairs::Folded::default() };
+    let mut folded_photos = photo_pairs::Folded::default();
     let mut rows = Vec::new();
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
         let ctx = DayCtx::new(chrono::Local::now());
         let mut table = GroupTable { groups: Vec::new(), by_rank: Default::default() };
-        // the group of every visible entry, in `v`'s order
-        let ids: Vec<u32> = v
-            .iter()
-            .map(|&i| match extra {
-                Some(f) if group.needs_extra() => {
-                    let (rank, label) = f(i);
-                    table.id(rank, false, || label.into())
-                }
-                _ => group_id(group, &entries[i as usize], &ctx, &mut table),
+        let mut items: Vec<(u32, u32)> = v
+            .into_iter()
+            .map(|i| {
+                let id = match extra {
+                    Some(f) if group.needs_extra() => {
+                        let (rank, label) = f(i);
+                        table.id(rank, false, || label.into())
+                    }
+                    _ => group_id(group, &entries[i as usize], &ctx, &mut table),
+                };
+                (i, id)
             })
             .collect();
+        if fold_photo_jpeg {
+            folded_photos = photo_pairs::fold(entries, filter, items.iter().copied());
+            items.retain(|(i, _)| !folded_photos.jpegs.contains(i));
+        }
         // The groups in their order (sorting the few groups, not the entries); groups that compare equal take the same place.
         let mut order: Vec<u32> = (0..table.groups.len() as u32).collect();
         let cmp = |a: &(u32, std::borrow::Cow<'static, str>), b: &(u32, std::borrow::Cow<'static, str>)| {
@@ -1389,15 +1395,15 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
         }
         // stable (keeps the sort order inside each group): a counting sort by the group's place
         let mut start = vec![0usize; places + 2];
-        for &g in &ids {
+        for &(_, g) in &items {
             start[place[g as usize] + 1] += 1;
         }
         for k in 1..start.len() {
             start[k] += start[k - 1];
         }
-        let mut grouped = vec![0u32; v.len()];
-        let mut group_of = vec![0u32; v.len()];
-        for (&i, &g) in v.iter().zip(&ids) {
+        let mut grouped = vec![0u32; items.len()];
+        let mut group_of = vec![0u32; items.len()];
+        for (i, g) in items {
             let at = &mut start[place[g as usize]];
             grouped[*at] = i;
             group_of[*at] = g;
@@ -1419,6 +1425,9 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
             row_of_vi.push(rows.len());
             rows.push(Row::Item(vi));
         }
+    } else if fold_photo_jpeg {
+        folded_photos = photo_pairs::fold(entries, filter, v.iter().map(|&i| (i, 0)));
+        v.retain(|i| !folded_photos.jpegs.contains(i));
     }
     View { visible: v, folded_photos, sorted, rows, row_of_vi, spec: (filter.clone(), sort, group, then, fold_photo_jpeg), len: entries.len() }
 }
@@ -15006,13 +15015,39 @@ mod extend_selection_tests {
 
     #[test]
     fn photo_pairs_clear_keyboard_place_when_its_jpeg_is_folded() {
+        use super::{Filter, GroupBy, SortSpec, SortThen, view_from_sorted};
         let file = |name| Entry::new(name, rf_core::EntryKind::File, 1, 1, 0, 0);
         let entries = [file("image.jpg"), file("image.nef"), file("other.txt")];
-        let mut visible = vec![0, 1, 2];
-        let folded = super::photo_pairs::fold(&entries, &Default::default(), &mut visible);
-        assert_eq!(remapped_place(Some((0, Some(0))), &visible, &folded.jpegs), None);
-        assert_eq!(restored_place(Some("image.jpg"), Some(0), &entries, &visible, &folded.jpegs), None);
-        assert_eq!(restored_place(Some("other.txt"), Some(2), &entries, &visible, &folded.jpegs), Some(1));
+        let view = view_from_sorted(&entries, vec![0, 1, 2].into(), &Filter::default(), SortSpec::default(), SortThen::NONE, GroupBy::None, None, true);
+        let jpegs = &view.folded_photos.jpegs;
+        assert_eq!(remapped_place(Some((0, Some(0))), &view.visible, jpegs), None);
+        assert_eq!(restored_place(Some("image.jpg"), Some(0), &entries, &view.visible, jpegs), None);
+        assert_eq!(restored_place(Some("other.txt"), Some(2), &entries, &view.visible, jpegs), Some(1));
+    }
+
+    #[test]
+    fn photo_pairs_stay_visible_in_separate_groups() {
+        use super::{Extra, Filter, GroupBy, Row, SortSpec, SortThen, compute_view_ranked};
+        use chrono::{Local, TimeZone};
+
+        let month = |m| Local.with_ymd_and_hms(2025, m, 15, 12, 0, 0).single().unwrap().timestamp_millis();
+        let entries = [
+            Entry::new("photo.nef", rf_core::EntryKind::File, 50_000_000, month(5), month(5), 0),
+            Entry::new("photo.jpg", rf_core::EntryKind::File, 500_000, month(6), month(6), 0),
+        ];
+        let view = |group, extra: Extra| compute_view_ranked(&entries, &Filter::default(), SortSpec::default(), SortThen::NONE, group, extra, None, true);
+        let distinct_tags: &dyn Fn(u32) -> (u32, String) = &|i| (0, format!("Tag {i}"));
+        for (group, extra) in [(GroupBy::Month, None), (GroupBy::Size, None), (GroupBy::Tag, Some(distinct_tags))] {
+            let result = view(group, extra);
+            assert!(result.visible.contains(&0) && result.visible.contains(&1), "{group:?}");
+            assert!(result.folded_photos.jpegs.is_empty(), "{group:?}");
+            assert_eq!(result.rows.iter().filter(|r| matches!(r, Row::Header(_, 1))).count(), 2, "{group:?}");
+        }
+        for group in [GroupBy::None, GroupBy::Year] {
+            let result = view(group, None);
+            assert_eq!(result.visible, [0], "{group:?}");
+            assert!(result.folded_photos.jpegs.contains(&1), "{group:?}");
+        }
     }
 
     #[test]
