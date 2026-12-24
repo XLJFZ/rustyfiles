@@ -20,6 +20,10 @@ use crate::fluent_menu::{self, Item, Menu, MenuIcon, Pending, Quick, Sub};
 use crate::folder_view::{FolderEvent, FolderView, GroupBy, ViewMode};
 use crate::t;
 
+mod sidecars;
+#[cfg(windows)]
+mod sidecar_commands;
+
 /// Shell verbs we show as our own commands (or that make no sense here), hidden from
 /// "Show more options" — the same idea as Files' filter list.
 const HIDDEN_VERBS: &[&str] = &[
@@ -562,6 +566,36 @@ impl FolderView {
         }
         // the commands of the file's own type go here, right below Open (see `raise`)
         let mut type_at = v.len();
+        if let [path] = items
+            && !single_dir && !in_archive && !self.is_picking()
+            && matches!(self.location(), Location::Path(folder) if !rf_win::ftp::is_remote(folder))
+            && sidecars::supports(path)
+        {
+            let path = path.clone();
+            let title = t!("Fotoğraf yan dosyalarını denetle");
+            v.push(Item::action(title, icon(L::Files), act(me, move |_, window, cx| {
+                let path = path.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let inspected = path.clone();
+                    let message = cx.background_executor().spawn(async move { sidecars::describe(&inspected) }).await;
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        if view.selection_paths().as_slice() == [path] {
+                            crate::prompt::notice(title, message, window, cx);
+                        }
+                    });
+                }).detach();
+            })));
+            #[cfg(windows)]
+            if sidecars::operations::supports_raw(&items[0]) {
+                let raw = items[0].clone();
+                v.push(Item::action(t!("RAW ve yan dosyalarını birlikte işle"), icon(L::Files), act(me, move |view, window, cx| {
+                    if view.selection_paths().as_slice() == [raw.clone()] {
+                        sidecar_commands::start(raw.clone(), window, cx);
+                    }
+                })));
+            }
+            type_at = v.len();
+        }
         if single_dir || single_archive {
             let opened = if single_archive { items[0].clone() } else { target_dir.clone() };
             let (a, bg, b) = (opened.clone(), opened.clone(), opened);
