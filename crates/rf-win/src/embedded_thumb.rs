@@ -192,6 +192,25 @@ const CR3_CANON_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0
 /// The box of a CR3 that holds its PRVW preview.
 const CR3_PREVIEW_UUID: [u8; 16] = [0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16];
 
+// The camera is in CMT1 and the lens and exposure are in CMT2. Only return
+// complete directories inside Canon's metadata box, never the preview JPEG's EXIF.
+pub(crate) fn cr3_directories(head: &[u8]) -> Option<(&[u8], &[u8])> {
+    if head.get(4..12)? != b"ftypcrx " { return None; }
+    let moov = iso_boxes(head, 0, head.len()).into_iter().find(|b| &b.kind == b"moov")?;
+    let end = moov.end.min(head.len() as u64) as usize;
+    let canon = iso_boxes(head, moov.body, end).into_iter().find(|b| {
+        &b.kind == b"uuid" && b.end >= (b.body + 16) as u64
+            && head.get(b.body..b.body + 16) == Some(&CR3_CANON_UUID[..])
+    })?;
+    let end = canon.end.min(end as u64) as usize;
+    let boxes = iso_boxes(head, canon.body + 16, end);
+    let directory = |kind: &[u8; 4]| {
+        let b = boxes.iter().find(|b| &b.kind == kind && b.end <= end as u64)?;
+        head.get(b.body..b.end as usize)
+    };
+    Some((directory(b"CMT1")?, directory(b"CMT2")?))
+}
+
 // A Canon CR3 is not a TIFF but an ISO media file (the boxes of an MP4), so the TIFF reading above never matched it and every CR3
 // was left to the shell. Its 1620 x 1080 JPEG preview is in a `uuid` box of its own between `moov` and the picture data, and the
 // orientation is in the first TIFF directory (CMT1) of Canon's `uuid` box inside `moov`. In an EOS R5's files the preview begins
@@ -510,6 +529,18 @@ mod tests {
         b.extend_from_slice(kind);
         b.extend_from_slice(contents);
         b
+    }
+
+    #[test]
+    fn canon_directories_must_fit_inside_the_metadata_box() {
+        let mut canon = [&CR3_CANON_UUID[..], &iso_box(b"CMT1", b"body"), &iso_box(b"CMT2", b"lens")].concat();
+        let file = |bytes: &[u8]| [iso_box(b"ftyp", b"crx "), iso_box(b"moov", &iso_box(b"uuid", bytes))].concat();
+        assert_eq!(cr3_directories(&file(&canon)), Some((&b"body"[..], &b"lens"[..])));
+        canon.pop();
+        assert!(cr3_directories(&file(&canon)).is_none());
+        canon.push(b's');
+        canon[0] ^= 1;
+        assert!(cr3_directories(&file(&canon)).is_none());
     }
 
     /// A CR3 laid out as an EOS R5 writes it: `ftyp`, `moov` with Canon's box and its CMT1 directory (orientation 6), the PRVW box
