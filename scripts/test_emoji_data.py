@@ -6,29 +6,36 @@ import emoji_data as data
 
 
 class EmojiDataTest(unittest.TestCase):
+    def test_emoji_versions_are_exact_tenths(self):
+        self.assertEqual(data.emoji_version(" 🫠 E14.0 melting face"), 140)
+        self.assertEqual(data.emoji_version("😵‍💫 E13.1 face with spiral eyes"), 131)
+        for comment in ["", "😀 face", "😀 E1", "😀 E1.23", "😀 E26.0"]:
+            with self.assertRaises(ValueError):
+                data.emoji_version(comment)
+
     def test_only_fully_qualified_in_source_order(self):
         version, rows = data.parse_list("""# Version: 18.0
 # group: Smileys & Emotion
 # subgroup: face-smiling
-1F600 ; fully-qualified # face
+1F600 ; fully-qualified # 😀 E1.0 face
 # subgroup: heart
 2764 ; unqualified # heart
-2764 FE0F ; fully-qualified # heart
+2764 FE0F ; fully-qualified # ❤️ E0.6 heart
 # group: People & Body
 # subgroup: person
 1F469 200D 2695 ; minimally-qualified # doctor
-1F469 200D 2695 FE0F ; fully-qualified # doctor
+1F469 200D 2695 FE0F ; fully-qualified # 👩‍⚕️ E4.0 doctor
 # group: Component
 # subgroup: skin-tone
 1F3FB ; component # light skin tone""".splitlines())
         self.assertEqual(version, "18.0")
         self.assertEqual(list(rows), ["😀", "❤", "👩‍⚕"])
-        self.assertEqual(data.list_body(rows).decode(), "😀\t0\t0\n❤️\t0\t1\n👩‍⚕️\t1\t0\n")
+        self.assertEqual(data.list_body(rows).decode(), "😀\t0\t0\t10\n❤️\t0\t1\t6\n👩‍⚕️\t1\t0\t40\n")
 
     def test_ambiguous_selector_key_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             data.parse_list(["# Version: 18.0", "# group: Smileys & Emotion", "# subgroup: heart",
-                             "2764 FE0F ; fully-qualified", "2764 ; fully-qualified"])
+                             "2764 FE0F ; fully-qualified # ❤️ E0.6 heart", "2764 ; fully-qualified # ❤ E0.6 heart"])
 
     def test_inherit_name_and_keywords_separately(self):
         own = {"❤": ("", ["amor"]), "😀": ("sorriso", [])}

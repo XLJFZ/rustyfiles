@@ -1371,8 +1371,9 @@ fn transfer_now(
         t.limit.store(limit, Ordering::Relaxed);
         *t.names.lock().unwrap() = replay.unwrap_or_default();
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
-        // (a phone's folder or an FTP server on either side: only Windows' engine reaches them)
-        let r = if fast && !is_shell_name(&dest) && !sources.iter().any(|s| is_shell_name(s)) {
+        // (a phone's folder or an FTP server on either side: only Windows' engine reaches them; so does the drag of a remote
+        // client that waits for Windows' engine to tell it where its empty stand-in folder was dropped)
+        let r = if fast && !is_shell_name(&dest) && !sources.iter().any(|s| is_shell_name(s)) && !copy_hook_stand_ins(&sources, &std::env::temp_dir()) {
             rf_win::fastcopy::transfer(kind, &sources, &dest, t.clone())
         } else {
             fileops::transfer_tracked(kind, &sources, &dest, t.clone())
@@ -2258,6 +2259,20 @@ pub(crate) fn is_shell_name(p: &std::path::Path) -> bool {
     p.to_string_lossy().starts_with("::") || rf_win::ftp::is_remote(p)
 }
 
+/// Whether every source is an empty folder inside the temp folder `temp`: what FileZilla and WinSCP drag out of a server. They
+/// learn where it was dropped from their shell copy hook, which only Windows' copy engine calls, and then download there; our engine
+/// copied the empty folder and nothing came (issues 5064 and 4376). Such a copy goes to Windows' engine.
+pub(crate) fn copy_hook_stand_ins(sources: &[std::path::PathBuf], temp: &std::path::Path) -> bool {
+    let temp = temp.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    !temp.is_empty()
+        && !sources.is_empty()
+        && sources.iter().all(|s| {
+            let p = s.to_string_lossy().to_lowercase();
+            p.strip_prefix(&temp).is_some_and(|rest| rest.starts_with('\\') && rest.len() > 1)
+                && std::fs::read_dir(s).is_ok_and(|mut entries| entries.next().is_none())
+        })
+}
+
 /// Items of a shell folder (a phone's) deleted for good by Windows' engine (the device has no recycle bin), then `after`.
 pub fn delete_in_shell(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
     cx.defer(move |cx| {
@@ -2826,6 +2841,26 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    /// Issues 5064 and 4376: an empty folder of the temp folder (FileZilla's and WinSCP's drag) goes to Windows' engine; a folder
+    /// with something in it, or one outside the temp folder, does not.
+    #[test]
+    fn empty_temp_folders_of_a_remote_drag_go_to_windows_engine() {
+        let temp = std::env::temp_dir().join(format!("rf-stand-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let (empty, full) = (temp.join("fz3temp-2"), temp.join("photos"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("a.jpg"), b"x").unwrap();
+        assert!(super::copy_hook_stand_ins(&[empty.clone()], &temp));
+        assert!(super::copy_hook_stand_ins(&[empty.clone()], std::path::Path::new(&format!("{}\\", temp.display().to_string().to_uppercase()))), "any case, a closing backslash");
+        assert!(!super::copy_hook_stand_ins(&[full.clone()], &temp));
+        assert!(!super::copy_hook_stand_ins(&[empty.clone(), full.join("a.jpg")], &temp));
+        assert!(!super::copy_hook_stand_ins(&[temp.clone()], &temp), "the temp folder itself");
+        assert!(!super::copy_hook_stand_ins(&[empty.clone()], &empty.join("deeper")));
+        assert!(!super::copy_hook_stand_ins(&[], &temp));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
     use super::plan_upload;
     use super::{Glance, OpPhase, OpState, Ops, Ordering, Question, fmt_duration_with, glance_of, shown_in};
     use rf_core::transfer::{self as xfer, Stage};

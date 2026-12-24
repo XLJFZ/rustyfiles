@@ -27,8 +27,9 @@ use crate::glass_watch::{self, PopupGlass};
 use crate::theme::Palette;
 use crate::t;
 
-fn categories(recent: bool) -> Vec<(L, &'static str)> {
-    let mut groups = vec![
+fn categories(grid: &Grid) -> Vec<(L, &'static str)> {
+    let groups = [
+        (L::Clock, t!("Son kullanılanlar")),
         (L::FaceGrinning, t!("Yüzler ve duygular")),
         (L::Users, t!("İnsanlar ve vücut")),
         (L::PawPrint, t!("Hayvanlar ve doğa")),
@@ -39,10 +40,7 @@ fn categories(recent: bool) -> Vec<(L, &'static str)> {
         (L::Heart, t!("Simgeler")),
         (L::Flag, t!("Bayraklar")),
     ];
-    if recent {
-        groups.insert(0, (L::Clock, t!("Son kullanılanlar")));
-    }
-    groups
+    grid.categories.iter().map(|&i| groups[i]).collect()
 }
 
 fn tones() -> [(&'static str, &'static str); 6] {
@@ -566,7 +564,7 @@ impl Panel {
         let generation = c.generation;
         let grid = &c.grid;
         let l = grid.layout;
-        let groups = categories(grid.has_recent());
+        let groups = categories(grid);
         let tones = tones();
         let picking = matches!(c.focus, Focus::Picker(_));
         let active = grid.active();

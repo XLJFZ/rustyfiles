@@ -97,6 +97,8 @@ unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> BOOL {
 pub fn install_end_session_handler() {
     // SAFETY: `on_ctrl` is a plain function that only sets an atomic and an event.
     unsafe {
+        // (started again in a process group of its own, the guard had Ctrl+C off, and so had every program of its session: issue 3318)
+        let _ = SetConsoleCtrlHandler(None, false);
         let _ = SetConsoleCtrlHandler(Some(on_ctrl), true);
     }
 }

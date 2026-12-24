@@ -1014,7 +1014,8 @@ impl DesktopView {
 
     // ---------- text ----------
 
-    fn wrap_label(&mut self, name: &str, width: f32, limit: usize, frame: &Frame, window: &Window) -> Wrapped {
+    fn wrap_label(&mut self, name: &str, width: f32, one_line_w: f32, limit: usize, frame: &Frame, window: &Window) -> Wrapped {
+        // (the slack is a fixed share of the layout, so the width and the font already tell a cached wrap apart)
         let key = WrapKey::new(name, width, frame.font, &frame.family, limit);
         if let Some(l) = self.wrap.get(&key) {
             return l.clone();
@@ -1033,7 +1034,7 @@ impl DesktopView {
             let run = TextRun { len: s.len(), font: style_font.clone(), color: black(1.0), background_color: None, underline: None, strikethrough: None };
             f32::from(ts.layout_line(s, px(frame.font), &[run], None).width)
         };
-        let lines = label::wrap(name, width, limit, &measure);
+        let lines = label::wrap_with_slack(name, width, one_line_w, limit, &measure);
         let width = lines.iter().map(|s| measure(s)).fold(0.0, f32::max);
         let lines = lines.into_iter().map(SharedString::from).collect();
         let wrapped = Wrapped { lines, width };
@@ -1168,7 +1169,10 @@ impl DesktopView {
         let name = self.shown_name(it, frame.show_ext);
         let text_w = self.map.len(tl.text_w() as f32);
         let limit = if self.expanded.as_ref() == Some(&it.id) { label::FOCUSED_LINES } else { label::NORMAL_LINES };
-        let lines = if renaming.is_some() { None } else { Some(self.wrap_label(&name, text_w, limit, frame, window)) };
+        // a one-line name may run a few pixels into the tile's side room and the cell's margin (label::wrap_with_slack); the
+        // line is drawn centred and unwrapped, so it simply stands out a little on both sides
+        let one_line_w = text_w + self.map.len((4 * (tl.text_pad + tl.margin)) as f32);
+        let lines = if renaming.is_some() { None } else { Some(self.wrap_label(&name, text_w, one_line_w, limit, frame, window)) };
         let nlines = lines.as_ref().map_or(label::NORMAL_LINES, |l| l.lines.len());
         let bounds = tl.bounds(cell, nlines, frame.work);
         // The moving copy keeps the original's shadow until the icon lands.

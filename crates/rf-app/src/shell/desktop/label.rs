@@ -11,6 +11,11 @@
 //! the end of the line stay and an ellipsis stands between them, because the end of a file name is the part that tells files apart
 //! (the extension, a number, a version). The end kept is the extension and the three characters before it, or the last four
 //! characters of a name without one.
+//! A last line of three characters or fewer is never left on its own (the user, 2026-12-24: "Bu bilgisaya" / "r" on the desktop):
+//! the break moves back, to an earlier place where a name can be broken if the rest then fits on the next line ("Bu" /
+//! "bilgisayar"), or else far enough that four characters go down.
+//! A name a few pixels too wide for one line still gets one line: [`wrap_with_slack`] lets a single line run into the tile's side
+//! room (the user, 2026-12-24: "Bu bilgisayar" on one line, "birkaç pikseli esnetebilir").
 
 pub const NORMAL_LINES: usize = 2;
 pub const FOCUSED_LINES: usize = 8;
@@ -92,6 +97,40 @@ fn line_end(text: &str, max_w: f32, measure: &dyn Fn(&str) -> f32) -> usize {
     (1..=fit).rev().find(|&p| allowed(p)).filter(|&p| measure(text[..p].trim_end()) * 3.0 >= max_w).unwrap_or(fit)
 }
 
+/// The minimum of characters a last line keeps (see the top of the file).
+const ORPHAN_MAX: usize = 3;
+
+/// `cut` (where the line ends in `rest`), moved back when what would be left after it is a last line of `ORPHAN_MAX` characters or
+/// fewer.
+fn avoid_orphan(rest: &str, cut: usize, max_w: f32, measure: &dyn Fn(&str) -> f32) -> usize {
+    let tail = rest[cut..].trim_start();
+    let n = tail.chars().count();
+    if n == 0 || n > ORPHAN_MAX {
+        return cut;
+    }
+    // an earlier place where a name can be broken, when everything after it fits on the next line
+    let allowed = |p: usize| {
+        rest.is_char_boundary(p) && p > 0 && p < cut && (rest[..p].chars().next_back().is_some_and(breaks_after) || rest[p..].starts_with(' '))
+    };
+    if let Some(p) = (1..cut).rev().find(|&p| allowed(p) && !rest[..p].trim().is_empty() && measure(rest[p..].trim()) <= max_w) {
+        return p;
+    }
+    // else four characters go down, as long as the first line keeps at least as many
+    let ends: Vec<usize> = rest.char_indices().map(|(i, _)| i).collect();
+    let total = ends.len();
+    let keep = total.saturating_sub(ORPHAN_MAX + 1);
+    if keep > ORPHAN_MAX { ends[keep] } else { cut }
+}
+
+/// [`wrap`], except that a name that fits within `one_line_w` (a little more than `max_w`) stays on one line.
+pub fn wrap_with_slack(text: &str, max_w: f32, one_line_w: f32, limit: usize, measure: &dyn Fn(&str) -> f32) -> Vec<String> {
+    let t = text.trim();
+    if measure(t) <= one_line_w.max(max_w) {
+        return vec![t.to_string()];
+    }
+    wrap(text, max_w, limit, measure)
+}
+
 pub fn wrap(text: &str, max_w: f32, limit: usize, measure: &dyn Fn(&str) -> f32) -> Vec<String> {
     let mut rest = text.trim();
     let mut lines = Vec::new();
@@ -104,7 +143,7 @@ pub fn wrap(text: &str, max_w: f32, limit: usize, measure: &dyn Fn(&str) -> f32)
             lines.push(rest.to_string());
             break;
         }
-        let cut = line_end(rest, max_w, measure);
+        let cut = avoid_orphan(rest, line_end(rest, max_w, measure), max_w, measure);
         lines.push(rest[..cut].trim_end().to_string());
         rest = rest[cut..].trim_start();
         if rest.is_empty() {
@@ -142,6 +181,29 @@ mod tests {
         assert_eq!(l[0], "Ultimate");
         let l = wrap("Google Chrome", 11.0, NORMAL_LINES, &unit);
         assert_eq!(l, ["Google", "Chrome"]);
+    }
+
+    #[test]
+    fn three_characters_or_fewer_never_go_down_alone() {
+        // 12 units a line: "Bu bilgisayar" is 13. It used to be "Bu bilgisaya" / "r"
+        assert_eq!(wrap("Bu bilgisayar", 12.0, NORMAL_LINES, &unit), ["Bu", "bilgisayar"]);
+        // no place to break: four characters go down
+        assert_eq!(wrap("abcdefghijklm", 12.0, NORMAL_LINES, &unit), ["abcdefghi", "jklm"]);
+        assert_eq!(wrap("abcdefghijklmn", 12.0, NORMAL_LINES, &unit), ["abcdefghij", "klmn"]);
+        // four or more left: unchanged
+        assert_eq!(wrap("abcdefghijklmnop", 12.0, NORMAL_LINES, &unit), ["abcdefghijkl", "mnop"]);
+        for name in ["Bu bilgisayar", "abcdefghijklm", "Belgeler ve dosyalar.txt"] {
+            let lines = wrap(name, 12.0, FOCUSED_LINES, &unit);
+            assert!(lines.len() == 1 || lines.last().unwrap().chars().count() > 3, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_a_little_too_wide_keeps_one_line_within_the_slack() {
+        assert_eq!(wrap_with_slack("Bu bilgisayar", 12.0, 14.0, NORMAL_LINES, &unit), ["Bu bilgisayar"]);
+        // beyond the slack it wraps as before
+        assert_eq!(wrap_with_slack("Bu bilgisayar", 12.0, 12.5, NORMAL_LINES, &unit), ["Bu", "bilgisayar"]);
+        assert_eq!(wrap_with_slack("Notes.txt", 12.0, 12.0, NORMAL_LINES, &unit), ["Notes.txt"]);
     }
 
     #[test]

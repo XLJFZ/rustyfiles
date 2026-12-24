@@ -282,14 +282,15 @@ pub fn locale_names() -> LocaleNames {
     }
 }
 
-/// The clock as the island shows it now, with or without the seconds (with them the time is in the user's long form). The
-/// formats can change while the app runs (the user switches region settings): read them again with [`system_formats`] now and
-/// then (at every minute change is cheap) rather than keeping them for ever.
+/// The clock as the island shows it now, with or without the seconds (with them: the user's short form with the seconds added,
+/// `calendar::with_seconds`). The long form was taken for them before, and a user whose short form is 12-hour and long form
+/// 24-hour lost the AM/PM as soon as the seconds were on (Discord, 2026-12-23). The formats can change while the app runs (the
+/// user switches region settings): read them again with [`system_formats`] now and then (at every minute change is cheap)
+/// rather than keeping them for ever.
 pub fn system_lines(seconds: bool) -> ClockLines {
-    use windows::Win32::Globalization::LOCALE_STIMEFORMAT;
     let mut f = system_formats();
     if seconds {
-        f.time = locale_string(LOCALE_STIMEFORMAT).unwrap_or_else(|| "HH:mm:ss".into());
+        f.time = super::calendar::with_seconds(&f.time);
     }
     let t = local_time();
     if f.date.contains("ddd") || f.date.contains("MMM") {
@@ -317,6 +318,13 @@ mod tests {
 
     fn us() -> ClockFormats {
         ClockFormats { time: "h:mm tt".into(), date: "M/d/yyyy".into(), am: "AM".into(), pm: "PM".into() }
+    }
+
+    #[test]
+    fn a_12_hour_clock_keeps_its_am_pm_with_the_seconds() {
+        let t = ClockTime { year: 2026, month: 11, day: 12, hour: 14, minute: 5, second: 7, millisecond: 0 };
+        let f = ClockFormats { time: super::super::calendar::with_seconds(&us().time), ..us() };
+        assert_eq!(lines(&t, &f).time, "2:05:07 PM");
     }
 
     #[test]

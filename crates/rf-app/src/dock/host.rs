@@ -618,6 +618,17 @@ pub fn visible_glass_rect_on(mon: MonId, kind: Kind, cx: &App) -> Option<Rect> {
     cx.try_global::<Host>()?.dock(mon)?.geo.map(|g| g.glass(kind))
 }
 
+/// The middle glass a pop-up of this monitor's dock is placed from: [`visible_glass_rect_on`], as low as it is drawn while the dock
+/// stays low under the pointer (`rf_win::dock::thin::popup_glass`).
+pub fn popup_glass_rect_on(mon: MonId, cx: &App) -> Option<Rect> {
+    let (glass, unit, edge) = (visible_glass_rect_on(mon, Kind::Middle, cx)?, dock_unit_on(mon, cx)?, dock_edge(cx));
+    // (task buttons with titles are drawn thin for good, see the middle island's `render`)
+    let titles = super::thin::window_titles();
+    let sq = if titles { Squeeze::at(0.0) } else { super::thin::squeeze(mon, cx) };
+    let stays_low = titles || super::thin::keep_thin_on_hover(mon, cx);
+    Some(layout::edge_axes(rf_win::dock::thin::popup_glass(layout::edge_axes(glass, edge), stays_low, &sq, unit), edge))
+}
+
 /// Whether this monitor's dock is away from the screen (auto-hide tucked, or hidden for a full-screen program): no icon of it is on
 /// screen to fly a minimized window to (issue 2759). `false` while the host or the dock is unknown, which tells nothing about away.
 pub fn dock_away_on(mon: MonId, cx: &App) -> bool {

@@ -1,12 +1,23 @@
 import AppKit
 
+/// A scroll view of the file list that keeps the overlay scroller. With a mouse attached (or
+/// Show scroll bars: Always) AppKit sets every scroll view to the legacy style, whose track
+/// takes about 17 pt of the column and moves the rows' arrows inwards.
+@MainActor
+class OverlayScrollView: NSScrollView {
+    override var scrollerStyle: NSScroller.Style {
+        get { super.scrollerStyle }
+        set { super.scrollerStyle = .overlay }
+    }
+}
+
 /// A scroll view whose two-finger swipe left or right goes back or forward, as in Finder and
 /// Safari (Windows has the mouse's back and forward buttons; issue 430). It follows the
 /// system's Trackpad › "Swipe between pages" (NSEvent.isSwipeTrackingFromScrollEventsEnabled)
 /// and Settings › Behaviours › "Swipe to go back and forward". A list that can still scroll
 /// sideways in that direction scrolls instead; the swipe works once it is at its edge.
 @MainActor
-final class SwipeScrollView: NSScrollView {
+final class SwipeScrollView: OverlayScrollView {
     /// Back (true) or forward (false), and whether there is somewhere to go.
     var onSwipe: ((Bool) -> Void)?
     var canSwipe: ((Bool) -> Bool)?

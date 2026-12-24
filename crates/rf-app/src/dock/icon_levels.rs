@@ -151,7 +151,9 @@ mod tests {
         let l = Levels::new(vec![48], vec![Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))]).unwrap();
         let a = l.shadow(48.0).expect("a shadow");
         assert!(Arc::ptr_eq(&a, &l.shadow(40.0).expect("the same picture, the same shadow")));
-        assert_eq!(a.size(0), l.pick(48.0).size(0));
+        // (the layer has room around the picture, so that a picture that fills its square keeps its whole shadow)
+        let (layer, picture) = (a.size(0).width.0 as u32, l.pick(48.0).size(0).width.0 as u32);
+        assert_eq!(rf_win::dock::icon_shadow::icon_side_of(layer), Some(picture));
         let px = a.as_bytes(0).unwrap();
         assert!(px.chunks_exact(4).any(|p| p[3] > 0));
         assert!(px.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]), "the shadow, not a copy of the white picture");
