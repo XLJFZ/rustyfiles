@@ -37,9 +37,9 @@ fn divider(p: &Palette) -> Div {
 }
 
 fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, shelf: Rc<Cell<bool>>, p: &Palette, _window: &mut Window, cx: &mut App) -> AnyElement {
-    let (mode, style, size, hidden, compared, subfolders) = {
+    let (mode, style, size, hidden, compared, subfolders, photo_pairs) = {
         let r = v.read(cx);
-        (r.view_mode, r.grid_style, r.layout_size(), r.filter.show_hidden, r.is_compared(), r.compare_subfolders())
+        (r.view_mode, r.grid_style, r.layout_size(), r.filter.show_hidden, r.is_compared(), r.compare_subfolders(), r.photo_pair_switch())
     };
     let s = cx.global::<crate::settings::Settings>().clone();
     let weak = v.downgrade();
@@ -190,6 +190,16 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .child(slider)
         .child(size_icons)
         .child(divider(p))
+        .when_some(photo_pairs, |el, fold| {
+            let w = weak.clone();
+            el.child(row(
+                t!("RAW ve JPEG çiftlerini grupla"),
+                crate::settings_view::switch("lt-photo-pairs", p, fold, move |window, cx| {
+                    let _ = w.update(cx, |v, cx| v.toggle_photo_pairs(cx));
+                    window.refresh();
+                }),
+            ))
+        })
         .when(!pinned("hidden"), |el| {
             el.child(row(
                 t!("Gizli öğeler"),

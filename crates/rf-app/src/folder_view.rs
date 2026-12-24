@@ -41,6 +41,7 @@ pub(crate) mod prop_cols;
 /// The Photos layout: justified rows of pictures under month headers.
 mod photos;
 mod xmp;
+mod photo_pairs;
 /// Combined duration of selected media files for the status bar.
 mod sel_duration;
 pub(crate) use sel_duration::SelectionDuration;
@@ -1225,31 +1226,32 @@ pub static QUICK_LOOK_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// Filter + sort + grouping result, computable on any thread.
 struct View {
     visible: Vec<u32>,
-    folded_sidecars: HashSet<u32>,
+    folded_files: HashSet<u32>,
+    folded_photos: photo_pairs::Folded,
     /// Every entry in sort order (filter applied after): a filter change reuses it, no sort.
     sorted: Arc<Vec<u32>>,
     rows: Vec<Row>,
     row_of_vi: Vec<usize>,
     /// What it was computed with (discarded if the user changed any of these meanwhile).
-    spec: (Filter, SortSpec, GroupBy, SortThen),
+    spec: (Filter, SortSpec, GroupBy, SortThen, bool),
     len: usize,
 }
 
 fn compute_view(entries: &[Entry], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
-    compute_view_ranked(entries, filter, sort, then, group, extra, None)
+    compute_view_ranked(entries, filter, sort, then, group, extra, None, false)
 }
 
 /// [`compute_view`] for the sort keys that sort by a rank made beforehand (tag, path: see
 /// `sort_ext`). Without the ranks the view is sorted by name and says so in its `spec` (it is
 /// then not taken for the view of the wanted sort).
-fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, ranks: Option<&[u32]>) -> View {
+fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, ranks: Option<&[u32]>, fold_photo_jpeg: bool) -> View {
     let mut all: Vec<u32> = (0..entries.len() as u32).collect();
     let sort = if sort.key.needs_ranks() && ranks.is_none() { SortSpec { key: SortKey::Name, ..sort } } else { sort };
     match ranks {
         Some(r) => sort.sort_indices_ranked(entries, r, &mut all),
         None => sort.sort_indices_then(&then, entries, &mut all),
     }
-    view_from_sorted(entries, Arc::new(all), filter, sort, then, group, extra)
+    view_from_sorted(entries, Arc::new(all), filter, sort, then, group, extra, fold_photo_jpeg)
 }
 
 /// A folder's entries after the watcher's changes (see `apply_patch`).
@@ -1348,25 +1350,32 @@ type Extra<'a> = Option<&'a dyn Fn(u32) -> (u32, String)>;
 
 /// [`compute_view`] from entries already in sort order: filtering only (typing in the filter
 /// box of a 100,000-file folder costs a pass over the names, not a sort per keystroke).
-fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
+fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, fold_photo_jpeg: bool) -> View {
     let mut v: Vec<u32> = sorted.iter().copied().filter(|&i| filter.accepts(&entries[i as usize])).collect();
-    let folded_sidecars = if filter.fold_xmp { xmp::fold(entries, filter, &mut v) } else { HashSet::new() };
+    let mut folded_files = if filter.fold_xmp { xmp::fold(entries, filter, &mut v) } else { HashSet::new() };
+    let mut folded_photos = photo_pairs::Folded::default();
     let mut rows = Vec::new();
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
         let ctx = DayCtx::new(chrono::Local::now());
         let mut table = GroupTable { groups: Vec::new(), by_rank: Default::default() };
-        // the group of every visible entry, in `v`'s order
-        let ids: Vec<u32> = v
-            .iter()
-            .map(|&i| match extra {
-                Some(f) if group.needs_extra() => {
-                    let (rank, label) = f(i);
-                    table.id(rank, false, || label.into())
-                }
-                _ => group_id(group, &entries[i as usize], &ctx, &mut table),
+        let mut items: Vec<(u32, u32)> = v
+            .into_iter()
+            .map(|i| {
+                let id = match extra {
+                    Some(f) if group.needs_extra() => {
+                        let (rank, label) = f(i);
+                        table.id(rank, false, || label.into())
+                    }
+                    _ => group_id(group, &entries[i as usize], &ctx, &mut table),
+                };
+                (i, id)
             })
             .collect();
+        if fold_photo_jpeg {
+            folded_photos = photo_pairs::fold(entries, filter, items.iter().copied());
+            items.retain(|(i, _)| !folded_photos.jpegs.contains(i));
+        }
         // The groups in their order (sorting the few groups, not the entries); groups that compare equal take the same place.
         let mut order: Vec<u32> = (0..table.groups.len() as u32).collect();
         let cmp = |a: &(u32, std::borrow::Cow<'static, str>), b: &(u32, std::borrow::Cow<'static, str>)| {
@@ -1389,15 +1398,15 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
         }
         // stable (keeps the sort order inside each group): a counting sort by the group's place
         let mut start = vec![0usize; places + 2];
-        for &g in &ids {
+        for &(_, g) in &items {
             start[place[g as usize] + 1] += 1;
         }
         for k in 1..start.len() {
             start[k] += start[k - 1];
         }
-        let mut grouped = vec![0u32; v.len()];
-        let mut group_of = vec![0u32; v.len()];
-        for (&i, &g) in v.iter().zip(&ids) {
+        let mut grouped = vec![0u32; items.len()];
+        let mut group_of = vec![0u32; items.len()];
+        for (i, g) in items {
             let at = &mut start[place[g as usize]];
             grouped[*at] = i;
             group_of[*at] = g;
@@ -1419,8 +1428,12 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
             row_of_vi.push(rows.len());
             rows.push(Row::Item(vi));
         }
+    } else if fold_photo_jpeg {
+        folded_photos = photo_pairs::fold(entries, filter, v.iter().map(|&i| (i, 0)));
+        v.retain(|i| !folded_photos.jpegs.contains(i));
     }
-    View { visible: v, folded_sidecars, sorted, rows, row_of_vi, spec: (filter.clone(), sort, group, then), len: entries.len() }
+    folded_files.extend(folded_photos.jpegs.iter().copied());
+    View { visible: v, folded_files, folded_photos, sorted, rows, row_of_vi, spec: (filter.clone(), sort, group, then, fold_photo_jpeg), len: entries.len() }
 }
 
 enum Msg {
@@ -1652,10 +1665,10 @@ mod visible_selection_tests {
 /// Where a place in the old shown order stands in the new one: with its file when that file is still shown and at the same
 /// place when it is not. Issue 2130: a sort or a filter moved the selected file and left the keyboard at its old place. When
 /// that place was the last one Down had nowhere to go while Up still moved.
-fn remapped_place(at: Option<(usize, Option<u32>)>, visible: &[u32], folded_sidecars: &HashSet<u32>) -> Option<usize> {
+fn remapped_place(at: Option<(usize, Option<u32>)>, visible: &[u32], folded_files: &HashSet<u32>) -> Option<usize> {
     let (index, entry) = at?;
     // In Total Commander mode the next file operation may use this cursor alone.
-    if entry.is_some_and(|i| folded_sidecars.contains(&i)) {
+    if entry.is_some_and(|i| folded_files.contains(&i)) {
         return None;
     }
     let last = visible.len().checked_sub(1)?;
@@ -1666,13 +1679,13 @@ fn remapped_place(at: Option<(usize, Option<u32>)>, visible: &[u32], folded_side
 ///
 /// Follows the item by `name` when it is still visible; otherwise keeps the pre-swap `old_index` clamped to the new list
 /// length, rather than matching a stale entry index from the previous `entries` vector against the new one.
-/// A newly folded sidecar loses its place so a file command cannot act on its neighbor.
-fn restored_place(name: Option<&str>, old_index: Option<usize>, entries: &[Entry], visible: &[u32], folded_sidecars: &HashSet<u32>) -> Option<usize> {
+/// A newly folded item loses its place so a file command cannot act on its neighbor.
+fn restored_place(name: Option<&str>, old_index: Option<usize>, entries: &[Entry], visible: &[u32], folded_files: &HashSet<u32>) -> Option<usize> {
     name.and_then(|n| visible.iter().position(|&i| &*entries[i as usize].name == n))
         .or_else(|| {
             let index = old_index?;
             let last = visible.len().checked_sub(1)?;
-            let was_folded = name.is_some_and(|n| folded_sidecars.iter().any(|&i| &*entries[i as usize].name == n));
+            let was_folded = name.is_some_and(|n| folded_files.iter().any(|&i| &*entries[i as usize].name == n));
             (!was_folded).then_some(index.min(last))
         })
 }
@@ -1780,7 +1793,10 @@ pub struct FolderView {
     /// Kept in the remembered layout, so a new tab and the next start keep the choice too.
     photo_group_off: bool,
     show_photo_xmp: bool,
-    folded_sidecars: HashSet<u32>,
+    folded_files: HashSet<u32>,
+    fold_photo_jpeg: bool,
+    folded_photos: photo_pairs::Folded,
+    listing_complete: bool,
     /// The Name column's width while a divider is dragged (`NAME_COL`), before it is saved.
     name_live: Option<f32>,
     /// The Location column's width while its divider is dragged (`LOCATION_COL`), before it is saved.
@@ -2362,7 +2378,10 @@ impl FolderView {
             photo_group: false,
             photo_group_off: false,
             show_photo_xmp: prefs.show_photo_xmp,
-            folded_sidecars: HashSet::new(),
+            folded_files: HashSet::new(),
+            fold_photo_jpeg: false,
+            folded_photos: photo_pairs::Folded::default(),
+            listing_complete: false,
             name_live: None,
             location_live: None,
             h_off: 0.,
@@ -3935,6 +3954,9 @@ impl FolderView {
             self.shell_trail.clear();
             self.search_stage = None;
             self.visible.clear();
+            self.folded_files.clear();
+            self.folded_photos = photo_pairs::Folded::default();
+            self.listing_complete = false;
             // (issue 3669: the grouped rows belong to the old listing. Keeping them lets Photos read
             // visible indices that are already gone while the next folder loads)
             self.rows.clear();
@@ -4436,7 +4458,7 @@ impl FolderView {
                 })
                 .ok();
         } else {
-        let spec = (self.view_filter(), self.sort, self.group, self.sort_then);
+        let spec = (self.view_filter(), self.sort, self.group, self.sort_then, self.fold_pairs_in_complete_listing());
         // a folder another launch handed over is being read already, since its line arrived (launch_prefetch)
         let ahead = if soft { None } else { crate::launch_prefetch::take(&path) };
         std::thread::Builder::new()
@@ -4502,7 +4524,7 @@ impl FolderView {
                 // (a sort by tag or path is made from ranks the view makes after the listing: a by-name view
                 // made here would be thrown away)
                 if r.is_ok() && !cancel.load(Ordering::Relaxed) && !spec.1.key.needs_ranks() {
-                    let _ = tx.unbounded_send(Msg::View(compute_view(&all, &spec.0, spec.1, spec.3, spec.2, None)));
+                    let _ = tx.unbounded_send(Msg::View(compute_view_ranked(&all, &spec.0, spec.1, spec.3, spec.2, None, None, spec.4)));
                 }
                 let _ = tx.unbounded_send(Msg::Done(r.map_err(|e| e.to_string())));
             })
@@ -4580,6 +4602,7 @@ impl FolderView {
                 Msg::Done(r) => {
                     done = true;
                     self.loading = false;
+                    self.listing_complete = r.is_ok() && !self.cancel.load(Ordering::Relaxed);
                     // (grouped by tag: the new listing's folders' Windows tags, issue 655)
                     self.read_windows_tags(cx);
                     // what the kept list showed and the new listing did not find is gone now (not when the listing failed or stopped)
@@ -4812,7 +4835,7 @@ impl FolderView {
     }
 
     fn apply_soft(&mut self, msgs: Vec<Msg>, cx: &mut Context<Self>) {
-        let mut done = false;
+        let mut done = None;
         let mut view = None;
         for m in msgs {
             match m {
@@ -4837,13 +4860,12 @@ impl FolderView {
                     }
                     return;
                 }
-                Msg::Done(_) => done = true,
+                Msg::Done(r) => done = Some(r.is_ok()),
             }
         }
-        if !done {
-            return;
-        }
+        let Some(complete) = done else { return };
         let Some(new_entries) = self.soft_pending.take() else { return };
+        self.listing_complete = complete && !self.cancel.load(Ordering::Relaxed);
         self.swap_in(new_entries, view, None, None, cx);
     }
 
@@ -4933,15 +4955,14 @@ impl FolderView {
                 .map(|(i, _)| i as u32)
                 .collect(),
         };
-        // A watcher update can turn a selected orphan into a folded sidecar.
-        if self.view_filter().fold_xmp && !self.selected.is_empty() {
-            let shown: HashSet<u32> = self.visible.iter().copied().collect();
-            self.selected.retain(|i| shown.contains(i));
+        if !self.folded_files.is_empty() {
+            // A refresh can fold a previously selected JPEG or sidecar when its RAW arrives.
+            retain_visible_selection(&mut self.selected, &self.visible);
         }
         self.focus_walk = false;
         // the cursor's file renamed or deleted in the background: keep the pre-swap place, not the stale-index remap from `install_view` (issue 3659)
-        self.cursor = restored_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible, &self.folded_sidecars);
-        self.anchor = restored_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible, &self.folded_sidecars);
+        self.cursor = restored_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible, &self.folded_files);
+        self.anchor = restored_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible, &self.folded_files);
         if trace_live() {
             log::info!(
                 "live: update of {} entries, relisted in {} ms, applied in {} ms; selected {} of {}, cursor {:?}",
@@ -4961,8 +4982,7 @@ impl FolderView {
                     }
                 }
                 None => {
-                    self.renaming = None;
-                    self._rename_sub = None;
+                    self.set_renaming(None, None);
                 }
             }
         }
@@ -4985,9 +5005,11 @@ impl FolderView {
         }
         self.view_job += 1;
         let (job, entries_gen) = (self.view_job, self.entries_gen);
-        let (entries, filter, sort, then, group) = (self.entries.clone(), self.view_filter(), self.sort, self.sort_then, self.group);
+        let (entries, filter, sort, then, group) = (self.entries.clone(), self.current_view_filter(), self.sort, self.sort_then, self.group);
+        let folds_sidecars = filter.fold_xmp;
+        let folds_pairs = self.fold_pairs_in_current_listing();
         self.view_task = Some(cx.spawn(async move |this, cx| {
-            let view = cx.background_spawn(async move { compute_view(&entries, &filter, sort, then, group, None) }).await;
+            let view = cx.background_spawn(async move { compute_view_ranked(&entries, &filter, sort, then, group, None, None, folds_pairs) }).await;
             let _ = this.update(cx, |v, cx| {
                 // (something newer made a view meanwhile: this one is old)
                 if v.view_job != job {
@@ -4995,7 +5017,7 @@ impl FolderView {
                 }
                 // The entries changed meanwhile only when a folder's size was measured (the count is checked with the view): an order
                 // that does not read sizes is still right. Otherwise it is made again here, as it was before it moved off the thread.
-                let same = v.entries_gen == entries_gen || !sort_reads_size(sort, then, group);
+                let same = v.entries_gen == entries_gen || (!folds_sidecars && !folds_pairs && !sort_reads_size(sort, then, group));
                 if !(same && v.try_install_view(Some(view))) {
                     v.rebuild_visible();
                 }
@@ -5012,10 +5034,27 @@ impl FolderView {
         Filter { fold_xmp, ..self.filter.clone() }
     }
 
-    fn rebuild_visible(&mut self) {
+    fn current_view_filter(&self) -> Filter {
         let mut filter = self.view_filter();
         // A later batch may add a second RAW with the same stem.
-        filter.fold_xmp &= !self.loading && self.error.is_none();
+        filter.fold_xmp &= self.listing_complete && !self.loading && self.error.is_none();
+        filter
+    }
+
+    fn fold_pairs_in_complete_listing(&self) -> bool {
+        self.photo_pair_switch() == Some(true) && self.filter.query.is_empty()
+            && self.filter.patterns.is_empty() && !self.filter.folders_only
+            && self.renaming.is_none() && self.multi.is_none()
+    }
+
+    fn fold_pairs_in_current_listing(&self) -> bool {
+        // A later batch may add another RAW or JPEG with the same name.
+        self.listing_complete && !self.loading && self.error.is_none() && self.fold_pairs_in_complete_listing()
+    }
+
+    fn rebuild_visible(&mut self) {
+        let filter = self.current_view_filter();
+        let folds_pairs = self.fold_pairs_in_current_listing();
         let view = {
             let tags = self.tag_snap.clone();
             let win = self.win_tags.clone();
@@ -5039,12 +5078,12 @@ impl FolderView {
             match &self.sorted_cache {
                 // the same entries in the same order: only the filter or grouping changed
                 Some((sort, generation, sorted)) if *sort == self.sort && *generation == self.entries_gen && sorted.len() == self.entries.len() => {
-                    view_from_sorted(&self.entries, sorted.clone(), &filter, self.sort, self.sort_then, self.group, extra)
+                    view_from_sorted(&self.entries, sorted.clone(), &filter, self.sort, self.sort_then, self.group, extra, folds_pairs)
                 }
                 _ => {
                     // (ranks for a sort by tag or path; None for every other key)
                     let ranks = self.sortx_ranks();
-                    compute_view_ranked(&self.entries, &filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
+                    compute_view_ranked(&self.entries, &filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()), folds_pairs)
                 }
             }
         };
@@ -5179,7 +5218,7 @@ impl FolderView {
     fn try_install_view(&mut self, view: Option<View>) -> bool {
         match view {
             // (a grouping that needs the tag store or the parents was not computed off this thread)
-            Some(v) if v.len == self.entries.len() && v.spec == (self.view_filter(), self.sort, self.group, self.sort_then) && !self.group.needs_extra() => {
+            Some(v) if v.len == self.entries.len() && v.spec == (self.current_view_filter(), self.sort, self.group, self.sort_then, self.fold_pairs_in_current_listing()) && !self.group.needs_extra() => {
                 self.install_view(v);
                 true
             }
@@ -5199,7 +5238,8 @@ impl FolderView {
         self.rows = view.rows;
         self.row_of_vi = view.row_of_vi;
         self.visible = view.visible;
-        self.folded_sidecars = view.folded_sidecars;
+        self.folded_files = view.folded_files;
+        self.folded_photos = view.folded_photos;
         // folded groups: their header stays, their items are not in the list
         if !self.collapsed.is_empty() && !self.rows.is_empty() && matches!(self.view_mode, ViewMode::Details | ViewMode::Grid) {
             let (mut rows, mut row_of_vi, mut visible) = (Vec::with_capacity(self.rows.len()), Vec::new(), Vec::new());
@@ -5222,8 +5262,8 @@ impl FolderView {
         }
         // Never act on items the user can't see (filtered out / hidden).
         retain_visible_selection(&mut self.selected, &self.visible);
-        self.cursor = remapped_place(cursor_at, &self.visible, &self.folded_sidecars);
-        self.anchor = remapped_place(anchor_at, &self.visible, &self.folded_sidecars);
+        self.cursor = remapped_place(cursor_at, &self.visible, &self.folded_files);
+        self.anchor = remapped_place(anchor_at, &self.visible, &self.folded_files);
         if self.cursor.is_none() {
             self.focus_walk = false;
         }
@@ -5639,6 +5679,22 @@ impl FolderView {
         self.view_mode == ViewMode::Grid && self.grid_style == GridStyle::Photos
     }
 
+    /// The Photos view switch only applies where the listing can establish a unique pair.
+    pub(crate) fn photo_pair_switch(&self) -> Option<bool> {
+        let Location::Path(path) = self.location() else { return None };
+        (self.photos() && !self.picking && self.location().cloud_address().is_none()
+            && !rf_win::ftp::is_remote(path) && !crate::nav_touch::may_hold_archive(path)
+            && !self.network_place(path)).then_some(self.fold_photo_jpeg)
+    }
+
+    pub(crate) fn toggle_photo_pairs(&mut self, cx: &mut Context<Self>) {
+        if let Some(fold) = self.photo_pair_switch() {
+            self.fold_photo_jpeg = !fold;
+            self.rebuild_visible();
+            cx.notify();
+        }
+    }
+
     /// The row height Photos aims for, from the Size slider: 1.4 times the Grid's tile width at that size (124 px tiles: 174 px rows).
     fn photo_target_h(&self) -> f32 {
         (GRID_SIZES[self.grid_size as usize].0 * 1.4).round()
@@ -5843,11 +5899,21 @@ impl FolderView {
         let len = self.visible.len();
         let next = (len > 1).then(|| if forward { (vi + 1) % len } else { (vi + len - 1) % len });
         let next_ei = next.map(|n| self.visible[n]);
+        // The ungrouped rename view can contain JPEGs that fold when the editor closes.
+        let previous_order = (self.photo_pair_switch() == Some(true)).then(|| self.visible.clone());
         let quiet = self.commit_rename_quietly(window, cx);
         let Some(next_ei) = next_ei.filter(|_| quiet) else { return true };
         // (the item just renamed is not selected again when the watcher brings its new name: the box has moved on)
         self.clear_reselect();
-        if let Some(nvi) = self.visible.iter().position(|&i| i == next_ei) {
+        let next_visible = self.visible.iter().position(|&i| i == next_ei).or_else(|| {
+            let previous = previous_order?;
+            let current_positions: HashMap<_, _> = self.visible.iter().copied().enumerate().map(|(vi, i)| (i, vi)).collect();
+            (2..len).find_map(|step| {
+                let pos = if forward { (vi + step) % len } else { (vi + len - step) % len };
+                current_positions.get(&previous[pos]).copied()
+            })
+        });
+        if let Some(nvi) = next_visible {
             self.select_only(nvi);
             let line = self.scroll_line(nvi);
             self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
@@ -6551,7 +6617,7 @@ impl FolderView {
             } else if was_photos && !self.photos() && std::mem::take(&mut self.photo_group) && self.group == GroupBy::Month {
                 self.group = GroupBy::None;
                 self.rebuild_visible();
-            } else if was_photos != self.photos() && !self.show_photo_xmp {
+            } else if was_photos != self.photos() && (!self.show_photo_xmp || self.fold_photo_jpeg) {
                 self.rebuild_visible();
             }
             // (folding is the details list's: every item is back in the other views)
@@ -7172,6 +7238,10 @@ impl FolderView {
             .overflow_hidden()
             .rounded(px(4.))
             .child(div().size_full().when(dim, |d| d.opacity(0.6)).child(visual))
+            .when(!renaming_here && self.folded_photos.raws.contains(&ei), |d| {
+                d.child(div().absolute().left(px(6.)).bottom(px(6.)).px_2().py_1().rounded(px(4.))
+                    .bg(gpui::black().opacity(0.7)).text_color(Hsla::white()).text_xs().child("RAW + JPEG"))
+            })
             .when(cat == Category::Video, |d| {
                 d.child(
                     div()
@@ -8556,13 +8626,17 @@ impl FolderView {
             return true;
         }
         let Some(dir) = self.location().path() else { return true };
+        !self.network_place(dir)
+    }
+
+    fn network_place(&self, dir: &Path) -> bool {
         let mut memo = self.net_place.borrow_mut();
         match &*memo {
-            Some((d, net)) if d.as_path() == dir => !*net,
+            Some((d, net)) if d.as_path() == dir => *net,
             _ => {
                 let net = rf_win::drives::is_network_path(dir);
                 *memo = Some((dir.to_path_buf(), net));
-                !net
+                net
             }
         }
     }
@@ -8864,8 +8938,13 @@ impl FolderView {
         r: Option<(u32, RenameInput)>,
         sub: Option<Subscription>,
     ) {
+        // Keep an inline rename visible if a refresh discovers a pair during the edit.
+        let ended = r.is_none() && (self.renaming.is_some() || self._rename_sub.is_some());
         self.renaming = r;
         self._rename_sub = sub;
+        if ended && self.fold_pairs_in_current_listing() {
+            self.rebuild_visible();
+        }
     }
 
     /// Select these names (in the current folder) as soon as they're listed: a paste or a copy
@@ -13076,7 +13155,7 @@ mod tile_tests {
                 for dot_hidden in [false, true] {
                     let f = Filter { query: q.into(), dot_hidden, ..Default::default() };
                     let full = compute_view(&entries, &f, sort, rf_core::SortThen::NONE, GroupBy::None, None);
-                    let fast = view_from_sorted(&entries, base.sorted.clone(), &f, sort, rf_core::SortThen::NONE, GroupBy::None, None);
+                    let fast = view_from_sorted(&entries, base.sorted.clone(), &f, sort, rf_core::SortThen::NONE, GroupBy::None, None, false);
                     assert_eq!(full.visible, fast.visible, "{key:?} {q:?}");
                 }
             }
@@ -14963,8 +15042,8 @@ mod extend_selection_tests {
         let patch = patch_entries(&old_entries, vec![("a.txt".into(), None)], None);
         // Sorted by name after patch: "b.txt" (1), "c.txt" (2), "z.txt" (0).
         let new_visible = [1u32, 2, 0];
-        // Looking up the old entry index (0) in `new_visible` via `remapped_place` jumps to the end (row 2, "z.txt").
         let folded = Default::default();
+        // Looking up the old entry index (0) in `new_visible` via `remapped_place` jumps to the end (row 2, "z.txt").
         assert_eq!(remapped_place(Some((0, Some(0))), &new_visible, &folded), Some(2));
         // Restoring from the pre-swap row stays at row 0 ("b.txt").
         assert_eq!(restored_place(Some("a.txt"), Some(0), &patch.fresh, &new_visible, &folded), Some(0));
@@ -14976,6 +15055,43 @@ mod extend_selection_tests {
         // Empty new list or absent prior cursor yields None.
         assert_eq!(restored_place(Some("a.txt"), Some(0), &patch.fresh, &[], &folded), None);
         assert_eq!(restored_place(None, None, &patch.fresh, &new_visible, &folded), None);
+    }
+
+    #[test]
+    fn photo_pairs_clear_keyboard_place_when_its_jpeg_is_folded() {
+        use super::{Filter, GroupBy, SortSpec, SortThen, view_from_sorted};
+        let file = |name| Entry::new(name, rf_core::EntryKind::File, 1, 1, 0, 0);
+        let entries = [file("image.jpg"), file("image.nef"), file("other.txt")];
+        let view = view_from_sorted(&entries, vec![0, 1, 2].into(), &Filter::default(), SortSpec::default(), SortThen::NONE, GroupBy::None, None, true);
+        let jpegs = &view.folded_photos.jpegs;
+        assert_eq!(remapped_place(Some((0, Some(0))), &view.visible, jpegs), None);
+        assert_eq!(restored_place(Some("image.jpg"), Some(0), &entries, &view.visible, jpegs), None);
+        assert_eq!(restored_place(Some("other.txt"), Some(2), &entries, &view.visible, jpegs), Some(1));
+    }
+
+    #[test]
+    fn photo_pairs_stay_visible_in_separate_groups() {
+        use super::{Extra, Filter, GroupBy, Row, SortSpec, SortThen, compute_view_ranked};
+        use chrono::{Local, TimeZone};
+
+        let month = |m| Local.with_ymd_and_hms(2025, m, 15, 12, 0, 0).single().unwrap().timestamp_millis();
+        let entries = [
+            Entry::new("photo.nef", rf_core::EntryKind::File, 50_000_000, month(5), month(5), 0),
+            Entry::new("photo.jpg", rf_core::EntryKind::File, 500_000, month(6), month(6), 0),
+        ];
+        let view = |group, extra: Extra| compute_view_ranked(&entries, &Filter::default(), SortSpec::default(), SortThen::NONE, group, extra, None, true);
+        let distinct_tags: &dyn Fn(u32) -> (u32, String) = &|i| (0, format!("Tag {i}"));
+        for (group, extra) in [(GroupBy::Month, None), (GroupBy::Size, None), (GroupBy::Tag, Some(distinct_tags))] {
+            let result = view(group, extra);
+            assert!(result.visible.contains(&0) && result.visible.contains(&1), "{group:?}");
+            assert!(result.folded_photos.jpegs.is_empty(), "{group:?}");
+            assert_eq!(result.rows.iter().filter(|r| matches!(r, Row::Header(_, 1))).count(), 2, "{group:?}");
+        }
+        for group in [GroupBy::None, GroupBy::Year] {
+            let result = view(group, None);
+            assert_eq!(result.visible, [0], "{group:?}");
+            assert!(result.folded_photos.jpegs.contains(&1), "{group:?}");
+        }
     }
 
     #[test]
@@ -16470,12 +16586,12 @@ mod view_cost_tests {
         let spec = SortSpec::default();
         let sorted = compute_view(&es, &f, spec, SortThen::NONE, GroupBy::None, None).sorted;
         for g in [GroupBy::Modified, GroupBy::Created, GroupBy::Day, GroupBy::Month, GroupBy::Year, GroupBy::Type, GroupBy::Size, GroupBy::Name] {
-            let v = time(&format!("group {g:?}"), || view_from_sorted(&es, sorted.clone(), &f, spec, SortThen::NONE, g, None));
+            let v = time(&format!("group {g:?}"), || view_from_sorted(&es, sorted.clone(), &f, spec, SortThen::NONE, g, None, false));
             println!("   rows {} fingerprint {}", v.rows.len(), fingerprint(&v));
         }
         for q in ["ş", "rapor", "çalış", "IMG_00"] {
             let fq = Filter { query: q.into(), ..f.clone() };
-            let v = time(&format!("filter {q:?}"), || view_from_sorted(&es, sorted.clone(), &fq, spec, SortThen::NONE, GroupBy::None, None));
+            let v = time(&format!("filter {q:?}"), || view_from_sorted(&es, sorted.clone(), &fq, spec, SortThen::NONE, GroupBy::None, None, false));
             println!("   kept {}", v.visible.len());
         }
     }
