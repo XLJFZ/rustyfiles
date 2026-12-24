@@ -8,12 +8,24 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW,
+    FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FileBasicInfo, FindClose, FindFirstFileW,
+    FindNextFileW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW, WIN32_FIND_DATAW,
 };
+use windows::core::PCWSTR;
+
+fn document(ext: &str) -> bool {
+    matches!(ext, "jpg" | "jpeg" | "jpe" | "jfif" | "psd" | "psb" | "pdd")
+}
+
+pub(super) fn handles(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase) else { return false };
+    (document(&ext) || matches!(ext.as_str(), "nef" | "arw" | "dng" | "cr2" | "cr3" | "heic" | "heif" | "avif" | "jxl"))
+        && matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        && path.is_absolute()
+}
 
 pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     render(path, size, false)
@@ -24,16 +36,12 @@ pub(super) fn edited(path: &Path, size: u32) -> Option<Bgra> {
 }
 
 fn render(path: &Path, size: u32, require_edits: bool) -> Option<Bgra> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    // These formats have an independent high-resolution pane decoder. Only
-    // substitute a Bridge render if it can fill the requested preview.
-    let document = matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "psd" | "psb" | "pdd");
-    if !(document || matches!(ext.as_str(), "nef" | "arw" | "dng" | "cr2" | "cr3" | "heic" | "heif" | "avif" | "jxl"))
-        || !matches!(path.components().next()?, std::path::Component::Prefix(p) if matches!(p.kind(), std::path::Prefix::Disk(_)))
-        || !path.is_absolute()
-    {
+    if !handles(path) {
         return None;
     }
+    // These formats have an independent high-resolution pane decoder. Only
+    // substitute a Bridge render if it can fill the requested preview.
+    let document = document(&path.extension()?.to_str()?.to_ascii_lowercase());
     let root = PathBuf::from(std::env::var_os("APPDATA")?).join("Adobe/Bridge/Cache/v36");
     let store = root.join("data/store");
     if !store.is_file() {
@@ -235,22 +243,32 @@ fn same_revision(blob: &[u8], expected: Option<&(String, bool)>) -> bool {
 
 fn cache_dir(root: &Path, hash: u32) -> Option<PathBuf> {
     // Bridge adds a shortened escaped name before the hash. Never use a database
-    // value as a file name. Reject ambiguous matches and directory junctions.
+    // value as a file name. Search for the hash suffix so unrelated cache folders
+    // do not exhaust a directory-wide limit.
     let suffix = format!("{hash:08X}");
-    let mut hit = None;
-    for (n, entry) in root.read_dir().ok()?.enumerate() {
-        if n >= 4096 {
-            return None;
-        }
-        let entry = entry.ok()?;
-        if entry.file_name().to_str()?.ends_with(&suffix) {
-            if hit.is_some() || !entry.file_type().ok()?.is_dir() || entry.metadata().ok()?.file_attributes() & 0x400 != 0 {
-                return None;
+    let pattern = crate::wide::long_path(&root.join(format!("*{suffix}")));
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: The search pattern is NUL-terminated and data lives through the calls.
+    unsafe {
+        let search = FindFirstFileW(PCWSTR(pattern.as_ptr()), &mut data).ok()?;
+        let mut hit = None;
+        let result = loop {
+            let name = crate::wide::from_wide(&data.cFileName);
+            // Windows may also match an alternate short name or a different case.
+            if name.ends_with(&suffix) {
+                let attrs = data.dwFileAttributes;
+                if hit.is_some() || attrs & 0x10 == 0 || attrs & 0x400 != 0 {
+                    break None;
+                }
+                hit = Some(root.join(name));
             }
-            hit = Some(entry.path());
-        }
+            if FindNextFileW(search, &mut data).is_err() {
+                break if GetLastError() == ERROR_NO_MORE_FILES { hit } else { None };
+            }
+        };
+        let _ = FindClose(search);
+        result
     }
-    hit
 }
 
 // Windows ships SQLite. Open a private read-only connection with no busy wait.
@@ -368,13 +386,14 @@ mod tests {
         let first = root.join("firstABCD1234");
         let second = root.join("secondABCD1234");
         std::fs::create_dir_all(&first).unwrap();
+        for i in 0..4100 {
+            std::fs::create_dir(root.join(format!("unrelated-{i}"))).unwrap();
+        }
         assert_eq!(cache_dir(&root, 0xabcd1234), Some(first.clone()));
         assert!(cache_dir(&root, 0x1234).is_none());
         std::fs::create_dir(&second).unwrap();
         assert!(cache_dir(&root, 0xabcd1234).is_none());
-        std::fs::remove_dir(first).unwrap();
-        std::fs::remove_dir(second).unwrap();
-        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

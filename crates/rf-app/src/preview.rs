@@ -95,6 +95,7 @@ pub struct Preview {
     /// The last picture shown: it stays briefly while the next file of the same kind loads, so arrowing through photos or videos
     /// doesn't flash a type icon.
     last_thumb: Option<std::sync::Arc<RenderImage>>,
+    bridge_selection: u64,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
     archive_copy: Option<(PathBuf, PathBuf)>,
     _archive_task: Option<Task<()>>,
@@ -312,6 +313,17 @@ enum TargetDecision {
     New,
 }
 
+fn bridge_selection(target: &Option<(PathBuf, Entry)>) -> u64 {
+    #[cfg(windows)]
+    if target.as_ref().is_some_and(|(path, entry)| !entry.is_dir() && !entry.is_cloud_placeholder() && rf_win::thumbs::may_use_bridge_preview(path)) {
+        // The render can change without changing the source's listing entry.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        return NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let _ = target;
+    0
+}
+
 /// Whether the pane keeps, refreshes or reloads for `next` beside the entry it already shows.
 fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> TargetDecision {
     match (shown, next) {
@@ -403,6 +415,7 @@ impl Preview {
             player: None,
             resume: None,
             last_thumb: None,
+            bridge_selection: 0,
             archive_copy: None,
             _archive_task: None,
             in_archive: false,
@@ -458,7 +471,11 @@ impl Preview {
             self.trace.asked(want, true, self.last_thumb.is_some());
         }
         // (the pane's picture is what the user waits for: it is not made behind the list's own tiles)
-        let thumb = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { None };
+        let thumb = if wants {
+            self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, self.bridge_selection, cx))
+        } else {
+            None
+        };
         match thumb {
             Some(im) => {
                 self.trace.shown();
@@ -1201,6 +1218,7 @@ impl Preview {
             self.edit = None;
         }
         self.target = target;
+        self.bridge_selection = bridge_selection(&self.target);
         self.changed_at = std::time::Instant::now();
         if let Some((_, e)) = &self.target {
             self.trace.selected(&e.ext, e.size);
