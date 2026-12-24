@@ -1695,6 +1695,8 @@ pub struct Settings {
     pub show_system_files: bool,
     /// Names starting with "." count as hidden when off.
     pub show_dot_files: bool,
+    /// Photos normally shows just the RAW when its XMP and ACR sidecars belong to it alone.
+    pub show_photo_xmp: bool,
     pub show_thumbnails: bool,
     /// With thumbnails on, the List layout shows them too; off, its small rows keep the file type's icon while Tiles and Cards
     /// still show pictures (where an icon says more than a 16 px picture).
@@ -2666,6 +2668,7 @@ impl Default for Settings {
             columns: ColumnPrefs::default(),
             show_system_files: false,
             show_dot_files: true,
+            show_photo_xmp: false,
             show_thumbnails: true,
             list_thumbnails: true,
             windows_placeholder_icons: PlaceholderIconsPref::Off,
