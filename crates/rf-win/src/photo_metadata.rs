@@ -313,6 +313,7 @@ fn photo_header(path: &Path) -> std::io::Result<([String; 12], Sidecar)> {
         match ext.as_str() {
             // Some DNGs put IFD0 after the image but keep names and EXIF in the prefix.
             "dng" if data.starts_with(b"II*\0") => {
+                crate::dng_exif::extend(&mut data, &mut file)?;
                 let start = u32::from_le_bytes(data[4..8].try_into().unwrap()) as u64;
                 if start >= limit && start < file.metadata()?.len() {
                     file.seek(SeekFrom::Start(start))?;
