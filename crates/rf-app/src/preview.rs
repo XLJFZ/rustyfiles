@@ -63,7 +63,7 @@ pub struct Preview {
     /// Media/document properties (duration, resolution, …) for the current target.
     media: Option<(PathBuf, Vec<(&'static str, String)>)>,
     _media_task: Option<Task<()>>,
-    raw_properties_dirty: bool,
+    photo_properties_dirty: bool,
     size_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     images: Entity<ImageCache>,
     _task: Option<Task<()>>,
@@ -326,7 +326,7 @@ impl Preview {
             folder_size: None,
             media: None,
             _media_task: None,
-            raw_properties_dirty: false,
+            photo_properties_dirty: false,
             size_cancel: Default::default(),
             images,
             _task: None,
@@ -1088,9 +1088,9 @@ impl Preview {
     }
 
     // Defer the read until the pane is drawn. A hidden pane may have a different target by then.
-    pub(crate) fn invalidate_raw_properties(&mut self, path: &Path) {
+    pub(crate) fn invalidate_photo_properties(&mut self, path: &Path) {
         if !self.in_archive && self.target.as_ref().is_some_and(|(current, _)| current == path) {
-            self.raw_properties_dirty = true;
+            self.photo_properties_dirty = true;
         }
     }
 
@@ -1119,7 +1119,7 @@ impl Preview {
     /// Called by the workspace whenever the focused item may have changed.
     pub fn set_target(&mut self, target: Option<(PathBuf, Entry)>, cx: &mut Context<Self>) {
         let decision = target_decision(&self.target, &target);
-        if std::mem::take(&mut self.raw_properties_dirty) && !matches!(decision, TargetDecision::New) {
+        if std::mem::take(&mut self.photo_properties_dirty) && !matches!(decision, TargetDecision::New) {
             self.load_media(cx);
             cx.notify();
         }
