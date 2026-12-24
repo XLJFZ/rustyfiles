@@ -65,6 +65,9 @@ pub(super) struct PhotoFilters {
     // a synchronous batch that is already running on the worker.
     scan: Option<(Arc<()>, Task<()>)>,
     rows: HashMap<Arc<str>, (Stamp, Values)>,
+    // F5 must not empty a filtered view and lose its cursor between batches (#3908).
+    // Keep only membership while rechecking, never stale badges or counts.
+    rechecking: HashMap<Arc<str>, Stamp>,
     counts: [BTreeMap<String, usize>; FIELDS],
     selected: [HashSet<String>; FIELDS],
     expanded: [bool; FIELDS],
@@ -98,6 +101,7 @@ impl PhotoFilters {
     // Select the entire range even if some ratings have not been scanned yet.
     // Exact checkboxes can then refine it without a separate filter state.
     fn toggle_minimum(&mut self, range: &[&str]) {
+        self.rechecking.clear();
         let selected = &mut self.selected[RATING];
         let clear = range_selected(selected, range);
         selected.clear();
@@ -116,7 +120,15 @@ impl PhotoFilters {
         self.scan = None;
         if self.rows.is_empty() { return; }
         let Some(found) = found else {
-            self.rows.clear();
+            if self.active() {
+                for (name, (key, row)) in self.rows.drain() {
+                    if self.selected.iter().zip(&row).all(|(s, value)| s.is_empty() || s.contains(value)) {
+                        self.rechecking.insert(name, key);
+                    }
+                }
+            } else {
+                self.rows.clear();
+            }
             self.reset_counts();
             return;
         };
@@ -142,6 +154,12 @@ impl PhotoFilters {
                 rf_convert::is_camera_raw(&ext.to_ascii_lowercase()) && sidecars.contains(&stem.to_lowercase())
             })
         });
+    }
+
+    fn keep_pending(&mut self, pending: &[(usize, Arc<str>, Stamp)]) {
+        if self.rechecking.is_empty() { return; }
+        self.rechecking = pending.iter().filter(|(_, name, stamp)| self.rechecking.get(name) == Some(stamp))
+            .map(|(_, name, stamp)| (name.clone(), *stamp)).collect();
     }
 
     // Hiding the controls must never leave a tab silently filtered.
@@ -176,7 +194,7 @@ impl PhotoFilters {
     }
 
     pub(super) fn accepts(&self, name: &str) -> bool {
-        self.rows.get(name).is_some_and(|(_, row)| {
+        self.rows.get(name).map_or_else(|| self.rechecking.contains_key(name), |(_, row)| {
             self.selected.iter().zip(row).all(|(s, value)| s.is_empty() || s.contains(value))
         })
     }
@@ -202,6 +220,12 @@ impl PhotoFilters {
 
 impl FolderView {
     pub(super) fn scan_photos(&mut self, cx: &mut Context<Self>) {
+        let selected = self.cursor.and_then(|i| self.visible.get(i))
+            .and_then(|&i| self.entries.get(i as usize)).map(|e| e.name.clone());
+        self.scan_photos_for(selected.as_deref(), cx);
+    }
+
+    pub(super) fn scan_photos_for(&mut self, selected: Option<&str>, cx: &mut Context<Self>) {
         if !cx.global::<crate::settings::Settings>().sidebar_photo_filters { return; }
         if !self.photo_filters.open && !self.photo_filters.active() { return; }
         let Location::Path(dir) = self.location() else { return };
@@ -237,10 +261,11 @@ impl FolderView {
             let live: HashSet<_> = self.entries.iter().filter(|e| eligible(e)).map(|e| e.name.as_ref()).collect();
             filters.rows.retain(|name, _| live.contains(name.as_ref()));
         }
+        filters.keep_pending(&pending);
         if pending.is_empty() { return; }
         // Show the selected photograph's metadata in the first batch.
-        if let Some(selected) = self.cursor.and_then(|i| self.visible.get(i))
-            && let Some(at) = pending.iter().position(|(index, _, _)| *index == *selected as usize)
+        if let Some(selected) = selected
+            && let Some(at) = pending.iter().position(|(_, name, _)| name.as_ref() == selected)
         {
             pending.swap(0, at);
         }
@@ -277,9 +302,13 @@ impl FolderView {
                         if v.filter.accepts(entry) {
                             count(&values, &filters.selected, &mut filters.counts);
                         }
+                        filters.rechecking.remove(&name);
                         filters.rows.insert(name, (key, values));
                     }
-                    if done { filters.scan = None; }
+                    if done {
+                        filters.scan = None;
+                        filters.rechecking = Default::default();
+                    }
                     if filters.active() { v.rebuild_visible(); }
                     cx.notify();
                 }).is_err() || done { break; }
@@ -311,6 +340,7 @@ impl FolderView {
         if filters.active() {
             panel = panel.child(row(1, t!("Filtreleri temizle").to_owned()).text_color(p.accent)
                 .on_click(cx.listener(|v, _, _, cx| {
+                    v.photo_filters.rechecking.clear();
                     v.photo_filters.selected = Default::default();
                     v.photo_filters.recount(&v.entries, &v.filter);
                     v.rebuild_visible();
@@ -370,6 +400,7 @@ impl FolderView {
                 let value = value.clone();
                 panel = panel.child(row(id, format!("{check}  {label}  ({count})")).pl_6()
                     .on_click(cx.listener(move |v, _, _, cx| {
+                        v.photo_filters.rechecking.clear();
                         let selected = &mut v.photo_filters.selected[i];
                         if !selected.remove(&value) { selected.insert(value.clone()); }
                         v.photo_filters.recount(&v.entries, &v.filter);
@@ -587,6 +618,25 @@ mod tests {
         assert!(f.active() && f.accepts("a.jpg"));
         assert_eq!(f.counts[RATING]["5"], 1);
         assert_eq!(f.photo_badge("a.jpg"), Some((5, false)));
+    }
+
+    #[test]
+    fn refresh_keeps_only_unchanged_matches_until_their_new_rating_arrives() {
+        let mut f = PhotoFilters::default();
+        f.selected[RATING].insert("5".into());
+        for name in ["same.jpg", "changed.jpg", "gone.jpg"] { insert(&mut f, name, "Nikon", "5"); }
+        insert(&mut f, "other.jpg", "Nikon", "3");
+        f.invalidate_photos(None);
+        let key = stamp(&entry("same.jpg"), &Default::default());
+        let changed = Stamp { photo: (124, 1000), ..key };
+        f.keep_pending(&[(0, "same.jpg".into(), key), (1, "changed.jpg".into(), changed), (2, "other.jpg".into(), key)]);
+        assert!(f.accepts("same.jpg"));
+        assert_eq!(f.photo_badge("same.jpg"), None);
+        for name in ["gone.jpg", "changed.jpg", "other.jpg"] { assert!(!f.accepts(name)); }
+        insert(&mut f, "same.jpg", "Nikon", "3");
+        assert!(!f.accepts("same.jpg"));
+        f.toggle_minimum(&STARS[3..]);
+        assert!(f.rechecking.is_empty());
     }
 
     #[test]

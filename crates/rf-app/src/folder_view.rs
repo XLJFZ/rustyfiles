@@ -4905,7 +4905,7 @@ impl FolderView {
             self.sortx_before_swap();
         }
         self.entries = new_entries;
-        self.scan_photos(cx);
+        self.scan_photos_for(cursor_name.as_deref(), cx);
         self.entries_gen += 1;
         // A watcher patch or reload updated this folder; drop any cached side-column copy so going back to its parent shows the new list (issue 3818).
         if let Some(dir) = self.location().path().map(Path::to_path_buf) {
@@ -4937,6 +4937,9 @@ impl FolderView {
         };
         self.focus_walk = false;
         // the cursor's file renamed or deleted in the background: keep the pre-swap place, not the stale-index remap from `install_view` (issue 3659)
+        if self.photo_filters.active() {
+            retain_visible_selection(&mut self.selected, &self.visible);
+        }
         self.cursor = restored_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible);
         self.anchor = restored_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible);
         if trace_live() {
