@@ -2,11 +2,18 @@
 //! pane reads it. Never start Bridge or copy these pictures into the tile cache.
 use super::Bgra;
 use std::ffi::{CString, c_char, c_void};
-use std::fs::Metadata;
+use std::fs::{Metadata, OpenOptions};
 use std::io::{self, Read};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW,
+};
 
 pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     render(path, size, false)
@@ -34,8 +41,9 @@ fn render(path: &Path, size: u32, require_edits: bool) -> Option<Bgra> {
     }
     let src = path.metadata().ok()?;
     let sidecar = path.with_extension("xmp");
+    let blocked = (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS).0;
     let (xmp_meta, revision) = match sidecar.symlink_metadata() {
-        Ok(meta) if meta.is_file() && meta.file_attributes() & 0x400 == 0 && meta.len() <= 4 << 20 => {
+        Ok(meta) if meta.is_file() && meta.file_attributes() & blocked == 0 && meta.len() <= 4 << 20 => {
             let mut xml = String::new();
             std::fs::File::open(&sidecar).ok()?.take((4 << 20) + 1).read_to_string(&mut xml).ok()?;
             let revision = instance(&xml)?;
@@ -50,10 +58,12 @@ fn render(path: &Path, size: u32, require_edits: bool) -> Option<Bgra> {
     // A companion ACR can change independently of both the RAW and the XMP.
     let acr = path.with_extension("acr");
     let acr_meta = match acr.symlink_metadata() {
-        Ok(meta) if meta.is_file() && meta.file_attributes() & 0x400 == 0 => Some(meta),
+        Ok(meta) if meta.is_file() && meta.file_attributes() & blocked == 0 => Some(meta),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         _ => return None,
     };
+    let xmp_change = sidecar_change_time(&sidecar, xmp_meta.as_ref())?;
+    let acr_change = sidecar_change_time(&acr, acr_meta.as_ref())?;
     let hash = lookup(&store, path, src.file_size(), src.last_write_time(), revision.as_ref())?;
     let dir = cache_dir(&root.join("1024"), hash)?;
     let mut file = path.file_name()?.to_owned();
@@ -61,8 +71,8 @@ fn render(path: &Path, size: u32, require_edits: bool) -> Option<Bgra> {
     let jpg = dir.join(file);
     let meta = jpg.symlink_metadata().ok()?;
     let stamp = |meta: &Metadata| meta.last_write_time().max(meta.creation_time());
-    if !meta.is_file() || meta.len() > 16 << 20
-        || !fresh(meta.last_write_time(), stamp(&src), xmp_meta.as_ref().map_or(0, stamp), acr_meta.as_ref().map_or(0, stamp))
+    if !meta.is_file() || meta.file_attributes() & blocked != 0 || meta.len() > 16 << 20
+        || !fresh(meta.last_write_time(), stamp(&src), xmp_change, acr_change)
     {
         return None;
     }
@@ -79,10 +89,41 @@ fn render(path: &Path, size: u32, require_edits: bool) -> Option<Bgra> {
     // Check again before delivering the decoded pixels (#4192).
     if !unchanged(Some(&src), path.metadata()) || !unchanged(xmp_meta.as_ref(), sidecar.symlink_metadata())
         || !unchanged(acr_meta.as_ref(), acr.symlink_metadata()) || !unchanged(Some(&meta), jpg.symlink_metadata())
+        || sidecar_change_time(&sidecar, xmp_meta.as_ref()) != Some(xmp_change)
+        || sidecar_change_time(&acr, acr_meta.as_ref()) != Some(acr_change)
     {
         return None;
     }
     Some(image)
+}
+
+// Editors can keep the old last-write time and InstanceID. A Bridge JPEG
+// rendered before the sidecar's filesystem change cannot certify those edits.
+fn sidecar_change_time(path: &Path, meta: Option<&Metadata>) -> Option<u64> {
+    let Some(meta) = meta else { return Some(0) };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path).ok()?;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = FILE_BASIC_INFO::default();
+    let mut filesystem = [0; 32];
+    // SAFETY: The opened file and the destination buffer remain valid for the call.
+    unsafe {
+        GetVolumeInformationByHandleW(handle, None, None, None, None, Some(&mut filesystem)).ok()?;
+        GetFileInformationByHandleEx(
+            handle, FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(), std::mem::size_of_val(&info) as u32,
+        )
+    }.ok()?;
+    // FAT-family filesystems do not record metadata changes separately.
+    let filesystem = String::from_utf16(filesystem.split(|&c| c == 0).next()?).ok()?;
+    if !matches!(filesystem.as_str(), "NTFS" | "ReFS") {
+        return None;
+    }
+    let changed = u64::try_from(info.ChangeTime).ok()?;
+    (changed != 0 && unchanged(Some(meta), file.metadata()))
+        .then(|| changed.max(meta.last_write_time()).max(meta.creation_time()))
 }
 
 fn unchanged(before: Option<&Metadata>, after: io::Result<Metadata>) -> bool {
@@ -284,6 +325,30 @@ mod tests {
         assert!(!fresh(10, 11, 0, 0));
         assert!(!fresh(10, 9, 11, 0));
         assert!(!fresh(10, 9, 8, 11));
+    }
+
+    #[test]
+    fn retaining_sidecar_timestamps_does_not_validate_an_old_render() {
+        use std::os::windows::fs::FileTimesExt;
+        use std::time::{Duration, UNIX_EPOCH};
+        let path = std::env::temp_dir().join(format!("rf-bridge-change-time-{}.xmp", std::process::id()));
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
+        struct Remove(PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+        }
+        let path = Remove(path);
+        use std::io::Write;
+        file.write_all(b"new edit").unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        file.set_times(std::fs::FileTimes::new().set_created(old).set_modified(old)).unwrap();
+        drop(file);
+        let meta = path.0.metadata().unwrap();
+        let old_render = meta.last_write_time().max(meta.creation_time());
+        // Unsupported filesystems reject the Bridge render at lookup time.
+        if let Some(changed) = sidecar_change_time(&path.0, Some(&meta)) {
+            assert!(!fresh(old_render, 0, changed, 0));
+        }
     }
 
     #[test]
