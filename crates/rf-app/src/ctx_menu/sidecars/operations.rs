@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
 };
 
@@ -99,7 +99,7 @@ impl Plan {
             files.push((source.join(name), destination.join(target_name)));
         }
         let ids = files.iter().map(|(from, _)| {
-            identity(&open_file(from, false, SHARE_READ_WRITE | FILE_SHARE_DELETE.0)?)
+            identity(&open_file(from, 0, SHARE_READ_WRITE | FILE_SHARE_DELETE.0)?)
         }).collect::<io::Result<_>>().map_err(error)?;
         Ok(Self { operation, files, ids })
     }
@@ -116,7 +116,9 @@ impl Plan {
         let mut completed = Vec::<(&Path, &Path, File)>::with_capacity(self.files.len());
         for ((from, to), id) in self.files.iter().zip(&self.ids) {
             let moving = !matches!(self.operation, Operation::Copy);
-            let result = open_file(from, moving, SHARE_READ_WRITE).and_then(|file| {
+            // Keep the source stable through copy and, on a cross-volume move, deletion.
+            let access = if moving { DELETE.0 } else { FILE_READ_DATA.0 };
+            let result = open_file(from, access, FILE_SHARE_READ.0).and_then(|file| {
                 if identity(&file)? != *id {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, t!("Dosya grubu değişti. İşlemi yeniden başlatın.")));
                 }
@@ -148,9 +150,8 @@ impl Plan {
     }
 }
 
-fn open_file(path: &Path, delete: bool, share: u32) -> io::Result<File> {
-    let access = FILE_READ_ATTRIBUTES.0 | if delete { DELETE.0 } else { 0 };
-    OpenOptions::new().access_mode(access).share_mode(share).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)
+fn open_file(path: &Path, access: u32, share: u32) -> io::Result<File> {
+    OpenOptions::new().access_mode(access | FILE_READ_ATTRIBUTES.0).share_mode(share).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)
 }
 
 fn handle(file: &File) -> HANDLE {
@@ -245,7 +246,7 @@ fn copy_no_replace(from: &Path, to: &Path) -> io::Result<File> {
     };
     let partial = stage.join("copy.part");
     let copy = fs::copy(from, &partial);
-    let opened = open_file(&partial, true, SHARE_READ_WRITE);
+    let opened = open_file(&partial, DELETE.0, FILE_SHARE_READ.0);
     let result = match (copy, opened) {
         (Ok(_), Ok(file)) => match rename_handle(&file, to) {
             Ok(()) => Ok(file),
@@ -257,10 +258,10 @@ fn copy_no_replace(from: &Path, to: &Path) -> io::Result<File> {
         (Ok(_), Err(error)) => Err(error),
     };
     match result {
-        Ok(file) => {
-            let _ = fs::remove_dir(&stage);
-            Ok(file)
-        }
+        Ok(file) => match fs::remove_dir(&stage) {
+            Ok(()) => Ok(file),
+            Err(error) => Err(with_cleanup(error, to, remove_copy(&file))),
+        },
         Err(error) => Err(with_cleanup(error, &stage, fs::remove_dir(&stage))),
     }
 }
@@ -326,6 +327,21 @@ mod tests {
             }
             fs::write(source.join("山.jpg"), b"ambiguous").unwrap();
             assert!(Plan::new(raw, Operation::Move, target.to_str().unwrap()).is_err());
+        });
+    }
+
+    #[test]
+    fn moving_refuses_an_active_sidecar_writer_and_restores_prior_members() {
+        fixture(|raw, source, target| {
+            let plan = Plan::new(raw, Operation::Move, target.to_str().unwrap()).unwrap();
+            let sidecar = source.join("山.XMP");
+            let writer = OpenOptions::new().write(true)
+                .share_mode(SHARE_READ_WRITE | FILE_SHARE_DELETE.0).open(&sidecar).unwrap();
+            assert!(plan.execute().is_err());
+            drop(writer);
+            assert_eq!(fs::read(raw).unwrap(), b"raw");
+            assert_eq!(fs::read(sidecar).unwrap(), b"xmp");
+            assert_eq!(fs::read_dir(target).unwrap().count(), 0);
         });
     }
 
