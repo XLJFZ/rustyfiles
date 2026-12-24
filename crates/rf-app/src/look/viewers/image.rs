@@ -203,7 +203,7 @@ fn render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
 }
 
 /// [`render_image`] taking the pixels over (no copy: a 24 MP photo is a 96 MB buffer).
-fn render_image_owned(b: Bgra) -> Option<Arc<RenderImage>> {
+pub(super) fn render_image_owned(b: Bgra) -> Option<Arc<RenderImage>> {
     let buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
