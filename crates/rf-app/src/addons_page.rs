@@ -1195,6 +1195,14 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 Some(t!("Kenar çubuğundaki HyperDownload satırı, sayfayı sekme yerine kendi penceresinde açar")),
                 crate::settings_view::switch("hd-own-window", p, own, move |_, cx| crate::settings::update(cx, |s| s.hd_own_window = !own)),
             ));
+            let notices = cx.global::<crate::settings::Settings>().hd_torrent_notices;
+            out.push(card(
+                p,
+                L::Bell,
+                t!("Torrent başlayınca ve bitince bildir"),
+                Some(t!("Windows bildirimi gösterir: videoysa İzle düğmesiyle, bitince Klasörde göster ile")),
+                crate::settings_view::switch("hd-torrent-notices", p, notices, move |_, cx| crate::settings::update(cx, |s| s.hd_torrent_notices = !notices)),
+            ));
             if let Some(info) = info {
                 out.extend(extension_card(info, p, cx));
             }
