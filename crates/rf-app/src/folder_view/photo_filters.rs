@@ -66,7 +66,7 @@ pub(super) struct PhotoFilters {
     // a synchronous batch that is already running on the worker.
     scan: Option<(Arc<()>, Task<()>)>,
     rows: HashMap<Arc<str>, (Stamp, Values)>,
-    // F5 must not empty a filtered view and lose its cursor between batches (#3908).
+    // F5 and sidecar saves must not empty a filtered view and lose its cursor between batches (#3908).
     // Keep only membership while rechecking, never stale badges or counts.
     rechecking: HashMap<Arc<str>, Stamp>,
     counts: [BTreeMap<String, usize>; FIELDS],
@@ -149,17 +149,23 @@ impl PhotoFilters {
             }
         }
         if photos.is_empty() && sidecars.is_empty() { return; }
-        self.rows.retain(|name, _| {
+        let active = self.active();
+        self.rows.retain(|name, (key, row)| {
             if !photos.is_empty() && photos.contains(&name.to_lowercase()) { return false; }
-            sidecars.is_empty() || !name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            let changed = !sidecars.is_empty() && name.rsplit_once('.').is_some_and(|(stem, ext)| {
                 rf_convert::is_camera_raw(&ext.to_ascii_lowercase()) && sidecars.contains(&stem.to_lowercase())
-            })
+            });
+            if changed && active && self.selected.iter().zip(row.iter()).all(|(s, value)| s.is_empty() || s.contains(value)) {
+                self.rechecking.insert(name.clone(), *key);
+            }
+            !changed
         });
     }
 
     fn keep_pending(&mut self, pending: &[(usize, Arc<str>, Stamp)]) {
         if self.rechecking.is_empty() { return; }
-        self.rechecking = pending.iter().filter(|(_, name, stamp)| self.rechecking.get(name) == Some(stamp))
+        // Saving or removing an XMP changes its stamp. Only the photo itself must still match.
+        self.rechecking = pending.iter().filter(|(_, name, stamp)| self.rechecking.get(name).is_some_and(|old| old.photo == stamp.photo))
             .map(|(_, name, stamp)| (name.clone(), *stamp)).collect();
     }
 
@@ -597,6 +603,28 @@ mod tests {
             assert_eq!(check(&["a.b.NEF", "a.b.xmp", "a.b.jpg", other]), None);
         }
     }
+
+    #[test]
+    fn saving_a_sidecar_keeps_filtered_selection_without_showing_stale_stars() {
+        for sidecar in [None, Some(((100, 10), false)), Some(((101, 11), true))] {
+            let mut f = PhotoFilters::default();
+            f.selected[RATING].insert("5".into());
+            for name in ["a.NEF", "a.jpg", "b.NEF"] { insert(&mut f, name, "Nikon", "5"); }
+            insert(&mut f, "c.NEF", "Nikon", "2");
+            f.rows.get_mut("a.NEF").unwrap().0.sidecar = Some(((100, 10), false));
+            f.invalidate_photos(Some(&[("A.xmp".into(), None), ("c.xmp".into(), None)]));
+            let next = Stamp { photo: (123, 1000), sidecar };
+            f.keep_pending(&[(0, "a.NEF".into(), next), (3, "c.NEF".into(), next)]);
+            assert!(f.accepts("a.NEF") && f.accepts("b.NEF"));
+            assert!(!f.accepts("c.NEF"));
+            assert_eq!(f.photo_badge("a.NEF"), None);
+            assert_eq!(f.photo_badge("a.jpg"), Some((5, false)));
+            f.rechecking.remove("a.NEF");
+            insert(&mut f, "a.NEF", "Nikon", "3");
+            assert!(!f.accepts("a.NEF"));
+        }
+    }
+
 
     #[test]
     fn an_xmp_event_evicts_only_its_raw_even_with_an_unchanged_stamp() {
