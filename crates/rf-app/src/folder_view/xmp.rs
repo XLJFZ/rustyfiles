@@ -1,7 +1,7 @@
 //! Only the Photos listing changes. The original entries and their file attributes
 //! stay available for other layouts and for an explicit sidecar search.
 use rf_core::{Entry, entry::Filter};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 struct Group {
@@ -15,7 +15,7 @@ fn sidecar(e: &Entry) -> bool {
     matches!(&*e.ext, "xmp" | "acr")
 }
 
-pub(super) fn fold(entries: &[Entry], filter: &Filter, visible: &mut Vec<u32>) {
+pub(super) fn fold(entries: &[Entry], filter: &Filter, visible: &mut Vec<u32>) -> HashSet<u32> {
     // A RAW may own both files. Repeated sidecars or links leave the whole group visible.
     let mut groups = HashMap::<String, Group>::new();
     for e in entries.iter().filter(|e| sidecar(e)) {
@@ -28,7 +28,7 @@ pub(super) fn fold(entries: &[Entry], filter: &Filter, visible: &mut Vec<u32>) {
         }
     }
     if groups.is_empty() {
-        return;
+        return HashSet::new();
     }
     // Even a hidden second RAW or a same-name JPEG could own the sidecars.
     for e in entries.iter().filter(|e| !e.is_dir() && !sidecar(e)) {
@@ -38,10 +38,16 @@ pub(super) fn fold(entries: &[Entry], filter: &Filter, visible: &mut Vec<u32>) {
             group.raw = true;
         }
     }
+    let mut folded = HashSet::new();
     visible.retain(|&i| {
         let e = &entries[i as usize];
-        !sidecar(e) || groups.get(&e.name[..e.stem_len()].to_lowercase()).is_none_or(|g| !g.raw || g.ambiguous)
+        let paired = sidecar(e) && groups.get(&e.name[..e.stem_len()].to_lowercase()).is_some_and(|g| g.raw && !g.ambiguous);
+        if paired {
+            folded.insert(i);
+        }
+        !paired
     });
+    folded
 }
 
 #[cfg(test)]

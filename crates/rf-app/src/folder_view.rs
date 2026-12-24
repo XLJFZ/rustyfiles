@@ -1255,6 +1255,7 @@ pub static QUICK_LOOK_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// Filter + sort + grouping result, computable on any thread.
 struct View {
     visible: Vec<u32>,
+    folded_sidecars: HashSet<u32>,
     /// Every entry in sort order (filter applied after): a filter change reuses it, no sort.
     sorted: Arc<Vec<u32>>,
     rows: Vec<Row>,
@@ -1379,9 +1380,7 @@ type Extra<'a> = Option<&'a dyn Fn(u32) -> (u32, String)>;
 /// box of a 100,000-file folder costs a pass over the names, not a sort per keystroke).
 fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
     let mut v: Vec<u32> = sorted.iter().copied().filter(|&i| filter.accepts(&entries[i as usize])).collect();
-    if filter.fold_xmp {
-        xmp::fold(entries, filter, &mut v);
-    }
+    let folded_sidecars = if filter.fold_xmp { xmp::fold(entries, filter, &mut v) } else { HashSet::new() };
     let mut rows = Vec::new();
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
@@ -1451,7 +1450,7 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
             rows.push(Row::Item(vi));
         }
     }
-    View { visible: v, sorted, rows, row_of_vi, spec: (filter.clone(), sort, group, then), len: entries.len() }
+    View { visible: v, folded_sidecars, sorted, rows, row_of_vi, spec: (filter.clone(), sort, group, then), len: entries.len() }
 }
 
 enum Msg {
@@ -1635,10 +1634,25 @@ fn add_between(selected: &mut HashSet<u32>, visible: &[u32], from: usize, to: us
 /// Where a place in the old shown order stands in the new one: with its file when that file is still shown and at the same
 /// place when it is not. Issue 2130: a sort or a filter moved the selected file and left the keyboard at its old place. When
 /// that place was the last one Down had nowhere to go while Up still moved.
-fn remapped_place(at: Option<(usize, Option<u32>)>, visible: &[u32]) -> Option<usize> {
+fn remapped_place(at: Option<(usize, Option<u32>)>, visible: &[u32], folded_sidecars: &HashSet<u32>) -> Option<usize> {
     let (index, entry) = at?;
+    // In Total Commander mode the next file operation may use this cursor alone.
+    if entry.is_some_and(|i| folded_sidecars.contains(&i)) {
+        return None;
+    }
     let last = visible.len().checked_sub(1)?;
     Some(entry.and_then(|ei| visible.iter().position(|&i| i == ei)).unwrap_or_else(|| index.min(last)))
+}
+
+/// A watcher can turn a focused orphan into a folded sidecar. A deleted file still keeps the old row.
+fn restored_sidecar_place(name: Option<&str>, old_index: Option<usize>, entries: &[Entry], visible: &[u32], folded_sidecars: &HashSet<u32>) -> Option<usize> {
+    name.and_then(|n| visible.iter().position(|&i| &*entries[i as usize].name == n))
+        .or_else(|| {
+            let index = old_index?;
+            let last = visible.len().checked_sub(1)?;
+            let was_folded = name.is_some_and(|n| folded_sidecars.iter().any(|&i| &*entries[i as usize].name == n));
+            (!was_folded).then_some(index.min(last))
+        })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1741,6 +1755,7 @@ pub struct FolderView {
     /// Kept in the remembered layout, so a new tab and the next start keep the choice too.
     photo_group_off: bool,
     show_photo_xmp: bool,
+    folded_sidecars: HashSet<u32>,
     /// The Name column's width while a divider is dragged (`NAME_COL`), before it is saved.
     name_live: Option<f32>,
     /// The Location column's width while its divider is dragged (`LOCATION_COL`), before it is saved.
@@ -2298,6 +2313,7 @@ impl FolderView {
             photo_group: false,
             photo_group_off: false,
             show_photo_xmp: prefs.show_photo_xmp,
+            folded_sidecars: HashSet::new(),
             name_live: None,
             location_live: None,
             h_off: 0.,
@@ -4717,8 +4733,9 @@ impl FolderView {
         let old_selected: Vec<u32> = if patched.is_some() { self.selected.iter().copied().collect() } else { Vec::new() };
         let selected_names: HashSet<Arc<str>> =
             self.selected.iter().map(|&i| self.entries[i as usize].name.clone()).collect();
-        let cursor_name = self.cursor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
-        let anchor_name = self.anchor.and_then(|a| self.visible.get(a)).map(|&i| self.entries[i as usize].name.clone());
+        let (old_cursor, old_anchor) = (self.cursor, self.anchor);
+        let cursor_name = old_cursor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
+        let anchor_name = old_anchor.and_then(|a| self.visible.get(a)).map(|&i| self.entries[i as usize].name.clone());
         let renaming_name = self.renaming.as_ref().map(|(i, _)| self.entries[*i as usize].name.clone());
         // (a grouping by a property keeps each file's group by name until the groups are made again)
         self.props_before_swap();
@@ -4773,15 +4790,8 @@ impl FolderView {
                 self.cursor
             );
         }
-        // the cursor's file renamed or deleted in the background: keep the place, not lose it
-        let old_cursor = self.cursor;
-        self.cursor = cursor_name
-            .and_then(|n| self.visible.iter().position(|&i| self.entries[i as usize].name == n))
-            .or_else(|| old_cursor.filter(|_| !self.visible.is_empty()).map(|c| c.min(self.visible.len() - 1)));
-        let old_anchor = self.anchor;
-        self.anchor = anchor_name
-            .and_then(|n| self.visible.iter().position(|&i| self.entries[i as usize].name == n))
-            .or_else(|| old_anchor.filter(|_| !self.visible.is_empty()).map(|a| a.min(self.visible.len() - 1)));
+        self.cursor = restored_sidecar_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible, &self.folded_sidecars);
+        self.anchor = restored_sidecar_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible, &self.folded_sidecars);
         if let Some(n) = renaming_name {
             match self.entries.iter().position(|e| e.name == n) {
                 Some(i) => {
@@ -5028,6 +5038,7 @@ impl FolderView {
         self.rows = view.rows;
         self.row_of_vi = view.row_of_vi;
         self.visible = view.visible;
+        self.folded_sidecars = view.folded_sidecars;
         // folded groups: their header stays, their items are not in the list
         if !self.collapsed.is_empty() && !self.rows.is_empty() && matches!(self.view_mode, ViewMode::Details | ViewMode::Grid) {
             let (mut rows, mut row_of_vi, mut visible) = (Vec::with_capacity(self.rows.len()), Vec::new(), Vec::new());
@@ -5053,8 +5064,8 @@ impl FolderView {
             let vis: HashSet<u32> = self.visible.iter().copied().collect();
             self.selected.retain(|e| vis.contains(e));
         }
-        self.cursor = remapped_place(cursor_at, &self.visible);
-        self.anchor = remapped_place(anchor_at, &self.visible);
+        self.cursor = remapped_place(cursor_at, &self.visible, &self.folded_sidecars);
+        self.anchor = remapped_place(anchor_at, &self.visible, &self.folded_sidecars);
         if self.cursor.is_none() {
             self.focus_walk = false;
         }
@@ -14555,11 +14566,28 @@ mod extend_selection_tests {
     #[test]
     fn the_keyboard_place_follows_its_file_when_the_shown_order_changes() {
         // Issue 2130: the selected file stood last and a new order put it first. The old place stayed last so Down did nothing.
-        assert_eq!(remapped_place(Some((2, Some(2))), &[2, 1, 0]), Some(0));
-        assert_eq!(remapped_place(Some((0, Some(0))), &[2, 1, 0]), Some(2));
-        assert_eq!(remapped_place(Some((2, Some(2))), &[0, 1]), Some(1));
-        assert_eq!(remapped_place(Some((2, Some(2))), &[]), None);
-        assert_eq!(remapped_place(None, &[0, 1]), None);
+        assert_eq!(remapped_place(Some((2, Some(2))), &[2, 1, 0], &Default::default()), Some(0));
+        assert_eq!(remapped_place(Some((0, Some(0))), &[2, 1, 0], &Default::default()), Some(2));
+        assert_eq!(remapped_place(Some((2, Some(2))), &[0, 1], &Default::default()), Some(1));
+        assert_eq!(remapped_place(Some((2, Some(2))), &[], &Default::default()), None);
+        assert_eq!(remapped_place(None, &[0, 1], &Default::default()), None);
+    }
+
+    #[test]
+    fn folding_a_sidecar_does_not_move_the_cursor_to_another_file() {
+        use super::{Entry, Filter, acted_on_of, restored_sidecar_place, xmp};
+        let entries = ["shot.acr", "shot.xmp", "shot.nef", "orphan.xmp"]
+            .map(|name| Entry::new(name, rf_core::EntryKind::File, 1, 1, 0, 0));
+        let mut visible = vec![0, 1, 2, 3];
+        let hidden = xmp::fold(&entries, &Filter::default(), &mut visible);
+        assert_eq!(visible, [2, 3]);
+        for i in [0, 1] {
+            let cursor = remapped_place(Some((i as usize, Some(i))), &visible, &hidden);
+            assert_eq!(cursor, None);
+            assert!(acted_on_of(&Default::default(), true, cursor.map(|c| visible[c]), &visible).is_empty());
+            assert_eq!(restored_sidecar_place(Some(&entries[i as usize].name), Some(i as usize), &entries, &visible, &hidden), None);
+        }
+        assert_eq!(restored_sidecar_place(Some("orphan.xmp"), Some(3), &entries, &visible, &hidden), Some(1));
     }
 
     #[test]
