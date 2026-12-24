@@ -11,16 +11,18 @@ pub enum EditSource {
     Windows,
 }
 
-fn stamp(path: &Path) -> Option<(u64, u64)> {
+type FileStamp = (u64, u64, u64);
+
+fn stamp(path: &Path) -> Option<FileStamp> {
     let m = path.symlink_metadata().ok()?;
     // Don't hydrate cloud placeholders or follow a linked sidecar.
     (m.is_file() && m.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) == 0)
-        .then(|| (m.len(), m.last_write_time()))
+        .then(|| (m.len(), m.last_write_time(), m.creation_time()))
 }
 
 // Only for the selected local file, after finding a sidecar. A second owner
 // (even a JPEG next to the RAW) makes a same-stem association ambiguous.
-fn unique(path: &Path) -> Option<Option<(u64, u64)>> {
+fn unique(path: &Path) -> Option<Option<FileStamp>> {
     let stem = path.file_stem()?.to_str()?.to_lowercase();
     let mut count = 0;
     let mut acr = None;
