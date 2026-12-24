@@ -1,12 +1,30 @@
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+};
 
 use super::{Kind, Status, inspect, kind};
 use crate::t;
 use rf_core::panecompare::name_key;
-use rf_win::organize::move_no_replace;
+use rf_core::entry::attrs;
+
+const UNSUPPORTED: u32 = attrs::REPARSE_POINT | attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS;
+const SHARE_READ_WRITE: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    volume: u32,
+    index: u64,
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::ctx_menu) enum Operation {
@@ -18,13 +36,11 @@ pub(in crate::ctx_menu) enum Operation {
 pub(in crate::ctx_menu) struct Plan {
     operation: Operation,
     files: Vec<(PathBuf, PathBuf)>,
-    ids: Vec<u64>,
+    ids: Vec<Identity>,
 }
 
 fn local_directory(path: &Path) -> io::Result<()> {
     use std::os::windows::fs::MetadataExt;
-    use rf_core::entry::attrs;
-    const UNSUPPORTED: u32 = attrs::REPARSE_POINT | attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS;
     if !path.is_absolute() || rf_win::drives::is_network_path(path) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, t!("Yerel bir klasör seçin.")));
     }
@@ -82,7 +98,9 @@ impl Plan {
             };
             files.push((source.join(name), destination.join(target_name)));
         }
-        let ids = files.iter().map(|(from, _)| identity(from)).collect::<io::Result<_>>().map_err(error)?;
+        let ids = files.iter().map(|(from, _)| {
+            identity(&open_file(from, false, SHARE_READ_WRITE | FILE_SHARE_DELETE.0)?)
+        }).collect::<io::Result<_>>().map_err(error)?;
         Ok(Self { operation, files, ids })
     }
 
@@ -95,46 +113,126 @@ impl Plan {
     }
 
     pub(in crate::ctx_menu) fn execute(&self) -> Result<(), String> {
-        let mut completed: Vec<(&Path, &Path, Option<u64>)> = Vec::with_capacity(self.files.len());
+        let mut completed = Vec::<(&Path, &Path, File)>::with_capacity(self.files.len());
         for ((from, to), id) in self.files.iter().zip(&self.ids) {
-            let result = verify_identity(from, *id).and_then(|()| match self.operation {
-                Operation::Copy => copy_no_replace(from, to),
-                Operation::Move | Operation::Rename => move_no_replace(from, to),
-            });
-            if let Err(error) = result {
-                let mut report = format!("{}\n→ {}\n{error}", from.display(), to.display());
-                for (previous_from, previous_to, id) in completed.into_iter().rev() {
-                    let undo = id.ok_or(io::ErrorKind::InvalidData.into()).and_then(|id| verify_identity(previous_to, id))
-                        .and_then(|()| match self.operation {
-                            Operation::Copy => fs::remove_file(previous_to),
-                            Operation::Move | Operation::Rename => move_no_replace(previous_to, previous_from),
-                        });
-                    if let Err(error) = undo {
-                        report.push_str(&format!("\n\n{}\n{}\n{error}", t!("Geri alma tamamlanamadı."), previous_to.display()));
-                    }
+            let moving = !matches!(self.operation, Operation::Copy);
+            let result = open_file(from, moving, SHARE_READ_WRITE).and_then(|file| {
+                if identity(&file)? != *id {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, t!("Dosya grubu değişti. İşlemi yeniden başlatın.")));
                 }
-                return Err(report);
+                match self.operation {
+                    Operation::Copy => copy_no_replace(from, to),
+                    Operation::Move | Operation::Rename => move_no_replace(file, from, to),
+                }
+            });
+            match result {
+                Ok(file) => completed.push((from, to, file)),
+                Err(error) => {
+                    let mut report = format!("{}\n→ {}\n{error}", from.display(), to.display());
+                    // Each handle was acquired before publishing its file and denies shared deletion.
+                    // Roll back that object even if other programs are working in the folder.
+                    for (previous_from, previous_to, file) in completed.into_iter().rev() {
+                        let undo = match self.operation {
+                            Operation::Copy => remove_copy(&file),
+                            Operation::Move | Operation::Rename => move_no_replace(file, previous_to, previous_from).map(drop),
+                        };
+                        if let Err(error) = undo {
+                            report.push_str(&format!("\n\n{}\n{}\n{error}", t!("Geri alma tamamlanamadı."), previous_to.display()));
+                        }
+                    }
+                    return Err(report);
+                }
             }
-            completed.push((from, to, identity(to).ok()));
         }
         Ok(())
     }
 }
 
-fn identity(path: &Path) -> io::Result<u64> {
-    rf_win::usn::file_id(path).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, t!("Dosya grubu değişti. İşlemi yeniden başlatın.")))
+fn open_file(path: &Path, delete: bool, share: u32) -> io::Result<File> {
+    let access = FILE_READ_ATTRIBUTES.0 | if delete { DELETE.0 } else { 0 };
+    OpenOptions::new().access_mode(access).share_mode(share).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)
 }
 
-fn verify_identity(path: &Path, expected: u64) -> io::Result<()> {
-    (identity(path)? == expected).then_some(())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, t!("Dosya grubu değişti. İşlemi yeniden başlatın.")))
+fn handle(file: &File) -> HANDLE {
+    HANDLE(file.as_raw_handle())
+}
+
+fn win_error(error: windows::core::Error) -> io::Error {
+    io::Error::from_raw_os_error(error.code().0 & 0xffff)
+}
+
+fn identity(file: &File) -> io::Result<Identity> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The file owns the open handle and info is writable for the call.
+    unsafe { GetFileInformationByHandle(handle(file), &mut info) }.map_err(win_error)?;
+    if info.dwFileAttributes & (UNSUPPORTED | attrs::DIRECTORY) != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, t!("Dosya grubu değişti. İşlemi yeniden başlatın.")));
+    }
+    Ok(Identity {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+fn rename_handle(file: &File, to: &Path) -> io::Result<()> {
+    let name: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let len = name_offset + name.len() * size_of::<u16>();
+    // FILE_RENAME_INFO has a variable-length UTF-16 name. The array has the
+    // structure's native alignment and zeroes ReplaceIfExists and RootDirectory.
+    let mut data = vec![FILE_RENAME_INFO::default(); len.div_ceil(size_of::<FILE_RENAME_INFO>())];
+    data[0].FileNameLength = ((name.len() - 1) * size_of::<u16>()) as u32;
+    // SAFETY: data is aligned, initialized and large enough for the name and fixed fields.
+    unsafe {
+        let filename = data.as_mut_ptr().cast::<u8>().add(name_offset).cast::<u16>();
+        std::ptr::copy_nonoverlapping(name.as_ptr(), filename, name.len());
+        SetFileInformationByHandle(handle(file), FileRenameInfo, data.as_ptr().cast(), len as u32)
+    }.map_err(win_error)
+}
+
+fn remove_source(file: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: The file owns the handle and the structure is valid for the duration of the call.
+    unsafe {
+        SetFileInformationByHandle(handle(file), FileDispositionInfo, std::ptr::from_ref(&info).cast(), size_of_val(&info) as u32)
+    }.map_err(win_error)
+}
+
+fn remove_copy(file: &File) -> io::Result<()> {
+    // FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE.
+    let info = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_INFO_EX_FLAGS(0x1 | 0x2 | 0x10) };
+    // SAFETY: The file owns the handle and the structure is valid for the duration of the call.
+    unsafe {
+        SetFileInformationByHandle(handle(file), FileDispositionInfoEx, std::ptr::from_ref(&info).cast(), size_of_val(&info) as u32)
+    }.map_err(win_error)
+}
+
+fn move_no_replace(file: File, from: &Path, to: &Path) -> io::Result<File> {
+    match rename_handle(&file, to) {
+        Ok(()) => Ok(file),
+        Err(error) if error.raw_os_error() == Some(17) => {
+            let copy = copy_no_replace(from, to)?;
+            if let Err(error) = remove_source(&file) {
+                return Err(with_cleanup(error, to, remove_copy(&copy)));
+            }
+            Ok(copy)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn with_cleanup(error: io::Error, path: &Path, cleanup: io::Result<()>) -> io::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(failure) => io::Error::other(format!("{error}\n\n{}\n{}\n{failure}", t!("Geri alma tamamlanamadı."), path.display())),
+    }
 }
 
 pub(in crate::ctx_menu) static OPERATIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 static STAGE_ID: AtomicU64 = AtomicU64::new(0);
 
-fn copy_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_no_replace(from: &Path, to: &Path) -> io::Result<File> {
     let parent = to.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let stage = loop {
         let id = STAGE_ID.fetch_add(1, Ordering::Relaxed);
@@ -146,10 +244,25 @@ fn copy_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         }
     };
     let partial = stage.join("copy.part");
-    let result = fs::copy(from, &partial).and_then(|_| move_no_replace(&partial, to));
-    if result.is_err() { let _ = fs::remove_file(&partial); }
-    let _ = fs::remove_dir(&stage);
-    result
+    let copy = fs::copy(from, &partial);
+    let opened = open_file(&partial, true, SHARE_READ_WRITE);
+    let result = match (copy, opened) {
+        (Ok(_), Ok(file)) => match rename_handle(&file, to) {
+            Ok(()) => Ok(file),
+            Err(error) => Err(with_cleanup(error, &partial, remove_copy(&file))),
+        },
+        (Err(error), Ok(file)) => Err(with_cleanup(error, &partial, remove_copy(&file))),
+        (Err(error), Err(open)) if open.kind() == io::ErrorKind::NotFound => Err(error),
+        (Err(error), Err(open)) => Err(with_cleanup(error, &partial, Err(open))),
+        (Ok(_), Err(error)) => Err(error),
+    };
+    match result {
+        Ok(file) => {
+            let _ = fs::remove_dir(&stage);
+            Ok(file)
+        }
+        Err(error) => Err(with_cleanup(error, &stage, fs::remove_dir(&stage))),
+    }
 }
 
 pub(in crate::ctx_menu) fn supports_raw(path: &Path) -> bool {
@@ -213,6 +326,42 @@ mod tests {
             }
             fs::write(source.join("山.jpg"), b"ambiguous").unwrap();
             assert!(Plan::new(raw, Operation::Move, target.to_str().unwrap()).is_err());
+        });
+    }
+
+    #[test]
+    fn published_copy_cannot_be_replaced_while_its_rollback_handle_is_open() {
+        fixture(|raw, _, target| {
+            let to = target.join("山.NEF");
+            let file = copy_no_replace(raw, &to).unwrap();
+            let replacement = target.join("replacement.nef");
+            fs::write(&replacement, b"replacement").unwrap();
+            assert!(fs::rename(&replacement, &to).is_err());
+            remove_copy(&file).unwrap();
+            drop(file);
+            assert!(!to.exists());
+            assert_eq!(fs::read(replacement).unwrap(), b"replacement");
+        });
+    }
+
+    #[test]
+    fn readonly_copies_are_rolled_back_on_late_collision() {
+        fixture(|raw, _, target| {
+            let mut permissions = raw.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(raw, permissions).unwrap();
+            let plan = Plan::new(raw, Operation::Copy, target.to_str().unwrap()).unwrap();
+            let collision = target.join("山.XMP");
+            fs::write(&collision, b"existing").unwrap();
+            let result = plan.execute();
+            let readonly = raw.metadata().unwrap().permissions().readonly();
+            let mut permissions = raw.metadata().unwrap().permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(raw, permissions).unwrap();
+            assert!(result.is_err());
+            assert!(readonly);
+            assert_eq!(fs::read(&collision).unwrap(), b"existing");
+            assert_eq!(fs::read_dir(target).unwrap().count(), 1);
         });
     }
 }
