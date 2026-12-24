@@ -288,7 +288,7 @@ fn header_fields(data: &[u8], rating: Option<i8>) -> [String; 12] {
     values
 }
 
-fn photo_header(path: &Path) -> std::io::Result<([String; 12], Sidecar)> {
+fn photo_header(path: &Path, current: impl Fn() -> bool) -> std::io::Result<([String; 12], Sidecar)> {
     use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let mut data = Vec::new();
@@ -299,17 +299,22 @@ fn photo_header(path: &Path) -> std::io::Result<([String; 12], Sidecar)> {
     if ext == "nef" {
         let first = 64 << 10;
         (&mut file).take(first).read_to_end(&mut data)?;
+        if !current() { return Ok(Default::default()); }
         let rating = embedded_rating(&data);
         let values = header_fields(&data, rating);
         if data.len() < first as usize || values[..8].iter().all(|v| !v.is_empty()) {
             return Ok((values, Sidecar { stars: rating, ..Default::default() }));
         }
     }
+    if !current() { return Ok(Default::default()); }
     (&mut file).take(limit - data.len() as u64).read_to_end(&mut data)?;
+    if !current() { return Ok(Default::default()); }
     let exported = matches!(ext.as_str(), "jpg" | "jpeg" | "jfif" | "tif" | "tiff");
     let mut embedded = embedded_fields(&data, exported).unwrap_or_default();
     // Some exports put EXIF and XMP after the compressed image.
     if data.len() == limit as usize {
+        // A folder change during the first read must not start another disk request.
+        if !current() { return Ok(Default::default()); }
         match ext.as_str() {
             // Some DNGs put IFD0 after the image but keep names and EXIF in the prefix.
             "dng" if data.starts_with(b"II*\0") => {
@@ -338,6 +343,7 @@ fn photo_header(path: &Path) -> std::io::Result<([String; 12], Sidecar)> {
             _ => {}
         }
     }
+    if !current() { return Ok(Default::default()); }
     Ok((header_fields(&data, embedded.stars), embedded))
 }
 
@@ -352,7 +358,7 @@ pub fn read(path: &Path, paired_jpeg: Option<bool>, current: impl Fn() -> bool) 
         "System.Photo.ISOSpeed", "System.Photo.ExposureTime", "System.Rating",
         "System.SimpleRating", "System.Photo.CameraManufacturer", "System.Photo.FocalLength", "System.Photo.DateTaken",
     ].map(Arc::from));
-    let (mut values, embedded) = photo_header(path).unwrap_or_default();
+    let (mut values, embedded) = photo_header(path, &current).unwrap_or_default();
     // Navigation can cancel a scan while a read is in progress. Avoid
     // opening a sidecar or queuing a shell request for the previous folder.
     if !current() { return Default::default(); }
