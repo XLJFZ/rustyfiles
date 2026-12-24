@@ -288,6 +288,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Boyutlar", "Dimensions"),
     ("Bit derinliği", "Bit depth"),
     ("Kamera", "Camera"),
+    ("Kamera markası", "Camera make"),
     ("Lens modeli", "Lens model"),
     ("F sayısı", "F-number"),
     ("ISO duyarlılığı", "ISO speed"),

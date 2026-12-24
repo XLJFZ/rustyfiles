@@ -87,6 +87,7 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
         if key == PKEY_Photo_CameraModel && rf_convert::is_picture(&rf_convert::ext_of(path)) {
             // A handler may expose exposure data even when the camera model is absent.
             for (label, field) in [
+                ("Kamera markası", PKEY_Photo_CameraManufacturer),
                 ("Lens modeli", PKEY_Photo_LensModel),
                 ("F sayısı", PKEY_Photo_FNumber),
                 ("ISO duyarlılığı", PKEY_Photo_ISOSpeed),
