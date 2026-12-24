@@ -214,6 +214,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         listLens.isHidden = true
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
         scroll.automaticallyAdjustsContentInsets = false
         scroll.contentInsets = NSEdgeInsets(top: 4, left: 0, bottom: 4 + Self.tailRoom, right: 0)
@@ -230,6 +231,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         tiles.collectionViewLayout = tileLayout
         tiles.register(TileItem.self, forItemWithIdentifier: TileItem.id)
         tiles.register(GridGroupHeader.self, forSupplementaryViewOfKind: NSCollectionView.elementKindSectionHeader, withIdentifier: GridGroupHeader.id)
+        // the mark AppKit puts where a drag is between two tiles (issue 3800)
+        tiles.register(NSView.self, forSupplementaryViewOfKind: NSCollectionView.elementKindInterItemGapIndicator, withIdentifier: Self.gapID)
         tiles.isSelectable = true
         tiles.allowsMultipleSelection = true
         tiles.allowsEmptySelection = true
@@ -244,6 +247,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         tileScroll.drawsBackground = false
         tileScroll.hasVerticalScroller = true
         tileScroll.hasHorizontalScroller = true
+        tileScroll.autohidesScrollers = true
         tileScroll.scrollerStyle = .overlay
 
         header.table = table
@@ -1682,6 +1686,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         field.drawsBackground = true
         field.backgroundColor = Palette.of(table).cardBg
         field.delegate = self
+        // the name cell gives an editable field its height before the editor takes it
+        field.superview?.needsLayout = true
+        field.superview?.layoutSubtreeIfNeeded()
         table.window?.makeFirstResponder(field)
         // the name without its extension is selected, as on Windows
         let stem = item.isDir ? item.name.count : ((item.name as NSString).deletingPathExtension as NSString).length
@@ -1700,6 +1707,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         field.isBordered = false
         field.drawsBackground = false
         field.delegate = nil
+        field.superview?.needsLayout = true
     }
 
     private func endRename(commit: Bool) {
@@ -2444,6 +2452,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         v.groupTitle = groupTitles[row]
         v.groupCount = groupTitles[row].flatMap { groupCounts[$0] }
         v.groupFolded = foldedRows.contains(row)
+        v.inColumn = viewMode == .columns
+        v.chevron = v.inColumn && displayedFolder?.item(row: UInt32(row)).map { $0.isDir && !display.isPackage($0) } == true
         v.striped = AppSettings.alternatingRows && row % 2 == 1
         v.detailTip = AppSettings.hoverDetails && !foldedRows.contains(row) ? { [weak self] in self?.hoverDetails(row: row) } : nil
         // the glass lens is a Details-view look; in Columns it hid the selected row of a column just opened
@@ -2463,7 +2473,12 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                 c.identifier = .init("name")
                 return c
             }()
-            cell.lead = ListGeometry.lead + 8
+            // Columns: icon and name where MillerRows draws them, the name ending before its arrow
+            let inColumn = viewMode == .columns
+            cell.lead = inColumn ? 12 : ListGeometry.lead + 8
+            // (the row box ends 5 short of the column; the field starts and pads its text by 2)
+            cell.trailPad = !inColumn ? 8 : item.isDir && !display.isPackage(item) ? 5 + 24 - 4 : 5 + 8 - 4
+            cell.textHeight = inColumn ? ceil(Metrics.textSm.ascender - Metrics.textSm.descender) : nil
             cell.topInset = groupTitles[row] == nil ? 0 : GroupMetrics.header
             cell.showsBox = AppSettings.selectionBoxes
             cell.checked = tableView.selectedRowIndexes.contains(row)
@@ -2810,8 +2825,15 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         return max(end - gridStarts[section], 0)
     }
 
+    private static let gapID = NSUserInterfaceItemIdentifier("gap")
+
     /// A group's header in the grid (736ae68): its title in the accent, a line after it.
     func collectionView(_ collectionView: NSCollectionView, viewForSupplementaryElementOfKind kind: NSCollectionView.SupplementaryElementKind, at indexPath: IndexPath) -> NSView {
+        // a drag between two tiles asks here too: an empty view for AppKit's gap mark, a group's
+        // header given for it raised an exception in AppKit (issue 3800)
+        if kind == NSCollectionView.elementKindInterItemGapIndicator {
+            return collectionView.makeSupplementaryView(ofKind: kind, withIdentifier: Self.gapID, for: indexPath)
+        }
         let v = collectionView.makeSupplementaryView(ofKind: kind, withIdentifier: GridGroupHeader.id, for: indexPath) as! GridGroupHeader
         let title = gridTitles.indices.contains(indexPath.section) ? gridTitles[indexPath.section] : ""
         v.title = title
@@ -3295,6 +3317,8 @@ extension FileListController {
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         if foldedRows.contains(row) { return GroupMetrics.header }
+        // Columns: the side columns' row height (they have no compact one), so all rows line up
+        if viewMode == .columns { return ColumnMetrics.rowH }
         return Metrics.rowHeight + (groupTitles[row] == nil ? 0 : GroupMetrics.header)
     }
 

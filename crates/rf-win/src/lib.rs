@@ -12,6 +12,7 @@ pub mod package;
 pub mod autoplay;
 pub mod datefmt;
 pub mod folder_procs;
+pub mod helper;
 pub mod share;
 pub mod apps_direct;
 pub mod bench;
@@ -45,6 +46,8 @@ pub mod dock;
 pub mod docs;
 pub mod drives;
 pub mod encoding;
+#[cfg(windows)]
+pub mod emoji;
 pub mod engine_guard;
 pub mod fastcopy;
 pub mod fastdelete;

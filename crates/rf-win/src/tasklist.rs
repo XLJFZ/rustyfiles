@@ -130,7 +130,7 @@ pub fn is_helper(title: &str, width: i32, height: i32, minimized: bool, seen_rea
     !minimized && (crate::switcher::rules::is_speck(width, height) && !seen_real || title.is_empty() && (width <= 0 || height <= 0))
 }
 
-fn cloaked(h: HWND) -> bool {
+pub(crate) fn cloaked(h: HWND) -> bool {
     let mut v: u32 = 0;
     unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() && v != 0
 }
@@ -239,25 +239,8 @@ fn task_of(h: HWND) -> Option<Task> {
 pub fn processes_with_task_windows(exe: &std::path::Path) -> Vec<u32> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         let out = unsafe { &mut *(l.0 as *mut Vec<u32>) };
-        unsafe {
-            if !IsWindowVisible(h).as_bool() {
-                return BOOL(1);
-            }
-            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-            let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-            if !style_is_task(has_owner, ex) || cloaked(h) || fully_see_through(h, ex) {
-                return BOOL(1);
-            }
-            let mut r = RECT::default();
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
-            if !IsIconic(h).as_bool() && (r.right - r.left <= 0 || r.bottom - r.top <= 0) {
-                return BOOL(1);
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            if pid != 0 && !out.contains(&pid) {
-                out.push(pid);
-            }
+        if let Some(pid) = task_window_pid(h) && !out.contains(&pid) {
+            out.push(pid);
         }
         BOOL(1)
     }
@@ -267,6 +250,46 @@ pub fn processes_with_task_windows(exe: &std::path::Path) -> Vec<u32> {
     }
     let want = exe.to_string_lossy().to_lowercase();
     pids.into_iter().filter(|&pid| exe_of(pid).is_some_and(|e| e.to_string_lossy().to_lowercase() == want)).collect()
+}
+
+fn task_window_pid(h: HWND) -> Option<u32> {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() {
+            return None;
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        if !style_is_task(has_owner, ex) || cloaked(h) || fully_see_through(h, ex) {
+            return None;
+        }
+        let mut r = RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
+        if !IsIconic(h).as_bool() && (r.right - r.left <= 0 || r.bottom - r.top <= 0) {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        (pid != 0).then_some(pid)
+    }
+}
+
+/// The first task window of the given executable in Z order. Like `processes_with_task_windows`, this does not message other windows.
+pub(crate) fn window_for_program(exe: &std::path::Path) -> Option<isize> {
+    struct Search {
+        want: String,
+        found: Option<isize>,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(l.0 as *mut Search) };
+        if task_window_pid(h).and_then(exe_of).is_some_and(|e| e.to_string_lossy().to_lowercase() == search.want) {
+            search.found = Some(h.0 as isize);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { want: exe.to_string_lossy().to_lowercase(), found: None };
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize)); }
+    search.found
 }
 
 /// The current task windows, in Z order (the active one first).
@@ -531,11 +554,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let listed = tasks().iter().any(|t| t.hwnd == h.0 as isize && t.title == "rf tasklist test");
+        let exe = exe_of(std::process::id()).expect("test process path");
+        let found = window_for_program(&exe).is_some_and(|hwnd| task_window_pid(HWND(hwnd as *mut _)) == Some(std::process::id()));
+        let wrong_path = exe.with_file_name("rf-other-program.exe");
+        let wrong_found = window_for_program(&wrong_path);
         unsafe {
             let _ = DestroyWindow(h);
         }
         let latency = latency.expect("the new window was reported");
         assert!(listed, "and it is a task");
+        assert!(found, "the launch activation lookup finds a task window of this executable");
+        assert_eq!(wrong_found, None, "the lookup does not select a different executable");
         assert!(latency < Duration::from_millis(500), "reported after {latency:?}");
         eprintln!("new window reported after {latency:?}");
     }

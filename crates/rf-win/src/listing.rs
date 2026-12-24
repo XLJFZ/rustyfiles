@@ -281,7 +281,22 @@ pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
 }
 
 pub(crate) fn to_entry(d: &WIN32_FIND_DATAW) -> Option<Entry> {
-    let name = from_wide(&d.cFileName);
+    // The shared entry name owns its bytes. For ASCII, avoid first allocating a UTF-16
+    // conversion String. Stop at the first NUL or non-ASCII unit; all other names use the
+    // original lossy decoder (including malformed UTF-16).
+    let len = d.cFileName.iter().position(|&u| u == 0 || u > 0x7f).unwrap_or(d.cFileName.len());
+    let mut ascii;
+    let decoded;
+    let name = if d.cFileName.get(len).is_none_or(|&u| u == 0) {
+        ascii = [0u8; 260];
+        for (src, dst) in d.cFileName[..len].iter().zip(&mut ascii[..len]) {
+            *dst = *src as u8;
+        }
+        std::str::from_utf8(&ascii[..len]).expect("ASCII file name")
+    } else {
+        decoded = from_wide(&d.cFileName);
+        &decoded
+    };
     if name == "." || name == ".." {
         return None;
     }
@@ -290,7 +305,7 @@ pub(crate) fn to_entry(d: &WIN32_FIND_DATAW) -> Option<Entry> {
     let size = ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64;
     let ft = |f: windows::Win32::Foundation::FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
     let mut e = Entry::new(
-        &name,
+        name,
         kind,
         if kind == EntryKind::Dir { 0 } else { size },
         filetime_to_unix_ms(ft(d.ftLastWriteTime)),
@@ -428,6 +443,60 @@ fn is_link_tag(tag: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_record_name_conversion_preserves_names_and_metadata() {
+        let names = ["Normal.TXT", "x", ".gitignore", "folder.", "Şarkı.mp3", "file-é.pdf", "文件📷.pdf", "cafe\u{0301}.png"];
+        for name in names {
+            let mut d = WIN32_FIND_DATAW::default();
+            let units: Vec<_> = name.encode_utf16().collect();
+            d.cFileName[..units.len()].copy_from_slice(&units);
+            // Data after the first NUL is not part of the name.
+            d.cFileName[units.len() + 1] = 0xd800;
+            d.nFileSizeHigh = 1;
+            d.nFileSizeLow = 123;
+            d.ftCreationTime.dwHighDateTime = 0x01dc9360;
+            d.ftLastWriteTime.dwHighDateTime = 0x01dc9361;
+            let expected = Entry::new(
+                &from_wide(&d.cFileName), EntryKind::File, (1u64 << 32) + 123,
+                filetime_to_unix_ms(0x01dc9361u64 << 32), filetime_to_unix_ms(0x01dc9360u64 << 32), 0,
+            );
+            let entry = to_entry(&d).unwrap();
+            assert_eq!(entry.name, expected.name);
+            assert_eq!(entry.ext, expected.ext);
+            assert_eq!(entry.kind, expected.kind);
+            assert_eq!(entry.size, expected.size);
+            assert_eq!(entry.modified_ms, expected.modified_ms);
+            assert_eq!(entry.created_ms, expected.created_ms);
+            assert_eq!(entry.attrs, expected.attrs);
+            assert_eq!(entry.label, expected.label);
+            assert!(!entry.cloud && !entry.link);
+            d.dwFileAttributes = attrs::DIRECTORY | attrs::REPARSE_POINT;
+            d.dwReserved0 = 0xa000000c;
+            let entry = to_entry(&d).unwrap();
+            assert_eq!(entry.name, expected.name);
+            assert!(entry.is_dir() && entry.link && !entry.cloud);
+            assert!(entry.ext.is_empty());
+            assert_eq!(entry.size, 0);
+            assert_eq!(entry.attrs, d.dwFileAttributes);
+            d.dwReserved0 = 0x9000601a;
+            let entry = to_entry(&d).unwrap();
+            assert!(entry.is_dir() && !entry.link && entry.cloud);
+            assert_eq!(entry.attrs, attrs::DIRECTORY);
+        }
+        let mut broken = WIN32_FIND_DATAW::default();
+        broken.cFileName[..5].copy_from_slice(&[b'x' as u16, 0xd800, b'.' as u16, b't' as u16, b'x' as u16]);
+        assert_eq!(to_entry(&broken).unwrap().name.as_ref(), from_wide(&broken.cFileName));
+        let mut full = WIN32_FIND_DATAW::default();
+        full.cFileName.fill(b'a' as u16);
+        assert_eq!(to_entry(&full).unwrap().name.as_ref(), from_wide(&full.cFileName));
+        for name in [".", ".."] {
+            let mut d = WIN32_FIND_DATAW::default();
+            let units: Vec<_> = name.encode_utf16().collect();
+            d.cFileName[..units.len()].copy_from_slice(&units);
+            assert!(to_entry(&d).is_none());
+        }
+    }
 
     /// Issue 1834: a blank disc's root lists as empty, not as "List error (code 1)"; only a drive's root, since the same code
     /// elsewhere is a real error.

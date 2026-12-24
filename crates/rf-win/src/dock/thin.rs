@@ -149,6 +149,17 @@ pub fn thin_glass(full: Rect, unit: f32) -> Rect {
     Rect { top: full.bottom - px(THIN_HEIGHT, unit), ..full }
 }
 
+/// The middle glass a pop-up (a preview, an icon's menu) is placed from. A dock that stays low under the pointer is as low as it is
+/// drawn: measured from the full one's top, the pop-up stood the height difference too high above it. A dock that grows under the
+/// pointer is the full one, whatever it is at this moment: it stands there by the time the pop-up is open. `full` along the dock's
+/// axes (`layout::edge_axes`).
+pub fn popup_glass(full: Rect, stays_low: bool, sq: &Squeeze, unit: f32) -> Rect {
+    if !stays_low {
+        return full;
+    }
+    Rect { top: full.bottom - glass_height_px(sq, unit, full.height() as f32).round() as i32, ..full }
+}
+
 // ---------------------------------------------------------------- near
 
 /// Where the pointer counts as near the thin dock. Two areas, as the Mac's dock has them (issue 209: the dock grew while the pointer was
@@ -986,6 +997,19 @@ mod tests {
             // and the device height the view draws is the same number of pixels
             let sq = Squeeze::at(0.0);
             assert_eq!(glass_height_px(&sq, unit, i.middle.height() as f32), i.left.height() as f32);
+        }
+    }
+
+    #[test]
+    fn a_popup_stands_above_the_glass_that_is_drawn_when_the_dock_stays_low() {
+        for (area, unit) in [(Rect::new(0, 0, 1920, 1080), 1.0), (Rect::new(0, 0, 1920, 1080), 1.05), (Rect::new(0, 0, 2560, 1440), 1.25), (Rect::new(0, 0, 3840, 2160), 2.0)] {
+            let full = layout::islands(area, unit, W).middle;
+            let low = Squeeze::at(0.0);
+            assert_eq!(popup_glass(full, true, &low, unit), thin_glass(full, unit), "the low glass at unit {unit}");
+            // it grows under the pointer: the pop-up is placed from the dock it grows into
+            assert_eq!(popup_glass(full, false, &low, unit), full, "unit {unit}");
+            // no window on the band: the dock is full, whatever the setting says
+            assert_eq!(popup_glass(full, true, &Squeeze::FULL, unit), full, "unit {unit}");
         }
     }
 

@@ -106,6 +106,9 @@ pub enum SystemEvent {
     /// The shell window came, went or is another one (Explorer closed, restarted or replaced), and the mode is now this. Sent from the
     /// watch in [`crate::shellhost::watch`]; the receiver compares the mode with the one it knows to see whether the MODE changed.
     ShellChanged(ShellMode),
+    /// A display woke from power-off, the machine resumed from sleep, or the display topology changed: glass surfaces that fell back
+    /// while capture was unavailable should try again. Coalesced with [`SystemEvent::LayoutChanged`].
+    DisplayWake,
 }
 
 #[derive(Default)]
@@ -399,6 +402,10 @@ struct Ctx {
     others: Vec<OtherBar>,
     /// Whether `RegisterShellHookWindow` succeeded for this system window (deregistered on `WM_DESTROY`).
     shell_hooked: bool,
+    /// Whether `GUID_CONSOLE_DISPLAY_STATE` last reported the console display turned off (`0`).
+    display_off: bool,
+    /// A display wake, system resume, or display topology change arrived and will emit [`SystemEvent::DisplayWake`] once `TIMER_DEBOUNCE` fires.
+    wake_pending: bool,
 }
 
 impl Ctx {
@@ -443,6 +450,8 @@ impl DockSystem {
                 edge_seen: (false, None, None),
                 others: Vec::new(),
                 shell_hooked: false,
+                display_off: false,
+                wake_pending: false,
             });
             run(ctx, tx);
             let _ = end_tx.send(());
@@ -1181,13 +1190,40 @@ unsafe extern "system" fn on_fullscreen_event(
     request_fullscreen_check();
 }
 
+/// Console display power states carried by `GUID_CONSOLE_DISPLAY_STATE` (`WM_POWERBROADCAST` / `PBT_POWERSETTINGCHANGE`).
+const DISPLAY_POWER_OFF: u32 = 0;
+const DISPLAY_POWER_ON: u32 = 1;
+
+/// Reads the `u32` display power state from a `GUID_CONSOLE_DISPLAY_STATE` notification payload. Pure.
+fn display_power_state(data: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = data.get(..4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Updates `was_off` from a `GUID_CONSOLE_DISPLAY_STATE` payload and returns `true` only when the display transitioned from off to on.
+///
+/// Ignores the initial `On` notification Windows sends on registration and plain dim/undim transitions (`On -> Dimmed -> On`).
+fn display_power_woke(was_off: &mut bool, state: u32) -> bool {
+    match state {
+        DISPLAY_POWER_OFF => {
+            *was_off = true;
+            false
+        }
+        DISPLAY_POWER_ON => std::mem::replace(was_off, false),
+        _ => false,
+    }
+}
+
 fn run(ctx: Box<Ctx>, tx: std::sync::mpsc::Sender<Result<isize, String>>) {
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
+    use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-        EVENT_SYSTEM_MOVESIZEEND, GetMessageW, MSG, RegisterClassExW, RegisterShellHookWindow, SetTimer, TranslateMessage,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GetMessageW, MSG, RegisterClassExW, RegisterShellHookWindow, SetTimer,
+        TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::w;
     let _ = shellhook_msg();
@@ -1216,6 +1252,7 @@ fn run(ctx: Box<Ctx>, tx: std::sync::mpsc::Sender<Result<isize, String>>) {
         if RegisterShellHookWindow(hwnd).as_bool() {
             (&mut *raw).shell_hooked = true;
         }
+        let display_power = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
         SetTimer(Some(hwnd), TIMER_POLL, POLL_MS, None);
         SYSTEM_WINDOW.store(hwnd.0 as isize, Ordering::SeqCst);
         // Event-driven full-screen detection on this existing message loop (zero new threads, no `EVENT_OBJECT_LOCATIONCHANGE`
@@ -1241,14 +1278,20 @@ fn run(ctx: Box<Ctx>, tx: std::sync::mpsc::Sender<Result<isize, String>>) {
                 let _ = UnhookWinEvent(h);
             }
         }
+        if let Ok(p) = display_power {
+            let _ = UnregisterPowerSettingNotification(p);
+        }
     }
 }
 
 unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+    use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CREATESTRUCTW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, KillTimer, PostQuitMessage, SetTimer, SetWindowLongPtrW, WM_CLOSE, WM_DESTROY,
-        WM_DISPLAYCHANGE, WM_ENDSESSION, WM_NCCREATE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMECHANGE, WM_TIMER,
+        CREATESTRUCTW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, KillTimer,
+        PBT_POWERSETTINGCHANGE, PostQuitMessage, SetTimer, SetWindowLongPtrW, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+        WM_NCCREATE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMECHANGE, WM_TIMER,
     };
     // WM_DWMCOLORIZATIONCOLORCHANGED
     const WM_DWM_COLOR: u32 = 0x0320;
@@ -1368,6 +1411,7 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
+                ctx.wake_pending = true;
                 schedule_layout(ctx);
                 LRESULT(0)
             }
@@ -1395,8 +1439,18 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
             }
             WM_POWERBROADCAST => {
                 if wp.0 == PBT_RESUME {
+                    ctx.wake_pending = true;
                     ctx.emit(SystemEvent::TimeChanged);
                     schedule_layout(ctx);
+                } else if wp.0 as u32 == PBT_POWERSETTINGCHANGE && lp.0 != 0 {
+                    let s = &*(lp.0 as *const POWERBROADCAST_SETTING);
+                    if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+                        let data = std::slice::from_raw_parts(s.Data.as_ptr(), s.DataLength as usize);
+                        if display_power_state(data).is_some_and(|st| display_power_woke(&mut ctx.display_off, st)) {
+                            ctx.wake_pending = true;
+                            schedule_layout(ctx);
+                        }
+                    }
                 }
                 LRESULT(1) // TRUE: the request is granted
             }
@@ -1405,10 +1459,14 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                     TIMER_DEBOUNCE => {
                         let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE);
                         ctx.layout_pending = false;
+                        let woke = std::mem::take(&mut ctx.wake_pending);
                         // the band depends on the monitor (its size, the taskbar's place): ask again, then tell the app
                         apply_reservation(hwnd, ctx);
                         ctx.last_monitor = primary_monitor();
                         ctx.emit(SystemEvent::LayoutChanged);
+                        if woke {
+                            ctx.emit(SystemEvent::DisplayWake);
+                        }
                     }
                     TIMER_RETRY => {
                         let _ = KillTimer(Some(hwnd), TIMER_RETRY);
@@ -1612,7 +1670,31 @@ mod tests {
         assert_eq!(SystemEvent::Fullscreen(true), SystemEvent::Fullscreen(true));
         assert_ne!(SystemEvent::Fullscreen(true), SystemEvent::Fullscreen(false));
         assert_eq!(SystemEvent::FullscreenHint, SystemEvent::FullscreenHint);
+        assert_eq!(SystemEvent::DisplayWake, SystemEvent::DisplayWake);
         assert!(size_of::<SystemEvent>() <= 2);
+    }
+
+    #[test]
+    fn display_power_wake_fires_only_after_the_display_was_off() {
+        assert_eq!(display_power_state(&[]), None);
+        assert_eq!(display_power_state(&[1, 0, 0]), None);
+        assert_eq!(display_power_state(&0u32.to_le_bytes()), Some(DISPLAY_POWER_OFF));
+        assert_eq!(display_power_state(&1u32.to_le_bytes()), Some(DISPLAY_POWER_ON));
+        assert_eq!(display_power_state(&2u32.to_le_bytes()), Some(2));
+
+        let mut was_off = false;
+        // Initial registration notification (`On`) and dim/undim cycles do not count as a wake from power-off.
+        assert!(!display_power_woke(&mut was_off, DISPLAY_POWER_ON));
+        assert!(!display_power_woke(&mut was_off, 2));
+        assert!(!display_power_woke(&mut was_off, DISPLAY_POWER_ON));
+        // Off -> On fires once; repeated On does not fire again.
+        assert!(!display_power_woke(&mut was_off, DISPLAY_POWER_OFF));
+        assert!(display_power_woke(&mut was_off, DISPLAY_POWER_ON));
+        assert!(!display_power_woke(&mut was_off, DISPLAY_POWER_ON));
+        // Off -> Dimmed -> On still counts as waking from off.
+        assert!(!display_power_woke(&mut was_off, DISPLAY_POWER_OFF));
+        assert!(!display_power_woke(&mut was_off, 2));
+        assert!(display_power_woke(&mut was_off, DISPLAY_POWER_ON));
     }
 
     #[test]

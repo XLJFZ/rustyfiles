@@ -507,10 +507,75 @@ fn pinned_from_link(path: &Path, name: &str, f: &LinkFacts, fate: &Fate) -> Pinn
     PinnedApp { name: name.to_string(), aumid, exe, launch, icon }
 }
 
-/// What the dock makes of a shortcut of the Start menu that an app is dragged onto the dock with (`startdrag::dock_pin_of`): the same
-/// reading a taskbar pin gets, without the fate rules (the app was listed a moment ago, so its program is there). `None` when the
-/// shortcut cannot be read or names neither a program nor a package. Blocks (COM): the shell thread.
+/// Parses the `[InternetShortcut]` section of a `.url` file. Returns `(url, LinkFacts)` when a non-empty `URL` is present.
+fn parse_url_shortcut(text: &str) -> Option<(String, LinkFacts)> {
+    let mut in_section = false;
+    let mut url: Option<String> = None;
+    let mut icon_file = String::new();
+    let mut icon_index = 0i32;
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line[1..line.len() - 1].trim().eq_ignore_ascii_case("InternetShortcut");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("URL") {
+            if !val.is_empty() {
+                url = Some(val.to_string());
+            }
+        } else if key.eq_ignore_ascii_case("IconFile") {
+            icon_file = expand_vars(val, |n| std::env::var(n).ok());
+        } else if key.eq_ignore_ascii_case("IconIndex")
+            && let Ok(idx) = val.parse::<i32>()
+        {
+            icon_index = idx;
+        }
+    }
+    let url = url?;
+    let facts = LinkFacts {
+        target: PathBuf::new(),
+        aumid: Some(format!("rustyfiles:url:{}", url.to_lowercase())),
+        args: String::new(),
+        icon_file,
+        icon_index,
+    };
+    Some((url, facts))
+}
+
+fn decode_ini_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let words: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&words)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let words: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&words)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+pub(crate) fn read_url_shortcut(path: &Path) -> Option<(String, LinkFacts)> {
+    let bytes = std::fs::read(path).ok()?;
+    parse_url_shortcut(&decode_ini_bytes(&bytes))
+}
+
+/// What the dock makes of a shortcut (`.lnk` or `.url`) that an app is dragged or pinned onto the dock with (`startdrag::dock_pin_of` or
+/// desktop pinning): the same reading a taskbar pin gets, without the fate rules (the app was listed a moment ago, so its program is
+/// there). `None` when the shortcut cannot be read or names neither a program, package, nor URL. Blocks (COM for `.lnk`): the shell thread.
 pub fn pinned_from_shortcut(path: &Path, name: &str) -> Option<PinnedApp> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("url")) {
+        let (_, facts) = read_url_shortcut(path)?;
+        return Some(pinned_from_link(path, name, &facts, &Fate::Alive));
+    }
     let facts = read_link(path)?;
     if facts.target.as_os_str().is_empty() && facts.aumid.is_none() {
         return None;
@@ -851,6 +916,18 @@ mod tests {
         let f = LinkFacts { target: PathBuf::from(PS27), ..Default::default() };
         let p = pinned_from_link(Path::new(r"C:\pins\p.lnk"), "P", &f, &Fate::Alive);
         assert_eq!(p.launch, Launch::Link(PathBuf::from(r"C:\pins\p.lnk")));
+    }
+
+    #[test]
+    fn url_shortcut_is_parsed_with_identity_and_icon() {
+        let raw = "\u{feff}[Other]\r\nURL=https://ignored.example\r\n[InternetShortcut]\r\nURL=steam://rungameid/2694490\r\nIconFile=C:\\Steam\\poe2.ico\r\nIconIndex=2\r\n";
+        let (url, facts) = parse_url_shortcut(raw).unwrap();
+        assert_eq!(url, "steam://rungameid/2694490");
+        assert_eq!(facts.aumid.as_deref(), Some("rustyfiles:url:steam://rungameid/2694490"));
+        assert_eq!(facts.icon_file, r"C:\Steam\poe2.ico");
+        assert_eq!(facts.icon_index, 2);
+        assert!(parse_url_shortcut("[InternetShortcut]\r\nIconIndex=0\r\n").is_none());
+        assert!(parse_url_shortcut("[Other]\r\nURL=steam://rungameid/1\r\n").is_none());
     }
 
     #[test]

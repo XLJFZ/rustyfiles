@@ -6,7 +6,8 @@
 //! takes), so the banner floated 71 px over the dock. Windows has no setting for it.
 //!
 //! WHAT IS DONE. While the dock runs, a WinEvent hook hears a window of that class being shown or moved. A banner (no wider than
-//! `MAX_W`, no taller than `MAX_H`: the notification centre and the calendar are bigger) whose bottom edge is a little above the
+//! `MAX_W`, no taller than `MAX_H`, and not reaching the screen's top edge: the notification centre is as high as the screen, which
+//! on a low screen is less than `MAX_H`) whose bottom edge is a little above the
 //! work area's bottom (between 1 and `MAX_LIFT` px) is moved down to it with `SetWindowPos`, without size, order or activation
 //! changes. Its window carries a transparent shadow margin, so the banner then stands about 15 px above the dock, as on Windows' own
 //! taskbar. Tried by hand with a test banner: moved by 56 px, it stood just above the dock. Nothing is done while
@@ -25,10 +26,11 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, M
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetMessageW, GetWindowLongW, GetWindowRect, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WS_CHILD, WS_EX_TOPMOST,
 };
 
-/// A banner is narrower and lower than this (physical px); the notification centre is not.
+/// A banner is narrower and lower than this (physical px). The notification centre is higher on a high screen only: see
+/// `reaches_the_top`.
 const MAX_W: i32 = 700;
 const MAX_H: i32 = 900;
 /// How far above the work area's bottom a banner may stand and still be moved (Windows' own margin was 56 px at 100 %).
@@ -46,6 +48,14 @@ pub fn lift_for(win: RECT, work_bottom: i32, screen_bottom: i32) -> i32 {
     }
     let gap = work_bottom - win.bottom;
     if (1..=MAX_LIFT).contains(&gap) || (gap < 0 && win.top < work_bottom) { gap } else { 0 }
+}
+
+/// Whether a window at `win` reaches the top edge of a screen that starts at `screen_top`. The notification centre does: its
+/// window has the banner's own styles and is as high as the screen (measured on Windows 11: 2110,0 - 2560,1440 on a 1440 screen),
+/// so on a screen no higher than `MAX_H` only this tells it from a banner, which opens at the screen's bottom. Moved up like a
+/// banner, its top would leave the screen.
+pub fn reaches_the_top(win: RECT, screen_top: i32) -> bool {
+    win.top <= screen_top
 }
 
 fn is_core_window(hwnd: HWND) -> bool {
@@ -72,12 +82,14 @@ fn is_shell_experience(hwnd: HWND) -> bool {
 /// Whether a `ShellExperienceHost` `CoreWindow` has the window styles of a floating toast notification banner rather than an
 /// interactive dialog such as Bluetooth / Add a device (`DevicesFlowUI`, issue 1911).
 ///
-/// Toast banners are top-level (`!WS_CHILD`) non-activating topmost overlays (`WS_EX_NOACTIVATE | WS_EX_TOPMOST`), independent of
-/// Windows display language. Interactive modals like `DevicesFlowUI` (initially `WS_POPUP` with `WS_EX_NOREDIRECTIONBITMAP` only,
-/// then `WS_CHILD` inside `ApplicationFrameWindow`) lack those flags and must not be repositioned away from their modal frame.
+/// Toast banners are top-level (`!WS_CHILD`) topmost overlays (`WS_EX_TOPMOST`), independent of Windows display language.
+/// Interactive modals like `DevicesFlowUI` (initially `WS_POPUP` with `WS_EX_NOREDIRECTIONBITMAP` only, then `WS_CHILD` inside
+/// `ApplicationFrameWindow`) lack that flag and must not be repositioned away from their modal frame.
+///
+/// `WS_EX_NOACTIVATE` is not asked for (issue 4468): a banner measured on Windows 11 (build 26300) has `WS_EX_TOPMOST` and
+/// `WS_EX_NOREDIRECTIONBITMAP` only, was passed over, and stayed on the screen's bottom edge, over the dock.
 pub fn is_toast_styles(style: u32, ex_style: u32) -> bool {
-    let required_ex = WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0;
-    (style & WS_CHILD.0) == 0 && (ex_style & required_ex) == required_ex
+    (style & WS_CHILD.0) == 0 && (ex_style & WS_EX_TOPMOST.0) != 0
 }
 
 fn place(hwnd: HWND) {
@@ -96,6 +108,9 @@ fn place(hwnd: HWND) {
     let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     if !unsafe { GetMonitorInfoW(mon, &mut info) }.as_bool() {
+        return;
+    }
+    if reaches_the_top(win, info.rcMonitor.top) {
         return;
     }
     let dy = lift_for(win, info.rcWork.bottom, info.rcMonitor.bottom);
@@ -168,15 +183,45 @@ mod tests {
         assert_eq!(lift_for(r(2164, 1383, 2560, 1633), 1440, 1440), 0, "no reserved band: left alone, as before");
     }
 
+    /// A banner on Windows 11 (build 26300) with no taskbar of Windows' own: it opens upward from the screen's bottom edge, over
+    /// the dock (issue 4468).
     #[test]
-    fn only_non_activating_topmost_top_level_core_windows_are_treated_as_toasts() {
+    fn a_banner_on_the_screens_bottom_edge_comes_up_above_the_dock() {
+        // measured on a real PC: the work area ending at 1356 on a 1440 screen, the banner's window 495 px wide
+        assert_eq!(lift_for(r(2065, 1440, 2560, 1440), 1356, 1440), 0, "no banner showing: the window waits with no height");
+        assert_eq!(lift_for(r(2065, 1387, 2560, 1440), 1356, 1440), 0, "still opening, and wholly in the dock's band");
+        assert_eq!(lift_for(r(2065, 1227, 2560, 1440), 1356, 1440), -84, "open: up by the band's height");
+        assert_eq!(lift_for(r(2065, 1143, 2560, 1356), 1356, 1440), 0, "and then it is in place");
+    }
+
+    /// The notification centre has the banner's styles and is as high as its screen: on a low screen its size is a banner's.
+    #[test]
+    fn a_window_that_reaches_the_screens_top_is_the_notification_centre_and_no_banner() {
+        // measured on Windows 11, a 1440 screen: the centre, and the banner open on the screen's bottom edge
+        assert!(reaches_the_top(r(2110, 0, 2560, 1440), 0));
+        assert!(!reaches_the_top(r(2065, 1227, 2560, 1440), 0));
+        // 1366x768 with a 48 px band: the centre's size alone would have it moved up, its top off the screen
+        assert_eq!(lift_for(r(916, 0, 1366, 768), 720, 768), -48, "by its size it is a banner");
+        assert!(reaches_the_top(r(916, 0, 1366, 768), 0), "its top edge is what tells it apart");
+        // and a banner on that screen still moves
+        assert!(!reaches_the_top(r(970, 616, 1366, 768), 0));
+        assert_eq!(lift_for(r(970, 616, 1366, 768), 720, 768), -48);
+        // a screen above the primary one starts above 0
+        assert!(reaches_the_top(r(916, -768, 1366, 0), -768));
+        assert!(!reaches_the_top(r(970, -152, 1366, 0), -768));
+    }
+
+    #[test]
+    fn only_topmost_top_level_core_windows_are_treated_as_toasts() {
         // Measured live on Windows 10 for ShellExperienceHost's DevicesFlowUI ("Add Bluetooth or other device", issue 1911):
         // initially WS_POPUP with WS_EX_NOREDIRECTIONBITMAP only, then WS_CHILD inside ApplicationFrameWindow.
         assert!(!is_toast_styles(0x9400_0000, 0x0020_0000), "unparented DevicesFlowUI modal must be ignored");
         assert!(!is_toast_styles(0x5400_0000, 0x0028_0000), "parented DevicesFlowUI child CoreWindow must be ignored");
-        assert!(!is_toast_styles(0x9400_0000, WS_EX_TOPMOST.0), "activating topmost flyouts must be ignored");
-        assert!(!is_toast_styles(0x9400_0000 | WS_CHILD.0, WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0), "child windows must be ignored");
+        assert!(!is_toast_styles(0x9400_0000 | WS_CHILD.0, 0x0820_0088), "child windows must be ignored");
         // Floating Windows toast banner: top-level WS_POPUP + WS_EX_NOACTIVATE | WS_EX_TOPMOST (plus WS_EX_TOOLWINDOW / NOREDIRECTIONBITMAP).
         assert!(is_toast_styles(0x9400_0000, 0x0820_0088));
+        // The same banner measured live on Windows 11 (build 26300, issue 4468): WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, without
+        // WS_EX_NOACTIVATE.
+        assert!(is_toast_styles(0x9400_0000, 0x0020_0008));
     }
 }

@@ -41,14 +41,14 @@ fn render(path: &Path, size: u32, require_edits: bool) -> Option<Bgra> {
             if xml.len() as u64 != meta.len() || (require_edits && !revision.1) {
                 return None;
             }
-            (meta.last_write_time(), Some(revision))
+            (meta.last_write_time().max(meta.creation_time()), Some(revision))
         }
         Err(e) if !require_edits && e.kind() == std::io::ErrorKind::NotFound => (0, None),
         _ => return None,
     };
     // A companion ACR can change independently of both the RAW and the XMP.
     let acr_stamp = match path.with_extension("acr").symlink_metadata() {
-        Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 => m.last_write_time(),
+        Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 => m.last_write_time().max(m.creation_time()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         _ => return None,
     };
@@ -58,7 +58,8 @@ fn render(path: &Path, size: u32, require_edits: bool) -> Option<Bgra> {
     file.push(".jpg");
     let jpg = dir.join(file);
     let meta = jpg.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > 16 << 20 || meta.last_write_time() < stamp.max(acr_stamp).max(src.last_write_time()) {
+    let source_stamp = src.last_write_time().max(src.creation_time());
+    if !meta.is_file() || meta.len() > 16 << 20 || !fresh(meta.last_write_time(), source_stamp, stamp, acr_stamp) {
         return None;
     }
     // Bridge's high quality previews are already oriented. Read the JPEG as its own document.
@@ -70,6 +71,12 @@ fn render(path: &Path, size: u32, require_edits: bool) -> Option<Bgra> {
     // again loses fine detail before the pane gets to filter it.
     let full = crate::pane_picture::decode(&jpg, w.max(h)).ok()?;
     fit_render(full, size.max(1))
+}
+
+// A replacement may preserve the original modification time (#4192). A render
+// made before the replacement was created cannot verify the current edit.
+fn fresh(render: u64, source: u64, xmp: u64, acr: u64) -> bool {
+    render >= source.max(xmp).max(acr)
 }
 
 fn fit_render(full: Bgra, size: u32) -> Option<Bgra> {
@@ -246,6 +253,15 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_render_must_cover_every_input() {
+        assert!(fresh(10, 10, 0, 0));
+        assert!(fresh(10, 10, 10, 10));
+        assert!(!fresh(10, 11, 0, 0));
+        assert!(!fresh(10, 9, 11, 0));
+        assert!(!fresh(10, 9, 8, 11));
+    }
 
     #[test]
     fn fitting_a_cached_jpeg_keeps_bgra_and_never_enlarges() {
