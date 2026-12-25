@@ -354,6 +354,7 @@ pub mod default_fm {
     }
     pub fn heal(_exe: &str, _classes: &str) -> bool { false }
     pub fn add_archives(_exe: &str, _classes: &str) -> bool { false }
+    pub fn set_app_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
     pub fn forwarded_recently(_arg: &str) -> bool { false }
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }

@@ -256,12 +256,14 @@ impl PropCell {
 pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> Vec<u32> {
     let empty = PropValue::Empty;
     let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
+    // (a property is never the name: see `set_folders_first_by_name_only`)
+    let mixed = crate::sort::folders_first_by_name_only();
     idx.sort_unstable_by(|&x, &y| {
         let (a, b) = (&entries[x as usize], &entries[y as usize]);
-        if spec.dirs_first && a.is_dir() != b.is_dir() {
+        if spec.dirs_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Less } else { Ordering::Greater };
         }
-        if spec.files_first && a.is_dir() != b.is_dir() {
+        if spec.files_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Greater } else { Ordering::Less };
         }
         let (va, vb) = (values.get(x as usize).unwrap_or(&empty), values.get(y as usize).unwrap_or(&empty));

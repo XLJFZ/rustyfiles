@@ -81,6 +81,14 @@ impl SortSpec {
 
     /// Folders before files (or the reverse), when the spec asks; `None` = decided by the key.
     fn folder_order(&self, a: &Entry, b: &Entry) -> Option<Ordering> {
+        self.folder_order_when(folders_first_by_name_only(), a, b)
+    }
+
+    /// `by_name_only`: [`set_folders_first_by_name_only`].
+    fn folder_order_when(&self, by_name_only: bool, a: &Entry, b: &Entry) -> Option<Ordering> {
+        if by_name_only && !matches!(self.key, SortKey::Name | SortKey::Path) {
+            return None;
+        }
         if self.dirs_first && a.is_dir() != b.is_dir() {
             return Some(if a.is_dir() { Ordering::Less } else { Ordering::Greater });
         }
@@ -658,6 +666,19 @@ fn natural_ascii(a: &[u8], b: &[u8]) -> Ordering {
         }
     }
     (a.len() - i).cmp(&(b.len() - j))
+}
+
+static FOLDERS_FIRST_BY_NAME_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Folders stand apart from the files only in a list sorted by name (or by folder): sorted by a date, the size, the type or another
+/// column they are mixed, so that the newest file is at the top (Settings, issue 5641). For the whole process, not a part of
+/// [`SortSpec`]: a folder's remembered order stays as it is and counts again as soon as the list is sorted by name.
+pub fn set_folders_first_by_name_only(on: bool) {
+    FOLDERS_FIRST_BY_NAME_ONLY.store(on, AtomicOrdering::Relaxed);
+}
+
+pub(crate) fn folders_first_by_name_only() -> bool {
+    FOLDERS_FIRST_BY_NAME_ONLY.load(AtomicOrdering::Relaxed)
 }
 
 static TURKISH: AtomicBool = AtomicBool::new(false);
@@ -1423,6 +1444,18 @@ mod tests {
         assert_eq!(t.to_list(), vec![(SortKey::Size, SortDir::Desc), (SortKey::Type, SortDir::Asc), (SortKey::Modified, SortDir::Asc)]);
         // an old file has no chain: it reads as none
         assert!(SortThen::default().is_empty());
+    }
+
+    /// Issue 5641. (The switch itself is process-wide and other tests sort in this process: it is handed in here.)
+    #[test]
+    fn folders_can_be_first_in_a_sort_by_name_only() {
+        let (dir, file) = (Entry::new("d", EntryKind::Dir, 0, 1, 1, 0), Entry::new("f", EntryKind::File, 5, 2, 2, 0));
+        for key in [SortKey::Name, SortKey::Path, SortKey::Modified, SortKey::Created, SortKey::Size, SortKey::Type, SortKey::Tag, SortKey::Sync] {
+            let spec = SortSpec { key, ..SortSpec::default() };
+            assert_eq!(spec.folder_order_when(false, &dir, &file), Some(Ordering::Less), "{key:?}: off, as before");
+            let apart = matches!(key, SortKey::Name | SortKey::Path);
+            assert_eq!(spec.folder_order_when(true, &dir, &file), apart.then_some(Ordering::Less), "{key:?}: on");
+        }
     }
 
     #[test]

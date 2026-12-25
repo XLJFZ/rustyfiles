@@ -341,6 +341,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("sidebar_width", Some(AppearanceSidebar), State),
     p("explorer_sidebar_width", Some(AppearanceSidebar), State),
     p("pinned", Some(AppearanceSidebar), State),
+    p("pinned_names", Some(AppearanceSidebar), State),
     p("recycle_pin_position", Some(AppearanceSidebar), State),
     p("sidebar_folded", Some(AppearanceSidebar), State),
     // 1.2 appearance/home
@@ -453,6 +454,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_hide_downloads", Some(DockApps), Top),
     p("dock_hide_places", Some(DockApps), State),
     p("dock_show_task_manager", Some(DockApps), Top),
+    p("dock_task_manager_program", Some(DockApps), Top),
     p("dock_ignored_apps", Some(DockApps), Top),
     // 1.3 dock/tray
     p("shell_tray_host", Some(DockTray), Top),
@@ -538,6 +540,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("default_sort", Some(FilesLayout), Top),
     p("default_sort_desc", Some(FilesLayout), Top),
     p("folders_first", Some(FilesLayout), Top),
+    p("folders_first_by_name_only", Some(FilesLayout), Top),
     p("default_group", Some(FilesLayout), Top),
     p("files_first", Some(FilesLayout), State),
     p("default_sort_then", Some(FilesLayout), State),
@@ -1302,6 +1305,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("default_sort_desc", "Azalan sırada", Shown::Switch),
     ("default_view", "Yeni klasörlerin düzeni", Shown::Name),
     ("folders_first", "Önce klasörler", Shown::Switch),
+    ("folders_first_by_name_only", "Önce klasörler yalnızca ada göre sıralamada", Shown::Switch),
     ("sync_layout", "Her klasörde aynı düzen ve sıralama", Shown::Switch),
     ("address_commands", "Adres çubuğundan komut çalıştır", Shown::Switch),
     ("address_real_names", "Adres çubuğunda klasörlerin gerçek adları", Shown::Switch),

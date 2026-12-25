@@ -1403,6 +1403,10 @@ pub struct Settings {
     pub saved_sessions: Vec<NamedSession>,
     /// User pins. `None` = the default known folders.
     pub pinned: Option<Vec<PathBuf>>,
+    /// The names the user gave to pinned folders (issue 3382): shown instead of the folder's own, which stays as it is on the disk. A
+    /// pin that is not here shows its folder's name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pinned_names: Vec<(PathBuf, String)>,
     /// Folder aliases: `@name` in the address box (Files' folder aliases).
     pub folder_aliases: std::collections::BTreeMap<String, PathBuf>,
     /// The drives that are not listed (the sidebar, the Home page, the address bar's list of drives), as letters ("V"). A drive
@@ -1813,6 +1817,9 @@ pub struct Settings {
     /// too (issue 3909). Off: Back and Up fold them again within a tab, any other visit opens every group.
     pub remember_folded_groups: bool,
     pub folders_first: bool,
+    /// Folders first (or files first) only in a list sorted by name: by date, size, type or another column the two are mixed. Off
+    /// by default (issue 5641).
+    pub folders_first_by_name_only: bool,
     /// Files before folders (ignored while `folders_first` is on).
     pub files_first: bool,
     /// A list in descending order has its folders at the end, one in ascending order at the top, as in File Explorer (issue
@@ -2341,6 +2348,9 @@ pub struct Settings {
     /// Task Manager from the Dock (the menu of a right click on an island's empty glass, Start) is the HyperTask add-on when it is
     /// installed, not Windows' own (off; issue 1096).
     pub dock_hypertask: bool,
+    /// The program that opens as Task Manager from the Dock and Start: a full path. Empty: Windows' own, or HyperTask with
+    /// [`Settings::dock_hypertask`] (issue 4043).
+    pub dock_task_manager_program: String,
     /// Ctrl+Shift+Esc opens the HyperTask add-on instead of Windows' Task Manager, caught by the keyboard layer, so that no
     /// administrator right or registry change is needed (off). Only while the add-on is installed; Windows' Task Manager is the way
     /// out when it fails to start.
@@ -2814,6 +2824,7 @@ impl Default for Settings {
             session_active: 0,
             saved_sessions: Vec::new(),
             pinned: None,
+            pinned_names: Vec::new(),
             folder_aliases: Default::default(),
             hidden_drives: Vec::new(),
             hidden_places: Vec::new(),
@@ -2981,6 +2992,7 @@ impl Default for Settings {
             default_group: "none".into(),
             remember_folded_groups: false,
             folders_first: true,
+            folders_first_by_name_only: false,
             files_first: false,
             folders_follow_sort: false,
             columns: ColumnPrefs::default(),
@@ -3190,6 +3202,7 @@ impl Default for Settings {
             dock_performance: false,
             dock_show_desktop: false,
             dock_hypertask: false,
+            dock_task_manager_program: String::new(),
             hypertask_key: false,
             hypersnip_snip: true,
             dock_clock_seconds: false,
@@ -3367,6 +3380,21 @@ pub static DOCK_HYPERTASK: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 pub fn dock_hypertask() -> bool {
     DOCK_HYPERTASK.load(Ordering::Relaxed)
+}
+
+/// [`Settings::dock_task_manager_program`], read by the Dock's actions (where there is no `App`).
+pub static TASK_MANAGER_PROGRAM: parking_lot::RwLock<String> = parking_lot::RwLock::new(String::new());
+
+/// The program the user chose as Task Manager, when there is one.
+pub fn task_manager_program() -> Option<std::path::PathBuf> {
+    let path = TASK_MANAGER_PROGRAM.read();
+    let path = path.trim();
+    (!path.is_empty()).then(|| path.into())
+}
+
+/// Whether the Dock's Task Manager is another than Windows' own: one that has to be brought forward by us.
+pub fn other_task_manager() -> bool {
+    dock_hypertask() || task_manager_program().is_some()
 }
 
 /// [`Settings::scrollbar_always`], for the scrollbars' mode (`folder_view::scrollbar_mode`).
