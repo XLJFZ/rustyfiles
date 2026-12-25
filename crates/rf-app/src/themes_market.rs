@@ -157,8 +157,9 @@ mod tests {
         assert_eq!(list.themes[1].colors.len(), 2);
     }
 
-    /// Every theme the list names is in the repository, and the SHA-256 in the list is that file's. The hashes must be written
-    /// again whenever a theme file changes (`Get-FileHash -Algorithm SHA256 themes\<id>\theme.toml`).
+    /// Every theme the list names is in the repository, and the SHA-256 in the list is that file's. A bundle is a `.zip`
+    /// in the theme's folder; it must install and carry both palettes. The hashes must be written again whenever a theme
+    /// file changes (`Get-FileHash -Algorithm SHA256 themes\<id>\theme.toml` or the bundle's `.zip`).
     #[test]
     fn every_listed_theme_is_in_the_repository_with_its_sha256() {
         let bytes = std::fs::read(repo_root().join("themes.json")).unwrap();
@@ -169,11 +170,27 @@ mod tests {
             assert!(valid_id(&t.id), "{}", t.id);
             // (ours sit in themes\<id>, the community's converted ones in themes\zed\<id>)
             let rel = if t.maker() == Maker::Community { format!("zed/{}", t.id) } else { t.id.clone() };
-            assert_eq!(t.file.url, format!("https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/{rel}/theme.toml"));
+            let base = format!("https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/{rel}");
             assert!(t.appearance.as_deref().is_none_or(|a| a == "dark" || a == "light"), "{}: appearance", t.id);
-            let bytes = std::fs::read(repo_root().join("themes").join(&rel).join("theme.toml")).unwrap_or_else(|e| panic!("{}: {e}", t.id));
-            assert_eq!(sha_of(&bytes), t.file.sha256, "{}: the list's SHA-256 is not the file's", t.id);
-            let theme = crate::themes::parse(&crate::themes::toml_text(&bytes).unwrap()).unwrap();
+            let theme = if t.file.url.ends_with(".zip") {
+                let prefix = format!("{base}/");
+                let name = t.file.url.strip_prefix(prefix.as_str()).unwrap_or_else(|| panic!("{}: bundle outside its theme folder", t.id));
+                assert!(!name.contains('/') && name.ends_with(".zip") && name.len() > 4, "{}: bundle name", t.id);
+                let file = repo_root().join("themes").join(&rel).join(name);
+                let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", t.id));
+                assert_eq!(sha_of(&bytes), t.file.sha256, "{}: the list's SHA-256 is not the file's", t.id);
+                let root = scratch(&format!("listed-{}", t.id));
+                let folder = crate::theme_bundle::install(&file, &root, &t.id, &|| false).unwrap_or_else(|e| panic!("{}: the bundle does not install: {e}", t.id));
+                let text = crate::themes::toml_text(&std::fs::read(folder.join("theme.toml")).unwrap()).unwrap();
+                let theme = crate::themes::parse(&text).unwrap();
+                let _ = std::fs::remove_dir_all(&root);
+                theme
+            } else {
+                assert_eq!(t.file.url, format!("{base}/theme.toml"));
+                let bytes = std::fs::read(repo_root().join("themes").join(&rel).join("theme.toml")).unwrap_or_else(|e| panic!("{}: {e}", t.id));
+                assert_eq!(sha_of(&bytes), t.file.sha256, "{}: the list's SHA-256 is not the file's", t.id);
+                crate::themes::parse(&crate::themes::toml_text(&bytes).unwrap()).unwrap()
+            };
             assert!(theme.has_both_palettes(), "{}: both tables", t.id);
             assert!((2..=3).contains(&t.colors.len()), "{}: the preview strip", t.id);
             assert!(t.colors.iter().all(|c| crate::themes::parse_hex(c).is_some()), "{}", t.id);

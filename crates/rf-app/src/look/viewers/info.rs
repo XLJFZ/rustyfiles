@@ -96,7 +96,7 @@ fn has_ext(p: &Path, list: &[&str]) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| list.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
-fn is_pe_ext(p: &Path) -> bool {
+pub(crate) fn is_pe_ext(p: &Path) -> bool {
     const EXT: &[&str] = &["exe", "dll", "sys", "ocx", "cpl", "scr", "drv", "efi", "mui", "ax"];
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| EXT.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }

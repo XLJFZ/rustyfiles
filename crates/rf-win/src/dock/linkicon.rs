@@ -26,11 +26,25 @@ pub struct StartMenuShortcut {
     pub has_arguments: bool,
 }
 
+/// Override for rustyfiles' own app icon from `Settings::app_icon`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum OwnAppIcon {
+    /// No explicit override synced yet (fall through to the Start Menu shortcut index).
+    #[default]
+    Unset,
+    /// `Settings::app_icon` was cleared back to Default: return `None` for `rustyfiles.exe`
+    /// immediately rather than reading a stale `rustyfiles.lnk` while it is being rewritten.
+    Default,
+    /// `Settings::app_icon` names a custom icon file (`.ico` / `.exe` / `.dll`).
+    Custom(LinkIcon),
+}
+
 #[derive(Default)]
 struct Index {
     shortcuts: Vec<StartMenuShortcut>,
     built_at: Option<Instant>,
     building: bool,
+    own_app_icon: OwnAppIcon,
 }
 
 fn index() -> &'static Mutex<Index> {
@@ -59,12 +73,68 @@ pub fn icon_source(icon: &LinkIcon) -> IconSource {
     if is_ico { IconSource::File(icon.file.clone()) } else { IconSource::Resource { file: icon.file.clone(), index: icon.index } }
 }
 
+/// Whether `program` names rustyfiles' own executable.
+pub fn is_own_program(program: &Path) -> bool {
+    program.file_name().is_some_and(|n| n.eq_ignore_ascii_case("rustyfiles.exe"))
+}
+
+fn own_app_icon_of(wanted: Option<&str>, force_default: bool, exists: impl Fn(&Path) -> bool) -> OwnAppIcon {
+    match wanted.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(w) => {
+            let file = PathBuf::from(w);
+            if exists(&file) {
+                OwnAppIcon::Custom(LinkIcon { file, index: 0 })
+            } else if force_default {
+                OwnAppIcon::Default
+            } else {
+                OwnAppIcon::Unset
+            }
+        }
+        None if force_default => OwnAppIcon::Default,
+        None => OwnAppIcon::Unset,
+    }
+}
+
+/// Syncs rustyfiles' own `Settings::app_icon` choice into the Dock/switcher icon resolver so icon changes take effect
+/// immediately without waiting for `rustyfiles.lnk` to be rewritten or for the 20 s Start menu cache to expire (issue #4891).
+/// Pass `force_default = false` on startup (leaving a manually edited shortcut intact when `wanted` is `None`) and
+/// `force_default = true` when `Settings::app_icon` changes at runtime. Calls `Path::is_file()`, so call off the UI thread.
+pub fn set_own_app_icon(wanted: Option<&str>, force_default: bool) {
+    let next = own_app_icon_of(wanted, force_default, |p| !crate::folder_custom::icon_on_another_computer(p, None) && p.is_file());
+    if let Ok(mut ix) = index().lock() {
+        ix.own_app_icon = next;
+    }
+}
+
+/// Current override for rustyfiles' own executable: `None` when unset (fall back to Start menu), `Some(None)` when
+/// explicitly reset to default, or `Some(Some(src))` when a custom icon file is configured.
+pub fn own_app_icon_override() -> Option<Option<IconSource>> {
+    let ix = index().lock().ok()?;
+    match &ix.own_app_icon {
+        OwnAppIcon::Unset => None,
+        OwnAppIcon::Default => Some(None),
+        OwnAppIcon::Custom(icon) => Some(Some(icon_source(icon))),
+    }
+}
+
+/// Rebuilds the Start menu shortcut icon index immediately on the caller's thread (call off the UI thread).
+pub fn refresh_now() {
+    rebuild();
+}
+
 pub fn start_menu_icon(program: &Path) -> Option<IconSource> {
     let key = program_key(program);
     if !key.ends_with(".exe") {
         return None;
     }
     let mut ix = index().lock().ok()?;
+    if is_own_program(program) {
+        match &ix.own_app_icon {
+            OwnAppIcon::Custom(icon) => return Some(icon_source(icon)),
+            OwnAppIcon::Default => return None,
+            OwnAppIcon::Unset => {}
+        }
+    }
     let stale = ix.built_at.is_none_or(|t| t.elapsed() >= REFRESH_AFTER);
     if stale && !ix.building {
         ix.building = true;
@@ -204,5 +274,22 @@ mod tests {
             StartMenuShortcut { target: program.into(), name: "D2L".into(), icon: Some(d2l), has_arguments: false },
         ];
         assert_eq!(own_icon(&shortcuts, program), Some(firefox), "Firefox.lnk stands for firefox.exe, D2L.lnk does not");
+    }
+
+    #[test]
+    fn own_app_icon_override_tracks_custom_default_and_unset_states() {
+        assert!(is_own_program(Path::new(r"C:\Users\u\AppData\Local\rustyfiles\current\rustyfiles.exe")));
+        assert!(is_own_program(Path::new(r"C:\Apps\RUSTYFILES.EXE")));
+        assert!(!is_own_program(Path::new(r"C:\Apps\notepad.exe")));
+
+        assert_eq!(own_app_icon_of(None, false, |_| true), OwnAppIcon::Unset);
+        assert_eq!(own_app_icon_of(None, true, |_| true), OwnAppIcon::Default);
+        assert_eq!(own_app_icon_of(Some("   "), true, |_| true), OwnAppIcon::Default);
+        assert_eq!(
+            own_app_icon_of(Some(r" C:\icons\rf.ico "), true, |_| true),
+            OwnAppIcon::Custom(LinkIcon { file: PathBuf::from(r"C:\icons\rf.ico"), index: 0 })
+        );
+        assert_eq!(own_app_icon_of(Some(r"C:\icons\missing.ico"), true, |_| false), OwnAppIcon::Default);
+        assert_eq!(own_app_icon_of(Some(r"C:\icons\missing.ico"), false, |_| false), OwnAppIcon::Unset);
     }
 }

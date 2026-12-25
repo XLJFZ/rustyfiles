@@ -95,21 +95,24 @@ pub fn set_units(u: Option<Units>) {
 
 /// The size names of a language by its code, the Windows app's ("ru-RU") or the Mac's ("ru"), where it has its own: the Cyrillic
 /// ones, and Polish "B" with a decimal comma ("1,50 MB", "512 B"; one word for bytes, "bajtów", would be wrong after 2, 3 and 4).
-/// Pure.
+/// Arabic has its own words too, with a decimal point and one word for bytes after every number, as Windows writes them; its IEC
+/// names stay Latin. Persian and Hebrew keep the usual names. Pure.
 pub fn units_for(code: &str) -> Option<Units> {
     const LATIN: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     const LATIN_IEC: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     const CYR: [&str; 5] = ["КБ", "МБ", "ГБ", "ТБ", "ПБ"];
     const CYR_IEC: [&str; 5] = ["КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"];
+    const ARABIC: [&str; 5] = ["كيلوبايت", "ميغابايت", "غيغابايت", "تيرابايت", "بيتابايت"];
     // (exact codes: a Latin-script Serbian, "sr-Latn", must not get the Cyrillic names; the Mac's "sr" is Cyrillic)
-    let (bytes, units, iec) = match code {
-        "ru-RU" | "ru" | "uk-UA" | "uk" | "be-BY" | "be" => ("байт", CYR, CYR_IEC),
-        "bg" => ("байта", CYR, CYR_IEC),
-        "sr-Cyrl" | "sr" => ("бајтова", CYR, CYR_IEC),
-        "pl-PL" | "pl" => ("B", LATIN, LATIN_IEC),
+    let (bytes, units, iec, mark) = match code {
+        "ru-RU" | "ru" | "uk-UA" | "uk" | "be-BY" | "be" => ("байт", CYR, CYR_IEC, ','),
+        "bg" => ("байта", CYR, CYR_IEC, ','),
+        "sr-Cyrl" | "sr" => ("бајтова", CYR, CYR_IEC, ','),
+        "pl-PL" | "pl" => ("B", LATIN, LATIN_IEC, ','),
+        "ar" => ("بايت", ARABIC, LATIN_IEC, '.'),
         _ => return None,
     };
-    Some(Units { bytes, units, iec, mark: ',' })
+    Some(Units { bytes, units, iec, mark })
 }
 
 /// The words of the relative times ("5 minutes ago"), in the UI language.
@@ -277,6 +280,28 @@ mod units_tests {
         assert_eq!(units_for("sr"), units_for("sr-Cyrl"));
         assert!(units_for("zh-Hans").is_none());
         assert!(units_for("sr-Latn").is_none(), "Latin-script Serbian keeps KB, MB");
+    }
+
+    #[test]
+    fn arabic_has_its_own_size_names_and_keeps_the_decimal_point() {
+        let ar = units_for("ar").expect("Arabic has its own size names");
+        let shown = |bytes: u64| size_in(bytes, true, false, false, Some(&ar));
+        // one word for every number, as Windows writes it
+        assert_eq!(shown(0), "0 بايت");
+        assert_eq!(shown(1), "1 بايت");
+        assert_eq!(shown(1023), "1023 بايت");
+        // 100 and more has no decimals
+        assert_eq!(shown(340 << 10), "340 كيلوبايت");
+        assert_eq!(shown(1536 << 10), "1.50 ميغابايت");
+        assert_eq!(shown(2_254_857_830), "2.10 غيغابايت");
+        assert_eq!(shown(1536 << 30), "1.50 تيرابايت");
+        assert_eq!(shown(1536 << 40), "1.50 بيتابايت");
+        assert_eq!(size_in(1_500_000, true, true, false, Some(&ar)), "1.50 ميغابايت", "powers of 1000 have the same names");
+        assert_eq!(size_in(1536, true, false, true, Some(&ar)), "1.50 KiB", "the IEC names stay Latin");
+        // the others keep what they had
+        assert_eq!(units_for("ru-RU").unwrap().mark, ',');
+        assert_eq!(units_for("pl-PL").unwrap().mark, ',');
+        assert!(units_for("fa-IR").is_none() && units_for("he-IL").is_none(), "Persian and Hebrew keep KB, MB");
     }
 
     #[test]

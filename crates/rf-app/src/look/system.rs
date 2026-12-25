@@ -192,6 +192,11 @@ pub fn app_source(cx: &mut App) {
     cx.default_global::<LookSystem>().source = None;
 }
 
+/// The preview shows a file of rustyfiles' list, not one of Explorer or the desktop (the system-wide preview).
+pub fn from_app(cx: &mut App) -> bool {
+    cx.default_global::<LookSystem>().source.is_none()
+}
+
 /// Önizleme açıkken Explorer'daki seçim 300 ms'de bir okunur (fareyle seçim değişikliği için).
 fn watch_selection(cx: &mut App) {
     if std::mem::replace(&mut cx.default_global::<LookSystem>().watching, true) {

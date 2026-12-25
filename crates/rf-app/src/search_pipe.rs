@@ -95,6 +95,7 @@ fn unescape(s: &str) -> Option<String> {
     Some(out)
 }
 
+#[cfg(any(windows, test))]
 pub fn encode_request(r: &Request) -> String {
     format!("{REQUEST}\t{}\t{}", r.id, escape(&r.query))
 }
@@ -137,10 +138,12 @@ pub fn encode_reply(r: &Reply) -> String {
 }
 
 /// Whether a message on the dock's pipe is a reply.
+#[cfg(any(windows, test))]
 pub fn is_reply(msg: &str) -> bool {
     msg.strip_prefix(REPLY).is_some_and(|rest| rest.starts_with('\t'))
 }
 
+#[cfg(any(windows, test))]
 pub fn decode_reply(msg: &str) -> Option<Reply> {
     let rest = msg.strip_prefix(REPLY)?.strip_prefix('\t')?;
     let mut f = rest.split('\t');
@@ -171,6 +174,7 @@ pub fn decode_reply(msg: &str) -> Option<Reply> {
 
 /// The id of the next request: increasing within a dock process, and larger than any a previous dock process used (it starts from the
 /// clock), so the main app can tell a newer request from an older one by comparing.
+#[cfg(any(windows, test))]
 pub fn next_id() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
@@ -191,12 +195,14 @@ pub fn app_name() -> String {
 
 /// Asks the running main rustyfiles for files. False when none answers on its pipe (there is no main app, or one too old to know
 /// this: the caller says so in the list instead). Blocks for a pipe write at most: a worker thread.
+#[cfg(any(windows, test))]
 pub fn ask(r: &Request) -> bool {
     rf_win::single_instance::send_to(&app_name(), &encode_request(r))
 }
 
 /// Whether a main app is running (its pipe answers). Sends a request with an empty query, which the main app swallows without
 /// searching or answering.
+#[cfg(windows)]
 pub fn main_is_running() -> bool {
     ask(&Request { id: 0, query: String::new() })
 }
@@ -212,6 +218,7 @@ pub const START_MSG: &str = "\u{1}no-window";
 pub const QUIT_MSG: &str = "\u{1}quit";
 
 /// Tells the running main rustyfiles to quit. False when none answers (there is no main app).
+#[cfg(windows)]
 pub fn ask_quit() -> bool {
     rf_win::single_instance::send_to(&app_name(), QUIT_MSG)
 }

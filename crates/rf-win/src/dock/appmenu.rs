@@ -109,6 +109,89 @@ pub fn with_window_rows(mut rows: Vec<Fixed>, monitors: &[u32]) -> Vec<Fixed> {
     rows
 }
 
+/// A fixed row the user can take out of the menu (Settings > Dock, `dock_app_menu_hidden`). Two rows that stand in the same place (pin
+/// and remove, close one and close all) are one choice. The app's name is not among them: it is what says whose menu this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hideable {
+    RunAsAdmin,
+    OpenLocation,
+    DockPin,
+    StartPin,
+    Properties,
+    Monitor,
+    Fit,
+    Close,
+    EndTask,
+}
+
+impl Hideable {
+    /// In the menu's order.
+    pub const ALL: [Hideable; 9] = [
+        Hideable::RunAsAdmin,
+        Hideable::OpenLocation,
+        Hideable::DockPin,
+        Hideable::StartPin,
+        Hideable::Properties,
+        Hideable::Monitor,
+        Hideable::Fit,
+        Hideable::Close,
+        Hideable::EndTask,
+    ];
+
+    /// Its name in the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Hideable::RunAsAdmin => "admin",
+            Hideable::OpenLocation => "location",
+            Hideable::DockPin => "dock_pin",
+            Hideable::StartPin => "start_pin",
+            Hideable::Properties => "properties",
+            Hideable::Monitor => "monitor",
+            Hideable::Fit => "fit",
+            Hideable::Close => "close",
+            Hideable::EndTask => "end_task",
+        }
+    }
+
+    /// The choice a row belongs to; `None` for the app's name, which always stays.
+    pub fn of(row: Fixed) -> Option<Hideable> {
+        match row {
+            Fixed::Open => None,
+            Fixed::RunAsAdmin => Some(Hideable::RunAsAdmin),
+            Fixed::OpenLocation => Some(Hideable::OpenLocation),
+            Fixed::Pin | Fixed::Unpin => Some(Hideable::DockPin),
+            Fixed::PinStart | Fixed::UnpinStart => Some(Hideable::StartPin),
+            Fixed::Properties => Some(Hideable::Properties),
+            Fixed::MoveToMonitor(_) => Some(Hideable::Monitor),
+            Fixed::FitToScreen => Some(Hideable::Fit),
+            Fixed::CloseWindow | Fixed::CloseAll(_) => Some(Hideable::Close),
+            Fixed::EndTask => Some(Hideable::EndTask),
+        }
+    }
+}
+
+/// The fixed rows without the ones the user hid (`hidden`: names of [`Hideable::key`]; one this version does not know hides nothing).
+/// Goes LAST, after [`with_start_row`] and [`with_window_rows`]: those find their place by the pin and close rows, hidden or not.
+/// An app with no name row (it cannot be started) may have only hidden rows: it keeps them all, as an empty menu says nothing.
+pub fn without_hidden(rows: Vec<Fixed>, hidden: &[String]) -> Vec<Fixed> {
+    let is_hidden = |row: Fixed| Hideable::of(row).is_some_and(|h| hidden.iter().any(|k| k == h.key()));
+    let shown: Vec<Fixed> = rows.iter().copied().filter(|r| !is_hidden(*r)).collect();
+    if shown.is_empty() { rows } else { shown }
+}
+
+/// The settings' list of hidden rows with `row` hidden or shown again: each name once, in the menu's order; a name this version does
+/// not know is kept at the end.
+pub fn with_hidden(list: &[String], row: Hideable, hide: bool) -> Vec<String> {
+    let order = |k: &str| Hideable::ALL.iter().position(|h| h.key() == k).unwrap_or(usize::MAX);
+    let mut out: Vec<String> = list.iter().filter(|k| k.as_str() != row.key()).cloned().collect();
+    if hide {
+        out.push(row.key().to_string());
+    }
+    out.sort_by_key(|k| order(k));
+    out.dedup();
+    out
+}
+
 /// One row of the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowId {
@@ -344,6 +427,60 @@ mod tests {
         // the keyboard reaches it like any fixed row
         let m = Menu::new(fixed_rows(true, false, true, false, 1, true));
         assert_eq!(m.rows().last(), Some(&RowId::Fixed(Fixed::EndTask)));
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The menu of a running app on disk, on a PC with two monitors: every kind of row there is.
+    fn full(windows: usize, pinned: bool) -> Vec<Fixed> {
+        with_window_rows(with_start_row(fixed_rows(true, true, true, pinned, windows, true), Some(pinned)), &[1])
+    }
+
+    #[test]
+    fn a_hidden_row_is_left_out_and_the_others_keep_their_order() {
+        assert_eq!(without_hidden(full(1, true), &[]), full(1, true), "nothing hidden: the menu as it was");
+        assert_eq!(
+            without_hidden(full(1, true), &names(&["admin", "start_pin", "properties", "fit"])),
+            vec![Fixed::Open, Fixed::OpenLocation, Fixed::Unpin, Fixed::MoveToMonitor(1), Fixed::CloseWindow, Fixed::EndTask]
+        );
+        // hiding the row the monitors are placed by does not take them along
+        assert_eq!(
+            without_hidden(full(1, true), &names(&["close", "end_task"])),
+            vec![Fixed::Open, Fixed::RunAsAdmin, Fixed::OpenLocation, Fixed::Unpin, Fixed::UnpinStart, Fixed::Properties, Fixed::MoveToMonitor(1), Fixed::FitToScreen]
+        );
+        assert_eq!(without_hidden(full(1, true), &names(&["gelecek"])), full(1, true), "a name of a later version hides nothing");
+    }
+
+    #[test]
+    fn every_choice_hides_its_rows_in_both_their_forms_and_the_name_always_stays() {
+        for h in Hideable::ALL {
+            for rows in [full(1, true), full(3, false)] {
+                assert!(rows.iter().any(|r| Hideable::of(*r) == Some(h)), "{h:?} is in the full menu");
+                let left = without_hidden(rows.clone(), &names(&[h.key()]));
+                assert_eq!(left, rows.into_iter().filter(|r| Hideable::of(*r) != Some(h)).collect::<Vec<_>>(), "{h:?}");
+            }
+        }
+        let all: Vec<String> = Hideable::ALL.iter().map(|h| h.key().to_string()).collect();
+        assert_eq!(without_hidden(full(1, true), &all), vec![Fixed::Open]);
+    }
+
+    #[test]
+    fn a_menu_is_never_emptied() {
+        // (an app that cannot be started has no name row: with its only row hidden, a click would open a bare piece of glass)
+        assert_eq!(without_hidden(fixed_rows(false, false, false, false, 2, false), &names(&["close"])), vec![Fixed::CloseAll(2)]);
+        assert!(without_hidden(Vec::new(), &names(&["close"])).is_empty());
+    }
+
+    #[test]
+    fn the_hidden_rows_are_kept_once_and_in_the_menus_order() {
+        assert_eq!(with_hidden(&[], Hideable::Fit, true), names(&["fit"]));
+        assert_eq!(with_hidden(&names(&["fit"]), Hideable::RunAsAdmin, true), names(&["admin", "fit"]));
+        assert_eq!(with_hidden(&names(&["admin", "fit"]), Hideable::Fit, true), names(&["admin", "fit"]), "hidden twice is hidden once");
+        assert_eq!(with_hidden(&names(&["admin", "fit"]), Hideable::RunAsAdmin, false), names(&["fit"]));
+        assert_eq!(with_hidden(&names(&["fit"]), Hideable::Close, false), names(&["fit"]), "shown again when it was not hidden: nothing");
+        assert_eq!(with_hidden(&names(&["gelecek", "fit", "fit"]), Hideable::Close, true), names(&["fit", "close", "gelecek"]), "a name of a later version is kept");
     }
 
     #[test]

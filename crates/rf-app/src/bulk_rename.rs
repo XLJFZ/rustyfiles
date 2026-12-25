@@ -637,7 +637,7 @@ impl Render for BulkRename {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{can_bulk_rename, rename_all, run_plan};
+    use super::{can_bulk_rename, rename_all};
 
     #[test]
     fn can_bulk_rename_requires_at_least_two_same_plain_parent_items() {
@@ -680,8 +680,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Holding the file open with share_mode requires Windows (#5071).
+    #[cfg(windows)]
     #[test]
     fn run_plan_rollback_preserves_files_when_swap_step_fails() {
+        use super::run_plan;
         use std::os::windows::fs::OpenOptionsExt;
         let dir = std::env::temp_dir().join(format!("rf-bulkrename-rollback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

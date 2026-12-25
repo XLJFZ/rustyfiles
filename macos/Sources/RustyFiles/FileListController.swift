@@ -6,9 +6,9 @@ import UniformTypeIdentifiers
 /// Cards (wide, with type, size and date beside the picture) and List (a small icon and the
 /// name, many to a row).
 enum ViewMode: String, CaseIterable {
-    case details, tiles, cards, list, columns
+    case details, tiles, cards, list, columns, gallery
 
-    var isGrid: Bool { self == .tiles || self == .cards || self == .list }
+    var isGrid: Bool { self == .tiles || self == .cards || self == .list || self == .gallery }
 
     var title: String {
         switch self {
@@ -17,6 +17,7 @@ enum ViewMode: String, CaseIterable {
         case .cards: String(localized: "Cards")
         case .list: String(localized: "List")
         case .columns: String(localized: "Columns")
+        case .gallery: String(localized: "Gallery")
         }
     }
 
@@ -27,6 +28,7 @@ enum ViewMode: String, CaseIterable {
         case .cards: "layout-list"
         case .list: "rows-3"
         case .columns: "columns-3"
+        case .gallery: "image"
         }
     }
 
@@ -79,16 +81,17 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         return p
     }()
     private let display = ItemDisplay()
-    private var geometry = ListGeometry()
+    private(set) var geometry = ListGeometry()
     /// The glass lens under the selected row when exactly one row is selected; it slides from
     /// row to row. A 30 px row gets a capsule (glass.rs `LensShape::Row`).
-    private let listLens = LensView(cornerRadius: Metrics.rowHeight / 2)
+    private let listLens = LensView(cornerRadius: Metrics.rowHeight / 2, tinted: true)
 
-    private var displayedFolder: Folder?
+    private(set) var displayedFolder: Folder?
     var folder: Folder? { card.blocksFileInteraction ? nil : displayedFolder }
     private(set) var url: URL?
-    private var springTarget: URL?
-    private var springTimer: Timer?
+     private let galleryStage = GalleryStageView()
+     private var springTarget: URL?
+     private var springTimer: Timer?
     /// The archive and the folder in it, while one is shown.
     private(set) var archive: ArchiveView?
     var sortKey: ListColumn = AppSettings.sortKey
@@ -222,6 +225,26 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             guard let self else { return nil }
             self.table.deselectAll(nil)
             return self.contextMenu()
+        }
+        scroll.drawBelowDocument = { [weak self] dirty in
+            // Paint trailing alternating stripes inside the bottom content inset owned by the scroll view (issue 3600).
+            guard let self, AppSettings.alternatingRows && AppSettings.extendAlternatingRows else { return }
+            let docBottom = self.scroll.convert(NSPoint(x: 0, y: self.table.bounds.maxY), from: self.table).y
+            let clipY = max(docBottom, 0)
+            guard dirty.maxY > clipY else { return }
+            let tableMaxY = self.table.convert(NSPoint(x: 0, y: self.scroll.bounds.maxY), from: self.scroll).y
+            let rects = self.table.trailingStripeRects(maxY: tableMaxY)
+            guard !rects.isEmpty else { return }
+            let p = Palette.of(self.scroll)
+            NSGraphicsContext.saveGraphicsState()
+            NSRect(x: 0, y: clipY, width: self.scroll.bounds.width, height: max(self.scroll.bounds.maxY - clipY, 0)).clip()
+            for r in rects {
+                let sr = self.scroll.convert(r, from: self.table)
+                if sr.intersects(dirty) {
+                    Draw.roundedRect(sr, radius: Metrics.radiusSmall, fill: p.stripe)
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
         }
 
         tileLayout.itemSize = NSSize(width: TileMetrics.width, height: TileMetrics.rowHeight - TileMetrics.gap)
@@ -483,8 +506,19 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             millerNext.isHidden = !next
             millerNext.frame = NSRect(x: x, y: barH, width: max(w, b.width - x), height: h)
         }
-        tileScroll.frame = NSRect(x: 0, y: barH, width: b.width, height: b.height - statusH - barH)
-        if listByColumns {
+        let isGallery = viewMode == .gallery && !pageShown
+        if galleryStage.superview == nil { card.addSubview(galleryStage) }
+        galleryStage.isHidden = !isGallery
+        if isGallery {
+            let availH = max(0, b.height - statusH - barH)
+            let stripH = min(132, max(96, availH * 0.28))
+            let stageH = max(0, availH - stripH)
+            galleryStage.frame = NSRect(x: 0, y: barH, width: b.width, height: stageH)
+            tileScroll.frame = NSRect(x: 0, y: barH + stageH, width: b.width, height: stripH)
+        } else {
+            tileScroll.frame = NSRect(x: 0, y: barH, width: b.width, height: b.height - statusH - barH)
+        }
+        if listByColumns || isGallery {
             // List: filled column by column, each column as wide as its longest name
             if tileLayout.scrollDirection != .horizontal || tileLayout.sectionInset.right != TileMetrics.padX + Self.tailRoom {
                 tileLayout.scrollDirection = .horizontal
@@ -643,6 +677,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         for c in table.tableColumns where c.identifier.rawValue != ListColumn.name.rawValue { c.isHidden = columns }
         (millerLeft + [millerNext]).forEach { $0.isHidden = !columns }
         if columns { updateMillerColumns() }
+        if viewMode == .gallery { updateGalleryStage() }
         card.needsLayout = true
         // the grid's cells take the style's size
         let size = viewMode.cellSize
@@ -658,7 +693,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         guard !card.blocksFileInteraction else { return [] }
         switch viewMode {
         case .details, .columns: return table.selectedRowIndexes
-        case .tiles, .cards, .list: return IndexSet(tiles.selectionIndexPaths.map(gridRow))
+        case .tiles, .cards, .list, .gallery: return IndexSet(tiles.selectionIndexPaths.map(gridRow))
         }
     }
 
@@ -668,7 +703,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             let rows = rows.subtracting(IndexSet(foldedRows))
             table.selectRowIndexes(rows, byExtendingSelection: false)
             if scrollToFirst, let first = rows.first { table.scrollRowToVisible(first) }
-        case .tiles, .cards, .list:
+        case .tiles, .cards, .list, .gallery:
             let rows = rows.subtracting(IndexSet(foldedRows))
             let paths = Set(rows.map(gridPath))
             tiles.selectionIndexPaths = paths
@@ -702,7 +737,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         listWidths = nil
         switch viewMode {
         case .details, .columns: table.reloadData()
-        case .tiles, .cards, .list: tiles.reloadData()
+        case .tiles, .cards, .list, .gallery: tiles.reloadData()
         }
     }
 
@@ -712,7 +747,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         case .details, .columns:
             scroll.contentView.scroll(to: NSPoint(x: 0, y: -scroll.contentInsets.top))
             scroll.reflectScrolledClipView(scroll.contentView)
-        case .tiles, .cards, .list:
+        case .tiles, .cards, .list, .gallery:
             tiles.layoutSubtreeIfNeeded()
             tileScroll.contentView.scroll(to: .zero)
             tileScroll.reflectScrolledClipView(tileScroll.contentView)
@@ -777,6 +812,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         if homeView == nil {
             homeView = v
             v.onOpenFolder = { [weak self] url in self?.onOpenFolder?(url) }
+            v.onOpenInNewTab = { [weak self] url in self?.onOpenInNewTab?(url) }
             v.onDiskUsage = { [weak self] url in self?.onDiskUsage?(url) }
             v.scroll.onSwipe = onSwipe
             v.scroll.canSwipe = canSwipe
@@ -868,9 +904,21 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         case "packageExtensions":
             if folder != nil { reloadItems() }
             for column in millerLeft + [millerNext] { column.documentView?.needsDisplay = true }
-        case "hoverDetails", "detailsThumbnails", "alternatingRows", "autoFolderSizes", "folderSizesAtDriveTop", "folderSizesOnNetwork":
+        case "hoverDetails", "detailsThumbnails", "autoFolderSizes", "folderSizesAtDriveTop", "folderSizesOnNetwork":
             if folder != nil { reloadItems() }
             placeListLens(animated: false)
+        case "alternatingRows":
+            if folder != nil { reloadItems() }
+            placeListLens(animated: false)
+            table.needsDisplay = true
+            scroll.needsDisplay = true
+            for column in millerLeft + [millerNext] { column.documentView?.needsDisplay = true }
+            tiles.needsDisplay = true
+        case "extendAlternatingRows":
+            table.needsDisplay = true
+            scroll.needsDisplay = true
+            for column in millerLeft + [millerNext] { column.documentView?.needsDisplay = true }
+            tiles.needsDisplay = true
         case "tileNameLines", "videoBadge":
             tileSizeChanged()
         case "toolbarCommands":
@@ -906,11 +954,19 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             card.applyBackground()
         case "compactItems":
             table.rowHeight = Metrics.rowHeight
+            listLens.cornerRadius = Metrics.rowHeight / 2
             tileSizeChanged()
             reloadItems()
+            placeListLens(animated: false)
+        case "accent", "theme", "material", "surfaceWash":
+            listLens.applyAppearance()
+            if folder != nil { reloadItems() }
+            placeListLens(animated: false)
+            scroll.needsDisplay = true
         case "fontFamily", "textPercent":
             table.rowHeight = Metrics.rowHeight
             reloadItems()
+            scroll.needsDisplay = true
             card.needsLayout = true
         case "dateStyle", "decimalSizes":
             applyColumnWidths()
@@ -1150,10 +1206,21 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             r.size.height -= GroupMetrics.header
         }
         let box = NSRect(x: 6, y: r.minY, width: table.bounds.width - 6 - (6 + geometry.gutter), height: r.height)
+        listLens.applyAppearance()
         listLens.move(to: box, animated: animated && !table.inLiveResize)
     }
 
+    private func updateGalleryStage() {
+        guard viewMode == .gallery else { return }
+        guard let folder else { galleryStage.show(nil); return }
+        guard let u: URL = selectedURLs.first else { galleryStage.show(nil); return }
+        let vals = try? u.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+        let sz = vals?.isDirectory == true ? String(localized: "Folder") : ByteCountFormatter.string(fromByteCount: Int64(vals?.fileSize ?? 0), countStyle: .file)
+        galleryStage.show(u, sizeText: sz)
+    }
+
     private func selectionChanged() {
+        if viewMode == .gallery { updateGalleryStage() }
         cancelClickRename()
         // Details and the active column share the same table and name cells.
         if AppSettings.selectionBoxes, !viewMode.isGrid {
@@ -1585,7 +1652,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// The next (or previous) layout, in the order Windows steps through them.
     func stepLayout(_ delta: Int) {
         guard !pageShown else { return }
-        let order: [ViewMode] = [.details, .list, .cards, .tiles, .columns]
+        let order: [ViewMode] = [.details, .list, .cards, .tiles, .columns, .gallery]
         let i = order.firstIndex(of: viewMode) ?? 0
         let n = min(max(i + delta, 0), order.count - 1)
         if n != i { setViewMode(order[n]) }
@@ -1637,7 +1704,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         switch viewMode {
         case .details, .columns:
             return (table.view(atColumn: 0, row: row, makeIfNecessary: make) as? NameCellView)?.textField
-        case .tiles, .cards, .list:
+        case .tiles, .cards, .list, .gallery:
             let path = gridPath(row)
             if make { tiles.scrollToItems(at: [path], scrollPosition: .nearestHorizontalEdge) }
             return (tiles.item(at: path) as? TileItem)?.tile.label
@@ -2491,13 +2558,14 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             cell.imageView?.image = display.icon(item, path: path)
             // Settings › Show thumbnails: a picture or video shows itself in the row, as in the tiles
             if AppSettings.showThumbnails, AppSettings.detailsThumbnails, !item.isDir, archive == nil, !path.isEmpty {
+                let isLink = item.link
                 if let thumb = ThumbnailCache.shared.cached(thumbKey) {
-                    cell.imageView?.image = thumb
+                    cell.imageView?.image = isLink ? display.withLinkBadge(thumb) : thumb
                 } else {
                     let scale = tableView.window?.backingScaleFactor ?? 2
-                    ThumbnailCache.shared.request(path, key: thumbKey, scale: scale) { [weak cell] image in
-                        guard let cell, cell.thumbPath == thumbKey else { return }
-                        cell.imageView?.image = image
+                    ThumbnailCache.shared.request(path, key: thumbKey, scale: scale) { [weak cell, weak self] image in
+                        guard let self, let cell, cell.thumbPath == thumbKey else { return }
+                        cell.imageView?.image = isLink ? self.display.withLinkBadge(image) : image
                     }
                 }
             }
@@ -2968,17 +3036,18 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         tile.onStripedLine = { [weak self, weak item] in item.map { self?.onStripedLine($0) ?? false } ?? false }
         let thumbKey = ThumbnailCache.key(path, size: entry.size, modifiedMs: entry.modifiedMs)
         item.thumbKey = thumbKey
+        let isLink = entry.link
         if AppSettings.showThumbnails, let thumb = ThumbnailCache.shared.cached(thumbKey) {
-            tile.picture.image = thumb
+            tile.picture.image = isLink ? display.withLinkBadge(thumb) : thumb
             tile.isThumbnail = true
         } else {
             tile.picture.image = display.icon(entry, path: path)
             tile.isThumbnail = false
             if !entry.isDir && AppSettings.showThumbnails && archive == nil {
                 let scale = collectionView.window?.backingScaleFactor ?? 2
-                ThumbnailCache.shared.request(path, key: thumbKey, scale: scale) { [weak item] image in
-                    guard let item, item.thumbKey == thumbKey else { return }
-                    item.tile.picture.image = image
+                ThumbnailCache.shared.request(path, key: thumbKey, scale: scale) { [weak item, weak self] image in
+                    guard let self, let item, item.thumbKey == thumbKey else { return }
+                    item.tile.picture.image = isLink ? self.display.withLinkBadge(image) : image
                     item.tile.isThumbnail = true
                 }
             } else if entry.isDir && AppSettings.showThumbnails && archive == nil && !display.isPackage(entry)
@@ -2986,9 +3055,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                 // a plain folder previews its contents (issue 3249); a package or a folder with an
                 // icon of its own keeps that icon, already set above
                 let scale = collectionView.window?.backingScaleFactor ?? 2
-                ThumbnailCache.shared.requestFolderPreview(path, key: thumbKey, scale: scale) { [weak item] image in
-                    guard let item, item.thumbKey == thumbKey else { return }
-                    item.tile.picture.image = image
+                ThumbnailCache.shared.requestFolderPreview(path, key: thumbKey, scale: scale) { [weak item, weak self] image in
+                    guard let self, let item, item.thumbKey == thumbKey else { return }
+                    item.tile.picture.image = isLink ? self.display.withLinkBadge(image) : image
                     item.tile.isThumbnail = true
                 }
             }

@@ -19,6 +19,20 @@ use crate::icons;
 use crate::t;
 use crate::theme::{self, Palette};
 
+/// Drag payload of the divider between the list and the map.
+#[derive(Clone)]
+struct ListResize;
+struct ListGhost;
+impl Render for ListGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// The least the list and the map keep.
+const LIST_MIN_W: f32 = 300.;
+const MAP_MIN_W: f32 = 200.;
+
 /// Rows in the list (the biggest ones; the treemap shows the rest by area).
 const LIST_MAX: usize = 400;
 /// Rectangles smaller than this (either side) are not drawn.
@@ -40,7 +54,7 @@ pub enum DiskEvent {
     /// current analysis progress because you lose the broader disk usage view and have to trigger a rescan all over again").
     OpenInNewTab(PathBuf),
     /// Delete this item, asked about as in a folder (issue 2985).
-    Delete(PathBuf),
+    Delete(Vec<PathBuf>),
 }
 
 impl EventEmitter<DiskEvent> for DiskUsageView {}
@@ -75,8 +89,13 @@ pub struct DiskUsageView {
     metric: Metric,
     /// Children of `cur`, biggest first.
     kids: Vec<u32>,
-    selected: Option<u32>,
+    /// The picked items of the analysis, in the order they were picked (Del deletes them all).
+    selected: Vec<u32>,
+    /// The row a Shift+click stretches from.
+    anchor: Option<u32>,
     hover: Option<u32>,
+    /// The list's width while its divider is dragged.
+    list_width: Option<f32>,
     /// Size of the treemap area, measured while drawing.
     area: Size<Pixels>,
     cells: Option<((u32, Metric, i32, i32), Vec<Cell>)>,
@@ -102,8 +121,10 @@ impl DiskUsageView {
             cur: 0,
             metric: Metric::Logical,
             kids: Vec::new(),
-            selected: None,
+            selected: Vec::new(),
+            anchor: None,
             hover: None,
+            list_width: None,
             area: size(px(600.), px(400.)),
             cells: None,
             started: std::time::Instant::now(),
@@ -127,7 +148,7 @@ impl DiskUsageView {
         self.progress = (0, 0);
         self.cur = 0;
         self.kids.clear();
-        self.selected = None;
+        self.selected.clear();
         self.hover = None;
         self.cells = None;
         self.ahead.clear();
@@ -200,7 +221,8 @@ impl DiskUsageView {
         // a folder picked by hand: the way Back came up no longer leads anywhere
         self.ahead.clear();
         self.cur = id;
-        self.selected = None;
+        self.selected.clear();
+        self.anchor = None;
         self.refresh_kids();
         cx.notify();
     }
@@ -209,7 +231,7 @@ impl DiskUsageView {
         if let Some(p) = self.tree.as_ref().and_then(|t| t.parent(self.cur)) {
             let from = self.cur;
             self.go(p, cx);
-            self.selected = Some(from);
+            self.selected = vec![from];
         }
     }
 
@@ -265,9 +287,62 @@ impl DiskUsageView {
         } else if clicks >= 2 {
             crate::folder_view::open_in_background(t.path(id), cx);
         } else {
-            self.selected = Some(id);
+            self.selected = vec![id];
+            self.anchor = Some(id);
             cx.notify();
         }
+    }
+
+    /// A click on a row or rectangle: Ctrl picks or drops one item (a folder too, which is not entered), Shift picks the rows
+    /// from the last one picked to this one, and a plain click is `activate`.
+    fn click(&mut self, id: u32, ev: &ClickEvent, cx: &mut Context<Self>) {
+        let m = ev.modifiers();
+        if m.control {
+            self.toggle(id, cx);
+        } else if m.shift {
+            let at = |of: u32| self.kids.iter().position(|&k| k == of);
+            match (self.anchor.and_then(at), at(id)) {
+                (Some(a), Some(b)) => {
+                    self.selected = self.kids[a.min(b)..=a.max(b)].to_vec();
+                    cx.notify();
+                }
+                _ => self.toggle(id, cx),
+            }
+        } else {
+            self.activate(id, ev.click_count(), cx);
+        }
+    }
+
+    fn toggle(&mut self, id: u32, cx: &mut Context<Self>) {
+        match self.selected.iter().position(|&s| s == id) {
+            Some(i) => {
+                self.selected.remove(i);
+            }
+            None => self.selected.push(id),
+        }
+        self.anchor = Some(id);
+        cx.notify();
+    }
+
+    /// Every row of the list (Ctrl+A, and the box above the list).
+    pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
+        if self.tab != Tab::Usage {
+            return;
+        }
+        self.selected = self.kids.iter().take(LIST_MAX).copied().collect();
+        cx.notify();
+    }
+
+    fn select_none(&mut self, cx: &mut Context<Self>) {
+        self.selected.clear();
+        cx.notify();
+    }
+
+    /// The picked items without those inside another picked one (the treemap can pick a folder and a file in it): deleting the
+    /// folder takes the file with it, and its size is counted once.
+    fn picked(&self) -> Vec<u32> {
+        let Some(t) = &self.tree else { return Vec::new() };
+        self.selected.iter().copied().filter(|&id| !self.selected.iter().any(|&other| other != id && t.lies_in(id, other))).collect()
     }
 
     fn show_in_folder(&mut self, id: u32, cx: &mut Context<Self>) {
@@ -286,10 +361,10 @@ impl DiskUsageView {
         }
     }
 
-    /// What Del deletes here: the selected item, while the tab that shows it is in front.
-    pub(crate) fn selected_path(&self) -> Option<PathBuf> {
-        let t = self.tree.as_ref().filter(|_| self.tab == Tab::Usage)?;
-        self.selected.map(|id| t.path(id))
+    /// What Del deletes here: the selected items, while the tab that shows them is in front.
+    pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
+        let Some(t) = self.tree.as_ref().filter(|_| self.tab == Tab::Usage) else { return Vec::new() };
+        self.picked().into_iter().map(|id| t.path(id)).collect()
     }
 
     /// These are gone from the disk: they leave the analysis, and their sizes the folders above them, without a new scan.
@@ -307,7 +382,8 @@ impl DiskUsageView {
             t.remove(id);
         }
         self.ahead.clear();
-        self.selected = None;
+        self.selected.clear();
+        self.anchor = None;
         self.hover = None;
         self.refresh_kids();
         cx.notify();
@@ -316,7 +392,11 @@ impl DiskUsageView {
     fn context_menu(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = &self.tree else { return };
         let is_dir = t.is_dir(id);
-        self.selected = Some(id);
+        // the menu of a picked item is the whole selection's; of another one, that item's alone
+        if !self.selected.contains(&id) {
+            self.selected = vec![id];
+            self.anchor = Some(id);
+        }
         cx.notify();
         let me = cx.entity().downgrade();
         let mut items = Vec::new();
@@ -333,7 +413,6 @@ impl DiskUsageView {
                 let _ = me.update(cx, |v, cx| v.open_in_new_tab(id, cx));
             }));
         }
-        let path = t.path(id);
         items.push(Item::action(t!("Klasörde göster"), MenuIcon::Lucide(L::FolderSearch), {
             let me = me.clone();
             move |_, cx| {
@@ -342,7 +421,7 @@ impl DiskUsageView {
         }));
         items.push(Item::Separator);
         let delete = Item::action(t!("Sil"), MenuIcon::Lucide(L::Trash), move |_, cx| {
-            let _ = me.update(cx, |_, cx| cx.emit(DiskEvent::Delete(path.clone())));
+            let _ = me.update(cx, |v, cx| cx.emit(DiskEvent::Delete(v.selected_paths())));
         });
         items.push(delete.hint("Del"));
         fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
@@ -403,6 +482,24 @@ fn build_cells(t: &DiskTree, m: Metric, kids: &[u32], w: f32, h: f32) -> Vec<Cel
         }
     }
     out
+}
+
+/// A check box as the file list draws it: ticked, a dash (some of the rows), or empty.
+fn check_box(id: impl Into<ElementId>, on: bool, some: bool, p: &Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .cursor_pointer()
+        .when(on || some, |d| d.bg(p.accent).border_color(p.accent))
+        .when(!on && !some, |d| d.bg(p.card_bg).border_color(p.text_tertiary))
+        .when(on, |d| d.child(Icon::new(L::Check).size(px(11.)).text_color(p.accent_text)))
+        .when(some, |d| d.child(Icon::new(L::Minus).size(px(11.)).text_color(p.accent_text)))
 }
 
 fn category_of(t: &DiskTree, id: u32) -> icons::Category {
@@ -547,13 +644,16 @@ impl Render for DiskUsageView {
         }
 
         // ---- list
+        let images = crate::look::LookManager::images(cx);
+        let folder = t.path(cur);
         let mut list = v_flex().id("du-list").flex_1().min_h_0().overflow_y_scroll().p_1();
         for (i, &id) in self.kids.iter().take(LIST_MAX).enumerate() {
             let w = t.weight(id, metric);
             let frac = w as f32 / total as f32;
             let cat = category_of(t, id);
             let is_dir = t.is_dir(id);
-            let sel = self.selected == Some(id);
+            let sel = self.selected.contains(&id);
+            let real = images.update(cx, |c, cx| c.path_icon(folder.join(t.name(id)), cx));
             let hov = self.hover == Some(id);
             list = list.child(
                 h_flex()
@@ -576,12 +676,25 @@ impl Render for DiskUsageView {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| v.activate(id, ev.click_count(), cx)))
+                    .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| v.click(id, ev, cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |v, _, window, cx| v.context_menu(id, window, cx)))
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, _, cx| v.open_in_new_tab(id, cx)))
-                    .child(Icon::new(icons::icon_for(cat)).size(icon::MD).text_color(theme::kind_color(cat, p.dark)))
+                    .child(
+                        check_box(("du-chk", i), sel, false, &p)
+                            // (the press is the box's alone: the row under it would enter the folder)
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                v.toggle(id, cx);
+                            }))
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    )
+                    .child(match real {
+                        Some(picture) => img(picture).size(px(16.)).flex_shrink_0().into_any_element(),
+                        None => Icon::new(icons::icon_for(cat)).size(icon::MD).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+                    })
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(t.name(id).to_string()))
-                    .child(div().w(px(76.)).flex_shrink_0().text_right().text_color(p.text_secondary).child(format::size(w)))
+                    // (at least this wide: Arabic's "99.9 ميغابايت" needs more and would wrap into a second line)
+                    .child(div().min_w(px(76.)).flex_shrink_0().text_right().whitespace_nowrap().text_color(p.text_secondary).child(format::size(w)))
                     .child(
                         div()
                             .w(px(64.))
@@ -603,10 +716,53 @@ impl Render for DiskUsageView {
             list = list.child(div().p_4().text_sm().text_color(p.text_tertiary).child(t!("Bu klasör boş")));
         }
 
+        // ---- the bar above the list: every row at once, and what is picked
+        let picked = self.picked();
+        let picked_weight: u64 = picked.iter().map(|&id| t.weight(id, metric)).sum();
+        let shown = self.kids.len().min(LIST_MAX);
+        let all = shown > 0 && self.kids.iter().take(LIST_MAX).all(|k| self.selected.contains(k));
+        let any = !self.selected.is_empty();
+        let select_bar = h_flex()
+            .px_3()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(p.divider)
+            .text_sm()
+            .child(
+                check_box("du-chk-all", all, any && !all, &p).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _: &MouseDownEvent, _, cx| if all { v.select_none(cx) } else { v.select_all(cx) }),
+                ),
+            )
+            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(p.text_secondary).child(if any {
+                format!("{}  ·  {}", crate::i18n::items_selected(picked.len()), format::size(picked_weight))
+            } else {
+                t!("Tümünü seç").to_string()
+            }))
+            .when(any, |d| {
+                d.child(
+                    h_flex()
+                        .id("du-delete")
+                        .px_2()
+                        .py_0p5()
+                        .gap_1()
+                        .items_center()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.pressed)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .child(Icon::new(L::Trash).size(px(13.)))
+                        .child(t!("Sil"))
+                        .on_click(cx.listener(|v, _, _, cx| cx.emit(DiskEvent::Delete(v.selected_paths())))),
+                )
+            });
+
         // ---- treemap
         let (aw, ah) = (f32::from(self.area.width), f32::from(self.area.height));
         let hover = self.hover;
-        let selected = self.selected;
+        let selected = self.selected.clone();
         let dark = p.dark;
         let folder_bg = if dark { hsla(0., 0., 1., 0.07) } else { hsla(0., 0., 0., 0.06) };
         let folder_head = if dark { hsla(0., 0., 1., 0.12) } else { hsla(0., 0., 0., 0.10) };
@@ -620,7 +776,7 @@ impl Render for DiskUsageView {
         for (i, &(id, r, head, nested)) in cells.iter().enumerate() {
             let is_dir = t.is_dir(id);
             let cat = category_of(t, id);
-            let lit = hover == Some(id) || selected == Some(id);
+            let lit = hover == Some(id) || selected.contains(&id);
             let base = if is_dir {
                 if head { folder_head } else { folder_bg }
             } else {
@@ -657,7 +813,7 @@ impl Render for DiskUsageView {
                         cx.notify();
                     }
                 }))
-                .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| v.activate(id, ev.click_count(), cx)))
+                .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| v.click(id, ev, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |v, _, window, cx| v.context_menu(id, window, cx)))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, _, cx| v.open_in_new_tab(id, cx)));
             // a folder's body sits behind its children: only its strip and the empty part take
@@ -737,10 +893,10 @@ impl Render for DiskUsageView {
         .size_full();
 
         // ---- footer: what is under the pointer
-        let focus = hover.or(selected).unwrap_or(cur);
+        let focus = hover.or(selected.last().copied()).unwrap_or(cur);
         let foot = {
             let path = t.path(focus);
-            let mut s = format!("{}  ·  {}", path.to_string_lossy(), format::size(t.weight(focus, metric)));
+            let mut s = format!("{}  ·  {}", path.to_string_lossy(), crate::rtl::size_after_name(&format::size(t.weight(focus, metric))));
             if t.is_dir(focus) {
                 s.push_str(&format!("  ·  {}", format!("{} {}", count(t.files(focus) as u64), t!("dosya"))));
             }
@@ -759,7 +915,33 @@ impl Render for DiskUsageView {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(v_flex().w(px(430.)).flex_shrink_0().h_full().border_r_1().border_color(p.divider).child(list))
+                    .on_drag_move(cx.listener(|v, e: &DragMoveEvent<ListResize>, _, cx| {
+                        let wanted = f32::from(e.event.position.x - e.bounds.left());
+                        let most = (f32::from(e.bounds.size.width) - MAP_MIN_W).max(LIST_MIN_W);
+                        let width = wanted.clamp(LIST_MIN_W, most).round();
+                        if v.list_width != Some(width) {
+                            v.list_width = Some(width);
+                            cx.notify();
+                        }
+                    }))
+                    // (kept once the divider is let go, not at every move of the mouse)
+                    .on_drop(cx.listener(|v, _: &ListResize, _, cx| {
+                        if let Some(width) = v.list_width.take() {
+                            crate::settings::update(cx, |s| s.disk_list_width = width);
+                        }
+                    }))
+                    .child(v_flex().w(px(self.list_width.unwrap_or(cx.global::<crate::settings::Settings>().disk_list_width))).flex_shrink_0().h_full().border_r_1().border_color(p.divider).child(select_bar).child(list))
+                    .child(
+                        div()
+                            .id("du-divider")
+                            .w(px(5.))
+                            .ml(px(-3.))
+                            .flex_shrink_0()
+                            .h_full()
+                            .cursor_col_resize()
+                            .hover(|s| s.bg(p.accent))
+                            .on_drag(ListResize, |_, _, _, cx| cx.new(|_| ListGhost)),
+                    )
                     .child(div().relative().flex_1().min_w_0().h_full().p_2().child(div().relative().size_full().child(probe).child(map))),
             )
             .child(

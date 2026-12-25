@@ -116,6 +116,30 @@ pub fn drive_name(d: &Drive) -> String {
     }
 }
 
+/// A drive as one line with its letter first, "C:  System" (or by its kind when it has no label: "E:  USB Sürücü"): the drive list of
+/// Alt+F1 and the single column of drives on Home.
+pub fn drive_name_letter_first(d: &Drive) -> String {
+    let name = if d.label.trim().is_empty() {
+        match d.kind {
+            DriveKind::Removable => crate::t!("USB Sürücü"),
+            DriveKind::Network => crate::t!("Ağ Sürücüsü"),
+            DriveKind::Optical => crate::t!("DVD Sürücü"),
+            _ => crate::t!("Yerel Disk"),
+        }
+        .to_string()
+    } else {
+        d.label.trim().to_string()
+    };
+    format!("{}:  {name}", d.letter.to_ascii_uppercase())
+}
+
+/// The drives in the order of their letters, A to Z (a stable sort: drives of one letter keep their order). Pure.
+pub fn sorted_by_letter(drives: &[Drive]) -> Vec<&Drive> {
+    let mut v: Vec<&Drive> = drives.iter().collect();
+    v.sort_by_key(|d| d.letter.to_ascii_uppercase());
+    v
+}
+
 /// Drive for desktop's virtual volume reports Windows space, not the Google account quota.
 pub fn is_google_drive_mount(d: &Drive) -> bool {
     cfg!(windows) && matches_google_drive_mount(d.kind, d.external, &d.fs, &d.label)
@@ -1228,6 +1252,11 @@ fn path_attrs(_path: &std::path::Path) -> u32 {
 pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::Path>) {
     // (the sidebar's folder groups follow it too)
     crate::sidebar_groups::follow(cx, from, to);
+    // (and the folders of the projects that are not open)
+    let mut after = cx.global::<crate::settings::Settings>().clone();
+    if crate::projects::follow(&mut after, from, to) {
+        crate::settings::update(cx, move |s| *s = after);
+    }
     let Some(list) = cx.global::<crate::settings::Settings>().pinned.clone() else { return };
     if let Some(next) = pins_after(&list, from, to) {
         crate::settings::update(cx, move |s| s.pinned = Some(next));
@@ -1515,5 +1544,21 @@ mod pin_visibility_tests {
         assert!(pin_shown(attrs::DIRECTORY | attrs::HIDDEN | attrs::SYSTEM, true, true));
         // attributes that cannot be read (0) keep the pin listed
         assert!(pin_shown(0, false, false));
+    }
+}
+
+#[cfg(test)]
+mod drive_name_tests {
+    use rf_win::{Drive, DriveKind};
+
+    fn drive(letter: char, label: &str, kind: DriveKind) -> Drive {
+        Drive { root: format!("{letter}:\\").into(), letter, label: label.into(), kind, total: 1, free: 1, fs: "NTFS".into(), external: false, no_media: false }
+    }
+
+    #[test]
+    fn a_drive_is_named_letter_first_and_listed_by_letter() {
+        let drives = [drive('l', "Видео разное", DriveKind::Fixed), drive('K', " DOC PROJECTS ", DriveKind::Fixed), drive('C', "SYSTEMA", DriveKind::Fixed), drive('A', "", DriveKind::Network)];
+        let names: Vec<String> = super::sorted_by_letter(&drives).into_iter().map(super::drive_name_letter_first).collect();
+        assert_eq!(names, ["A:  Ağ Sürücüsü", "C:  SYSTEMA", "K:  DOC PROJECTS", "L:  Видео разное"]);
     }
 }

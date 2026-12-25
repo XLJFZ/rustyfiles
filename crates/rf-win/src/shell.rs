@@ -188,6 +188,11 @@ fn is_run_dialog_path(path: &Path) -> bool {
 /// which other programs rewrite: 360 Total Security points it at its own program and renames its `DelegateExecute`, after which the
 /// chooser never appeared from rustyfiles while it still did from Explorer (issue 1147, found by the reporter).
 pub fn open(path: &Path) -> anyhow::Result<()> {
+    // Issue 5076: Win32 path normalisation strips trailing dots and spaces from every component, so a file inside a folder like
+    // `Inc.` fails to open under its plain path (and `SHCreateItemFromParsingName` rejects `\\?\` paths too). Resolve to the 8.3
+    // short path first, or return a clear error when short names are disabled on the volume.
+    let path = crate::wide::openable_path(path)?;
+    let path = path.as_path();
     // A file straight under `\\server` can only be a shared printer (disk shares are folders): connect it as File Explorer's double
     // click does (issue 2488).
     if path.parent().is_some_and(|p| crate::network::server_root(p).is_some()) && path.to_str().is_some_and(|s| s.starts_with(r"\\")) {
@@ -395,6 +400,9 @@ pub fn open_with(path: &Path) -> anyhow::Result<()> {
     use windows::Win32::Foundation::ERROR_CANCELLED;
     use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
     use windows::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SHOpenWithDialog};
+    // Issue 5076: direct "Open with" calls also need the 8.3 form for trailing-dot/space paths.
+    let path = crate::wide::openable_path(path)?;
+    let path = path.as_path();
     let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
     if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
         match off_ui(|| explorer_chooser(path, None)) {

@@ -1155,7 +1155,7 @@ impl RightIsland {
         if notches == 0 {
             return;
         }
-        let Some((after, muted)) = turn_system_volume(notches) else { return };
+        let Some((after, muted)) = turn_system_volume(notches, wheel_step(cx.try_global::<crate::settings::Settings>(), true)) else { return };
         cx.stop_propagation();
         // the tip above the symbol says the new level at once (the snapshot may not have it yet)
         if self.tip_on == Some(OwnTip::Status(Status::Volume))
@@ -1172,13 +1172,13 @@ impl RightIsland {
     }
 }
 
-/// Turns the system's volume by `notches` of the wheel: 2 % a notch from the level Windows reports, and an upward turn lifts the mute
+/// Turns the system's volume by `notches` of the wheel: `step` % a notch (2 unless the user picked another) from the level Windows reports, and an upward turn lifts the mute
 /// so the level can grow (issue 3420). The new level and whether it is muted come back for the tip or the icon to show at once (the
 /// snapshot may not have it yet); `None` when there is no sound device to turn. The volume symbol of the right island and, with
 /// `dock_scroll_volume_overall`, the wheel over a dock icon both turn the system by this one rule (issue 3604).
-pub(super) fn turn_system_volume(notches: i32) -> Option<(f32, bool)> {
+pub(super) fn turn_system_volume(notches: i32, step: u8) -> Option<(f32, bool)> {
     let now = rf_win::sysstatus::audio::snapshot().filter(|s| s.available)?;
-    let after = volume_after_notches(now.volume, notches);
+    let after = volume_after_notches(now.volume, notches, step);
     let unmute = wheel_unmutes(now.muted, notches, after);
     // (the user's own change: HyperIsland shows it, as it does for the volume keys)
     super::hyperisland::sources::note_user_change();
@@ -1204,9 +1204,22 @@ fn wheel_unmutes(muted: bool, notches: i32, after: f32) -> bool {
     muted && notches > 0 && after > 0.0
 }
 
-/// The volume after `notches` wheel notches from `volume` (0.0 to 1.0): 2 % a notch, as Windows' own symbol does.
-fn volume_after_notches(volume: f32, notches: i32) -> f32 {
-    ((volume * 50.0).round() + notches as f32).clamp(0.0, 50.0) / 50.0
+/// What a notch of the wheel turns a volume on the dock by, in hundredths: `dock_scroll_volume_step`, or while that is 0 (the
+/// default) each volume's own step: 2 for the system's, as over Windows' own symbol, and [`rf_win::appvolume::STEP`] for an app's.
+pub(super) fn wheel_step(settings: Option<&crate::settings::Settings>, system: bool) -> u8 {
+    match settings.map_or(0, |s| s.dock_scroll_volume_step) {
+        0 if system => 2,
+        0 => rf_win::appvolume::STEP as u8,
+        step => step.min(100),
+    }
+}
+
+/// The volume after `notches` wheel notches from `volume` (0.0 to 1.0): `step` % a notch (2 by default, as Windows' own symbol does).
+fn volume_after_notches(volume: f32, notches: i32, step: u8) -> f32 {
+    // shortcut: a step that doesn't divide 100 (only written by hand) leaves an uneven last step at the top; fine while the
+    // dropdown offers divisors of 100 only
+    let steps = 100.0 / f32::from(step.max(1));
+    ((volume * steps).round() + notches as f32).clamp(0.0, steps) / steps
 }
 
 /// What a click on the network or the volume symbol does (the symbols are the primary monitor's).
@@ -1474,12 +1487,29 @@ fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons
 mod tests {
     #[test]
     fn a_wheel_notch_over_the_volume_symbol_is_two_percent() {
-        assert_eq!(super::volume_after_notches(0.40, 1), 0.42);
-        assert_eq!(super::volume_after_notches(0.40, -3), 0.34);
-        assert_eq!(super::volume_after_notches(0.99, 2), 1.0);
-        assert_eq!(super::volume_after_notches(0.01, -1), 0.0);
+        assert_eq!(super::volume_after_notches(0.40, 1, 2), 0.42);
+        assert_eq!(super::volume_after_notches(0.40, -3, 2), 0.34);
+        assert_eq!(super::volume_after_notches(0.99, 2, 2), 1.0);
+        assert_eq!(super::volume_after_notches(0.01, -1, 2), 0.0);
         // a level between steps comes to the nearest step first
-        assert_eq!(super::volume_after_notches(0.411, 1), 0.44, "0.411 is taken as the step 0.42, one notch up");
+        assert_eq!(super::volume_after_notches(0.411, 1, 2), 0.44, "0.411 is taken as the step 0.42, one notch up");
+        // a step the user picked (Settings > Dock)
+        assert_eq!(super::volume_after_notches(0.40, 1, 1), 0.41);
+        assert_eq!(super::volume_after_notches(0.40, -1, 5), 0.35);
+        assert_eq!(super::volume_after_notches(0.97, 1, 10), 1.0);
+    }
+
+    #[test]
+    fn the_wheel_step_is_each_volumes_own_unless_one_is_picked() {
+        use crate::settings::Settings;
+        let step = |v: u8| Settings { dock_scroll_volume_step: v, ..Default::default() };
+        assert_eq!(super::wheel_step(None, true), 2, "no setting read yet: the default");
+        assert_eq!(super::wheel_step(None, false), rf_win::appvolume::STEP as u8);
+        assert_eq!(super::wheel_step(Some(&step(0)), true), 2);
+        assert_eq!(super::wheel_step(Some(&step(0)), false), rf_win::appvolume::STEP as u8);
+        assert_eq!(super::wheel_step(Some(&step(1)), true), 1);
+        assert_eq!(super::wheel_step(Some(&step(1)), false), 1);
+        assert_eq!(super::wheel_step(Some(&step(250)), true), 100, "a number written by hand above the whole is the whole");
     }
 
     #[test]

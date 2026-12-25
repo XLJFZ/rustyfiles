@@ -1,0 +1,4 @@
+Made for rustyfiles by Argus Mono contributors; not converted from a Zed theme or any other editor theme.
+File: argus-mono.zip (theme.toml, LICENSE, preview.png, background.png, icons/ with 90 PNG icons)
+Wallpaper: Monolith 1920x1080; the other designs and sizes, application icons and generators are kept in the author's pack.
+Licence: MIT (Copyright (c) 2026 Argus Mono contributors)

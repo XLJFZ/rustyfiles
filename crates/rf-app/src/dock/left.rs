@@ -185,6 +185,8 @@ impl LeftIsland {
                 icon: picture.clone(),
                 icon_small: picture.clone(),
                 anchor_x: along * window.scale_factor(),
+                // The left island's launchers do not magnify: the preview stands a small step over the glass.
+                reach: 0.0,
                 glass: self.glass.clone(),
             }),
             cx,
@@ -285,6 +287,7 @@ impl LeftIsland {
     }
 
     fn sync_hover_grow(&mut self, cx: &App) {
+        self.button.set_speed(super::plan::animation_speed(cx.try_global::<crate::settings::Settings>()));
         let grow = cx.try_global::<crate::settings::Settings>().is_none_or(|s| start_hover_grows(s.dock_hover()));
         self.button.set_hover_grow(grow, self.now_ms(), crate::settings::animations());
     }
@@ -326,6 +329,7 @@ impl LeftIsland {
     /// when it was opened by the keyboard or the search field.
     pub fn panel_changed(&mut self, open: bool, cx: &mut Context<Self>) {
         let (now, animate) = (self.now_ms(), crate::settings::animations());
+        self.button.set_speed(super::plan::animation_speed(cx.try_global::<crate::settings::Settings>()));
         self.button.panel_changed(open, now, animate);
         cx.notify();
     }
@@ -686,7 +690,7 @@ impl Render for LeftIsland {
             }
             start_button::custom_logo(img.clone(), frames, k, scale_factor).into_any_element()
         } else {
-            start_button::logo(frames, k, scale_factor, pal.mix, crate::seasonal::on_dock(cx)).into_any_element()
+            start_button::logo(frames, k, scale_factor, pal.mix, crate::seasonal::on_dock(cx), cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_start_logo_round)).into_any_element()
         };
         let logo = div()
             .id("dock-logo")

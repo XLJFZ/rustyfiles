@@ -138,6 +138,11 @@ pub fn give_back_folders(classes_root: &str) {
             // (the default verb was that program's choice too: Windows' own takes over with it)
             (default, open) = (String::new(), String::new());
         }
+        // A later choice of file manager must survive turning ours off (issue 5543).
+        let auto = if class == "Directory" { backup.get_string("AutoDirectory").ok() } else { None };
+        if auto.as_ref().is_some_and(|saved| verb_command(classes_root, r"Directory\shell\open").as_ref() != Some(saved)) {
+            continue;
+        }
         if let Ok(base) = CURRENT_USER.create(classes_root) {
             if open.is_empty() {
                 let _ = base.remove_tree(format!(r"{class}\shell\open"));
@@ -146,6 +151,9 @@ pub fn give_back_folders(classes_root: &str) {
                 let _ = k.remove_value("DelegateExecute");
             }
             if let Ok(shell) = base.create(format!(r"{class}\shell")) {
+                if auto.is_some() && !shell.get_string("").is_ok_and(|v| v == "open") {
+                    continue;
+                }
                 let _ = if default.is_empty() { shell.remove_value("") } else { shell.set_string("", &default) };
             }
         }
