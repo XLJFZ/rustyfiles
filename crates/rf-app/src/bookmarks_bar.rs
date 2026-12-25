@@ -449,15 +449,15 @@ impl Workspace {
         };
         button
             .when(is_folder, |d| d.child(Icon::new(L::ChevronDown).size(icon::XS).text_color(p.text_secondary)))
-            // a click opens it here (Ctrl: in a new tab), a folder of bookmarks drops its menu
+            // a click opens it here (Ctrl, or the setting: in a new tab), a folder of bookmarks drops its menu
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 // (a click into its own name being edited is for the text field)
                 if this.bookmark_rename.as_ref().is_some_and(|(at, _, _)| *at == i) {
                     return;
                 }
-                let new_tab = ev.modifiers().control.then_some(ev.modifiers().shift);
                 match &clicked {
-                    Bookmark::Link { target, .. } => this.open_bookmark(target, new_tab, window, cx),
+                    Bookmark::Link { target, .. } if ev.modifiers().control => this.open_bookmark(target, Some(ev.modifiers().shift), window, cx),
+                    Bookmark::Link { target, .. } => this.click_bookmark(target, ev.modifiers().shift, ev.click_count(), window, cx),
                     Bookmark::Folder { children, .. } => {
                         let me = cx.entity().downgrade();
                         let pos = point(ev.position().x - px(8.), ev.position().y + px(16.));
@@ -478,6 +478,17 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// A plain click on a bookmark: in this tab, or in a new one with Settings → "Open bookmarks in a new tab" on (issue 4478).
+    fn click_bookmark(&mut self, target: &str, shift: bool, clicks: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let on = cx.global::<crate::settings::Settings>().bookmarks_in_new_tab;
+        let in_tab = bookmarks::local_path(target).is_some_and(|path| self.click_opens_tab(on, &Location::Path(path), cx));
+        // (the second click of a double click: its tab was left behind by the first, and one is enough)
+        if in_tab && clicks > 1 {
+            return;
+        }
+        self.open_bookmark(target, in_tab.then_some(shift), window, cx);
+    }
+
     /// Opens a bookmark: a folder in this tab (or a new one), a file with its program, a web address in the browser.
     /// `new_tab`: `None` opens it in the active tab, `Some(shift)` in a new tab placed as the setting says (see `open_tab_as_set`).
     pub(super) fn open_bookmark(&mut self, target: &str, new_tab: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
@@ -487,7 +498,7 @@ impl Workspace {
                 if let Some(shift) = new_tab {
                     self.open_tab_as_set(loc, shift, window, cx);
                 } else {
-                    self.active_tab().clone().update(cx, |v, cx| v.navigate(loc, cx));
+                    self.active_tab().clone().update(cx, |v, cx| v.open_place(loc, cx));
                 }
             }
             Some(path) => {
@@ -692,7 +703,7 @@ fn bookmark_items(me: WeakEntity<Workspace>, list: &[Bookmark]) -> Vec<Item> {
                 let (m, t) = (me.clone(), target.clone());
                 let icon = if bookmarks::local_path(target).is_some() { MenuIcon::Lucide(L::Folder) } else { MenuIcon::Lucide(L::Globe) };
                 Item::action(name.clone(), icon, move |w, cx| {
-                    let _ = m.update(cx, |ws, cx| ws.open_bookmark(&t, None, w, cx));
+                    let _ = m.update(cx, |ws, cx| ws.click_bookmark(&t, false, 1, w, cx));
                 })
             }
             Bookmark::Folder { name, children } => Item::sub(name.clone(), MenuIcon::Lucide(L::Folder), bookmark_items(me.clone(), children)),

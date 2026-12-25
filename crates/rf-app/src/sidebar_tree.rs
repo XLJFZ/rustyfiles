@@ -124,7 +124,7 @@ const FIRST_FRAME_ROWS: usize = 40;
 pub enum TreeEvent {
     /// A click, Enter: show this folder in the active pane. The focus stays in the tree.
     Navigate(PathBuf),
-    /// Ctrl+click, middle click: open it in a new tab (Shift held: the other way round from the setting, this once).
+    /// Ctrl+click, middle click, a click with `sidebar_in_new_tab` on: open it in a new tab (Shift held: the other way round from the setting, this once).
     OpenTab(PathBuf, bool),
     /// Right click: the same menu a sidebar folder gets (Shift held: Windows' own menu, as on the sidebar's rows).
     Menu(PathBuf),
@@ -206,6 +206,8 @@ pub struct SidebarTree {
     /// The selected row was among the rows built at the last paint (the rows are virtualised: a selected row that is scrolled far
     /// out of view is not built, carries no probe, and must not hold the lens, which would stay where it last was).
     selected_in_view: bool,
+    /// The window is an Open / Save dialog: a click goes to the folder there, whatever `sidebar_in_new_tab` says.
+    in_dialog: bool,
     /// The user's profile folder, asked once (the first root).
     home: Option<PathBuf>,
     /// The open folder and the follow setting the model was last told about.
@@ -424,6 +426,7 @@ impl SidebarTree {
             shown_elsewhere: false,
             lens: None,
             selected_in_view: true,
+            in_dialog: false,
             home: dirs::home_dir(),
             followed: None,
             was_home: false,
@@ -608,11 +611,17 @@ impl SidebarTree {
         cx.global::<crate::settings::Settings>().sidebar_tree_follow
     }
 
-    fn click_row(&mut self, id: NodeId, ctrl: bool, cx: &mut Context<Self>) {
+    fn click_row(&mut self, id: NodeId, ev: &ClickEvent, cx: &mut Context<Self>) {
         let Some(path) = self.model.path_of(id).map(Path::to_path_buf) else { return };
-        if ctrl {
+        if ev.modifiers().control {
             self.model.set_cursor(id);
             cx.emit(TreeEvent::OpenTab(path, false));
+        } else if cx.global::<crate::settings::Settings>().sidebar_in_new_tab && !self.in_dialog && !self.model.is_marked(&path) {
+            // (as on the sidebar's other rows: the folder in front gets no second tab, and a double click one tab)
+            self.model.set_cursor(id);
+            if ev.click_count() < 2 {
+                cx.emit(TreeEvent::OpenTab(path, ev.modifiers().shift));
+            }
         } else {
             self.select(id, path, cx);
         }
@@ -1133,7 +1142,7 @@ impl SidebarTree {
                     this.toggle(id, cx);
                     return;
                 }
-                this.click_row(id, ev.modifiers().control, cx);
+                this.click_row(id, ev, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1307,7 +1316,12 @@ impl Workspace {
             }
             return;
         }
-        if self.side_tree.view.is_some() {
+        let in_dialog = self.picker.is_some();
+        if let Some(view) = self.side_tree.view.clone() {
+            // (a window becomes a dialog after it was made)
+            if view.read(cx).in_dialog != in_dialog {
+                view.update(cx, |t, _| t.in_dialog = in_dialog);
+            }
             return;
         }
         let (places, scroll) = (self.places.clone(), self.side_tree.scroll.clone());
@@ -1351,7 +1365,7 @@ impl Workspace {
         match ev {
             // not `navigate`: that gives the focus to the file list, and the tree keeps it like Explorer's navigation pane does
             TreeEvent::Navigate(path) => {
-                self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Path(path.clone()), cx));
+                self.active_tab().clone().update(cx, |v, cx| v.open_place(Location::Path(path.clone()), cx));
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
             }
             TreeEvent::OpenTab(path, shift) => self.open_tab_as_set(Location::Path(path.clone()), *shift, window, cx),

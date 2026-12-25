@@ -127,17 +127,10 @@ pub struct TextView {
 pub(crate) fn syntax_highlight(path: &Path, text: &str, dark: bool) -> Option<Spans> {
     use syntect::easy::HighlightLines;
     use syntect::highlighting::ThemeSet;
-    use syntect::parsing::SyntaxSet;
     use std::sync::OnceLock;
-    static SS: OnceLock<SyntaxSet> = OnceLock::new();
     static TS: OnceLock<ThemeSet> = OnceLock::new();
-    let ss = SS.get_or_init(SyntaxSet::load_defaults_newlines);
     let ts = TS.get_or_init(ThemeSet::load_defaults);
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let syntax = ss.find_syntax_by_extension(ext).or_else(|| ss.find_syntax_by_first_line(text.lines().next().unwrap_or("")))?;
-    if syntax.name == "Plain Text" {
-        return None;
-    }
+    let (ss, syntax) = super::code_syntax::find(path, text.lines().next().unwrap_or(""))?;
     let theme = &ts.themes[if dark { "base16-ocean.dark" } else { "InspiredGitHub" }];
     let mut h = HighlightLines::new(syntax, theme);
     let mut out = Vec::new();

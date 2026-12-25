@@ -46,9 +46,10 @@ pub fn start_main_in_background() {
     run_rustyfiles(background_main_args());
 }
 
-/// The command line that opens rustyfiles' settings (the same one the main app's own tray menu leads to).
+/// The command line that opens rustyfiles' settings (the same one the main app's own tray menu leads to). `overview` is the new
+/// layout's name for what `general` opened (design 4.13); the old name still works.
 pub fn settings_args() -> Vec<String> {
-    vec!["--settings=general".to_string()]
+    vec!["--settings=overview".to_string()]
 }
 
 /// The command line that opens a folder with `path` selected in it: Explorer's own `/select,` form, which rustyfiles takes.
@@ -170,6 +171,15 @@ pub fn middle_click_app(app: &DockApp) {
     perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), |_| {});
 }
 
+/// A middle click on a running app's icon when Settings › Dock › "middle click closes" is on: asks the window used last to close,
+/// as the app menu's "Close window" does. `app.windows` is last used first, and a handle that went to another program meanwhile is
+/// not closed (`rf_win::dock::winops::WinRef`).
+pub fn close_last_window(app: &DockApp) {
+    if let Some(w) = rf_win::dock::winops::refs(&app.windows).first().copied() {
+        rf_win::dock::winops::close_window(w);
+    }
+}
+
 fn perform(action: ClickAction, launch: Option<Launch>, done: impl FnOnce(Option<String>) + Send + 'static) {
     // Every action talks to another program: starting it, or sending a window of it a show / minimise request. A program that
     // hangs would hold up whichever thread asks, so none of it runs on the UI thread. Any thread of this process may bring a window
@@ -197,7 +207,7 @@ mod tests {
     #[test]
     fn the_start_panels_actions_use_the_command_lines_rustyfiles_understands() {
         assert_eq!(background_main_args(), vec!["--no-window".to_string()]);
-        assert_eq!(settings_args(), vec!["--settings=general".to_string()]);
+        assert_eq!(settings_args(), vec!["--settings=overview".to_string()]);
         assert_eq!(show_in_folder_args(std::path::Path::new(r"C:\Users\x\a b\c.txt")), vec![r"/select,C:\Users\x\a b\c.txt".to_string()]);
     }
 

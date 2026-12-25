@@ -72,6 +72,8 @@ pub struct OpState {
     names: Vec<String>,
     /// How many items it works on: `names` keeps only the first [`NAMES_SHOWN`] of them, the ones its card can list.
     names_total: usize,
+    /// The whole paths it copies or moves between: its title has only names (issue 5104).
+    route: Route,
     /// The user sent its card / strip away (a failure stays up until then).
     dismissed: bool,
     /// Its card is folded to a one-line pill.
@@ -125,6 +127,7 @@ impl OpState {
             words: None,
             names: Vec::new(),
             names_total: 0,
+            route: Route::default(),
             dismissed: false,
             collapsed: false,
             question: None,
@@ -169,6 +172,7 @@ pub struct Ops {
 
 /// What [`Ops::glance`] says.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg(any(windows, test))]
 pub struct Glance {
     /// The newest running operation: its title and how far it is in percent (`None` before the first progress report).
     pub running: Option<(String, Option<u32>)>,
@@ -179,6 +183,7 @@ pub struct Glance {
 /// How far an operation is in percent: by its bytes when its engine counts them (a big file, a download), else by its items.
 /// (Discord, a HyperDownload torrent: the status bar said 0% at half way, as a download is one item until it ends; its card, which
 /// goes by the bytes, said 55%.)
+#[cfg(any(windows, test))]
 fn percent_of(done: u32, total: u32, (bytes_done, bytes_total): (u64, u64)) -> Option<u32> {
     if bytes_total > 0 {
         return Some((u128::from(bytes_done.min(bytes_total)) * 100 / u128::from(bytes_total)) as u32);
@@ -194,6 +199,7 @@ fn fraction_of(done: u32, total: u32, (bytes_done, bytes_total): (u64, u64)) -> 
     (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0))
 }
 
+#[cfg(any(windows, test))]
 fn glance_of(ops: &[OpState]) -> Glance {
     let running = ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.title.clone(), percent_of(o.done, o.total, o.bytes.get())));
     let failed = ops.iter().rev().find_map(|o| match &o.phase {
@@ -293,6 +299,7 @@ impl Ops {
     }
 
     /// The newest running operation for HyperIsland: its id, title and how far it is in percent (`None` before the first report).
+    #[cfg(windows)]
     pub fn newest_running(&self) -> Option<(u64, String, Option<u32>)> {
         self.ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.id, o.title.clone(), percent_of(o.done, o.total, o.bytes.get())))
     }
@@ -302,6 +309,7 @@ impl Ops {
     }
 
     /// For a window that has no Status Center button of its own (the desktop): the newest running operation and the newest failure.
+    #[cfg(any(windows, test))]
     pub fn glance(&self) -> Glance {
         glance_of(&self.ops)
     }
@@ -849,6 +857,7 @@ fn start_tracked(
                                     op.total = t;
                                     op.done = d;
                                     op.stats.update(op.started.elapsed().as_secs_f64(), (d, t), op.bytes.get());
+                                    op.stats.report_speed(op.bytes.reported_speed().map(|v| v as f64));
                                 }
                                 if cur.is_some() {
                                     op.current = cur.map(progress_current);
@@ -1044,6 +1053,7 @@ fn paste_prompt_window(origin: AnyWindowHandle, cx: &App) -> Option<AnyWindowHan
 ///
 /// Names already in the folder are asked about first, as Explorer asks (issue 673: files copied in a Remote Desktop window were
 /// pasted as "test (2).txt" where Explorer offers to replace them): replace, skip, keep both, or cancel the paste.
+#[cfg(windows)]
 pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
     paste_virtual_with_owner(cx, None, dest, after);
 }
@@ -1227,12 +1237,13 @@ fn transfer_inner(
 /// entries or Ctrl+C / Ctrl+V already extracted them.
 fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
     let title = format!("{} {} → {}", t!("Arşivden kopyalanıyor:"), named(&sources), short(&dest));
+    let route = route_of(&sources, &dest);
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         reread(cx);
         cx.refresh_windows();
     });
-    start_with(
+    let id = start_with_id(
         cx,
         title,
         move |t| {
@@ -1248,6 +1259,7 @@ fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std
         },
         Some(on_done),
     );
+    set_route(cx, id, route);
 }
 
 fn transfer_now(
@@ -1283,6 +1295,7 @@ fn transfer_now(
     if rf_win::ftp::is_remote(&dest) {
         let url = dest.to_string_lossy().replace('\\', "/");
         let title = format!("{}: {} → {}", t!("Kopyalanıyor"), named(&sources), short(&dest));
+        let route = route_of(&sources, &dest);
         let (reread, noted) = reread_after();
         let on_done: OnDone = Box::new(move |_, cx: &mut App| {
             if let Some(f) = after {
@@ -1290,7 +1303,7 @@ fn transfer_now(
             }
             reread(cx);
         });
-        start_tracked(
+        let id = start_tracked(
             cx,
             title,
             move |t| {
@@ -1317,6 +1330,7 @@ fn transfer_now(
             Some(on_done),
             paste_window,
         );
+        set_route(cx, id, route);
         return;
     }
     let verb = match kind {
@@ -1357,6 +1371,7 @@ fn transfer_now(
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
     let listed = sources.clone();
+    let route = route_of(&sources, &dest);
     let queue_slot = transfer_queue().reserve();
     let id = start_tracked(cx, title, move |t| {
         let _queue_slot = queue_slot;
@@ -1365,8 +1380,11 @@ fn transfer_now(
         }) {
             return Ok(false);
         }
-        let _arriving = Arriving::bringing(&dest, &sources);
-        noted.note(kind, &sources, &dest);
+        let _arriving = Arriving::bringing(&dest, &rf_win::wide::long_names(&sources));
+        // (a drop names items past 260 characters by their short names: the pane they leave is found by the real ones, issue 4924)
+        let mut touched = rf_win::wide::long_names(&sources);
+        touched.extend(sources.iter().filter(|s| s.to_string_lossy().contains('~')).cloned());
+        noted.note(kind, &touched, &dest);
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
         *t.names.lock().unwrap() = replay.unwrap_or_default();
@@ -1404,6 +1422,7 @@ fn transfer_now(
     }, Some(on_done), paste_window);
     set_extras(cx, id, Some(words), Some(open_dest), record.then_some(mark));
     set_names(cx, id, &listed);
+    set_route(cx, id, route);
 }
 
 #[cfg(windows)]
@@ -1419,6 +1438,7 @@ fn cloud_transfer(
     let queue_one = cx.global::<crate::settings::Settings>().copy_queue_one;
     let slot = transfer_queue().reserve();
     let listed = sources.clone();
+    let route = route_of(&sources, &dest);
     let arrived = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let landed = arrived.clone();
     let (reread, noted) = reread_after();
@@ -1452,6 +1472,7 @@ fn cloud_transfer(
     }, Some(on_done), paste_window);
     mark_cloud(cx, id);
     set_names(cx, id, &listed);
+    set_route(cx, id, route);
 }
 
 #[cfg(windows)]
@@ -1551,6 +1572,84 @@ pub fn set_names(cx: &mut App, id: u64, paths: &[std::path::PathBuf]) {
             op.names_total = total;
         }
     });
+}
+
+/// Where a copy or a move takes its items from and where it puts them, as the user reads it. A side is `None` when there is no path
+/// to show: a phone's folder has only Windows' own name for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Route {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// A path in full, without the password an FTP address may carry.
+fn whole_path(p: &Path) -> Option<String> {
+    // (an @ in a cloud account's name is not the end of a password)
+    if let Some(folder) = rf_core::hyperdrive::CloudPath::parse(p) {
+        return Some(folder.address().to_string_lossy().into_owned());
+    }
+    let text = p.to_string_lossy();
+    if rf_win::ftp::is_remote(p) {
+        return Some(rf_core::history::redact_credentials(&text.replace('\\', "/")));
+    }
+    (!text.starts_with("::")).then(|| text.into_owned())
+}
+
+/// The paths the Status Center shows for a transfer (issue 5104): the one item itself, the folder several items are in, or that they
+/// come from several folders; and the folder they go to.
+fn route_of(sources: &[std::path::PathBuf], dest: &Path) -> Route {
+    let from = match sources {
+        [] => None,
+        [one] => whole_path(one),
+        // (a paste can bring 100,000 items: their folders are compared as text, without reading the path's parts again)
+        [first, rest @ ..] => match first.parent() {
+            Some(dir) if rest.iter().all(|p| p.parent().is_some_and(|d| d.as_os_str() == dir.as_os_str())) => whole_path(dir),
+            _ => Some(t!("Birden çok klasör").to_string()),
+        },
+    };
+    Route { from, to: whole_path(dest) }
+}
+
+fn set_route(cx: &mut App, id: u64, route: Route) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    entity.update(cx, |ops, cx| {
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+            op.route = route;
+        }
+        cx.notify();
+    });
+}
+
+/// A path as a card shows it: it wraps after a folder's name (a zero-width space there, as in the preview pane's "Location"), and a
+/// very long one loses its middle, never the drive or the last folder, which tell the most.
+fn path_lines(path: &str) -> String {
+    xfer::middle_truncate(path, 100).replace('\\', "\\\u{200B}").replace('/', "/\u{200B}")
+}
+
+/// "Source: C:\Users\x\file.zip" and "Destination: D:\Backup" under an operation's title. The whole path is shown under the
+/// pointer.
+fn render_route(op: &OpState, p: &Palette) -> Vec<AnyElement> {
+    [("op-from", t!("Kaynak:"), &op.route.from), ("op-to", t!("Hedef:"), &op.route.to)]
+        .into_iter()
+        .filter_map(|(key, label, path)| {
+            let path = path.clone()?;
+            let shown = crate::rtl::display_text(&path_lines(&path));
+            Some(
+                h_flex()
+                    .id((key, op.id as usize))
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .items_start()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .tooltip(move |_, cx| rf_ui::tooltip::text(&path, cx))
+                    .child(div().flex_shrink_0().text_color(p.text_tertiary).child(label))
+                    .child(div().flex_1().min_w_0().child(shown))
+                    .into_any_element(),
+            )
+        })
+        .collect()
 }
 
 /// How many of an operation's names its card lists.
@@ -1718,6 +1817,8 @@ pub enum ExtractTo {
     Smart,
     /// This folder, as is.
     Into(std::path::PathBuf),
+    /// A new folder named after the archive, inside this folder (right-drag drop target).
+    NamedInto(std::path::PathBuf),
     /// "Smart", inside this folder (several archives extracted to a chosen folder).
     SmartInto(std::path::PathBuf),
 }
@@ -1847,15 +1948,31 @@ fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: Extract
     ask_then_extract(cx, rest, to);
 }
 
+/// The files to send to the Recycle Bin once `archive` was extracted (issues 3055, 3496): every part of a split set, or nothing when
+/// the archive still holds something the disk does not (`left_out`: a file skipped because its name was taken, a link), or when a
+/// drive's bin would not take them (`no_bin`): the setting never deletes an archive for good.
+fn extracted_to_recycle(archive: &std::path::Path, left_out: bool, no_bin: &dyn Fn(&[std::path::PathBuf]) -> bool) -> Vec<std::path::PathBuf> {
+    if left_out {
+        return Vec::new();
+    }
+    let set = rf_archive::volume_set(archive);
+    if no_bin(&set) { Vec::new() } else { set }
+}
+
 fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     let title = match &to {
-        ExtractTo::Into(d) | ExtractTo::SmartInto(d) => format!("{} {} → {}", t!("Çıkarılıyor:"), short(&archive), short(d)),
+        ExtractTo::Into(d) | ExtractTo::NamedInto(d) | ExtractTo::SmartInto(d) => format!("{} {} → {}", t!("Çıkarılıyor:"), short(&archive), short(d)),
         _ => format!("{} {}", t!("Çıkarılıyor:"), short(&archive)),
     };
     // the folder holding the result, when it is a new one: opened afterwards if the user wants
     let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
     let made2 = made.clone();
-    let taken = cx.global::<crate::settings::Settings>().extract_taken;
+    let (taken, recycle) = {
+        let s = cx.global::<crate::settings::Settings>();
+        (s.extract_taken, s.recycle_after_extract)
+    };
+    let spent = Arc::new(parking_lot::Mutex::new(Vec::<std::path::PathBuf>::new()));
+    let spent2 = spent.clone();
     let (reread, noted) = reread_after();
     let work = move |t: Arc<Tracker>| {
         // an archive inside another archive (issue 2973) is extracted from its copy and what
@@ -1863,7 +1980,9 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         use rf_archive::Place;
         let mut archive = archive;
         let mut parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        if !archive.exists() {
+        // (the copy of an inner archive is a temporary file: only an archive the user has on the disk is recycled)
+        let own_file = archive.exists();
+        if !own_file {
             if let Some((outer, _)) = crate::archive_view::split_inside(&archive) {
                 if let Some(real) = crate::archive_view::member_file_with(&archive, &|| t.cancel.load(Ordering::Relaxed)) {
                     parent = outer.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -1881,6 +2000,7 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             ExtractTo::Here => (parent.clone(), Place::Folder),
             ExtractTo::Named => (parent.clone(), Place::Named),
             ExtractTo::Into(d) => (d.clone(), Place::Folder),
+            ExtractTo::NamedInto(d) => (d.clone(), Place::Named),
             ExtractTo::Smart => (parent.clone(), Place::Smart),
             ExtractTo::SmartInto(d) => (d.clone(), Place::Smart),
         };
@@ -1889,10 +2009,18 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         let stop = || cancel.load(Ordering::Relaxed);
-        let mut ask = |found: &[rf_archive::Clash]| ask_taken(&t, taken, &archive, found);
+        let mut skipped = false;
+        let mut ask = |found: &[rf_archive::Clash]| {
+            let answers = ask_taken(&t, taken, &archive, found);
+            skipped = answers.iter().flatten().any(|a| *a == rf_archive::Taken::Skip);
+            answers
+        };
         match rf_archive::extract_asking(&archive, &into, place, &opts, &mut ask, &mut prog, &stop) {
-            Ok((_, result)) => {
+            Ok((stats, result)) => {
                 *made2.lock() = (result != parent).then_some(result);
+                if recycle && own_file {
+                    *spent2.lock() = extracted_to_recycle(&archive, skipped || stats.skipped > 0, &rf_win::fastrecycle::bin_refuses_any);
+                }
                 Ok(true)
             }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
@@ -1912,6 +2040,11 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             if dir.is_dir() {
                 crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx);
             }
+        }
+        // the delete of the right-click menu: its own card, with Undo
+        let spent = std::mem::take(&mut *spent.lock());
+        if ok && !spent.is_empty() {
+            delete(cx, spent, false);
         }
     });
     start_with(cx, title, work, Some(done));
@@ -2688,6 +2821,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                 .when(ops.read(cx).is_expanded(op.id), |d| {
                     d.child(render_names(op, p))
                 })
+                .children(render_route(op, p))
                 .when_some(running.then(|| crate::downloads_view::card_bar(op.id, &p)).flatten(), |d, bar| d.child(bar))
                 .when(running && crate::downloads_view::card_bar(op.id, &p).is_none(), |d| {
                     d.child(
@@ -2883,6 +3017,34 @@ mod tests {
         assert_eq!(t(3_600_000), "1 h");
         assert_eq!(t(3_720_000), "1 h 2 min");
         assert_eq!(super::took_text_with(4249, ("sn", "dk", "sa"), ','), "4,2 sn");
+    }
+
+    #[test]
+    fn a_transfer_says_the_whole_paths_it_works_between() {
+        use std::path::Path;
+        let dir = Path::new("disk").join("Downloads");
+        let to = Path::new("backup").join("2026");
+        let text = |p: &Path| Some(p.to_string_lossy().into_owned());
+        let one = super::route_of(&[dir.join("file.zip")], &to);
+        assert_eq!((one.from, one.to), (text(&dir.join("file.zip")), text(&to)), "one item is named itself");
+        let two = super::route_of(&[dir.join("a.txt"), dir.join("b.txt")], &to);
+        assert_eq!(two.from, text(&dir), "several items: the folder they are in");
+        let apart = super::route_of(&[dir.join("a.txt"), to.join("b.txt")], &dir);
+        assert_eq!(apart.from.as_deref(), Some(crate::t!("Birden çok klasör")), "a search's results can come from anywhere");
+        assert_eq!(super::route_of(&[], &to).from, None);
+        // an FTP address may carry a password, and a phone's folder has no path to read
+        let ftp = super::route_of(&[dir.join("a.txt")], Path::new("ftp://me:secret@host/pub"));
+        assert_eq!(ftp.to.as_deref(), Some("ftp://me@host/pub"));
+        let phone = Path::new("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}").join("a.jpg");
+        assert_eq!(super::route_of(&[phone], &to), super::Route { from: None, to: text(&to) });
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_drive_and_its_last_folder() {
+        assert_eq!(super::path_lines("D:\\Backup"), "D:\\\u{200B}Backup", "it may wrap after a folder only");
+        let deep = format!("C:\\{}Backup", "a long folder name\\".repeat(12));
+        let shown = super::path_lines(&deep).replace('\u{200B}', "");
+        assert!(shown.chars().count() <= 100 && shown.starts_with("C:\\") && shown.ends_with("\\Backup"), "{shown}");
     }
 
     #[test]
@@ -3885,5 +4047,33 @@ mod one_per_set_tests {
         assert_eq!(got, vec![p(r"C:\d\Film.part1.rar"), p(r"C:\d\other.zip"), p(r"C:\d\backup.7z.001")]);
         // archives that are no parts of a set are all kept, in their order
         assert_eq!(super::one_per_set(vec![p("b.zip"), p("a.zip")], &set_of), vec![p("b.zip"), p("a.zip")]);
+    }
+}
+
+#[cfg(test)]
+mod extracted_to_recycle_tests {
+    use super::extracted_to_recycle;
+    use std::path::PathBuf;
+
+    /// Issues 3055 and 3496: the whole set goes, and nothing goes that was not fully extracted or would be deleted for good.
+    #[test]
+    fn an_extracted_archive_is_recycled_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("rf-extracted-to-recycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |n: &str| {
+            let p = dir.join(n);
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let zip = file("a.zip");
+        let parts = vec![file("film.part1.rar"), file("film.part2.rar"), file("film.part3.rar")];
+        file("film.nfo");
+        let bin = |_: &[PathBuf]| false;
+        assert_eq!(extracted_to_recycle(&zip, false, &bin), vec![zip.clone()]);
+        assert_eq!(extracted_to_recycle(&parts[0], false, &bin), parts);
+        assert!(extracted_to_recycle(&zip, true, &bin).is_empty(), "something in it was left out");
+        // (one part the bin does not take keeps the others too)
+        assert!(extracted_to_recycle(&parts[0], false, &|p: &[PathBuf]| p.contains(&parts[2])).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

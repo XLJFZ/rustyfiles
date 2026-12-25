@@ -164,9 +164,11 @@ impl AppMenu {
     }
 }
 
-/// The Start panel's measures at the size chosen in Settings (100 % where there are no settings: a test).
+/// The Start panel's measures at the size chosen in Settings (100 % where there are no settings: a test), a little narrower where the
+/// next island stands close (`grow_host::start_room`).
 pub(super) fn dims(cx: &App) -> page::Dims {
-    cx.try_global::<Settings>().map_or(page::DIMS, |s| page::dims(s.dock_start_size))
+    let d = cx.try_global::<Settings>().map_or(page::DIMS, |s| page::dims(s.dock_start_size));
+    super::grow_host::start_room(cx).map_or(d, |room| page::narrowed(d, room))
 }
 
 pub struct StartView {
@@ -747,10 +749,7 @@ impl StartView {
                 let list = quick_search::apps();
                 let fresh = last.as_ref().is_none_or(|l| !Arc::ptr_eq(l, &list));
                 let sorted = fresh.then(|| {
-                    let mut v: Vec<AppEntry> = (*list).clone();
-                    startlist::sort_apps(&mut v, turkish);
-                    let rows = startlist::rows(&v, turkish);
-                    (v, rows)
+                    startlist::sort_and_rows((*list).clone(), turkish)
                 });
                 let pins = if have_pins { None } else { load_or_seed_pins(&list) };
                 (list, sorted, pins)
@@ -1235,7 +1234,7 @@ impl StartView {
                 let app = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned()?;
                 let (col, row) = (i % self.dims.cols, (i % self.layout.per_page.max(1)) / self.dims.cols);
                 let top = RESULTS_TOP + page::HEAD_H;
-                Some((app, point(px(PAD + col as f32 * CELL_W + CELL_W / 2.0), px(top + row as f32 * page::TILE_H + page::TILE_H / 2.0))))
+                Some((app, point(px(PAD + col as f32 * self.dims.cell + self.dims.cell / 2.0), px(top + row as f32 * page::TILE_H + page::TILE_H / 2.0))))
             }
             // (a recommended entry is a document: it has no app menu)
             (_, _, Some(Cursor::App(j))) => {

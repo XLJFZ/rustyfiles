@@ -251,8 +251,30 @@ pub fn icon_gap_with(dock: f32, peak: f32) -> f32 {
 /// area is narrowed to it; one taller than the room above the dock is shortened to that room. `scale` is the monitor's (the pop-up's
 /// own contents do not follow the dock's size); `dock` is the dock's size factor, which only moves the pop-up higher.
 pub fn above_icon(icon_center: i32, glass_top: i32, size: (f32, f32), scale: f32, dock: f32, work: Rect) -> Rect {
+    above_icon_with_gap(icon_center, glass_top, size, scale, icon_gap(dock), work)
+}
+
+/// The hover preview's own gap above the glass with the near-preview setting on, logical px: a small step over the glass, or over
+/// the grown icon under the pointer when that stands higher (`icon_reach`).
+pub const PREVIEW_GAP: f32 = 8.0;
+/// Clearance kept between a grown icon's top and a near preview, logical px.
+pub const ICON_CLEAR: f32 = 2.0;
+
+/// How far an icon grows above the glass's top edge at its peak magnification (`foot` is its baseline height above the glass's bottom
+/// edge, in dock units). Zero when it stays inside the glass.
+pub fn icon_reach(peak: f32, foot: f32) -> f32 {
+    (foot + super::layout::ICON_REST * peak - super::layout::MIDDLE_HEIGHT).max(0.0)
+}
+
+/// The near preview's gap above the glass, logical px, clear of an icon with `reach` on a dock of size factor `dock`.
+pub fn preview_gap(reach: f32, dock: f32) -> f32 {
+    PREVIEW_GAP.max(reach.max(0.0) * super::size::sane(dock) + ICON_CLEAR)
+}
+
+/// [`above_icon`] with an explicit gap in logical px (for a hover preview that does not use `icon_gap(dock)`).
+pub fn above_icon_with_gap(icon_center: i32, glass_top: i32, size: (f32, f32), scale: f32, gap: f32, work: Rect) -> Rect {
     let w = px(size.0, scale).clamp(1, work.width().max(1));
-    let gap = px(icon_gap(dock), scale);
+    let gap = px(gap, scale);
     let room = (glass_top - gap - work.top).max(1);
     let h = px(size.1, scale).clamp(1, room);
     let bottom = glass_top - gap;
@@ -263,7 +285,12 @@ pub fn above_icon(icon_center: i32, glass_top: i32, size: (f32, f32), scale: f32
 
 /// Place an upright pop-up inward from a vertical dock, centred on its icon.
 pub fn beside_icon(icon_center: i32, glass_left: i32, size: (f32, f32), scale: f32, dock: f32, work: Rect) -> Rect {
-    let right = (glass_left - px(icon_gap(dock), scale)).min(work.right).max(work.left + 1);
+    beside_icon_with_gap(icon_center, glass_left, size, scale, icon_gap(dock), work)
+}
+
+/// [`beside_icon`] with an explicit gap in logical px, so the near-preview setting applies beside a vertical dock too.
+pub fn beside_icon_with_gap(icon_center: i32, glass_left: i32, size: (f32, f32), scale: f32, gap: f32, work: Rect) -> Rect {
+    let right = (glass_left - px(gap, scale)).min(work.right).max(work.left + 1);
     let w = px(size.0, scale).clamp(1, right - work.left);
     let h = px(size.1, scale).clamp(1, work.height().max(1));
     let top = (icon_center - h / 2).clamp(work.top, (work.bottom - h).max(work.top));
@@ -287,19 +314,33 @@ pub fn at_pointer(cursor: (i32, i32), size: (f32, f32), scale: f32, work: Rect) 
 
 /// The room above the dock's glass for a pop-up, logical px (what [`above_icon`] shortens a tall pop-up to).
 pub fn room_above(glass_top: i32, scale: f32, dock: f32, work: Rect) -> f32 {
-    let room = (glass_top - px(icon_gap(dock), scale) - work.top).max(1);
+    room_above_with_gap(glass_top, scale, icon_gap(dock), work)
+}
+
+/// [`room_above`] with an explicit gap in logical px.
+pub fn room_above_with_gap(glass_top: i32, scale: f32, gap: f32, work: Rect) -> f32 {
+    let room = (glass_top - px(gap, scale) - work.top).max(1);
     room as f32 / scale.max(0.01)
 }
 
-/// Whether the pointer (`cursor`, device px, screen coordinates) is on NEITHER the open preview (`preview`) NOR the dock's middle glass
-/// (`glass`, with the part an icon grows over its top edge). The pointer's leaving is otherwise only known from the toolkit's hover
-/// events, and Windows tells a window that the pointer left it without a last move event: a pointer that goes from a card straight out
-/// of the preview, or from an icon up out of the dock's window, would leave the machine believing it is still there. The caller asks
-/// this while a preview is open and, when it is true, tells the machine that the pointer left both. Inside the dock's glass the toolkit's
-/// own events are reliable (the pointer moves inside that window), so the glass counts as "not away" whatever icon is under it.
-pub fn pointer_away(cursor: (i32, i32), preview: Rect, glass: Rect, scale: f32, dock: f32) -> bool {
-    let dock = Rect::new(glass.left, glass.top - px(ICON_GROW * super::size::sane(dock), scale), glass.right, glass.bottom);
-    !preview.contains(cursor.0, cursor.1) && !dock.contains(cursor.0, cursor.1)
+/// The room to the left of a right-side dock's glass, logical px (how wide a near preview may be beside it).
+pub fn room_beside_with_gap(glass_left: i32, scale: f32, gap: f32, work: Rect) -> f32 {
+    let room = (glass_left - px(gap, scale) - work.left).max(1);
+    room as f32 / scale.max(0.01)
+}
+
+/// Whether the pointer (`cursor`, device px, screen coordinates) is on NEITHER the open preview (`preview`) NOR any island glass of
+/// the dock (`glasses` with the part an icon grows over its top edge). Every island counts here. A running app on the left island
+/// opens the same preview as one in the middle. Counting only the middle glass read a pointer still resting on the left island as
+/// away and the preview closed under it (issue 5443). The pointer leaving is otherwise only known from the toolkit hover events and
+/// Windows tells a window that the pointer left it without a last move event. A pointer that goes from a card straight out of the
+/// preview or from an icon up out of the dock window would leave the machine believing it is still there. The caller asks this while
+/// a preview is open and tells the machine that the pointer left both when it is true. Inside an island glass the toolkit events are
+/// reliable because the pointer moves inside that window. The glass counts as not away whatever icon is under it.
+pub fn pointer_away(cursor: (i32, i32), preview: Rect, glasses: &[Rect], scale: f32, dock: f32) -> bool {
+    let grow = px(ICON_GROW * super::size::sane(dock), scale);
+    !preview.contains(cursor.0, cursor.1)
+        && !glasses.iter().any(|glass| Rect::new(glass.left, glass.top - grow, glass.right, glass.bottom).contains(cursor.0, cursor.1))
 }
 
 // ---------------------------------------------------------------- the preview's cards
@@ -875,19 +916,24 @@ mod tests {
         let preview = Rect::new(1000, 900, 1400, 1100);
         let glass = Rect::new(900, 1134, 1500, 1206);
         // on a card, on the dock's glass, on an icon grown over the glass's top edge (8 px at 100 %)
-        assert!(!pointer_away((1200, 1000), preview, glass, 1.0, 1.0));
-        assert!(!pointer_away((1200, 1170), preview, glass, 1.0, 1.0));
-        assert!(!pointer_away((1200, 1127), preview, glass, 1.0, 1.0), "the grown icon is the dock");
-        // the 16 px gap between them, beside the preview, above it, on another island, off the screen's work area
-        assert!(pointer_away((1200, 1115), preview, glass, 1.0, 1.0), "the gap is neither");
-        assert!(pointer_away((1450, 1000), preview, glass, 1.0, 1.0));
-        assert!(pointer_away((1200, 850), preview, glass, 1.0, 1.0));
-        assert!(pointer_away((300, 1170), preview, glass, 1.0, 1.0));
+        assert!(!pointer_away((1200, 1000), preview, &[glass], 1.0, 1.0));
+        assert!(!pointer_away((1200, 1170), preview, &[glass], 1.0, 1.0));
+        assert!(!pointer_away((1200, 1127), preview, &[glass], 1.0, 1.0), "the grown icon is the dock");
+        // the 16 px gap between them and beside the preview and above it and off the screen work area
+        assert!(pointer_away((1200, 1115), preview, &[glass], 1.0, 1.0), "the gap is neither");
+        assert!(pointer_away((1450, 1000), preview, &[glass], 1.0, 1.0));
+        assert!(pointer_away((1200, 850), preview, &[glass], 1.0, 1.0));
+        assert!(pointer_away((300, 1170), preview, &[glass], 1.0, 1.0));
+        // issue 5443: the left island glass counts as the dock too and the gap between the islands does not
+        let left = Rect::new(100, 1134, 500, 1206);
+        assert!(!pointer_away((300, 1170), preview, &[left, glass], 1.0, 1.0), "the left island is the dock");
+        assert!(!pointer_away((300, 1127), preview, &[left, glass], 1.0, 1.0), "the grown icon is the dock");
+        assert!(pointer_away((700, 1170), preview, &[left, glass], 1.0, 1.0), "between the islands is away");
         // the right/bottom edge is outside, as everywhere else
-        assert!(pointer_away((1400, 1000), preview, glass, 1.0, 1.0));
+        assert!(pointer_away((1400, 1000), preview, &[glass], 1.0, 1.0));
         // the growth is scaled with the monitor: 8 px at 100 % is 12 px at 150 %
-        assert!(!pointer_away((1200, 1123), preview, glass, 1.5, 1.0));
-        assert!(pointer_away((1200, 1123), preview, glass, 1.0, 1.0));
+        assert!(!pointer_away((1200, 1123), preview, &[glass], 1.5, 1.0));
+        assert!(pointer_away((1200, 1123), preview, &[glass], 1.0, 1.0));
     }
 
     #[test]
@@ -1180,4 +1226,39 @@ mod tests {
         assert_eq!(l.card_at((1.0, 1.0)), None, "the window's own padding");
         assert_eq!(l.card_at((-5.0, 10.0)), None);
     }
+    #[test]
+    fn a_near_preview_stands_a_small_step_over_the_glass_and_clear_of_the_grown_icon() {
+        use super::super::magnify::Strength;
+        let foot = 14.0; // (72 - 44) / 2, middle island's baseline without labels
+        for s in [Strength::Off, Strength::Subtle] {
+            assert_eq!(icon_reach(s.peak(), foot), 0.0, "{s:?}");
+            assert_eq!(preview_gap(icon_reach(s.peak(), foot), 1.0), PREVIEW_GAP);
+        }
+        let full = icon_reach(Strength::Full.peak(), foot);
+        assert!((full - 10.2).abs() < 1e-3, "{full}");
+        assert!((preview_gap(full, 1.0) - 12.2).abs() < 1e-3);
+        let named = icon_reach(Strength::Full.peak(), foot + 13.0);
+        assert!(named > icon_gap(1.0), "with labels the grown icon stands higher than the pop-up gap");
+        assert!(preview_gap(named, 1.0) >= named + ICON_CLEAR - 1e-3);
+        assert!((preview_gap(full, 1.5) - (10.2 * 1.5 + 2.0)).abs() < 1e-3);
+        assert_eq!(preview_gap(-5.0, 1.0), PREVIEW_GAP);
+        assert_eq!(preview_gap(full, f32::NAN), preview_gap(full, 1.0));
+
+        // with the setting off, above_icon and room_above keep the upstream gap and geometry
+        let normal = above_icon(1_000, 1_334, (200.0, 140.0), 1.0, 1.0, WORK);
+        assert_eq!(normal.bottom, 1_334 - px(icon_gap(1.0), 1.0));
+        // with it on, the preview sits at preview_gap above the glass (8 px when the icon does not reach out)
+        let near = above_icon_with_gap(1_000, 1_334, (200.0, 140.0), 1.0, preview_gap(0.0, 1.0), WORK);
+        assert_eq!(near.bottom, 1_334 - 8);
+        assert!((room_above_with_gap(1_334, 1.0, preview_gap(0.0, 1.0), WORK) - 1_326.0).abs() < 1e-3);
+
+        // beside a vertical dock on the right edge the preview also stands a small step from the glass
+        let wk = Rect::new(0, 0, 2_560, 1_440);
+        let side_normal = beside_icon(700, 2_500, (300.0, 140.0), 1.0, 1.0, wk);
+        let side_near = beside_icon_with_gap(700, 2_500, (300.0, 140.0), 1.0, preview_gap(0.0, 1.0), wk);
+        assert_eq!(side_near.right, 2_500 - 8);
+        assert!(side_near.right > side_normal.right, "the near preview is closer to a vertical dock than the default one");
+        assert!((room_beside_with_gap(2_500, 1.0, preview_gap(0.0, 1.0), wk) - 2_492.0).abs() < 1e-3);
+    }
+
 }

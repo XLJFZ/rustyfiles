@@ -44,13 +44,41 @@ pub(crate) fn enabled() -> bool {
 
 /// Whether a file of this name may carry a preview this module reads (by its extension only: nothing is opened).
 pub fn handles(path: &Path) -> bool {
-    ENABLED.load(Ordering::Relaxed)
+    enabled()
         && path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "arw", "cr2", "cr3", "nef", "dng"].iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
 
 /// The file's embedded preview, its long side at most `size` and turned upright; `None` when the file has none that fits.
 pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
+    #[cfg(target_os = "linux")]
+    {
+        return preview_rgba(path, size).map(|img| crate::thumbnails::to_bgra(&img));
+    }
+    #[cfg(not(target_os = "linux"))]
+    thumbnail_windows(path, size)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn preview_rgba(path: &Path, size: u32) -> Option<image::RgbaImage> {
     let size = size.max(16);
+    let (jpeg, orientation, _) = read_best_preview(path, size)?;
+    std::panic::catch_unwind(move || {
+        use image::ImageDecoder;
+        let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
+        let mut limits = image::Limits::default();
+        limits.reserve(decoder.total_bytes()).ok()?;
+        decoder.set_limits(limits).ok()?;
+        let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+        if let Some(o) = image::metadata::Orientation::from_exif(orientation) {
+            img.apply_orientation(o);
+        }
+        Some(crate::thumbnails::fit(img.into_rgba8(), size))
+    })
+    .ok()
+    .flatten()
+}
+
+fn read_best_preview(path: &Path, size: u32) -> Option<(Vec<u8>, u8, bool)> {
     let mut file = File::open(path).ok()?;
     let total = file.metadata().ok()?.len();
     let mut head = vec![0u8; HEAD.min(total as usize)];
@@ -80,7 +108,13 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     let mut jpeg = vec![0u8; len];
     file.seek(SeekFrom::Start(at)).ok()?;
     file.read_exact(&mut jpeg).ok()?;
-    let orientation = found.orientation;
+    Some((jpeg, found.orientation, found.main.is_none()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thumbnail_windows(path: &Path, size: u32) -> Option<Bgra> {
+    let size = size.max(16);
+    let (jpeg, orientation, raw) = read_best_preview(path, size)?;
     // (a broken preview must not take the worker down: a decoder's panic is an answer of "none" here)
     std::panic::catch_unwind(move || {
         use image::ImageDecoder;
@@ -107,6 +141,9 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
                     return Some(crate::look::decode::bgra_within(rgba, size));
                 }
             }
+        }
+        if raw {
+            return Some(crate::look::decode::raw_jpeg_within(img.into_rgba8(), size));
         }
         Some(crate::look::decode::bgra_within(img.into_rgba8(), size))
     })
@@ -230,6 +267,18 @@ fn cr3_previews(head: &[u8]) -> Option<Previews> {
         }
     }
     (!jpegs.is_empty()).then_some(Previews { jpegs, orientation, main: None })
+}
+
+// DirectLook chooses a larger minimum size than thumbnails. Share the PRVW ranges and CMT1
+// orientation, leaving the candidate size and file length checks to the RAW preview reader.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn cr3_preview_ranges(file: &mut File) -> Option<(Vec<(u32, u32)>, Option<u8>)> {
+    file.rewind().ok()?;
+    let mut head = Vec::new();
+    file.take(HEAD as u64).read_to_end(&mut head).ok()?;
+    let found = cr3_previews(&head)?;
+    let ranges = found.jpegs.into_iter().filter_map(|(at, len)| Some((at.try_into().ok()?, len.try_into().ok()?))).collect();
+    Some((ranges, Some(found.orientation)))
 }
 
 /// One box of an ISO media file: its type, where its contents begin and where it ends as its size says (which may be past what was
@@ -526,6 +575,23 @@ mod tests {
             .concat()
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn directlook_uses_the_cr3_preview_and_its_orientation() {
+        use crate::look::decode::{DecodedSource, decode_raw_preview};
+
+        let file = cr3_with(CR3_PREVIEW_UUID);
+        let path = temp("first.cr3", &file);
+        let first = decode_raw_preview(&path, 2560).expect("the PRVW first frame");
+        assert!(matches!(first.source, DecodedSource::EmbeddedJpeg));
+        assert_eq!((first.width, first.height, first.orientation), (1080, 1620, 6));
+
+        // The box still declares a JPEG but the file ends in the middle of it.
+        let short = temp("short.cr3", &file[..file.len() / 2]);
+        assert!(decode_raw_preview(&short, 2560).is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// A CR3 is an ISO media file, not a TIFF: its PRVW preview is found and turned by the orientation of its CMT1 directory.
     #[test]
     fn a_cr3_preview_is_read_and_turned_upright() {
@@ -714,6 +780,7 @@ mod tests {
         assert!(!handles(Path::new("d.png")) && !handles(Path::new("e.mp4")) && !handles(Path::new("noext")));
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn embedded_jpeg_uses_its_own_profile_and_the_containers_orientation() {
         use image::{ImageDecoder, ImageEncoder};

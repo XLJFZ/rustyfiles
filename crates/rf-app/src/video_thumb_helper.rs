@@ -15,17 +15,25 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rf_win::thumbs::Bgra;
+use rustdecoder::VideoDecoder;
 use rustdecoder::present::{Colorimetry, Converter, Params, Source};
+
+use crate::video_thumb::Request;
 
 pub const ARG: &str = "--thumb-helper";
 
 /// With no request for this long the helper ends by itself (the file manager closes an idle one sooner; this is for the case it cannot).
 const IDLE_EXIT: Duration = Duration::from_secs(5 * 60);
+/// A video whose pictures are asked for one after another stays open this long after the last.
+const HELD: Duration = Duration::from_secs(2);
+/// Decoding on from the picture where a seek can land to the place asked for stops here, and shows how far it got: a clip can have a
+/// single such picture, its first.
+const SEEK_LIMIT: Duration = Duration::from_millis(200);
 /// A thumbnail whose mean brightness (0-255) is below this is a black frame.
 const BLACK: f64 = 10.0;
 
@@ -61,12 +69,22 @@ pub fn run() -> i32 {
     }
     let mut out = std::io::stdout().lock();
     let mut converters: HashMap<usize, Converter> = HashMap::new();
+    let mut held: Option<Held> = None;
     loop {
-        let (path, size) = match rx.recv_timeout(IDLE_EXIT) {
+        let Request { path, size, place } = match rx.recv_timeout(if held.is_some() { HELD } else { IDLE_EXIT }) {
             Ok(r) => r,
+            Err(RecvTimeoutError::Timeout) if held.is_some() => {
+                held = None;
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return 0,
         };
-        let pic = if allowed(&path) { std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&mut converters, &path, size.clamp(16, 1024)))).unwrap_or(None) } else { None };
+        let size = size.clamp(16, 1024);
+        let work = || match place {
+            Some(place) => frame(&mut converters, &mut held, &path, size, place),
+            None => make(&mut converters, &path, size),
+        };
+        let pic = if allowed(&path) { std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(None) } else { None };
         if crate::video_thumb::write_reply(&mut out, pic.as_ref()).is_err() || out.flush().is_err() {
             return 1;
         }
@@ -87,6 +105,55 @@ fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> O
     // (only the start of a Matroska file is indexed: its whole table of a long film took over 5 s, issue 2116)
     let mut dec = rustdecoder::mkv::with_head_only(|| rustdecoder::VideoDecoder::open(path)).ok()?;
     let frame = dec.next_frame().ok()??;
+    let pic = shrink(converters, &dec, &frame, size)?;
+    (!is_black(&pic.data) && !is_empty_green(&pic.data)).then_some(pic)
+}
+
+/// A video opened for its pictures, and the last one shown.
+struct Held {
+    path: PathBuf,
+    dec: VideoDecoder,
+    at: Option<i64>,
+}
+
+/// The picture at `place` (0 to 1) of the video.
+fn frame(converters: &mut HashMap<usize, Converter>, held: &mut Option<Held>, path: &Path, size: u32, place: f32) -> Option<Bgra> {
+    if held.as_ref().is_none_or(|h| h.path != path) {
+        *held = None;
+        *held = Some(Held { path: path.to_path_buf(), dec: VideoDecoder::open(path).ok()?, at: None });
+    }
+    let h = held.as_mut()?;
+    let samples = &h.dec.track().samples;
+    let (first, last) = (samples.iter().map(|s| s.pts).min()?, samples.iter().map(|s| s.pts).max()?);
+    let wanted = first + ((last - first) as f64 * f64::from(place)) as i64;
+    let (key, key_pts) = seek_point(samples.iter().map(|s| (s.key, s.pts)), wanted);
+    // (sliding on to the right decodes on from where it is, unless a later seek point is nearer)
+    if h.at.is_none_or(|at| at > wanted || at < key_pts) {
+        h.dec.seek_to_sample(key);
+        h.at = None;
+    }
+    let until = Instant::now() + SEEK_LIMIT;
+    let mut best = None;
+    while best.is_none() || (h.at.is_some_and(|at| at < wanted) && Instant::now() < until) {
+        let Some(f) = h.dec.next_frame().ok()? else { break };
+        h.at = Some(f.pts);
+        best = Some(f);
+    }
+    // (past the last picture: the next question starts from a seek point again)
+    let Some(f) = best else {
+        h.at = None;
+        return None;
+    };
+    shrink(converters, &h.dec, &f, size)
+}
+
+/// The sample to start decoding at for the picture shown at `wanted`: the last one before it that needs no other, and its time.
+fn seek_point(samples: impl Iterator<Item = (bool, i64)>, wanted: i64) -> (usize, i64) {
+    samples.enumerate().filter(|(_, (key, pts))| *key && *pts <= wanted).map(|(i, (_, pts))| (i, pts)).max_by_key(|(_, pts)| *pts).unwrap_or((0, i64::MIN))
+}
+
+/// A decoded picture made small on the GPU.
+fn shrink(converters: &mut HashMap<usize, Converter>, dec: &VideoDecoder, frame: &rustdecoder::Frame, size: u32) -> Option<Bgra> {
     let info = dec.info().clone();
     let params = Params { colour: Colorimetry::from_vui(&info.vui, info.width, info.height), rotation: info.rotation, flip: false };
     let gpu = dec.gpu();
@@ -100,13 +167,13 @@ fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> O
             Converter::new(&gpu.device, &gpu.context).ok()?
         }
     };
-    let r = conv.thumbnail(&Source::from_frame(&frame), &params, size);
+    let r = conv.thumbnail(&Source::from_frame(frame), &params, size);
     // (kept for the next picture on this device: only a converter that worked is)
     if r.is_ok() {
         converters.insert(key, conv);
     }
     let (w, h, mut data) = r.ok()?;
-    if w == 0 || h == 0 || w > crate::video_thumb::MAX_SIDE || h > crate::video_thumb::MAX_SIDE || data.len() != (w * h * 4) as usize || is_black(&data) || is_empty_green(&data) {
+    if w == 0 || h == 0 || w > crate::video_thumb::MAX_SIDE || h > crate::video_thumb::MAX_SIDE || data.len() != (w * h * 4) as usize {
         return None;
     }
     // (the picture of a video is opaque)
@@ -175,6 +242,14 @@ mod tests {
     use super::*;
 
     /// A black picture is not a thumbnail; a dark but not black one is.
+    #[test]
+    fn a_place_is_decoded_from_the_seek_point_before_it() {
+        let samples = [(true, 0), (false, 10), (true, 20), (false, 30)];
+        let at = |wanted| super::seek_point(samples.into_iter(), wanted).0;
+        assert_eq!((at(0), at(19), at(20), at(99)), (0, 0, 2, 2));
+        assert_eq!(super::seek_point(samples.into_iter(), -5), (0, i64::MIN), "a clip that starts late begins at its start");
+    }
+
     #[test]
     fn a_black_first_picture_is_told_from_a_dark_one() {
         assert!(is_black(&vec![0u8; 4 * 64]));

@@ -730,6 +730,40 @@ pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
     Ok(out.into_values().collect())
 }
 
+/// The items anywhere below `inner` whose name `is_match` takes, at most `max`, each with the folder it is in, written below `root`
+/// (the place searched, as the window shows it). Enter in the search box inside an archive (issue 2993: it went to the disk walk,
+/// which answered "folder not found" for the archive file). Disk access.
+pub fn search_inside(archive: &Path, inner: &Path, root: &Path, is_match: &dyn Fn(&str) -> bool, max: usize) -> anyhow::Result<Vec<(Entry, PathBuf)>> {
+    Ok(matching(&listing(archive)?, &member_prefix(inner), root, is_match, max))
+}
+
+fn matching(list: &[rf_archive::ArchiveEntry], prefix: &str, root: &Path, is_match: &dyn Fn(&str) -> bool, max: usize) -> Vec<(Entry, PathBuf)> {
+    let mut out = Vec::new();
+    // (many archives have no entry for a folder: folders are told by the paths of what is in them, and listed once)
+    let mut folders = std::collections::HashSet::new();
+    for e in list {
+        let p = e.path.replace('\\', "/");
+        let Some(rest) = p.trim_matches('/').strip_prefix(prefix).filter(|rest| !rest.is_empty()) else { continue };
+        let parts: Vec<&str> = rest.split('/').collect();
+        let mut at = root.to_path_buf();
+        for (i, name) in parts.iter().enumerate() {
+            if out.len() >= max {
+                return out;
+            }
+            let is_dir = i + 1 < parts.len() || e.is_dir;
+            let here = at.join(name);
+            if (!is_dir || folders.insert(here.to_string_lossy().to_lowercase())) && is_match(name) {
+                // as `list_inside` shows them: read-only, encrypted members with the lock
+                let attrs = if is_dir { 0x10 } else { 0x01 | if e.encrypted { rf_core::attrs::ENCRYPTED } else { 0 } };
+                let (kind, size) = if is_dir { (EntryKind::Dir, 0) } else { (EntryKind::File, e.size) };
+                out.push((Entry::new(name, kind, size, e.modified_ms, 0, attrs), at.clone()));
+            }
+            at = here;
+        }
+    }
+    out
+}
+
 /// Where items opened or copied out of archives are extracted.
 pub(crate) fn temp_root() -> PathBuf {
     std::env::temp_dir().join("rustyfiles-arsiv")
@@ -1508,5 +1542,29 @@ mod tests {
 
         // restore default for other tests in the same process
         set_remember_passwords(true);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::matching;
+    use std::path::Path;
+
+    #[test]
+    fn a_search_finds_files_and_unlisted_folders_below_the_place_searched() {
+        let e = |path: &str, is_dir| rf_archive::ArchiveEntry { path: path.into(), size: 3, packed: 0, is_dir, modified_ms: 0, encrypted: false };
+        let list = [e("top/in/INSTALL.txt", false), e("top/in/other.dll", false), e("top/install_dir/a.bin", false), e("elsewhere/install.txt", false)];
+        let found = |max| -> Vec<(String, bool, String)> {
+            matching(&list, "top/", Path::new(r"C:\a.zip\top"), &|n| n.to_lowercase().contains("in"), max)
+                .into_iter()
+                .map(|(e, p)| (e.name.to_string(), e.is_dir(), p.to_string_lossy().into_owned()))
+                .collect()
+        };
+        let row = |n: &str, d, p: &str| (n.to_string(), d, p.to_string());
+        assert_eq!(
+            found(10),
+            [row("in", true, r"C:\a.zip\top"), row("INSTALL.txt", false, r"C:\a.zip\top\in"), row("install_dir", true, r"C:\a.zip\top"), row("a.bin", false, r"C:\a.zip\top\install_dir")]
+        );
+        assert_eq!(found(1).len(), 1);
     }
 }

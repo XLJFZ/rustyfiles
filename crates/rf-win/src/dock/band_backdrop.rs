@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -607,6 +607,7 @@ fn glass_options_for(spec: Spec) -> GlassOptions {
         cut_corners: true,
         shape: Some(spec.shape),
         shadow: None,
+        notch_ear: None,
     }
 }
 
@@ -771,10 +772,10 @@ fn configure_dwm(h: HWND) {
         let set = |attr, value: u32| {
             let _ = DwmSetWindowAttribute(h, attr, &value as *const u32 as *const _, size_of::<u32>() as u32);
         };
-        set(DWMWA_EXCLUDED_FROM_PEEK, 1);
         set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
         set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
         set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
+        crate::desktop_peek::track(h);
     }
 }
 

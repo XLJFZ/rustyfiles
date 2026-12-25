@@ -3,7 +3,7 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -158,7 +158,7 @@ fn answer_mouse_activation(h: HWND) {
 }
 
 /// Makes the window an island: always on top, never activated by a click, no taskbar button, not in Alt+Tab, no system corner
-/// rounding, no border colour, no shadow, and left out of Aero Peek. Does not move or resize it, does not activate it, and can be
+/// rounding, no border colour and no shadow. Does not move or resize it, does not activate it, and can be
 /// called again (it changes nothing the second time). Errors are for the window itself (not a window); the DWM attributes only exist
 /// on newer Windows and are ignored where the system does not know them.
 pub fn make_island(hwnd: isize) -> anyhow::Result<()> {
@@ -194,7 +194,7 @@ pub fn make_island(hwnd: isize) -> anyhow::Result<()> {
         set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
         set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
         set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
-        set(DWMWA_EXCLUDED_FROM_PEEK, 1);
+        crate::desktop_peek::track(h);
         answer_mouse_activation(h);
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
