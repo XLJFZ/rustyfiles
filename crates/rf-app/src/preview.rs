@@ -12,6 +12,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::icons::{self, Category};
 use crate::image_cache::ImageCache;
+use crate::look::viewers::rd_video::RdVideo;
 use crate::theme::{self, Palette};
 
 // the same pane laid out for a wide and low box (setting preview_position = bottom)
@@ -19,6 +20,8 @@ use crate::theme::{self, Palette};
 mod wide;
 
 const TEXT_LIMIT: usize = 48 * 1024;
+/// A longer line is shown in pieces (see `break_long_lines`).
+const TEXT_LINE_LIMIT: usize = 1000;
 const PREVIEW_PX: u32 = 384;
 
 /// The picture size the pane asks for, for a pane `device_px` wide: the next of a few steps up (so a resize by a few pixels asks for
@@ -60,6 +63,8 @@ pub struct Preview {
     /// (issue 3679). None while they are on their way and for a file that is not code.
     spans: Option<(PathBuf, std::sync::Arc<crate::look::viewers::text::Spans>)>,
     folder_size: Option<(PathBuf, Option<rf_win::foldersize::FolderSize>)>,
+    /// The listing was refreshed since the pane was last fed: the folder shown is measured again (`measured_again`).
+    refreshed: bool,
     /// Media/document properties (duration, resolution, …) for the current target.
     media: Option<(PathBuf, Vec<(&'static str, String)>)>,
     _media_task: Option<Task<()>>,
@@ -71,6 +76,8 @@ pub struct Preview {
     /// The pane's scrolling, for its scrollbar (issue 401: a long list of details went under the pane's edge with nothing to show
     /// that there was more).
     scroll: ScrollHandle,
+    /// The selected PDF drawn here (setting `preview_pdf_own`) instead of by the installed PDF program's preview handler.
+    pdf: Option<(PathBuf, OwnPdf)>,
     /// What the hosted preview handler currently shows: (file, screen rect).
     host: Option<(PathBuf, [i32; 4])>,
     /// Pane hidden or covered by a dialog/flyout: the host window must not show.
@@ -125,6 +132,19 @@ pub struct Preview {
     diff: Option<((PathBuf, PathBuf), Entity<crate::look::viewers::compare::CompareView>)>,
 }
 
+/// A PDF drawn by rustyfiles itself, with the pages of DirectLook (`look::viewers::pdf`).
+enum OwnPdf {
+    Opening { _task: Task<()> },
+    Shown(Entity<crate::look::viewers::pdf::PdfView>),
+    /// Windows' engine cannot show it (a password): it goes to the preview handler, as without the setting.
+    Refused,
+}
+
+/// Whether the pane draws this file as a PDF itself.
+fn own_pdf_for(on: bool, e: &Entry) -> bool {
+    on && !e.is_dir() && !e.is_cloud_placeholder() && e.ext.eq_ignore_ascii_case("pdf")
+}
+
 /// How long the previous picture may stand in for one that is still loading.
 const HOLD: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -161,6 +181,10 @@ struct PlayerUi {
     path: PathBuf,
     /// Play was pressed at least once: a video now shows in the host window.
     started: bool,
+    video: Option<RdVideo>,
+    /// rustdecoder cannot play this video (the graphics card does not decode it, say): Windows' own player does, as in DirectLook.
+    mf: bool,
+    failed: bool,
     /// The video's screen rect last sent to the host.
     rect: Option<[i32; 4]>,
     state: Option<rf_win::preview_host::MediaState>,
@@ -169,6 +193,43 @@ struct PlayerUi {
     /// Where the first play starts (the place this file was left at), until it has been used.
     resume_at: Option<f64>,
     _poll: Option<Task<()>>,
+}
+
+impl PlayerUi {
+    /// Whether this plays in the preview host (audio, and a video of Windows' player), not in a window of its own.
+    fn in_host(&self) -> bool {
+        self.started && (self.rect.is_none() || self.mf)
+    }
+
+    /// Leaves the file to Windows' player: the next frame starts it in the same place.
+    fn fall_back(&mut self, reason: &str) {
+        log::info!("video preview: rustdecoder cannot play this file: {reason}; falling back");
+        self.video = None;
+        self.mf = true;
+        self.rect = None;
+        self.state = None;
+        self._poll = None; // (called from that task: dropped once its update is over)
+    }
+
+    fn video_error(&mut self, reason: &str) {
+        log::warn!("video preview: {reason}");
+        self.video = None;
+        self.rect = None;
+        self.started = false;
+        self.state = None;
+        self.failed = true;
+        self._poll = None;
+    }
+}
+
+/// A screen rectangle as the preview host takes it.
+#[cfg(windows)]
+fn host_rect(r: [i32; 4]) -> windows::Win32::Foundation::RECT {
+    windows::Win32::Foundation::RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] }
+}
+#[cfg(not(windows))]
+fn host_rect(r: [i32; 4]) -> [i32; 4] {
+    r
 }
 
 /// The place a file that stopped at `position` of `duration` seconds is taken up again, `None` when it starts over: one that had
@@ -184,7 +245,7 @@ fn left_at(position: f64, duration: f64) -> Option<f64> {
 /// A closing window (or tab) must not leave audio playing: the app can stay in the tray.
 impl Drop for Preview {
     fn drop(&mut self) {
-        if self.host.take().is_some() || self.player.as_ref().is_some_and(|p| p.started) {
+        if self.host.take().is_some() || self.player.as_ref().is_some_and(|p| p.in_host()) {
             rf_win::preview_host::detach_for_hide();
             rf_win::sta::run_preview(|_| rf_win::preview_host::hide());
         }
@@ -199,6 +260,16 @@ enum Extra {
 
 fn is_markdown(e: &Entry) -> bool {
     matches!(&*e.ext, "md" | "markdown" | "mdx")
+}
+
+fn preview_properties(path: &Path) -> Vec<(&'static str, String)> {
+    let mut props = rf_win::props::media_props(path);
+    #[cfg(windows)]
+    if let Some(colour) = rf_win::pane_picture::source_colour(path) {
+        let at = props.iter().rposition(|(k, _)| matches!(*k, "Boyutlar" | "Bit derinliği")).map_or(props.len(), |i| i + 1);
+        props.insert(at, ("Renk uzayı", colour));
+    }
+    props
 }
 
 /// Types whose properties hold more than the file system knows (a length, a resolution, an author).
@@ -315,14 +386,26 @@ fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Ent
     }
 }
 
+/// The folder to measure again because the listing was refreshed (F5) while the item stayed the same: a change inside a folder
+/// often shows in neither the time nor the size the listing has for it, so the pane kept the old size (issue 5465). None for a
+/// folder whose size was not asked for yet: it goes on waiting for its button.
+fn measured_again(refreshed: bool, decision: TargetDecision, size: &Option<(PathBuf, Option<rf_win::foldersize::FolderSize>)>) -> Option<PathBuf> {
+    if !refreshed || decision == TargetDecision::New {
+        return None;
+    }
+    size.as_ref().map(|(path, _)| path.clone())
+}
+
 impl Preview {
     pub fn new(images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         Self {
             target: None,
             text: None,
+            pdf: None,
             spans: None,
             folder_size: None,
+            refreshed: false,
             media: None,
             _media_task: None,
             size_cancel: Default::default(),
@@ -405,7 +488,8 @@ impl Preview {
         let cat = self.effective_category(&path, &e);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let real = self.real_of(&path);
-        let handler = !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
+        let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
+        let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
         let text = self.text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, t)| t.clone());
         // audio / video: our player, as in the pane
         let playable = !handler && self.playable(&path, &e);
@@ -421,13 +505,15 @@ impl Preview {
                 .child(
                     canvas(
                         move |bounds, window, cx| {
-                            let _ = me.update(cx, |pv, _| pv.place_video(hp.clone(), bounds, window));
+                            let _ = me.update(cx, |pv, cx| pv.place_video(hp.clone(), bounds, window, cx));
                         },
                         |_, _, _, _| {},
                     )
                     .size_full(),
                 )
                 .into_any_element()
+        } else if let Some(pages) = pdf {
+            pages
         } else if handler {
             let me = cx.entity().downgrade();
             let hp = real.unwrap_or_else(|| path.clone());
@@ -657,6 +743,7 @@ impl Preview {
         if !pl.started {
             return;
         }
+        let in_host = pl.in_host();
         // (remembered for the one file that played last; a file played to its end starts over)
         if let Some(st) = pl.state {
             match left_at(st.position, st.duration) {
@@ -664,6 +751,10 @@ impl Preview {
                 None if self.resume.as_ref().is_some_and(|r| r.0 == pl.path) => self.resume = None,
                 None => {}
             }
+        }
+        // A pane video owns its own popup, which closes with PlayerUi.
+        if !in_host {
+            return;
         }
         if let Some(owner) = owner {
             rf_win::preview_host::hide_for_owner(owner);
@@ -710,7 +801,7 @@ impl Preview {
         self.archive_copy = Some((path.clone(), real.clone()));
         // the length, the resolution and the like are read from the copy
         if is_rich(&e) {
-            let work = cx.background_spawn(async move { rf_win::props::media_props(&real) });
+            let work = cx.background_spawn(async move { preview_properties(&real) });
             let p = path.clone();
             self._media_task = Some(cx.spawn(async move |this, cx| {
                 let props = work.await;
@@ -787,27 +878,37 @@ impl Preview {
         let Some((path, _)) = self.target.clone() else { return };
         let Some(media) = self.real_of(&path) else { return };
         let resume_at = self.resume.as_ref().filter(|r| r.0 == path).map(|r| r.1);
-        let pl = self.player.get_or_insert_with(|| PlayerUi { path: path.clone(), started: false, rect: None, state: None, bar: Default::default(), resume_at, _poll: None });
-        let playing = pl.state.is_some_and(|s| s.playing);
-        if playing {
+        let pl = self.player.get_or_insert_with(|| PlayerUi { path: path.clone(), started: false, video: None, mf: false, failed: false, rect: None, state: None, bar: Default::default(), resume_at, _poll: None });
+        if video && !pl.mf {
+            if let Some(player) = &pl.video {
+                player.toggle();
+            } else if !pl.started {
+                // The next frame supplies the video's screen coordinates.
+                pl.started = true;
+                pl.failed = false;
+            }
+            cx.notify();
+            return;
+        }
+        if pl.state.is_some_and(|s| s.playing) {
             rf_win::sta::run_preview(|_| rf_win::preview_host::media_pause());
-        } else if !video {
-            // audio: no window to show
+        } else if pl.mf {
+            let rect = pl.rect.map(host_rect);
+            rf_win::preview_host::begin_show(owner);
+            rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play(owner, &media, rect));
+        } else {
             pl.started = true;
             let from = pl.resume_at.take();
             rf_win::preview_host::begin_show(owner);
             rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play_from(owner, &media, None, from));
-        } else if pl.started {
-            #[cfg(windows)]
-            let rect = pl.rect.map(|r| windows::Win32::Foundation::RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] });
-            #[cfg(not(windows))]
-            let rect = pl.rect;
-            rf_win::preview_host::begin_show(owner);
-            rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play(owner, &media, rect));
-        } else {
-            // the video box takes its place on the next frame and starts playback there
-            pl.started = true;
         }
+        self.poll_host(cx);
+        cx.notify();
+    }
+
+    /// Follows the preview host's player for the bar and the time.
+    fn poll_host(&mut self, cx: &mut Context<Self>) {
+        let Some(pl) = self.player.as_mut() else { return };
         if pl._poll.is_none() {
             pl._poll = Some(cx.spawn(async move |this, cx| {
                 // stops after ~2 s without playback (idle: no wake-ups); Play starts it again
@@ -838,11 +939,11 @@ impl Preview {
                 }
             }));
         }
-        cx.notify();
     }
 
-    /// Keeps the video window over `bounds`; the first call starts playback.
-    fn place_video(&mut self, path: PathBuf, bounds: Bounds<Pixels>, window: &Window) {
+    /// Keeps the video window over `bounds`; the first call starts playback. MFPlay can fault in the Direct3D 9 video
+    /// renderer, taking down the file manager: the pane asks DirectLook's D3D11 player first, and leaves audio alone.
+    fn place_video(&mut self, path: PathBuf, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
         if self.is_hidden() || !window.is_visible() {
             return;
         }
@@ -855,30 +956,94 @@ impl Preview {
         let Some(owner) = Self::owner(window) else { return };
         let Some(media) = self.real_of(&path) else { return };
         let Some(pl) = self.player.as_mut().filter(|p| p.path == path && p.started) else { return };
-        if pl.rect == Some(r) {
+        let before = pl.rect.replace(r);
+        if before == Some(r) {
             return;
         }
-        let first = pl.rect.is_none();
-        pl.rect = Some(r);
-        let from = pl.resume_at.take().filter(|_| first);
-        #[cfg(windows)]
-        let rect = windows::Win32::Foundation::RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] };
-        #[cfg(not(windows))]
-        let rect = r;
-        if first {
-            rf_win::preview_host::begin_show(owner);
-        }
-        rf_win::sta::run_preview(move |_| {
-            if first {
-                rf_win::preview_host::media_play_from(owner, &media, Some(rect), from);
-            } else {
-                rf_win::preview_host::media_reposition(rect);
+        if pl.mf {
+            let rect = host_rect(r);
+            if before.is_some() {
+                rf_win::sta::run_preview(move |_| rf_win::preview_host::media_reposition(rect));
+                return;
             }
-        });
+            let from = pl.resume_at.take();
+            rf_win::preview_host::begin_show(owner);
+            rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play_from(owner, &media, Some(rect), from));
+            self.poll_host(cx);
+            return;
+        }
+        if let Some(player) = &pl.video {
+            player.reposition(r);
+            return;
+        }
+        if pl._poll.is_some() {
+            return;
+        }
+        let job = cx.background_spawn(async move { RdVideo::prepare_preview(&media, owner, r) });
+        // Changing selection drops the task along with the old PlayerUi.
+        pl._poll = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let started = this.update(cx, |pv, cx| {
+                let Some(pl) = pv.player.as_mut().filter(|p| p.path == path && p.started) else { return false };
+                let Some(rect) = pl.rect else { return false };
+                let player = match result {
+                    Ok(player) => player,
+                    Err(e) => {
+                        pl.fall_back(&e);
+                        cx.notify();
+                        return false;
+                    }
+                };
+                player.show_preview(rect, pl.resume_at.take());
+                pl.video = Some(player);
+                cx.notify();
+                true
+            });
+            if !matches!(started, Ok(true)) {
+                return;
+            }
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                let alive = this.update(cx, |pv, cx| {
+                    let Some(pl) = pv.player.as_mut().filter(|p| p.path == path) else { return false };
+                    let Some(player) = &pl.video else { return false };
+                    let state = player.state();
+                    // (what the graphics card cannot decode is known only once the picture is asked for, after the open)
+                    if let Some(e) = &state.error {
+                        pl.resume_at = Some(state.position).filter(|at| *at > 0.0).or(pl.resume_at);
+                        pl.fall_back(e);
+                        cx.notify();
+                        return false;
+                    }
+                    if state.closed {
+                        pl.video_error("video window closed");
+                        cx.notify();
+                        return false;
+                    }
+                    for event in player.take_events() {
+                        if matches!(event, crate::look::viewers::rd_video::WindowEvent::Click) {
+                            player.toggle();
+                        }
+                    }
+                    let st = rf_win::preview_host::MediaState { playing: state.playing, position: state.position, duration: state.duration };
+                    if pl.state != Some(st) {
+                        pl.state = Some(st);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Play / pause, a seek bar and the time, under the visual.
     fn render_player_bar(&self, p: &Palette, video: bool, cx: &mut Context<Self>) -> AnyElement {
+        if video && self.player.as_ref().is_some_and(|pl| pl.failed) {
+            return div().text_sm().text_color(p.text_secondary).child(t!("Bu dosya oynatılamıyor")).into_any_element();
+        }
         // (before Play is pressed on a file that was left part way: the bar and the time stand where it will go on)
         let left = || {
             let (path, at, len) = self.resume.as_ref()?;
@@ -953,9 +1118,13 @@ impl Preview {
                             let Some(b) = bar_for_click.get() else { return };
                             let w = f32::from(b.size.width).max(1.0);
                             let f = ((f32::from(e.position.x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0) as f64;
-                            if this.player.as_ref().is_some_and(|pl| pl.started) {
-                                rf_win::sta::run_preview(move |_| rf_win::preview_host::media_seek(f));
-                                if let Some(st) = this.player.as_mut().and_then(|pl| pl.state.as_mut()) {
+                            if let Some(pl) = this.player.as_mut().filter(|pl| pl.started) {
+                                if let Some(player) = &pl.video {
+                                    player.seek_fraction(f);
+                                } else if !video || pl.mf {
+                                    rf_win::sta::run_preview(move |_| rf_win::preview_host::media_seek(f));
+                                }
+                                if let Some(st) = pl.state.as_mut() {
                                     st.position = st.duration * f;
                                 }
                                 cx.notify();
@@ -971,6 +1140,33 @@ impl Preview {
                     .child(format!("{} / {}", clock(pos), if dur > 0.0 { clock(dur) } else { known_len.map_or_else(|| "–".to_string(), clock) })),
             )
             .into_any_element()
+    }
+
+    /// The box a PDF is drawn in by rustyfiles itself: its pages, or nothing yet while it is opened (off the interface thread).
+    /// None when it is not ours to draw. `real`: the file on disk.
+    fn own_pdf(&mut self, real: Option<&PathBuf>, e: &Entry, bg: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let real = real.filter(|_| own_pdf_for(cx.global::<crate::settings::Settings>().preview_pdf_own, e))?;
+        if self.pdf.as_ref().is_none_or(|(p, _)| p != real) {
+            let path = real.clone();
+            let open = cx.background_spawn(async move { crate::look::viewers::pdf::open_pdf(path, std::time::Duration::from_secs(120)) });
+            let path = real.clone();
+            let _task = cx.spawn(async move |this, cx| {
+                let opened = open.await;
+                let _ = this.update(cx, |v, cx| {
+                    let pages = crate::look::viewers::pdf::pane_view(opened, bg, cx);
+                    v.pdf = Some((path, pages.map_or(OwnPdf::Refused, OwnPdf::Shown)));
+                    cx.notify();
+                });
+            });
+            self.pdf = Some((real.clone(), OwnPdf::Opening { _task }));
+        }
+        let pages = match &self.pdf.as_ref()?.1 {
+            OwnPdf::Refused => return None,
+            OwnPdf::Opening { .. } => None,
+            OwnPdf::Shown(pages) => Some(pages.clone()),
+        };
+        self.hide_host();
+        Some(div().size_full().overflow_hidden().rounded(theme::RADIUS).bg(bg).children(pages).into_any_element())
     }
 
     /// Whether `path` should go to a Windows preview handler (Office, PDF, video, fonts…):
@@ -1085,9 +1281,19 @@ impl Preview {
         }
     }
 
+    /// The listing was refreshed. Nothing is measured here: a closed pane is not fed, and walks the folder once it is shown again.
+    pub fn listing_refreshed(&mut self) {
+        self.refreshed = true;
+    }
+
     /// Called by the workspace whenever the focused item may have changed.
     pub fn set_target(&mut self, target: Option<(PathBuf, Entry)>, cx: &mut Context<Self>) {
-        match target_decision(&self.target, &target) {
+        let decision = target_decision(&self.target, &target);
+        if let Some(path) = measured_again(std::mem::take(&mut self.refreshed), decision, &self.folder_size) {
+            self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.start_folder_size(path, cx);
+        }
+        match decision {
             TargetDecision::Same => return,
             TargetDecision::Renamed => {
                 // The same file, but the name it is drawn under has changed: a rename whose listing has
@@ -1121,6 +1327,7 @@ impl Preview {
             let _ = this.update(cx, |_, cx| cx.notify());
         }));
         self.stop_player();
+        self.pdf = None;
         self._autoplay_task = None;
         self._task = None;
         self.ts_video = None;
@@ -1180,7 +1387,7 @@ impl Preview {
             if is_rich(e) && !e.is_dir() && !e.is_cloud_placeholder() && !in_archive {
                 let p = path.clone();
                 let p2 = path.clone();
-                let work = cx.background_spawn(async move { rf_win::props::media_props(&p2) });
+                let work = cx.background_spawn(async move { preview_properties(&p2) });
                 self._media_task = Some(cx.spawn(async move |this, cx| {
                     let props = work.await;
                     let _ = this.update(cx, |v, cx| {
@@ -1230,7 +1437,7 @@ impl Preview {
                     match real {
                         Some(r) if crate::video_thumb::is_video_file(&r) => (true, None, None),
                         Some(r) => {
-                            let text = read_text_head(&r);
+                            let text = read_text_head(&r).map(|t| rf_core::textload::break_long_lines(t, TEXT_LINE_LIMIT));
                             let spans = text.as_deref().and_then(|t| crate::look::viewers::text::syntax_highlight(&p2, t, dark));
                             (false, text, spans)
                         }
@@ -1259,6 +1466,7 @@ impl Preview {
                         if md {
                             (PreviewText::Markdown(crate::look::viewers::markdown::parse(&t)), None)
                         } else {
+                            let t = rf_core::textload::break_long_lines(t, TEXT_LINE_LIMIT);
                             let spans = crate::look::viewers::text::syntax_highlight(&p2, &t, dark);
                             (PreviewText::Plain(t.into()), spans)
                         }
@@ -1594,7 +1802,8 @@ impl Preview {
         let cat = self.effective_category(&path, &e);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let real = self.real_of(&path);
-        let handler = !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
+        let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
+        let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
         let playable = !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);
         self.maybe_autoplay(&path, cat, playable, real.as_ref(), window, cx);
@@ -1606,7 +1815,7 @@ impl Preview {
             && !self.text.as_ref().is_some_and(|(tp, _)| *tp == path)
             && !self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
         // The picture's height at the right: dragged from the line under it (issue 1133); a document page starts taller than a picture.
-        let picture_default = if handler { rf_core::previewpane::PICTURE_HANDLER_DEFAULT_H } else { rf_core::previewpane::PICTURE_DEFAULT_H };
+        let picture_default = if handler || pdf.is_some() { rf_core::previewpane::PICTURE_HANDLER_DEFAULT_H } else { rf_core::previewpane::PICTURE_DEFAULT_H };
         let picture_h = rf_core::previewpane::stored_picture_height(cx.global::<crate::settings::Settings>().preview_picture_height, picture_default);
         let visual_box: AnyElement = if video_on {
             // our player draws the video here (its own window, kept over this box)
@@ -1621,13 +1830,15 @@ impl Preview {
                 .child(
                     canvas(
                         move |bounds, window, cx| {
-                            let _ = me.update(cx, |pv, _| pv.place_video(hp.clone(), bounds, window));
+                            let _ = me.update(cx, |pv, cx| pv.place_video(hp.clone(), bounds, window, cx));
                         },
                         |_, _, _, _| {},
                     )
                     .size_full(),
                 )
                 .into_any_element()
+        } else if let Some(pages) = pdf {
+            div().w_full().map(|d| if fill { d.flex_1().min_h(px(232.)) } else { d.h(px(picture_h)).flex_shrink_0() }).child(pages).into_any_element()
         } else if handler {
             // a Windows preview handler draws here (in its own window, kept over this box)
             let me = cx.entity().downgrade();
@@ -2059,6 +2270,17 @@ mod clear_tip_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Issue 5047: only a PDF, only with the setting, and never one whose contents are still in the cloud (it would be fetched).
+    #[test]
+    fn a_pdf_is_drawn_here_only_with_the_setting() {
+        let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 4096, 0, 0, 0);
+        assert!(super::own_pdf_for(true, &entry("a.pdf")) && super::own_pdf_for(true, &entry("A.PDF")));
+        assert!(!super::own_pdf_for(false, &entry("a.pdf")));
+        assert!(!super::own_pdf_for(true, &entry("a.docx")));
+        let cloud = rf_core::Entry { attrs: 0x0040_0000, ..entry("a.pdf") };
+        assert!(cloud.is_cloud_placeholder() && !super::own_pdf_for(true, &cloud));
+    }
+
     /// A size under one unit is said once (the hover card showed "14 bytes (14 bytes)").
     #[test]
     fn a_small_size_is_not_said_twice() {
@@ -2254,6 +2476,25 @@ mod tests {
         let other = Some((PathBuf::from(r"C:\media\other.mp4"), Entry::new("other.mp4", EntryKind::File, 4096, 100, 0, 0)));
         assert_eq!(target_decision(&same, &other), TargetDecision::New);
         assert_eq!(target_decision(&None, &None), TargetDecision::Same);
+    }
+
+    #[test]
+    fn a_refresh_measures_the_shown_folder_again_though_the_item_is_the_same() {
+        use super::{TargetDecision, measured_again};
+        use rf_win::foldersize::FolderSize;
+        use std::path::PathBuf;
+        let dir = PathBuf::from(r"C:\work\data");
+        let measured = Some((dir.clone(), Some(FolderSize { bytes: 1000, files: 1, dirs: 1, allocated: None })));
+        assert_eq!(measured_again(true, TargetDecision::Same, &measured), Some(dir.clone()));
+        assert_eq!(measured_again(true, TargetDecision::Renamed, &measured), Some(dir.clone()));
+        // a walk on its way began before the refresh: it starts over too
+        assert_eq!(measured_again(true, TargetDecision::Same, &Some((dir.clone(), None))), Some(dir));
+        // the pane is fed on every frame: without a refresh nothing is walked again
+        assert_eq!(measured_again(false, TargetDecision::Same, &measured), None);
+        // a new item measures its folder itself
+        assert_eq!(measured_again(true, TargetDecision::New, &measured), None);
+        // a file, or a folder still waiting for its "Calculate size" button
+        assert_eq!(measured_again(true, TargetDecision::Same, &None), None);
     }
 
     #[test]

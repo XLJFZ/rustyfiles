@@ -136,7 +136,9 @@ pub struct Listing {
 /// window exists and Windows does not answer about its desktop): call it from the thread that opens the switcher, never in a loop.
 pub fn list(route: ComRoute, opts: Options) -> Listing {
     let t0 = Instant::now();
-    // (by last use, not by z-order alone: issue 2152)
+    // (by last use, not by z-order alone: issue 2152; the window in front is the most recently used one even when its
+    // activation predates the host or its foreground event was missed, so it enters the record before the sort)
+    mru::used(crate::dock::foreground_root());
     let facts = mru::order(source::gather());
     let t_facts = t0.elapsed();
 

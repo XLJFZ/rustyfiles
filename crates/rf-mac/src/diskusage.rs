@@ -1,9 +1,11 @@
 //! Disk usage for the Mac app (the Windows app's `rf_win::diskusage` + disk_usage.rs): where
 //! the space under a folder goes. The walk counts the blocks each file takes on disk, stays on
-//! the folder's own disk and does not follow links. The tree is kept here; the app asks for a
-//! folder's children (biggest first) and for treemap rectangles (`rf_core::treemap`).
+//! the folder's own disk and does not follow links. The tree is kept here and fills while the
+//! walk runs; the app asks for a folder's children (biggest first) and for treemap rectangles
+//! (`rf_core::treemap`).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::{OsStr, c_int, c_void};
 use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt as _;
@@ -11,8 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 use rf_core::treemap::{self, Rect};
@@ -20,14 +21,36 @@ use rf_core::treemap::{self, Rect};
 /// Files kept by name per folder; the smaller rest of a folder's files become one item.
 const FILES_KEPT: usize = 300;
 
-struct Node {
+/// A folder of the tree. Its totals grow while the walk runs; its items are set once, when it
+/// has been listed, and never reordered: an item's index is its id for the app.
+struct Dir {
     name: String,
-    size: u64,
-    files: u64,
-    is_dir: bool,
-    /// "N smaller files" standing for the files not kept.
-    is_rest: bool,
-    children: Vec<Node>,
+    size: AtomicU64,
+    files: AtomicU64,
+    items: OnceLock<Vec<Item>>,
+}
+
+enum Item {
+    Dir(Arc<Dir>),
+    File { name: String, size: u64 },
+    /// The smaller files of a folder, counted together.
+    Rest { files: u64, size: u64 },
+}
+
+impl Dir {
+    fn new(name: String) -> Arc<Dir> {
+        Arc::new(Dir { name, size: AtomicU64::new(0), files: AtomicU64::new(0), items: OnceLock::new() })
+    }
+
+    fn items(&self) -> &[Item] {
+        self.items.get().map_or(&[], |v| v)
+    }
+}
+
+/// The item at an id: a folder, or one of a folder's other items.
+enum Found<'a> {
+    Dir(&'a Dir),
+    Item(&'a Item),
 }
 
 /// One item of the tree as the app sees it.
@@ -59,50 +82,47 @@ pub struct DiskRect {
 #[derive(uniffi::Object)]
 pub struct DiskScan {
     root: PathBuf,
-    tree: Arc<Mutex<Option<Node>>>,
+    tree: Mutex<Arc<Dir>>,
     done: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     entries: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
     unreadable: Arc<AtomicU64>,
+    folders: Arc<AtomicU64>,
 }
 
 #[uniffi::export]
 impl DiskScan {
     #[uniffi::constructor]
     pub fn start(root: String) -> Arc<Self> {
+        let path = PathBuf::from(&root);
+        let name = path.file_name().map_or_else(|| root.clone(), |n| n.to_string_lossy().into_owned());
+        let top = Dir::new(name);
         let scan = Arc::new(DiskScan {
-            root: PathBuf::from(&root),
-            tree: Arc::new(Mutex::new(None)),
+            root: path.clone(),
+            tree: Mutex::new(top.clone()),
             done: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
             entries: Arc::new(AtomicU64::new(0)),
             bytes: Arc::new(AtomicU64::new(0)),
             unreadable: Arc::new(AtomicU64::new(0)),
+            folders: Arc::new(AtomicU64::new(0)),
         });
-        let (tree, done, cancelled, entries, bytes, unreadable) =
-            (scan.tree.clone(), scan.done.clone(), scan.cancelled.clone(), scan.entries.clone(), scan.bytes.clone(), scan.unreadable.clone());
+        let (done, cancelled, entries, bytes, unreadable) =
+            (scan.done.clone(), scan.cancelled.clone(), scan.entries.clone(), scan.bytes.clone(), scan.unreadable.clone());
+        let folders = scan.folders.clone();
         if std::thread::Builder::new()
             .name("rf-diskusage".into())
             .spawn(move || {
-                let root = Path::new(&root);
-                let dev = std::fs::metadata(root).map(|m| m.dev()).unwrap_or(0);
+                let dev = std::fs::metadata(&path).map(|m| m.dev()).unwrap_or(0);
                 let firmlinks = std::fs::read_to_string("/usr/share/firmlinks").unwrap_or_default();
-                let skip = data_copies(&firmlinks, root);
-                let w = Walk { dev, skip, cancelled, entries, bytes, unreadable, linked: Mutex::new(HashSet::new()) };
-                let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let skip = data_copies(&firmlinks, &path);
+                let w = Walk { dev, skip, cancelled, entries, bytes, unreadable, folders, linked: Mutex::new(HashSet::new()) };
                 // the walk's threads wait on the disk more than they compute, and it must not
                 // take the threads the rest of the app uses
-                let mut node = match rayon::ThreadPoolBuilder::new().num_threads(THREADS).thread_name(|i| format!("rf-diskusage-{i}")).build() {
-                    Ok(pool) => pool.install(|| w.dir(root, name)),
-                    Err(_) => w.dir(root, name),
-                };
-                if !w.cancelled.load(Ordering::Relaxed) {
-                    sort(&mut node, &w.cancelled);
-                    let mut result = tree.lock().unwrap();
-                    if !w.cancelled.load(Ordering::Relaxed) {
-                        *result = Some(node);
-                    }
+                match rayon::ThreadPoolBuilder::new().num_threads(THREADS).thread_name(|i| format!("rf-diskusage-{i}")).build() {
+                    Ok(pool) => pool.install(|| w.dir(&path, &top, None)),
+                    Err(_) => w.dir(&path, &top, None),
                 }
                 done.store(true, Ordering::Release);
             })
@@ -126,6 +146,12 @@ impl DiskScan {
         self.bytes.load(Ordering::Relaxed)
     }
 
+    /// Files and folders met so far: what the progress bar compares with the number there
+    /// are to meet.
+    pub fn counted(&self) -> u64 {
+        self.entries.load(Ordering::Relaxed) + self.folders.load(Ordering::Relaxed)
+    }
+
     /// Folders the walk could not read (no permission: Full Disk Access is off for the app),
     /// so the sizes above them are short by what they hold.
     pub fn unreadable(&self) -> u64 {
@@ -140,34 +166,46 @@ impl DiskScan {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    /// The item at `id` (once done).
+    /// The item at `id`, with what has been counted of it so far.
     pub fn item(&self, id: Vec<u32>) -> Option<DiskItem> {
-        let tree = self.tree.lock().unwrap();
-        let (node, path) = find(tree.as_ref()?, &self.root, &id)?;
-        Some(describe(node, id, path))
+        let tree = self.tree.lock().unwrap().clone();
+        let (found, path) = find(&tree, &self.root, &id)?;
+        Some(match found {
+            Found::Dir(d) => describe_dir(d, id, path),
+            Found::Item(i) => describe(i, id, path),
+        })
     }
 
-    /// The children of the item at `id`, biggest first.
+    /// The children of the item at `id`, biggest first (as counted so far).
     pub fn children(&self, id: Vec<u32>) -> Vec<DiskItem> {
-        let tree = self.tree.lock().unwrap();
-        let Some((node, path)) = tree.as_ref().and_then(|t| find(t, &self.root, &id)) else { return Vec::new() };
-        node.children
+        let tree = self.tree.lock().unwrap().clone();
+        let Some((Found::Dir(dir), path)) = find(&tree, &self.root, &id) else { return Vec::new() };
+        let mut out: Vec<DiskItem> = dir
+            .items()
             .iter()
             .enumerate()
-            .map(|(i, c)| {
+            .map(|(i, item)| {
                 let mut cid = id.clone();
                 cid.push(i as u32);
-                describe(c, cid, if c.is_rest { path.clone() } else { path.join(&c.name) })
+                let path = match item {
+                    Item::Dir(d) => path.join(&d.name),
+                    Item::File { name, .. } => path.join(name),
+                    Item::Rest { .. } => path.clone(),
+                };
+                describe(item, cid, path)
             })
-            .collect()
+            .collect();
+        out.sort_by(|a, b| b.size.cmp(&a.size));
+        out
     }
 }
 
 impl Drop for DiskScan {
     fn drop(&mut self) {
         self.cancel();
-        // A completed tree can be large; don't tear it down on the UI thread.
-        if let Some(tree) = self.tree.lock().unwrap().take() {
+        // A large tree takes a while to free; don't do that on the UI thread.
+        if let Ok(tree) = self.tree.get_mut() {
+            let tree = std::mem::replace(tree, Dir::new(String::new()));
             let _ = std::thread::Builder::new()
                 .name("rf-diskusage-cleanup".into())
                 .spawn(move || drop(tree));
@@ -184,41 +222,62 @@ pub fn treemap_layout(weights: Vec<u64>, w: f64, h: f64) -> Vec<DiskRect> {
         .collect()
 }
 
-fn describe(n: &Node, id: Vec<u32>, path: PathBuf) -> DiskItem {
+fn describe_dir(d: &Dir, id: Vec<u32>, path: PathBuf) -> DiskItem {
     DiskItem {
         id,
-        name: n.name.clone(),
+        name: d.name.clone(),
         path: path.display().to_string(),
-        size: n.size,
-        files: n.files,
-        is_dir: n.is_dir,
-        is_rest: n.is_rest,
-        has_children: !n.children.is_empty(),
+        size: d.size.load(Ordering::Relaxed),
+        files: d.files.load(Ordering::Relaxed),
+        is_dir: true,
+        is_rest: false,
+        // a folder not listed yet can be entered; it fills while it is shown
+        has_children: d.items.get().is_none_or(|v| !v.is_empty()),
     }
 }
 
-fn find<'a>(root: &'a Node, root_path: &Path, id: &[u32]) -> Option<(&'a Node, PathBuf)> {
-    let mut n = root;
-    let mut p = root_path.to_path_buf();
+fn describe(item: &Item, id: Vec<u32>, path: PathBuf) -> DiskItem {
+    let file = |name: String, size, files, is_rest| DiskItem {
+        id: id.clone(),
+        name,
+        path: path.display().to_string(),
+        size,
+        files,
+        is_dir: false,
+        is_rest,
+        has_children: false,
+    };
+    match item {
+        Item::Dir(d) => describe_dir(d, id, path),
+        Item::File { name, size } => file(name.clone(), *size, 1, false),
+        Item::Rest { files, size } => file(format!("{files} smaller files"), *size, *files, true),
+    }
+}
+
+fn find<'a>(root: &'a Dir, root_path: &Path, id: &[u32]) -> Option<(Found<'a>, PathBuf)> {
+    let mut found = Found::Dir(root);
+    let mut path = root_path.to_path_buf();
     for &i in id {
-        n = n.children.get(i as usize)?;
-        if !n.is_rest {
-            p.push(&n.name);
-        }
+        let Found::Dir(dir) = found else { return None };
+        let item = dir.items().get(i as usize)?;
+        found = match item {
+            Item::Dir(d) => {
+                path.push(&d.name);
+                Found::Dir(d)
+            }
+            Item::File { name, .. } => {
+                path.push(name);
+                Found::Item(item)
+            }
+            Item::Rest { .. } => Found::Item(item),
+        };
     }
-    Some((n, p))
-}
-
-fn sort(n: &mut Node, cancelled: &AtomicBool) {
-    if cancelled.load(Ordering::Relaxed) { return; }
-    n.children.sort_by(|a, b| b.size.cmp(&a.size));
-    n.children.par_iter_mut().for_each(|child| sort(child, cancelled));
+    Some((found, path))
 }
 
 /// The Data volume's own paths to folders the walk already reaches under `root` through a
-/// firmlink: /Users is also /System/Volumes/Data/Users, on the same device as far as `stat`
-/// says, and counting both doubled the disk. `firmlinks` is /usr/share/firmlinks,
-/// "path<TAB>path on the Data volume" per line.
+/// firmlink: /Users is /System/Volumes/Data/Users, and counting both doubled the disk.
+/// `firmlinks` is /usr/share/firmlinks, "path<TAB>path on the Data volume" per line.
 fn data_copies(firmlinks: &str, root: &Path) -> HashSet<PathBuf> {
     firmlinks
         .lines()
@@ -242,11 +301,18 @@ struct Walk {
     /// Files with more than one hard link already counted, by inode: Time Machine, Homebrew
     /// and Xcode keep one file under several names, and each name counted its blocks again.
     linked: Mutex<HashSet<u64>>,
+    folders: Arc<AtomicU64>,
 }
 
 /// A file or folder whose contents are still in the cloud (iCloud Drive, Google Drive and
 /// the other File Providers): reading such a folder makes macOS download it.
 const SF_DATALESS: u32 = 0x4000_0000;
+
+/// A folder and the ones above it, so that what is counted in it shows in them at once.
+struct Chain<'a> {
+    dir: &'a Dir,
+    up: Option<&'a Chain<'a>>,
+}
 
 /// What a folder's listing found.
 #[derive(Default)]
@@ -256,10 +322,9 @@ struct Listing {
 }
 
 impl Walk {
-    fn dir(&self, path: &Path, name: String) -> Node {
-        let mut node = Node { name, size: 0, files: 0, is_dir: true, is_rest: false, children: Vec::new() };
+    fn dir(&self, path: &Path, dir: &Dir, up: Option<&Chain>) {
         if self.cancelled.load(Ordering::Relaxed) {
-            return node;
+            return;
         }
         let listing = match self.list(path) {
             Ok(l) => l,
@@ -267,26 +332,37 @@ impl Walk {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     self.unreadable.fetch_add(1, Ordering::Relaxed);
                 }
-                return node;
+                let _ = dir.items.set(Vec::new());
+                return;
             }
         };
-        let dirs: Vec<(PathBuf, String)> = listing.dirs.into_iter().map(|n| (path.join(&n), n)).collect();
-        self.entries.fetch_add(listing.files.len() as u64, Ordering::Relaxed);
-        self.bytes.fetch_add(listing.files.iter().map(|f| f.1).sum(), Ordering::Relaxed);
-        let mut files: Vec<Node> =
-            listing.files.into_iter().map(|(name, size)| Node { name, size, files: 1, is_dir: false, is_rest: false, children: Vec::new() }).collect();
-        let sub: Vec<Node> = dirs.par_iter().map(|(p, n)| self.dir(p, n.clone())).collect();
-        node.size = files.iter().map(|f| f.size).sum::<u64>() + sub.iter().map(|d| d.size).sum::<u64>();
-        node.files = files.len() as u64 + sub.iter().map(|d| d.files).sum::<u64>();
+        let Listing { dirs, mut files } = listing;
+        let size: u64 = files.iter().map(|f| f.1).sum();
+        let count = files.len() as u64;
+        self.entries.fetch_add(count, Ordering::Relaxed);
+        self.folders.fetch_add(dirs.len() as u64, Ordering::Relaxed);
+        self.bytes.fetch_add(size, Ordering::Relaxed);
+
+        let subs: Vec<(PathBuf, Arc<Dir>)> = dirs.into_iter().map(|n| (path.join(&n), Dir::new(n))).collect();
+        let mut rest = None;
         if files.len() > FILES_KEPT {
-            files.sort_by(|a, b| b.size.cmp(&a.size));
-            let rest: Vec<Node> = files.split_off(FILES_KEPT);
-            let size = rest.iter().map(|f| f.size).sum();
-            files.push(Node { name: format!("{} smaller files", rest.len()), size, files: rest.len() as u64, is_dir: false, is_rest: true, children: Vec::new() });
+            files.sort_by(|a, b| b.1.cmp(&a.1));
+            let small = files.split_off(FILES_KEPT);
+            rest = Some(Item::Rest { files: small.len() as u64, size: small.iter().map(|f| f.1).sum() });
         }
-        node.children = sub;
-        node.children.extend(files);
-        node
+        let mut items: Vec<Item> = subs.iter().map(|(_, d)| Item::Dir(d.clone())).collect();
+        items.extend(files.into_iter().map(|(name, size)| Item::File { name, size }));
+        items.extend(rest);
+        let _ = dir.items.set(items);
+
+        let here = Chain { dir, up };
+        let mut link = Some(&here);
+        while let Some(c) = link {
+            c.dir.size.fetch_add(size, Ordering::Relaxed);
+            c.dir.files.fetch_add(count, Ordering::Relaxed);
+            link = c.up;
+        }
+        subs.par_iter().for_each(|(p, d)| self.dir(p, d, Some(&here)));
     }
 
     /// The folders and files directly in `path`. One `getattrlistbulk` call gives the names
@@ -477,13 +553,12 @@ fn parse(b: &[u8]) -> Option<Entry<'_>> {
     Some(e)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cancelling_a_scan_stops_the_worker_and_does_not_publish_partial_results() {
+    fn cancelling_a_scan_stops_the_worker_and_keeps_what_it_counted() {
         let d = std::env::temp_dir().join(format!("rf-mac-du-cancel-{}", std::process::id()));
         std::fs::create_dir(&d).unwrap();
         for n in 0..2_000 {
@@ -497,11 +572,9 @@ mod tests {
         }
         assert!(scan.is_done());
         assert!(scan.is_cancelled());
-        // A scheduler may let the walk finish before cancel() runs. In that case the
-        // published tree must be complete, never a partially walked directory.
-        if let Some(root) = scan.item(vec![]) {
-            assert_eq!(root.files, 2_000);
-        }
+        // what the app still shows after Stop: a tree whose totals match its items
+        let root = scan.item(vec![]).unwrap();
+        assert_eq!(root.size, scan.children(vec![]).iter().map(|c| c.size).sum::<u64>());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -516,13 +589,14 @@ mod tests {
         while !s.is_done() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        assert_eq!(s.counted(), 3);
         let root = s.item(vec![]).unwrap();
         let kids = s.children(vec![]);
         assert_eq!(kids[0].name, "big");
         assert!(kids[0].is_dir && kids[0].has_children);
         assert_eq!(root.size, kids.iter().map(|k| k.size).sum::<u64>());
         assert_eq!(root.files, 2);
-        assert!(s.children(vec![0])[0].path.ends_with("big/a.bin"));
+        assert!(s.children(kids[0].id.clone())[0].path.ends_with("big/a.bin"));
         let rects = treemap_layout(kids.iter().map(|k| k.size).collect(), 100., 50.);
         assert_eq!(rects.len(), 2);
         let _ = std::fs::remove_dir_all(&d);
@@ -586,6 +660,7 @@ mod tests {
             bytes: Default::default(),
             unreadable: Default::default(),
             linked: Default::default(),
+            folders: Default::default(),
         };
         let sorted = |mut l: Listing| {
             l.dirs.sort();

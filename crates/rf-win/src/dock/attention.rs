@@ -52,6 +52,48 @@ static NOTIFY: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// Turned on while the dock hides Explorer's taskbar (see [`suppress_min_rect`]).
 static SUPPRESS_MIN_RECT: AtomicBool = AtomicBool::new(false);
 
+/// The user wants none of this shown ([`set_ignored`]).
+static IGNORED: AtomicBool = AtomicBool::new(false);
+
+/// `Settings::dock_ignore_attention` (issue 4937): no dot, no bounce, and an auto-hidden dock stays away. Those that are there go.
+pub fn set_ignored(on: bool) {
+    if IGNORED.swap(on, Ordering::Relaxed) == on || !on {
+        return;
+    }
+    let had_some = WANTING.lock().unwrap_or_else(|e| e.into_inner()).take().is_some_and(|s| !s.is_empty());
+    if had_some && let Some(f) = NOTIFY.get() {
+        f();
+    }
+}
+
+/// Whether a flash counts. `windows` is Windows' own "Show flashing on taskbar apps" (Settings › Personalization › Taskbar):
+/// `TaskbarFlashing`, 0 when it is off, missing where it was never touched and on Windows 10. WHY it is asked: Windows tells a
+/// shell hook about the flash all the same, and its own taskbar leaves the button dark; the dock showed its dot (issue 4937).
+fn flash_counts(ignored: bool, windows: Option<u32>) -> bool {
+    !ignored && windows != Some(0)
+}
+
+/// [`flash_counts`] now. The registry is read at each flash: a few a second at most, on the listener's own thread, and a change in
+/// Windows' settings holds from the next one.
+fn counts_now() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let (mut value, mut len) = (0u32, 4u32);
+    // SAFETY: a plain read of one number into `value`, whose size is given
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+            w!("TaskbarFlashing"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut len),
+        )
+    };
+    flash_counts(IGNORED.load(Ordering::Relaxed), read.is_ok().then_some(value))
+}
+
 /// What one shell message does to the set of windows that want attention; `true` when the set changed. `foreground` is the window in
 /// front when the message came: a window that flashes while it is in front is already seen. A flash after a pause of [`RAISE_FOR`] is a
 /// new request (the next message in a chat still unread) and raises the dock again; one within it only goes on with the last.
@@ -189,6 +231,9 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
     if wp.0 == HSHELL_WINDOWDESTROYED {
         super::iconwatch::destroyed(lp.0);
     }
+    if wp.0 == HSHELL_FLASH && !counts_now() {
+        return LRESULT(0);
+    }
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     let changed = {
         let mut guard = WANTING.lock().unwrap_or_else(|e| e.into_inner());
@@ -208,6 +253,15 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 4937: neither the user's own switch nor Windows' setting lets a flash through to the dock.
+    #[test]
+    fn a_flash_counts_unless_windows_or_the_user_turned_flashing_off() {
+        assert!(flash_counts(false, None), "never touched, or Windows 10");
+        assert!(flash_counts(false, Some(1)));
+        assert!(!flash_counts(false, Some(0)), "Windows' own switch is off");
+        assert!(!flash_counts(true, None) && !flash_counts(true, Some(1)));
+    }
 
     /// Issues 4809 and 4796: a window that flashed and then went to its tray icon, or to another desktop, kept an auto-hidden dock
     /// up for good. Only a window the user can see holds it up.

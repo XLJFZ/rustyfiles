@@ -292,6 +292,8 @@ const EDGE: f32 = 8.;
 const HOVER_DELAY: Duration = Duration::from_millis(220);
 
 pub struct MenuView {
+    /// HyperSearch opens its result actions with Right, so Left takes the user back to the list.
+    pub(crate) back_on_left: bool,
     quick: Vec<Quick>,
     root: Rc<Vec<Item>>,
     /// Bumped by `set_root` (the root popup must be rebuilt).
@@ -404,12 +406,14 @@ pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut 
 }
 
 /// Desktop menus match the Dock's glass in Automatic mode, even when their own window has no glass.
+#[cfg(windows)]
 pub fn show_on_glass(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., false, window, cx)
 }
 
 /// [`show_on_glass`] without taking the foreground: while Alt is held, the hooked switcher
 /// never activates, so a focused menu would steal the foreground from whatever is behind it.
+#[cfg(windows)]
 pub fn show_on_glass_passive(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., true, window, cx)
 }
@@ -442,6 +446,7 @@ fn show_ex(
     let main = window.window_handle();
     let menu = if cx.global::<crate::settings::Settings>().menu.quick_as_rows { quick_into_rows(menu) } else { menu };
     let view = cx.new(|cx| MenuView {
+        back_on_left: false,
         quick: menu.quick,
         // (rows the settings turn off leave their separators behind: two in a row, or one at an end, issue 4351)
         root: Rc::new(without_stray_separators(menu.items)),
@@ -533,6 +538,16 @@ pub fn on_dismiss_for(window: WindowId, f: impl FnOnce(&mut App) + 'static, cx: 
     if let Some(h) = host(cx).filter(|h| h.main.window_id() == window) {
         *h.on_dismiss.borrow_mut() = Some(Box::new(f));
     }
+}
+
+/// Puts the keyboard's highlight on row `ix` of the menu's first level (the drive list of Alt+F1 opens on the pane's own drive).
+pub fn highlight(view: &Entity<MenuView>, ix: usize, cx: &mut App) {
+    view.update(cx, |m, cx| {
+        if ix < m.root.len() {
+            m.hl = Some((0, ix));
+            cx.notify();
+        }
+    });
 }
 
 /// The open in-window menu, if it belongs to `window` (the workspace paints it as its top layer).
@@ -1436,6 +1451,8 @@ impl MenuView {
                     self.open.truncate(lv - 1);
                     self.hl = Some((lv - 1, parent));
                     cx.notify();
+                } else if self.back_on_left {
+                    close(window, cx);
                 }
             }
             // Shift+Enter: the row's side button, or a pair row's left half (the keyboard's way to them: a mouse clicks them)
@@ -1898,6 +1915,8 @@ fn menu_tooltip(tip: SharedString, cx: &mut App) -> AnyView {
 }
 
 fn lucide_menu_icon(icon: L, explorer_context: bool, original_icons: bool, tint: Option<Hsla>) -> AnyElement {
+    #[cfg(not(windows))]
+    let _ = explorer_context;
     #[cfg(target_os = "windows")]
     if explorer_context && !original_icons {
         if let Some(glyph) = crate::icons::windows_theme_icon_glyph(icon) {

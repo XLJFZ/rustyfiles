@@ -433,6 +433,8 @@ fn bring_to_front_inner(hwnd: isize, alt_tap: bool) {
         let h = HWND(hwnd as *mut _);
         let _ = ShowWindow(h, SW_SHOW);
         if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
+            // Windows can give a restored window the foreground and leave it under the other windows (issue 3446)
+            let _ = BringWindowToTop(h);
             return;
         }
         let front = GetForegroundWindow();

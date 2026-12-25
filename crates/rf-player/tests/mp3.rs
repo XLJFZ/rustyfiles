@@ -17,7 +17,8 @@ fn write_mp3(path: &Path, rate: u32, kbps: u32, channels: &[&[f32]]) {
     let mut e = Mp3Encoder::new(rate, channels.len(), kbps).unwrap();
     let mut bytes = e.encode(channels);
     bytes.extend(e.finish());
-    e.info(&mut bytes);
+    let info = e.info();
+    bytes[..info.len()].copy_from_slice(&info);
     std::fs::write(path, bytes).unwrap();
 }
 

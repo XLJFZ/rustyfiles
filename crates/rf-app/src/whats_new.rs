@@ -286,7 +286,8 @@ fn action_place(name: &str) -> Option<Place> {
         "seasonal" => Sub::GeneralSeasonal,
         "dock" => Sub::DockGeneral,
         "desktop" => Sub::Desktop,
-        "about" => Sub::About,
+        // (the update channels' card: System › Updates since M21)
+        "about" => Sub::Updates,
         "language" => Sub::GeneralLanguage,
         "shortcuts" => Sub::Shortcuts,
         "addons" => Sub::Addons,

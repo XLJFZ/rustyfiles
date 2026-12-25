@@ -410,7 +410,23 @@ fn desktop_path_pin(path: &std::path::Path, is_dir: bool, name: String) -> Resul
         return Ok(Some(pin));
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if ext == "lnk" {
+    if ext == "lnk" || ext == "url" {
+        // The shortcut is read the way the taskbar pins are read (issue 3843). The pin keeps the program and the app id it
+        // starts with and the icon location the shortcut names. Saved without them its running window had nothing to match
+        // and stood beside the pin as a second icon.
+        if let Some(parsed) = rf_win::dock::pins::pinned_from_shortcut(path, &name) {
+            let Some(cfg_path) = self::path() else { return Err(ownpins::ChangeError::Disk("no config folder".into())) };
+            let copies = cfg_path.parent().map(|d| d.join(COPIES));
+            let pinned = match copies.as_deref() {
+                Some(dir) => rf_win::dock::startdrag::localized(parsed, dir),
+                None => parsed,
+            };
+            return Ok(Some(OwnPin::from_pinned(&pinned)));
+        }
+        if ext == "url" {
+            return Ok(None);
+        }
+        // A shortcut that names no program and no app id still starts what it points at. It stays a plain launcher.
         let Some(cfg_path) = self::path() else { return Err(ownpins::ChangeError::Disk("no config folder".into())) };
         let copies = cfg_path.parent().map(|d| d.join(COPIES));
         let target = copies.as_deref().and_then(|dir| copy_shortcut(path, dir)).unwrap_or_else(|| path.to_path_buf());
@@ -422,18 +438,6 @@ fn desktop_path_pin(path: &std::path::Path, is_dir: bool, name: String) -> Resul
             icon: IconRec::File { path: target },
         };
         return Ok(Some(pin));
-    }
-    if ext == "url" {
-        let Some(parsed) = rf_win::dock::pins::pinned_from_shortcut(path, &name) else {
-            return Ok(None);
-        };
-        let Some(cfg_path) = self::path() else { return Err(ownpins::ChangeError::Disk("no config folder".into())) };
-        let copies = cfg_path.parent().map(|d| d.join(COPIES));
-        let pinned = match copies.as_deref() {
-            Some(dir) => rf_win::dock::startdrag::localized(parsed, dir),
-            None => parsed,
-        };
-        return Ok(Some(OwnPin::from_pinned(&pinned)));
     }
     if ext == "exe" {
         let pin = OwnPin {

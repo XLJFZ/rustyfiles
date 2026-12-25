@@ -44,17 +44,23 @@ pub enum Lock {
     /// Every edit may be applied.
     Open,
     /// The file belongs to every account on the shared desktop. The file itself stays locked. The Compatibility settings still save because Windows keeps them for this user alone (issue 2073).
+    #[cfg(any(windows, test))]
     Shared,
     /// Nothing may be applied. The desktop preview uses this for files it must not change.
+    #[cfg(any(windows, test))]
     ReadOnly,
 }
 
 impl Lock {
     /// Whether Apply may go ahead with these edits. A shared file lets only the Compatibility settings through.
     fn allows(self, compat_changed: bool, file_changed: bool) -> bool {
+        #[cfg(not(any(windows, test)))]
+        let _ = (compat_changed, file_changed);
         match self {
             Lock::Open => true,
+            #[cfg(any(windows, test))]
             Lock::Shared => compat_changed && !file_changed,
+            #[cfg(any(windows, test))]
             Lock::ReadOnly => false,
         }
     }
@@ -1742,6 +1748,10 @@ impl PropsView {
             Some(Err(e)) => return vec![card(p, vec![row(p, t!("Hata"), e.clone())]), self.win_props_link(p, cx)],
             Some(Ok(s)) => s,
         };
+        // (Linux files have no permission list to tick through: their security is who owns them and the nine permission bits)
+        if cfg!(target_os = "linux") {
+            return posix_security(p, &self.paths[0], s);
+        }
         let is_dir = self.is_dir();
         let mut out = vec![card(
             p,
@@ -2193,6 +2203,26 @@ fn group(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// The Security page of a file on Linux: its owner, its group and its permission bits as `ls -l` writes them. Windows' page of
+/// permission lists has nothing to show there (a Linux file has no such list), so the page was the owner and an empty list.
+#[cfg(target_os = "linux")]
+fn posix_security(p: &Palette, path: &std::path::Path, s: &rf_win::security::Security) -> Vec<AnyElement> {
+    vec![card(
+        p,
+        vec![
+            row(p, t!("Nesne adı"), breakable(&path.to_string_lossy())),
+            row(p, t!("Sahip"), s.owner.clone().unwrap_or_else(|| "—".into())),
+            row(p, t!("Grup"), s.group.clone().unwrap_or_else(|| "—".into())),
+            row(p, t!("İzinler"), rf_win::security::format_mode(s.mode)),
+        ],
+    )]
+}
+
+#[cfg(not(target_os = "linux"))]
+fn posix_security(_p: &Palette, _path: &std::path::Path, _s: &rf_win::security::Security) -> Vec<AnyElement> {
+    Vec::new()
 }
 
 fn row(p: &Palette, k: &'static str, v: String) -> AnyElement {

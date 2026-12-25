@@ -3,7 +3,7 @@
 //! window is `GetShellWindow()`, which one is above it) and moves ONLY OUR OWN windows.
 //!
 //! WHAT A COVER WINDOW IS: a borderless pop-up, one per monitor, with no taskbar button and not in Alt+Tab (`WS_EX_TOOLWINDOW`), not
-//! topmost, left out of Aero Peek (so Peek keeps showing the desktop that is ours), activatable (the desktop takes the keyboard) but
+//! topmost, activatable (the desktop takes the keyboard) but
 //! activated by a press only where the pure rule says so (an icon: yes, empty space: no), and closed by nothing (Alt+F4 on the
 //! desktop does nothing here; Explorer shows its shutdown dialog, and ours comes later).
 //!
@@ -28,7 +28,7 @@ use rf_core::desktop::cover::zorder::{self, Desktop, Foreground, Neighbour, PosC
 use rf_core::desktop::geom::Rect;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -331,8 +331,7 @@ pub fn prepare(hwnd: isize) -> anyhow::Result<()> {
         set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
         set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
         set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
-        // Aero Peek hides the other windows to show the desktop: this IS the desktop and must stay
-        set(DWMWA_EXCLUDED_FROM_PEEK, 1);
+        crate::desktop_peek::track(h);
         // (any process can see this: the dock's full-screen test is not fooled by a desktop window of another host)
         if let Err(e) = SetPropW(h, MARK, Some(windows::Win32::Foundation::HANDLE(std::ptr::dangling_mut()))) {
             log::debug!("cover: the window mark was not set on {hwnd:#x}: {e}");

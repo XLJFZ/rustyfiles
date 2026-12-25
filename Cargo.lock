@@ -6712,6 +6712,7 @@ dependencies = [
  "memchr",
  "parking_lot 0.12.5",
  "proptest",
+ "rayon",
  "regex",
  "serde",
  "serde_json",
@@ -10433,8 +10434,3 @@ dependencies = [
  "syn 3.0.10",
  "winnow 1.0.5",
 ]
-
-[[patch.unused]]
-name = "gpui_bench_metrics"
-version = "0.3.0"
-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"

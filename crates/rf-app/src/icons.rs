@@ -4,9 +4,11 @@
 use crate::t;
 use crate::image_cache::ImageCache;
 use crate::settings::{PlaceholderIconsPref, Settings};
-use gpui::{AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, Pixels, Styled, div, img};
+use gpui::{AnyElement, App, Entity, InteractiveElement, IntoElement, Pixels, Styled, img, px};
+#[cfg(windows)]
+use gpui::{ParentElement, div};
 use rf_core::Entry;
-use rf_ui::{Icon, IconName as L, LoadingIcon, tokens::icon};
+use rf_ui::{Icon, IconName as L, LoadingIcon};
 use std::path::Path;
 
 pub fn loading_icon(side: Pixels, dark: bool, fallback: Option<Category>) -> AnyElement {
@@ -18,11 +20,41 @@ pub struct RowIcons {
     previews: bool,
     windows: PlaceholderIconsPref,
     dark: bool,
+    /// The square the icons are drawn in (see [`row_icon_side`]).
+    pub side: Pixels,
+}
+
+/// How wide the icon of a list row is, `row_h` the row's height: 16 px, and with a larger "Text size" as much larger as the text is
+/// (issue 4700: beside Extra large names the icons looked lost). Never under 16, the smallest size Windows has a drawing for, and
+/// never so large that a tight row has no air left around it. File Explorer's measures keep Explorer's 16, as they keep its text.
+pub fn row_icon_side(row_h: Pixels) -> Pixels {
+    let scale = if crate::settings::explorer_metrics() { 1. } else { crate::settings::text_scale() };
+    px(row_icon_side_at(scale, f32::from(row_h)))
+}
+
+fn row_icon_side_at(text_scale: f32, row_h: f32) -> f32 {
+    (16. * text_scale).round().min(row_h - 4.).max(16.)
+}
+
+#[cfg(test)]
+mod row_icon_tests {
+    use super::row_icon_side_at;
+
+    #[test]
+    fn a_row_icon_grows_with_the_text_and_stays_inside_its_row() {
+        assert_eq!(row_icon_side_at(1., 30.), 16.);
+        assert_eq!(row_icon_side_at(1.25, 30.), 20.);
+        assert_eq!(row_icon_side_at(0.75, 30.), 16., "smaller text keeps the icon");
+        assert_eq!(row_icon_side_at(1.25, 22.), 18., "the tightest row keeps 2 px above and below");
+        assert_eq!(row_icon_side_at(1.25, 20.), 16.);
+        assert_eq!(row_icon_side_at(1., 20.), 16., "nothing changes at the usual text size");
+    }
 }
 
 impl RowIcons {
-    pub fn new(settings: &Settings, dark: bool) -> Self {
-        Self { previews: settings.show_thumbnails, windows: settings.windows_placeholder_icons, dark }
+    pub fn new(settings: &Settings, dark: bool, row_h: Pixels) -> Self {
+        // (only a folder's row shows what is in it; a file's is its icon either way)
+        Self { previews: settings.thumbnails_for(true), windows: settings.windows_placeholder_icons, dark, side: row_icon_side(row_h) }
     }
 
     fn fallback(&self, is_dir: bool, classify: impl FnOnce() -> Category) -> Option<Category> {
@@ -31,17 +63,19 @@ impl RowIcons {
 
     pub fn render(&self, images: &Entity<ImageCache>, dir: Option<&Path>, e: &Entry, animated_row: Option<usize>, cx: &mut App) -> AnyElement {
         let Some(dir) = dir else {
-            return loading_icon(icon::MD, self.dark, self.fallback(e.is_dir(), || category(e)));
+            // (no folder to ask Windows about, a phone's items: nothing is on its way, so ours is drawn whatever "Windows' icons
+            // while pictures load" says; issue 5740: every row of a phone's folder was blank)
+            return loading_icon(self.side, self.dark, Some(category(e)));
         };
         images.update(cx, |cache, cx| {
             // Classifying a .ts file can start a video probe. Only a visible fallback needs it.
-            let Some(im) = cache.row_picture(dir, e, self.previews, cx) else {
+            let Some(im) = cache.row_picture(dir, e, f32::from(self.side) as u32, self.previews, cx) else {
                 let fallback = self.fallback(e.is_dir(), || cache.entry_category(dir, e, cx));
-                return loading_icon(icon::MD, self.dark, fallback);
+                return loading_icon(self.side, self.dark, fallback);
             };
             // An animated pack icon keeps its frame under the Details row's id.
             let id = animated_row.filter(|_| im.frame_count() > 1);
-            let picture = img(im).size(icon::MD).flex_shrink_0();
+            let picture = img(im).size(self.side).flex_shrink_0();
             match id {
                 Some(row) => picture.id(("anim-row-icon", row)).into_any_element(),
                 None => picture.into_any_element(),
@@ -61,6 +95,7 @@ pub fn windows_home_icon(size: Pixels) -> AnyElement {
     }
 }
 
+#[cfg(any(windows, test))]
 fn windows_theme_font_for_build(build: u32) -> &'static str {
     if build >= 22000 {
         "Segoe Fluent Icons"
@@ -88,6 +123,7 @@ pub fn windows_theme_glyph(glyph: &'static str, size: Pixels) -> AnyElement {
 }
 
 // Pass the static UTF-8 directly to GPUI. No string allocation for each toolbar button.
+#[cfg(any(windows, test))]
 pub fn windows_theme_icon_glyph(icon: L) -> Option<&'static str> {
     Some(match icon {
         L::ArrowLeft => "\u{E72B}",
@@ -271,7 +307,20 @@ pub fn category_for_ext(ext: &str) -> Category {
 
 /// Files the shell can render a content thumbnail for: the types of our own list, and those of `may_have_thumbnail`.
 pub fn has_thumbnail(e: &Entry) -> bool {
-    has_sure_thumbnail(e) || may_have_thumbnail(e)
+    has_sure_thumbnail(e) || may_have_thumbnail(e) || has_cloud_thumbnail(e)
+}
+
+/// A cloud placeholder (OneDrive "online-only" and the like) of a type that is pictured as a matter of course: it is shown with
+/// the picture Windows keeps for it or its sync provider hands over, as File Explorer shows it, without the file being read
+/// (issue 1745: such files only ever had their icon). See rf-win's `thumbs::Kind::Cloud`.
+pub fn has_cloud_thumbnail(e: &Entry) -> bool {
+    !e.is_dir() && e.is_cloud_placeholder() && matches!(category(e), Category::Image | Category::Video | Category::Pdf)
+}
+
+/// Online-only files of types that can have a thumbnail can have a picture already in Windows' cache. They must not go
+/// through a decoder: that would download the original file just to draw its tile.
+pub fn has_cached_thumbnail(e: &Entry) -> bool {
+    cfg!(windows) && !e.is_dir() && e.is_cloud_placeholder() && (sure_thumbnail_type(e) || thumbnail_provider(e))
 }
 
 /// Files whose icon is their own picture: a program's logo, a shortcut's target icon, a `.url`'s site icon (`has_unique_icon`). Windows
@@ -283,9 +332,10 @@ pub fn has_own_icon(e: &Entry) -> bool {
 
 /// The types that are pictured as a matter of course: pictures, videos, PDFs and a few more.
 pub fn has_sure_thumbnail(e: &Entry) -> bool {
-    if e.is_dir() || e.is_cloud_placeholder() {
-        return false;
-    }
+    !e.is_dir() && !e.is_cloud_placeholder() && sure_thumbnail_type(e)
+}
+
+fn sure_thumbnail_type(e: &Entry) -> bool {
     matches!(category(e), Category::Image | Category::Video | Category::Pdf)
         || matches!(&*e.ext, "docx" | "pptx" | "xlsx" | "psd" | "psb" | "pdd" | "blend" | "3mf" | "stl" | "glb")
         || rf_win::design::is_design_ext(&e.ext)
@@ -296,17 +346,19 @@ pub fn has_sure_thumbnail(e: &Entry) -> bool {
 /// one that has none looks as it did before. Not programs and shortcuts: those keep their own icons (a shortcut's "thumbnail"
 /// would be its target's).
 pub fn may_have_thumbnail(e: &Entry) -> bool {
-    !e.is_dir()
-        && !e.is_cloud_placeholder()
-        && !has_sure_thumbnail(e)
-        && category(e) != Category::Executable
+    !e.is_dir() && !e.is_cloud_placeholder() && !sure_thumbnail_type(e) && thumbnail_provider(e)
+}
+
+fn thumbnail_provider(e: &Entry) -> bool {
+    category(e) != Category::Executable
         && (rf_win::thumbs::has_provider(&e.ext) || PACKAGED_PROVIDERS.contains(&&*e.ext))
 }
 
 /// Types whose thumbnail provider comes inside a packaged (MSIX) app: the registry the provider check reads does not name it, but
-/// the shell finds and uses it (discussion 731: Affinity's files were pictured in File Explorer and stayed icons here). A file of
-/// such a type without the app installed only costs one question to the shell.
-const PACKAGED_PROVIDERS: &[&str] = &["af", "afdesign", "afphoto", "afpub", "aftemplate"];
+/// the shell finds and uses it (discussion 731: Affinity's files were pictured in File Explorer and stayed icons here). A Revit
+/// family file is the same shape (issue 5540: .rvt and .rte were pictured and .rfa stayed an icon though the same provider draws
+/// it in File Explorer). A file of such a type without the app installed only costs one question to the shell.
+const PACKAGED_PROVIDERS: &[&str] = &["af", "afdesign", "afphoto", "afpub", "aftemplate", "rfa"];
 
 pub fn icon_for(cat: Category) -> L {
     use Category::*;
@@ -368,10 +420,42 @@ mod category_tests {
             (P::Files, Some(Category::Folder), None),
             (P::All, None, None),
         ] {
-            let rows = RowIcons { previews: true, windows, dark: false };
+            let rows = RowIcons { previews: true, windows, dark: false, side: gpui::px(16.) };
             assert_eq!(rows.fallback(true, || folder.expect("unexpected folder lookup")), folder);
             assert_eq!(rows.fallback(false, || file.expect("unexpected file probe")), file);
         }
+    }
+
+    #[test]
+    fn a_revit_family_file_may_have_a_thumbnail() {
+        use super::may_have_thumbnail;
+        use rf_core::EntryKind;
+
+        let family = rf_core::Entry::new("chair.rfa", EntryKind::File, 1, 0, 0, 0);
+        assert!(may_have_thumbnail(&family));
+        let plain = rf_core::Entry::new("chair.rustyfilesnosuchtype", EntryKind::File, 1, 0, 0, 0);
+        assert!(!may_have_thumbnail(&plain));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn online_only_supported_types_use_cached_thumbnail_instead_of_data_decode() {
+        use rf_core::entry::{Entry, EntryKind, attrs};
+        let photo = Entry::new("camera.jpg", EntryKind::File, 100, 0, 0, attrs::RECALL_ON_DATA_ACCESS);
+        assert!(super::has_cached_thumbnail(&photo));
+        assert!(!super::has_sure_thumbnail(&photo));
+        for name in ["movie.mp4", "document.pdf", "letter.docx", "table.xlsx", "slides.pptx"] {
+            let placeholder = Entry::new(name, EntryKind::File, 100, 0, 0, attrs::RECALL_ON_DATA_ACCESS);
+            assert!(super::has_cached_thumbnail(&placeholder), "{name}");
+            assert!(!super::has_sure_thumbnail(&placeholder));
+        }
+        let program = Entry::new("program.exe", EntryKind::File, 100, 0, 0, attrs::OFFLINE);
+        assert!(!super::has_cached_thumbnail(&program));
+        let local = Entry::new("camera.jpg", EntryKind::File, 100, 0, 0, 0);
+        assert!(!super::has_cached_thumbnail(&local));
+        assert!(super::has_sure_thumbnail(&local));
+        let folder = Entry::new("photos", EntryKind::Dir, 0, 0, 0, attrs::OFFLINE);
+        assert!(!super::has_cached_thumbnail(&folder));
     }
 
     #[test]

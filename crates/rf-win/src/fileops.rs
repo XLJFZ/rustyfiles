@@ -653,6 +653,7 @@ pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let p = unique_name(dir, name, "");
     match std::fs::create_dir(&p) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, true)?,
+        Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
         r => r?,
     }
     Ok(p)
@@ -662,6 +663,7 @@ pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let p = unique_name(dir, name, ".txt");
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, false)?,
+        Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
         r => drop(r?),
     }
     Ok(p)
@@ -734,6 +736,10 @@ use windows_core::{HRESULT, Ref, implement};
 pub struct ByteProgress {
     done: std::sync::atomic::AtomicU64,
     total: std::sync::atomic::AtomicU64,
+    /// The speed the engine itself reports in bytes a second. Only a download reports one
+    /// today (issue 5687). It counts only while the flag under it is on.
+    speed: std::sync::atomic::AtomicU64,
+    speed_reported: std::sync::atomic::AtomicBool,
 }
 
 impl ByteProgress {
@@ -748,6 +754,17 @@ impl ByteProgress {
         let done = self.done.load(std::sync::atomic::Ordering::Relaxed);
         let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
         (done.min(total), total)
+    }
+
+    /// The speed the engine itself reports in bytes a second (a download: issue 5687).
+    pub fn report_speed(&self, speed: u64) {
+        self.speed.store(speed, std::sync::atomic::Ordering::Relaxed);
+        self.speed_reported.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The reported speed in bytes a second. None when the engine reports none.
+    pub fn reported_speed(&self) -> Option<u64> {
+        self.speed_reported.load(std::sync::atomic::Ordering::Relaxed).then(|| self.speed.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -840,6 +857,14 @@ impl Tracker {
             2 => crate::fastcopy::Verify::Full,
             _ => crate::fastcopy::Verify::Off,
         }
+    }
+
+    /// Blocks while the card is paused (Cancel ends the wait too), then says whether the work was cancelled.
+    pub fn stopped(&self) -> bool {
+        while self.paused.load(Ordering::Relaxed) && !self.cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        self.cancel.load(Ordering::Relaxed)
     }
 
     pub fn new(on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>, cancel: Arc<AtomicBool>) -> Self {

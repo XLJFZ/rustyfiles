@@ -75,7 +75,7 @@ impl Notice {
             ),
             Notice::LiveWallpaper => (
                 L::Layers,
-                t!("Canlı duvar kâğıdı programı çalıştığı için canlı duvar kâğıdı desteği açıldı: duvar kâğıdı simgelerin arkasında görünür."),
+                t!("Hareketli bir duvar kâğıdı programı çalıştığı için “Hareketli duvar kâğıtlarıyla çalış” açıldı: duvar kâğıdı simgelerin arkasında görünür."),
                 t!("Desteği kapat"),
             ),
         }
@@ -85,7 +85,7 @@ impl Notice {
     fn place(self) -> Place {
         Place::sub(match self {
             Notice::Seasonal => Sub::GeneralSeasonal,
-            Notice::Background => Sub::GeneralStartup,
+            Notice::Background => Sub::WindowsStartup,
             Notice::LiveWallpaper => Sub::Desktop,
             Notice::HelperUpdate => Sub::Admin,
         })

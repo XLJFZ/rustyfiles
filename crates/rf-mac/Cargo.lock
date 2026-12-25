@@ -1862,6 +1862,7 @@ dependencies = [
  "log",
  "memchr",
  "parking_lot",
+ "rayon",
  "regex",
  "serde",
  "serde_json",

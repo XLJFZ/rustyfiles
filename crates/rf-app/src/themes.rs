@@ -8,6 +8,8 @@
 //! * `icons\`: pictures (`.png`, `.svg` or `.ico`) for folders (`folder`), for file types by extension (`pdf`, `zip` ...) and for
 //!   every other file (`file`). A program's own icon (an .exe's, a shortcut's) stays unless the theme has a picture for exactly
 //!   its extension.
+//! * `[[file_colors]]` in `theme.toml`: a colour for the names of files by their extension (issue 2324), used only while Settings >
+//!   Appearance > "Colour file names by type" is on.
 //!
 //! Read when the setting changes; a theme that cannot be read is no theme (and says why in the log). `docs/themes.md` has an
 //! example.
@@ -45,6 +47,22 @@ pub struct Theme {
     resolved_font: std::sync::OnceLock<Option<String>>,
     /// "folder", "file" or an extension (lower case) -> its picture.
     icons: HashMap<String, PathBuf>,
+    /// The colours of file names by extension (`[[file_colors]]`).
+    file_colors: FileColors,
+}
+
+/// Extension (lower case, no dot) -> the colour of a file name with it, for the dark and the light theme. Issue 2324: file types are
+/// told apart at a glance in a folder of mixed files, the way Directory Opus and Total Commander colour them.
+#[derive(Default, Debug, PartialEq)]
+pub struct FileColors {
+    dark: HashMap<String, Hsla>,
+    light: HashMap<String, Hsla>,
+}
+
+impl FileColors {
+    fn len(&self) -> usize {
+        self.dark.len().max(self.light.len())
+    }
 }
 
 static CURRENT: RwLock<Option<Arc<Theme>>> = RwLock::new(None);
@@ -131,7 +149,7 @@ pub fn load(folder: &Path, name: &str) -> Theme {
         }
     }
     // what was found, in the log, so that a theme that "does nothing" says why (issue 997: "Nothing is written to rustyfiles.log")
-    log::info!(target: "rustyfiles::start", "theme {name}: {} dark and {} light colours, {} icons", t.dark.len(), t.light.len(), t.icons.len());
+    log::info!(target: "rustyfiles::start", "theme {name}: {} dark and {} light colours, {} icons, {} file name colours", t.dark.len(), t.light.len(), t.icons.len(), t.file_colors.len());
     t
 }
 
@@ -158,7 +176,7 @@ impl Theme {
     }
 
     pub fn has_overrides(&self) -> bool {
-        !self.dark.is_empty() || !self.light.is_empty() || self.font.is_some() || self.text_percent.is_some()
+        !self.dark.is_empty() || !self.light.is_empty() || self.font.is_some() || self.text_percent.is_some() || self.file_colors.len() > 0
     }
 }
 
@@ -200,7 +218,81 @@ pub fn parse(text: &str) -> Result<Theme, String> {
     });
     let (light, dark) = (part("light"), part("dark"));
     let cards = [&light, &dark].map(|set| set.iter().find(|(key, _)| key == "card_bg").map(|(_, c)| *c));
-    Ok(Theme { dark, light, cards, font, text_percent, ..Default::default() })
+    Ok(Theme { dark, light, cards, font, text_percent, file_colors: parse_file_colors(text), ..Default::default() })
+}
+
+/// The `[[file_colors]]` of a `theme.toml`: each entry a list of `extensions` and its colour, `dark` and `light` for each theme or
+/// `color` for both (`dark` / `light` win over it). The first entry that names an extension gives its colour. An entry that cannot
+/// be read is left out and logged. Pure.
+pub fn parse_file_colors(text: &str) -> FileColors {
+    let mut out = FileColors::default();
+    let Ok(table) = text.parse::<toml::Table>() else { return out };
+    let Some(entries) = table.get("file_colors") else { return out };
+    let Some(entries) = entries.as_array() else {
+        log::warn!("theme: file_colors is a list of [[file_colors]] entries (docs/themes.md)");
+        return out;
+    };
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(entry) = entry.as_table() else { continue };
+        let colour = |key: &str| -> Option<Hsla> {
+            let v = entry.get(key)?;
+            let c = v.as_str().and_then(parse_hex);
+            if c.is_none() {
+                log::warn!("theme: file_colors[{i}].{key} is no #RRGGBB colour");
+            }
+            c
+        };
+        let both = colour("color");
+        let (dark, light) = (colour("dark").or(both), colour("light").or(both));
+        let exts: Vec<String> = entry
+            .get("extensions")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if exts.is_empty() || (dark.is_none() && light.is_none()) {
+            log::warn!("theme: file_colors[{i}] needs extensions and a colour (color, dark or light)");
+            continue;
+        }
+        for ext in exts {
+            if let Some(c) = dark {
+                out.dark.entry(ext.clone()).or_insert(c);
+            }
+            if let Some(c) = light {
+                out.light.entry(ext).or_insert(c);
+            }
+        }
+    }
+    out
+}
+
+/// The theme's colours for file names, taken once for a list's drawing: `None` while Settings > "Colour file names by type" is off
+/// (`on`) or the theme has none, so the list keeps its own text colour.
+pub fn name_colors(on: bool, dark: bool) -> Option<NameColors> {
+    let theme = current().filter(|_| on)?;
+    let has = if dark { !theme.file_colors.dark.is_empty() } else { !theme.file_colors.light.is_empty() };
+    has.then_some(NameColors { theme, dark })
+}
+
+/// See [`name_colors`].
+pub struct NameColors {
+    theme: Arc<Theme>,
+    dark: bool,
+}
+
+impl NameColors {
+    /// The colour of `e`'s name; folders keep the list's own. A part of a split archive (`x.zip.004`) is coloured as its archive,
+    /// as its icon is.
+    pub fn of(&self, e: &rf_core::Entry) -> Option<Hsla> {
+        if e.is_dir() {
+            return None;
+        }
+        let set = if self.dark { &self.theme.file_colors.dark } else { &self.theme.file_colors.light };
+        set.get(crate::icons::icon_ext(e)).copied()
+    }
 }
 
 /// `#RRGGBB` or `#RRGGBBAA`. Pure.
@@ -214,6 +306,7 @@ pub fn parse_hex(s: &str) -> Option<Hsla> {
     }
 }
 
+#[cfg(windows)]
 pub fn popup_card(dark: bool) -> Option<Hsla> {
     CURRENT.read().ok()?.as_ref()?.cards[usize::from(dark)]
 }
@@ -381,6 +474,31 @@ accent = \"#4CC3FF\"
         assert_eq!(light.len(), 1);
         assert!((dark[1].1.a - 0.8).abs() < 0.01, "#RRGGBBAA keeps its alpha");
         assert!(parse("[dark\n").is_err());
+    }
+
+    /// Issue 2324: `[[file_colors]]` gives a colour to file names by extension.
+    #[test]
+    fn file_colours_are_read_by_extension_for_each_theme() {
+        let text = "[dark]\naccent = \"#88C0D0\"\n\n\
+            [[file_colors]]\nextensions = [\"png\", \".JPG\"]\ndark = \"#C792EA\"\nlight = \"#8E44AD\"\n\n\
+            [[file_colors]]\nextensions = [\"rs\", \"png\"]\ncolor = \"#30B0C7\"\n\n\
+            [[file_colors]]\nextensions = [\"md\"]\ncolor = \"#7D8FB3\"\nlight = \"#506080\"\n\n\
+            [[file_colors]]\nextensions = [\"txt\"]\ncolor = \"blue\"\n\n\
+            [[file_colors]]\ncolor = \"#FFFFFF\"\n";
+        let f = parse_file_colors(text);
+        let hex = |s: &str| parse_hex(s).unwrap();
+        assert_eq!(f.dark.get("png"), Some(&hex("#C792EA")), "the first entry that names an extension wins");
+        assert_eq!(f.light.get("jpg"), Some(&hex("#8E44AD")), "extensions are read without their dot, in lower case");
+        assert_eq!(f.dark.get("rs"), Some(&hex("#30B0C7")), "color is for both themes");
+        assert_eq!(f.light.get("rs"), Some(&hex("#30B0C7")));
+        assert_eq!(f.dark.get("md"), Some(&hex("#7D8FB3")));
+        assert_eq!(f.light.get("md"), Some(&hex("#506080")), "light wins over color");
+        assert!(!f.dark.contains_key("txt"), "a colour that is no #RRGGBB is left out");
+        assert_eq!(f.len(), 4);
+        // the palette's colours are read as before beside it
+        assert_eq!(parse(text).unwrap().dark.len(), 1);
+        assert_eq!(parse_file_colors("[dark]\naccent = \"#88C0D0\"\n"), FileColors::default(), "a theme without file_colors has none");
+        assert_eq!(parse_file_colors("file_colors = 3\n"), FileColors::default());
     }
 
     #[test]
