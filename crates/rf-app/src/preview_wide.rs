@@ -20,7 +20,8 @@ impl Preview {
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         // (the same decisions as the pane at the right: a Windows handler, our player, else the thumbnail or the icon)
         let real = self.real_of(&path);
-        let handler = !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
+        let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
+        let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
         let playable = !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
@@ -30,7 +31,7 @@ impl Preview {
         let has_block = text.is_some() || has_extra;
         let kind = if has_block {
             VisualKind::Compact
-        } else if handler || (playable && video) {
+        } else if handler || pdf.is_some() || (playable && video) {
             VisualKind::Wide
         } else if playable {
             // audio: the player bar stands under the picture and needs a box wide enough for it
@@ -61,17 +62,19 @@ impl Preview {
                 .h(px(vh))
                 .flex_shrink_0()
                 .rounded(theme::RADIUS)
-                .bg(gpui_kit::black())
+                .bg(gpui::black())
                 .child(
                     canvas(
                         move |bounds, window, cx| {
-                            let _ = me.update(cx, |pv, _| pv.place_video(hp.clone(), bounds, window));
+                            let _ = me.update(cx, |pv, cx| pv.place_video(hp.clone(), bounds, window, cx));
                         },
                         |_, _, _, _| {},
                     )
                     .size_full(),
                 )
                 .into_any_element()
+        } else if let Some(pages) = pdf {
+            div().w(px(vw)).h(px(vh)).flex_shrink_0().child(pages).into_any_element()
         } else if handler {
             let me = cx.entity().downgrade();
             let hp = real.unwrap_or_else(|| path.clone());
@@ -155,14 +158,13 @@ impl Preview {
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(full_name.clone())
-                    .when(cut, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(full_name.clone()).build(w, cx))),
+                    .when(cut, |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(&full_name, cx))),
             )
             .child(h_flex().gap(px(pp::PROP_COL_GAP)).items_start().children(columns))
             .children(hash_under);
 
         // ---- a text / archive / shortcut block after the properties
         let block: Option<AnyElement> = if let Some(text) = text {
-            let md = is_markdown(&e);
             Some(
                 div()
                     .id("preview-text")
@@ -176,13 +178,11 @@ impl Preview {
                     .border_1()
                     .border_color(p.border)
                     .text_xs()
-                    // (right-to-left lines and Markdown blocks are drawn by `rtl_markdown`: the toolkit lays them out left to right)
-                    .when(!md, |d| {
-                        d.font_family("Cascadia Mono")
-                            .text_color(p.text_secondary)
-                            .child(code_text(&text, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx))
+                    .map(|d| match text {
+                        PreviewText::Markdown(doc) => doc.in_pane(d, window),
+                        PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
+                            .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
                     })
-                    .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone()).markdown_extensions(crate::look::viewers::rtl_markdown::extensions())))
                     .into_any_element(),
             )
         } else {

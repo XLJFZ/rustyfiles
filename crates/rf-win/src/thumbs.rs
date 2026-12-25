@@ -1,8 +1,10 @@
 //! Shell icons and thumbnails via IShellItemImageFactory, decoded to BGRA pixels.
 //! Blocking + COM: call from the worker pool (`ThumbPool`), never the UI thread.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::Mutex;
@@ -14,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
 use windows::core::PCWSTR;
 
@@ -38,6 +40,22 @@ pub enum Kind {
     /// The file's own picture or nothing (an error): for types that may or may not have one (see `has_provider`), where the caller
     /// has something better to show than this one file's icon.
     ThumbnailOnly,
+    /// A cloud placeholder's picture (OneDrive "online-only" and the like, issue 1745): the one Windows already keeps for it, or the
+    /// one its sync provider hands the shell, as File Explorer shows it. The file itself is never read (that would download it);
+    /// with no such picture, the type's icon. A file that was downloaded meanwhile is made as a `Thumbnail`.
+    Cloud,
+    /// A thumbnail that Windows already has, never a request to read the original (an online-only file).
+    CachedThumbnail,
+}
+
+/// Whether the file at `path` is a cloud placeholder whose content is not on this PC: its attributes only (`GetFileAttributesW`
+/// opens no handle, so it never fetches the file).
+pub fn is_online_only_path(path: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    let w = wide(path);
+    // SAFETY: `w` ends in a zero
+    let a = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
+    a != INVALID_FILE_ATTRIBUTES && crate::propcols::is_online_only(a)
 }
 
 /// Whether the shell has a thumbnail provider for files of this extension (lower case, no dot): one a program registered for the
@@ -160,7 +178,11 @@ fn design_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     if &head != b"%PDF-" {
         return None;
     }
-    // Windows' PDF engine on a thread of its own (it wants a multithreaded apartment)
+    pdf_first_page(path, size)
+}
+
+/// The first page of a PDF, drawn by Windows' PDF engine on a thread of its own (it wants a multithreaded apartment).
+fn pdf_first_page(path: &Path, size: u32) -> Option<Bgra> {
     let p = path.to_path_buf();
     std::thread::spawn(move || -> Option<Bgra> {
         let pdf = crate::look::pdf::Pdf::open(&p, None).ok()?;
@@ -206,6 +228,25 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         let _ = std::fs::create_dir_all(stand_in_dir());
         let _ = if path.file_name().is_some_and(|n| n == "folder") { std::fs::create_dir(path) } else { std::fs::write(path, b"") };
     }
+    // A cloud placeholder is never read for a picture, whoever asks (issue 1745): our own decoders below and Windows' own
+    // thumbnail handlers would read the file, and reading it downloads it. Its picture comes from Windows' cache or its provider.
+    if !matches!(kind, Kind::Icon) && is_online_only_path(path) {
+        let p = path.to_path_buf();
+        let picture = match thumb_limit::run(path, move || cloud_picture(&p, size)) {
+            Ok(picture) => picture,
+            Err(why) => {
+                log::warn!("cloud picture: the shell gave no answer for {} ({why:?})", path.display());
+                None
+            }
+        };
+        return match (picture, kind) {
+            (Some(b), _) => Ok(b),
+            (None, Kind::ThumbnailOnly) => Err(anyhow::anyhow!("no cloud picture for {}", path.display())),
+            (None, _) => shell_image(path, size, Kind::Icon),
+        };
+    }
+    // (a placeholder that was downloaded since it was asked for: an ordinary file now)
+    let kind = if matches!(kind, Kind::Cloud) { Kind::Thumbnail } else { kind };
     if matches!(kind, Kind::Thumbnail) {
         if let Some(b) = design_thumbnail(path, size) {
             return Ok(b);
@@ -271,20 +312,31 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     {
         return Ok(b);
     }
+    // The same for a PDF with a provider from outside Windows: Adobe's PDFShell64.dll ended the program seven times on one folder
+    // of PDFs (issue 5483). A PDF Windows cannot draw (a password) still goes to the shell.
+    if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        && foreign_picture_provider("pdf")
+        && let Some(b) = pdf_first_page(path, size)
+    {
+        return Ok(b);
+    }
     keep_gdiplus_alive();
     // A provider that never answers must not hold a worker for good (issue 2193): the shell call is made on a thread of its own,
     // with a time limit, and a root that gave two calls that never came back is left alone (see `thumb_limit`).
     match kind {
         Kind::Icon => shell_image(path, size, kind),
-        Kind::Thumbnail | Kind::ThumbnailOnly => {
+        Kind::Thumbnail | Kind::ThumbnailOnly | Kind::Cloud | Kind::CachedThumbnail => {
             let p = path.to_path_buf();
-            match thumb_limit::run(path, move || shell_image(&p, size, kind)) {
+            // (a phone's picture comes over USB, one request at a time, and slowly while the PC is busy: see `DEVICE_LIMIT`)
+            let wait = if on_device(path) { DEVICE_LIMIT } else { thumb_limit::LIMIT };
+            match thumb_limit::run_within(wait, path, move || shell_image(&p, size, kind)) {
                 Ok(answer) => answer,
                 Err(why) => {
                     log::warn!("thumbnail: the shell gave no answer for {} ({why:?})", path.display());
                     // a common picture still gets its thumbnail from our own decoders: left to the icon, every picture
                     // asked after a stuck provider showed none, while the preview pane drew the same file
-                    if is_common_picture(path)
+                    if kind != Kind::CachedThumbnail && is_common_picture(path)
                         && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size)
                     {
                         return Ok(b);
@@ -309,21 +361,23 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
             None => return Err(e.into()),
         },
     };
-    let sz = SIZE { cx: size as i32, cy: size as i32 };
     // A folder preview is drawn by the shell at 256 px. Asked at a medium tile size it can come back flattened with no
     // see through ground and the alpha check below then takes it for a black square and shows the plain folder instead
     // (issue 2495: previews stood at small and large grid sizes and vanished at the medium ones). It is asked at its own
     // size here and brought to the tile by fit_to on the worker.
-    let thumb_px = thumbnail_ask_px(size, matches!(kind, Kind::Thumbnail) && path.is_dir());
+    let folder = matches!(kind, Kind::Thumbnail) && path.is_dir();
+    let thumb_px = thumbnail_ask_px(size, folder);
     let thumb_sz = SIZE { cx: thumb_px as i32, cy: thumb_px as i32 };
     // An icon asked at a size it has no image for (53, 105 px: a tile at 175 %) is stretched by the shell itself, with a dark rim
     // around its edges; it is asked at the next size icons are drawn at and brought down here with a proper filter (issue 253).
     let icon_px = icon_step(size);
     let icon_sz = SIZE { cx: icon_px as i32, cy: icon_px as i32 };
-    let hbmp = match kind {
-        Kind::Icon => unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? },
-        Kind::Thumbnail => match unsafe { factory.GetImage(thumb_sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) } {
-            Ok(h) => h,
+    let get_icon = || unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) };
+    let get_thumb = || unsafe { factory.GetImage(thumb_sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) };
+    let (hbmp, icon) = match kind {
+        Kind::Icon => (get_icon()?, true),
+        Kind::Thumbnail => match get_thumb() {
+            Ok(h) => (h, false),
             Err(_) => {
                 // A common picture the shell gives no thumbnail for is decoded here before it falls back to its icon (issue 1440:
                 // some JPGs and PNGs showed only their icon on one PC, where Windows' own thumbnail of them failed: thumbnails
@@ -333,12 +387,14 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
                 {
                     return Ok(b);
                 }
-                unsafe { factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? }
+                (get_icon()?, true)
             }
         },
-        Kind::ThumbnailOnly => unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))? },
+        // (`Cloud` comes here only for a file that is no longer a placeholder: see `get_image`)
+        Kind::ThumbnailOnly | Kind::Cloud => (get_thumb()?, false),
+        Kind::CachedThumbnail => (unsafe { factory.GetImage(thumb_sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_INCACHEONLY.0 | SIIGBF_BIGGERSIZEOK.0))? }, false),
     };
-    let r = hbitmap_to_bgra(hbmp);
+    let r = hbitmap_to_bgra(hbmp, icon || folder);
     unsafe {
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
     }
@@ -349,12 +405,9 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     // some with programs' pictures in them) the shell hands it over with no alpha at all, and it came out as a black square with the
     // folder in it; for others it hands over a small icon in the middle of a big empty picture (see `is_folder_preview`). Such a
     // folder gets its icon instead.
-    if matches!(kind, Kind::Thumbnail)
-        && r.as_ref().is_ok_and(|b| !is_folder_preview(b))
-        && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
-    {
-        let hbmp = unsafe { factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? };
-        let r = hbitmap_to_bgra(hbmp);
+    if folder && !icon && r.as_ref().is_ok_and(|b| !is_folder_preview(b)) {
+        let hbmp = get_icon()?;
+        let r = hbitmap_to_bgra(hbmp, true);
         unsafe {
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
         }
@@ -393,6 +446,84 @@ fn is_folder_preview(b: &Bgra) -> bool {
         return false;
     }
     (x1 - x0 + 1).max(y1 - y0 + 1) * 2 >= w.max(h)
+}
+
+/// A cloud placeholder's picture without reading the file (issue 1745). Blocking, so only from a worker (see [`get_image`]).
+///
+/// First the picture Windows already keeps in its thumbnail cache (`SIIGBF_INCACHEONLY`: File Explorer made it before): that never
+/// reaches the file. Then the thumbnail handler the sync root's provider registered (OneDrive does), asked directly: it fetches the
+/// picture the provider keeps on its server into that cache, and the file stays in the cloud. The shell's own
+/// call cannot do this: for a file that is not on this PC it answers `WTS_E_DATAFILEUNAVAILABLE` without asking the provider. A file
+/// under a root without such a handler keeps its icon.
+fn cloud_picture(path: &Path, size: u32) -> Option<Bgra> {
+    use windows::Win32::Graphics::Gdi::HBITMAP;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{IInitializeWithItem, IShellItem, IThumbnailProvider, WTS_ALPHATYPE};
+    use windows::core::Interface;
+    ensure_com();
+    let w = wide(path);
+    let started = std::time::Instant::now();
+    let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
+    let sz = SIZE { cx: size as i32, cy: size as i32 };
+    let in_cache = SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0 | SIIGBF_INCACHEONLY.0);
+    let from_cache = || -> Option<Bgra> {
+        let hbmp = unsafe { factory.GetImage(sz, in_cache) }.ok()?;
+        let r = hbitmap_to_bgra(hbmp, false).ok();
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+        r
+    };
+    if let Some(b) = from_cache() {
+        log::debug!("cloud picture: {} from Windows' cache after {:?}", path.display(), started.elapsed());
+        return Some(b);
+    }
+    log::debug!("cloud picture: {} not in Windows' cache", path.display());
+    let Some(clsid) = crate::syncroots::thumbnail_provider(path) else {
+        log::debug!("cloud picture: no thumbnail provider for {}, its icon stays", path.display());
+        return None;
+    };
+    let provider = || -> windows::core::Result<HBITMAP> {
+        let item: IShellItem = factory.cast()?;
+        let handler: IThumbnailProvider = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER) }?;
+        // (read only: STGM_READ)
+        unsafe { handler.cast::<IInitializeWithItem>()?.Initialize(&item, 0) }?;
+        let (mut hbmp, mut alpha) = (HBITMAP::default(), WTS_ALPHATYPE::default());
+        unsafe { handler.GetThumbnail(size, &mut hbmp, &mut alpha) }?;
+        Ok(hbmp)
+    };
+    // The handler answers E_PENDING (issue 1745: every answer of OneDrive's was this): it has started to fetch the picture from
+    // the provider's server, and it hands it to Windows' thumbnail cache, not to us. So the cache is asked again a few times, less
+    // often each time, and the handler with it; well within `thumb_limit::LIMIT`. A picture that comes later is there the next time.
+    // (E_PENDING: its constant lives in the Urlmon bindings, which the workspace does not build)
+    const E_PENDING: windows::core::HRESULT = windows::core::HRESULT(0x8000000A_u32 as i32);
+    let mut answer = provider();
+    for wait_ms in [250, 500, 1000, 1500, 2000] {
+        if !answer.as_ref().is_err_and(|e| e.code() == E_PENDING) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        if let Some(b) = from_cache() {
+            log::debug!("cloud picture: {} from Windows' cache, as the provider put it there, after {:?}", path.display(), started.elapsed());
+            return Some(b);
+        }
+        answer = provider();
+    }
+    match answer {
+        Ok(hbmp) if !hbmp.is_invalid() => {
+            let r = hbitmap_to_bgra(hbmp, false).ok();
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            }
+            log::debug!("cloud picture: {} from the provider after {:?}", path.display(), started.elapsed());
+            r
+        }
+        Ok(_) => None,
+        Err(e) => {
+            log::debug!("cloud picture: {}: the provider gave no picture ({e}) after {:?}", path.display(), started.elapsed());
+            None
+        }
+    }
 }
 
 /// The picture types every PC can show, which our own decoders read without Windows' codecs. Pure.
@@ -483,14 +614,14 @@ fn picture_only_shell(path: &Path, size: u32) -> Option<Bgra> {
     let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
     let sz = SIZE { cx: size as i32, cy: size as i32 };
     let hbmp = unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) }.ok()?;
-    let r = hbitmap_to_bgra(hbmp).ok();
+    let r = hbitmap_to_bgra(hbmp, false).ok();
     unsafe {
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
     }
     r
 }
 
-fn hbitmap_to_bgra(hbmp: HBITMAP) -> anyhow::Result<Bgra> {
+fn hbitmap_to_bgra(hbmp: HBITMAP, icon_or_folder: bool) -> anyhow::Result<Bgra> {
     unsafe {
         let mut ds = DIBSECTION::default();
         let n = GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _));
@@ -519,24 +650,32 @@ fn hbitmap_to_bgra(hbmp: HBITMAP) -> anyhow::Result<Bgra> {
         let lines = GetDIBits(dc, hbmp, 0, h, Some(data.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
         ReleaseDC(None, dc);
         anyhow::ensure!(lines as u32 == h, "GetDIBits failed");
-        let any_alpha = data.chunks_exact(4).any(|p| p[3] != 0);
-        if !any_alpha {
-            // Opaque thumbnails often come with alpha = 0.
-            for p in data.chunks_exact_mut(4) {
-                p[3] = 255;
-            }
-        } else {
-            // Shell bitmaps are premultiplied; GPUI wants straight alpha.
-            for p in data.chunks_exact_mut(4) {
-                let a = p[3] as u32;
-                if a != 0 && a != 255 {
-                    p[0] = ((p[0] as u32 * 255 + a / 2) / a).min(255) as u8;
-                    p[1] = ((p[1] as u32 * 255 + a / 2) / a).min(255) as u8;
-                    p[2] = ((p[2] as u32 * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
-        }
+        shell_alpha(&mut data, icon_or_folder);
         Ok(Bgra { width: w, height: h, data })
+    }
+}
+
+/// Windows can give icons and folder previews in straight alpha already. At 48 px the Recycle Bin had
+/// 996 translucent pixels with a channel above alpha, impossible for premultiplied colour. Dividing again
+/// bleached the edges. Decide for the whole bitmap, including darker pixels that don't give it away.
+fn shell_alpha(data: &mut [u8], icon_or_folder: bool) {
+    if !data.chunks_exact(4).any(|p| p[3] != 0) {
+        // Opaque thumbnails often come with alpha = 0.
+        for p in data.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        return;
+    }
+    if icon_or_folder && data.chunks_exact(4).any(|p| p[3] != 0 && p[0].max(p[1]).max(p[2]) > p[3]) {
+        return;
+    }
+    for p in data.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a != 0 && a != 255 {
+            p[0] = ((p[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            p[1] = ((p[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            p[2] = ((p[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
     }
 }
 
@@ -614,13 +753,16 @@ pub struct Request {
     pub fit: Option<u32>,
     /// A per-file icon (a shortcut's, a program's, a `.url`'s) that may be kept in our thumbnail files (`make_or_read`).
     pub keep_icon: bool,
+    /// If `path` turns out to be a folder, its icon is wanted and not the pictures in it (issue 4899). Asked of the worker: whoever
+    /// draws a bookmark or a pin has only its path, and looking on the disk what it is could hold up the window.
+    pub plain_folder: bool,
     /// When it was handed to the pool (for `Response::waited`).
     queued: std::time::Instant,
 }
 
 impl Request {
     pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-        Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, queued: std::time::Instant::now() }
+        Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, plain_folder: false, queued: std::time::Instant::now() }
     }
 }
 
@@ -655,7 +797,8 @@ const LANE_THREADS: usize = 2;
 /// at the same moment) and WIC's 12 ms; on an idle machine 23 to 75 ms and 9 ms. Everything else, and a file WIC cannot
 /// read, is the shell's.
 fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
-    if matches!(kind, Kind::Thumbnail) && crate::pane_picture::handles(path) {
+    // (not a cloud placeholder: decoding it would download it; `get_image` asks for its picture without reading it)
+    if matches!(kind, Kind::Thumbnail) && crate::pane_picture::handles(path) && !is_online_only_path(path) {
         if let Ok(b) = crate::pane_picture::decode(path, size) {
             return Some(b);
         }
@@ -673,19 +816,109 @@ fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
 /// 1.5 s after the shell host had started. Read back from a file, an icon costs well under a millisecond. A shortcut's icon can
 /// change while the shortcut file does not (its program was updated), so an icon served from the file is made again once the
 /// workers have nothing else to do (`REFRESH`), and the file then holds the new one: a changed icon is late by one start at most.
-/// The folders refreshed (F5) since the start: the pictures of their programs and shortcuts are made again, not read back.
-static REFRESHED: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+/// Normalised folder/file key for per-folder F5 refresh tracking (case-insensitive on Windows, without trailing slash).
+fn refresh_path_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let trimmed = if s.len() > 3 { s.trim_end_matches(['\\', '/']) } else { s.as_ref() };
+    trimmed.to_ascii_lowercase()
+}
 
-/// F5 in `dir`. A program or a shortcut replaced by another of the same name can keep its old icon twice over: in our kept
-/// pictures and in Windows' own icon cache.
+/// The folders refreshed (F5) since the start -> monotonic refresh generation counter.
+static REFRESHED: Mutex<Option<std::collections::HashMap<String, u32>>> = Mutex::new(None);
+/// Global monotonic epoch bumped under `REFRESHED` on every F5 refresh so hot-path callers (`file_picture_key`)
+/// skip both the mutex and string allocation when no folder has been refreshed (or when the current folder is cached).
+static REFRESH_EPOCH: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Per-thread 1-entry cache of `(epoch, dir, dir_gen)` for [`refresh_generation`].
+    static REFRESH_GEN_CACHE: RefCell<(u64, PathBuf, u32)> = const { RefCell::new((0, PathBuf::new(), 0)) };
+}
+/// Requests `(normalised path, size, fit, kind)` already rebuilt for a given folder refresh generation so F5 forces a fresh
+/// decode once without permanently bypassing the on-disk thumbnail cache on subsequent scrolls.
+static REBUILT_FOR_GEN: Mutex<Option<std::collections::HashMap<(String, u32, u32, u8), u32>>> = Mutex::new(None);
+const REBUILT_FOR_GEN_LIMIT: usize = 8192;
+
+/// F5 in `dir`. Invalidates cached thumbnails and per-file icons for `dir` so images rewritten externally (even when
+/// `Date Modified` is preserved, issue #4192) and replaced programs/shortcuts are decoded freshly from disk.
 pub fn refresh_pictures_of(dir: &Path) {
-    REFRESHED.lock().get_or_insert_with(Default::default).insert(dir.to_path_buf());
+    let mut map = REFRESHED.lock();
+    let entry = map.get_or_insert_with(Default::default).entry(refresh_path_key(dir)).or_insert(0);
+    *entry = entry.wrapping_add(1).max(1);
+    REFRESH_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// The manual-refresh (F5) generation for `dir` (`0` until [`refresh_pictures_of`] is called on `dir`).
+///
+/// Uses a lock-free atomic fast path (`0` refreshes) plus a per-thread single-folder cache so per-tile render calls
+/// incur zero mutex locks and zero heap allocations during scrolling.
+pub fn refresh_generation(dir: &Path) -> u32 {
+    let epoch = REFRESH_EPOCH.load(Ordering::Acquire);
+    if epoch == 0 {
+        return 0;
+    }
+    if let Ok(Some(cached)) = REFRESH_GEN_CACHE.try_with(|cell| {
+        let c = cell.borrow();
+        (c.0 == epoch && c.1.as_path() == dir).then_some(c.2)
+    }) {
+        return cached;
+    }
+    let (generation, snap_epoch) = {
+        let map = REFRESHED.lock();
+        let snap = REFRESH_EPOCH.load(Ordering::Acquire);
+        let generation = map.as_ref().and_then(|m| m.get(&refresh_path_key(dir)).copied()).unwrap_or(0);
+        (generation, snap)
+    };
+    let _ = REFRESH_GEN_CACHE.try_with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.0 = snap_epoch;
+        c.1.clear();
+        c.1.push(dir);
+        c.2 = generation;
+    });
+    generation
+}
+
+/// Whether `(path, size, fit, kind)` still needs a forced rebuild for `dir_gen`.
+fn needs_rebuild_for_gen(path: &Path, size: u32, fit: u32, kind: u8, dir_gen: u32) -> bool {
+    if dir_gen == 0 {
+        return false;
+    }
+    let rk = (refresh_path_key(path), size, fit, kind);
+    REBUILT_FOR_GEN.lock().as_ref().and_then(|m| m.get(&rk).copied()) != Some(dir_gen)
+}
+
+/// Marks `(path, size, fit, kind)` as rebuilt for `dir_gen`.
+fn mark_rebuilt_for_gen(path: &Path, size: u32, fit: u32, kind: u8, dir_gen: u32) {
+    let mut g = REBUILT_FOR_GEN.lock();
+    let map = g.get_or_insert_with(Default::default);
+    if map.len() >= REBUILT_FOR_GEN_LIMIT {
+        map.clear();
+    }
+    map.insert((refresh_path_key(path), size, fit, kind), dir_gen);
+}
+
+/// Decodes a picture directly from disk on a manual F5 refresh, bypassing Windows' thumbnail cache and any stale EXIF
+/// embedded thumbnail for common image formats before falling back to [`get_image`].
+fn remade_thumbnail(req: &Request) -> Option<Arc<Bgra>> {
+    use windows::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify};
+    let w = crate::wide::wide(&req.path);
+    unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(w.as_ptr().cast()), None) };
+    let direct = (!req.path.is_dir()
+        && matches!(req.kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        && is_common_picture(&req.path))
+        .then(|| crate::look::decode::own_picture_thumbnail(&req.path, req.size))
+        .flatten();
+    let made = direct.or_else(|| get_image(&req.path, req.size, req.kind).ok())?;
+    Some(Arc::new(fit_to(made, kept_px(req.size, req.fit))))
 }
 
 /// Whether `name` is a file whose picture is its own (a program, an icon, a shortcut).
 pub fn has_own_picture(name: &str) -> bool {
     Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| ["exe", "ico", "lnk", "url", "msi"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
+
+// Pictures kept under 4 and 5 had the colours of straight-alpha icons divided by their alpha a second time.
+const KEPT_ICON: u8 = 6;
+const KEPT_FOLDER: u8 = 7;
 
 /// The picture of a refreshed program or shortcut: Windows is told the file changed, and a program's icon is read from the
 /// file itself.
@@ -699,7 +932,7 @@ fn remade(req: &Request) -> Option<Arc<Bgra>> {
         .flatten();
     let made = from_file.or_else(|| get_image(&req.path, req.size, req.kind).ok())?;
     let made = Arc::new(fit_to(made, kept_px(req.size, req.fit)));
-    let kind = if matches!(req.kind, Kind::Icon) { 4 } else { 1 };
+    let kind = if matches!(req.kind, Kind::Icon) { KEPT_ICON } else { 1 };
     if let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) {
         crate::thumb_disk::put_later(store, key, made.clone());
     }
@@ -707,28 +940,60 @@ fn remade(req: &Request) -> Option<Arc<Bgra>> {
 }
 
 fn make_or_read(req: &Request) -> Option<Arc<Bgra>> {
+    make_or_read_with_cache(req, |path, size, fit, kind| crate::thumb_disk::key_for(path, size, fit, kind))
+}
+
+/// Shared implementation of [`make_or_read`] accepting a disk-cache lookup closure so tests can exercise F5 cache bypass
+/// against an isolated [`crate::thumb_disk::Store`] without mutating the process-wide store.
+fn make_or_read_with_cache(
+    req: &Request,
+    disk_key: impl FnOnce(&Path, u32, u32, u8) -> Option<(Arc<crate::thumb_disk::Store>, crate::thumb_disk::Key)>,
+) -> Option<Arc<Bgra>> {
+    if req.plain_folder && req.path.is_dir() {
+        return get_image(&req.path, req.size, Kind::Icon).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+    }
     let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
-    if !matches!(req.kind, Kind::ThumbnailOnly)
+    // A cloud placeholder's picture is not kept in our files: Windows keeps the provider's picture itself, and the type's icon it
+    // falls back to would stay there under the same key once the file is downloaded (a download changes neither its size nor its
+    // time).
+    if matches!(req.kind, Kind::Cloud) || (!matches!(req.kind, Kind::Icon) && is_online_only_path(&req.path)) {
+        return make();
+    }
+    let dir_gen = req.path.parent().map(refresh_generation).unwrap_or(0);
+    if !matches!(req.kind, Kind::ThumbnailOnly | Kind::CachedThumbnail)
         && req.path.to_str().is_some_and(has_own_picture)
-        && req.path.parent().is_some_and(|d| REFRESHED.lock().as_ref().is_some_and(|r| r.contains(d)))
+        && dir_gen > 0
     {
         return remade(req);
     }
     let kind = match req.kind {
         Kind::Thumbnail => 1,
         Kind::ThumbnailOnly => 2,
-        // (4, not 3: pull request 1828 takes 3 for a folder's own picture)
-        Kind::Icon if req.keep_icon => 4,
+        // Windows already keeps these pictures. Do not query file metadata or write another disk-cache entry.
+        Kind::CachedThumbnail => return make(),
+        Kind::Cloud => return make(),
+        Kind::Icon if req.keep_icon => KEPT_ICON,
         Kind::Icon => return make(),
     };
     // a folder is not a file: the shell keeps no picture of it, so a tile of a folder of albums was drawn again on every
     // visit, 43 ms a tile against 1.7 ms read back (issue 1342)
-    // (5 since 2026-12-18, it was 3: the folder pictures kept before `is_folder_preview` include small icons in empty pictures,
-    // which would be read back for as long as the folder does not change; under a new number they are made again)
-    let kind = if req.path.is_dir() { 5 } else { kind };
-    let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) else { return make() };
+    let kind = if req.path.is_dir() { KEPT_FOLDER } else { kind };
+    let fit = req.fit.unwrap_or(0);
+    let force_rebuild = needs_rebuild_for_gen(&req.path, req.size, fit, kind, dir_gen);
+    let cache_entry = disk_key(&req.path, req.size, fit, kind);
+    if force_rebuild {
+        let made = remade_thumbnail(req);
+        if let Some(b) = &made {
+            if let Some((store, key)) = cache_entry {
+                crate::thumb_disk::put_safe(&store, &key, b);
+            }
+            mark_rebuilt_for_gen(&req.path, req.size, fit, kind, dir_gen);
+        }
+        return made;
+    }
+    let Some((store, key)) = cache_entry else { return make() };
     if let Some(b) = crate::thumb_disk::get_safe(&store, &key) {
-        if kind == 4 {
+        if kind == KEPT_ICON {
             let mut r = REFRESH.lock();
             if r.len() < 1024 {
                 r.push(Request::new(0, req.path.clone(), req.size, req.kind));
@@ -744,7 +1009,7 @@ fn make_or_read(req: &Request) -> Option<Arc<Bgra>> {
     let made = make();
     // (a kept icon is written however fast it was made now: it is a cold sign-in, not this moment, that it is kept for)
     if let Some(b) = &made
-        && (started.elapsed() >= crate::thumb_disk::MIN_COST || kind == 4)
+        && (started.elapsed() >= crate::thumb_disk::MIN_COST || kind == KEPT_ICON)
     {
         crate::thumb_disk::put_later(store, key, b.clone());
     }
@@ -770,7 +1035,7 @@ fn refresh_kept_icons(stack: &Mutex<Vec<Request>>, foreground: bool) {
         let Some(req) = REFRESH.lock().pop() else { break };
         let Ok(b) = get_image(&req.path, req.size, req.kind) else { continue };
         let b = fit_to(b, kept_px(req.size, req.fit));
-        if let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), 4) {
+        if let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), KEPT_ICON) {
             crate::thumb_disk::put_safe(&store, &key, &b);
         }
     }
@@ -820,12 +1085,42 @@ impl Lane {
 /// Requests made within this long of the newest one belong to the same frame of the same view.
 const ONE_FRAME: std::time::Duration = std::time::Duration::from_millis(12);
 
+/// How many pictures of a portable device ([`on_device`]: a phone over USB) the workers make at once.
+///
+/// WHY: the phone hands its files over one request at a time (MTP), so a worker more that asks it mostly waits in the phone's
+/// queue, and while it waits it is not making the tiles of another folder or another tab. Measured on a Galaxy A52s over USB, the
+/// same 40 photos of its Camera folder at 256 px through a pool, twice each: 4 at once 1.35 and 1.37 s, 2 at once 1.54 and 1.62 s,
+/// 1 at a time 1.86 and 2.0 s. Two make the phone's pictures nearly as fast as four, and leave the other workers free.
+const DEVICE_AT_ONCE: usize = 2;
+
+/// How long a portable device's picture may take before the worker gives up waiting for it (`thumb_limit::LIMIT`, 8 s, for the
+/// others). WHY: the phone answers over USB one request at a time, and while the PC is busy its videos' thumbnails take seconds,
+/// though at rest they came in 0.1 to 0.3 s (Galaxy A52s). With two builds running and the 8 s limit, 20 of 35 videos got no
+/// picture: two were given up on, which was enough for `thumb_limit` to leave the device alone, and every picture of it asked
+/// meanwhile stayed an icon. With one build running and this limit, 18 of 18 came, the slowest in 8.2 s. Only [`DEVICE_AT_ONCE`]
+/// workers wait on the device, so the others go on with the pictures of other places meanwhile.
+const DEVICE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `path` is an item of a portable device (a phone or a camera below This PC, see `shellfolder::device_of`). Pure.
+fn on_device(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| crate::shellfolder::device_of(s).is_some())
+}
+
 /// The request to serve next: the newest frame's first. Newest first across frames keeps what was
 /// scrolled to ahead of what was scrolled past, but a frame asks for its tiles top to bottom, and
 /// taken newest first they filled a freshly opened folder from the bottom row up (#2396).
-fn take_next(stack: &mut Vec<Request>, quick_only: bool) -> Option<Request> {
-    let i = next_index(stack, |r| r.queued, |r| !quick_only || is_quick(r))?;
-    Some(stack.remove(i))
+///
+/// A portable device's item is taken only while fewer than [`DEVICE_AT_ONCE`] of them are being made (`device_busy`, counted up
+/// here under the stack's lock and down by the worker when its picture is made): past that the worker takes another place's
+/// picture, or waits.
+fn take_next(stack: &mut Vec<Request>, quick_only: bool, device_busy: &AtomicUsize) -> Option<Request> {
+    let device_full = device_busy.load(Ordering::SeqCst) >= DEVICE_AT_ONCE;
+    let i = next_index(stack, |r| r.queued, |r| (!quick_only || is_quick(r)) && !(device_full && on_device(&r.path)))?;
+    let req = stack.remove(i);
+    if on_device(&req.path) {
+        device_busy.fetch_add(1, Ordering::SeqCst);
+    }
+    Some(req)
 }
 
 /// Whether a request is made here or by a picture type Windows reads quickly, rather than by a
@@ -833,6 +1128,10 @@ fn take_next(stack: &mut Vec<Request>, quick_only: bool) -> Option<Request> {
 /// (a Rhino or SketchUp file, issue 2397), so these requests get a worker of their own below and
 /// are never left waiting behind as many slow handlers as there are workers.
 fn is_quick(req: &Request) -> bool {
+    // (a cloud placeholder's picture may come from the provider's server: never quick)
+    if matches!(req.kind, Kind::Cloud) {
+        return false;
+    }
     matches!(req.kind, Kind::Icon)
         || is_common_picture(&req.path)
         || crate::embedded_thumb::handles(&req.path)
@@ -892,10 +1191,13 @@ impl ThumbPool {
         let (wake, rx): (Sender<()>, Receiver<()>) = crossbeam_channel::unbounded();
         let (wake_quick, rx_quick): (Sender<()>, Receiver<()>) = crossbeam_channel::unbounded();
         let on_done: Arc<dyn Fn(Response) + Send + Sync> = Arc::new(on_done);
+        // (the pictures of a portable device being made by the workers right now: see `DEVICE_AT_ONCE`)
+        let device_busy = Arc::new(AtomicUsize::new(0));
         keep_gdiplus_alive();
         for i in 0..=workers {
             let quick_only = i == workers;
             let stack = stack.clone();
+            let device_busy = device_busy.clone();
             let rx = if quick_only { rx_quick.clone() } else { rx.clone() };
             let on_done = on_done.clone();
             std::thread::Builder::new()
@@ -913,10 +1215,13 @@ impl ThumbPool {
                     ensure_com();
                     while rx.recv().is_ok() {
                         loop {
-                            let req = take_next(&mut stack.lock(), quick_only);
+                            let req = take_next(&mut stack.lock(), quick_only, &device_busy);
                             let Some(req) = req else { break };
                             let started = std::time::Instant::now();
                             let image = make_or_read(&req);
+                            if on_device(&req.path) {
+                                device_busy.fetch_sub(1, Ordering::SeqCst);
+                            }
                             on_done(Response { key: req.key, image, dropped: false, waited: started - req.queued, took: started.elapsed(), urgent: false });
                         }
                         // (not the quick worker: refreshing a kept icon can hold it as a slow handler would)
@@ -1058,10 +1363,37 @@ mod tests {
     fn an_icon_is_asked_at_the_next_size_it_comes_in() {
         use super::icon_step;
         assert_eq!(icon_step(32), 32);
+        assert_eq!(icon_step(48), 48);
         assert_eq!(icon_step(53), 64);
+        assert_eq!(icon_step(60), 64);
+        assert_eq!(icon_step(72), 96);
         assert_eq!(icon_step(105), 128);
         assert_eq!(icon_step(168), 256);
         assert_eq!(icon_step(300), 300, "bigger than any step: as asked");
+    }
+
+    #[test]
+    fn straight_icon_edges_keep_their_colour() {
+        // Recycle Bin and Explorer at 48 px, with a darker pixel that would also be brightened.
+        for edge in [[246, 243, 240, 85], [0, 159, 223, 64]] {
+            let original = [edge, [40, 20, 10, 128]].concat();
+            let mut data = original.clone();
+            super::shell_alpha(&mut data, true);
+            assert_eq!(data, original);
+        }
+    }
+
+    #[test]
+    fn premultiplied_icons_and_opaque_thumbnails_still_give_straight_bgra() {
+        for icon in [true, false] {
+            // Colour left in a fully transparent pixel says nothing about the visible pixels.
+            let mut data = [255, 255, 255, 0, 64, 32, 16, 128, 20, 40, 80, 255];
+            super::shell_alpha(&mut data, icon);
+            assert_eq!(data, [255, 255, 255, 0, 128, 64, 32, 128, 20, 40, 80, 255]);
+            let mut opaque = [10, 20, 30, 0];
+            super::shell_alpha(&mut opaque, icon);
+            assert_eq!(opaque, [10, 20, 30, 255]);
+        }
     }
 
     /// Issue 2495: folder previews stood at small and large grid sizes and vanished at the medium ones. A folder is
@@ -1388,6 +1720,27 @@ mod tests {
         assert!(t_plain.data != t_own.data, "the customised folder's thumbnail must keep its custom icon");
     }
 
+    /// A request that wants a folder plain gets the folder's icon though it asks for a thumbnail; a file asked for the same way
+    /// keeps its picture (issue 4899: a bookmark is either).
+    #[test]
+    fn a_plain_folder_request_gets_the_icon_of_a_folder_and_the_picture_of_a_file() {
+        let base = std::env::temp_dir().join(format!("rf-plainfolder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let photo = base.join("photo.png");
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 30, 30, 255])).save(&photo).unwrap();
+        let ask = |path: &Path| {
+            let mut r = Request::new(1, path.to_path_buf(), 32, Kind::Thumbnail);
+            r.plain_folder = true;
+            make_or_read(&r).unwrap()
+        };
+        let (folder, icon) = (ask(&base), get_image(&base, 32, Kind::Icon).unwrap());
+        let (file, picture) = (ask(&photo), get_image(&photo, 32, Kind::Thumbnail).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(folder.data == icon.data, "the folder is not its plain icon");
+        assert!(file.data == picture.data, "the file lost its picture");
+    }
+
     /// A desktop.ini in a folder that is neither read-only nor a system folder is not read, as the shell does not read it: the
     /// folder is drawn as a plain one (issue 917, a Synology share's `#recycle` naming the Recycle Bin icon).
     #[test]
@@ -1411,5 +1764,129 @@ mod tests {
         assert!(img.data.chunks_exact(4).any(|p| p[3] > 0));
         let dir = get_image(Path::new(r"C:\Windows"), 32, Kind::Icon).unwrap();
         assert!(dir.width > 0);
+    }
+
+    /// Builds a valid uncompressed 16x16 24-bit BMP filled with a solid `(r, g, b)` colour (always 822 bytes).
+    fn solid_bmp_16x16(r: u8, g: u8, b: u8) -> Vec<u8> {
+        let pixel_bytes = 16 * 16 * 3u32;
+        let file_size = 54 + pixel_bytes;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+        out.extend_from_slice(&16i32.to_le_bytes());
+        out.extend_from_slice(&16i32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&pixel_bytes.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..(16 * 16) {
+            out.extend_from_slice(&[b, g, r]);
+        }
+        out
+    }
+
+    /// Issue #4192: pressing F5 bumps the generation only for the refreshed folder (case-insensitive, trailing-slash safe).
+    #[test]
+    fn refresh_pictures_of_bumps_generation_for_that_folder_only() {
+        let a = PathBuf::from(format!(r"C:\rf-refresh-gen-{}\AlbumA", std::process::id()));
+        let a_slash = PathBuf::from(format!(r"c:\rf-refresh-gen-{}\albuma\", std::process::id()));
+        let b = PathBuf::from(format!(r"C:\rf-refresh-gen-{}\AlbumB", std::process::id()));
+        assert_eq!(refresh_generation(&a), 0);
+        assert_eq!(refresh_generation(&b), 0);
+        refresh_pictures_of(&a);
+        let g1 = refresh_generation(&a);
+        assert!(g1 >= 1);
+        assert_eq!(refresh_generation(&a_slash), g1);
+        assert_eq!(refresh_generation(&b), 0, "unrelated folders stay untouched");
+        refresh_pictures_of(&a_slash);
+        assert!(refresh_generation(&a) > g1);
+    }
+
+    /// Issue #4192: pressing F5 rebuilds an image thumbnail directly from disk and refreshes the disk cache entry even
+    /// when an external batch tool overwrote the image while preserving both `Date Modified` and exact byte size.
+    #[test]
+    fn refresh_pictures_of_bypasses_stale_disk_cache_and_rebuilds_same_mtime_image() {
+        let base = std::env::temp_dir().join(format!(
+            "rf-thumb-f5-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let folder = base.join("photos");
+        let cache_dir = base.join("cache");
+        std::fs::create_dir_all(&folder).unwrap();
+        let img_path = folder.join("shot.bmp");
+        std::fs::write(&img_path, solid_bmp_16x16(240, 10, 10)).unwrap();
+        let preserved_mtime = std::fs::metadata(&img_path).unwrap().modified().unwrap();
+        let size = std::fs::metadata(&img_path).unwrap().len();
+        let mtime_ns = preserved_mtime.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+
+        let store = Arc::new(crate::thumb_disk::Store::new(cache_dir, 16 << 20));
+        let key = crate::thumb_disk::Key::new(&img_path, size, mtime_ns, 64, 0, 1);
+        // Seed the disk cache with the initial red thumbnail.
+        let red = crate::look::decode::own_picture_thumbnail(&img_path, 64).unwrap();
+        assert!(store.put(&key, &red));
+
+        // External tool overwrites the file with a blue image of identical byte size while preserving mtime.
+        std::fs::write(&img_path, solid_bmp_16x16(10, 10, 240)).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&img_path).unwrap().set_modified(preserved_mtime).unwrap();
+        assert_eq!(std::fs::metadata(&img_path).unwrap().len(), size);
+
+        let req = Request::new(1, img_path.clone(), 64, Kind::Thumbnail);
+        // Before F5, same path + size + mtime hits the disk cache and returns the red image.
+        let before = make_or_read_with_cache(&req, |_, _, _, _| Some((store.clone(), key.clone()))).unwrap();
+        assert!(before.data[2] > 180 && before.data[0] < 80, "expected cached red BGRA, got {:?}", &before.data[..4]);
+
+        // After F5, make_or_read bypasses the stale cache, decodes the new blue image, and updates the disk cache.
+        refresh_pictures_of(&folder);
+        let after = make_or_read_with_cache(&req, |_, _, _, _| Some((store.clone(), key.clone()))).unwrap();
+        assert!(after.data[0] > 180 && after.data[2] < 80, "expected rebuilt blue BGRA, got {:?}", &after.data[..4]);
+
+        // Subsequent reads for the same generation hit the updated disk cache and still return blue.
+        let cached_again = store.get(&key).unwrap();
+        assert!(cached_again.data[0] > 180 && cached_again.data[2] < 80, "disk cache should hold the rebuilt blue image");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Which shell names are a portable device's items (a phone's photos over USB): below This PC, and not This PC itself.
+    #[test]
+    fn a_phones_items_are_told_from_other_names() {
+        let phone = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\usb#vid_04e8&pid_6860&ms_comp_mtp&samsung_android#8&35eb5018&0&0000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}\SID-{10001,,114154254336}\{88C035FA-0000-0000-0000-000000000000}";
+        assert!(on_device(Path::new(phone)));
+        assert!(on_device(Path::new(&phone.to_lowercase())), "letters' case does not matter");
+        assert!(on_device(Path::new(r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\uuid:7d5896dc-d2be-4a2a-919d-0355b639a99d")));
+        for other in [
+            r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+            r"::{645FF040-5081-101B-9F08-00AA002F954E}",
+            r"C:\DCIM\Camera\a.jpg",
+            r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            "",
+        ] {
+            assert!(!on_device(Path::new(other)), "{other}");
+        }
+    }
+
+    /// A phone hands its files over one request at a time: its pictures are made `DEVICE_AT_ONCE` at a time, and a worker that
+    /// would be one more takes another place's picture instead, or nothing, until one of the phone's is made.
+    #[test]
+    fn a_phones_pictures_are_made_two_at_a_time() {
+        let phone = |n: u64| PathBuf::from(format!(r"::{{20D04FE0-3AEA-1069-A2D8-08002B30309D}}\\\?\usb#vid_04e8&pid_6860#{{6ac27878}}\SID-{{10001,,1}}\{{{n:08X}-0000-0000-0000-000000000000}}"));
+        let mut stack: Vec<Request> = (1..=3).map(|n| Request::new(n, phone(n), 96, Kind::Thumbnail)).collect();
+        stack.push(Request::new(9, std::env::temp_dir().join("a.jpg"), 96, Kind::Thumbnail));
+        let busy = AtomicUsize::new(0);
+        let take = |stack: &mut Vec<Request>| take_next(stack, false, &busy).map(|r| r.key);
+        assert_eq!(take(&mut stack), Some(1));
+        assert_eq!(take(&mut stack), Some(2));
+        assert_eq!(take(&mut stack), Some(9), "a third of the phone's waits: the disk's picture goes first");
+        assert_eq!(take(&mut stack), None, "only the phone's is left, and two of its are being made");
+        busy.fetch_sub(1, Ordering::SeqCst);
+        assert_eq!(take(&mut stack), Some(3), "one of the phone's was made: the next one is taken");
+        assert_eq!(busy.load(Ordering::SeqCst), DEVICE_AT_ONCE);
     }
 }

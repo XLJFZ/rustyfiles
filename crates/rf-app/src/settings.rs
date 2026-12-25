@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use gpui_kit::*;
+use gpui::*;
 
 pub use rf_settings::*;
 #[cfg(target_os = "linux")]
@@ -24,12 +24,14 @@ impl SettingsExt for Settings {
     }
 
     fn apply_side_effects(&self) {
+        rf_core::history::HOME_AS_THIS_PC.store(self.home_as_this_pc, Ordering::Relaxed);
         rf_win::dock::layout::set_radius(self.dock_corner_radius as f32);
         rf_win::dock::layout::set_edge_gap(self.dock_edge_gap as f32);
         rf_win::dock::preview::set_size(self.dock_preview_size.max(1) as f32 / 100.0);
         rf_win::dock::fullscreen::set_ignored_apps(&self.dock_fullscreen_ignored_apps);
         sync_name_index(self.name_index, &self.index_excluded, self.index_hard_drives, &self.index_drives, &self.index_clouds);
         crate::i18n::set(self.language);
+        crate::i18n::set_layout(self.layout_direction, self.language);
         crate::aliases::set(self.folder_aliases.clone());
         crate::quick_search::set_file_search_options(self.show_hidden, self.quick_search_file_limit());
         rf_win::openrules::set(self.open_rules.clone());
@@ -186,68 +188,102 @@ pub fn start_renderer_mode(dock: bool) -> gpui_platform_windows::hybrid::Rendere
     renderer_mode(pref, dock)
 }
 
-/// Windows switched between light and dark. With the system's theme the toolkit's widgets (the tooltips' card, menus, inputs) must
-/// follow as our palette does: their colours were set once, by [`apply_component_theme`] at start, and a hover tooltip kept the
+/// Windows switched between light and dark. With the system's theme the tooltips, menus and inputs must
+/// follow as our palette does: their colours were set once, by [`apply_window_theme`] at start, and a hover tooltip kept the
 /// old background under the new text (issue 954).
 pub fn follow_system_appearance(cx: &mut App) {
     if matches!(cx.global::<Settings>().theme, ThemePref::System) {
-        apply_component_theme(cx);
+        apply_window_theme(cx);
     }
 }
 
-/// Keeps gpui-component widgets (inputs, menus) in the same light/dark mode as our palette.
-pub fn apply_component_theme(cx: &mut App) {
-    use gpui_kit::component::theme::{Theme, ThemeMode};
-    match cx.global::<Settings>().theme {
-        ThemePref::Light => Theme::change(ThemeMode::Light, None, cx),
-        ThemePref::Dark | ThemePref::Black => Theme::change(ThemeMode::Dark, None, cx),
-        ThemePref::System => Theme::sync_system_appearance(None, cx),
-    }
-    // The component root paints the theme background under every window; keep it clear so
-    // the Mica backdrop shows through (our own surfaces bring their own fills).
-    Theme::update(cx, |t| t.background = gpui_kit::transparent_black());
-    // Selected text in the inputs (the address bar, rename, search) in the accent: the toolkit's own light selection was all but
-    // invisible on our light surfaces (issue 726).
-    Theme::update(cx, |t| {
-        let dark = t.mode.is_dark();
-        let p = if dark { crate::theme::Palette::dark() } else { crate::theme::Palette::light() };
-        t.selection = p.accent.opacity(if dark { 0.45 } else { 0.32 });
-        // Match Windows 11's close button (#C42B1C hover, white X): gpui-component's dark default is pastel red-400 / red-600.
-        t.danger = gpui_kit::rgb(0xC42B1C).into();
-        t.danger_active = gpui_kit::rgb(0xB3271A).into();
-        t.danger_foreground = gpui_kit::white();
-    });
-    // Tooltips take the menus' grey: the toolkit's dark popover is near-black. The Black theme keeps black.
-    let black = cx.global::<Settings>().theme == ThemePref::Black;
-    Theme::update(cx, |t| {
-        let p = match (black, t.mode.is_dark()) {
-            (true, _) => crate::theme::Palette::black(),
-            (false, true) => crate::theme::Palette::dark(),
-            (false, false) => crate::theme::Palette::light(),
+/// GPUI animations also run in windows that never open a tab, including DirectLook.
+#[cfg(windows)]
+pub(crate) fn follow_system_motion(cx: &mut App) {
+    cx.set_reduce_motion(!rf_win::sysparams::client_area_animation());
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn follow_system_motion(cx: &mut App) {
+    use ashpd::desktop::settings::{ReducedMotion, Settings as Portal};
+    use futures::StreamExt as _;
+
+    // The desktop may have no portal. Never hold the first window up for its reply.
+    cx.spawn(async move |cx| {
+        let Ok(portal) = Portal::new().await else { return };
+        let changes = portal.receive_reduced_motion_changed().await;
+        let mut last = false;
+        let mut apply = |value| {
+            let _ = cx.try_update(|cx| {
+                // Leave an explicit change by the application in place.
+                if cx.reduce_motion() == last {
+                    last = value == ReducedMotion::ReducedMotion;
+                    cx.set_reduce_motion(last);
+                }
+            });
         };
-        t.popover = p.card_bg;
-        t.tokens.popover = p.card_bg.into();
-        t.popover_foreground = p.text;
-    });
+        if let Ok(value) = portal.reduced_motion().await {
+            apply(value);
+        }
+        if let Ok(mut changes) = changes {
+            while let Some(value) = changes.next().await {
+                apply(value);
+            }
+        }
+    }).detach();
+}
+
+pub(crate) fn popup_material(choice: MenuMaterial) -> rf_ui::look::Material {
+    use rf_ui::look::Material;
+    match choice {
+        MenuMaterial::Automatic => Material::Automatic,
+        MenuMaterial::Solid => Material::Solid,
+        MenuMaterial::Mica => Material::Mica,
+        MenuMaterial::MicaAlt => Material::MicaAlt,
+        MenuMaterial::Acrylic => Material::Acrylic,
+        MenuMaterial::Glass => Material::Glass,
+    }
+}
+
+/// Resolve the same palette as the windows, including the theme folder's accent.
+pub fn apply_window_theme(cx: &mut App) {
+    let family = refresh_interface_font(cx);
+    #[cfg(windows)]
+    if let Some(panel) = crate::dock::panel_theme(cx) {
+        return panel.install(family, cx);
+    }
+    let mut p = crate::theme::Palette::for_appearance(cx.global::<Settings>().theme, || cx.window_appearance());
+    crate::themes::apply(&mut p);
+    p.install(family, cx);
+    // (the add-ons follow the same look: docs/addons.md)
+    crate::addon_look::refresh(cx);
+}
+
+/// The dock can change the component theme for its own panels. Keep the desktop's copy of the interface font independent of it.
+pub(crate) struct InterfaceFont(pub SharedString);
+impl Global for InterfaceFont {}
+
+/// The interface font as Settings choose it (a theme's own, the chosen family, Explorer's Segoe UI or the system's), kept as the
+/// desktop's own copy too.
+pub(crate) fn refresh_interface_font(cx: &mut App) -> SharedString {
     // A theme overrides the chosen family only while it is active and the family is available.
-    let explorer_font = {
-        let s = cx.global::<Settings>();
-        s.windows_file_explorer_theme && s.explorer_metrics
-    };
     crate::themes::prepare_font(cx);
-    if let Some(f) = crate::themes::font().or_else(|| cx.global::<Settings>().font.clone()) {
+    let s = cx.global::<Settings>();
+    let explorer_font = s.windows_file_explorer_theme && s.explorer_metrics;
+    let chosen = crate::themes::font().or_else(|| s.font.clone());
+    let family: SharedString = if let Some(f) = chosen {
         // the built-in Inal Sans is loaded only when it is the chosen font
         crate::ui_font::prepare(&f, cx);
-        Theme::update(cx, |t| t.font_family = f.into());
+        f.into()
     } else if explorer_font {
         // with Explorer's measures, its typeface too: the classic File Explorer writes in Segoe UI, not in Windows 11's Segoe UI
         // Variable (other shapes, side by side)
-        Theme::update(cx, |t| t.font_family = "Segoe UI".into());
-    } else if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
-        Theme::update(cx, |t| t.font_family = "Segoe UI Variable Text".into());
+        "Segoe UI".into()
     } else {
-        Theme::update(cx, |t| t.font_family = ".SystemUIFont".into());
-    }
+        rf_ui::theme::system_font(cx)
+    };
+    cx.set_global(InterfaceFont(family.clone()));
+    family
 }
 
 /// Rasterize the common pack icons before the next paint. A new pack (or a new light/dark variant)
@@ -267,14 +303,35 @@ pub fn prewarm_icon_pack(cx: &mut App) {
     .detach();
 }
 
+/// DirectLook is a separate process and may already be showing a preview.
+pub(crate) fn window_theme_changed(old: &Settings, new: &Settings) -> bool {
+    old.theme != new.theme || old.theme_folder != new.theme_folder || old.accent_color != new.accent_color
+        || old.menu_material != new.menu_material || old.font != new.font || old.text_percent != new.text_percent
+        || old.windows_file_explorer_theme != new.windows_file_explorer_theme || old.explorer_metrics != new.explorer_metrics
+}
+
+/// How many times the settings were changed through [`update`] or [`update_live`] in this process: what Settings compares before it
+/// serialises all of them again at a draw to see what changed (the Overview's "Recently changed", design 4.6), so that a draw with
+/// no change does no work. (The suggestions' card writes only bookkeeping, which nothing there records.)
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Mutates the global settings, applies side effects, saves in the background and refreshes windows.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let old = cx.global::<Settings>().clone();
-    let explorer_theme_before = old.windows_file_explorer_theme;
     cx.update_global::<Settings, _>(|s, _| f(s));
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    if old.hyperdrive_enabled && !cx.global::<Settings>().hyperdrive_enabled
+        && crate::hyperdrive::mount::defer(crate::hyperdrive::mount::End::Disable, cx) {
+        cx.update_global::<Settings, _>(|s, _| s.hyperdrive_enabled = true);
+    }
     let s = cx.global::<Settings>().clone();
-    // (DirectLook reads both from the file: the explorer theme, and background/tray settings for whether it shows its own tray icon)
-    let directlook_reload = s.windows_file_explorer_theme != explorer_theme_before
+    let window_changed = window_theme_changed(&old, &s);
+    let directlook_reload = window_changed
         || s.run_in_background != old.run_in_background
         || s.hide_tray_icon != old.hide_tray_icon;
     // the dialog DLL reads its per-app list from a file of its own (issue 371)
@@ -284,8 +341,14 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     if s.state_api != old.state_api {
         crate::state_api::apply(s.state_api, cx);
     }
+    #[cfg(windows)]
+    if s.hyperdrive_enabled != old.hyperdrive_enabled && !crate::background::side_process() && !crate::background::one_shot() {
+        crate::hyperdrive::apply(s.hyperdrive_enabled, cx);
+    }
     s.apply_side_effects();
-    apply_component_theme(cx);
+    if window_changed {
+        apply_window_theme(cx);
+    }
     let icon_pack_changed = s.icon_theme != old.icon_theme || s.icon_theme_pack != old.icon_theme_pack || s.theme_folder != old.theme_folder;
     let theme_changed = s.theme != old.theme;
     std::thread::spawn(move || {
@@ -308,6 +371,8 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         crate::icon_theme::refresh_packs();
         prewarm_icon_pack(cx);
     }
+    // (the material, HyperGlass' values and the language are in the add-ons' look too)
+    crate::addon_look::refresh(cx);
     cx.refresh_windows();
 }
 
@@ -317,13 +382,16 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let old = cx.global::<Settings>().clone();
     cx.update_global::<Settings, _>(|s, _| f(s));
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cx.global::<Settings>().apply_side_effects();
     let look_changed = old.theme != cx.global::<Settings>().theme;
     if look_changed {
+        apply_window_theme(cx);
         crate::icon_theme::clear_caches();
         crate::image_cache::clear_for_pack_change(cx);
         prewarm_icon_pack(cx);
     }
+    crate::addon_look::refresh(cx);
     cx.refresh_windows();
     let mine = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
     cx.spawn(async move |cx| {
@@ -351,6 +419,41 @@ pub fn starts_rename_after_create(s: &Settings) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duration_column_defaults_off_and_roundtrips_in_settings() {
+        let def = Settings::default();
+        assert!(!def.columns.duration, "the Duration column is opt-in");
+        assert_eq!(def.columns.duration_width, 90);
+        // a file written before the column existed reads as hidden at the stock width
+        let older = Settings::parse_lenient("[columns]\nmodified = true\n").unwrap();
+        assert!(!older.columns.duration && older.columns.duration_width == 90);
+        // shown and resized: both survive the settings file
+        let mut s = Settings::default();
+        s.columns.duration = true;
+        s.columns.duration_width = 124;
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert!(back.columns.duration);
+        assert_eq!(back.columns.duration_width, 124);
+        // reset all puts the column away again
+        let mut reset = s;
+        crate::settings_reset::reset_all_fields(&mut reset);
+        assert!(!reset.columns.duration && reset.columns.duration_width == 90);
+    }
+
+    #[test]
+    fn theme_updates_include_fonts_and_accents_but_skip_unrelated_switches() {
+        let old = Settings::default();
+        let mut new = old.clone();
+        new.rename_new_item = !new.rename_new_item;
+        assert!(!super::window_theme_changed(&old, &new));
+        new.font = Some("Inal Sans".into());
+        assert!(super::window_theme_changed(&old, &new));
+        new.font = None;
+        new.accent_color = "#348CAB".into();
+        assert!(super::window_theme_changed(&old, &new));
+    }
+
     /// Discussion 2907: renaming a new item right away is on by default (matching Explorer), stays on in a file that never
     /// named it, and survives a save and load once turned off.
     #[test]
@@ -477,6 +580,27 @@ mod tests {
 
     /// The clipboard panel (Win+V) is a new setting: off unless asked for, and it survives a save and a load either way.
     #[test]
+    fn emoji_panel_is_independent_and_off_for_old_settings() {
+        assert!(!Settings::default().emoji_panel);
+        assert!(!Settings::parse_lenient("").unwrap().emoji_panel);
+        let s = Settings { emoji_panel: true, ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(back.emoji_panel && !back.shell_clip_panel);
+    }
+
+    /// Issue 4296 (design 6.11): the two keys left to other programs are new settings, off by default, and a file from before reads them off.
+    #[test]
+    fn the_keys_left_to_other_programs_are_off_by_default() {
+        let d = Settings::default();
+        assert!(!d.dock_leave_win_shift_s && !d.dock_leave_win_v);
+        let old = Settings::parse_lenient("dock_enabled = true\n").unwrap();
+        assert!(!old.dock_leave_win_shift_s && !old.dock_leave_win_v);
+        let s = Settings { dock_leave_win_shift_s: true, dock_leave_win_v: true, ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(back.dock_leave_win_shift_s && back.dock_leave_win_v);
+    }
+
+    #[test]
     fn shell_clip_panel_is_off_by_default() {
         assert!(!Settings::default().shell_clip_panel);
         assert!(!Settings::parse_lenient("").unwrap().shell_clip_panel, "a file from before the switch reads it as off");
@@ -513,6 +637,9 @@ mod tests {
     #[test]
     fn the_dock_stays_on_the_graphics_card_unless_the_user_chose_the_software_renderer() {
         use super::{RendererPref as P, renderer_mode};
+        // Linux provides the Windows API through a local module (#5071).
+        #[cfg(target_os = "linux")]
+        use crate::gpui_platform_windows;
         use gpui_platform_windows::hybrid::RendererMode as M;
         assert_eq!(renderer_mode(P::Auto, false), M::Auto, "the file manager keeps the automatic switch");
         assert_eq!(renderer_mode(P::Auto, true), M::Gpu, "the dock never builds a software device on its own");
@@ -842,6 +969,9 @@ show_hidden = true").unwrap();
         assert!(prefs.properties, "Properties should be visible by default");
         assert!(prefs.refresh, "Refresh should be visible by default");
         assert!(prefs.show_hidden, "Show hidden items should be visible by default");
+        // issue 5203: a settings file from before these switches shows the rows as it did
+        let old: MenuPrefs = toml::from_str("refresh = false").unwrap();
+        assert!(!old.refresh && old.sort && old.group_by && old.disk_usage && old.copy_name);
         assert!(!prefs.open_in_background_tab, "Open in new tab in background is off by default: \"Open in new tab\" stays a side button");
     }
 
@@ -905,19 +1035,19 @@ mod lenient_tests {
     #[test]
     fn popup_material_automatic_preserves_host_and_explorer_appearance() {
         use super::MenuMaterial::{Automatic, Glass, Mica, Solid};
-        use super::WindowBackgroundAppearance::{Blurred, MicaBackdrop, Opaque, Transparent};
-
-        assert_eq!(Automatic.resolve(false, false, true, true), (false, Blurred));
-        assert_eq!(Automatic.resolve(true, false, true, true), (true, Transparent));
-        assert_eq!(Automatic.resolve(true, true, true, true), (false, Opaque));
-        assert_eq!(Automatic.resolve(false, true, false, true), (false, Opaque));
-        assert_eq!(Automatic.resolve(false, false, false, true), (false, Blurred));
-        assert_eq!(Mica.resolve(true, true, true, true), (false, MicaBackdrop));
-        assert_eq!(Mica.resolve(true, true, false, true), (false, Opaque));
-        assert_eq!(Solid.resolve(true, false, true, true), (false, Opaque));
-        assert_eq!(Glass.resolve(false, true, true, true), (true, Transparent));
-        assert_eq!(Glass.resolve(false, true, false, true), (true, Transparent));
-        assert_eq!(Glass.resolve(true, false, false, false), (false, Opaque));
+        use rf_ui::look::Popup;
+        let resolve = |choice, owner, explorer, materials, glass| super::popup_material(choice).resolve(owner, explorer, materials, glass);
+        assert_eq!(resolve(Automatic, false, false, true, true), Popup::Acrylic);
+        assert_eq!(resolve(Automatic, true, false, true, true), Popup::Glass);
+        assert_eq!(resolve(Automatic, true, true, true, true), Popup::Card);
+        assert_eq!(resolve(Automatic, false, true, false, true), Popup::Card);
+        assert_eq!(resolve(Automatic, false, false, false, true), Popup::Plain);
+        assert_eq!(resolve(Mica, true, true, true, true), Popup::Mica);
+        assert_eq!(resolve(Mica, true, true, false, true), Popup::Card);
+        assert_eq!(resolve(Solid, true, false, true, true), Popup::Card);
+        assert_eq!(resolve(Glass, false, true, true, true), Popup::Glass);
+        assert_eq!(resolve(Glass, false, true, false, true), Popup::Glass);
+        assert_eq!(resolve(Glass, true, false, false, false), Popup::Card);
     }
 
     #[test]
@@ -1308,10 +1438,22 @@ mod dock_tests {
     fn hyperisland_is_off_unless_turned_on() {
         assert!(!Settings::default().dock_hyperisland);
         assert!(!Settings::default().dock_hyperisland_lock_keys);
-        let on = Settings { dock_hyperisland: true, ..Default::default() };
+        assert!(!Settings::default().dock_hyperisland_hide_music_fullscreen);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_hyperisland_hide_music_fullscreen, "a file from before it: off");
+        let on = Settings { dock_hyperisland: true, dock_hyperisland_hide_music_fullscreen: true, ..Default::default() };
         let back = Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap();
         assert!(back.dock_hyperisland, "on survives a save and a load");
+        assert!(back.dock_hyperisland_hide_music_fullscreen, "hide music in full screen survives a save and a load");
         assert!(!Settings::parse_lenient("dock_hyperisland = 3\n").unwrap().dock_hyperisland, "a wrong value falls back to off");
+        assert!(!Settings::parse_lenient("dock_hyperisland_hide_music_fullscreen = 3\n").unwrap().dock_hyperisland_hide_music_fullscreen, "a wrong value falls back to off");
+    }
+
+    #[test]
+    fn dock_calendar_weeks_are_opt_in_and_survive_a_save() {
+        assert!(!Settings::default().dock_calendar_weeks);
+        assert!(!Settings::parse_lenient("dock_own_calendar = true\n").unwrap().dock_calendar_weeks);
+        let on = Settings { dock_calendar_weeks: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap().dock_calendar_weeks);
     }
 
     #[test]
@@ -1498,6 +1640,10 @@ dock_own_notifications = 3
         assert!(!Settings::default().dock_scroll_volume_overall);
         assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_scroll_volume_overall);
         assert!(Settings::parse_lenient("dock_scroll_volume_overall = true\n").unwrap().dock_scroll_volume_overall);
+        // the wheel's step: each volume's own (0) for a new install and for a file from before, and the one written when there is one
+        assert_eq!(Settings::default().dock_scroll_volume_step, 0);
+        assert_eq!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_scroll_volume_step, 0);
+        assert_eq!(Settings::parse_lenient("dock_scroll_volume_step = 1\n").unwrap().dock_scroll_volume_step, 1);
         assert_eq!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_magnify, DockMagnify::Full, "a file from before has none: the default");
         // "highlight": the icons keep their size (no magnification) and the one under the pointer gets a plate, as on Windows' taskbar
         for (m, s, name) in [(DockMagnify::Off, Strength::Off, "off"), (DockMagnify::Highlight, Strength::Off, "highlight"), (DockMagnify::Subtle, Strength::Subtle, "subtle"), (DockMagnify::Full, Strength::Full, "full")] {
@@ -1511,6 +1657,16 @@ dock_own_notifications = 3
         let s = Settings::parse_lenient("dock_magnify = \"huge\"\nshow_hidden = true\n").unwrap();
         assert_eq!(s.dock_magnify, DockMagnify::Full);
         assert!(s.show_hidden);
+    }
+
+    #[test]
+    fn performance_mode_shows_a_plate_instead_of_magnifying() {
+        use super::DockMagnify::{self, Full, Highlight, Off, Subtle};
+        let hover = |dock_magnify: DockMagnify, dock_performance| Settings { dock_magnify, dock_performance, ..Default::default() }.dock_hover();
+        for (chosen, in_performance) in [(Off, Off), (Highlight, Highlight), (Subtle, Highlight), (Full, Highlight)] {
+            assert_eq!(hover(chosen, false), chosen);
+            assert_eq!(hover(chosen, true), in_performance);
+        }
     }
 
     #[test]
@@ -1666,6 +1822,15 @@ dock_own_notifications = 3
         let custom = Settings { hide_shortcut_extensions: true, ..Default::default() };
         let text = toml::to_string_pretty(&custom).unwrap();
         assert!(Settings::parse_lenient(&text).unwrap().hide_shortcut_extensions);
+    }
+
+    #[test]
+    fn middle_click_up_defaults_off_and_round_trips() {
+        assert!(!Settings::default().middle_click_up);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().middle_click_up);
+        let custom = Settings { middle_click_up: true, ..Default::default() };
+        let text = toml::to_string_pretty(&custom).unwrap();
+        assert!(Settings::parse_lenient(&text).unwrap().middle_click_up);
     }
 }
 

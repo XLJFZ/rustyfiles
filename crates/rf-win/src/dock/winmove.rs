@@ -1,8 +1,10 @@
 //! A window of another program moved to a monitor, or brought inside its monitor's work area: two kinds of row in a dock icon's
 //! menu ("Monitörde aç: 1, 2, 3" for the monitors, and fit-to-screen).
 //!
-//! WHICH NUMBER A MONITOR HAS: the number in its device name (`\\.\DISPLAY2` is 2), which is the number Windows' display settings
-//! show for it in the usual case. A name with no number takes its place in the list.
+//! WHICH NUMBER A MONITOR HAS: its place, from 1, among the connected monitors in the order of the numbers in their device names
+//! (`\\.\DISPLAY1` and `\\.\DISPLAY5` are 1 and 2), a name with no number last. The device numbers themselves have gaps (another
+//! port, a driver put in again). Windows documents no API for the number its display settings show; this order matched it in the
+//! case seen.
 //!
 //! WHERE A MOVED WINDOW GOES ([`moved_rect`]): it keeps its size (made smaller only when the other monitor's work area is smaller)
 //! and the same share of the free room around it: a window in the middle of one monitor is in the middle of the other, one in a
@@ -45,19 +47,19 @@ pub fn display_number(name: &str) -> Option<u32> {
 
 /// The displays with their numbers, in the order of the numbers.
 pub fn numbered(displays: &[Display]) -> Vec<Screen> {
-    let mut v: Vec<Screen> = displays
-        .iter()
+    let mut v: Vec<&Display> = displays.iter().collect();
+    // (a stable sort: names with no number stay in the order of the list)
+    v.sort_by_key(|d| display_number(&d.name).map_or((true, 0), |n| (false, n)));
+    v.into_iter()
         .enumerate()
         .map(|(i, d)| Screen {
-            number: display_number(&d.name).unwrap_or(i as u32 + 1),
+            number: i as u32 + 1,
             handle: d.info.handle,
             rect: d.info.rect,
             work: d.info.work,
             primary: d.primary,
         })
-        .collect();
-    v.sort_by_key(|s| s.number);
-    v
+        .collect()
 }
 
 /// The monitors now.
@@ -278,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn a_displays_number_is_the_one_in_its_name() {
+    fn a_displays_device_number_is_read_from_its_name() {
         assert_eq!(display_number(r"\\.\DISPLAY1"), Some(1));
         assert_eq!(display_number(r"\\.\DISPLAY12"), Some(12));
         assert_eq!(display_number("DISPLAY"), None);
@@ -328,11 +330,16 @@ mod tests {
     }
 
     #[test]
-    fn displays_are_numbered_by_name_and_listed_in_that_order() {
+    fn displays_are_numbered_by_their_place_in_the_order_of_their_names() {
         use super::super::system::MonitorInfo;
         let d = |name: &str, handle, primary| Display { name: name.into(), info: MonitorInfo { handle, rect: Rect::new(0, 0, 10, 10), work: Rect::new(0, 0, 10, 9), dpi: 96 }, primary };
-        let v = numbered(&[d(r"\\.\DISPLAY2", 20, false), d(r"\\.\DISPLAY1", 10, true)]);
-        assert_eq!(v.iter().map(|s| (s.number, s.handle, s.primary)).collect::<Vec<_>>(), vec![(1, 10, true), (2, 20, false)]);
+        let got = |list: &[Display]| numbered(list).iter().map(|s| (s.number, s.handle, s.primary)).collect::<Vec<_>>();
+        assert_eq!(got(&[d(r"\\.\DISPLAY2", 20, false), d(r"\\.\DISPLAY1", 10, true)]), vec![(1, 10, true), (2, 20, false)]);
+        // a gap in the device numbers is no gap in the numbers shown
+        assert_eq!(got(&[d(r"\\.\DISPLAY1", 10, true), d(r"\\.\DISPLAY5", 50, false)]), vec![(1, 10, true), (2, 50, false)]);
+        assert_eq!(got(&[d(r"\\.\DISPLAY5", 50, false), d(r"\\.\DISPLAY1", 10, true)]), vec![(1, 10, true), (2, 50, false)]);
+        // names with no number come last, as they were listed
+        assert_eq!(got(&[d("B", 30, false), d("A", 40, false), d(r"\\.\DISPLAY5", 50, true)]), vec![(1, 50, true), (2, 30, false), (3, 40, false)]);
     }
 
     #[test]

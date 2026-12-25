@@ -21,6 +21,7 @@ use rf_win::listing::ListError;
 use rf_win::watch::DirWatch;
 
 use super::*;
+use rf_ui::tokens::icon;
 
 /// The usual tree row height; extra compact rows are 22 px.
 const ROW_H: f32 = 30.;
@@ -123,7 +124,7 @@ const FIRST_FRAME_ROWS: usize = 40;
 pub enum TreeEvent {
     /// A click, Enter: show this folder in the active pane. The focus stays in the tree.
     Navigate(PathBuf),
-    /// Ctrl+click, middle click: open it in a new tab (Shift held: the other way round from the setting, this once).
+    /// Ctrl+click, middle click, a click with `sidebar_in_new_tab` on: open it in a new tab (Shift held: the other way round from the setting, this once).
     OpenTab(PathBuf, bool),
     /// Right click: the same menu a sidebar folder gets (Shift held: Windows' own menu, as on the sidebar's rows).
     Menu(PathBuf),
@@ -205,6 +206,8 @@ pub struct SidebarTree {
     /// The selected row was among the rows built at the last paint (the rows are virtualised: a selected row that is scrolled far
     /// out of view is not built, carries no probe, and must not hold the lens, which would stay where it last was).
     selected_in_view: bool,
+    /// The window is an Open / Save dialog: a click goes to the folder there, whatever `sidebar_in_new_tab` says.
+    in_dialog: bool,
     /// The user's profile folder, asked once (the first root).
     home: Option<PathBuf>,
     /// The open folder and the follow setting the model was last told about.
@@ -219,8 +222,8 @@ pub struct SidebarTree {
     pending_watch: HashSet<String>,
     wanted: HashSet<String>,
     tx: mpsc::UnboundedSender<Msg>,
-    _rx_task: gpui_kit::Task<()>,
-    _subs: Vec<gpui_kit::Subscription>,
+    _rx_task: gpui::Task<()>,
+    _subs: Vec<gpui::Subscription>,
 }
 
 impl EventEmitter<TreeEvent> for SidebarTree {}
@@ -235,9 +238,12 @@ pub struct Holder {
     /// two lists of different heights (the peek's rows, headings and drive bars are taller than the rail's icons) took the height of
     /// whichever was laid out last, so the wide list could not be scrolled to its end.
     peek_scroll: ScrollHandle,
+    /// Relative scroll position captured from the collapsed rail when the peek opened before its first layout (`peek_max == 0`),
+    /// applied once the peek's own `max_offset` becomes known (issue #4408).
+    pending_peek_frac: Option<f32>,
     /// The rail's hover peek draws a second sidebar; the rail itself shows no tree and neither does its peek.
     in_peek: bool,
-    sub: Option<gpui_kit::Subscription>,
+    sub: Option<gpui::Subscription>,
     /// The sideways bar's track in the window (its left edge and its width, measured at every paint), for a click on it.
     bar_track: Rc<Cell<(f32, f32)>>,
     /// Where in the thumb a drag of it took hold, so that the thumb stays under the pointer as it was grabbed.
@@ -253,9 +259,61 @@ impl Holder {
         if self.in_peek { &self.peek_scroll } else { &self.scroll }
     }
 
+    /// Synchronizes the collapsed icon rail's scroll position from the hover-expanded sidebar when the peek closes,
+    /// keeping both views aligned while preserving each list's own independent scroll limit (issue #4408).
+    pub(super) fn sync_rail_from_peek(&mut self) {
+        self.pending_peek_frac = None;
+        let peek_y = f32::from(self.peek_scroll.offset().y);
+        let peek_max = f32::from(self.peek_scroll.max_offset().y);
+        let rail_max = f32::from(self.scroll.max_offset().y);
+        let target_y = sync_scroll_y(peek_y, peek_max, rail_max);
+        self.scroll.set_offset(point(self.scroll.offset().x, px(target_y)));
+    }
+
+    /// Synchronizes the hover-expanded sidebar's scroll position from the collapsed icon rail when the peek opens,
+    /// so hovering a rail icon reveals the matching region of the expanded sidebar (issue #4408).
+    pub(super) fn sync_peek_from_rail(&mut self) {
+        let rail_y = f32::from(self.scroll.offset().y);
+        let rail_max = f32::from(self.scroll.max_offset().y);
+        let peek_max = f32::from(self.peek_scroll.max_offset().y);
+        if peek_max > 0.0 {
+            self.pending_peek_frac = None;
+            let target_y = sync_scroll_y(rail_y, rail_max, peek_max);
+            self.peek_scroll.set_offset(point(self.peek_scroll.offset().x, px(target_y)));
+        } else if rail_max > 0.0 && rail_y < 0.0 {
+            self.pending_peek_frac = Some((-rail_y / rail_max).clamp(0.0, 1.0));
+            self.peek_scroll.set_offset(point(self.peek_scroll.offset().x, px(rail_y)));
+        } else {
+            self.pending_peek_frac = None;
+            self.peek_scroll.set_offset(point(self.peek_scroll.offset().x, px(0.)));
+        }
+    }
+
+    /// Applies any deferred rail-to-peek scroll sync once the peek has completed its first layout.
+    pub(super) fn apply_pending_peek_sync(&mut self) {
+        if let Some(frac) = self.pending_peek_frac {
+            let peek_max = f32::from(self.peek_scroll.max_offset().y);
+            if peek_max > 0.0 {
+                self.pending_peek_frac = None;
+                self.peek_scroll.set_offset(point(self.peek_scroll.offset().x, px(-(frac * peek_max))));
+            }
+        }
+    }
+
     pub(super) fn view(&self) -> Option<Entity<SidebarTree>> {
         self.view.clone()
     }
+}
+
+/// Maps a vertical GPUI scroll offset (`<= 0.0`) from a list with `src_max` (`>= 0.0`) to a destination list with
+/// `dst_max` (`>= 0.0`), preserving relative scroll progress while staying within the destination's own limit
+/// (issue #4408, preserving issue #3054's independent scroll ranges).
+pub(super) fn sync_scroll_y(src_y: f32, src_max: f32, dst_max: f32) -> f32 {
+    if src_max <= 0.0 || dst_max <= 0.0 {
+        return 0.0;
+    }
+    let frac = (-src_y / src_max).clamp(0.0, 1.0);
+    -(frac * dst_max)
 }
 
 /// How many of a folder's folders are looked into for folders of their own (`DirItem::leaf`); the rest keep their arrow.
@@ -368,6 +426,7 @@ impl SidebarTree {
             shown_elsewhere: false,
             lens: None,
             selected_in_view: true,
+            in_dialog: false,
             home: dirs::home_dir(),
             followed: None,
             was_home: false,
@@ -552,11 +611,17 @@ impl SidebarTree {
         cx.global::<crate::settings::Settings>().sidebar_tree_follow
     }
 
-    fn click_row(&mut self, id: NodeId, ctrl: bool, cx: &mut Context<Self>) {
+    fn click_row(&mut self, id: NodeId, ev: &ClickEvent, cx: &mut Context<Self>) {
         let Some(path) = self.model.path_of(id).map(Path::to_path_buf) else { return };
-        if ctrl {
+        if ev.modifiers().control {
             self.model.set_cursor(id);
             cx.emit(TreeEvent::OpenTab(path, false));
+        } else if cx.global::<crate::settings::Settings>().sidebar_in_new_tab && !self.in_dialog && !self.model.is_marked(&path) {
+            // (as on the sidebar's other rows: the folder in front gets no second tab, and a double click one tab)
+            self.model.set_cursor(id);
+            if ev.click_count() < 2 {
+                cx.emit(TreeEvent::OpenTab(path, ev.modifiers().shift));
+            }
         } else {
             self.select(id, path, cx);
         }
@@ -898,7 +963,7 @@ impl SidebarTree {
                 .text_xs()
                 .text_color(p.text_tertiary)
                 .hover(|s| s.bg(p.hover))
-                .child(Icon::new(L::TriangleAlert).size(px(12.)).flex_shrink_0())
+                .child(Icon::new(L::TriangleAlert).size(icon::XS))
                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(text))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.retry(id, cx)))
                 .into_any_element();
@@ -956,14 +1021,14 @@ impl SidebarTree {
         let chevron: AnyElement = if slow {
             // the first listing is taking long: a quiet pulse where the chevron goes
             div()
-                .child(Icon::new(L::LoaderCircle).size(px(12.)).text_color(p.text_tertiary))
+                .child(Icon::new(L::LoaderCircle).size(icon::XS).text_color(p.text_tertiary))
                 .with_animation(("tree-wait", id as usize), Animation::new(Duration::from_millis(WAIT_PULSE_MS)), |el, t| {
                     let t = (t * 3.).fract();
                     el.opacity(0.35 + 0.65 * (1. - (2. * t - 1.).abs()))
                 })
                 .into_any_element()
         } else if can_expand {
-            Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight }).size(px(12.)).text_color(p.text_tertiary).into_any_element()
+            Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight }).size(icon::XS).text_color(p.text_tertiary).into_any_element()
         } else {
             div().into_any_element()
         };
@@ -1003,7 +1068,7 @@ impl SidebarTree {
             .when(covers, |d| d.bg(p.hover))
             .when(cursor && !selected, |d| d.bg(p.pressed))
             .when(!selected && !covers && !cursor, |d| d.hover(|s| s.bg(p.hover)))
-            .when_some(full_name, |d, name| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(w, cx)))
+            .when_some(full_name, |d, name| d.tooltip(move |_, cx| rf_ui::tooltip::text(&name, cx)))
             .child(
                 div()
                     .id(("tree-chev", id as usize))
@@ -1031,11 +1096,11 @@ impl SidebarTree {
                     .flex_shrink_0()
                     .child(match folder_picture.or(root_drive_icon) {
                         // an animated pack icon plays only with an element id (scoped to this row's id)
-                        Some(picture) if picture.frame_count() > 1 => img(picture).size(px(16.)).id("anim-icon").into_any_element(),
-                        Some(picture) => img(picture).size(px(16.)).into_any_element(),
-                        None if windows_home => crate::icons::windows_home_icon(px(16.)),
+                        Some(picture) if picture.frame_count() > 1 => img(picture).size(icon::MD).id("anim-icon").into_any_element(),
+                        Some(picture) => img(picture).size(icon::MD).into_any_element(),
+                        None if windows_home => crate::icons::windows_home_icon(icon::MD),
                         None => Icon::new(Self::row_icon(root, expanded))
-                            .size(px(16.))
+                            .size(icon::MD)
                             .text_color(icon_color)
                             .into_any_element(),
                     })
@@ -1062,12 +1127,12 @@ impl SidebarTree {
                         .justify_center()
                         .rounded(theme::RADIUS_SM)
                         .hover(move |s| s.bg(eject_hover))
-                        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t("Güvenle çıkar")).build(w, cx))
+                        .tooltip(|_, cx| rf_ui::tooltip::label(crate::i18n::t("Güvenle çıkar"), cx))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             cx.emit(TreeEvent::Eject(letter));
                         }))
-                        .child(Icon::new(L::Eject).size(px(14.)).text_color(p.text_tertiary)),
+                        .child(Icon::new(L::Eject).size(icon::SM).text_color(p.text_tertiary)),
                 )
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -1077,7 +1142,7 @@ impl SidebarTree {
                     this.toggle(id, cx);
                     return;
                 }
-                this.click_row(id, ev.modifiers().control, cx);
+                this.click_row(id, ev, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1251,7 +1316,12 @@ impl Workspace {
             }
             return;
         }
-        if self.side_tree.view.is_some() {
+        let in_dialog = self.picker.is_some();
+        if let Some(view) = self.side_tree.view.clone() {
+            // (a window becomes a dialog after it was made)
+            if view.read(cx).in_dialog != in_dialog {
+                view.update(cx, |t, _| t.in_dialog = in_dialog);
+            }
             return;
         }
         let (places, scroll) = (self.places.clone(), self.side_tree.scroll.clone());
@@ -1295,7 +1365,7 @@ impl Workspace {
         match ev {
             // not `navigate`: that gives the focus to the file list, and the tree keeps it like Explorer's navigation pane does
             TreeEvent::Navigate(path) => {
-                self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Path(path.clone()), cx));
+                self.active_tab().clone().update(cx, |v, cx| v.open_place(Location::Path(path.clone()), cx));
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
             }
             TreeEvent::OpenTab(path, shift) => self.open_tab_as_set(Location::Path(path.clone()), *shift, window, cx),
@@ -1347,7 +1417,7 @@ impl Workspace {
             return col.child(heading);
         }
         let path = match cur {
-            Location::Path(p) => Some(p.clone()),
+            Location::Path(p) if !rf_core::hyperdrive::is_cloud(p) => Some(p.clone()),
             _ => None,
         };
         // Over glass the selected row of the sidebar is a lens. No other row has it this frame (they were built first or are known
@@ -1691,5 +1761,30 @@ mod tests {
         assert_eq!(root_kind(DriveKind::Optical), RootKind::Optical);
         assert_eq!(root_kind(DriveKind::Fixed), RootKind::Fixed);
         assert_eq!(root_kind(DriveKind::RamDisk), RootKind::Fixed);
+    }
+
+    /// Issue #4408: rail and hover-expanded sidebar scroll offsets synchronize proportionally across unequal list
+    /// heights while preserving each view's independent scroll range (issue #3054).
+    #[test]
+    fn sidebar_rail_and_peek_scroll_sync_preserves_alignment_across_unequal_heights() {
+        use super::sync_scroll_y;
+        let (rail_max, peek_max) = (180.0_f32, 320.0_f32);
+        // Top, middle, and bottom map proportionally from peek -> rail and back to peek.
+        assert_eq!(sync_scroll_y(0.0, peek_max, rail_max), 0.0);
+        let rail_mid = sync_scroll_y(-160.0, peek_max, rail_max);
+        assert!((rail_mid - -90.0).abs() < 0.01, "rail_mid={rail_mid}");
+        assert!((sync_scroll_y(rail_mid, rail_max, peek_max) - -160.0).abs() < 0.01);
+        let rail_end = sync_scroll_y(-peek_max, peek_max, rail_max);
+        assert!((rail_end - -rail_max).abs() < 0.01, "rail_end={rail_end}");
+        assert!((sync_scroll_y(rail_end, rail_max, peek_max) - -peek_max).abs() < 0.01);
+
+        // When the collapsed rail fits without scrolling (rail_max == 0) while peek overflows, reopening peek aligns
+        // with the rail's top (0.0) instead of staying stranded at peek's stale scrolled offset.
+        assert_eq!(sync_scroll_y(-120.0, 120.0, 0.0), 0.0);
+        assert_eq!(sync_scroll_y(0.0, 0.0, 120.0), 0.0);
+
+        // Out-of-range offsets clamp cleanly to [ -dst_max, 0.0 ].
+        assert_eq!(sync_scroll_y(50.0, peek_max, rail_max), 0.0);
+        assert_eq!(sync_scroll_y(-999.0, peek_max, rail_max), -rail_max);
     }
 }

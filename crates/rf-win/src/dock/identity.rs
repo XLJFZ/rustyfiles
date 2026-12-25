@@ -256,7 +256,12 @@ pub fn with_process_ids(tasks: Vec<Task>, mut lookup: impl FnMut(u32) -> Option<
 /// another window - see [`with_implicit_ids`]), else the program. Blocks (it opens a handle to every program that has a window): a
 /// worker thread.
 pub fn running_groups() -> Vec<(String, Vec<Task>)> {
-    let tasks = with_process_ids(tasklist::tasks(), process_aumid);
+    running_groups_on(false)
+}
+
+/// [`running_groups`], with `all_desktops` also the windows of the other virtual desktops.
+pub fn running_groups_on(all_desktops: bool) -> Vec<(String, Vec<Task>)> {
+    let tasks = with_process_ids(tasklist::tasks_on(all_desktops), process_aumid);
     tasklist::grouped(with_implicit_ids(tasks, shortcut_ids_of, id_in_use))
 }
 

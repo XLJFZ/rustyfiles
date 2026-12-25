@@ -91,8 +91,12 @@ pub fn is_network(p: &Path) -> bool {
         _ => return false,
     };
     let root = wide(format!("{}:\\", letter as char));
-    // DRIVE_REMOTE = 4
-    unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(root.as_ptr())) == 4 }
+    // DRIVE_REMOTE = 4; DRIVE_NO_ROOT_DIR = 1 is also a network drive when it is a remembered mapping not connected yet (issue 5215)
+    match unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(root.as_ptr())) } {
+        4 => true,
+        1 => crate::drives::waiting_mapping(letter as char),
+        _ => false,
+    }
 }
 
 /// Keep Unicode files intact; older shell tools write localized names in ANSI.

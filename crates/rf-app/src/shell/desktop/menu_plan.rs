@@ -38,6 +38,8 @@ pub struct ItemCtx {
     pub bin_locked: bool,
     /// The Compress row is switched on in Settings (issue 2094: the desktop menu had none of its own).
     pub compress: bool,
+    /// Every selected item has the name of an archive rustyfiles can read.
+    pub archives: bool,
     /// Offering "Pin to dock" is supported for the single selected item in the live shell host.
     pub dock_pin: bool,
 }
@@ -58,6 +60,8 @@ pub enum ItemCmd {
     CopyPath,
     /// Compress the selection the way a file window does: a click makes the format chosen in Settings (issue 2094).
     Compress,
+    /// Extract the selected archives, with the submenu and the click a file window has.
+    Extract,
     Properties,
 }
 
@@ -111,6 +115,11 @@ pub fn item_menu(sel: &[Kind], ctx: ItemCtx) -> Vec<Row<ItemCmd>> {
     // makes ZIP whatever the Clicking Compress setting says)
     if files && ctx.compress {
         open.push(Row::Cmd(Compress, !ctx.read_only));
+        // (issue 5551: an archive on the desktop could be compressed again but not extracted. The switch of the Compress row is the
+        // one of this row too, as in a file window; a folder may be named "x.zip")
+        if ctx.archives && sel.iter().all(|k| matches!(k, Kind::File { dir: false, .. })) {
+            open.push(Row::Cmd(Extract, !ctx.read_only));
+        }
     }
     if one_virtual == Some(VirtualKind::RecycleBin) {
         open.push(Row::Cmd(EmptyBin, ctx.bin_full && !ctx.read_only && !ctx.bin_locked));
@@ -168,6 +177,12 @@ pub struct BgCtx {
     pub icons_forced_hidden: bool,
     /// A wallpaper slideshow is running: "Next desktop background" is offered, as in Windows' own menu (issue 206).
     pub slideshow: bool,
+    /// Settings › Context menu turned "Refresh" off.
+    pub hide_refresh: bool,
+    /// The same for its "Sort" switch (issue 5203).
+    pub hide_sort: bool,
+    /// Settings › Context menu turned "Open in terminal" off.
+    pub hide_terminal: bool,
 }
 
 /// The top level of the empty desktop's menu: Windows 11's own, in its order (Görünüm, Sıralama ölçütü, Yenile | Yeni | Görüntü
@@ -219,7 +234,14 @@ pub enum BgCmd {
 /// "more options".
 pub fn background_menu(ctx: &BgCtx) -> Vec<Row<BgCmd>> {
     use BgCmd::*;
-    let view = vec![Row::Cmd(View, true), Row::Cmd(SortBy, true), Row::Cmd(Refresh, true)];
+    let mut view = vec![Row::Cmd(View, true)];
+    if !ctx.hide_sort {
+        view.push(Row::Cmd(SortBy, true));
+    }
+    // (the menu's own switches reach the empty desktop too)
+    if !ctx.hide_refresh {
+        view.push(Row::Cmd(Refresh, true));
+    }
     let mut ours = Vec::new();
     if paste_enabled(ctx) {
         ours.push(Row::Cmd(Paste, true));
@@ -240,7 +262,7 @@ pub fn background_menu(ctx: &BgCtx) -> Vec<Row<BgCmd>> {
         pages.push(Row::Cmd(NextBackground, true));
     }
     pages.extend([Row::Cmd(DisplaySettings, true), Row::Cmd(Personalize, true)]);
-    let terminal: Vec<Row<BgCmd>> = if ctx.has_folder { vec![Row::Cmd(OpenTerminal, true)] } else { Vec::new() };
+    let terminal: Vec<Row<BgCmd>> = if ctx.has_folder && !ctx.hide_terminal { vec![Row::Cmd(OpenTerminal, true)] } else { Vec::new() };
     join(vec![view, ours, make, pages, terminal, vec![Row::More]])
 }
 
@@ -326,7 +348,7 @@ mod tests {
     fn cmds(rows: &[Row<ItemCmd>]) -> Vec<(ItemCmd, bool)> {
         rows.iter().filter_map(|r| if let Row::Cmd(c, e) = r { Some((*c, *e)) } else { None }).collect()
     }
-    const RW: ItemCtx = ItemCtx { read_only: false, bin_full: true, bin_locked: false, compress: true, dock_pin: false };
+    const RW: ItemCtx = ItemCtx { read_only: false, bin_full: true, bin_locked: false, compress: true, archives: false, dock_pin: false };
 
     #[test]
     fn a_file_has_open_open_with_shortcut_path_and_properties() {
@@ -354,7 +376,7 @@ mod tests {
         assert_eq!(cmds(&item_menu(&[dir()], RW))[1], (OpenLocation, true));
         assert!(cmds(&item_menu(&[public()], RW)).contains(&(OpenLocation, true)), "a Public Desktop item is somewhere too");
         // (the protected preview looks at a folder without changing anything)
-        assert!(cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, dock_pin: false })).contains(&(OpenLocation, true)));
+        assert!(cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, dock_pin: false })).contains(&(OpenLocation, true)));
         // two items can be in two folders: no one folder holds the selection
         assert!(!cmds(&item_menu(&[file(), dir()], RW)).iter().any(|(c, _)| *c == OpenLocation));
         assert!(!cmds(&item_menu(&[file(), v(VirtualKind::ThisPc)], RW)).iter().any(|(c, _)| *c == OpenLocation));
@@ -372,7 +394,7 @@ mod tests {
 
     #[test]
     fn the_read_only_preview_makes_no_shortcut_but_still_opens_and_shows_properties() {
-        let m = cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, dock_pin: false }));
+        let m = cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, dock_pin: false }));
         assert!(m.contains(&(CreateShortcut, false)));
         assert!(m.contains(&(Open, true)) && m.contains(&(Properties, true)));
     }
@@ -395,18 +417,35 @@ mod tests {
         assert!(cmds(&item_menu(&[file()], ro)).contains(&(Compress, false)), "the protected preview makes no archive");
     }
 
+    /// Issue 5551: archives on the desktop have Extract, right after Compress.
+    #[test]
+    fn archives_can_be_extracted_from_the_desktop() {
+        let zip = ItemCtx { archives: true, ..RW };
+        let m = cmds(&item_menu(&[file()], zip));
+        let at = m.iter().position(|(c, _)| *c == Compress).unwrap();
+        assert_eq!(m[at + 1], (Extract, true));
+        assert!(cmds(&item_menu(&[file(), public()], zip)).contains(&(Extract, true)), "several archives at once");
+        let has = |sel: &[Kind], ctx| cmds(&item_menu(sel, ctx)).iter().any(|(c, _)| *c == Extract);
+        assert!(!has(&[file()], RW), "not an archive");
+        assert!(!has(&[dir()], zip), "a folder with an archive's name");
+        assert!(!has(&[file(), dir()], zip));
+        assert!(!has(&[v(VirtualKind::ThisPc)], zip));
+        assert!(!has(&[file()], ItemCtx { compress: false, ..zip }), "switched off in Settings stays off");
+        assert!(cmds(&item_menu(&[file()], ItemCtx { read_only: true, ..zip })).contains(&(Extract, false)), "the protected preview extracts nothing");
+    }
+
     #[test]
     fn the_recycle_bin_can_be_opened_emptied_and_asked_about() {
         let m = item_menu(&[v(VirtualKind::RecycleBin)], RW);
         assert_eq!(m, [Row::Cmd(Open, true), Row::Cmd(EmptyBin, true), Row::Sep, Row::Cmd(Properties, true), Row::Sep, Row::More]);
         // an empty bin has nothing to empty, and the protected preview does not empty it
-        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: false, bin_full: false, bin_locked: false, compress: true, dock_pin: false })).contains(&(EmptyBin, false)));
-        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: true, bin_full: true, bin_locked: false, compress: true, dock_pin: false })).contains(&(EmptyBin, false)));
+        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: false, bin_full: false, bin_locked: false, compress: true, archives: false, dock_pin: false })).contains(&(EmptyBin, false)));
+        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: true, bin_full: true, bin_locked: false, compress: true, archives: false, dock_pin: false })).contains(&(EmptyBin, false)));
     }
 
     #[test]
     fn a_scratch_desktops_bin_is_the_real_one_and_cannot_be_emptied_from_there() {
-        let scratch = ItemCtx { read_only: false, bin_full: true, bin_locked: true, compress: true, dock_pin: false };
+        let scratch = ItemCtx { read_only: false, bin_full: true, bin_locked: true, compress: true, archives: false, dock_pin: false };
         let m = cmds(&item_menu(&[v(VirtualKind::RecycleBin)], scratch));
         assert!(m.contains(&(EmptyBin, false)), "shown dimmed, not usable");
         // everything else of the bin's menu still works there
@@ -458,7 +497,7 @@ mod tests {
             vec![v(VirtualKind::Network), v(VirtualKind::UserFiles)],
         ];
         for sel in sels {
-            for ctx in [RW, ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, dock_pin: false }] {
+            for ctx in [RW, ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, dock_pin: false }] {
                 let m = item_menu(&sel, ctx);
                 assert!(matches!(m.first(), Some(Row::Cmd(Open, true))), "{sel:?}");
                 assert_eq!(m.last(), Some(&Row::More));
@@ -470,7 +509,7 @@ mod tests {
 
     #[test]
     fn the_quick_buttons_follow_who_owns_the_item() {
-        let q = |sel: &[Kind], ro: bool| item_quick(sel, ItemCtx { read_only: ro, bin_full: false, bin_locked: false, compress: true, dock_pin: false });
+        let q = |sel: &[Kind], ro: bool| item_quick(sel, ItemCtx { read_only: ro, bin_full: false, bin_locked: false, compress: true, archives: false, dock_pin: false });
         assert_eq!(q(&[file()], false), Quick { cut: true, copy: true, rename: true, delete: true });
         assert_eq!(q(&[file(), dir()], false), Quick { cut: true, copy: true, rename: false, delete: true }, "rename is for one");
         assert_eq!(q(&[public()], false), Quick { cut: false, copy: true, rename: false, delete: true }, "the Public Desktop is copied, and deleted only for everyone");
@@ -600,8 +639,20 @@ mod tests {
         }
     }
 
+    /// Issue 5203: the menus' "Sort" switch takes the row out here too, and nothing else with it.
+    #[test]
+    fn the_sort_switch_takes_only_sort_out() {
+        let menu = |hide_sort: bool| bg_cmds(&background_menu(&BgCtx { has_folder: true, hide_sort, ..Default::default() }));
+        let mut all = menu(false);
+        assert!(all.iter().any(|(c, _)| *c == BgCmd::SortBy));
+        all.retain(|(c, _)| *c != BgCmd::SortBy);
+        assert_eq!(menu(true), all);
+    }
+
     #[test]
     fn open_in_rustyfiles_is_the_first_of_more_options_and_only_with_a_folder() {
+        let off = bg_cmds(&background_menu(&BgCtx { has_folder: true, hide_refresh: true, hide_terminal: true, ..Default::default() }));
+        assert!(!off.iter().any(|(c, _)| matches!(c, BgCmd::Refresh | BgCmd::OpenTerminal)));
         let with = BgCtx { has_folder: true, ..Default::default() };
         let without = BgCtx { has_folder: false, ..Default::default() };
         assert_eq!(more_prefix(&with), [BgCmd::OpenInRustyfiles]);

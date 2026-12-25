@@ -3,19 +3,73 @@
 //! Everything here can wait on another program (a window that does not answer, a shell extension), so call it from a worker thread,
 //! never from the UI thread. COM is initialised on the calling thread by the functions that need it.
 
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, SW_MINIMIZE, SW_RESTORE, ShowWindowAsync};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GW_OWNER, GetClassNameW, GetLastActivePopup, GetWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SC_MINIMIZE, SC_RESTORE, SW_MINIMIZE, SW_RESTORE, ShowWindowAsync, WM_SYSCOMMAND,
+};
 
 use super::model::{ClickAction, IconSource, Launch};
+
+/// Lets the program about to be started take the foreground.
+///
+/// WHY (Microsoft Store pinned to the Dock opened behind the window in front): the Dock's islands never become the active window, and
+/// a packaged app is not started by this process but by the activation manager, so Windows' foreground lock applied to its window. A
+/// program that hands the start to a copy of it already running has the same trouble. This process has just had the user's click, so
+/// it may pass the right on, as the Start panel does before it starts an app (`let_it_come_forward`). Called right before the start:
+/// the right passed on ends with the user's next click or key.
+fn let_it_come_forward() {
+    crate::look::win::allow_any_foreground();
+}
 
 /// Starts an app (a middle click starts another instance of one that is running: the same call). Packaged apps go through the
 /// application activation manager, everything else through the shell's "open", as a double click in Explorer would.
 pub fn start(launch: &Launch) -> anyhow::Result<()> {
+    let_it_come_forward();
     match launch {
         Launch::Link(p) => open_with_shell(p.as_os_str(), "", None),
         Launch::Exe { path, args } => open_with_shell(path.as_os_str(), args, path.parent()),
         Launch::Packaged(id) => start_packaged(id),
     }
+}
+
+/// Starts an executable and asks for its task window to come forward. The shell's `SW_SHOWNORMAL` request can leave the window
+/// behind the app that had the keyboard when a global shortcut was pressed.
+pub fn start_and_activate(launch: &Launch, front: isize) -> anyhow::Result<()> {
+    let Launch::Exe { path, .. } = launch else { return start(launch) };
+    start(launch)?;
+    let path = path.clone();
+    // The shell thread is free to serve its other callers while HyperTask creates its window.
+    if let Err(e) = std::thread::Builder::new().name("dock-activate-program".into()).spawn(move || {
+        let target = wait_for_program_window(front, super::foreground_root, || crate::tasklist::window_for_program(&path), || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        });
+        if let Some(hwnd) = target
+            && crate::tasklist::window_for_program(&path) == Some(hwnd)
+            && super::foreground_root() == front
+        {
+            use crate::switcher::activate::{activate, Win32Ops};
+            let _ = activate(&mut Win32Ops, hwnd);
+        }
+    }) {
+        log::debug!("dock: cannot start the activation worker: {e}");
+    }
+    Ok(())
+}
+
+/// Give the program up to a second to create a window. If the user has moved to a different window, leave the focus there.
+fn wait_for_program_window(front: isize, mut foreground: impl FnMut() -> isize, mut find: impl FnMut() -> Option<isize>, mut wait: impl FnMut()) -> Option<isize> {
+    for attempt in 0..=20 {
+        if foreground() != front {
+            return None;
+        }
+        if let Some(hwnd) = find() {
+            return (hwnd != front && foreground() == front).then_some(hwnd);
+        }
+        if attempt < 20 {
+            wait();
+        }
+    }
+    None
 }
 
 /// Opens `files` with an app, as dropping them on its dock icon does (issue 41: "drag-and-drop support for files onto running
@@ -25,6 +79,7 @@ pub fn start(launch: &Launch) -> anyhow::Result<()> {
 /// parameters.
 pub fn open_files(launch: &Launch, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
     anyhow::ensure!(!files.is_empty(), "no files");
+    let_it_come_forward();
     let quoted = quote_all(files);
     match launch {
         Launch::Exe { path, args } => open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent()),
@@ -146,6 +201,7 @@ fn start_packaged(aumid: &str) -> anyhow::Result<()> {
 /// was moved". An activation that fails only AFTER its wait (it was reported as started) runs the same shell step from its own
 /// thread, so the second step is not lost to a slow activation.
 pub fn start_packaged_with(aumid: &str, args: &str) -> anyhow::Result<()> {
+    let_it_come_forward();
     let first = match crate::activate::packaged_with(aumid, args, crate::activate::Late::Shell) {
         Ok(()) => return Ok(()),
         Err(e) => e,
@@ -199,29 +255,136 @@ fn disable_transitions(h: HWND, disabled: bool) -> bool {
         .is_ok()
 }
 
+/// How a window should be restored or minimized (issue 4818).
+///
+/// Classic Delphi applications (such as EZDML) route taskbar minimization and restoration through a hidden/0x0 `TApplication`
+/// window (either the task window itself or the window's `GW_OWNER`). Calling `ShowWindowAsync(SW_RESTORE)` directly on
+/// `TApplication` un-minimizes that 0x0 window without running Delphi's `WM_SYSCOMMAND(SC_RESTORE)` handler
+/// (`Application.Restore`), leaving the main form hidden. Posting `WM_SYSCOMMAND` with `SC_RESTORE` (as Explorer's taskbar does)
+/// restores both `TApplication` and its owned forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestorePlan {
+    /// Normal Win32 window: `ShowWindowAsync(target, SW_RESTORE)` as before.
+    ShowWindow(isize),
+    /// Delphi `TApplication` window: `PostMessageW(target, WM_SYSCOMMAND, SC_RESTORE, 0)`.
+    SysCommand(isize),
+}
+
+impl RestorePlan {
+    pub(crate) fn target(self) -> isize {
+        match self {
+            RestorePlan::ShowWindow(h) | RestorePlan::SysCommand(h) => h,
+        }
+    }
+}
+
+pub(crate) fn is_delphi_app_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("TApplication")
+}
+
+/// Pure decision for [`restore_target_async`] and [`is_minimized_target`]: returns which handle to restore and how, plus whether
+/// it is currently minimized.
+pub(crate) fn plan_restore(hwnd: isize, class: &str, owner: Option<(isize, &str, bool)>, hwnd_minimized: bool) -> (RestorePlan, bool) {
+    if is_delphi_app_class(class) {
+        return (RestorePlan::SysCommand(hwnd), hwnd_minimized);
+    }
+    if let Some((owner_hwnd, owner_class, owner_minimized)) = owner
+        && owner_hwnd != 0
+        && is_delphi_app_class(owner_class)
+    {
+        return (RestorePlan::SysCommand(owner_hwnd), owner_minimized || hwnd_minimized);
+    }
+    (RestorePlan::ShowWindow(hwnd), hwnd_minimized)
+}
+
+fn class_of(h: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    if n <= 0 { String::new() } else { String::from_utf16_lossy(&buf[..n as usize]) }
+}
+
+/// The hidden `TApplication` window behind `h` (either `h` itself or its `GW_OWNER`), when `h` belongs to a classic Delphi app.
+fn delphi_app_window(h: HWND) -> Option<HWND> {
+    if is_delphi_app_class(&class_of(h)) {
+        return Some(h);
+    }
+    let owner = unsafe { GetWindow(h, GW_OWNER) }.ok()?;
+    if !owner.is_invalid() && is_delphi_app_class(&class_of(owner)) { Some(owner) } else { None }
+}
+
+fn inspect_restore(h: HWND) -> (RestorePlan, bool) {
+    let class = class_of(h);
+    let owner_hwnd = unsafe { GetWindow(h, GW_OWNER) }.ok().filter(|o| !o.is_invalid());
+    let owner_info = owner_hwnd.map(|o| (o.0 as isize, class_of(o), unsafe { IsIconic(o).as_bool() }));
+    let hwnd_min = unsafe { IsIconic(h).as_bool() };
+    plan_restore(h.0 as isize, &class, owner_info.as_ref().map(|(oh, c, m)| (*oh, c.as_str(), *m)), hwnd_min)
+}
+
+/// Whether `h` (or its Delphi `TApplication` owner) is minimized.
+pub(crate) fn is_minimized_target(h: HWND) -> bool {
+    inspect_restore(h).1
+}
+
+/// The handle to restore (the window itself, or its Delphi `TApplication` owner).
+pub(crate) fn restore_target(h: HWND) -> HWND {
+    HWND(inspect_restore(h).0.target() as *mut _)
+}
+
+/// Asks to restore `h` (or its Delphi `TApplication` owner via `WM_SYSCOMMAND`/`SC_RESTORE`) without blocking on the target thread.
+/// Returns `(restore_hwnd, minimized, accepted)`.
+pub(crate) fn restore_target_async(h: HWND) -> (HWND, bool, bool) {
+    let (plan, minimized) = inspect_restore(h);
+    let target = HWND(plan.target() as *mut _);
+    if !minimized {
+        return (target, false, false);
+    }
+    let accepted = match plan {
+        RestorePlan::ShowWindow(_) => unsafe { ShowWindowAsync(target, SW_RESTORE).as_bool() },
+        RestorePlan::SysCommand(_) => unsafe { PostMessageW(Some(target), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0)).is_ok() },
+    };
+    (target, true, accepted)
+}
+
+/// The visible window to give focus to after restoring `h`: for a Delphi `TApplication` window (which is 0x0), its last active
+/// visible owned form; for any other window, `h` itself.
+pub(crate) fn focus_target(h: HWND) -> HWND {
+    let Some(app) = delphi_app_window(h) else { return h };
+    let popup = unsafe { GetLastActivePopup(app) };
+    if !popup.is_invalid() && popup != app && unsafe { IsWindowVisible(popup).as_bool() } { popup } else { h }
+}
+
 /// Brings a task window to the front and gives it the keyboard; a minimised one is restored first. The restore is asked
 /// without waiting (a window that hangs must not hang the dock).
 pub fn activate(hwnd: isize) {
     let h = HWND(hwnd as *mut _);
-    let (minimized, taken, disabled) = unsafe {
+    let (restore_h, minimized, taken, disabled) = unsafe {
         if !IsWindow(Some(h)).as_bool() {
             return;
         }
-        let minimized = IsIconic(h).as_bool();
+        let (plan, minimized) = inspect_restore(h);
+        let restore_h = HWND(plan.target() as *mut _);
         // Issue 2086: no animation for the restore where it never gets on the screen (`restore_without_animation`)
         let shell = crate::shellhost::mode::detect() == crate::shellhost::ShellMode::Shell;
-        let disabled = minimized && restore_without_animation(shell, crate::osver::is_win11()) && disable_transitions(h, true);
-        (minimized, minimized && ShowWindowAsync(h, SW_RESTORE).as_bool(), disabled)
+        let disabled = minimized && restore_without_animation(shell, crate::osver::is_win11()) && disable_transitions(restore_h, true);
+        let taken = if !minimized {
+            false
+        } else {
+            match plan {
+                RestorePlan::ShowWindow(_) => ShowWindowAsync(restore_h, SW_RESTORE).as_bool(),
+                RestorePlan::SysCommand(_) => PostMessageW(Some(restore_h), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0)).is_ok(),
+            }
+        };
+        (restore_h, minimized, taken, disabled)
     };
     if taken {
         // Issue 2086: the restore is carried out by the window's own thread, later. Asked for the foreground while it is still
         // minimised, Windows gave it nothing, and the window came up behind the others until the next key or click. A short wait,
         // given up on a window that does not answer.
-        wait_restored(h, std::time::Duration::from_millis(400));
+        wait_restored(restore_h, std::time::Duration::from_millis(400));
     }
     // (the window's own animations again, once the restore is done or given up on; the attribute cannot be read, so this is "on")
     if disabled {
-        disable_transitions(h, false);
+        disable_transitions(restore_h, false);
     }
     // Issue 2086: after Show Desktop the desktop stands above the programs until one of them gets the foreground (and only a second
     // after Win+D). When Windows refused the dock that foreground, the restored window stayed under the desktop. The user asked
@@ -231,8 +394,8 @@ pub fn activate(hwnd: isize) {
         crate::desktop::cover::reinsert_all();
     }
     match way(minimized, taken) {
-        Way::AltTab => unsafe { windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(h, true) },
-        Way::Front => crate::window::bring_to_front(hwnd),
+        Way::AltTab => unsafe { windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(restore_h, true) },
+        Way::Front => crate::window::bring_to_front(focus_target(h).0 as isize),
     }
 }
 
@@ -246,8 +409,18 @@ fn wait_restored(h: HWND, limit: std::time::Duration) {
 
 /// Minimises a task window, without waiting for it.
 pub fn minimize(hwnd: isize) {
+    let h = HWND(hwnd as *mut _);
+    if !unsafe { IsWindow(Some(h)).as_bool() } {
+        return;
+    }
+    if let Some(app) = delphi_app_window(h) {
+        unsafe {
+            let _ = PostMessageW(Some(app), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+        }
+        return;
+    }
     unsafe {
-        let _ = ShowWindowAsync(HWND(hwnd as *mut _), SW_MINIMIZE);
+        let _ = ShowWindowAsync(h, SW_MINIMIZE);
     }
 }
 
@@ -348,6 +521,15 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn every_way_the_dock_starts_something_lets_it_come_to_the_front() {
+        let src = include_str!("launch.rs");
+        for head in ["pub fn start(", "pub fn open_files(", "pub fn start_packaged_with("] {
+            let body = src.split(head).nth(1).and_then(|rest| rest.split("\n}").next()).expect("the function is there");
+            assert!(body.contains("let_it_come_forward();"), "{head} starts a program without the right to the foreground");
+        }
+    }
+
+    #[test]
     fn nothing_to_start_is_not_an_error() {
         assert!(perform(ClickAction::Start, None).is_ok());
     }
@@ -387,6 +569,18 @@ mod tests {
         assert_eq!(friendly_name(&IconSource::Window(5)), None);
         assert_eq!(friendly_name(&IconSource::Shell("shell:RecycleBinFolder".into())), None);
     }
+
+    #[test]
+    fn delphi_tapplication_and_owned_forms_restore_through_syscommand() {
+        assert_eq!(plan_restore(10, "TApplication", None, true), (RestorePlan::SysCommand(10), true));
+        assert_eq!(plan_restore(10, "tapplication", None, false), (RestorePlan::SysCommand(10), false));
+        // Main form owned by a minimized TApplication: restore the TApplication owner via SC_RESTORE.
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", true)), false), (RestorePlan::SysCommand(10), true));
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", false)), true), (RestorePlan::SysCommand(10), true));
+        // Ordinary Win32 windows keep ShowWindowAsync on themselves.
+        assert_eq!(plan_restore(30, "Notepad", None, true), (RestorePlan::ShowWindow(30), true));
+        assert_eq!(plan_restore(40, "Dialog", Some((30, "Notepad", true)), false), (RestorePlan::ShowWindow(40), false));
+    }
 }
 
 #[cfg(test)]
@@ -400,5 +594,34 @@ mod open_files_tests {
         assert_eq!(quote_all(&files), r#""C:\My Files\a.txt" "D:\\""#, "a root's backslash is doubled before the quote");
         assert_eq!(after("--profile work", &quote_all(&files[..1])), r#"--profile work "C:\My Files\a.txt""#);
         assert_eq!(after("  ", r#""x""#), r#""x""#);
+    }
+}
+
+#[cfg(test)]
+mod program_window_tests {
+    use super::wait_for_program_window;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_window_that_appears_after_launch_can_be_activated() {
+        let waits = Cell::new(0);
+        let hwnd = wait_for_program_window(1, || 1, || (waits.get() == 2).then_some(2), || waits.set(waits.get() + 1));
+        assert_eq!(hwnd, Some(2));
+        assert_eq!(waits.get(), 2);
+    }
+
+    #[test]
+    fn an_already_open_window_can_be_activated_but_one_in_front_is_left_alone() {
+        assert_eq!(wait_for_program_window(1, || 1, || Some(2), || panic!("no wait")), Some(2));
+        assert_eq!(wait_for_program_window(1, || 1, || Some(1), || panic!("no wait")), None);
+    }
+
+    #[test]
+    fn changing_foreground_cancels_the_request_and_a_missing_window_times_out() {
+        let front = Cell::new(1);
+        assert_eq!(wait_for_program_window(1, || front.get(), || None, || front.set(3)), None);
+        let waits = Cell::new(0);
+        assert_eq!(wait_for_program_window(1, || 1, || None, || waits.set(waits.get() + 1)), None);
+        assert_eq!(waits.get(), 20);
     }
 }

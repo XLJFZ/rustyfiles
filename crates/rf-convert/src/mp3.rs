@@ -79,11 +79,9 @@ const ENCODER_DELAY: u64 = 528;
 const INFO_LEN: usize = 4 + 4 + 4 + 4 + 100 + 4;
 const LAME_LEN: usize = 36;
 
-/// The bit rate the encoder uses for `kbps` (asked for two channels; one channel gets half): the nearest offered at or below it,
-/// 32 at least.
-pub(crate) fn bitrate_index(kbps: u32, channels: usize) -> usize {
-    let want = if channels == 1 { kbps / 2 } else { kbps };
-    BITRATES.iter().rposition(|&b| b > 0 && b <= want).unwrap_or(1)
+/// The bit rate the encoder uses for `kbps`: the nearest offered, the lower of two as near.
+pub(crate) fn bitrate_index(kbps: u32) -> usize {
+    (1..BITRATES.len()).min_by_key(|&i| BITRATES[i].abs_diff(kbps)).unwrap_or(1)
 }
 
 /// The psychoacoustic model of one kind of block: how much noise each scalefactor band hides.
@@ -339,8 +337,8 @@ struct Coded {
     plan: Plan,
 }
 
-/// An MP3 encoder: samples in with [`Mp3Encoder::encode`], the stream out as it becomes final, then [`Mp3Encoder::finish`] and
-/// [`Mp3Encoder::info`] on the whole stream.
+/// An MP3 encoder: samples in with [`Mp3Encoder::encode`], the stream out as it becomes final, then [`Mp3Encoder::finish`], and
+/// [`Mp3Encoder::info`] to write over the stream's start. The stream itself is never held whole.
 pub struct Mp3Encoder {
     channels: usize,
     rate_index: usize,
@@ -354,6 +352,8 @@ pub struct Mp3Encoder {
     samples: u64,
     /// The length of the Info frame.
     info_len: usize,
+    /// The checksum of the stream given out so far, the Info frame aside (the music CRC of the LAME extension).
+    music_crc: u16,
     /// Granules through the filterbank and not yet written: a granule's block type depends on an attack in the next one.
     ahead: VecDeque<Block>,
     /// The block type of the last granule written.
@@ -369,14 +369,14 @@ pub struct Mp3Encoder {
 }
 
 impl Mp3Encoder {
-    /// An encoder for `channels` (1 or 2) at `rate` (one of [`RATES`]); `kbps` is the bit rate asked for two channels (one channel
-    /// gets half), the nearest offered at or below it.
+    /// An encoder for `channels` (1 or 2) at `rate` (one of [`RATES`]); `kbps` is the bit rate of the whole stream (the nearest
+    /// offered is used).
     pub fn new(rate: u32, channels: usize, kbps: u32) -> anyhow::Result<Self> {
         let Some(rate_index) = RATES.iter().position(|&r| r == rate) else {
             bail!("MP3 takes 32, 44.1 or 48 kHz, not {rate} Hz");
         };
         ensure!(matches!(channels, 1 | 2), "MP3 takes mono or stereo sound, not {channels} channels: FLAC or WAV keeps them");
-        let bitrate_index = bitrate_index(kbps, channels);
+        let bitrate_index = bitrate_index(kbps);
         let frame_bits = 144_000 * BITRATES[bitrate_index] as usize / rate as usize * 8;
         // the decoder's buffer the standard sets: 7680 bits, a frame included (320 kbit/s frames are given more, as decoders do)
         let buffer: usize = if BITRATES[bitrate_index] == 320 { 8 * 1440 } else { 7680 };
@@ -390,6 +390,7 @@ impl Mp3Encoder {
             taken: 0,
             samples: 0,
             info_len: 0,
+            music_crc: 0,
             ahead: VecDeque::new(),
             last_type: LONG,
             padding_rest: 0,
@@ -426,7 +427,16 @@ impl Mp3Encoder {
         while self.ahead.len() >= 3 {
             self.frame();
         }
-        self.out.release(self.resv)
+        self.give(self.resv)
+    }
+
+    /// The bytes of the stream that are final when its last `keep` bytes of data are not, added to the music CRC.
+    fn give(&mut self, keep: usize) -> Vec<u8> {
+        let from = self.out.base;
+        let bytes = self.out.release(keep);
+        let info = self.info_len.saturating_sub(from).min(bytes.len());
+        self.music_crc = crc16(self.music_crc, &bytes[info..]);
+        bytes
     }
 
     /// The rest of the stream: what is left, then silence through the filterbanks' and the MDCT's delay so the end is heard whole.
@@ -437,18 +447,18 @@ impl Mp3Encoder {
         let silence = vec![0.0f32; (total - self.taken) as usize];
         let refs: Vec<&[f32]> = (0..self.channels).map(|_| silence.as_slice()).collect();
         let mut out = self.encode(&refs);
-        out.extend(self.out.release(0));
+        out.extend(self.give(0));
         out
     }
 
-    /// Fills in the Info frame at the start of `file`, the whole stream once [`Self::finish`] is done: the number of frames and of
-    /// bytes, and in the LAME extension the padding, the music length and the two checksums.
-    pub fn info(&self, file: &mut [u8]) {
+    /// The Info frame as it is known once [`Self::finish`] is done, to be written over the one the stream starts with (of the same
+    /// length): with the number of frames and of bytes, and in the LAME extension the padding, the music length and the two
+    /// checksums.
+    pub fn info(&self) -> Vec<u8> {
+        let mut file = self.info_frame();
         let at = 4 + self.side_len();
-        if file.get(at..at + 4) != Some(&b"Info"[..]) || file.len() < self.info_len {
-            return;
-        }
-        let len = u32::try_from(file.len()).unwrap_or(u32::MAX);
+        // (everything has been given out: where the next byte would go is the length)
+        let len = u32::try_from(self.out.base).unwrap_or(u32::MAX);
         file[at + 8..at + 12].copy_from_slice(&self.frames.to_be_bytes());
         file[at + 12..at + 16].copy_from_slice(&len.to_be_bytes());
         let lame = at + INFO_LEN;
@@ -457,10 +467,10 @@ impl Mp3Encoder {
         let trim = ((ENCODER_DELAY as u32) << 12) | padding as u32;
         file[lame + 21..lame + 24].copy_from_slice(&trim.to_be_bytes()[1..]);
         file[lame + 28..lame + 32].copy_from_slice(&len.to_be_bytes());
-        let music = crc16(&file[self.info_len..]);
-        file[lame + 32..lame + 34].copy_from_slice(&music.to_be_bytes());
-        let tag = crc16(&file[..lame + 34]);
+        file[lame + 32..lame + 34].copy_from_slice(&self.music_crc.to_be_bytes());
+        let tag = crc16(0, &file[..lame + 34]);
         file[lame + 34..lame + 36].copy_from_slice(&tag.to_be_bytes());
+        file
     }
 
     fn side_len(&self) -> usize {
@@ -468,7 +478,7 @@ impl Mp3Encoder {
     }
 
     /// The first frame: an Info header in place of sound (its side information all zeros), filled in by [`Self::info`]. At the
-    /// stream's bit rate, or the lowest above it with room for the header (below 64 kbit/s, which the converter does not offer).
+    /// stream's bit rate, or the lowest above it with room for the header (below 64 kbit/s, which only the command line asks for).
     fn info_frame(&self) -> Vec<u8> {
         let at = 4 + self.side_len();
         let len_at = |b: usize| 144_000 * BITRATES[b] as usize / RATES[self.rate_index] as usize;
@@ -989,8 +999,8 @@ impl<'a> Fit<'a> {
     }
 }
 
-/// The CRC-16 of the LAME extension (polynomial 0x8005, reflected, from zero).
-fn crc16(data: &[u8]) -> u16 {
+/// The CRC-16 of the LAME extension (polynomial 0x8005, reflected, from zero) of `data` that follows what gave `crc`.
+fn crc16(crc: u16, data: &[u8]) -> u16 {
     const TABLE: [u16; 256] = {
         let mut t = [0u16; 256];
         let mut i = 0;
@@ -1006,7 +1016,7 @@ fn crc16(data: &[u8]) -> u16 {
         }
         t
     };
-    data.iter().fold(0u16, |crc, &b| (crc >> 8) ^ TABLE[usize::from((crc ^ u16::from(b)) as u8)])
+    data.iter().fold(crc, |crc, &b| (crc >> 8) ^ TABLE[usize::from((crc ^ u16::from(b)) as u8)])
 }
 
 /// The side information of one granule of one channel.
@@ -1314,7 +1324,8 @@ mod tests {
         let mut e = Mp3Encoder::new(rate, channels.len(), kbps).unwrap();
         let mut bytes = e.encode(channels);
         bytes.extend(e.finish());
-        e.info(&mut bytes);
+        let info = e.info();
+        bytes[..info.len()].copy_from_slice(&info);
         (e, bytes)
     }
 
@@ -1396,12 +1407,38 @@ mod tests {
     }
 
     #[test]
-    fn the_bit_rate_offered_is_the_nearest_at_or_below_the_one_asked_for() {
-        assert_eq!(BITRATES[bitrate_index(256, 2)], 256);
-        assert_eq!(BITRATES[bitrate_index(256, 1)], 128, "one channel gets half");
-        assert_eq!(BITRATES[bitrate_index(250, 2)], 224);
-        assert_eq!(BITRATES[bitrate_index(1000, 2)], 320);
-        assert_eq!(BITRATES[bitrate_index(10, 2)], 32);
+    fn the_bit_rate_offered_is_the_nearest_to_the_one_asked_for() {
+        assert_eq!(BITRATES[bitrate_index(256)], 256);
+        assert_eq!(BITRATES[bitrate_index(250)], 256);
+        assert_eq!(BITRATES[bitrate_index(240)], 224, "the lower of two as near");
+        assert_eq!(BITRATES[bitrate_index(1000)], 320);
+        assert_eq!(BITRATES[bitrate_index(8)], 32);
+        // one channel gets the rate asked for too
+        let t = tone(44_100, 0.2, 440.0);
+        assert_eq!(encode(44_100, 192, &[&t]).0.kbps(), 192);
+    }
+
+    #[test]
+    fn one_channel_at_more_bits_than_it_can_use_keeps_its_frames() {
+        // 320 kbit/s at 32 kHz is 5,760 bits a granule, and one channel's data takes 4,095 at most: the rest is left empty
+        let loud = noise(32_000, 1.0, 0x1234_5678);
+        let f = frames(&encode(32_000, 320, &[&loud]).1);
+        assert!(f.iter().all(|x| BITRATES[x.bitrate] == 320));
+    }
+
+    #[test]
+    fn a_stream_taken_in_pieces_is_the_same_stream() {
+        let s = noise(30_000, 0.5, 5);
+        let whole = encode(44_100, 128, &[&s, &s]).1;
+        let mut e = Mp3Encoder::new(44_100, 2, 128).unwrap();
+        let mut bytes = Vec::new();
+        for piece in s.chunks(1000) {
+            bytes.extend(e.encode(&[piece, piece]));
+        }
+        bytes.extend(e.finish());
+        let info = e.info();
+        bytes[..info.len()].copy_from_slice(&info);
+        assert!(bytes == whole, "the checksum of the pieces included");
     }
 
     #[test]
@@ -1487,11 +1524,11 @@ mod tests {
             // the gain and the preset after it
             assert!(bytes[lame + 9..lame + 21].iter().chain(&bytes[lame + 24..lame + 28]).all(|&b| b == 0), "{rate} Hz");
             assert_eq!(u32::from_be_bytes(bytes[lame + 28..lame + 32].try_into().unwrap()) as usize, bytes.len());
-            assert_eq!(crc16(&bytes[e.info_len..]).to_be_bytes(), bytes[lame + 32..lame + 34], "the sound's checksum");
-            assert_eq!(crc16(&bytes[..lame + 34]).to_be_bytes(), bytes[lame + 34..lame + 36], "the tag's checksum");
+            assert_eq!(crc16(0, &bytes[e.info_len..]).to_be_bytes(), bytes[lame + 32..lame + 34], "the sound's checksum");
+            assert_eq!(crc16(0, &bytes[..lame + 34]).to_be_bytes(), bytes[lame + 34..lame + 36], "the tag's checksum");
         }
         // the checksum LAME's tag takes (CRC-16/ARC): its check value
-        assert_eq!(crc16(b"123456789"), 0xBB3D);
+        assert_eq!(crc16(0, b"123456789"), 0xBB3D);
     }
 
     #[test]

@@ -5,10 +5,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::folder_view::{FolderView, GridStyle, ViewMode};
 use crate::t;
@@ -60,7 +59,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             .text_xs()
             .when(on, |d| d.bg(p.accent).text_color(p.accent_text))
             .when(!on, |d| d.bg(p.hover).hover(|s| s.bg(p.pressed)))
-            .child(Icon::new(icon).size(px(20.)))
+            .child(Icon::new(icon).size(icon::XL))
             .child(label.to_string())
             .on_click(move |_, window, cx| {
                 let _ = w.update(cx, |v, cx| v.set_layout(m, st, cx));
@@ -178,6 +177,10 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
     // the List as Explorer's: each column filled from the top, scrolled sideways (issue 170); only while the List is shown
     let columns_first = s.list_columns_first;
     let list_shown = mode == ViewMode::Grid && style == GridStyle::List;
+    // (what the tiles show, as in Settings: only while tiles are shown, so the effect is seen at once)
+    let tiles_shown = mode == ViewMode::Grid && style == GridStyle::Tiles;
+    let videos_shown = mode == ViewMode::Grid && style != GridStyle::List;
+    let (name_lines, size_line, flip) = (s.tile_name_lines.clamp(2, 4), s.tile_size_line, s.tile_flip);
     // (a switch whose item is pinned to the command bar is left out here, so it is not offered twice: discussion 2971)
     let pinned = |key: &str| crate::toolbar_layout::view_item_pinned(s.show_toolbar, &s.toolbar_extra, key);
 
@@ -222,6 +225,24 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 t!("Listeyi sütun sütun doldur"),
                 crate::settings_view::switch("lt-colfirst", p, columns_first, move |window, cx| {
                     crate::settings::update(cx, |s| s.list_columns_first = !columns_first);
+                    window.refresh();
+                }),
+            ))
+        })
+        .when(tiles_shown, |d| {
+            d.child(row(t!("Izgarada ad satırları"), name_lines_choice(p, name_lines))).child(row(
+                t!("Izgarada adın altında boyut"),
+                crate::settings_view::switch("lt-size-line", p, size_line, move |window, cx| {
+                    crate::settings::update(cx, |s| s.tile_size_line = !size_line);
+                    window.refresh();
+                }),
+            ))
+        })
+        .when(videos_shown && thumbs, |d| {
+            d.child(row(
+                t!("Videoların üzerinde kaydırarak gezin"),
+                crate::settings_view::switch("lt-flip", p, flip, move |window, cx| {
+                    crate::settings::update(cx, |s| s.tile_flip = !flip);
                     window.refresh();
                 }),
             ))
@@ -276,6 +297,30 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             ))
         })
         .into_any_element()
+}
+
+/// How many lines a name takes under its tile, one button each.
+fn name_lines_choice(p: &Palette, now: u8) -> AnyElement {
+    let hover = p.hover;
+    let button = |lines: u8| {
+        let on = lines == now;
+        div()
+            .id(("lt-name-lines", lines as usize))
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::RADIUS_SM)
+            .text_sm()
+            .when(on, |d| d.bg(p.accent).text_color(p.accent_text))
+            .when(!on, |d| d.hover(move |s| s.bg(hover)))
+            .child(lines.to_string())
+            .on_click(move |_, window, cx| {
+                crate::settings::update(cx, |s| s.tile_name_lines = lines);
+                window.refresh();
+            })
+    };
+    h_flex().gap_1().children((2..=4).map(button)).into_any_element()
 }
 
 const SLIDER_TRACK_W: f32 = WIDTH - 32.;

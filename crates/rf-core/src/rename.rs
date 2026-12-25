@@ -249,6 +249,42 @@ fn find_regex(spec: &RenameSpec) -> Option<Result<regex::Regex, RenameError>> {
     Some(RegexBuilder::new(&pat).case_insensitive(*case_insensitive).build().map_err(|e| RenameError::BadRegex(e.to_string().lines().last().unwrap_or("").trim().to_string())))
 }
 
+/// `replace` with every `$1` written as `${1}`, for a pattern of `groups` groups (the whole match, `$0`, counted).
+///
+/// WHY: the regex crate takes all the letters, digits and `_` after a `$` as the group's name, so `$1_new` asked for a group called
+/// "1_new", and what group 1 had found was dropped from the file's name. Here the number ends with its digits, as in other editors:
+/// the longest one that is a group (`$10` with one group is group 1 and a "0"). A number no group has stays as it was typed.
+fn numbered_groups(replace: &str, groups: usize) -> String {
+    let mut out = String::with_capacity(replace.len() + 8);
+    let mut rest = replace;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            // `$$`, `${name}` and `$name` are left to the crate, each taken whole: no group starts inside them. A brace that is never
+            // closed is text, and must not find the `}` of a number written after it.
+            let whole = match rest.as_bytes().first() {
+                Some(b'$') => 1,
+                Some(b'{') => rest.find('}').map_or(0, |end| end + 1),
+                _ => 0,
+            };
+            out.push_str(if whole == 0 && rest.starts_with('{') { "$$" } else { "$" });
+            out.push_str(&rest[..whole]);
+            rest = &rest[whole..];
+        } else if let Some(n) = (1..=digits).rev().find(|&n| rest[..n].parse::<usize>().is_ok_and(|g| g < groups)) {
+            out.push_str("${");
+            out.push_str(&rest[..n]);
+            out.push('}');
+            rest = &rest[n..];
+        } else {
+            out.push_str("$$");
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Result<regex::Regex, RenameError>>) -> Result<String, RenameError> {
     let (stem, ext) = split_ext(&item.name, item.is_dir);
     let (target, tail): (&str, &str) = if spec.include_ext { (&item.name, "") } else { (stem, ext) };
@@ -257,7 +293,7 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
             if let Some(re) = re {
                 let re = re.as_ref().map_err(Clone::clone)?;
                 if *regex {
-                    re.replace_all(target, replace.as_str()).into_owned()
+                    re.replace_all(target, numbered_groups(replace, re.captures_len()).as_str()).into_owned()
                 } else {
                     re.replace_all(target, regex::NoExpand(replace.as_str())).into_owned()
                 }
@@ -361,8 +397,9 @@ pub fn plan(pairs: &[(String, String)], tmp: impl Fn(usize) -> String) -> Vec<St
 /// A name typed or pasted with characters Windows does not allow, made into one it does, the way a person would have written it:
 /// a colon becomes " - " ("Episode 1: The Beginning" is "Episode 1 - The Beginning"), a slash, a backslash and a bar become "-" (so
 /// "1/2" stays readable as "1-2" instead of turning into "12"), a double quote becomes a single one, and `* ? < >` and control
-/// characters go. Runs of spaces are made one, and the spaces and dots Windows takes off a name's end go too. A name that is fine is
-/// given back as it is.
+/// characters go. Runs of spaces are made one, and the spaces and dots Windows takes off a name's end go too, as do the spaces in
+/// front of the extension ("doc2   .docx" is "doc2.docx", as File Explorer makes it: a name pasted from a page or a mail often brings
+/// them). A name that is fine is given back as it is.
 ///
 /// Issue 370: a single such character made the rename fail, and what had been typed was lost. Explorer only says the name is wrong.
 pub fn tidy_name(name: &str) -> String {
@@ -383,7 +420,12 @@ pub fn tidy_name(name: &str) -> String {
             single.push(c);
         }
     }
-    single.trim_start().trim_end_matches([' ', '.']).to_string()
+    let name = single.trim_start().trim_end_matches([' ', '.']);
+    // (only before the last dot, and not when nothing else is in front of it: " .gitignore" lost its space above already)
+    match name.rfind('.') {
+        Some(dot) if name[..dot].ends_with(' ') && !name[..dot].trim_end().is_empty() => format!("{}{}", name[..dot].trim_end(), &name[dot..]),
+        _ => name.to_string(),
+    }
 }
 
 // ------------------------------------------------------------------ several names edited in place at once (issue 435)
@@ -490,6 +532,9 @@ mod tests {
         assert_eq!(tidy_name("trailing dots..  "), "trailing dots");
         assert_eq!(tidy_name("a\tb"), "ab", "control characters go");
         assert_eq!(tidy_name("fine name.txt"), "fine name.txt", "a good name is left as it is");
+        assert_eq!(tidy_name("doc2   .docx"), "doc2.docx", "spaces before the extension go, as in File Explorer");
+        assert_eq!(tidy_name("a .b.txt"), "a .b.txt", "only before the last dot");
+        assert_eq!(tidy_name("photo 1 . jpg"), "photo 1. jpg");
         assert_eq!(tidy_name("???"), "", "nothing left: the caller says so");
     }
 
@@ -600,6 +645,25 @@ mod tests {
         let s = fr(r"(\d{4})-(\d{2})-(\d{2})", "$3.$2.$1", false, true);
         assert_eq!(ok(compute(&items(&["rapor 2024-03-15.pdf"]), &s)), ["rapor 15.03.2024.pdf"]);
         assert!(matches!(compute(&items(&["a"]), &fr("(", "", false, true))[0], Err(RenameError::BadRegex(_))));
+    }
+
+    /// `$1` is group 1 whatever is typed after it: "IMG_001.jpg" with `IMG_(\d+)` and `Trip $1_edit` became "Trip .jpg".
+    #[test]
+    fn a_group_number_ends_where_its_digits_end() {
+        let one = |find: &str, replace: &str, name: &str| ok(compute(&items(&[name]), &fr(find, replace, false, true))).remove(0);
+        assert_eq!(one(r"IMG_(\d+)", "Trip $1_edit", "IMG_001.jpg"), "Trip 001_edit.jpg");
+        assert_eq!(one(r"(\w+)-(\w+)", "$2x$1y", "a-b.txt"), "bxay.txt");
+        // the longest number that is a group: with one group, `$10` is group 1 and a "0"
+        assert_eq!(one(r"v(\d)", "v$10", "v2.txt"), "v20.txt");
+        assert_eq!(one("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", "$10$1", "abcdefghij.txt"), "ja.txt");
+        // a number no group has stays as typed instead of vanishing
+        assert_eq!(one("(a)", "$1 $5", "a.txt"), "a $5.txt");
+        // what the crate reads itself is left to it: the whole match, braces, names and an escaped dollar
+        assert_eq!(one("(?<year>\\d+)", "$0 ${1}_ $year ${year}_ $$1", "24.txt"), "24 24_ 24 24_ $1.txt");
+        // a brace that is never closed is text, and the group after it is still read
+        assert_eq!(one("(a)", "${ $1_b", "a.txt"), "${ a_b.txt");
+        assert_eq!(one("(a)", "[${x $1}]$1", "a.txt"), "[]a.txt");
+        assert_eq!(one("(a)", "$99999999999999999999999 $", "a.txt"), "$99999999999999999999999 $.txt");
     }
 
     #[test]

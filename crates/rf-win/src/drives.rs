@@ -109,6 +109,32 @@ pub fn letter_present(letter: char) -> bool {
     l.is_ascii_uppercase() && unsafe { GetLogicalDrives() } & (1 << (l as u32 - 'A' as u32)) != 0
 }
 
+/// The WinFsp installer normally writes the 32-bit registry view. A leftover
+/// key alone cannot supply the FUSE layer to a native rclone process.
+pub fn winfsp_installed() -> bool {
+    let dll = if cfg!(target_arch = "aarch64") { "winfsp-a64.dll" } else { "winfsp-x64.dll" };
+    [r"SOFTWARE\WOW6432Node\WinFsp", r"SOFTWARE\WinFsp"].iter().any(|key| {
+        windows_registry::LOCAL_MACHINE.open(*key).and_then(|k| k.get_string("InstallDir"))
+            .map(PathBuf::from).is_ok_and(|dir| dir.is_absolute() && dir.join("bin").join(dll).is_file())
+    })
+}
+
+fn free_letters(present: u32, reserved: u32) -> Vec<char> {
+    // A zero mask is a failed GetLogicalDrives call. Leave A through C alone.
+    if present == 0 { return Vec::new(); }
+    ('D'..='Z').rev().filter(|&c| (present | reserved) & letter_bit(c).unwrap() == 0).collect()
+}
+
+/// A disconnected network mapping can come back at sign-in. Keep its letter
+/// even when it is missing from the current drive mask.
+pub fn free_mount_letters(reserved: u32) -> Vec<char> {
+    let remembered = windows_registry::CURRENT_USER.open("Network")
+        .and_then(|k| k.keys().map(|keys| keys.filter(|key| key.len() == 1)
+            .filter_map(|key| key.chars().next().and_then(letter_bit)).fold(0, |m, bit| m | bit)))
+        .unwrap_or_default();
+    free_letters(drive_mask(), reserved | remembered | hidden() | policy_hidden())
+}
+
 /// Lists drive letters. Volume info can stall on disconnected network / empty optical drives,
 /// so call this off the UI thread.
 pub fn list_drives() -> Vec<Drive> {
@@ -163,7 +189,46 @@ fn list_drives_except(skip: u32) -> Vec<Drive> {
             }
         }
     }
+    // A mapping Windows remembers but has not connected (signed in before the network was up, or the server was away) has no letter
+    // in GetLogicalDrives, so it was not listed at all; File Explorer lists it with a red cross and connects it when it is opened
+    // (issues 2294 and 5215). It is listed here as a network drive without a size; opening it connects it (network::sign_in_wanted).
+    add_remembered(&mut drives, mask | skip, &remembered_mappings());
     drives
+}
+
+/// The network drives Windows remembers for the user (`HKCU\Network\<letter>`, value `RemotePath`), connected now or not: each
+/// letter with its share (`Z`, `\\nas\media`). Only the registry is read.
+pub fn remembered_mappings() -> Vec<(char, String)> {
+    let Ok(net) = windows_registry::CURRENT_USER.open("Network") else { return Vec::new() };
+    let Ok(keys) = net.keys() else { return Vec::new() };
+    keys.filter_map(|k| {
+        let mut c = k.chars();
+        let l = c.next()?.to_ascii_uppercase();
+        if c.next().is_some() || !l.is_ascii_uppercase() {
+            return None;
+        }
+        let share = net.open(&k).ok()?.get_string("RemotePath").ok()?;
+        Some((l, share))
+    })
+    .collect()
+}
+
+/// Whether drive letter `letter` is a mapping Windows remembers that is not connected now (no such letter in the system).
+pub fn waiting_mapping(letter: char) -> bool {
+    !letter_present(letter) && remembered_mappings().iter().any(|(l, _)| l.eq_ignore_ascii_case(&letter))
+}
+
+/// Adds to `drives` the remembered mappings whose letter is not in `taken` (present now, or hidden by the user), in letter order.
+fn add_remembered(drives: &mut Vec<Drive>, taken: u32, remembered: &[(char, String)]) {
+    for (letter, share) in remembered {
+        let Some(bit) = letter_bit(*letter) else { continue };
+        if taken & bit != 0 || drives.iter().any(|d| d.letter == *letter) {
+            continue;
+        }
+        let label = mapped_label(share).or_else(|| share_label(share)).unwrap_or_default();
+        drives.push(Drive { root: PathBuf::from(format!("{letter}:\\")), letter: *letter, label, kind: DriveKind::Network, total: 0, free: 0, fs: String::new(), external: false, no_media: false });
+    }
+    drives.sort_by_key(|d| d.letter);
 }
 
 /// Explorer's name for a mapped share: `\\nas\media` → `media (\\nas)`; `None` for what is not `\\server\share`.
@@ -316,6 +381,34 @@ pub fn external_bus(letter: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{letter_bit, letters_of_mask, list_drives_except, mask_of_letters, policy_hidden};
+
+    /// Issues 2294 and 5215: a remembered mapping without a letter in the system is listed as a network drive named by its share; one
+    /// that is connected, or hidden by the user, is not listed twice or at all.
+    #[test]
+    fn remembered_mappings_without_a_letter_are_listed() {
+        let present = |l: char| super::Drive { root: format!("{l}:\\").into(), letter: l, label: String::new(), kind: super::DriveKind::Fixed, total: 1, free: 1, fs: String::new(), external: false, no_media: false };
+        let mut drives = vec![present('C'), present('Y')];
+        let taken = letter_bit('C').unwrap() | letter_bit('Y').unwrap() | letter_bit('X').unwrap();
+        let remembered = [('Z', r"\\nas-rf-test-2294\media".to_string()), ('Y', r"\\nas\y".to_string()), ('X', r"\\nas\hidden".to_string())];
+        super::add_remembered(&mut drives, taken, &remembered);
+        let letters: Vec<char> = drives.iter().map(|d| d.letter).collect();
+        assert_eq!(letters, ['C', 'Y', 'Z']);
+        let z = &drives[2];
+        assert_eq!(z.kind, super::DriveKind::Network);
+        assert_eq!(z.label, r"media (\\nas-rf-test-2294)");
+        assert_eq!(z.root, std::path::PathBuf::from(r"Z:\"));
+        assert_eq!(drives[1].kind, super::DriveKind::Fixed, "a connected letter keeps what it is");
+    }
+
+    #[test]
+    fn mounts_skip_used_reserved_and_system_letters() {
+        let c = letter_bit('C').unwrap();
+        assert_eq!(super::free_letters(c, 0)[0], 'Z');
+        assert_eq!(super::free_letters(c | mask_of_letters(&["Z", "X"]), mask_of_letters(&["Y", "W"]))[0], 'V');
+        assert_eq!(super::free_letters(c, !15), ['D']);
+        assert!(super::free_letters(c, !7).is_empty());
+        assert!(super::free_letters(0, 0).is_empty());
+    }
 
     /// Network paths are slow without touching the network; a file on the system disk is not.
     #[test]

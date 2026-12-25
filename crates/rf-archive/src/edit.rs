@@ -79,7 +79,55 @@ pub fn add(
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<EditStats> {
+    add_with(archive, sources, inner_dir, opts, &|_| crate::Taken::KeepBoth, progress, cancelled)
+}
+
+/// What is already in `inner_dir` of the archive under the top-level names that adding `sources` there would use: per source whose
+/// name is taken (case ignored), its name as added, and the entry that is there (an implied folder, with no entry of its own, is a
+/// folder of size 0 and no date). For asking the user before [`add_with`].
+pub fn add_clashes(archive: &Path, sources: &[PathBuf], inner_dir: &str, opts: &Options) -> Result<Vec<(String, crate::ArchiveEntry)>> {
+    let inner = norm(inner_dir);
+    let entries = super::list_with(archive, opts)?;
+    let mut out = Vec::new();
+    for src in sources {
+        let Some(top) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        let at = join(&inner, &top).to_lowercase();
+        let below = format!("{at}/");
+        let mut found: Option<crate::ArchiveEntry> = None;
+        for e in &entries {
+            let n = norm(&e.path).to_lowercase();
+            if n == at {
+                found = Some(crate::ArchiveEntry { path: join(&inner, &top), ..e.clone() });
+                break;
+            }
+            if found.is_none() && n.starts_with(&below) {
+                found = Some(crate::ArchiveEntry { path: join(&inner, &top), size: 0, packed: 0, is_dir: true, modified_ms: 0, encrypted: false });
+            }
+        }
+        if let Some(e) = found {
+            out.push((top, e));
+        }
+    }
+    Ok(out)
+}
+
+/// [`add`], with `taken` saying what becomes of an added item whose top-level name is already in `inner_dir` (given that name as
+/// added): [`crate::Taken::Replace`] takes the old entry out (a folder with everything below it), [`crate::Taken::Skip`] leaves the
+/// item out, [`crate::Taken::As`] adds it under that name, [`crate::Taken::KeepBoth`] numbers it as [`add`] does.
+///
+/// WHY (Discord thread 1584951157380485440): a file pasted into a .zip over one of the same name always came in as "name (2)", with
+/// no way to replace the one inside, as Explorer's ZIP folder and a plain folder ask.
+pub fn add_with(
+    archive: &Path,
+    sources: &[PathBuf],
+    inner_dir: &str,
+    opts: &Options,
+    taken_as: &dyn Fn(&str) -> crate::Taken,
+    progress: &mut dyn FnMut(Progress),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<EditStats> {
     ensure_editable(archive)?;
+    let _editing = Editing::wait(archive, cancelled)?;
     if sources.is_empty() {
         bail!(crate::tr::tr("Eklenecek öğe yok"));
     }
@@ -104,16 +152,35 @@ pub fn add(
     // Resolve top-level collisions, then move everything under `inner`.
     let mut tops: Vec<(String, String)> = Vec::new(); // (old top, new top)
     let mut renamed = 0u64;
+    // the entries a replaced item takes the place of (lower case, under `inner`), and the items left out
+    let mut replaced: Vec<String> = Vec::new();
+    let mut skipped: HashSet<String> = HashSet::new();
     for it in &items {
         let top = it.name.split('/').next().unwrap_or("").to_string();
-        if tops.iter().any(|(o, _)| *o == top) {
+        if tops.iter().any(|(o, _)| *o == top) || skipped.contains(&top) {
             continue;
         }
         let is_dir = it.is_dir && !it.name.contains('/');
         let mut new = top.clone();
+        if taken.contains(&join(&inner, &top).to_lowercase()) {
+            match taken_as(&top) {
+                crate::Taken::Skip => {
+                    skipped.insert(top);
+                    continue;
+                }
+                crate::Taken::Replace => {
+                    replaced.push(join(&inner, &top).to_lowercase());
+                    tops.push((top, new));
+                    continue;
+                }
+                crate::Taken::As(name) if !name.is_empty() && valid_name(&name).is_ok() => new = name,
+                _ => {}
+            }
+        }
+        let base = new.clone();
         let mut n = 2;
         while taken.contains(&join(&inner, &new).to_lowercase()) {
-            let (stem, ext) = if is_dir { (top.as_str(), "") } else { split_name(&top) };
+            let (stem, ext) = if is_dir { (base.as_str(), "") } else { split_name(&base) };
             new = format!("{stem} ({n}){ext}");
             n += 1;
         }
@@ -122,6 +189,10 @@ pub fn add(
         }
         taken.insert(join(&inner, &new).to_lowercase());
         tops.push((top, new));
+    }
+    items.retain(|it| !skipped.contains(it.name.split('/').next().unwrap_or("")));
+    if items.is_empty() {
+        return Ok(EditStats::default());
     }
     for it in &mut items {
         let (top, rest) = match it.name.split_once('/') {
@@ -138,7 +209,12 @@ pub fn add(
 
     let added_files = items.iter().filter(|i| !i.is_dir).count() as u64;
     let added_dirs = items.iter().filter(|i| i.is_dir).count() as u64;
-    let info = rewrite(archive, opts, &|_| false, &|_| None, items, progress, cancelled)?;
+    let below: Vec<String> = replaced.iter().map(|r| format!("{r}/")).collect();
+    let removed = |name: &str| {
+        let n = norm(name).to_lowercase();
+        replaced.iter().zip(&below).any(|(r, b)| n == *r || n.starts_with(b.as_str()))
+    };
+    let info = rewrite(archive, opts, &removed, &|_| None, items, progress, cancelled)?;
     Ok(EditStats { added_files, added_dirs, renamed, removed: info.removed, archive_bytes: info.archive_bytes })
 }
 
@@ -153,6 +229,7 @@ pub fn delete(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<EditStats> {
     ensure_editable(archive)?;
+    let _editing = Editing::wait(archive, cancelled)?;
     let paths: Vec<String> = inner_paths.iter().map(|p| norm(p)).filter(|p| !p.is_empty()).collect();
     if paths.is_empty() {
         bail!(crate::tr::tr("Silinecek öğe yok"));
@@ -208,6 +285,7 @@ pub fn rename(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<EditStats> {
     ensure_editable(archive)?;
+    let _editing = Editing::wait(archive, cancelled)?;
     valid_name(to_name)?;
     let from = norm(from);
     if from.is_empty() {
@@ -251,6 +329,7 @@ pub fn create_dir(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<EditStats> {
     ensure_editable(archive)?;
+    let _editing = Editing::wait(archive, cancelled)?;
     valid_name(name)?;
     let inner = norm(inner_dir);
     if !inner.is_empty() {
@@ -282,6 +361,50 @@ fn ensure_editable(archive: &Path) -> Result<()> {
         bail!(crate::tr::tr("Bu arşiv biçimi düzenlenemez"));
     }
     Ok(())
+}
+
+/// One edit of an archive at a time (issue 5264). A second edit of the same archive waits until the first
+/// one is done. Both edits would otherwise share the same `.part` file. The second edit would
+/// remove the first edit part file as a stale leftover. The first edit would then rename the
+/// half written second part file over the archive and report success. Each edit also has to
+/// read the entries the edit before it left behind. Waiting edits keep the order they came in.
+/// Each edit takes a ticket and only the first ticket for its archive may run. A rename from
+/// one name to the next name then sees the name the edit before it made. A waiting edit can
+/// still be cancelled and its ticket leaves the queue.
+struct Editing(u64);
+
+static EDITING: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
+static NEXT_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Editing {
+    fn wait(archive: &Path, cancelled: &dyn Fn() -> bool) -> Result<Editing> {
+        let key = fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf());
+        // Windows paths name the same file in any letter case.
+        #[cfg(windows)]
+        let key = PathBuf::from(key.to_string_lossy().to_lowercase());
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+        EDITING.lock().unwrap_or_else(|e| e.into_inner()).push((key.clone(), ticket));
+        loop {
+            {
+                let queue = EDITING.lock().unwrap_or_else(|e| e.into_inner());
+                let first = queue.iter().find(|(path, _)| *path == key).map(|(_, t)| *t);
+                if first == Some(ticket) {
+                    return Ok(Editing(ticket));
+                }
+            }
+            if cancelled() {
+                EDITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, t)| *t != ticket);
+                return Err(Cancelled.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Editing {
+    fn drop(&mut self) {
+        EDITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, t)| *t != self.0);
+    }
 }
 
 fn part_path(archive: &Path) -> PathBuf {
@@ -881,6 +1004,111 @@ mod tests {
 
     fn err(r: Result<EditStats>) -> String {
         format!("{:#}", r.unwrap_err())
+    }
+
+    /// A second edit of the same archive waits for the first. Cancelling it leaves what the
+    /// first one wrote. The archive keeps its old entries and gains the first file.
+    #[test]
+    fn two_edits_of_one_archive_do_not_mix() {
+        let (out, arch) = build(Some(Format::Zip), "two.zip", None);
+        let part = part_path(&arch);
+        // Each edit stops once after its part file exists until the test lets it go on.
+        let edit = |name: &'static str, cancel: bool| {
+            let file = out.join(name);
+            fs::write(&file, vec![b'x'; 200_000]).unwrap();
+            let (arch, part) = (arch.clone(), part.clone());
+            let ((started, has_started), (go, may_go)) = (mpsc::channel(), mpsc::channel::<()>());
+            let t = std::thread::spawn(move || {
+                let stopped = Cell::new(false);
+                add(&arch, &[file], "", &opts(None), &mut |_| {}, &|| {
+                    if !stopped.get() && part.exists() {
+                        stopped.set(true);
+                        let _ = started.send(());
+                        let _ = may_go.recv();
+                    }
+                    cancel && stopped.get()
+                })
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+            });
+            (has_started, go, t)
+        };
+        let (a_started, a_go, a) = edit("a.bin", false);
+        a_started.recv().unwrap();
+        let (b_started, b_go, b) = edit("b.bin", true);
+        let _ = b_started.recv_timeout(std::time::Duration::from_secs(3));
+        a_go.send(()).unwrap();
+        let a = a.join().unwrap();
+        let _ = b_go.send(());
+        let b = b.join().unwrap();
+        assert_eq!(a, Ok(()));
+        assert!(b.is_err(), "{b:?}");
+        let n = names(&arch, &opts(None));
+        assert!(n.contains(&"a.bin".to_string()), "{n:?}");
+        assert!(n.contains(&"proje/a.txt".to_string()), "{n:?}");
+        assert!(!n.contains(&"b.bin".to_string()), "{n:?}");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// Waiting edits of one archive run in the order they came in. The third edit must not
+    /// pass the second edit. A cancelled waiting edit leaves the queue and frees the next edit.
+    #[test]
+    fn waiting_edits_of_one_archive_keep_their_order() {
+        let out = tmp("order");
+        let arch = out.join("order.zip");
+        fs::write(&arch, b"zip").unwrap();
+        let key = fs::canonicalize(&arch).unwrap();
+        #[cfg(windows)]
+        let key = PathBuf::from(key.to_string_lossy().to_lowercase());
+        let queued = |want: usize| {
+            for _ in 0..200 {
+                let queue = EDITING.lock().unwrap_or_else(|e| e.into_inner());
+                let count = queue.iter().filter(|(path, _)| *path == key).count();
+                drop(queue);
+                if count == want {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("queue did not reach {want}");
+        };
+        let holder = Editing::wait(&arch, &|| false).unwrap();
+        let (order_tx, order_rx) = mpsc::channel::<&'static str>();
+        let waiter = |name: &'static str, cancel: std::sync::Arc<AtomicBool>| {
+            let arch = arch.clone();
+            let order_tx = order_tx.clone();
+            std::thread::spawn(move || {
+                let edit = Editing::wait(&arch, &move || cancel.load(Ordering::Relaxed));
+                if edit.is_ok() {
+                    let _ = order_tx.send(name);
+                }
+                edit.map(|_| ()).map_err(|e| format!("{e:#}"))
+            })
+        };
+        let never = || std::sync::Arc::new(AtomicBool::new(false));
+        let second = waiter("second", never());
+        queued(2);
+        let third = waiter("third", never());
+        queued(3);
+        drop(holder);
+        assert_eq!(order_rx.recv().unwrap(), "second");
+        assert_eq!(order_rx.recv().unwrap(), "third");
+        assert_eq!(second.join().unwrap(), Ok(()));
+        assert_eq!(third.join().unwrap(), Ok(()));
+
+        let holder = Editing::wait(&arch, &|| false).unwrap();
+        let cancel = never();
+        let cancelled = waiter("cancelled", cancel.clone());
+        queued(2);
+        let next = waiter("next", never());
+        queued(3);
+        cancel.store(true, Ordering::Relaxed);
+        queued(2);
+        drop(holder);
+        assert_eq!(order_rx.recv().unwrap(), "next");
+        assert!(cancelled.join().unwrap().is_err());
+        assert_eq!(next.join().unwrap(), Ok(()));
+        let _ = fs::remove_dir_all(&out);
     }
 
     fn check_format(format: Option<Format>, name: &str) {

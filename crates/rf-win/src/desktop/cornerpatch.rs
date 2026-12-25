@@ -12,7 +12,7 @@
 //! WHAT A PATCH IS: a black pop-up one pixel row high and a few pixels wide, OWNED by its cover window. Windows keeps an owned window
 //! above its owner wherever the owner goes in the z-order, hides it when the owner is minimized and destroys it with the owner, so a
 //! patch needs no z-order rule and no clean-up of its own. It is transparent to the mouse (a press goes to what is under it), is
-//! never activated, has no taskbar button and stays through Aero Peek, as the cover does.
+//! never activated and has no taskbar button.
 //!
 //! WHERE IT RUNS: on the thread that owns the cover window (the UI thread), whose message loop serves these windows too.
 //! NOTHING OF EXPLORER'S IS TOUCHED: a patch lies over a few pixels of its desktop, nothing more.
@@ -21,7 +21,6 @@ use std::sync::{Mutex, MutexGuard, Once};
 
 use rf_core::desktop::geom::Rect;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -137,8 +136,7 @@ fn create(owner: isize, r: Rect) -> Option<isize> {
             }
         };
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
-        let on: u32 = 1;
-        let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const u32 as *const _, size_of::<u32>() as u32);
+        crate::desktop_peek::track(h);
         // Shown directly above its owner: under the window that stands above the owner now. (Behind a topmost window would make the
         // patch topmost; a topmost window above the owner means the owner is the first ordinary window, and the top of the ordinary
         // windows is then the place.)

@@ -7,14 +7,14 @@
 //! that preview and decoding it took 7 ms, on as many threads as there are workers.
 //!
 //! WHAT IT TAKES. Only files that name such a preview: a JPEG with an MPF block or an EXIF thumbnail directory, a TIFF-based RAW
-//! (`handles`). Of the previews named, the smallest one that is still at least as large as the size asked for. A preview smaller
+//! or a Canon CR3 (`handles`). Of the previews named, the smallest one that is still at least as large as the size asked for. A preview smaller
 //! than `MIN_SIDE` is never taken: the 160 x 120 thumbnail of the EXIF block is drawn with black bars by many cameras. When there
 //! is no such preview, or anything about the file is not as expected, the answer is `None` and the shell makes the thumbnail as
 //! before. The picture is turned upright by the orientation the file's own first directory states, as the shell does.
 //!
-//! NOT TRIED: cameras other than Sony (the directory layout is the standard one, but only Sony's files were at hand), and a
-//! preview whose colours differ from the main picture's. `set_enabled(false)` (the `own_thumbnails` setting) leaves every
-//! thumbnail to the shell again.
+//! NOT TRIED: cameras other than Sony (the directory layout is the standard one, but only Sony's files were at hand) and, for
+//! CR3, cameras other than a Canon EOS R5; a preview whose colours differ from the main picture's. `set_enabled(false)` (the
+//! `own_thumbnails` setting) leaves every thumbnail to the shell again.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -44,13 +44,41 @@ pub(crate) fn enabled() -> bool {
 
 /// Whether a file of this name may carry a preview this module reads (by its extension only: nothing is opened).
 pub fn handles(path: &Path) -> bool {
-    ENABLED.load(Ordering::Relaxed)
-        && path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "arw", "cr2", "nef", "dng"].iter().any(|k| e.eq_ignore_ascii_case(k)))
+    enabled()
+        && path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "arw", "cr2", "cr3", "nef", "dng"].iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
 
 /// The file's embedded preview, its long side at most `size` and turned upright; `None` when the file has none that fits.
 pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
+    #[cfg(target_os = "linux")]
+    {
+        return preview_rgba(path, size).map(|img| crate::thumbnails::to_bgra(&img));
+    }
+    #[cfg(not(target_os = "linux"))]
+    thumbnail_windows(path, size)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn preview_rgba(path: &Path, size: u32) -> Option<image::RgbaImage> {
     let size = size.max(16);
+    let (jpeg, orientation, _) = read_best_preview(path, size)?;
+    std::panic::catch_unwind(move || {
+        use image::ImageDecoder;
+        let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
+        let mut limits = image::Limits::default();
+        limits.reserve(decoder.total_bytes()).ok()?;
+        decoder.set_limits(limits).ok()?;
+        let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+        if let Some(o) = image::metadata::Orientation::from_exif(orientation) {
+            img.apply_orientation(o);
+        }
+        Some(crate::thumbnails::fit(img.into_rgba8(), size))
+    })
+    .ok()
+    .flatten()
+}
+
+fn read_best_preview(path: &Path, size: u32) -> Option<(Vec<u8>, u8, bool)> {
     let mut file = File::open(path).ok()?;
     let total = file.metadata().ok()?.len();
     let mut head = vec![0u8; HEAD.min(total as usize)];
@@ -80,7 +108,13 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     let mut jpeg = vec![0u8; len];
     file.seek(SeekFrom::Start(at)).ok()?;
     file.read_exact(&mut jpeg).ok()?;
-    let orientation = found.orientation;
+    Some((jpeg, found.orientation, found.main.is_none()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thumbnail_windows(path: &Path, size: u32) -> Option<Bgra> {
+    let size = size.max(16);
+    let (jpeg, orientation, raw) = read_best_preview(path, size)?;
     // (a broken preview must not take the worker down: a decoder's panic is an answer of "none" here)
     std::panic::catch_unwind(move || {
         use image::ImageDecoder;
@@ -107,6 +141,9 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
                     return Some(crate::look::decode::bgra_within(rgba, size));
                 }
             }
+        }
+        if raw {
+            return Some(crate::look::decode::raw_jpeg_within(img.into_rgba8(), size));
         }
         Some(crate::look::decode::bgra_within(img.into_rgba8(), size))
     })
@@ -181,7 +218,106 @@ fn previews(head: &[u8]) -> Option<Previews> {
         jpegs.extend(cr2_preview(head));
         return (!jpegs.is_empty()).then(|| Previews { jpegs, orientation: tiff_orientation(head).unwrap_or(1), main: None });
     }
+    if head.get(4..12) == Some(b"ftypcrx ") {
+        return cr3_previews(head);
+    }
     None
+}
+
+/// Canon's box inside a CR3's `moov` that holds the file's TIFF directories (CMT1 is the first, with the orientation).
+const CR3_CANON_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+/// The box of a CR3 that holds its PRVW preview.
+const CR3_PREVIEW_UUID: [u8; 16] = [0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16];
+
+// A Canon CR3 is not a TIFF but an ISO media file (the boxes of an MP4), so the TIFF reading above never matched it and every CR3
+// was left to the shell. Its 1620 x 1080 JPEG preview is in a `uuid` box of its own between `moov` and the picture data, and the
+// orientation is in the first TIFF directory (CMT1) of Canon's `uuid` box inside `moov`. In an EOS R5's files the preview begins
+// about 95 KB into the file, inside `HEAD`. The layout is the one https://github.com/lclevy/canon_cr3 describes.
+fn cr3_previews(head: &[u8]) -> Option<Previews> {
+    let to = |b: &IsoBox| b.end.min(head.len() as u64) as usize;
+    let (mut jpegs, mut orientation) = (Vec::new(), 1);
+    for top in iso_boxes(head, 0, head.len()) {
+        let uuid = head.get(top.body..top.body + 16);
+        match &top.kind {
+            b"moov" => {
+                for canon in iso_boxes(head, top.body, to(&top)) {
+                    if &canon.kind == b"uuid"
+                        && head.get(canon.body..canon.body + 16) == Some(&CR3_CANON_UUID[..])
+                        && let Some(cmt1) = iso_boxes(head, canon.body + 16, to(&canon)).into_iter().find(|b| &b.kind == b"CMT1")
+                    {
+                        orientation = tiff_orientation(&head[cmt1.body..to(&cmt1)]).unwrap_or(1);
+                    }
+                }
+            }
+            // 8 bytes of Canon's own, then the PRVW box: 12 bytes (the width and height among them), the JPEG's length, the JPEG
+            b"uuid" if uuid == Some(&CR3_PREVIEW_UUID[..]) => {
+                let Some(prvw) = iso_boxes(head, top.body + 24, to(&top)).into_iter().next().filter(|b| &b.kind == b"PRVW") else {
+                    continue;
+                };
+                let Some(len) = head.get(prvw.body + 12..prvw.body + 16) else { continue };
+                let (at, len) = (prvw.body + 16, u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize);
+                // (the JPEG has to begin where it should and end inside its box)
+                if head.get(at..).is_some_and(|j| j.starts_with(&[0xFF, 0xD8])) && at as u64 + len as u64 <= prvw.end.min(top.end) {
+                    jpegs.push((at as u64, len));
+                }
+            }
+            // (the picture data: nothing that names a preview comes after it)
+            b"mdat" => break,
+            _ => {}
+        }
+    }
+    (!jpegs.is_empty()).then_some(Previews { jpegs, orientation, main: None })
+}
+
+// DirectLook chooses a larger minimum size than thumbnails. Share the PRVW ranges and CMT1
+// orientation, leaving the candidate size and file length checks to the RAW preview reader.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn cr3_preview_ranges(file: &mut File) -> Option<(Vec<(u32, u32)>, Option<u8>)> {
+    file.rewind().ok()?;
+    let mut head = Vec::new();
+    file.take(HEAD as u64).read_to_end(&mut head).ok()?;
+    let found = cr3_previews(&head)?;
+    let ranges = found.jpegs.into_iter().filter_map(|(at, len)| Some((at.try_into().ok()?, len.try_into().ok()?))).collect();
+    Some((ranges, Some(found.orientation)))
+}
+
+/// One box of an ISO media file: its type, where its contents begin and where it ends as its size says (which may be past what was
+/// read of the file).
+struct IsoBox {
+    kind: [u8; 4],
+    body: usize,
+    end: u64,
+}
+
+/// The boxes of an ISO media file whose headers lie between `from` and `to` in `b`, a bounded number of them. A box whose size
+/// cannot be right ends the list.
+fn iso_boxes(b: &[u8], from: usize, to: usize) -> Vec<IsoBox> {
+    let to = to.min(b.len());
+    let mut out = Vec::new();
+    let mut at = from;
+    while out.len() < 64 && at.checked_add(8).is_some_and(|e| e <= to) {
+        let size = u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as u64;
+        let kind = [b[at + 4], b[at + 5], b[at + 6], b[at + 7]];
+        let (header, size) = match size {
+            // (size 0: the box goes on to the end of the file)
+            0 => (8, u64::MAX - at as u64),
+            1 => match b.get(at + 8..at + 16).filter(|_| at + 16 <= to) {
+                Some(l) => (16, u64::from_be_bytes([l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]])),
+                None => break,
+            },
+            n => (8, n),
+        };
+        if size < header {
+            break;
+        }
+        let end = (at as u64).saturating_add(size);
+        out.push(IsoBox { kind, body: at + header as usize, end });
+        if end >= to as u64 {
+            break;
+        }
+        at = end as usize;
+    }
+    out
 }
 
 // Canon CR2 stores its full JPEG in a single strip in IFD0. Later directories
@@ -418,6 +554,72 @@ mod tests {
         }
     }
 
+    fn iso_box(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+        let mut b = ((contents.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(contents);
+        b
+    }
+
+    /// A CR3 laid out as an EOS R5 writes it: `ftyp`, `moov` with Canon's box and its CMT1 directory (orientation 6), the PRVW box
+    /// with the 1620 x 1080 JPEG, then the picture data.
+    fn cr3_with(preview_uuid: [u8; 16]) -> Vec<u8> {
+        let jpeg = halves_jpeg(1620, 1080);
+        let canon = [&CR3_CANON_UUID[..], &iso_box(b"CMT1", &tiff_naming(6, 0, 0))].concat();
+        let mut prvw = vec![0, 0, 0, 0, 0, 1, 0x06, 0x54, 0x04, 0x38, 0, 1];
+        prvw.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        prvw.extend_from_slice(&jpeg);
+        prvw.extend_from_slice(&[0; 7]);
+        let preview = [&preview_uuid[..], &[0, 0, 0, 0, 0, 0, 0, 1], &iso_box(b"PRVW", &prvw)].concat();
+        [iso_box(b"ftyp", b"crx \0\0\0\x01crx isom"), iso_box(b"moov", &iso_box(b"uuid", &canon)), iso_box(b"uuid", &preview), iso_box(b"mdat", &[0; 4096])]
+            .concat()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn directlook_uses_the_cr3_preview_and_its_orientation() {
+        use crate::look::decode::{DecodedSource, decode_raw_preview};
+
+        let file = cr3_with(CR3_PREVIEW_UUID);
+        let path = temp("first.cr3", &file);
+        let first = decode_raw_preview(&path, 2560).expect("the PRVW first frame");
+        assert!(matches!(first.source, DecodedSource::EmbeddedJpeg));
+        assert_eq!((first.width, first.height, first.orientation), (1080, 1620, 6));
+
+        // The box still declares a JPEG but the file ends in the middle of it.
+        let short = temp("short.cr3", &file[..file.len() / 2]);
+        assert!(decode_raw_preview(&short, 2560).is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A CR3 is an ISO media file, not a TIFF: its PRVW preview is found and turned by the orientation of its CMT1 directory.
+    #[test]
+    fn a_cr3_preview_is_read_and_turned_upright() {
+        let file = cr3_with(CR3_PREVIEW_UUID);
+        let p = temp("canon.cr3", &file);
+        assert!(handles(&p));
+        let b = thumbnail(&p, 256).expect("the PRVW preview");
+        assert_eq!((b.width, b.height), (171, 256), "1620 x 1080 turned a quarter, within 256");
+        let i = ((20 * b.width + b.width / 2) * 4) as usize;
+        assert!(b.data[i + 2] > 180 && b.data[i + 1] < 80, "red (the preview's left half) is at the top");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+
+        // another box's JPEG is not the preview, and neither is a length that runs past the PRVW box or a file of another brand
+        let mut other = cr3_with(CR3_PREVIEW_UUID);
+        other[8..12].copy_from_slice(b"heic");
+        assert!(previews(&other).is_none());
+        let mut unknown = CR3_PREVIEW_UUID;
+        unknown[15] ^= 1;
+        assert!(previews(&cr3_with(unknown)).is_none());
+        let mut long = file.clone();
+        let at = long.windows(4).position(|w| w == b"PRVW").unwrap() + 16;
+        let len = u32::from_be_bytes(long[at..at + 4].try_into().unwrap());
+        long[at..at + 4].copy_from_slice(&(len + 8).to_be_bytes());
+        assert!(previews(&long).is_none());
+        let found = previews(&file).unwrap();
+        assert_eq!((found.jpegs.len(), found.orientation), (1, 6));
+    }
+
     /// A RAW-like file (a TIFF whose directory names a preview): the preview is found, shrunk to the size asked for and, with
     /// orientation 6, turned so that what was its left half is at the top.
     #[test]
@@ -578,6 +780,7 @@ mod tests {
         assert!(!handles(Path::new("d.png")) && !handles(Path::new("e.mp4")) && !handles(Path::new("noext")));
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn embedded_jpeg_uses_its_own_profile_and_the_containers_orientation() {
         use image::{ImageDecoder, ImageEncoder};

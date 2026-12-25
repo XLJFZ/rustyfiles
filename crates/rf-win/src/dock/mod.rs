@@ -115,6 +115,7 @@ pub mod pinorder;
 pub mod pins;
 pub mod preview;
 pub mod recents;
+pub mod searchmark;
 pub mod power;
 pub mod resample;
 pub mod startapps;
@@ -143,7 +144,7 @@ pub mod winops;
 pub mod zoomwatch;
 
 pub use layout::{Islands, Rect, Widths};
-pub use model::{ClickAction, DockApp, DockItem, HiddenPlaces, IconSource, Launch, PinnedApp, Place};
+pub use model::{ClickAction, DockApp, DockItem, HiddenPlaces, IconMiddleClick, IconSource, Launch, PinnedApp, Place};
 pub use system::{DockSystem, MonitorInfo, SystemEvent, primary_monitor};
 
 /// The window in front for the click decision: its root owner (a dialog of an app counts as that app being in front), 0 when none.

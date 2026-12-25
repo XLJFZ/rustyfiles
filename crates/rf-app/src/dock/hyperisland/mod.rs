@@ -19,7 +19,7 @@ mod view;
 
 use std::time::Duration;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::hyperisland::{self as rules, Activity, Form, Island};
 use rf_win::dock::hyperisland::notice::{Action, Notice};
 use rf_win::dock::layout::Rect;
@@ -182,8 +182,24 @@ pub(crate) fn capsule_now(cx: &App) -> Option<([f32; 4], bool, f32)> {
     Some(([x, y, r.width() as f32 / s, r.height() as f32 / s], !h.motion.done(now), s))
 }
 
+/// Whether the monitor HyperIsland would target is currently in full screen, without changing the active monitor (issue 4747).
+fn target_is_fullscreen(cx: &App) -> bool {
+    let docks: Vec<(host::MonId, Rect)> = host::dock_monitors(cx).into_iter().map(|(m, info)| (m, info.rect)).collect();
+    let rects: Vec<Rect> = docks.iter().map(|(_, r)| *r).collect();
+    let primary = docks.iter().find(|(m, _)| m.is_home()).or(docks.first()).map(|(_, r)| *r).unwrap_or(Rect::new(0, 0, 1, 1));
+    let target_mon = rules::target_monitor(rf_win::dock::fullscreen::foreground().map(|f| f.rect), &rects, primary);
+    let mon = docks.iter().find(|(_, r)| *r == target_mon).map_or_else(|| host::active(cx), |(m, _)| *m);
+    host::is_fullscreen_on(mon, cx)
+}
+
 /// Something happened (from the sources, the islands, the view).
 pub fn apply(event: Event, cx: &mut App) {
+    if let Event::Push(ref a) = event {
+        let hide_music = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland_hide_music_fullscreen);
+        if hide_music && a.kind() == rules::Kind::Music && rules::suppress_in_fullscreen(a.kind(), target_is_fullscreen(cx), hide_music) {
+            return;
+        }
+    }
     let now = backdrop::now_ms();
     let Some(h) = hyper_mut(cx) else { return };
     match event {
@@ -298,7 +314,7 @@ fn refresh_with_notice(request: Option<rules::pipe::Request>, cx: &mut App) {
     }
     let mon = host::active(cx);
     let full_screen = host::is_fullscreen_on(mon, cx);
-    if full_screen && rf_win::dock::fullscreen::exclusive_d3d() {
+    if full_screen && rf_win::dock::fullscreen::exclusive_full_screen() {
         // (never over exclusive full screen: a game drawing straight to the screen would break or drop out of it; the times still run)
         schedule(cx);
         return;

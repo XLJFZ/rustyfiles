@@ -22,6 +22,7 @@ pub const PROGRAM_KEYS: &[&str] = &[
     "terminal_path",
     "terminal_arguments",
     "text_editor_path",
+    "docx_template",
     "quicklook_path",
     "open_rules",
     "toolbar_commands",
@@ -57,6 +58,9 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "recent_hidden",
     "recent_removed",
     "window",
+    // (Settings' own memory: what was changed on this PC and where Settings stood, design 6.8)
+    "settings_recent",
+    "settings_page",
 ];
 
 /// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty).
@@ -134,7 +138,7 @@ pub fn profile() -> String {
 /// [`PROGRAM_KEYS`]: crate::settings_transfer::PROGRAM_KEYS
 /// False when the text could not be read as settings at all so the caller can say so instead of leaving the old settings in
 /// place without a word (issue 2635).
-pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx: &mut gpui_kit::App) -> bool {
+pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx: &mut gpui::App) -> bool {
     let classes = rf_win::dialog_reg::CLASSES;
     // the file's Open / Save dialog choice, when it has one (issue 432); switching them on only when the programs were taken
     if let Some(want) = dialogs
@@ -172,6 +176,8 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.hd_downloads = old.hd_downloads.clone();
                 s.recent_cleared_ms = old.recent_cleared_ms;
                 s.recent_removed = old.recent_removed.clone();
+                s.settings_recent = old.settings_recent.clone();
+                s.settings_page = old.settings_page.clone();
 s.recent_hidden = old.recent_hidden.clone();
                 if !take_programs {
                     s.git_path = old.git_path.clone();
@@ -181,6 +187,7 @@ s.recent_hidden = old.recent_hidden.clone();
                     s.terminal_profile = old.terminal_profile.clone();
                     s.terminal_arguments = old.terminal_arguments.clone();
                     s.text_editor_path = old.text_editor_path.clone();
+                    s.docx_template = old.docx_template.clone();
                     s.quicklook_path = old.quicklook_path.clone();
                     s.open_rules = old.open_rules.clone();
                     s.toolbar_commands = old.toolbar_commands.clone();

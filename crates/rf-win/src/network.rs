@@ -206,6 +206,13 @@ pub fn sign_in_wanted(path: &Path, text: &str) -> bool {
     if sign_in_error(text) {
         return true;
     }
+    // A remembered mapping that is not connected (its letter is not in the system yet) is connected on open, as Explorer does for
+    // a drive with a red cross (issues 2294 and 5215): whatever the listing answered, the sign in below restores it.
+    if let Some(SignInPlace::Drive(letter)) = sign_in_place(path) {
+        if crate::drives::waiting_mapping(letter) {
+            return true;
+        }
+    }
     if text != crate::listing::ListError::AccessDenied.to_string() {
         return false;
     }
@@ -386,5 +393,62 @@ mod share_tests {
         assert_eq!(share_kind(0x8000_0001), None);
         assert_eq!(share_kind(2), None); // device
         assert_eq!(share_kind(3), None); // IPC
+    }
+}
+
+/// The Windows windows the Network menu starts (a right click on Network in the sidebar).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetCmd {
+    /// What File Explorer's Network > Properties opens.
+    SharingCenter,
+    /// The adapters list (Network Connections).
+    Adapters,
+    /// Settings > Network & internet.
+    Settings,
+    /// Settings > Advanced sharing settings (the `control.exe ... /page` form opens nothing on Windows 11).
+    AdvancedSharing,
+    /// The "Add a network location" wizard: where an FTP site is added.
+    AddLocation,
+}
+
+/// The program and arguments that start `c`. Pure, so a test can hold the table.
+pub fn net_command_line(c: NetCmd) -> (&'static str, &'static [&'static str]) {
+    match c {
+        NetCmd::SharingCenter => ("control.exe", &["/name", "Microsoft.NetworkAndSharingCenter"]),
+        NetCmd::Adapters => ("control.exe", &["ncpa.cpl"]),
+        NetCmd::Settings => ("explorer.exe", &["ms-settings:network"]),
+        NetCmd::AdvancedSharing => ("explorer.exe", &["ms-settings:network-advancedsharing"]),
+        NetCmd::AddLocation => ("rundll32.exe", &["shwebsvc.dll,AddNetPlaceRunDll"]),
+    }
+}
+
+/// Starts `c` and returns at once: the program runs on its own, a thread only waits for it to end (so it is not left a zombie).
+pub fn run_net_command(c: NetCmd) {
+    let (program, args) = net_command_line(c);
+    std::thread::spawn(move || match std::process::Command::new(program).args(args).spawn() {
+        Ok(mut child) => {
+            let _ = child.wait();
+        }
+        Err(e) => log::warn!("network menu: {program} {args:?}: {e}"),
+    });
+}
+
+#[cfg(test)]
+mod net_command_tests {
+    use super::*;
+
+    #[test]
+    fn every_network_command_has_its_own_line() {
+        let all = [NetCmd::SharingCenter, NetCmd::Adapters, NetCmd::Settings, NetCmd::AdvancedSharing, NetCmd::AddLocation];
+        let lines: Vec<_> = all.iter().map(|c| net_command_line(*c)).collect();
+        for (i, a) in lines.iter().enumerate() {
+            assert!(!a.0.is_empty());
+            for b in &lines[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(net_command_line(NetCmd::SharingCenter), ("control.exe", &["/name", "Microsoft.NetworkAndSharingCenter"][..]));
+        assert_eq!(net_command_line(NetCmd::AdvancedSharing).1, &["ms-settings:network-advancedsharing"]);
+        assert_eq!(net_command_line(NetCmd::AddLocation).1, &["shwebsvc.dll,AddNetPlaceRunDll"]);
     }
 }
