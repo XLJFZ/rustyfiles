@@ -21,27 +21,46 @@ const TIMEOUT_MS: u32 = 20_000;
 /// The largest calendar taken: years of events of a busy calendar stay well under it.
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
-/// The addresses the events are of, and each feed's events (the same order).
+/// The addresses the events are of, the colour written after each, and each feed's events (the same order).
 struct State {
     urls: Vec<String>,
+    colours: Vec<Option<u32>>,
     feeds: Vec<Vec<Event>>,
 }
 
-static STATE: RwLock<State> = RwLock::new(State { urls: Vec::new(), feeds: Vec::new() });
+/// One day of an event, and the calendars that carry it: their places in the setting, in order (the first address is 0).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedDay {
+    pub feeds: Vec<usize>,
+    pub event: Occurrence,
+}
+
+static STATE: RwLock<State> = RwLock::new(State { urls: Vec::new(), colours: Vec::new(), feeds: Vec::new() });
 /// Bumped at every change of the addresses: fetching threads of an older list stop.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// The addresses in the setting: one per line, blank lines and surrounding spaces ignored, in the order written. An address written
 /// twice is kept once (its events would be the same).
 pub fn parse_urls(text: &str) -> Vec<String> {
-    let mut urls: Vec<String> = Vec::new();
+    parse_feeds(text).into_iter().map(|(url, _)| url).collect()
+}
+
+/// The addresses as [`parse_urls`] gives them, each with the calendar's colour when one is written after it: `https://… #30D158`
+/// (issue 3589). An address has no space in it, so what follows one and begins with `#` is never a part of it: a colour that can't be
+/// read is left out, and the calendar gets one of ours.
+fn parse_feeds(text: &str) -> Vec<(String, Option<u32>)> {
+    let mut feeds: Vec<(String, Option<u32>)> = Vec::new();
     for line in text.lines() {
-        let url = line.trim();
-        if !url.is_empty() && !urls.iter().any(|u| u == url) {
-            urls.push(url.to_string());
+        let line = line.trim();
+        let (url, colour) = match line.rsplit_once(char::is_whitespace) {
+            Some((url, colour)) if colour.starts_with('#') => (url.trim_end(), rf_win::accent::parse_hex(colour)),
+            _ => (line, None),
+        };
+        if !url.is_empty() && !feeds.iter().any(|(u, _)| u == url) {
+            feeds.push((url.to_string(), colour));
         }
     }
-    urls
+    feeds
 }
 
 /// Whether an address is set (the panel has room for the events then).
@@ -49,8 +68,18 @@ pub fn has_feed() -> bool {
     !STATE.read().urls.is_empty()
 }
 
+/// Whether there is more than one calendar to tell apart (issue 3589).
+pub fn several() -> bool {
+    STATE.read().urls.len() > 1
+}
+
+/// The colour the user gave each calendar, in the setting's order (`None`: ours to choose).
+pub fn colours() -> Vec<Option<u32>> {
+    STATE.read().colours.clone()
+}
+
 /// The events of `from..=to` (the panel's grid, or one day), at the PC's own offset from UTC.
-pub fn events(from: rf_win::dock::calendar::Date, to: rf_win::dock::calendar::Date) -> Vec<Occurrence> {
+pub fn events(from: rf_win::dock::calendar::Date, to: rf_win::dock::calendar::Date) -> Vec<FeedDay> {
     let (Some(from), Some(to)) = (naive(from), naive(to)) else { return Vec::new() };
     let offset = chrono::Local::now().offset().local_minus_utc() / 60;
     let st = STATE.read();
@@ -60,18 +89,22 @@ pub fn events(from: rf_win::dock::calendar::Date, to: rf_win::dock::calendar::Da
     merge(st.feeds.iter().map(|events| ical::occurrences(events, from, to, offset)).collect())
 }
 
-/// The occurrences of several feeds as one list: in order of day and time, and one both feeds carry (a shared holiday) shown once.
-fn merge(lists: Vec<Vec<Occurrence>>) -> Vec<Occurrence> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for list in lists {
+/// The occurrences of several feeds as one list: in order of day and time, and one both feeds carry (a shared holiday) shown once,
+/// with both feeds on it.
+fn merge(lists: Vec<Vec<Occurrence>>) -> Vec<FeedDay> {
+    let mut out: Vec<FeedDay> = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for (feed, list) in lists.into_iter().enumerate() {
         for o in list {
-            if seen.insert((o.day, o.time, o.summary.clone(), o.location.clone())) {
-                out.push(o);
+            let at = *seen.entry((o.day, o.time, o.summary.clone(), o.location.clone())).or_insert(out.len());
+            match out.get_mut(at) {
+                Some(there) if there.feeds.contains(&feed) => {}
+                Some(there) => there.feeds.push(feed),
+                None => out.push(FeedDay { feeds: vec![feed], event: o }),
             }
         }
     }
-    out.sort_by(|a, b| (a.day, a.time.is_some(), a.time).cmp(&(b.day, b.time.is_some(), b.time)));
+    out.sort_by(|a, b| (a.event.day, a.event.time.is_some(), a.event.time).cmp(&(b.event.day, b.event.time.is_some(), b.event.time)));
     out
 }
 
@@ -83,8 +116,10 @@ fn naive(d: rf_win::dock::calendar::Date) -> Option<chrono::NaiveDate> {
 /// addresses that were there before, when still in the same place) and fetches every address again; an empty list clears the events
 /// and stops the fetching.
 pub fn sync(urls_text: &str) {
-    let urls = parse_urls(urls_text);
+    let (urls, colours): (Vec<String>, Vec<Option<u32>>) = parse_feeds(urls_text).into_iter().unzip();
     let mut st = STATE.write();
+    // (another colour is no reason to fetch again)
+    st.colours = colours;
     if st.urls == urls {
         return;
     }
@@ -185,7 +220,7 @@ fn write_cache(url: &str, primary: bool, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{https_of, merge, parse_urls};
+    use super::{https_of, merge, parse_feeds, parse_urls};
     use chrono::{NaiveDate, NaiveTime};
     use rf_core::ical::Occurrence;
 
@@ -210,6 +245,18 @@ mod tests {
         assert_eq!(parse_urls("https://a.example/a.ics\nhttps://a.example/a.ics\n"), ["https://a.example/a.ics"], "an address written twice is fetched once");
     }
 
+    #[test]
+    fn a_colour_after_an_address_is_the_calendars_own() {
+        let feeds = parse_feeds("https://a.example/a.ics\nhttps://b.example/b.ics #30D158\r\nwebcal://c.example/c.ics\t#ff453a \n");
+        assert_eq!(
+            feeds,
+            [("https://a.example/a.ics".to_string(), None), ("https://b.example/b.ics".to_string(), Some(0x30D158)), ("webcal://c.example/c.ics".to_string(), Some(0xFF453A))]
+        );
+        assert_eq!(parse_feeds("https://a.example/a.ics #green"), [("https://a.example/a.ics".to_string(), None)], "a colour that can't be read does not lose the calendar");
+        assert_eq!(parse_feeds("https://a.example/a.ics#30D158"), [("https://a.example/a.ics#30D158".to_string(), None)], "without a space it is part of the address");
+        assert_eq!(parse_urls("https://a.example/a.ics #30D158\nhttps://a.example/a.ics"), ["https://a.example/a.ics"], "the same calendar, once");
+    }
+
     fn occ(day: u32, hour: Option<u32>, summary: &str, location: &str) -> Occurrence {
         Occurrence {
             day: NaiveDate::from_ymd_opt(2026, 12, day).unwrap(),
@@ -225,10 +272,11 @@ mod tests {
         let holidays = vec![occ(16, None, "Winter holiday", ""), occ(16, Some(10), "Dentist appointment", "Clinic")];
         let merged = merge(vec![personal, holidays]);
         assert_eq!(
-            merged.iter().map(|o| o.summary.as_str()).collect::<Vec<_>>(),
+            merged.iter().map(|d| d.event.summary.as_str()).collect::<Vec<_>>(),
             ["Winter holiday", "Dentist appointment", "Team lunch"],
             "all-day first, then by time, the shared event once"
         );
+        assert_eq!(merged.iter().map(|d| d.feeds.clone()).collect::<Vec<_>>(), [vec![1], vec![0, 1], vec![0]], "each knows its calendars (issue 3589)");
         assert!(merge(Vec::new()).is_empty());
         assert_eq!(merge(vec![Vec::new(), vec![occ(16, None, "Winter holiday", "")]]).len(), 1, "an empty feed does not hide the others");
     }

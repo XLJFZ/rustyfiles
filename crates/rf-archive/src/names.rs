@@ -102,7 +102,12 @@ pub fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
     // A resolved Unicode Path name is not the code page 437 reading of the header bytes and it
     // is the archive's own word for the entry, so keep it. The plain 437 reading means no
     // better name was stored and the header bytes still need the OEM page below (#4346).
-    if decode_codepage(raw, 437).as_deref() != Some(fallback.as_ref()) {
+    // The reader drops a directory's trailing slash from the fallback while the header keeps
+    // it (rarchive names a folder "Şirket", not "Şirket/"): compare without it, or every
+    // legacy coded folder looks like a resolved Unicode Path name and stays CP437 mojibake.
+    let plain = decode_codepage(raw, 437);
+    let plain = plain.as_deref().map(|s| s.trim_end_matches(['/', '\\']));
+    if plain != Some(fallback.trim_end_matches(['/', '\\'])) {
         return fallback;
     }
     match decode_codepage(raw, legacy_oem_codepage()) {
@@ -134,6 +139,24 @@ mod tests {
         // Path field into the fallback and that name must not be decoded again as OEM bytes.
         let raw = [0x83, 0x65, 0x83, 0x58, 0x83, 0x67];
         assert_eq!(entry_name(&raw, Cow::Borrowed("テスト")), "テスト");
+    }
+
+    #[test]
+    fn folder_entries_decode_like_files() {
+        // "仪表电气部/" in GBK (CP936), without the UTF-8 flag. rarchive's fallback name drops the
+        // trailing slash from a directory; the plain CP437 reading must still be recognized so the
+        // folder is decoded in the OEM page like its files are.
+        let raw = [0xD2, 0xC7, 0xB1, 0xED, 0xB5, 0xE7, 0xC6, 0xF8, 0xB2, 0xBF, b'/'];
+        let fallback = Cow::Borrowed("╥╟▒φ╡τ╞°▓┐");
+        if legacy_oem_codepage() == 936 {
+            assert_eq!(entry_name(&raw, fallback), "仪表电气部/");
+        }
+        if legacy_oem_codepage() == 857 {
+            // "Şirket/" in CP857 with the slash dropped from the reader's fallback
+            let raw = [0x9E, b'i', b'r', b'k', b'e', b't', b'/'];
+            let fallback = Cow::Borrowed("₧irket");
+            assert_eq!(entry_name(&raw, fallback), "Şirket/");
+        }
     }
 }
 

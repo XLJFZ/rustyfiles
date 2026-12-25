@@ -1,0 +1,69 @@
+# The "What's new" page of 1.3.4-beta.3 (src/whats_new.rs). One file per release, betas included; a new file is listed in `FILES`
+# there. `icon` is a name from the `icon_named` table, `action` (optional) a Settings page from `action_place`.
+version = "1.3.4-beta.3"
+
+[title]
+en = "What's new in 1.3.4-beta.3"
+tr = "1.3.4-beta.3'te neler yeni"
+
+[subtitle]
+en = "Pictures in Win+V, window previews on the left island, our own emoji panel, cloud storage, and over a hundred fixes from contributors."
+tr = "Win+V'de resimler, sol adada pencere önizlemeleri, kendi emoji panelimiz, bulut depolama ve katkıcılardan yüzden fazla düzeltme."
+
+[[card]]
+icon = "keyboard"
+action = "shortcuts"
+[card.title]
+en = "Pictures in the clipboard history"
+tr = "Pano geçmişinde resimler"
+[card.text]
+en = "Win+V shows a small picture of each image you copied, so screenshots are easy to tell apart. Turn on rustyfiles' clipboard history and emoji panel in Settings › Keyboard and mouse › Shortcuts."
+tr = "Win+V kopyaladığınız her resmin küçük bir görüntüsünü gösteriyor; ekran görüntülerini ayırt etmek kolaylaştı. rustyfiles'ın pano geçmişini ve emoji panelini Ayarlar › Klavye ve fare › Kısayollar'dan açabilirsiniz."
+
+[[card]]
+icon = "sparkles"
+action = "shortcuts"
+[card.title]
+en = "Our own emoji panel on Win+."
+tr = "Win+. ile kendi emoji panelimiz"
+[card.text]
+en = "Emoji, kaomoji and symbols with a search that takes names in your language. It follows the theme and the window material, works beside Explorer too, and on Windows 10 leaves out what the font can't draw."
+tr = "Emoji, kaomoji ve semboller; kendi dilinizde arama. Temayı ve pencere malzemesini izliyor, Explorer'ın yanında da çalışıyor; Windows 10'da yazı tipinin çizemediklerini göstermiyor."
+
+[[card]]
+icon = "panel-bottom"
+action = "dock"
+[card.title]
+en = "A Dock that answers sooner"
+tr = "Daha çabuk yanıt veren bir Dock"
+[card.text]
+en = "The left island shows its apps' window previews, apps you start open in front, Start shows its apps at once, and icons that fill their square keep their whole shadow."
+tr = "Sol adadaki uygulamalar pencere önizlemesi gösteriyor, başlattığınız uygulamalar öne açılıyor, Başlat uygulamalarını hemen gösteriyor ve karesini dolduran simgeler gölgesini kaybetmiyor."
+
+[[card]]
+icon = "hard-drive"
+action = "addons"
+[card.title]
+en = "Cloud storage with hyperdrive"
+tr = "hyperdrive ile bulut depolama"
+[card.text]
+en = "Google Drive, OneDrive, Dropbox and the other services rclone knows open as places in the sidebar and in tabs. Install hyperdrive from Settings › Add-ons."
+tr = "Google Drive, OneDrive, Dropbox ve rclone'un tanıdığı diğer servisler kenar çubuğunda ve sekmelerde birer konum olarak açılıyor. hyperdrive'ı Ayarlar › Eklentiler'den kurabilirsiniz."
+
+[[card]]
+icon = "archive"
+[card.title]
+en = "Archives and copies that ask"
+tr = "Soran arşivler ve kopyalar"
+[card.text]
+en = "Pasting into a .zip over a file of the same name asks Replace, Skip or Keep both. Files dragged from FileZilla or WinSCP arrive with their content, and a mapped drive that hasn't reconnected yet is listed."
+tr = "Bir .zip'e aynı adlı dosyanın üzerine yapıştırınca Değiştir, Atla ya da İkisini de tut diye soruyor. FileZilla ve WinSCP'den sürüklenen dosyalar içerikleriyle geliyor; henüz bağlanmamış ağ sürücüleri de listede."
+
+[[card]]
+icon = "zap"
+[card.title]
+en = "Over a hundred fixes"
+tr = "Yüzden fazla düzeltme"
+[card.text]
+en = "A right-click no longer freezes the window, the mail, browser and calculator keys work in shell mode, and contributors fixed the Dock, tabs, search, previews and more. Thank you all."
+tr = "Sağ tık artık pencereyi dondurmuyor, kabuk modunda posta, tarayıcı ve hesap makinesi tuşları çalışıyor; katkıcılar Dock'ta, sekmelerde, aramada, önizlemelerde ve daha birçok yerde düzeltme yaptı. Hepinize teşekkürler."

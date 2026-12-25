@@ -170,7 +170,7 @@ pub const UWP_FRAME_CLASS: &str = "ApplicationFrameWindow";
 /// `#32769` is the desktop window itself, the root of every other: visible, without a title bar, as large as the primary monitor. No
 /// walk over the windows meets it, but a chain of owners can end at it: Zoom makes it the owner of its thumbnail's windows while the
 /// meeting is minimised, so the thumbnail in front was taken for a dialog of a full-screen Zoom (issue 2944).
-pub const SHELL_CLASSES: [&str; 10] = [
+pub const SHELL_CLASSES: [&str; 12] = [
     "#32769",
     "Shell_LightDismissOverlay",
     "Progman",
@@ -180,6 +180,10 @@ pub const SHELL_CLASSES: [&str; 10] = [
     "Windows.UI.Core.CoreWindow",
     "XamlExplorerHostIslandWindow",
     "MultitaskingViewFrame",
+    // During Win+Ctrl+Left/Right the centre probe can hit Explorer's borderless switcher on each monitor (#2675).
+    "VirtualDesktopHotkeySwitcher",
+    // Win+Comma puts a monitor-sized Peek overlay in the foreground (#2675, #2676).
+    "LivePreview",
     "TaskListThumbnailWnd",
 ];
 
@@ -587,6 +591,50 @@ pub fn exclusive_d3d() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
+/// Whether a program in front holds the screen in exclusive full screen, read two ways: Windows says so ([`exclusive_d3d`]), or the
+/// monitor of the window in front runs at another resolution than the one the user set (the registry's mode).
+///
+/// WHY THE SECOND WAY (Discord thread 1583893420416442428, CS2 in exclusive full screen at 1440x1080): with Windows' fullscreen
+/// optimizations a game set to exclusive is not reported as `QUNS_RUNNING_D3D_FULL_SCREEN`, so HyperIsland showed over it and every
+/// music change threw the game out. Only an exclusive full-screen program changes the monitor's mode for itself (a borderless window
+/// cannot), so a mode that differs from the saved one while a full-screen window is in front is that case. A game at the monitor's own
+/// resolution is still not caught this way.
+pub fn exclusive_full_screen() -> bool {
+    exclusive_d3d() || foreground_monitor_mode_changed()
+}
+
+/// Whether two display modes (width, height) differ, a mode that could not be read (0 by 0) never counting as a change.
+pub fn mode_differs(current: (u32, u32), saved: (u32, u32)) -> bool {
+    current.0 > 0 && current.1 > 0 && saved.0 > 0 && saved.1 > 0 && current != saved
+}
+
+/// Whether the monitor of the window in front runs at another resolution than the registry's mode for it (see [`exclusive_full_screen`]).
+fn foreground_monitor_mode_changed() -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
+        MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: plain reads of the foreground window's monitor and of its display modes; a monitor that went meanwhile fails and answers no.
+    unsafe {
+        let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL);
+        if mon.is_invalid() {
+            return false;
+        }
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(mon, &mut mi.monitorInfo).as_bool() {
+            return false;
+        }
+        let device = windows::core::PCWSTR(mi.szDevice.as_ptr());
+        let read = |which| {
+            let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(device, which, &mut dm).as_bool() { (dm.dmPelsWidth, dm.dmPelsHeight) } else { (0, 0) }
+        };
+        mode_differs(read(ENUM_CURRENT_SETTINGS), read(ENUM_REGISTRY_SETTINGS))
+    }
+}
+
 /// Whether a full-screen application is in front on the primary monitor right now. Cheap (a few window calls): fine to call every
 /// half second or on every foreground change.
 pub fn on_primary() -> bool {
@@ -660,6 +708,24 @@ mod tests {
         f.caption = false;
         f.shell = is_shell_class("Shell_LightDismissOverlay");
         assert!(!is_fullscreen(Some(&f), Rect::new(0, 0, 2560, 1440)));
+    }
+
+    #[test]
+    fn switching_virtual_desktops_does_not_hide_the_dock_on_any_monitor() {
+        // Explorer covered each of three monitors with a separate popup (#2675).
+        for left in [-1920, 0, 1920] {
+            let monitor = Rect::new(left, 0, left + 1920, 1080);
+            let popup = Foreground { borderless_popup: true, ..fg(monitor) };
+            assert!(is_fullscreen(Some(&popup), monitor));
+            let switcher = Foreground { shell: is_shell_class("VirtualDesktopHotkeySwitcher"), ..popup };
+            assert!(!is_fullscreen(Some(&switcher), monitor));
+        }
+    }
+
+    #[test]
+    fn peeking_at_the_desktop_does_not_hide_the_dock() {
+        let peek = Foreground { shell: is_shell_class("LivePreview"), borderless_popup: true, ..fg(MON) };
+        assert!(!is_fullscreen(Some(&peek), MON));
     }
 
     #[test]
@@ -807,6 +873,14 @@ mod tests {
     }
 
     /// Read-only: the live read of the window in front is self-consistent (a rectangle that is not inverted, or no window at all).
+    #[test]
+    fn a_changed_display_mode_counts_only_when_both_modes_were_read() {
+        assert!(mode_differs((1440, 1080), (2560, 1440)));
+        assert!(!mode_differs((2560, 1440), (2560, 1440)));
+        assert!(!mode_differs((0, 0), (2560, 1440)));
+        assert!(!mode_differs((1440, 1080), (0, 0)));
+    }
+
     #[test]
     fn the_live_read_is_sane() {
         if let Some(f) = foreground() {

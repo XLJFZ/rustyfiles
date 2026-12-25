@@ -6,6 +6,7 @@ import AppKit
 @MainActor
 final class HomeView: FlippedView {
     var onOpenFolder: ((URL) -> Void)?
+    var onOpenInNewTab: ((URL) -> Void)?
     var onDiskUsage: ((URL) -> Void)?
 
     /// Home's own scroll view: a swipe goes back and forward here too (issue 430).
@@ -51,18 +52,30 @@ final class HomeView: FlippedView {
         content.subviews.forEach { $0.removeFromSuperview() }
         headers = []
         quick = !AppSettings.showsHome(.quick) ? [] : Self.quickAccess().map { place in
-            HomeTile(kind: .folder(icon: place.icon), title: place.title, url: place.url) { [weak self] in self?.onOpenFolder?(place.url) }
+            HomeTile(
+                kind: .folder(icon: place.icon),
+                title: place.title,
+                url: place.url,
+                onOpenInNewTab: { [weak self] in self?.onOpenInNewTab?(place.url) },
+                onDiskUsage: { [weak self] in self?.onDiskUsage?(place.url) }
+            ) { [weak self] in self?.onOpenFolder?(place.url) }
         }
         drives = !AppSettings.showsHome(.drives) ? [] : Self.volumes().map { v in
             HomeTile(
                 kind: .drive(icon: v.icon, used: v.used, detail: v.detail),
                 title: v.title,
                 url: v.url,
+                onOpenInNewTab: { [weak self] in self?.onOpenInNewTab?(v.url) },
                 onDiskUsage: { [weak self] in self?.onDiskUsage?(v.url) }
             ) { [weak self] in self?.onOpenFolder?(v.url) }
         }
         tagTiles = !AppSettings.showsHome(.tags) ? [] : TagStore.all.map { t in
-            HomeTile(kind: .tag(color: TagStore.color(t.color)), title: t.name, url: TagStore.url(t.name)) { [weak self] in self?.onOpenFolder?(TagStore.url(t.name)) }
+            HomeTile(
+                kind: .tag(color: TagStore.color(t.color)),
+                title: t.name,
+                url: TagStore.url(t.name),
+                onOpenInNewTab: { [weak self] in self?.onOpenInNewTab?(TagStore.url(t.name)) }
+            ) { [weak self] in self?.onOpenFolder?(TagStore.url(t.name)) }
         }
         // how many items carry each tag (Spotlight; off the main thread)
         for tile in tagTiles {
@@ -281,6 +294,26 @@ final class HomeView: FlippedView {
         }
         redraw(self)
     }
+
+    /// Context menu on empty Home background: refresh, tab/window actions, section toggles, and settings.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let b = MenuBuilder()
+        b.add(String(localized: "Refresh"), "rotate-cw") { [weak self] in self?.reload() }
+        b.separator()
+        b.add(String(localized: "New Tab"), "plus") { NSApp.sendAction(#selector(BrowserWindowController.newTab(_:)), to: nil, from: nil) }
+        b.add(String(localized: "New Window"), "square-plus") { NSApp.sendAction(#selector(AppDelegate.newWindow(_:)), to: nil, from: nil) }
+        b.separator()
+        b.sub(String(localized: "Home page sections"), "layout-grid") { m in
+            for section in AppSettings.HomeSection.allCases {
+                m.add(section.title, checked: AppSettings.showsHome(section)) {
+                    AppSettings.setShowsHome(section, !AppSettings.showsHome(section))
+                }
+            }
+        }
+        b.separator()
+        b.add(String(localized: "Settings…"), "settings") { NSApp.sendAction(#selector(BrowserWindowController.openSettings(_:)), to: nil, from: nil) }
+        return b.done()
+    }
 }
 
 /// A section header: `text_sm` semibold.
@@ -320,13 +353,17 @@ final class HomeTile: HoverView {
     let kind: Kind
     let title: String
     let url: URL
+    let onOpenInNewTab: (() -> Void)?
+    let onDiskUsage: (() -> Void)?
     let action: () -> Void
     private var diskButton: IconButton?
 
-    init(kind: Kind, title: String, url: URL, onDiskUsage: (() -> Void)? = nil, action: @escaping () -> Void) {
+    init(kind: Kind, title: String, url: URL, onOpenInNewTab: (() -> Void)? = nil, onDiskUsage: (() -> Void)? = nil, action: @escaping () -> Void) {
         self.kind = kind
         self.title = title
         self.url = url
+        self.onOpenInNewTab = onOpenInNewTab
+        self.onDiskUsage = onDiskUsage
         self.action = action
         super.init(frame: .zero)
         toolTip = url.path
@@ -343,6 +380,34 @@ final class HomeTile: HoverView {
         if let b = diskButton {
             b.frame = NSRect(x: bounds.width - 12 - 28, y: (bounds.height - 28) / 2, width: 28, height: 28)
         }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let b = MenuBuilder()
+        b.add(String(localized: "Open"), "folder-open") { [weak self] in self?.action() }
+        if let onOpenInNewTab {
+            b.add(String(localized: "Open in new tab"), "plus") { onOpenInNewTab() }
+        }
+        b.add(String(localized: "Open in new window"), "square-plus") { [url] in
+            _ = (NSApp.delegate as? AppDelegate)?.openWindow(at: url)
+        }
+        if url.isFileURL {
+            b.separator()
+            b.add(String(localized: "Copy path"), "copy") { [url] in MenuActions.copyPaths([url]) }
+            b.add(String(localized: "Open in Terminal"), "square-terminal") { [url] in MenuActions.openInTerminal(url) }
+            if let onDiskUsage {
+                b.add(String(localized: "Disk usage"), "chart-pie") { onDiskUsage() }
+            }
+            b.separator()
+            b.add(String(localized: "Show in Finder"), "external-link") { [url] in
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+            b.add(String(localized: "Properties"), "wrench") { [url] in PropertiesWindow.show([url]) }
+        } else if let onDiskUsage {
+            b.separator()
+            b.add(String(localized: "Disk usage"), "chart-pie") { onDiskUsage() }
+        }
+        return b.done()
     }
 
     @available(*, unavailable)

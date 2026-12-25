@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use gpui_kit::RenderImage;
+use gpui::RenderImage;
 use rf_win::dock::IconSource;
 
 /// How many times in all an icon is asked for before the placeholder stays for good.
@@ -123,14 +123,17 @@ impl IconCache {
         }
     }
 
-    /// What `key` shows has changed (the Recycle Bin filled or emptied): its picture stays on show until the new one arrives, as in
-    /// [`mark_stale`](Self::mark_stale). False when it has no picture yet: the load on its way, or the next one, asks the shell anyway.
+    /// What `key` shows has changed (the Recycle Bin filled or emptied, a pin was made again with another icon source): its picture
+    /// stays on show until the new one arrives, as in [`mark_stale`](Self::mark_stale). An icon that never arrived is forgotten, so
+    /// the new source is asked for with fresh tries instead of the used-up ones (issue 5128). False only when a load is on its way:
+    /// that load asks the shell anyway.
     pub fn mark_stale_key(&mut self, key: &str) -> bool {
         match self.map.remove(key) {
             Some(State::Ready(img) | State::Stale(img) | State::Refreshing { img, .. } | State::RefreshFailed { img, .. }) => {
                 self.map.insert(key.to_string(), State::Stale(img));
                 true
             }
+            Some(State::Missing { .. }) => true,
             Some(other) => {
                 self.map.insert(key.to_string(), other);
                 false
@@ -272,6 +275,21 @@ mod tests {
         assert!(c.get("bin").is_some(), "the old picture is still drawn");
         assert!(c.start_loading("bin", t), "and the new one is asked for");
         assert!(!c.start_loading("other", t), "nothing else is");
+    }
+
+    #[test]
+    fn a_changed_source_asks_again_for_an_icon_that_never_arrived() {
+        // issue 5128: the tries were used up on a source that is gone; the pin made again has a valid one and must be asked for
+        let mut c = IconCache::default();
+        let mut t = Instant::now();
+        for _ in 0..MAX_TRIES {
+            assert!(c.start_loading("app:x", t));
+            c.finish("app:x", None, t);
+            t += RETRY_AFTER;
+        }
+        assert!(!c.start_loading("app:x", t), "the tries are used up");
+        assert!(c.mark_stale_key("app:x"), "the source changed");
+        assert!(c.start_loading("app:x", t), "the new source is asked for with fresh tries");
     }
 
     #[test]

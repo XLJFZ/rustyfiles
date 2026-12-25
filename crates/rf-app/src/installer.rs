@@ -407,28 +407,76 @@ pub fn check_quietly(download: bool) {
     check_with(download, true)
 }
 
-/// Whether the feed's newest version `target` is newer than the update `waiting` for the restart: the numbers first, then a release
-/// beats a pre-release of the same numbers ("1.1.5" over "1.1.5-beta.1"), then the pre-releases by their numbers. Pure.
+/// Whether the feed's newest version `target` is newer than the update `waiting` for the restart, using SemVer precedence.
 pub fn newer_than_waiting(target: &str, waiting: &str) -> bool {
-    fn split(v: &str) -> (Vec<u64>, Option<Vec<u64>>) {
-        let v = v.trim().trim_start_matches('v').split('+').next().unwrap_or("");
-        let (core, pre) = match v.split_once('-') {
-            Some((c, p)) => (c, Some(p)),
-            None => (v, None),
-        };
-        let nums = |s: &str| s.split(['.', '-']).map(|p| p.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)).collect::<Vec<u64>>();
-        let mut c = nums(core);
-        c.resize(3, 0);
-        (c, pre.map(nums))
+    use std::cmp::Ordering;
+
+    fn split(v: &str) -> Option<([&str; 3], Option<&str>)> {
+        let v = v.trim().trim_start_matches('v');
+        let v = v.split_once('+').map_or(v, |(version, _)| version);
+        let (core, prerelease) = v
+            .split_once('-')
+            .map_or((v, None), |(core, prerelease)| (core, Some(prerelease)));
+        if prerelease.is_some_and(|p| p.is_empty() || p.split('.').any(str::is_empty)) {
+            return None;
+        }
+        let mut parts = core.split('.');
+        let mut core = ["0"; 3];
+        for part in &mut core {
+            let Some(value) = parts.next() else { break };
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            *part = value;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((core, prerelease))
     }
-    let (tc, tp) = split(target);
-    let (wc, wp) = split(waiting);
-    if tc != wc {
-        return tc > wc;
+
+    fn number_cmp(a: &str, b: &str) -> Ordering {
+        let a = a.trim_start_matches('0');
+        let b = b.trim_start_matches('0');
+        let a = if a.is_empty() { "0" } else { a };
+        let b = if b.is_empty() { "0" } else { b };
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
     }
-    match (tp, wp) {
+
+    fn prerelease_cmp(a: &str, b: &str) -> Ordering {
+        let a: Vec<_> = a.split('.').collect();
+        let b: Vec<_> = b.split('.').collect();
+        for (a, b) in a.iter().zip(&b) {
+            let a_num = a.bytes().all(|c| c.is_ascii_digit());
+            let b_num = b.bytes().all(|c| c.is_ascii_digit());
+            let order = match (a_num, b_num) {
+                (true, true) => number_cmp(a, b),
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => a.cmp(b),
+            };
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        a.len().cmp(&b.len())
+    }
+
+    let Some((target_core, target_pre)) = split(target) else {
+        return false;
+    };
+    let Some((waiting_core, waiting_pre)) = split(waiting) else {
+        return false;
+    };
+    for (target, waiting) in target_core.iter().zip(waiting_core) {
+        let order = number_cmp(target, waiting);
+        if order != Ordering::Equal {
+            return order == Ordering::Greater;
+        }
+    }
+    match (target_pre, waiting_pre) {
         (None, Some(_)) => true,
-        (Some(t), Some(w)) => t > w,
+        (Some(target), Some(waiting)) => prerelease_cmp(target, waiting) == Ordering::Greater,
         _ => false,
     }
 }
@@ -597,7 +645,7 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
 
 /// Starts the background checks: soon after start, then every 2 hours (when auto-download is
 /// on; the Check button works either way). Calls `changed` on the UI thread after each.
-pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App) + 'static) {
+pub fn spawn_checks(cx: &mut gpui::App, changed: impl Fn(&mut gpui::App) + 'static) {
     // test copies don't look for updates, unless they fake one (RUSTYFILES_FAKE_UPDATE)
     let fake = std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some();
     // the Store edition: the Store updates it, the checks below ask the Store (asked first, so that a test copy of the package says
@@ -634,7 +682,7 @@ pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App)
 }
 
 /// Redraws the windows a few times a second while a check or download runs (progress on About).
-pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
+pub async fn redraw_while_busy(cx: &mut gpui::AsyncApp) {
     cx.background_executor().timer(Duration::from_millis(50)).await;
     while busy() {
         cx.update(|cx| cx.refresh_windows());
@@ -647,10 +695,16 @@ pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
 /// with `exit`, which closes no window, and a session is otherwise saved only when its window closes: after "Restart and update"
 /// the window came back without the folders that were open (issue 3684). Deferred, so that the window whose button was pressed is
 /// not asked for its session while it handles the click.
-pub fn restart_to_update_saving(cx: &mut gpui_kit::App) {
+pub fn restart_to_update_saving(cx: &mut gpui::App) {
     cx.defer(|cx| {
         crate::workspace::save_all_sessions(cx);
-        std::thread::spawn(restart_to_update);
+        // (the session is one window's tabs; this is all of them, issue 5132)
+        crate::restart_windows::remember(cx);
+        std::thread::spawn(|| {
+            restart_to_update();
+            // (it only comes back here when there was no restart)
+            crate::restart_windows::forget();
+        });
     });
 }
 
@@ -682,6 +736,8 @@ pub fn restart_to_update() {
         Ok(()) => {
             // a launch in the next moments must not be forwarded to a process that ends now (see rf_win::handover)
             rf_win::handover::GATE.leave_now();
+            // (Velopack waits for this process: one that hangs while it ends would hold the update back)
+            crate::end_after_pdf(0);
             std::process::exit(0)
         }
         Err(e) => {
@@ -741,7 +797,7 @@ pub fn donate_answered(s: &mut crate::settings::Settings, donated: bool) {
 
 /// Counted at each start of the app that opens a window (not for test copies or a dialog-only start). The very first start of a
 /// new install also asks whether folders open in rustyfiles (`ask_first_start`).
-pub fn count_start(cx: &mut gpui_kit::App) {
+pub fn count_start(cx: &mut gpui::App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() {
         return;
     }
@@ -772,7 +828,7 @@ fn window_counts_as_a_start(test_copy: bool, start_just_counted: bool) -> bool {
 /// for 30 and 40 starts ([`star_due`], [`donate_due`]), never came. That is nearly everyone since running in the background became
 /// the default (1.2.2): the strips were seen by far fewer people from then on. A window opening beside an open one is not a start,
 /// as a second tab never was.
-pub fn count_window_from_none(cx: &mut gpui_kit::App) {
+pub fn count_window_from_none(cx: &mut gpui::App) {
     let test_copy = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some();
     if !window_counts_as_a_start(test_copy, START_COUNTED.swap(false, std::sync::atomic::Ordering::Relaxed)) {
         return;
@@ -801,7 +857,7 @@ static FIRST_START_ASK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// VirusTotal matched the 1.3.0 Setup with "Registry Persistence Mechanisms in Recycle Bin" and "Bypass UAC Using DelegateExecute",
 /// and Microsoft Defender's cloud named it Trojan:Win32/Malgent and removed it from people's downloads (issues 3698, 3746, 2422).
 /// The same registrations after a Yes in a window are the user's choice, and an automated run never gets there.
-pub fn ask_first_start(cx: &mut gpui_kit::App) {
+pub fn ask_first_start(cx: &mut gpui::App) {
     if !FIRST_START_ASK.swap(false, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -837,13 +893,13 @@ fn first_start_message() -> String {
         base
     }
 }
-fn first_start_question(dialogs: bool, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+fn first_start_question(dialogs: bool, window: &mut gpui::Window, cx: &mut gpui::App) {
     use crate::prompt::{Button, Check, Kind};
     let tick = std::rc::Rc::new(std::cell::Cell::new(dialogs));
     let picked = tick.clone();
-    let yes = Button::new(crate::t!("Evet"), Kind::Primary, move |_, _, cx| {
+    let yes = Button::new(crate::t!("Evet"), Kind::Primary, move |_, window, cx| {
         log::warn!("first start: the user chose rustyfiles as the file manager (Open / Save dialogs: {})", picked.get());
-        crate::suggest::open_folders_in_rustyfiles(picked.get(), cx);
+        crate::suggest::open_folders_in_rustyfiles(picked.get(), window, cx);
         Ok(())
     });
     let later = Button::new(crate::t!("Şimdi değil"), Kind::Normal, |_, _, _| Ok(()));
@@ -1127,7 +1183,7 @@ mod start_apply_tests {
     /// A waiting update is applied when the user opens rustyfiles, and never by a process started behind the user's back.
     #[test]
     fn only_a_start_the_user_means_applies_a_waiting_update() {
-        for open in [None, Some(r"C:\Users\x\Documents"), Some("D:\\"), Some("report.pdf"), Some("--settings=dock"), Some("--settings=speed")] {
+        for open in [None, Some(r"C:\Users\x\Documents"), Some("D:\\"), Some("report.pdf"), Some("--settings=dock/dock"), Some("--settings=system/diagnostics#action:speed_test")] {
             assert!(applies_update_at_start(open, false, Some("1.2.2"), None), "{open:?}");
             assert!(!applies_update_at_start(open, true, Some("1.2.2"), None), "{open:?} inside a package: the new version would land in its private folder");
             // Later on the card put this version off (issue 2076): it waits for the Restart button
@@ -1187,5 +1243,47 @@ mod waiting_tests {
         // the local packages' names ("-local.N") and a leading v
         assert!(newer_than_waiting("v1.1.6", "1.1.5-local.4"));
         assert!(!newer_than_waiting("1.1.5-local.3", "1.1.5-local.4"));
+    }
+
+    #[test]
+    fn prerelease_identifiers_follow_semver_order() {
+        assert!(newer_than_waiting("1.4.0-rc.1", "1.4.0-beta.10"));
+        assert!(newer_than_waiting("1.4.0-beta.1", "1.4.0-alpha.1"));
+        assert!(newer_than_waiting("1.4.0-beta.alpha", "1.4.0-beta.2"));
+        assert!(newer_than_waiting("1.4.0-beta.10", "1.4.0-beta.2"));
+        assert!(!newer_than_waiting("1.4.0-beta.2", "1.4.0-beta.10"));
+        assert!(newer_than_waiting("1.4.0-alpha.1", "1.4.0-alpha"));
+    }
+
+    #[test]
+    fn build_metadata_does_not_change_precedence() {
+        assert!(!newer_than_waiting("1.4.0+newer", "1.4.0+older"));
+        assert!(!newer_than_waiting(
+            "1.4.0-beta.2+newer",
+            "1.4.0-beta.2+older"
+        ));
+    }
+
+    #[test]
+    fn invalid_version_strings_are_not_considered_newer() {
+        assert!(!newer_than_waiting("garbage", "1.4.0"));
+        assert!(!newer_than_waiting("1.4.0", "garbage"));
+        assert!(!newer_than_waiting("1.4.0-", "1.4.0-beta.1"));
+    }
+
+    #[test]
+    fn nightly_labels_keep_date_and_hash_ordering() {
+        assert!(newer_than_waiting(
+            "1.4.0-nightly.20261219.abc1234",
+            "1.4.0-nightly.20261218.def5678"
+        ));
+        assert!(newer_than_waiting(
+            "1.4.0-nightly.20261218.def5678",
+            "1.4.0-nightly.20261218.abc1234"
+        ));
+        assert!(newer_than_waiting(
+            "1.4.0-nightly.20261218.f123",
+            "1.4.0-nightly.20261218.e999"
+        ));
     }
 }

@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(island.next_deadline(), Some(1500));
         assert!(island.tick(5000));
         assert_eq!(island.form(), Form::Compact);
-        assert_eq!(island.next_deadline(), None);
+        assert_eq!(island.next_deadline(), Some(100 + super::super::MAX_HOVER_MS), "held, but not for ever");
         island.hover_notice(false, 6000);
         assert_eq!(island.next_deadline(), Some(8200));
         assert!(island.tick(8200));
@@ -346,6 +346,24 @@ mod tests {
         island.push(Activity::AddOn(v1), 9000);
         island.hover_notice(true, 9100);
         assert_eq!(island.next_deadline(), Some(13000));
+    }
+
+    #[test]
+    fn a_pointer_that_left_unheard_does_not_hold_the_notice_for_ever() {
+        let mut island = Island::new();
+        let mut n = snip(json!([copy()]));
+        n.ms = 2000;
+        island.push(Activity::AddOn(n), 0);
+        island.hover_notice(true, 500);
+        assert!(island.notice_hovered());
+        // no "pointer out" ever comes: past the longest hold the notice runs its own time again, then goes
+        let held = 500 + super::super::MAX_HOVER_MS;
+        assert!(!island.tick(held - 1));
+        island.tick(held);
+        assert!(!island.notice_hovered());
+        assert_eq!(island.next_deadline(), Some(held + 2000));
+        assert!(island.tick(held + 2000));
+        assert_eq!(island.compact(), None);
     }
 
     #[test]

@@ -1,6 +1,7 @@
-//! The converter's audio work on this system: an audio file is decoded by `rf_convert::audio` and written as WAV or FLAC by it, or as
-//! MP3 or AAC (an `.m4a` file) by Windows' own encoders through Media Foundation's sink writer. The result is a new file next to
-//! the original; it is made as the audio goes through, so a cancel removes the half-written file and nothing else.
+//! The converter's audio work on this system: an audio file is decoded by `rf_convert::audio` and written as MP3, WAV or FLAC by it,
+//! or as AAC (an `.m4a` file) by Windows' own encoder through Media Foundation's sink writer (not every Windows has one for MP3). The
+//! result is a new file next to the original; it is made as the audio goes through, so a cancel removes the half-written file and
+//! nothing else.
 //!
 //! This runs in a helper process (`rf_app::convert_audio`): the decoders are third party code and the released build aborts on a
 //! panic, and an encoder of Windows can hang or fail on a PC where it is not installed.
@@ -23,26 +24,28 @@ pub struct OutputType {
     pub bps: u32,
 }
 
+/// The sample rate of `rates` the result gets: the one asked for, or the nearest one the encoder has (an exact fraction of the
+/// source's rate first: 88.2 kHz to 44.1 kHz, not 48 kHz).
+fn pick_rate(rates: &[u32], want_rate: u32, rate_is_asked: bool) -> Option<u32> {
+    if rates.contains(&want_rate) {
+        return Some(want_rate);
+    }
+    let exact_fraction = if rate_is_asked { None } else { rates.iter().copied().filter(|r| want_rate % r == 0).max() };
+    exact_fraction.or_else(|| rates.iter().copied().min_by_key(|r| (r.abs_diff(want_rate), u32::MAX - r)))
+}
+
 /// The type of `types` the result gets: the channels asked for (an encoder that has none of those gives `None`), the sample rate
-/// asked for or the nearest one the encoder has (an exact fraction of the source's rate first: 88.2 kHz to 44.1 kHz, not 48 kHz),
-/// and the bitrate nearest to `want_bps` at that rate.
+/// [`pick_rate`] finds, and the bitrate nearest to `want_bps` at that rate.
 pub fn pick_output(types: &[OutputType], want_rate: u32, want_channels: u16, want_bps: u32, rate_is_asked: bool) -> Option<usize> {
     let with_channels: Vec<usize> = (0..types.len()).filter(|&i| types[i].channels == want_channels).collect();
-    let mut rates: Vec<u32> = with_channels.iter().map(|&i| types[i].rate).collect();
-    rates.sort_unstable();
-    rates.dedup();
-    let rate = if rates.contains(&want_rate) {
-        want_rate
-    } else {
-        let exact_fraction = if rate_is_asked { None } else { rates.iter().rev().copied().find(|r| want_rate % r == 0) };
-        exact_fraction.or_else(|| rates.iter().copied().min_by_key(|r| (r.abs_diff(want_rate), u32::MAX - r)))?
-    };
+    let rates: Vec<u32> = with_channels.iter().map(|&i| types[i].rate).collect();
+    let rate = pick_rate(&rates, want_rate, rate_is_asked)?;
     with_channels.into_iter().filter(|&i| types[i].rate == rate).min_by_key(|&i| (types[i].bps.abs_diff(want_bps), types[i].bps))
 }
 
 static START: Once = Once::new();
 
-/// Media Foundation and COM (multithreaded, on this thread) for the encoders.
+/// Media Foundation and COM (multithreaded, on this thread) for the AAC encoder.
 fn startup() {
     START.call_once(|| unsafe {
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
@@ -53,19 +56,11 @@ fn startup() {
     }
 }
 
-fn subtype(format: AudioFormat) -> GUID {
-    match format {
-        AudioFormat::Mp3 => MFAudioFormat_MP3,
-        _ => MFAudioFormat_AAC,
-    }
-}
-
-/// The output types Windows' encoder of `format` has (sample rate, channels, bitrate), with the types themselves.
-fn encoder_types(format: AudioFormat) -> anyhow::Result<(Vec<OutputType>, Vec<IMFMediaType>)> {
-    let sub = subtype(format);
+/// The output types Windows' AAC encoder has (sample rate, channels, bitrate), with the types themselves.
+fn aac_types() -> anyhow::Result<(Vec<OutputType>, Vec<IMFMediaType>)> {
     // (the encoders of the system, of any kind: hardware ones included)
-    let collection = unsafe { MFTranscodeGetAudioOutputAvailableTypes(&sub, MFT_ENUM_FLAG_ALL.0 as u32, None) }
-        .map_err(|e| anyhow::anyhow!("this Windows has no {} encoder ({e})", format.label()))?;
+    let collection = unsafe { MFTranscodeGetAudioOutputAvailableTypes(&MFAudioFormat_AAC, MFT_ENUM_FLAG_ALL.0 as u32, None) }
+        .map_err(|e| anyhow::anyhow!("this Windows has no AAC encoder ({e})"))?;
     let n = unsafe { collection.GetElementCount() }?;
     let (mut infos, mut types) = (Vec::new(), Vec::new());
     for i in 0..n {
@@ -77,12 +72,12 @@ fn encoder_types(format: AudioFormat) -> anyhow::Result<(Vec<OutputType>, Vec<IM
         types.push(ty);
     }
     if infos.is_empty() {
-        bail!("this Windows has no {} encoder", format.label());
+        bail!("this Windows has no AAC encoder");
     }
     Ok((infos, types))
 }
 
-/// A file written by Windows' MP3 or AAC encoder, fed 16-bit samples.
+/// An `.m4a` file written by Windows' AAC encoder, fed 16-bit samples.
 struct MfSink {
     writer: IMFSinkWriter,
     rate: u32,
@@ -91,7 +86,7 @@ struct MfSink {
 }
 
 impl MfSink {
-    fn new(path: &Path, format: AudioFormat, target: &IMFMediaType, rate: u32, channels: u16) -> anyhow::Result<Self> {
+    fn new(path: &Path, target: &IMFMediaType, rate: u32, channels: u16) -> anyhow::Result<Self> {
         unsafe {
             let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
             // (the file was made empty by us a moment ago: the byte stream may start it over)
@@ -99,13 +94,10 @@ impl MfSink {
             let mut attrs = None;
             MFCreateAttributes(&mut attrs, 1)?;
             let attrs = attrs.context("no attributes")?;
-            let container = if format == AudioFormat::Mp3 { MFTranscodeContainerType_MP3 } else { MFTranscodeContainerType_MPEG4 };
-            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &container)?;
+            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
             let writer = MFCreateSinkWriterFromURL(PCWSTR::null(), &stream, &attrs)?;
-            if format == AudioFormat::M4a {
-                // raw AAC frames: the MPEG-4 file frames them itself
-                target.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
-            }
+            // raw AAC frames: the MPEG-4 file frames them itself
+            target.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
             let index = writer.AddStream(target)?;
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
@@ -116,7 +108,7 @@ impl MfSink {
             input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, channels as u32 * 2)?;
             input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * channels as u32 * 2)?;
             input.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
-            writer.SetInputMediaType(index, &input, None).map_err(|e| anyhow::anyhow!("the {} encoder does not take this sound ({e})", format.label()))?;
+            writer.SetInputMediaType(index, &input, None).map_err(|e| anyhow::anyhow!("the AAC encoder does not take this sound ({e})"))?;
             writer.BeginWriting()?;
             Ok(Self { writer, rate, channels: channels as usize, frames: 0 })
         }
@@ -166,22 +158,24 @@ pub fn convert_file(
     progress: &mut dyn FnMut(f32),
     cancel: &dyn Fn() -> bool,
 ) -> anyhow::Result<Option<PathBuf>> {
-    startup();
     let reader = AudioReader::open(source)?;
     let (src_rate, src_ch, src_bits) = (reader.sample_rate, reader.channels, reader.bits_per_sample);
     let dir = source.parent().with_context(|| format!("{} has no folder", source.display()))?;
-    let lossy = format.lossy();
-    // what the result is like: the encoder decides for MP3 and AAC, nothing does for WAV and FLAC
-    let (rate, channels, target) = if lossy {
-        let (infos, types) = encoder_types(format)?;
-        let want_ch = options.channels.unwrap_or(src_ch.min(2));
-        let want_rate = options.sample_rate.unwrap_or(src_rate);
-        let i = pick_output(&infos, want_rate, want_ch, options.bitrate_kbps.saturating_mul(1000), options.sample_rate.is_some())
-            .with_context(|| format!("the {} encoder has no {want_ch}-channel sound", format.label()))?;
-        (infos[i].rate, infos[i].channels, Some(types[i].clone()))
-    } else {
-        let (r, c) = plain_output(src_rate, src_ch, format, options);
-        (r, c, None)
+    // what the result is like: the encoder decides for AAC, the rates the format has for MP3, nothing does for WAV and FLAC
+    let (want_rate, want_ch) = plain_output(src_rate, src_ch, format, options);
+    let (rate, channels, target) = match format {
+        AudioFormat::M4a => {
+            startup();
+            let (infos, types) = aac_types()?;
+            let i = pick_output(&infos, want_rate, want_ch, options.bitrate_kbps.saturating_mul(1000), options.sample_rate.is_some())
+                .with_context(|| format!("the AAC encoder has no {want_ch}-channel sound"))?;
+            (infos[i].rate, infos[i].channels, Some(types[i].clone()))
+        }
+        AudioFormat::Mp3 => {
+            let rate = pick_rate(&rf_convert::mp3::RATES, want_rate, options.sample_rate.is_some()).context("MP3 has no sample rate")?;
+            (rate, want_ch, None)
+        }
+        AudioFormat::Wav | AudioFormat::Flac => (want_rate, want_ch, None),
     };
     let (file, dest) = create_new_in(dir, &rf_convert::target_name(source, format.ext()))?;
     on_dest(&dest);
@@ -189,9 +183,10 @@ pub fn convert_file(
         let sink: Box<dyn PcmSink> = match format {
             AudioFormat::Wav => Box::new(rf_convert::audio::WavSink::new(BufWriter::new(file), rate, channels, output_bits(options, src_bits))?),
             AudioFormat::Flac => Box::new(rf_convert::audio::FlacSink::new(BufWriter::new(file), rate, channels, output_bits(options, src_bits))?),
-            AudioFormat::Mp3 | AudioFormat::M4a => {
+            AudioFormat::Mp3 => Box::new(rf_convert::audio::Mp3Sink::new(BufWriter::new(file), rate, channels, options.bitrate_kbps)?),
+            AudioFormat::M4a => {
                 drop(file);
-                Box::new(MfSink::new(&dest, format, target.as_ref().context("no encoder type")?, rate, channels)?)
+                Box::new(MfSink::new(&dest, target.as_ref().context("no encoder type")?, rate, channels)?)
             }
         };
         transcode(reader, rate, channels, sink, progress, cancel)
@@ -241,9 +236,18 @@ mod tests {
         assert_eq!(pick_output(&types, 44_100, 6, 128_000, false), None, "no six-channel type");
     }
 
-    /// The encoders of this Windows, when it has them (a PC without Media Foundation's encoders says so instead of failing).
     #[test]
-    fn windows_encoders_write_mp3_and_aac() {
+    fn mp3_gets_the_nearest_rate_it_has() {
+        let pick = |want, asked| pick_rate(&rf_convert::mp3::RATES, want, asked);
+        assert_eq!(pick(44_100, false), Some(44_100));
+        assert_eq!(pick(96_000, false), Some(48_000));
+        assert_eq!(pick(88_200, false), Some(44_100));
+        assert_eq!(pick(22_050, true), Some(32_000), "no rate under 32 kHz");
+    }
+
+    /// Every format from one WAV. AAC is Windows' encoder's (a PC without it says so instead of failing), the rest is ours.
+    #[test]
+    fn a_wav_becomes_every_format() {
         use rf_convert::audio::{AudioReader, WavSink};
         let dir = std::env::temp_dir().join(format!("rf-convert-audio-win-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -261,7 +265,7 @@ mod tests {
             let made = convert_file(&wav, format, &AudioOptions::default(), &|_| {}, &mut |p| last = p, &|| false);
             let made = match made {
                 Ok(Some(p)) => p,
-                Err(e) if format.lossy() && e.to_string().contains("no ") => {
+                Err(e) if format == AudioFormat::M4a && e.to_string().contains("no ") => {
                     eprintln!("{} skipped: {e:#}", format.label());
                     continue;
                 }

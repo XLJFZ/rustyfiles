@@ -143,6 +143,12 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
         &mut self.window
     }
 
+    /// Whether the next [`Self::tick`] will mirror Explorer's tray window. Lets callers skip probing Explorer's handle on the
+    /// `MIRROR_EVERY - 1` ticks that discard it.
+    pub fn next_tick_mirrors(&self) -> bool {
+        self.started && self.ticks.wrapping_add(1).is_multiple_of(MIRROR_EVERY)
+    }
+
     /// One tick. `explorer_tray` is Explorer's tray window as the relay knows it.
     pub fn tick(&mut self, explorer_tray: Option<isize>) -> TickWork {
         if !self.started {
@@ -356,6 +362,43 @@ mod tests {
         }
         assert_eq!(mirrors, vec![16, 32, 48, 64, 80]);
         assert_eq!(sweeps, vec![20, 40, 60, 80]);
+    }
+
+    #[test]
+    fn next_tick_mirrors_matches_tick_schedule_across_cycles_and_resets() {
+        let log = new_log();
+        let (mut l, _w) = make(&log, false);
+        assert!(!l.next_tick_mirrors(), "stopped lifecycle never mirrors");
+        assert!(!l.tick(Some(9)).mirrored);
+
+        l.start(None).unwrap();
+        log.lock().clear();
+        for _ in 1..=80u32 {
+            let expected = l.next_tick_mirrors();
+            let t = l.tick(expected.then_some(9));
+            assert_eq!(t.mirrored, expected);
+            let mirrored_now = log.lock().iter().any(|e| e == "window mirrored Some(9)");
+            assert_eq!(mirrored_now, expected);
+            log.lock().clear();
+        }
+
+        // wraparound: u32::MAX + 1 == 0, which is a multiple of MIRROR_EVERY
+        l.ticks = u32::MAX;
+        assert!(l.next_tick_mirrors());
+        assert!(l.tick(Some(9)).mirrored);
+
+        // stop suppresses mirroring; restarting resumes on the exact same schedule
+        l.stop();
+        assert!(!l.next_tick_mirrors());
+        assert!(!l.tick(Some(9)).mirrored);
+
+        l.start(None).unwrap();
+        log.lock().clear();
+        for _ in 1..=(MIRROR_EVERY * 2) {
+            let expected = l.next_tick_mirrors();
+            let t = l.tick(expected.then_some(9));
+            assert_eq!(t.mirrored, expected);
+        }
     }
 
     #[test]

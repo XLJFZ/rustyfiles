@@ -301,7 +301,7 @@ mod tests {
         crate::background::DOCK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
         let t = std::time::Instant::now();
         let n = crate::quick_search::apps().len();
-        eprintln!("apps list (cold): {n} apps, {} ms", t.elapsed().as_millis());
+        eprintln!("apps list (first ask): {n} apps, {} ms", t.elapsed().as_millis());
         let t = std::time::Instant::now();
         let _ = crate::quick_search::apps();
         eprintln!("apps list (cached): {} us", t.elapsed().as_micros());

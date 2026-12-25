@@ -217,11 +217,11 @@ impl SortSpec {
             return;
         }
         if !self.names_decide() {
-            idx.sort_unstable_by(|&x, &y| self.compare(&entries[x as usize], &entries[y as usize]));
+            sort_big(idx, |&x, &y| self.compare(&entries[x as usize], &entries[y as usize]));
             return;
         }
         let keys = NameKeys::new(entries, idx, COLLATOR.get().copied());
-        idx.sort_unstable_by(|&x, &y| {
+        sort_big(idx, |&x, &y| {
             let (a, b) = (&entries[x as usize], &entries[y as usize]);
             self.compare_with(a, b, || keys.compare(x, y, a, b))
         });
@@ -235,10 +235,39 @@ impl SortSpec {
         }
         let rank = |i: u32| ranks.get(i as usize).copied().unwrap_or(crate::sortkeys::NO_RANK);
         let keys = NameKeys::new(entries, idx, COLLATOR.get().copied());
-        idx.sort_unstable_by(|&x, &y| {
+        sort_big(idx, |&x, &y| {
             let (a, b) = (&entries[x as usize], &entries[y as usize]);
             self.compare_ranked_with(a, rank(x), b, rank(y), || keys.compare(x, y, a, b))
         });
+    }
+}
+
+/// From how many entries a sort is spread over the cores. Below it a sort takes under ~5 ms on
+/// one core and waking the others is not worth it; from 5,000 entries up, 2 cores already sort
+/// faster than one (measured with names, types and dates).
+const PARALLEL_FROM: usize = 10_000;
+
+/// Whether a sort of `len` entries is spread over the cores: a big folder, and more than one core
+/// to spread it over (on one, rayon's parallel sort is ~10–20 % slower than the plain one).
+fn spread(len: usize) -> bool {
+    len >= PARALLEL_FROM && rayon::current_num_threads() > 1
+}
+
+/// Entries per piece when a big folder's keys are made on several cores.
+const KEY_PIECE: usize = 4_096;
+
+/// Sorts `idx` by `cmp`, on all cores for a big folder (rayon's shared pool; search, the name
+/// index, disk usage, duplicates and conversions have pools of their own). Entries `cmp` cannot
+/// tell apart (search results of one name from several folders) stay in the order of the
+/// listing: an unstable sort leaves them anywhere, and not in the same place on one core and on
+/// several.
+fn sort_big(idx: &mut [u32], cmp: impl Fn(&u32, &u32) -> Ordering + Sync) {
+    let cmp = |x: &u32, y: &u32| cmp(x, y).then_with(|| x.cmp(y));
+    if spread(idx.len()) {
+        use rayon::slice::ParallelSliceMut;
+        idx.par_sort_unstable_by(cmp);
+    } else {
+        idx.sort_unstable_by(cmp);
     }
 }
 
@@ -277,11 +306,44 @@ const NO_KEY: (u32, u32) = (u32::MAX, 0);
 impl NameKeys {
     fn new(entries: &[Entry], idx: &[u32], collate: Option<fn(char, char) -> Ordering>) -> Self {
         let mut keys = NameKeys { weights: Vec::new(), spans: vec![NO_KEY; entries.len()], others: Vec::new(), collate };
-        for &i in idx {
-            if let Some(e) = entries.get(i as usize) {
-                let start = keys.weights.len();
-                keys.push_key(e.shown());
-                keys.spans[i as usize] = (start as u32, (keys.weights.len() - start) as u32);
+        if !spread(idx.len()) {
+            for &i in idx {
+                if let Some(e) = entries.get(i as usize) {
+                    let start = keys.weights.len();
+                    keys.push_key(e.shown());
+                    keys.spans[i as usize] = (start as u32, (keys.weights.len() - start) as u32);
+                }
+            }
+            return keys;
+        }
+        // a big folder: pieces made on all cores, then put end to end in their order
+        use rayon::prelude::*;
+        let pieces: Vec<(NameKeys, Vec<(u32, u32, u32)>)> = idx
+            .par_chunks(KEY_PIECE)
+            .map(|chunk| {
+                let mut piece = NameKeys { weights: Vec::new(), spans: Vec::new(), others: Vec::new(), collate };
+                let mut spans = Vec::with_capacity(chunk.len());
+                for &i in chunk {
+                    if let Some(e) = entries.get(i as usize) {
+                        let start = piece.weights.len();
+                        piece.push_key(e.shown());
+                        spans.push((i, start as u32, (piece.weights.len() - start) as u32));
+                    }
+                }
+                (piece, spans)
+            })
+            .collect();
+        keys.weights.reserve(pieces.iter().map(|(p, _)| p.weights.len()).sum());
+        for (piece, spans) in pieces {
+            let base = keys.weights.len();
+            if !piece.others.is_empty() {
+                // (`others` stands beside `weights`, so it is lengthened to where this piece starts)
+                keys.others.resize(base, '\0');
+                keys.others.extend_from_slice(&piece.others);
+            }
+            keys.weights.extend_from_slice(&piece.weights);
+            for (i, start, len) in spans {
+                keys.spans[i as usize] = (base as u32 + start, len);
             }
         }
         keys
@@ -966,6 +1028,62 @@ mod tests {
         let keys = NameKeys::new(&entries, &[0, 1], Some(capital_omega_first));
         assert_eq!(keys.compare(0, 1, &entries[0], &entries[1]), natural_cmp_inner(Some(capital_omega_first), "Ω1", "α1"));
         assert_eq!(keys.compare(0, 1, &entries[0], &entries[1]), Ordering::Less);
+    }
+
+    /// A folder big enough to be sorted on several cores, its keys made in pieces, comes out in
+    /// the order of one core, Han and accented names (whose characters the pieces put beside their
+    /// weights) and entries of the same name included.
+    #[test]
+    fn a_big_folder_sorts_on_all_cores_in_the_same_order() {
+        fn pinyin(a: char, b: char) -> Ordering {
+            let w = |c| match c {
+                '白' => 0,
+                '大' => 1,
+                '電' => 2,
+                '苹' => 3,
+                _ => 9,
+            };
+            w(a).cmp(&w(b))
+        }
+        let names = mixed_names(PARALLEL_FROM + 3 * KEY_PIECE + 17, 0xb16);
+        let entries: Vec<Entry> = names.iter().map(|n| e(n, EntryKind::File, 0, 0)).collect();
+        let all: Vec<u32> = (0..entries.len() as u32).collect();
+        assert!(all.len() >= PARALLEL_FROM);
+        assert!(names.iter().collect::<std::collections::HashSet<_>>().len() < names.len(), "some names come twice");
+        for collate in [None, Some(pinyin as fn(char, char) -> Ordering)] {
+            let keys = NameKeys::new(&entries, &all, collate);
+            let mut fast = all.clone();
+            sort_big(&mut fast, |&x, &y| keys.compare(x, y, &entries[x as usize], &entries[y as usize]));
+            let mut plain = all.clone();
+            plain.sort_by(|&x, &y| natural_cmp_inner(collate, entries[x as usize].shown(), entries[y as usize].shown()));
+            assert_eq!(fast, plain);
+            for x in (0..entries.len() as u32).step_by(97) {
+                for y in (0..entries.len() as u32).step_by(89) {
+                    let (a, b) = (&entries[x as usize], &entries[y as usize]);
+                    assert_eq!(keys.compare(x, y, a, b), natural_cmp_inner(collate, a.shown(), b.shown()), "{:?} vs {:?}", a.name, b.name);
+                }
+            }
+        }
+        // and whole sorts, both ways, against a stable sort on one core
+        let sizes: Vec<Entry> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| e(n, if i % 7 == 0 { EntryKind::Dir } else { EntryKind::File }, (i % 50) as u64, (i % 90) as i64))
+            .collect();
+        let ranks: Vec<u32> = (0..sizes.len() as u32).map(|i| i % 40).collect();
+        for key in [SortKey::Name, SortKey::Type, SortKey::Size, SortKey::Modified, SortKey::Path] {
+            for dir in [SortDir::Asc, SortDir::Desc] {
+                let spec = SortSpec { key, dir, ..SortSpec::default() };
+                let mut fast = all.clone();
+                spec.sort_indices_ranked(&sizes, &ranks, &mut fast);
+                let mut plain = all.clone();
+                plain.sort_by(|&x, &y| {
+                    let (a, b) = (x as usize, y as usize);
+                    spec.compare_ranked(&sizes[a], ranks[a], &sizes[b], ranks[b])
+                });
+                assert_eq!(fast, plain, "{key:?} {dir:?}");
+            }
+        }
     }
 
     /// A whole sort through the keys is the order of `compare`, folders first and a localized

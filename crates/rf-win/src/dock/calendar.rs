@@ -9,7 +9,7 @@
 //!
 //! THE GRID. [`month_grid`] always gives six rows of seven days, so the panel keeps its height from month to month. The week starts on
 //! the user's own first day ([`first_day_of_week`], Windows' `LOCALE_IFIRSTDAYOFWEEK`: 0 is Monday, 6 is Sunday). Days of the
-//! neighbouring months are in the grid, marked `in_month: false` (the panel dims them). Week numbers are not shown.
+//! neighbouring months are in the grid, marked `in_month: false` (the panel dims them). An optional ISO week column uses each row's Thursday.
 //!
 //! NAMES. The pure name helpers expose Turkish and English tables. The panel formats labels through Windows using either its explicit
 //! app language or the user's regional locale when the app follows system language.
@@ -202,6 +202,14 @@ pub struct Cell {
 
 /// Six rows of seven days.
 pub type Grid = [[Cell; 7]; 6];
+
+/// A row can span two ISO weeks when Windows starts the week on another day. Its Thursday always belongs to the majority
+/// week. The first Thursday in its calendar year is in ISO week 1, even when the row starts in December.
+pub fn row_iso_week(row: &[Cell; 7]) -> u8 {
+    let thursday = row[usize::from((3 + 7 - row[0].date.weekday()) % 7)].date;
+    let since_january = thursday.days() - days_from_civil(thursday.year, 1, 1);
+    (since_january / 7 + 1) as u8
+}
 
 /// The grid of a month. `first_dow` is the day the week starts on (0 Monday .. 6 Sunday; a larger number is read modulo 7). The grid
 /// starts on the last such day on or before the 1st of the month. Dates outside the years of the panel are still given (the grid of
@@ -604,6 +612,19 @@ mod tests {
         assert_eq!(in_month(2100, 2), 28);
         for m in 1..=12 {
             assert_eq!(in_month(2026, m), usize::from(days_in_month(2026, m)), "month {m}");
+        }
+    }
+
+    #[test]
+    fn iso_weeks_follow_the_rows_thursday_across_new_year() {
+        let weeks = |y, m, start| month_grid(y, m, start, None).each_ref().map(row_iso_week);
+        assert_eq!(weeks(2026, 12, 0), [49, 50, 51, 52, 53, 1]);
+        assert_eq!(weeks(2027, 1, 6), [53, 1, 2, 3, 4, 5]);
+        assert_eq!(weeks(2024, 12, 0), [48, 49, 50, 51, 52, 1]);
+        for start in 0..7 {
+            let grid = month_grid(2021, 1, start, None);
+            let row = grid.iter().find(|row| row.iter().any(|c| c.date == d(2021, 1, 7))).unwrap();
+            assert_eq!(row_iso_week(row), 1, "first day {start}");
         }
     }
 

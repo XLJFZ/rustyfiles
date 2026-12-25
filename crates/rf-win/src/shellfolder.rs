@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Storage::EnhancedStorage::{PKEY_DateCreated, PKEY_DateModified, PKEY_Size};
+use windows::Win32::Storage::EnhancedStorage::{PKEY_DateCreated, PKEY_DateModified, PKEY_FileName, PKEY_Size};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_STREAM};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -211,9 +211,16 @@ fn leads_to(name: &str, target: &str) -> bool {
     t == n || t.strip_prefix(&n).is_some_and(|rest| rest.starts_with('\\'))
 }
 
+/// The name of a file with no path on disk when its display name is its file name less a hidden extension: `IMG_0542` and
+/// `IMG_0542.JPG` give `IMG_0542.JPG`. Anything else keeps the display name.
+fn name_with_extension(display: &str, file_name: &str) -> Option<String> {
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    (!ext.is_empty() && !ext.contains(['\\', '/']) && stem == display).then(|| file_name.to_string())
+}
+
 fn child_of(item: &IShellItem) -> Option<ShellChild> {
     let parsing = display(item, SIGDN_DESKTOPABSOLUTEPARSING)?;
-    let name = display(item, SIGDN_NORMALDISPLAY).unwrap_or_else(|| parsing.clone());
+    let mut name = display(item, SIGDN_NORMALDISPLAY).unwrap_or_else(|| parsing.clone());
     let a = attrs(item, SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_STREAM);
     let is_folder = a.contains(SFGAO_FOLDER) && !a.contains(SFGAO_STREAM);
     let fs_path = a.contains(SFGAO_FILESYSTEM).then(|| display(item, SIGDN_FILESYSPATH)).flatten().map(PathBuf::from);
@@ -225,6 +232,19 @@ fn child_of(item: &IShellItem) -> Option<ShellChild> {
     if let Ok(i2) = item.cast::<IShellItem2>() {
         if !is_folder {
             size = unsafe { i2.GetUInt64(&PKEY_Size).ok() };
+        }
+        // A phone's file is shown by Windows without its extension while "Hide extensions for known file types" is on (the display
+        // name follows Explorer's setting), so a photo of an iPhone had no type: no thumbnail, and IMG_0543 twice for its HEIC and
+        // its MOV (issue 4503). Its file name (System.FileName) has the extension.
+        if !is_folder && fs_path.is_none() {
+            let file_name = unsafe { i2.GetString(&PKEY_FileName) }.ok().and_then(|p| unsafe {
+                let s = p.to_string().ok();
+                CoTaskMemFree(Some(p.0 as *const _));
+                s
+            });
+            if let Some(full) = file_name.as_deref().and_then(|f| name_with_extension(&name, f)) {
+                name = full;
+            }
         }
         modified_ms = unsafe { i2.GetFileTime(&PKEY_DateModified).ok() }.map(filetime_ms).filter(|&m| m > 0);
         // devices and shell folders that report a creation time fill Date created for sorting and grouping (issue 1084)
@@ -308,6 +328,13 @@ fn enumerate_folder(item: &IShellItem, per_batch: usize, cancel: &dyn Fn() -> bo
         on_batch(batch);
     }
     Ok(total)
+}
+
+/// A real file returned by a virtual search can still be an online-only placeholder. Read its attributes without opening its data.
+pub fn file_attributes(path: &Path) -> Option<u32> {
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    let value = unsafe { GetFileAttributesW(PCWSTR(crate::wide::long_path(path).as_ptr())) };
+    (value != INVALID_FILE_ATTRIBUTES).then_some(value)
 }
 
 /// Lists the children of the shell folder `parsing`, in batches as the shell hands them out
@@ -425,6 +452,17 @@ pub fn copy_out(sources: &[String], dest: &Path) -> anyhow::Result<bool> {
     }
 }
 
+/// The device part of the name of a portable device's item (a phone or a camera below This PC): `::{20D04FE0-…}\\\?\usb#vid_…#{…}`
+/// for one over USB (its own name holds backslashes: `\\?\`), `::{20D04FE0-…}\uuid:…` for one over the network. `None` for any
+/// other name: This PC itself, a drive below it (whose name is its path, `C:\`), the Recycle Bin, an app. Pure.
+pub(crate) fn device_of(name: &str) -> Option<&str> {
+    let head = name.get(..THIS_PC.len()).filter(|h| h.eq_ignore_ascii_case(THIS_PC))?;
+    let rest = name[head.len()..].strip_prefix('\\')?;
+    let own = if rest.starts_with(r"\\?\") { 4 } else { 0 };
+    let end = rest[own..].find('\\').map_or(rest.len(), |i| own + i);
+    (end > own).then(|| &name[..head.len() + 1 + end])
+}
+
 /// Whether `s` is a name in the shell's namespace (`::{CLSID}\...`: a phone, This PC's devices) rather than a path on a disk.
 pub(crate) fn is_namespace_name(s: &str) -> bool {
     s.trim_start().starts_with("::")
@@ -478,6 +516,18 @@ mod tests {
     use super::*;
 
     const LIBRARIES: &str = "::{031E4825-7B94-4DC3-B131-E946B44C8DD5}";
+
+    /// Issue 4503: a phone's photo shown as `IMG_0542` gets its file name back, `IMG_0542.JPG`; a name that is not the file name less
+    /// its extension is left as Windows shows it.
+    #[test]
+    fn a_hidden_extension_comes_back_from_the_file_name() {
+        assert_eq!(name_with_extension("IMG_0542", "IMG_0542.JPG").as_deref(), Some("IMG_0542.JPG"));
+        assert_eq!(name_with_extension("IMG_0543", "IMG_0543.HEIC").as_deref(), Some("IMG_0543.HEIC"));
+        assert_eq!(name_with_extension("IMG_0542.JPG", "IMG_0542.JPG"), None, "already shown with it");
+        assert_eq!(name_with_extension("Camera", "DCIM_100.JPG"), None, "another name entirely");
+        assert_eq!(name_with_extension("notes", "notes"), None);
+        assert_eq!(name_with_extension("notes", "notes."), None);
+    }
 
     #[test]
     fn a_kept_list_reads_back() {
@@ -641,6 +691,21 @@ mod walk_tests {
         let found = super::walk_to(&target).and_then(|i| super::display(&i, super::SIGDN_DESKTOPABSOLUTEPARSING));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found.map(|s| s.to_lowercase()), Some(target.to_lowercase()));
+    }
+
+    /// A phone's or a camera's items are told by their device, the part of their name up to the device's own (which holds `\\?\`).
+    #[test]
+    fn a_devices_items_are_known_by_their_device() {
+        let phone = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\usb#vid_04e8&pid_6860&ms_comp_mtp&samsung_android#8&35eb5018&0&0000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}";
+        let photo = format!(r"{phone}\SID-{{10001,,114154254336}}\{{EC5B07D7-FFFF-FFFF-0000-000000000000}}\{{88C035FA-0000-0000-0000-000000000000}}");
+        assert_eq!(super::device_of(&photo), Some(phone));
+        assert_eq!(super::device_of(phone), Some(phone), "the device itself");
+        assert_eq!(super::device_of(&photo.to_lowercase()), Some(phone.to_lowercase().as_str()), "letters' case does not matter");
+        let net = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\uuid:7d5896dc-d2be-4a2a-919d-0355b639a99d";
+        assert_eq!(super::device_of(&format!(r"{net}\Music")), Some(net));
+        for other in [super::THIS_PC, r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\", r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\", r"::{645FF040-5081-101B-9F08-00AA002F954E}", r"C:\DCIM\a.jpg", "shell:AppsFolder\\x", "::", ""] {
+            assert_eq!(super::device_of(other), None, "{other}");
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::identity::Identity;
 /// The ALPN of the protocol: a peer that does not speak it is turned away in the handshake.
 pub const ALPN: &[u8] = b"rustyfiles-nearby/1";
 
+#[allow(deprecated, reason = "Nearby uses Quinn’s ring backend. Changing providers requires a separate compatibility decision.")]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

@@ -412,7 +412,13 @@ extension SettingsContent {
                         + GlobalHotKey.choices.filter { !AppSettings.hyperSearch || $0.id != AppSettings.hyperSearchHotKey }.map { ($0.id, $0.title) },
                     get: { AppSettings.globalHotKey }, set: { AppSettings.globalHotKey = $0 })),
             .card(
-                title: "HyperSearch",
+                title: String(localized: "Terminal command"),
+                detail: TerminalCommand.statusDetail, icon: "square-terminal",
+                control: .buttons(TerminalCommand.isInstalled
+                    ? [(String(localized: "Uninstall"), { TerminalCommand.uninstallInteractive() })]
+                    : [(String(localized: "Install"), { TerminalCommand.installInteractive() })])),
+             .card(
+                 title: "HyperSearch",
                 detail: String(localized: "A search field over whatever app is in front: it finds apps, files and folders by name. Return opens the item or starts the app, ⌘Return shows it in its folder."),
                 icon: "search",
                 control: .toggle(get: { AppSettings.hyperSearch }, set: { AppSettings.hyperSearch = $0 })),
@@ -422,8 +428,8 @@ extension SettingsContent {
                 control: .choice(
                     options: GlobalHotKey.searchChoices.filter { $0.id != AppSettings.globalHotKey }.map { ($0.id, $0.title) },
                     get: { AppSettings.hyperSearchHotKey }, set: { AppSettings.hyperSearchHotKey = $0 })),
-            barLook,
-            barPosition,
+             barLook,
+             barPosition,
             .card(
                 title: String(localized: "Open disks when they're connected"),
                 detail: String(localized: "A USB stick, a card or a disk image opens in a tab, as Finder does."), icon: "hard-drive",

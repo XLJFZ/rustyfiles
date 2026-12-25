@@ -5,13 +5,16 @@ use crate::t;
 use crate::status_center::DeleteHistory;
 use std::path::PathBuf;
 
-use gpui_kit::*;
+use gpui::*;
 use parking_lot::Mutex;
-use rf_win::fileops::Transfer;
+use rf_win::fileops::{Names, Transfer};
 
 #[derive(Debug, Clone)]
 pub enum UndoOp {
     Renamed { from: PathBuf, to: PathBuf },
+    /// Several items of `dir` renamed by one command, as (old, new) names. One record: undone one by one, a new name could still be
+    /// taken by the next item, and a large batch pushed everything else off the stack (issue 5265).
+    RenamedAll { dir: PathBuf, pairs: Vec<(String, String)> },
     Created { path: PathBuf },
     /// Several items made by one command (the shortcuts of "Paste shortcut" or "Create shortcut"): one Ctrl+Z takes them all away.
     CreatedAll { paths: Vec<PathBuf> },
@@ -118,7 +121,7 @@ pub fn push(op: UndoOp) {
 /// A short name for what an operation did, for a menu entry that says what it would undo ("Geri al: Silme").
 fn label(op: &UndoOp) -> &'static str {
     match op {
-        UndoOp::Renamed { .. } => t!("Yeniden adlandırma"),
+        UndoOp::Renamed { .. } | UndoOp::RenamedAll { .. } => t!("Yeniden adlandırma"),
         UndoOp::Created { .. } | UndoOp::CreatedAll { .. } => t!("Oluşturma"),
         UndoOp::Transferred { kind: Transfer::Copy, .. } => t!("Kopyalama"),
         UndoOp::Transferred { kind: Transfer::Move, .. } => t!("Taşıma"),
@@ -159,7 +162,7 @@ fn top_made(stack: &[UndoOp], path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{History, PathBuf, Replay, Transfer, UndoOp, top_made};
+    use super::{History, PathBuf, Replay, Transfer, UndoOp, by_folder, top_made};
 
     fn recycled(name: &str, bin: &str) -> (PathBuf, PathBuf) {
         (name.into(), bin.into())
@@ -211,6 +214,23 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_item_goes_back_under_its_own_name() {
+        let p = |s: &str| PathBuf::from(s);
+        let pairs = [("a/photo.jpg", "b/photo (2).jpg"), ("a/kept.jpg", "b/kept.jpg"), ("c/note.txt", "b/note as asked.txt"), ("::{phone}/id1", "b/IMG.jpg")];
+        let groups = by_folder(pairs.iter().map(|(was, is)| (p(is), p(was))));
+        let (items, names) = &groups[&p("a")];
+        assert_eq!(*items, vec![p("b/photo (2).jpg"), p("b/kept.jpg")]);
+        assert_eq!(names.len(), 1, "only an item whose name changed gets one");
+        assert_eq!(names[&p("b/photo (2).jpg")], "photo.jpg");
+        assert_eq!(groups[&p("c")].1[&p("b/note as asked.txt")], "note.txt");
+        assert!(groups[&p("::{phone}")].1.is_empty(), "a phone's id is not a name");
+        // and Redo takes it to the name it was given there
+        let again = by_folder(pairs.iter().map(|(was, is)| (p(was), p(is))));
+        assert_eq!(again[&p("b")].1[&p("a/photo.jpg")], "photo (2).jpg");
+        assert_eq!(again[&p("b")].1.len(), 2);
+    }
+
+    #[test]
     fn the_undo_button_of_a_card_needs_its_own_record_on_top_of_the_stack() {
         let made = PathBuf::from(r"C:\rf-test-card\made.bin");
         let copy = UndoOp::Transferred { kind: Transfer::Copy, pairs: vec![(PathBuf::from(r"C:\rf-test-card\src.bin"), made.clone())] };
@@ -236,8 +256,41 @@ pub fn forget_organized(token: u64) -> bool {
     true
 }
 
+/// (where an item is, where it goes) pairs by the folder they go to, with the new name of each item that does not go there under
+/// the one it has now. WHY (issue 5266): "Keep both" and "Copy as…" name the arriving item, and a transfer told only the folder
+/// left that name on it.
+fn by_folder(pairs: impl Iterator<Item = (PathBuf, PathBuf)>) -> std::collections::BTreeMap<PathBuf, (Vec<PathBuf>, Names)> {
+    let mut groups: std::collections::BTreeMap<PathBuf, (Vec<PathBuf>, Names)> = Default::default();
+    for (now, to) in pairs {
+        let Some(parent) = to.parent() else { continue };
+        let (items, names) = groups.entry(parent.to_path_buf()).or_default();
+        // (a phone's paths end in an id, not in a name)
+        if to.file_name() != now.file_name() && !crate::status_center::is_shell_name(&now) && !crate::status_center::is_shell_name(&to) {
+            if let Some(name) = to.file_name() {
+                names.insert(now.clone(), name.into());
+            }
+        }
+        items.push(now);
+    }
+    groups
+}
+
+/// The renames that take a batch back.
+pub(crate) fn reversed(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    pairs.iter().map(|(old, new)| (new.clone(), old.clone())).collect()
+}
+
+fn rename_batch(title: &str, dir: PathBuf, pairs: Vec<(String, String)>, cx: &mut App) {
+    crate::status_center::start(cx, format!("{title} {}", crate::i18n::items(pairs.len())), move |_| {
+        let (_, errors) = crate::bulk_rename::rename_all(&dir, &pairs);
+        anyhow::ensure!(errors.is_empty(), "{}", errors.join("\n"));
+        Ok(true)
+    });
+}
+
 fn undo_op(op: UndoOp, cx: &mut App) {
     match op {
+        UndoOp::RenamedAll { dir, pairs } => rename_batch(t!("Geri alınıyor: yeniden adlandırma →"), dir, reversed(&pairs), cx),
         UndoOp::Renamed { from, to } => {
             let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             crate::status_center::start(cx, format!("{} {name}", t!("Geri alınıyor: yeniden adlandırma →")), move |_| {
@@ -251,14 +304,8 @@ fn undo_op(op: UndoOp, cx: &mut App) {
         }
         UndoOp::Transferred { kind: Transfer::Move, pairs } => {
             // Move everything back, grouped by original folder.
-            let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
-            for (src, dst) in pairs {
-                if let Some(parent) = src.parent() {
-                    groups.entry(parent.to_path_buf()).or_default().push(dst);
-                }
-            }
-            for (dir, items) in groups {
-                crate::status_center::transfer_ex(cx, Transfer::Move, items, dir, false);
+            for (dir, (items, names)) in by_folder(pairs.into_iter().map(|(src, dst)| (dst, src))) {
+                crate::status_center::transfer_replayed(cx, Transfer::Move, items, dir, names);
             }
         }
         UndoOp::Recycled { pairs } => {
@@ -296,6 +343,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
 pub fn redo(cx: &mut App) {
     let Some(op) = HISTORY.lock().begin(Replay::Redo) else { return };
     match op {
+        UndoOp::RenamedAll { dir, pairs } => rename_batch(t!("Yineleniyor: yeniden adlandırma →"), dir, pairs, cx),
         UndoOp::Renamed { from, to } => {
             let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             crate::status_center::start(cx, format!("{} {name}", t!("Yineleniyor: yeniden adlandırma →")), move |_| {
@@ -304,14 +352,9 @@ pub fn redo(cx: &mut App) {
         }
         UndoOp::Created { .. } | UndoOp::CreatedAll { .. } => {}
         UndoOp::Transferred { kind, pairs } => {
-            let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
-            for (src, dst) in pairs {
-                if let Some(parent) = dst.parent() {
-                    groups.entry(parent.to_path_buf()).or_default().push(src);
-                }
-            }
-            for (dir, items) in groups {
-                crate::status_center::transfer_ex(cx, kind, items, dir, false);
+            // (under the names they had there: asked again, another answer would leave this record naming an item that is not there)
+            for (dir, (items, names)) in by_folder(pairs.into_iter()) {
+                crate::status_center::transfer_replayed(cx, kind, items, dir, names);
             }
         }
         UndoOp::Recycled { pairs } => {

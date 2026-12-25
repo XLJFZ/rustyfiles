@@ -9,7 +9,7 @@
 //! (Blu-ray, multi-session rewritable media).
 
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hadris_fs::sync::FileSystem;
@@ -70,10 +70,7 @@ fn walk<F: FileSystem>(fs: &mut F) -> Result<Vec<Node>> {
             }
             let meta = e.metadata();
             let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-            let mtime = meta.modified().map(|d| {
-                let s = d.unix_seconds();
-                if s >= 0 { UNIX_EPOCH + Duration::from_secs(s as u64) } else { UNIX_EPOCH - Duration::from_secs(s.unsigned_abs()) }
-            });
+            let mtime = meta.modified().and_then(|d| crate::timeconv::from_unix_secs(d.unix_seconds()));
             match meta.file_type() {
                 FileType::Dir => children.push(Node { path, id: e.node(), is_dir: true, size: 0, mtime }),
                 FileType::File => children.push(Node { path, id: e.node(), is_dir: false, size: meta.len(), mtime }),

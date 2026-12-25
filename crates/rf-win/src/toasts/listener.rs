@@ -10,6 +10,7 @@
 //! prompt is never made (see the notes in `super`). Every property of every item is read with its own error check: a program whose
 //! package cannot be described (a known failure of this API for programs without identity) still shows, under its AppUserModelID.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -18,9 +19,8 @@ use windows::UI::Notifications::{NotificationKinds, UserNotification};
 use windows::core::HSTRING;
 
 use super::hint::{db_stamp, log_notice, notifications_dir};
-use super::{Access, Fake, HintTimer, MAX_BODY, MAX_TITLE, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, fake_from_env, fake_toasts, now_unix, panel_wait, readable_count, removal_enabled, take_turn, unix_from_ticks};
+use super::{Access, Fake, HR_NOT_FOUND, HintTimer, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, batch_refused, fake_from_env, fake_toasts, now_unix, panel_wait, readable_count, removal_enabled, remove_burst_due, take_turn, unix_from_ticks};
 use crate::sysstatus::{Subscription, init_mta};
-use crate::watch::DirWatch;
 
 enum Msg {
     /// Read again now (explicit refresh, or after a remove/clear).
@@ -28,6 +28,7 @@ enum Msg {
     /// The notification folder changed at this instant.
     Hint(Instant),
     Remove(u32),
+    RemoveMany(Vec<u32>),
     Clear,
     Quit,
 }
@@ -35,7 +36,6 @@ enum Msg {
 /// The open panel's reader. Dropping it ends the thread and the folder watch.
 pub struct Watch {
     tx: Sender<Msg>,
-    _watch: Option<DirWatch>,
     _end: Subscription,
 }
 
@@ -43,6 +43,13 @@ impl Watch {
     /// The user clicked the small x of one notification.
     pub fn remove(&self, id: u32) {
         let _ = self.tx.send(Msg::Remove(id));
+    }
+
+    /// The user dismissed all notifications belonging to one app group.
+    pub fn remove_many(&self, ids: Vec<u32>) {
+        if !ids.is_empty() {
+            let _ = self.tx.send(Msg::RemoveMany(ids));
+        }
     }
 
     /// The user clicked "clear all".
@@ -65,16 +72,17 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
     let fake = fake_from_env();
     let dir = fake.is_none().then(|| notifications_dir().filter(|d| d.is_dir())).flatten();
     let hint_tx = tx.clone();
-    let dir_watch = dir.as_ref().and_then(|d| {
-        crate::watch::watch_dir(d, Duration::from_millis(300), move || {
-            let _ = hint_tx.send(Msg::Hint(Instant::now()));
-        })
-        .map_err(|e| log::debug!("notifications (panel): the folder cannot be watched ({e}); falling back to polling"))
-        .ok()
-    });
-    let hinted = dir_watch.is_some();
     let spawned = std::thread::Builder::new().name("rf-toasts".into()).spawn(move || {
         init_mta();
+        // Start the folder watch on the reader thread so opening the panel never blocks the UI thread (issue 5190).
+        let _dir_watch = dir.as_ref().and_then(|d| {
+            crate::watch::watch_dir(d, Duration::from_millis(300), move || {
+                let _ = hint_tx.send(Msg::Hint(Instant::now()));
+            })
+            .map_err(|e| log::debug!("notifications (panel): the folder cannot be watched ({e}); falling back to polling"))
+            .ok()
+        });
+        let hinted = _dir_watch.is_some();
         // (in the made-up mode Windows is not asked at all, so there is no listener to remove anything from)
         let listener = if fake.is_some() { None } else { UserNotificationListener::Current().ok() };
         let mut fake_list = matches!(fake, Some(Fake::Many | Fake::Arriving)).then(|| fake_toasts(now_unix()));
@@ -91,9 +99,14 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
         let mut timer = HintTimer::default();
         let mut last_read: Option<Instant> = None;
         let mut need_read = true;
+        // Pending non-remove messages pushed back while draining queued `Msg::Remove`s.
+        let mut pending_msgs: VecDeque<Msg> = VecDeque::new();
+        // Burst window for debouncing follow-up reads after rapid individual removals: (first, last).
+        let mut remove_burst: Option<(Instant, Instant)> = None;
         loop {
             if need_read {
                 need_read = false;
+                remove_burst = None;
                 let (reading, finished, wrote_self) = match fake {
                     Some(f) => (Some(fake_snapshot(f, fake_list.as_deref().unwrap_or_default())), Instant::now(), false),
                     None => {
@@ -118,27 +131,37 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
                     log_notice("panel", timer.read_done(changed, finished, wrote_self));
                 }
             }
-            let deadline = match panel_wait(fake.is_some(), removal.pending(), last.as_ref().map(|s| s.access), hinted, timer.self_writes(), timer.due(last_read), poll) {
-                PanelWait::Poll(p) => Some(last_read.unwrap_or_else(Instant::now) + p),
-                PanelWait::Until(at) => at,
+            let remove_due = remove_burst_due(remove_burst);
+            let deadline = if remove_due.is_some() {
+                remove_due
+            } else {
+                match panel_wait(fake.is_some(), removal.pending(), last.as_ref().map(|s| s.access), hinted, timer.self_writes(), timer.due(last_read), poll) {
+                    PanelWait::Poll(p) => Some(last_read.unwrap_or_else(Instant::now) + p),
+                    PanelWait::Until(at) => at,
+                }
             };
-            let msg = match deadline {
-                None => match rx.recv() {
-                    Ok(m) => Some(m),
-                    Err(_) => break,
-                },
-                Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                    Ok(m) => Some(m),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                },
+            let msg = if let Some(m) = pending_msgs.pop_front() {
+                Some(m)
+            } else {
+                match deadline {
+                    None => match rx.recv() {
+                        Ok(m) => Some(m),
+                        Err(_) => break,
+                    },
+                    Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(m) => Some(m),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    },
+                }
             };
             match msg {
                 Some(Msg::Quit) => break,
                 Some(Msg::Read) => need_read = true,
                 Some(Msg::Hint(at)) => timer.hint(at),
                 None => {
-                    if let Some(list) = fake_list.as_mut()
+                    if remove_burst.is_none()
+                        && let Some(list) = fake_list.as_mut()
                         && !to_arrive.is_empty()
                     {
                         list.push(to_arrive.remove(0));
@@ -146,18 +169,55 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
                     need_read = true;
                 }
                 Some(Msg::Remove(id)) if removal_on => {
+                    // Drain queued individual removals so rapid clicks batch into one follow-up read (issue 5158).
+                    let mut batch = vec![id];
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            Msg::Remove(other) => {
+                                if !batch.contains(&other) {
+                                    batch.push(other);
+                                }
+                            }
+                            other => pending_msgs.push_back(other),
+                        }
+                    }
+                    removal.asked(batch.iter().copied());
                     if let Some(list) = fake_list.as_mut() {
-                        removal.asked([id]);
-                        list.retain(|t| t.id != id);
+                        list.retain(|t| !batch.contains(&t.id));
                     } else if let Some(l) = &listener {
                         // (a documented call; it is made only as the answer to the user's own click)
-                        removal.asked([id]);
-                        if let Err(e) = l.RemoveNotification(id) {
-                            log::warn!("notifications: RemoveNotification failed ({:#010x})", e.code().0);
+                        let mut succeeded = 0usize;
+                        let mut non_not_found_failed = 0usize;
+                        let mut first_error = None;
+                        for &rid in &batch {
+                            match l.RemoveNotification(rid) {
+                                Ok(()) => succeeded += 1,
+                                Err(e) => {
+                                    let code = e.code().0;
+                                    if code != HR_NOT_FOUND {
+                                        non_not_found_failed += 1;
+                                        first_error.get_or_insert(code);
+                                    }
+                                }
+                            }
+                        }
+                        if non_not_found_failed > 0 {
+                            log::warn!(
+                                "notifications: RemoveNotification removed {} of {}; first error {:#010x}",
+                                succeeded,
+                                batch.len(),
+                                first_error.unwrap_or(0)
+                            );
+                        }
+                        if batch_refused(batch.len(), succeeded, non_not_found_failed) {
                             refused = true;
                         }
                     }
-                    need_read = true;
+                    let now = Instant::now();
+                    remove_burst = Some(match remove_burst {
+                        Some((first, _)) => (first, now),
+                        None => (now, now),
+                    });
                 }
                 Some(Msg::Clear) if removal_on => {
                     let ids: Vec<u32> = last.iter().flat_map(|s| s.toasts.iter().map(|t| t.id)).collect();
@@ -181,8 +241,38 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
                     }
                     need_read = true;
                 }
+                Some(Msg::RemoveMany(mut ids)) if removal_on => {
+                    let mut seen = Vec::with_capacity(ids.len());
+                    ids.retain(|id| {
+                        if seen.contains(id) {
+                            false
+                        } else {
+                            seen.push(*id);
+                            true
+                        }
+                    });
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    removal.asked(ids.iter().copied());
+                    if let Some(list) = fake_list.as_mut() {
+                        list.retain(|t| !ids.contains(&t.id));
+                    } else if let Some(l) = &listener {
+                        // One by one, matching `Msg::Clear` (`ClearNotifications()` fails for unpackaged apps).
+                        // Counts and the first error's number are logged, never a notification's text.
+                        let mut first_error = None;
+                        let failed = ids.iter().filter(|&&id| l.RemoveNotification(id).map_err(|e| first_error.get_or_insert(e.code().0)).is_err()).count();
+                        if failed > 0 {
+                            log::warn!("notifications: group clear removed {} of {}; first error {:#010x}", ids.len() - failed, ids.len(), first_error.unwrap_or(0));
+                        } else {
+                            log::info!("notifications: group clear removed {}", ids.len());
+                        }
+                        refused = !ids.is_empty() && failed == ids.len();
+                    }
+                    need_read = true;
+                }
                 // (the panel does not offer them when removing is off; a stray message does nothing)
-                Some(Msg::Remove(_) | Msg::Clear) => {}
+                Some(Msg::Remove(_) | Msg::RemoveMany(_) | Msg::Clear) => {}
             }
         }
     });
@@ -192,7 +282,6 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
     let quit = tx.clone();
     Watch {
         tx,
-        _watch: dir_watch,
         _end: Subscription::new(move || {
             let _ = quit.send(Msg::Quit);
         }),
@@ -229,7 +318,32 @@ fn read(listener: Option<&UserNotificationListener>) -> Option<Snapshot> {
     }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok().and_then(|op| op.join().ok())?;
     let n = list.Size().unwrap_or(0);
-    let toasts = (0..n).filter_map(|i| list.GetAt(i).ok()).filter_map(|item| read_toast(&item)).collect();
+    let items: Vec<UserNotification> = (0..n).filter_map(|i| list.GetAt(i).ok()).collect();
+    let workers = super::read_worker_count(items.len());
+    let toasts = if workers <= 1 {
+        items.iter().filter_map(read_toast).collect()
+    } else {
+        // Fan out per-item WinRT metadata reads (notably `AppInfo`) across bounded MTA threads (issue 5190).
+        let chunk_size = items.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = items
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        init_mta();
+                        chunk.iter().filter_map(read_toast).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(items.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    out.extend(part);
+                }
+            }
+            out
+        })
+    };
     Some(Snapshot { access, toasts, remove_refused: false })
 }
 
@@ -264,15 +378,45 @@ fn read_toast(n: &UserNotification) -> Option<Toast> {
             (0..count).filter_map(|i| elements.GetAt(i).ok()).filter_map(|t| t.Text().ok()).filter_map(|s| super::restext::real(s.to_string(), &package)).collect()
         })
         .unwrap_or_default();
-    // the first text of a toast is its title, the rest is the body
-    let mut it = texts.into_iter();
-    let title = cut(it.next().unwrap_or_default().trim(), MAX_TITLE);
-    let body = cut(&it.collect::<Vec<_>>().join("\n"), MAX_BODY);
+    let (title, body) = super::toast_texts(texts)?;
     Some(Toast { id, app_id, app, title, body, created })
 }
 
-fn cut(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
+/// Whether a toast has at least one readable text element after trimming and `ms-resource:` lookup (issue 5189).
+/// Package metadata is queried lazily only when a text element is actually a resource reference.
+fn has_visible_text(n: &UserNotification) -> bool {
+    let Ok(elements) = n
+        .Notification()
+        .and_then(|x| x.Visual())
+        .and_then(|v| v.GetBinding(&HSTRING::from("ToastGeneric")))
+        .and_then(|b| b.GetTextElements())
+    else {
+        return false;
+    };
+    let count = elements.Size().unwrap_or(0);
+    let mut package: Option<String> = None;
+    for i in 0..count {
+        let Ok(raw) = elements.GetAt(i).and_then(|t| t.Text()) else { continue };
+        let s = raw.to_string();
+        if s.trim().is_empty() {
+            continue;
+        }
+        if !super::restext::is_reference(&s) {
+            return true;
+        }
+        let pkg = package.get_or_insert_with(|| {
+            n.AppInfo()
+                .and_then(|info| info.Package())
+                .and_then(|p| p.Id())
+                .and_then(|id| id.FullName())
+                .map(|s| s.to_string())
+                .unwrap_or_default()
+        });
+        if super::restext::real(s, pkg).is_some_and(|r| !r.trim().is_empty()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The number of notifications in the list, for the bell's dot, read once on the calling thread (a worker; it starts COM as MTA).
@@ -290,7 +434,7 @@ pub fn count_now() -> Option<(Access, usize)> {
     }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
     let n = list.Size().ok()?;
-    // The panel leaves out an item it cannot read or cannot get a number for. The badge counts those same items and no others
-    // so a list the panel shows as empty wears no count (issue 4843). Only the numbers are read here. No text is touched.
-    Some((access, readable_count((0..n).map(|i| list.GetAt(i).ok().and_then(|item| item.Id().ok())))))
+    // The panel leaves out an item it cannot read, cannot get a number for, or that has no visible text.
+    // The badge counts those same items and no others so the two cannot disagree (issues 4843, 5189).
+    Some((access, readable_count((0..n).map(|i| list.GetAt(i).ok().filter(has_visible_text).and_then(|item| item.Id().ok())))))
 }

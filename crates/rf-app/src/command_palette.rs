@@ -4,17 +4,19 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::actions::*;
 use crate::theme::{self, Palette};
 
 struct Cmd {
     label: &'static str,
+    /// The label as written here, in Turkish: what its English is looked up by ([`english_name`]).
+    source: &'static str,
     keys: &'static str,
     icon: L,
     action: fn() -> Box<dyn Action>,
@@ -22,7 +24,7 @@ struct Cmd {
 
 macro_rules! cmd {
     ($label:expr, $keys:expr, $icon:expr, $act:expr) => {
-        Cmd { label: crate::i18n::t($label), keys: $keys, icon: $icon, action: || Box::new($act) }
+        Cmd { label: crate::i18n::t($label), source: $label, keys: $keys, icon: $icon, action: || Box::new($act) }
     };
 }
 
@@ -106,6 +108,8 @@ fn commands() -> Vec<Cmd> {
         cmd!("Çift panel aç/kapat", "Ctrl+Shift+D", L::Columns2, ToggleDualPane),
         cmd!("Panel değiştir", "F6", L::ArrowLeftRight, SwitchPane),
         cmd!("Panelleri karşılaştır", "Shift+F2", L::GitCompareArrows, ComparePanes),
+        cmd!("Sol panelin sürücüsünü seç", "Alt+F1", L::HardDrive, DrivePickerLeft),
+        cmd!("Sağ panelin sürücüsünü seç", "Alt+F2", L::HardDrive, DrivePickerRight),
         cmd!("Panellerin içeriklerini de karşılaştır", "", L::FileDiff, CompareContents),
         cmd!("Alt klasörleri de karşılaştır aç/kapat", "", L::FolderTree, CompareSubfolders),
         cmd!("Farklı olanları seç", "", L::ListChecks, SelectCompareDifferences),
@@ -121,6 +125,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Klasörü düzenle", "", L::WandSparkles, OrganizeFolder),
         cmd!("Açık / koyu tema", "Ctrl+Alt+T", L::SunMoon, ToggleTheme),
         cmd!("Yeni pencerede aç", "Ctrl+Alt+Enter", L::AppWindow, OpenInNewWindow),
+        cmd!("Yeni sekmede aç", "Shift+Enter", L::SquarePlus, OpenSelectedInNewTab),
         cmd!("Tümünü seç", "Ctrl+A", L::SquareCheck, SelectAll),
         cmd!("Seçimi tersine çevir", "", L::ArrowLeftRight, InvertSelection),
         cmd!("Tüm grupları daralt / genişlet", "Ctrl+Shift+G", L::ChevronsDownUp, ToggleAllGroups),
@@ -156,6 +161,19 @@ pub fn shortcut_entries() -> Vec<(&'static str, &'static str, String)> {
             (c.label, c.keys, name)
         })
         .collect()
+}
+
+/// A command's English name, by its action's short name. (not `i18n::english_of` its label: in German "Aktualisieren" is both Refresh
+/// and Update, and that one gives either)
+pub fn english_name(action: &str) -> &'static str {
+    static NAMES: std::sync::LazyLock<std::collections::HashMap<String, &'static str>> = std::sync::LazyLock::new(|| {
+        let english: std::collections::HashMap<_, _> = rf_i18n::i18n_en::EN.iter().copied().collect();
+        commands()
+            .into_iter()
+            .map(|c| ((c.action)().name().rsplit("::").next().unwrap_or_default().to_string(), english.get(c.source).copied().unwrap_or("")))
+            .collect()
+    });
+    NAMES.get(action).copied().unwrap_or("")
 }
 
 pub enum PaletteEvent {
@@ -392,7 +410,7 @@ impl CommandPalette {
             .text_sm()
             .when(sel, |d| d.bg(p.selection))
             .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
-            .child(Icon::new(icon).size(px(16.)).text_color(if sel { p.accent } else { p.text_secondary }))
+            .child(Icon::new(icon).size(icon::MD).text_color(if sel { p.accent } else { p.text_secondary }))
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
             // (a folder's full path here can be long: it gives way first)
             .when(!keys.is_empty(), |d| {
@@ -503,26 +521,9 @@ impl Render for CommandPalette {
                             _ => {}
                         }
                     }))
-                    .child(
-                        div()
-                            .h(px(38.))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(theme::RADIUS_SM)
-                            .bg(p.hover)
-                            .child(
-                                crate::text_menu::input(&self.input)
-                                    .appearance(false)
-                                    .prefix(
-                                        Icon::new(if self.mode == PaletteMode::Folders { L::Clock } else { L::Command })
-                                            .size(px(14.))
-                                            .text_color(p.text_secondary),
-                                    ),
-                            ),
-                    )
+                    .child(crate::text_menu::palette_input(&self.input, &p, if self.mode == PaletteMode::Folders { L::Clock } else { L::Command }))
                     .child(div().relative().child(list).when(scrolls, |d| {
-                        d.child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll).id("palette-scrollbar").mode(gpui_kit::component::scroll::ScrollbarMode::Always))
+                        d.child(Scrollbar::vertical("palette-scrollbar", &self.scroll, ScrollbarMode::Always))
                     }))
                     .when(self.rows() == 0, |d| {
                         let none = match self.mode {

@@ -12,7 +12,8 @@ use rf_core::{Entry, attrs};
 
 #[path = "../../rf-win/src/search/matcher.rs"]
 mod matcher;
-pub(crate) use matcher::Matcher;
+// (pub: rf-app matches the members of an archive with it, issue 2993, as on Windows)
+pub use matcher::Matcher;
 
 /// Match recent paths by the same filename rules as indexed results.
 pub fn name_matcher(pattern: &str) -> impl Fn(&str) -> bool + use<> {
@@ -88,10 +89,11 @@ fn walk<'s>(sc: &rayon::Scope<'s>, sh: &'s Shared<'s>, dir: PathBuf) {
             break;
         }
         let Ok(de) = item else { continue };
-        // as the folder's own listing shows it (crate::platform::listing): a link is listed, with its own details, and not followed
+        // A symlink is listed (never recursed into below because of `!link`), resolving its target metadata so
+        // symlinks to directories open as folders inside rustyfiles; broken symlinks fall back to lstat.
         let name = de.file_name().to_string_lossy().into_owned();
         let link = de.file_type().is_ok_and(|ft| ft.is_symlink());
-        let Ok(meta) = de.metadata() else { continue };
+        let Ok(meta) = (if link { std::fs::metadata(de.path()).or_else(|_| de.metadata()) } else { de.metadata() }) else { continue };
         let entry = crate::platform::listing::entry_from(&name, &meta, link);
         count += 1;
         let a = entry.attrs;

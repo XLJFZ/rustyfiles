@@ -303,12 +303,47 @@ impl Drop for FileLock {
 }
 
 #[cfg(not(windows))]
-struct FileLock;
+struct FileLock(std::fs::File);
 
 #[cfg(not(windows))]
 impl FileLock {
-    fn acquire(_path: &Path) -> Option<FileLock> {
-        Some(FileLock)
+    fn acquire(path: &Path) -> Option<FileLock> {
+        // The settings file is replaced by rename on every save, so a lock on the file itself would
+        // guard whichever inode a process happened to open, not the path the writers share (#5071).
+        // The lock lives in a file of its own beside it, held with std's File::lock (flock).
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(lock_name)
+            .ok()?;
+        // the same three seconds the Windows mutex waits; after that the save goes on without it
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(FileLock(file)),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    log::warn!("settings: the save lock could not be had in 3 s; saving without it");
+                    return None;
+                }
+                Err(std::fs::TryLockError::Error(_)) => return None,
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 

@@ -10,12 +10,11 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, scrollable, tokens::{icon, scroll, space, typography}};
+use gpui::*;
+use rf_ui::look::Popup;
 use rf_core::transfer::{self as xfer, OpStats, Outcome, Pace, Stage};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::fileops::{self, ByteProgress, Tracker, Transfer};
 
 use crate::theme::{self, Palette};
@@ -52,6 +51,7 @@ pub struct OpState {
     cancel: Arc<AtomicBool>,
     /// Our copy engine waits while set (the shell engine ignores it).
     paused: Arc<AtomicBool>,
+    cloud_transfer: bool,
     /// The worker waits for an answer: a name that exists, a file in use.
     asking: Arc<AtomicBool>,
     started: Instant,
@@ -72,6 +72,8 @@ pub struct OpState {
     names: Vec<String>,
     /// How many items it works on: `names` keeps only the first [`NAMES_SHOWN`] of them, the ones its card can list.
     names_total: usize,
+    /// The whole paths it copies or moves between: its title has only names (issue 5104).
+    route: Route,
     /// The user sent its card / strip away (a failure stays up until then).
     dismissed: bool,
     /// Its card is folded to a one-line pill.
@@ -114,6 +116,7 @@ impl OpState {
             phase: OpPhase::Running,
             cancel,
             paused,
+            cloud_transfer: false,
             asking: Default::default(),
             started: Instant::now(),
             action: None,
@@ -124,6 +127,7 @@ impl OpState {
             words: None,
             names: Vec::new(),
             names_total: 0,
+            route: Route::default(),
             dismissed: false,
             collapsed: false,
             question: None,
@@ -168,6 +172,7 @@ pub struct Ops {
 
 /// What [`Ops::glance`] says.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg(any(windows, test))]
 pub struct Glance {
     /// The newest running operation: its title and how far it is in percent (`None` before the first progress report).
     pub running: Option<(String, Option<u32>)>,
@@ -178,6 +183,7 @@ pub struct Glance {
 /// How far an operation is in percent: by its bytes when its engine counts them (a big file, a download), else by its items.
 /// (Discord, a HyperDownload torrent: the status bar said 0% at half way, as a download is one item until it ends; its card, which
 /// goes by the bytes, said 55%.)
+#[cfg(any(windows, test))]
 fn percent_of(done: u32, total: u32, (bytes_done, bytes_total): (u64, u64)) -> Option<u32> {
     if bytes_total > 0 {
         return Some((u128::from(bytes_done.min(bytes_total)) * 100 / u128::from(bytes_total)) as u32);
@@ -193,6 +199,7 @@ fn fraction_of(done: u32, total: u32, (bytes_done, bytes_total): (u64, u64)) -> 
     (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0))
 }
 
+#[cfg(any(windows, test))]
 fn glance_of(ops: &[OpState]) -> Glance {
     let running = ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.title.clone(), percent_of(o.done, o.total, o.bytes.get())));
     let failed = ops.iter().rev().find_map(|o| match &o.phase {
@@ -292,6 +299,7 @@ impl Ops {
     }
 
     /// The newest running operation for HyperIsland: its id, title and how far it is in percent (`None` before the first report).
+    #[cfg(windows)]
     pub fn newest_running(&self) -> Option<(u64, String, Option<u32>)> {
         self.ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.id, o.title.clone(), percent_of(o.done, o.total, o.bytes.get())))
     }
@@ -301,6 +309,7 @@ impl Ops {
     }
 
     /// For a window that has no Status Center button of its own (the desktop): the newest running operation and the newest failure.
+    #[cfg(any(windows, test))]
     pub fn glance(&self) -> Glance {
         glance_of(&self.ops)
     }
@@ -408,7 +417,7 @@ impl Ops {
     // them are the thin callers the buttons use.
 
     fn pause_toggled(&mut self, id: u64) {
-        if let Some(op) = self.ops.iter_mut().find(|o| o.id == id) {
+        if let Some(op) = self.ops.iter_mut().find(|o| o.id == id && !o.cloud_transfer) {
             let now_paused = !op.paused.load(Ordering::Relaxed);
             op.paused.store(now_paused, Ordering::Relaxed);
             if now_paused {
@@ -539,6 +548,8 @@ pub(crate) struct OpView {
     /// The last minute's speed, 0 ..= 1 a bar.
     pub bars: Vec<f32>,
     pub paused: bool,
+    pub cloud_transfer: bool,
+    pub folder_conflict: bool,
     /// Names waiting for an answer: how many.
     pub question: Option<usize>,
     pub stage: Stage,
@@ -579,6 +590,8 @@ impl OpState {
             pace,
             bars: if stage == Stage::Running { self.stats.bars(self.secs()) } else { Vec::new() },
             paused,
+            cloud_transfer: self.cloud_transfer,
+            folder_conflict: self.cloud_transfer && self.question.as_ref().is_some_and(|q| q.list.iter().any(crate::conflict_dialog::cloud_folder)),
             question,
             stage,
             collapsed: self.collapsed,
@@ -844,6 +857,7 @@ fn start_tracked(
                                     op.total = t;
                                     op.done = d;
                                     op.stats.update(op.started.elapsed().as_secs_f64(), (d, t), op.bytes.get());
+                                    op.stats.report_speed(op.bytes.reported_speed().map(|v| v as f64));
                                 }
                                 if cur.is_some() {
                                     op.current = cur.map(progress_current);
@@ -1003,13 +1017,13 @@ fn short(p: &Path) -> String {
 
 /// Copy/move with progress in the Status Center.
 pub fn transfer(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
-    transfer_ex(cx, kind, sources, dest, true)
+    transfer_inner(cx, kind, sources, dest, None, None, None);
 }
 
 /// Like [`transfer`], then `after` on the UI thread with the items that arrived at the top of
 /// `dest` (new copies, merged folders), e.g. to select them.
 pub fn transfer_then(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
-    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)), None);
+    transfer_inner(cx, kind, sources, dest, None, Some(Box::new(after)), None);
 }
 
 pub(crate) fn transfer_paste(
@@ -1020,7 +1034,7 @@ pub(crate) fn transfer_paste(
     dest: std::path::PathBuf,
     after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static,
 ) {
-    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)), Some(window));
+    transfer_inner(cx, kind, sources, dest, None, Some(Box::new(after)), Some(window));
 }
 
 /// The window a paste's questions go to: the one it was started from while that is open, else a browser window that is left
@@ -1039,6 +1053,7 @@ fn paste_prompt_window(origin: AnyWindowHandle, cx: &App) -> Option<AnyWindowHan
 ///
 /// Names already in the folder are asked about first, as Explorer asks (issue 673: files copied in a Remote Desktop window were
 /// pasted as "test (2).txt" where Explorer offers to replace them): replace, skip, keep both, or cancel the paste.
+#[cfg(windows)]
 pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
     paste_virtual_with_owner(cx, None, dest, after);
 }
@@ -1191,8 +1206,9 @@ pub fn still_arriving(item: &std::path::Path) -> bool {
     made.is_some_and(|m| jobs.iter().any(|t| m + std::time::Duration::from_secs(1) >= *t))
 }
 
-pub fn transfer_ex(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, record: bool) {
-    transfer_inner(cx, kind, sources, dest, record, None, None);
+/// [`transfer`] for Undo and Redo: it makes no undo record of its own, and the items in `names` arrive under those names.
+pub fn transfer_replayed(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, names: fileops::Names) {
+    transfer_inner(cx, kind, sources, dest, Some(names), None, None);
 }
 
 #[allow(clippy::type_complexity)]
@@ -1201,19 +1217,19 @@ fn transfer_inner(
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
-    record: bool,
+    replay: Option<fileops::Names>,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
     // a move takes the folders away: nothing of ours may hold one under them first (issue 1236; see `delete_ex`)
-    if kind == Transfer::Move {
+    if kind == Transfer::Move && !sources.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) {
         cx.defer(move |cx| {
             crate::workspace::release_paths(&sources, cx);
-            transfer_now(cx, kind, sources, dest, record, after, paste_window);
+            transfer_now(cx, kind, sources, dest, replay, after, paste_window);
         });
         return;
     }
-    transfer_now(cx, kind, sources, dest, record, after, paste_window);
+    transfer_now(cx, kind, sources, dest, replay, after, paste_window);
 }
 
 /// Entries of an archive into the folder `dest`: extracted (only those entries) with progress, then copied into place. WHY
@@ -1221,12 +1237,13 @@ fn transfer_inner(
 /// entries or Ctrl+C / Ctrl+V already extracted them.
 fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
     let title = format!("{} {} → {}", t!("Arşivden kopyalanıyor:"), named(&sources), short(&dest));
+    let route = route_of(&sources, &dest);
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         reread(cx);
         cx.refresh_windows();
     });
-    start_with(
+    let id = start_with_id(
         cx,
         title,
         move |t| {
@@ -1242,6 +1259,7 @@ fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std
         },
         Some(on_done),
     );
+    set_route(cx, id, route);
 }
 
 fn transfer_now(
@@ -1249,10 +1267,17 @@ fn transfer_now(
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
-    record: bool,
+    replay: Option<fileops::Names>,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
+    // Check both sides before any archive probe, shell dispatch or local undo record.
+    if rf_core::hyperdrive::is_cloud(&dest) || sources.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) {
+        #[cfg(windows)]
+        cloud_transfer(cx, kind, sources, dest, after, paste_window);
+        return;
+    }
+    let record = replay.is_none();
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
         crate::archive_view::add_into(cx, archive, inner, sources);
@@ -1270,6 +1295,7 @@ fn transfer_now(
     if rf_win::ftp::is_remote(&dest) {
         let url = dest.to_string_lossy().replace('\\', "/");
         let title = format!("{}: {} → {}", t!("Kopyalanıyor"), named(&sources), short(&dest));
+        let route = route_of(&sources, &dest);
         let (reread, noted) = reread_after();
         let on_done: OnDone = Box::new(move |_, cx: &mut App| {
             if let Some(f) = after {
@@ -1277,7 +1303,7 @@ fn transfer_now(
             }
             reread(cx);
         });
-        start_tracked(
+        let id = start_tracked(
             cx,
             title,
             move |t| {
@@ -1304,6 +1330,7 @@ fn transfer_now(
             Some(on_done),
             paste_window,
         );
+        set_route(cx, id, route);
         return;
     }
     let verb = match kind {
@@ -1344,6 +1371,7 @@ fn transfer_now(
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
     let listed = sources.clone();
+    let route = route_of(&sources, &dest);
     let queue_slot = transfer_queue().reserve();
     let id = start_tracked(cx, title, move |t| {
         let _queue_slot = queue_slot;
@@ -1352,13 +1380,18 @@ fn transfer_now(
         }) {
             return Ok(false);
         }
-        let _arriving = Arriving::bringing(&dest, &sources);
-        noted.note(kind, &sources, &dest);
+        let _arriving = Arriving::bringing(&dest, &rf_win::wide::long_names(&sources));
+        // (a drop names items past 260 characters by their short names: the pane they leave is found by the real ones, issue 4924)
+        let mut touched = rf_win::wide::long_names(&sources);
+        touched.extend(sources.iter().filter(|s| s.to_string_lossy().contains('~')).cloned());
+        noted.note(kind, &touched, &dest);
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
+        *t.names.lock().unwrap() = replay.unwrap_or_default();
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
-        // (a phone's folder or an FTP server on either side: only Windows' engine reaches them)
-        let r = if fast && !is_shell_name(&dest) && !sources.iter().any(|s| is_shell_name(s)) {
+        // (a phone's folder or an FTP server on either side: only Windows' engine reaches them; so does the drag of a remote
+        // client that waits for Windows' engine to tell it where its empty stand-in folder was dropped)
+        let r = if fast && !is_shell_name(&dest) && !sources.iter().any(|s| is_shell_name(s)) && !copy_hook_stand_ins(&sources, &std::env::temp_dir()) {
             rf_win::fastcopy::transfer(kind, &sources, &dest, t.clone())
         } else {
             fileops::transfer_tracked(kind, &sources, &dest, t.clone())
@@ -1389,6 +1422,75 @@ fn transfer_now(
     }, Some(on_done), paste_window);
     set_extras(cx, id, Some(words), Some(open_dest), record.then_some(mark));
     set_names(cx, id, &listed);
+    set_route(cx, id, route);
+}
+
+#[cfg(windows)]
+fn cloud_transfer(
+    cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf,
+    after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>, paste_window: Option<AnyWindowHandle>,
+) {
+    use crate::hyperdrive::transfer;
+    use rf_core::hyperdrive::{CloudPath, is_cloud};
+    let Some(generation) = transfer::generation() else { return };
+    let verb = if kind == Transfer::Move { t!("Taşınıyor") } else { t!("Kopyalanıyor") };
+    let title = format!("hyperdrive · {verb}: {} → {}", named(&sources), short(&dest));
+    let queue_one = cx.global::<crate::settings::Settings>().copy_queue_one;
+    let slot = transfer_queue().reserve();
+    let listed = sources.clone();
+    let route = route_of(&sources, &dest);
+    let arrived = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let landed = arrived.clone();
+    let (reread, noted) = reread_after();
+    let mut folders = HashSet::new();
+    if let Some(p) = CloudPath::parse(&dest) {
+        folders.insert(p.address());
+    }
+    for p in &sources {
+        if let Some(parent) = CloudPath::parse(p).and_then(|p| p.parent()) {
+            folders.insert(parent.address());
+        }
+    }
+    let on_done: OnDone = Box::new(move |_, cx| {
+        if let Some(f) = after {
+            f(std::mem::take(&mut *arrived.lock()), cx);
+        }
+        reread(cx);
+        crate::workspace::reread_cloud(&folders, cx);
+    });
+    let id = start_tracked(cx, title, move |t| {
+        let _slot = slot;
+        if queue_one && !_slot.wait_turn(&t.cancel, || (t.on_progress)(0, 0, Some(t!("Sırada bekliyor…").into()))) {
+            return Ok(false);
+        }
+        if !is_cloud(&dest) && dest.is_absolute() {
+            noted.note_made(std::slice::from_ref(&dest));
+        } else if kind == Transfer::Move && sources.iter().all(|s| s.is_absolute() && !is_cloud(s)) {
+            noted.note_delete(&sources);
+        }
+        transfer::run(generation, kind, &sources, &dest, &t, |p| landed.lock().push(p))
+    }, Some(on_done), paste_window);
+    mark_cloud(cx, id);
+    set_names(cx, id, &listed);
+    set_route(cx, id, route);
+}
+
+#[cfg(windows)]
+pub(crate) fn cloud_cancel(cx: &App, id: u64) -> Option<Arc<AtomicBool>> {
+    let ops = cx.try_global::<OpsGlobal>()?.0.read(cx);
+    Some(ops.ops.iter().find(|op| op.id == id)?.cancel.clone())
+}
+
+#[cfg(windows)]
+pub(crate) fn mark_cloud(cx: &mut App, id: u64) {
+    // RC has stop, but no way to pause an individual job.
+    if let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) {
+        entity.update(cx, |ops, _| {
+            if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+                op.cloud_transfer = true;
+            }
+        });
+    }
 }
 
 /// What an operation's worker found the operation may change, for the panes to be read again when it is over (see [`reread_after`]).
@@ -1472,20 +1574,100 @@ pub fn set_names(cx: &mut App, id: u64, paths: &[std::path::PathBuf]) {
     });
 }
 
+/// Where a copy or a move takes its items from and where it puts them, as the user reads it. A side is `None` when there is no path
+/// to show: a phone's folder has only Windows' own name for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Route {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// A path in full, without the password an FTP address may carry.
+fn whole_path(p: &Path) -> Option<String> {
+    // (an @ in a cloud account's name is not the end of a password)
+    if let Some(folder) = rf_core::hyperdrive::CloudPath::parse(p) {
+        return Some(folder.address().to_string_lossy().into_owned());
+    }
+    let text = p.to_string_lossy();
+    if rf_win::ftp::is_remote(p) {
+        return Some(rf_core::history::redact_credentials(&text.replace('\\', "/")));
+    }
+    (!text.starts_with("::")).then(|| text.into_owned())
+}
+
+/// The paths the Status Center shows for a transfer (issue 5104): the one item itself, the folder several items are in, or that they
+/// come from several folders; and the folder they go to.
+fn route_of(sources: &[std::path::PathBuf], dest: &Path) -> Route {
+    let from = match sources {
+        [] => None,
+        [one] => whole_path(one),
+        // (a paste can bring 100,000 items: their folders are compared as text, without reading the path's parts again)
+        [first, rest @ ..] => match first.parent() {
+            Some(dir) if rest.iter().all(|p| p.parent().is_some_and(|d| d.as_os_str() == dir.as_os_str())) => whole_path(dir),
+            _ => Some(t!("Birden çok klasör").to_string()),
+        },
+    };
+    Route { from, to: whole_path(dest) }
+}
+
+fn set_route(cx: &mut App, id: u64, route: Route) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    entity.update(cx, |ops, cx| {
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+            op.route = route;
+        }
+        cx.notify();
+    });
+}
+
+/// A path as a card shows it: it wraps after a folder's name (a zero-width space there, as in the preview pane's "Location"), and a
+/// very long one loses its middle, never the drive or the last folder, which tell the most.
+fn path_lines(path: &str) -> String {
+    xfer::middle_truncate(path, 100).replace('\\', "\\\u{200B}").replace('/', "/\u{200B}")
+}
+
+/// "Source: C:\Users\x\file.zip" and "Destination: D:\Backup" under an operation's title. The whole path is shown under the
+/// pointer.
+fn render_route(op: &OpState, p: &Palette) -> Vec<AnyElement> {
+    [("op-from", t!("Kaynak:"), &op.route.from), ("op-to", t!("Hedef:"), &op.route.to)]
+        .into_iter()
+        .filter_map(|(key, label, path)| {
+            let path = path.clone()?;
+            let shown = crate::rtl::display_text(&path_lines(&path));
+            Some(
+                h_flex()
+                    .id((key, op.id as usize))
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .items_start()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .tooltip(move |_, cx| rf_ui::tooltip::text(&path, cx))
+                    .child(div().flex_shrink_0().text_color(p.text_tertiary).child(label))
+                    .child(div().flex_1().min_w_0().child(shown))
+                    .into_any_element(),
+            )
+        })
+        .collect()
+}
+
 /// How many of an operation's names its card lists.
 const NAMES_SHOWN: usize = 200;
 
 /// The file names of an operation, listed under its card when the card is clicked (issue 296).
 /// Shows the first [`NAMES_SHOWN`] names and "and N more" for the rest (`total` items in all).
-fn render_names(names: &[String], total: usize, p: &Palette) -> AnyElement {
-    let mut list = v_flex().gap_0p5().pt_1().text_xs().text_color(p.text_secondary);
+fn render_names(op: &OpState, p: &Palette) -> AnyElement {
+    let names = &op.names;
+    let total = op.names_total.max(names.len());
+    let mut list = v_flex().gap(space::XXS).pt(space::XS).text_size(typography::CAPTION.size).text_color(p.text_secondary);
 
     for n in names.iter().take(NAMES_SHOWN) {
         list = list.child(
             h_flex()
                 .w_full()
                 .min_w_0()
-                .gap_1p5()
+                .gap(space::BADGE_X)
                 .items_center()
                 .child(div().flex_shrink_0().child("•"))
                 .child(
@@ -1504,19 +1686,23 @@ fn render_names(names: &[String], total: usize, p: &Palette) -> AnyElement {
         let more = total - shown;
         list = list.child(
             div()
-                .pt_1()
+                .pt(space::XS)
                 .text_color(p.text_tertiary)
                 .child(t!("ve {n} öğe daha").replace("{n}", &more.to_string())),
         );
     }
 
     // many names: scroll inside the card instead of growing past the screen
-    let el: AnyElement = if names.len() > 8 {
-        div().max_h(px(240.)).overflow_y_scrollbar().child(list).into_any_element()
+    if names.len() > 8 {
+        scrollable::Vertical {
+            id: ("op-names", op.id).into(),
+            max_height: scroll::STATUS_NAMES_MAX,
+            content: list,
+            mode: crate::folder_view::scrollbar_mode(),
+        }.into_any_element()
     } else {
         list.into_any_element()
-    };
-    el.into_any_element()
+    }
 }
 
 /// A copy or move cut off by a crash or a shutdown: asked about once the main window is up
@@ -1538,7 +1724,7 @@ pub fn offer_resume(cx: &mut App) {
     .detach();
 }
 
-fn ask_resume(job: rf_win::fastcopy::Interrupted, window: &mut gpui_kit::Window, cx: &mut App) {
+fn ask_resume(job: rf_win::fastcopy::Interrupted, window: &mut gpui::Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
     let title = match job.kind {
         Transfer::Copy => t!("Yarıda kalan bir kopyalama var"),
@@ -1631,6 +1817,8 @@ pub enum ExtractTo {
     Smart,
     /// This folder, as is.
     Into(std::path::PathBuf),
+    /// A new folder named after the archive, inside this folder (right-drag drop target).
+    NamedInto(std::path::PathBuf),
     /// "Smart", inside this folder (several archives extracted to a chosen folder).
     SmartInto(std::path::PathBuf),
 }
@@ -1760,15 +1948,31 @@ fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: Extract
     ask_then_extract(cx, rest, to);
 }
 
+/// The files to send to the Recycle Bin once `archive` was extracted (issues 3055, 3496): every part of a split set, or nothing when
+/// the archive still holds something the disk does not (`left_out`: a file skipped because its name was taken, a link), or when a
+/// drive's bin would not take them (`no_bin`): the setting never deletes an archive for good.
+fn extracted_to_recycle(archive: &std::path::Path, left_out: bool, no_bin: &dyn Fn(&[std::path::PathBuf]) -> bool) -> Vec<std::path::PathBuf> {
+    if left_out {
+        return Vec::new();
+    }
+    let set = rf_archive::volume_set(archive);
+    if no_bin(&set) { Vec::new() } else { set }
+}
+
 fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     let title = match &to {
-        ExtractTo::Into(d) | ExtractTo::SmartInto(d) => format!("{} {} → {}", t!("Çıkarılıyor:"), short(&archive), short(d)),
+        ExtractTo::Into(d) | ExtractTo::NamedInto(d) | ExtractTo::SmartInto(d) => format!("{} {} → {}", t!("Çıkarılıyor:"), short(&archive), short(d)),
         _ => format!("{} {}", t!("Çıkarılıyor:"), short(&archive)),
     };
     // the folder holding the result, when it is a new one: opened afterwards if the user wants
     let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
     let made2 = made.clone();
-    let taken = cx.global::<crate::settings::Settings>().extract_taken;
+    let (taken, recycle) = {
+        let s = cx.global::<crate::settings::Settings>();
+        (s.extract_taken, s.recycle_after_extract)
+    };
+    let spent = Arc::new(parking_lot::Mutex::new(Vec::<std::path::PathBuf>::new()));
+    let spent2 = spent.clone();
     let (reread, noted) = reread_after();
     let work = move |t: Arc<Tracker>| {
         // an archive inside another archive (issue 2973) is extracted from its copy and what
@@ -1776,7 +1980,9 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         use rf_archive::Place;
         let mut archive = archive;
         let mut parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        if !archive.exists() {
+        // (the copy of an inner archive is a temporary file: only an archive the user has on the disk is recycled)
+        let own_file = archive.exists();
+        if !own_file {
             if let Some((outer, _)) = crate::archive_view::split_inside(&archive) {
                 if let Some(real) = crate::archive_view::member_file_with(&archive, &|| t.cancel.load(Ordering::Relaxed)) {
                     parent = outer.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -1794,6 +2000,7 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             ExtractTo::Here => (parent.clone(), Place::Folder),
             ExtractTo::Named => (parent.clone(), Place::Named),
             ExtractTo::Into(d) => (d.clone(), Place::Folder),
+            ExtractTo::NamedInto(d) => (d.clone(), Place::Named),
             ExtractTo::Smart => (parent.clone(), Place::Smart),
             ExtractTo::SmartInto(d) => (d.clone(), Place::Smart),
         };
@@ -1802,10 +2009,18 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         let stop = || cancel.load(Ordering::Relaxed);
-        let mut ask = |found: &[rf_archive::Clash]| ask_taken(&t, taken, &archive, found);
+        let mut skipped = false;
+        let mut ask = |found: &[rf_archive::Clash]| {
+            let answers = ask_taken(&t, taken, &archive, found);
+            skipped = answers.iter().flatten().any(|a| *a == rf_archive::Taken::Skip);
+            answers
+        };
         match rf_archive::extract_asking(&archive, &into, place, &opts, &mut ask, &mut prog, &stop) {
-            Ok((_, result)) => {
+            Ok((stats, result)) => {
                 *made2.lock() = (result != parent).then_some(result);
+                if recycle && own_file {
+                    *spent2.lock() = extracted_to_recycle(&archive, skipped || stats.skipped > 0, &rf_win::fastrecycle::bin_refuses_any);
+                }
                 Ok(true)
             }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
@@ -1825,6 +2040,11 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             if dir.is_dir() {
                 crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx);
             }
+        }
+        // the delete of the right-click menu: its own card, with Undo
+        let spent = std::mem::take(&mut *spent.lock());
+        if ok && !spent.is_empty() {
+            delete(cx, spent, false);
         }
     });
     start_with(cx, title, work, Some(done));
@@ -2168,21 +2388,37 @@ pub fn convert_tables(cx: &mut App, sources: Vec<std::path::PathBuf>, format: rf
 }
 
 /// A place only Windows' own engine reaches: an item of a shell folder (a phone's, `::{...}`) or of an FTP server.
-fn is_shell_name(p: &std::path::Path) -> bool {
+pub(crate) fn is_shell_name(p: &std::path::Path) -> bool {
     p.to_string_lossy().starts_with("::") || rf_win::ftp::is_remote(p)
 }
 
+/// Whether every source is an empty folder inside the temp folder `temp`: what FileZilla and WinSCP drag out of a server. They
+/// learn where it was dropped from their shell copy hook, which only Windows' copy engine calls, and then download there; our engine
+/// copied the empty folder and nothing came (issues 5064 and 4376). Such a copy goes to Windows' engine.
+pub(crate) fn copy_hook_stand_ins(sources: &[std::path::PathBuf], temp: &std::path::Path) -> bool {
+    let temp = temp.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    !temp.is_empty()
+        && !sources.is_empty()
+        && sources.iter().all(|s| {
+            let p = s.to_string_lossy().to_lowercase();
+            p.strip_prefix(&temp).is_some_and(|rest| rest.starts_with('\\') && rest.len() > 1)
+                && std::fs::read_dir(s).is_ok_and(|mut entries| entries.next().is_none())
+        })
+}
+
 /// Items of a shell folder (a phone's) deleted for good by Windows' engine (the device has no recycle bin), then `after`.
-pub fn delete_in_shell(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(&mut App) + 'static) {
+pub fn delete_in_shell(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
     cx.defer(move |cx| {
         crate::workspace::release_paths(&paths, cx);
         delete_in_shell_now(cx, paths, after);
     });
 }
 
-fn delete_in_shell_now(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(&mut App) + 'static) {
+/// `after` is told whether the delete went well (`true`): the phone's folder then takes the items out of its list as it stands
+/// instead of reading the phone again.
+fn delete_in_shell_now(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
     let title = format!("{} {}", t!("Kalıcı olarak siliniyor:"), named(&paths));
-    start_with_id(cx, title, move |t| fileops::delete_tracked(&paths, true, t), Some(Box::new(move |_, cx| after(cx))));
+    start_with_id(cx, title, move |t| fileops::delete_tracked(&paths, true, t), Some(Box::new(move |ok, cx| after(ok, cx))));
 }
 
 pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
@@ -2353,7 +2589,7 @@ pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
     div()
         .id("status-center")
         // no tooltip while the flyout is open: it would sit on top of the flyout
-        .when(!open, |d| d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Durum Merkezi")).build(w, cx)))
+        .when(!open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Durum Merkezi"), cx)))
         .relative()
         .size(px(32.))
         .flex_shrink_0()
@@ -2367,7 +2603,7 @@ pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
         .active(|s| s.bg(p.pressed))
         .children(crate::transfer_view::ring_layer(&ring, ring_color, p.text, animate))
         .children(crate::transfer_view::pulse_layer(&ring, p.accent, animate))
-        .child(Icon::new(if unseen { L::CircleAlert } else { L::ListChecks }).size(px(16.)))
+        .child(Icon::new(if unseen { L::CircleAlert } else { L::ListChecks }).size(icon::MD))
         .when(running == 0 && matches!(crate::installer::state(), crate::installer::State::Ready(_)), |d| {
             let dot = div().absolute().top(px(5.)).right(px(5.)).size(px(7.)).rounded_full().bg(p.accent);
             // a few seconds of pulse when it becomes ready (an endless one would keep drawing frames)
@@ -2542,7 +2778,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
     };
     let icon_color = match &op.phase {
         OpPhase::Running => p.accent,
-        OpPhase::Done => gpui_kit::rgb(0x30D158).into(),
+        OpPhase::Done => gpui::rgb(0x30D158).into(),
         _ => color,
     };
     h_flex()
@@ -2554,7 +2790,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
         .items_start()
         .rounded(theme::RADIUS_SM)
         .hover(|s| s.bg(p.hover))
-        .child(div().pt(px(2.)).child(Icon::new(icon).size(px(16.)).text_color(icon_color)))
+        .child(div().pt(px(2.)).child(Icon::new(icon).size(icon::MD).text_color(icon_color)))
         .child(
             v_flex()
                 .flex_1()
@@ -2583,8 +2819,9 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                         .child(op.title.clone())
                 })
                 .when(ops.read(cx).is_expanded(op.id), |d| {
-                    d.child(render_names(&op.names, op.names_total.max(op.names.len()), &p))
+                    d.child(render_names(op, p))
                 })
+                .children(render_route(op, p))
                 .when_some(running.then(|| crate::downloads_view::card_bar(op.id, &p)).flatten(), |d, bar| d.child(bar))
                 .when(running && crate::downloads_view::card_bar(op.id, &p).is_none(), |d| {
                     d.child(
@@ -2631,7 +2868,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                         })),
                 ),
         )
-        .when(running, |d| {
+        .when(running && !op.cloud_transfer, |d| {
             d.child(
                 div()
                     .id(("op-pause", op.id as usize))
@@ -2642,9 +2879,9 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                     .justify_center()
                     .rounded(theme::RADIUS_SM)
                     .text_color(p.text_secondary)
-                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(if is_paused { t!("Devam et") } else { t!("Duraklat") }).build(w, cx))
+                    .tooltip(move |_, cx| rf_ui::tooltip::label(if is_paused { t!("Devam et") } else { t!("Duraklat") }, cx))
                     .hover(|s| s.bg(p.pressed))
-                    .child(Icon::new(if is_paused { L::Play } else { L::Pause }).size(px(12.)))
+                    .child(Icon::new(if is_paused { L::Play } else { L::Pause }).size(icon::XS))
                     .on_click({
                         let ops_e = ops.clone();
                         move |_, _, cx| ops_e.update(cx, |o, cx| o.toggle_pause(op_id, cx))
@@ -2661,11 +2898,11 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                 .justify_center()
                 .rounded(theme::RADIUS_SM)
                 .text_color(p.text_secondary)
-                .tooltip(move |w, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(if running { t!("İptal") } else { t!("Kapat") }).build(w, cx)
+                .tooltip(move |_, cx| {
+                    rf_ui::tooltip::label(if running { t!("İptal") } else { t!("Kapat") }, cx)
                 })
                 .hover(|s| s.bg(p.pressed))
-                .child(Icon::new(L::X).size(px(12.)))
+                .child(Icon::new(L::X).size(icon::XS))
                 .on_click(move |_, _, cx| {
                     if running {
                         ops_e.update(cx, |o, cx| o.cancel_op(op_id, cx));
@@ -2738,6 +2975,26 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    /// Issues 5064 and 4376: an empty folder of the temp folder (FileZilla's and WinSCP's drag) goes to Windows' engine; a folder
+    /// with something in it, or one outside the temp folder, does not.
+    #[test]
+    fn empty_temp_folders_of_a_remote_drag_go_to_windows_engine() {
+        let temp = std::env::temp_dir().join(format!("rf-stand-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let (empty, full) = (temp.join("fz3temp-2"), temp.join("photos"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("a.jpg"), b"x").unwrap();
+        assert!(super::copy_hook_stand_ins(&[empty.clone()], &temp));
+        assert!(super::copy_hook_stand_ins(&[empty.clone()], std::path::Path::new(&format!("{}\\", temp.display().to_string().to_uppercase()))), "any case, a closing backslash");
+        assert!(!super::copy_hook_stand_ins(&[full.clone()], &temp));
+        assert!(!super::copy_hook_stand_ins(&[empty.clone(), full.join("a.jpg")], &temp));
+        assert!(!super::copy_hook_stand_ins(&[temp.clone()], &temp), "the temp folder itself");
+        assert!(!super::copy_hook_stand_ins(&[empty.clone()], &empty.join("deeper")));
+        assert!(!super::copy_hook_stand_ins(&[], &temp));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
     use super::plan_upload;
     use super::{Glance, OpPhase, OpState, Ops, Ordering, Question, fmt_duration_with, glance_of, shown_in};
     use rf_core::transfer::{self as xfer, Stage};
@@ -2760,6 +3017,34 @@ mod tests {
         assert_eq!(t(3_600_000), "1 h");
         assert_eq!(t(3_720_000), "1 h 2 min");
         assert_eq!(super::took_text_with(4249, ("sn", "dk", "sa"), ','), "4,2 sn");
+    }
+
+    #[test]
+    fn a_transfer_says_the_whole_paths_it_works_between() {
+        use std::path::Path;
+        let dir = Path::new("disk").join("Downloads");
+        let to = Path::new("backup").join("2026");
+        let text = |p: &Path| Some(p.to_string_lossy().into_owned());
+        let one = super::route_of(&[dir.join("file.zip")], &to);
+        assert_eq!((one.from, one.to), (text(&dir.join("file.zip")), text(&to)), "one item is named itself");
+        let two = super::route_of(&[dir.join("a.txt"), dir.join("b.txt")], &to);
+        assert_eq!(two.from, text(&dir), "several items: the folder they are in");
+        let apart = super::route_of(&[dir.join("a.txt"), to.join("b.txt")], &dir);
+        assert_eq!(apart.from.as_deref(), Some(crate::t!("Birden çok klasör")), "a search's results can come from anywhere");
+        assert_eq!(super::route_of(&[], &to).from, None);
+        // an FTP address may carry a password, and a phone's folder has no path to read
+        let ftp = super::route_of(&[dir.join("a.txt")], Path::new("ftp://me:secret@host/pub"));
+        assert_eq!(ftp.to.as_deref(), Some("ftp://me@host/pub"));
+        let phone = Path::new("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}").join("a.jpg");
+        assert_eq!(super::route_of(&[phone], &to), super::Route { from: None, to: text(&to) });
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_drive_and_its_last_folder() {
+        assert_eq!(super::path_lines("D:\\Backup"), "D:\\\u{200B}Backup", "it may wrap after a folder only");
+        let deep = format!("C:\\{}Backup", "a long folder name\\".repeat(12));
+        let shown = super::path_lines(&deep).replace('\u{200B}', "");
+        assert!(shown.chars().count() <= 100 && shown.starts_with("C:\\") && shown.ends_with("\\Backup"), "{shown}");
     }
 
     #[test]
@@ -3208,23 +3493,12 @@ pub fn sync_popup(ops: &Entity<Ops>, cx: &mut App) {
 fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option<AnyWindowHandle> {
     // anchored under the title-bar button: right edge 8 px in from the window's
     let explorer_style = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    let (origin, width, dark, display, owner_hwnd) = owner
-        .update(cx, |_, w, cx| (w.bounds().origin, w.viewport_size().width, Palette::for_window(w).dark, crate::theme::popup_display(w, cx), crate::look::window::hwnd_of(w)))
+    let (origin, width, dark, display, surface) = owner
+        .update(cx, |_, w, cx| {
+            let p = Palette::for_window(w);
+            (w.bounds().origin, w.viewport_size().width, p.dark, theme::popup_display(w, cx), theme::popup(cx, p.liquid, explorer_style))
+        })
         .ok()?;
-    // the popup menus' material when it is not Automatic, as the menus have it (issue 380); an opaque one draws the card
-    let material = cx.global::<crate::settings::Settings>().menu_material;
-    // on HyperGlass the panel is on the same glass as the menus (it was Acrylic there)
-    let (liquid, bg) = material.resolve(crate::glass::liquid(owner_hwnd), explorer_style, crate::settings::materials_available(), crate::settings::glass_available());
-    let explorer_style = bg == WindowBackgroundAppearance::Opaque;
-    // Use Transparent for the window background when drawing a rounded card (explorer style),
-    // so the corners outside the rounded shape are transparent instead of white.
-    let backdrop = if explorer_style {
-        WindowBackgroundAppearance::Transparent
-    } else if bg == WindowBackgroundAppearance::Blurred {
-        crate::theme::window_material(bg)
-    } else {
-        bg
-    };
     let top = theme::titlebar_h() + px(theme::address_row_h(false) - 4.);
     let x = origin.x + width - px(8. + FLYOUT_W);
     let bounds = Bounds::new(point(x, origin.y + top), size(px(FLYOUT_W), px(120.)));
@@ -3238,14 +3512,14 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: backdrop,
+        window_background: surface.background(true),
         ..Default::default()
     };
     let ops = ops.clone();
     let r = cx.open_window_sync(opts, move |w, cx| {
         let hwnd = theme::style_popup(w, cx, dark, false);
         crate::glass::keep_out_of_capture(hwnd);
-        cx.new(|cx| ScView::new(ops, explorer_style, liquid, dark, w, cx))
+        cx.new(|cx| ScView::new(ops, surface, dark, w, cx))
     });
     match r {
         Ok(h) => Some(h.into()),
@@ -3259,7 +3533,7 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
 /// The Status Center in its own Acrylic window; sizes itself to its content.
 struct ScView {
     ops: Entity<Ops>,
-    explorer_style: bool,
+    surface: Popup,
     focus: FocusHandle,
     /// The glass behind it on HyperGlass (`None`: Acrylic, or the plain card).
     glass: Option<crate::glass_watch::PopupGlass>,
@@ -3268,7 +3542,7 @@ struct ScView {
 }
 
 impl ScView {
-    fn new(ops: Entity<Ops>, explorer_style: bool, liquid: bool, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(ops: Entity<Ops>, surface: Popup, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subs = vec![
             cx.observe(&ops, |_, _, cx| cx.notify()),
             // clicking anywhere else closes it, like a Windows 11 flyout (not while a screenshot is being taken: see
@@ -3288,9 +3562,9 @@ impl ScView {
         ];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let glass = liquid.then(|| crate::glass_watch::PopupGlass::start_panel(crate::look::window::hwnd_of(window), dark));
+        let glass = surface.glass().then(|| crate::glass_watch::PopupGlass::start_panel(crate::look::window::hwnd_of(window), dark));
         let glass_watch = glass.is_some().then(|| crate::glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        Self { ops, explorer_style, focus, glass, _glass_watch: glass_watch, _subs: subs }
+        Self { ops, surface, focus, glass, _glass_watch: glass_watch, _subs: subs }
     }
 }
 
@@ -3300,20 +3574,12 @@ impl Render for ScView {
         let ops = self.ops.clone();
         let panel = panel(&ops, &p, cx);
         let vh = window.viewport_size().height;
-        v_flex()
+        self.surface.panel(v_flex(), p.border)
             .size_full()
-            // (the Acrylic window is the surface; a Windows without it gets the plain fill)
-            .when(self.explorer_style, |d| d.rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
-            .when(!self.explorer_style, |d| {
-                let fill = match &self.glass {
-                    Some(g) => Some(crate::glass_watch::panel_fill(p.dark, g.fallback())),
-                    None => crate::theme::popup_fill(&p),
-                };
-                d.when_some(fill, |d, f| d.bg(f))
-            })
+            .bg(p.popup_fill(self.surface, self.glass.as_ref()))
             .track_focus(&self.focus)
             // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
-            .font_family(gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+            .font_family(cx.global::<rf_ui::Theme>().font_family.clone())
             .text_color(p.text)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
@@ -3418,7 +3684,7 @@ fn update_row(p: &Palette) -> Option<AnyElement> {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(Icon::new(if ready { L::RefreshCw } else { L::Download }).size(px(16.)).text_color(p.accent))
+                    .child(Icon::new(if ready { L::RefreshCw } else { L::Download }).size(icon::MD).text_color(p.accent))
                     .child(
                         v_flex()
                             .flex_1()
@@ -3502,7 +3768,7 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
                     // the pointer on the card is not on the row under it: no hover, no hover details from the list behind (user, 2026-12-04)
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(Icon::new(sign).size(px(16.)).text_color(edge))
+                    .child(Icon::new(sign).size(icon::MD).text_color(edge))
                     .child(
                         v_flex()
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
@@ -3781,5 +4047,33 @@ mod one_per_set_tests {
         assert_eq!(got, vec![p(r"C:\d\Film.part1.rar"), p(r"C:\d\other.zip"), p(r"C:\d\backup.7z.001")]);
         // archives that are no parts of a set are all kept, in their order
         assert_eq!(super::one_per_set(vec![p("b.zip"), p("a.zip")], &set_of), vec![p("b.zip"), p("a.zip")]);
+    }
+}
+
+#[cfg(test)]
+mod extracted_to_recycle_tests {
+    use super::extracted_to_recycle;
+    use std::path::PathBuf;
+
+    /// Issues 3055 and 3496: the whole set goes, and nothing goes that was not fully extracted or would be deleted for good.
+    #[test]
+    fn an_extracted_archive_is_recycled_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("rf-extracted-to-recycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |n: &str| {
+            let p = dir.join(n);
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let zip = file("a.zip");
+        let parts = vec![file("film.part1.rar"), file("film.part2.rar"), file("film.part3.rar")];
+        file("film.nfo");
+        let bin = |_: &[PathBuf]| false;
+        assert_eq!(extracted_to_recycle(&zip, false, &bin), vec![zip.clone()]);
+        assert_eq!(extracted_to_recycle(&parts[0], false, &bin), parts);
+        assert!(extracted_to_recycle(&zip, true, &bin).is_empty(), "something in it was left out");
+        // (one part the bin does not take keeps the others too)
+        assert!(extracted_to_recycle(&parts[0], false, &|p: &[PathBuf]| p.contains(&parts[2])).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

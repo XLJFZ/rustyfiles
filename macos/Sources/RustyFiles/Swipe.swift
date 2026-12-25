@@ -1,18 +1,31 @@
 import AppKit
 
+/// A scroll view of the file list that keeps the overlay scroller. With a mouse attached (or
+/// Show scroll bars: Always) AppKit sets every scroll view to the legacy style, whose track
+/// takes about 17 pt of the column and moves the rows' arrows inwards.
+@MainActor
+class OverlayScrollView: NSScrollView {
+    override var scrollerStyle: NSScroller.Style {
+        get { super.scrollerStyle }
+        set { super.scrollerStyle = .overlay }
+    }
+}
+
 /// A scroll view whose two-finger swipe left or right goes back or forward, as in Finder and
 /// Safari (Windows has the mouse's back and forward buttons; issue 430). It follows the
 /// system's Trackpad › "Swipe between pages" (NSEvent.isSwipeTrackingFromScrollEventsEnabled)
 /// and Settings › Behaviours › "Swipe to go back and forward". A list that can still scroll
 /// sideways in that direction scrolls instead; the swipe works once it is at its edge.
 @MainActor
-final class SwipeScrollView: NSScrollView {
+final class SwipeScrollView: OverlayScrollView {
     /// Back (true) or forward (false), and whether there is somewhere to go.
     var onSwipe: ((Bool) -> Void)?
     var canSwipe: ((Bool) -> Bool)?
     /// The folder's own menu, for a right click on the room left under the last row (the
     /// content inset below the document), which the document view does not get.
     var emptyMenu: (() -> NSMenu?)?
+    /// Draws optional background content in the viewport area below the document view (issue 3600).
+    var drawBelowDocument: ((NSRect) -> Void)?
 
     /// The two-finger gesture under way: how far the fingers have moved, and where the list
     /// stood sideways when it began.
@@ -73,6 +86,26 @@ final class SwipeScrollView: NSScrollView {
             return documentView
         }
         return hit
+    }
+
+    private var belowVisible = false
+
+    override func reflectScrolledClipView(_ cview: NSClipView) {
+        super.reflectScrolledClipView(cview)
+        guard drawBelowDocument != nil && AppSettings.alternatingRows && AppSettings.extendAlternatingRows else {
+            belowVisible = false
+            return
+        }
+        // Only invalidate when the area below the document is (or just was) visible (issue 3600).
+        let docBottom = documentView.map { convert($0.bounds, from: $0).maxY } ?? 0
+        let nowVisible = docBottom < bounds.maxY
+        if nowVisible || belowVisible { needsDisplay = true }
+        belowVisible = nowVisible
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        drawBelowDocument?(dirtyRect)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

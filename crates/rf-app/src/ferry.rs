@@ -13,10 +13,10 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::look::Popup;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_nearby::{Config, EstimateSource, LinkKind, NearbyListener, NetStatus, Nearby, Offer, Peer, SpeedResult, TransferResult, Visibility};
 
 use crate::fluent_menu::{Item, MenuIcon};
@@ -470,7 +470,7 @@ fn texts(q: &Question) -> (String, Vec<String>, Option<String>, &'static str, &'
                 1 => o.names[0].clone(),
                 n => format!("{} {} {}", o.names[0], t!("ve"), crate::i18n::items(n - 1)),
             };
-            let mut lines = vec![format!("{} · {}", what, rf_core::format::size(o.total_bytes))];
+            let mut lines = vec![format!("{} · {}", what, crate::rtl::size_after_name(&rf_core::format::size(o.total_bytes)))];
             // (a device that was never paired can call itself anything)
             if !o.trusted {
                 lines.push(t!("Eşleşmemiş cihaz: adı doğrulanamaz").to_string());
@@ -552,7 +552,7 @@ fn incoming_started(offer: &Offer, cx: &mut App) {
         1 => offer.names[0].clone(),
         n => format!("{} {} {}", offer.names[0], t!("ve"), crate::i18n::items(n - 1)),
     };
-    let line = format!("{what} · {}", rf_core::format::size(offer.total_bytes));
+    let line = format!("{what} · {}", crate::rtl::size_after_name(&rf_core::format::size(offer.total_bytes)));
     let shown = toasts_usable()
         && cx.global::<Ferry>().events.clone().is_some_and(|tx| {
             let title = format!("{} {}", offer.from_name, t!("dosya gönderiyor"));
@@ -643,6 +643,7 @@ fn open_window(cx: &mut App) {
     let Some(display) = cx.primary_display() else { return };
     let area = display.visible_bounds();
     let origin = point(area.origin.x + area.size.width - px(WINDOW_W + 16.), area.origin.y + area.size.height - px(WINDOW_H + 16.));
+    let surface = crate::theme::popup(cx, glassy(cx), false);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(WINDOW_W), px(WINDOW_H))))),
         display_id: Some(display.id()),
@@ -653,17 +654,8 @@ fn open_window(cx: &mut App) {
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        // the app's own popup look: on HyperGlass when that is the backdrop (as the quick search), else Windows' acrylic; the popup
-        // menus' material when one is chosen (issue 380)
-        window_background: match cx.global::<Settings>().menu_material.for_panel(glassy(cx), false, crate::settings::materials_available(), crate::settings::glass_available()) {
-            Some((_, bg, _)) => bg,
-            None => crate::theme::popup_material(glassy(cx)),
-        },
+        window_background: surface.background(false),
         ..Default::default()
-    };
-    let glass = match cx.global::<Settings>().menu_material.for_panel(glassy(cx), false, crate::settings::materials_available(), crate::settings::glass_available()) {
-        Some((liquid, _, _)) => liquid,
-        None => glassy(cx),
     };
     // (the window opens through a task, a tick later: a second ask in between must not make a second window)
     static OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -671,8 +663,9 @@ fn open_window(cx: &mut App) {
         return;
     }
     let opened = cx.open_window(opts, move |window, cx| {
-        crate::theme::style_popup(window, cx, Palette::for_window(window).dark, false);
-        cx.new(|cx| QuestionView::new(glass, window, cx))
+        let dark = Palette::for_window(window).dark;
+        let hwnd = crate::theme::style_popup(window, cx, dark, false);
+        cx.new(|cx| QuestionView::new(surface, hwnd, dark, cx))
     });
     cx.spawn(async move |cx| {
         let result = opened.await;
@@ -697,15 +690,16 @@ fn glassy(cx: &App) -> bool {
 }
 
 struct QuestionView {
+    surface: Popup,
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
 }
 
 impl QuestionView {
-    fn new(glassy: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let glass = glassy.then(|| crate::glass_watch::PopupGlass::start_panel(crate::look::window::hwnd_of(window), Palette::for_window(window).dark));
+    fn new(surface: Popup, hwnd: isize, dark: bool, cx: &mut Context<Self>) -> Self {
+        let glass = surface.glass().then(|| crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
         let watch = glass.is_some().then(|| crate::glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        QuestionView { glass, _glass_watch: watch }
+        QuestionView { surface, glass, _glass_watch: watch }
     }
 }
 
@@ -729,10 +723,6 @@ impl Render for QuestionView {
         let waiting = questions.len() - 1;
         let (title, lines, code, no, yes) = texts(&q);
         let (qn, qy, qx) = (q.clone(), q.clone(), q);
-        // over glass a wash, or the plain fill until the glass runs (never a see-through window with nothing behind it)
-        // (a solid popup material: the window is opaque, so the panel paints its own card)
-        let opaque = cx.global::<Settings>().menu_material.for_panel(false, false, crate::settings::materials_available(), crate::settings::glass_available()).is_some_and(|(_, _, o)| o);
-        let fill = if opaque { Some(p.card_bg) } else { self.glass.as_ref().map(|g| crate::glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| crate::theme::popup_fill(&p)) };
         let content = v_flex()
             .w_full()
             .p_4()
@@ -741,7 +731,7 @@ impl Render for QuestionView {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(Icon::new(L::Send).size(px(16.)).text_color(p.accent))
+                    .child(Icon::new(L::Send).size(icon::MD).text_color(p.accent))
                     .child(div().text_xs().text_color(p.text_secondary).child("Ferry"))
                     .children((waiting > 0).then(|| div().ml_auto().text_xs().text_color(p.text_secondary).child(format!("+{waiting}"))))
                     // (it can always be closed: as its "no", issue 394)
@@ -756,8 +746,8 @@ impl Render for QuestionView {
                             .rounded(crate::theme::RADIUS_SM)
                             .cursor_pointer()
                             .hover(|s| s.bg(p.hover))
-                            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Kapat")).build(w, cx))
-                            .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Kapat"), cx))
+                            .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
                             .on_click(move |_, _, cx| answer(&qx, false, cx)),
                     ),
             )
@@ -776,7 +766,7 @@ impl Render for QuestionView {
         let vh = window.viewport_size().height;
         div()
             .size_full()
-            .when_some(fill, |d, f| d.bg(f))
+            .bg(p.popup_fill(self.surface, self.glass.as_ref()))
             .text_color(p.text)
             .child(
                 div().relative().w_full().child(content).child(
@@ -866,7 +856,8 @@ pub(crate) fn send(peer: &Peer, paths: Vec<PathBuf>, cx: &mut App) {
 
 /// Settings > Ferry.
 pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
-    use crate::settings_view::{button, card, dropdown, section, switch};
+    use crate::settings_spec::note_line;
+    use crate::settings_view::{button, card, card_body, dropdown, needs_on, section, shell, switch};
     let on = s.ferry_enabled;
     let mut v = vec![card(
         p,
@@ -875,19 +866,27 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Aynı ağdaki rustyfiles'lar birbirini bulur; dosyalar şifreli olarak doğrudan cihazdan cihaza gider, sunucu ya da hesap yok. Açınca Windows Güvenlik Duvarı rustyfiles'ın ağı kullanmasına izin vermenizi isteyebilir: özel ağlar için izin verin.")),
         switch("ferry-on", p, on, move |_, cx| settings::update(cx, |s| s.ferry_enabled = !on)),
     )];
-    if !on {
-        return v;
-    }
-    let (nearby, peers, problem) = cx.try_global::<Ferry>().map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone())).unwrap_or_default();
+    // Ferry's settings are there with Ferry off too, dimmed, each with a Turn on (settings redesign 1.10, F9): the page used to end
+    // at its switch, so a person could not see what Ferry would do before turning it on, and the search found none of it. The
+    // devices it finds are no setting: they are listed while it runs.
+    let n = std::cell::Cell::new(0usize);
+    let need = |row: AnyElement| -> AnyElement {
+        n.set(n.get() + 1);
+        needs_on(p, ("ferry-needs", n.get()), on, t!("Ferry'yi kullan"), row, |_, cx| settings::update(cx, |s| s.ferry_enabled = true))
+    };
+    let (nearby, peers, problem) = if on { cx.try_global::<Ferry>().map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone())).unwrap_or_default() } else { Default::default() };
     if let Some(problem) = problem {
         v.push(card(p, L::TriangleAlert, t!("Yakındaki cihazlar aranamıyor"), Some(problem.as_str()), div().into_any_element()));
     }
-    v.push(card(
+    // While Ferry runs, this page on screen shows the PC to everyone (`page_seen`), so the list reads Everyone though nobody picked
+    // it: the line says why, and that leaving the page puts the earlier choice back (design 1.10; it was silent).
+    let seen_by_all = nearby.is_some();
+    v.push(need(shell(p).child(card_body(
         p,
         L::Eye,
-        t!("Bu bilgisayarı kimler görebilir"),
-        Some(t!("Herkes seçeneği 10 dakika sürer, sonra yalnız güvenilir cihazlara döner. Eşleşmemiş bir cihazdan dosya almak ya da onunla eşleşmek için Herkes seçili olmalı.")),
-        dropdown(
+        t!("Bu bilgisayarı kimler görebilir").into(),
+        Some(t!("Herkes seçeneği 10 dakika sürer, sonra yalnız güvenilir cihazlara döner. Eşleşmemiş bir cihazdan dosya almak ya da onunla eşleşmek için Herkes seçili olmalı.").into()),
+        Some(dropdown(
             "ferry-vis",
             p,
             s.ferry_visibility,
@@ -900,10 +899,12 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 s.ferry_visibility = v;
                 CHOSEN.store(true, Ordering::Relaxed);
             },
-        ),
-    ));
+        )),
+    ))
+    .when(seen_by_all, |d| d.child(note_line(p, t!("Bu sayfa açıkken bu bilgisayarı herkes görür; sayfadan çıkınca önceki seçim geri gelir. Listeden yaptığınız seçim kalır."), false)))
+    .into_any_element()));
     let name = name_of(s);
-    v.push(card(
+    v.push(need(card(
         p,
         L::Pencil,
         t!("Cihaz adı"),
@@ -924,10 +925,10 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 cx,
             );
         }),
-    ));
+    )));
     let inbox = inbox_of(s).to_string_lossy().into_owned();
     let custom = !s.ferry_inbox.trim().is_empty();
-    v.push(card(
+    v.push(need(card(
         p,
         L::FolderDown,
         t!("Gelen dosyalar"),
@@ -949,19 +950,19 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .detach();
             }))
             .into_any_element(),
-    ));
+    )));
     let auto = s.ferry_auto_accept_trusted;
-    v.push(card(
+    v.push(need(card(
         p,
         L::ShieldCheck,
         t!("Güvenilir cihazlardan sormadan al"),
         Some(t!("Eşleştirdiğiniz cihazların gönderdikleri doğrudan Gelen dosyalar klasörüne iner; diğer cihazlar her seferinde sorulur.")),
         switch("ferry-auto", p, auto, move |_, cx| settings::update(cx, |s| s.ferry_auto_accept_trusted = !auto)),
-    ));
+    )));
 
     v.push(section(p, t!("Yakındaki cihazlar")));
     let everyone = s.ferry_visibility == FerryVisibility::Everyone;
-    v.push(card(
+    v.push(need(card(
         p,
         L::RefreshCw,
         t!("Cihazları yeniden ara"),
@@ -975,8 +976,8 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 }
             }))
             .into_any_element(),
-    ));
-    if peers.is_empty() {
+    )));
+    if on && peers.is_empty() {
         v.push(card(
             p,
             L::Wifi,

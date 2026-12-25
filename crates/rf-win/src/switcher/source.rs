@@ -4,7 +4,7 @@
 //!   cheap facts the Alt+Tab walk needs (its style, its root owner, its last active popup); a visible one also gets its class,
 //!   title, size, cloak bits and process. No window is sent a message: titles are read the way the taskbar's list reads them.
 //! * [`desktops`] asks the virtual desktop manager (`IVirtualDesktopManager`, documented, in-process) for the windows that need it:
-//!   only those cloaked by the shell, usually a handful. It is COM, so it runs on the shell thread (`sta::call`, with a limit)
+//!   only those cloaked by the shell, usually a handful. It is COM, so it runs on a thread of its own (`sta::call_desktops`, with a limit)
 //!   unless the caller says [`ComRoute::CallingThread`] (the windowless probe, which has no shell thread and creates no window).
 //! * [`app_process`] finds the process a Store app's frame really belongs to (the frame is a window of `ApplicationFrameHost`; the
 //!   app's own window is a `CoreWindow` child of it), so that the program name, the icon and "windows of this app" are the app's.
@@ -23,14 +23,14 @@ use windows::core::{BOOL, w};
 
 use super::rules::{Desktop, WindowFacts};
 
-/// How long the shell thread may take to answer the virtual desktop questions.
+/// How long that thread may take to answer the virtual desktop questions.
 pub const DESKTOP_LIMIT: Duration = Duration::from_millis(400);
 
 /// Where the COM calls run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComRoute {
-    /// On the shell STA thread through `sta::call` (what the app uses).
-    ShellThread,
+    /// On the STA thread kept for it, through `sta::call_desktops` (what the app uses).
+    OwnThread,
     /// On the calling thread, which becomes an apartment (the windowless probe: no shell thread, so no window at all).
     CallingThread,
 }
@@ -70,7 +70,7 @@ pub fn is_shell_window(h: isize) -> bool {
 
 // ---------------------------------------------------------------- the facts
 
-fn cloak_bits(h: HWND) -> u32 {
+pub(crate) fn cloak_bits(h: HWND) -> u32 {
     let mut v: u32 = 0;
     if unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() { v } else { 0 }
 }
@@ -109,6 +109,7 @@ fn facts_of(h: HWND) -> WindowFacts {
     if !visible {
         return f;
     }
+    f.off_taskbar = crate::tasklist::off_taskbar(raw);
     f.cloak = cloak_bits(h);
     f.minimized = unsafe { IsIconic(h) }.as_bool();
     f.class = class_of(h);
@@ -163,7 +164,7 @@ fn ask_desktops(hwnds: &[isize]) -> HashMap<isize, Desktop> {
     out
 }
 
-/// Where each of `hwnds` is. A window the manager could not answer for (or all of them, when the shell thread did not answer in
+/// Where each of `hwnds` is. A window the manager could not answer for (or all of them, when the thread did not answer in
 /// [`DESKTOP_LIMIT`]) is missing from the map, which the rules read as `Unknown`.
 pub fn desktops(hwnds: Vec<isize>, route: ComRoute) -> HashMap<isize, Desktop> {
     if hwnds.is_empty() {
@@ -171,7 +172,7 @@ pub fn desktops(hwnds: Vec<isize>, route: ComRoute) -> HashMap<isize, Desktop> {
     }
     match route {
         ComRoute::CallingThread => ask_desktops(&hwnds),
-        ComRoute::ShellThread => crate::sta::call(DESKTOP_LIMIT, move || ask_desktops(&hwnds)).unwrap_or_default(),
+        ComRoute::OwnThread => crate::sta::call_desktops(DESKTOP_LIMIT, move || ask_desktops(&hwnds)).unwrap_or_default(),
     }
 }
 
@@ -287,7 +288,7 @@ mod tests {
 
     #[test]
     fn no_desktop_questions_for_no_windows() {
-        assert!(desktops(Vec::new(), ComRoute::ShellThread).is_empty());
+        assert!(desktops(Vec::new(), ComRoute::OwnThread).is_empty());
         assert!(desktops(Vec::new(), ComRoute::CallingThread).is_empty());
     }
 

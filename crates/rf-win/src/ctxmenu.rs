@@ -358,6 +358,8 @@ pub struct ShellItem {
     pub verb: String,
     pub icon: Option<ShellIcon>,
     pub enabled: bool,
+    /// Whether the row has Windows' tick (OneDrive's "Always keep on this device" when it is on), see [`has_tick`].
+    pub checked: bool,
     pub separator: bool,
     pub children: Vec<ShellItem>,
     /// A submenu [`build_deferring`] left unfilled (the shell fills it when it opens, and that is slow: "Open with" took 70–210 ms):
@@ -514,7 +516,8 @@ fn open_with_icon_locations(ext: &str) -> std::collections::HashMap<String, Stri
         let mut location = windows::core::PWSTR::null();
         let mut index = 0i32;
         if !name.is_empty() && unsafe { h.GetIconLocation(&mut location, &mut index) }.is_ok() {
-            out.insert(name, take(location));
+            // (looked up by the menu row's label, which is shown this way: see `parse_label`)
+            out.insert(readable_label(&name).to_string(), take(location));
         }
     }
     out
@@ -632,12 +635,13 @@ fn needs_state_wait(items: &[ShellItem]) -> bool {
     })
 }
 
-/// Copies the `enabled` of the rows of `fresh` (same menu read again) onto `items`, by command id.
+/// Copies the `enabled` and `checked` of the rows of `fresh` (same menu read again) onto `items`, by command id.
 fn apply_states(items: &mut [ShellItem], fresh: &[ShellItem]) {
     for i in items.iter_mut() {
         if i.id != 0 {
             if let Some(f) = fresh.iter().find(|f| f.id == i.id) {
                 i.enabled = f.enabled;
+                i.checked = f.checked;
             }
         }
         if !i.children.is_empty() {
@@ -970,7 +974,18 @@ pub fn parse_label(raw: &str) -> (String, Option<String>, Option<char>) {
         }
         out.push(c);
     }
-    (out.trim().to_string(), hint, mnemonic)
+    (readable_label(out.trim()).to_string(), hint, mnemonic)
+}
+
+/// A name as the menu shows it: without the U+FFFD and spaces around a readable name (issue 5498: a verb registered under a
+/// name that lost its text, "�� EmEditor ��"). Damage inside the name, a name with no letter or digit left and a name without
+/// damage at its ends stay as they are. Display only: verbs and ids are untouched.
+pub fn readable_label(label: &str) -> &str {
+    let around = |c: char| c == '\u{FFFD}' || c.is_whitespace();
+    let inner = label.trim_matches(around);
+    // (U+FFFD in the whole and none in what is left: it was only at the ends)
+    let damaged_end = label.contains('\u{FFFD}') && !inner.contains('\u{FFFD}');
+    if damaged_end && inner.chars().any(char::is_alphanumeric) { inner } else { label }
 }
 
 /// "&Open\tCtrl+O" → ("Open", Some("Ctrl+O")); "&&" stays a literal ampersand.
@@ -1016,6 +1031,7 @@ unsafe fn read_menu(
                 verb: String::new(),
                 icon: None,
                 enabled: false,
+                checked: false,
                 separator: true,
                 children: Vec::new(),
                 deferred: None,
@@ -1049,6 +1065,7 @@ unsafe fn read_menu(
                     verb,
                     icon: unsafe { item_icon(&mii) },
                     enabled: !mii.fState.contains(MFS_DISABLED),
+                    checked: has_tick(&mii),
                     separator: false,
                     children: Vec::new(),
                     deferred: Some(k),
@@ -1077,6 +1094,7 @@ unsafe fn read_menu(
             verb,
             icon: unsafe { item_icon(&mii) },
             enabled: !mii.fState.contains(MFS_DISABLED),
+            checked: has_tick(&mii),
             separator: false,
             children,
             deferred: None,
@@ -1117,6 +1135,13 @@ unsafe fn item_icon(mii: &windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW
     use windows::Win32::UI::WindowsAndMessaging::MFS_CHECKED;
     let mark = if mii.fState.contains(MFS_CHECKED) { mii.hbmpChecked } else { mii.hbmpUnchecked };
     unsafe { bitmap_bgra(mii.hbmpItem).or_else(|| bitmap_bgra(mark)) }
+}
+
+/// Whether Windows draws its own tick on the item. A checked item with a picture of its own in `hbmpChecked` shows that picture
+/// instead, which [`item_icon`] reads.
+fn has_tick(mii: &windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::MFS_CHECKED;
+    mii.fState.contains(MFS_CHECKED) && mii.hbmpChecked.is_invalid()
 }
 
 /// Reads a menu item bitmap as BGRA. Special `HBMMENU_*` values (owner-drawn callbacks,
@@ -1398,7 +1423,7 @@ mod tests {
     }
 
     fn leaf(id: u32, verb: &str, enabled: bool) -> ShellItem {
-        ShellItem { id, label: format!("row{id}"), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled, separator: false, children: Vec::new(), deferred: None }
+        ShellItem { id, label: format!("row{id}"), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled, checked: false, separator: false, children: Vec::new(), deferred: None }
     }
 
     #[test]
@@ -1426,6 +1451,8 @@ mod tests {
         apply_states(&mut items, &[leaf(1, "", true), leaf(2, "open", true)]);
         assert!(items[0].enabled && items[1].enabled);
         assert!(!needs_state_wait(&items));
+        apply_states(&mut items, &[ShellItem { checked: true, ..leaf(1, "", true) }]);
+        assert!(items[0].checked && !items[1].checked);
     }
     #[test]
     fn only_a_single_shortcut_is_looked_into_for_open_file_location() {
@@ -1473,6 +1500,57 @@ mod tests {
         assert_eq!(parse_label("Save && Close"), ("Save & Close".to_string(), None, None));
         assert_eq!(parse_label("Rock & Roll"), ("Rock  Roll".to_string(), None, None));
         assert_eq!(parse_label("Trailing&"), ("Trailing".to_string(), None, None));
+    }
+
+    #[test]
+    fn damage_around_a_readable_name_is_not_shown() {
+        // issue 5498: a verb registered as "�� EmEditor ��"
+        for raw in ["\u{FFFD}\u{FFFD} EmEditor \u{FFFD}\u{FFFD}", "\u{FFFD}\u{FFFD} EmEditor", "EmEditor \u{FFFD}", " \u{FFFD} \u{FFFD}EmEditor\u{FFFD} "] {
+            assert_eq!(readable_label(raw), "EmEditor", "{raw:?}");
+        }
+        assert_eq!(parse_label("\u{FFFD}\u{FFFD} Em&Editor \u{FFFD}\u{FFFD}\tCtrl+E"), ("EmEditor".to_string(), Some("Ctrl+E".to_string()), Some('e')));
+        assert_eq!(parse_label("\u{FFFD}\u{FFFD} EmEditor(&E) \u{FFFD}\u{FFFD}"), ("EmEditor(E)".to_string(), None, Some('e')));
+        // a lone surrogate becomes U+FFFD on the way from UTF-16
+        assert_eq!(readable_label(&String::from_utf16_lossy(&[0xD800, 0x20, 0x41, 0x20, 0xDC00])), "A");
+        // left as they are: damage inside the name, no name at all, no damage
+        for raw in ["Em\u{FFFD}Editor", "\u{FFFD} Em\u{FFFD}Editor \u{FFFD}", "\u{FFFD}\u{FFFD}", "\u{FFFD} \u{FFFD}", "\u{FFFD} ... \u{FFFD}", "  EmEditor  ", "-", ""] {
+            assert_eq!(readable_label(raw), raw, "{raw:?}");
+        }
+    }
+
+    /// A context menu that knows no verbs: what [`read_menu`] needs to read a menu built here, with no shell object.
+    #[windows::core::implement(IContextMenu)]
+    struct NoVerbs;
+
+    impl windows::Win32::UI::Shell::IContextMenu_Impl for NoVerbs_Impl {
+        fn QueryContextMenu(&self, _: windows::Win32::UI::WindowsAndMessaging::HMENU, _: u32, _: u32, _: u32, _: u32) -> windows::core::HRESULT {
+            E_NOTIMPL
+        }
+        fn InvokeCommand(&self, _: *const windows::Win32::UI::Shell::CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetCommandString(&self, _: usize, _: u32, _: *const u32, _: windows::core::PSTR, _: u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    #[test]
+    fn a_damaged_menu_row_is_read_by_its_readable_name_and_keeps_its_id() {
+        unsafe {
+            let damaged = crate::wide::wide("\u{FFFD}\u{FFFD} Em&Editor \u{FFFD}\u{FFFD}");
+            let hmenu = CreatePopupMenu().unwrap();
+            InsertMenuW(hmenu, 0, MF_BYPOSITION | MF_STRING, 7, PCWSTR(damaged.as_ptr())).unwrap();
+            // a submenu not filled yet repeats its parent's text, damage and all: still told as one to leave for later
+            let sub = CreatePopupMenu().unwrap();
+            InsertMenuW(sub, 0, MF_BYPOSITION | MF_STRING, 8, PCWSTR(damaged.as_ptr())).unwrap();
+            InsertMenuW(hmenu, 1, MF_BYPOSITION | MF_STRING | windows::Win32::UI::WindowsAndMessaging::MF_POPUP, sub.0 as usize, PCWSTR(damaged.as_ptr())).unwrap();
+            let cm: IContextMenu = NoVerbs.into();
+            let mut later = Vec::new();
+            let items = read_menu(&cm, None, None, hmenu, 0, Some(&mut later));
+            let got: Vec<_> = items.iter().map(|i| (i.label.as_str(), i.id, i.mnemonic, i.deferred)).collect();
+            assert_eq!(got, [("EmEditor", 7, Some('e'), None), ("EmEditor", 0, Some('e'), Some(0))]);
+            let _ = DestroyMenu(hmenu);
+        }
     }
 
     #[test]
@@ -1549,15 +1627,16 @@ mod tests {
             // 4) a checked item with an explicit checked bitmap uses hbmpChecked
             insert(3, true, HBITMAP::default(), colour);
 
-            let read = |i: u32| {
+            let info = |i: u32| {
                 let mut mii = MENUITEMINFOW {
                     cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
                     fMask: MIIM_STATE | MIIM_BITMAP | MIIM_CHECKMARKS,
                     ..Default::default()
                 };
                 GetMenuItemInfoW(hmenu, i, true, &mut mii).unwrap();
-                item_icon(&mii)
+                mii
             };
+            let read = |i: u32| item_icon(&info(i));
             let icon = read(0).expect("the colour picture is the icon");
             assert_eq!((icon.width, icon.height), (16, 16));
             assert!(!icon.monochrome);
@@ -1574,6 +1653,8 @@ mod tests {
             let checked_icon = read(3).expect("checked item reads hbmpChecked");
             assert_eq!((checked_icon.width, checked_icon.height), (16, 16));
             assert!(!checked_icon.monochrome);
+            // only the standard mark is a tick: not an unchecked item, nor one that shows its own picture
+            assert_eq!([0, 1, 2, 3].map(|i| has_tick(&info(i))), [false, false, true, false]);
 
             let _ = DestroyMenu(hmenu);
             let _ = DeleteObject(HGDIOBJ(colour.0));

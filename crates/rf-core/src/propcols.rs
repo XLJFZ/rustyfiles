@@ -122,14 +122,6 @@ impl ChosenColumns {
             c.width = width.clamp(MIN_WIDTH, MAX_WIDTH);
         }
     }
-
-    /// Moves a column to a new place (the others close up).
-    pub fn move_to(&mut self, from: usize, to: usize) {
-        if from < self.cols.len() && to < self.cols.len() && from != to {
-            let c = self.cols.remove(from);
-            self.cols.insert(to, c);
-        }
-    }
 }
 
 /// How many of the columns, taken in order, fit into `room` pixels (a column is shown whole or not at all).
@@ -536,7 +528,7 @@ pub fn category_of_ext(ext: &str) -> Option<Category> {
         Some(Category::Pictures)
     } else if is(&["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac"]) {
         Some(Category::Music)
-    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "flv"]) {
+    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "flv", "mxf", "m2v", "vob"]) {
         Some(Category::Video)
     } else if is(&["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf"]) {
         Some(Category::Documents)
@@ -625,6 +617,10 @@ mod tests {
     fn a_folder_is_of_the_kind_most_of_its_files_are() {
         assert_eq!(category_of_ext("JPG"), Some(Category::Pictures));
         assert_eq!(category_of_ext("ts"), Some(Category::Video));
+        // the player opens these too, so their folder offers the video properties (issue 2852)
+        assert_eq!(category_of_ext("mxf"), Some(Category::Video));
+        assert_eq!(category_of_ext("M2V"), Some(Category::Video));
+        assert_eq!(category_of_ext("vob"), Some(Category::Video));
         assert_eq!(category_of_ext("txt"), None);
         let photos = [Some("jpg"), Some("jpg"), Some("png"), None, Some("txt")];
         assert_eq!(dominant_category(photos), Some(Category::Pictures));
@@ -661,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn columns_are_capped_toggled_and_moved() {
+    fn columns_are_capped_and_toggled() {
         let mut c = ChosenColumns::default();
         for i in 0..MAX_COLUMNS + 3 {
             c.toggle(&format!("System.Test.P{i}"), 100);
@@ -671,8 +667,6 @@ mod tests {
         assert_eq!(c.len(), MAX_COLUMNS - 1);
         assert!(c.toggle("System.Test.New", 5), "room again");
         assert_eq!(c.get(c.len() - 1).unwrap().width, MIN_WIDTH, "a width is kept in range");
-        c.move_to(0, 2);
-        assert_eq!(c.get(2).unwrap().name, "System.Test.P1");
         c.set_width(0, 5000);
         assert_eq!(c.get(0).unwrap().width, MAX_WIDTH);
         assert!(!c.toggle("bad name", 100));

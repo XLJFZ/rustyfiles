@@ -352,7 +352,7 @@ pub fn fold_search(s: &str) -> String {
     if s.is_ascii() {
         return s.to_ascii_lowercase();
     }
-    fold_case(s).chars().map(plain_letter).collect()
+    fold_case(s).chars().filter(|c| !unseen_mark(*c)).map(plain_letter).collect()
 }
 
 /// [`fold_search`] as the characters a matcher compares, with no text made in between: this runs for every name a search
@@ -362,7 +362,13 @@ pub fn fold_search_chars(s: &str) -> Vec<char> {
     if s.is_ascii() {
         return s.bytes().map(|b| b.to_ascii_lowercase() as char).collect();
     }
-    fold_case(s).chars().map(plain_letter).collect()
+    fold_case(s).chars().filter(|c| !unseen_mark(*c)).map(plain_letter).collect()
+}
+
+/// The marks between letters that show nothing: the half-space (U+200C), which Persian is written with and without ("می‌خواهم",
+/// "میخواهم"), the joiner, and the left-to-right and right-to-left marks a pasted name can carry.
+fn unseen_mark(c: char) -> bool {
+    matches!(c, '\u{200C}'..='\u{200F}')
 }
 
 /// A folded letter as the plain one a search accepts for it.
@@ -463,6 +469,23 @@ mod fold_tests {
         for name in ["Report (copy).DOCX", "Şarkı.mp3", "IŞIK.txt", "ٱلْكِتَاب.pdf", "cafe\u{0301}.pdf", ""] {
             assert_eq!(fold_search_chars(name).into_iter().collect::<String>(), fold_search(name), "{name:?}");
         }
+    }
+
+    #[test]
+    fn search_does_not_need_the_marks_nobody_sees() {
+        for (typed, name) in [
+            // Persian with and without its half-space
+            ("میخواهم", "می\u{200C}خواهم.txt"),
+            ("می\u{200C}خواهم", "میخواهم.txt"),
+            ("کتابها", "کتاب\u{200C}ها"),
+            // direction marks that came along with a pasted name
+            ("report 2026", "\u{200F}report\u{200E} 2026.pdf"),
+        ] {
+            assert!(fold_search(name).contains(&fold_search(typed)), "{typed} -> {name}");
+            assert_eq!(fold_search_chars(name).into_iter().collect::<String>(), fold_search(name), "{name:?}");
+        }
+        // the organizing rules, which move files, fold with `fold_case` and still tell the two apart
+        assert_ne!(fold_case("می\u{200C}خواهم"), fold_case("میخواهم"));
     }
 
     #[test]

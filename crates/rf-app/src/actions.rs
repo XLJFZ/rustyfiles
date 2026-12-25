@@ -1,6 +1,6 @@
-use gpui_kit::*;
+use gpui::*;
 
-gpui_kit::actions!(
+gpui::actions!(
     rustyfiles,
     [
         GoBack,
@@ -82,6 +82,10 @@ gpui_kit::actions!(
         SwitchPane,
         /// The two panes' folders compared: what one lacks, what is newer, what differs (Shift+F2, as in Total Commander).
         ComparePanes,
+        /// The list of drives for the left pane (Alt+F1, as in Total Commander; with one pane, for it).
+        DrivePickerLeft,
+        /// The list of drives for the right pane (Alt+F2, as in Total Commander; with one pane, for it).
+        DrivePickerRight,
         /// The files of the same name, size and time in the two compared panes read and compared byte by byte.
         CompareContents,
         /// The subfolders of the two compared panes compared too, or no longer: a folder with something different inside is marked,
@@ -133,6 +137,8 @@ gpui_kit::actions!(
         SplitPaneStacked,
         CloseActivePane,
         OpenInNewWindow,
+        /// The selected folder (or browsable archive) in a new tab, as the context menu's row does (issue 5113).
+        OpenSelectedInNewTab,
         OpenTerminalAdmin,
         OrganizeFolder,
         ToggleAllGroups,
@@ -152,7 +158,7 @@ gpui_kit::actions!(
 );
 
 pub const FOLDER_CTX: &str = "FolderView";
-/// The folder tree's key context. Tab is bound in it (to [`LeaveTree`]) because the component library binds Tab at the window's
+/// The folder tree's key context. Tab is bound in it (to [`LeaveTree`]) because rf-ui binds Tab at the window's
 /// root to "focus the next tab stop": a binding is matched before any key listener is asked, so the tree's own key handler never
 /// saw Tab, and the keyboard stayed in the tree (issue 38: "TAB seems to be buggy, mine is not going anywhere"). A binding in a
 /// context nearer to the focus wins over the root's.
@@ -164,9 +170,18 @@ pub const DIALOG_CTX: &str = "Dialog";
 pub const PICK_NAME_CTX: &str = "PickName";
 
 /// Where our own bindings (the built-in ones and the user's) lie in the app's list of bindings: [`rebind`] takes exactly these
-/// out before it binds anew, and leaves the component library's alone.
+/// out before it binds anew, leaving rf-ui and the desktop's bindings in place.
 struct Bound(std::ops::Range<usize>);
 impl Global for Bound {}
+
+impl Bound {
+    fn remaining(&self, map: &Keymap) -> Option<Vec<KeyBinding>> {
+        if self.0.end > map.bindings().len() { return None; }
+        let before = map.bindings().take(self.0.start);
+        let after = map.bindings().skip(self.0.end);
+        Some(before.chain(after).cloned().collect())
+    }
+}
 
 /// Binds the built-in shortcuts and the user's own, from the settings and the keyboard layout as they are now: at startup, and
 /// again whenever either changes. The bindings of an earlier call are taken out first.
@@ -177,15 +192,16 @@ impl Global for Bound {}
 /// program started in (the same reporter: "Hotkeys like Ctrl+Shift+digit don't work in Russian layout reliably": Shift+2 is `@`
 /// in English and `"` in Russian, so after a switch of layouts the keys were bound to nothing).
 pub fn rebind(cx: &mut App) {
-    let all: Vec<KeyBinding> = cx.key_bindings().borrow().bindings().cloned().collect();
-    let ours = cx.try_global::<Bound>().map(|b| b.0.clone()).filter(|r| r.end <= all.len()).unwrap_or(all.len()..all.len());
-    let others: Vec<KeyBinding> = all.into_iter().enumerate().filter(|(i, _)| !ours.contains(i)).map(|(_, b)| b).collect();
-    cx.clear_key_bindings();
-    let start = others.len();
-    cx.bind_keys(others);
+    let keymap = cx.key_bindings();
+    // At startup there is nothing to replace. Keep the controls' freshly installed keys in place.
+    if let Some(others) = cx.try_global::<Bound>().and_then(|bound| bound.remaining(&keymap.borrow())) {
+        cx.clear_key_bindings();
+        cx.bind_keys(others);
+    }
+    let start = keymap.borrow().bindings().len();
     bind(cx);
     bind_user(cx);
-    let end = cx.key_bindings().borrow().bindings().len();
+    let end = keymap.borrow().bindings().len();
     cx.set_global(Bound(start..end));
 }
 
@@ -193,14 +209,15 @@ pub fn rebind(cx: &mut App) {
 fn bind_user(cx: &mut App) {
     let map = cx.global::<crate::settings::Settings>().keybindings.clone();
     let mut bindings = Vec::new();
-    for (keys, action) in map {
+    // (in the order recorded: of two commands on the same keys the one bound last runs, the most recently recorded, issue 5006)
+    for (keys, action) in map.pairs() {
         // a command whose shortcut was taken away: no key (its built-in keys are left out by `bind_defaults`)
-        if crate::keymap_editor::is_cleared(&keys) {
+        if crate::keymap_editor::is_cleared(keys) {
             continue;
         }
-        let name = if action.contains("::") { action.clone() } else { format!("rustyfiles::{action}") };
+        let name = if action.contains("::") { action.to_string() } else { format!("rustyfiles::{action}") };
         match cx.build_action(&name, None) {
-            Ok(a) => match user_binding(&keys, a, cx) {
+            Ok(a) => match user_binding(keys, a, cx) {
                 Ok(b) => bindings.push(b),
                 Err(e) => log::warn!("keybinding {keys:?}: {e}"),
             },
@@ -216,7 +233,7 @@ fn bind_user(cx: &mut App) {
 /// WHY (issue 1031: "I set F as the shortcut for New folder; typing F in the new folder's name creates another one"). A binding is
 /// matched before the text box is asked, and the box has no binding of its own for a letter, so the shortcut took every F typed.
 pub(crate) fn user_binding(keys: &str, action: Box<dyn Action>, cx: &App) -> Result<KeyBinding, InvalidKeystrokeError> {
-    // ("Input" is the component library's context for every text box; a rule with `!` is false when it is anywhere on the focus path)
+    // ("Input" is the context for every text box; a rule with `!` is false when it is anywhere on the focus path)
     let outside_text = if types_text(keys) { KeyBindingContextPredicate::parse("!Input").ok().map(std::rc::Rc::new) } else { None };
     KeyBinding::load(keys, action, outside_text, false, None, cx)
 }
@@ -244,7 +261,7 @@ pub(crate) fn types_text(keys: &str) -> bool {
 /// A shortcut set or reset in Settings binds everything anew ([`rebind`]), so this holds at once.
 fn bind_defaults(cx: &mut App, bindings: impl IntoIterator<Item = KeyBinding>) {
     let custom: std::collections::HashSet<String> =
-        cx.global::<crate::settings::Settings>().keybindings.values().map(|a| short_name(a).to_string()).collect();
+        cx.global::<crate::settings::Settings>().keybindings.pairs().map(|(_, a)| short_name(a).to_string()).collect();
     cx.bind_keys(without_customized(bindings, &custom));
 }
 
@@ -339,12 +356,6 @@ fn bind(cx: &mut App) {
         KeyBinding::new("shift-tab", FocusPrevPane, Some(PICK_NAME_CTX)),
     ]);
     bind_defaults(cx, [KeyBinding::new("tab", DialogNext, Some(DIALOG_CTX)), KeyBinding::new("shift-tab", DialogPrev, Some(DIALOG_CTX))]);
-    // Issue 2037: the library binds Ctrl+C and Ctrl+V in text boxes but not the old Windows chords, so those fell through
-    // to the file list and copied or pasted files while the address bar, rename box or search box had the keyboard.
-    bind_defaults(cx, [
-        KeyBinding::new("ctrl-insert", gpui_kit::base::input::Copy, Some("Input")),
-        KeyBinding::new("shift-insert", gpui_kit::base::input::Paste, Some("Input")),
-    ]);
     bind_defaults(cx, nav_bindings());
     bind_defaults(cx, [
         KeyBinding::new("alt-up", GoUp, None),
@@ -416,6 +427,8 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-t", ToggleTheme, None),
         KeyBinding::new("ctrl-shift-d", ToggleDualPane, None),
         KeyBinding::new("shift-f2", ComparePanes, None),
+        KeyBinding::new("alt-f1", DrivePickerLeft, None),
+        KeyBinding::new("alt-f2", DrivePickerRight, None),
         KeyBinding::new("f6", SwitchPane, None),
         KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, None),
         KeyBinding::new("ctrl-alt-shift-r", RestartApp, None),
@@ -437,6 +450,8 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseTab, None),
         KeyBinding::new("ctrl-shift-w", CloseActivePane, None),
         KeyBinding::new("ctrl-alt-enter", OpenInNewWindow, f),
+        // Shift+Enter: the selected folder in a new tab, the keyboard way to the context menu row (issue 5113)
+        KeyBinding::new("shift-enter", OpenSelectedInNewTab, f),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         // as in browsers (discussion 916: "CTRL+PAGE_UP ... CTRL+PAGE_DOWN ... exactly like the behavior we can see on browser tabs")
@@ -462,6 +477,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-`", OpenTerminal, None),
     ]);
     bind_layout_shifted(cx);
+    bind_layout_digits(cx);
 }
 
 thread_local! {
@@ -513,12 +529,85 @@ fn bind_layout_shifted(cx: &mut App) {
     bind_defaults(cx, bindings);
 }
 
+/// Whether `key` (the name GPUI gives a top-row digit key pressed with Ctrl on this layout) should get its own Ctrl+1..9 binding: not
+/// when it is a digit (`ctrl-1` is bound already), an ASCII letter (it would take a Ctrl+letter command) or a key the zoom uses.
+fn digit_form_wanted(key: &str) -> bool {
+    let mut chars = key.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return false };
+    !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '=')
+}
+
+/// Ctrl+1..9 (switch to tab N) in the layout's own form of the top-row keys.
+///
+/// WHY (Discord thread 1583926719524642978, French AZERTY, since 1.3.x): GPUI names a top-row key pressed without Shift by the
+/// layout's unshifted character, so Ctrl+2 there arrives as `ctrl-é` and `ctrl-2` matched only the numpad (and Ctrl+Shift+2, whose
+/// shifted character is the digit).
+fn bind_layout_digits(cx: &mut App) {
+    let actions: [Box<dyn Fn() -> Box<dyn Action>>; 9] = [
+        Box::new(|| Box::new(SelectTab1)),
+        Box::new(|| Box::new(SelectTab2)),
+        Box::new(|| Box::new(SelectTab3)),
+        Box::new(|| Box::new(SelectTab4)),
+        Box::new(|| Box::new(SelectTab5)),
+        Box::new(|| Box::new(SelectTab6)),
+        Box::new(|| Box::new(SelectTab7)),
+        Box::new(|| Box::new(SelectTab8)),
+        Box::new(|| Box::new(SelectTab9)),
+    ];
+    let mut bindings = Vec::new();
+    for (i, action) in actions.iter().enumerate() {
+        let Some(ch) = rf_win::keys::unshifted_char(0x31 + i as u16) else { continue };
+        if !digit_form_wanted(&ch) {
+            continue;
+        }
+        let keys = format!("ctrl-{ch}");
+        match KeyBinding::load(&keys, action(), None, false, None, cx) {
+            Ok(b) => bindings.push(b),
+            Err(e) => log::debug!("layout binding {keys:?}: {e}"),
+        }
+    }
+    bind_defaults(cx, bindings);
+}
+
 #[cfg(test)]
 mod tests {
     // (not `super::*`: gpui's `test` macro would take the place of `#[test]`)
     use super::{BackspaceDecision, DuplicateItems, FOLDER_CTX, NewTab, ParentBackspace, ZoomIn, nav_bindings, parent_backspace_target, short_name, types_text, without_customized};
     use rf_core::Location;
-    use gpui_kit::{KeyBinding, Keystroke, OperatingSystem};
+    use gpui::{Action, KeyBinding, Keymap, Keystroke, OperatingSystem};
+
+    #[test]
+    fn only_layout_digit_forms_that_take_nothing_else_are_bound() {
+        // French AZERTY's top row: & é " ' ( - è _ ç
+        for k in ["&", "é", "\"", "'", "(", "è", "_", "ç"] {
+            assert!(super::digit_form_wanted(k), "{k}");
+        }
+        // a digit is bound already, a letter is a Ctrl+letter command, the minus is Zoom out; "ab" is no one key
+        for k in ["2", "a", "-", "+", "=", "ab", ""] {
+            assert!(!super::digit_form_wanted(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn rebinding_keeps_control_keys_and_later_window_bindings_once() {
+        let map = Keymap::new(vec![
+            KeyBinding::new("tab", rf_ui::input::NextField, Some("RfField")),
+            KeyBinding::new("ctrl-t", NewTab, None),
+            KeyBinding::new("ctrl-d", DuplicateItems, None),
+            KeyBinding::new("ctrl-+", ZoomIn, Some("DesktopView")),
+        ]);
+        let kept = super::Bound(1..3).remaining(&map).unwrap();
+        let names: Vec<_> = kept.iter().map(|b| b.action().name()).collect();
+        assert_eq!(names, ["rf_field::NextField", "rustyfiles::ZoomIn"]);
+        assert!(super::Bound(1..5).remaining(&map).is_none());
+    }
+
+    #[test]
+    fn saved_shortcuts_keep_their_action_names() {
+        assert_eq!(NewTab.name(), "rustyfiles::NewTab");
+        #[cfg(windows)]
+        assert_eq!(crate::shell::desktop::IconsLarge.name(), "rustyfiles_desktop::IconsLarge");
+    }
 
     fn key(keys: &str) -> Keystroke {
         Keystroke::parse_with_os(keys, OperatingSystem::Windows).unwrap()

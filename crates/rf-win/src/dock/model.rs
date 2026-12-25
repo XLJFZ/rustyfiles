@@ -172,6 +172,15 @@ pub enum ClickAction {
     Minimize(isize),
 }
 
+/// What a middle click on an app's icon does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconMiddleClick {
+    /// Ask the window used last to close.
+    CloseLast,
+    /// Start another instance.
+    NewInstance,
+}
+
 /// The decision for a click on an app whose task windows are `windows` (last used first) while `foreground` is in front.
 /// `foreground_minimized` is whether that window is minimised: a minimised window can still be the foreground one, so being in front
 /// alone does not make a click a minimise. (Measured on WPS Office: its document window stays the foreground window after another
@@ -196,6 +205,16 @@ pub fn click_action(windows: &[isize], foreground: isize, foreground_minimized: 
 /// A middle click: another instance, whether or not one is running.
 pub fn middle_click_action() -> ClickAction {
     ClickAction::Start
+}
+
+/// The decision for a middle click on an app's icon: `close` is Settings › Dock's switch, `running` whether the app has a window
+/// now. With nothing running there is nothing to close, so another instance starts as before.
+pub fn icon_middle_click(running: bool, close: bool) -> IconMiddleClick {
+    if running && close {
+        IconMiddleClick::CloseLast
+    } else {
+        IconMiddleClick::NewInstance
+    }
 }
 
 /// Whether a pinned app is the same app as a running group. `group` is [`Task::group`] (lower case AppUserModelID, else the
@@ -263,7 +282,7 @@ pub fn is_web_app(aumid: &str) -> bool {
 }
 
 /// Whether the text is a UUID in its plain hyphenated form.
-fn is_uuid(text: &str) -> bool {
+pub(super) fn is_uuid(text: &str) -> bool {
     let mut parts = text.split('-');
     [8, 4, 4, 4, 12].into_iter().all(|len| parts.next().is_some_and(|part| part.len() == len && part.bytes().all(|byte| byte.is_ascii_hexdigit()))) && parts.next().is_none()
 }
@@ -403,7 +422,32 @@ fn running_app_with(group: &str, tasks: &[Task], foreground: isize, has_icon: im
 pub fn merge(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: isize) -> Vec<DockItem> {
     let mut items = merge_with(pins, groups, foreground, super::iconload::has_own_icon_cached, &apps_folder_knows);
     use_start_menu_icons(&mut items, super::linkicon::start_menu_icon);
+    apply_own_app_icon(&mut items, super::linkicon::own_app_icon_override());
     items
+}
+
+/// Applies rustyfiles' own `Settings::app_icon` override to any Dock item representing `rustyfiles.exe` — including pins
+/// whose saved `icon` in `dock-pins.json` pointed at a previously chosen `.ico` file (issue #4891).
+fn apply_own_app_icon(items: &mut [DockItem], own: Option<Option<IconSource>>) {
+    let Some(chosen) = own else { return };
+    for item in items {
+        let DockItem::App(app) = item else { continue };
+        let own_exe = match &app.launch {
+            Some(Launch::Exe { path, .. }) if super::linkicon::is_own_program(path) => Some(path.clone()),
+            _ => match &app.icon {
+                IconSource::File(p) if super::linkicon::is_own_program(p) => Some(p.clone()),
+                _ => {
+                    let key_path = Path::new(&app.key);
+                    super::linkicon::is_own_program(key_path).then(|| key_path.to_path_buf())
+                }
+            },
+        };
+        let Some(exe) = own_exe else { continue };
+        app.icon = match &chosen {
+            Some(src) => src.clone(),
+            None => IconSource::File(exe),
+        };
+    }
 }
 
 fn use_start_menu_icons(items: &mut [DockItem], start_menu_icon: impl Fn(&Path) -> Option<IconSource>) {
@@ -709,6 +753,36 @@ mod tests {
         use_start_menu_icons(&mut items, |p| (p == Path::new(r"C:\p\player.exe")).then(|| chosen.clone()));
         let icons: Vec<IconSource> = items.iter().filter_map(|i| if let DockItem::App(a) = i { Some(a.icon.clone()) } else { None }).collect();
         assert_eq!(icons, vec![chosen, IconSource::File(PathBuf::from(r"C:\o\other.exe"))]);
+    }
+
+    #[test]
+    fn own_app_icon_override_updates_rustyfiles_pin_even_with_stored_ico_and_restores_default() {
+        let exe = PathBuf::from(r"C:\Users\u\AppData\Local\rustyfiles\current\rustyfiles.exe");
+        let old_ico = PathBuf::from(r"C:\icons\old.ico");
+        let new_ico = PathBuf::from(r"C:\icons\new.ico");
+        let rf_pin = PinnedApp {
+            name: "rustyfiles".into(),
+            aumid: None,
+            exe: Some(exe.to_string_lossy().to_lowercase()),
+            launch: Launch::Exe { path: exe.clone(), args: String::new() },
+            icon: IconSource::File(old_ico.clone()),
+        };
+        let other_pin = pin("Other", Some(r"C:\Apps\other.exe"), None);
+        let mut items = merge_with(&[rf_pin, other_pin], Vec::new(), 0, |_| true, &|_| true);
+
+        // Unset leaves stored icons alone
+        apply_own_app_icon(&mut items, None);
+        let first_icon = |items: &[DockItem]| items.iter().find_map(|i| if let DockItem::App(a) = i { Some(a.icon.clone()) } else { None }).unwrap();
+        assert_eq!(first_icon(&items), IconSource::File(old_ico));
+
+        // Choosing a new custom icon overrides rustyfiles' pin without touching other apps
+        apply_own_app_icon(&mut items, Some(Some(IconSource::File(new_ico.clone()))));
+        let icons: Vec<IconSource> = items.iter().filter_map(|i| if let DockItem::App(a) = i { Some(a.icon.clone()) } else { None }).collect();
+        assert_eq!(icons, vec![IconSource::File(new_ico), IconSource::File(PathBuf::from(r"C:\Apps\other.exe"))]);
+
+        // Clearing back to Default restores rustyfiles.exe's own icon
+        apply_own_app_icon(&mut items, Some(None));
+        assert_eq!(first_icon(&items), IconSource::File(exe));
     }
 
     #[test]
@@ -1058,6 +1132,14 @@ mod tests {
         assert_eq!(click_action(&[3, 4], 3, false), ClickAction::Minimize(3));
         assert_eq!(click_action(&[3], 0, false), ClickAction::Raise(3), "nothing in front at all");
         assert_eq!(middle_click_action(), ClickAction::Start, "middle click: another instance");
+    }
+
+    #[test]
+    fn middle_click_decision() {
+        use IconMiddleClick::*;
+        assert_eq!(icon_middle_click(true, true), CloseLast);
+        assert_eq!(icon_middle_click(true, false), NewInstance, "the switch off: another instance, as before");
+        assert_eq!(icon_middle_click(false, true), NewInstance, "nothing runs: nothing to close");
     }
 
     /// WPS Office's document window stays the foreground window while minimised; a click must restore it, not minimise it again.

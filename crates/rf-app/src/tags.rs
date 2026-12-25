@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::tags::TagStore;
+
+use crate::t;
 
 pub struct Tags(pub TagStore);
 impl Global for Tags {}
@@ -138,6 +140,131 @@ pub fn menu_items(paths: &[PathBuf], cx: &App) -> Vec<crate::fluent_menu::Item> 
         .collect()
 }
 
+/// The colours a tag can have; a new one gets the next of them.
+pub(crate) const COLORS: [(&str, u32); 8] = [
+    ("Kırmızı", 0xFF453A),
+    ("Turuncu", 0xFF9F0A),
+    ("Sarı", 0xFFD60A),
+    ("Yeşil", 0x30D158),
+    ("Turkuaz", 0x40C8E0),
+    ("Mavi", 0x0A84FF),
+    ("Mor", 0xBF5AF2),
+    ("Gri", 0x8E8E93),
+];
+
+/// The box that names a new tag, or renames the one given as (id, name as shown). `done` runs once a new tag is there.
+pub fn name_dialog(existing: Option<(u32, String)>, done: impl Fn(&mut App) + 'static, window: &mut Window, cx: &mut App) {
+    let title = if existing.is_some() { t!("Etiketi yeniden adlandır") } else { t!("Yeni etiket") };
+    let initial = existing.as_ref().map(|e| e.1.clone()).unwrap_or_default();
+    crate::prompt::show(
+        title,
+        None,
+        Some((initial, t!("Etiket adı").to_string())),
+        vec![
+            crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |value, _, cx| {
+                let name = value.unwrap_or_default().trim().to_string();
+                if name.is_empty() {
+                    return Err(t!("Bir ad yazın").to_string());
+                }
+                match &existing {
+                    // (left as it was: the tag keeps the name it has, which every language shows in its own word)
+                    Some((_, shown)) if *shown == name => {}
+                    Some((id, _)) => update(cx, |t| t.rename(*id, &name)),
+                    None => {
+                        update(cx, |t| {
+                            t.add(&name, COLORS[t.defs.len() % COLORS.len()].1);
+                        });
+                        done(cx);
+                    }
+                }
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
+}
+
+/// Asks before the tag goes: it leaves every item that has it.
+pub fn delete_dialog(id: u32, window: &mut Window, cx: &mut App) {
+    crate::prompt::show(
+        t!("Etiket silinsin mi?"),
+        Some(t!("Etiket tüm öğelerden kaldırılır. Dosyalar silinmez.").to_string()),
+        None,
+        vec![
+            crate::prompt::Button::new(t!("Sil"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                update(cx, |t| t.remove(id));
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    )
+}
+
+/// A menu row for each colour a tag can have, the tag's own one ticked.
+pub fn color_items(id: u32, now: u32) -> Vec<crate::fluent_menu::Item> {
+    use crate::fluent_menu::{Item, MenuIcon};
+    COLORS
+        .iter()
+        .map(|(n, c)| {
+            let c = *c;
+            Item::action(crate::i18n::t(n), MenuIcon::Dot(color(c)), move |_, cx| update(cx, |t| t.recolor(id, c))).checked(c == now)
+        })
+        // any other colour (issue 5481); ticked when the tag has one
+        .chain([
+            Item::Separator,
+            Item::action(t!("Kendi rengim…"), MenuIcon::Lucide(rf_ui::IconName::Palette), move |window, cx| tag_color_dialog(id, now, window, cx))
+                .checked(own_tag_color(now)),
+        ])
+        .collect()
+}
+
+/// Whether a tag's colour is none of the ready ones.
+pub(crate) fn own_tag_color(color: u32) -> bool {
+    COLORS.iter().all(|(_, c)| *c != color)
+}
+
+/// Asks for the colour of the tag `id` as #RRGGBB, as the accent colour's own choice does. The box starts with the colour it has.
+fn tag_color_dialog(id: u32, color: u32, window: &mut gpui::Window, cx: &mut gpui::App) {
+    crate::prompt::show(
+        t!("Etiket rengi"),
+        Some(t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string()),
+        Some((rf_win::accent::to_hex(color), "#F7630C".to_string())),
+        vec![
+            crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, _, cx| {
+                let text = crate::settings_view::accent_answer(&text.unwrap_or_default())?;
+                if let Some(c) = rf_win::accent::parse_hex(&text) {
+                    update(cx, |t| t.recolor(id, c));
+                }
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
+}
+
+/// A right click on a tag in the sidebar: what Settings offers for it (issue 4932). `None`: the tag is gone meanwhile.
+pub fn sidebar_menu(id: u32, store: &TagStore) -> Option<Vec<crate::fluent_menu::Item>> {
+    use crate::fluent_menu::{Item, MenuIcon};
+    use rf_ui::IconName as L;
+    let def = store.def(id)?;
+    // (the name as the list shows it: a tag the app came with is kept under its Turkish name, issue 320)
+    let (shown, now) = (crate::i18n::td(&def.name), def.color);
+    Some(vec![
+        Item::action(t!("Yeniden adlandır"), MenuIcon::Lucide(L::Pencil), move |window, cx| {
+            name_dialog(Some((id, shown.to_string())), |_| {}, window, cx)
+        }),
+        Item::sub(t!("Renk"), MenuIcon::Dot(color(now)), color_items(id, now)),
+        Item::Separator,
+        Item::action(t!("Sil"), MenuIcon::Lucide(L::Trash), move |window, cx| delete_dialog(id, window, cx)),
+    ])
+}
+
 /// How a tag joins the result of a tag query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Join {
@@ -240,6 +367,29 @@ mod tests {
         // a name no tag has: nothing with AND, no change with OR / NOT
         assert!(run("kırmızı and yok").is_empty());
         assert_eq!(run("kırmızı or yok"), vec![p("a"), p("b")]);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::{COLORS, sidebar_menu};
+    use crate::fluent_menu::{Item, Sub};
+    use rf_core::tags::TagStore;
+
+    /// Issue 4932: a tag's row in the sidebar offers a new name, a colour (its own one ticked) and deleting; a tag that is gone has
+    /// no menu.
+    #[test]
+    fn a_tag_in_the_sidebar_has_its_own_menu() {
+        let mut store = TagStore::default();
+        let id = store.add("iş", COLORS[2].1);
+        let menu = sidebar_menu(id, &store).unwrap();
+        assert!(matches!(&menu[..], [Item::Action { .. }, Item::Sub { .. }, Item::Separator, Item::Action { .. }]));
+        let Item::Sub { items: Sub::Items(colors), .. } = &menu[1] else { panic!("the colours are a submenu") };
+        let ticked: Vec<usize> = colors.iter().enumerate().filter(|(_, i)| matches!(i, Item::Action { checked: true, .. })).map(|(n, _)| n).collect();
+        // (the ready colours, a line and "My own colour")
+        assert_eq!((colors.len(), ticked), (COLORS.len() + 2, vec![2]));
+        store.remove(id);
+        assert!(sidebar_menu(id, &store).is_none());
     }
 }
 
