@@ -4268,6 +4268,13 @@ pub const EN: &[(&str, &str)] = &[
     // A double click extracts an archive (issue 3055)
     ("Arşivleri çift tıklayınca çıkar", "Extract archives on a double click"),
     ("Çift tıklamak ya da Enter arşivi açmak yerine hemen çıkarır, Çıkar'a tıklamak gibi", "A double click or Enter extracts the archive at once instead of opening it, as a click on Extract does"),
+    // Visual separation between inactive tabs (Settings > Appearance > Tabs)
+    ("Etkin olmayan sekmeler", "Inactive tabs"),
+    ("Etkin olmayan sekmeler arasında ayırıcı çizgi, ince çerçeve ya da yumuşak dolgu gösterir; açık sekmeler birbirinden ayrılır.", "Show a divider, outline or soft fill on inactive tabs so open tabs stand apart."),
+    ("Ayırıcı çizgiler", "Thin dividers"),
+    ("Kalın ayırıcılar", "Thick dividers"),
+    ("İnce çerçeve", "Outlines"),
+    ("Yumuşak dolgu", "Soft pills"),
 ];
 
 
