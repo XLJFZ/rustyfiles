@@ -77,12 +77,25 @@ pub(super) fn preview(path: &Path, size: u32, stale: impl Fn() -> bool) -> Optio
 }
 
 // Compare the complete strip, not the filename or timestamp. A replacement can keep both.
-// Retain at most the last two small renders so alternating pane and tile requests can reuse them.
+// Two photos can each have a pane render and a tile. Keep the previous two-entry byte budget.
 struct Recent {
     bytes: Vec<u8>,
     dims: (u32, u32),
     side: u32,
     frame: Bgra,
+}
+
+fn remember(cache: &mut Vec<Recent>, entry: Recent) {
+    const BUDGET: usize = 2 * ((4 << 20) + (256 << 10));
+    let cost = |r: &Recent| r.bytes.len() + r.frame.data.len();
+    // Concurrent requests can finish the same render before either has populated the cache.
+    if cache.iter().any(|r| r.side == entry.side && r.dims == entry.dims && r.bytes == entry.bytes) {
+        return;
+    }
+    while !cache.is_empty() && (cache.len() >= 4 || cache.iter().map(cost).sum::<usize>() + cost(&entry) > BUDGET) {
+        cache.remove(0);
+    }
+    cache.push(entry);
 }
 
 pub(crate) fn dng_preview(bytes: &[u8], size: u32, dims: (u32, u32)) -> Option<Bgra> {
@@ -95,8 +108,7 @@ pub(crate) fn dng_preview(bytes: &[u8], size: u32, dims: (u32, u32)) -> Option<B
     }
     let frame = isolated(side, Stdio::piped(), Some((bytes.to_vec(), dims)), || false)?;
     if bytes.len() <= 256 * 1024 && frame.data.len() <= 4 << 20 && let Ok(mut cache) = CACHE.lock() {
-        if cache.len() == 2 { cache.remove(0); }
-        cache.push(Recent { bytes: bytes.to_vec(), dims, side, frame: frame.clone() });
+        remember(&mut cache, Recent { bytes: bytes.to_vec(), dims, side, frame: frame.clone() });
     }
     Some(frame)
 }
@@ -323,6 +335,27 @@ fn expand<T: Copy>(src: &[T], opaque: T) -> Option<[T; 4]> {
 mod tests {
     use super::*;
     use rf_convert::{Picture, PictureFormat, PictureOptions, encode_picture};
+
+    #[test]
+    fn recent_strips_share_a_byte_budget_and_do_not_duplicate_renders() {
+        let entry = |id, side, len| Recent {
+            bytes: vec![id], dims: (1024, 1024), side,
+            frame: Bgra { width: side, height: side, data: vec![0; len] },
+        };
+        let mut cache = Vec::new();
+        for id in [1, 2, 1] {
+            for side in [384, 512] {
+                remember(&mut cache, entry(id, side, (side * side * 4) as usize));
+            }
+        }
+        assert_eq!(cache.len(), 4);
+        remember(&mut cache, entry(3, 1024, 4 << 20));
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache[0].side, 512);
+        remember(&mut cache, entry(4, 1024, 4 << 20));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[0].bytes, [3]);
+    }
 
     #[test]
     fn a_stale_preview_stops_waiting_even_with_the_output_pipe_open() {
