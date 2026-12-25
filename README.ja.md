@@ -1,15 +1,25 @@
 <p align="center">
   <b>日本語</b> ·
+  <a href="README.md">English</a> ·
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="README.zh-TW.md">繁體中文</a> ·
-  <a href="README.md">English</a> ·
   <a href="README.de.md">Deutsch</a> ·
+  <a href="README.hi.md">हिंदी</a> ·
+  <a href="README.ml.md">മലയാളം</a> ·
+  <a href="README.gu.md">ગુજરાતી</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
-  <a href="README.tr.md">Türkçe</a>
+  <a href="README.tr.md">Türkçe</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.it.md">Italiano</a> ·
+  <a href="README.pl.md">Polski</a> ·
+  <a href="README.uk.md">Українська</a> ·
+  <a href="README.id.md">Bahasa Indonesia</a> ·
+  <a href="README.vi.md">Tiếng Việt</a> ·
+  <a href="README.nl.md">Nederlands</a>
 </p>
 
 <p align="center"><sub>これは翻訳です。正確な内容は英語版の <a href="README.md">README</a> を参照してください。</sub></p>
@@ -36,6 +46,7 @@
   <a href="https://github.com/gelenmedya/rustyfiles/releases"><img alt="ダウンロード数" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgelenmedya%2Frustyfiles%2Fbadges%2Fdownloads.json"></a>
   <img alt="Windows 11、x64 と ARM64" src="https://img.shields.io/badge/Windows_11-x64_%7C_ARM64-3d3d44?labelColor=232326">
   <img alt="macOS 26、Apple silicon と Intel、ベータ版" src="https://img.shields.io/badge/macOS_26-Apple_silicon_and_Intel_(beta)-3d3d44?labelColor=232326">
+  <img alt="Linux、x86-64 と ARM、ベータ版" src="https://img.shields.io/badge/Linux-x86--64_%7C_ARM_(beta)-3d3d44?labelColor=232326">
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest"><img alt="すべてのリリースは VirusTotal でスキャンされ、そのレポートはリリースノートの末尾にリンクされている" src="https://img.shields.io/badge/VirusTotal-every_release_scanned-3d3d44?labelColor=232326"></a>
   <a href="LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-3d3d44?labelColor=232326"></a>
 </p>
@@ -43,6 +54,7 @@
 <p align="center">
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Download_for_Windows-FF6A1A?style=for-the-badge&logo=windows11&logoColor=white"></a>
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-mac.dmg"><img alt="macOS 版（ベータ）をダウンロード" src="https://img.shields.io/badge/Download_for_macOS_(beta)-232326?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="#linuxベータ版"><img alt="Linux（ベータ版）" src="https://img.shields.io/badge/Linux_(beta)-232326?style=for-the-badge&logo=linux&logoColor=white"></a>
   <a href="https://sourceforge.net/projects/rustyfiles/"><img alt="Download from SourceForge" src="https://img.shields.io/badge/SourceForge-232326?style=for-the-badge&logo=sourceforge&logoColor=white"></a>
   <br>
   <a href="https://rustyfiles.com"><img alt="ウェブサイト" src="https://img.shields.io/badge/rustyfiles.com-232326?style=flat-square&logo=googlechrome&logoColor=white"></a>
@@ -224,6 +236,7 @@ rustyfiles はローカルドライブの名前インデックスを保持し、
 - **ブラウズ。** タブはドラッグして別のウィンドウに出せます。保存したセッション、デュアルペイン、詳細、グリッド、一覧、列、フォトの表示、グループ化、プレビューペイン、色タグ、Shelf、ネットワーク共有、FTP と SFTP。
 - **ファイル。** 元に戻す・やり直し、一括名前変更、フォルダーサイズのオンデマンド計算、ツリーマップ付きのディスク使用量、Explorer のコンテキストメニュー全体、他のすべてのアプリとのドラッグ＆ドロップ。
 - **書庫。** ZIP、7z、RAR、tar、ISO をフォルダーのように開けます。ZIP、7z、tar は中身を編集できます。
+- **クラウド。** hyperdrive アドオンを入れると、Google ドライブ、OneDrive、Dropbox など、rclone が対応するサービスがサイドバーとタブで場所として開き、そのコピーはステータス センターに表示されます。
 - **変換。** 右クリック › 変換で、画像、音声、動画、ドキュメント、表、書庫を別の形式にします。
 - **検索。** ドライブの名前インデックスと、アプリ、ファイル、ブックマーク、Windows の設定を探すクイック検索（<kbd>Alt</kbd>+<kbd>Space</kbd>）。
 - **Windows。** 任意で既定のファイルマネージャーに。<kbd>Win</kbd>+<kbd>E</kbd> や他のアプリの「開く」「保存」ダイアログも含む。実験的: Dock、スタート、デスクトップ（Explorer の代わりにも）。
@@ -284,7 +297,15 @@ rustyfiles 独自のダウンロードマネージャーで、アドオンです
 
 ## アドオン
 
-設定 › アドオンには、同じ方法でインストールできる自作のアドオンがあと2つあります（MIT）。ウィンドウが固まらないタスクマネージャー **HyperTask**（[ソース](https://github.com/gelenmedya/hypertask)）は、Dock から Windows のタスクマネージャーの代わりに開けます。もう1つは Windows 用の GPU ターミナル **inalterm**（実験的、[ソース](https://github.com/gelenmedya/inalterm)）です。このページはストアです。行を開くと詳細が表示される一覧で、各アドオンには rustyfiles か Community の印が付き、カラーテーマをインストールして適用するテーマの部分もあります。
+設定 › アドオンには、同じ方法でインストールできるアドオンがほかにもあります。自作のもの（MIT）:
+
+- **hyperdrive**: rclone 経由のクラウドフォルダー。Google ドライブ、OneDrive、Dropbox など（[ソース](https://github.com/gelenmedya/hyperdrive)）。
+- **hypersnip**: コピーする前に書き込みができる画面の切り取り（矢印、図形、文字、番号、ぼかし、スポットライト、トリミング）と、短い GIF（[ソース](https://github.com/gelenmedya/hypersnip)）。
+- **HyperTask**: ウィンドウが固まらないタスクマネージャー。Dock から Windows のタスクマネージャーの代わりに開けます（[ソース](https://github.com/gelenmedya/hypertask)）。
+- **RustyEQ**: Windows 全体の音質調整。低音、高音、音の広がり、パラメトリックカーブがあります（[ソース](https://github.com/gelenmedya/rustyeq)）。
+- **inalterm**: Windows 用の GPU ターミナル、実験的（[ソース](https://github.com/gelenmedya/inalterm)）。
+
+コミュニティのアドオンも並んで表示され、それぞれコミュニティの印とソースが付いています。このページはストアです。行を開くと詳細が表示される一覧で、カラーテーマをインストールして適用するテーマの部分もあります。
 
 ## Windows: HyperGlass（GPU 専用）と実験的な Dock・デスクトップ
 
@@ -301,7 +322,8 @@ rustyfiles 独自のダウンロードマネージャーで、アドオンです
 - **Dock**（設定 › Dock、1つのスイッチ）は、Windows のタスクバーの代わりに、各モニターの下部に3つのガラスのアイランドを置きます。独自のスタートパネルと検索、ウィンドウのプレビュー付きの実行中と固定のアプリ、トレイのアイコン、コントロールセンター、通知パネルです。オンの間は、Windows キーを1回押すと Dock のスタートが開き、<kbd>Alt</kbd>+<kbd>Tab</kbd> で Dock の切り替えが開きます。Dock をオフにすると Windows のものが戻ります。
 - **rustyfiles が描くデスクトップ**は Dock と一緒に来ます。壁紙とアイコンがあり、角を丸くするオプションがあります。
 - **Dock のスタイル**（設定 › Dock）: 別々の島か1本のバーか。アプリをスタートと検索のすぐ隣に置くこともできます。
-- **HyperIsland**（設定 › Dock › HyperIsland、既定ではオフ）: 真ん中の島が上へ伸びて、いま変わったことを見せます。音量、明るさ、始まった曲、ヘッドセット、充電器、キーボードの言語、安全に取り外せる USB ドライブです。
+- **HyperIsland**（設定 › Dock › HyperIsland、既定ではオフ）: 真ん中の島が上へ伸びて、いま変わったことを見せます。音量、明るさ、始まった曲（シークバー付き）、ヘッドセット、充電器、キーボードの言語、安全に取り外せる USB ドライブ、そして時間のかかるコピー、移動、ダウンロードとその進み具合です。
+- **絵文字パネルとクリップボードの履歴。** <kbd>Win</kbd>+<kbd>.</kbd> で、絵文字、顔文字、記号の独自パネルが開きます。お使いの言語で検索でき、テーマとウィンドウの素材に合わせて表示されます。シェルモードでは <kbd>Win</kbd>+<kbd>V</kbd> でクリップボードの履歴が表示され、コピーした画像にはそれぞれ小さなサムネイルが付きます。設定 › キーボードとマウス › ショートカット でオンにします。
 - **シェルとして。** Explorer がなくても <kbd>Win</kbd>+<kbd>R</kbd>、<kbd>Win</kbd>+<kbd>I</kbd>、<kbd>Win</kbd>+<kbd>Space</kbd> が動き、Windows の設定が開き、スクリーンショットは <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>、コントロールセンターのボタン、または `rustyfiles --snip` で撮れます。その通知は、Windows 自身の OCR で読み取った画像内の文字をコピーできます。
 - **HyperMouse**（既定ではオフ）: ポインターの動きがぼやけ、マウスを振るとポインターが大きくなります。
 - **すべてのモニターの明るさ。** Windows は、ノートPCの画面にしかスライダーを持っていません。Dock のコントロールセンターは、モニターごとにスライダーを持ちます。外部モニターは DDC/CI で設定します。過去15年のほとんどのデスクトップモニターは、DisplayPort、HDMI、DVI 上でこれを話します。モニターにスライダーがない場合は、そのモニター自身のメニューで DDC/CI がオンかを確認してください。一部のドックや KVM スイッチ、アダプターはこれを通しません。
@@ -312,6 +334,10 @@ rustyfiles 独自のダウンロードマネージャーで、アドオンです
 
 同じファイルマネージャーを、同じ Rust のコアの上に AppKit と Liquid Glass でネイティブに描いたものです。タブ、デュアルペイン、すべての表示、<kbd>Space</kbd> での Quick Look、フォルダーのように開ける書庫、一括名前変更、ディスク使用量、Shelf、色タグ、Git の状態、サーバーへの接続、Ferry、そして同じ49言語。Dock、デスクトップ、HyperSearch、DirectLook は当面 Windows にあります。HyperDownload の Mac 版は、独自のリリースで後から続きます。Apple silicon と Intel の Mac、macOS 26（Tahoe）。Windows 版と同じように自分で更新されます。
 
+## Linux（ベータ版）
+
+同じコードから作った Linux 版のファイルマネージャーです。タブ、デュアルペイン、各種の表示、フォルダーのように開ける書庫、<kbd>Space</kbd> での DirectLook、検索、Freedesktop のアイコンテーマに対応し、Wayland と X11 で動きます。x86-64 と ARM 向けのパッケージがすべてのリリースに付きます。.deb（Debian、Ubuntu）、.rpm（Fedora、openSUSE）、そのほか向けの AppImage で、[Releases](https://github.com/gelenmedya/rustyfiles/releases) ページにあります。Dock、デスクトップ、そのほかのシェルの部分は Windows のみです。現時点でわかっている問題: 一部の Intel グラフィックスでは、文字が白い四角で表示されます（[#4156](https://github.com/gelenmedya/rustyfiles/issues/4156)）。報告は [Discord](https://discord.gg/rustyfiles) の #linux-beta チャンネルか issue でお待ちしています。
+
 ## インストール
 
 > **rustyfiles は、このリポジトリの Releases、[rustyfiles.com](https://rustyfiles.com)、Scoop、[SourceForge](https://sourceforge.net/projects/rustyfiles/) からのみダウンロードしてください。** rustyfiles.org などの似たサイトは私たちのものではありません。rustyfiles.org は隠れた暗号資産マイナー入りのコピーを配布しています（[#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)）。
@@ -319,6 +345,11 @@ rustyfiles 独自のダウンロードマネージャーで、アドオンです
 **Windows。** [rustyfiles-win-Setup.exe をダウンロード](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe)（約 50 MB）して開きます。Windows に「Windows によって PC が保護されました」と表示されたら、**詳細情報** をクリックしてから **実行** をクリックしてください。インストーラーはまだコード署名されておらず、すべてのリリースは [VirusTotal](https://www.virustotal.com) でスキャンされています（レポートはリリースノートの末尾にリンクされています）。rustyfiles は自動で開き、スタートメニューに入ります。管理者パスワードは不要で、更新はバックグラウンドで静かにインストールされます。
 
 **macOS（ベータ版）。** [rustyfiles-mac.dmg をダウンロード](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-mac.dmg)して開き、rustyfiles を「アプリケーション」にドラッグします。Apple による署名と公証があるので、ほかの Mac アプリと同じように開きます。
+または [Homebrew](https://brew.sh) で、専用の [tap](https://github.com/gelenmedya/homebrew-rustyfiles) からインストールできます:
+
+```
+brew install --cask gelenmedya/rustyfiles/rustyfiles
+```
 
 <details>
 <summary><b>Scoop、ポータブル、ARM64、既定のファイルマネージャー、アンインストール</b></summary>
@@ -330,7 +361,7 @@ scoop bucket add rustyfiles https://github.com/gelenmedya/scoop-rustyfiles
 scoop install rustyfiles/rustyfiles
 ```
 
-**ポータブル版または ARM64 版:** ポータブルの zip と ARM64 版インストーラー（`rustyfiles-win-arm64-Setup.exe`）が [Releases](https://github.com/gelenmedya/rustyfiles/releases) ページにあります。Windows 11 を推奨します。Windows 10 でも動作しますが、テストは少なめで、Mica など Windows 11 の一部の見た目は無地になります。1.3.2 から、実験的な Linux パッケージ（.deb、.rpm、AppImage、x86-64 と ARM 向け）も同じページにあります。
+**ポータブル版または ARM64 版:** ポータブルの zip と ARM64 版インストーラー（`rustyfiles-win-arm64-Setup.exe`）が [Releases](https://github.com/gelenmedya/rustyfiles/releases) ページにあります。Windows 11 を推奨します。Windows 10 でも動作しますが、テストは少なめで、Mica など Windows 11 の一部の見た目は無地になります。Linux パッケージ（.deb、.rpm、AppImage、x86-64 と ARM 向け）も同じページにあります。[Linux（ベータ版）](#linuxベータ版)をご覧ください。
 
 **rustyfiles でフォルダーと <kbd>Win</kbd>+<kbd>E</kbd>:** 設定 › 詳細設定 › 既定のファイルマネージャーとして設定 をオンにします。いつでもオフにできます。
 
@@ -449,8 +480,10 @@ rustyfiles はまだ若く、作者は Explorer の代わりに毎日使って�
 
 ## メディア掲載
 
+- [Windows File Explorer can't keep up with this snappy, open-source file manager, and it even replaces the taskbar](https://www.xda-developers.com/this-snappy-open-source-file-manager-even-fixes-the-windows-taskbar/), XDA Developers, 2026年12月
 - [Windows File Explorer feels boring after switching to this free, open-source file manager](https://www.howtogeek.com/windows-file-explorer-boring-switching-to-free-open-source-file-manager/), How-To Geek, 2026年12月
 - [RustyFiles for Windows 11: File Explorer Alternative Adds Dual Panes, Fast Previews and Malware Warnings](https://windowsforum.com/news/rustyfiles-for-windows-11-file-explorer-alternative-adds-dual-panes-fast-previews-and-malware-warnings.456774/), WindowsForum, 2026年12月
+- [Explorateur de Windows : 3 alternatives open source à découvrir](https://www.it-connect.fr/3-alternatives-explorateur-fichiers-windows/), IT-Connect, 2026年12月
 
 ## 掲載先
 
@@ -458,6 +491,7 @@ rustyfiles はまだ若く、作者は Explorer の代わりに毎日使って�
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity)（Productivity の項目）
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager)（File manager の項目）
 - [Scoop](https://scoop.sh)（独自のバケットから。[インストール](#インストール)を参照）
+- [Homebrew](https://brew.sh)（独自の tap から。[インストール](#インストール)を参照）
 
 ## コントリビューター
 
@@ -484,7 +518,18 @@ rustyfiles は他の人々の仕事の上に立ち、その途中で多くのア
 
 DirectLook は macOS の Quick Look の考え方に従い、Windows にそれをまず持ち込んだ Paddy Xu の [QuickLook](https://github.com/QL-Win/QuickLook) に従っています。rarchive は、Alexander Roshal による UnRAR のソースから RAR 形式を学びました。
 
-[windows-rs](https://github.com/microsoft/windows-rs)、[Velopack](https://velopack.io)（インストールと更新）、[Lucide](https://lucide.dev) アイコン、[zip](https://github.com/zip-rs/zip2)、[sevenz-rust2](https://github.com/hasenbanck/sevenz-rust)、[tar](https://github.com/alexcrichton/tar-rs)、[notify](https://github.com/notify-rs/notify) などの多くのクレートで作られています。画像には、Atelier Triay による [Bricolage Grotesque](https://github.com/ateliertriay/bricolage)、[Instrument Sans](https://fonts.google.com/specimen/Instrument+Sans)、[Doto](https://fonts.google.com/specimen/Doto) を使っています。
+[windows-rs](https://github.com/microsoft/windows-rs)、[Velopack](https://velopack.io)（インストールと更新）、[Lucide](https://lucide.dev) アイコン、[zip](https://github.com/zip-rs/zip2)、[sevenz-rust2](https://github.com/hasenbanck/sevenz-rust)、[tar](https://github.com/alexcrichton/tar-rs)、[notify](https://github.com/notify-rs/notify) などの多くのクレートで作られています。画像には、Atelier Triay による [Bricolage Grotesque](https://github.com/ateliertriay/bricolage)、[Instrument Sans](https://fonts.google.com/specimen/Instrument+Sans)、[Doto](https://fonts.google.com/specimen/Doto) を使っています。内蔵のインターフェースフォント Inal Sans は、Mark Davis による [Cal Sans UI](https://github.com/calcom/sans-ui) の名前を変更してヒンティングを施したものです（SIL OFL 1.1、`crates/rf-app/assets/fonts`）。
+
+## コード署名ポリシー
+
+無料のコード署名は [SignPath.io](https://about.signpath.io) が提供し、証明書は [SignPath Foundation](https://signpath.org) によるものです。
+
+署名されるのは、このリポジトリから GitHub Actions のリリースワークフローでビルドされたファイルだけで、どのリリースも署名の前に手作業で承認されます。他のプロジェクトのもので rustyfiles に同梱されるプログラムには、私たちは署名しません。
+
+- コミッターとレビュアー: [gelenmedya](https://github.com/gelenmedya)。他のコントリビューターからのプルリクエストは、マージ前にこの担当者がレビューします。
+- 承認者: [gelenmedya](https://github.com/gelenmedya)。
+
+プライバシー: rustyfiles にテレメトリーはありません。このプログラムは、ユーザー、またはインストールや運用を行う人が明示的に要求しない限り、ネットワークに接続された他のシステムへ情報を送信しません。行う可能性のある接続と、それぞれを無効にする方法は、[プライバシーポリシー](PRIVACY.md)に記載しています。
 
 ## ライセンス
 

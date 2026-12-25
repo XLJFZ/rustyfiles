@@ -18,9 +18,10 @@ use crate::settings::{self, Settings};
 use crate::t;
 use crate::theme::Palette;
 
-/// The card's size (design 4.7).
+/// The card's size (design 4.7). Its name has room for two lines: in 92 px one line of a name was cut at the bottom, and a longer
+/// name ("Everything at the left (like Windows 10)") showed a few words and "..." (Discord, 2026-12-25).
 const CARD_W: f32 = 132.;
-const CARD_H: f32 = 92.;
+const CARD_H: f32 = 112.;
 /// The room the preview has inside a card.
 const PREVIEW_W: f32 = 116.;
 const PREVIEW_H: f32 = 56.;
@@ -45,7 +46,8 @@ pub(crate) fn cards(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bo
         .pb_4()
         .children(cards.into_iter().enumerate().map(move |(i, c)| {
             let selected = c.selected;
-            let tip = c.tip.clone();
+            // (a long name, which two lines may cut, is said whole in the tip when the card has none of its own)
+            let tip = c.tip.clone().or_else(|| (c.label.chars().count() > 36).then(|| c.label.clone()));
             let label = c.label.clone();
             v_flex()
                 .id((id, i))
@@ -59,7 +61,7 @@ pub(crate) fn cards(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bo
                 .when(selected, |d| d.border_2().border_color(pp.accent).bg(pp.accent.opacity(0.10)))
                 .when(!selected, |d| d.border_1().border_color(pp.border))
                 .child(div().w(px(PREVIEW_W)).h(px(PREVIEW_H)).flex_shrink_0().child(c.preview))
-                .child(div().w_full().text_xs().text_center().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+                .child(div().w_full().text_xs().text_center().line_clamp(2).text_ellipsis().child(label.clone()))
                 .when(selected, |d| d.child(check_badge(&pp)))
                 .when_some(tip, |d, tip| d.tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx)))
                 .when_some(c.pick.filter(|_| enabled && !selected), |d, pick| {
