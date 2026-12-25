@@ -2047,7 +2047,11 @@ impl QuickSearch {
                 let name = file_name(path);
                 let e = rf_core::Entry::new(&name, if *dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, 0, 0, 0, 0);
                 let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-                self.images.update(cx, |c, cx| c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx))
+                self.images.update(cx, |c, cx| match dir {
+                    // (no attributes here: the folder itself is asked, so Downloads keeps its own icon, issue 5893)
+                    true => c.found_folder_icon(&parent, &e, crate::image_cache::ICON_PX, cx),
+                    false => c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx),
+                })
             }
             _ => None,
         };

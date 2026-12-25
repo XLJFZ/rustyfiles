@@ -1,18 +1,25 @@
 <p align="center">
+  <b>ગુજરાતી</b> ·
   <a href="README.md">English</a> ·
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="README.zh-TW.md">繁體中文</a> ·
   <a href="README.ja.md">日本語</a> ·
   <a href="README.de.md">Deutsch</a> ·
+  <a href="README.hi.md">हिंदी</a> ·
+  <a href="README.ml.md">മലയാളം</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
-  <a href="README.hi.md">हिन्दी</a> ·
-  <a href="README.ml.md">മലയാളം</a> ·
-  <b>ગુજરાતી</b>
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.it.md">Italiano</a> ·
+  <a href="README.pl.md">Polski</a> ·
+  <a href="README.uk.md">Українська</a> ·
+  <a href="README.id.md">Bahasa Indonesia</a> ·
+  <a href="README.vi.md">Tiếng Việt</a> ·
+  <a href="README.nl.md">Nederlands</a>
 </p>
 
 <p align="center"><sub>આ એક અનુવાદ છે; અંગ્રેજીમાં રહેલ <a href="README.md">README</a> તેનો મુખ્ય સંદર્ભ છે.</sub></p>
@@ -39,6 +46,7 @@
   <a href="https://github.com/gelenmedya/rustyfiles/releases"><img alt="ડાઉનલોડ્સ" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgelenmedya%2Frustyfiles%2Fbadges%2Fdownloads.json"></a>
   <img alt="Windows 11, x64 અને ARM64" src="https://img.shields.io/badge/Windows_11-x64_%7C_ARM64-3d3d44?labelColor=232326">
   <img alt="Apple silicon અને Intel પર macOS 26, બીટા" src="https://img.shields.io/badge/macOS_26-Apple_silicon_and_Intel_(beta)-3d3d44?labelColor=232326">
+  <img alt="Linux, x86-64 અને ARM, બીટા" src="https://img.shields.io/badge/Linux-x86--64_%7C_ARM_(beta)-3d3d44?labelColor=232326">
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest"><img alt="દરેક સંસ્કરણ VirusTotal પર સ્કેન કરવામાં આવે છે: રિપોર્ટ્સ રિલીઝ નોટ્સના અંતે લિંક કરેલા છે" src="https://img.shields.io/badge/VirusTotal-every_release_scanned-3d3d44?labelColor=232326"></a>
   <a href="LICENSE"><img alt="MIT લાઇસન્સ" src="https://img.shields.io/badge/license-MIT-3d3d44?labelColor=232326"></a>
 </p>
@@ -46,9 +54,11 @@
 <p align="center">
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe"><img alt="Windows માટે ડાઉનલોડ કરો" src="https://img.shields.io/badge/Download_for_Windows-FF6A1A?style=for-the-badge&logo=windows11&logoColor=white"></a>
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-mac.dmg"><img alt="macOS માટે ડાઉનલોડ કરો (બીટા)" src="https://img.shields.io/badge/Download_for_macOS_(beta)-232326?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="#linux-બીટા"><img alt="Linux (બીટા)" src="https://img.shields.io/badge/Linux_(beta)-232326?style=for-the-badge&logo=linux&logoColor=white"></a>
+  <a href="https://sourceforge.net/projects/rustyfiles/"><img alt="SourceForge પરથી ડાઉનલોડ કરો" src="https://img.shields.io/badge/SourceForge-232326?style=for-the-badge&logo=sourceforge&logoColor=white"></a>
   <br>
   <a href="https://rustyfiles.com"><img alt="વેબસાઇટ" src="https://img.shields.io/badge/rustyfiles.com-232326?style=flat-square&logo=googlechrome&logoColor=white"></a>
-  <a href="https://discord.gg/K2banZ36zJ"><img alt="Discord માં જોડાઓ" src="https://img.shields.io/badge/Discord-5865F2?style=flat-square&logo=discord&logoColor=white"></a>
+  <a href="https://discord.gg/rustyfiles"><img alt="Discord માં જોડાઓ" src="https://img.shields.io/badge/Discord-5865F2?style=flat-square&logo=discord&logoColor=white"></a>
   <a href="https://github.com/sponsors/gelenmedya"><img alt="GitHub પર સ્પોન્સર કરો" src="https://img.shields.io/badge/Sponsor-EA4AAA?style=flat-square&logo=githubsponsors&logoColor=white"></a>
   <a href="https://www.buymeacoffee.com/ozerguzel"><img alt="મને કોફી પીવડાવો" src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=black"></a>
   <br>
@@ -56,11 +66,15 @@
 </p>
 
 > [!WARNING]
-> **Microsoft Defender અને કેટલાક અન્ય એન્ટીવાયરસ પ્રોગ્રામ ડાઉનલોડને ટ્રોજન તરીકે બતાવી શકે છે. આ ખોટી ચેતવણી (false positive) છે.** જો Defender અથવા તમારું બ્રાઉઝર ડાઉનલોડ કરેલી ફાઇલ દૂર કરે, તો [SourceForge મિરર](https://sourceforge.net/projects/rustyfiles/) અજમાવો: ઘણા લોકોએ જણાવ્યું છે કે એ જ રિલીઝ ત્યાંથી ચેતવણી વિના ડાઉનલોડ થાય છે. વિગતો: [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200).
+> **Microsoft Defender અને કેટલાક અન્ય એન્ટીવાયરસ પ્રોગ્રામ ડાઉનલોડને ટ્રોજન તરીકે બતાવી શકે છે (ઉદાહરણ તરીકે "Trojan:Win32/Wacatac.B!ml").
+> આ ખોટી ચેતવણી (false positive) છે.** તે ઇન્સ્ટોલર (Velopack) એપની બાજુમાં મૂકે છે તે નાના લૉન્ચર વિશેનું મશીન-લર્નિંગ અનુમાન
+> છે. 1.1.6 થી તે લૉન્ચર અમારું પોતાનું છે, જે આ રિપોઝીટરીમાંથી (`crates/rf-launcher`) બનાવવામાં આવે છે: ઇન્સ્ટોલરમાં, પોર્ટેબલ ઝિપમાં અને
+> અપડેટ થયેલી દરેક નકલમાં. દરેક રિલીઝ પર સહી કરવા માટે અમે હજુ SignPath Foundation ના કોડ-સાઇનિંગ પ્રમાણપત્રની રાહ જોઈ રહ્યા છીએ. ફાઇલોની
+> જાણ Microsoft ને કરવામાં આવી છે. વિગતો અને અપડેટ્સ [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200) માં છે. જો Defender અથવા તમારું બ્રાઉઝર ડાઉનલોડ કરેલી ફાઇલ દૂર કરે, તો [SourceForge મિરર](https://sourceforge.net/projects/rustyfiles/) અજમાવો: ઘણા લોકોએ જણાવ્યું છે કે એ જ રિલીઝ ત્યાંથી ચેતવણી વિના ડાઉનલોડ થાય છે.
 
 > [!IMPORTANT]
 > **rustyfiles ફક્ત આ રિપોઝીટરીના [Releases](https://github.com/gelenmedya/rustyfiles/releases),
-> [rustyfiles.com](https://rustyfiles.com) (જે અહીં લિંક કરે છે) અથવા તેના [Scoop બકેટ](https://github.com/gelenmedya/scoop-rustyfiles) પરથી જ મેળવો.**
+> [rustyfiles.com](https://rustyfiles.com) (જે અહીં લિંક કરે છે), તેના [Scoop બકેટ](https://github.com/gelenmedya/scoop-rustyfiles) અથવા તેના [SourceForge મિરર](https://sourceforge.net/projects/rustyfiles/) પરથી જ મેળવો.**
 > ઇન્સ્ટોલ કરેલી નકલો Releases માંથી આપમેળે અપડેટ થાય છે. rustyfiles.org જેવી સાઇટ્સ અને અન્ય એકાઉન્ટ્સ પર આ રિપોઝીટરીની નકલો
 > મારી નથી, અને rustyfiles.org દ્વારા આપવામાં આવતું ડાઉનલોડ અમારી ફાઇલ નહોતી. rustyfiles તરફથી કોઈ પણ તમને તેને ઇન્સ્ટોલ કરવા અથવા
 > ઠીક કરવા માટે PowerShell કે Run બોક્સમાં કોઈ કમાન્ડ પેસ્ટ કરવાનું કહેશે નહીં: આવું કરતી કોઈપણ કમેન્ટ કે સંદેશ માલવેર છે. GitHub
@@ -205,7 +219,7 @@ rustyfiles સ્થાનિક ડ્રાઇવના નામોનો એ
 | 4.3 GB ની એક ફાઇલ | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
 | DRAM વગરના SSD (exFAT) પર 10,000 નાની ફાઇલો | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
 
-ફરતી ડિસ્ક (સ્પિનિંગ ડિસ્ક અથવા USB કેસ) પર, rustyfiles ફાઇલ એક્સપ્લોરરની જેમ જ એક સમયે એક ફાઇલ કૉપિ કરે છે.
+ફરતી ડિસ્ક પર (USB કેસમાં હોય તો પણ), rustyfiles ફાઇલ એક્સપ્લોરરની જેમ જ એક સમયે એક ફાઇલ કૉપિ કરે છે.
 
 #### કાઢી નાખવું (Delete) અને એક્સટ્રેક્ટ કરવું
 
@@ -224,29 +238,55 @@ rustyfiles સ્થાનિક ડ્રાઇવના નામોનો એ
 
 ## તે શું કરે છે
 
-- **નેવિગેશન.** ટૅબ્સ જેને તમે ખેંચીને નવી વિન્ડોમાં લઈ જઈ શકો છો, સાચવેલા સેશન્સ, ડબલ પેનલ, વિગતો, ગ્રિડ, સૂચિ અને કૉલમ વ્યૂ, ગ્રુપિંગ, પ્રિવ્યૂ પેનલ, કલર ટૅગ્સ, Shelf, નેટવર્ક શેર્સ અને FTP.
+- **નેવિગેશન.** ટૅબ્સ જેને તમે ખેંચીને નવી વિન્ડોમાં લઈ જઈ શકો છો, સાચવેલા સેશન્સ, ડબલ પેનલ, વિગતો, ગ્રિડ, સૂચિ, કૉલમ અને Photos વ્યૂ, ગ્રુપિંગ, પ્રિવ્યૂ પેનલ, કલર ટૅગ્સ, Shelf, નેટવર્ક શેર્સ, FTP અને SFTP.
 - **ફાઇલો.** અનડૂ અને રીડૂ (Undo/Redo), એકસાથે અનેક નામ બદલવા, માંગ પર ફોલ્ડરનું કદ, ટ્રી મેપ સાથે ડિસ્ક વપરાશ, એક્સપ્લોરરનું સંપૂર્ણ કોન્ટેક્સ્ટ મેનૂ, અને અન્ય કોઈપણ એપ સાથે ડ્રેગ એન્ડ ડ્રોપ.
 - **કમ્પ્રેસ્ડ ફાઇલો (આર્કાઇવ્સ).** ZIP, 7z, RAR, tar અને ISO ફોલ્ડર તરીકે ખુલે છે; ZIP, 7z અને tar ને અંદરથી સંપાદિત કરી શકાય છે.
+- **ક્લાઉડ.** hyperdrive ઍડ-ઑન સાથે Google Drive, OneDrive, Dropbox અને rclone જાણે છે તે અન્ય સેવાઓ સાઇડબાર અને ટૅબ્સમાં સ્થાનો તરીકે ખુલે છે, અને તેમની કૉપિઓ Status Center માં દેખાય છે.
+- **કન્વર્ટ.** રાઇટ-ક્લિક › Convert છબીઓ, ધ્વનિ, વીડિયો, દસ્તાવેજો, કોષ્ટકો અને આર્કાઇવ્સને અન્ય ફોર્મેટમાં ફેરવે છે.
 - **શોધ.** તમારી ડ્રાઇવના નામોનો એક ઇન્ડેક્સ, અને એપ્સ, ફાઇલો, બુકમાર્ક્સ અને Windows સેટિંગ્સ માટે ઝડપી શોધ (<kbd>Alt</kbd>+<kbd>Space</kbd>).
-- **Windows.** વૈકલ્પિક રીતે, ડિફોલ્ટ ફાઇલ મેનેજર, જેમાં <kbd>Win</kbd>+<kbd>E</kbd> અને અન્ય એપ્સના Open અને Save ડાયલોગ બોક્સ સામેલ છે.
+- **Windows.** વૈકલ્પિક રીતે, ડિફોલ્ટ ફાઇલ મેનેજર, જેમાં <kbd>Win</kbd>+<kbd>E</kbd> અને અન્ય એપ્સના Open અને Save ડાયલોગ બોક્સ સામેલ છે. પ્રાયોગિક: Dock, સ્ટાર્ટ અને ડેસ્કટોપ, એક્સપ્લોરરની જગ્યાએ પણ.
 - **49 ભાષાઓ**, સિસ્ટમની ભાષાને અનુસરીને.
 
 <details>
 <summary><b>તમામ સુવિધાઓ વિગતવાર</b></summary>
 
-**નેવિગેશન.** ટૅબ્સ જેને તમે ફરીથી ગોઠવવા અથવા નવી વિન્ડોમાં લઈ જવા માટે ખેંચી શકો છો. વિભાજિત પેનલ્સ સહિત વિન્ડોની ટૅબ્સને નામ આપેલા સેશન તરીકે સાચવો અને પછીથી ફરીથી ખોલો. નવી ટૅબ હોમ અથવા તમે જે ફોલ્ડરમાં છો તે ખોલે છે (સેટિંગ્સ › સામાન્ય). ડબલ પેનલ. વિગતો, ગ્રિડ, સૂચિ અને કૉલમ વ્યૂ (એક્સપ્લોરરની જેમ સૂચિ કૉલમ દર કૉલમ ભરી શકાય છે), એક્સપ્લોરરના કોમ્પેક્ટ વ્યૂ જેવી કોમ્પેક્ટ આઇટમ્સ, ગ્રુપિંગ, પ્રિવ્યૂ પેનલ, શોધ, કલર ટૅગ્સ, Shelf, લાઇબ્રેરીઓ, નેટવર્ક શેર્સ અને FTP. એક Git સ્ટેટસ કૉલમ.
-માંગ પર ફોલ્ડરનું કદ: «કદની ગણતરી કરો» પર ક્લિક કરો; રીસ્ટાર્ટ કરવા પર તેને યાદ રાખવામાં આવે છે અને ડિસ્ક પર કદ બતાવી શકાય છે.
-કોઈ ફોલ્ડર અથવા ડ્રાઇવ પર «ડિસ્ક વપરાશ બતાવો» સૌથી મોટાથી સૌથી નાના ક્રમમાં સૌથી વધુ જગ્યા રોકતી વસ્તુઓની યાદી બનાવે છે, સાથે એક ટ્રી મેપ પણ બતાવે છે જેના પર ક્લિક કરીને તમે નેવિગેટ કરી શકો છો. Libraries અને Gallery જેવા વર્ચ્યુઅલ ફોલ્ડર્સ rustyfiles માં ખુલે છે, અને Windows દ્વારા This PC માં સૂચિબદ્ધ ઉપકરણો (USB ફોન અથવા Phone Link) હોમ પેજ પર ઉપકરણોમાં દેખાય છે.
-Windows ને જાણતા ક્લાઉડ ફોલ્ડર્સ (OneDrive, Proton Drive, Dropbox, MEGA અને અન્ય) સાઇડબારમાં છે.
+**નેવિગેશન.** ટૅબ્સ જેને તમે ફરીથી ગોઠવવા અથવા નવી વિન્ડોમાં લઈ જવા માટે ખેંચી શકો છો; ટૅબને પિન કરી શકાય છે અને નામ આપી શકાય છે.
+વિભાજિત પેનલ્સ સહિત વિન્ડોની ટૅબ્સને નામ આપેલા સેશન તરીકે સાચવો અને પછીથી ફરીથી ખોલો. નવી ટૅબ હોમ અથવા તમે જે ફોલ્ડરમાં
+છો તે ખોલે છે (સેટિંગ્સ › સામાન્ય). ડબલ પેનલ. વિગતો, ગ્રિડ, સૂચિ અને કૉલમ વ્યૂ (એક્સપ્લોરરની જેમ સૂચિ કૉલમ દર કૉલમ ભરી
+શકાય છે), છબીઓને તેમના પોતાના આકારમાં ગોઠવતો Photos વ્યૂ (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>), એક્સપ્લોરરના કોમ્પેક્ટ વ્યૂ જેવી કોમ્પેક્ટ આઇટમ્સ, ગ્રુપિંગ,
+પ્રિવ્યૂ પેનલ, શોધ, કલર ટૅગ્સ, Shelf, લાઇબ્રેરીઓ, નેટવર્ક શેર્સ, FTP અને SFTP (સર્વરના ફોલ્ડર્સ ટૅબમાં ખુલે છે). વિગતો વ્યૂને
+અનેક કૉલમ દ્વારા સૉર્ટ કરી શકાય છે: બીજા શીર્ષક પર <kbd>Shift</kbd>+ક્લિક કરો. થંબનેલ્સ ડિસ્ક પર સાચવવામાં આવે છે, તેથી ફોલ્ડર બીજી વખત વધુ ઝડપથી ખુલે છે (સેટિંગ્સ › ફાઇલો).
+એક Git સ્ટેટસ કૉલમ. માંગ પર ફોલ્ડરનું કદ: «કદની ગણતરી કરો» પર ક્લિક કરો; રીસ્ટાર્ટ કરવા પર તેને યાદ રાખવામાં આવે છે અને
+ડિસ્ક પર કદ બતાવી શકાય છે. કોઈ ફોલ્ડર અથવા ડ્રાઇવ પર «ડિસ્ક વપરાશ બતાવો» સૌથી વધુ જગ્યા રોકતી વસ્તુઓની યાદી સૌથી મોટાથી
+શરૂ કરીને બનાવે છે, સાથે એક ટ્રી મેપ પણ બતાવે છે જેના પર ક્લિક કરીને તમે નેવિગેટ કરી શકો છો, અને એક સમાન સામગ્રીવાળી
+ફાઇલો શોધે છે જેથી દરેકની એક નકલ રાખીને વધારાની નકલો રિસાયકલ બિનમાં મોકલી શકાય. Libraries અને Gallery જેવા વર્ચ્યુઅલ
+ફોલ્ડર્સ rustyfiles માં ખુલે છે, અને Windows દ્વારા This PC માં સૂચિબદ્ધ ઉપકરણો (USB અથવા Phone Link દ્વારા ફોન) હોમ પેજ પર
+ઉપકરણોમાં દેખાય છે. Windows ને જાણીતા ક્લાઉડ ફોલ્ડર્સ (OneDrive, Proton Drive, Dropbox, MEGA અને અન્ય) સાઇડબારમાં છે.
 
 **ફાઇલો.** નામ બદલવા, કૉપિ કરવા, ખસેડવા, રિસાયકલ બિનમાં કાઢી નાખવા અને ફોલ્ડર્સને ફ્લેટન કરવા માટે અનડૂ અને રીડૂ.
-એકસાથે અનેક નામ બદલવા. ડુપ્લિકેટ બનાવવું, બીજી પેનલમાં કૉપિ કરવું અથવા ખસેડવું, અને કૉપિ કરેલ ટેક્સ્ટ અથવા છબીને નવી ફાઇલ તરીકે પેસ્ટ કરવી. 'Send to' સાથે એક્સપ્લોરરનું સંપૂર્ણ કોન્ટેક્સ્ટ મેનૂ, એક્સપ્લોરર, ડેસ્કટોપ, બ્રાઉઝર્સ અને Outlook સાથે ડ્રેગ એન્ડ ડ્રોપ, અને ટૅબ્સ, પિન કરેલા ફોલ્ડર્સ, ફોલ્ડર્સ અને પ્રોગ્રામ્સ પર ડ્રોપ કરવાના લક્ષ્યો. [Ferry](#ferry) સાથે તમારા અન્ય કમ્પ્યુટર્સ પર ફાઇલો મોકલો અને [HyperDownload](#hyperdownload) સાથે ડાઉનલોડ કરો.
+એકસાથે અનેક નામ બદલવા. ડુપ્લિકેટ બનાવવું, બીજી પેનલમાં કૉપિ કરવું અથવા ખસેડવું, અને કૉપિ કરેલ ટેક્સ્ટ અથવા છબીને નવી ફાઇલ
+તરીકે પેસ્ટ કરવી. બે પેનલના ફોલ્ડર્સની સરખામણી કરો (<kbd>Shift</kbd>+<kbd>F2</kbd>): બીજા ફોલ્ડરમાં જે નથી, અથવા જે વધુ નવું,
+વધુ જૂનું કે અલગ કદનું છે તે ચિહ્નિત થાય છે, «Select what's different» કૉપિ કરવા જેવું પસંદ કરે છે, અને «Compare the panes' contents too»
+હજુ પણ સરખી દેખાતી ફાઇલોને વાંચે છે. બે સેકન્ડના અંતરવાળા સમય સરખા ગણાય છે (FAT સમયને બે સેકન્ડની ચોકસાઈથી રાખે છે), પરંતુ
+FAT અથવા exFAT ડ્રાઇવ સ્થાનિક સમય સાચવી શકે છે: ડેલાઇટ સેવિંગ ફેરફાર પહેલાં ત્યાં કૉપિ કરેલી ફાઇલો પછી એક કલાક નવી કે જૂની દેખાઈ શકે છે.
+'Send to' સાથે એક્સપ્લોરરનું સંપૂર્ણ કોન્ટેક્સ્ટ મેનૂ, એક્સપ્લોરર, ડેસ્કટોપ, બ્રાઉઝર્સ અને Outlook સાથે ડ્રેગ એન્ડ ડ્રોપ, અને ટૅબ્સ, પિન કરેલા ફોલ્ડર્સ,
+ફોલ્ડર્સ અને પ્રોગ્રામ્સ પર ડ્રોપ કરવાના લક્ષ્યો. [Ferry](#ferry) સાથે તમારા અન્ય કમ્પ્યુટર્સ પર ફાઇલો મોકલો અને [HyperDownload](#hyperdownload) સાથે ડાઉનલોડ કરો.
 
 **કમ્પ્રેસ્ડ ફાઇલો.** પાસવર્ડથી સુરક્ષિત ZIP, 7z અને RAR સહિત ZIP, 7z, RAR, tar પરિવાર અને ISO ફોલ્ડર તરીકે ખુલે છે. ZIP, 7z અને tar ની અંદર ઉમેરવું, કાઢી નાખવું અને નામ બદલવું. તમામ કોર પર ZIP, 7z અને tar.zst બનાવવું. વાંચવાનું કામ શુદ્ધ Rust માં બનેલા અમારા પોતાના એન્જિન [rarchive](https://github.com/gelenmedya/rarchive) ([crates.io પર](https://crates.io/crates/rarchive) પણ ઉપલબ્ધ) દ્વારા કરવામાં આવે છે: તે 1.3 GB ની WinRAR ફાઇલને UnRAR કરતાં દસ ગણી વધુ ઝડપથી અનઝિપ કરે છે.
+
+**કન્વર્ટ.** રાઇટ-ક્લિક › Convert છબીઓ (JPEG, PNG, WebP, AVIF, GIF, ICO, JPEG XL, ઇનપુટ તરીકે SVG અને કેમેરા RAW), ધ્વનિ
+(MP3, AAC, FLAC, WAV, AIFF, ઇનપુટ તરીકે OGG, Opus), વીડિયો (MP4, ફક્ત ધ્વનિ, એનિમેટેડ GIF, છબી તરીકે એક ફ્રેમ), દસ્તાવેજો
+(Markdown, HTML અને ટેક્સ્ટથી PDF અને DOCX, છબીઓ એક PDF માં, PDF પૃષ્ઠો છબીઓમાં), કોષ્ટકો (CSV, TSV, XLSX, ODS, JSON,
+HTML, Markdown) અને આર્કાઇવ્સ (ZIP, 7z અથવા tar.zst માં) ને મૂળ ફાઇલોની બાજુમાં અન્ય ફોર્મેટમાં લખે છે. કોડ અમારો છે; AAC અને
+વીડિયો માટે તે Windows ના પોતાના એન્કોડર્સ વાપરે છે. ફાઇલ પર મિડલ ક્લિક કરવાથી તે કયા ફોર્મેટમાં ફેરવી શકાય તેની રિંગ ખુલે છે;
+<kbd>Shift</kbd>+ક્લિક ફોર્મેટના વિકલ્પો (ગુણવત્તા, બિટરેટ વગેરે) પૂછે છે અને તેમને ડિફોલ્ટ તરીકે રાખી શકે છે. ટર્મિનલમાંથી
+`rustyfiles convert <files> --to <format>` આ જ કામ કરે છે.
 
 **Windows.** વૈકલ્પિક રીતે, ડિફોલ્ટ ફાઇલ મેનેજર: ફોલ્ડર્સ, <kbd>Win</kbd>+<kbd>E</kbd>, This PC અને રિસાયકલ બિન rustyfiles માં ખુલે છે. વૈકલ્પિક રીતે, અન્ય એપ્સના Open, Save અને Select folder ડાયલોગ બોક્સ પણ rustyfiles માં ખુલે છે (સેટિંગ્સ › એડવાન્સ્ડ), અને ત્યાં એક પિન બટન દરેક એપ માટે પ્રારંભિક ફોલ્ડર સાચવે છે.
 Photos અથવા અન્ય કોઈ Store એપમાં ખોલવામાં આવેલી છબીઓ અને વીડિયો તેમના ફોલ્ડર સાથે આવે છે, તેથી તેમના પાછલું અને આગળનું બટન કામ કરે છે. એક્સપ્લોરરના `/select,` અને `shell:` પાથ કામ કરે છે. Mica, ડાર્ક મોડ અને સિસ્ટમનો એક્સેન્ટ રંગ.
 જ્યારે કોઈ ગેમ અથવા રેન્ડર GPU ને સંપૂર્ણપણે વ્યસ્ત કરી દે છે, ત્યારે ડ્રોઇંગ CPU પર જતું રહે છે અને કોઈપણ ઝબકારા વગર પાછું આવે છે.
+સેટિંગ્સમાં બાર શ્રેણીઓ છે, અને Home પરનું Quick setup rustyfiles નો સૌથી વધુ લાભ આપતી બાબતોની યાદી બતાવે છે, દરેક એક ક્લિક દૂર.
+સ્ક્રીન રીડર્સ ફાઇલ સૂચિ, ટૅબ્સ, સાઇડબાર, ટૂલબાર અને Open તથા Save વિન્ડો વાંચે છે.
 
 **એડ્રેસ બારમાં કમાન્ડ્સ.** બિલકુલ એક્સપ્લોરરની જેમ: <kbd>Ctrl</kbd>+<kbd>L</kbd> દબાવો, `cmd`,
 `powershell`, `wt` અથવા `code .` લખો અને <kbd>Enter</kbd> દબાવો. ટેક્સ્ટને પહેલા એક સ્થાન (પાથ, ડ્રાઇવ,
@@ -265,7 +305,7 @@ Photos અથવા અન્ય કોઈ Store એપમાં ખોલવા
 
 ## DirectLook
 
-એક ફાઇલ પસંદ કરો અને <kbd>Space</kbd> દબાવો: પોતાના પ્લેયર સાથે વીડિયો અને ઑડિયો, છબીઓ, ટેક્સ્ટ અને કોડ, કમ્પ્રેસ્ડ ફાઇલોની સામગ્રી, અને બાકીની દરેક વસ્તુ માટે એક વિગત કાર્ડ. તે ખુલ્લું હોય ત્યારે એરો કી (arrow keys) ફોલ્ડરમાં નેવિગેટ કરે છે. તે એક અલગ પ્રોગ્રામ તરીકે ચાલે છે, તેથી કોઈ ભારે વીડિયો ક્યારેય ફાઇલ મેનેજર પર ભાર નાખતો નથી, અને જો તમે તેને સક્ષમ કરો છો તો તે એક્સપ્લોરર અને ડેસ્કટોપ પર પણ કામ કરે છે (સેટિંગ્સ › DirectLook).
+એક ફાઇલ પસંદ કરો અને <kbd>Space</kbd> દબાવો: પોતાના પ્લેયર સાથે વીડિયો અને ઑડિયો, છબીઓ, ટેક્સ્ટ અને કોડ, કમ્પ્રેસ્ડ ફાઇલોની સામગ્રી, અને બાકીની દરેક વસ્તુ માટે એક વિગત કાર્ડ. તે ખુલ્લું હોય ત્યારે એરો કી (arrow keys) ફોલ્ડરમાં નેવિગેટ કરે છે; બે ફાઇલો પસંદ કરીને <kbd>Space</kbd> દબાવો તો તેમની સરખામણી થાય છે. ટેક્સ્ટ પસંદ કરીને કૉપિ કરી શકાય છે. તે એક અલગ પ્રોગ્રામ તરીકે ચાલે છે, તેથી કોઈ ભારે વીડિયો ક્યારેય ફાઇલ મેનેજર પર ભાર નાખતો નથી, અને જો તમે તેને સક્ષમ કરો છો તો તે એક્સપ્લોરર અને ડેસ્કટોપ પર પણ કામ કરે છે (સેટિંગ્સ › DirectLook).
 
 ## Ferry
 
@@ -294,9 +334,30 @@ AirDrop ની જેમ જ, એક જ નેટવર્ક પર તમા�
 
 rustyfiles નું પોતાનું ડાઉનલોડ મેનેજર, એક ઍડ-ઑન: સેટિંગ્સ › ઍડ-ઑન્સ › HyperDownload › **ઇન્સ્ટોલ કરો**. એક જ સમયે અનેક કનેક્શન્સ દ્વારા એક ફાઇલ, જ્યાં અટક્યું હતું ત્યાંથી રોકવું અને ફરીથી શરૂ કરવું, ટોરેન્ટ્સ અને મેગ્નેટ લિંક્સ, એક ડાઉનલોડ પૃષ્ઠ, અને એવા વીડિયો જે ડાઉનલોડ પૂર્ણ થાય તે પહેલાં DirectLook માં ચાલવા લાગે છે. આ એક અલગ પ્રોગ્રામ છે ([સોર્સ કોડ](https://github.com/gelenmedya/hyperdownload), MIT), જે ફક્ત ત્યારે જ ડાઉનલોડ થાય છે જ્યારે તમે 'ઇન્સ્ટોલ કરો' પર ક્લિક કરો છો, પહેલા તેના SHA-256 થી તેની તપાસ કરવામાં આવે છે અને તેને કોઈપણ સમયે દૂર કરી શકાય છે.
 
+## ઍડ-ઑન્સ
+
+સેટિંગ્સ › ઍડ-ઑન્સ માં વધુ છે, જે એ જ રીતે ઇન્સ્ટોલ થાય છે. અમારા દ્વારા બનાવેલા (MIT):
+
+- **hyperdrive**: rclone દ્વારા ક્લાઉડ ફોલ્ડર્સ, Google Drive, OneDrive, Dropbox અને બાકીના
+  ([સોર્સ કોડ](https://github.com/gelenmedya/hyperdrive)).
+- **hypersnip**: સ્ક્રીન સ્નિપ્સ, જેના પર તમે કૉપિ કરતા પહેલા નિશાની કરો (તીર, આકારો, ટેક્સ્ટ, નંબર, બ્લર,
+  સ્પોટલાઇટ, ક્રોપ), અને ટૂંકા GIF ([સોર્સ કોડ](https://github.com/gelenmedya/hypersnip)).
+- **HyperTask**: એવું ટાસ્ક મેનેજર જેની વિન્ડો ક્યારેય હેંગ થતી નથી, અને જેને Dock Windows ના ટાસ્ક મેનેજરની
+  જગ્યાએ ખોલી શકે છે ([સોર્સ કોડ](https://github.com/gelenmedya/hypertask)).
+- **RustyEQ**: આખા Windows માટે ટોન કંટ્રોલ, બાસ, ટ્રેબલ, વિડ્થ અને પેરામેટ્રિક કર્વ સાથે
+  ([સોર્સ કોડ](https://github.com/gelenmedya/rustyeq)).
+- **inalterm**: Windows માટે GPU ટર્મિનલ, પ્રાયોગિક ([સોર્સ કોડ](https://github.com/gelenmedya/inalterm)).
+
+સમુદાયના ઍડ-ઑન્સ તેમની બાજુમાં સૂચિબદ્ધ છે, દરેક પર Community નું ચિહ્ન અને તેનો સોર્સ કોડ છે. આ પૃષ્ઠ એક સ્ટોર છે:
+એવી સૂચિ જેની હરોળો વિગતો માટે ખુલે છે, અને એક Themes ભાગ જે કલર થીમ ઇન્સ્ટોલ કરીને લાગુ કરે છે.
+
 ## Windows પર: HyperGlass (ફક્ત GPU), અને પ્રાયોગિક Dock અને ડેસ્કટોપ
 
-ડિફોલ્ટ રૂપે બંધ અને પ્રારંભિક તબક્કામાં: બે મોનિટરવાળા કમ્પ્યુટર પર નિર્મિત અને પરીક્ષણ કરાયેલ. થોડી ખામીઓની અપેક્ષા રાખો અને કૃપા કરીને અમને જણાવો કે તમને શું મળે છે. એક્સપ્લોરર નીચે ચાલતું રહે છે; ડિસ્ક પર Windows ની કોઈપણ વસ્તુને દૂર કરવામાં કે બદલવામાં આવતી નથી.
+ડિફોલ્ટ રૂપે બંધ અને પ્રારંભિક તબક્કામાં: બે મોનિટરવાળા એક કમ્પ્યુટર પર નિર્મિત અને પરીક્ષણ કરાયેલ. થોડી ખામીઓની અપેક્ષા રાખો અને
+કૃપા કરીને અમને જણાવો કે તમને શું મળે છે. rustyfiles ચલાવવાની ચારમાંથી ત્રણ રીતોમાં (સેટિંગ્સ › સામાન્ય › How rustyfiles
+runs) એક્સપ્લોરર નીચે ચાલતું રહે છે અને ડિસ્ક પર Windows ની કોઈપણ વસ્તુને દૂર કરવામાં કે બદલવામાં આવતી નથી. ચોથી રીત,
+rustyfiles ને Windows શેલ તરીકે, સાઇન-ઇન વખતે એક્સપ્લોરર શરૂ કરતી નથી; કંઈ ખોટું થાય તો એક નાનો ગાર્ડ એક્સપ્લોરર પાછું આપે છે,
+અને અનઇન્સ્ટોલ કરવાથી બધું પાછું પહેલાં જેવું થઈ જાય છે.
 
 <img alt="નીચે rustyfiles Dock સાથેનું ડેસ્કટોપ (ત્રણ ટાપુઓ: સ્ટાર્ટ અને શોધ, પિન કરેલી અને ચાલતી એપ્સ, ટ્રે અને ઘડિયાળ), ડાબી બાજુએ પિન કરેલી એપ્સ અને તાજેતરની ફાઇલો સાથે ખુલ્લી Dock સ્ટાર્ટ પેનલ, મધ્યમાં adobe માટે મળેલી એપ્સ સાથે HyperSearch, અને જમણી બાજુએ Wi-Fi, Bluetooth, Ethernet, વાગતું ગીત, વોલ્યુમ અને બ્રાઇટનેસ સાથે કંટ્રોલ સેન્ટર" src="docs/readme/shell.png" width="100%">
 
@@ -305,9 +366,20 @@ rustyfiles નું પોતાનું ડાઉનલોડ મેનેજ
 <details>
 <summary><b>દરેક ભાગ શું કરે છે</b></summary>
 
-- **HyperGlass** (સેટિંગ્સ › દેખાવ) એક પાંચમું બેકગ્રાઉન્ડ છે: વિન્ડોનું બેકગ્રાઉન્ડ કાચ જેવું છે જે પાછળની વસ્તુઓને વાળે છે અને ધૂંધળી (frosted) કરે છે.
+- **HyperGlass** (સેટિંગ્સ › દેખાવ) એક પાંચમું બેકગ્રાઉન્ડ છે: વિન્ડોનું બેકગ્રાઉન્ડ કાચ જેવું છે જે પાછળની વસ્તુઓને વાળે છે અને ધૂંધળી (frosted) કરે છે. ફક્ત GPU: CPU રેન્ડરર સાથે, અથવા Direct3D 11 વગરના ગ્રાફિક્સ કાર્ડ પર, તેની જગ્યાએ Acrylic વપરાય છે.
 - **Dock** (સેટિંગ્સ › Dock, એક સિંગલ ટોગલ) Windows ટાસ્કબારને બદલે દરેક મોનિટરના તળિયે ત્રણ કાચના ટાપુઓ મૂકે છે: એક પોતાનું સ્ટાર્ટ અને શોધ પેનલ, વિન્ડો પ્રિવ્યૂ સાથે ચાલતી અને પિન કરેલી એપ્સ, ટ્રે આઇકન્સ, એક કંટ્રોલ સેન્ટર અને એક સૂચના પેનલ. જ્યારે તે સક્રિય હોય છે, ત્યારે Windows કી દબાવવાથી Dock નું સ્ટાર્ટ ખુલે છે, અને <kbd>Alt</kbd>+<kbd>Tab</kbd> તેનું સ્વિચર ખોલે છે. Dock ને બંધ કરો અને Windows ના પોતાના વિકલ્પો પાછા આવી જશે.
 - rustyfiles દ્વારા બનાવવામાં આવેલ **ડેસ્કટોપ** Dock ની સાથે આવે છે: ગોળ ખૂણાના વિકલ્પ સાથે તમારું વૉલપેપર અને આઇકન્સ.
+- **Dock ની શૈલી** (સેટિંગ્સ › Dock): અલગ ટાપુઓ અથવા એક બાર, અને એપ્સ સ્ટાર્ટ અને શોધની બરાબર બાજુમાં રહી શકે છે.
+- **HyperIsland** (સેટિંગ્સ › Dock › HyperIsland, ડિફોલ્ટ રૂપે બંધ): વચ્ચેનો ટાપુ ઉપરની તરફ મોટો થઈને હમણાં શું બદલાયું તે
+  બતાવે છે: વોલ્યુમ, બ્રાઇટનેસ, શરૂ થયેલું ગીત (સીક બાર સાથે), હેડસેટ, ચાર્જર, કીબોર્ડ ભાષા, સુરક્ષિત રીતે કાઢી શકાય તેવી USB
+  ડ્રાઇવ, અને લાંબી કૉપિ, ખસેડવાની ક્રિયાઓ અને ડાઉનલોડ તેમની પ્રગતિ સાથે.
+- **ઇમોજી પેનલ અને ક્લિપબોર્ડ હિસ્ટ્રી.** <kbd>Win</kbd>+<kbd>.</kbd> ઇમોજી, કાઓમોજી અને સિમ્બોલ્સની અમારી પોતાની પેનલ
+  ખોલે છે, તમારી ભાષામાં શોધ સાથે, તમારી થીમ અને વિન્ડો મટિરિયલમાં. શેલ મોડમાં <kbd>Win</kbd>+<kbd>V</kbd> ક્લિપબોર્ડ
+  હિસ્ટ્રી બતાવે છે, કૉપિ કરેલી દરેક છબીના નાના ચિત્ર સાથે. તેમને સેટિંગ્સ › કીબોર્ડ અને માઉસ › શોર્ટકટ્સ માં ચાલુ કરો.
+- **શેલ તરીકે.** એક્સપ્લોરર વિના <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> અને <kbd>Win</kbd>+<kbd>Space</kbd>
+  કામ કરે છે, Windows સેટિંગ્સ ખુલે છે, અને સ્ક્રીન સ્નિપ <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, કંટ્રોલ સેન્ટરના
+  બટન અથવા `rustyfiles --snip` થી લેવાય છે; તેની સૂચના ચિત્રમાંનો ટેક્સ્ટ કૉપિ કરી શકે છે, જે Windows ના પોતાના OCR દ્વારા વંચાય છે.
+- **HyperMouse** (ડિફોલ્ટ રૂપે બંધ): પોઇન્ટરની ગતિ બ્લર થાય છે, અને માઉસ હલાવો ત્યારે પોઇન્ટર મોટું થાય છે.
 - **દરેક મોનિટર માટે બ્રાઇટનેસ.** Windows માં ફક્ત લેપટોપની પોતાની સ્ક્રીન માટે એક સ્લાઇડર હોય છે; Dock ના કંટ્રોલ સેન્ટરમાં દરેક મોનિટર માટે એક સ્લાઇડર છે. બાહ્ય મોનિટર DDC/CI દ્વારા ગોઠવવામાં આવે છે, જેનો ઉપયોગ છેલ્લા પંદર વર્ષના લગભગ તમામ ડેસ્કટોપ મોનિટર DisplayPort, HDMI અને DVI પર કરે છે. જો કોઈ મોનિટરમાં સ્લાઇડર ન હોય, તો તપાસો કે તેના પોતાના મેનૂમાં DDC/CI સક્ષમ છે કે નહીં; કેટલાક ડોક, KVM સ્વિચ અને એડેપ્ટર તેને પાસ કરતા નથી.
 
 </details>
@@ -316,14 +388,28 @@ rustyfiles નું પોતાનું ડાઉનલોડ મેનેજ
 
 તે જ ફાઇલ મેનેજર, તે જ Rust કોરની ઉપર AppKit અને Liquid Glass સાથે મૂળ રૂપે તૈયાર કરાયેલ: ટૅબ્સ, ડબલ પેનલ, તમામ વ્યૂ, <kbd>Space</kbd> સાથે Quick Look, ફોલ્ડર તરીકે કમ્પ્રેસ્ડ ફાઇલો, એકસાથે અનેક નામ બદલવા, ડિસ્ક વપરાશ, Shelf, કલર ટૅગ્સ, Git સ્ટેટસ, સર્વર સાથે કનેક્ટ કરો, Ferry અને તે જ 49 ભાષાઓ. Dock, ડેસ્કટોપ, HyperSearch અને DirectLook હાલ પૂરતા Windows પર જ છે, અને HyperDownload નું Mac સંસ્કરણ તેના પોતાના અલગ રિલીઝમાં આવશે. macOS 26 (Tahoe) સાથે Apple silicon અને Intel. Windows એપની જેમ જ તે પણ આપમેળે અપડેટ થાય છે.
 
+## Linux (બીટા)
+
+Linux પરનું ફાઇલ મેનેજર, એ જ કોડમાંથી: ટૅબ્સ, ડબલ પેનલ, વ્યૂ, ફોલ્ડર તરીકે આર્કાઇવ્સ, <kbd>Space</kbd> પર DirectLook,
+શોધ અને Freedesktop આઇકન થીમ્સ, Wayland અને X11 પર. x86-64 અને ARM માટેના પેકેજો દરેક રિલીઝ સાથે આવે છે: .deb (Debian,
+Ubuntu), .rpm (Fedora, openSUSE) અને બાકીના માટે AppImage, [Releases](https://github.com/gelenmedya/rustyfiles/releases) પૃષ્ઠ પર.
+Dock, ડેસ્કટોપ અને અન્ય શેલ ભાગો ફક્ત Windows માટે છે. અત્યાર સુધી જાણીતી સમસ્યા: કેટલાક Intel ગ્રાફિક્સ પર ટેક્સ્ટ સફેદ ચોરસ
+તરીકે દેખાય છે ([#4156](https://github.com/gelenmedya/rustyfiles/issues/4156)). રિપોર્ટ્સ [Discord](https://discord.gg/rustyfiles) ની #linux-beta
+ચેનલમાં અથવા issue તરીકે આવકાર્ય છે.
+
 ## ઇન્સ્ટોલેશન (Installation)
 
-> **rustyfiles ને ફક્ત આ રિપોઝીટરીના Releases, [rustyfiles.com](https://rustyfiles.com) અથવા Scoop પરથી જ ડાઉનલોડ કરો.** rustyfiles.org અને આ પ્રકારની અન્ય સાઇટ્સ અમારી નથી: rustyfiles.org એક છુપાયેલા ક્રિપ્ટોકરન્સી માઇનર ([#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)) સાથે એક નકલનું વિતરણ કરે છે.
+> **rustyfiles ને ફક્ત આ રિપોઝીટરીના Releases, [rustyfiles.com](https://rustyfiles.com), Scoop, Homebrew અથવા [SourceForge](https://sourceforge.net/projects/rustyfiles/) પરથી જ ડાઉનલોડ કરો.** rustyfiles.org અને આ પ્રકારની અન્ય સાઇટ્સ અમારી નથી: rustyfiles.org એક છુપાયેલા ક્રિપ્ટોકરન્સી માઇનર ([#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)) સાથે એક નકલનું વિતરણ કરે છે.
 
 **Windows.** [rustyfiles-win-Setup.exe ડાઉનલોડ કરો](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe)
 (આશરે 50 MB) અને તેને ખોલો. જો Windows કહે «Windows protected your PC», તો **વધુ માહિતી (More info)** પર ક્લિક કરો અને પછી **તેમ છતાં ચલાવો (Run anyway)** પર: ઇન્સ્ટોલર પાસે હજુ સુધી કોડ સહી નથી, અને દરેક સંસ્કરણને [VirusTotal](https://www.virustotal.com) પર સ્કેન કરવામાં આવે છે (રિપોર્ટ્સ તેના રિલીઝ નોટ્સના અંતે લિંક કરેલા છે). rustyfiles આપમેળે ખુલે છે અને તમારા સ્ટાર્ટ મેનૂમાં દેખાય છે. એડમિનિસ્ટ્રેટર પાસવર્ડની જરૂર નથી; અપડેટ્સ બેકગ્રાઉન્ડમાં શાંતિથી ઇન્સ્ટોલ થઈ જાય છે.
 
 **macOS (બીટા).** [rustyfiles-mac.dmg ડાઉનલોડ કરો](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-mac.dmg), તેને ખોલો અને rustyfiles ને Applications માં ખેંચો. Apple એ તેને સાઇન અને નોટરાઇઝ કર્યું છે, તેથી તે અન્ય કોઈપણ Mac એપની જેમ ખુલે છે.
+અથવા [Homebrew](https://brew.sh) સાથે, તેના પોતાના [tap](https://github.com/gelenmedya/homebrew-rustyfiles) માંથી:
+
+```
+brew install --cask gelenmedya/rustyfiles/rustyfiles
+```
 
 <details>
 <summary><b>Scoop, પોર્ટેબલ, ARM64, ડિફોલ્ટ ફાઇલ મેનેજર, અનઇન્સ્ટોલેશન</b></summary>
@@ -335,7 +421,8 @@ scoop bucket add rustyfiles https://github.com/gelenmedya/scoop-rustyfiles
 scoop install rustyfiles/rustyfiles
 ```
 
-**પોર્ટેબલ અથવા ARM64:** એક પોર્ટેબલ ઝિપ અને એક ARM64 ઇન્સ્ટોલર (`rustyfiles-win-arm64-Setup.exe`) [Releases](https://github.com/gelenmedya/rustyfiles/releases) પૃષ્ઠ પર ઉપલબ્ધ છે. Windows 11 ભલામણપાત્ર છે; rustyfiles Windows 10 પર પણ ચાલે છે, જ્યાં તેનું પરીક્ષણ ઓછું થાય છે અને Windows 11ના કેટલાક દેખાવ (જેમ કે Mica) સાદા દેખાય છે. 1.3.2 થી એ જ પૃષ્ઠ પર પ્રાયોગિક Linux પેકેજ (.deb, .rpm અને AppImage, x86-64 અને ARM માટે) છે.
+**પોર્ટેબલ અથવા ARM64:** એક પોર્ટેબલ ઝિપ અને એક ARM64 ઇન્સ્ટોલર (`rustyfiles-win-arm64-Setup.exe`) [Releases](https://github.com/gelenmedya/rustyfiles/releases) પૃષ્ઠ પર ઉપલબ્ધ છે. Windows 11 ભલામણપાત્ર છે; rustyfiles Windows 10 પર પણ ચાલે છે, જ્યાં તેનું પરીક્ષણ ઓછું થાય છે અને Windows 11ના કેટલાક દેખાવ (જેમ કે Mica) સાદા દેખાય છે.
+Linux પેકેજો (.deb, .rpm અને AppImage, x86-64 અને ARM માટે) એ જ પૃષ્ઠ પર છે: જુઓ [Linux (બીટા)](#linux-બીટા).
 
 **rustyfiles માં ફોલ્ડર્સ અને <kbd>Win</kbd>+<kbd>E</kbd>:** સેટિંગ્સ › એડવાન્સ્ડ › ડિફોલ્ટ ફાઇલ મેનેજર તરીકે સેટ કરો ને સક્ષમ કરો. તમે તેને કોઈપણ સમયે બંધ કરી શકો છો.
 
@@ -345,6 +432,14 @@ scoop install rustyfiles/rustyfiles
 
 ```powershell
 Remove-Item -Recurse "HKCU:\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}", "HKCU:\Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}"
+```
+
+**શું એન્ટિવાયરસે rustyfiles ની ફાઇલો દૂર કર્યા પછી હવે કોઈ ફોલ્ડર ખુલતું નથી** ("Windows cannot access the specified device, path, or file")?
+ફોલ્ડર્સને rustyfiles પર મોકલતી એન્ટ્રી હજુ ત્યાં જ છે અને તે એવા પ્રોગ્રામ તરફ નિર્દેશ કરે છે જે હવે નથી. PowerShell ખોલો
+(Win+R, `powershell`) અને ફોલ્ડર્સ ફાઇલ એક્સપ્લોરરને પાછા આપો:
+
+```powershell
+Remove-Item -Recurse "HKCU:\Software\Classes\Folder\shell\open", "HKCU:\Software\Classes\Folder\shell\explore", "HKCU:\Software\Classes\rustyfiles.Archive" -ErrorAction SilentlyContinue
 ```
 
 </details>
@@ -366,7 +461,7 @@ cd rustyfiles
 
 </details>
 
-**પ્રશ્નો અથવા વિચારો?** [Discord](https://discord.gg/K2banZ36zJ) પર નમસ્તે કહો, અથવા [rustyfiles.com](https://rustyfiles.com) ની મુલાકાત લો.
+**પ્રશ્નો અથવા વિચારો?** [Discord](https://discord.gg/rustyfiles) પર નમસ્તે કહો, અથવા [rustyfiles.com](https://rustyfiles.com) ની મુલાકાત લો.
 
 ## અંદરની વાત (Under the hood)
 
@@ -380,9 +475,10 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | શોધો (<kbd>Enter</kbd> સબફોલ્ડર્સમાં પણ શોધે છે) |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> અથવા <kbd>F1</kbd> | કમાન્ડ પેલેટ |
 | <kbd>Ctrl</kbd>+<kbd>P</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> | મુલાકાત લીધેલ ફોલ્ડર શોધો, ટૅબ શોધો |
-| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>1</kbd> … <kbd>5</kbd> | વિગતો, ગ્રિડ, કૉલમ્સ, કાર્ડ્સ, સૂચિ |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>1</kbd> … <kbd>6</kbd> | વિગતો, ગ્રિડ, કૉલમ્સ, કાર્ડ્સ, સૂચિ, Photos |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>, <kbd>F6</kbd> | ડબલ પેનલ, પેનલ બદલો |
 | <kbd>Shift</kbd>+<kbd>F5</kbd> / <kbd>Shift</kbd>+<kbd>F6</kbd> | બીજી પેનલમાં કૉપિ કરો, ખસેડો |
+| <kbd>Shift</kbd>+<kbd>F2</kbd> | બે પેનલની સરખામણી કરો |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> | ડુપ્લિકેટ |
 | <kbd>Alt</kbd>+<kbd>P</kbd>, <kbd>Ctrl</kbd>+<kbd>B</kbd> | પ્રિવ્યૂ પેનલ, સાઇડબાર |
 | <kbd>Space</kbd> | DirectLook |
@@ -404,6 +500,9 @@ cd rustyfiles
 | `crates/rf-core` | બંને પ્લેટફોર્મ દ્વારા વહેંચાયેલ મોડેલ: સ્થાનો, ઇતિહાસ, એન્ટ્રીઓ, ફોર્મેટ્સ |
 | `crates/rf-archive` | કમ્પ્રેસ્ડ ફાઇલ કામગીરી: બ્રાઉઝ કરો, એક્સટ્રેક્ટ કરો, બનાવો, સંપાદિત કરો |
 | `crates/rf-nearby` | Ferry, macOS એપ સાથે વહેંચાયેલ |
+| `crates/rf-convert` | કન્વર્ટરનું કોર: શું શેમાં ફેરવાય છે, અને લખવાનું કામ |
+| `crates/rf-launcher` | ઇન્સ્ટોલર એપની બાજુમાં મૂકે છે તે નાનું `rustyfiles.exe` |
+| `crates/rf-linux` | Linux પોર્ટ, પ્રગતિ પર |
 | `crates/rf-player` | DirectLook નો વીડિયો અને ઑડિયો પ્લેયર |
 | `crates/rustdecoder` | અમારું પોતાનું વીડિયો એન્જિન, પ્રગતિ પર: MP4/MOV અને MKV/WebM; H.264, HEVC, VP9 અને AV1 ને D3D11 Video દ્વારા ગ્રાફિક્સ કાર્ડ પર ડિકોડ કરાયેલ, તેના પરીક્ષણોમાં ffmpeg / dav1d સાથે બિટ-દર-બિટ સમાન પરિણામો સાથે; CPU પર ProRes અને DNxHR; ઑડિયો અને A/V સિંક ([ડિઝાઇન](docs/design/rustdecoder.md)) |
 | `macos/`, `crates/rf-mac` | macOS એપ (AppKit) અને Rust કોર સાથે તેનો બ્રિજ |
@@ -447,16 +546,32 @@ Rust શા માટે: એક ફાઇલ મેનેજરને એક �
 
 ## સ્થિતિ (Status)
 
-rustyfiles નવું છે, અને તેના લેખક એક્સપ્લોરરને બદલે દરરોજ તેનો ઉપયોગ કરે છે. macOS એપ તે જ કોર પર એક પ્રારંભિક બીટા છે, અને Linux પછીથી આવશે. બગ રિપોર્ટ્સ અને પુલ રિક્વેસ્ટ્સ આવકાર્ય છે.
+rustyfiles નવું છે, અને તેના લેખક એક્સપ્લોરરને બદલે દરરોજ તેનો ઉપયોગ કરે છે. macOS એપ તે જ કોર પર એક પ્રારંભિક બીટા છે, અને Linux પોર્ટ main પર વિકસી રહ્યું છે. બગ રિપોર્ટ્સ અને પુલ રિક્વેસ્ટ્સ આવકાર્ય છે.
 
-## અહીં પ્રદર્શિત (Featured on)
+## પ્રેસમાં
+
+- [Windows File Explorer can't keep up with this snappy, open-source file manager, and it even replaces the taskbar](https://www.xda-developers.com/this-snappy-open-source-file-manager-even-fixes-the-windows-taskbar/), XDA Developers, December 2026
+- [Windows File Explorer feels boring after switching to this free, open-source file manager](https://www.howtogeek.com/windows-file-explorer-boring-switching-to-free-open-source-file-manager/), How-To Geek, December 2026
+- [RustyFiles for Windows 11: File Explorer Alternative Adds Dual Panes, Fast Previews and Malware Warnings](https://windowsforum.com/news/rustyfiles-for-windows-11-file-explorer-alternative-adds-dual-panes-fast-previews-and-malware-warnings.456774/), WindowsForum, December 2026
+- [Explorateur de Windows : 3 alternatives open source à découvrir](https://www.it-connect.fr/3-alternatives-explorateur-fichiers-windows/), IT-Connect, December 2026
+
+## અહીં સૂચિબદ્ધ (Listed on)
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), ફાઇલ એક્સપ્લોરરના વિકલ્પ તરીકે
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), Productivity વિભાગમાં
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), ફાઇલ મેનેજર વિભાગમાં
 - [Scoop](https://scoop.sh), તેના પોતાના બકેટમાંથી (જુઓ [ઇન્સ્ટોલેશન](#ઇન્સ્ટોલેશન-installation))
+- [Homebrew](https://brew.sh), તેના પોતાના tap માંથી (જુઓ [ઇન્સ્ટોલેશન](#ઇન્સ્ટોલેશન-installation))
 
-## પ્રાયોજકો (Sponsors)
+## યોગદાનકર્તાઓ
+
+સોથી વધુ લોકોએ rustyfiles ને કોડ મોકલ્યો છે. અત્યાર સુધી સૌથી વધુ યોગદાન આપનારા: [oakawol](https://github.com/oakawol), [denfry](https://github.com/denfry), [ElectroUndead](https://github.com/ElectroUndead), [pham-noah](https://github.com/pham-noah), [MSedgeMC](https://github.com/MSedgeMC), [NKrN2](https://github.com/NKrN2), [jokwa135](https://github.com/jokwa135), [ericplane](https://github.com/ericplane), [EgeKayseri](https://github.com/EgeKayseri), [RightFS](https://github.com/RightFS), [Ruchir317](https://github.com/Ruchir317), [JosueMeserom](https://github.com/JosueMeserom).
+
+તેમણે સુરક્ષા સમસ્યાઓ શોધીને ખાનગી રીતે જાણ કરી, જેથી બીજા કોઈને ખબર પડે તે પહેલાં તેને ઠીક કરી શકાય: [Ruchir317](https://github.com/Ruchir317), [ericplane](https://github.com/ericplane), [nqt-mnm](https://github.com/nqt-mnm), [Liam-G](https://github.com/Liam-G), [AlvistCruise](https://github.com/AlvistCruise), [pmrochen](https://github.com/pmrochen).
+
+જેમણે issue ખોલ્યો, બીટાનું પરીક્ષણ કર્યું અથવા Discord પર કોઈને જવાબ આપ્યો તે દરેક પણ આનો ભાગ છે. સંપૂર્ણ યાદી [GitHub](https://github.com/gelenmedya/rustyfiles/graphs/contributors) પર છે.
+
+## સમર્થકો (Supporters)
 
 rustyfiles મફત છે અને મફત જ રહેશે. આ લોકો [GitHub Sponsors](https://github.com/sponsors/gelenmedya) અને [Buy Me a Coffee](https://buymeacoffee.com/ozerguzel) પર તેના વિકાસને સમર્થન આપે છે. આભાર!
 
@@ -473,7 +588,22 @@ rustyfiles અન્ય લોકોના કાર્ય પર આધાર�
 
 DirectLook macOS ના Quick Look અને Paddy Xu ના [QuickLook](https://github.com/QL-Win/QuickLook) ના વિચારને અનુસરે છે, જેઓ તેને સૌથી પહેલા Windows પર લાવ્યા હતા. rarchive એ Alexander Roshal ના UnRAR સોર્સ કોડમાંથી RAR ફોર્મેટ શીખ્યું.
 
-[windows-rs](https://github.com/microsoft/windows-rs), [Velopack](https://velopack.io) (ઇન્સ્ટોલેશન અને અપડેટ્સ), [Lucide](https://lucide.dev) ના આઇકન્સ, [zip](https://github.com/zip-rs/zip2), [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust), [tar](https://github.com/alexcrichton/tar-rs), [notify](https://github.com/notify-rs/notify) અને અન્ય ઘણા crates સાથે નિર્મિત. છબીઓમાં Atelier Triay ના [Bricolage Grotesque](https://github.com/ateliertriay/bricolage), [Instrument Sans](https://fonts.google.com/specimen/Instrument+Sans) અને [Doto](https://fonts.google.com/specimen/Doto) નો ઉપયોગ કરવામાં આવ્યો છે.
+[windows-rs](https://github.com/microsoft/windows-rs), [Velopack](https://velopack.io) (ઇન્સ્ટોલેશન અને અપડેટ્સ), [Lucide](https://lucide.dev) ના આઇકન્સ, [zip](https://github.com/zip-rs/zip2), [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust), [tar](https://github.com/alexcrichton/tar-rs), [notify](https://github.com/notify-rs/notify) અને અન્ય ઘણા crates સાથે નિર્મિત. છબીઓમાં Atelier Triay ના [Bricolage Grotesque](https://github.com/ateliertriay/bricolage), [Instrument Sans](https://fonts.google.com/specimen/Instrument+Sans) અને [Doto](https://fonts.google.com/specimen/Doto) નો ઉપયોગ કરવામાં આવ્યો છે. બિલ્ટ-ઇન ઇન્ટરફેસ ફોન્ટ Inal Sans એ Mark Davis નો [Cal Sans UI](https://github.com/calcom/sans-ui) છે, જેનું નામ બદલીને તેને હિન્ટ કરવામાં આવ્યો છે (SIL OFL 1.1, `crates/rf-app/assets/fonts` માં).
+
+## કોડ સાઇનિંગ નીતિ
+
+મફત કોડ સાઇનિંગ [SignPath.io](https://about.signpath.io) દ્વારા પૂરું પાડવામાં આવે છે, પ્રમાણપત્ર [SignPath Foundation](https://signpath.org) તરફથી.
+
+ફક્ત આ રિપોઝીટરીમાંથી તેના GitHub Actions રિલીઝ વર્કફ્લો દ્વારા બનાવેલી ફાઇલો પર જ સહી કરવામાં આવે છે, અને સહી કરતા પહેલા દરેક
+રિલીઝને હાથથી મંજૂરી આપવામાં આવે છે. અન્ય પ્રોજેક્ટ્સમાંથી આવતા અને rustyfiles સાથે મોકલાતા પ્રોગ્રામ્સ પર અમે સહી કરતા નથી.
+
+- કમિટર્સ અને રિવ્યુઅર્સ: [gelenmedya](https://github.com/gelenmedya). અન્ય યોગદાનકર્તાઓની પુલ રિક્વેસ્ટ્સ મર્જ થતાં પહેલાં
+  તેમના દ્વારા સમીક્ષા કરવામાં આવે છે.
+- મંજૂરી આપનાર: [gelenmedya](https://github.com/gelenmedya).
+
+ગોપનીયતા: rustyfiles માં કોઈ ટેલિમેટ્રી નથી. વપરાશકર્તા અથવા તેને ઇન્સ્ટોલ કે ચલાવનાર વ્યક્તિ ખાસ વિનંતી ન કરે ત્યાં સુધી આ
+પ્રોગ્રામ અન્ય નેટવર્ક સિસ્ટમ્સને કોઈ માહિતી મોકલશે નહીં. તે કયા કનેક્શન્સ કરી શકે છે, અને દરેકને કેવી રીતે બંધ કરવું, તે
+[ગોપનીયતા નીતિ](PRIVACY.md) માં સૂચિબદ્ધ છે.
 
 ## લાઇસન્સ (License)
 

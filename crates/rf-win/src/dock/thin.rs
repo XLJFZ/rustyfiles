@@ -449,10 +449,11 @@ impl Model {
         self.band.thin()
     }
 
-    /// Whether the cursor and the open panels must be looked at on a timer: while a window stands on the band, and only then (with
-    /// none the dock is full and nothing follows the pointer). The band is no reason to look: it does not change with what is seen.
+    /// Whether the cursor and the open panels must be looked at on a timer: while a window stands on the band and the dock can grow
+    /// back under the pointer, and only then (with none the dock is full and nothing follows the pointer; with `keep_thin_on_hover`
+    /// neither the pointer nor popups grow it). The band is no reason to look: it does not change with what is seen.
     pub fn needs_polling(&self) -> bool {
-        self.inputs.enabled && self.inputs.stands()
+        self.inputs.enabled && self.inputs.stands() && !self.inputs.keep_thin_on_hover
     }
 
     /// One look of the poller at the cursor and at what is open. `inside`: the cursor is in the [`Zone`] (`None`: the zone is not
@@ -957,6 +958,24 @@ mod tests {
         m.inputs = on(true, false, false);
         m.switch_off();
         assert!(!m.needs_polling());
+    }
+
+    #[test]
+    fn keeping_the_dock_thin_on_hover_stops_polling() {
+        let mut m = Model::new();
+        m.inputs = on(true, false, false);
+        assert!(m.needs_polling());
+        // keep_thin_on_hover disables both hover and popup growth, so the cursor poller is not needed
+        m.inputs.keep_thin_on_hover = true;
+        assert!(!m.needs_polling());
+        // same for an idle-thin dock
+        m.inputs.maximized = false;
+        m.inputs.thin_when_idle = true;
+        m.inputs.idle = true;
+        assert!(!m.needs_polling());
+        // turning keep_thin_on_hover back off resumes polling while a window or idle state stands on the band
+        m.inputs.keep_thin_on_hover = false;
+        assert!(m.needs_polling());
     }
 
     #[test]

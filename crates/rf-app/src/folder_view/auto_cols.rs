@@ -136,6 +136,8 @@ pub(super) struct Key {
     /// The interface language (a translated text's address: another language is another table).
     language: usize,
     explorer_look: bool,
+    /// The one unit of the size column, when it has one (issue 5810).
+    size_step: Option<usize>,
     /// "Calculate size" can stand in the size column.
     calc_link: bool,
     /// The repository's status (its address: a refreshed status is another one), 0 outside a repository.
@@ -182,6 +184,7 @@ impl FolderView {
             date_format,
             language: t!("Boyut").as_ptr() as usize,
             explorer_look,
+            size_step: prefs.size_column_unit.step(),
             calc_link: !self.folder_sizes_here(cx),
             git: self.git.as_ref().map_or(0, |g| Arc::as_ptr(g) as usize),
             font: style.font_family.clone(),
@@ -209,7 +212,14 @@ impl FolderView {
         let dates: Vec<String> = [PROBE_TIME_MS, now - 59 * 60_000, now - 23 * 3_600_000, now - 6 * DAY].into_iter().map(format::datetime).collect();
         let date_w = widest(&dates, sm);
         // sizes: four digits, three with a unit, a decimal point; and the "calculate" link of a folder, which is drawn smaller
-        let sizes: Vec<String> = [1023, 1023 << 10, 104_752_742, 10_726_932_152, 1023 << 30].iter().map(|b| format::size(*b)).collect();
+        let sizes: Vec<String> = match key.size_step {
+            None => [1023, 1023 << 10, 104_752_742, 10_726_932_152, 1023 << 30].iter().map(|b| format::size(*b)).collect(),
+            // in one unit the biggest size is the widest; a folder's is not known yet, so there is room for one of 100 GB
+            Some(_) => {
+                let most = self.entries.iter().map(|e| if e.is_dir() { 100 << 30 } else { e.size }).max().unwrap_or(0);
+                vec![format::size_in_step(most, key.size_step)]
+            }
+        };
         let size_w = widest(&sizes, sm).max(if key.calc_link { width(t!("Boyutu hesapla"), xs) } else { 0. });
         // types: what this listing has
         let k = kinds(self.entries.iter().take(SCAN).map(|e| (e.is_dir(), &e.ext)));
@@ -266,6 +276,7 @@ mod tests {
             date_format,
             language: 0,
             explorer_look: false,
+            size_step: None,
             calc_link: false,
             git: 0,
             font: gpui::SharedString::from("Segoe UI"),

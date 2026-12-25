@@ -621,6 +621,7 @@ impl MenuView {
     }
 
     fn on_open(&mut self, items: Vec<Item>, ime: Option<ImeMenu>, island: Rc<RefCell<IslandGlass>>, cx: &mut Context<Self>) {
+        self.retire_ime(cx);
         self.items = items;
         self.ime = ime;
         self.island = island;
@@ -653,8 +654,17 @@ impl MenuView {
         self.popup = None;
         self._watch = None;
         self.items.clear();
+        self.retire_ime(cx);
         self.hot = None;
         cx.notify();
+    }
+
+    /// Drops any decoded IME menu icons and retires them from GPUI's sprite atlas.
+    fn retire_ime(&mut self, cx: &mut Context<Self>) {
+        if let Some(ime) = self.ime.take() {
+            let images: Vec<std::sync::Arc<RenderImage>> = ime.icons.into_iter().flatten().collect();
+            super::tray_strip::retire(images, cx);
+        }
     }
 
     fn live(&self) -> bool {

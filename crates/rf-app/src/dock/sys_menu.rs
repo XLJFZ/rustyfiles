@@ -641,7 +641,7 @@ impl MenuView {
                 self.finish_chosen(cx);
             }
             Act::Power => {
-                self.power_items = power::items(power::hibernate_offered());
+                self.power_items = power::items(power::hibernate_offered(), power::switch_user_offered());
                 self.power_hi = 1;
                 self.set_power(PowerMenu::Open, window, cx);
             }

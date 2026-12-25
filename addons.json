@@ -110,21 +110,31 @@
     {
       "id": "inalterm",
       "name": "inalterm",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/inalterm",
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.0/inalterm-0.2.0-x64.zip",
-          "sha256": "a9354517fdd9feb990a9d724d325c38097fbb9af8e6ce626caa58d430e012219",
-          "size": 17261757
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-x64.zip",
+          "sha256": "99ee83b30d9a2f45dbf3e142a0aad40c9953d56d40d0a737732dceb6c4a079f2",
+          "size": 17265992
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.0/inalterm-0.2.0-arm64.zip",
-          "sha256": "d964dd982bc7dc9dedc6edc4913eac854e7694e272260b8b5865a6b6746dfcfa",
-          "size": 16397554
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-arm64.zip",
+          "sha256": "11b500df32680ba1fda5858c24b41d2a16afc3e8e526e4e147ac2a20fc8402c8",
+          "size": 16590357
+        },
+        "macos-arm64": {
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-macos-arm64.zip",
+          "sha256": "7ea5a3769aff26594c12a0af6e66776b650897e530b2e10a2a6a421e64c10112",
+          "size": 26306377
+        },
+        "macos-x64": {
+          "url": "https://github.com/gelenmedya/inalterm/releases/download/v0.2.1/inalterm-0.2.1-macos-x64.zip",
+          "sha256": "7ea5a3769aff26594c12a0af6e66776b650897e530b2e10a2a6a421e64c10112",
+          "size": 26306377
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/inalterm/main/crates/inalterm/assets/icon.svg"

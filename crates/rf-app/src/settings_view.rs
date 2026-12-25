@@ -22,7 +22,7 @@ use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::select_box::{Choice, select_box};
 use crate::i18n::Lang;
 use crate::settings::{
-    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, DialogPlacement, FolderAnimPref, IconThemePref, IdePref, PlaceholderIconsPref,
+    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, DialogPlacement, FolderAnimPref, IconThemePref, IdePref, InactiveTabStyle, PlaceholderIconsPref,
     LayoutDirection, ProgramCommands, RendererPref, Settings, StartupPref, ThemePref,
 };
 use crate::settings_nav::{self as nav, Cat, Place, Sub};
@@ -1853,11 +1853,13 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     // 2 px on either side. What stands above them gives the first row's half back, so that nothing moves)
     nav = if strip { nav.pt(rems(1.1875)) } else { nav.pt_5() };
     let (box_in_nav, box_in_page) = search_box_places(strip, at.sub);
+    // (none of what stands in the list shrinks: the list scrolls instead. A category that unfolds many pages, Files, made the list
+    // taller than the window, and the search box and the rows were pressed lower; the owner, 2026-12-25)
     if !strip {
-        nav = nav.child(typography::TITLE.apply(div()).px(space::SM).pb(space::MD).child(t!("Ayarlar")));
+        nav = nav.child(typography::TITLE.apply(div()).flex_shrink_0().px(space::SM).pb(space::MD).child(t!("Ayarlar")));
     }
     if box_in_nav {
-        nav = nav.child(crate::text_menu::search(&search, p).mt_0p5().mb(rems(0.5625)));
+        nav = nav.child(crate::text_menu::search(&search, p).flex_shrink_0().mt_0p5().mb(rems(0.5625)));
     }
     // Over glass the selected entry is a lens the engine draws behind the scene (slot 1): no fill and no accent bar, a probe that
     // reports the row's place on every paint instead. The page is only built for the active tab; the workspace names the one pane that
@@ -1868,6 +1870,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let nav_row = |selected: bool, key: u64, h: f32| {
         h_flex()
             .h(px(h))
+            .flex_shrink_0()
             .gap_3()
             .items_center()
             .relative()
@@ -1944,6 +1947,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         nav = nav.child(
             v_flex()
                 .id(("set-nav", k))
+                .flex_shrink_0()
                 .group("set-nav-row")
                 // (none under the last row: the list would scroll 1 px further)
                 .pt(rems(0.0625))
@@ -3118,6 +3122,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Sekmelerde kapatma düğmesi"),
         Some(t!("Kapalıyken yer sekmenin adına kalır; sekme orta tıkla ya da Ctrl+W ile kapanır")),
         sw("tab-close-btn", p, s.tab_close_buttons, |s, v| s.tab_close_buttons = v),
+    ));
+    v.push(card(
+        p,
+        L::MoveHorizontal,
+        t!("Sekmenin simgesi ve adı ortada"),
+        Some(t!("Kapalıyken solda dururlar. Dikey sekmelerde her zaman soldadırlar.")),
+        sw("tab-title-centered", p, s.tab_title_centered, |s, v| s.tab_title_centered = v),
     ));
     v.push(card(
         p,
@@ -4681,6 +4692,25 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Her klasör sekmesinde, o klasörde bir terminal açan düğme.")),
             sw("tab-terminal", p, s.tab_terminal_button, |s, v| s.tab_terminal_button = v),
         )),
+        (ag(AppearanceGroup::Tabs), card(
+            p,
+            L::AppWindow,
+            t!("Etkin olmayan sekmeler"),
+            Some(t!("Etkin olmayan sekmeler arasında ayırıcı çizgi, ince çerçeve ya da yumuşak dolgu gösterir; açık sekmeler birbirinden ayrılır.")),
+            dropdown(
+                "inactive-tab-style",
+                p,
+                s.inactive_tab_style,
+                vec![
+                    (InactiveTabStyle::Off, t!("Kapalı").into()),
+                    (InactiveTabStyle::Dividers, t!("Ayırıcı çizgiler").into()),
+                    (InactiveTabStyle::ThickDividers, t!("Kalın ayırıcılar").into()),
+                    (InactiveTabStyle::Outlines, t!("İnce çerçeve").into()),
+                    (InactiveTabStyle::Pills, t!("Yumuşak dolgu").into()),
+                ],
+                |s, v| s.inactive_tab_style = v,
+            ),
+        )),
         // (the collapsed column's row was left out, at the end of the group, while vertical tabs were off)
         (ag(AppearanceGroup::Tabs), {
             let (pp, collapsed) = (*p, s.vertical_tabs_collapsed);
@@ -4823,6 +4853,25 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         (ag(AppearanceGroup::Files), card(
             p,
+            L::HardDrive,
+            t!("Boyut sütununun birimi"),
+            Some(t!("Ayrıntılar görünümünde bütün boyutlar aynı birimle yazılır, böylece kolayca karşılaştırılır. Otomatikte her boyut kendine uygun birimle yazılır.")),
+            dropdown(
+                "size-column-unit",
+                p,
+                s.size_column_unit,
+                vec![
+                    (crate::settings::SizeUnit::Auto, t!("Otomatik").into()),
+                    (crate::settings::SizeUnit::Bytes, t!("Bayt").into()),
+                    (crate::settings::SizeUnit::Kb, "KB".into()),
+                    (crate::settings::SizeUnit::Mb, "MB".into()),
+                    (crate::settings::SizeUnit::Gb, "GB".into()),
+                ],
+                |s, v| s.size_column_unit = v,
+            ),
+        )),
+        (ag(AppearanceGroup::Files), card(
+            p,
             L::Paintbrush,
             t!("Seçili dosyalar"),
             Some(t!("Seçili dosya ve klasörler vurgu rengiyle bu güçte doldurulur; uzun listelerde daha kolay bulunurlar.")),
@@ -4882,6 +4931,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             t!("Izgarada adın altında boyut"),
             Some(t!("Her öğenin altında boyutu yazar; klasörlerinki, boyutu biliniyorsa")),
             sw("tile-size-line", p, s.tile_size_line, |s, v| s.tile_size_line = v),
+        )),
+        (ag(AppearanceGroup::Files), card(
+            p,
+            L::MoveHorizontal,
+            t!("Döşemeler satırı doldurur"),
+            Some(t!("Izgara ve Kartlar'da döşemeler pencereyle genişler; sağda boş yer kalmaz")),
+            sw("grid-fill-width", p, s.grid_fill_width, |s, v| s.grid_fill_width = v),
         )),
         (ag(AppearanceGroup::Window), card(
             p,
@@ -5956,6 +6012,13 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Sütun görünümünde soldaki üst klasör sütunlarını gizler.")),
             sw("columns-at-folder", p, s.column_view_start_at_folder, |s, v| s.column_view_start_at_folder = v),
         ),
+        card(
+            p,
+            L::Columns3,
+            t!("Boş yere tıklayınca sonraki sütunlar açık kalsın"),
+            Some(t!("Sütun görünümünde önceki bir sütunun boş yerine tıklamak o klasöre dönmez. Kapalıyken klasöre dönülür ve sağındaki sütunlar kapanır.")),
+            sw("columns-keep-open", p, s.column_view_keep_open, |s, v| s.column_view_keep_open = v),
+        ),
         // (Discussion 730: Downloads small in one pane, a new archive opened big in the other)
         card(
             p,
@@ -6102,6 +6165,39 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 )),
                 Kid::free(if h { inert_with_line(&pp, 56., t!("Yalnızca gizli öğeler gösterilmezken işe yarar."), dots) } else { dots }),
             ]
+        },
+        cx,
+    ));
+    let names = s.hide_name_list.clone();
+    v.push(toggle_expander(
+        "hide-names",
+        p,
+        L::ListFilter,
+        t!("Dosyaları ada göre gizle"),
+        Some(t!("Adı listedeki bir desene uyan dosyalar, gizli öğeler gösterilirken de listelerde ve masaüstünde görünmez")),
+        s.hide_names,
+        |s, v| s.hide_names = v,
+        move || {
+            let shown = if names.trim().is_empty() { "—".to_string() } else { names.clone() };
+            vec![Kid::of(sub(
+                &pp,
+                t!("Gizlenecek adlar"),
+                Some(&shown),
+                button("hide-names-edit", &pp, t!("Düzenle…"), move |window, cx| {
+                    let ok = crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
+                        settings::update(cx, |s| s.hide_name_list = text.unwrap_or_default().trim().to_string());
+                        Ok(())
+                    });
+                    crate::prompt::show(
+                        t!("Gizlenecek adlar"),
+                        Some(t!("Noktalı virgülle ayırın; * herhangi bir metnin, ? tek bir karakterin yerine geçer. Örneğin: ZZZZZ*; *.tmp").to_string()),
+                        Some((names.clone(), "ZZZZZ*; *.tmp".to_string())),
+                        vec![ok, crate::prompt::Button::cancel()],
+                        window,
+                        cx,
+                    );
+                }),
+            ))]
         },
         cx,
     ));
@@ -6403,6 +6499,20 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Seçili öğelerin adları birlikte düzenlenir: kutuda yazılan ya da silinen hepsinde olur, sağ tık sıra numarası ve tarih ekler. Kapalıyken toplu yeniden adlandırma penceresi açılır.")),
         sw("multi-rename", p, s.rename_several_in_place, |s, v| s.rename_several_in_place = v),
     ));
+    // (issue 5754: "Project(1).jpg, Project1.jpg, Project_01.jpg")
+    let number = {
+        use crate::settings::SameNameNumber as N;
+        let name = t!("ad");
+        let choices = [N::Spaced, N::Tight, N::Plain, N::Underscore].map(|n| (n, format!("{name}{}", n.text(1)))).to_vec();
+        card(
+            p,
+            L::TextCursorInput,
+            t!("Aynı adı alan öğelerin numarası"),
+            Some(t!("F2 ile birden çok öğeye aynı ad verilince her birinin sonuna eklenen numara")),
+            dropdown("same-name-number", p, s.same_name_number, choices, |s, v| s.same_name_number = v),
+        )
+    };
+    v.push(needs_on(p, "same-name-number-on", s.rename_several_in_place, t!("F2 birden çok öğeyi yerinde yeniden adlandırır"), number, |_, cx| settings::update(cx, |s| s.rename_several_in_place = true)));
     v.push(card(
         p,
         L::TextCursorInput,
@@ -7188,12 +7298,25 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         sw("clipboard-history", p, s.shell_clip_panel, |s, v| s.shell_clip_panel = v),
     );
     v.push(while_running(p, "clipboard-history-background", s, clip));
-    let emoji = card(
+    let emoji = toggle_expander(
+        "emoji-panel",
         p,
         L::Keyboard,
         t!("Win+. ile rustyfiles emoji panelini aç"),
         Some(t!("rustyfiles çalışırken Dosya Gezgini ile birlikte de kullanabilirsiniz. Pano geçmişini açmaz.")),
-        sw("emoji-panel", p, s.emoji_panel, |s, v| s.emoji_panel = v),
+        s.emoji_panel,
+        |s, v| s.emoji_panel = v,
+        || {
+            // Win+V also opens the shared panel with the Emoji, Kaomoji and Symbols tabs (issue 5761).
+            let row = sub(
+                p,
+                t!("Emoji ekledikten sonra paneli açık tut"),
+                Some(t!("Enter veya tıklama ile emoji, kaomoji ya da sembol ekledikten sonra panel açık kalır; kapatmak için Esc’ye basın veya dışına tıklayın. Pano geçmişi öğeleri her zaman kapatır.")),
+                sw("emoji-panel-stay-open", p, s.emoji_panel_stay_open, |s, v| s.emoji_panel_stay_open = v),
+            );
+            vec![if s.shell_clip_panel { Kid::free(row) } else { Kid::of(row) }]
+        },
+        cx,
     );
     v.push(while_running(p, "emoji-panel-background", s, emoji));
     v.push(usb_hotkey_card(p, s, cx));
@@ -8442,6 +8565,9 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
         catch_explorer,
     ]);
+    // (Explorer's own icon on the taskbar starts Explorer itself, which the switches above may not catch: issue 4618)
+    #[cfg(windows)]
+    out.push(crate::taskbar_pin::row(p, cx));
     // The one switch for the jobs that need administrator rights (off by default; crate::admin_helper): Windows asks once when it is
     // turned on, and again when it is turned off (the helper and its task are removed then). Shown once a feature uses it
     // (`admin_helper::OFFERED`), or in a debug build, or when it is on already.
@@ -8551,7 +8677,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         set_dialogs(!dialogs_on);
         window.refresh();
     });
-    let (pp, see_through, rail, placement) = (*p, s.picker_see_through, s.picker_sidebar_rail, s.dialog_placement);
+    let (pp, see_through, rail, placement, auto_jump) = (*p, s.picker_see_through, s.picker_sidebar_rail, s.dialog_placement, s.dialog_auto_jump);
     // (the Open / Save window is matte unless it shows the window's own material, and Mica is never matte: the switch does something
     // only while the window is HyperGlass or Acrylic, `workspace::picker_matte`)
     let glass_window = matches!(s.backdrop_in_use(), BackdropPref::Glass | BackdropPref::Acrylic);
@@ -8604,6 +8730,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         ],
                         |s, v| s.dialog_placement = v,
                     ),
+                )),
+                // issue 5544: open directly in the active rustyfiles folder unless the calling app explicitly passed a directory
+                Kid::of(sub(
+                    &pp,
+                    t!("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın"),
+                    Some(t!("Açıkken, çağıran program kendi klasörünü belirtmediyse pencere son etkin rustyfiles sekmesinin klasöründe açılır. Kaydet pencerelerindeki dosya adı korunur.")),
+                    switch("dialog-auto-jump", &pp, auto_jump, move |_, cx| settings::update(cx, |s| s.dialog_auto_jump = !auto_jump)),
                 )),
             ];
             // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)

@@ -81,3 +81,15 @@ cargo run -p rf-app --bin rustyfiles -- C:\some\folder
 - **Say what you did not try.** "Compiles and the tests pass" is not "works": if the change was never
   run on a real window, write that. An honest "untested on Windows 10" is worth more than a
   confident summary.
+- **One line for the update notes**, if people will notice the change: what they can do now, in plain words, under about 120
+  characters ("none" if they will not). How the notes are written: [docs/release-notes.md](docs/release-notes.md).
+
+## When you are asked to write the update notes
+
+Follow [docs/release-notes.md](docs/release-notes.md), for the release on GitHub and for the "What's new" page. On top of it:
+
+- **Write only what you found** in the merged pull requests and commits since the last version. No change, number or contributor
+  from memory, and no picture that shows something the program does not do.
+- **Lose nobody and nothing**: compare the finished notes with the list of merged pull requests, every contributor and link included.
+- **Say what you left out**, and which highlights still need a picture. The maintainer decides and publishes; never edit a
+  release yourself.
