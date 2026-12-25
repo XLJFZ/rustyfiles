@@ -198,6 +198,8 @@ pub struct CcView {
     shown: bool,
     /// A choice was made (a Windows page is opening) or the panel is easing out: a second click does nothing.
     closing: bool,
+    /// Explorer is the shell, so Windows' own quick settings can be opened (asked once per opening).
+    windows_shell: bool,
     /// Started at the open or the close; `true` is opening.
     anim: Option<(Instant, bool)>,
     focus: FocusHandle,
@@ -324,6 +326,7 @@ impl CcView {
             _watch: None,
             shown: false,
             closing: false,
+            windows_shell: false,
             anim: None,
             focus: cx.focus_handle(),
             stops: RefCell::new(HashMap::new()),
@@ -566,6 +569,7 @@ impl CcView {
     pub fn on_open(&mut self, _dark: bool, _window: &mut Window, cx: &mut Context<Self>) {
         self.shown = true;
         self.closing = false;
+        self.windows_shell = rf_win::shell_switch::explorer_is_shell();
         self.anim = Some((Instant::now(), true));
         self.detail = None;
         self.unfold = Unfold::folded();
@@ -1110,7 +1114,7 @@ impl CcView {
         }
         self.closing = true;
         // The card that chooses what this panel shows stands on the right island page (issue 3067). The general Dock page does not hold it.
-        super::actions::run_rustyfiles(vec!["--settings=shell/dockright".to_string()]);
+        super::actions::run_rustyfiles(vec!["--settings=dock/tray".to_string()]);
         cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
     }
 
@@ -1183,6 +1187,26 @@ impl CcView {
         cx.defer(|cx| {
             super::panel::close(CloseCause::Chosen, cx);
             crate::snip::start_after(Duration::from_millis(350), cx);
+        });
+    }
+
+    /// Puts the panel away and opens Windows' own quick settings (issue 4874). Its keys are sent once our window has gone: the flyout
+    /// closes when another window takes the focus, which a panel that goes gives back to the window before it. They are our own
+    /// injected Win+A, so the key layer leaves them to Windows (`winkey::layer`).
+    fn open_windows_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.closing {
+            return;
+        }
+        self.closing = true;
+        cx.defer(|cx| {
+            super::panel::close(CloseCause::Chosen, cx);
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(350)).await;
+                if !rf_win::dock::triggers::quick_settings() {
+                    log::warn!("control centre: the keys that open Windows' quick settings were not accepted");
+                }
+            })
+            .detach();
         });
     }
 
@@ -2325,7 +2349,9 @@ impl CcView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (state, quick) = (self.quick_state(), self.quick_now(cx));
-        let (size, gap) = cc_model::bottom_buttons(quick.len() + 3, (panel_width - 2.0 * cc_model::PAD).max(0.0));
+        // (where rustyfiles is the shell there is no Explorer, and nothing that would answer Win+A)
+        let windows = self.windows_shell && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_cc_windows_button);
+        let (size, gap) = cc_model::bottom_buttons(quick.len() + 3 + usize::from(windows), (panel_width - 2.0 * cc_model::PAD).max(0.0));
         let mut left = h_flex().gap(px(gap)).items_center();
         for q in quick {
             let stop = self.stop("cc-quick", q as usize, cx);
@@ -2335,9 +2361,16 @@ impl CcView {
             );
         }
         let (focus, snip_focus, edit_focus) = (self.stop("cc-gear", 0, cx), self.stop("cc-snip", 0, cx), self.stop("cc-edit", 0, cx));
+        let windows_focus = windows.then(|| self.stop("cc-windows", 0, cx));
         let right = h_flex()
             .gap(px(gap))
             .items_center()
+            .when_some(windows_focus, |d, focus| {
+                d.child(
+                    self.round_button("cc-windows", L::PanelRight, size, false, look, (Some(&focus), Some(t!("Windows hızlı ayarları"))))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_windows_panel(cx))),
+                )
+            })
             .child(
                 self.round_button("cc-edit", L::SlidersHorizontal, size, false, look, (Some(&edit_focus), Some(t!("Paneli düzenle"))))
                     .on_click(cx.listener(|this, _, _, cx| this.open_edit(cx))),

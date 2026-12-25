@@ -10,7 +10,9 @@
 
 use gpui::*;
 
-use crate::settings::{Settings, SnowConfig};
+use crate::settings::Settings;
+#[cfg(any(windows, test))]
+use crate::settings::SnowConfig;
 
 /// A season of decorations: its first and its last day (year, month, day), both included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,17 +43,20 @@ pub fn on(cx: &App) -> bool {
 }
 
 /// Whether the Dock is decorated by these settings: the decorations are on and not kept off the Dock (`seasonal_decor_no_dock`).
+#[cfg(any(windows, test))]
 pub fn dock_decorated(s: &Settings) -> bool {
     s.seasonal_decor && !s.seasonal_decor_no_dock
 }
 
 /// Whether snow falls over the desktop now: its own switch is on and a season holds today. Apart from [`on`]: the resting
 /// decorations can stay off while the falling snow is on, and the other way round.
+#[cfg(windows)]
 pub fn desktop_snow_on(cx: &App) -> bool {
     cx.try_global::<Settings>().is_some_and(|s| s.seasonal_desktop_snow) && season_now().is_some()
 }
 
 /// [`on`] for the Dock and its Start menu: the snow and the frost there can be turned off on their own, while the windows keep theirs.
+#[cfg(windows)]
 pub fn on_dock(cx: &App) -> bool {
     cx.try_global::<Settings>().is_some_and(dock_decorated) && season_now().is_some()
 }
@@ -61,6 +66,7 @@ pub fn on_dock(cx: &App) -> bool {
 /// A cap of snow on the top edge of a glass. `glass`: the glass in the element's own coordinates (logical px: x, y, width, height);
 /// `None`: the glass is the element itself (a side island's box, which is exactly as big as its glass). `radius`: the glass's corner
 /// radius, logical px. `dark`: the glass's tone is dark (the snow's shade under it is lighter there).
+#[cfg(windows)]
 pub fn snow_cap(glass: Option<[f32; 4]>, radius: f32, dark: bool) -> AnyElement {
     canvas(
         |_, _, _| {},
@@ -98,6 +104,7 @@ pub fn snow_cap(glass: Option<[f32; 4]>, radius: f32, dark: bool) -> AnyElement 
 /// The snow's shape on a glass `w` x `h` with corners of `radius` (logical px, the glass's own coordinates): the top line (on the
 /// glass's outline, from the left corner over the top to the right corner) and the bottom line (the same points moved inwards by the
 /// snow's depth there), left to right. `None` for a glass too small to carry any.
+#[cfg(any(windows, test))]
 pub fn snow_outline(w: f32, h: f32, radius: f32) -> Option<(Vec<(f32, f32)>, Vec<(f32, f32)>)> {
     if w < 24.0 || h < 12.0 {
         return None;
@@ -156,6 +163,7 @@ pub fn snow_outline(w: f32, h: f32, radius: f32) -> Option<(Vec<(f32, f32)>, Vec
 
 /// Snow along a bar's flat top edge (the one bar: `dock/snow_strip.rs`), drawn in the whole element: flat on the top line, lumps and
 /// drips measured from the centre as the islands' caps are, no thinning at the ends (the bar runs off the screen's edges).
+#[cfg(windows)]
 pub fn snow_strip(dark: bool) -> AnyElement {
     canvas(
         |_, _, _| {},
@@ -187,6 +195,7 @@ pub fn snow_strip(dark: bool) -> AnyElement {
 }
 
 /// The flat snow's top line (y 0) and bottom line over a width `w`, every 2 px, with the islands' depth, lumps and drips.
+#[cfg(any(windows, test))]
 pub fn flat_outline(w: f32) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
     let depth = 4.0;
     let centre = w / 2.0;
@@ -210,6 +219,7 @@ pub fn flat_outline(w: f32) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
 /// A little mound of snow on a square's top edge (the Start button's logo: its two top squares). `x`, `y`, `side`: the square in the
 /// parent's coordinates, logical px. Plain shapes, as the squares themselves are: a dome a third of the square high that reaches a hair
 /// past its sides, a bluish shade along its foot, and a drip hanging over the edge.
+#[cfg(windows)]
 pub fn snow_on_square(x: f32, y: f32, side: f32, dark: bool) -> AnyElement {
     let over = (side * 0.07).max(0.6);
     let rise = (side * 0.32).max(1.6);
@@ -230,12 +240,14 @@ pub fn snow_on_square(x: f32, y: f32, side: f32, dark: bool) -> AnyElement {
 }
 
 /// Where the snow hangs a little lower: a soft bump every 37 to 61 px from the centre, at most 2.4 px deep.
+#[cfg(any(windows, test))]
 fn drip(d: f32) -> f32 {
     const AT: [f32; 8] = [-118.0, -71.0, -34.0, 9.0, 47.0, 96.0, 141.0, 190.0];
     const DEEP: [f32; 8] = [1.6, 2.4, 1.1, 1.9, 2.2, 1.3, 2.0, 1.5];
     AT.iter().zip(DEEP).map(|(&c, deep)| deep * (-((d - c) / 3.2).powi(2)).exp()).sum()
 }
 
+#[cfg(any(windows, test))]
 fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
@@ -246,6 +258,7 @@ fn fill(points: &[Point<Pixels>]) -> Option<Path> {
     b.build().ok()
 }
 
+#[cfg(windows)]
 fn stroke(points: &[Point<Pixels>], width: f32) -> Option<Path> {
     if points.len() < 2 {
         return None;
@@ -260,6 +273,7 @@ fn stroke(points: &[Point<Pixels>], width: f32) -> Option<Path> {
 
 /// One flake at one moment: place (logical px in the desktop), radius and strength (0 to 1).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(any(windows, test))]
 pub struct Flake {
     pub x: f32,
     pub y: f32,
@@ -271,6 +285,7 @@ pub struct Flake {
 /// number alone (a fixed hash, as the frost's grains are), so nothing is kept between frames and nothing is allocated but
 /// the list itself. Bigger flakes are nearer: they fall faster, sway wider and show stronger. The count follows the area
 /// (the amount names the count on 1920x1080) and never passes 320 on one desktop, however big the monitor or the amount.
+#[cfg(any(windows, test))]
 pub fn flakes(w: f32, h: f32, snow: SnowConfig, t: f32) -> Vec<Flake> {
     if w < 8.0 || h < 8.0 {
         return Vec::new();
@@ -305,6 +320,7 @@ pub fn flakes(w: f32, h: f32, snow: SnowConfig, t: f32) -> Vec<Flake> {
 
 /// The falling snow as one canvas over the wallpaper (the desktop puts it under its icons): white discs with a soft edge
 /// faked by a second, larger, fainter disc, no picture and no texture of its own. It takes no clicks.
+#[cfg(windows)]
 pub fn falling_snow(snow: SnowConfig, t: f32) -> AnyElement {
     canvas(
         |_, _, _| {},

@@ -14,6 +14,8 @@
 //!   Not seen on a live session here: the title comes from the service's page and the reporter's report, not from a capture.
 //! * `remoting_*` / `remote_assistance_host*` programs (the host side of Chrome Remote Desktop, when it is used on the same PC).
 
+use std::sync::Mutex;
+
 /// The browsers Chrome Remote Desktop can run in.
 const BROWSERS: &[&str] = &["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "chromium.exe"];
 
@@ -23,61 +25,155 @@ const CLIENTS: &[&str] = &["mstsc.exe", "msrdc.exe", "msrdcw.exe"];
 /// The part of a tab's title that marks a Chrome Remote Desktop session or its page.
 const CRD_TITLE: &str = "chrome remote desktop";
 
-/// Pure decision: is the window of program `exe` (file name or full path) with window title `title` a remote-desktop client?
-pub fn is_remote_client(exe: &str, title: &str) -> bool {
-    let file = exe.rsplit(['\\', '/']).next().unwrap_or(exe).trim().to_ascii_lowercase();
-    if file.is_empty() {
-        return false;
-    }
-    if CLIENTS.contains(&file.as_str()) {
-        return true;
-    }
-    if file.starts_with("remoting_") || file.starts_with("remote_assistance_host") {
-        return true;
-    }
-    BROWSERS.contains(&file.as_str()) && title.to_ascii_lowercase().contains(CRD_TITLE)
+/// What kind of program owns a foreground window, cached per `(hwnd, pid)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExeKind {
+    RemoteClient,
+    Browser,
+    Other,
 }
 
-/// Reads the window in front and answers [`is_remote_client`] for it. False when there is none or it cannot be read. Cheap enough
-/// for the heartbeat (a handful of calls, no window message to another program).
-pub fn foreground_is_remote_client() -> bool {
+fn classify_exe(exe: &str) -> ExeKind {
+    let file = exe.rsplit(['\\', '/']).next().unwrap_or(exe).trim().to_ascii_lowercase();
+    if file.is_empty() {
+        return ExeKind::Other;
+    }
+    if CLIENTS.contains(&file.as_str()) || file.starts_with("remoting_") || file.starts_with("remote_assistance_host") {
+        return ExeKind::RemoteClient;
+    }
+    if BROWSERS.contains(&file.as_str()) {
+        return ExeKind::Browser;
+    }
+    ExeKind::Other
+}
+
+fn title_is_crd(title: &str) -> bool {
+    title.to_ascii_lowercase().contains(CRD_TITLE)
+}
+
+/// Pure decision: is the window of program `exe` (file name or full path) with window title `title` a remote-desktop client?
+pub fn is_remote_client(exe: &str, title: &str) -> bool {
+    match classify_exe(exe) {
+        ExeKind::RemoteClient => true,
+        ExeKind::Browser => title_is_crd(title),
+        ExeKind::Other => false,
+    }
+}
+
+/// Caches the foreground window's `(hwnd, pid) -> ExeKind` across heartbeat ticks so unchanged focus skips `OpenProcess` and
+/// `QueryFullProcessImageNameW`. Browser windows still re-read their title on every tick so Chrome Remote Desktop tab switches are
+/// noticed right away.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ForegroundCache {
+    entry: Option<(usize, u32, ExeKind)>,
+}
+
+impl ForegroundCache {
+    fn cached(&self, hwnd: usize, pid: u32) -> Option<ExeKind> {
+        match self.entry {
+            Some((h, p, kind)) if h == hwnd && p == pid => Some(kind),
+            _ => None,
+        }
+    }
+
+    fn store(&mut self, hwnd: usize, pid: u32, kind: ExeKind) {
+        self.entry = Some((hwnd, pid, kind));
+    }
+
+    fn clear(&mut self) {
+        self.entry = None;
+    }
+
+    #[cfg(test)]
+    fn resolve(
+        &mut self,
+        hwnd: usize,
+        pid: u32,
+        read_exe: impl FnOnce() -> Option<String>,
+        read_title: impl FnOnce() -> String,
+    ) -> bool {
+        if hwnd == 0 || pid == 0 {
+            self.clear();
+            return false;
+        }
+        let kind = match self.cached(hwnd, pid) {
+            Some(kind) => kind,
+            None => {
+                let kind = read_exe().as_deref().map_or(ExeKind::Other, classify_exe);
+                self.store(hwnd, pid, kind);
+                kind
+            }
+        };
+        match kind {
+            ExeKind::RemoteClient => true,
+            ExeKind::Browser => title_is_crd(&read_title()),
+            ExeKind::Other => false,
+        }
+    }
+}
+
+static FOREGROUND_CACHE: Mutex<ForegroundCache> = Mutex::new(ForegroundCache { entry: None });
+
+fn read_process_kind(pid: u32) -> ExeKind {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
     unsafe {
-        let h = GetForegroundWindow();
-        if h.0.is_null() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == 0 {
-            return false;
-        }
-        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return ExeKind::Other };
         let mut buf = [0u16; 1024];
         let mut n = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
         let _ = CloseHandle(p);
         if !ok {
-            return false;
+            return ExeKind::Other;
         }
         let exe = String::from_utf16_lossy(&buf[..n as usize]);
-        let file = exe.rsplit(['\\', '/']).next().unwrap_or(&exe).to_ascii_lowercase();
-        // (the title is read only for the programs whose title decides: not for every window in front)
-        if !CLIENTS.contains(&file.as_str()) && !BROWSERS.contains(&file.as_str()) {
-            return is_remote_client(&exe, "");
+        classify_exe(&exe)
+    }
+}
+
+/// Reads the window in front and answers [`is_remote_client`] for it. False when there is none or it cannot be read. Caches
+/// `(hwnd, pid)` across heartbeat ticks so an unchanged foreground window does not reopen the process every 250 ms; browser
+/// windows still re-read their title so Chrome Remote Desktop tab switches take effect right away.
+pub fn foreground_is_remote_client() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.0.is_null() {
+            FOREGROUND_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            return false;
         }
-        let mut t = [0u16; 256];
-        let len = GetWindowTextW(h, &mut t);
-        let title = String::from_utf16_lossy(&t[..len.max(0) as usize]);
-        is_remote_client(&exe, &title)
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == 0 {
+            FOREGROUND_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            return false;
+        }
+        let hwnd = h.0 as usize;
+        let cached = FOREGROUND_CACHE.lock().unwrap_or_else(|e| e.into_inner()).cached(hwnd, pid);
+        let kind = match cached {
+            Some(kind) => kind,
+            None => {
+                let kind = read_process_kind(pid);
+                FOREGROUND_CACHE.lock().unwrap_or_else(|e| e.into_inner()).store(hwnd, pid, kind);
+                kind
+            }
+        };
+        match kind {
+            ExeKind::RemoteClient => true,
+            ExeKind::Browser => {
+                let mut t = [0u16; 256];
+                let len = GetWindowTextW(h, &mut t);
+                let title = String::from_utf16_lossy(&t[..len.max(0) as usize]);
+                title_is_crd(&title)
+            }
+            ExeKind::Other => false,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_remote_client;
+    use super::{ForegroundCache, is_remote_client};
 
     #[test]
     fn the_windows_remote_desktop_clients_are_known_by_their_program() {
@@ -105,5 +201,53 @@ mod tests {
         assert!(!is_remote_client("", "Chrome Remote Desktop"));
         assert!(!is_remote_client(r"C:\Windows\explorer.exe", ""));
         assert!(!is_remote_client("rustyfiles.exe", "Remote Desktop"));
+    }
+
+    #[test]
+    fn foreground_cache_reuses_same_hwnd_and_pid_and_still_rereads_browser_title() {
+        let mut cache = ForegroundCache::default();
+        let mut exe_reads = 0u32;
+        let mut title_reads = 0u32;
+
+        // First lookup of an ordinary app reads exe once and never reads title.
+        assert!(!cache.resolve(0x100, 10, || { exe_reads += 1; Some(r"C:\Windows\notepad.exe".into()) }, || { title_reads += 1; String::new() }));
+        assert_eq!((exe_reads, title_reads), (1, 0));
+
+        // Same (hwnd, pid) hits the cache without calling read_exe or read_title.
+        assert!(!cache.resolve(0x100, 10, || { exe_reads += 1; Some(r"C:\Windows\mstsc.exe".into()) }, || { title_reads += 1; String::new() }));
+        assert_eq!((exe_reads, title_reads), (1, 0));
+
+        // Switching to a browser window misses cache, classifies as Browser, and reads the title on every tick.
+        assert!(!cache.resolve(0x200, 20, || { exe_reads += 1; Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()) }, || { title_reads += 1; "Docs - Google Chrome".into() }));
+        assert_eq!((exe_reads, title_reads), (2, 1));
+        assert!(cache.resolve(0x200, 20, || { exe_reads += 1; None }, || { title_reads += 1; "OFFICE-PC - Chrome Remote Desktop".into() }));
+        assert_eq!((exe_reads, title_reads), (2, 2), "browser cache hit still re-checks the tab title");
+        assert!(!cache.resolve(0x200, 20, || { exe_reads += 1; None }, || { title_reads += 1; "Inbox - Google Chrome".into() }));
+        assert_eq!((exe_reads, title_reads), (2, 3));
+    }
+
+    #[test]
+    fn foreground_cache_invalidates_on_new_hwnd_recycled_pid_or_missing_window() {
+        let mut cache = ForegroundCache::default();
+        let mut exe_reads = 0u32;
+        let mut title_reads = 0u32;
+
+        // Direct remote client caches as RemoteClient and never reads title.
+        assert!(cache.resolve(0x300, 30, || { exe_reads += 1; Some(r"C:\Windows\System32\mstsc.exe".into()) }, || { title_reads += 1; String::new() }));
+        assert!(cache.resolve(0x300, 30, || { exe_reads += 1; None }, || { title_reads += 1; String::new() }));
+        assert_eq!((exe_reads, title_reads), (1, 0));
+
+        // Same hwnd with a recycled/different pid invalidates the cache.
+        assert!(!cache.resolve(0x300, 31, || { exe_reads += 1; Some("notepad.exe".into()) }, || { title_reads += 1; String::new() }));
+        assert_eq!(exe_reads, 2);
+
+        // Same pid with a new hwnd invalidates the cache.
+        assert!(cache.resolve(0x301, 31, || { exe_reads += 1; Some("msrdc.exe".into()) }, || { title_reads += 1; String::new() }));
+        assert_eq!(exe_reads, 3);
+
+        // Null hwnd or zero pid clears the cache so returning to the previous (hwnd, pid) re-reads.
+        assert!(!cache.resolve(0, 31, || { exe_reads += 1; Some("mstsc.exe".into()) }, || String::new()));
+        assert!(!cache.resolve(0x301, 31, || { exe_reads += 1; Some("notepad.exe".into()) }, || String::new()));
+        assert_eq!(exe_reads, 4);
     }
 }

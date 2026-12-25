@@ -523,6 +523,7 @@ impl MftCodec {
 
     /// Packets decoded before a seek target so the decoder's overlap / bit reservoir is
     /// primed; what they output before the target is dropped.
+    #[cfg(windows)]
     fn preroll(self) -> usize {
         match self {
             MftCodec::Aac | MftCodec::Ac3 | MftCodec::Eac3 => 2,
@@ -546,6 +547,7 @@ impl MftCodec {
         }
     }
 
+    #[cfg(windows)]
     const ALL: [MftCodec; 7] = [MftCodec::Aac, MftCodec::Opus, MftCodec::Mp3, MftCodec::Mp2, MftCodec::Ac3, MftCodec::Eac3, MftCodec::Vorbis];
 }
 

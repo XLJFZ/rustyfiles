@@ -170,7 +170,7 @@ pub const UWP_FRAME_CLASS: &str = "ApplicationFrameWindow";
 /// `#32769` is the desktop window itself, the root of every other: visible, without a title bar, as large as the primary monitor. No
 /// walk over the windows meets it, but a chain of owners can end at it: Zoom makes it the owner of its thumbnail's windows while the
 /// meeting is minimised, so the thumbnail in front was taken for a dialog of a full-screen Zoom (issue 2944).
-pub const SHELL_CLASSES: [&str; 10] = [
+pub const SHELL_CLASSES: [&str; 12] = [
     "#32769",
     "Shell_LightDismissOverlay",
     "Progman",
@@ -180,6 +180,10 @@ pub const SHELL_CLASSES: [&str; 10] = [
     "Windows.UI.Core.CoreWindow",
     "XamlExplorerHostIslandWindow",
     "MultitaskingViewFrame",
+    // During Win+Ctrl+Left/Right the centre probe can hit Explorer's borderless switcher on each monitor (#2675).
+    "VirtualDesktopHotkeySwitcher",
+    // Win+Comma puts a monitor-sized Peek overlay in the foreground (#2675, #2676).
+    "LivePreview",
     "TaskListThumbnailWnd",
 ];
 
@@ -704,6 +708,24 @@ mod tests {
         f.caption = false;
         f.shell = is_shell_class("Shell_LightDismissOverlay");
         assert!(!is_fullscreen(Some(&f), Rect::new(0, 0, 2560, 1440)));
+    }
+
+    #[test]
+    fn switching_virtual_desktops_does_not_hide_the_dock_on_any_monitor() {
+        // Explorer covered each of three monitors with a separate popup (#2675).
+        for left in [-1920, 0, 1920] {
+            let monitor = Rect::new(left, 0, left + 1920, 1080);
+            let popup = Foreground { borderless_popup: true, ..fg(monitor) };
+            assert!(is_fullscreen(Some(&popup), monitor));
+            let switcher = Foreground { shell: is_shell_class("VirtualDesktopHotkeySwitcher"), ..popup };
+            assert!(!is_fullscreen(Some(&switcher), monitor));
+        }
+    }
+
+    #[test]
+    fn peeking_at_the_desktop_does_not_hide_the_dock() {
+        let peek = Foreground { shell: is_shell_class("LivePreview"), borderless_popup: true, ..fg(MON) };
+        assert!(!is_fullscreen(Some(&peek), MON));
     }
 
     #[test]

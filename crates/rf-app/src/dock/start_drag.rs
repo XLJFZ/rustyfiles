@@ -307,13 +307,13 @@ impl StartView {
         let b = self.drag.grid.get()?;
         let (first, count) = self.page_tiles();
         let local = rules::local_slot(slot, first, count)?;
-        Some(point(b.origin.x + px(CELL_W * (local % self.dims.cols) as f32), b.origin.y + px(page::TILE_H * (local / self.dims.cols) as f32)))
+        Some(point(b.origin.x + px(self.dims.cell * (local % self.dims.cols) as f32), b.origin.y + px(page::TILE_H * (local / self.dims.cols) as f32)))
     }
 
     fn grid_box(&self) -> Option<Grid> {
         let b = self.drag.grid.get()?;
         let (first, count) = self.page_tiles();
-        Some(Grid { origin: (f32::from(b.origin.x), f32::from(b.origin.y)), cell: (CELL_W, page::TILE_H), cols: self.dims.cols, rows: self.layout.rows, first, count })
+        Some(Grid { origin: (f32::from(b.origin.x), f32::from(b.origin.y)), cell: (self.dims.cell, page::TILE_H), cols: self.dims.cols, rows: self.layout.rows, first, count })
     }
 
     /// The rectangles a point is judged by. The grid is there only while the home page shows it.
@@ -800,7 +800,7 @@ impl StartView {
                     .absolute()
                     .left(left)
                     .top(top)
-                    .w(px(CELL_W))
+                    .w(px(self.dims.cell))
                     .h(px(page::TILE_H))
                     .items_center()
                     .pt(px(12.))
@@ -821,7 +821,7 @@ impl StartView {
                     .absolute()
                     .left(left)
                     .top(top)
-                    .w(px(CELL_W))
+                    .w(px(self.dims.cell))
                     .h(px(page::TILE_H))
                     .items_center()
                     .pt(px(12.))

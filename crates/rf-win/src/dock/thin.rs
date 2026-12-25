@@ -279,6 +279,18 @@ pub struct Inputs {
     pub near: bool,
     /// A panel, a menu or a hover preview of the dock is open, or a press is on the dock.
     pub open: bool,
+    /// The setting "keep the dock thin while no window is open" (issue 3834): an empty desktop counts as a window on the band.
+    pub thin_when_idle: bool,
+    /// No window the user can see is open on the dock's monitor ([`counts_as_open`]); only looked for while `thin_when_idle` is on.
+    pub idle: bool,
+}
+
+impl Inputs {
+    /// What makes the dock thin: a window on the band, or (with `thin_when_idle`) no window open at all. Only the thin-or-full rule
+    /// asks this; the backdrop keeps following `maximized` and `zoomed`, the windows that are really there.
+    pub fn stands(&self) -> bool {
+        self.maximized || (self.thin_when_idle && self.idle)
+    }
 }
 
 /// The answer of [`Follower::step`].
@@ -311,7 +323,7 @@ impl Follower {
     /// One look at the facts at `now` (ms, any clock that only goes forward).
     pub fn step(&mut self, now: u64, i: Inputs) -> Verdict {
         // no setting or no maximised window: the dock of today, at once (a window restored gives the room back as it goes)
-        if !i.enabled || !i.maximized {
+        if !i.enabled || !i.stands() {
             self.thin = false;
             self.away_since = None;
             self.seen_since = None;
@@ -440,7 +452,7 @@ impl Model {
     /// Whether the cursor and the open panels must be looked at on a timer: while a window stands on the band, and only then (with
     /// none the dock is full and nothing follows the pointer). The band is no reason to look: it does not change with what is seen.
     pub fn needs_polling(&self) -> bool {
-        self.inputs.enabled && self.inputs.maximized
+        self.inputs.enabled && self.inputs.stands()
     }
 
     /// One look of the poller at the cursor and at what is open. `inside`: the cursor is in the [`Zone`] (`None`: the zone is not
@@ -449,7 +461,7 @@ impl Model {
     pub fn observe(&mut self, inside: Option<bool>, button: bool, open: bool) -> bool {
         let near = match inside {
             _ if self.inputs.keep_thin_on_hover => false,
-            _ if !self.inputs.maximized => false,
+            _ if !self.inputs.stands() => false,
             // (a press that began on the dock and slipped out of the zone: still near)
             Some(inside) => inside || (button && self.inputs.near),
             None => self.inputs.near,
@@ -471,7 +483,7 @@ impl Model {
         }
         let mut waiting = false;
         let inside = match (inside, at) {
-            (Some(true), Some((x, y))) if self.inputs.maximized && !self.inputs.near => {
+            (Some(true), Some((x, y))) if self.inputs.stands() && !self.inputs.near => {
                 if button || self.intent.inside(now, x, y, slack) {
                     Some(true)
                 } else {
@@ -526,7 +538,13 @@ pub struct WinFacts {
 /// under the dock: the windows a taskbar button belongs to, by the same style rules as the task list (`tasklist::style_is_task`),
 /// visible, not minimised, not cloaked, not see-through, not ours, not the shell's.
 pub fn counts_as_maximized(f: &WinFacts) -> bool {
-    (f.zoomed || f.docked) && f.visible && !f.minimized && !f.cloaked && !f.see_through && !f.own && !f.shell && f.on_dock_monitor && crate::tasklist::style_is_task(f.has_owner, f.ex_style)
+    (f.zoomed || f.docked) && counts_as_open(f)
+}
+
+/// Whether this window is open where the user sees it on the dock's monitor, wherever it stands: what [`counts_as_maximized`] asks
+/// of a window besides standing on the band. With none of these the desktop is empty (`Inputs::idle`).
+pub fn counts_as_open(f: &WinFacts) -> bool {
+    f.visible && !f.minimized && !f.cloaked && !f.see_through && !f.own && !f.shell && f.on_dock_monitor && crate::tasklist::style_is_task(f.has_owner, f.ex_style)
 }
 
 /// Whether a window that is not maximised is DOCKED TO THE BAND'S EDGE UNDER THE DOCK: its rectangle ends at the work area's bottom
@@ -584,6 +602,46 @@ mod tests {
         assert_eq!(f.step(1_000, on(true, false, false)), Verdict { thin: true, wake_at: None });
         // and it stays thin as long as nothing changes
         assert_eq!(f.step(60_000, on(true, false, false)), Verdict { thin: true, wake_at: None });
+    }
+
+    /// Issue 3834: with "keep the dock thin while no window is open" an empty desktop makes the dock thin as a maximised window does;
+    /// a window that opens gives the full dock back, the pointer and an open panel grow it as over a maximised window, and without the
+    /// switch (or without the thin dock) an empty desktop is the full dock of today.
+    #[test]
+    fn with_the_idle_switch_an_empty_desktop_makes_the_dock_thin_and_a_window_that_opens_gives_it_back() {
+        let idle = |thin_when_idle: bool, idle: bool, near: bool, open: bool| Inputs { thin_when_idle, idle, ..on(false, near, open) };
+        let mut f = Follower::new();
+        assert_eq!(f.step(0, idle(true, true, false, false)), Verdict { thin: true, wake_at: None }, "empty desktop: thin");
+        assert_eq!(f.step(1_000, idle(true, false, false, false)), Verdict { thin: false, wake_at: None }, "a window opened: full");
+        assert_eq!(f.step(2_000, idle(true, true, false, false)).thin, true, "closed again: thin");
+        assert_eq!(f.step(3_000, idle(true, true, true, false)).thin, false, "the pointer near: grown");
+        assert_eq!(f.step(3_500, idle(true, true, false, false)).thin, true, "and thin the moment it left");
+        assert_eq!(f.step(4_000, idle(true, true, false, true)).thin, false, "a panel open: grown");
+        // the switch off, or the thin dock off: the empty desktop is no reason
+        let mut f = Follower::new();
+        assert_eq!(f.step(0, idle(false, true, false, false)).thin, false);
+        assert_eq!(f.step(0, Inputs { enabled: false, ..idle(true, true, false, false) }).thin, false);
+        // the switch keeps a maximised window's thin dock as it was
+        assert_eq!(f.step(1_000, Inputs { maximized: true, ..idle(true, false, false, false) }).thin, true);
+    }
+
+    /// The idle dock is looked at (the pointer) and grows under the pointer as the dock over a maximised window does; without the
+    /// switch an idle dock is never looked at and the pointer never counts as near.
+    #[test]
+    fn an_idle_thin_dock_is_polled_and_grows_under_a_resting_pointer() {
+        let mut m = Model::new();
+        m.inputs.enabled = true;
+        m.inputs.idle = true;
+        assert!(!m.needs_polling(), "the fact alone, without the switch, is nothing");
+        m.observe(Some(true), false, false);
+        assert!(!m.inputs.near, "the pointer on it is not near either");
+        m.inputs.thin_when_idle = true;
+        assert!(m.needs_polling());
+        assert!(m.look(0).thin);
+        assert_eq!(m.observe_pointer(1_000, Some((100, 500)), Some(true), false, false, 5), (false, true));
+        assert_eq!(m.observe_pointer(1_060, Some((100, 500)), Some(true), false, false, 5), (true, false));
+        assert!(m.inputs.near);
+        assert!(!m.look(1_060).thin);
     }
 
     /// (the user, 2026-12-04: a wrong hover on the dock; "5 points and 50 ms")
@@ -1168,6 +1226,26 @@ mod tests {
         }
         // but an owned window that asks for a button does
         assert!(counts_as_maximized(&WinFacts { has_owner: true, ex_style: windows::Win32::UI::WindowsAndMessaging::WS_EX_APPWINDOW.0, ..win() }));
+    }
+
+    /// Issue 3834: a window counts as open wherever it stands (a small one in the middle of the screen too), by the same rules as a
+    /// maximised one otherwise; the windows the user cannot see, or that have no taskbar button, leave the desktop empty.
+    #[test]
+    fn any_window_with_a_taskbar_button_that_the_user_sees_counts_as_open() {
+        assert!(counts_as_open(&WinFacts { zoomed: false, ..win() }));
+        assert!(counts_as_open(&win()));
+        for f in [
+            WinFacts { zoomed: false, visible: false, ..win() },
+            WinFacts { zoomed: false, minimized: true, ..win() },
+            WinFacts { zoomed: false, cloaked: true, ..win() },
+            WinFacts { zoomed: false, see_through: true, ..win() },
+            WinFacts { zoomed: false, on_dock_monitor: false, ..win() },
+            WinFacts { zoomed: false, own: true, ..win() },
+            WinFacts { zoomed: false, shell: true, ..win() },
+            WinFacts { zoomed: false, ex_style: windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW.0, ..win() },
+        ] {
+            assert!(!counts_as_open(&f), "{f:?}");
+        }
     }
 
     #[test]

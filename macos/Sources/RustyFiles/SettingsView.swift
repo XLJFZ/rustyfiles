@@ -263,7 +263,7 @@ enum SettingsContent {
             return pick(a, ["Theme", "Window material", "Surface wash", "Accent colour", "Icons", "App icon", "Font", "Text size", "Interface scale"])
                 + [.section(String(localized: "File list background"))] + pick(a, ["Background colour", "Background picture", "Picture visibility"])
         case .window:
-            return pick(appearancePool(), ["Animations", "Show scroll bars", "Compact window", "Compact items", "Alternating row colors", "Show the status bar"])
+            return pick(appearancePool(), ["Animations", "Show scroll bars", "Compact window", "Compact items", "Alternating row colors", "Extend stripes to empty space", "Show the status bar"])
         case .bars:
             let a = appearancePool()
             return pick(a, ["Show the command bar", "Bookmarks bar"]) + [.section(String(localized: "Command bar buttons"))]
@@ -281,7 +281,7 @@ enum SettingsContent {
                 "Tabs as wide as their names", "Folders opened from other apps open in a new window",
             ])
         case .twinPane:
-            return pick(generalPool(), ["Dual pane orientation", "Dual pane: each pane shows its path", "Dual pane: both panes' folders on the tab"])
+            return pick(generalPool(), ["Dual pane orientation", "Open new tabs in dual pane", "Dual pane: each pane shows its path", "Dual pane: both panes' folders on the tab"])
         case .view:
             return pick(filesPool(), [
                 "Show hidden items", "Show macOS system files", "Show file extensions", "Show thumbnails", "Mark videos",
@@ -551,6 +551,9 @@ extension SettingsContent {
                 control: .choice(
                     options: [("side", String(localized: "Side by side")), ("stacked", String(localized: "One above the other"))],
                     get: { AppSettings.dualStacked ? "stacked" : "side" }, set: { AppSettings.dualStacked = $0 == "stacked" })),
+            .card(
+                title: String(localized: "Open new tabs in dual pane"), detail: nil, icon: "columns-2",
+                control: .toggle(get: { AppSettings.dualPaneNewTabs }, set: { AppSettings.dualPaneNewTabs = $0 })),
             .card(
                 title: String(localized: "Dual pane: each pane shows its path"), detail: nil, icon: "columns-2",
                 control: .toggle(get: { AppSettings.dualPanePaths }, set: { AppSettings.dualPanePaths = $0 })),

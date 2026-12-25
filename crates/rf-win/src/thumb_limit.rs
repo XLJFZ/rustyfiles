@@ -56,8 +56,13 @@ fn with_stuck<R>(f: impl FnOnce(&mut HashMap<PathBuf, usize>) -> R) -> R {
     f(stuck.get_or_insert_with(HashMap::new))
 }
 
-/// The root a path belongs to: its drive or share (`C:\`, `\\server\share\`).
+/// The root a path belongs to: its drive or share (`C:\`, `\\server\share\`), or for a portable device's item the device (see
+/// `shellfolder::device_of`). Such an item is no path, and every name of the shell's (a phone's photo, This PC, the Recycle Bin, an
+/// app) had the same empty root: a phone that did not answer left all of them without their pictures.
 fn root_of(path: &Path) -> PathBuf {
+    if let Some(device) = path.to_str().and_then(crate::shellfolder::device_of) {
+        return PathBuf::from(device);
+    }
     path.ancestors().last().unwrap_or(path).to_path_buf()
 }
 
@@ -170,6 +175,17 @@ mod tests {
         assert_eq!(answer, Err(NoAnswer::TooSlow), "the call was given up on");
         assert!(started.elapsed() < Duration::from_secs(2), "and not waited out: {:?}", started.elapsed());
         assert_eq!(run_with(Duration::from_millis(100), &root("other"), || 7), Ok(7), "another root is still asked");
+    }
+
+    /// A phone's items have the phone as their root, so a phone that does not answer leaves the shell's other places alone; a file's
+    /// root is still its drive.
+    #[test]
+    fn a_phones_items_have_the_phone_as_their_root() {
+        let phone = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\usb#vid_04e8&pid_6860#{6ac27878-a6fa-4155-ba85-f98f491d4f33}";
+        let photo = format!(r"{phone}\SID-{{10001,,1}}\{{88C035FA-0000-0000-0000-000000000000}}");
+        assert_eq!(root_of(Path::new(&photo)), PathBuf::from(phone));
+        assert_ne!(root_of(Path::new(r"::{645FF040-5081-101B-9F08-00AA002F954E}")), PathBuf::from(phone), "the Recycle Bin is not the phone");
+        assert_eq!(root_of(Path::new(r"C:\DCIM\a.jpg")), PathBuf::from(r"C:\"));
     }
 
     /// Two calls under one root that never came back: the root is not asked again (each would hold a thread for good).

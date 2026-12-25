@@ -12,6 +12,8 @@
 //! Only formats WIC reads with its own codecs are done here; every other file (videos, documents, RAW, HEIC, …) and
 //! every file this cannot read goes the shell's way, as before.
 
+mod colour;
+
 use std::path::Path;
 
 use windows::Win32::Foundation::GENERIC_READ;
@@ -139,6 +141,45 @@ fn document_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode,
         profile.InitializeFromMemory(&webp_profile(path)?).ok()?;
         Some(profile)
     })().or(embedded)
+}
+
+/// Read the file's colour metadata on the preview's properties worker, before any
+/// conversion to the pane's sRGB bitmap. An untagged picture has no colour row.
+pub fn source_colour(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if matches!(ext.as_str(), "avif" | "heif" | "heic") {
+        let mut header = Vec::new();
+        std::fs::File::open(path).ok()?.take(256 << 10).read_to_end(&mut header).ok()?;
+        return colour::primary_colour(&header);
+    }
+    if !handles(path) && ext != "jxl" {
+        return None;
+    }
+    ensure_com();
+    let name = wide(path);
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = factory.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let profile = document_profile(&factory, &frame, path)?;
+        if profile.GetType().ok()? == windows::Win32::Graphics::Imaging::WICColorContextExifColorSpace {
+            return (profile.GetExifColorSpace().ok()? == 1).then(|| "sRGB (EXIF)".to_owned());
+        }
+        let mut len = 0;
+        // WIC may report the required length together with an insufficient-buffer error.
+        if let Err(err) = profile.GetProfileBytes(&mut [], &mut len)
+            && err.code() != windows::Win32::Foundation::WINCODEC_ERR_INSUFFICIENTBUFFER
+        {
+            return None;
+        }
+        if !(132..=4 << 20).contains(&len) {
+            return None;
+        }
+        let mut bytes = vec![0; len as usize];
+        profile.GetProfileBytes(&mut bytes, &mut len).ok()?;
+        colour::icc_name(bytes.get(..len as usize)?)
+    }
 }
 
 // The camera and Photoshop readers have already unpacked their pixels. Keep the source
@@ -459,6 +500,14 @@ mod tests {
         let _ = std::fs::remove_file(path);
         assert_eq!((b.width, b.height), (1024, 1));
         assert!(at(&b, 512, 0).0.abs_diff(188) <= 2);
+    }
+
+    #[test]
+    fn reads_the_profile_name_through_wic() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/linear16.png");
+        let png = png::Decoder::new(std::io::Cursor::new(include_bytes!("../tests/data/linear16.png"))).read_info().unwrap();
+        let expected = colour::icc_name(png.info().icc_profile.as_ref().unwrap()).unwrap();
+        assert_eq!(source_colour(&path), Some(expected));
     }
 
     #[test]

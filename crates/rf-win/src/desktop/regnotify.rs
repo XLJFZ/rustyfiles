@@ -44,8 +44,14 @@ fn dispatch(i: usize, arm: &mut dyn FnMut(usize) -> bool, call: &mut dyn FnMut(u
 /// [`watch_keys`] with the choice of watching the sub-keys too (`subtree`). A watch of one key's own values (`false`) is quiet where
 /// the subtree of a busy key, like Explorer's `Advanced`, is not.
 pub fn watch_keys_with(keys: &[&'static str], subtree: bool, on_change: Arc<dyn Fn(&'static str) + Send + Sync>) -> RegWatch {
+    watch_hive_keys(&keys.iter().map(|k| (HKEY_CURRENT_USER, *k)).collect::<Vec<_>>(), subtree, on_change)
+}
+
+/// [`watch_keys_with`] for keys of any hive: the machine-wide environment lives under HKEY_LOCAL_MACHINE (issue 3818).
+pub fn watch_hive_keys(keys: &[(HKEY, &'static str)], subtree: bool, on_change: Arc<dyn Fn(&'static str) + Send + Sync>) -> RegWatch {
     let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap_or_default();
-    let keys: Vec<&'static str> = keys.to_vec();
+    // (a hive handle is a raw pointer too: carried across as a number)
+    let keys: Vec<(isize, &'static str)> = keys.iter().map(|(h, k)| (h.0 as isize, *k)).collect();
     // (a HANDLE is a raw pointer and does not cross threads by itself; this one is only waited on there)
     let stop_raw = stop.0 as isize;
     let thread = std::thread::Builder::new()
@@ -53,10 +59,10 @@ pub fn watch_keys_with(keys: &[&'static str], subtree: bool, on_change: Arc<dyn 
         .spawn(move || {
             let stop = HANDLE(stop_raw as *mut _);
             let mut armed: Vec<Armed> = Vec::new();
-            for key in keys {
+            for (hive, key) in keys {
                 let w = crate::wide::wide(key);
                 let mut hkey = HKEY::default();
-                if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()), None, KEY_NOTIFY, &mut hkey) }.is_err() {
+                if unsafe { RegOpenKeyExW(HKEY(hive as *mut _), PCWSTR(w.as_ptr()), None, KEY_NOTIFY, &mut hkey) }.is_err() {
                     continue;
                 }
                 let Ok(event) = (unsafe { CreateEventW(None, false, false, PCWSTR::null()) }) else {

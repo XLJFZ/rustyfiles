@@ -12,7 +12,8 @@ use rf_core::{Entry, attrs};
 
 #[path = "../../rf-win/src/search/matcher.rs"]
 mod matcher;
-pub(crate) use matcher::Matcher;
+// (pub: rf-app matches the members of an archive with it, issue 2993, as on Windows)
+pub use matcher::Matcher;
 
 /// Match recent paths by the same filename rules as indexed results.
 pub fn name_matcher(pattern: &str) -> impl Fn(&str) -> bool + use<> {

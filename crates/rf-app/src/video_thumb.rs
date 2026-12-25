@@ -12,6 +12,7 @@
 //!
 //! PROTOCOL (the child's stdin and stdout, which no other process can reach; little endian, one request at a time per helper):
 //!   request: `RFT1`, size u32, n u32 (UTF-16 units of the path), n x u16
+//!            or `RFT2`, size u32, place f32 (0 the start, 1 the end), n u32, n x u16: the picture at that place (`frame`)
 //!   answer:  `RFA1`, status u8 (0 a picture, 1 nothing), and for 0: width u32, height u32, width x height x 4 bytes of BGRA
 //! Anything that does not fit (bad magic, a length over the limits, a cut) is an error on the reading side, never a panic.
 //!
@@ -59,6 +60,7 @@ pub const MAX_PATH_UNITS: usize = 32_768;
 /// The largest side of a picture the protocol carries; thumbnails are a few hundred pixels.
 pub const MAX_SIDE: u32 = 2048;
 const REQUEST_MAGIC: &[u8; 4] = b"RFT1";
+const FRAME_MAGIC: &[u8; 4] = b"RFT2";
 const REPLY_MAGIC: &[u8; 4] = b"RFA1";
 
 /// Whether a file of this name may be made here (by its extension only: nothing is opened).
@@ -98,15 +100,27 @@ fn read_u32(r: &mut impl Read) -> io::Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
-pub fn write_request(w: &mut impl Write, path: &Path, size: u32) -> io::Result<()> {
+/// What the helper is asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub path: PathBuf,
+    pub size: u32,
+    /// The picture at this place of the video (0 to 1) instead of its thumbnail.
+    pub place: Option<f32>,
+}
+
+pub fn write_request(w: &mut impl Write, path: &Path, size: u32, place: Option<f32>) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.is_empty() || wide.len() > MAX_PATH_UNITS {
         return Err(bad("path length"));
     }
     let mut buf = Vec::with_capacity(12 + wide.len() * 2);
-    buf.extend_from_slice(REQUEST_MAGIC);
+    buf.extend_from_slice(if place.is_some() { FRAME_MAGIC } else { REQUEST_MAGIC });
     buf.extend_from_slice(&size.to_le_bytes());
+    if let Some(place) = place {
+        buf.extend_from_slice(&place.to_le_bytes());
+    }
     buf.extend_from_slice(&(wide.len() as u32).to_le_bytes());
     for u in &wide {
         buf.extend_from_slice(&u.to_le_bytes());
@@ -117,7 +131,7 @@ pub fn write_request(w: &mut impl Write, path: &Path, size: u32) -> io::Result<(
 }
 
 /// Reads one request; `Ok(None)` when the input ended cleanly before a request began.
-pub fn read_request(r: &mut impl Read) -> io::Result<Option<(PathBuf, u32)>> {
+pub fn read_request(r: &mut impl Read) -> io::Result<Option<Request>> {
     use std::os::windows::ffi::OsStringExt;
     let mut magic = [0u8; 4];
     // (a clean end is no byte at all; a cut inside the magic is an error)
@@ -129,10 +143,14 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<(PathBuf, u32)>> {
             n => got += n,
         }
     }
-    if &magic != REQUEST_MAGIC {
+    if &magic != REQUEST_MAGIC && &magic != FRAME_MAGIC {
         return Err(bad("request magic"));
     }
     let size = read_u32(r)?;
+    let place = if &magic == FRAME_MAGIC { Some(f32::from_bits(read_u32(r)?)) } else { None };
+    if place.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+        return Err(bad("place"));
+    }
     let n = read_u32(r)? as usize;
     if n == 0 || n > MAX_PATH_UNITS {
         return Err(bad("path length"));
@@ -143,7 +161,7 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<(PathBuf, u32)>> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     let wide: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    Ok(Some((PathBuf::from(std::ffi::OsString::from_wide(&wide)), size)))
+    Ok(Some(Request { path: PathBuf::from(std::ffi::OsString::from_wide(&wide)), size, place }))
 }
 
 pub fn write_reply(w: &mut impl Write, pic: Option<&Bgra>) -> io::Result<()> {
@@ -270,6 +288,10 @@ impl Pool {
 
     /// The thumbnail of a video, or `None` when the shell is to make it (see the notes at the top).
     fn make(&self, path: &Path, size: u32) -> Option<Bgra> {
+        self.ask(path, size, None)
+    }
+
+    fn ask(&self, path: &Path, size: u32, place: Option<f32>) -> Option<Bgra> {
         if !handles(path) || self.off() || self.bad_files.lock().unwrap_or_else(|e| e.into_inner()).contains(path) {
             return None;
         }
@@ -292,7 +314,7 @@ impl Pool {
             }
         }
         let mut c = conn?;
-        if let Err(e) = write_request(&mut c.tx, path, size.max(16)) {
+        if let Err(e) = write_request(&mut c.tx, path, size.max(16), place) {
             c.end();
             self.fail(path, &format!("could not be written to ({e})"), false);
             self.give_back(None);
@@ -395,6 +417,19 @@ fn pool() -> &'static Pool {
     P.get_or_init(|| Pool::new(Box::new(spawn_helper), helpers(), LIMIT, RECYCLE_AFTER))
 }
 
+/// The picture at `place` (0 the start, 1 the end) of a video, its long side at most `size`, for a tile the pointer slides over
+/// (`flip_tiles`); `None` when there is none. Called from a worker; it waits for the helper.
+///
+/// It has a helper of its own: behind the thumbnails of a folder just opened, the pictures would come long after the pointer. The two
+/// never decode at once for longer than one small seek, which is not what made the PC stutter (`PERMITS`).
+pub fn frame(path: &Path, size: u32, place: f32) -> Option<Bgra> {
+    static P: OnceLock<Pool> = OnceLock::new();
+    if !is_video_file(path) {
+        return None;
+    }
+    P.get_or_init(|| Pool::new(Box::new(spawn_helper), 1, LIMIT, RECYCLE_AFTER)).ask(path, size, Some(place.clamp(0.0, 1.0)))
+}
+
 /// How many helpers: `PERMITS`, or `RUSTYFILES_VIDEO_HELPERS` (1 to 4) for measuring the choice (see `notes/tools`).
 fn helpers() -> usize {
     std::env::var("RUSTYFILES_VIDEO_HELPERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(PERMITS, |n| n.clamp(1, 4))
@@ -473,9 +508,11 @@ mod tests {
     fn a_request_and_an_answer_make_the_round_trip() {
         let mut buf = Vec::new();
         let p = PathBuf::from("C:\\Videos\\clip \u{1F3AC} 1.mp4");
-        write_request(&mut buf, &p, 256).unwrap();
+        write_request(&mut buf, &p, 256, None).unwrap();
+        write_request(&mut buf, &p, 320, Some(0.25)).unwrap();
         let mut r = &buf[..];
-        assert_eq!(read_request(&mut r).unwrap(), Some((p, 256)));
+        assert_eq!(read_request(&mut r).unwrap(), Some(Request { path: p.clone(), size: 256, place: None }));
+        assert_eq!(read_request(&mut r).unwrap(), Some(Request { path: p, size: 320, place: Some(0.25) }));
         assert_eq!(read_request(&mut r).unwrap(), None, "a clean end");
 
         let mut buf = Vec::new();
@@ -491,9 +528,17 @@ mod tests {
     #[test]
     fn cut_and_garbage_input_is_an_error() {
         let mut req = Vec::new();
-        write_request(&mut req, Path::new("C:\\a\\b.mp4"), 128).unwrap();
-        for n in 1..req.len() {
-            assert!(read_request(&mut &req[..n]).is_err(), "request cut at {n}");
+        for place in [None, Some(0.5)] {
+            req.clear();
+            write_request(&mut req, Path::new("C:\\a\\b.mp4"), 128, place).unwrap();
+            for n in 1..req.len() {
+                assert!(read_request(&mut &req[..n]).is_err(), "request cut at {n}");
+            }
+        }
+        for place in [f32::NAN, -1.0, 2.0] {
+            req.clear();
+            write_request(&mut req, Path::new("C:\\a\\b.mp4"), 128, Some(place)).unwrap();
+            assert!(read_request(&mut &req[..]).is_err(), "place {place}");
         }
         let mut rep = Vec::new();
         write_reply(&mut rep, Some(&pic(4, 4))).unwrap();
@@ -535,7 +580,7 @@ mod tests {
         }
         // and a writer refuses what a reader would
         assert!(write_reply(&mut Vec::new(), Some(&Bgra { width: 2, height: 2, data: vec![0; 3] })).is_err());
-        assert!(write_request(&mut Vec::new(), Path::new(""), 1).is_err());
+        assert!(write_request(&mut Vec::new(), Path::new(""), 1, None).is_err());
     }
 
     #[derive(Clone, Copy)]

@@ -911,6 +911,22 @@ mod tests {
         assert!(!reaches_other_island(grown, Rect::new(655, 1330, 1300, 1380), 0));
     }
 
+    /// Issue 5446: with the same dock and Start at 85 %, the glass kept clear of the middle island on a 3840 px wide screen and reached
+    /// it by a few px on a 3200 px wide one at 200 % (the reporter's two monitors), where Start did not grow.
+    #[test]
+    fn start_narrowed_to_the_room_grows_on_the_narrower_screen_too() {
+        let work = Rect::new(0, 0, 3200, 1904);
+        let (dpi, margin) = (2.0, layout::px(GAP, 2.0));
+        let isl = layout::islands(work, size::unit(dpi, 1.0), Widths { left: 200.0, middle: 510.0, right: 270.0 });
+        let grown = |w: f32| grown_rect(isl.left, panel::place(isl.left, (w, startpage::PANEL_MAX_H), dpi, Side::Left, work));
+        let d = startpage::dims(85);
+        assert!(reaches_other_island(grown(d.w), isl.middle, margin), "as it was: {:?} {:?}", grown(d.w), isl.middle);
+        let room = (isl.middle.left - margin - isl.left.left) as f32 / dpi;
+        let n = startpage::narrowed(d, room);
+        assert!(n.cell < d.cell && n.cols == d.cols);
+        assert!(!reaches_other_island(grown(n.w), isl.middle, margin), "{:?} {:?}", grown(n.w), isl.middle);
+    }
+
     #[test]
     fn a_growth_runs_its_life_arming_running_home() {
         let mut r = Run::new(true);

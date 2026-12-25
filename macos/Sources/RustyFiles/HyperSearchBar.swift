@@ -193,7 +193,11 @@ final class HyperSearchBarTable: NSTableView {
 
     override func mouseMoved(with event: NSEvent) {
         let under = row(at: convert(event.locationInWindow, from: nil))
-        if under >= 0, under != selectedRow { selectRowIndexes([under], byExtendingSelection: false) }
+        // a section's title is passed by
+        if under >= 0, under != selectedRow, delegate?.tableView?(self, shouldSelectRow: under) != false {
+            selectRowIndexes([under], byExtendingSelection: false)
+        }
+
     }
 }
 

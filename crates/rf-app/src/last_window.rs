@@ -59,7 +59,9 @@ pub(crate) fn next(main_window_open: bool, desktop_preview_open: bool, run_in_ba
 /// Run when a window closes, and again when a request from a second launch has been acted on while a quit was held back. Windows
 /// left behind (menus, flyouts) go with the last main window, so the process cannot linger with nothing on the screen.
 pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
-    let main = crate::workspace::any_main_window(cx);
+    // HyperSearch can be the only window. Replacing or dismissing its menu
+    // closes a popup, not the last window of the app.
+    let main = crate::workspace::any_main_window(cx) || (!crate::background::quitting() && crate::quick_search::window_open(cx));
     let desktop = crate::shell::desktop::window_open(cx);
     let background = cx.global::<crate::settings::Settings>().run_in_background;
     let what = next(main, desktop, background, crate::background::quitting(), switcher_preview || crate::background::one_shot());

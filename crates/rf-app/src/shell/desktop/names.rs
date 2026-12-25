@@ -20,9 +20,26 @@ pub fn extension_never_shown(name: &str) -> bool {
     has_shortcut_ext(name)
 }
 
+/// Paint policy only. Never resolve the target to decide whether to show a badge.
+pub(super) fn arrow(name: &str, virtual_item: bool, directory: bool, hidden: bool) -> bool {
+    !hidden && !virtual_item && !directory && extension_never_shown(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_badge_is_independent_of_target_and_name() {
+        for name in ["Editor.lnk", "Report.LNK", "Site.url"] {
+            assert!(arrow(name, false, false, false));
+            assert!(!arrow(name, false, false, true));
+            assert!(extension_never_shown(name));
+        }
+        assert!(!arrow("Editor.exe", false, false, false));
+        assert!(!arrow("Virtual.lnk", true, false, false));
+        assert!(!arrow("Folder.lnk", false, true, false));
+    }
 
     #[test]
     fn extensions_follow_the_setting_but_shortcuts_never_show_theirs() {

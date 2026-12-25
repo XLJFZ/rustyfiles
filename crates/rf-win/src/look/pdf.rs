@@ -230,6 +230,33 @@ fn draw(page: &windows::Data::Pdf::PdfPage, ask: u32) -> anyhow::Result<Bgra> {
 mod tests {
     use super::*;
 
+    /// The preview pane shows whatever file is selected: that file must still be renamed and deleted while it is shown.
+    #[test]
+    fn an_open_pdf_does_not_hold_its_file() {
+        let dir = std::env::temp_dir().join(format!("rf-pdf-hold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.pdf"), dir.join("b.pdf"));
+        tiny_pdf(&a);
+        let pdf = Pdf::open(&a, None).unwrap();
+        std::fs::rename(&a, &b).expect("rename while it is open");
+        std::fs::remove_file(&b).expect("delete while it is open");
+        assert!(pdf.render(0, 100).is_ok(), "and it can still be drawn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opens and draws the first page of each file named in RF_PDFS (parted by `|`), with the time each step takes.
+    #[test]
+    #[ignore]
+    fn time_first_page() {
+        for f in std::env::var("RF_PDFS").unwrap().split('|') {
+            let t = std::time::Instant::now();
+            let pdf = Pdf::open(Path::new(f), None).unwrap();
+            let opened = t.elapsed();
+            pdf.render(0, 1024).unwrap();
+            println!("{} KB, {} pages, opened in {opened:?}, first page after {:?}", std::fs::metadata(f).unwrap().len() / 1024, pdf.page_count(), t.elapsed());
+        }
+    }
+
     /// A one-page PDF, 200 x 100 pt, with a filled rectangle.
     fn tiny_pdf(path: &Path) {
         let content = b"0 0 1 rg 20 20 160 60 re f";

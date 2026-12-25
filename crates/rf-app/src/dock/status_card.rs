@@ -124,7 +124,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
                 }
             }))
     });
-    let inner = v_flex().child(card_body(p, L::ArrowUpDown, t!("Durum simgeleri").into(), Some(desc().into()), None)).children(rows);
+    let inner = v_flex().child(card_body(p, L::ArrowUpDown, t!("Ağ, ses, pil ve dil simgeleri").into(), Some(desc().into()), None)).children(rows);
     shell(p).child(if live { inner } else { inner.opacity(0.55) })
 }
 

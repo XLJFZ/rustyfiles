@@ -23,6 +23,7 @@ const EXTENSION_IDS: &[&str] = &["pbnficneolckhnkmpagjimjbhjahcepa", "leelanjmdo
 const HOST_NAME: &str = "com.gelenmedya.hyperdownload";
 
 /// Where the browsers look for native messaging hosts (current user only).
+#[cfg(windows)]
 const HOST_KEYS: &[&str] = &[
     r"Software\Google\Chrome\NativeMessagingHosts",
     r"Software\Microsoft\Edge\NativeMessagingHosts",
@@ -646,6 +647,8 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
                 let Ok(v) = rpc.call("aria2.tellStatus", vec![json!(gid)]) else { continue };
                 let s = seen(&v);
                 t.bytes.set(s.done, s.total.max(s.done));
+                // the card shows this same speed as the Downloads page (issue 5687)
+                t.bytes.report_speed(s.speed);
                 // the unfinished file's icon in its folder shows how far it is (an HTTP download's, whose size is known)
                 if let Some(p) = s.path.as_ref().filter(|_| s.total > 0 && v.get("hdKind").and_then(Value::as_str) != Some("torrent")) {
                     mark.set(p, s.done, s.total);

@@ -1,14 +1,16 @@
 //! Pictures into a PDF on Linux: the Windows build's `convert_documents` (crates/rf-win/src/convert_documents.rs) with the
 //! pictures read by the `image` crate, upright as their EXIF asks, instead of Windows' decoders. The PDF itself is written by
 //! `rf_convert::PicturePdf`, as there, and nothing is ever replaced (`rf_convert::write_new`). The pages of a PDF into pictures
-//! need a PDF renderer, which this build does not have yet.
+//! are drawn by poppler's `pdftoppm` (the PDF renderer most Linux desktops have, in the package `poppler-utils`), one page at a
+//! time, and written in the format asked for like on Windows.
 //!
 //! Runs on a worker thread: decoding blocks.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use rf_convert::{PictureFormat, PictureOptions};
+use rf_convert::{Picture, PictureFormat, PictureOptions};
 
 use crate::convert::Outcome;
 
@@ -107,19 +109,189 @@ pub fn pictures_to_pdfs(sources: &[PathBuf], options: &PictureOptions, cancel: &
     out
 }
 
-/// The pages of a PDF as pictures: not on Linux yet (it needs a PDF renderer).
+/// The most pixels wide a page is drawn for a picture, whatever the dots an inch asked for (as on Windows).
+const MAX_PAGE_WIDTH: u32 = 16_384;
+
+/// The most pixels in all one page picture has (100 million: 400 MB as RGBA while it is made). A bigger page or dpi is drawn smaller.
+const MAX_PAGE_PIXELS: u64 = 100_000_000;
+
+/// The dots an inch a page of `w_pt` x `h_pt` points (72 to the inch) is drawn at when `dpi` is asked: `dpi` itself, brought down
+/// until the picture is no wider than [`MAX_PAGE_WIDTH`] and has no more than [`MAX_PAGE_PIXELS`] pixels, so that a request for more
+/// than the machine can hold gives the biggest picture it can instead of none. Pure.
+fn dpi_for(w_pt: f64, h_pt: f64, dpi: u32) -> u32 {
+    let (w_pt, h_pt) = (w_pt.max(1.0), h_pt.max(1.0));
+    let mut dpi = f64::from(dpi.max(1));
+    let width = w_pt * dpi / 72.0;
+    if width > f64::from(MAX_PAGE_WIDTH) {
+        dpi *= f64::from(MAX_PAGE_WIDTH) / width;
+    }
+    let pixels = (w_pt * dpi / 72.0) * (h_pt * dpi / 72.0);
+    if pixels > MAX_PAGE_PIXELS as f64 {
+        dpi *= (MAX_PAGE_PIXELS as f64 / pixels).sqrt();
+    }
+    dpi.floor().max(1.0) as u32
+}
+
+/// What `pdfinfo` says of a PDF: how many pages it has and the size of each in points (1/72 inch), width then height.
+struct PdfInfo {
+    pages: u32,
+    sizes: Vec<(f64, f64)>,
+}
+
+/// `Page    2 size: 595.276 x 841.89 pts (A4)` as (2, 595.276, 841.89). Any other line is `None`.
+fn page_size_line(line: &str) -> Option<(usize, f64, f64)> {
+    let (number, rest) = line.strip_prefix("Page ")?.trim_start().split_once(' ')?;
+    let mut words = rest.trim_start().strip_prefix("size:")?.split_whitespace();
+    let (w, _times, h) = (words.next()?, words.next()?, words.next()?);
+    Some((number.parse().ok()?, w.parse().ok()?, h.parse().ok()?))
+}
+
+/// The pages and the page sizes in the text `pdfinfo -f 1 -l N` prints. Pure.
+fn parse_pdfinfo(text: &str) -> PdfInfo {
+    let mut pages = 0;
+    let mut numbered: Vec<(usize, f64, f64)> = Vec::new();
+    for line in text.lines() {
+        if let Some(n) = line.strip_prefix("Pages:") {
+            pages = n.trim().parse().unwrap_or(0);
+        } else if let Some(size) = page_size_line(line) {
+            numbered.push(size);
+        }
+    }
+    numbered.sort_by_key(|(n, _, _)| *n);
+    PdfInfo { pages, sizes: numbered.into_iter().map(|(_, w, h)| (w, h)).collect() }
+}
+
+/// The first line poppler said on its error output, without its "Command Line Error: " label.
+fn poppler_said(out: &std::process::Output) -> String {
+    let said = String::from_utf8_lossy(&out.stderr);
+    let line = said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("poppler could not read the PDF");
+    line.strip_prefix("Command Line Error: ").unwrap_or(line).to_string()
+}
+
+/// Poppler's two programs, or why the pages cannot be drawn.
+fn need_poppler() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        crate::on_path("pdftoppm") && crate::on_path("pdfinfo"),
+        "drawing the pages of a PDF needs pdftoppm and pdfinfo from poppler: install the package poppler-utils (poppler on Arch Linux)"
+    );
+    Ok(())
+}
+
+/// How many pages `pdf` has and how big they are. A PDF with a password, or one poppler cannot read, is an error with poppler's words.
+fn pdf_info(pdf: &Path) -> anyhow::Result<PdfInfo> {
+    let out = Command::new("pdfinfo").args(["-f", "1", "-l", "100000"]).arg(std::path::absolute(pdf)?).output()?;
+    anyhow::ensure!(out.status.success(), "{}", poppler_said(&out));
+    let info = parse_pdfinfo(&String::from_utf8_lossy(&out.stdout));
+    anyhow::ensure!(info.pages > 0, "the PDF has no pages");
+    Ok(info)
+}
+
+/// A folder of its own for the pictures `pdftoppm` writes, taken away again when this is dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        use std::hash::{BuildHasher, Hasher};
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        // The temporary folder is shared with other users, so its name is not one anyone can guess
+        // (a process number and a count are): `RandomState` is seeded by the system. If the name is
+        // taken all the same, a leftover or somebody else's, the next one is tried.
+        let mut last = None;
+        for _ in 0..32 {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u32(COUNT.fetch_add(1, Ordering::Relaxed));
+            let dir = std::env::temp_dir().join(format!("rf-pdf-pages-{}-{:016x}", std::process::id(), hasher.finish()));
+            let mut made = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+            match made.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::ErrorKind::AlreadyExists.into()))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Page `n` (from 1) of `pdf` drawn at `dpi` dots an inch, on white, as 8-bit RGBA.
+fn draw_page(pdf: &Path, n: u32, dpi: u32, scratch: &Scratch) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    let base = scratch.0.join("page");
+    let page = n.to_string();
+    let out = Command::new("pdftoppm")
+        .args(["-png", "-singlefile", "-r", &dpi.to_string(), "-f", &page, "-l", &page])
+        .arg(std::path::absolute(pdf)?)
+        .arg(&base)
+        .output()?;
+    anyhow::ensure!(out.status.success(), "page {n}: {}", poppler_said(&out));
+    let file = base.with_extension("png");
+    let img = image::open(&file)?.into_rgba8();
+    let _ = std::fs::remove_file(&file);
+    let (w, h) = img.dimensions();
+    Ok((w, h, img.into_raw()))
+}
+
+/// The pages of each PDF of `sources` as pictures of `format`, one file a page, next to the PDF (`name-01.png`, `name-02.png`…),
+/// as on Windows. `dpi` is the resolution the pages are drawn at (150 reads well on screen and in print); `options.max_side` can
+/// make them smaller still. A PDF with a password, or one poppler cannot read, is an error for that file; the others go on. Needs
+/// poppler's `pdftoppm` and `pdfinfo`; without them every file is an error that says so.
 pub fn pdf_pages(
     sources: &[PathBuf],
-    _format: PictureFormat,
-    _options: &PictureOptions,
-    _dpi: u32,
-    _cancel: &AtomicBool,
-    _progress: &(dyn Fn(u32, u32, &str) + Sync),
+    format: PictureFormat,
+    options: &PictureOptions,
+    dpi: u32,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(u32, u32, &str) + Sync),
 ) -> Vec<PagesOutcome> {
-    sources
+    let tools = need_poppler();
+    // read every PDF first: the work is told in pages, and a file that cannot be read is said at once
+    let mut opened: Vec<(PathBuf, anyhow::Result<PdfInfo>)> = sources
         .iter()
-        .map(|s| PagesOutcome { source: s.clone(), result: Err(anyhow::anyhow!("PDF conversion is not implemented on Linux yet")) })
-        .collect()
+        .map(|s| {
+            let info = match &tools {
+                Ok(()) => pdf_info(s),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            };
+            (s.clone(), info)
+        })
+        .collect();
+    let total: u32 = opened.iter().map(|(_, p)| p.as_ref().map_or(0, |p| p.pages)).sum::<u32>().max(1);
+    let mut done = 0u32;
+    let mut out = Vec::new();
+    for (source, info) in opened.drain(..) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let result = info.and_then(|info| {
+            let dir = source.parent().ok_or_else(|| anyhow::anyhow!("{} has no folder", source.display()))?;
+            let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "page".into());
+            let digits = info.pages.to_string().len().max(2);
+            let scratch = Scratch::new()?;
+            let mut made = Vec::new();
+            for i in 0..info.pages {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (w_pt, h_pt) = info.sizes.get(i as usize).copied().unwrap_or((612.0, 792.0));
+                let (width, height, rgba) = draw_page(&source, i + 1, dpi_for(w_pt, h_pt, dpi), &scratch)?;
+                let bytes = rf_convert::encode_picture(Picture { width, height, rgba: &rgba }, format, options)?;
+                drop(rgba);
+                made.push(rf_convert::write_new(dir, &format!("{stem}-{:0digits$}.{}", i + 1, format.ext()), &bytes)?);
+                done += 1;
+                progress(done, total, &name);
+            }
+            Ok(made)
+        });
+        out.push(PagesOutcome { source, result });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -172,6 +344,117 @@ mod tests {
         picture(&d.join("x.png"), 10, 10);
         let made = pictures_to_pdf(&[d.join("x.png")], &PictureOptions::default(), &AtomicBool::new(true), &|_, _, _| {}).unwrap();
         assert!(made.is_none());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_page_is_drawn_at_the_dpi_asked_until_it_is_too_big() {
+        // A4 (595 x 842 pt) at 72 dpi is one pixel to the point, at 150 dpi 2.08
+        assert_eq!(dpi_for(595.0, 842.0, 72), 72);
+        assert_eq!(dpi_for(595.0, 842.0, 150), 150);
+        // a poster 100 inch wide at 600 dpi would be 60000 px wide: brought down to the widest picture
+        let dpi = dpi_for(7200.0, 3600.0, 600);
+        assert!(f64::from(dpi) * 7200.0 / 72.0 <= f64::from(MAX_PAGE_WIDTH), "{dpi} dpi");
+        // a square page 80 inch a side stays under the pixels all one picture may have
+        let dpi = dpi_for(5760.0, 5760.0, 600);
+        assert!((f64::from(dpi) * 80.0).powi(2) <= MAX_PAGE_PIXELS as f64, "{dpi} dpi");
+        // nothing is ever asked of poppler at 0 dpi
+        assert_eq!(dpi_for(595.0, 842.0, 0), 1);
+    }
+
+    #[test]
+    fn pdfinfo_tells_the_pages_and_their_sizes() {
+        let text = "Title:          a\nPages:          2\nPage    1 size: 595.276 x 841.89 pts (A4)\nPage    1 rot:  0\nPage    2 size: 612 x 792 pts (letter)\nPage size:      1 x 1 pts\n";
+        let info = parse_pdfinfo(text);
+        assert_eq!(info.pages, 2);
+        assert_eq!(info.sizes, vec![(595.276, 841.89), (612.0, 792.0)]);
+        assert_eq!(parse_pdfinfo("nothing useful").pages, 0);
+    }
+
+    fn coloured(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {
+        image::RgbImage::from_pixel(w, h, image::Rgb(rgb)).save(path).unwrap();
+    }
+
+    /// The colour in the middle of a page picture.
+    fn middle(path: &Path) -> [u8; 3] {
+        let img = image::open(path).unwrap().into_rgb8();
+        img.get_pixel(img.width() / 2, img.height() / 2).0
+    }
+
+    fn near(a: [u8; 3], b: [u8; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| x.abs_diff(y) < 12)
+    }
+
+    /// Needs poppler (pdftoppm and pdfinfo), as the feature does: where it is not installed the test has nothing to try.
+    #[test]
+    fn the_pages_of_a_pdf_come_out_as_one_picture_each() {
+        if need_poppler().is_err() {
+            eprintln!("poppler is not installed: skipped");
+            return;
+        }
+        let d = folder("pages");
+        coloured(&d.join("p1.png"), 80, 60, [200, 30, 30]);
+        coloured(&d.join("p2.png"), 80, 60, [30, 200, 30]);
+        coloured(&d.join("p3.png"), 60, 80, [30, 30, 200]);
+        let sources = vec![d.join("p1.png"), d.join("p2.png"), d.join("p3.png")];
+        let pdf = pictures_to_pdf(&sources, &PictureOptions::default(), &AtomicBool::new(false), &|_, _, _| {}).unwrap().unwrap().path;
+        let stem = pdf.file_stem().unwrap().to_string_lossy().into_owned();
+        let steps = std::sync::Mutex::new(Vec::new());
+        let out = pdf_pages(&[pdf.clone()], PictureFormat::Png, &PictureOptions::default(), 72, &AtomicBool::new(false), &|done, total, _| {
+            steps.lock().unwrap().push((done, total));
+        });
+        let files = out[0].result.as_ref().unwrap();
+        assert_eq!(files, &vec![d.join(format!("{stem}-01.png")), d.join(format!("{stem}-02.png")), d.join(format!("{stem}-03.png"))]);
+        assert!(near(middle(&files[0]), [200, 30, 30]), "{:?}", middle(&files[0]));
+        assert!(near(middle(&files[1]), [30, 200, 30]), "{:?}", middle(&files[1]));
+        assert!(near(middle(&files[2]), [30, 30, 200]), "{:?}", middle(&files[2]));
+        // the third page is the tall one
+        let third = image::open(&files[2]).unwrap();
+        assert!(third.height() > third.width());
+        assert_eq!(*steps.lock().unwrap(), vec![(1, 3), (2, 3), (3, 3)]);
+        // nothing is replaced: drawn again, the pages get names of their own
+        let again = pdf_pages(&[pdf], PictureFormat::Jpeg, &PictureOptions::default(), 72, &AtomicBool::new(false), &|_, _, _| {});
+        assert_eq!(again[0].result.as_ref().unwrap().len(), 3);
+        assert!(files.iter().all(|f| f.exists()));
+        // and nothing is left behind in the temporary folder but the pictures asked for
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3 + 1 + 3 + 3);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_pdf_is_an_error_and_the_others_go_on() {
+        if need_poppler().is_err() {
+            eprintln!("poppler is not installed: skipped");
+            return;
+        }
+        let d = folder("notpdf");
+        coloured(&d.join("a.png"), 40, 40, [10, 10, 10]);
+        let good = pictures_to_pdf(&[d.join("a.png")], &PictureOptions::default(), &AtomicBool::new(false), &|_, _, _| {}).unwrap().unwrap().path;
+        std::fs::write(d.join("broken.pdf"), b"this is not a PDF").unwrap();
+        let out = pdf_pages(&[d.join("broken.pdf"), good], PictureFormat::Png, &PictureOptions::default(), 72, &AtomicBool::new(false), &|_, _, _| {});
+        assert_eq!(out.len(), 2);
+        assert!(out[0].result.is_err());
+        assert_eq!(out[1].result.as_ref().unwrap().len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_scratch_folder_is_its_own_and_goes_away() {
+        let (a, b) = (Scratch::new().unwrap(), Scratch::new().unwrap());
+        assert_ne!(a.0, b.0);
+        assert!(a.0.is_dir() && b.0.is_dir());
+        let (gone_a, gone_b) = (a.0.clone(), b.0.clone());
+        drop((a, b));
+        assert!(!gone_a.exists() && !gone_b.exists());
+    }
+
+    #[test]
+    fn a_cancelled_pdf_conversion_writes_nothing() {
+        let d = folder("pagescancel");
+        std::fs::write(d.join("x.pdf"), b"%PDF-1.4").unwrap();
+        let out = pdf_pages(&[d.join("x.pdf")], PictureFormat::Png, &PictureOptions::default(), 72, &AtomicBool::new(true), &|_, _, _| {});
+        assert!(out.is_empty());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         std::fs::remove_dir_all(&d).unwrap();
     }

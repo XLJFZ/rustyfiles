@@ -3,6 +3,7 @@
 //!
 //! Two settings, both OFF by default, each one switch on the dock's Settings page:
 //! * `shell_win_key`: a tap of the Windows key alone toggles OUR Start panel (`dock::toggle_start`) instead of Windows' Start;
+//!   with `quick_search_win_key` (HyperSearch's page, issue 5062) the tap opens HyperSearch, also with this switch off or no Dock at all;
 //! * `shell_own_switcher`: Alt+Tab opens OUR switcher (`shell::switcher::open` with `hooked: true`) and the chord's effects drive it
 //!   (`apply_effect`); `on_closed` tells the chord when the switcher closes by itself.
 //!
@@ -58,6 +59,21 @@ pub fn wanted(s: &Settings) -> (bool, bool) {
     (crate::dock::parts::runs(s, Part::WinKey) && s.dock_own_start, crate::dock::parts::runs(s, Part::Switcher))
 }
 
+/// Whether this process takes the tap of the Windows key for HyperSearch (issue 5062). With no dock in charge the file manager's
+/// process takes it, as it takes Win+E, so that one process does and never both.
+pub fn search_tap_wanted(role: Role, s: &Settings, dock_enabled: bool) -> bool {
+    tap_opens_search(s) && (role == Role::Dock || !dock_enabled)
+}
+
+fn tap_opens_search(s: &Settings) -> bool {
+    s.quick_search && s.quick_search_win_key
+}
+
+/// Whether Win+1 .. Win+0 open the dock's apps: the dock stands in for the taskbar, unless they are left to other programs.
+pub fn digits_wanted(role: Role, win_key: bool, dock_enabled: bool, leave: bool) -> bool {
+    role == Role::Dock && win_key && dock_enabled && !leave
+}
+
 /// Whether the replacement-shell chords are ours: the Windows-key switch is on and Explorer is absent
 /// (`mode` is what the host last saw; `None` leaves them to Windows).
 pub fn combos_wanted(win_key: bool, mode: Option<ShellMode>) -> bool {
@@ -71,6 +87,13 @@ fn windows_switcher_takes_full_screen(exclusive_fullscreen: bool, mode: Option<S
 /// Beside Explorer a history switch is enough. As the shell we still require our Start shortcut.
 pub fn clip_panel_takes(view: View, switch_on: bool, win_key: bool, mode: Option<ShellMode>) -> bool {
     view == View::Clipboard && switch_on && (mode == Some(ShellMode::Beside) || combos_wanted(win_key, mode))
+}
+
+/// The two chords of the shell that a setting leaves to other programs (issue 4296; design 6.11, M33): (Win+Shift+S, Win+V). Only while the
+/// shell's chords are ours (`combos`: beside Explorer both keys are Windows' anyway); Win+V stays ours while our own clipboard history
+/// takes it (`history`, the switch that the leave switch is dimmed under).
+pub fn keys_left(s: &Settings, combos: bool, history: bool) -> (bool, bool) {
+    (combos && s.dock_leave_win_shift_s, combos && s.dock_leave_win_v && !history)
 }
 
 /// The one line the host writes when the layer is ready (or its state changed): what each key now does. Never names a key code.
@@ -343,7 +366,16 @@ struct GpuiActions<'a> {
 
 impl Actions for GpuiActions<'_> {
     fn toggle_start(&mut self) -> bool {
-        let done = crate::dock::toggle_start(self.cx);
+        let done = if self.cx.try_global::<Settings>().is_some_and(tap_opens_search) {
+            // (HyperSearch stays closed over a full-screen program, issue 4248: the tap is given back to Windows there)
+            if rf_win::dock::fullscreen::foreground_is_fullscreen() {
+                return false;
+            }
+            self.open_quick_search();
+            true
+        } else {
+            crate::dock::toggle_start(self.cx)
+        };
         // Whether the mask key kept Windows' own Start shut cannot be seen from the hook: only from what is in front a moment later
         // (`rf_win::winkey::mask`: "whether that holds on this Windows build is the first thing the live test looks at"). One line
         // for each tap that was taken; another window's title is written only when it is Windows' Start.
@@ -410,6 +442,11 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_quick_search(&mut self) {
+        // (in the file manager's own process it is here already)
+        if ROLE.get() == Some(&Role::Main) {
+            crate::quick_search::toggle(self.cx);
+            return;
+        }
         crate::dock::actions::run_rustyfiles(vec![crate::quick_search::LAUNCH_ARG.to_string()]);
     }
 
@@ -585,15 +622,72 @@ fn dock_in_charge(role: Role, dock_enabled: bool, dock_answers: bool) -> bool {
     dock_enabled && (role == Role::Dock || dock_answers)
 }
 
+/// Whether the background watcher should check disk for the HyperTask add-on: only while its shortcut setting is on.
+fn should_probe_hypertask(hypertask_key: bool) -> bool {
+    hypertask_key
+}
+
+/// Whether the primary file manager needs to ping the Dock's named pipe: only when the Dock is enabled and at least one
+/// shortcut or input panel could fall back to Main if the Dock stopped answering.
+fn should_probe_dock(
+    role: Role,
+    dock_enabled: bool,
+    default_fm: bool,
+    hypertask_ready: bool,
+    emoji_panel: bool,
+    shell_clip_panel: bool,
+) -> bool {
+    role == Role::Main && dock_enabled && (default_fm || hypertask_ready || emoji_panel || shell_clip_panel)
+}
+
+/// Whether the primary file manager needs to inspect the shell window owner: only when an input panel shortcut is enabled and
+/// the Dock is not already in charge of hosting it.
+fn should_probe_mode(role: Role, dock_in_charge: bool, emoji_panel: bool, shell_clip_panel: bool) -> bool {
+    role == Role::Main && !dock_in_charge && (emoji_panel || shell_clip_panel)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ProbeFlags {
+    dock_enabled: bool,
+    hypertask_key: bool,
+    emoji_panel: bool,
+    shell_clip_panel: bool,
+}
+
+impl ProbeFlags {
+    fn from_settings(s: &Settings) -> Self {
+        Self {
+            dock_enabled: s.dock_enabled,
+            hypertask_key: s.hypertask_key,
+            emoji_panel: s.emoji_panel,
+            shell_clip_panel: s.shell_clip_panel,
+        }
+    }
+}
+
 pub fn on_settings(cx: &mut App) {
     apply(cx, Role::Dock);
+    wake_watch_if_needed(cx);
 }
 
 struct Watch {
     _poll: Task<()>,
     _settings: Option<Subscription>,
+    wake: futures::channel::mpsc::UnboundedSender<()>,
+    last_flags: ProbeFlags,
 }
 impl Global for Watch {}
+
+fn wake_watch_if_needed(cx: &mut App) {
+    let Some(flags) = cx.try_global::<Settings>().map(ProbeFlags::from_settings) else { return };
+    if cx.has_global::<Watch>() {
+        let w = cx.global_mut::<Watch>();
+        if w.last_flags != flags {
+            w.last_flags = flags;
+            let _ = w.wake.unbounded_send(());
+        }
+    }
+}
 
 pub fn watch_main(cx: &mut App) {
     watch(cx, Role::Main);
@@ -604,19 +698,38 @@ pub fn watch_main(cx: &mut App) {
 }
 
 pub fn watch(cx: &mut App, role: Role) {
+    let (wake, mut wakes) = futures::channel::mpsc::unbounded::<()>();
+    let last_flags = cx.try_global::<Settings>().map(ProbeFlags::from_settings).unwrap_or_default();
     // The Dock already applies each settings reload. Only the promoted primary
     // needs an observer to release a local switch without waiting for the pipe.
-    let settings = (role == Role::Main).then(|| cx.observe_global::<Settings>(|cx| apply(cx, Role::Main)));
+    let settings = (role == Role::Main).then(|| {
+        cx.observe_global::<Settings>(|cx| {
+            apply(cx, Role::Main);
+            wake_watch_if_needed(cx);
+        })
+    });
     let poll = cx.spawn(async move |cx| {
         loop {
-            let dock = cx.update(|cx| cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled));
+            let flags = cx.update(|cx| cx.try_global::<Settings>().map(ProbeFlags::from_settings).unwrap_or_default());
             let now = cx.background_executor().spawn(async move {
-                Probes {
-                    default_fm: rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES),
-                    hypertask: crate::addons::program("hypertask").is_some(),
-                    dock_answers: role != Role::Main || !dock || crate::dock::control::is_running(),
-                    mode: (role == Role::Main).then(rf_win::shellhost::mode::detect),
-                }
+                let default_fm = rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES);
+                let hypertask = should_probe_hypertask(flags.hypertask_key) && crate::addons::program("hypertask").is_some();
+                let dock_answers = !should_probe_dock(
+                    role,
+                    flags.dock_enabled,
+                    default_fm,
+                    hypertask,
+                    flags.emoji_panel,
+                    flags.shell_clip_panel,
+                ) || crate::dock::control::is_running();
+                let mode = should_probe_mode(
+                    role,
+                    dock_in_charge(role, flags.dock_enabled, dock_answers),
+                    flags.emoji_panel,
+                    flags.shell_clip_panel,
+                )
+                .then(rf_win::shellhost::mode::detect);
+                Probes { default_fm, hypertask, dock_answers, mode }
             }).await;
             cx.update(|cx| {
                 let changed = cx.try_global::<Probes>() != Some(&now);
@@ -626,10 +739,17 @@ pub fn watch(cx: &mut App, role: Role) {
                     apply(cx, role);
                 }
             });
-            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let timer = std::pin::pin!(cx.background_executor().timer(Duration::from_secs(4)));
+            match futures::future::select(timer, wakes.next()).await {
+                futures::future::Either::Left(_) => {}
+                futures::future::Either::Right((None, _)) => break,
+                futures::future::Either::Right((Some(()), _)) => {
+                    while wakes.try_recv().is_ok() {}
+                }
+            }
         }
     });
-    cx.set_global(Watch { _poll: poll, _settings: settings });
+    cx.set_global(Watch { _poll: poll, _settings: settings, wake, last_flags });
 }
 
 fn eligible(role: Role, dock: bool, mode: Option<ShellMode>) -> bool {
@@ -682,6 +802,7 @@ fn apply(cx: &mut App, role: Role) {
     let dock_enabled = dock_in_charge(role, s.dock_enabled, probes.dock_answers);
     let win_e = win_e_wanted(role, probes.default_fm, dock_enabled);
     let task_manager = task_manager_wanted(role, s.hypertask_key, probes.hypertask, dock_enabled);
+    let search_tap = search_tap_wanted(role, s, dock_enabled);
     let combos = role == Role::Dock && combos_wanted(win, mode);
     let emoji = s.emoji_panel;
     let history = clip_panel_takes(View::Clipboard, s.shell_clip_panel, win, mode);
@@ -691,7 +812,7 @@ fn apply(cx: &mut App, role: Role) {
         cx.set_global(PanelOwner { _claim: claim });
     }
     let owner = cx.has_global::<PanelOwner>();
-    if !win && !alt && !win_e && !task_manager && !owner {
+    if !win && !alt && !win_e && !task_manager && !search_tap && !owner {
         stop_because(cx, "no shortcuts wanted");
         if role == Role::Dock { note_hook(win, alt, true); }
         return;
@@ -701,11 +822,15 @@ fn apply(cx: &mut App, role: Role) {
     }
     let (emoji, history) = (owner && emoji, owner && history);
     let win_search = cx.try_global::<Settings>().is_some_and(|s| s.dock_win_search);
-    // (the same chord as a registered hotkey: the hook does not see keys pressed over a program running as administrator)
-    crate::snip::set_backup_hotkey(combos, cx);
+    let (snip_left, win_v_left) = cx.try_global::<Settings>().map_or((false, false), |s| keys_left(s, combos, history));
+    // (the same chord as a registered hotkey: the hook does not see keys pressed over a program running as administrator; not while
+    // the key is left to other programs, design 6.11)
+    crate::snip::set_backup_hotkey(combos && !snip_left, cx);
     // (Alt+` left to the program in front: issue 4712)
     let grave_left = cx.try_global::<Settings>().is_some_and(|s| s.dock_switcher_leave_grave);
     let (own_cc, own_notes) = cx.try_global::<Settings>().map_or((false, false), |s| (s.dock_own_control_centre, s.dock_own_notifications));
+    // (a window manager's workspaces on Win+1 .. Win+0: discussion 1622)
+    let leave_digits = cx.try_global::<Settings>().is_some_and(|s| s.dock_leave_digits);
     let host = cx.global_mut::<KeysHost>();
     let Some(shared) = &host.shared else { return };
     shared.set_combos(combos);
@@ -714,11 +839,13 @@ fn apply(cx: &mut App, role: Role) {
     if !history || !host.installed { shared.set_history(false); }
     shared.set_task_manager(task_manager && host.installed);
     shared.set_grave_left(grave_left);
+    shared.set_chords_left(snip_left, win_v_left);
     let dock_keys = role == Role::Dock && win && dock_enabled;
-    shared.set_digits(dock_keys);
+    shared.set_digits(digits_wanted(role, win, dock_enabled, leave_digits));
     shared.set_search(dock_keys && win_search);
     shared.set_panels(dock_keys && own_cc, dock_keys && own_notes);
-    shared.set_wanted(win && host.installed, alt && host.installed);
+    // (the chords above each have a switch of their own: only the tap comes with `search_tap`)
+    shared.set_wanted((win || search_tap) && host.installed, alt && host.installed);
     if host.installed {
         // the one line that says the layer is ready and what it does now (again when that changes, e.g. Explorer came back)
         let mut line = ready_line(win, alt, combos, host.log_only);
@@ -744,6 +871,20 @@ fn apply(cx: &mut App, role: Role) {
                 if win || alt || win_e || task_manager { line.push_str("; "); }
                 line.push_str(routes);
             }
+        }
+        if search_tap {
+            line = if win {
+                line.replace("a tap of the Windows key opens our Start panel", "a tap of the Windows key opens HyperSearch")
+            } else if alt || win_e || task_manager || emoji || history {
+                format!("{line}; a tap of the Windows key opens HyperSearch")
+            } else {
+                "keys: ready - a tap of the Windows key opens HyperSearch".to_string()
+            };
+        }
+        if combos {
+            // (issue 4296)
+            if snip_left { line.push_str("; Win+Shift+S is left to other programs"); }
+            if win_v_left && !history { line.push_str("; Win+V is left to other programs"); }
         }
         if line != host.last_ready {
             log::info!("{line}");
@@ -868,7 +1009,18 @@ fn on_posted(p: Posted, cx: &mut App) {
 
 #[cfg(test)]
 mod win_e_tests {
-    use super::{Role, win_e_wanted};
+    use super::{Role, Settings, search_tap_wanted, win_e_wanted};
+
+    /// Issue 5062: HyperSearch on the Windows key, in one process and never both.
+    #[test]
+    fn hypersearch_takes_the_tap_only_when_asked_and_in_one_process() {
+        let off = Settings { quick_search: true, ..Default::default() };
+        assert!(!search_tap_wanted(Role::Main, &off, false) && !search_tap_wanted(Role::Dock, &off, true), "off by default");
+        let on = Settings { quick_search_win_key: true, ..off };
+        assert!(search_tap_wanted(Role::Main, &on, false), "no Dock: the file manager's process");
+        assert!(search_tap_wanted(Role::Dock, &on, true) && !search_tap_wanted(Role::Main, &on, true), "with the Dock: the Dock's");
+        assert!(!search_tap_wanted(Role::Main, &Settings { quick_search: false, ..on }, false), "HyperSearch itself is off");
+    }
 
     #[test]
     fn win_e_is_taken_by_one_process_only_and_only_for_the_default_file_manager() {
@@ -881,12 +1033,48 @@ mod win_e_tests {
         assert!(super::dock_in_charge(Role::Dock, true, false), "the dock itself never waits for itself");
         assert!(!super::dock_in_charge(Role::Main, false, true));
     }
+
+    #[test]
+    fn idle_probes_are_gated_to_features_that_need_them() {
+        use super::{should_probe_dock, should_probe_hypertask, should_probe_mode};
+
+        // HyperTask disk probe only runs while its shortcut setting is on.
+        assert!(!should_probe_hypertask(false));
+        assert!(should_probe_hypertask(true));
+
+        // Dock pipe ping never runs in the Dock itself or when the Dock is disabled.
+        assert!(!should_probe_dock(Role::Dock, true, true, true, true, true));
+        assert!(!should_probe_dock(Role::Main, false, true, true, true, true));
+
+        // In Main with Dock enabled, ping only if at least one feature could fall back to Main.
+        assert!(!should_probe_dock(Role::Main, true, false, false, false, false), "all fallback features off: skip pipe ping");
+        assert!(should_probe_dock(Role::Main, true, true, false, false, false), "default_fm needs Win+E failover");
+        assert!(should_probe_dock(Role::Main, true, false, true, false, false), "installed HyperTask needs Ctrl+Shift+Esc failover");
+        assert!(should_probe_dock(Role::Main, true, false, false, true, false), "emoji_panel needs Win+. failover");
+        assert!(should_probe_dock(Role::Main, true, false, false, false, true), "shell_clip_panel needs Win+V failover");
+
+        // Shell mode probe in Main only runs when an input panel is enabled and the Dock is not in charge.
+        assert!(!should_probe_mode(Role::Dock, false, true, true));
+        assert!(!should_probe_mode(Role::Main, false, false, false));
+        assert!(!should_probe_mode(Role::Main, true, true, true), "dock in charge: Main is not eligible for the panel");
+        assert!(should_probe_mode(Role::Main, false, true, false));
+        assert!(should_probe_mode(Role::Main, false, false, true));
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_dock_takes_win_and_a_digit_unless_they_are_left_to_others() {
+        use super::{Role, digits_wanted};
+        assert!(digits_wanted(Role::Dock, true, true, false));
+        assert!(!digits_wanted(Role::Dock, true, true, true), "left to other programs");
+        assert!(!digits_wanted(Role::Dock, false, true, false));
+        assert!(!digits_wanted(Role::Dock, true, false, false));
+    }
+
     // (explicit names: `super::*` would bring in the toolkit's own `test` attribute, which replaces the standard one)
-    use super::{Actions, Settings, clip_panel_takes, combos_wanted, handle, is_windows_start, log_only_from, ready_line, wanted, windows_switcher_takes_full_screen};
+    use super::{Actions, Settings, clip_panel_takes, combos_wanted, handle, is_windows_start, keys_left, log_only_from, ready_line, wanted, windows_switcher_takes_full_screen};
     use rf_win::shellhost::input_panel::View;
     use rf_win::switcher::chord::{Effect, Scope};
     use rf_win::winkey::fakes::FakeCanary;
@@ -1082,6 +1270,29 @@ mod tests {
             handle(Posted::WinCombo(Combo::InputPanel(view)), false, &shared, &mut actions);
         }
         assert_eq!(actions.input_panels, [View::Emoji, View::Clipboard]);
+    }
+
+    /// Design 6.11 (M33): the two keys are left only as the shell, where the chords are ours, and only when asked; our own clipboard
+    /// history keeps Win+V whatever its leave switch says.
+    #[test]
+    fn the_keys_left_to_other_programs_follow_the_shell_and_the_switches() {
+        use rf_win::shellhost::ShellMode;
+        let on = Settings { dock_enabled: true, dock_leave_win_shift_s: true, dock_leave_win_v: true, ..Default::default() };
+        let win = wanted(&on).0;
+        for (mode, shell) in [(None, false), (Some(ShellMode::Beside), false), (Some(ShellMode::Shell), true)] {
+            let combos = combos_wanted(win, mode);
+            assert_eq!(combos, shell);
+            let history = clip_panel_takes(View::Clipboard, on.shell_clip_panel, win, mode);
+            assert_eq!(keys_left(&on, combos, history), (shell, shell), "{mode:?}");
+        }
+        // off by default: nothing is left
+        let d = Settings { dock_enabled: true, ..Default::default() };
+        assert_eq!(keys_left(&d, true, false), (false, false));
+        // our history takes Win+V as the shell, the leave switch does not stop it; Win+Shift+S is still left
+        let mine = Settings { shell_clip_panel: true, ..on.clone() };
+        let history = clip_panel_takes(View::Clipboard, mine.shell_clip_panel, true, Some(ShellMode::Shell));
+        assert!(history);
+        assert_eq!(keys_left(&mine, true, history), (true, false));
     }
 
     #[test]

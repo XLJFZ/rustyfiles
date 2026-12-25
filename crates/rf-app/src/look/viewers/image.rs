@@ -1,7 +1,7 @@
 //! Resim görüntüleyici: önce kabuk küçük resmi, sonra tam görüntü (arka planda çözülür);
 //! tekerlekle %10 yakınlaştırma (sığdır ve %100'de yapışır), sürükle-kaydır, çift tık sığdır,
 //! düzey göstergesi, saydamlıkta damalı zemin, animasyon, EXIF katmanı, kopyala, PNG kaydet,
-//! renkleri ters çevir, koyu/açık zemin.
+//! renkleri ters çevir, 90° döndür (yalnız görünüm), koyu/açık zemin.
 
 use std::cell::Cell;
 use std::fs;
@@ -86,6 +86,8 @@ impl Viewer for ImageViewer {
         vec![
             item(t!("Panoya kopyala"), |v, _, cx| v.copy(cx)),
             item(t!("PNG olarak kaydet…"), |v, _, cx| v.save_png(cx)),
+            item(t!("Sola döndür"), |v, _, cx| v.turn(3, cx)),
+            item(t!("Sağa döndür"), |v, _, cx| v.turn(1, cx)),
             item(t!("Renkleri ters çevir"), |v, _, cx| v.toggle_invert(cx)),
             item(t!("EXIF bilgisi"), |v, _, cx| {
                 v.show_exif = !v.show_exif;
@@ -101,6 +103,11 @@ impl Viewer for ImageViewer {
                 cx.notify();
             }),
         ]
+    }
+    fn on_key(&mut self, key: &str, mods: &Modifiers, _window: &mut Window, cx: &mut App) -> bool {
+        let (Some(v), Some(quarters)) = (&self.view, turn_of_key(key, mods)) else { return false };
+        v.update(cx, |v, cx| v.turn(quarters, cx));
+        true
     }
     fn cleanup(&mut self) {
         if let Some(active) = self.active.take() {
@@ -190,8 +197,12 @@ pub struct ImageView {
     label_task: Option<Task<()>>,
     inverted: bool,
     frames_inverted: bool,
-    invert_task: Option<Task<()>>,
-    invert_generation: u64,
+    /// Clockwise quarter turns asked for (issue 4305). Only the view turns: the file stays as it is.
+    turned: u8,
+    /// The turn that `dims`, `thumb` and `frames` have now; it follows `turned` once the turned pixels are ready.
+    shown_turned: u8,
+    redraw_task: Option<Task<()>>,
+    redraw_generation: u64,
     show_exif: bool,
     raw_detail: Option<Task<()>>,
     pending_actions: PendingActions,
@@ -223,13 +234,26 @@ struct Ready {
     has_alpha: bool,
     delays: Vec<u32>,
     frames: Vec<Arc<RenderImage>>,
+    /// The turn its size and frames already have (see `ImageView::turned`).
+    turned: u8,
+}
+
+impl Ready {
+    fn turn(mut self, quarters: u8) -> Self {
+        if quarters % 4 != 0 {
+            (self.width, self.height) = turned_size((self.width, self.height), quarters);
+            self.frames = self.frames.iter().filter_map(|f| render_image_owned(turn_pixels(pixels_of(f)?, quarters))).collect();
+            self.turned = (self.turned + quarters) % 4;
+        }
+        self
+    }
 }
 
 fn ready(d: rf_win::look::decode::Decoded) -> Ready {
     let has_alpha = d.frames.first().is_some_and(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
     let delays = d.frames.iter().map(|(_, ms)| *ms).collect();
     let frames = d.frames.into_iter().filter_map(|(b, _)| render_image_owned(b)).collect();
-    Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames }
+    Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames, turned: 0 }
 }
 
 fn invert_pixels(data: &mut [u8]) {
@@ -238,6 +262,36 @@ fn invert_pixels(data: &mut [u8]) {
         px[1] = 255 - px[1];
         px[2] = 255 - px[2];
     }
+}
+
+/// The picture turned clockwise by this many quarter turns.
+fn turn_pixels(b: Bgra, quarters: u8) -> Bgra {
+    use image::imageops::{rotate90, rotate180, rotate270};
+    let turn = match quarters % 4 {
+        1 => rotate90,
+        2 => rotate180,
+        3 => rotate270,
+        _ => return b,
+    };
+    // (the turn moves whole pixels, so the order of their colours does not matter)
+    let Some(img) = image::RgbaImage::from_raw(b.width, b.height, b.data) else { return Bgra { width: 0, height: 0, data: Vec::new() } };
+    let img = turn(&img);
+    Bgra { width: img.width(), height: img.height(), data: img.into_raw() }
+}
+
+/// A size after this many quarter turns.
+fn turned_size<T>((w, h): (T, T), quarters: u8) -> (T, T) {
+    if quarters % 2 == 1 { (h, w) } else { (w, h) }
+}
+
+/// The clockwise quarter turns still missing between the turn on screen and the one asked for.
+fn turns_left(shown: u8, wanted: u8) -> u8 {
+    (wanted + 4 - shown) % 4
+}
+
+/// The clockwise quarter turns a key asks for: Ctrl+R to the right, Ctrl+Shift+R to the left.
+fn turn_of_key(key: &str, mods: &Modifiers) -> Option<u8> {
+    (key == "r" && mods.control && !mods.alt && !mods.platform).then_some(if mods.shift { 3 } else { 1 })
 }
 
 fn encode_png(b: Bgra, invert: bool) -> Option<Vec<u8>> {
@@ -310,8 +364,10 @@ impl ImageView {
             label_task: None,
             inverted: false,
             frames_inverted: false,
-            invert_task: None,
-            invert_generation: 0,
+            turned: 0,
+            shown_turned: 0,
+            redraw_task: None,
+            redraw_generation: 0,
             show_exif: false,
             raw_detail: None,
             pending_actions: PendingActions::default(),
@@ -335,7 +391,10 @@ impl ImageView {
                 Some((ready(preview), raw_preview))
             });
             v._tasks.push(cx.spawn(async move |this, cx| {
-                let preview = load.await;
+                let preview = match load.await {
+                    Some((image, preview)) => Some((Self::turn_like_view(&this, image, cx).await, preview)),
+                    None => None,
+                };
                 let _ = this.update(cx, |v, cx| {
                     if !v.active.get() {
                         return;
@@ -366,8 +425,9 @@ impl ImageView {
             if let Some(t) = thumb.await {
                 let _ = this.update(cx, |v, cx| {
                     if v.active.get() && v.frames.is_empty() {
+                        let t = turn_pixels(t, v.shown_turned);
                         v.dims.get_or_insert((t.width as f32, t.height as f32));
-                        v.thumb = render_image(&t);
+                        v.thumb = render_image_owned(t);
                         cx.notify();
                     }
                 });
@@ -377,9 +437,20 @@ impl ImageView {
         let decode = if raw { decode_picture } else { decode_full };
         let full = cx.background_spawn(async move { decode(&path, MAX_SIDE).map(ready) });
         self._tasks.push(cx.spawn(async move |this, cx| {
-            let r = full.await;
+            let r = match full.await {
+                Ok(d) => Ok(Self::turn_like_view(&this, d, cx).await),
+                e => e,
+            };
             let _ = this.update(cx, |v, cx| v.loaded(r, None, cx));
         }));
+    }
+
+    /// A picture that finished loading, turned the way the view is by now, so that it does not first appear upright.
+    async fn turn_like_view(this: &WeakEntity<Self>, d: Ready, cx: &mut AsyncApp) -> Ready {
+        match this.read_with(cx, |v, _| v.turned) {
+            Ok(quarters) if quarters != 0 => cx.background_spawn(async move { d.turn(quarters) }).await,
+            _ => d,
+        }
     }
 
     fn loaded(&mut self, r: anyhow::Result<Ready>, preview: Option<RawPreview>, cx: &mut Context<Self>) {
@@ -398,6 +469,7 @@ impl ImageView {
                 }
                 crate::look::trace::mark(if preview.is_some() { "raw embedded preview" } else { "tam resim" });
                 self.dims = Some((d.width as f32, d.height as f32));
+                self.shown_turned = d.turned;
                 self.exif = d.exif;
                 self.has_alpha = d.has_alpha;
                 self.delays = d.delays;
@@ -405,7 +477,7 @@ impl ImageView {
                     cx.drop_image(img, None);
                 }
                 self.frames_inverted = false;
-                self.refresh_inversion(cx);
+                self.refresh_frames(cx);
                 if let Some(t) = self.thumb.take() {
                     cx.drop_image(t, None);
                 }
@@ -446,6 +518,10 @@ impl ImageView {
                 }
                 Ok(ready(decoded))
             }).await;
+            let result = match result {
+                Ok(d) => Ok(Self::turn_like_view(&this, d, cx).await),
+                e => e,
+            };
             let _ = this.update(cx, |v, cx| {
                 if !v.active.get() {
                     return;
@@ -457,9 +533,11 @@ impl ImageView {
                             (size.width.0 as u32, size.height.0 as u32)
                         };
                         if v.frames.first().zip(detail.frames.first()).is_some_and(|(preview, image)| {
-                            detail_improves(frame_size(preview), frame_size(image))
+                            detail_improves(turned_size(frame_size(preview), v.shown_turned), turned_size(frame_size(image), detail.turned))
                         }) {
-                            if let (Some(zoom), Some((width, _))) = (v.zoom, v.dims) {
+                            if detail.turned != v.shown_turned {
+                                v.zoom = None;
+                            } else if let (Some(zoom), Some((width, _))) = (v.zoom, v.dims) {
                                 v.zoom = Some(zoom * width / detail.width as f32);
                             }
                             if detail.exif.is_empty() {
@@ -518,36 +596,68 @@ impl ImageView {
 
     fn toggle_invert(&mut self, cx: &mut Context<Self>) {
         self.inverted = !self.inverted;
-        self.refresh_inversion(cx);
+        self.refresh_frames(cx);
         cx.notify();
     }
 
-    fn refresh_inversion(&mut self, cx: &mut Context<Self>) {
-        self.invert_generation = self.invert_generation.wrapping_add(1);
-        self.invert_task = None;
-        if self.inverted == self.frames_inverted || self.frames.is_empty() {
+    fn turn(&mut self, quarters: u8, cx: &mut Context<Self>) {
+        self.turned = (self.turned + quarters) % 4;
+        if self.frames.is_empty() {
+            // still loading: the small picture turns at once, and the full one comes in turned (`turn_like_view`)
+            let quarters = turns_left(self.shown_turned, self.turned);
+            if let Some(t) = self.thumb.take() {
+                self.thumb = pixels_of(&t).and_then(|b| render_image_owned(turn_pixels(b, quarters)));
+                cx.drop_image(t, None);
+            }
+            self.set_shown_turn(quarters);
+        } else {
+            self.refresh_frames(cx);
+        }
+        cx.notify();
+    }
+
+    /// What is on screen has been turned by this much: its size follows, and it is fitted to the window again.
+    fn set_shown_turn(&mut self, quarters: u8) {
+        if quarters != 0 {
+            self.shown_turned = (self.shown_turned + quarters) % 4;
+            self.dims = self.dims.map(|d| turned_size(d, quarters));
+            self.zoom = None;
+            self.drag = None;
+        }
+    }
+
+    /// Brings the frames to the colours and the turn asked for, off the UI thread.
+    fn refresh_frames(&mut self, cx: &mut Context<Self>) {
+        self.redraw_generation = self.redraw_generation.wrapping_add(1);
+        self.redraw_task = None;
+        let quarters = turns_left(self.shown_turned, self.turned);
+        let invert = self.inverted != self.frames_inverted;
+        if (!invert && quarters == 0) || self.frames.is_empty() {
             return;
         }
         let frames = self.frames.clone();
-        let generation = self.invert_generation;
+        let generation = self.redraw_generation;
         let inverted = self.inverted;
         let work = cx.background_spawn(async move {
             frames.iter().map(|f| {
-                let mut b = pixels_of(f)?;
-                invert_pixels(&mut b.data);
+                let mut b = turn_pixels(pixels_of(f)?, quarters);
+                if invert {
+                    invert_pixels(&mut b.data);
+                }
                 render_image_owned(b)
             }).collect::<Option<Vec<_>>>()
         });
-        self.invert_task = Some(cx.spawn(async move |this, cx| {
-            let turned = work.await;
+        self.redraw_task = Some(cx.spawn(async move |this, cx| {
+            let redrawn = work.await;
             let _ = this.update(cx, |v, cx| {
-                if v.active.get() && v.invert_generation == generation {
-                    v.invert_task = None;
-                    if let Some(turned) = turned {
-                        for img in std::mem::replace(&mut v.frames, turned) {
+                if v.active.get() && v.redraw_generation == generation {
+                    v.redraw_task = None;
+                    if let Some(redrawn) = redrawn {
+                        for img in std::mem::replace(&mut v.frames, redrawn) {
                             cx.drop_image(img, None);
                         }
                         v.frames_inverted = inverted;
+                        v.set_shown_turn(quarters);
                         cx.notify();
                     }
                 }
@@ -557,7 +667,8 @@ impl ImageView {
 
     fn png_bytes(&self) -> Option<Vec<u8>> {
         let f = self.frames.get(self.frame.min(self.frames.len().saturating_sub(1)))?;
-        encode_png(pixels_of(f)?, self.inverted != self.frames_inverted)
+        // (a turn or an inversion that is still being drawn is in the copy already)
+        encode_png(turn_pixels(pixels_of(f)?, turns_left(self.shown_turned, self.turned)), self.inverted != self.frames_inverted)
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -565,7 +676,7 @@ impl ImageView {
             return;
         }
         if let Some(png) = self.png_bytes() {
-            cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, png)));
+            cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::PNG, png)));
         }
     }
 
@@ -734,9 +845,56 @@ impl Render for ImageView {
 mod tests {
     use std::fs;
 
+    use gpui::Modifiers;
     use rf_win::thumbs::Bgra;
 
-    use super::{FileStamp, ImageAction, PendingActions, detail_improves, encode_png, invert_pixels};
+    use super::{FileStamp, ImageAction, PendingActions, detail_improves, encode_png, invert_pixels, turn_of_key, turn_pixels, turned_size, turns_left};
+
+    /// The 3×2 picture `1 2 3 / 4 5 6` turned, as its width, its height and the first byte of each pixel.
+    fn turned(quarters: u8) -> (u32, u32, Vec<u8>) {
+        let data = (1..=6u8).flat_map(|n| [n, n + 10, n + 20, n + 30]).collect();
+        let b = turn_pixels(Bgra { width: 3, height: 2, data }, quarters);
+        assert!(b.data.chunks_exact(4).all(|p| p[1] == p[0] + 10 && p[2] == p[0] + 20 && p[3] == p[0] + 30), "a pixel's bytes stay together");
+        (b.width, b.height, b.data.chunks_exact(4).map(|p| p[0]).collect())
+    }
+
+    #[test]
+    fn a_turn_to_the_right_brings_the_left_column_to_the_top() {
+        assert_eq!(turned(1), (2, 3, vec![4, 1, 5, 2, 6, 3]));
+    }
+
+    #[test]
+    fn a_turn_to_the_left_brings_the_right_column_to_the_top() {
+        assert_eq!(turned(3), (2, 3, vec![3, 6, 2, 5, 1, 4]));
+    }
+
+    #[test]
+    fn two_turns_stand_the_picture_on_its_head() {
+        assert_eq!(turned(2), (3, 2, vec![6, 5, 4, 3, 2, 1]));
+    }
+
+    #[test]
+    fn only_an_odd_number_of_turns_swaps_width_and_height() {
+        assert_eq!([0, 1, 2, 3].map(|q| turned_size((30, 20), q)), [(30, 20), (20, 30), (30, 20), (20, 30)]);
+    }
+
+    #[test]
+    fn a_turn_asked_for_while_another_is_drawn_adds_only_what_is_missing() {
+        assert_eq!(turns_left(0, 1), 1);
+        assert_eq!(turns_left(1, 3), 2);
+        assert_eq!(turns_left(3, 0), 1, "a fourth turn to the right goes on to upright");
+        assert_eq!(turns_left(2, 2), 0);
+    }
+
+    #[test]
+    fn ctrl_r_turns_right_and_ctrl_shift_r_left() {
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        assert_eq!(turn_of_key("r", &ctrl), Some(1));
+        assert_eq!(turn_of_key("r", &Modifiers { shift: true, ..ctrl }), Some(3));
+        assert_eq!(turn_of_key("r", &Modifiers { alt: true, ..ctrl }), None);
+        assert_eq!(turn_of_key("r", &Modifiers::default()), None);
+        assert_eq!(turn_of_key("c", &ctrl), None);
+    }
 
     #[test]
     fn detail_must_add_pixels_without_changing_the_crop() {

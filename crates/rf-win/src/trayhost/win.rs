@@ -43,7 +43,7 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Shell::SHFreeShared;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumPropsExW, EnumWindows, FindWindowExW, GWL_EXSTYLE, GWL_STYLE,
+    AllowSetForegroundWindow, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumPropsExW, FindWindowExW, GWL_EXSTYLE, GWL_STYLE,
     FindWindowW, GetClassNameW, GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST, ICONINFO,
     IDC_ARROW, IsWindow, KillTimer, LWA_ALPHA, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, RemovePropW,
     SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, STYLESTRUCT, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
@@ -96,24 +96,40 @@ fn class_of(h: HWND) -> Option<String> {
     (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
 }
 
+/// Upper bound on top-level `Shell_TrayWnd` windows scanned in a single lookup (guards against Z-order churn).
+const MAX_TRAY_WINDOWS: usize = 64;
+
 pub struct Win32Finder;
 
 impl TrayFinder for Win32Finder {
     fn tray_windows(&self) -> Vec<WindowInfo> {
-        unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
-            let out = unsafe { &mut *(l.0 as *mut Vec<WindowInfo>) };
+        // Walk top-level `Shell_TrayWnd` windows directly in the window manager instead of `EnumWindows` over every desktop window.
+        // The class is still read back with `GetClassNameW` so behavior stays identical to the full scan.
+        let mut out: Vec<WindowInfo> = Vec::new();
+        let mut seen = [0isize; MAX_TRAY_WINDOWS];
+        let mut seen_len = 0usize;
+        let mut after = HWND::default();
+        for _ in 0..MAX_TRAY_WINDOWS {
+            let Ok(h) = (unsafe { FindWindowExW(None, Some(after), w!("Shell_TrayWnd"), PCWSTR::null()) }) else {
+                break;
+            };
+            if h.0.is_null() {
+                break;
+            }
+            after = h;
+            let raw = h.0 as isize;
+            if seen[..seen_len].contains(&raw) {
+                break;
+            }
+            seen[seen_len] = raw;
+            seen_len += 1;
             if let Some(class) = class_of(h)
                 && class == TRAY_CLASS
             {
                 let mut pid = 0u32;
                 unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-                out.push(WindowInfo { hwnd: h.0 as isize, class, pid, exe: exe_file_name(pid) });
+                out.push(WindowInfo { hwnd: raw, class, pid, exe: exe_file_name(pid) });
             }
-            BOOL(1)
-        }
-        let mut out: Vec<WindowInfo> = Vec::new();
-        unsafe {
-            let _ = EnumWindows(Some(cb), LPARAM(&mut out as *mut _ as isize));
         }
         out
     }
@@ -526,8 +542,10 @@ impl TrayWindow for Win32Window {
             // No Explorer (rustyfiles as the Windows shell): there is no taskbar to copy the facts from, and the one programs need
             // most was never set at all: `TaskbandHWND`, the window their taskbar calls go to. So no badge ever reached the dock
             // in shell mode (reported on the rustyfiles Discord for Discord and Teams; measured on Windows 11 26300 as the shell
-            // with the setting on: our `Shell_TrayWnd` had no such property). Our own taskband window is named while the dock
-            // wants the badges, and nothing is named otherwise, as before.
+            // with the setting on: our `Shell_TrayWnd` had no such property). Our own taskband window is named whether or not the
+            // dock wants the badges: with nothing named, a program's `ITaskbarList` could not start at all, and HiBit Uninstaller
+            // showed "Could not initialize taskbar" (E_NOTIMPL) on every scan (issue 5741). The window reads a badge only while
+            // the setting is on.
             EXPLORER_BAND.with(|e| e.set(0));
             // Our window stands where the Dock's reserved band is, hidden: a program that reads the taskbar's place from the window
             // (`GetWindowRect` of `Shell_TrayWnd`) finds the band, as the answers to `SHAppBarMessage` give it (issue 4468). Called
@@ -539,7 +557,7 @@ impl TrayWindow for Win32Window {
             }
             let mut name = TASKBAND_W.to_vec();
             name.push(0);
-            let value = crate::dock::badges::taskband(crate::dock::badges::enabled(), self.band.map_or(0, |b| b.0 as isize), 0);
+            let value = self.band.map_or(0, |b| b.0 as isize);
             unsafe {
                 let now = GetPropW(me, PCWSTR(name.as_ptr())).0 as isize;
                 if value == 0 {
@@ -850,8 +868,9 @@ fn note_local(msg: u32) {
 fn tick() {
     let Some(core) = core_rc() else { return };
     core.shared.beat();
-    // (Explorer's window is asked for outside the lifecycle's cell: the lookup can enumerate windows)
-    let explorer = core.explorer_tray();
+    // Only probe Explorer's tray window on ticks that will actually mirror it (`MIRROR_EVERY`), outside the lifecycle's cell.
+    let need_explorer = LIFE.with(|l| l.try_borrow().ok().and_then(|g| g.as_ref().map(|life| life.next_tick_mirrors())).unwrap_or(false));
+    let explorer = if need_explorer { core.explorer_tray() } else { None };
     let work = LIFE.with(|l| l.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|life| life.tick(explorer))));
     if let Some(work) = work
         && work.raised

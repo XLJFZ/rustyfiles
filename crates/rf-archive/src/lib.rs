@@ -60,6 +60,8 @@ pub mod tr;
 /// Read individual ZIP members when the caller needs to validate a package before
 /// writing any of it. Keep the ZIP implementation shared with the archive browser.
 pub use zip::ZipArchive;
+/// And for writing one from files whose names in it are the caller's (the settings export with its themes).
+pub use zip::{ZipWriter, write::SimpleFileOptions};
 mod pardeflate;
 mod parwrite;
 mod rar;

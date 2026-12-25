@@ -34,7 +34,7 @@ use windows::core::{Interface, PCWSTR};
 use crate::dock::winops;
 use crate::sysstatus::audio;
 
-/// One notch of the wheel, in hundredths of the full level.
+/// One notch of the wheel, in hundredths of the full level (the default; `dock_scroll_volume_step` can pick another).
 pub const STEP: i32 = 5;
 /// How far up the parents a sound's owner is looked for.
 const DEPTH: usize = 24;
@@ -53,15 +53,16 @@ impl Level {
     }
 }
 
-/// The level after `notches` of the wheel (up is positive): to the next multiple of [`STEP`] in that direction, then a step for each
-/// further notch, never below 0 or above 100. Turning up takes the mute off; turning down leaves it.
-pub fn stepped(now: Level, notches: i32) -> Level {
+/// The level after `notches` of the wheel (up is positive), `step` hundredths each: to the next multiple of `step` in that
+/// direction, then a step for each further notch, never below 0 or above 100. Turning up takes the mute off; turning down leaves it.
+pub fn stepped(now: Level, notches: i32, step: i32) -> Level {
     if notches == 0 {
         return now;
     }
+    let step = step.clamp(1, 100);
     let cur = now.percent();
-    let grid = if notches > 0 { cur.div_euclid(STEP) } else { (cur + STEP - 1).div_euclid(STEP) };
-    let next = ((grid + notches) * STEP).clamp(0, 100);
+    let grid = if notches > 0 { cur.div_euclid(step) } else { (cur + step - 1).div_euclid(step) };
+    let next = ((grid + notches) * step).clamp(0, 100);
     Level { volume: next as f32 / 100.0, muted: now.muted && notches < 0 }
 }
 
@@ -287,14 +288,14 @@ pub fn read(app_windows: &[isize], all_windows: &[isize]) -> (usize, Option<Leve
     (mine.len(), combined(&levels))
 }
 
-/// Turns the app's level by `notches` of the wheel and returns the level it has now; `None` when the app has no sound session (it
+/// Turns the app's level by `notches` of the wheel, `step` hundredths each, and returns the level it has now; `None` when the app has no sound session (it
 /// has played nothing yet): then nothing is changed.
-pub fn nudge(app_windows: &[isize], all_windows: &[isize], notches: i32) -> Option<Level> {
+pub fn nudge(app_windows: &[isize], all_windows: &[isize], notches: i32, step: i32) -> Option<Level> {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mine = sessions_of(app_windows, all_windows);
     let levels: Vec<Level> = mine.iter().filter_map(level_of).collect();
     let now = combined(&levels)?;
-    let next = stepped(now, notches);
+    let next = stepped(now, notches, step);
     for s in &mine {
         // SAFETY: plain setters; a session that ended meanwhile refuses, which changes nothing.
         unsafe {
@@ -604,31 +605,35 @@ mod tests {
 
     #[test]
     fn a_notch_goes_to_the_next_multiple_of_the_step() {
-        assert_eq!(stepped(at(50), 1).percent(), 55);
-        assert_eq!(stepped(at(50), -1).percent(), 45);
+        assert_eq!(stepped(at(50), 1, STEP).percent(), 55);
+        assert_eq!(stepped(at(50), -1, STEP).percent(), 45);
         // from between two steps: to the next one in that direction, not a whole step further
-        assert_eq!(stepped(at(63), 1).percent(), 65);
-        assert_eq!(stepped(at(63), -1).percent(), 60);
-        assert_eq!(stepped(at(63), 3).percent(), 75);
-        assert_eq!(stepped(at(63), -2).percent(), 55);
+        assert_eq!(stepped(at(63), 1, STEP).percent(), 65);
+        assert_eq!(stepped(at(63), -1, STEP).percent(), 60);
+        assert_eq!(stepped(at(63), 3, STEP).percent(), 75);
+        assert_eq!(stepped(at(63), -2, STEP).percent(), 55);
         // the ends
-        assert_eq!(stepped(at(98), 1).percent(), 100);
-        assert_eq!(stepped(at(100), 4).percent(), 100);
-        assert_eq!(stepped(at(3), -1).percent(), 0);
-        assert_eq!(stepped(at(0), -5).percent(), 0);
-        assert_eq!(stepped(at(0), 1).percent(), 5);
+        assert_eq!(stepped(at(98), 1, STEP).percent(), 100);
+        assert_eq!(stepped(at(100), 4, STEP).percent(), 100);
+        assert_eq!(stepped(at(3), -1, STEP).percent(), 0);
+        assert_eq!(stepped(at(0), -5, STEP).percent(), 0);
+        assert_eq!(stepped(at(0), 1, STEP).percent(), 5);
+        // a step the user picked (Settings > Dock): one hundredth a notch, or ten
+        assert_eq!(stepped(at(63), 1, 1).percent(), 64);
+        assert_eq!(stepped(at(63), -2, 10).percent(), 50);
+        assert_eq!(stepped(at(63), 1, 0).percent(), 64, "no step at all is taken as the smallest");
         // nothing turned: as it was, to the last digit
-        assert_eq!(stepped(Level { volume: 0.634, muted: true }, 0), Level { volume: 0.634, muted: true });
+        assert_eq!(stepped(Level { volume: 0.634, muted: true }, 0, STEP), Level { volume: 0.634, muted: true });
         // a level out of range is read as the nearest end
-        assert_eq!(stepped(Level { volume: 1.7, muted: false }, -1).percent(), 95);
+        assert_eq!(stepped(Level { volume: 1.7, muted: false }, -1, STEP).percent(), 95);
     }
 
     #[test]
     fn turning_up_takes_the_mute_off_and_turning_down_leaves_it() {
         let muted = Level { volume: 0.4, muted: true };
-        assert_eq!(stepped(muted, 1), Level { volume: 0.45, muted: false });
-        assert_eq!(stepped(muted, -1), Level { volume: 0.35, muted: true });
-        assert!(!stepped(at(40), -1).muted && !stepped(at(40), 1).muted);
+        assert_eq!(stepped(muted, 1, STEP), Level { volume: 0.45, muted: false });
+        assert_eq!(stepped(muted, -1, STEP), Level { volume: 0.35, muted: true });
+        assert!(!stepped(at(40), -1, STEP).muted && !stepped(at(40), 1, STEP).muted);
     }
 
     #[test]
@@ -712,8 +717,8 @@ mod tests {
     fn an_app_without_windows_has_no_sound_and_nothing_is_changed() {
         assert_eq!(read(&[], &[]), (0, None));
         assert_eq!(read(&[0x7FFF_FFF1], &[0x7FFF_FFF1]), (0, None));
-        assert_eq!(nudge(&[], &[], 3), None);
-        assert_eq!(nudge(&[0x7FFF_FFF1], &[], -3), None);
+        assert_eq!(nudge(&[], &[], 3, STEP), None);
+        assert_eq!(nudge(&[0x7FFF_FFF1], &[], -3, STEP), None);
         assert!((1..=100).contains(&wheel_lines()) || wheel_lines() == u32::MAX || wheel_lines() == 0);
         // (the tree and the times are read without failing; this process has a parent and a time)
         let me = std::process::id();

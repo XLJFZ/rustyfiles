@@ -70,7 +70,7 @@ pub fn is_shell_window(h: isize) -> bool {
 
 // ---------------------------------------------------------------- the facts
 
-fn cloak_bits(h: HWND) -> u32 {
+pub(crate) fn cloak_bits(h: HWND) -> u32 {
     let mut v: u32 = 0;
     if unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() { v } else { 0 }
 }
@@ -109,6 +109,7 @@ fn facts_of(h: HWND) -> WindowFacts {
     if !visible {
         return f;
     }
+    f.off_taskbar = crate::tasklist::off_taskbar(raw);
     f.cloak = cloak_bits(h);
     f.minimized = unsafe { IsIconic(h) }.as_bool();
     f.class = class_of(h);

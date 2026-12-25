@@ -32,7 +32,7 @@ pub fn radius_px(scale: f32) -> f32 {
 /// region is expected to clip it away, see `rf_win::dock::hit`), the soft shadow around it. The window is bigger than the glass;
 /// everything outside the shape is transparent.
 pub fn options(dark: bool, scale: f32, shape: [f32; 4]) -> GlassOptions {
-    GlassOptions { dark, radius_px: Some(radius_px(scale)), cut_corners: true, shape: Some(shape), shadow: shadow_on().then_some(Shadow::SOFT) }
+    GlassOptions { dark, radius_px: Some(radius_px(scale)), cut_corners: true, shape: Some(shape), shadow: shadow_on().then_some(Shadow::SOFT), notch_ear: None }
 }
 
 fn shadow_on() -> bool {

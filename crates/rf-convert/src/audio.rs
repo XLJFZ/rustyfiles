@@ -2,8 +2,8 @@
 //!
 //! What it does: [`AudioReader`] decodes MP3, AAC/M4A (AAC and ALAC), FLAC, WAV, AIFF, Ogg Vorbis and Ogg Opus (symphonia, and the
 //! pure Rust Opus decoder of the filmcraft crates) into 32-bit float PCM; [`transcode`] brings it to the wanted channels and sample
-//! rate and hands it to a [`PcmSink`]; [`WavSink`] and [`FlacSink`] are the sinks that are pure Rust. MP3 and AAC are written by
-//! Windows' own encoders (Media Foundation, `rf_win::convert_audio`), which is a sink of its own. [`copy_tags`] carries the title,
+//! rate and hands it to a [`PcmSink`]; [`WavSink`], [`FlacSink`] and [`Mp3Sink`] are the sinks that are pure Rust. AAC is written by
+//! Windows' own encoder (Media Foundation, `rf_win::convert_audio`), which is a sink of its own. [`copy_tags`] carries the title,
 //! artist, album and the cover over to the result.
 //!
 //! Why no OGG Vorbis or Opus target: there is no encoder for them in pure Rust (the usable ones are C libraries) and Windows has no
@@ -504,7 +504,7 @@ pub fn transcode(
     Ok(true)
 }
 
-/// The rate and the channels the result gets, when the encoder has no say (WAV, FLAC).
+/// The rate and the channels the result gets when the encoder has no say (WAV, FLAC), and what is asked of one that has (MP3, AAC).
 pub fn plain_output(src_rate: u32, src_channels: u16, format: AudioFormat, options: &AudioOptions) -> (u32, u16) {
     let channels = options.channels.unwrap_or(match format {
         // FLAC keeps up to eight channels; the rest of the formats here are stereo at most
@@ -677,6 +677,46 @@ impl<W: Write + Seek> PcmSink for FlacSink<W> {
         si.extend_from_slice(&self.ctx.md5_digest());
         self.w.seek(SeekFrom::Start(8))?;
         self.w.write_all(&si)?;
+        self.w.flush()?;
+        Ok(())
+    }
+}
+
+/// An MP3 file by our own encoder ([`crate::mp3`]): frames written as they are made (the file is never held whole), the Info frame
+/// at the front written again at the end, when the length is known.
+pub struct Mp3Sink<W: Write + Seek> {
+    w: W,
+    encoder: crate::mp3::Mp3Encoder,
+    /// The samples of one write, a list a channel.
+    planar: Vec<Vec<f32>>,
+}
+
+impl<W: Write + Seek> Mp3Sink<W> {
+    /// `rate` is one of [`crate::mp3::RATES`], `channels` 1 or 2.
+    pub fn new(w: W, rate: u32, channels: u16, kbps: u32) -> anyhow::Result<Self> {
+        let encoder = crate::mp3::Mp3Encoder::new(rate, channels as usize, kbps)?;
+        Ok(Self { w, encoder, planar: vec![Vec::new(); channels as usize] })
+    }
+}
+
+impl<W: Write + Seek> PcmSink for Mp3Sink<W> {
+    fn write(&mut self, interleaved: &[f32]) -> anyhow::Result<()> {
+        let channels = self.planar.len();
+        for (c, samples) in self.planar.iter_mut().enumerate() {
+            samples.clear();
+            // (a WAV of floats can hold more than full scale, and what is no number: cut as the integer formats cut them)
+            samples.extend(interleaved.iter().skip(c).step_by(channels).map(|x| if x.is_nan() { 0.0 } else { x.clamp(-1.0, 1.0) }));
+        }
+        let refs: Vec<&[f32]> = self.planar.iter().map(Vec::as_slice).collect();
+        self.w.write_all(&self.encoder.encode(&refs))?;
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> anyhow::Result<()> {
+        let rest = self.encoder.finish();
+        self.w.write_all(&rest)?;
+        self.w.seek(SeekFrom::Start(0))?;
+        self.w.write_all(&self.encoder.info())?;
         self.w.flush()?;
         Ok(())
     }
@@ -858,6 +898,45 @@ mod tests {
         assert!(transcode(AudioReader::open(&wav24).unwrap(), 48_000, 1, sink, &mut |_| {}, &|| false).unwrap());
         assert!(decode_all(&wav24).0 == decode_all(&flac24).0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A WAV through our MP3 encoder comes back with as many samples as it had, in their place, and its tags do not disturb that.
+    #[test]
+    fn mp3_keeps_the_length_the_place_and_the_tags() {
+        use lofty::file::TaggedFileExt;
+        use lofty::tag::{Accessor, Tag, TagExt, TagType};
+        let dir = tmp("mp3");
+        for (rate, channels) in [(44_100u32, 2u16), (48_000, 1)] {
+            let input = sine(rate, 1.3, 440.0, channels as usize);
+            let wav = dir.join(format!("{rate}.wav"));
+            write_wav(&wav, rate, channels, 16, &input);
+            let mut t = Tag::new(TagType::RiffInfo);
+            t.set_title("Song".into());
+            t.save_to_path(&wav, lofty::config::WriteOptions::default()).unwrap();
+            let mp3 = dir.join(format!("{rate}.mp3"));
+            let sink = Box::new(Mp3Sink::new(std::fs::File::create(&mp3).unwrap(), rate, channels, 192).unwrap());
+            assert!(transcode(AudioReader::open(&wav).unwrap(), rate, channels, sink, &mut |_| {}, &|| false).unwrap());
+            copy_tags(&wav, &mp3, AudioFormat::Mp3).unwrap();
+            let (back, r, c) = decode_all(&mp3);
+            assert_eq!((r, c), (rate, channels));
+            assert_eq!(back.len(), input.len(), "{rate} Hz: the same number of samples");
+            let middle = input.len() / 4..input.len() * 3 / 4;
+            let wrong: Vec<f32> = middle.clone().map(|i| back[i] - input[i]).collect();
+            assert!(rms(&wrong) < rms(&input[middle]) / 100.0, "{rate} Hz: {} off", rms(&wrong));
+            let read = lofty::read_from_path(&mp3).unwrap();
+            assert_eq!(read.primary_tag().expect("a tag").title().as_deref(), Some("Song"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp3_takes_samples_past_full_scale_and_what_is_no_number() {
+        let mut file = Cursor::new(Vec::new());
+        let mut s = Mp3Sink::new(&mut file, 44_100, 1, 128).unwrap();
+        s.write(&[3.0, -3.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY].repeat(2000)).unwrap();
+        Box::new(s).finish().unwrap();
+        assert!(file.into_inner().len() > 1000);
+        assert!(Mp3Sink::new(Cursor::new(Vec::new()), 22_050, 2, 128).is_err(), "a rate MP3 lacks is the caller's to change");
     }
 
     #[test]
