@@ -24,12 +24,14 @@ impl SettingsExt for Settings {
     }
 
     fn apply_side_effects(&self) {
+        rf_core::history::HOME_AS_THIS_PC.store(self.home_as_this_pc, Ordering::Relaxed);
         rf_win::dock::layout::set_radius(self.dock_corner_radius as f32);
         rf_win::dock::layout::set_edge_gap(self.dock_edge_gap as f32);
         rf_win::dock::preview::set_size(self.dock_preview_size.max(1) as f32 / 100.0);
         rf_win::dock::fullscreen::set_ignored_apps(&self.dock_fullscreen_ignored_apps);
         sync_name_index(self.name_index, &self.index_excluded, self.index_hard_drives, &self.index_drives, &self.index_clouds);
         crate::i18n::set(self.language);
+        crate::i18n::set_layout(self.layout_direction, self.language);
         crate::aliases::set(self.folder_aliases.clone());
         crate::quick_search::set_file_search_options(self.show_hidden, self.quick_search_file_limit());
         rf_win::openrules::set(self.open_rules.clone());
@@ -308,10 +310,20 @@ pub(crate) fn window_theme_changed(old: &Settings, new: &Settings) -> bool {
         || old.windows_file_explorer_theme != new.windows_file_explorer_theme || old.explorer_metrics != new.explorer_metrics
 }
 
+/// How many times the settings were changed through [`update`] or [`update_live`] in this process: what Settings compares before it
+/// serialises all of them again at a draw to see what changed (the Overview's "Recently changed", design 4.6), so that a draw with
+/// no change does no work. (The suggestions' card writes only bookkeeping, which nothing there records.)
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Mutates the global settings, applies side effects, saves in the background and refreshes windows.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let old = cx.global::<Settings>().clone();
     cx.update_global::<Settings, _>(|s, _| f(s));
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
     if old.hyperdrive_enabled && !cx.global::<Settings>().hyperdrive_enabled
         && crate::hyperdrive::mount::defer(crate::hyperdrive::mount::End::Disable, cx) {
@@ -370,6 +382,7 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let old = cx.global::<Settings>().clone();
     cx.update_global::<Settings, _>(|s, _| f(s));
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cx.global::<Settings>().apply_side_effects();
     let look_changed = old.theme != cx.global::<Settings>().theme;
     if look_changed {
@@ -406,6 +419,28 @@ pub fn starts_rename_after_create(s: &Settings) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duration_column_defaults_off_and_roundtrips_in_settings() {
+        let def = Settings::default();
+        assert!(!def.columns.duration, "the Duration column is opt-in");
+        assert_eq!(def.columns.duration_width, 90);
+        // a file written before the column existed reads as hidden at the stock width
+        let older = Settings::parse_lenient("[columns]\nmodified = true\n").unwrap();
+        assert!(!older.columns.duration && older.columns.duration_width == 90);
+        // shown and resized: both survive the settings file
+        let mut s = Settings::default();
+        s.columns.duration = true;
+        s.columns.duration_width = 124;
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert!(back.columns.duration);
+        assert_eq!(back.columns.duration_width, 124);
+        // reset all puts the column away again
+        let mut reset = s;
+        crate::settings_reset::reset_all_fields(&mut reset);
+        assert!(!reset.columns.duration && reset.columns.duration_width == 90);
+    }
+
     #[test]
     fn theme_updates_include_fonts_and_accents_but_skip_unrelated_switches() {
         let old = Settings::default();
@@ -553,6 +588,18 @@ mod tests {
         assert!(back.emoji_panel && !back.shell_clip_panel);
     }
 
+    /// Issue 4296 (design 6.11): the two keys left to other programs are new settings, off by default, and a file from before reads them off.
+    #[test]
+    fn the_keys_left_to_other_programs_are_off_by_default() {
+        let d = Settings::default();
+        assert!(!d.dock_leave_win_shift_s && !d.dock_leave_win_v);
+        let old = Settings::parse_lenient("dock_enabled = true\n").unwrap();
+        assert!(!old.dock_leave_win_shift_s && !old.dock_leave_win_v);
+        let s = Settings { dock_leave_win_shift_s: true, dock_leave_win_v: true, ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(back.dock_leave_win_shift_s && back.dock_leave_win_v);
+    }
+
     #[test]
     fn shell_clip_panel_is_off_by_default() {
         assert!(!Settings::default().shell_clip_panel);
@@ -590,6 +637,9 @@ mod tests {
     #[test]
     fn the_dock_stays_on_the_graphics_card_unless_the_user_chose_the_software_renderer() {
         use super::{RendererPref as P, renderer_mode};
+        // Linux provides the Windows API through a local module (#5071).
+        #[cfg(target_os = "linux")]
+        use crate::gpui_platform_windows;
         use gpui_platform_windows::hybrid::RendererMode as M;
         assert_eq!(renderer_mode(P::Auto, false), M::Auto, "the file manager keeps the automatic switch");
         assert_eq!(renderer_mode(P::Auto, true), M::Gpu, "the dock never builds a software device on its own");
@@ -1388,10 +1438,22 @@ mod dock_tests {
     fn hyperisland_is_off_unless_turned_on() {
         assert!(!Settings::default().dock_hyperisland);
         assert!(!Settings::default().dock_hyperisland_lock_keys);
-        let on = Settings { dock_hyperisland: true, ..Default::default() };
+        assert!(!Settings::default().dock_hyperisland_hide_music_fullscreen);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_hyperisland_hide_music_fullscreen, "a file from before it: off");
+        let on = Settings { dock_hyperisland: true, dock_hyperisland_hide_music_fullscreen: true, ..Default::default() };
         let back = Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap();
         assert!(back.dock_hyperisland, "on survives a save and a load");
+        assert!(back.dock_hyperisland_hide_music_fullscreen, "hide music in full screen survives a save and a load");
         assert!(!Settings::parse_lenient("dock_hyperisland = 3\n").unwrap().dock_hyperisland, "a wrong value falls back to off");
+        assert!(!Settings::parse_lenient("dock_hyperisland_hide_music_fullscreen = 3\n").unwrap().dock_hyperisland_hide_music_fullscreen, "a wrong value falls back to off");
+    }
+
+    #[test]
+    fn dock_calendar_weeks_are_opt_in_and_survive_a_save() {
+        assert!(!Settings::default().dock_calendar_weeks);
+        assert!(!Settings::parse_lenient("dock_own_calendar = true\n").unwrap().dock_calendar_weeks);
+        let on = Settings { dock_calendar_weeks: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap().dock_calendar_weeks);
     }
 
     #[test]
@@ -1578,6 +1640,10 @@ dock_own_notifications = 3
         assert!(!Settings::default().dock_scroll_volume_overall);
         assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_scroll_volume_overall);
         assert!(Settings::parse_lenient("dock_scroll_volume_overall = true\n").unwrap().dock_scroll_volume_overall);
+        // the wheel's step: each volume's own (0) for a new install and for a file from before, and the one written when there is one
+        assert_eq!(Settings::default().dock_scroll_volume_step, 0);
+        assert_eq!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_scroll_volume_step, 0);
+        assert_eq!(Settings::parse_lenient("dock_scroll_volume_step = 1\n").unwrap().dock_scroll_volume_step, 1);
         assert_eq!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_magnify, DockMagnify::Full, "a file from before has none: the default");
         // "highlight": the icons keep their size (no magnification) and the one under the pointer gets a plate, as on Windows' taskbar
         for (m, s, name) in [(DockMagnify::Off, Strength::Off, "off"), (DockMagnify::Highlight, Strength::Off, "highlight"), (DockMagnify::Subtle, Strength::Subtle, "subtle"), (DockMagnify::Full, Strength::Full, "full")] {
@@ -1756,6 +1822,15 @@ dock_own_notifications = 3
         let custom = Settings { hide_shortcut_extensions: true, ..Default::default() };
         let text = toml::to_string_pretty(&custom).unwrap();
         assert!(Settings::parse_lenient(&text).unwrap().hide_shortcut_extensions);
+    }
+
+    #[test]
+    fn middle_click_up_defaults_off_and_round_trips() {
+        assert!(!Settings::default().middle_click_up);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().middle_click_up);
+        let custom = Settings { middle_click_up: true, ..Default::default() };
+        let text = toml::to_string_pretty(&custom).unwrap();
+        assert!(Settings::parse_lenient(&text).unwrap().middle_click_up);
     }
 }
 

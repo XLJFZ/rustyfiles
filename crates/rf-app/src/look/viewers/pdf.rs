@@ -2,27 +2,35 @@
 //! their real proportions right away and rendered as they scroll into view, at the window's
 //! width; only the pages near the view are kept in memory.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use rf_ui::scrollbar::Scrollbar;
 use rf_ui::{Icon, IconName as L};
 use gpui::*;
 use rf_ui::{FluentBuilder as _, v_flex};
 use rf_win::look::pdf::{Pdf, PdfError};
 use rf_win::thumbs::Bgra;
 
+use crate::look::config::LookSettings;
 use crate::look::viewer::{Prepared, Probe, ThemeChoice, Viewer};
 use crate::t;
 
 /// Pages kept rendered around the one in view.
 const KEEP: usize = 6;
-/// Page widths are rendered in steps of this many pixels (no re-render on every resize pixel).
-const WIDTH_STEP: f32 = 128.0;
+/// How long the window's width must stay the same before the pages are rendered again for it (no re-render on every resize pixel).
+const SETTLE: Duration = Duration::from_millis(150);
 const GAP: f32 = 12.0;
 const PAD: f32 = 16.0;
+
+fn pdf_margins(borderless: bool) -> (f32, f32) {
+    if borderless { (0.0, 4.0) } else { (PAD, GAP) }
+}
 
 enum Out {
     Page { page: u32, width: u32, img: Bgra },
@@ -39,6 +47,23 @@ fn render_image(b: Bgra) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+/// The size of a page on the screen in device pixels: `avail` DIPs wide, but never larger than 2x the page's own size.
+///
+/// The page is rendered at exactly this size. It used to be rendered up to 128 px wider and shrunk to fit, which blurred its text at
+/// nearly every window width (issue 5563: 1024 px of page shown 928 px wide).
+fn page_pixels(avail: f32, (pw, ph): (f32, f32), scale: f32) -> (u32, u32) {
+    let w = (avail.min(pw * 2.0) * scale).round().max(1.0);
+    (w as u32, (w * ph / pw.max(1.0)).round().max(1.0) as u32)
+}
+
+/// Whether to ask for a page `want` pixels wide. While the window is being resized (not `settled`) a page keeps the picture it has,
+/// stretched, and one without a picture is asked for once only.
+fn asks_for(want: u32, have: Option<u32>, pending: &HashSet<(u32, u32)>, page: u32, settled: bool) -> bool {
+    have != Some(want)
+        && !pending.contains(&(page, want))
+        && (settled || (have.is_none() && !pending.iter().any(|(p, _)| *p == page)))
+}
+
 #[derive(Default)]
 pub struct PdfViewer {
     view: Option<Entity<PdfView>>,
@@ -47,7 +72,7 @@ pub struct PdfViewer {
 }
 
 /// A PDF opened by its worker: the page sizes (or why it can't be shown) and the worker's channels.
-struct Opened {
+pub(crate) struct Opened {
     result: Result<Vec<(f32, f32)>, String>,
     req: mpsc::Sender<(u32, u32)>,
     out: futures::channel::mpsc::UnboundedReceiver<Out>,
@@ -56,7 +81,7 @@ struct Opened {
 /// Starts the worker for `path` and waits up to `wait` for it to open the file and report the
 /// page count and the first page's size (the window takes its shape; the other pages' sizes
 /// follow while it is open), not for any rendering.
-fn open_pdf(path: PathBuf, wait: Duration) -> Opened {
+pub(crate) fn open_pdf(path: PathBuf, wait: Duration) -> Opened {
     let (opened_tx, opened_rx) = mpsc::channel::<Result<Vec<(f32, f32)>, String>>();
     let (req, req_rx) = mpsc::channel::<(u32, u32)>();
     let (out_tx, out) = futures::channel::mpsc::unbounded::<Out>();
@@ -66,6 +91,17 @@ fn open_pdf(path: PathBuf, wait: Duration) -> Opened {
         .ok();
     let result = opened_rx.recv_timeout(wait).unwrap_or_else(|_| Err(t!("PDF açılamadı.").to_string()));
     Opened { result, req, out }
+}
+
+/// The same pages for the preview pane, on `bg`; None when Windows' engine cannot show the file (a password, a damaged file).
+pub(crate) fn pane_view(opened: Opened, bg: Hsla, cx: &mut App) -> Option<Entity<PdfView>> {
+    let Opened { result, req, out } = opened;
+    let sizes = result.ok().filter(|s| !s.is_empty())?;
+    Some(cx.new(|cx| {
+        // the window lives on after the file: its pictures are given back when another one is selected
+        cx.on_release(|v: &mut PdfView, cx| v.images.drain().for_each(|(_, (_, img))| cx.drop_image(img, None))).detach();
+        PdfView { pane: Some(bg), ..PdfView::new(sizes, None, req, out, cx) }
+    }))
 }
 
 impl Viewer for PdfViewer {
@@ -102,7 +138,8 @@ impl Viewer for PdfViewer {
             n => format!("{n} {}: {name}", t!("sayfa")),
         };
         // the window takes the first page's shape, a bit wider for the margins
-        let mut p = Prepared::new((first.0 + 2.0 * PAD, first.1 + 2.0 * PAD), title);
+        let (pad, _) = pdf_margins(cx.global::<LookSettings>().look_pdf_borderless);
+        let mut p = Prepared::new((first.0 + 2.0 * pad, first.1 + 2.0 * pad), title);
         p.fit_ratio = 0.85;
         p.theme = Some(ThemeChoice::Dark);
         p.drag_by_body = false;
@@ -181,6 +218,14 @@ pub struct PdfView {
     images: HashMap<u32, (u32, Arc<RenderImage>)>,
     pending: HashSet<(u32, u32)>,
     req: mpsc::Sender<(u32, u32)>,
+    /// The window's width in device pixels at the last draw.
+    window_width: Option<u32>,
+    /// Waits for the window's width to stay the same (`SETTLE`); None once it has.
+    settling: Option<Task<()>>,
+    /// Drawn in the preview pane, on this colour; None in DirectLook's own window.
+    pane: Option<Hsla>,
+    /// The width of the view as it was last drawn: the pane is only a part of its window.
+    width: Rc<Cell<f32>>,
     _task: Task<()>,
 }
 
@@ -219,7 +264,7 @@ impl PdfView {
                 }
             }
         });
-        Self { sizes, error, list, images: HashMap::new(), pending: HashSet::new(), req, _task: task }
+        Self { sizes, error, list, images: HashMap::new(), pending: HashSet::new(), req, window_width: None, settling: None, pane: None, width: Rc::default(), _task: task }
     }
 
     /// Real sizes of pages that were assumed to be the first page's size: only pages that differ
@@ -252,17 +297,36 @@ impl PdfView {
         }
     }
 
-    fn render_page(&mut self, ix: usize, window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
+    /// Notes the window's width: after a change the pages are rendered again once it has stayed the same for `SETTLE`.
+    fn watch_width(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let now = (f32::from(window.bounds().size.width) * window.scale_factor()).round() as u32;
+        // (the first width is no change: the first pages are rendered at once)
+        if self.window_width.replace(now).is_none_or(|before| before == now) {
+            return;
+        }
+        self.settling = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            let _ = this.update(cx, |v, cx| {
+                v.settling = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn render_page(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(&(pw, ph)) = self.sizes.get(ix) else { return div().into_any_element() };
-        let avail = (f32::from(window.bounds().size.width) - 2.0 * PAD).max(100.0);
-        // shown at the window's width, never larger than 2x the page's own size
-        let w = avail.min(pw * 2.0);
-        let h = w * ph / pw.max(1.0);
+        let (pad, gap) = if self.pane.is_some() { (GAP, GAP) } else { pdf_margins(cx.global::<LookSettings>().look_pdf_borderless) };
+        let known = self.width.get();
+        let view = if known > 0.0 { known } else { f32::from(window.bounds().size.width) };
+        let avail = (view - 2.0 * pad).max(100.0);
+        let pane = self.pane.is_some();
         let scale = window.scale_factor();
-        let want = (((w * scale) / WIDTH_STEP).ceil() * WIDTH_STEP) as u32;
+        let (want, want_h) = page_pixels(avail, (pw, ph), scale);
         let page = ix as u32;
         let have = self.images.get(&page).map(|(width, img)| (*width, img.clone()));
-        if have.as_ref().is_none_or(|(width, _)| *width != want) && !self.pending.contains(&(page, want)) {
+        // (the pane does not ask for a page before its width is known: one as wide as the window would be drawn for nothing)
+        let ready = known > 0.0 || self.pane.is_none();
+        if ready && asks_for(want, have.as_ref().map(|(width, _)| *width), &self.pending, page, self.settling.is_none()) {
             self.pending.insert((page, want));
             let _ = self.req.send((page, want));
         }
@@ -270,23 +334,25 @@ impl PdfView {
             .w_full()
             .flex()
             .justify_center()
-            .pt(px(if ix == 0 { PAD } else { 0. }))
-            .pb(px(if ix + 1 == self.sizes.len() { PAD } else { GAP }))
+            .px(px(pad))
+            .pt(px(if ix == 0 { pad } else { 0. }))
+            .pb(px(if ix + 1 == self.sizes.len() { pad } else { gap }))
             .child(
                 div()
-                    .w(px(w))
-                    .h(px(h))
+                    // (the pane: by its shape, as the list keeps the heights it measured and the pane's width changes)
+                    .map(|d| if pane { d.w_full().max_w(px(pw * 2.0)).aspect_ratio(pw.max(1.0) / ph.max(1.0)) } else { d.w(px(want as f32 / scale)).h(px(want_h as f32 / scale)) })
                     .bg(gpui::rgb(0xFFFFFF))
                     .shadow_md()
-                    // an older, smaller render stretches until the sharp one arrives
-                    .when_some(have, |d, (_, img)| d.child(gpui::img(img).size_full())),
+                    // an older render stretches until the sharp one arrives
+                    .when_some(have, |d, (_, img)| d.child(gpui::img(img).size_full().object_fit(ObjectFit::Fill))),
             )
             .into_any_element()
     }
 }
 
 impl Render for PdfView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.watch_width(window, cx);
         if let Some(e) = &self.error {
             return v_flex()
                 .size_full()
@@ -297,10 +363,66 @@ impl Render for PdfView {
                 .child(div().max_w(px(420.)).text_center().child(e.clone()))
                 .into_any_element();
         }
+        let (width, me) = (self.width.clone(), cx.entity().downgrade());
         div()
+            .relative()
             .size_full()
-            .bg(gpui::rgb(0x2B2B2B))
+            .bg(self.pane.unwrap_or(gpui::rgb(0x2B2B2B).into()))
+            // another width needs sharper (or smaller) pages
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let now = f32::from(bounds.size.width);
+                        if width.replace(now) != now {
+                            window.on_next_frame(move |_, cx| {
+                                let _ = me.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_page(ix, window, cx))).size_full())
+            .when(self.pane.is_some(), |d| d.child(Scrollbar::measured("pdf-scrollbar", &self.list, crate::folder_view::scrollbar_mode())))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GAP, PAD, pdf_margins};
+
+    #[test]
+    fn pdf_margins_follow_borderless_setting() {
+        assert_eq!(pdf_margins(false), (PAD, GAP));
+        assert_eq!(pdf_margins(true), (0.0, 4.0));
+    }
+
+    use super::{HashSet, asks_for, page_pixels};
+
+    /// Issue 5563: a page is rendered as wide as it is shown, not wider and shrunk, on a scaled display too.
+    #[test]
+    fn a_page_is_rendered_at_the_size_it_is_shown() {
+        let a4 = (793.7, 1122.5);
+        assert_eq!(page_pixels(928.0, a4, 1.0), (928, 1312));
+        assert_eq!(page_pixels(928.0, a4, 1.5), (1392, 1969));
+        assert_eq!(page_pixels(5000.0, a4, 1.0).0, 1587, "never larger than twice the page's own size");
+        assert_eq!(page_pixels(100.0, (0.0, 0.0), 1.0), (1, 1), "a page without a size");
+    }
+
+    #[test]
+    fn pages_are_rendered_again_once_the_window_has_its_new_width() {
+        let none = HashSet::new();
+        assert!(asks_for(900, None, &none, 0, true), "a page just opened");
+        assert!(!asks_for(900, Some(900), &none, 0, true), "already sharp");
+        assert!(asks_for(901, Some(900), &none, 0, true), "one pixel off is blurred too");
+        assert!(!asks_for(901, Some(900), &none, 0, false), "not on every pixel of a resize");
+        let asked = HashSet::from([(0, 900)]);
+        assert!(!asks_for(900, None, &asked, 0, true), "asked for once");
+        assert!(!asks_for(901, None, &asked, 0, false), "nor for every width a new page passes through");
+        assert!(asks_for(901, None, &asked, 1, false), "another page");
+        assert!(asks_for(901, None, &asked, 0, true), "the width it ends at");
     }
 }

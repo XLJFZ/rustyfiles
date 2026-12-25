@@ -238,6 +238,8 @@ pub(super) struct Cb {
     /// Overall shader effect controls: x: opacity (default 1.0), y: acrylic intensity (default 0.0),
     /// z: blur-bar underlay blend in 0..1 (default 0.0), w: blur-bar underlay tone (1.0 = dark, 0.0 = light).
     pub effect: [f32; 4],
+    /// Notch ears in CSS px, shape-centred: x = ear size, y = y of the visible top edge the ears hang from.
+    pub ear: [f32; 4],
 }
 
 /// One lens as the shader draws it. Device px relative to the glass.
@@ -297,6 +299,8 @@ pub(super) struct Geometry {
     pub shape: Option<[f32; 4]>,
     /// A soft shadow outside the shape (see [`Shadow`]); only for a glass that is not a whole window, which has the system's own.
     pub shadow: Option<Shadow>,
+    /// Notch ears ([`GlassOptions::notch_ear`]): `[size, top]` in device px, `top` measured from the client area's top.
+    pub notch_ear: Option<[f32; 2]>,
 }
 
 impl Geometry {
@@ -335,9 +339,15 @@ pub(super) fn region_pad(scale: f32) -> u32 {
 fn make_cb(g: &Geometry, look: &Look, src: (u32, u32), region: &Region, check: bool) -> Cb {
     let s = g.scale;
     let pad = region.pad;
-    let [_, _, gw, gh] = g.glass_rect();
+    let [_, gy, gw, gh] = g.glass_rect();
     let sub = g.centre_shift();
     let sh = g.shadow.map_or([0.0; 3], |sh| [sh.opacity, sh.dy, sh.blur]);
+    // Notch ears (CSS px, shape-centred like `p` in the shader): the size, and the y of the visible top edge
+    // measured from the shape's centre. Only with a shape: ears hang off its top corners.
+    let ear = match (g.shape, g.notch_ear) {
+        (Some(_), Some([size, top])) if size > 1.0 => [size / s, (top - (gy + gh / 2.0)) / s, 0.0, 0.0],
+        _ => [0.0; 4],
+    };
     Cb {
         win: [g.w as f32, g.h as f32, region.w as f32, region.h as f32],
         reg: [(g.origin.0 - pad as i32) as f32, (g.origin.1 - pad as i32) as f32, src.0 as f32, src.1 as f32],
@@ -357,6 +367,7 @@ fn make_cb(g: &Geometry, look: &Look, src: (u32, u32), region: &Region, check: b
         rim_edge: [1.0; 4],
         clip: [-1.0; 4],
         effect: [1.0, 0.0, 0.0, 0.0],
+        ear,
         // the lenses go in with `Prepared::set_lenses`; none until then
         ..Cb::default()
     }
@@ -985,7 +996,7 @@ pub(super) fn render(src_bgra: &[u8], src_w: u32, src_h: u32, rect: (i32, i32, u
 
 /// The geometry of a glass that cuts its own corners (the offscreen pictures; a window leaves that to the system).
 pub(super) fn free_standing(rect: (i32, i32, u32, u32), radius_px: f32, scale: f32) -> Geometry {
-    Geometry { w: rect.2, h: rect.3, origin: (rect.0, rect.1), scale, radius_px, cut_corners: true, shape: None, shadow: None }
+    Geometry { w: rect.2, h: rect.3, origin: (rect.0, rect.1), scale, radius_px, cut_corners: true, shape: None, shadow: None, notch_ear: None }
 }
 
 /// The same for several pictures of one glass that differ in their lenses only: the backdrop is prepared once and one device is made.

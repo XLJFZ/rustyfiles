@@ -237,7 +237,7 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     let deleted = now_filetime();
     let mut seed = deleted ^ (std::process::id() as u64).rotate_left(32);
     for (i, (p, &(size, cloud))) in paths.iter().zip(&sizes).enumerate() {
-        if tracker.cancel.load(Ordering::Relaxed) {
+        if tracker.stopped() {
             rest.extend_from_slice(&paths[i..]);
             break;
         }

@@ -42,7 +42,7 @@ fn wanted() -> Vec<(&'static str, PROPERTYKEY)> {
 }
 
 fn focal_length(mm: f64) -> Option<String> {
-    (mm.is_finite() && mm > 0.0).then(|| format!("{mm} mm"))
+    (mm.is_finite() && mm > 0.0).then(|| format!("{} mm", format!("{mm:.1}").trim_end_matches(".0")))
 }
 
 fn display(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
@@ -145,6 +145,7 @@ fn exposure(data: &exif::Exif, key: &PROPERTYKEY) -> Option<String> {
     let Value::Rational(items) = &field.value else { return None };
     let [value] = items.as_slice() else { return None };
     if value.num == 0 || value.denom == 0 { return None; }
+    if tag == Tag::FocalLength { return focal_length(value.to_f64()); }
     Some(field.display_value().with_unit(data).to_string())
 }
 
@@ -170,6 +171,7 @@ fn lens_spec(data: &exif::Exif) -> Option<String> {
         let suffix = if mm.fract() == 0.0 { ".0" } else { "" };
         return Some(format!("{mm}{suffix} mm f/{}", v[2].to_f64()));
     }
+    if tag == Tag::FocalLength { return focal_length(value.to_f64()); }
     Some(field.display_value().with_unit(data).to_string())
 }
 
@@ -314,7 +316,14 @@ mod tests {
     }
 
     #[test]
-    fn focal_length_preserves_fractional_millimetres() {
+    fn focal_length_rounds_both_sources_to_one_decimal() {
+        assert_eq!(super::focal_length(43.0 / 3.0).as_deref(), Some("14.3 mm"));
+        let body = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+        let mut lens = b"II*\0\x08\0\0\0".to_vec();
+        lens.extend_from_slice(&[1, 0, 10, 146, 5, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0]);
+        lens.extend_from_slice(&[43, 0, 0, 0, 3, 0, 0, 0]);
+        let fields = super::canon_fields(body, &lens).unwrap();
+        assert_eq!(super::exposure(&fields, &super::PKEY_Photo_FocalLength).as_deref(), Some("14.3 mm"));
         assert_eq!(super::focal_length(18.5).as_deref(), Some("18.5 mm"));
         assert_eq!(super::focal_length(160.0).as_deref(), Some("160 mm"));
         for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {

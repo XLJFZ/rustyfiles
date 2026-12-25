@@ -276,21 +276,40 @@ fn open_center(ops: &Entity<Ops>, window: &mut Window, cx: &mut App) {
     ops.update(cx, |o, cx| o.show_center(owner, cx));
 }
 
-/// The three answers the Status Center's dialog gives for everything, and its "choose for each".
-fn answer_buttons(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Vec<AnyElement> {
+/// The answer of the three that is drawn highlighted: the one the setting names (issue 4492).
+fn is_primary(answer: &Resolve, chosen: crate::settings::ConflictPrimary) -> bool {
+    use crate::settings::ConflictPrimary as C;
+    matches!((answer, chosen), (Resolve::KeepBoth, C::KeepBoth) | (Resolve::Replace, C::Replace) | (Resolve::Skip, C::Skip))
+}
+
+/// The highlighted answer among those that are offered: a clash of cloud folders has no Replace, and Keep both stands in for it.
+fn offered_primary(chosen: crate::settings::ConflictPrimary, folder_conflict: bool) -> crate::settings::ConflictPrimary {
+    use crate::settings::ConflictPrimary as C;
+    if folder_conflict && chosen == C::Replace { C::KeepBoth } else { chosen }
+}
+
+/// The answer the settings highlight (Keep both while the settings are not loaded).
+fn primary_answer(cx: &App) -> crate::settings::ConflictPrimary {
+    cx.try_global::<crate::settings::Settings>().map(|s| s.conflict_primary).unwrap_or_default()
+}
+
+/// The three answers the Status Center's dialog gives for everything, and its "choose for each". `chosen`: the one drawn highlighted.
+fn answer_buttons(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::ConflictPrimary) -> Vec<AnyElement> {
     let id = v.id;
-    let ans = |name: &'static str, label: &'static str, r: Resolve, primary: bool| {
+    let chosen = offered_primary(chosen, v.folder_conflict);
+    let ans = |name: &'static str, label: &'static str, r: Resolve| {
         let ops = ops.clone();
+        let primary = is_primary(&r, chosen);
         text_button((name, id as usize), p, label, primary, move |_, cx| ops.update(cx, |o, cx| o.answer(id, r.clone(), cx)))
     };
     let one = v.question == Some(1);
     let mut v_out = Vec::new();
     if !v.folder_conflict {
-        v_out.push(ans("q-replace", t!("Değiştir"), Resolve::Replace, false));
+        v_out.push(ans("q-replace", t!("Değiştir"), Resolve::Replace));
     }
     v_out.extend([
-        ans("q-skip", t!("Atla"), Resolve::Skip, false),
-        ans("q-both", t!("İkisini de tut"), Resolve::KeepBoth, true),
+        ans("q-skip", t!("Atla"), Resolve::Skip),
+        ans("q-both", t!("İkisini de tut"), Resolve::KeepBoth),
     ]);
     // one item only: keep both, the arriving one under a name the user types (discussion 1194)
     if one && !v.cloud_transfer {
@@ -437,7 +456,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
                         .child(Icon::new(L::CircleAlert).size(icon::SM).text_color(p.accent))
                         .child(words(question_text(v), p.text)),
                 )
-                .children(answer_buttons(ops, p, v))
+                .children(answer_buttons(ops, p, v, primary_answer(cx)))
                 .child(cancel)
                 .into_any_element(),
         );
@@ -543,7 +562,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWind
     }
     for id in &stack.shown {
         let Some(v) = views.iter().find(|v| v.id == *id) else { continue };
-        let card = card(ops, p, v);
+        let card = card(ops, p, v, primary_answer(cx));
         col = col.child(if animate {
             // slides up and fades in once (the id is the operation's, so a redraw does not restart it)
             card.with_animation(("card-in", v.id as usize), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
@@ -554,7 +573,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWind
     Some(col.into_any_element())
 }
 
-fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
+fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::ConflictPrimary) -> Stateful<Div> {
     let id = v.id as usize;
     let shell = v_flex()
         .id(("card", id))
@@ -631,7 +650,7 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
         Stage::Asking => shell
             .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleAlert, p.accent, v.title.clone()))).child(cancel))
             .child(div().text_xs().text_color(p.text_secondary).child(question_text(v)))
-            .child(h_flex().gap_2().flex_wrap().children(answer_buttons(ops, p, v))),
+            .child(h_flex().gap_2().flex_wrap().children(answer_buttons(ops, p, v, chosen))),
         _ => running_card(ops, p, v, shell, cancel),
     }
 }
@@ -707,11 +726,25 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{RingCache, Surface, bytes_text, question_in_dialog, ring_picture, speed_text, surface};
+    use super::{RingCache, Surface, bytes_text, is_primary, offered_primary, question_in_dialog, ring_picture, speed_text, surface};
     use crate::settings::TransferProgress;
     use gpui::rgb;
     use rf_core::{format, transfer as xfer};
     use std::sync::Arc;
+
+    #[test]
+    fn exactly_the_answer_the_setting_names_is_highlighted() {
+        use crate::settings::ConflictPrimary as C;
+        use rf_win::fastcopy::Resolve as R;
+        for (chosen, want) in [(C::KeepBoth, R::KeepBoth), (C::Replace, R::Replace), (C::Skip, R::Skip)] {
+            let lit: Vec<R> = [R::Replace, R::Skip, R::KeepBoth].into_iter().filter(|r| is_primary(r, chosen)).collect();
+            assert_eq!(lit, vec![want], "{chosen:?}");
+        }
+        assert_eq!(C::default(), C::KeepBoth, "off by default: Keep both stays the highlighted answer, as before");
+        // cloud folders offer no Replace: one of the two that are left is highlighted all the same
+        assert_eq!([C::KeepBoth, C::Replace, C::Skip].map(|c| offered_primary(c, true)), [C::KeepBoth, C::KeepBoth, C::Skip]);
+        assert_eq!([C::KeepBoth, C::Replace, C::Skip].map(|c| offered_primary(c, false)), [C::KeepBoth, C::Replace, C::Skip]);
+    }
 
     #[test]
     fn the_setting_picks_where_the_progress_goes() {

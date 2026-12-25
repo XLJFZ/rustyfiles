@@ -17,6 +17,7 @@ mod ipc;
 
 /// One line to `%LOCALAPPDATA%/rustyfiles/dialog.log` (kept under 256 KB): which app asked,
 /// whether rustyfiles answered, and how the app read the result. For diagnosing apps.
+#[cfg(windows)]
 pub(crate) fn log(line: &str) {
     use std::io::Write;
     let Some(base) = std::env::var_os("LOCALAPPDATA") else { return };
@@ -1490,6 +1491,7 @@ mod com {
 }
 
 /// Whether `RUSTYFILES_WINDOWS_DIALOG` enables native Windows dialogs for this process and its children.
+#[cfg(any(windows, test))]
 pub(crate) fn env_bypass_enabled(val: Option<&str>) -> bool {
     val.map(str::trim).is_some_and(|v| v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("on"))
 }

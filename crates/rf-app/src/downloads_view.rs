@@ -69,6 +69,9 @@ pub struct Live {
     pub eta: Option<u64>,
     /// A magnet whose file list is still asked of the peers (nothing to show in numbers yet).
     pub searching: bool,
+    /// A torrent whose main file is a video or a sound rustyfiles can play: its number in the torrent (from 1) and its name, for
+    /// Watch while it downloads.
+    pub watch: Option<(usize, String)>,
 }
 
 /// Whether a download is a magnet still getting its file list from the peers: a torrent waiting, with no size yet, no choice to make
@@ -118,7 +121,24 @@ pub fn live_of(v: &Value) -> Live {
         uploaded: num(v, "uploadLength"),
         eta,
         searching: is_searching(v),
+        watch: watchable(v),
     }
+}
+
+/// A torrent's main file when rustyfiles can play it while it downloads (its number from 1, its name). The Status Center's card
+/// offered Watch only for a torrent rustyfiles itself had started; one a browser handed over (a magnet link) never got it (the
+/// user, 2026-12-24: "it downloads the torrent but doesn't offer to play the video, as torwatch did"). Pure.
+pub fn watchable(v: &Value) -> Option<(usize, String)> {
+    if v.get("hdKind").and_then(Value::as_str) != Some("torrent") || v.get("hdSeeding").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let main = v.get("hdMainFile").and_then(Value::as_str).and_then(|m| m.parse::<usize>().ok()).filter(|m| *m > 0)?;
+    let path = v.get("files")?.as_array()?.get(main - 1)?.get("path")?.as_str()?;
+    let path = Path::new(path);
+    if !rf_player::can_open(path) {
+        return None;
+    }
+    Some((main, path.file_name()?.to_string_lossy().into_owned()))
 }
 
 /// The bar of a magnet still looking for its peers: a stripe that goes along it (still, with animations off), in place of an empty
@@ -351,6 +371,24 @@ impl DownloadsView {
     }
 
     /// Pauses, resumes or cancels one download (off the UI thread).
+    /// Opens a torrent's file in DirectLook from the add-on's local stream, as the Status Center's Watch does.
+    fn watch(&mut self, gid: String, file: usize, name: String, cx: &mut Context<Self>) {
+        let Some(rpc) = self.rpc.clone() else { return };
+        let gid2 = gid.clone();
+        cx.spawn(async move |_, cx| {
+            let url = cx
+                .background_spawn(async move { rpc.call("hd.streamUrl", vec![json!(gid), json!(file.to_string())]).ok().and_then(|u| u.as_str().map(str::to_string)) })
+                .await;
+            let Some(url) = url else {
+                log::warn!("downloads: the torrent's stream address did not come");
+                return;
+            };
+            // (on the interface thread: sending grants DirectLook the foreground while we still hold it)
+            let _ = cx.update(|cx| crate::hyperdownload::watch(&gid2, file, crate::look::stream::path(&url, &name), cx));
+        })
+        .detach();
+    }
+
     fn command(&mut self, method: &'static str, gid: String, cx: &mut Context<Self>) {
         let Some(rpc) = self.rpc.clone() else { return };
         cx.background_executor()
@@ -501,7 +539,7 @@ impl Render for DownloadsView {
         let (seeding, live): (Vec<Live>, Vec<Live>) = self.live.clone().unwrap_or_default().into_iter().partition(|d| d.seeding);
         list = list.child(section_title(t!("İndiriliyor"), Some(live.len().to_string()), None, &p));
         if live.is_empty() {
-            let line = if self.live.is_none() { t!("HyperDownload şu an çalışmıyor: bir indirme başlayınca kendiliğinden açılır.") } else { t!("Şu an inen bir şey yok. Bir bağlantıyı herhangi bir klasöre yapıştırın ya da buradan ekleyin.") };
+            let line = if self.live.is_none() { t!("hyperdownload şu an çalışmıyor: bir indirme başlayınca kendiliğinden açılır.") } else { t!("Şu an inen bir şey yok. Bir bağlantıyı herhangi bir klasöre yapıştırın ya da buradan ekleyin.") };
             list = list.child(div().px_2().py_3().text_sm().text_color(p.text_secondary).child(line));
         }
         for d in &live {
@@ -578,7 +616,7 @@ impl DownloadsView {
                     .gap_3()
                     .items_center()
                     .child(div().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).bg(ember().opacity(0.14)).child(Icon::new(L::ArrowDownToLine).size(icon::MD).text_color(ember())))
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("HyperDownload"))
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("hyperdownload"))
                     .child(div().flex_1())
                     .when(total > 0, |d| d.child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(ember()).child(crate::transfer_view::speed_text(total as f64))))
                     .child(add)
@@ -651,6 +689,12 @@ fn live_row(d: &Live, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement 
     } else {
         segment_bar(&d.segments, d.total, d.done, p)
     };
+    let watch = d.watch.clone().filter(|_| !failed && !d.searching).map(|(file, name)| {
+        let (gid, me) = (d.gid.clone(), me.clone());
+        icon_button(("dl-watch", hash_of(&d.gid)), L::Video, t!("İzle"), p).on_click(move |_, _, cx| {
+            let _ = me.update(cx, |v, cx| v.watch(gid.clone(), file, name.clone(), cx));
+        })
+    });
     let (g1, g2, m1, m2) = (d.gid.clone(), d.gid.clone(), me.clone(), me);
     let toggle = icon_button(("dl-toggle", hash_of(&d.gid)), if paused || failed { L::Play } else { L::Pause }, if paused || failed { t!("Sürdür") } else { t!("Duraklat") }, p).on_click(move |_, _, cx| {
         let method = if paused || failed { "aria2.unpause" } else { "aria2.pause" };
@@ -685,7 +729,7 @@ fn live_row(d: &Live, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement 
                 // (own line: at the bar's side the longer texts ran over it)
                 .child(div().w_full().truncate().text_xs().text_color(if failed { p.danger } else { p.text_tertiary }).child(caption)),
         )
-        .child(h_flex().flex_shrink_0().gap_1().child(toggle).child(cancel))
+        .child(h_flex().flex_shrink_0().gap_1().children(watch).child(toggle).child(cancel))
         .into_any_element()
 }
 
@@ -882,7 +926,7 @@ impl Render for DownloadsWindow {
             .bg(p.content_bg)
             .child(
                 p.title_bar(theme::TITLEBAR_H, rf_ui::tokens::typography::CAPTION.apply(
-                    div().text_color(p.text_secondary).child("HyperDownload"),
+                    div().text_color(p.text_secondary).child("hyperdownload"),
                 )),
             )
             .child(div().flex_1().min_h_0().child(self.view.clone()))
@@ -915,7 +959,7 @@ pub fn open_window(cx: &mut App) {
         return;
     }
     let opened = cx.open_window(options, |window, cx| {
-        window.set_window_title("HyperDownload");
+        window.set_window_title("hyperdownload");
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
         let view = cx.new(|cx| DownloadsView::new(true, cx));
@@ -942,6 +986,20 @@ mod tests {
     // (not `super::*`: the toolkit's glob import brings a `test` attribute of its own)
     use super::live_of;
     use serde_json::json;
+
+    /// A torrent from a browser's magnet gets Watch too when its main file is a video; a document, a seeding torrent or an HTTP
+    /// download does not.
+    #[test]
+    fn a_torrent_video_can_be_watched_whoever_started_it() {
+        let v = serde_json::json!({"hdKind": "torrent", "hdMainFile": "2", "files": [{"path": "C:/d/a.nfo"}, {"path": "C:/d/Film.mkv"}]});
+        assert_eq!(super::watchable(&v), Some((2, "Film.mkv".to_string())));
+        let doc = serde_json::json!({"hdKind": "torrent", "hdMainFile": "1", "files": [{"path": "C:/d/book.pdf"}]});
+        assert_eq!(super::watchable(&doc), None);
+        let seeding = serde_json::json!({"hdKind": "torrent", "hdSeeding": true, "hdMainFile": "1", "files": [{"path": "C:/d/Film.mkv"}]});
+        assert_eq!(super::watchable(&seeding), None);
+        let http = serde_json::json!({"hdMainFile": "1", "files": [{"path": "C:/d/Film.mkv"}]});
+        assert_eq!(super::watchable(&http), None);
+    }
 
     #[test]
     fn a_status_becomes_a_row() {

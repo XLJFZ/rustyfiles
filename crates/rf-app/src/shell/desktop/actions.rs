@@ -230,7 +230,7 @@ impl DesktopView {
         .detach();
     }
 
-    fn make_links(&mut self, targets: Vec<PathBuf>, dir: PathBuf, style: Style, at: Option<(i32, i32)>, cx: &mut Context<Self>) {
+    pub(super) fn make_links(&mut self, targets: Vec<PathBuf>, dir: PathBuf, style: Style, at: Option<(i32, i32)>, cx: &mut Context<Self>) {
         let (tx, rx) = oneshot::channel::<Vec<PathBuf>>();
         let word = t!("Kısayol").to_string();
         let spawned = std::thread::Builder::new().name("rf-op-shortcuts".into()).spawn(move || {

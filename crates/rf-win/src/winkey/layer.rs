@@ -261,6 +261,13 @@ impl KeyLayer {
                 _ => false,
             };
             let panel_key = if own_panel { !stand_down } else { shell_combos };
+            // A chord the user keeps for another program (issue 4296): it is still followed, so that the hold is no tap and its repeats
+            // are no second chord, but nothing is swallowed, masked or posted.
+            let left = |c: super::machine::Combo| match c {
+                super::machine::Combo::Snip => self.shared.snip_left(),
+                super::machine::Combo::InputPanel(View::Clipboard) => !own_panel && self.shared.win_v_left(),
+                _ => false,
+            };
             // About to decide on a chord with a Windows key believed down: ask the keyboard once.
             // If neither Windows key is down, the belief is stale, so let the typing pass.
             if k.down && !k.injected() && combo_slot(k.vk).is_some() && (panel_key || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE | super::machine::VK_TAB)) &&
@@ -280,8 +287,12 @@ impl KeyLayer {
                     self.send_mask(log_only);
                     self.shared.post(Posted::StartTap);
                 }
+                WinOutcome::Combo(c) if left(c) => {}
                 WinOutcome::Combo(c)
-                    if own_panel || (shell_combos && !matches!(c, super::machine::Combo::Search | super::machine::Combo::ControlCentre | super::machine::Combo::Notifications))
+                    if own_panel
+                        || (shell_combos
+                            && !matches!(c, super::machine::Combo::Search | super::machine::Combo::ControlCentre | super::machine::Combo::Notifications)
+)
                         || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
                         || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
                         || (c == super::machine::Combo::Search && win_key && self.shared.search_on())
@@ -1621,6 +1632,57 @@ mod tests {
         r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
         r.win_up(VK_LWIN);
         assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Snip)]);
+    }
+
+    /// Issue 4296: with the chords ours, Win+Shift+S and Win+V can each be left to another program: press, repeat and release pass,
+    /// nothing is posted or masked, and the hold does not open Start. The other chords stay ours.
+    #[test]
+    fn the_snip_and_win_v_can_each_be_left_to_another_program() {
+        use crate::winkey::Combo;
+        for (snip, win_v) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut r = combo_rig(false);
+            r.shared.set_chords_left(snip, win_v);
+            r.win_down(VK_LWIN);
+            r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, true);
+            for down in [true, true, false] {
+                assert_eq!(r.feed.push_raw(KEY_S, SCAN_S, 0, down), !snip, "S, left: {snip}");
+            }
+            r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
+            r.win_up(VK_LWIN);
+            r.win_down(VK_LWIN);
+            for down in [true, true, false] {
+                assert_eq!(r.feed.push_raw(VK_V, 0x2F, 0, down), !win_v, "V, left: {win_v}");
+            }
+            r.win_up(VK_LWIN);
+            let mut expected = Vec::new();
+            if !snip {
+                expected.push(Posted::WinCombo(Combo::Snip));
+            }
+            if !win_v {
+                expected.push(Posted::WinCombo(Combo::InputPanel(crate::shellhost::input_panel::View::Clipboard)));
+            }
+            assert_eq!(r.posted(), expected);
+            assert_eq!(r.mask.sent(), expected.len() as u32, "a chord that passes is not masked");
+            r.win_down(VK_LWIN);
+            assert!(r.feed.push_raw(VK_E, 0x12, 0, true), "Win+E stays ours");
+            r.feed.push_raw(VK_E, 0x12, 0, false);
+            r.win_up(VK_LWIN);
+            assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer)]);
+        }
+    }
+
+    /// Our own clipboard history has its own switch: while that is on, Win+V is its key (issue 4296).
+    #[test]
+    fn our_own_clipboard_history_keeps_win_v() {
+        use crate::winkey::Combo;
+        let mut r = combo_rig(false);
+        r.shared.set_chords_left(false, true);
+        r.shared.set_history(true);
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(VK_V, 0x2F, 0, true));
+        assert!(r.feed.push_raw(VK_V, 0x2F, 0, false));
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::InputPanel(crate::shellhost::input_panel::View::Clipboard))]);
     }
 
     /// Win+A and Win+N open the dock's control centre and notifications while the dock says so (each on its own), and are Windows'

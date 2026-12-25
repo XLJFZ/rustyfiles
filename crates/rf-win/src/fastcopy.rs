@@ -755,6 +755,8 @@ pub struct Outcome {
     copied: Vec<(PathBuf, PathBuf)>,
     src_dirs: Vec<PathBuf>,
     cancelled: bool,
+    /// Windows' ransomware protection kept a new folder from being made (`protected`).
+    blocked: bool,
 }
 
 /// Plans, asks about conflicts, journals the plan and runs a transfer with our engine (`rename`
@@ -816,10 +818,12 @@ fn short_of_room(need: u64, sources: &[PathBuf], dir: &Path) -> Option<u64> {
 /// `already`: (source, copy) pairs done before (a resumed job), checked and finished like the
 /// rest.
 fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Vec<usize>)>, already: Vec<(PathBuf, PathBuf)>) -> Outcome {
+    let mut blocked = false;
     for d in &p.dirs {
         if let Err(e) = std::fs::create_dir(d) {
             if e.kind() != std::io::ErrorKind::AlreadyExists {
                 log::warn!("fastcopy: mkdir {}: {e}", d.display());
+                blocked = blocked || d.parent().is_some_and(|parent| crate::protected::refused(parent, &e));
             }
         }
     }
@@ -903,7 +907,7 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
         .collect();
     let mut copied = already;
     copied.extend(done_indices.into_iter().filter(|&i| jobs[i].op == Op::Copy).map(|i| (jobs[i].src.clone(), jobs[i].dst.clone())));
-    Outcome { undo, failed, whole: p.whole, copied, src_dirs: p.src_dirs, cancelled }
+    Outcome { undo, failed, whole: p.whole, copied, src_dirs: p.src_dirs, cancelled, blocked }
 }
 
 /// Tells the shell once about each folder a transfer changed: the sources' folders, then the destination. Once per folder, not per
@@ -929,10 +933,34 @@ pub fn copy(sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, threads: us
     out
 }
 
+/// `paths` with each item's own name written out where it is given in its short form; the folder part stays as it was given.
+fn own_names(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .zip(crate::wide::long_names(paths))
+        .map(|(s, long)| match long.file_name() {
+            Some(name) if s.file_name() != Some(name) => s.with_file_name(name),
+            _ => s.clone(),
+        })
+        .collect()
+}
+
 /// Copy or move with our engine where it can, the shell engine for the rest. Returns like
 /// `fileops::transfer_tracked`; undo pairs land in `tracker.results`. A verification failure
 /// is an `Err` (the copies stay).
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    // an item arrives under the last part of its path: that has to be its own name, not its short one (issue 4924). Its folder stays
+    // as the caller wrote it: it is compared with the destination, and the names asked for are found by the path
+    let sources: &[PathBuf] = &own_names(sources);
+    // the names a conflict answer gave are keyed by the items as the caller named them: their keys get the same own names, or
+    // "Keep both" and "Rename" lost their new names where an item was given in its short form (CI's run of #5683)
+    {
+        let mut names = tracker.names.lock().unwrap();
+        if !names.is_empty() {
+            let (keys, values): (Vec<_>, Vec<_>) = names.drain().unzip();
+            names.extend(own_names(&keys).into_iter().zip(values));
+        }
+    }
     // A folder into itself or one of its own subfolders is refused here, before the destination is made or a byte is read (issue 3283):
     // the plan below only compared names, and what it let through reached an engine that walks what it has just written.
     crate::fileops::refuse_into_own_folder(sources, dest_dir)?;
@@ -976,6 +1004,13 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
 /// After our engine: the shell for the leftovers, verification, and for moves the removal of
 /// what was moved.
 fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome) -> anyhow::Result<bool> {
+    // Kept out by Windows' ransomware protection: said here, before the leftovers go to the shell's engine. That one runs in this
+    // program too, so it is refused as well, and its window blames another program for it ("Folder In Use", issue 5494). An empty
+    // folder left nothing over at all, and the card said that it was copied. The sources stay as they are.
+    if !out.cancelled && (out.blocked || ((!out.failed.is_empty() || !out.whole.is_empty()) && crate::protected::refuses(dest_dir))) {
+        tracker.results.lock().unwrap().extend(out.undo.iter().filter(|(_, to)| to.exists()).cloned());
+        return Err(crate::protected::Blocked.into());
+    }
     tracker.results.lock().unwrap().extend(out.undo.iter().cloned());
     if out.cancelled || tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
@@ -1762,7 +1797,8 @@ mod tests {
         let b = std::env::temp_dir().join(format!("rf-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&b);
         std::fs::create_dir_all(&b).unwrap();
-        b
+        // (the temp folder in its long form: a runner's is C:\Users\RUNNER~1, and what the engine reports is long)
+        crate::wide::long_names(&[b]).remove(0)
     }
 
     fn tree(root: &Path) {
@@ -2074,6 +2110,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Issue 4924: the shell's drag object names an item past 260 characters in its short form (`AAAAAA~1`), and the item arrived
+    /// under that name.
+    #[test]
+    fn an_item_named_in_its_short_form_keeps_its_own_name() {
+        let base = base("short-name");
+        let (from, dst) = (base.join("a folder with a long name"), base.join("hedef"));
+        std::fs::create_dir_all(&dst).unwrap();
+        for (kind, name) in [(Transfer::Move, "a moved folder - Copy (6)"), (Transfer::Copy, "a copied folder - Copy (7)")] {
+            let src = from.join(name);
+            std::fs::create_dir_all(src.join("inner")).unwrap();
+            let w = long_path(&src);
+            let mut buf = vec![0u16; 1024];
+            let n = unsafe { windows::Win32::Storage::FileSystem::GetShortPathNameW(PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
+            let short = PathBuf::from(String::from_utf16_lossy(&buf[..n]).trim_start_matches(r"\\?\"));
+            if short.file_name() == src.file_name() {
+                continue; // a drive with short names turned off
+            }
+            let t = Arc::new(tracker());
+            assert!(transfer(kind, &[short.clone()], &dst, t.clone()).unwrap());
+            let names: Vec<_> = std::fs::read_dir(&dst).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert!(names.iter().any(|n| n == name), "{short:?} arrived as {names:?}");
+            assert!(dst.join(name).join("inner").is_dir());
+            assert_eq!(src.exists(), kind == Transfer::Copy);
+            assert_eq!(*t.results.lock().unwrap(), [(short.with_file_name(name), dst.join(name))], "undo knows the real name");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn undo_moves_back_into_a_folder_the_merge_removed() {
         // issue 1632: a merge move deletes the emptied source folder; Undo then moves the files back into a folder that is gone
@@ -2232,6 +2296,7 @@ mod tests {
             copied: vec![pair],
             src_dirs: Vec::new(),
             cancelled: false,
+            blocked: false,
         };
         (src, dst, out)
     }

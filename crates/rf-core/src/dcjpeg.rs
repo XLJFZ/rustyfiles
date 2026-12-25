@@ -219,7 +219,7 @@ pub fn decode(bytes: &[u8], size: u32, threads: usize, skip_rows: bool, prep: &(
     let mut dri = 0usize;
     // a progressive file: its first scan's parameters (Ss, Se, Ah, Al), and whether the frame was one
     let mut progressive = false;
-    let mut scan = [0u8; 4];
+    let scan;
     let mut i = 2;
     let data_start;
     loop {

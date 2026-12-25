@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 use crate::hyperdrive::{CloudPath, is_cloud};
 
 /// Where a tab is pointing.
+/// The Home page is named "This PC" (the app sets it from its settings).
+pub static HOME_AS_THIS_PC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Location {
     Home,
@@ -40,6 +43,13 @@ impl Location {
         if let Some(search) = Location::from_search_ms(s) {
             return Some(search);
         }
+        // A saved Windows search is a shell folder, even though its parsing name is the path of a file.
+        #[cfg(windows)]
+        if !s.trim().trim_matches('"').ends_with(['\\', '/'])
+            && let Some(place) = Self::from_saved_search_file(Path::new(s.trim().trim_matches('"')))
+        {
+            return Some(place);
+        }
         let s = s.trim().trim_matches('"').trim_end_matches('\\').to_ascii_lowercase();
         match s.as_str() {
             THIS_PC_PARSING | "shell:mycomputerfolder" | "shell:::{20d04fe0-3aea-1069-a2d8-08002b30309d}" => Some(Self::this_pc()),
@@ -53,6 +63,16 @@ impl Location {
             "rustyfiles:settings" => Some(Location::Settings),
             _ => None,
         }
+    }
+
+    /// A saved search is opened through its file's parsing name: the shell keeps its query and scope.
+    /// No disk look here; the shell folder's worker opens it and reports a missing or invalid file.
+    pub fn from_saved_search_file(path: &Path) -> Option<Location> {
+        if !cfg!(windows) || !path.is_absolute() || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("search-ms")) {
+            return None;
+        }
+        let name = path.file_stem()?.to_string_lossy().into_owned();
+        Some(Self::Shell { parsing: path.to_string_lossy().into_owned(), name })
     }
 
     /// A Windows search link, as Explorer, the Start menu and other apps hand one to the file
@@ -129,6 +149,9 @@ impl Location {
             Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew => {
                 Some(Location::Home)
             }
+            Location::Shell { parsing, .. } if Self::from_saved_search_file(Path::new(parsing)).is_some() => {
+                Path::new(parsing).parent().map(|p| Location::Path(p.to_path_buf()))
+            }
             Location::Shell { parsing, .. } => Some(shell_parent(parsing)),
             Location::Home => None,
         }
@@ -136,6 +159,8 @@ impl Location {
 
     pub fn title(&self) -> String {
         match self {
+            // (Settings > Appearance > Home: the page can be named "This PC"; the interface translates either)
+            Location::Home if HOME_AS_THIS_PC.load(std::sync::atomic::Ordering::Relaxed) => "Bu bilgisayar".into(),
             Location::Home => "Ana Sayfa".into(),
             Location::RecycleBin => "Geri Dönüşüm Kutusu".into(),
             Location::Settings => "Ayarlar".into(),
@@ -442,6 +467,20 @@ mod tests {
         assert_eq!(sh(&storage).parent(), Some(sh(&dev)));
         assert_eq!(sh(&format!(r"{storage}\")).parent(), Some(sh(&dev)));
         assert_eq!(sh(r"::{A}\Docs").parent(), Some(sh("::{A}")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_search_files_are_shell_locations() {
+        let path = r"C:\Users\x\Saved Searches\Pictures.SEARCH-MS";
+        let loc = Location::Shell { parsing: path.into(), name: "Pictures".into() };
+        assert_eq!(Location::from_shell_name(path), Some(loc.clone()));
+        assert_eq!(loc.parent(), Some(Location::Path(PathBuf::from(r"C:\Users\x\Saved Searches"))));
+        assert_eq!(Location::from_shell_name(r"C:\Users\x\Pictures.search-ms.txt"), None);
+        assert_eq!(Location::from_shell_name("Pictures.search-ms"), None);
+        assert_eq!(Location::from_shell_name(r"C:\Users\x\Pictures.search-ms\"), None);
+        assert_eq!(Location::from_shell_name(r#""C:\Users\x\Saved Searches\Pictures.SEARCH-MS""#), Some(loc.clone()));
+        assert_eq!(Location::from_shell_name(r"C:\Users\x\Pictures.library-ms"), None);
     }
 
     #[test]

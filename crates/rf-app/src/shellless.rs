@@ -86,6 +86,9 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
         let name = n.folder.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| n.folder.display().to_string());
         return crate::t!("{name} kendi içine ya da kendi alt klasörüne kopyalanamaz ya da taşınamaz. Hiçbir şey değiştirilmedi.").replace("{name}", &name);
     }
+    if err.is::<rf_win::protected::Blocked>() {
+        return crate::t!("Windows'un fidye yazılımı koruması (Denetimli klasör erişimi) rustyfiles'ın bu klasörü değiştirmesini engelledi. İzin vermek için: Windows Güvenliği > Virüs ve tehdit koruması > Fidye yazılımı korumasını yönet > Denetimli klasör erişimi üzerinden bir uygulamaya izin ver.").to_string();
+    }
     if let Some(s) = err.downcast_ref::<EngineStalled>() {
         return crate::t!("Windows'un dosya motoru {n} saniyede başlamadı; Explorer kapanmış ya da takılmış olabilir. İşlem yine de bitebilir: Windows'un kendi penceresine bakın.").replace("{n}", &s.waited.as_secs().to_string());
     }
@@ -168,6 +171,9 @@ mod tests {
         assert!(!text.contains("Hiçbir şey değiştirilmedi"), "{text}");
         let d: anyhow::Error = PartlyDone { op: Op::PermanentDelete, left: None }.into();
         assert!(op_failure_text(&d).contains("geri kalanı silindi"));
+        // issue 5494: Windows' own words for it were "cannot find the file specified"
+        let b: anyhow::Error = rf_win::protected::Blocked.into();
+        assert_ne!(op_failure_text(&b), format!("{b:#}"));
         // anything else is its own text
         assert_eq!(op_failure_text(&anyhow::anyhow!("disk full")), "disk full");
     }

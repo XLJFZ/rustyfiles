@@ -242,30 +242,56 @@ fn human(bytes: u64) -> String {
     if gb >= 1000.0 { format!("{:.1} TB", gb / 1000.0) } else if gb >= 1.0 { format!("{gb:.0} GB") } else { format!("{:.0} MB", bytes as f64 / 1e6) }
 }
 
+fn network_mount_name(v: &Volume) -> Option<String> {
+    let name = v.mount.as_ref()?.file_name()?.to_string_lossy().into_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Network mounts show their mount folder name alone unless another network mount shares
+/// that name, in which case the source is appended to tell them apart (as `pin_labels` does).
+fn network_label(v: &Volume, volumes: &[Volume]) -> String {
+    let Some(name) = network_mount_name(v) else {
+        return v.source.clone();
+    };
+    let shared = volumes.iter().filter(|o| o.network && network_mount_name(o).as_deref() == Some(name.as_str())).count() > 1;
+    if shared && !v.source.is_empty() {
+        format!("{name} ({})", v.source)
+    } else {
+        name
+    }
+}
+
 /// The volumes as the app's drives, with their letters.
 pub fn drives() -> Vec<(Drive, Volume)> {
-    scan()
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let root = v.root();
-            let (free, total) = match &v.mount {
-                Some(m) => free_and_total(m).unwrap_or((0, v.size)),
-                None => (0, v.size),
-            };
-            let label = if v.mount.as_deref() == Some(Path::new("/")) {
+    let volumes = scan();
+    let labels: Vec<String> = volumes
+        .iter()
+        .map(|v| {
+            if v.mount.as_deref() == Some(Path::new("/")) {
                 // no label of its own: the app shows the path ("/"), or names it in the user's language
                 String::new()
             } else if !v.label.is_empty() {
                 v.label.clone()
             } else if v.network {
-                format!("{} ({})", v.mount.as_ref().and_then(|m| m.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), v.source)
+                network_label(v, &volumes)
             } else if let Some(name) = v.mount.as_ref().and_then(|m| m.file_name()) {
                 name.to_string_lossy().into_owned()
             } else if !v.model.is_empty() {
                 format!("{} ({})", v.model, human(v.size))
             } else {
                 human(v.size)
+            }
+        })
+        .collect();
+    volumes
+        .into_iter()
+        .zip(labels)
+        .enumerate()
+        .map(|(i, (v, label))| {
+            let root = v.root();
+            let (free, total) = match &v.mount {
+                Some(m) => free_and_total(m).unwrap_or((0, v.size)),
+                None => (0, v.size),
             };
             let kind = if v.network {
                 DriveKind::Network
@@ -380,6 +406,28 @@ mod tests {
     fn a_broken_escape_before_a_non_ascii_letter_is_kept_as_it_is() {
         assert_eq!(unescape_udev(r"\x1é"), r"\x1é");
         assert_eq!(unescape_udev(r"My\x20é"), "My é");
+    }
+
+    #[test]
+    fn network_mounts_show_their_folder_name_and_only_disambiguate_duplicates() {
+        let net = |mount: Option<&str>, source: &str| Volume {
+            mount: mount.map(PathBuf::from),
+            network: true,
+            source: source.to_string(),
+            ..Default::default()
+        };
+        let volumes = vec![
+            net(Some("/mnt/Anime"), "//10.10.10.10/Anime"),
+            net(Some("/mnt/Download"), "//10.10.10.10/Download"),
+            net(Some("/mnt/nas1/Media"), "//10.10.10.10/Media"),
+            net(Some("/mnt/nas2/Media"), "//10.10.10.20/Media"),
+            net(None, "//10.10.10.10/Fallback"),
+        ];
+        assert_eq!(network_label(&volumes[0], &volumes), "Anime");
+        assert_eq!(network_label(&volumes[1], &volumes), "Download");
+        assert_eq!(network_label(&volumes[2], &volumes), "Media (//10.10.10.10/Media)");
+        assert_eq!(network_label(&volumes[3], &volumes), "Media (//10.10.10.20/Media)");
+        assert_eq!(network_label(&volumes[4], &volumes), "//10.10.10.10/Fallback");
     }
 
     #[test]

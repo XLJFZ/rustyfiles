@@ -13,13 +13,16 @@ pub use rustdecoder::window::{WindowEvent, WindowState};
 use rustdecoder::window::{Placement, VideoWindow, WindowOptions};
 
 #[cfg(not(windows))]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct WindowState {
     pub playing: bool,
     pub position: f64,
     pub duration: f64,
     pub video_size: (u32, u32),
     pub ended: bool,
+    // the preview pane's player stops on these, as with rustdecoder's own state on Windows
+    pub error: Option<String>,
+    pub closed: bool,
 }
 
 #[cfg(not(windows))]
@@ -95,9 +98,28 @@ impl RdVideo {
     /// screen pixels). Blocks while the decoder and the audio device start: run it off the UI
     /// thread. Fails when rustdecoder cannot play the file.
     pub fn open(path: &Path, owner: isize, rect: [i32; 4], s: &Settings) -> Result<RdVideo, String> {
+        Self::open_popup(path, owner, rect, s, true)
+    }
+
+    /// A pane can change selection while the decoder opens. Keep its window hidden
+    /// and silent until the pane confirms this is still the selected file.
+    pub(crate) fn prepare_preview(path: &Path, owner: isize, rect: [i32; 4]) -> Result<RdVideo, String> {
+        Self::open_popup(path, owner, rect, &Settings { volume: 1.0, muted: false, looping: false }, false)
+    }
+
+    pub(crate) fn show_preview(&self, rect: [i32; 4], from: Option<f64>) {
+        self.reposition(rect);
+        if let Some(seconds) = from {
+            self.w().seek(seconds);
+        }
+        self.w().set_visible(true);
+        self.w().play();
+    }
+
+    fn open_popup(path: &Path, owner: isize, rect: [i32; 4], s: &Settings, start: bool) -> Result<RdVideo, String> {
         let place = Placement::Popup { owner, x: rect[0], y: rect[1], width: (rect[2] - rect[0]).max(1) as u32, height: (rect[3] - rect[1]).max(1) as u32 };
         let muted = s.muted || std::env::var_os("RUSTYFILES_MUTE").is_some();
-        let opts = WindowOptions { background: [0.0, 0.0, 0.0, 1.0], audio: true, muted, volume: s.volume, looping: s.looping, autoplay: true, visible: true, ring: 6 };
+        let opts = WindowOptions { background: [0.0, 0.0, 0.0, 1.0], audio: true, muted, volume: s.volume, looping: s.looping, autoplay: start, visible: start, ring: 6 };
         let win = VideoWindow::open(path, place, opts).map_err(|e| e.to_string())?;
         // a file that plays without sound says why in the log (issue 660: silent on some headphones, nothing written down)
         let st = win.state();
@@ -163,6 +185,10 @@ impl RdVideo {
     pub fn open(_path: &Path, _owner: isize, _rect: [i32; 4], _s: &Settings) -> Result<RdVideo, String> {
         Err("rustdecoder video popup is Windows-only".into())
     }
+    pub(crate) fn prepare_preview(_path: &Path, _owner: isize, _rect: [i32; 4]) -> Result<Self, String> {
+        Err("rustdecoder video popup is Windows-only".into())
+    }
+    pub(crate) fn show_preview(&self, _rect: [i32; 4], _resume_at: Option<f64>) {}
     pub fn state(&self) -> WindowState { WindowState::default() }
     pub fn toggle(&self) {}
     pub fn seek_fraction(&self, _f: f64) {}

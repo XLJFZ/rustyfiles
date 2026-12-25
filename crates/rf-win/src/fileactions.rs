@@ -1,7 +1,10 @@
 //! Type-specific file actions from Files' context menu: set as desktop background, install a
 //! font (for the current user — no administrator rights, no UAC). Blocking: off the UI thread.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::AddFontResourceW;
@@ -61,6 +64,99 @@ pub fn has_verb(p: &Path, verb: &str) -> bool {
     })
 }
 
+/// How long `can_print` keeps its answer for a type: a program installed or removed meanwhile is seen after this.
+const PRINT_FRESH: Duration = Duration::from_secs(60);
+
+/// Whether a type can be printed, by its extension in lower case, and when that was looked up.
+type PrintAnswers = HashMap<String, (Instant, bool)>;
+
+/// Whether the file can be printed: by the program its type opens with, or by another one registered for the type. Asked on the
+/// interface thread for every selected file while the menu is built, so a type is looked up once and its answer kept for a while: the
+/// lookup reads the registry and checks on the disk that the programs are still there.
+pub fn can_print(p: &Path) -> bool {
+    static ANSWERS: LazyLock<Mutex<PrintAnswers>> = LazyLock::new(Default::default);
+    let Some(ext) = p.extension() else { return false };
+    let mut answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+    print_answer(&mut answers, ext.to_string_lossy().to_lowercase(), Instant::now(), || has_verb(p, "print") || other_print_class(p).is_some())
+}
+
+/// The kept answer for `ext` while it is fresh, else a new one from `look_up`.
+fn print_answer(answers: &mut PrintAnswers, ext: String, now: Instant, look_up: impl FnOnce() -> bool) -> bool {
+    if let Some(&(at, yes)) = answers.get(&ext)
+        && now.duration_since(at) < PRINT_FRESH
+    {
+        return yes;
+    }
+    let yes = look_up();
+    answers.insert(ext, (now, yes));
+    yes
+}
+
+/// Prints the files. Those whose own program prints go to it together, as from Explorer's menu; each of the others goes to a program
+/// registered for its type that can. Call on the shell STA thread.
+pub fn print(owner: windows::Win32::Foundation::HWND, files: Vec<PathBuf>, screen: (i32, i32)) -> anyhow::Result<()> {
+    let (own, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| has_verb(p, "print"));
+    let mut result = Ok(());
+    if !own.is_empty() {
+        result = crate::ctxmenu::invoke_verb(owner, &crate::ctxmenu::ShellTarget::Items(own), "print", screen);
+    }
+    for p in others {
+        // (one file that fails does not keep the rest from the printer)
+        let printed = other_print_class(&p).ok_or_else(|| anyhow::anyhow!("no program prints this type")).and_then(|class| print_as(owner, &p, &class));
+        result = result.and(printed);
+    }
+    result
+}
+
+/// The class of a program that prints this type when the one it opens with cannot (issue 4992: browsers register no print command,
+/// so a PDF that opens in one had no Print although a PDF reader was installed). The programs offered to this user come first, then
+/// those of the PC. Reads the registry and looks for the programs on the disk: the interface thread asks `can_print`, which keeps
+/// the answer.
+fn other_print_class(p: &Path) -> Option<String> {
+    use windows_registry::{CLASSES_ROOT, CURRENT_USER};
+    let ext = format!(".{}", p.extension()?.to_string_lossy());
+    let user = CURRENT_USER.open(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\OpenWithProgids"));
+    let machine = CLASSES_ROOT.open(format!(r"{ext}\OpenWithProgids"));
+    let classes = [user, machine].into_iter().flatten().flat_map(|k| k.values().into_iter().flatten().map(|(name, _)| name).collect::<Vec<_>>());
+    first_that_prints(classes)
+}
+
+/// The first of these classes with a print command whose program is still on the PC (an uninstalled one can leave its class behind).
+fn first_that_prints(classes: impl IntoIterator<Item = String>) -> Option<String> {
+    use windows::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_EXECUTABLE, AssocQueryStringW};
+    let verb = wide("print");
+    classes.into_iter().filter(|c| !c.is_empty()).find(|c| {
+        let class = wide(c);
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: both strings end in a zero and `len` is the buffer's size in characters
+        let hr = unsafe { AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, PCWSTR(class.as_ptr()), PCWSTR(verb.as_ptr()), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len) };
+        let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+        hr == windows::Win32::Foundation::S_OK && Path::new(&String::from_utf16_lossy(&buf[..end])).is_file()
+    })
+}
+
+/// Runs the print command of `class` on the file, whatever its type opens with.
+fn print_as(owner: windows::Win32::Foundation::HWND, p: &Path, class: &str) -> anyhow::Result<()> {
+    use windows::Win32::UI::Shell::{SEE_MASK_CLASSNAME, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    let (file, class) = (wide(p), wide(class));
+    let dir = p.parent().map(wide);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_CLASSNAME | SEE_MASK_NOASYNC,
+        hwnd: owner,
+        lpVerb: windows::core::w!("print"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        lpClass: PCWSTR(class.as_ptr()),
+        nShow: windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: the strings outlive the call; `info` is set up as the API asks.
+    unsafe { ShellExecuteExW(&mut info)? };
+    Ok(())
+}
+
 /// Whether the file's type has a drop handler (`shellex\DropHandler` of the class Windows opens it with, the user's choice
 /// included): the shell then takes files dropped ON such a file, as Explorer does. A Python script runs with them (the Python
 /// launcher's handler), a zip takes them in, a `.vbs` or `.js` gets them as arguments. Registry reads only.
@@ -92,8 +188,8 @@ pub fn set_wallpaper(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Installs a font for the current user: copies it into
-/// `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, registers it under HKCU and tells running apps.
-/// Returns the installed copy.
+/// `%LOCALAPPDATA%\Microsoft\Windows\Fonts` and registers it under HKCU. Running apps are told
+/// by [`fonts_changed`], once after the last font. Returns the installed copy.
 pub fn install_font_for_user(path: &Path) -> anyhow::Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA yok"))?;
     let dir = PathBuf::from(base).join("Microsoft").join("Windows").join("Fonts");
@@ -115,9 +211,16 @@ pub fn install_font_for_user(path: &Path) -> anyhow::Result<PathBuf> {
     let w = wide(&dest);
     unsafe {
         AddFontResourceW(PCWSTR(w.as_ptr()));
-        let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_FONTCHANGE, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None);
     }
     Ok(dest)
+}
+
+/// Tells running apps the fonts changed. The broadcast waits on every window, so it is sent once
+/// for a whole batch and not per font (issue 5672: thousands of fonts took very long).
+pub fn fonts_changed() {
+    unsafe {
+        let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_FONTCHANGE, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None);
+    }
 }
 
 #[cfg(test)]
@@ -139,6 +242,33 @@ mod tests {
         assert!(is_inf(Path::new("cursor.INF")));
         assert!(!is_inf(Path::new("cursor.ini")));
         assert!(!is_inf(Path::new("no-extension")));
+    }
+
+    #[test]
+    fn printing_falls_back_to_the_first_program_that_can() {
+        // (Windows prints a registry file with Notepad; "txtfile" lost its print command when Notepad became a Store app)
+        let classes = ["", "rustyfiles-no-such-class", "exefile", "regfile"].map(String::from);
+        assert_eq!(first_that_prints(classes).as_deref(), Some("regfile"));
+        assert_eq!(first_that_prints(["exefile".to_string()]), None);
+        assert!(!can_print(Path::new("a.rf-no-such-type")));
+        assert!(!can_print(Path::new("no-extension")));
+        // (what this PC answers for a PDF depends on the programs on it)
+        println!("print for .pdf: own {}, other {:?}", has_verb(Path::new("a.pdf"), "print"), other_print_class(Path::new("a.pdf")));
+    }
+
+    #[test]
+    fn a_type_is_asked_for_printing_once_until_its_answer_is_old() {
+        let (mut kept, start) = (PrintAnswers::new(), Instant::now());
+        assert!(print_answer(&mut kept, "pdf".into(), start, || true));
+        // 31 more files of the type: nothing is looked up
+        for _ in 0..31 {
+            assert!(print_answer(&mut kept, "pdf".into(), start, || panic!("asked again")));
+        }
+        // a "no" is kept as well, and each type has its own answer
+        assert!(!print_answer(&mut kept, "xyz".into(), start, || false));
+        assert!(!print_answer(&mut kept, "xyz".into(), start, || panic!("asked again")));
+        // the program was removed: seen once the answer is old
+        assert!(!print_answer(&mut kept, "pdf".into(), start + PRINT_FRESH, || false));
     }
 
     #[test]

@@ -516,7 +516,8 @@ fn open_with_icon_locations(ext: &str) -> std::collections::HashMap<String, Stri
         let mut location = windows::core::PWSTR::null();
         let mut index = 0i32;
         if !name.is_empty() && unsafe { h.GetIconLocation(&mut location, &mut index) }.is_ok() {
-            out.insert(name, take(location));
+            // (looked up by the menu row's label, which is shown this way: see `parse_label`)
+            out.insert(readable_label(&name).to_string(), take(location));
         }
     }
     out
@@ -973,7 +974,18 @@ pub fn parse_label(raw: &str) -> (String, Option<String>, Option<char>) {
         }
         out.push(c);
     }
-    (out.trim().to_string(), hint, mnemonic)
+    (readable_label(out.trim()).to_string(), hint, mnemonic)
+}
+
+/// A name as the menu shows it: without the U+FFFD and spaces around a readable name (issue 5498: a verb registered under a
+/// name that lost its text, "�� EmEditor ��"). Damage inside the name, a name with no letter or digit left and a name without
+/// damage at its ends stay as they are. Display only: verbs and ids are untouched.
+pub fn readable_label(label: &str) -> &str {
+    let around = |c: char| c == '\u{FFFD}' || c.is_whitespace();
+    let inner = label.trim_matches(around);
+    // (U+FFFD in the whole and none in what is left: it was only at the ends)
+    let damaged_end = label.contains('\u{FFFD}') && !inner.contains('\u{FFFD}');
+    if damaged_end && inner.chars().any(char::is_alphanumeric) { inner } else { label }
 }
 
 /// "&Open\tCtrl+O" → ("Open", Some("Ctrl+O")); "&&" stays a literal ampersand.
@@ -1488,6 +1500,57 @@ mod tests {
         assert_eq!(parse_label("Save && Close"), ("Save & Close".to_string(), None, None));
         assert_eq!(parse_label("Rock & Roll"), ("Rock  Roll".to_string(), None, None));
         assert_eq!(parse_label("Trailing&"), ("Trailing".to_string(), None, None));
+    }
+
+    #[test]
+    fn damage_around_a_readable_name_is_not_shown() {
+        // issue 5498: a verb registered as "�� EmEditor ��"
+        for raw in ["\u{FFFD}\u{FFFD} EmEditor \u{FFFD}\u{FFFD}", "\u{FFFD}\u{FFFD} EmEditor", "EmEditor \u{FFFD}", " \u{FFFD} \u{FFFD}EmEditor\u{FFFD} "] {
+            assert_eq!(readable_label(raw), "EmEditor", "{raw:?}");
+        }
+        assert_eq!(parse_label("\u{FFFD}\u{FFFD} Em&Editor \u{FFFD}\u{FFFD}\tCtrl+E"), ("EmEditor".to_string(), Some("Ctrl+E".to_string()), Some('e')));
+        assert_eq!(parse_label("\u{FFFD}\u{FFFD} EmEditor(&E) \u{FFFD}\u{FFFD}"), ("EmEditor(E)".to_string(), None, Some('e')));
+        // a lone surrogate becomes U+FFFD on the way from UTF-16
+        assert_eq!(readable_label(&String::from_utf16_lossy(&[0xD800, 0x20, 0x41, 0x20, 0xDC00])), "A");
+        // left as they are: damage inside the name, no name at all, no damage
+        for raw in ["Em\u{FFFD}Editor", "\u{FFFD} Em\u{FFFD}Editor \u{FFFD}", "\u{FFFD}\u{FFFD}", "\u{FFFD} \u{FFFD}", "\u{FFFD} ... \u{FFFD}", "  EmEditor  ", "-", ""] {
+            assert_eq!(readable_label(raw), raw, "{raw:?}");
+        }
+    }
+
+    /// A context menu that knows no verbs: what [`read_menu`] needs to read a menu built here, with no shell object.
+    #[windows::core::implement(IContextMenu)]
+    struct NoVerbs;
+
+    impl windows::Win32::UI::Shell::IContextMenu_Impl for NoVerbs_Impl {
+        fn QueryContextMenu(&self, _: windows::Win32::UI::WindowsAndMessaging::HMENU, _: u32, _: u32, _: u32, _: u32) -> windows::core::HRESULT {
+            E_NOTIMPL
+        }
+        fn InvokeCommand(&self, _: *const windows::Win32::UI::Shell::CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetCommandString(&self, _: usize, _: u32, _: *const u32, _: windows::core::PSTR, _: u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    #[test]
+    fn a_damaged_menu_row_is_read_by_its_readable_name_and_keeps_its_id() {
+        unsafe {
+            let damaged = crate::wide::wide("\u{FFFD}\u{FFFD} Em&Editor \u{FFFD}\u{FFFD}");
+            let hmenu = CreatePopupMenu().unwrap();
+            InsertMenuW(hmenu, 0, MF_BYPOSITION | MF_STRING, 7, PCWSTR(damaged.as_ptr())).unwrap();
+            // a submenu not filled yet repeats its parent's text, damage and all: still told as one to leave for later
+            let sub = CreatePopupMenu().unwrap();
+            InsertMenuW(sub, 0, MF_BYPOSITION | MF_STRING, 8, PCWSTR(damaged.as_ptr())).unwrap();
+            InsertMenuW(hmenu, 1, MF_BYPOSITION | MF_STRING | windows::Win32::UI::WindowsAndMessaging::MF_POPUP, sub.0 as usize, PCWSTR(damaged.as_ptr())).unwrap();
+            let cm: IContextMenu = NoVerbs.into();
+            let mut later = Vec::new();
+            let items = read_menu(&cm, None, None, hmenu, 0, Some(&mut later));
+            let got: Vec<_> = items.iter().map(|i| (i.label.as_str(), i.id, i.mnemonic, i.deferred)).collect();
+            assert_eq!(got, [("EmEditor", 7, Some('e'), None), ("EmEditor", 0, Some('e'), Some(0))]);
+            let _ = DestroyMenu(hmenu);
+        }
     }
 
     #[test]

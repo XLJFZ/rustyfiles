@@ -23,7 +23,10 @@ pub(super) fn filter(entries: &mut [Emoji], mapped: &HashSet<char>) {
         chars.next().is_none().then(|| (entry.version, mapped.contains(&first)))
     }));
     for entry in entries {
-        entry.supported = entry.version <= limit && characters(&entry.sequence).all(|c| mapped.contains(&c));
+        // Segoe UI Emoji has the regional indicator letters and no flag made of them, so a flag showed as two letters
+        // (Discord, 2026-12-24). Windows' own panel leaves the flags out too.
+        let flag = entry.sequence.starts_with(|c| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c));
+        entry.supported = !flag && entry.version <= limit && characters(&entry.sequence).all(|c| mapped.contains(&c));
     }
 }
 
@@ -59,9 +62,9 @@ mod tests {
         });
         let mut mapped = "❤🔥👋😀🇹".chars().collect();
         filter(&mut entries, &mapped);
-        assert_eq!(entries.each_ref().map(|e| e.supported), [true, true, false, false, true, false, true, false]);
+        assert_eq!(entries.each_ref().map(|e| e.supported), [true, true, false, false, true, false, true, false], "a flag is two letters in Windows' font");
         mapped.extend("🫠🏻🇷".chars());
         filter(&mut entries, &mapped);
-        assert!(entries.iter().all(|e| e.supported));
+        assert!(entries.iter().all(|e| e.supported == (&*e.sequence != "🇹🇷")));
     }
 }
