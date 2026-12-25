@@ -30,16 +30,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::Icon;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::island;
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;
 use rf_win::dock::preview::{self, Input, Layout, Machine, Output};
 use rf_win::dock::winops::{self, WinRef};
-use rf_win::dock::DockApp;
+use rf_win::dock::{DockApp, DockItem};
 use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet, probe_size};
 
 use super::backdrop::IslandGlass;
@@ -63,6 +62,8 @@ pub struct IconInfo {
     pub icon_small: Option<Arc<RenderImage>>,
     /// The icon's centre, device px, screen coordinates.
     pub anchor_x: f32,
+    /// How far the icon reaches above the glass's top edge at its peak, dock units (`preview::icon_reach`).
+    pub reach: f32,
     /// The middle island's glass (its tone is the preview's).
     pub glass: Rc<RefCell<IslandGlass>>,
 }
@@ -147,6 +148,48 @@ pub fn icon_hover(info: Option<IconInfo>, cx: &mut App) {
         None => Input::Icon(None),
     };
     feed(input, cx);
+}
+
+/// DeleteTab can leave the window alive and visible while its card is open (#5642). Follow the same
+/// island's task list, keeping the surviving cards in place even when the foreground window changes.
+pub fn windows_changed(glass: &Rc<RefCell<IslandGlass>>, items: &[DockItem], cx: &mut App) {
+    if !cx.has_global::<PreviewHost>() {
+        return;
+    }
+    let h = host_g(cx);
+    let Some(info) = h.info.as_mut().filter(|i| Rc::ptr_eq(glass, &i.glass)) else { return };
+    if h.machine.shown().is_none() && h.machine.deadline().is_none() {
+        return;
+    }
+    let Some(app) = items.iter().find_map(|item| match item {
+        DockItem::App(a) if a.key == info.app.key && a.running() => Some(a),
+        _ => None,
+    }) else {
+        dismiss(cx);
+        return;
+    };
+    let before = &mut info.app.windows;
+    if *before == app.windows {
+        return;
+    }
+    let key = &info.app.key;
+    let order = preview::keep_order(h.orders.entry(key.clone()).or_default(), &app.windows);
+    let refs = updated_cards(&h.refs, before, &order, WinRef::of);
+    before.clone_from(&app.windows);
+    if refs != h.refs {
+        h.refs = refs;
+        if h.machine.shown() == Some(key) {
+            act(Output::Swap(key.clone()), cx);
+        }
+    }
+}
+
+// Keep the original process check. Only a newly listed window gets a new reference: a card closed
+// with the X may still have a live window while the app is shutting it down (#5175).
+fn updated_cards(cards: &[WinRef], before: &[isize], order: &[isize], lookup: impl Fn(isize) -> Option<WinRef>) -> Vec<WinRef> {
+    order.iter().filter_map(|&hwnd| {
+        if before.contains(&hwnd) { cards.iter().find(|w| w.hwnd == hwnd).copied() } else { lookup(hwnd) }
+    }).collect()
 }
 
 /// A button was pressed on an icon.
@@ -330,9 +373,30 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
     let unknown = sources.iter().take(cards.len()).filter(|s| s.is_none()).count();
     let probe_took = probe_started.elapsed();
     // Never taller than the room above the dock: a layout that would not fit has its boxes capped (the rows are not cut off).
-    let layout = preview::layout_in(&sources, work.width() as f32 / scale, if host::vertical(cx) { work.height() as f32 / scale } else { preview::room_above(glass.top, scale, host::size_on(host::active(cx), cx), work) });
+    let dock = host::size_on(host::active(cx), cx);
+    let near = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_preview_near);
+    // The near setting places the preview close to the glass (or clear of the grown icon under it) instead of the pop-up gap,
+    // on a bottom or a vertical dock alike.
+    let near_gap = preview::preview_gap(info.reach, dock);
+    let layout = if near && host::vertical(cx) {
+        preview::layout_in(&sources, preview::room_beside_with_gap(glass.left, scale, near_gap, work), work.height() as f32 / scale)
+    } else if near {
+        preview::layout_in(&sources, work.width() as f32 / scale, preview::room_above_with_gap(glass.top, scale, near_gap, work))
+    } else {
+        preview::layout_in(&sources, work.width() as f32 / scale, if host::vertical(cx) { work.height() as f32 / scale } else { preview::room_above(glass.top, scale, dock, work) })
+    };
     let size = layout.size();
-    let rect = if host::vertical(cx) { preview::beside_icon(info.anchor_x.round() as i32, glass.left, size, scale, host::size_on(host::active(cx), cx), work) } else { preview::above_icon(info.anchor_x.round() as i32, glass.top, size, scale, host::size_on(host::active(cx), cx), work) };
+    let rect = if host::vertical(cx) {
+        if near {
+            preview::beside_icon_with_gap(info.anchor_x.round() as i32, glass.left, size, scale, near_gap, work)
+        } else {
+            preview::beside_icon(info.anchor_x.round() as i32, glass.left, size, scale, dock, work)
+        }
+    } else if near {
+        preview::above_icon_with_gap(info.anchor_x.round() as i32, glass.top, size, scale, near_gap, work)
+    } else {
+        preview::above_icon(info.anchor_x.round() as i32, glass.top, size, scale, dock, work)
+    };
     let dark = info.glass.borrow().dark();
     let (count, hidden, anchor) = (cards.len(), grid.hidden, info.anchor_x.round() as i32);
     let _ = handle.update(cx, |v, _, cx| v.set_cards(cards, layout, info.icon.clone(), info.icon_small.clone(), scale, cx));
@@ -416,7 +480,16 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
     // the preview, or from an icon up out of the dock's window, is never reported by the toolkit's hover events. Read it here; the
     // machine ignores a repeat of what it already knows.
     if let (Some(cursor), Some((scale, _, glass))) = (geo::cursor(), popup_win::anchor_basis(cx))
-        && { let edge = host::dock_edge(cx); let axes = |r| rf_win::dock::layout::edge_axes(r, edge); let pointer = if host::vertical(cx) { (cursor.1, cursor.0) } else { cursor }; preview::pointer_away(pointer, axes(rect), axes(glass), scale, host::size_on(host::active(cx), cx)) }
+        && {
+            let edge = host::dock_edge(cx);
+            let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
+            let pointer = if host::vertical(cx) { (cursor.1, cursor.0) } else { cursor };
+            // Every island glass counts as the dock here. A running app on the left island opens this same preview and
+            // counting only the middle glass closed it while the pointer still rested on that icon (issue 5443).
+            let mut glasses = vec![axes(glass)];
+            glasses.extend([host::Kind::Left, host::Kind::Right].into_iter().filter_map(|kind| host::current_glass_rect(kind, cx)).map(|r| axes(r)));
+            preview::pointer_away(pointer, axes(rect), &glasses, scale, host::size_on(host::active(cx), cx))
+        }
     {
         feed(Input::Icon(None), cx);
         feed(Input::Preview(false), cx);
@@ -465,10 +538,31 @@ fn middle_closes(cx: &App) -> bool {
     cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_middle_close)
 }
 
-/// The x of a card, or a middle click on it: the window is asked to close. Its card goes when the window has (the next look).
-fn close_window(win: WinRef) {
+/// The x of a card, or a middle click on it: the window is asked to close, and its card goes at once.
+fn close_window(win: WinRef, cx: &mut App) {
     if !winops::close_window(win) {
         log::debug!("dock: a window could not be asked to close");
+        return;
+    }
+    let Some(key) = cx.try_global::<PreviewHost>().and_then(|h| h.machine.shown().cloned()) else { return };
+    let host = host_g(cx);
+    let before = host.refs.len();
+    host.refs.retain(|w| *w != win);
+    if host.refs.len() == before {
+        return;
+    }
+    if host.refs.is_empty() {
+        dismiss(cx);
+    } else {
+        // The close request does not destroy a window at once: Chrome keeps it visible (with nothing left to draw) while it
+        // tears it down. Waiting for `is_still` in the 100 ms look left its card blank under the pointer after an X click; a
+        // fresh hover was the only thing that rebuilt the cards from the task list (issue 5175). Take the card out here.
+        // (Like `act`: update the window from the message loop, not from inside this mouse event's update.)
+        let started = Instant::now();
+        cx.spawn(async move |cx| {
+            cx.update(|cx| show_now(key, started, cx));
+        })
+        .detach();
     }
 }
 
@@ -664,7 +758,7 @@ impl Render for PreviewView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(!live, |d| d.bg(icon_tile).when_some(self.icon.clone(), |d, img| d.child(gpui_kit::img(img).size(px(48.)))));
+                .when(!live, |d| d.bg(icon_tile).when_some(self.icon.clone(), |d, img| d.child(gpui::img(img).size(px(48.)))));
             // the title row, above the picture: the small icon, the title, and the x at the card's top right corner, on every card and
             // all the time (not over the picture: DWM's picture is drawn over everything of ours that lies on it)
             let row = div()
@@ -677,7 +771,7 @@ impl Render for PreviewView {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(div().size(px(16.)).flex_shrink_0().when_some(self.icon_small.clone(), |d, img| d.child(gpui_kit::img(img).size(px(16.)))))
+                .child(div().size(px(16.)).flex_shrink_0().when_some(self.icon_small.clone(), |d, img| d.child(gpui::img(img).size(px(16.)))))
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(
                     div()
@@ -690,12 +784,12 @@ impl Render for PreviewView {
                         .rounded_full()
                         .cursor_pointer()
                         .hover(move |s| s.bg(card_hot))
-                        .child(Icon::new(L::X).size(px(12.)).text_color(if hot { text } else { secondary }))
+                        .child(Icon::new(L::X).size(icon::XS).text_color(if hot { text } else { secondary }))
                         // the press is the x's: the card under it took the click as its own, brought the window forward and closed
                         // the preview, and the x never got it; the window closed only at a second try (issue 132)
                         .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
-                            close_window(win);
+                            close_window(win, cx);
                         })),
                 );
             root = root.child(
@@ -714,7 +808,7 @@ impl Render for PreviewView {
                     // on the release, as the taskbar does
                     .on_mouse_up(MouseButton::Middle, cx.listener(move |_, _, _, cx| {
                         if middle_closes(cx) {
-                            close_window(win);
+                            close_window(win, cx);
                         }
                     }))
                     .child(picture_box)
@@ -730,6 +824,17 @@ mod tests {
     use super::with_alpha;
 
     #[test]
+    fn an_open_preview_tracks_taskbar_changes_without_reopening_a_closed_card() {
+        use super::{WinRef, updated_cards};
+        let main = WinRef { hwnd: 1, pid: 10 };
+        let pet = WinRef { hwnd: 2, pid: 10 };
+        let hidden = updated_cards(&[main, pet], &[1, 2, 3], &[1, 3], |_| panic!("no new window"));
+        assert_eq!(hidden, [main]);
+        let restored = updated_cards(&hidden, &[1, 3], &[1, 3, 2], |h| (h == 2).then_some(pet));
+        assert_eq!(restored, [main, pet]);
+    }
+
+    #[test]
     fn the_previews_are_on_by_default_and_a_file_from_before_them_reads_as_on() {
         assert!(crate::settings::Settings::default().dock_hover_previews);
         assert!(crate::settings::Settings::parse_lenient_pub("theme = \"dark\"\n").unwrap().dock_hover_previews, "a file from before it: on");
@@ -741,7 +846,7 @@ mod tests {
 
     #[test]
     fn a_wash_keeps_its_colour_and_takes_the_opacity() {
-        let c = with_alpha(gpui_kit::rgb(0x000000).into(), 0.28);
+        let c = with_alpha(gpui::rgb(0x000000).into(), 0.28);
         assert!((c.a - 0.28).abs() < 1e-6);
         assert_eq!(c.l, 0.0);
     }

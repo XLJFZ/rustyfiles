@@ -240,8 +240,9 @@ impl Drop for Lcd {
 }
 
 /// Reads every display's brightness on a thread of its own and tells `callback` once (one snapshot per display, `available: false`
-/// for one that does not answer), then keeps the displays for [`Screens::set`].
-pub fn open_all(callback: impl Fn(&[BrightnessSnapshot]) + Send + 'static) -> Screens {
+/// for one that does not answer), then keeps the displays for [`Screens::set`]. `external` false: only the laptop's own panel; no
+/// other display is opened or sent anything.
+pub fn open_all(external: bool, callback: impl Fn(&[BrightnessSnapshot]) + Send + 'static) -> Screens {
     let queue = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (tx, rx) = channel::<Msg>();
     let q = queue.clone();
@@ -250,7 +251,7 @@ pub fn open_all(callback: impl Fn(&[BrightnessSnapshot]) + Send + 'static) -> Sc
         // (each display gets the tries of the first reading: `TRIES`)
         // (a laptop's own panel first, when it answers; then the displays that are asked over DDC/CI)
         let lcd = Lcd::open().and_then(|l| l.read().map(|s| (l, s)));
-        let opened: Vec<(Option<Monitors>, BrightnessSnapshot)> = displays().into_iter().map(|d| reading_of(|| Monitors::of(HMONITOR(d as *mut _)))).collect();
+        let opened: Vec<(Option<Monitors>, BrightnessSnapshot)> = external.then(displays).unwrap_or_default().into_iter().map(|d| reading_of(|| Monitors::of(HMONITOR(d as *mut _)))).collect();
         let snaps: Vec<BrightnessSnapshot> = lcd.iter().map(|(_, s)| *s).chain(opened.iter().map(|(_, s)| *s)).collect();
         let first_ddc = usize::from(lcd.is_some());
         callback(&snaps);
@@ -414,7 +415,7 @@ mod tests {
     #[ignore = "asks the monitors of the PC it runs on for their brightness; run by hand"]
     fn what_this_pcs_displays_say() {
         let (tx, rx) = channel();
-        let screens = open_all(move |list| {
+        let screens = open_all(true, move |list| {
             let _ = tx.send(list.to_vec());
         });
         let list = rx.recv_timeout(std::time::Duration::from_secs(8)).expect("a reading");

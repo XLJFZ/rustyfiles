@@ -134,6 +134,16 @@ pub fn set_app_id(id: &str) {
     }
 }
 
+/// Shows and hides this one window without DWM's fade.
+pub fn set_no_transitions(hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    // (a four-byte BOOL)
+    let off = 1u32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, std::mem::size_of::<u32>() as u32);
+    }
+}
+
 /// Windows 11 rounds this window's corners itself, with no border of its own: for an opaque popup, whose corners can't be cleared
 /// to transparent (an opaque window is what lets GPUI draw ClearType text).
 pub fn set_rounded_no_border(hwnd: isize) {
@@ -423,6 +433,8 @@ fn bring_to_front_inner(hwnd: isize, alt_tap: bool) {
         let h = HWND(hwnd as *mut _);
         let _ = ShowWindow(h, SW_SHOW);
         if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
+            // Windows can give a restored window the foreground and leave it under the other windows (issue 3446)
+            let _ = BringWindowToTop(h);
             return;
         }
         let front = GetForegroundWindow();

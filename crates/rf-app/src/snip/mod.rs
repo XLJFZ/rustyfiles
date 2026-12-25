@@ -43,7 +43,7 @@ mod toolbar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::desktop::geom::Rect;
 use rf_win::desktop::monitors::MonitorInfo;
 use rf_win::snip::capture::Captured;
@@ -492,18 +492,9 @@ pub fn cancel(cx: &mut App) {
     }
 }
 
-/// The typeface the snip's windows write in: the one chosen in Settings (as the file manager's windows do), else the component
-/// theme's. In the Dock's process that theme is the Dock's own (Segoe UI Variable), so the setting is read first (2026-12-15: "the
-/// snip does not have rustyfiles' chosen font").
+/// Even in the dock process a snip uses the chosen family, independent of Start's search field.
 pub(crate) fn ui_font(cx: &App) -> gpui::SharedString {
-    crate::themes::font()
-        .or_else(|| cx.try_global::<Settings>().and_then(|s| s.font.clone()))
-        .map(|f| {
-            // (the built-in Inal Sans is loaded only where it is asked for; this process may not have applied the app's theme)
-            crate::ui_font::prepare(&f, cx);
-            f.into()
-        })
-        .unwrap_or_else(|| gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+    cx.global::<rf_ui::Theme>().font_family.clone()
 }
 
 /// The user took `region` (device px of the virtual screen): the overlay goes away at once and the rest happens on a thread.
@@ -595,14 +586,17 @@ fn close_notice(cx: &mut App) {
 
 /// The Settings page's card for the one setting.
 pub fn settings_cards(p: &crate::theme::Palette, s: &Settings) -> Vec<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     vec![
-        crate::settings_view::section(p, t!("Ekran alıntısı")),
+        crate::settings_view::section(p, t!("Ekran alıntısı (rustyfiles'ın kendi)")),
+        // (when the key starts it, once for the group, not inside the first card's line: keylayer.rs `combos_wanted` takes
+        // Win+Shift+S only in shell mode, design 2.4, F8)
+        crate::settings_spec::note_line(p, t!("Win+Shift+S onu yalnızca rustyfiles Windows kabuğuyken başlatır; öbür durumda denetim merkezindeki düğmeyi ya da rustyfiles.exe --snip'i kullanın."), false).into_any_element(),
         crate::settings_view::card(
             p,
             L::Scissors,
             t!("Her alıntıyı Resimler içindeki Ekran Görüntüleri klasörüne kaydet"),
-            Some(t!("Kapalıyken alıntı yalnızca panoya kopyalanır; bildirimdeki Kaydet düğmesi onu elle kaydeder. Açıkken her alıntı ayrıca Ekran alıntısı YYYY-AA-GG SSddss.png adıyla kaydedilir. Ekran alıntısı Explorer çalışmıyorken Win+Shift+S ile (Windows tuşu anahtarı açıkken), Dock'un denetim merkezindeki düğmeyle ya da rustyfiles.exe --snip ile başlar.")),
+            Some(t!("Kapalıyken alıntı yalnızca panoya kopyalanır; bildirimdeki Kaydet düğmesi onu elle kaydeder. Açıkken her alıntı ayrıca Ekran alıntısı YYYY-AA-GG SSddss.png adıyla kaydedilir.")),
             crate::settings_view::sw("snip-autosave", p, s.snip_autosave, |s, v| s.snip_autosave = v),
         ),
         crate::settings_view::card(

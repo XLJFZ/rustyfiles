@@ -10,11 +10,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::bookmarks::Bookmark;
 use crate::theme::{self, Palette};
@@ -104,11 +104,18 @@ const VISIBLE: usize = 11;
 const MAX_ROWS: usize = 40;
 const ROW_H: f32 = 38.;
 const ROW_GAP: f32 = 2.;
-const SEARCH_DEBOUNCE: Duration = Duration::from_millis(60);
+// Baloo starts a process per query. Keep local matches immediate while a word is being typed.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 160 } else { 60 });
 
 /// Case-folded key for deduplicating Windows paths regardless of trailing separators.
 pub(crate) fn path_key(p: &Path) -> String {
     let raw = p.to_string_lossy();
+    #[cfg(target_os = "linux")]
+    if p.is_absolute() {
+        // Case and trailing backslashes distinguish files on Linux.
+        let trimmed = raw.trim_end_matches('/');
+        return if trimmed.is_empty() { "/".into() } else { trimmed.to_owned() };
+    }
     let trimmed = raw.trim_end_matches(['\\', '/']);
     if trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
         format!("{}\\", trimmed.to_lowercase())
@@ -504,7 +511,7 @@ impl QuickJump {
             .cursor_pointer()
             .when(sel, |d| d.bg(p.selection))
             .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
-            .child(Icon::new(icon).size(px(16.)).text_color(if sel { p.accent } else { p.text_secondary }))
+            .child(Icon::new(icon).size(icon::MD).text_color(if sel { p.accent } else { p.text_secondary }))
             .child(div().flex_shrink_0().max_w(px(220.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
             .when_some(tag, |d, t| {
                 d.child(
@@ -639,25 +646,10 @@ impl Render for QuickJump {
                             _ => {}
                         }
                     }))
-                    .child(
-                        div()
-                            .h(px(38.))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(theme::RADIUS_SM)
-                            .bg(p.hover)
-                            .child(
-                                crate::text_menu::input(&self.input)
-                                    .appearance(false)
-                                    .prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary)),
-                            ),
-                    )
+                    .child(crate::text_menu::palette_input(&self.input, &p, L::Search))
                     .child(div().relative().child(list).when(scrolls, |d| {
                         d.child(
-                            gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll)
-                                .id("quick-jump-scrollbar")
-                                .mode(gpui_kit::component::scroll::ScrollbarMode::Always),
+                            Scrollbar::vertical("quick-jump-scrollbar", &self.scroll, ScrollbarMode::Always),
                         )
                     }))
                     .when(total == 0, |d| {
@@ -777,6 +769,15 @@ mod tests {
         ];
         let (_, rows) = merge_rows(JumpMode::PickerOpen, None, "rustyfiles", &[], &indexed);
         assert_eq!(rows[0].path, PathBuf::from(r"C:\AI\rustyfiles"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn path_key_keeps_distinct_linux_names() {
+        assert_ne!(path_key(Path::new("/tmp/A")), path_key(Path::new("/tmp/a")));
+        assert_ne!(path_key(Path::new(r"/tmp/a\")), path_key(Path::new("/tmp/a")));
+        assert_eq!(path_key(Path::new("/tmp/a/")), "/tmp/a");
+        assert_eq!(path_key(Path::new("/")), "/");
     }
 
     #[test]

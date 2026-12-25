@@ -19,9 +19,10 @@
 //!
 //! NOT HEARD: the number badge Discord sets on its taskbar button (`ITaskbarList3::SetOverlayIcon`) goes to Explorer's taskbar alone.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::shellhost::appcmd::{Shell, shell_now};
 
@@ -33,34 +34,98 @@ const HSHELL_REDRAW: usize = 6;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 
-static WANTING: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
+/// How long a request holds an auto-hidden dock up: as long as the icon's bounce goes on (`ATTENTION_MS` in rf-app's `dock/feedback.rs`).
+/// The dot stays after that.
+const RAISE_FOR: Duration = Duration::from_secs(10);
+
+/// When a window asked for attention.
+pub struct Asked {
+    /// The start of the request the dock is raised for.
+    since: Instant,
+    /// Its latest flash. One request is many flashes, and some programs never stop flashing.
+    last: Instant,
+}
+
+static WANTING: Mutex<Option<HashMap<isize, Asked>>> = Mutex::new(None);
 static STARTED: OnceLock<()> = OnceLock::new();
 static NOTIFY: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// Turned on while the dock hides Explorer's taskbar (see [`suppress_min_rect`]).
 static SUPPRESS_MIN_RECT: AtomicBool = AtomicBool::new(false);
 
+/// The user wants none of this shown ([`set_ignored`]).
+static IGNORED: AtomicBool = AtomicBool::new(false);
+
+/// `Settings::dock_ignore_attention` (issue 4937): no dot, no bounce, and an auto-hidden dock stays away. Those that are there go.
+pub fn set_ignored(on: bool) {
+    if IGNORED.swap(on, Ordering::Relaxed) == on || !on {
+        return;
+    }
+    let had_some = WANTING.lock().unwrap_or_else(|e| e.into_inner()).take().is_some_and(|s| !s.is_empty());
+    if had_some && let Some(f) = NOTIFY.get() {
+        f();
+    }
+}
+
+/// Whether a flash counts. `windows` is Windows' own "Show flashing on taskbar apps" (Settings › Personalization › Taskbar):
+/// `TaskbarFlashing`, 0 when it is off, missing where it was never touched and on Windows 10. WHY it is asked: Windows tells a
+/// shell hook about the flash all the same, and its own taskbar leaves the button dark; the dock showed its dot (issue 4937).
+fn flash_counts(ignored: bool, windows: Option<u32>) -> bool {
+    !ignored && windows != Some(0)
+}
+
+/// [`flash_counts`] now. The registry is read at each flash: a few a second at most, on the listener's own thread, and a change in
+/// Windows' settings holds from the next one.
+fn counts_now() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let (mut value, mut len) = (0u32, 4u32);
+    // SAFETY: a plain read of one number into `value`, whose size is given
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+            w!("TaskbarFlashing"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut len),
+        )
+    };
+    flash_counts(IGNORED.load(Ordering::Relaxed), read.is_ok().then_some(value))
+}
+
 /// What one shell message does to the set of windows that want attention; `true` when the set changed. `foreground` is the window in
-/// front when the message came: a window that flashes while it is in front is already seen.
-pub fn apply(set: &mut HashSet<isize>, code: usize, hwnd: isize, foreground: isize) -> bool {
+/// front when the message came: a window that flashes while it is in front is already seen. A flash after a pause of [`RAISE_FOR`] is a
+/// new request (the next message in a chat still unread) and raises the dock again; one within it only goes on with the last.
+pub fn apply(set: &mut HashMap<isize, Asked>, code: usize, hwnd: isize, foreground: isize, now: Instant) -> bool {
     match code {
-        HSHELL_FLASH if hwnd != 0 && hwnd != foreground => set.insert(hwnd),
-        HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED | HSHELL_WINDOWDESTROYED => set.remove(&hwnd),
+        HSHELL_FLASH if hwnd != 0 && hwnd != foreground => {
+            let new = !set.contains_key(&hwnd);
+            let asked = set.entry(hwnd).or_insert(Asked { since: now, last: now });
+            if now.duration_since(asked.last) >= RAISE_FOR {
+                asked.since = now;
+            }
+            asked.last = now;
+            new
+        }
+        HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED | HSHELL_WINDOWDESTROYED => set.remove(&hwnd).is_some(),
         _ => false,
     }
 }
 
 /// Does window `hwnd` want attention?
 pub fn wants(hwnd: isize) -> bool {
-    WANTING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&hwnd))
+    WANTING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains_key(&hwnd))
 }
 
-/// Does any still-live background window currently want attention?
+/// Does any still-live background window hold an auto-hidden dock up, having asked for attention in the last [`RAISE_FOR`]?
 /// Prunes destroyed windows and the current foreground window so a missed shell-hook message
 /// cannot keep an auto-hidden dock pinned up.
 ///
 /// Only a window the user can see raises the dock: one that flashed and was then hidden (a chat app closed to its tray icon
 /// after a message) or cloaked (moved to another virtual desktop, a suspended app) keeps its dot but does not hold the dock up,
 /// as Windows' taskbar shows no button for it (issues 4809 and 4796: the auto-hidden dock stayed up with the pointer away).
+/// And only for a while: a chat left unread in the back kept the dock up until it was opened.
 pub fn any_wanting() -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -71,20 +136,21 @@ pub fn any_wanting() -> bool {
         return false;
     }
     let front = unsafe { GetForegroundWindow() }.0 as isize;
-    set.retain(|&h| h != front && unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
-    set.iter().any(|&h| {
+    set.retain(|&h, _| h != front && unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
+    set.iter().any(|(&h, asked)| {
         let hwnd = HWND(h as *mut _);
         let mut cloaked: u32 = 0;
         // SAFETY: plain reads of a window that may be gone already (then they fail and the window does not count)
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
         let is_cloaked = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4) }.is_ok() && cloaked != 0;
-        raises_dock(visible, is_cloaked)
+        raises_dock(visible, is_cloaked, asked.since.elapsed())
     })
 }
 
-/// Whether a window that wants attention holds an auto-hidden dock up: only while the user could see it ([`any_wanting`]).
-fn raises_dock(visible: bool, cloaked: bool) -> bool {
-    visible && !cloaked
+/// Whether a window that wants attention holds an auto-hidden dock up: only while the user could see it, and not for longer than
+/// [`RAISE_FOR`] ([`any_wanting`]).
+fn raises_dock(visible: bool, cloaked: bool, asked_for: Duration) -> bool {
+    visible && !cloaked && asked_for < RAISE_FOR
 }
 
 /// While Explorer's taskbar is hidden: answer `HSHELL_GETMINRECT` with TRUE so that Windows drops the minimize flight
@@ -165,10 +231,13 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
     if wp.0 == HSHELL_WINDOWDESTROYED {
         super::iconwatch::destroyed(lp.0);
     }
+    if wp.0 == HSHELL_FLASH && !counts_now() {
+        return LRESULT(0);
+    }
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     let changed = {
         let mut guard = WANTING.lock().unwrap_or_else(|e| e.into_inner());
-        apply(guard.get_or_insert_with(HashSet::new), wp.0, lp.0, front)
+        apply(guard.get_or_insert_with(HashMap::new), wp.0, lp.0, front, Instant::now())
     };
     if changed {
         if wp.0 == HSHELL_FLASH {
@@ -185,28 +254,55 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 mod tests {
     use super::*;
 
+    /// Issue 4937: neither the user's own switch nor Windows' setting lets a flash through to the dock.
+    #[test]
+    fn a_flash_counts_unless_windows_or_the_user_turned_flashing_off() {
+        assert!(flash_counts(false, None), "never touched, or Windows 10");
+        assert!(flash_counts(false, Some(1)));
+        assert!(!flash_counts(false, Some(0)), "Windows' own switch is off");
+        assert!(!flash_counts(true, None) && !flash_counts(true, Some(1)));
+    }
+
     /// Issues 4809 and 4796: a window that flashed and then went to its tray icon, or to another desktop, kept an auto-hidden dock
     /// up for good. Only a window the user can see holds it up.
     #[test]
     fn only_a_window_the_user_can_see_holds_the_dock_up() {
-        assert!(raises_dock(true, false));
-        assert!(!raises_dock(false, false), "hidden to its tray icon");
-        assert!(!raises_dock(true, true), "cloaked: another virtual desktop, a suspended app");
+        assert!(raises_dock(true, false, Duration::ZERO));
+        assert!(!raises_dock(false, false, Duration::ZERO), "hidden to its tray icon");
+        assert!(!raises_dock(true, true, Duration::ZERO), "cloaked: another virtual desktop, a suspended app");
+    }
+
+    /// A chat that flashed and was left unread kept an auto-hidden dock up until it was opened.
+    #[test]
+    fn a_request_raises_the_dock_for_a_while_and_the_next_one_raises_it_again() {
+        assert!(raises_dock(true, false, RAISE_FOR - Duration::from_millis(1)));
+        assert!(!raises_dock(true, false, RAISE_FOR));
+
+        let t = Instant::now();
+        let mut s = HashMap::new();
+        for sec in 0..30 {
+            apply(&mut s, HSHELL_FLASH, 10, 99, t + Duration::from_secs(sec));
+        }
+        assert_eq!(s[&10].since, t, "a window that never stops flashing is one request");
+        let later = t + Duration::from_secs(29) + RAISE_FOR;
+        assert!(!apply(&mut s, HSHELL_FLASH, 10, 99, later), "the dot was there already");
+        assert_eq!(s[&10].since, later, "a flash after a pause is a new request");
     }
 
     #[test]
     fn a_window_wants_attention_from_its_flash_until_it_comes_to_the_front_or_goes() {
-        let mut s = HashSet::new();
-        assert!(apply(&mut s, HSHELL_FLASH, 10, 99), "a window in the back flashes");
-        assert!(!apply(&mut s, HSHELL_FLASH, 10, 99), "it flashes again: nothing new");
-        assert!(!apply(&mut s, HSHELL_FLASH, 20, 20), "one that flashes while in front is already seen");
-        assert!(!apply(&mut s, 6, 10, 99), "a plain redraw changes nothing");
-        assert!(s.contains(&10) && !s.contains(&20));
-        assert!(!apply(&mut s, HSHELL_WINDOWACTIVATED, 30, 30), "another window to the front");
-        assert!(apply(&mut s, HSHELL_RUDEAPPACTIVATED, 10, 10), "the user switched to it");
+        let t = Instant::now();
+        let mut s = HashMap::new();
+        assert!(apply(&mut s, HSHELL_FLASH, 10, 99, t), "a window in the back flashes");
+        assert!(!apply(&mut s, HSHELL_FLASH, 10, 99, t), "it flashes again: nothing new");
+        assert!(!apply(&mut s, HSHELL_FLASH, 20, 20, t), "one that flashes while in front is already seen");
+        assert!(!apply(&mut s, 6, 10, 99, t), "a plain redraw changes nothing");
+        assert!(s.contains_key(&10) && !s.contains_key(&20));
+        assert!(!apply(&mut s, HSHELL_WINDOWACTIVATED, 30, 30, t), "another window to the front");
+        assert!(apply(&mut s, HSHELL_RUDEAPPACTIVATED, 10, 10, t), "the user switched to it");
         assert!(s.is_empty());
-        apply(&mut s, HSHELL_FLASH, 11, 99);
-        assert!(apply(&mut s, HSHELL_WINDOWDESTROYED, 11, 99), "a closed window wants nothing");
-        assert!(!apply(&mut s, HSHELL_FLASH, 0, 99), "no window, no dot");
+        apply(&mut s, HSHELL_FLASH, 11, 99, t);
+        assert!(apply(&mut s, HSHELL_WINDOWDESTROYED, 11, 99, t), "a closed window wants nothing");
+        assert!(!apply(&mut s, HSHELL_FLASH, 0, 99, t), "no window, no dot");
     }
 }

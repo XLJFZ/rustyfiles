@@ -117,6 +117,7 @@ enum MainMenu {
         m.addItem(item(String(localized: "Cards"), #selector(W.showCards(_:)), "3"))
         m.addItem(item(String(localized: "List"), #selector(W.showListStyle(_:)), "4"))
         m.addItem(item(String(localized: "Columns"), #selector(W.showColumns(_:)), "5"))
+        m.addItem(item(String(localized: "Gallery"), #selector(W.showGallery(_:)), "6"))
         m.addItem(item(String(localized: "Zoom In"), #selector(W.zoomIn(_:)), "+"))
         m.addItem(item(String(localized: "Zoom Out"), #selector(W.zoomOut(_:)), "-"))
         m.addItem(item(String(localized: "Bigger Interface"), #selector(W.interfaceBigger(_:)), "+", [.command, .option]))

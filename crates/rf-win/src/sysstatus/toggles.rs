@@ -11,7 +11,8 @@
 //! * THE POWER MODE (Settings > System > Power: best power efficiency, balanced, best performance) is the "overlay" of the active
 //!   power plan. Its two calls are exports of `powrprof.dll` that Microsoft's headers do not declare, in every Windows since 10
 //!   version 1709; they are looked up when first needed, so a Windows without them only has no such button. A power plan that
-//!   has no overlays (High performance, Ultimate) answers the reading with an error, and the button is left out too.
+//!   has no overlays (High performance, Ultimate) answers the reading with an error or an all-zero GUID over a known actual
+//!   overlay, and the button is left out too.
 
 use std::sync::Mutex;
 use std::sync::mpsc::{Sender, channel};
@@ -145,11 +146,33 @@ fn overlay_call(name: windows::core::PCSTR) -> Option<OverlayCall> {
     }
 }
 
+/// The mode from the two readings, or `None` where there is none to show. A plan with no overlays does not always answer
+/// the effective reading with an error: on Ultimate Performance it can succeed with an all-zero GUID while the actual
+/// overlay is performance (#5451), and reading that zero as balanced put the button back to "balanced" seconds after a
+/// press. An effective zero over a known actual overlay is that case, so the button is left out, as intended above.
+pub fn mode_from(effective: &GUID, actual: &GUID) -> Option<PowerMode> {
+    if *effective == GUID::zeroed() && (*actual == EFFICIENCY || *actual == PERFORMANCE) {
+        None
+    } else {
+        Some(mode_of(effective))
+    }
+}
+
 /// The power mode now; `None` where Windows has none to tell (see the module docs).
 pub fn power_mode() -> Option<PowerMode> {
     let read = overlay_call(s!("PowerGetEffectiveOverlayScheme"))?;
     let mut overlay = GUID::zeroed();
-    (unsafe { read(&mut overlay) } == 0).then(|| mode_of(&overlay))
+    if unsafe { read(&mut overlay) } != 0 {
+        return None;
+    }
+    // (the actual overlay only tells the overlay-less plan apart, see mode_from; without it the old reading stands)
+    let mut actual = GUID::zeroed();
+    if let Some(read_actual) = overlay_call(s!("PowerGetActualOverlayScheme")) {
+        if unsafe { read_actual(&mut actual) } != 0 {
+            actual = GUID::zeroed();
+        }
+    }
+    mode_from(&overlay, &actual)
 }
 
 /// The user pressed the button: asks Windows for that power mode. True when Windows took it.
@@ -202,6 +225,17 @@ mod tests {
             seen.push(m);
         }
         assert_eq!(seen, [PowerMode::Performance, PowerMode::Efficiency, PowerMode::Balanced]);
+    }
+
+    #[test]
+    fn an_overlay_less_plan_is_not_read_as_balanced() {
+        // #5451: effective zero over an actual performance overlay (Ultimate Performance) leaves the button out
+        assert_eq!(mode_from(&GUID::zeroed(), &PERFORMANCE), None);
+        assert_eq!(mode_from(&GUID::zeroed(), &EFFICIENCY), None);
+        // a balanced plan reads zero over zero, and a set overlay reads as itself
+        assert_eq!(mode_from(&GUID::zeroed(), &GUID::zeroed()), Some(PowerMode::Balanced));
+        assert_eq!(mode_from(&PERFORMANCE, &PERFORMANCE), Some(PowerMode::Performance));
+        assert_eq!(mode_from(&EFFICIENCY, &PERFORMANCE), Some(PowerMode::Efficiency));
     }
 
     /// On the PC it is run on, by hand: what Windows says (nothing is changed).

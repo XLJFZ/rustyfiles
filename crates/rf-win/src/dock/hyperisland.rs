@@ -139,12 +139,18 @@ pub enum Form {
     Expanded,
 }
 
+/// The longest an add-on notice waits for a pointer resting on it. The island never takes the focus, and a pointer that left it
+/// quickly could leave no "pointer out" behind: the notice then stood for ever (the owner, 2026-12-23, a hypersnip "Copied" notice).
+pub const MAX_HOVER_MS: u64 = 30_000;
+
 /// The activities and the form. Newest first.
 #[derive(Debug, Clone, Default)]
 pub struct Island {
     live: Vec<(Activity, u64)>,
     expanded: bool,
     notice_hovered: bool,
+    /// When the pointer came onto the add-on notice (`notice_hovered`), for `MAX_HOVER_MS`.
+    hover_since: u64,
     /// The user closed it with a double click: the activities stay (and their times run), nothing shows until the next double click
     /// or the next news.
     closed: bool,
@@ -210,7 +216,9 @@ impl Island {
         }
         if let Some((Activity::AddOn(n), until)) = self.live.first_mut() && n.v == 2 {
             self.notice_hovered = over;
-            if !over {
+            if over {
+                self.hover_since = now_ms;
+            } else {
                 *until = now_ms + n.ms;
             }
         }
@@ -229,6 +237,10 @@ impl Island {
     pub fn tick(&mut self, now_ms: u64) -> bool {
         if self.expanded {
             return false;
+        }
+        // (a pointer that left without the window hearing of it must not hold the notice for ever)
+        if self.notice_hovered && now_ms >= self.hover_since.saturating_add(MAX_HOVER_MS) {
+            self.hover_notice(false, now_ms);
         }
         let before = self.live.len();
         self.live.retain(|(a, until)| *until > now_ms || (self.notice_hovered && matches!(a, Activity::AddOn(_))));
@@ -308,7 +320,16 @@ impl Island {
 
     /// When the next activity is over (`None`: nothing will change by itself: empty, or expanded).
     pub fn next_deadline(&self) -> Option<u64> {
-        if self.expanded { None } else { self.live.iter().skip(usize::from(self.notice_hovered)).map(|(_, until)| *until).min() }
+        if self.expanded {
+            return None;
+        }
+        let held = self.notice_hovered.then(|| self.hover_since.saturating_add(MAX_HOVER_MS));
+        self.live.iter().skip(usize::from(self.notice_hovered)).map(|(_, until)| *until).chain(held).min()
+    }
+
+    /// The pointer stands on an add-on notice, which waits for it.
+    pub fn notice_hovered(&self) -> bool {
+        self.notice_hovered
     }
 
     /// Everything goes at once (the switch turned off, the Dock closing).
@@ -422,6 +443,13 @@ pub fn target_monitor(front: Option<Rect>, monitors: &[Rect], primary: Rect) -> 
     let Some(f) = front else { return primary };
     let (x, y) = ((f.left + f.right) / 2, (f.top + f.bottom) / 2);
     monitors.iter().copied().find(|m| x >= m.left && x < m.right && y >= m.top && y < m.bottom).unwrap_or(primary)
+}
+
+/// Whether an incoming activity should be skipped in full screen (issue 4747): with the switch on,
+/// song-change alerts stay away from full-screen programs (borderless included) while other alerts
+/// still show as before.
+pub fn suppress_in_fullscreen(kind: Kind, full_screen: bool, hide_music_fullscreen: bool) -> bool {
+    full_screen && hide_music_fullscreen && kind == Kind::Music
 }
 
 #[cfg(test)]
@@ -646,5 +674,25 @@ mod tests {
         let a = rect_for(Form::Compact, Some(Kind::Volume), mid, 1.0, false);
         let b = rect_for(Form::CompactAndMinimal, Some(Kind::Volume), mid, 1.0, false);
         assert_eq!(b.width(), a.width() + 8 + 36);
+    }
+
+    #[test]
+    fn music_alerts_can_be_suppressed_in_full_screen_without_hiding_other_alerts() {
+        assert!(suppress_in_fullscreen(Kind::Music, true, true));
+        assert!(!suppress_in_fullscreen(Kind::Music, false, true));
+        assert!(!suppress_in_fullscreen(Kind::Music, true, false));
+        for kind in [
+            Kind::Volume,
+            Kind::Brightness,
+            Kind::Headset,
+            Kind::Power,
+            Kind::Language,
+            Kind::SafeToRemove,
+            Kind::Transfer,
+            Kind::LockKey,
+            Kind::AddOn,
+        ] {
+            assert!(!suppress_in_fullscreen(kind, true, true), "{kind:?} still shows in full screen");
+        }
     }
 }

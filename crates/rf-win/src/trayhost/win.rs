@@ -43,12 +43,13 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Shell::SHFreeShared;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumPropsExW, EnumWindows, FindWindowExW, GWL_EXSTYLE,
-    FindWindowW, GetClassNameW, GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST, ICONINFO, IsWindow, KillTimer,
-    LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, RemovePropW, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendNotifyMessageW, SetLayeredWindowAttributes, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, UnregisterClassW, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    AllowSetForegroundWindow, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumPropsExW, FindWindowExW, GWL_EXSTYLE, GWL_STYLE,
+    FindWindowW, GetClassNameW, GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST, ICONINFO,
+    IDC_ARROW, IsWindow, KillTimer, LWA_ALPHA, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, RemovePropW,
+    SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, STYLESTRUCT, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SendNotifyMessageW, SetLayeredWindowAttributes, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, WINDOWPOS, WM_CLOSE,
+    WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     GetIconInfo, InSendMessage,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
@@ -95,24 +96,40 @@ fn class_of(h: HWND) -> Option<String> {
     (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
 }
 
+/// Upper bound on top-level `Shell_TrayWnd` windows scanned in a single lookup (guards against Z-order churn).
+const MAX_TRAY_WINDOWS: usize = 64;
+
 pub struct Win32Finder;
 
 impl TrayFinder for Win32Finder {
     fn tray_windows(&self) -> Vec<WindowInfo> {
-        unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
-            let out = unsafe { &mut *(l.0 as *mut Vec<WindowInfo>) };
+        // Walk top-level `Shell_TrayWnd` windows directly in the window manager instead of `EnumWindows` over every desktop window.
+        // The class is still read back with `GetClassNameW` so behavior stays identical to the full scan.
+        let mut out: Vec<WindowInfo> = Vec::new();
+        let mut seen = [0isize; MAX_TRAY_WINDOWS];
+        let mut seen_len = 0usize;
+        let mut after = HWND::default();
+        for _ in 0..MAX_TRAY_WINDOWS {
+            let Ok(h) = (unsafe { FindWindowExW(None, Some(after), w!("Shell_TrayWnd"), PCWSTR::null()) }) else {
+                break;
+            };
+            if h.0.is_null() {
+                break;
+            }
+            after = h;
+            let raw = h.0 as isize;
+            if seen[..seen_len].contains(&raw) {
+                break;
+            }
+            seen[seen_len] = raw;
+            seen_len += 1;
             if let Some(class) = class_of(h)
                 && class == TRAY_CLASS
             {
                 let mut pid = 0u32;
                 unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-                out.push(WindowInfo { hwnd: h.0 as isize, class, pid, exe: exe_file_name(pid) });
+                out.push(WindowInfo { hwnd: raw, class, pid, exe: exe_file_name(pid) });
             }
-            BOOL(1)
-        }
-        let mut out: Vec<WindowInfo> = Vec::new();
-        unsafe {
-            let _ = EnumWindows(Some(cb), LPARAM(&mut out as *mut _ as isize));
         }
         out
     }
@@ -460,17 +477,18 @@ impl TrayWindow for Win32Window {
         }
         unsafe {
             let hinst = GetModuleHandleW(None).map_err(|e| format!("module handle: {e}"))?;
+            let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
             let class = w!("Shell_TrayWnd");
-            let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, style: CS_DBLCLKS, lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: class, ..Default::default() };
+            let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, style: CS_DBLCLKS, lpfnWndProc: Some(wndproc), hInstance: hinst.into(), hCursor: arrow, lpszClassName: class, ..Default::default() };
             if RegisterClassExW(&wc) == 0 && windows::Win32::Foundation::GetLastError() != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS {
                 return Err(format!("RegisterClassExW: {}", windows::core::Error::from_thread()));
             }
             let child_class = w!("TrayNotifyWnd");
-            let cc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(child_proc), hInstance: hinst.into(), lpszClassName: child_class, ..Default::default() };
+            let cc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(child_proc), hInstance: hinst.into(), hCursor: arrow, lpszClassName: child_class, ..Default::default() };
             let _ = RegisterClassExW(&cc);
             self.class_registered = true;
-            // 1x1 and hidden; `mirror` gives it Explorer's rectangle
-            let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 1, 1, None, None, Some(hinst.into()), None)
+            // 1x1, hidden and click-through; `mirror` gives it Explorer's rectangle
+            let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, class, w!(""), WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 1, 1, None, None, Some(hinst.into()), None)
                 .map_err(|e| format!("CreateWindowExW: {e}"))?;
             self.hwnd = Some(hwnd);
             self.child = CreateWindowExW(Default::default(), child_class, w!(""), WS_CHILD, 0, 0, 1, 1, Some(hwnd), None, Some(hinst.into()), None).ok();
@@ -524,8 +542,10 @@ impl TrayWindow for Win32Window {
             // No Explorer (rustyfiles as the Windows shell): there is no taskbar to copy the facts from, and the one programs need
             // most was never set at all: `TaskbandHWND`, the window their taskbar calls go to. So no badge ever reached the dock
             // in shell mode (reported on the rustyfiles Discord for Discord and Teams; measured on Windows 11 26300 as the shell
-            // with the setting on: our `Shell_TrayWnd` had no such property). Our own taskband window is named while the dock
-            // wants the badges, and nothing is named otherwise, as before.
+            // with the setting on: our `Shell_TrayWnd` had no such property). Our own taskband window is named whether or not the
+            // dock wants the badges: with nothing named, a program's `ITaskbarList` could not start at all, and HiBit Uninstaller
+            // showed "Could not initialize taskbar" (E_NOTIMPL) on every scan (issue 5741). The window reads a badge only while
+            // the setting is on.
             EXPLORER_BAND.with(|e| e.set(0));
             // Our window stands where the Dock's reserved band is, hidden: a program that reads the taskbar's place from the window
             // (`GetWindowRect` of `Shell_TrayWnd`) finds the band, as the answers to `SHAppBarMessage` give it (issue 4468). Called
@@ -537,7 +557,7 @@ impl TrayWindow for Win32Window {
             }
             let mut name = TASKBAND_W.to_vec();
             name.push(0);
-            let value = crate::dock::badges::taskband(crate::dock::badges::enabled(), self.band.map_or(0, |b| b.0 as isize), 0);
+            let value = self.band.map_or(0, |b| b.0 as isize);
             unsafe {
                 let now = GetPropW(me, PCWSTR(name.as_ptr())).0 as isize;
                 if value == 0 {
@@ -643,6 +663,19 @@ thread_local! {
     static CORE: RefCell<Option<Rc<Core>>> = const { RefCell::new(None) };
     static LIFE: RefCell<Option<Lifecycle<Win32Window, Win32Broadcast>>> = const { RefCell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// Whether this tray host window is permitted to become visible (`RUSTYFILES_TRAY_VISIBLE`).
+    static ALLOW_VISIBLE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Strips `SWP_SHOWWINDOW` from `WM_WINDOWPOSCHANGING` flags while the tray host is configured to stay hidden,
+/// preventing external `ShowWindow` / `SetWindowPos` calls on `Shell_TrayWnd` from exposing our hidden window (issue #4872).
+fn window_pos_changing_flags(flags: u32, allow_visible: bool) -> u32 {
+    if allow_visible { flags } else { flags & !SWP_SHOWWINDOW.0 }
+}
+
+/// Strips `WS_VISIBLE` from `WM_STYLECHANGING` (`GWL_STYLE`) while the tray host is configured to stay hidden (issue #4872).
+fn style_changing_bits(style_new: u32, allow_visible: bool) -> u32 {
+    if allow_visible { style_new } else { style_new & !WS_VISIBLE.0 }
 }
 
 fn core_rc() -> Option<Rc<Core>> {
@@ -669,6 +702,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let tc = TASKBAR_CREATED.with(Cell::get);
     match msg {
+        WM_WINDOWPOSCHANGING => {
+            let pos = lp.0 as *mut WINDOWPOS;
+            if !pos.is_null() {
+                // SAFETY: Windows passes a valid `WINDOWPOS` pointer for `WM_WINDOWPOSCHANGING`.
+                let pos = unsafe { &mut *pos };
+                pos.flags = SET_WINDOW_POS_FLAGS(window_pos_changing_flags(pos.flags.0, ALLOW_VISIBLE.with(Cell::get)));
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_STYLECHANGING if (wp.0 as i32) == GWL_STYLE.0 => {
+            let st = lp.0 as *mut STYLESTRUCT;
+            if !st.is_null() {
+                // SAFETY: Windows passes a valid `STYLESTRUCT` pointer for `WM_STYLECHANGING`.
+                let st = unsafe { &mut *st };
+                st.styleNew = style_changing_bits(st.styleNew, ALLOW_VISIBLE.with(Cell::get));
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_COPYDATA => {
             let Some(core) = core_rc() else { return LRESULT(0) };
             // the COPYDATASTRUCT and its data are valid until this returns
@@ -817,8 +868,9 @@ fn note_local(msg: u32) {
 fn tick() {
     let Some(core) = core_rc() else { return };
     core.shared.beat();
-    // (Explorer's window is asked for outside the lifecycle's cell: the lookup can enumerate windows)
-    let explorer = core.explorer_tray();
+    // Only probe Explorer's tray window on ticks that will actually mirror it (`MIRROR_EVERY`), outside the lifecycle's cell.
+    let need_explorer = LIFE.with(|l| l.try_borrow().ok().and_then(|g| g.as_ref().map(|life| life.next_tick_mirrors())).unwrap_or(false));
+    let explorer = if need_explorer { core.explorer_tray() } else { None };
     let work = LIFE.with(|l| l.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|life| life.tick(explorer))));
     if let Some(work) = work
         && work.raised
@@ -900,6 +952,7 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
     }
     let tc = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_CREATED.with(|c| c.set(tc));
+    ALLOW_VISIBLE.with(|v| v.set(cfg.visible));
     let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "rustyfiles.exe".into());
     let relay = RelayCore::new(Win32Finder, Win32Sender { timeout_ms: FORWARD_TIMEOUT_MS }, SelfIdentity { hwnd: 0, pid: std::process::id(), exe });
     let core_cfg = CoreConfig {
@@ -990,6 +1043,7 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
         }
     });
     CORE.with(|c| *c.borrow_mut() = None);
+    ALLOW_VISIBLE.with(|v| v.set(false));
     log::info!("tray host: window destroyed, programs asked to add their icons again");
 }
 
@@ -1113,6 +1167,17 @@ mod gdi_tests {
     fn a_null_or_bad_handle_gives_nothing() {
         assert!(Win32Pixels.read(0).is_none());
         assert!(Win32Pixels.read(0x1234_5678).is_none());
+    }
+
+    #[test]
+    fn hidden_tray_host_strips_show_requests_unless_visible_is_enabled() {
+        let with_show = SWP_SHOWWINDOW.0 | SWP_NOACTIVATE.0 | SWP_NOMOVE.0 | SWP_NOSIZE.0;
+        assert_eq!(window_pos_changing_flags(with_show, false), SWP_NOACTIVATE.0 | SWP_NOMOVE.0 | SWP_NOSIZE.0);
+        assert_eq!(window_pos_changing_flags(with_show, true), with_show);
+
+        let with_visible = WS_POPUP.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0 | WS_VISIBLE.0;
+        assert_eq!(style_changing_bits(with_visible, false), WS_POPUP.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0);
+        assert_eq!(style_changing_bits(with_visible, true), with_visible);
     }
 
     #[test]

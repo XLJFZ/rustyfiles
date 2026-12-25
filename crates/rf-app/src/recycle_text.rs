@@ -5,7 +5,7 @@
 use crate::t;
 use rf_core::format;
 use rf_core::hotkey::Refusal;
-use rf_core::recycle_bin::{DeleteFacts, DeleteReport, Problem};
+use rf_core::recycle_bin::{DeleteFacts, DeleteReport, EmptyReport, Problem};
 
 pub fn delete_title() -> &'static str {
     t!("Kalıcı olarak silinsin mi?")
@@ -66,6 +66,33 @@ pub fn delete_status(r: &DeleteReport) -> (String, bool) {
         s.push_str(e);
     }
     (s, !r.all_done())
+}
+
+/// What the bin view's status line says after emptying the Recycle Bin (`None` when emptied cleanly).
+pub fn empty_status(r: &EmptyReport) -> Option<(String, bool)> {
+    if r.all_done() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if r.unknown {
+        parts.push(t!("Geri Dönüşüm Kutusu boşaltıldı mı doğrulanamadı").to_string());
+    } else {
+        if r.deleted > 0 {
+            parts.push(format!("{} {}", crate::i18n::items(r.deleted as usize), t!("kalıcı olarak silindi")));
+        }
+        if r.left > 0 {
+            parts.push(format!("{} {}", crate::i18n::items(r.left as usize), t!("silinemedi")));
+        }
+    }
+    if parts.is_empty() {
+        parts.push(t!("Geri Dönüşüm Kutusu boşaltılamadı").to_string());
+    }
+    let mut s = parts.join(" · ");
+    if let Some(e) = &r.error {
+        s.push_str(": ");
+        s.push_str(e);
+    }
+    Some((s, true))
 }
 
 /// One line for a size that cannot be saved. `capacity_mb` is the drive's size in MB (0 = unknown).
@@ -142,5 +169,23 @@ mod tests {
         for r in [Refusal::OnlyModifier, Refusal::WinKey, Refusal::KeyNotAllowed, Refusal::Reserved] {
             assert!(!refusal_text(r).is_empty() && !refusal_text(r).contains('\n'));
         }
+    }
+
+    #[test]
+    fn empty_status_reports_stuck_partial_error_and_unknown_outcomes() {
+        // Clean empty stays quiet.
+        assert_eq!(empty_status(&EmptyReport { before: 5, deleted: 5, left: 0, error: None, unknown: false }), None);
+        // Silent failure: 89 remain with no error.
+        let (s, problem) = empty_status(&EmptyReport { before: 89, deleted: 0, left: 89, error: None, unknown: false }).unwrap();
+        assert!(problem && s.contains("89"), "{s}");
+        // Partial empty.
+        let (s, problem) = empty_status(&EmptyReport { before: 10, deleted: 7, left: 3, error: None, unknown: false }).unwrap();
+        assert!(problem && s.contains('7') && s.contains('3'), "{s}");
+        // Error attached.
+        let (s, problem) = empty_status(&EmptyReport { before: 0, deleted: 0, left: 0, error: Some("denied".into()), unknown: false }).unwrap();
+        assert!(problem && s.ends_with(": denied"), "{s}");
+        // Unknown outcome.
+        let (s, problem) = empty_status(&EmptyReport { before: 4, deleted: 0, left: 0, error: Some("timeout".into()), unknown: true }).unwrap();
+        assert!(problem && s.ends_with(": timeout"), "{s}");
     }
 }

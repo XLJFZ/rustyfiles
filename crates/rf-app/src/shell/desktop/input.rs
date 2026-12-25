@@ -13,13 +13,13 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::desktop::items::{ItemId, Origin};
 
 use super::drop::{self, Accepts, DropAction, Effect, Over, Where, Why};
 use super::menupoint::Via;
 use super::policy::Refusal;
-use super::select::{Dir, Mods, rect_of};
+use super::select::{Dir, Mods, item_at, rect_of};
 use super::view::{Band, BandFade, DesktopView, Drag, Press};
 use super::{ExtendEnd, ExtendHome, ExtendLeft, ExtendRight, IconsLarge, IconsMedium, IconsSmall};
 use crate::actions::*;
@@ -240,15 +240,23 @@ impl DesktopView {
         }
         window.focus(&self.focus, cx);
         let mods = Mods { ctrl: ev.modifiers.control, shift: ev.modifiers.shift };
+        // Settings, "Open items with a single click": the desktop follows it as the file list does (issue 5013)
+        let single = opens_on_single_click(cx.global::<crate::settings::Settings>().single_click, self.item(id).is_some_and(|it| it.is_dir));
         if !mods.ctrl && !mods.shift && ev.click_count >= 2 {
             self.sel.only(id);
-            self.open_item(id, cx);
+            // with the single-click setting the first release has opened it already: a double click out of habit must not
+            // start a program twice, as in the file list
+            if !single {
+                self.open_item(id, cx);
+            }
             cx.notify();
             return;
         }
         self.sel.press(id, mods, &self.placed);
-        self.press = Some(Press { id: id.clone(), at: ev.position });
-        if slow.arms() {
+        // open on release, so the press can still become a drag, as in the file list
+        let open_on_release = slow.plain && single && ev.click_count == 1;
+        self.press = Some(Press { id: id.clone(), at: ev.position, open_on_release });
+        if !single && slow.arms() {
             self.arm_slow_click(id.clone(), window, cx);
         }
         cx.notify();
@@ -417,7 +425,7 @@ impl DesktopView {
     fn begin_drag(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.slow_click = None;
         let Some(press) = self.press.take() else { return };
-        let ids: Vec<ItemId> = if self.sel.is_selected(&press.id) { self.sel.selected.iter().cloned().collect() } else { vec![press.id.clone()] };
+        let ids = self.sel.drag_ids(&press.id, &self.placed);
         if ids.is_empty() {
             return;
         }
@@ -462,7 +470,7 @@ impl DesktopView {
         if let Some(b) = self.band.take() {
             // the band fades out where it was let go, as KDE Plasma's does, unless animations are off: then it is gone at once
             let r = rect_of(b.start, b.cur);
-            if crate::settings::animations() && (r.width() >= 3 || r.height() >= 3) {
+            if crate::settings::animations() && crate::settings::selection_fade_ms(cx.global::<crate::settings::Settings>()) > 0 && (r.width() >= 3 || r.height() >= 3) {
                 self.band_fade = Some(BandFade { rect: r, started: std::time::Instant::now() });
             }
             self.drag = None;
@@ -484,18 +492,21 @@ impl DesktopView {
             cx.notify();
             return;
         }
-        if self.press.take().is_some() {
+        if let Some(press) = self.press.take() {
             self.sel.release();
+            if press.open_on_release {
+                self.sel.only(&press.id);
+                self.open_item(&press.id, cx);
+            }
             cx.notify();
         }
     }
 
     /// The item under a canvas point, topmost first (not one of `exclude`).
     pub(super) fn over_at(&self, pt: (i32, i32), exclude: &[ItemId]) -> Option<Over> {
-        self.placed.iter().rev().find(|p| p.hit.contains(pt.0, pt.1) && !exclude.contains(&p.id)).and_then(|p| {
-            let it = self.item(&p.id)?;
-            Some(Over { id: p.id.clone(), accepts: self.accepts_of_item(it) })
-        })
+        let id = item_at(&self.placed, pt, self.expanded.as_ref(), exclude)?;
+        let it = self.item(id)?;
+        Some(Over { id: id.clone(), accepts: self.accepts_of_item(it) })
     }
 
     /// Whether these icons can only be moved on the layout, never handed to another program: a system icon has no file, and nothing is
@@ -542,6 +553,11 @@ impl DesktopView {
         let at = Where { over: over.as_ref(), cell };
         match drop::decide_icons(&d.ids, &at, d.files, self.read_only()) {
             DropAction::MoveIcons { .. } => {
+                // Alt or Ctrl+Shift: shortcuts to the items where they were let go, the icons stay (issue 862)
+                let paths = if d.files { self.paths_of(&d.ids) } else { Vec::new() };
+                if self.links_on_desktop(paths, d.cur, cx) {
+                    return;
+                }
                 let delta = (d.cur.0 - d.start.0, d.cur.1 - d.start.1);
                 self.move_icons(&d.ids, delta, cx);
             }
@@ -640,6 +656,10 @@ impl DesktopView {
         let (action, ids, _) = self.plan_external(&paths, over, pt);
         match action {
             DropAction::MoveIcons { .. } => {
+                // Alt or Ctrl+Shift: shortcuts to them where they were let go, the icons stay (issue 862)
+                if self.links_on_desktop(paths, pt, cx) {
+                    return cx.notify();
+                }
                 // the item that was grabbed is not known to the drop: the first one stands for the others, which keep their distance
                 let first = ids.first().cloned();
                 if let Some((_, r)) = first.as_ref().and_then(|f| self.cell_rect_on(f)) {
@@ -675,6 +695,32 @@ impl SlowClick {
     /// Whether this press may rename once the double-click time passes. Pure.
     fn arms(self) -> bool {
         self.plain && self.clicks == 1 && self.was_only && self.on_label && self.had_focus && !self.was_renaming
+    }
+}
+
+/// Whether a desktop item opens on one click under the single-click setting (issue 5013): the same choices as the file
+/// list's `hand_cursor`, so "Home only" leaves the desktop on double click. Pure.
+fn opens_on_single_click(pref: crate::settings::ClickPref, is_dir: bool) -> bool {
+    match pref {
+        crate::settings::ClickPref::Never | crate::settings::ClickPref::Home => false,
+        crate::settings::ClickPref::Folders => is_dir,
+        crate::settings::ClickPref::Always => true,
+    }
+}
+
+#[cfg(test)]
+mod single_click_tests {
+    use super::opens_on_single_click;
+    use crate::settings::ClickPref;
+
+    #[test]
+    fn the_desktop_follows_the_single_click_setting() {
+        assert!(opens_on_single_click(ClickPref::Always, false));
+        assert!(opens_on_single_click(ClickPref::Always, true));
+        assert!(opens_on_single_click(ClickPref::Folders, true), "a folder on the desktop");
+        assert!(!opens_on_single_click(ClickPref::Folders, false), "a file still takes two clicks");
+        assert!(!opens_on_single_click(ClickPref::Never, true));
+        assert!(!opens_on_single_click(ClickPref::Home, true), "Home only leaves the desktop alone");
     }
 }
 

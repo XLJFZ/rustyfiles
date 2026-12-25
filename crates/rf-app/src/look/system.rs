@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::look::hook::{HookHandle, LookEvent};
 use rf_win::look::keys::LookAction;
 use rf_win::look::target::TargetKind;
@@ -190,6 +190,11 @@ fn handle(m: HookMsg, cx: &mut App) {
 /// Önizleme rustyfiles içinden açıldı: Explorer seçimi izlenmez.
 pub fn app_source(cx: &mut App) {
     cx.default_global::<LookSystem>().source = None;
+}
+
+/// The preview shows a file of rustyfiles' list, not one of Explorer or the desktop (the system-wide preview).
+pub fn from_app(cx: &mut App) -> bool {
+    cx.default_global::<LookSystem>().source.is_none()
 }
 
 /// Önizleme açıkken Explorer'daki seçim 300 ms'de bir okunur (fareyle seçim değişikliği için).

@@ -2,8 +2,9 @@
 //! The DOCX writer is ours (a ZIP of a few XML parts, no outside program, no Word): headings, paragraphs with bold / italic / code /
 //! links, bulleted and numbered lists (nested), code blocks, quotes, tables, rules and pictures.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{Cursor, Read as _, Write as _};
 
 use crate::doc::{Block, Document, Image, Span};
 use crate::doc_read::base64_encode;
@@ -606,19 +607,147 @@ fn docx_numbering(nums: &[(u32, u32, u32)]) -> String {
     s
 }
 
+/// The parts of a reference `.docx` template the writer uses: its styles (with the built-in styles added where it lacks one),
+/// its theme and font table (so theme fonts and colours resolve as in the template) and its page size, margins, columns and grid.
+struct DocxTemplate {
+    styles: String,
+    theme: Option<Vec<u8>>,
+    font_table: Option<Vec<u8>>,
+    page: HashMap<String, String>,
+}
+
+/// A part of a template larger than this is not read (a reference document is small; a hostile ZIP is not read whole).
+const MAX_TEMPLATE_PART: u64 = 64 * 1024 * 1024;
+
+impl DocxTemplate {
+    fn read(bytes: &[u8]) -> anyhow::Result<Self> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes.to_vec())).map_err(|_| anyhow::anyhow!("the DOCX template is not a valid .docx file"))?;
+        let mut part = |name: &str| -> Option<Vec<u8>> {
+            let file = zip.by_name(name).ok()?;
+            let mut out = Vec::new();
+            file.take(MAX_TEMPLATE_PART).read_to_end(&mut out).ok()?;
+            Some(out)
+        };
+        let styles = part("word/styles.xml").ok_or_else(|| anyhow::anyhow!("the DOCX template has no word/styles.xml"))?;
+        let styles = String::from_utf8(styles).map_err(|_| anyhow::anyhow!("the DOCX template's styles.xml is not UTF-8"))?;
+        let styles = docx_template_styles(&styles)?;
+        let theme = part("word/theme/theme1.xml");
+        let font_table = part("word/fontTable.xml");
+        let mut page = HashMap::new();
+        if let Some(bytes) = part("word/document.xml") {
+            if let Ok(xml) = String::from_utf8(bytes) {
+                if let Ok(doc) = roxmltree::Document::parse(&xml) {
+                    // (the body's own sectPr: a paragraph's section break comes first in document order)
+                    let sect = doc
+                        .descendants()
+                        .find(|n| n.is_element() && n.tag_name().name() == "body")
+                        .and_then(|b| b.children().find(|n| n.is_element() && n.tag_name().name() == "sectPr"))
+                        .or_else(|| doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "sectPr").last());
+                    if let Some(sect) = sect {
+                        for child in sect.children().filter(|n| n.is_element()) {
+                            let name = child.tag_name().name();
+                            if matches!(name, "pgSz" | "pgMar" | "cols" | "docGrid") {
+                                if let Some(raw) = xml.get(child.range()) {
+                                    page.insert(name.to_string(), raw.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(DocxTemplate { styles, theme, font_table, page })
+    }
+}
+
+/// The template's styles, with the built-in style definitions it does not have added before `</w:styles>`. A reference document
+/// (Word's own, or Pandoc's) names headings and body text but may have no `Code` or `Quote` style; the missing ones keep their
+/// built-in look instead of falling back to Normal.
+fn docx_template_styles(template: &str) -> anyhow::Result<String> {
+    let parsed = roxmltree::Document::parse(template).map_err(|e| anyhow::anyhow!("the DOCX template's styles are damaged: {e}"))?;
+    anyhow::ensure!(parsed.root_element().tag_name().name() == "styles", "the DOCX template's word/styles.xml has no styles root");
+    let end = template.rfind("</w:styles>").ok_or_else(|| anyhow::anyhow!("the DOCX template's word/styles.xml has no closing styles tag"))?;
+    let mut out = String::with_capacity(template.len() + DOCX_STYLES.len());
+    let head = &template[..end];
+    let mut inserted_defaults = false;
+    if !template.contains("<w:docDefaults") {
+        if let (Some(line), Some(root)) = (DOCX_STYLES.lines().find(|l| l.starts_with("<w:docDefaults")), template.find("<w:styles")) {
+            if let Some(gt) = template[root..].find('>') {
+                let at = root + gt + 1;
+                out.push_str(&template[..at]);
+                out.push('\n');
+                out.push_str(line);
+                out.push('\n');
+                out.push_str(&template[at..end]);
+                inserted_defaults = true;
+            }
+        }
+    }
+    if !inserted_defaults {
+        out.push_str(head);
+    }
+    // (a reference document has its own default table style; our TableNormal must not be a second default beside it)
+    let default_table = parsed.descendants().any(|n| {
+        n.is_element() && n.tag_name().name() == "style" && n.attribute("type") == Some("table") && n.attribute("default") == Some("1")
+    });
+    for line in DOCX_STYLES.lines().filter(|l| l.starts_with("<w:style ")) {
+        let Some(id) = line.split("w:styleId=\"").nth(1).and_then(|rest| rest.split('"').next()) else { continue };
+        if !template.contains(&format!("w:styleId=\"{id}\"")) {
+            if id == "TableNormal" && default_table {
+                out.push_str(&line.replacen(" w:default=\"1\"", "", 1));
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+    }
+    out.push_str(&template[end..]);
+    Ok(out)
+}
+
 /// A document as a DOCX file's bytes.
-pub fn docx(doc: &Document, _notes: &mut Vec<String>) -> anyhow::Result<Vec<u8>> {
+pub fn docx(doc: &Document, notes: &mut Vec<String>) -> anyhow::Result<Vec<u8>> {
+    docx_with_template(doc, None, notes)
+}
+
+/// A document as a DOCX file's bytes, using `template` (a reference `.docx` the user chose) for its styles, theme, fonts and
+/// page setup; `None` keeps the built-in layout.
+pub fn docx_with_template(doc: &Document, template: Option<&[u8]>, _notes: &mut Vec<String>) -> anyhow::Result<Vec<u8>> {
+    let template = template.map(DocxTemplate::read).transpose()?;
     let mut o = DocxOut { rels: Vec::new(), media: Vec::new(), nums: Vec::new(), next_rel: 0, next_num: 1, next_doc_pr: 0 };
     let mut body = String::new();
     o.blocks(&doc.blocks, 0, false, None, &mut body);
     // a landscape source keeps its way round in the Word file too, as it does in the PDF (issue 4060)
-    let pg_sz = if doc.landscape { "<w:pgSz w:w=\"16838\" w:h=\"11906\" w:orient=\"landscape\"/>" } else { "<w:pgSz w:w=\"11906\" w:h=\"16838\"/>" };
+    let default_pg_sz = if doc.landscape { "<w:pgSz w:w=\"16838\" w:h=\"11906\" w:orient=\"landscape\"/>" } else { "<w:pgSz w:w=\"11906\" w:h=\"16838\"/>" };
+    let pg_sz = match &template {
+        Some(t) if !doc.landscape => t.page.get("pgSz").map_or(default_pg_sz, String::as_str),
+        _ => default_pg_sz,
+    };
+    let pg_mar = match &template {
+        Some(t) => t.page.get("pgMar").map_or("<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/>", String::as_str),
+        None => "<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/>",
+    };
+    let mut sect = format!("<w:sectPr>{pg_sz}{pg_mar}");
+    if let Some(t) = &template {
+        for name in ["cols", "docGrid"] {
+            if let Some(raw) = t.page.get(name) {
+                sect.push_str(raw);
+            }
+        }
+    }
+    sect.push_str("</w:sectPr>");
     let document = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><w:body>{body}<w:sectPr>{pg_sz}<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><w:body>{body}{sect}</w:body></w:document>"
     );
     let mut rels = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/>",
     );
+    if template.as_ref().is_some_and(|t| t.theme.is_some()) {
+        rels.push_str("<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/>");
+    }
+    if template.as_ref().is_some_and(|t| t.font_table.is_some()) {
+        rels.push_str("<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable\" Target=\"fontTable.xml\"/>");
+    }
     for (id, target, external) in &o.rels {
         let kind = if *external { "hyperlink" } else { "image" };
         let mode = if *external { " TargetMode=\"External\"" } else { "" };
@@ -629,8 +758,18 @@ pub fn docx(doc: &Document, _notes: &mut Vec<String>) -> anyhow::Result<Vec<u8>>
     let core = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:title>{title}</dc:title><dc:creator>rustyfiles</dc:creator></cp:coreProperties>"
     );
-    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpg\" ContentType=\"image/jpeg\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/></Types>";
+    let mut content_types = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpg\" ContentType=\"image/jpeg\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>",
+    );
+    if template.as_ref().is_some_and(|t| t.theme.is_some()) {
+        content_types.push_str("<Override PartName=\"/word/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>");
+    }
+    if template.as_ref().is_some_and(|t| t.font_table.is_some()) {
+        content_types.push_str("<Override PartName=\"/word/fontTable.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml\"/>");
+    }
+    content_types.push_str("</Types>");
     let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>";
+    let styles = template.as_ref().map_or(DOCX_STYLES, |t| t.styles.as_str());
 
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let deflated = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -644,9 +783,17 @@ pub fn docx(doc: &Document, _notes: &mut Vec<String>) -> anyhow::Result<Vec<u8>>
     put("_rels/.rels", root_rels.as_bytes(), deflated)?;
     put("word/document.xml", document.as_bytes(), deflated)?;
     put("word/_rels/document.xml.rels", rels.as_bytes(), deflated)?;
-    put("word/styles.xml", DOCX_STYLES.as_bytes(), deflated)?;
+    put("word/styles.xml", styles.as_bytes(), deflated)?;
     put("word/numbering.xml", docx_numbering(&o.nums).as_bytes(), deflated)?;
     put("docProps/core.xml", core.as_bytes(), deflated)?;
+    if let Some(t) = &template {
+        if let Some(theme) = &t.theme {
+            put("word/theme/theme1.xml", theme, deflated)?;
+        }
+        if let Some(fonts) = &t.font_table {
+            put("word/fontTable.xml", fonts, deflated)?;
+        }
+    }
     for (name, data) in &o.media {
         // (pictures are compressed already)
         put(name, data, stored)?;

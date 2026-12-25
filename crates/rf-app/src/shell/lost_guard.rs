@@ -14,6 +14,14 @@ pub fn decide(switch_on: bool, explorer_up: bool, guard_running: bool) -> bool {
     switch_on && !explorer_up && !guard_running
 }
 
+/// Whether a start with `first_arg` is one that looks for a lost guard: one the user means, with no switch or with a folder, never the
+/// background start a guard (or Explorer) makes. A `--settings=` start (the Dock's "Dock settings") is one too: it applies a waiting
+/// update as a plain start does (`installer::applies_update_at_start`), so after that update it was the only start, and the guard the
+/// update ended was never brought back (issue 4907).
+pub fn looks_at_start(first_arg: Option<&str>) -> bool {
+    first_arg.is_none_or(|a| !a.starts_with("--") || a.starts_with("--settings="))
+}
+
 /// Checks and, when the session lost its guard, starts it (off the interface thread; a few registry and window reads).
 pub fn restart_if_lost() {
     let Some(guard) = std::env::current_exe().ok().and_then(|e| rf_win::shell_switch::guard_next_to(&e)) else { return };
@@ -39,7 +47,16 @@ pub fn restart_if_lost() {
 
 #[cfg(test)]
 mod tests {
-    use super::decide;
+    use super::{decide, looks_at_start};
+
+    #[test]
+    fn a_settings_start_after_an_update_looks_for_the_guard_too() {
+        assert!(looks_at_start(None));
+        assert!(looks_at_start(Some(r"C:\Users")));
+        assert!(looks_at_start(Some("--settings=dock/dock")), "issue 4907");
+        assert!(!looks_at_start(Some("--background")));
+        assert!(!looks_at_start(Some("--pick")));
+    }
 
     #[test]
     fn the_guard_is_started_again_only_when_the_session_lost_it() {

@@ -49,6 +49,22 @@ pub fn walks_its_neighbours(aumid: &str) -> bool {
     ["microsoft.windows.photos_", "microsoft.photoslegacy_", "microsoft.zunemusic_", "microsoft.zunevideo_"].iter().any(|f| family.starts_with(f))
 }
 
+/// Whether Windows opens files of this kind with Media Player, which plays several files given to it at once as a list
+/// (`openrules::open_many`).
+pub fn opens_in_media_player(path: &Path) -> bool {
+    default_packaged_aumid(path).is_some_and(|id| plays_a_selection(&id))
+}
+
+/// Media Player, by the family of its AppUserModelID. Pure.
+///
+/// WHY only it (issues 5142 and 5250): of four songs opened one by one, each with its folder, it started each and dropped it for the
+/// next, and one was left; the same four given to it together, as File Explorer does, were all in its play queue. Photos opens each
+/// picture with its folder on purpose (issue 2098), and Movies & TV was not tried with several files.
+pub fn plays_a_selection(aumid: &str) -> bool {
+    let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
+    family.starts_with("microsoft.zunemusic_")
+}
+
 /// The apps that read the folder through the launcher's query for as long as they play, and lose it when the process that made the
 /// query ends: Movies & TV. Photos lists the folder itself once that process is gone (see [`launch`]), so it stays out of this list;
 /// Media Player is left as it was until it is seen to need the same. Pure.
@@ -107,6 +123,9 @@ pub const ARG: &str = "--open-with-folder";
 /// packaged apps call the helper (`CoInitializeSecurity`) does not make the query readable. Open with › Photos does not ask.
 pub fn launch(path: &Path, property: &str, ascending: bool) -> anyhow::Result<()> {
     use std::os::windows::process::CommandExt;
+    // Issue 5076: WinRT's `StorageFile`/`StorageFolder` cannot open paths with trailing-dot/space components.
+    let path = crate::wide::openable_path(path)?;
+    let path = path.as_path();
     let exe = std::env::current_exe()?;
     // (only the file manager's exe answers the argument: DirectLook's would show a window)
     if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("rustyfiles.exe")) {
@@ -189,7 +208,8 @@ pub fn helper_main() -> i32 {
 
 /// The launch itself, from this process (its query lives here: see [`launch`]).
 pub fn launch_in_this_process(path: &Path, property: &str, ascending: bool) -> anyhow::Result<()> {
-    launch_and_hold(path, property, ascending, None)
+    let path = crate::wide::openable_path(path)?;
+    launch_and_hold(&path, property, ascending, None)
 }
 
 /// [`launch_in_this_process`]; with the package family of an app of [`keeps_its_query`], the query is then kept alive (and the
@@ -333,6 +353,14 @@ mod tests {
         assert!(walks_its_neighbours("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
         assert!(!walks_its_neighbours("57469Pictureflect.PictureflectPhotoViewer_xxxx!App"), "another app opens through the shell");
         assert!(!walks_its_neighbours(""));
+    }
+
+    #[test]
+    fn only_media_player_plays_a_selection() {
+        assert!(plays_a_selection("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
+        assert!(!plays_a_selection("Microsoft.Windows.Photos_8wekyb3d8bbwe!App"), "Photos opens each picture with its folder");
+        assert!(!plays_a_selection("Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo"));
+        assert!(!plays_a_selection(""));
     }
 
     #[test]

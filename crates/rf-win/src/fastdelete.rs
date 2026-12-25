@@ -163,7 +163,8 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, files.len().max(1)) {
             s.spawn(|| {
-                while !tracker.cancel.load(Ordering::Relaxed) {
+                // WHY (issue 5533): this delete never read the paused flag, so the card said "Paused" and the files went on going
+                while !tracker.stopped() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(f) = files.get(i) else { return };
                     if let Err(e) = remove_file(f) {
@@ -181,6 +182,9 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
         return Ok(false);
     }
     for l in &links {
+        if tracker.stopped() {
+            return Ok(false);
+        }
         if let Err(e) = remove_link_or_dir(l) {
             log::info!("fastdelete: link {} ({e})", l.display());
         }
@@ -188,6 +192,9 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
     }
     // deepest first: walk order puts parents before their children
     for d in dirs.iter().rev() {
+        if tracker.stopped() {
+            return Ok(false);
+        }
         if let Err(e) = remove_link_or_dir(d) {
             log::info!("fastdelete: dir {} ({e})", d.display());
         }
@@ -266,6 +273,49 @@ mod tests {
         assert!(delete_permanent(&[victim.clone(), lone.clone()], tracker(), 8).unwrap());
         assert!(!victim.exists() && !lone.exists());
         assert_eq!(std::fs::read(keep.join("önemli.txt")).unwrap(), b"dokunma");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_paused_delete_waits_until_it_is_resumed_or_cancelled() {
+        let base = std::env::temp_dir().join(format!("rf-fastdel-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // paused from the start: not even an empty folder goes
+        let folders = base.join("folders");
+        std::fs::create_dir_all(folders.join("a/b")).unwrap();
+        let t = tracker();
+        t.paused.store(true, Ordering::Relaxed);
+        let (t2, p) = (t.clone(), folders.clone());
+        let work = std::thread::spawn(move || delete_permanent(&[p], t2, 2));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(folders.join("a/b").exists(), "nothing is deleted while paused");
+        assert!(!work.is_finished());
+        t.paused.store(false, Ordering::Relaxed);
+        assert!(work.join().unwrap().unwrap());
+        assert!(!folders.exists());
+
+        // paused at the first progress report, after one file
+        let files = base.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        for i in 0..200 {
+            std::fs::write(files.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let paused = Arc::new(AtomicBool::new(false));
+        let pause = paused.clone();
+        let mut t = Tracker::new(Box::new(move |_, _, _| pause.store(true, Ordering::Relaxed)), Arc::new(AtomicBool::new(false)));
+        t.paused = paused;
+        let t = Arc::new(t);
+        let (t2, p) = (t.clone(), files.clone());
+        let work = std::thread::spawn(move || delete_permanent(&[p], t2, 1));
+        // (a slow machine may take a while to get to the first file)
+        while !t.paused.load(Ordering::Relaxed) && !work.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(std::fs::read_dir(&files).unwrap().count(), 199);
+        t.cancel.store(true, Ordering::Relaxed);
+        assert!(!work.join().unwrap().unwrap(), "cancel ends the wait");
+        assert_eq!(std::fs::read_dir(&files).unwrap().count(), 199);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
