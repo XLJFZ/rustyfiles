@@ -761,11 +761,12 @@ pub struct Request {
     pub plain_folder: bool,
     /// When it was handed to the pool (for `Response::waited`).
     queued: std::time::Instant,
+    ticket: usize,
 }
 
 impl Request {
     pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-        Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, plain_folder: false, queued: std::time::Instant::now() }
+        Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, plain_folder: false, ticket: 0, queued: std::time::Instant::now() }
     }
 }
 
@@ -799,20 +800,25 @@ const LANE_THREADS: usize = 2;
 /// to 2.5 s on a warm thread (up to 30 s on a lane thread while the list's workers made their tiles through the shell
 /// at the same moment) and WIC's 12 ms; on an idle machine 23 to 75 ms and 9 ms. JPEG XL has its own decoder for the
 /// pane only: decoding full frames for every tile would be too costly. The shell still gets the files we cannot read.
-fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
+fn urgent_image(path: &Path, size: u32, kind: Kind, stale: impl Fn() -> bool) -> Result<Option<Bgra>, ()> {
     if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly) && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jxl"))
         && !is_online_only_path(path)
-        && let Some(b) = jxl::preview(path, size)
     {
-        return Some(b);
+        let image = jxl::preview(path, size, &stale);
+        if stale() {
+            return Err(()); // Drop the request without trying the shell or caching a failure.
+        }
+        if image.is_some() {
+            return Ok(image);
+        }
     }
     // (not a cloud placeholder: decoding it would download it; `get_image` asks for its picture without reading it)
     if matches!(kind, Kind::Thumbnail) && crate::pane_picture::handles(path) && !is_online_only_path(path) {
         if let Ok(b) = crate::pane_picture::decode(path, size) {
-            return Some(b);
+            return Ok(Some(b));
         }
     }
-    get_image(path, size, kind).ok()
+    Ok(get_image(path, size, kind).ok())
 }
 
 /// The picture of a worker's request: from our own thumbnail files when they have it (`thumb_disk`), else made as always and,
@@ -1058,6 +1064,7 @@ fn refresh_kept_icons(stack: &Mutex<Vec<Request>>, foreground: bool) {
 
 /// The lane for the picture the user is looking at (see `ThumbPool`): its own queue and a thread or two.
 struct Lane {
+    latest: Arc<AtomicUsize>,
     queue: Arc<Mutex<Vec<Request>>>,
     wake: Sender<()>,
 }
@@ -1066,7 +1073,9 @@ impl Lane {
     fn spawn(on_done: Arc<dyn Fn(Response) + Send + Sync>) -> Self {
         let queue: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
         let (wake, rx): (Sender<()>, Receiver<()>) = crossbeam_channel::unbounded();
+        let latest = Arc::new(AtomicUsize::new(0));
         for i in 0..LANE_THREADS {
+            let latest = latest.clone();
             let (q, rx, on_done) = (queue.clone(), rx.clone(), on_done.clone());
             std::thread::Builder::new()
                 .name(format!("rf-thumb-urgent-{i}"))
@@ -1080,14 +1089,18 @@ impl Lane {
                             let req = q.lock().pop();
                             let Some(req) = req else { break };
                             let started = std::time::Instant::now();
-                            let image = urgent_image(&req.path, req.size, req.kind).map(Arc::new);
-                            on_done(Response { key: req.key, image, dropped: false, waited: started - req.queued, took: started.elapsed(), urgent: true });
+                            let result = urgent_image(&req.path, req.size, req.kind, || {
+                                latest.load(Ordering::Relaxed).wrapping_sub(req.ticket) >= URGENT_KEEP
+                            });
+                            let dropped = result.is_err();
+                            let image = result.ok().flatten().map(Arc::new);
+                            on_done(Response { key: req.key, image, dropped, waited: started - req.queued, took: started.elapsed(), urgent: true });
                         }
                     }
                 })
                 .ok();
         }
-        Self { queue, wake }
+        Self { queue, wake, latest }
     }
 }
 
@@ -1264,9 +1277,11 @@ impl ThumbPool {
         }
     }
 
-    fn request_urgent(&self, req: Request) {
+    fn request_urgent(&self, mut req: Request) {
         let lane = self.lane.get_or_init(|| Lane::spawn(self.on_done.clone()));
         let mut q = lane.queue.lock();
+        // Keep the pane and Quick Look live together, even when one has already started decoding.
+        req.ticket = lane.latest.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         // Arrow keys through many files ask for one picture per file: only the newest are kept, a decode per file is never queued.
         let over = urgent_overflow(q.len());
         let dropped: Vec<Request> = q.drain(0..over).collect();
@@ -1282,7 +1297,9 @@ impl ThumbPool {
     pub fn clear(&self) {
         self.stack.lock().clear();
         if let Some(l) = self.lane.get() {
-            l.queue.lock().clear();
+            let mut q = l.queue.lock();
+            q.clear();
+            l.latest.fetch_add(URGENT_KEEP, Ordering::Relaxed);
         }
     }
 }

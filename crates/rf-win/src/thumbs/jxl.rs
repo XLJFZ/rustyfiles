@@ -57,7 +57,8 @@ fn read_preview(mut input: impl Read, side: u32) -> Option<Bgra> {
     (input.read(&mut num).ok()? == 0).then_some(Bgra { width, height, data })
 }
 
-pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
+pub(super) fn preview(path: &Path, size: u32, stale: impl Fn() -> bool) -> Option<Bgra> {
+    if stale() { return None; }
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_BYTES {
         return None;
@@ -74,11 +75,25 @@ pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
     let reader = std::thread::Builder::new().spawn(move || {
         let _ = tx.send(output.and_then(|pipe| read_preview(pipe, side)));
     });
-    let frame = reader.ok().and_then(|_| rx.recv_timeout(Duration::from_secs(30)).ok()).flatten();
+    let frame = reader.ok().and_then(|_| wait_for_frame(&rx, stale));
     if frame.is_none() {
         let _ = child.kill();
     }
     child.wait().ok()?.success().then_some(frame).flatten()
+}
+
+// Poll only while a child is running. A newer selection should not wait for a full decode.
+fn wait_for_frame(rx: &std::sync::mpsc::Receiver<Option<Bgra>>, stale: impl Fn() -> bool) -> Option<Bgra> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !stale() {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+            Ok(frame) => return frame,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    None
 }
 
 fn fitted(w: u32, h: u32, side: u32) -> (u32, u32) {
@@ -253,6 +268,19 @@ fn expand<T: Copy>(src: &[T], opaque: T) -> Option<[T; 4]> {
 mod tests {
     use super::*;
     use rf_convert::{Picture, PictureFormat, PictureOptions, encode_picture};
+
+    #[test]
+    fn a_stale_preview_stops_waiting_even_with_the_output_pipe_open() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let polls = std::cell::Cell::new(0);
+        assert!(wait_for_frame(&rx, || {
+            polls.set(polls.get() + 1);
+            polls.get() > 1
+        }).is_none());
+        assert_eq!(polls.get(), 2);
+        drop(tx);
+        assert!(wait_for_frame(&rx, || false).is_none());
+    }
 
     #[test]
     fn only_complete_bounded_worker_frames_are_displayed() {
