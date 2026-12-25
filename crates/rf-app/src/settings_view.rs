@@ -1853,11 +1853,13 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     // 2 px on either side. What stands above them gives the first row's half back, so that nothing moves)
     nav = if strip { nav.pt(rems(1.1875)) } else { nav.pt_5() };
     let (box_in_nav, box_in_page) = search_box_places(strip, at.sub);
+    // (none of what stands in the list shrinks: the list scrolls instead. A category that unfolds many pages, Files, made the list
+    // taller than the window, and the search box and the rows were pressed lower; the owner, 2026-12-25)
     if !strip {
-        nav = nav.child(typography::TITLE.apply(div()).px(space::SM).pb(space::MD).child(t!("Ayarlar")));
+        nav = nav.child(typography::TITLE.apply(div()).flex_shrink_0().px(space::SM).pb(space::MD).child(t!("Ayarlar")));
     }
     if box_in_nav {
-        nav = nav.child(crate::text_menu::search(&search, p).mt_0p5().mb(rems(0.5625)));
+        nav = nav.child(crate::text_menu::search(&search, p).flex_shrink_0().mt_0p5().mb(rems(0.5625)));
     }
     // Over glass the selected entry is a lens the engine draws behind the scene (slot 1): no fill and no accent bar, a probe that
     // reports the row's place on every paint instead. The page is only built for the active tab; the workspace names the one pane that
@@ -1868,6 +1870,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let nav_row = |selected: bool, key: u64, h: f32| {
         h_flex()
             .h(px(h))
+            .flex_shrink_0()
             .gap_3()
             .items_center()
             .relative()
@@ -1944,6 +1947,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         nav = nav.child(
             v_flex()
                 .id(("set-nav", k))
+                .flex_shrink_0()
                 .group("set-nav-row")
                 // (none under the last row: the list would scroll 1 px further)
                 .pt(rems(0.0625))
