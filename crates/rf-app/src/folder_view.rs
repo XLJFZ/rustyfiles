@@ -1499,7 +1499,7 @@ fn sort_reads_size(sort: SortSpec, then: SortThen, group: GroupBy) -> bool {
 /// `entries`, by the same rules and in the same order as in a folder. Inside a group the entries keep the order they come in.
 pub(crate) fn groups_of(entries: &[Entry], group: GroupBy) -> Vec<(String, Vec<usize>)> {
     let as_they_come = Arc::new((0..entries.len() as u32).collect());
-    let view = view_from_sorted(entries, as_they_come, &Filter::default(), SortSpec::default(), SortThen::default(), group, None);
+    let view = view_from_sorted(entries, as_they_come, &Filter::default(), SortSpec::default(), SortThen::default(), group, None, None);
     let mut out: Vec<(String, Vec<usize>)> = Vec::new();
     for row in &view.rows {
         match row {
