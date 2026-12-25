@@ -130,28 +130,51 @@ impl Plan {
             match result {
                 Ok(file) => completed.push((from, to, file)),
                 Err(error) => {
-                    let mut report = format!("{}\n→ {}\n{error}", from.display(), to.display());
-                    // Each handle was acquired before publishing its file and denies shared deletion.
-                    // Roll back that object even if other programs are working in the folder.
-                    for (previous_from, previous_to, file) in completed.into_iter().rev() {
-                        let undo = match file {
-                            Pending::Copy(copy) => remove_copy(&copy),
-                            Pending::Rename(source) => rename_handle(&source, previous_from),
-                            Pending::Transfer { source, copy } => {
-                                // Keep the destination if we cannot restore the source.
-                                set_delete_pending(&source, false).and_then(|_| remove_copy(&copy))
-                            }
-                        };
-                        if let Err(error) = undo {
-                            report.push_str(&format!("\n\n{}\n{}\n{error}", t!("Geri alma tamamlanamadı."), previous_to.display()));
-                        }
-                    }
-                    return Err(report);
+                    return Err(rollback(&completed, from, to, error));
                 }
+            }
+        }
+        // A process exit closes every handle, committing any pending deletions.
+        // Publish the complete family before marking even the first source.
+        for i in 0..completed.len() {
+            let (from, to, pending) = &mut completed[i];
+            if let Pending::Transfer { source, deleting, .. } = pending {
+                if let Err(error) = set_delete_pending(source, true) {
+                    let (from, to) = (*from, *to);
+                    return Err(rollback(&completed, from, to, error));
+                }
+                *deleting = true;
             }
         }
         Ok(())
     }
+}
+
+fn rollback(completed: &[(&Path, &Path, Pending)], from: &Path, to: &Path, error: io::Error) -> String {
+    let mut report = format!("{}\n→ {}\n{error}", from.display(), to.display());
+    // Keep a complete destination until every source deletion has been cancelled.
+    // If cancellation fails, the destination is the only guaranteed complete group.
+    let mut restored = true;
+    for (original, destination, pending) in completed.iter().rev() {
+        if let Pending::Transfer { source, deleting: true, .. } = pending
+            && let Err(error) = set_delete_pending(source, false)
+        {
+            restored = false;
+            report.push_str(&format!("\n\n{}\n{}\n→ {}\n{error}", t!("Geri alma tamamlanamadı."), original.display(), destination.display()));
+        }
+    }
+    for (previous_from, previous_to, file) in completed.iter().rev() {
+        let undo = match file {
+            Pending::Copy(copy) => remove_copy(copy),
+            Pending::Rename(source) => rename_handle(source, previous_from),
+            Pending::Transfer { copy, .. } if restored => remove_copy(copy),
+            Pending::Transfer { .. } => continue,
+        };
+        if let Err(error) = undo {
+            report.push_str(&format!("\n\n{}\n{}\n{error}", t!("Geri alma tamamlanamadı."), previous_to.display()));
+        }
+    }
+    report
 }
 
 fn open_file(path: &Path, access: u32, share: u32) -> io::Result<File> {
@@ -198,7 +221,7 @@ fn rename_handle(file: &File, to: &Path) -> io::Result<()> {
 enum Pending {
     Copy(File),
     Rename(File),
-    Transfer { source: File, copy: File },
+    Transfer { source: File, copy: File, deleting: bool },
 }
 
 fn set_delete_pending(file: &File, delete: bool) -> io::Result<()> {
@@ -223,12 +246,7 @@ fn move_no_replace(file: File, from: &Path, to: &Path) -> io::Result<Pending> {
         Ok(()) => Ok(Pending::Rename(file)),
         Err(error) if error.raw_os_error() == Some(17) => {
             let copy = copy_no_replace(from, to)?;
-            // Keep the source handle until the whole group commits. Cancelling
-            // deletion also works when a reader still holds the old name (#5612).
-            if let Err(error) = set_delete_pending(&file, true) {
-                return Err(with_cleanup(error, to, remove_copy(&copy)));
-            }
-            Ok(Pending::Transfer { source: file, copy })
+            Ok(Pending::Transfer { source: file, copy, deleting: false })
         }
         Err(error) => Err(error),
     }
@@ -369,6 +387,79 @@ mod tests {
             assert_eq!(fs::read(sidecar).unwrap(), b"xmp");
             assert_eq!(fs::read_dir(target).unwrap().count(), 0);
         });
+    }
+
+    // Exercise the post-copy transfer state without a second physical volume.
+    // Opening these handles on a single volume keeps the tests usable on CI.
+    fn published(plan: &Plan, marked: usize) -> Vec<(&Path, &Path, Pending)> {
+        let mut entries = Vec::new();
+        for (from, to) in &plan.files {
+            let source = open_file(from, DELETE.0, FILE_SHARE_READ.0).unwrap();
+            let copy = copy_no_replace(from, to).unwrap();
+            entries.push((from.as_path(), to.as_path(), Pending::Transfer { source, copy, deleting: false }));
+        }
+        for (_, _, entry) in entries.iter_mut().take(marked) {
+            let Pending::Transfer { source, deleting, .. } = entry else { unreachable!() };
+            set_delete_pending(source, true).unwrap();
+            *deleting = true;
+        }
+        entries
+    }
+
+    fn assert_family(dir: &Path) {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+        for (ext, bytes) in [("NEF", b"raw"), ("XMP", b"xmp"), ("ACR", b"acr")] {
+            assert_eq!(&fs::read(dir.join(format!("山.{ext}"))).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn transfer_rollback_restores_each_marked_prefix() {
+        for marked in 0..3 {
+            fixture(|raw, source, target| {
+                let plan = Plan::new(raw, Operation::Move, target.to_str().unwrap()).unwrap();
+                let entries = published(&plan, marked);
+                let (from, to, _) = &entries[marked];
+                let error = io::Error::other("injected mark failure");
+                let report = rollback(&entries, from, to, error);
+                drop(entries);
+                assert!(report.contains("injected mark failure"));
+                assert_family(source);
+                assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn failed_cancellation_preserves_all_published_members() {
+        fixture(|raw, source, target| {
+            let plan = Plan::new(raw, Operation::Move, target.to_str().unwrap()).unwrap();
+            let mut entries = published(&plan, 1);
+            // A handle without DELETE cannot cancel a disposition.
+            if let Pending::Transfer { source: handle, deleting, .. } = &mut entries[1].2 {
+                *handle = open_file(&plan.files[1].0, FILE_READ_DATA.0, FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0).unwrap();
+                *deleting = true;
+            }
+            let report = rollback(&entries, raw, &target.join("山.NEF"), io::Error::other("commit failed"));
+            drop(entries);
+            assert!(report.contains("山.XMP"));
+            assert_family(source);
+            assert_family(target);
+        });
+    }
+
+    #[test]
+    fn closing_handles_mid_commit_preserves_the_complete_destination() {
+        for marked in 0..=3 {
+            fixture(|raw, _, target| {
+                let plan = Plan::new(raw, Operation::Move, target.to_str().unwrap()).unwrap();
+                drop(published(&plan, marked));
+                assert_family(target);
+                for (index, (from, _)) in plan.files.iter().enumerate() {
+                    assert_eq!(from.try_exists().unwrap(), index >= marked);
+                }
+            });
+        }
     }
 
     #[test]
