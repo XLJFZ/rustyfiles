@@ -590,6 +590,8 @@ pub fn main_window_material(wanted: WindowBackgroundAppearance) -> WindowBackgro
 
 /// Style an interactive popup. On Windows 10 the system cannot hide its border or round its corners (issue 4333).
 pub fn style_popup(window: &Window, cx: &mut App, dark: bool, small_corners: bool) -> isize {
+    #[cfg(not(windows))]
+    let _ = (cx, small_corners);
     let hwnd = crate::look::window::hwnd_of(window);
     rf_win::window::set_dark_mode(hwnd, dark);
     #[cfg(windows)]
@@ -669,6 +671,17 @@ pub fn kind_color(cat: crate::icons::Category, dark: bool) -> Hsla {
         h.l *= 0.92;
     }
     h
+}
+
+/// The fill of a selected file or folder: the palette's quiet one, or the accent colour at the strength chosen in Settings → Files →
+/// Display → "Selected files" (issue 5235). Only the items themselves: the sidebar, menus and tabs keep the quiet fill.
+pub fn selected_item(p: &Palette, cx: &App) -> Hsla {
+    selected_item_at(p, cx.try_global::<crate::settings::Settings>().map_or(0, |s| s.selection_accent))
+}
+
+/// `percent` comes from a file anyone can edit: held at 60, above which the names lose their contrast on some accents.
+fn selected_item_at(p: &Palette, percent: u8) -> Hsla {
+    if percent == 0 { p.selection } else { Hsla { a: f32::from(percent.min(60)) / 100., ..p.accent } }
 }
 
 /// The selection marker shared by every list (sidebar, details, columns, menus): a short
@@ -762,7 +775,7 @@ pub fn command_bar_h(explorer: bool) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes, hex, properties_acrylic_for, solid_window_bg, window_glass_for};
+    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes, hex, properties_acrylic_for, selected_item_at, solid_window_bg, window_glass_for};
 
     #[test]
     fn caption_names_follow_language_changes_in_an_open_window() {
@@ -802,6 +815,16 @@ mod tests {
             assert_eq!((palette.dark, palette.black), (dark, black));
         }
         assert_ne!(Palette::black().card_bg, Palette::dark().card_bg);
+    }
+
+    /// Issue 5235: 0 is the quiet fill as before; a strength is the accent colour, never so strong that it hides the names.
+    #[test]
+    fn a_selected_file_can_take_the_accent_colour() {
+        for p in [Palette::light(), Palette::dark(), Palette::black()] {
+            assert_eq!(selected_item_at(&p, 0), p.selection);
+            assert_eq!(selected_item_at(&p, 35), gpui::Hsla { a: 0.35, ..p.accent });
+            assert_eq!(selected_item_at(&p, 255), gpui::Hsla { a: 0.6, ..p.accent });
+        }
     }
 
     #[test]

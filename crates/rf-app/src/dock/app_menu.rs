@@ -422,6 +422,8 @@ impl MenuView {
         // rustyfiles' Start: the app's pin there too, when Start is ours and the app is in its "All apps" (issue 174)
         let fixed = model::with_start_row(fixed, super::start::dock_pin_state(&app, cx));
         let fixed = model::with_window_rows(fixed, &monitors);
+        // the rows the user took out of the menu, last: the ones above are placed by rows that may be hidden
+        let fixed = model::without_hidden(fixed, &cx.global::<crate::settings::Settings>().dock_app_menu_hidden);
         self.active = Some(Active { app, windows, jump, icon, display_name: None, menu: Menu::new(fixed), sections: Vec::new() });
         self.shown = true;
         self.closing = false;
@@ -770,7 +772,7 @@ fn entry_picture(declared: bool, loaded: bool, failed: bool) -> EntryPicture {
 }
 
 /// The glyph and the text of a fixed row. The name row's text is the app's name.
-fn fixed_label(f: Fixed, app_name: &str) -> (Option<L>, String) {
+pub(super) fn fixed_label(f: Fixed, app_name: &str) -> (Option<L>, String) {
     match f {
         Fixed::Open if app_name.trim().is_empty() => (Some(L::Play), t!("Uygulamayı başlat").to_string()),
         Fixed::Open => (Some(L::Play), app_name.to_string()),
@@ -886,6 +888,17 @@ mod tests {
         let back = crate::settings::Settings::parse_lenient_pub(&toml::to_string_pretty(&off).unwrap()).unwrap();
         assert!(!back.dock_app_menu);
         assert!(crate::settings::Settings::parse_lenient_pub("dock_app_menu = 3\n").unwrap().dock_app_menu, "a wrong value falls back to the default");
+    }
+
+    #[test]
+    fn no_row_is_hidden_by_default_nor_by_a_file_from_before_the_list() {
+        use crate::settings::Settings;
+        assert!(Settings::default().dock_app_menu_hidden.is_empty());
+        assert!(Settings::parse_lenient_pub("dock_app_menu = true\n").unwrap().dock_app_menu_hidden.is_empty());
+        let some = Settings { dock_app_menu_hidden: vec!["admin".into(), "fit".into()], ..Default::default() };
+        let back = Settings::parse_lenient_pub(&toml::to_string_pretty(&some).unwrap()).unwrap();
+        assert_eq!(back.dock_app_menu_hidden, ["admin", "fit"]);
+        assert!(Settings::parse_lenient_pub("dock_app_menu_hidden = 3\n").unwrap().dock_app_menu_hidden.is_empty(), "a wrong value falls back to the default");
     }
 
     #[test]

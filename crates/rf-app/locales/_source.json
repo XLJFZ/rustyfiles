@@ -12629,9 +12629,9 @@
  },
  {
   "id": "37b90abb",
-  "key": "HyperDownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz",
-  "tr": "HyperDownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz",
-  "en": "HyperDownload is not installed: you can install it from Settings › Add-ons"
+  "key": "hyperdownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz",
+  "tr": "hyperdownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz",
+  "en": "hyperdownload is not installed: you can install it from Settings › Add-ons"
  },
  {
   "id": "d01a756c",
@@ -12653,9 +12653,9 @@
  },
  {
   "id": "dcdc4ca3",
-  "key": "HyperDownload ile indir",
-  "tr": "HyperDownload ile indir",
-  "en": "Download with HyperDownload"
+  "key": "hyperdownload ile indir",
+  "tr": "hyperdownload ile indir",
+  "en": "Download with hyperdownload"
  },
  {
   "id": "d5cb1948",
@@ -12719,9 +12719,9 @@
  },
  {
   "id": "ead038d0",
-  "key": "HyperDownload şu an çalışmıyor: bir indirme başlayınca kendiliğinden açılır.",
-  "tr": "HyperDownload şu an çalışmıyor: bir indirme başlayınca kendiliğinden açılır.",
-  "en": "HyperDownload isn't running: it starts by itself when a download begins."
+  "key": "hyperdownload şu an çalışmıyor: bir indirme başlayınca kendiliğinden açılır.",
+  "tr": "hyperdownload şu an çalışmıyor: bir indirme başlayınca kendiliğinden açılır.",
+  "en": "hyperdownload isn't running: it starts by itself when a download begins."
  },
  {
   "id": "11230b7f",
@@ -15182,9 +15182,9 @@
  },
  {
   "id": "d91e135c",
-  "key": "Tarayıcının indirmelerini HyperDownload'a verir. Henüz mağazalarda değil, elle yüklenir: tarayıcınızın düğmesine basın (klasör hazırlanır, yolu panoya kopyalanır, tarayıcı açılır). Tarayıcıda adres çubuğuna chrome://extensions yazın (Edge: edge://extensions, Brave: brave://extensions), Geliştirici modunu açın, \"Paketlenmemiş öğe yükle\"ye basın ve klasör kutusuna yolu yapıştırın.",
-  "tr": "Tarayıcının indirmelerini HyperDownload'a verir. Henüz mağazalarda değil, elle yüklenir: tarayıcınızın düğmesine basın (klasör hazırlanır, yolu panoya kopyalanır, tarayıcı açılır). Tarayıcıda adres çubuğuna chrome://extensions yazın (Edge: edge://extensions, Brave: brave://extensions), Geliştirici modunu açın, \"Paketlenmemiş öğe yükle\"ye basın ve klasör kutusuna yolu yapıştırın.",
-  "en": "Hands the browser's downloads to HyperDownload. It is not in the stores yet and is loaded by hand: press your browser's button (the folder is put ready, its path is copied to the clipboard, the browser opens). In the browser type chrome://extensions into the address bar (Edge: edge://extensions, Brave: brave://extensions), switch on Developer mode, press \"Load unpacked\" and paste the path into the folder box."
+  "key": "Tarayıcının indirmelerini hyperdownload'a verir. Henüz mağazalarda değil, elle yüklenir: tarayıcınızın düğmesine basın (klasör hazırlanır, yolu panoya kopyalanır, tarayıcı açılır). Tarayıcıda adres çubuğuna chrome://extensions yazın (Edge: edge://extensions, Brave: brave://extensions), Geliştirici modunu açın, \"Paketlenmemiş öğe yükle\"ye basın ve klasör kutusuna yolu yapıştırın.",
+  "tr": "Tarayıcının indirmelerini hyperdownload'a verir. Henüz mağazalarda değil, elle yüklenir: tarayıcınızın düğmesine basın (klasör hazırlanır, yolu panoya kopyalanır, tarayıcı açılır). Tarayıcıda adres çubuğuna chrome://extensions yazın (Edge: edge://extensions, Brave: brave://extensions), Geliştirici modunu açın, \"Paketlenmemiş öğe yükle\"ye basın ve klasör kutusuna yolu yapıştırın.",
+  "en": "Hands the browser's downloads to hyperdownload. It is not in the stores yet and is loaded by hand: press your browser's button (the folder is put ready, its path is copied to the clipboard, the browser opens). In the browser type chrome://extensions into the address bar (Edge: edge://extensions, Brave: brave://extensions), switch on Developer mode, press \"Load unpacked\" and paste the path into the folder box."
  },
  {
   "id": "524a71f7",
@@ -17421,9 +17421,9 @@
  },
  {
   "id": "03d27126",
-  "key": "Geri Dönüşüm Kutusu ve HyperDownload listede",
-  "tr": "Geri Dönüşüm Kutusu ve HyperDownload listede",
-  "en": "Recycle Bin and HyperDownload in the list"
+  "key": "Geri Dönüşüm Kutusu ve hyperdownload listede",
+  "tr": "Geri Dönüşüm Kutusu ve hyperdownload listede",
+  "en": "Recycle Bin and hyperdownload in the list"
  },
  {
   "id": "1864b635",
@@ -17447,9 +17447,9 @@
  },
  {
   "id": "e83df133",
-  "key": "Yeni sürüm çıkınca kendiliğinden kurulur; HyperDownload bir şey indiriyorsa indirme bitene kadar bekler. Kapalıyken yeni sürüm durum çubuğunda haber verilir.",
-  "tr": "Yeni sürüm çıkınca kendiliğinden kurulur; HyperDownload bir şey indiriyorsa indirme bitene kadar bekler. Kapalıyken yeni sürüm durum çubuğunda haber verilir.",
-  "en": "A new version is installed by itself; while HyperDownload is downloading something, it waits until the download ends. When off, the status bar tells you a new version is there."
+  "key": "Yeni sürüm çıkınca kendiliğinden kurulur; hyperdownload bir şey indiriyorsa indirme bitene kadar bekler. Kapalıyken yeni sürüm durum çubuğunda haber verilir.",
+  "tr": "Yeni sürüm çıkınca kendiliğinden kurulur; hyperdownload bir şey indiriyorsa indirme bitene kadar bekler. Kapalıyken yeni sürüm durum çubuğunda haber verilir.",
+  "en": "A new version is installed by itself; while hyperdownload is downloading something, it waits until the download ends. When off, the status bar tells you a new version is there."
  },
  {
   "id": "4554d7a9",
@@ -17781,9 +17781,9 @@
  },
  {
   "id": "a4fc8ec2",
-  "key": "Kenar çubuğundaki HyperDownload satırı, sayfayı sekme yerine kendi penceresinde açar",
-  "tr": "Kenar çubuğundaki HyperDownload satırı, sayfayı sekme yerine kendi penceresinde açar",
-  "en": "The sidebar's HyperDownload row opens the page in a window of its own instead of a tab"
+  "key": "Kenar çubuğundaki hyperdownload satırı, sayfayı sekme yerine kendi penceresinde açar",
+  "tr": "Kenar çubuğundaki hyperdownload satırı, sayfayı sekme yerine kendi penceresinde açar",
+  "en": "The sidebar's hyperdownload row opens the page in a window of its own instead of a tab"
  },
  {
   "id": "e9163c22",
@@ -18340,9 +18340,9 @@
  },
  {
   "id": "b7ebbd3f",
-  "key": "En altta Ayarlar'ın üstünde, listede Etiketler'in altında (HyperDownload ile birlikte) ya da sabitlenmiş klasörlerin arasında",
-  "tr": "En altta Ayarlar'ın üstünde, listede Etiketler'in altında (HyperDownload ile birlikte) ya da sabitlenmiş klasörlerin arasında",
-  "en": "At the bottom above Settings, in the list under Tags (with HyperDownload), or among pinned folders"
+  "key": "En altta Ayarlar'ın üstünde, listede Etiketler'in altında (hyperdownload ile birlikte) ya da sabitlenmiş klasörlerin arasında",
+  "tr": "En altta Ayarlar'ın üstünde, listede Etiketler'in altında (hyperdownload ile birlikte) ya da sabitlenmiş klasörlerin arasında",
+  "en": "At the bottom above Settings, in the list under Tags (with hyperdownload), or among pinned folders"
  },
  {
   "id": "dd7b5666",
@@ -19322,9 +19322,9 @@
  },
  {
   "id": "da7d1613",
-  "key": "Kurulunca kenar çubuğuna HyperDownload satırı gelir; indirmeler orada görünür. Tarayıcıdan indirme alması için aşağıdaki tarayıcı uzantısını tarayıcınıza yükleyin. İndirme klasörünü ve sayfanın sekmede mi ayrı pencerede mi açılacağını aşağıdaki ayarlardan seçersiniz.",
-  "tr": "Kurulunca kenar çubuğuna HyperDownload satırı gelir; indirmeler orada görünür. Tarayıcıdan indirme alması için aşağıdaki tarayıcı uzantısını tarayıcınıza yükleyin. İndirme klasörünü ve sayfanın sekmede mi ayrı pencerede mi açılacağını aşağıdaki ayarlardan seçersiniz.",
-  "en": "Once installed, a HyperDownload row comes to the sidebar; the downloads show there. For it to take downloads from the browser, load the browser extension below into your browser. The download folder, and whether the page opens in a tab or in a window of its own, are chosen in the settings below."
+  "key": "Kurulunca kenar çubuğuna hyperdownload satırı gelir; indirmeler orada görünür. Tarayıcıdan indirme alması için aşağıdaki tarayıcı uzantısını tarayıcınıza yükleyin. İndirme klasörünü ve sayfanın sekmede mi ayrı pencerede mi açılacağını aşağıdaki ayarlardan seçersiniz.",
+  "tr": "Kurulunca kenar çubuğuna hyperdownload satırı gelir; indirmeler orada görünür. Tarayıcıdan indirme alması için aşağıdaki tarayıcı uzantısını tarayıcınıza yükleyin. İndirme klasörünü ve sayfanın sekmede mi ayrı pencerede mi açılacağını aşağıdaki ayarlardan seçersiniz.",
+  "en": "Once installed, a hyperdownload row comes to the sidebar; the downloads show there. For it to take downloads from the browser, load the browser extension below into your browser. The download folder, and whether the page opens in a tab or in a window of its own, are chosen in the settings below."
  },
  {
   "id": "0e3389f5",
@@ -19530,9 +19530,9 @@
  },
  {
   "id": "fde5daf6",
-  "key": "HyperDownload ayarları",
-  "tr": "HyperDownload ayarları",
-  "en": "HyperDownload settings"
+  "key": "hyperdownload ayarları",
+  "tr": "hyperdownload ayarları",
+  "en": "hyperdownload settings"
  },
  {
   "id": "d22c4b6b",

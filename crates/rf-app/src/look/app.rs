@@ -44,6 +44,17 @@ pub(crate) fn step(forward: bool) {
     });
 }
 
+/// Delete (Shift+Delete: `permanently`) on the shown file: rustyfiles deletes it from the list the preview was opened from, asking
+/// its own question, and answers with `Msg::AfterDelete`. Nothing is deleted here: the list holds the file and knows the user's
+/// way of deleting (the Recycle Bin, Total Commander's question). The window that asks may come in front of this one, so this
+/// process lets it take the foreground.
+pub(crate) fn delete(path: std::path::PathBuf, permanently: bool) {
+    rf_win::look::win::allow_any_foreground();
+    std::thread::spawn(move || {
+        let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::Delete(path, permanently).encode());
+    });
+}
+
 /// Ayarlar sayfasını rustyfiles'ta açar (çalışmıyorsa başlatır).
 fn open_settings() {
     std::thread::spawn(|| {
@@ -51,7 +62,7 @@ fn open_settings() {
             return;
         }
         if let Ok(me) = std::env::current_exe() {
-            let _ = std::process::Command::new(me.with_file_name("rustyfiles.exe")).arg("--settings=directlook").spawn();
+            let _ = std::process::Command::new(me.with_file_name("rustyfiles.exe")).arg("--settings=preview/directlook").spawn();
         }
     });
 }
@@ -148,6 +159,8 @@ fn handle(msg: Msg, cx: &mut App) {
             LookManager::compare(a, b, cx);
         }
         Msg::Close => LookManager::close(cx),
+        Msg::AfterDelete(Some(p)) => LookManager::show_after_delete(p, cx),
+        Msg::AfterDelete(None) => LookManager::close(cx),
         Msg::Reload => {
             cx.set_global(LookSettings::load());
             // rustyfiles' settings too: language, theme, and whether it has a tray icon

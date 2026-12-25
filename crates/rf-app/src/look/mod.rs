@@ -277,6 +277,16 @@ impl LookManager {
         Self::with_active(cx, |v, w, cx| v.set_path(path, w, cx));
     }
 
+    /// The shown file was deleted from its list (Delete in this window): the next one is shown, and the window takes the keyboard
+    /// back from the list's window, which may have asked the question in front of it. Nothing while no preview is open.
+    pub fn show_after_delete(path: PathBuf, cx: &mut App) {
+        let path = native(path);
+        Self::with_active(cx, |v, w, cx| {
+            v.set_path(path, w, cx);
+            w.activate_window();
+        });
+    }
+
     pub fn run_and_close(cx: &mut App) {
         if let Some(p) = Self::current_path(cx) {
             rf_win::sta::run(move |_| {

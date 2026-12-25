@@ -180,12 +180,19 @@ pub struct GlassOptions {
     pub shape: Option<[f32; 4]>,
     /// A soft shadow outside the shape, drawn in the same pass (`None`: none, and no cost). Only meaningful with a `shape`.
     pub shadow: Option<Shadow>,
+    /// Two concave-shouldered "ears" hanging from the top corners of the shape, as a notch island's silhouette has: `[size, top]`,
+    /// both DEVICE px. `size` is the ear's width and height; `top` is the y of the visible top edge the ears hang from, from the
+    /// client area's top (the shape itself may reach higher, e.g. a notch's square-top trick extends it upward). Each ear is a
+    /// `size` square outside its side of the shape's top, minus a quarter disk bite centred on the square's bottom outer corner —
+    /// the same curve a window region's ear cut makes. `None` (or a size under ~1 device px): no ears. Only meaningful with a
+    /// `shape` whose top is square.
+    pub notch_ear: Option<[f32; 2]>,
 }
 
 impl GlassOptions {
     /// An ordinary window: exactly what `attach(hwnd, dark)` does.
     pub const fn window(dark: bool) -> GlassOptions {
-        GlassOptions { dark, radius_px: None, cut_corners: false, shape: None, shadow: None }
+        GlassOptions { dark, radius_px: None, cut_corners: false, shape: None, shadow: None, notch_ear: None }
     }
 
     /// The same options with a radius that cannot hurt: not a number is "what the system does", a negative one is a square corner. A
@@ -198,7 +205,10 @@ impl GlassOptions {
         };
         let shape = self.shape.map(|s| if s.iter().all(|v| v.is_finite()) { [s[0], s[1], s[2].max(0.0), s[3].max(0.0)] } else { [0.0; 4] });
         let shadow = self.shadow.and_then(Shadow::sanitized);
-        GlassOptions { radius_px, shape, shadow, ..self }
+        let notch_ear = self.notch_ear.and_then(|e| {
+            if e[0].is_finite() && e[1].is_finite() && e[0] > 1.0 { Some([e[0], e[1]]) } else { None }
+        });
+        GlassOptions { radius_px, shape, shadow, notch_ear, ..self }
     }
 
     /// Whether going from `self` to `new` changes only what the engine can draw again from the backdrop it already has (the shape, the

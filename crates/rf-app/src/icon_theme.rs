@@ -917,12 +917,21 @@ mod tests {
 
     #[test]
     fn special_folders_get_their_own_icon_names_without_leaking_to_subfolders() {
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\Downloads"))[0], "folder-downloads");
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\Documents"))[0], "folder-documents");
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\OneDrive\Pictures"))[0], "folder-pictures");
+        use rf_win::known::KnownFolder;
+        for (kind, parent, expected) in [
+            (KnownFolder::Downloads, r"C:\Users\x", "folder-downloads"),
+            (KnownFolder::Documents, r"C:\Users\x", "folder-documents"),
+            (KnownFolder::Pictures, r"C:\Users\x\OneDrive", "folder-pictures"),
+        ] {
+            // The name the folder has on this PC, which need not be the English one (issue 5506): OneDrive can name it in another
+            // language ("Documentos"), and a moved folder has any name, or none when it is a whole drive.
+            let path = kind.path();
+            let Some(name) = path.as_deref().and_then(Path::file_name) else { continue };
+            assert_eq!(special_folder_names(&Path::new(parent).join(name)).first(), Some(&expected), "{kind:?} is {name:?} here");
+            assert!(special_folder_names(&Path::new(r"C:\Users\x\Downloads").join(name)).is_empty(), "a nested {name:?} inside Downloads stays a plain folder");
+            assert!(special_folder_names(&Path::new(r"H:\Workspace\repo").join(name)).is_empty(), "project folders named {name:?} stay plain folders");
+        }
         assert!(special_folder_names(Path::new(r"C:\Users\x\Downloads\Subfolder")).is_empty(), "subfolders inside Downloads stay plain folders");
-        assert!(special_folder_names(Path::new(r"C:\Users\x\Downloads\Pictures")).is_empty(), "a nested Pictures inside Downloads stays a plain folder");
-        assert!(special_folder_names(Path::new(r"H:\Workspace\repo\Documents")).is_empty(), "project folders named Documents stay plain folders");
         assert!(special_folder_names(Path::new(r"C:\Users\x\Random")).is_empty());
     }
 

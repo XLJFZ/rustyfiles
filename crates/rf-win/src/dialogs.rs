@@ -19,7 +19,7 @@ pub enum Pick<'a> {
     File { filters: &'a [(&'a str, &'a str)] },
     /// Choose a folder.
     Folder,
-    /// Save as `default_name`.
+    /// Save as `default_name`. With more than one filter, the name takes the extension of the one picked.
     Save { filters: &'a [(&'a str, &'a str)], default_name: &'a str },
 }
 
@@ -50,8 +50,13 @@ pub fn pick(owner: HWND, title: &str, kind: Pick<'_>) -> Option<PathBuf> {
         }
         match &kind {
             Pick::Folder => opts |= FOS_PICKFOLDERS,
-            Pick::Save { default_name, .. } => {
+            Pick::Save { default_name, filters } => {
                 opts |= FOS_OVERWRITEPROMPT;
+                // (with a default extension set, the dialog changes the name's own when another kind is picked)
+                if let (true, Some((_, ext))) = (filters.len() > 1, default_name.rsplit_once('.')) {
+                    let e = wide(ext);
+                    let _ = dialog.SetDefaultExtension(PCWSTR(e.as_ptr()));
+                }
                 let n = wide(default_name);
                 let _ = dialog.SetFileName(PCWSTR(n.as_ptr()));
             }

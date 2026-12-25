@@ -45,13 +45,11 @@ pub enum PackPicture {
     Native,
 }
 
-/// Pack and appearance changes invalidate every pending/ready pack slot. Reuse the existing "clear cache"
-/// path: rare, and it also drops shell pictures that may have been drawn with the old icon theme.
+/// Pack and appearance changes invalidate every pending/ready pack slot in already-live caches.
+/// Avoids creating an unused DirectLook cache (and its worker threads) on startup appearance sync.
 pub fn clear_for_pack_change(cx: &mut App) {
-    let images = crate::look::LookManager::images(cx);
-    let _ = images.update(cx, |c, cx| {
-        c.clear_all(cx);
-    });
+    forget_shared_icons();
+    crate::thumb_cache::clear_memory(cx);
 }
 
 pub struct ImageCache {
@@ -552,18 +550,19 @@ impl ImageCache {
     /// A list row's picture (Details, Columns): a folder shows what is in it, as Explorer's medium icons do, brought to the row
     /// icon's size on the worker; files, and a folder until its preview has come (or when `previews` is off: Settings › "Show
     /// thumbnails"), get `icon` as before. A folder Windows gives no preview for (an empty one, a customised one) keeps its icon.
-    pub fn row_picture(&mut self, dir: &Path, e: &Entry, previews: bool, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    /// `side`: the square it is drawn in, in the interface's pixels (`icons::row_icon_side`).
+    pub fn row_picture(&mut self, dir: &Path, e: &Entry, side: u32, previews: bool, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         if previews
             && e.is_dir()
             && let Some(p) = {
                 // (at least 32 px: Windows draws a folder's contents only from its medium size up)
-                let px = ICON_PX.max(row_icon_px());
+                let px = ICON_PX.max(ui_px(side));
                 self.thumbnail_fit(dir, e, px, px, cx)
             }
         {
             return Some(p);
         }
-        self.icon(dir, e, cx)
+        self.icon_sized(dir, e, ui_px(side), cx)
     }
 
     /// Icon at an explicit pixel size (e.g. Grid/Cards/Desktop tiles when content thumbnails are off).
@@ -805,7 +804,7 @@ impl ImageCache {
         if !matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop) || pack.is_empty() {
             return PackPicture::Native;
         }
-        if skip_thumbnail_kinds && crate::icons::has_sure_thumbnail(e) {
+        if skip_thumbnail_kinds && (crate::icons::has_sure_thumbnail(e) || crate::icons::has_cloud_thumbnail(e)) {
             return PackPicture::Native;
         }
         let path = dir.join(&*e.name);
@@ -921,12 +920,22 @@ impl ImageCache {
         // (asked again after F5 or an icon change in Properties: in the Explorer look a pinned folder that was given a new icon kept
         // the old picture until the app was started again, issue 349)
         let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
-        let key = key_of(&[&"shell", &parsing, &px, &generation]);
+        // Settings › "Hide thumbnails of folders": a bookmark's, a pin's folder too (issue 4899)
+        let plain_folder = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.hide_folder_thumbnails);
+        let key = key_of(&[&"shell", &parsing, &px, &generation, &plain_folder]);
         let path = std::path::PathBuf::from(parsing);
-        let mut r = self.lookup(key, || Request::new(key, path, px, Kind::Thumbnail), true);
+        let mut r = self.lookup(
+            key,
+            || {
+                let mut req = Request::new(key, path, px, Kind::Thumbnail);
+                req.plain_folder = plain_folder;
+                req
+            },
+            true,
+        );
         if r.is_none() && generation > 0 {
             // the picture of before stays while the new one is made: the row does not blink
-            let before = key_of(&[&"shell", &parsing, &px, &(generation - 1)]);
+            let before = key_of(&[&"shell", &parsing, &px, &(generation - 1), &plain_folder]);
             if let Some(Slot::Ready(img)) = self.map.get(&before) {
                 r = Some(img.clone());
             }
@@ -1003,6 +1012,18 @@ impl ImageCache {
         r
     }
 
+    /// The icon Windows draws for `path`, for a list that has no listing entry for it (disk usage). Never a thumbnail: asking
+    /// for one would download a file kept in the cloud.
+    pub fn path_icon(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let px = row_icon_px();
+        let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        let key = key_of(&[&"path-icon", &path, &px, &generation]);
+        let r = self.lookup(key, || Request::new(key, path, px, Kind::Icon), true);
+        self.evict_over_budget();
+        self.release_evicted(cx);
+        r
+    }
+
     pub fn thumbnail(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         self.thumbnail_as(dir, e, size, false, None, cx)
     }
@@ -1024,6 +1045,24 @@ impl ImageCache {
     fn thumbnail_as(&mut self, dir: &Path, e: &Entry, size: u32, urgent: bool, fit: Option<u32>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         // (a picture made to fit a box is another picture than the one left as it came: its own place in the cache)
         let key_size = (size, fit);
+        // A cloud placeholder can have a thumbnail in Windows' cache (Phone Link, for example). Ask only for that picture:
+        // the ordinary thumbnail path can download the whole original, and a missing cache entry must fall back to the icon.
+        #[cfg(windows)]
+        if crate::icons::has_cached_thumbnail(e) && !rf_win::ftp::is_remote(dir) {
+            let path = dir.join(&*e.name);
+            let key = key_of(&[&"cached-thumb", &path, &e.modified_ms, &key_size]);
+            let found = self.lookup(key, || {
+                let mut req = Request::new(key, path, size, Kind::CachedThumbnail);
+                req.fit = fit;
+                req.urgent = urgent;
+                req
+            }, true);
+            self.evict_over_budget();
+            self.release_evicted(cx);
+            if found.is_some() {
+                return found;
+            }
+        }
         // A type outside our own list that a thumbnail provider is registered for (a sound file, a font, what an installed extension
         // draws: issue 307): its own picture when it has one. Until that is known, and when it has none, a tile shows what it would
         // for any other file (the theme's, the pack's or the type's icon, below); the pane, which asks urgently, shows its own.
@@ -1047,7 +1086,11 @@ impl ImageCache {
                 return own;
             }
         }
+        // A cloud placeholder's picture, as File Explorer shows it (issue 1745): asked without the file being read (`Kind::Cloud`).
+        // Not on an FTP server (no placeholders there anyway).
+        let cloud = crate::icons::has_cloud_thumbnail(e) && !rf_win::ftp::is_remote(dir);
         let sure_thumb = crate::icons::has_sure_thumbnail(e)
+            || cloud
             || (!e.is_dir() && !e.is_cloud_placeholder() && self.entry_category(dir, e, cx) == crate::icons::Category::Video);
         // The theme folder's picture for what has no content picture (a folder too: the theme's folder wins over its preview).
         let ext = crate::icons::icon_ext(e);
@@ -1079,7 +1122,9 @@ impl ImageCache {
             let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
             key_of(&[&"dirpathL", &dir, &&*e.name, &e.modified_ms, &e.attrs, &key_size, &generation])
         } else if per_file {
-            file_picture_key(urgent && wants_thumb, dir, &e.name, &e.modified_ms, e.size, key_size)
+            // (whether the file is online-only too: once it is downloaded, its size and time are the same, and the type's icon a
+            // placeholder fell back to was kept in its place, issue 1745)
+            file_picture_key(urgent && wants_thumb, dir, &e.name, &(e.modified_ms, cloud), e.size, key_size)
         } else if e.is_dir() {
             key_of(&[&"dirL", &key_size])
         } else {
@@ -1087,7 +1132,11 @@ impl ImageCache {
         };
         let part = crate::icons::part_of_archive(e).is_some();
         let path = if sftp || part { rf_win::thumbs::stand_in(e.is_dir(), ext) } else { dir.join(&*e.name) };
-        let kind = if wants_thumb { Kind::Thumbnail } else { Kind::Icon };
+        let kind = match (wants_thumb, cloud) {
+            (true, true) => Kind::Cloud,
+            (true, false) => Kind::Thumbnail,
+            (false, _) => Kind::Icon,
+        };
         // every per-file picture (an exe's or a shortcut's icon too) is in the LRU, or browsing
         // folders of programs would keep them all until the app closes
         let r = self.lookup(

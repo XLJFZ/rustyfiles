@@ -24,6 +24,7 @@ use rf_core::desktop::store::{SortName, SortPref};
 use rf_win::fileops::{self, Transfer};
 
 use super::drop::Accepts;
+use super::links::Style;
 use super::menupoint::Via;
 use super::policy::{self, Refusal};
 use super::rename_check::{self, Check, Problem};
@@ -108,7 +109,7 @@ impl DesktopView {
                     cx.defer(move |cx| super::open::open_location(None, Location::Path(path), cx));
                 } else {
                     // a shortcut to a folder opens that folder in rustyfiles too, not in Explorer (a user on Discord, 2026-11-20)
-                    crate::folder_view::open_file_or_link(path, cx, |dir, cx| super::open::open_location(None, Location::Path(dir), cx));
+                    crate::folder_view::open_file_or_link(path, cx, |loc, cx| super::open::open_location(None, loc, cx));
                 }
             }
         }
@@ -314,18 +315,39 @@ impl DesktopView {
 
     /// Files from other programs dropped on an empty place: into the Desktop folder, copied or moved by the usual rules, and standing
     /// next to the point (canvas pixels) they were dropped at.
-    pub(super) fn take_in(&mut self, paths: Vec<PathBuf>, at: (i32, i32), window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn take_in(&mut self, paths: Vec<PathBuf>, at: (i32, i32), _window: &mut Window, cx: &mut Context<Self>) {
         if let Err(why) = policy::add_to_desktop(self.read_only()) {
             return self.refuse(why, cx);
         }
         let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) else { return };
+        let (ctrl, shift, alt) = crate::ops::drop_keys();
+        // Alt or Ctrl+Shift, as in Explorer and the file list (issue 862): a shortcut to each item, made here, not the items themselves
+        if !paths.is_empty() && crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) {
+            return self.make_links(paths, dir, Style::Pasted, Some(at), cx);
+        }
         if paths.is_empty() || rf_win::dnd::is_invalid_drop(&paths, &dir) {
             return;
         }
-        let m = window.modifiers();
-        let kind = crate::ops::drop_transfer(&paths, &dir, m.control, m.shift);
+        let kind = crate::ops::drop_transfer(&paths, &dir, ctrl, shift);
         let this = cx.entity().downgrade();
         crate::status_center::transfer_then(cx, kind, paths, dir, move |arrived, cx| select_arrived(&this, arrived, Some(at), cx));
+    }
+
+    /// The desktop's own items let go on the desktop with Alt or Ctrl+Shift held: a shortcut to each, made in the Desktop folder and
+    /// standing at `at` (canvas pixels), as Explorer does, instead of a move of the icons (issue 862). False when those keys are not
+    /// held, and the icons move as before.
+    pub(super) fn links_on_desktop(&mut self, paths: Vec<PathBuf>, at: (i32, i32), cx: &mut Context<Self>) -> bool {
+        let (ctrl, shift, alt) = crate::ops::drop_keys();
+        if paths.is_empty() || !crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) {
+            return false;
+        }
+        if let Err(why) = policy::add_to_desktop(self.read_only()) {
+            self.refuse(why, cx);
+            return true;
+        }
+        let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) else { return false };
+        self.make_links(paths, dir, Style::Pasted, Some(at), cx);
+        true
     }
 
     // ---------- delete ----------
@@ -510,7 +532,7 @@ impl DesktopView {
                 }
                 Err(e) => {
                     log::warn!("desktop new item: {e:#}");
-                    let text = format!("{}: {e:#}", t!("Yeni öğe oluşturulamadı"));
+                    let text = format!("{}: {}", t!("Yeni öğe oluşturulamadı"), crate::shellless::op_failure_text(&e));
                     let _ = this.update(cx, |v, cx| v.say(&text, cx));
                 }
             }
@@ -687,8 +709,24 @@ impl DesktopView {
         }
         match accepts {
             Accepts::Folder => {
-                let m = window.modifiers();
-                let Some((dest, verdict)) = self.drop_target_folder(target, &sources, m.control, m.shift) else { return };
+                let (ctrl, shift, alt) = crate::ops::drop_keys();
+                let Some((dest, verdict)) = self.drop_target_folder(target, &sources, ctrl, shift) else { return };
+                // Alt or Ctrl+Shift (issue 862): a shortcut to each item, made in the folder, where a copy would be allowed (never in
+                // the read-only preview or the Public Desktop); a shortcut beside its own item is made, one in the folder it points at
+                // (or below it) is not
+                if crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) {
+                    if rf_win::dnd::is_invalid_drop_as(&sources, &dest, Transfer::Copy) {
+                        return;
+                    }
+                    let dest_public = self.public_dir().is_some_and(|p| policy::is_under(&dest, &p));
+                    match policy::links_into_folder(self.read_only(), dest_public) {
+                        Ok(()) => {
+                            cx.background_spawn(async move { crate::ops::make_shortcuts(&sources, &dest) }).detach();
+                        }
+                        Err(why) => self.refuse(why, cx),
+                    }
+                    return;
+                }
                 if rf_win::dnd::is_invalid_drop(&sources, &dest) {
                     return;
                 }
@@ -714,9 +752,11 @@ impl DesktopView {
             }
             Accepts::Program => {
                 if let Some(program) = self.path_of(target) {
-                    // a shortcut that turns out to point at a folder is such a folder: it follows the same rules as one
-                    let m = window.modifiers();
-                    let rules = FolderRules { read_only: self.read_only(), public_dir: self.public_dir(), sources_public: self.under_public(&sources), ctrl: m.control, shift: m.shift };
+                    // a shortcut that turns out to point at a folder is such a folder: it follows the same rules as one (the keys and the
+                    // source's allowed effects are read now, at the drop)
+                    let (ctrl, shift, alt) = crate::ops::drop_keys();
+                    let links = crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed());
+                    let rules = FolderRules { read_only: self.read_only(), public_dir: self.public_dir(), sources_public: self.under_public(&sources), ctrl, shift, links };
                     give_to_program(program, sources, rules, cx);
                 }
             }
@@ -798,6 +838,8 @@ struct FolderRules {
     sources_public: bool,
     ctrl: bool,
     shift: bool,
+    /// Alt or Ctrl+Shift was held at the drop: shortcuts to the files are made in the folder (issue 862).
+    links: bool,
 }
 
 /// A program (or a shortcut to one) is started with the files as its arguments. A shortcut to a folder takes them like a folder, by
@@ -851,11 +893,26 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
     cx.spawn(async move |this, cx| match rx.await.unwrap_or(Outcome::Failed("cancelled".into())) {
         Outcome::Started => {}
         Outcome::IntoFolder(dest) => {
+            let dest_public = rules.public_dir.as_deref().is_some_and(|p| policy::is_under(&dest, p));
+            // Alt or Ctrl+Shift: shortcuts in that folder, wherever a copy into it would be allowed (issue 862)
+            if rules.links {
+                if rf_win::dnd::is_invalid_drop_as(&files_for_folder, &dest, Transfer::Copy) {
+                    return;
+                }
+                match policy::links_into_folder(rules.read_only, dest_public) {
+                    Ok(()) => {
+                        cx.background_spawn(async move { crate::ops::make_shortcuts(&files_for_folder, &dest) }).await;
+                    }
+                    Err(why) => {
+                        let _ = this.update(cx, |v, cx| v.refuse(why, cx));
+                    }
+                }
+                return;
+            }
             if rf_win::dnd::is_invalid_drop(&files_for_folder, &dest) {
                 return;
             }
             let default = crate::ops::drop_transfer(&files_for_folder, &dest, rules.ctrl, rules.shift);
-            let dest_public = rules.public_dir.as_deref().is_some_and(|p| policy::is_under(&dest, p));
             match policy::into_folder(rules.read_only, rules.sources_public, dest_public, default) {
                 Ok(kind) => {
                     cx.update(|cx| crate::status_center::transfer(cx, kind, files_for_folder, dest));

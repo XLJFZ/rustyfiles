@@ -11,7 +11,7 @@
 use crate::settings::SettingsExt as _;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
@@ -328,6 +328,11 @@ impl Global for State {}
 #[cfg(windows)]
 pub(crate) fn show_cloud_settings(installed: bool, window: &mut Window, cx: &mut App) {
     crate::settings_view::open_addons(window, cx);
+    // (installed, its settings are on its own page now, design 1.10; not installed, the store with its row)
+    if installed {
+        open_addon_page(crate::hyperdrive::ID, cx);
+        return;
+    }
     ensure_search(window, cx);
     let id = crate::hyperdrive::ID;
     state(cx).open = installed.then(|| id.to_string());
@@ -453,7 +458,7 @@ fn details(info: &AddonInfo) -> Option<String> {
 fn usage(info: &AddonInfo) -> Option<String> {
     let own = match info.id.as_str() {
         "hyperdrive" => Some(t!("Kurulumdan sonra aşağıdaki “hyperdrive hesaplarını göster” seçeneğini açın. Bir hesap ekleyip kenar çubuğundan seçin.")),
-        "hyperdownload" => Some(t!("Kurulunca kenar çubuğuna HyperDownload satırı gelir; indirmeler orada görünür. Tarayıcıdan indirme alması için aşağıdaki tarayıcı uzantısını tarayıcınıza yükleyin. İndirme klasörünü ve sayfanın sekmede mi ayrı pencerede mi açılacağını aşağıdaki ayarlardan seçersiniz.")),
+        "hyperdownload" => Some(t!("Kurulunca kenar çubuğuna hyperdownload satırı gelir; indirmeler orada görünür. Tarayıcıdan indirme alması için aşağıdaki tarayıcı uzantısını tarayıcınıza yükleyin. İndirme klasörünü ve sayfanın sekmede mi ayrı pencerede mi açılacağını aşağıdaki ayarlardan seçersiniz.")),
         "hypertask" => Some(t!("Aç düğmesiyle ya da Başlat menüsünden başlatılır; isterseniz masaüstüne kısayolu konur. Aşağıdaki ayar açıkken Dock'un sağ tık menüsündeki ve Başlat'taki Görev Yöneticisi de HyperTask'ı açar.")),
         "inalterm" => Some(t!("Aç düğmesiyle ya da Başlat menüsünden başlatılır. Kuruluyken rustyfiles'ın terminal seçiminde de yer alır: \"Terminalde aç\" komutu klasörü inalterm'de açabilir.")),
         _ => None,
@@ -565,6 +570,8 @@ fn decode_shot(bytes: &[u8]) -> Option<(Arc<RenderImage>, f32)> {
 /// downloads and takes them up again when it starts), the new version goes in beside the old one, and it is started again when it was
 /// running. Before this an update left the old version running until the next start of the PC or of the add-on. Blocking.
 pub(crate) fn install_blocking(info: &AddonInfo, update_only: bool, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    #[cfg(not(windows))]
+    let _ = update_only;
     #[cfg(windows)]
     if info.id == crate::hyperdrive::ID {
         return crate::hyperdrive::change_files(|| {
@@ -644,7 +651,7 @@ fn updates_in(m: &Manifest, mut installed: impl FnMut(&str) -> Option<addons::In
 /// The updates the last background check found, until they are installed (the status bar offers them).
 static WAITING: std::sync::Mutex<Vec<AddonInfo>> = std::sync::Mutex::new(Vec::new());
 
-/// The first add-on update waiting, as "HyperDownload 0.3.0", for the status bar.
+/// The first add-on update waiting, as "hyperdownload 0.3.0", for the status bar.
 pub fn update_waiting() -> Option<String> {
     WAITING.lock().ok()?.first().map(|i| format!("{} {}", i.name, i.version))
 }
@@ -853,6 +860,11 @@ fn remove(id: String, cx: &mut App) {
 /// Starts an add-on's program with rustyfiles' theme and language (it takes them for its first frame: HyperTask's README) and
 /// `extra`, off the interface thread.
 fn start_program(exe: std::path::PathBuf, extra: Option<&'static str>, cx: &mut App) {
+    start_program_with(exe, extra.map(str::to_string).into_iter().collect(), cx)
+}
+
+/// An add-on's program with rustyfiles' theme, language and look, and `extra` arguments after them.
+pub(crate) fn start_program_with(exe: std::path::PathBuf, extra: Vec<String>, cx: &mut App) {
     let s = cx.global::<crate::settings::Settings>();
     let theme = match s.theme {
         crate::settings::ThemePref::System => "system",
@@ -861,7 +873,7 @@ fn start_program(exe: std::path::PathBuf, extra: Option<&'static str>, cx: &mut 
         crate::settings::ThemePref::Black => "black",
     };
     let mut args = vec!["--theme".to_string(), theme.to_string(), "--lang".to_string(), s.language.code().to_string()];
-    args.extend(extra.map(str::to_string));
+    args.extend(extra);
     // where the whole look is, kept up to date while it runs (docs/addons.md)
     crate::addon_look::refresh(cx);
     let look = crate::addon_look::path();
@@ -937,13 +949,13 @@ fn extension_key(id: &str) -> String {
 /// when it is named on its command line (tried 2026-12-05: a new tab came up instead), so the card says the address to type.
 ///
 /// WHY (Discord, 2026-12-04: "i can't load the unpacked extension", after choosing the repository's folder instead of the one
-/// inside it; the user: "there is no way to install the extension in HyperDownload's settings").
+/// inside it; the user: "there is no way to install the extension in hyperdownload's settings").
 fn extension_card(info: &AddonInfo, p: &Palette, cx: &mut App) -> Option<AnyElement> {
     info.extension.as_ref()?;
     let key = extension_key(&info.id);
     let busy = state(cx).busy.contains_key(&key);
     let error = state(cx).errors.get(&key).cloned();
-    let mut desc = t!("Tarayıcının indirmelerini HyperDownload'a verir. Henüz mağazalarda değil, elle yüklenir: tarayıcınızın düğmesine basın (klasör hazırlanır, yolu panoya kopyalanır, tarayıcı açılır). Tarayıcıda adres çubuğuna chrome://extensions yazın (Edge: edge://extensions, Brave: brave://extensions), Geliştirici modunu açın, \"Paketlenmemiş öğe yükle\"ye basın ve klasör kutusuna yolu yapıştırın.").to_string();
+    let mut desc = t!("Tarayıcının indirmelerini hyperdownload'a verir. Henüz mağazalarda değil, elle yüklenir: tarayıcınızın düğmesine basın (klasör hazırlanır, yolu panoya kopyalanır, tarayıcı açılır). Tarayıcıda adres çubuğuna chrome://extensions yazın (Edge: edge://extensions, Brave: brave://extensions), Geliştirici modunu açın, \"Paketlenmemiş öğe yükle\"ye basın ve klasör kutusuna yolu yapıştırın.").to_string();
     if let (Some(v), Some(dir)) = (addons::extension_version(&info.id), addons::extension_dir(&info.id)) {
         desc.push('\n');
         desc.push_str(&format!("{} {v} · {}", t!("Hazır olan sürüm:"), dir.display()));
@@ -1074,6 +1086,84 @@ fn decode_logo(bytes: &[u8], url: &str) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+/// The add-ons with a page of their own in Settings (design 1.10, M23), in the order the left list shows them: the ones
+/// `has_settings` names.
+const PAGES: [(&str, crate::settings_nav::Sub); 5] = {
+    use crate::settings_nav::Sub;
+    [
+        (crate::hyperdownload::ID, Sub::AddonHyperDownload),
+        ("hypertask", Sub::AddonHyperTask),
+        (crate::ctx_menu::INALTERM, Sub::AddonInalterm),
+        ("hypersnip", Sub::AddonHypersnip),
+        ("hyperdrive", Sub::AddonHyperdrive),
+    ]
+};
+
+/// Which of [`PAGES`] are installed now (bit i: `PAGES[i]`), and the `addons::CHANGES` count it was read at. WHY kept here: the left
+/// list asks on every draw, and whether an add-on is installed is read from its folder, which must not happen on the interface thread.
+static PAGES_INSTALLED: AtomicU8 = AtomicU8::new(0);
+static PAGES_READ_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Whether [`PAGES_INSTALLED`] was read once. WHY: until then every add-on reads as not installed, and an add-on's page asked for
+/// before Settings was ever drawn (`--settings=addons/<id>` at the start, a what's-new card) went to the store instead.
+static PAGES_KNOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether it is known yet which add-ons with a page are installed ([`watch_pages`] has read it once).
+pub(crate) fn pages_known() -> bool {
+    PAGES_KNOWN.load(Ordering::Relaxed)
+}
+
+/// The add-on whose page `sub` is.
+pub(crate) fn id_of_page(sub: crate::settings_nav::Sub) -> Option<&'static str> {
+    PAGES.iter().find(|x| x.1 == sub).map(|x| x.0)
+}
+
+/// The page of an add-on that has one.
+fn page_of(id: &str) -> Option<crate::settings_nav::Sub> {
+    PAGES.iter().find(|x| x.0 == id && has_settings(id)).map(|x| x.1)
+}
+
+/// Whether an add-on's page is shown: the add-on is installed (as last read) and has settings on this system.
+pub(crate) fn has_page(sub: crate::settings_nav::Sub) -> bool {
+    PAGES.iter().position(|x| x.1 == sub).is_some_and(|i| has_settings(PAGES[i].0) && PAGES_INSTALLED.load(Ordering::Relaxed) & (1 << i) != 0)
+}
+
+/// Notes that an add-on is installed (a click on its row knows it): its page can be opened before the next read.
+fn note_installed(id: &str) {
+    if let Some(i) = PAGES.iter().position(|x| x.0 == id) {
+        PAGES_INSTALLED.fetch_or(1 << i, Ordering::Relaxed);
+    }
+}
+
+/// Reads again which add-ons with a page are installed, off the interface thread, when one was installed or removed since the
+/// last read (and once at the start); the window is drawn again if that changed.
+pub(crate) fn watch_pages(cx: &mut App) {
+    let now = addons::CHANGES.load(Ordering::Relaxed);
+    if PAGES_READ_AT.swap(now, Ordering::Relaxed) == now {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let mask = cx
+            .background_spawn(async { PAGES.iter().enumerate().filter(|(_, (id, _))| addons::installed(id).is_some()).fold(0u8, |m, (i, _)| m | (1 << i)) })
+            .await;
+        let changed = PAGES_INSTALLED.swap(mask, Ordering::Relaxed) != mask;
+        // (the first read is drawn even when it found none: a page kept for it is left then, see `settings_view::render`)
+        let first = !PAGES_KNOWN.swap(true, Ordering::Relaxed);
+        if changed || first {
+            cx.update(|cx| cx.refresh_windows());
+        }
+    })
+    .detach();
+}
+
+/// Opens an installed add-on's page in Settings.
+fn open_addon_page(id: &str, cx: &mut App) {
+    if let Some(sub) = page_of(id) {
+        note_installed(id);
+        crate::settings_view::open_place(crate::settings_nav::Place::sub(sub), cx);
+        cx.refresh_windows();
+    }
+}
+
 /// Whether an add-on has settings of its own in rustyfiles (its card gets a "Settings" button).
 fn has_settings(id: &str) -> bool {
     id == crate::hyperdownload::ID || id == "hypertask" || id == crate::ctx_menu::INALTERM || id == "hypersnip" || (cfg!(windows) && id == "hyperdrive")
@@ -1185,16 +1275,30 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
             }
         }
         crate::hyperdownload::ID => {
-            out.push(heading(p, t!("HyperDownload ayarları"), None));
+            // a hyperdownload with a window of its own keeps its engine's settings there (speed limits, queue, torrents)
+            if crate::hyperdownload::window_exe().is_some() {
+                out.push(card(p, L::Settings, t!("hyperdownload'ın kendi ayarları"), Some(t!("Hız sınırı, sıra ve torrent ayarları hyperdownload'ın penceresinde")),
+                    button("hd-window-settings", p, t!("Aç"), |_, cx| { crate::hyperdownload::open_window(vec!["--settings".into()], cx); })));
+            }
             out.push(download_folder_card(p, cx));
             let own = cx.global::<crate::settings::Settings>().hd_own_window;
             out.push(card(
                 p,
                 L::PictureInPicture2,
                 t!("İndirilenler ayrı pencerede açılsın"),
-                Some(t!("Kenar çubuğundaki HyperDownload satırı, sayfayı sekme yerine kendi penceresinde açar")),
+                Some(t!("Kenar çubuğundaki hyperdownload satırı, sayfayı sekme yerine kendi penceresinde açar")),
                 crate::settings_view::switch("hd-own-window", p, own, move |_, cx| crate::settings::update(cx, |s| s.hd_own_window = !own)),
             ));
+            if crate::hyperdownload::window_exe().is_some() {
+                let in_tab = cx.global::<crate::settings::Settings>().hd_downloads_in_tab;
+                out.push(card(
+                    p,
+                    L::PanelTop,
+                    t!("İndirilenler rustyfiles sekmesinde açılsın"),
+                    Some(t!("Kenar çubuğundaki hyperdownload satırı, hyperdownload'ın kendi penceresi yerine rustyfiles'ın sayfasını açar")),
+                    crate::settings_view::switch("hd-in-tab", p, in_tab, move |_, cx| crate::settings::update(cx, |s| s.hd_downloads_in_tab = !in_tab)),
+                ));
+            }
             let notices = cx.global::<crate::settings::Settings>().hd_torrent_notices;
             out.push(card(
                 p,
@@ -1208,7 +1312,6 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
             }
         }
         crate::ctx_menu::INALTERM => {
-            out.push(heading(p, t!("inalterm ayarları"), None));
             let on = rf_win::shell::is_inalterm(&cx.global::<crate::settings::Settings>().terminal_path);
             out.push(card(
                 p,
@@ -1221,7 +1324,6 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
             ));
         }
         "hypersnip" => {
-            out.push(heading(p, t!("hypersnip ayarları"), None));
             let snip = cx.global::<crate::settings::Settings>().hypersnip_snip;
             out.push(card(
                 p,
@@ -1239,17 +1341,35 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 Some(t!("Seçilen bölgenin yanında oklar, şekiller, yazı, bulanıklaştırma gibi araçlar çıkar; Enter ya da Ctrl+C ile kopyalanır. Kapalıyken bölge çizilir çizilmez panoya kopyalanır. Aynı düğme hypersnip'in araç çubuğunda da var.")),
                 crate::settings_view::switch("addon-hypersnip-tools", p, on, move |_, cx| set_hypersnip_tools(!on, cx)),
             ));
-        }
-        "hypertask" => {
-            out.push(heading(p, t!("HyperTask ayarları"), None));
-            let on = cx.global::<crate::settings::Settings>().dock_hypertask;
+            // (hypersnip keeps the rest of its settings in a window of its own: what the row's Settings button started before M23)
             out.push(card(
                 p,
-                L::Activity,
-                t!("Windows Görev Yöneticisi yerine HyperTask'ı aç"),
-                Some(t!("Dock'un sağ tık menüsündeki ve Başlat'taki Görev Yöneticisi, HyperTask kuruluysa onu açar (Ayarlar › Eklentiler). Kurulu değilse Windows'un Görev Yöneticisi eskisi gibi açılır.")),
-                crate::settings_view::switch("addon-hypertask-dock", p, on, move |_, cx| crate::settings::update(cx, |s| s.dock_hypertask = !on)),
+                L::Settings,
+                t!("hypersnip'in kendi ayarları"),
+                Some(t!("hypersnip'in diğer ayarları kendi penceresindedir.")),
+                button("addon-hypersnip-own-settings", p, t!("Aç"), |_, cx| {
+                    if let Some(exe) = addons::program("hypersnip") {
+                        start_program(exe, Some("--settings"), cx);
+                    }
+                }),
             ));
+        }
+        "hypertask" => {
+            // (the Dock's row, drawn by the Dock's table: its home is here, design 1.10 and 5.1 M16, and it was a second card for
+            // the same setting beside the Dock page's; on Windows only, where the Dock and its table are)
+            #[cfg(windows)]
+            out.extend(crate::dock_page::rows_of(p, cx.global::<crate::settings::Settings>(), crate::dock_page::Section::HyperTask));
+            #[cfg(not(windows))]
+            {
+                let on = cx.global::<crate::settings::Settings>().dock_hypertask;
+                out.push(card(
+                    p,
+                    L::Activity,
+                    t!("Windows Görev Yöneticisi yerine HyperTask'ı aç"),
+                    Some(t!("Dock'un sağ tık menüsündeki ve Başlat'taki Görev Yöneticisi, HyperTask kuruluysa onu açar (Ayarlar › Eklentiler). Kurulu değilse Windows'un Görev Yöneticisi eskisi gibi açılır.")),
+                    crate::settings_view::switch("addon-hypertask-dock", p, on, move |_, cx| crate::settings::update(cx, |s| s.dock_hypertask = !on)),
+                ));
+            }
             // (no administrator right and no registry change: rustyfiles' own keyboard layer catches the keys, so it works while rustyfiles runs)
             let key_on = cx.global::<crate::settings::Settings>().hypertask_key;
             out.push(card(
@@ -1514,16 +1634,10 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     if busy.is_none() && !open {
         if have.is_some() && has_settings(&id) {
             let sid = id.clone();
+            // (its page in Settings since M23, design 1.10: the settings were inside the opened row, under all its cards; hypersnip's
+            // page has the button for hypersnip's own window, what this button started before)
             stand = stand.child(action(SharedString::from(format!("addon-quick-settings-{id}")), p, t!("Ayarlar"), false, move |_, cx| {
-                // hypersnip has a settings window of its own; every other add-on's settings are in its opened row here
-                if sid == "hypersnip" {
-                    if let Some(exe) = addons::program(&sid) {
-                        start_program(exe, Some("--settings"), cx);
-                    }
-                } else {
-                    state(cx).open = Some(sid.clone());
-                    cx.refresh_windows();
-                }
+                open_addon_page(&sid, cx);
             }));
         }
         if update {
@@ -1634,6 +1748,11 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                     }));
                 }
             }
+            // its settings are on its page in Settings (design 1.10, M23); hypersnip's own window is the button above
+            if id != "hypersnip" && has_settings(&id) {
+                let sid = id.clone();
+                row = row.child(action(SharedString::from(format!("addon-page-{id}")), p, t!("Ayarlar"), false, move |_, cx| open_addon_page(&sid, cx)));
+            }
             if update {
                 let i = info.clone();
                 row = row.child(action(SharedString::from(format!("addon-update-{id}")), p, t!("Güncelle"), true, move |_, cx| install(i.clone(), true, cx)));
@@ -1732,10 +1851,6 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         );
     }
     body = body.child(meta).child(div().pt_1().child(footer));
-    // its settings, here with the rest of it (only while it is installed)
-    if have.is_some() && has_settings(&id) {
-        body = body.children(addon_settings(&id, Some(info), p, cx));
-    }
     frame.child(body).into_any_element()
 }
 
@@ -2040,19 +2155,40 @@ fn themes_section(p: &Palette, cols: usize, cx: &mut App) -> Vec<AnyElement> {
     out
 }
 
+/// The store's own setting. It is made before the list is read, and while the search reads the pages: it was drawn only once the
+/// list had come from the web, so it was missing while the list loaded or could not be read, and the search never found it
+/// (settings redesign 1.10).
+fn auto_update_card(p: &Palette, cx: &mut App) -> AnyElement {
+    let auto = cx.global::<crate::settings::Settings>().addons_auto_update;
+    card(
+        p,
+        L::RefreshCw,
+        t!("Eklentileri kendiliğinden güncelle"),
+        Some(t!("Yeni sürüm çıkınca kendiliğinden kurulur; hyperdownload bir şey indiriyorsa indirme bitene kadar bekler. Kapalıyken yeni sürüm durum çubuğunda haber verilir.")),
+        crate::settings_view::switch("addons-auto-update", p, auto, move |_, cx| crate::settings::update(cx, |s| s.addons_auto_update = !auto)),
+    )
+}
+
+/// The store and, after it, each installed add-on's settings, each marked as its own page (design 1.10, M23).
 pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
+    let collecting = crate::settings_view::collecting();
     // Settings' search reads every page: the installed add-ons' settings are found by name, the list from the web or not
-    if crate::settings_view::collecting() {
-        let manifest = state(cx).manifest.clone().and_then(Result::ok);
-        let mut out = Vec::new();
-        for id in [crate::hyperdownload::ID, "hypertask", crate::ctx_menu::INALTERM, "hyperdrive"] {
-            if installed_on_page(id, cx).is_some() {
-                let info = manifest.as_ref().and_then(|m| m.addons.iter().find(|i| i.id == id).cloned());
-                out.extend(addon_settings(id, info.as_ref(), p, cx));
-            }
+    let mut out = if collecting { vec![auto_update_card(p, cx)] } else { store(p, cx) };
+    let manifest = state(cx).manifest.clone().and_then(Result::ok);
+    for (id, sub) in PAGES {
+        // (hypersnip's drawing tools are read from its own file: not for every search)
+        if !has_page(sub) || (collecting && id == "hypersnip") {
+            continue;
         }
-        return out;
+        crate::settings_view::part_at(out.len(), sub);
+        let info = manifest.as_ref().and_then(|m| m.addons.iter().find(|i| i.id == id).cloned());
+        out.extend(addon_settings(id, info.as_ref(), p, cx));
     }
+    out
+}
+
+/// The add-on store: what add-ons are, the list read from the web, each add-on a row, and the themes.
+fn store(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     if state(cx).manifest.is_none() {
         load(cx);
     }
@@ -2062,6 +2198,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             // (the page's title, "Eklenti mağazası", is the Settings shell's own)
             .child(div().max_w(px(640.)).text_sm().text_color(p.text_secondary).child(t!("Eklentiler rustyfiles'a ayrı programlar olarak eklenir: yalnızca siz kurunca indirilir, rustyfiles'ın listesindeki parmak iziyle (SHA-256) denetlenir ve istediğiniz zaman kaldırılır.")))
             .into_any_element(),
+        auto_update_card(p, cx),
     ];
     let st = state(cx);
     let manifest = match &st.manifest {
@@ -2085,14 +2222,6 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         }
         Some(Ok(m)) => m.clone(),
     };
-    let auto = cx.global::<crate::settings::Settings>().addons_auto_update;
-    out.push(card(
-        p,
-        L::RefreshCw,
-        t!("Eklentileri kendiliğinden güncelle"),
-        Some(t!("Yeni sürüm çıkınca kendiliğinden kurulur; HyperDownload bir şey indiriyorsa indirme bitene kadar bekler. Kapalıyken yeni sürüm durum çubuğunda haber verilir.")),
-        crate::settings_view::switch("addons-auto-update", p, auto, move |_, cx| crate::settings::update(cx, |s| s.addons_auto_update = !auto)),
-    ));
     // the list read now, and every waiting update at once (the user, 2026-12-18)
     let (refreshing, refresh_error) = {
         let st = state(cx);
@@ -2183,7 +2312,7 @@ mod tests {
         use super::AddonSort::*;
         use crate::addons::Stats;
         let list: crate::addons::Manifest = serde_json::from_value(json!({"addons": [
-            {"id": "hd", "name": "HyperDownload", "version": "1", "license": "MIT", "source": ""},
+            {"id": "hd", "name": "hyperdownload", "version": "1", "license": "MIT", "source": ""},
             {"id": "ht", "name": "hypertask", "version": "1", "license": "MIT", "source": ""},
             {"id": "new", "name": "Brand new", "version": "1", "license": "MIT", "source": ""},
             {"id": "bt", "name": "Battray", "version": "1", "license": "MIT", "source": ""},
@@ -2334,5 +2463,26 @@ mod tests {
         // a magnet still looking for its metadata has no size yet
         assert!(downloading(&[json!({"totalLength": "0", "completedLength": "0"})]));
         assert!(downloading(&[json!({"totalLength": 100, "completedLength": 99})]));
+    }
+
+    /// Every add-on with settings has its page (design 1.10, M23), under Add-ons, at `addons/<its id>`; one without settings has
+    /// none, and a page that is not installed is not in the list.
+    #[test]
+    fn every_addon_with_settings_has_a_page_of_its_own() {
+        use crate::settings_nav::{Cat, arg_of, cat_of, on_this_system};
+        for (id, sub) in super::PAGES {
+            assert_eq!(super::page_of(id), has_settings(id).then_some(sub), "{id}");
+            assert_eq!(super::id_of_page(sub), Some(id));
+            assert_eq!(cat_of(sub), Cat::Addons, "{id}");
+            assert_eq!(arg_of(sub), id, "its address is addons/{id}");
+        }
+        for id in ["hyperdownload", "hypertask", "inalterm", "hypersnip", "hyperdrive", "battray", "rustyeq"] {
+            assert_eq!(has_settings(id), super::PAGES.iter().any(|x| x.0 == id) && (id != "hyperdrive" || cfg!(windows)), "{id}");
+        }
+        // (nothing is installed in a test: no add-on page is listed, and the store is)
+        for (_, sub) in super::PAGES {
+            assert!(!on_this_system(sub));
+        }
+        assert!(on_this_system(crate::settings_nav::Sub::Addons));
     }
 }

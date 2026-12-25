@@ -642,13 +642,25 @@ mod typeahead_tests {
 const UF_HIDDEN: u32 = 0x8000;
 
 fn list(dir: &Path) -> Result<Vec<Entry>, FsError> {
-    let names: Vec<_> = fs::read_dir(dir)
+    let found: Vec<_> = fs::read_dir(dir)
         .map_err(|e| FsError::from_io(dir, e))?
-        .filter_map(|d| d.ok().map(|d| d.file_name()))
+        .filter_map(|d| d.ok())
         .collect();
     // Each stat is its own system call; on a slow volume running them side by side is what
-    // makes a big folder come up quickly.
-    Ok(names.par_iter().filter_map(|n| entry(dir, n)).collect())
+    // makes a big folder come up quickly. The entry itself carries the open folder, so its
+    // metadata is read by name inside that folder. Reading it by the full path instead drops
+    // a file whose path is too long for the share it sits on (issue 5477).
+    Ok(found.par_iter().filter_map(listed_entry).collect())
+}
+
+fn listed_entry(found: &fs::DirEntry) -> Option<Entry> {
+    let name = found.file_name();
+    let name_str = name.to_str()?;
+    let lmeta = found.metadata().ok()?;
+    let link = lmeta.file_type().is_symlink();
+    // A link to a folder opens like a folder, as in Finder; a broken link stays a file.
+    let meta = if link { fs::metadata(found.path()).unwrap_or_else(|_| lmeta.clone()) } else { lmeta.clone() };
+    Some(make_entry(name_str, &lmeta, meta))
 }
 
 fn entry(dir: &Path, name: &std::ffi::OsStr) -> Option<Entry> {
@@ -657,13 +669,18 @@ fn entry(dir: &Path, name: &std::ffi::OsStr) -> Option<Entry> {
     let lmeta = fs::symlink_metadata(&full).ok()?;
     let link = lmeta.file_type().is_symlink();
     // A link to a folder opens like a folder, as in Finder; a broken link stays a file.
-    let meta = if link { fs::metadata(&full).unwrap_or(lmeta.clone()) } else { lmeta.clone() };
+    let meta = if link { fs::metadata(&full).unwrap_or_else(|_| lmeta.clone()) } else { lmeta.clone() };
+    Some(make_entry(name_str, &lmeta, meta))
+}
+
+fn make_entry(name_str: &str, lmeta: &fs::Metadata, meta: fs::Metadata) -> Entry {
+    let link = lmeta.file_type().is_symlink();
     let kind = if meta.is_dir() { EntryKind::Dir } else { EntryKind::File };
     let ms = |t: std::io::Result<std::time::SystemTime>| {
         t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
     };
     let mut a = 0;
-    if name_str.starts_with('.') || flags(&lmeta) & UF_HIDDEN != 0 {
+    if name_str.starts_with('.') || flags(lmeta) & UF_HIDDEN != 0 {
         a |= attrs::HIDDEN;
     }
     if meta.permissions().readonly() {
@@ -678,7 +695,7 @@ fn entry(dir: &Path, name: &std::ffi::OsStr) -> Option<Entry> {
     let size = if kind == EntryKind::Dir { 0 } else { meta.len() };
     let mut e = Entry::new(name_str, kind, size, ms(meta.modified()), ms(meta.created()), a);
     e.link = link;
-    Some(e)
+    e
 }
 
 #[cfg(target_os = "macos")]
@@ -735,6 +752,22 @@ mod tests {
         assert_eq!(folder_size(d.display().to_string()), 5);
         assert!(matches!(Folder::open(d.join("nope").display().to_string(), SortColumn::Name, true, false, false), Err(FsError::NotFound { .. })));
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_a_listing_keeps_the_kind_of_its_target() {
+        let d = tempfile_dir("linkkind");
+        fs::create_dir_all(d.join("realfolder")).unwrap();
+        fs::write(d.join("realfile.txt"), b"1234567").unwrap();
+        std::os::unix::fs::symlink(d.join("realfolder"), d.join("folderlink")).unwrap();
+        std::os::unix::fs::symlink(d.join("realfile.txt"), d.join("filelink")).unwrap();
+        std::os::unix::fs::symlink(d.join("gone"), d.join("brokenlink")).unwrap();
+        let f = Folder::open(d.display().to_string(), SortColumn::Name, true, false, false).unwrap();
+        let item = |name: &str| (0..f.count()).filter_map(|r| f.item(r)).find(|i| i.name == name).unwrap();
+        assert!(item("folderlink").is_dir && item("folderlink").link);
+        assert!(!item("filelink").is_dir && item("filelink").link && item("filelink").size == 7);
+        assert!(!item("brokenlink").is_dir && item("brokenlink").link);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

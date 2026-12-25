@@ -2,6 +2,7 @@
 //! blocks, quotes, tables that run over pages, rules, pictures, page numbers) and pictures one to a page. Nothing outside the tree
 //! writes the file: the fonts are TrueType files of the system (Segoe UI, Consolas, with Arial and DejaVu as stand-ins), each cut down
 //! to the glyphs used and embedded as a composite font, so Turkish and all of Latin, Greek and Cyrillic read and copy as they are.
+//! Chinese, Japanese and Korean are taken from the system's fonts for them (issue 5739).
 //!
 //! Left out on purpose, and said in the result when it happens: characters the fonts have no glyph for (shown as the font's empty
 //! box), right-to-left scripts (not shaped), and the page layout of the source (the text flows in one column on A4).
@@ -18,7 +19,7 @@ use crate::doc::{Block, Document, Image, Span};
 // fonts
 // ---------------------------------------------------------------------------------------------------------------------------
 
-/// The font files the writer takes: TrueType (glyf) files. Only `regular` must be there.
+/// The font files the writer takes: TrueType (glyf) files, or collections of them (the first face). Only `regular` must be there.
 #[derive(Default)]
 pub struct FontFiles {
     pub regular: Vec<u8>,
@@ -28,6 +29,8 @@ pub struct FontFiles {
     pub mono: Option<Vec<u8>>,
     /// Arrows, check marks and the like, for what the main font lacks.
     pub symbols: Option<Vec<u8>>,
+    /// Chinese, Japanese and Korean, in the order they are asked (issue 5739).
+    pub cjk: Vec<Vec<u8>>,
 }
 
 /// The fonts the system has: Segoe UI with Consolas on Windows, else Arial or DejaVu where they are. `None` when no usable regular
@@ -40,7 +43,7 @@ pub fn system_fonts() -> Option<FontFiles> {
         }
     }
     dirs.extend(
-        ["C:/Windows/Fonts", "/Library/Fonts", "/System/Library/Fonts/Supplemental", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu"].iter().map(std::path::PathBuf::from),
+        ["C:/Windows/Fonts", "/Library/Fonts", "/System/Library/Fonts/Supplemental", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu", "/usr/share/fonts/truetype/droid"].iter().map(std::path::PathBuf::from),
     );
     let read = |name: &str| -> Option<Vec<u8>> {
         dirs.iter().find_map(|d| std::fs::read(d.join(name)).ok()).filter(|b| is_truetype(b))
@@ -59,6 +62,11 @@ pub fn system_fonts() -> Option<FontFiles> {
                 bold_italic: read(fam[3]),
                 mono: ["consola.ttf", "cour.ttf", "DejaVuSansMono.ttf"].iter().find_map(|n| read(n)),
                 symbols: ["seguisym.ttf", "DejaVuSans.ttf"].iter().find_map(|n| read(n)),
+                // one for Chinese and Japanese, one for Korean, which the first has no letters of
+                cjk: [&["msyh.ttc", "simsun.ttc", "msgothic.ttc", "DroidSansFallbackFull.ttf"][..], &["malgun.ttf"][..]]
+                    .iter()
+                    .filter_map(|names| names.iter().find_map(|n| read(n)))
+                    .collect(),
             });
         }
     }
@@ -66,7 +74,12 @@ pub fn system_fonts() -> Option<FontFiles> {
 }
 
 fn is_truetype(b: &[u8]) -> bool {
-    b.len() > 12 && (b[..4] == [0, 1, 0, 0] || &b[..4] == b"true")
+    b.len() > 12 && (b[..4] == [0, 1, 0, 0] || &b[..4] == b"true" || &b[..4] == b"ttcf")
+}
+
+/// Chinese and Japanese are written without spaces: a line may be broken before and after any of these (issue 5739). Pure.
+fn breaks_anywhere(ch: char) -> bool {
+    matches!(ch as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u16> {
@@ -90,10 +103,12 @@ fn table_checksum(data: &[u8]) -> u32 {
 /// A TrueType file cut down to the glyphs in `keep` (and what composite glyphs among them are made of): the glyph numbers stay the
 /// same, the others are empty. Tables that a PDF viewer does not need to draw a composite font (cmap, name, OS/2, post…) are left out.
 fn subset_truetype(data: &[u8], keep: &BTreeSet<u16>) -> Option<Vec<u8>> {
-    let num_tables = be16(data, 4)? as usize;
+    // (a collection begins with a list of its faces; the first one is the one read)
+    let dir = if data.get(..4)? == b"ttcf" { be32(data, 12)? as usize } else { 0 };
+    let num_tables = be16(data, dir + 4)? as usize;
     let mut tables: BTreeMap<[u8; 4], &[u8]> = BTreeMap::new();
     for i in 0..num_tables {
-        let rec = 12 + i * 16;
+        let rec = dir + 12 + i * 16;
         let tag: [u8; 4] = data.get(rec..rec + 4)?.try_into().ok()?;
         let off = be32(data, rec + 8)? as usize;
         let len = be32(data, rec + 12)? as usize;
@@ -405,7 +420,7 @@ impl<'a> Gen<'a> {
             }
             Some(Slot { upem, asc: face.ascender() as f32 / upem, desc: -(face.descender() as f32) / upem, face, data: d, used: BTreeMap::new() })
         };
-        let slots = vec![
+        let mut slots = vec![
             load(&fonts.regular),
             fonts.bold.as_deref().and_then(load),
             fonts.italic.as_deref().and_then(load),
@@ -413,6 +428,7 @@ impl<'a> Gen<'a> {
             fonts.mono.as_deref().and_then(load),
             fonts.symbols.as_deref().and_then(load),
         ];
+        slots.extend(fonts.cjk.iter().map(|d| load(d)));
         ensure!(slots[R].is_some(), "the regular font could not be read");
         let (pw, ph) = if landscape { (PH, PW) } else { (PW, PH) };
         let mut g = Gen { pw, ph, slots, pages: Vec::new(), y: MT, links: Vec::new(), images: Vec::new(), missing: 0, rtl: false, too_long: false };
@@ -425,13 +441,13 @@ impl<'a> Gen<'a> {
         if self.slots[want].is_some() { want } else { R }
     }
 
-    /// The font and glyph that show `ch`: the wanted font's own, else the regular font's, the symbols', the mono's.
+    /// The font and glyph that show `ch`: the wanted font's own, else the regular font's, the symbols', the mono's, the CJK ones'.
     fn glyph(&mut self, slot: usize, ch: char) -> (usize, u16) {
         // (these scripts run right to left and join; the glyphs are drawn one after another as they come, which is not how they read)
         if (0x590..=0x8FF).contains(&(ch as u32)) || (0xFB1D..=0xFDFF).contains(&(ch as u32)) || (0xFE70..=0xFEFF).contains(&(ch as u32)) {
             self.rtl = true;
         }
-        for s in [slot, R, SYM, MONO] {
+        for s in [slot, R, SYM, MONO].into_iter().chain(SYM + 1..self.slots.len()) {
             if let Some(sl) = &mut self.slots[s] {
                 if let Some(g) = sl.face.glyph_index(ch) {
                     sl.used.entry(g.0).or_insert(ch);
@@ -491,6 +507,9 @@ impl<'a> Gen<'a> {
                     c if c.is_control() => continue,
                     _ => {}
                 }
+                if breaks_anywhere(ch) {
+                    flush(self, &mut word, &mut toks);
+                }
                 let ch = if ch == '\u{a0}' { ' ' } else { ch };
                 let (s, gid) = self.glyph(slot, ch);
                 let w = self.slots[s].as_ref().unwrap().adv(gid) * size;
@@ -500,6 +519,9 @@ impl<'a> Gen<'a> {
                         last.width += w;
                     }
                     _ => word.push(Seg { slot: s, size, gids: vec![gid], width: w, color, link }),
+                }
+                if breaks_anywhere(ch) {
+                    flush(self, &mut word, &mut toks);
                 }
             }
             // a word goes on across spans (bold**ed**): it is only ended by a space
@@ -1327,6 +1349,25 @@ mod tests {
         fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
         fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
         fn close(&mut self) {}
+    }
+
+    /// Issue 5739: Chinese text takes its glyphs from the system's Chinese font, a collection, and is cut down from it.
+    #[test]
+    fn chinese_text_has_its_glyphs() {
+        let Some(f) = fonts() else { return };
+        if f.cjk.is_empty() {
+            return;
+        }
+        let doc = Document { blocks: vec![Block::Para(vec![Span::plain("\u{4E2D}\u{6587}\u{8F6C}\u{6362}\u{6D4B}\u{8BD5} and \u{65E5}\u{672C}\u{8A9E}".repeat(20))])], ..Document::default() };
+        let mut notes = Vec::new();
+        let pdf = document_pdf(&doc, &f, &mut notes).unwrap();
+        check_structure(&pdf);
+        assert!(notes.is_empty(), "{notes:?}");
+        let face = ttf_parser::Face::parse(&f.cjk[0], 0).unwrap();
+        let g = face.glyph_index('\u{4E2D}').unwrap();
+        let small = subset_truetype(&f.cjk[0], &BTreeSet::from([g.0])).unwrap();
+        let cut = ttf_parser::Face::parse(&small, 0).unwrap();
+        assert!(cut.outline_glyph(g, &mut Counter(0)).is_some());
     }
 
     #[test]

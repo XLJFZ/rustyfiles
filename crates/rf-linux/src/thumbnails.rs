@@ -350,7 +350,12 @@ fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
         return Some(to_bgra(&fit(img, size)));
     }
     let (_, px) = bucket(size);
-    let made = if decodable(path) {
+    // Camera JPEGs and RAWs carry an embedded preview: decoding that is tens of times faster than a full JPEG and works on RAWs without an external thumbnailer.
+    let made = if crate::embedded_thumb::handles(path)
+        && let Some(img) = crate::embedded_thumb::preview_rgba(path, px)
+    {
+        Some(img)
+    } else if decodable(path) {
         open_oriented(path).ok().map(|i| fit(i, px))
     } else if has_system_thumbnailer(path) {
         run_thumbnailer(path, px).map(|i| fit(i, px)).filter(|i| i.width() > 0)

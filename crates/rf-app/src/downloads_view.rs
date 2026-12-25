@@ -374,6 +374,7 @@ impl DownloadsView {
     /// Opens a torrent's file in DirectLook from the add-on's local stream, as the Status Center's Watch does.
     fn watch(&mut self, gid: String, file: usize, name: String, cx: &mut Context<Self>) {
         let Some(rpc) = self.rpc.clone() else { return };
+        let gid2 = gid.clone();
         cx.spawn(async move |_, cx| {
             let url = cx
                 .background_spawn(async move { rpc.call("hd.streamUrl", vec![json!(gid), json!(file.to_string())]).ok().and_then(|u| u.as_str().map(str::to_string)) })
@@ -383,9 +384,7 @@ impl DownloadsView {
                 return;
             };
             // (on the interface thread: sending grants DirectLook the foreground while we still hold it)
-            let _ = cx.update(|_| {
-                crate::look::ipc::send(crate::look::ipc::Msg::Show(crate::look::stream::path(&url, &name), crate::look::ShowOpts::default()), true);
-            });
+            let _ = cx.update(|cx| crate::hyperdownload::watch(&gid2, file, crate::look::stream::path(&url, &name), cx));
         })
         .detach();
     }
@@ -540,7 +539,7 @@ impl Render for DownloadsView {
         let (seeding, live): (Vec<Live>, Vec<Live>) = self.live.clone().unwrap_or_default().into_iter().partition(|d| d.seeding);
         list = list.child(section_title(t!("İndiriliyor"), Some(live.len().to_string()), None, &p));
         if live.is_empty() {
-            let line = if self.live.is_none() { t!("HyperDownload şu an çalışmıyor: bir indirme başlayınca kendiliğinden açılır.") } else { t!("Şu an inen bir şey yok. Bir bağlantıyı herhangi bir klasöre yapıştırın ya da buradan ekleyin.") };
+            let line = if self.live.is_none() { t!("hyperdownload şu an çalışmıyor: bir indirme başlayınca kendiliğinden açılır.") } else { t!("Şu an inen bir şey yok. Bir bağlantıyı herhangi bir klasöre yapıştırın ya da buradan ekleyin.") };
             list = list.child(div().px_2().py_3().text_sm().text_color(p.text_secondary).child(line));
         }
         for d in &live {
@@ -617,7 +616,7 @@ impl DownloadsView {
                     .gap_3()
                     .items_center()
                     .child(div().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).bg(ember().opacity(0.14)).child(Icon::new(L::ArrowDownToLine).size(icon::MD).text_color(ember())))
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("HyperDownload"))
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("hyperdownload"))
                     .child(div().flex_1())
                     .when(total > 0, |d| d.child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(ember()).child(crate::transfer_view::speed_text(total as f64))))
                     .child(add)
@@ -927,7 +926,7 @@ impl Render for DownloadsWindow {
             .bg(p.content_bg)
             .child(
                 p.title_bar(theme::TITLEBAR_H, rf_ui::tokens::typography::CAPTION.apply(
-                    div().text_color(p.text_secondary).child("HyperDownload"),
+                    div().text_color(p.text_secondary).child("hyperdownload"),
                 )),
             )
             .child(div().flex_1().min_h_0().child(self.view.clone()))
@@ -960,7 +959,7 @@ pub fn open_window(cx: &mut App) {
         return;
     }
     let opened = cx.open_window(options, |window, cx| {
-        window.set_window_title("HyperDownload");
+        window.set_window_title("hyperdownload");
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
         let view = cx.new(|cx| DownloadsView::new(true, cx));

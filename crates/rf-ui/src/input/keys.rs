@@ -172,6 +172,13 @@ impl InputState {
         }
     }
 
+    /// Whether → still does something in this field: it moves the caret or lets go of a selection. At the end of the text it does
+    /// neither, and a view may use the key for something else. (In a right-to-left text that is the right edge, where the text begins.)
+    pub fn right_moves(&self) -> bool {
+        let path = if self.masked { &[][..] } else { self.visual_path.get_or_init(|| visual::path(&self.value.text)).as_slice() };
+        moves_right(&self.value.text, path, self.value.range(), self.cursor())
+    }
+
     fn moved(&self, anchor: usize, head: usize, key: &str, extend: bool, goal: Option<gpui::Pixels>) -> (usize, usize, Option<gpui::Pixels>, bool) {
         let range = anchor.min(head)..anchor.max(head);
         let mut column = None;
@@ -217,9 +224,33 @@ impl InputState {
     }
 }
 
+/// See [`InputState::right_moves`]. `path`: the caret's places from left to right, empty for a text without right-to-left letters.
+fn moves_right(text: &str, path: &[usize], range: std::ops::Range<usize>, head: usize) -> bool {
+    if !range.is_empty() {
+        true
+    } else if path.is_empty() {
+        head < text.len()
+    } else {
+        visual::move_on_path(path, range, head, false, VisualDirection::Right, false).0 != (head..head)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_is_free_only_where_the_caret_has_nowhere_to_go() {
+        let free = |text: &str, range: std::ops::Range<usize>, head| !super::moves_right(text, &super::visual::path(text), range, head);
+        assert!(free("", 0..0, 0), "an empty box");
+        assert!(free("chrome", 6..6, 6), "after the last letter");
+        assert!(!free("chrome", 0..0, 0), "after Home");
+        assert!(!free("chrome", 5..5, 5), "after Left");
+        assert!(!free("chrome", 0..6, 6), "a selection is let go first");
+        // right to left: the text begins at the right edge
+        assert!(!free("ابت", 6..6, 6));
+        assert!(free("ابت", 0..0, 0));
+    }
 
     #[test]
     fn arrows_and_delete_step_over_whole_graphemes() {

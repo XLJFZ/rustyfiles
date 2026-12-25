@@ -155,6 +155,7 @@ pub fn show_with(
 
 /// Like [`show`], with a multiline text box instead of a single-line one (several addresses, one per line). Enter adds a line; the
 /// main button saves.
+#[cfg(windows)]
 pub fn show_multiline(title: impl Into<SharedString>, message: Option<String>, input: Option<(String, String)>, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
     show_inner(title, message, input, false, true, Vec::new(), Vec::new(), buttons, None, None, None, None, window, cx)
 }
@@ -294,10 +295,11 @@ fn show_inner(
     // only be a plain card over it. The same when the window could not hold a card above other programs' windows:
     // the desktop's cover window is below every one of them, so a delete asked there would sink under whatever
     // was opened over the desktop (issue 1026); and a card over a window that is itself always-on-top would go
-    // under a normal window brought forward. Both ask as a window of their own, topmost while it is up.
+    // under a normal window brought forward. Both ask as a window of their own, topmost while it is up. A window whose
+    // middle is past the screen's edge or behind the taskbar asks that way too (see `card_out_of_sight`).
     let owner_hwnd = crate::look::window::hwnd_of(window);
     let buried = rf_win::desktop::cover::is_cover(owner_hwnd) || rf_win::window::is_topmost(owner_hwnd);
-    if (crate::settings::glass_available() && crate::glass::shown(owner_hwnd)) || buried {
+    if (crate::settings::glass_available() && crate::glass::shown(owner_hwnd)) || buried || card_out_of_sight(window, cx) {
         show_windowed(parts, restore, owner_hwnd, buried, window, cx);
         return;
     }
@@ -306,6 +308,34 @@ fn show_inner(
     focus_view(&view, window, cx);
     cx.set_global(Host(Some((window.window_handle(), view, restore, None))));
     window.refresh();
+}
+
+/// What stays free above and below the tallest card, together. A maximized window's frame lies past the screen's edges by less.
+const CARD_MARGIN: f32 = 24.;
+
+/// Whether a card in the middle of `window` could lie past the edge of the screen's free area. WHY: a window dragged mostly below
+/// the taskbar showed its dialog down there, out of sight, while the dialog's layer took every click, the title bar's too: neither
+/// the buttons nor the window could be reached, and only Esc helped. How tall the card gets is known only once it is laid out (a list,
+/// a long message), so it is taken to be as tall as a dialog gets in this window.
+fn card_out_of_sight(window: &Window, cx: &App) -> bool {
+    // (Wayland does not say where a window is)
+    if !cfg!(windows) {
+        return false;
+    }
+    let win = window.bounds();
+    window.display(cx).is_some_and(|d| !card_fits(win, size(px(RICH_W), win.size.height - px(CARD_MARGIN)), d.visible_bounds()))
+}
+
+/// Whether a card of `card` size in the middle of a window at `win` (cut to the window when that is smaller) is all inside `area`.
+fn card_fits(win: Bounds<Pixels>, card: Size<Pixels>, area: Bounds<Pixels>) -> bool {
+    let card = size(card.width.min(win.size.width), card.height.min(win.size.height));
+    let at = Bounds::new(win.center() - point(card.width / 2., card.height / 2.), card);
+    at.left() >= area.left() && at.top() >= area.top() && at.right() <= area.right() && at.bottom() <= area.bottom()
+}
+
+/// `start` moved so that `len` from there stays between `lo` and `hi`; at `lo` when it is longer than that.
+fn kept_in(start: f32, len: f32, lo: f32, hi: f32) -> f32 {
+    start.min(hi - len).max(lo)
 }
 
 /// What a dialog is made of (see [`show_inner`]).
@@ -324,7 +354,8 @@ struct Parts {
     default: Option<usize>,
 }
 
-/// The dialog as a window of its own over `window` (its owner: it stays above it and minimizes with it), centred on it, on
+/// The dialog as a window of its own over `window` (its owner: it stays above it and minimizes with it), centred on it but never past
+/// the edge of the screen's free area, on
 /// the popup material chosen in Settings (issue 3660), as tall as its content. The owner shows a dim veil that takes the clicks meanwhile (`current`). `topmost` keeps the
 /// window above every other program's window until the question is answered, for an owner that could not hold a card above them
 /// (the desktop's cover window, or a window that is itself always-on-top, issue 1026).
@@ -333,7 +364,11 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let width = if parts.rich.is_some() { RICH_W } else { PLAIN_W };
     let height = 220.;
     let ob = window.bounds();
-    let origin = point(ob.origin.x + (ob.size.width - px(width)) / 2., ob.origin.y + (ob.size.height - px(height)) / 2.);
+    let mut origin = point(ob.origin.x + (ob.size.width - px(width)) / 2., ob.origin.y + (ob.size.height - px(height)) / 2.);
+    if let Some(area) = window.display(cx).map(|d| d.visible_bounds()).filter(|_| cfg!(windows)) {
+        origin.x = px(kept_in(origin.x.into(), width, area.left().into(), area.right().into()));
+        origin.y = px(kept_in(origin.y.into(), height, area.top().into(), area.bottom().into()));
+    }
     let dark = Palette::for_window(window).dark;
     // Automatic keeps the dialog's glass. A chosen menu material takes precedence (issue 3660).
     let surface = theme::popup(cx, true, false);
@@ -798,6 +833,7 @@ impl Render for DialogView {
             .absolute()
             .size_full()
         });
+        let room = if windowed && cfg!(windows) { window.display(cx).map(|d| d.visible_bounds().size.height) } else { None };
         let (settled, keep_top) = (self.anchor.clone(), self.body.is_some());
         div()
             .id("dialog-layer")
@@ -850,7 +886,9 @@ impl Render for DialogView {
                     .relative()
                     .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
                     // in a small window the body scrolls and the buttons stay in sight
-                    .when(held, |d| d.max_h(window.viewport_size().height - px(24.)))
+                    .when(held, |d| d.max_h(window.viewport_size().height - px(CARD_MARGIN)))
+                    // a window of its own is no taller than the screen's free area: there too the body scrolls
+                    .when_some(room, |d, h| d.max_h(h))
                     .bg(p.popup_fill(self.surface, self.glass.as_ref()))
                     .when(!windowed, |d| rf_ui::tokens::raised(d).border_color(p.border))
                     // a window of its own: its material is its surface (glass or a chosen Mica or Acrylic, each with the
@@ -866,11 +904,16 @@ impl Render for DialogView {
                     .children(measure)
                     .overflow_hidden()
                     .text_color(p.text)
-                    .children(self.rich.as_ref().map(|r| rich_body(&self.title, self.message.clone(), r, &p)))
+                    .children(self.rich.as_ref().map(|r| {
+                        div()
+                            .id("dlg-rich")
+                            .when(room.is_some(), |d| d.min_h_0().overflow_y_scroll())
+                            .child(rich_body(&self.title, self.message.clone(), r, &p))
+                    }))
                     .when(self.rich.is_none(), |d| d.child(
                         v_flex()
                             .id("dlg-content")
-                            .when(held, |d| d.min_h_0().overflow_y_scroll())
+                            .when(held || room.is_some(), |d| d.min_h_0().overflow_y_scroll())
                             .p_6()
                             .gap_3()
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
@@ -927,7 +970,7 @@ pub(crate) fn segmented(id: impl Into<SharedString>, options: &[SharedString], s
 const LOCK_AMBER: Hsla = Hsla { h: 38. / 360., s: 0.95, l: 0.52, a: 1. };
 
 /// A dialog in a window of its own: the window is made as tall as the dialog, keeping its middle where it was (or its top, with
-/// `keep_top`), after this paint. Whether the window had the dialog's height already.
+/// `keep_top`) unless that would put a part of it past the screen's free area, after this paint. Whether the window had the dialog's height already.
 fn fit_window(card: Bounds<Pixels>, keep_top: bool, window: &mut Window, cx: &mut App) -> bool {
     let hwnd = crate::look::window::hwnd_of(window);
     let k = window.scale_factor();
@@ -935,7 +978,10 @@ fn fit_window(card: Bounds<Pixels>, keep_top: bool, window: &mut Window, cx: &mu
     let Some((r, _)) = rf_win::window::rect(hwnd) else { return false };
     let have = r[3] - r[1];
     if want > 0 && (want - have).abs() > 1 {
-        let top = if keep_top { r[1] } else { r[1] + (have - want) / 2 };
+        let mut top = if keep_top { r[1] } else { r[1] + (have - want) / 2 };
+        if let Some(area) = window.display(cx).map(|d| d.visible_bounds()).filter(|_| cfg!(windows)) {
+            top = kept_in(top as f32, want as f32, f32::from(area.top()) * k, f32::from(area.bottom()) * k).round() as i32;
+        }
         // from a task, as `toggle_compact` does: GPUI drops a new size that comes while the app is borrowed, as it still is in a
         // deferred call
         cx.spawn(async move |_| rf_win::window::place_quietly(hwnd, [r[0], top, r[2], top + want])).detach();
@@ -1043,6 +1089,33 @@ mod main_button_tests {
         assert_eq!(main_button(&[Kind::Danger, Kind::Normal]), Some(0), "a permanent delete: Enter confirms it (issue 42)");
         assert_eq!(main_button(&[Kind::Danger, Kind::Primary]), Some(1), "a primary button wins over a danger one");
         assert_eq!(main_button(&[Kind::Normal]), None);
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{CARD_MARGIN, RICH_W, card_fits, kept_in};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn a_card_past_the_screens_free_area_does_not_fit() {
+        // (a 1920 x 1080 screen with a 48 px taskbar)
+        let area = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1032.)));
+        let fits = |x, y, w, h| card_fits(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), size(px(RICH_W), px(h - CARD_MARGIN)), area);
+        assert!(fits(300., 100., 1280., 800.));
+        assert!(fits(-8., -8., 1936., 1048.), "maximized: the frame lies past the edges, the card does not");
+        assert!(!fits(300., 300., 1280., 800.), "the window's foot is behind the taskbar: a tall card's buttons would be too");
+        assert!(!fits(300., 750., 1280., 800.), "only the top of the window is above the taskbar");
+        assert!(!fits(-900., 100., 1280., 800.) && !fits(1500., 100., 1280., 800.), "past the left and the right edge");
+        assert!(fits(1500., 780., 400., 250.), "a small window in the corner cuts the card, the screen does not");
+    }
+
+    #[test]
+    fn a_dialogs_window_is_moved_into_the_free_area() {
+        assert_eq!(kept_in(400., 220., 0., 1032.), 400.);
+        assert_eq!(kept_in(1040., 220., 0., 1032.), 812.);
+        assert_eq!(kept_in(-300., 440., -200., 1720.), -200.);
+        assert_eq!(kept_in(500., 1200., 0., 1032.), 0., "taller than the screen: its top stays in sight");
     }
 }
 

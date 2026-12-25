@@ -537,7 +537,7 @@ pub mod apps {
             let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, "").unwrap();
             spawn(&argv).unwrap();
             for _ in 0..100 {
-                if mark.exists() {
+                if std::fs::read_to_string(&mark).is_ok_and(|contents| contents == "hi\n") {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1327,6 +1327,8 @@ pub mod fileactions {
         p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("iso"))
     }
     pub fn has_verb(_p: &Path, _verb: &str) -> bool { false }
+    pub fn can_print(_p: &Path) -> bool { false }
+    pub fn print(_owner: isize, _files: Vec<PathBuf>, _screen: (i32, i32)) -> anyhow::Result<()> { Ok(()) }
     pub fn has_drop_handler(_p: &Path) -> bool { false }
 
     /// One program that puts a picture on the background, with its arguments.
@@ -1459,18 +1461,22 @@ pub mod fileactions {
     }
 
     /// Installs a font for this user, as Windows' "Install" does without administrator rights: a copy in the user's font folder
-    /// (`$XDG_DATA_HOME/fonts`, else `~/.local/share/fonts`), where fontconfig looks, and the font cache built again so programs
-    /// started from now on see it. A font of that name already there is kept. The menu entry used to end in "not implemented".
+    /// (`$XDG_DATA_HOME/fonts`, else `~/.local/share/fonts`), where fontconfig looks. [`fonts_changed`] builds the font cache
+    /// again, once after the last font. A font of that name already there is kept. The menu entry used to end in "not implemented".
     pub fn install_font_for_user(path: &Path) -> anyhow::Result<PathBuf> {
         let dir = dirs::font_dir().ok_or_else(|| anyhow::anyhow!("no font folder for this user"))?;
-        let dest = install_font_into(path, &dir)?;
+        install_font_into(path, &dir)
+    }
+
+    /// Builds the font cache again so programs started from now on see the new fonts.
+    pub fn fonts_changed() {
+        let Some(dir) = dirs::font_dir() else { return };
         // (without fc-cache the font is found at the next cache refresh; nothing is lost when the program is missing)
         match std::process::Command::new("fc-cache").arg(&dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
             Ok(s) if !s.success() => log::warn!("fc-cache {}: {s}", dir.display()),
             Err(e) => log::warn!("fc-cache: {e}"),
             Ok(_) => {}
         }
-        Ok(dest)
     }
 
     /// Copies the font file into `dir` under its own name, unless a file of that name is there; the path it has there.
@@ -1687,6 +1693,8 @@ pub mod fileops {
     pub struct ByteProgress {
         done: AtomicU64,
         total: AtomicU64,
+        speed: AtomicU64,
+        speed_reported: AtomicBool,
     }
 
     impl ByteProgress {
@@ -1699,6 +1707,13 @@ pub mod fileops {
             let done = self.done.load(Ordering::Relaxed);
             let total = self.total.load(Ordering::Relaxed);
             (done.min(total), total)
+        }
+        pub fn report_speed(&self, speed: u64) {
+            self.speed.store(speed, Ordering::Relaxed);
+            self.speed_reported.store(true, Ordering::Relaxed);
+        }
+        pub fn reported_speed(&self) -> Option<u64> {
+            self.speed_reported.load(Ordering::Relaxed).then(|| self.speed.load(Ordering::Relaxed))
         }
     }
 
@@ -5589,7 +5604,8 @@ pub mod thumbs {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Kind { Icon, Thumbnail, ThumbnailOnly }
+    // (Cloud: rf-win's picture of a cloud placeholder, issue 1745. There are no placeholders on Linux: `get_image` makes it as a Thumbnail)
+    pub enum Kind { Icon, Thumbnail, ThumbnailOnly, Cloud }
 
     pub fn has_provider(ext: &str) -> bool { crate::thumbnails::has_provider(ext) }
     pub fn stand_in(_is_dir: bool, _ext: &str) -> PathBuf { PathBuf::new() }
@@ -5656,11 +5672,13 @@ pub mod thumbs {
         pub urgent: bool,
         pub fit: Option<u32>,
         pub keep_icon: bool,
+        /// (a folder has no picture of its own here: nothing to leave out)
+        pub plain_folder: bool,
     }
 
     impl Request {
         pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-            Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false }
+            Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, plain_folder: false }
         }
     }
 
@@ -5927,6 +5945,10 @@ pub mod wide {
     pub fn wide<S: AsRef<OsStr>>(s: S) -> Vec<u16> {
         s.as_ref().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect()
     }
+    /// Only Windows has short names.
+    pub fn long_names(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+        paths.to_vec()
+    }
     pub fn from_wide(buf: &[u16]) -> String {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end])
@@ -5952,6 +5974,7 @@ pub mod window {
     pub fn set_min_size(_hwnd: isize, _size: Option<(u16, u16)>) {}
     pub fn set_app_id(_id: &str) {}
     pub fn set_rounded_no_border(_hwnd: isize) {}
+    pub fn set_no_transitions(_hwnd: isize) {}
     pub fn set_border_color(_hwnd: isize, _colorref: u32) {}
     pub fn set_dark_mode(_hwnd: isize, _dark: bool) {}
     // Linux stub for the Windows-only no-activate click handling; there is no activation to suppress here.
