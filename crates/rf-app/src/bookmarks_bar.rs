@@ -540,12 +540,17 @@ impl Workspace {
         }
     }
 
-    /// The right-click menu of the bar, or of its bookmark `ix`.
-    fn bookmarks_bar_menu(&mut self, ix: Option<usize>, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    /// The right-click menu of the bar, or of its bookmark `ix`; also the command bar's, which shows the bar again when it is hidden.
+    pub(super) fn bookmarks_bar_menu(&mut self, ix: Option<usize>, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
         let now = bookmarks::items(cx);
         let icon = |l: L| MenuIcon::Lucide(l);
         let mut v: Vec<Item> = Vec::new();
+        let shown = cx.global::<crate::settings::Settings>().bookmarks_bar;
+        if !shown {
+            v.push(Item::action(t!("Yer imleri çubuğunu göster"), icon(L::Bookmark), |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar = true)));
+            v.push(Item::Separator);
+        }
         if let Some(i) = ix
             && let Some(b) = now.get(i)
         {
@@ -609,17 +614,19 @@ impl Workspace {
             })
             .enabled(!bookmarks::is_loading(cx)),
         );
-        let tall = cx.global::<crate::settings::Settings>().bookmarks_bar_tab_height;
-        v.push(Item::Separator);
-        v.push(Item::sub(
-            t!("Çubuğun yüksekliği"),
-            icon(L::MoveVertical),
-            vec![
-                Item::action(t!("Otomatik, yazıya göre"), MenuIcon::None, |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar_tab_height = false)).checked(!tall),
-                Item::action(t!("Sekme satırı kadar"), MenuIcon::None, |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar_tab_height = true)).checked(tall),
-            ],
-        ));
-        v.push(Item::action(t!("Yer imleri çubuğunu gizle"), icon(L::EyeOff), |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar = false)));
+        if shown {
+            let tall = cx.global::<crate::settings::Settings>().bookmarks_bar_tab_height;
+            v.push(Item::Separator);
+            v.push(Item::sub(
+                t!("Çubuğun yüksekliği"),
+                icon(L::MoveVertical),
+                vec![
+                    Item::action(t!("Otomatik, yazıya göre"), MenuIcon::None, |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar_tab_height = false)).checked(!tall),
+                    Item::action(t!("Sekme satırı kadar"), MenuIcon::None, |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar_tab_height = true)).checked(tall),
+                ],
+            ));
+            v.push(Item::action(t!("Yer imleri çubuğunu gizle"), icon(L::EyeOff), |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar = false)));
+        }
         crate::fluent_menu::show(Menu { quick: Vec::new(), items: v }, pos, window, cx);
     }
 

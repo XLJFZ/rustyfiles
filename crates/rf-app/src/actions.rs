@@ -115,6 +115,7 @@ gpui::actions!(
         InvertSelection,
         ToggleSelection,
         ToggleShelf,
+        ToggleBookmarksBar,
         ToggleFullscreen,
         ToggleAlwaysOnTop,
         ToggleCompactOverlay,
