@@ -25,6 +25,7 @@ use crate::thumb_limit;
 use crate::wide::wide;
 
 mod jxl;
+pub use jxl::jpeg_xl_worker;
 
 /// Straight-alpha BGRA, top-down rows.
 #[derive(Clone)]
