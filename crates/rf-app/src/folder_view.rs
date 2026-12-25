@@ -1813,6 +1813,19 @@ mod photo_candidate_tests {
     use std::ffi::OsStr;
 
     #[test]
+    fn filtered_raw_candidates_skip_hidden_items_and_reference() {
+        let entries: Vec<_> = ["C.NEF", "D.NEF", "E.NEF", "hidden.NEF", "F.NEF"]
+            .into_iter().map(|name| Entry::new(name, EntryKind::File, 0, 0, 0, 0)).collect();
+        let shown = [1, 2, 4];
+        let step = |at: &str, forward| adjacent_photo(&entries, &shown,
+            Some(OsStr::new("D.NEF")), OsStr::new(at), forward);
+        assert_eq!(step("E.NEF", true), Some("F.NEF"));
+        assert_eq!(step("F.NEF", false), Some("E.NEF"));
+        assert_eq!(step("F.NEF", true), None);
+        assert_eq!(step("E.NEF", false), None);
+    }
+
+    #[test]
     fn photo_candidates_follow_the_visible_order_without_wrapping() {
         let entries: Vec<_> = ["skip-hidden.jpg", "current.PNG", "note.txt", "reference.jpeg", "earlier.nef", "later.tif"]
             .into_iter().map(|name| Entry::new(name, EntryKind::File, 0, 0, 0, 0)).collect();
