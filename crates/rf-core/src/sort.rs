@@ -81,6 +81,14 @@ impl SortSpec {
 
     /// Folders before files (or the reverse), when the spec asks; `None` = decided by the key.
     fn folder_order(&self, a: &Entry, b: &Entry) -> Option<Ordering> {
+        self.folder_order_when(folders_first_by_name_only(), a, b)
+    }
+
+    /// `by_name_only`: [`set_folders_first_by_name_only`].
+    fn folder_order_when(&self, by_name_only: bool, a: &Entry, b: &Entry) -> Option<Ordering> {
+        if by_name_only && !matches!(self.key, SortKey::Name | SortKey::Path) {
+            return None;
+        }
         if self.dirs_first && a.is_dir() != b.is_dir() {
             return Some(if a.is_dir() { Ordering::Less } else { Ordering::Greater });
         }
@@ -142,6 +150,12 @@ impl SortSpec {
     /// key cannot tell apart compare equal, so a second sort can order them (the items inside
     /// one group of a grouped list, sorted by the column the user picked).
     pub fn compare_key(&self, a: &Entry, b: &Entry) -> Ordering {
+        self.compare_key_with(a, b, || natural_cmp(a.shown(), b.shown()))
+    }
+
+    /// [`compare_key`](Self::compare_key) with the order of the two names handed in, for a
+    /// caller that made it once (see [`NameKeys`]).
+    fn compare_key_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
         if let Some(o) = self.folder_order(a, b) {
             return o;
         }
@@ -149,7 +163,7 @@ impl SortSpec {
             return o;
         }
         let primary = match self.key {
-            SortKey::Name | SortKey::Tag | SortKey::Path => natural_cmp(a.shown(), b.shown()),
+            SortKey::Name | SortKey::Tag | SortKey::Path => names(),
             SortKey::Modified => a.modified_ms.cmp(&b.modified_ms),
             SortKey::Created => a.created_ms.cmp(&b.created_ms),
             SortKey::Size => a.size.cmp(&b.size),
@@ -490,19 +504,25 @@ impl SortSpec {
     /// ordered by name, ascending, so the order is the same on every sort. With `then` empty this
     /// is `compare`.
     pub fn compare_then(&self, then: &SortThen, a: &Entry, b: &Entry) -> Ordering {
+        self.compare_then_with(then, a, b, || natural_cmp(a.shown(), b.shown()))
+    }
+
+    /// [`compare_then`](Self::compare_then) with the order of the two names handed in, so a
+    /// sort of several keys makes each name's key once too (see [`NameKeys`]).
+    fn compare_then_with(&self, then: &SortThen, a: &Entry, b: &Entry, names: impl Fn() -> Ordering) -> Ordering {
         if then.is_empty() {
-            return self.compare(a, b);
+            return self.compare_with(a, b, &names);
         }
-        let mut o = self.compare_key(a, b);
+        let mut o = self.compare_key_with(a, b, &names);
         for (key, dir) in then.keys.iter().flatten() {
             if o != Ordering::Equal {
                 return o;
             }
             // (no folder preference here: it was applied by the first comparison)
             let next = SortSpec { key: *key, dir: *dir, dirs_first: false, files_first: false };
-            o = next.compare_key(a, b);
+            o = next.compare_key_with(a, b, &names);
         }
-        o.then_with(|| natural_cmp(a.shown(), b.shown()))
+        o.then_with(|| names())
     }
 
     /// [`sort_indices`](Self::sort_indices) with `then`. For a key that needs ranks the chain is
@@ -511,7 +531,18 @@ impl SortSpec {
         if then.is_empty() || self.key.needs_ranks() {
             return self.sort_indices(entries, idx);
         }
-        idx.sort_unstable_by(|&x, &y| self.compare_then(then, &entries[x as usize], &entries[y as usize]));
+        // Names decide ties as often as the single-key path (`names_decide`), and are asked
+        // directly when they stand in the chain or only at the end of it.
+        let by_name = self.names_decide() || then.position(SortKey::Name).is_some();
+        if !by_name {
+            sort_big(idx, |&x, &y| self.compare_then(then, &entries[x as usize], &entries[y as usize]));
+            return;
+        }
+        let keys = NameKeys::new(entries, idx, COLLATOR.get().copied());
+        sort_big(idx, |&x, &y| {
+            let (a, b) = (&entries[x as usize], &entries[y as usize]);
+            self.compare_then_with(then, a, b, || keys.compare(x, y, a, b))
+        });
     }
 }
 
@@ -635,6 +666,19 @@ fn natural_ascii(a: &[u8], b: &[u8]) -> Ordering {
         }
     }
     (a.len() - i).cmp(&(b.len() - j))
+}
+
+static FOLDERS_FIRST_BY_NAME_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Folders stand apart from the files only in a list sorted by name (or by folder): sorted by a date, the size, the type or another
+/// column they are mixed, so that the newest file is at the top (Settings, issue 5641). For the whole process, not a part of
+/// [`SortSpec`]: a folder's remembered order stays as it is and counts again as soon as the list is sorted by name.
+pub fn set_folders_first_by_name_only(on: bool) {
+    FOLDERS_FIRST_BY_NAME_ONLY.store(on, AtomicOrdering::Relaxed);
+}
+
+pub(crate) fn folders_first_by_name_only() -> bool {
+    FOLDERS_FIRST_BY_NAME_ONLY.load(AtomicOrdering::Relaxed)
 }
 
 static TURKISH: AtomicBool = AtomicBool::new(false);
@@ -824,38 +868,36 @@ fn rank(c: char) -> u32 {
 /// Discord, 2026-12-20; French and German names the same). The Turkish letters keep their own places above. `None` for anything
 /// else, which the collation orders.
 fn latin_base(l: char) -> Option<char> {
-    const GROUPS: [(&str, char); 19] = [
-        ("àáâãäåāăą", 'a'),
-        ("ćĉċč", 'c'),
-        ("ðďđ", 'd'),
-        ("èéêëēĕėęě", 'e'),
-        ("ĝġģ", 'g'),
-        ("ĥħ", 'h'),
-        ("ìíîïĩīĭį", 'i'),
-        ("ĵ", 'j'),
-        ("ķ", 'k'),
-        ("ĺļľŀł", 'l'),
-        ("ñńņňŉ", 'n'),
-        ("òóôõøōŏőơ", 'o'),
-        ("ŕŗř", 'r'),
-        ("śŝš", 's'),
-        ("ţťŧ", 't'),
-        ("ùúûũūŭůűųư", 'u'),
-        ("ŵ", 'w'),
-        ("ýÿŷ", 'y'),
-        ("źżž", 'z'),
-    ];
-    // Vietnamese: the block of letters with a tone mark (Ạ U+1EA0 to ỹ U+1EF9) runs a, e, i, o, u, y in order
     match l as u32 {
-        0x1EA0..=0x1EB7 => return Some('a'),
-        0x1EB8..=0x1EC7 => return Some('e'),
-        0x1EC8..=0x1ECB => return Some('i'),
-        0x1ECC..=0x1EE3 => return Some('o'),
-        0x1EE4..=0x1EF1 => return Some('u'),
-        0x1EF2..=0x1EF9 => return Some('y'),
-        _ => {}
+        // Vietnamese: the block of letters with a tone mark (Ạ U+1EA0 to ỹ U+1EF9) runs a, e, i, o, u, y in order
+        0x1EA0..=0x1EB7 => Some('a'),
+        0x1EB8..=0x1EC7 => Some('e'),
+        0x1EC8..=0x1ECB => Some('i'),
+        0x1ECC..=0x1EE3 => Some('o'),
+        0x1EE4..=0x1EF1 => Some('u'),
+        0x1EF2..=0x1EF9 => Some('y'),
+        // Latin-1 Supplement and Latin Extended-A, grouped by the letter they are written on
+        0x00E0..=0x00E5 | 0x0101 | 0x0103 | 0x0105 => Some('a'),
+        0x0107 | 0x0109 | 0x010B | 0x010D => Some('c'),
+        0x00F0 | 0x010F | 0x0111 => Some('d'),
+        0x00E8..=0x00EB | 0x0113 | 0x0115 | 0x0117 | 0x0119 | 0x011B => Some('e'),
+        0x011D | 0x0121 | 0x0123 => Some('g'),
+        0x0125 | 0x0127 => Some('h'),
+        0x00EC..=0x00EF | 0x0129 | 0x012B | 0x012D | 0x012F => Some('i'),
+        0x0135 => Some('j'),
+        0x0137 => Some('k'),
+        0x013A | 0x013C | 0x013E | 0x0140 | 0x0142 => Some('l'),
+        0x00F1 | 0x0144 | 0x0146 | 0x0148..=0x0149 => Some('n'),
+        0x00F2..=0x00F5 | 0x00F8 | 0x014D | 0x014F | 0x0151 | 0x01A1 => Some('o'),
+        0x0155 | 0x0157 | 0x0159 => Some('r'),
+        0x015B | 0x015D | 0x0161 => Some('s'),
+        0x0163 | 0x0165 | 0x0167 => Some('t'),
+        0x00F9..=0x00FB | 0x0169 | 0x016B | 0x016D | 0x016F | 0x0171 | 0x0173 | 0x01B0 => Some('u'),
+        0x0175 => Some('w'),
+        0x00FD | 0x00FF | 0x0177 => Some('y'),
+        0x017A | 0x017C | 0x017E => Some('z'),
+        _ => None,
     }
-    GROUPS.iter().find(|(letters, _)| letters.contains(l)).map(|&(_, base)| base)
 }
 
 #[cfg(test)]
@@ -865,6 +907,47 @@ mod tests {
 
     #[test]
     fn an_accented_latin_letter_sorts_by_its_letter_not_after_z() {
+        // every accented letter of the groups maps to its base, and only those do
+        for (letters, base) in [
+            ("àáâãäåāăą", 'a'),
+            ("ćĉċč", 'c'),
+            ("ðďđ", 'd'),
+            ("èéêëēĕėęě", 'e'),
+            ("ĝġģ", 'g'),
+            ("ĥħ", 'h'),
+            ("ìíîïĩīĭį", 'i'),
+            ("ĵ", 'j'),
+            ("ķ", 'k'),
+            ("ĺļľŀł", 'l'),
+            ("ñńņňŉ", 'n'),
+            ("òóôõøōŏőơ", 'o'),
+            ("ŕŗř", 'r'),
+            ("śŝš", 's'),
+            ("ţťŧ", 't'),
+            ("ùúûũūŭůűųư", 'u'),
+            ("ŵ", 'w'),
+            ("ýÿŷ", 'y'),
+            ("źżž", 'z'),
+        ] {
+            for c in letters.chars() {
+                assert_eq!(latin_base(c), Some(base), "{c:?}");
+            }
+        }
+        for (range, base) in [
+            (0x1EA0..=0x1EB7u32, 'a'),
+            (0x1EB8..=0x1EC7, 'e'),
+            (0x1EC8..=0x1ECB, 'i'),
+            (0x1ECC..=0x1EE3, 'o'),
+            (0x1EE4..=0x1EF1, 'u'),
+            (0x1EF2..=0x1EF9, 'y'),
+        ] {
+            for cp in range {
+                let c = char::from_u32(cp).unwrap();
+                assert_eq!(latin_base(c), Some(base), "{c:?}");
+            }
+        }
+        assert_eq!(latin_base('Ω'), None);
+        assert_eq!(latin_base('ß'), None);
         // Vietnamese (Discord, 2026-12-20), with a French one among them: each by the letter it is written on
         let mut v = vec!["Zoo", "bình", "ăn", "an", "đá", "dê", "ước", "uống", "ơi", "ở", "éclair", "em"];
         v.sort_by(|a, b| natural_cmp(a, b));
@@ -1238,6 +1321,81 @@ mod tests {
         assert_eq!(one, chain);
     }
 
+    /// A big folder sorted by several keys (where the keyed and spread-over-cores path is used)
+    /// keeps exactly `compare_then`'s order: with Name first, in the middle and only as the last
+    /// tie-break, folders first, localized names and entries alike in every key.
+    #[test]
+    fn a_big_folder_sorts_by_several_keys_in_the_same_order() {
+        let names = mixed_names(PARALLEL_FROM + KEY_PIECE + 17, 0xc0ffee);
+        let mut entries: Vec<Entry> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let kind = if i % 11 == 0 { EntryKind::Dir } else { EntryKind::File };
+                e(n, kind, (i % 7) as u64, (i % 13) as i64)
+            })
+            .collect();
+        entries[4].label = Some("İndirilenler".into());
+        let all: Vec<u32> = (0..entries.len() as u32).collect();
+        for (key, dir, list) in [
+            (SortKey::Size, SortDir::Desc, &[(SortKey::Name, SortDir::Asc)][..]),
+            (SortKey::Size, SortDir::Desc, &[(SortKey::Name, SortDir::Desc)][..]),
+            (SortKey::Type, SortDir::Asc, &[(SortKey::Modified, SortDir::Desc), (SortKey::Name, SortDir::Desc)][..]),
+            (SortKey::Modified, SortDir::Desc, &[(SortKey::Name, SortDir::Asc), (SortKey::Size, SortDir::Desc)][..]),
+            (SortKey::Name, SortDir::Asc, &[(SortKey::Type, SortDir::Asc), (SortKey::Size, SortDir::Desc)][..]),
+            (SortKey::Created, SortDir::Asc, &[(SortKey::Size, SortDir::Desc), (SortKey::Modified, SortDir::Desc)][..]),
+            (SortKey::Sync, SortDir::Asc, &[(SortKey::Name, SortDir::Desc)][..]),
+        ] {
+            let spec = SortSpec { key, dir, ..SortSpec::default() };
+            let then = SortThen::from_list(key, list);
+            assert_eq!(then.len(), list.len(), "{key:?} {list:?}");
+            let mut fast = all.clone();
+            spec.sort_indices_then(&then, &entries, &mut fast);
+            let mut expected = all.clone();
+            expected.sort_by(|&x, &y| {
+                spec.compare_then(&then, &entries[x as usize], &entries[y as usize])
+                    .then_with(|| x.cmp(&y))
+            });
+            assert_eq!(fast, expected, "{key:?} {dir:?} {list:?}");
+            assert!(
+                fast.windows(2).all(|w| spec.compare_then(
+                    &then,
+                    &entries[w[0] as usize],
+                    &entries[w[1] as usize]
+                ) != Ordering::Greater),
+                "{key:?} {dir:?} {list:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn view_cost_multi_column_sort_of_100000_entries() {
+        let names = mixed_names(100_000, 0x5eed);
+        let entries: Vec<Entry> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let kind = if i % 19 == 0 { EntryKind::Dir } else { EntryKind::File };
+                e(n, kind, (i % 997) as u64, (i % 90_000) as i64)
+            })
+            .collect();
+        let all: Vec<u32> = (0..entries.len() as u32).collect();
+        for (label, key, dir, list) in [
+            ("size then name asc", SortKey::Size, SortDir::Desc, &[(SortKey::Name, SortDir::Asc)][..]),
+            ("size then name desc", SortKey::Size, SortDir::Desc, &[(SortKey::Name, SortDir::Desc)][..]),
+            ("type then modified then name", SortKey::Type, SortDir::Asc, &[(SortKey::Modified, SortDir::Desc), (SortKey::Name, SortDir::Desc)][..]),
+            ("modified then name then size", SortKey::Modified, SortDir::Desc, &[(SortKey::Name, SortDir::Asc), (SortKey::Size, SortDir::Desc)][..]),
+        ] {
+            let spec = SortSpec { key, dir, ..SortSpec::default() };
+            let then = SortThen::from_list(key, list);
+            let mut idx = all.clone();
+            let t = std::time::Instant::now();
+            spec.sort_indices_then(&then, &entries, &mut idx);
+            println!("{label}: {:?}", t.elapsed());
+        }
+    }
+
     #[test]
     fn shift_click_adds_flips_and_a_plain_click_goes_back_to_one() {
         let spec = SortSpec::default(); // name, ascending
@@ -1286,6 +1444,18 @@ mod tests {
         assert_eq!(t.to_list(), vec![(SortKey::Size, SortDir::Desc), (SortKey::Type, SortDir::Asc), (SortKey::Modified, SortDir::Asc)]);
         // an old file has no chain: it reads as none
         assert!(SortThen::default().is_empty());
+    }
+
+    /// Issue 5641. (The switch itself is process-wide and other tests sort in this process: it is handed in here.)
+    #[test]
+    fn folders_can_be_first_in_a_sort_by_name_only() {
+        let (dir, file) = (Entry::new("d", EntryKind::Dir, 0, 1, 1, 0), Entry::new("f", EntryKind::File, 5, 2, 2, 0));
+        for key in [SortKey::Name, SortKey::Path, SortKey::Modified, SortKey::Created, SortKey::Size, SortKey::Type, SortKey::Tag, SortKey::Sync] {
+            let spec = SortSpec { key, ..SortSpec::default() };
+            assert_eq!(spec.folder_order_when(false, &dir, &file), Some(Ordering::Less), "{key:?}: off, as before");
+            let apart = matches!(key, SortKey::Name | SortKey::Path);
+            assert_eq!(spec.folder_order_when(true, &dir, &file), apart.then_some(Ordering::Less), "{key:?}: on");
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ use rf_win::compat::Compat;
 use rf_win::fileinfo::{ARCHIVE, COMPRESSED, ENCRYPTED, Info, NOT_INDEXED};
 
 use crate::image_cache::ImageCache;
+use crate::preview::group;
 use crate::select_box::{Choice, select_box};
 use crate::t;
 use crate::theme::{self, Palette};
@@ -2193,18 +2194,6 @@ fn walk(dir: &Path, cancel: &AtomicBool) -> Vec<PathBuf> {
     out
 }
 
-fn group(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push('.');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// The Security page of a file on Linux: its owner, its group and its permission bits as `ls -l` writes them. Windows' page of
 /// permission lists has nothing to show there (a Linux file has no such list), so the page was the owner and an empty list.
 #[cfg(target_os = "linux")]
@@ -2618,6 +2607,21 @@ mod tests {
         assert_eq!(unbreakable("3,53 MB (3.699.550 bayt)"), "3,53 MB (3.699.550 bayt)");
         assert_eq!(unbreakable(&breakable("a\u{200B}b.txt")), "a\u{200B}b.txt");
         assert_eq!(unbreakable(r"C:\a\ b"), r"C:\a\ b");
+    }
+
+    #[test]
+    fn the_file_count_is_grouped_as_the_byte_count_is() {
+        // issue 5811: a Chinese window said "19.535" files under a size of "21,225,050,675" bytes
+        use crate::i18n::{Lang, set};
+        let shown = [Lang::from_code("zh-Hans"), Lang::En, Lang::Tr].map(|lang| {
+            set(lang);
+            (super::group(19_535), crate::preview::size_and_bytes(19_535))
+        });
+        // (Turkish last: rf-core's words for sizes are one value for all the tests, and they expect Turkish)
+        assert_eq!(shown.each_ref().map(|(count, _)| count.as_str()), ["19,535", "19,535", "19.535"]);
+        for (count, size) in &shown {
+            assert!(size.contains(&format!("({count} ")), "{count} beside {size}");
+        }
     }
 
     #[test]

@@ -188,7 +188,22 @@ pub(crate) fn apps_for(ext: &str, dirs: &Dirs) -> Vec<Entry> {
         return Vec::new();
     }
     let Some(mime) = mime_of(ext, &dirs.data) else { return Vec::new() };
-    let types = with_parents(&mime, &dirs.data);
+    apps_for_mime(&mime, dirs)
+}
+
+/// Opens `path` with the desktop's program for `mime`, for a file whose extension names another type (#5961).
+/// False when there is none or it did not start.
+pub(crate) fn open_as(mime: &str, path: &Path) -> bool {
+    let dirs = Dirs::from_env();
+    let Some(entry) = apps_for_mime(mime, &dirs).into_iter().next() else { return false };
+    let dir = path.parent();
+    command_lines(&entry, std::slice::from_ref(&path.to_path_buf()))
+        .iter()
+        .all(|argv| argv.split_first().is_some_and(|(program, args)| crate::shell::spawn_detached(Path::new(program), args, dir).is_ok()))
+}
+
+fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
+    let types = with_parents(mime, &dirs.data);
     let lists = MimeApps::read(dirs);
     let lang = std::env::var("LC_ALL").or_else(|_| std::env::var("LC_MESSAGES")).or_else(|_| std::env::var("LANG")).unwrap_or_default();
 

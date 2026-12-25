@@ -357,6 +357,17 @@ fn ask_name_for(ops: &Entity<Ops>, id: u64, window: &mut Window, cx: &mut App) {
     );
 }
 
+/// What stands before the question on the strip and the card: the work does not go on by itself (issue 4288).
+fn waiting_text() -> &'static str {
+    t!("Seçiminizi bekliyor")
+}
+
+/// The colour of a question the work waits for: the accent is also the colour of a copy that runs, so the question passed for
+/// one more line of status (issue 4288). The orange of the warning that a comparison of two folders shows.
+fn asking_color() -> Hsla {
+    gpui::rgb(0xFF9F0A).into()
+}
+
 fn question_text(v: &OpView) -> String {
     if v.folder_conflict {
         return crate::conflict_dialog::folder_note().to_owned();
@@ -443,18 +454,20 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
             let ops = ops.clone();
             icon_button(("strip-cancel", id as usize), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(id, cx)))
         };
-        // the copy stands still until this is answered: an accent-tinted bar, not a status line like the others (issue 95: the
-        // question went unseen and the copy "would not begin")
+        // the copy stands still until this is answered: a tinted bar, not a status line like the others (issue 95: the question
+        // went unseen and the copy "would not begin"), and a warning's colour, sign and weight (issue 4288: it still did)
+        let ask = asking_color();
         return Some(
             frame
-                .bg(p.accent.opacity(0.14))
+                .bg(ask.opacity(0.22))
                 .border_1()
-                .border_color(p.accent.opacity(0.45))
+                .border_color(ask.opacity(0.8))
                 .rounded(theme::RADIUS_SM)
                 .child(
                     main(t!("Durum Merkezi").to_string())
-                        .child(Icon::new(L::CircleAlert).size(icon::SM).text_color(p.accent))
-                        .child(words(question_text(v), p.text)),
+                        .child(Icon::new(L::TriangleAlert).size(icon::SM).text_color(ask))
+                        // (what it waits for first: a narrow window cuts the end)
+                        .child(words(format!("{} · {}", waiting_text(), question_text(v)), p.text).font_weight(FontWeight::SEMIBOLD)),
                 )
                 .children(answer_buttons(ops, p, v, primary_answer(cx)))
                 .child(cancel)
@@ -648,7 +661,9 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::Con
             .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleSlash, p.text_secondary, v.title.clone()))).child(dismiss))
             .child(div().text_xs().text_color(p.text_secondary).child(t!("İptal edildi"))),
         Stage::Asking => shell
-            .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleAlert, p.accent, v.title.clone()))).child(cancel))
+            .border_color(asking_color().opacity(0.8))
+            .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::TriangleAlert, asking_color(), v.title.clone()))).child(cancel))
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(waiting_text()))
             .child(div().text_xs().text_color(p.text_secondary).child(question_text(v)))
             .child(h_flex().gap_2().flex_wrap().children(answer_buttons(ops, p, v, chosen))),
         _ => running_card(ops, p, v, shell, cancel),

@@ -22,6 +22,7 @@ pub mod embedded_thumb;
 pub mod sftp;
 #[path = "../../rf-win/src/tr.rs"]
 pub mod tr;
+pub mod mpegts;
 pub mod openwith;
 pub mod platform;
 pub mod recent;

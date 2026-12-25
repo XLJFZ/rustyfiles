@@ -496,7 +496,7 @@ impl StartView {
             app_hi: 0,
             power: PowerMenu::Closed,
             power_hi: 0,
-            power_items: power::items(false),
+            power_items: power::items(false, false),
             power_since: None,
             confirm_yes: false,
             _grace: None,
@@ -688,7 +688,7 @@ impl StartView {
         self.popup = None;
         self._watch = None;
         // (the pictures of the entries recommended now stay too: at most six, and the next opening shows them at once)
-        self.trim_icons_on_hide();
+        self.trim_icons_on_hide(cx);
         self._recs_task = None;
         self.reset_query(window, cx);
         cx.notify();
@@ -1390,7 +1390,7 @@ impl StartView {
         let before = self.power;
         self.power = menu;
         if menu == PowerMenu::Open && before == PowerMenu::Closed {
-            self.power_items = power::items(power::hibernate_offered());
+            self.power_items = power::items(power::hibernate_offered(), power::switch_user_offered());
         }
         if matches!(menu, PowerMenu::Confirming(_)) {
             if before != menu {
@@ -1571,7 +1571,7 @@ impl StartView {
             cx.stop_propagation();
             return;
         }
-        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && self.overview && self.apps_ready {
+        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && page::letters_offered(self.page, self.overview) && self.apps_ready {
             self.open_alphabet(window, cx);
             cx.stop_propagation();
             return;
@@ -1711,7 +1711,7 @@ impl StartView {
     }
 
     fn open_alphabet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.overview || !self.live() || !self.apps_ready {
+        if !page::letters_offered(self.page, self.overview) || !self.live() || !self.apps_ready {
             return;
         }
         let cells = startlist::jump_index(&self.rows, self.turkish);
@@ -1832,7 +1832,8 @@ impl Render for StartView {
         let scale = cx.global::<Env>().scale;
         if (scale - self.icon_scale).abs() > 0.001 {
             self.icon_scale = scale;
-            self.icons.clear();
+            let evicted = self.icons.clear_returning();
+            super::tray_strip::retire(evicted, cx);
         }
         let pal = super::panel::palette(cx);
         let dark = pal.mix < 0.5;
@@ -2310,6 +2311,7 @@ pub(super) fn power_label(a: PowerAction) -> &'static str {
         PowerAction::Lock => t!("Kilitle"),
         PowerAction::Sleep => t!("Uyku"),
         PowerAction::Hibernate => t!("Hazırda beklet"),
+        PowerAction::SwitchUser => t!("Kullanıcı değiştir"),
         PowerAction::SignOut => t!("Oturumu kapat"),
         PowerAction::Restart => t!("Yeniden başlat"),
         PowerAction::Shutdown => t!("Bilgisayarı kapat"),
@@ -2321,6 +2323,7 @@ pub(super) fn power_icon(a: PowerAction) -> L {
         PowerAction::Lock => L::Lock,
         PowerAction::Sleep => L::Moon,
         PowerAction::Hibernate => L::Snowflake,
+        PowerAction::SwitchUser => L::Users,
         PowerAction::SignOut => L::LogOut,
         PowerAction::Restart => L::RotateCw,
         PowerAction::Shutdown => L::Power,

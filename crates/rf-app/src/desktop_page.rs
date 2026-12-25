@@ -1,4 +1,4 @@
-//! Settings -> Masaüstü (deneysel): the settings of the desktop that rustyfiles draws itself, on a page of their own, built the way the
+//! Settings -> Masaüstü: the settings of the desktop that rustyfiles draws itself, on a page of their own, built the way the
 //! Dock page is (`dock_page.rs`): ONE list, [`entries`], that the page draws and the Settings search reads, so the two cannot drift
 //! apart, and plain data that is tested without a window.
 //!

@@ -616,6 +616,7 @@ impl FolderView {
             return;
         };
         self.selected = self.visible.iter().copied().filter(|&ei| self.compare_mark_of(&marks, ei).is_some_and(Mark::worth_copying)).collect();
+        self.bump_selection();
         self.focus_walk = false;
         cx.notify();
     }

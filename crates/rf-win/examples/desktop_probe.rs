@@ -140,7 +140,7 @@ fn main() {
     };
     let c = count(&model);
     println!("  merged, hidden and system files hidden: {} items = {} virtual + {} user + {} public; names in both folders (items): {}", c.0, c.1, c.2, c.3, c.4);
-    model.set_visibility(Visibility { show_hidden: true, show_system: true, dot_hidden: false });
+    model.set_visibility(Visibility { show_hidden: true, show_system: true, ..Default::default() });
     let c2 = count(&model);
     println!("  merged, show hidden + system on:        {} items = {} virtual + {} user + {} public", c2.0, c2.1, c2.2, c2.3);
     model.set_visibility(Visibility::default());

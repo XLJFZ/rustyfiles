@@ -169,10 +169,11 @@ fn list_dir_here(
     // (issue 4222: a folder that is on this device loses the Cloud Files tag its files keep, so
     // items listed inside a registered sync root count as synced by where they stand)
     let roots = sync_root_paths();
-    let in_sync = inside_sync_root(dir, &roots);
+    let folded_roots = folded_paths(&roots);
+    let in_sync = inside_folded_sync_root(dir, &folded_roots);
     let result = loop {
         if let Some(mut e) = to_entry(&data) {
-            if in_sync || (e.is_dir() && roots.iter().any(|r| same_path(&dir.join(&*e.name), r))) {
+            if in_sync || (e.is_dir() && child_is_sync_root(dir, &e.name, &folded_roots)) {
                 e.cloud = true;
             }
             // Explorer's localized folder names (only read-only / system folders can have one)
@@ -271,7 +272,8 @@ pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
     let Some(mut e) = to_entry(&data) else { return Ok(None) };
     // (issue 4222: as in `list_dir`, where the item stands can make it a synced one)
     let roots = sync_root_paths();
-    if inside_sync_root(dir, &roots) || roots.iter().any(|r| same_path(&dir.join(&*e.name), r)) {
+    let folded_roots = folded_paths(&roots);
+    if inside_folded_sync_root(dir, &folded_roots) || child_is_sync_root(dir, &e.name, &folded_roots) {
         e.cloud = true;
     }
     if e.is_dir() && e.attrs & (attrs::READONLY | attrs::SYSTEM) != 0 && !crate::localized::is_network(dir) {
@@ -418,18 +420,35 @@ fn folded_path(p: &Path) -> String {
     s.trim_end_matches('\\').to_lowercase()
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    folded_path(a) == folded_path(b)
+fn folded_paths(roots: &[std::path::PathBuf]) -> Vec<String> {
+    roots.iter().map(|r| folded_path(r)).collect()
+}
+
+/// Whether the entry `name` in `dir` is itself a registered sync root (the root folder listed
+/// inside its parent). The roots are folded once for the whole listing.
+fn child_is_sync_root(dir: &Path, name: &str, folded_roots: &[String]) -> bool {
+    if folded_roots.is_empty() {
+        return false;
+    }
+    let child = folded_path(&dir.join(name));
+    folded_roots.iter().any(|root| *root == child)
+}
+
+/// [`inside_folded_sync_root`] from the roots' paths, for a single lookup (a listing folds them
+/// once with [`folded_paths`]).
+#[cfg(test)]
+fn inside_sync_root(dir: &Path, roots: &[std::path::PathBuf]) -> bool {
+    inside_folded_sync_root(dir, &folded_paths(roots))
 }
 
 /// Whether `dir` is a registered sync root or stands inside one. Only then do its items count as
 /// synced by where they stand: a plain folder beside a sync root does not (issue 2613) and an old
-/// pinned attribute outside one does not either (issue 3437).
-fn inside_sync_root(dir: &Path, roots: &[std::path::PathBuf]) -> bool {
+/// pinned attribute outside one does not either (issue 3437). The roots are already folded: a
+/// listing asks this of every entry and does not rewrite the drive's roots for each one.
+fn inside_folded_sync_root(dir: &Path, folded_roots: &[String]) -> bool {
     let dir = folded_path(dir);
-    roots.iter().any(|r| {
-        let root = folded_path(r);
-        dir == root || dir.strip_prefix(&root).is_some_and(|rest| rest.starts_with('\\'))
+    folded_roots.iter().any(|root| {
+        dir == *root || dir.strip_prefix(root.as_str()).is_some_and(|rest| rest.starts_with('\\'))
     })
 }
 
@@ -562,7 +581,14 @@ mod tests {
         assert!(!inside_sync_root(Path::new(r"C:\Users\me"), &roots));
         assert!(!inside_sync_root(Path::new(r"C:\Users\me\OneDrive old"), &roots));
         assert!(!inside_sync_root(Path::new(r"D:\OneDrive\Photos"), &roots));
-        assert!(same_path(Path::new(r"C:\Users\me\OneDrive\"), &roots[0]));
+        let folded = folded_paths(&roots);
+        assert!(inside_folded_sync_root(Path::new(r"c:\users\me\onedrive\Photos"), &folded));
+        assert!(!inside_folded_sync_root(Path::new(r"C:\Users\me\OneDrive old"), &folded));
+        // the root folder listed inside its parent is recognized as the root itself
+        assert!(child_is_sync_root(Path::new(r"C:\Users\me"), "OneDrive", &folded));
+        assert!(child_is_sync_root(Path::new(r"C:\Users\me"), "onedrive", &folded));
+        assert!(!child_is_sync_root(Path::new(r"C:\Users\me"), "OneDrive old", &folded));
+        assert!(!child_is_sync_root(Path::new(r"C:\Users\me"), "OneDrive", &[]));
     }
 
     #[test]

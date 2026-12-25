@@ -81,6 +81,7 @@ impl SettingsExt for Settings {
         FOLDER_ANIM.store(self.folder_animations.to_u8(), Ordering::Relaxed);
         SCROLLBAR_ALWAYS.store(self.scrollbar_always, Ordering::Relaxed);
         DOCK_HYPERTASK.store(self.dock_hypertask, Ordering::Relaxed);
+        TASK_MANAGER_PROGRAM.write().clone_from(&self.dock_task_manager_program);
         // HyperGlass: the engine redraws every glass window once when the look changes, and does nothing for the same look again
         HG_SURFACE.store(self.hg_surface.min(100), Ordering::Relaxed);
         rf_win::glass::set_look(self.hyperglass_look());
@@ -92,10 +93,12 @@ impl SettingsExt for Settings {
         gpui_platform_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
         WINDOWS_FILE_EXPLORER_THEME.store(self.windows_file_explorer_theme, Ordering::Relaxed);
         SHORTCUT_ARROWS_HIDDEN.store(self.hide_shortcut_arrows, Ordering::Relaxed);
+        SHORT_SHORTCUT_NAMES.store(self.short_shortcut_names, Ordering::Relaxed);
         COMPACT_WINDOW.store(self.compact_window, Ordering::Relaxed);
         COMPACT_ITEMS.store(self.compact_items, Ordering::Relaxed);
         TILE_NAME_LINES.store(self.tile_name_lines.clamp(2, 4), Ordering::Relaxed);
         TILE_SIZE_LINE.store(self.tile_size_line, Ordering::Relaxed);
+        rf_core::sort::set_folders_first_by_name_only(self.folders_first_by_name_only);
         crate::archive_view::set_remember_passwords(self.archive_remember_passwords);
         crate::places::RECENT_ARRIVALS.store(self.recent_arrivals, Ordering::Relaxed);
         rf_win::dnd::set_plain_drag(match self.plain_drag {
@@ -317,6 +320,11 @@ static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 
 pub(crate) fn changes() -> u64 {
     CHANGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The patterns of "Hide files by name", folded for `rf_core::entry::Filter::hide_names`: none while it is off (issue 3794).
+pub fn hide_names(s: &Settings) -> Vec<String> {
+    if s.hide_names { rf_core::entry::name_patterns(&s.hide_name_list) } else { Vec::new() }
 }
 
 /// Mutates the global settings, applies side effects, saves in the background and refreshes windows.
@@ -578,14 +586,18 @@ mod tests {
         assert_eq!(back.quicklook_path, s.quicklook_path);
     }
 
-    /// The clipboard panel (Win+V) is a new setting: off unless asked for, and it survives a save and a load either way.
+    /// The emoji panel (Win+.) and its stay-open switch (issue 5761) are off unless asked for, and survive a save and load either way.
     #[test]
     fn emoji_panel_is_independent_and_off_for_old_settings() {
         assert!(!Settings::default().emoji_panel);
-        assert!(!Settings::parse_lenient("").unwrap().emoji_panel);
-        let s = Settings { emoji_panel: true, ..Default::default() };
+        assert!(!Settings::default().emoji_panel_stay_open);
+        let old = Settings::parse_lenient("").unwrap();
+        assert!(!old.emoji_panel && !old.emoji_panel_stay_open);
+        let bad = Settings::parse_lenient("emoji_panel_stay_open = \"yes\"\n").unwrap();
+        assert!(!bad.emoji_panel_stay_open);
+        let s = Settings { emoji_panel: true, emoji_panel_stay_open: true, ..Default::default() };
         let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
-        assert!(back.emoji_panel && !back.shell_clip_panel);
+        assert!(back.emoji_panel && back.emoji_panel_stay_open && !back.shell_clip_panel);
     }
 
     /// Issue 4296 (design 6.11): the two keys left to other programs are new settings, off by default, and a file from before reads them off.

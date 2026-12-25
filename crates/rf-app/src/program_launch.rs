@@ -158,6 +158,9 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathB
     if let Some(dir) = working_dir.filter(|p| p.is_dir()).or(folder).or_else(|| exe.parent().map(Path::to_path_buf)) {
         command.current_dir(dir);
     }
+    // (a console program dropped on from the desktop showed nothing: issue 5824)
+    #[cfg(windows)]
+    rf_win::stdhandles::drop_null_std_handles();
     command.spawn()?;
     Ok(None)
 }

@@ -507,7 +507,7 @@ impl Actions for GpuiActions<'_> {
 
     fn open_task_manager(&mut self) {
         // (off the interface thread: the call is made on the shell thread inside; HyperTask first, Windows' Task Manager if it fails)
-        crate::dock::actions::open_task_manager_using(true);
+        crate::dock::actions::open_task_manager_using(None, true);
     }
 
     fn apply(&mut self, effect: Effect) {

@@ -145,7 +145,7 @@ impl Workspace {
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
             // Windows' pointer says Link, as over the Pinned heading: the folders are not moved, the group only lists them
             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
-                if ev.bounds.contains(&ev.event.position) && this.drag_has_dir(ev.drag(cx).paths()) {
+                if ev.bounds.contains(&ev.event.position) && this.drag_has_dir(ev, cx) {
                     gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::LINK);
                 }
             }))
