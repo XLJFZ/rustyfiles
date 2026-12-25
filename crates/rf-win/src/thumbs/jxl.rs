@@ -1,7 +1,11 @@
 //! The pane needs sRGB even when a JPEG XL file specifies wide primaries or carries an ICC profile.
 //! A shell thumbnail provider is optional and gives us no colour information with its bitmap.
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
 use std::path::Path;
 
 use image::RgbaImage;
@@ -9,26 +13,124 @@ use jxl_oxide::{AllocTracker, EnumColourEncoding, JxlImage, RenderingIntent};
 
 use super::Bgra;
 
+const SWITCH: &str = "--jpeg-xl-preview";
+const MAX_BYTES: u64 = 96 << 20;
+static HOST: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Called before starting the UI. Only a host that handles the switch can launch a worker.
+/// Release builds abort on panic, so a damaged picture must be decoded outside the browser.
+pub fn jpeg_xl_worker() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(SWITCH)) {
+        if let Ok(path) = std::env::current_exe() {
+            let _ = HOST.set(path);
+        }
+        return false;
+    }
+    if let Some(side) = args.next().and_then(|v| v.to_str()?.parse::<u32>().ok()).filter(|v| (1..=4096).contains(v)) {
+        let strip = match (args.next(), args.next()) {
+            (None, None) => None,
+            (Some(w), Some(h)) => {
+                let parse = |v: &std::ffi::OsStr| v.to_str()?.parse::<u32>().ok().filter(|n| (1..=4096).contains(n));
+                let (Some(w), Some(h)) = (parse(&w), parse(&h)) else { return true };
+                Some((w, h))
+            }
+            _ => return true,
+        };
+        let _ = write_preview(side, strip);
+    }
+    true
+}
+
+fn write_preview(side: u32, strip: Option<(u32, u32)>) -> Option<()> {
+    let image = decode(std::io::stdin().lock().take(if strip.is_some() { 4 << 20 } else { MAX_BYTES }), side, strip)?;
+    let frame = crate::look::decode::bgra_within(image, side);
+    let mut out = std::io::stdout().lock();
+    out.write_all(&frame.width.to_le_bytes()).ok()?;
+    out.write_all(&frame.height.to_le_bytes()).ok()?;
+    out.write_all(&frame.data).ok()?;
+    out.flush().ok()
+}
+
+fn read_preview(mut input: impl Read, side: u32) -> Option<Bgra> {
+    let mut num = [0; 4];
+    input.read_exact(&mut num).ok()?;
+    let width = u32::from_le_bytes(num);
+    input.read_exact(&mut num).ok()?;
+    let height = u32::from_le_bytes(num);
+    if width == 0 || height == 0 || width.max(height) > side.min(4096) {
+        return None;
+    }
+    let mut data = vec![0; (width * height * 4) as usize];
+    input.read_exact(&mut data).ok()?;
+    (input.read(&mut num).ok()? == 0).then_some(Bgra { width, height, data })
+}
+
 pub(super) fn preview(path: &Path, size: u32) -> Option<Bgra> {
-    // 16-bit RGBA exports can exceed 64 MiB even within the existing pixel budget.
-    const MAX_BYTES: u64 = 96 << 20;
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_BYTES {
         return None;
     }
-    let image = std::panic::catch_unwind(|| decode(file.take(MAX_BYTES), size, None)).ok()??;
-    Some(crate::look::decode::bgra_within(image, size.max(1)))
+    // Pass the already-open file, never a path to reopen after it has changed.
+    isolated(size.clamp(1, 4096), file.into(), None)
+}
+
+// Compare the complete strip, not the filename or timestamp. A replacement can keep both.
+// Retain at most the last two small renders so alternating pane and tile requests can reuse them.
+struct Recent {
+    bytes: Vec<u8>,
+    dims: (u32, u32),
+    side: u32,
+    frame: Bgra,
+}
+
+pub(crate) fn dng_preview(bytes: &[u8], size: u32, dims: (u32, u32)) -> Option<Bgra> {
+    static CACHE: std::sync::Mutex<Vec<Recent>> = std::sync::Mutex::new(Vec::new());
+    let side = size.clamp(1, 4096).min(dims.0.max(dims.1));
+    if let Ok(cache) = CACHE.lock()
+        && let Some(hit) = cache.iter().find(|r| r.side == side && r.dims == dims && r.bytes == bytes)
+    {
+        return Some(hit.frame.clone());
+    }
+    let frame = isolated(side, Stdio::piped(), Some((bytes.to_vec(), dims)))?;
+    if bytes.len() <= 256 * 1024 && frame.data.len() <= 4 << 20 && let Ok(mut cache) = CACHE.lock() {
+        if cache.len() == 2 { cache.remove(0); }
+        cache.push(Recent { bytes: bytes.to_vec(), dims, side, frame: frame.clone() });
+    }
+    Some(frame)
+}
+
+fn isolated(side: u32, input: Stdio, strip: Option<(Vec<u8>, (u32, u32))>) -> Option<Bgra> {
+    let mut cmd = Command::new(HOST.get()?);
+    cmd.args([SWITCH, &side.to_string()]);
+    if let Some((_, (w, h))) = &strip {
+        cmd.args([w.to_string(), h.to_string()]);
+    }
+    let mut child = cmd.stdin(input).stdout(Stdio::piped()).stderr(Stdio::null())
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .spawn().ok()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let output = child.stdout.take();
+    let stdin = child.stdin.take();
+    // Drain the pipe while the worker is writing. A stalled decoder must not hold a pane thread indefinitely.
+    let reader = std::thread::Builder::new().spawn(move || {
+        if let Some((bytes, _)) = strip {
+            let Some(mut pipe) = stdin else { return };
+            if pipe.write_all(&bytes).is_err() { return; }
+        }
+        let _ = tx.send(output.and_then(|pipe| read_preview(pipe, side)));
+    });
+    let frame = reader.ok().and_then(|_| rx.recv_timeout(Duration::from_secs(30)).ok()).flatten();
+    if frame.is_none() {
+        let _ = child.kill();
+    }
+    child.wait().ok()?.success().then_some(frame).flatten()
 }
 
 fn fitted(w: u32, h: u32, side: u32) -> (u32, u32) {
     let scale = side as f64 / w.max(h) as f64;
     let fit = |v: u32| ((v as f64 * scale).round() as u32).max(1);
     (fit(w), fit(h))
-}
-
-pub(crate) fn dng_preview(bytes: &[u8], size: u32, dims: (u32, u32)) -> Option<Bgra> {
-    let image = std::panic::catch_unwind(|| decode(bytes, size, Some(dims))).ok()??;
-    Some(crate::look::decode::bgra_within(image, size))
 }
 
 fn decode(reader: impl Read, size: u32, strip: Option<(u32, u32)>) -> Option<RgbaImage> {
@@ -208,6 +310,18 @@ mod tests {
     use rf_convert::{Picture, PictureFormat, PictureOptions, encode_picture};
 
     #[test]
+    fn only_complete_bounded_worker_frames_are_displayed() {
+        let valid = [1, 0, 0, 0, 1, 0, 0, 0, 42, 23, 7, 255];
+        assert_eq!(read_preview(&valid[..], 1).unwrap().data, valid[8..]);
+        for len in 0..valid.len() {
+            assert!(read_preview(&valid[..len], 1).is_none());
+        }
+        assert!(read_preview(&[255; 8][..], 4096).is_none());
+        assert!(read_preview(&[0; 8][..], 4096).is_none());
+        assert!(read_preview(&[valid, valid].concat()[..], 1).is_none());
+    }
+
+    #[test]
     fn cropped_bands_keep_every_row_including_the_short_last_band() {
         let rgba: Vec<u8> = (0..32).flat_map(|y| [y * 7, 96, 45, 255].repeat(64)).collect();
         let picture = Picture { width: 64, height: 32, rgba: &rgba };
@@ -250,9 +364,9 @@ mod tests {
             let picture = Picture { width: 64, height: 32, rgba: &rgba };
             let bytes = encode_picture(picture, PictureFormat::Jxl, &PictureOptions::default()).unwrap();
             let image = decode(bytes.as_slice(), 32, None).unwrap();
-            assert!(dng_preview(&bytes, 32, (64, 33)).is_none());
+            assert!(decode(bytes.as_slice(), 32, Some((64, 33))).is_none());
             if alpha == 128 {
-                assert!(dng_preview(&bytes, 32, (64, 32)).is_none());
+                assert!(decode(bytes.as_slice(), 32, Some((64, 32))).is_none());
             }
             assert_eq!(image.dimensions(), (32, 16));
             let b = crate::look::decode::bgra_within(image, 32);

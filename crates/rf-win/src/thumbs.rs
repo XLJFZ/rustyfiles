@@ -26,6 +26,7 @@ use crate::wide::wide;
 
 mod jxl;
 pub(crate) use jxl::dng_preview;
+pub use jxl::jpeg_xl_worker;
 
 /// Straight-alpha BGRA, top-down rows.
 #[derive(Clone)]
