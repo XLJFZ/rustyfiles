@@ -438,9 +438,19 @@ fn photo_preview(factory: &IWICImagingFactory, profile: &IWICColorContext, sourc
             src = scale(&src, fitted(w, h, 4096))?;
         }
         // Keep fractional channel values from the ICC transform until the linear fit (#2171).
-        let output = if fine { &GUID_WICPixelFormat64bppRGBA } else { &GUID_WICPixelFormat32bppBGRA };
+        // Rounding a translucent pixel to eight bits before the fit changes its straight
+        // colour when WIC unpremultiplies it again. Keep both colour and alpha until the final size.
+        let format = source.GetPixelFormat().ok()?;
+        let high_depth = format == GUID_WICPixelFormat64bppRGBA || format == windows::Win32::Graphics::Imaging::GUID_WICPixelFormat64bppPRGBA;
+        let output = if fine || high_depth { &GUID_WICPixelFormat64bppRGBA } else { &GUID_WICPixelFormat32bppBGRA };
         src = srgb_source(factory, profile, &src, output)?;
         src = convert(&src, &GUID_WICPixelFormat128bppPRGBAFloat)?;
+        if high_depth {
+            let fit = factory.CreateBitmapScaler().ok()?;
+            fit.Initialize(&src, tw, th, windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeHighQualityCubic).ok()?;
+            let out = convert(&fit.cast().ok()?, &GUID_WICPixelFormat32bppBGRA)?;
+            return orient_fitted(factory, copy_bgra(&out, tw, th)?, orientation);
+        }
         src = scale(&src, fitted(w, h, 2048))?;
         src = convert(&src, &GUID_WICPixelFormat32bppBGRA)?;
         if tw.max(th) < 2048 {
@@ -718,6 +728,26 @@ mod tests {
         let _ = std::fs::remove_file(path);
         assert_eq!((b.width, b.height), (384, 2));
         assert!(at(&b, 192, 0).0.abs_diff(188) <= 2);
+    }
+
+    #[test]
+    fn a_high_depth_fit_keeps_straight_colour_and_partial_alpha() {
+        use image::ImageEncoder;
+        let png = png::Decoder::new(std::io::Cursor::new(include_bytes!("../tests/data/linear16.png"))).read_info().unwrap();
+        let path = std::env::temp_dir().join(format!("rf-linear-alpha-{}.png", std::process::id()));
+        {
+            let mut enc = image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
+            enc.set_icc_profile(png.info().icc_profile.as_ref().unwrap().to_vec()).unwrap();
+            let data = [32768_u16; 4].map(u16::to_ne_bytes).concat().repeat(2112 * 44);
+            enc.write_image(&data, 2112, 44, image::ExtendedColorType::Rgba16).unwrap();
+        }
+        let result = decode(&path, 384);
+        let _ = std::fs::remove_file(path);
+        let image = result.unwrap();
+        assert_eq!((image.width, image.height), (384, 8));
+        let pixel = &image.data[(4 * 384 + 192) * 4..][..4];
+        assert!(pixel[..3].iter().all(|v| v.abs_diff(188) <= 2), "{pixel:?}");
+        assert!(pixel[3].abs_diff(128) <= 1);
     }
 
     #[test]
