@@ -171,7 +171,6 @@ fn lens_spec(data: &exif::Exif) -> Option<String> {
         let suffix = if mm.fract() == 0.0 { ".0" } else { "" };
         return Some(format!("{mm}{suffix} mm f/{}", v[2].to_f64()));
     }
-    if tag == Tag::FocalLength { return focal_length(value.to_f64()); }
     Some(field.display_value().with_unit(data).to_string())
 }
 
