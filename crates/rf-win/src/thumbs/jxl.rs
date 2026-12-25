@@ -132,7 +132,13 @@ fn decode(reader: impl Read, size: u32) -> Option<RgbaImage> {
     if reduce {
         // A 34 MP photo exhausted the decoder budget before the first row (#4858).
         // Keep one filter across bands to avoid seams and a second, sRGB resize.
-        return render_linear(&mut picture, (8_000_000 / w).max(1), side);
+        let rows = (8_000_000 / w).max(1);
+        // On large images, use at most three groups of 256 rows, or two for
+        // wide frames where three would exceed 4.5 million source pixels.
+        let rows = if u64::from(w) * u64::from(h) >= 24_000_000 {
+            rows.min(if w * 768 <= 4_500_000 { 768 } else { 512 })
+        } else { rows };
+        return render_linear(&mut picture, rows, side);
     }
     let frame = picture.render_frame(0).ok()?;
     let mut stream = frame.stream();
@@ -208,8 +214,10 @@ fn render_linear(picture: &mut JxlImage, band_rows: u32, side: u32) -> Option<Rg
     // Only the output rows whose filter overlaps the current input row are live.
     let mut pending = std::collections::VecDeque::new();
     let mut next = 0;
-    for top in (0..h).step_by(band_rows as usize) {
-        let height = band_rows.min(h - top);
+    // Offset the crop boundaries from the decoder's 256-row group edges.
+    let first = if matches!(band_rows, 512 | 768) { 128 } else { band_rows };
+    for top in std::iter::once(0).chain((first..h).step_by(band_rows as usize)) {
+        let height = (if top == 0 { first } else { band_rows }).min(h - top);
         picture.set_image_region(jxl_oxide::CropInfo { left: 0, top, width: w, height });
         let frame = picture.render_frame_cropped(0).ok()?;
         let mut stream = frame.stream();
