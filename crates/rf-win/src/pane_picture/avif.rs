@@ -34,7 +34,9 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra>
             return None;
         }
         let _decoder = Decoder(ptr);
-        (*ptr).maxThreads = 2;
+        // Leave CPU capacity for the UI and concurrent thumbnail requests.
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        (*ptr).maxThreads = (cores / 2).clamp(1, 12) as i32;
         (*ptr).imageSizeLimit = 52_000_000;
         (*ptr).imageDimensionLimit = 16384;
         (*ptr).ignoreXMP = 1;
@@ -56,7 +58,7 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra>
             && src.colorPrimaries == 12 && src.transferCharacteristics == 13
             && src.transformFlags == 0 && side <= 2048 && target != (src.width, src.height)
         {
-            return fit_p3(src, target);
+            return fit_p3(src, target, (*ptr).maxThreads);
         }
         // Reducing YUV all the way to a small preview loses colour detail before
         // the P3 transform (#4855). Finish the fit in RGB, bounded to 1024 px.
@@ -170,7 +172,7 @@ fn taps(src: u32, dst: u32) -> Vec<Tap> {
 
 // Decode only a narrow view at a time. A 4:4:4 crop has no chroma neighbours
 // outside the strip. Accumulate linear light before clipping to sRGB (#4855).
-fn fit_p3(src: &avifImage, (tw, th): (u32, u32)) -> Option<Bgra> {
+fn fit_p3(src: &avifImage, (tw, th): (u32, u32), workers: i32) -> Option<Bgra> {
     struct View(*mut avifImage);
     impl Drop for View {
         fn drop(&mut self) { unsafe { avifImageDestroy(self.0) } }
@@ -196,6 +198,10 @@ fn fit_p3(src: &avifImage, (tw, th): (u32, u32)) -> Option<Bgra> {
             if avifImageSetViewRect(view.0, src, &rect) != AVIF_RESULT_OK { return None; }
             let mut rgb = avifRGBImage::default();
             avifRGBImageSetDefaults(&mut rgb, view.0);
+            // Share the decoder's thread limit. Small strips cost more to split than to convert.
+            if w >= 2048 && height >= 32 {
+                rgb.maxThreads = workers.min(8);
+            }
             rgb.depth = 16;
             rgb.format = AVIF_RGB_FORMAT_RGBA;
             rgb.rowBytes = w * 8;
