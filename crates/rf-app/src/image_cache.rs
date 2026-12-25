@@ -77,6 +77,9 @@ pub struct ImageCache {
     /// The keys of the pictures of a phone's items asked for so far ([`Self::device_thumb`]): the ones that failed are asked again
     /// after the folder is read again ([`Self::retry_failed_device_thumbs`]).
     device_keys: std::collections::HashSet<u64>,
+    /// The pictures on their way that are to keep their pixels when they are smaller than their box, and that box's pixels on the
+    /// screen (Settings › Sharp pixels in very small pictures). Taken out by the worker that made the picture.
+    sharp: Arc<Mutex<HashMap<u64, u32>>>,
     _task: Task<()>,
     _settings_sub: Subscription,
 }
@@ -305,6 +308,28 @@ pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
     render_pixels(b.width, b.height, b.data.clone())
 }
 
+/// The longer side up to which a picture is taken for pixel art, px (issue 3539: "small textures ranging from 16×16 to 128×128").
+const SHARP_MAX: u32 = 128;
+
+/// A picture of at most [`SHARP_MAX`] px a side made big enough for a box of `box_px`, each of its pixels a square of the same whole
+/// number of pixels. Drawn as it came, the graphics card smooths the few pixels into each other over the whole tile; from this one it
+/// only ever scales down, by less than half, and the edges stay. Any other picture is handed back as it is.
+fn with_sharp_pixels(b: Arc<Bgra>, box_px: u32) -> Arc<Bgra> {
+    let longest = b.width.max(b.height);
+    if longest == 0 || longest > SHARP_MAX || longest >= box_px || b.data.len() != (b.width * b.height * 4) as usize {
+        return b;
+    }
+    let times = box_px.div_ceil(longest) as usize;
+    let mut data = Vec::with_capacity(b.data.len() * times * times);
+    for row in b.data.chunks_exact(b.width as usize * 4) {
+        let wide: Vec<u8> = row.chunks_exact(4).flat_map(|px| std::iter::repeat_n(px, times).flatten().copied()).collect();
+        for _ in 0..times {
+            data.extend_from_slice(&wide);
+        }
+    }
+    Arc::new(Bgra { width: b.width * times as u32, height: b.height * times as u32, data })
+}
+
 /// A worker's completed picture can usually hand its pixels to GPUI without a second allocation.
 /// If the disk-cache writer still holds the same picture, clone exactly as the borrowed path does.
 fn into_render_image(b: Arc<Bgra>) -> Option<Arc<RenderImage>> {
@@ -327,7 +352,13 @@ impl ImageCache {
         let workers = std::thread::available_parallelism().map(|n| (n.get() / 4).clamp(2, 4)).unwrap_or(2);
         // video thumbnails from our own engine (rf-win does not know it; see video_thumb.rs)
         crate::video_thumb::register();
-        let pool = ThumbPool::with_priority(workers, foreground, move |r| {
+        let sharp: Arc<Mutex<HashMap<u64, u32>>> = Arc::default();
+        let boxes = sharp.clone();
+        let pool = ThumbPool::with_priority(workers, foreground, move |mut r| {
+            // (on the worker's thread)
+            if let Some(box_px) = boxes.lock().ok().and_then(|mut b| b.remove(&r.key)) {
+                r.image = r.image.map(|b| with_sharp_pixels(b, box_px));
+            }
             let _ = tx.unbounded_send(r);
         });
         let task = cx.spawn(async move |this, cx| {
@@ -416,6 +447,7 @@ impl ImageCache {
             budget: crate::thumb_cache::budget(cx),
             stats,
             device_keys: std::collections::HashSet::new(),
+            sharp,
             _task: task,
             _settings_sub: sub,
         }
@@ -1065,8 +1097,10 @@ impl ImageCache {
     }
 
     fn thumbnail_as(&mut self, dir: &Path, e: &Entry, size: u32, urgent: bool, fit: Option<u32>, bridge_selection: u64, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        // (a very small picture that keeps its pixels, issue 3539: only where the box is known, the grid's tiles)
+        let sharp = fit.filter(|_| cx.global::<crate::settings::Settings>().thumb_sharp_pixels && !e.is_dir() && crate::icons::category(e) == crate::icons::Category::Image);
         // (a picture made to fit a box is another picture than the one left as it came: its own place in the cache)
-        let key_size = (size, fit, bridge_selection);
+        let key_size = (size, fit, sharp.is_some(), bridge_selection);
         // A cloud placeholder can have a thumbnail in Windows' cache (Phone Link, for example). Ask only for that picture:
         // the ordinary thumbnail path can download the whole original, and a missing cache entry must fall back to the icon.
         #[cfg(windows)]
@@ -1160,9 +1194,15 @@ impl ImageCache {
         };
         // every per-file picture (an exe's or a shortcut's icon too) is in the LRU, or browsing
         // folders of programs would keep them all until the app closes
+        let boxes = self.sharp.clone();
         let r = self.lookup(
             key,
             || {
+                if let Some(box_px) = sharp.filter(|_| wants_thumb)
+                    && let Ok(mut b) = boxes.lock()
+                {
+                    b.insert(key, box_px);
+                }
                 let mut req = Request::new(key, path, size, kind);
                 req.urgent = urgent && wants_thumb;
                 req.fit = fit;
@@ -1365,6 +1405,26 @@ mod tests {
         assert_eq!(copied.as_bytes(0), expected.as_bytes(0));
         assert_eq!(shared.data, vec![10, 20, 30, 40, 50, 60, 70, 80]);
         assert!(into_render_image(Arc::new(Bgra { width: 2, height: 1, data: vec![1] })).is_none());
+    }
+
+    #[test]
+    fn a_very_small_picture_keeps_its_pixels() {
+        use std::sync::Arc;
+        use super::{Bgra, with_sharp_pixels};
+
+        // two pixels beside each other, in a box of 5: three times as big, the first whole number that fills it
+        let two = Arc::new(Bgra { width: 2, height: 1, data: vec![1, 2, 3, 255, 9, 8, 7, 255] });
+        let big = with_sharp_pixels(two.clone(), 5);
+        assert_eq!((big.width, big.height, big.data.len()), (6, 3, 6 * 3 * 4));
+        for (i, px) in big.data.chunks_exact(4).enumerate() {
+            assert_eq!(px, if i % 6 < 3 { [1, 2, 3, 255] } else { [9, 8, 7, 255] }, "pixel {i}");
+        }
+        // left as they are: a picture that fills its box, one that is no small picture, one with bytes missing
+        assert!(Arc::ptr_eq(&two, &with_sharp_pixels(two.clone(), 2)));
+        let photo = Arc::new(Bgra { width: 129, height: 1, data: vec![0; 129 * 4] });
+        assert!(Arc::ptr_eq(&photo, &with_sharp_pixels(photo.clone(), 500)));
+        let broken = Arc::new(Bgra { width: 2, height: 2, data: vec![0; 4] });
+        assert!(Arc::ptr_eq(&broken, &with_sharp_pixels(broken.clone(), 50)));
     }
 
     /// A phone's picture keeps its key across the folder's listings and across F5 (the folder icons' generation is not in it), and

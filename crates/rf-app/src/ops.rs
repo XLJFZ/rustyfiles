@@ -2252,8 +2252,10 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
     #[cfg(not(windows))]
     let ui_thread = 0u32;
     rf_win::dnd::drag_asked();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (members, stop) = (items.clone(), cancel.clone());
     let handle = std::thread::spawn(move || {
-        let copies = crate::archive_view::extract_items(&items, &|| false, &mut |_| {});
+        let copies = crate::archive_view::extract_items(&items, &|| stop.load(std::sync::atomic::Ordering::Relaxed), &mut |_| {});
         // (so a drop of the copies back into the folder they came from is known: see `workspace::drop_files_then`)
         if let Ok(c) = &copies {
             crate::archive_view::note_dragged(&items, c);
@@ -2261,7 +2263,7 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
         copies
     });
     rf_win::sta::run_drag(move |owner| {
-        if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, handle) {
+        if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, members, handle, cancel) {
             log::warn!("drag: {e:#}");
         }
     });
@@ -2841,12 +2843,27 @@ mod tests {
     }
 }
 
+/// The name of a new shortcut to `target` with Settings › Short names for new shortcuts (issue 3058): the file's without its extension,
+/// a folder's as it is ("v1.2" is no extension). `None` with the setting off, or for a drive, which has no name of its own. Asks the
+/// disk what the target is: worker thread only.
+pub(crate) fn short_shortcut_name(target: &std::path::Path) -> Option<String> {
+    if !crate::settings::SHORT_SHORTCUT_NAMES.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    short_name(target, target.is_dir())
+}
+
+fn short_name(target: &std::path::Path, is_dir: bool) -> Option<String> {
+    let name = if is_dir { target.file_name() } else { target.file_stem() };
+    name.map(|n| n.to_string_lossy().into_owned())
+}
+
 /// Makes a shortcut (.lnk) in `dir` to each of `paths`, never over an existing file ("x.lnk", "x (2).lnk", …), and records them for
 /// Ctrl+Z. Blocks (the shell, the disk): worker thread only.
 pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path) {
     let mut made = Vec::new();
     for p in paths {
-        let stem = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Kısayol").into());
+        let stem = short_shortcut_name(p).or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| t!("Kısayol").into());
         let mut link = dir.join(format!("{stem}.lnk"));
         let mut n = 2;
         while link.exists() {
@@ -2978,6 +2995,17 @@ mod hidden_ext_tests {
 
     fn dir(name: &str) -> Entry {
         Entry::new(name, EntryKind::Dir, 0, 0, 0, 0)
+    }
+
+    #[test]
+    fn a_short_shortcut_name_drops_a_files_extension_only() {
+        use super::short_name;
+        use std::path::Path;
+        assert_eq!(short_name(Path::new("/x/qwe.exe"), false).as_deref(), Some("qwe"));
+        assert_eq!(short_name(Path::new("/x/photos.tar.gz"), false).as_deref(), Some("photos.tar"));
+        assert_eq!(short_name(Path::new("/x/.gitignore"), false).as_deref(), Some(".gitignore"));
+        assert_eq!(short_name(Path::new("/x/v1.2"), true).as_deref(), Some("v1.2"));
+        assert_eq!(short_name(Path::new("/"), true), None);
     }
 
     #[test]

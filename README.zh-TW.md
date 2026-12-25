@@ -242,7 +242,7 @@ rustyfiles 會保存本機磁碟的名稱索引，並從索引回答搜尋。在
 - **雲端。** 裝上 hyperdrive 附加元件後，Google Drive、OneDrive、Dropbox 以及 rclone 支援的其他服務會作為位置出現在側邊欄與分頁中，它們的複製工作顯示在狀態中心。
 - **轉換。** 右鍵 › 轉換可把圖片、音訊、影片、文件、表格與壓縮檔轉成其他格式。
 - **搜尋。** 你的磁碟名稱索引，以及快速搜尋（<kbd>Alt</kbd>+<kbd>Space</kbd>），可搜尋應用程式、檔案、書籤與 Windows 設定。
-- **Windows。** 可選擇設為預設檔案管理員，包括 <kbd>Win</kbd>+<kbd>E</kbd>，以及其他應用程式的開啟與儲存對話框。實驗功能：Dock、開始與桌面，甚至可取代 Explorer。
+- **Windows。** 可選擇設為預設檔案管理員，包括 <kbd>Win</kbd>+<kbd>E</kbd>，以及其他應用程式的開啟與儲存對話框。Dock、開始與桌面，甚至可取代 Explorer（最後這種方式，也就是殼層模式，仍屬實驗功能）。
 - **49 種語言**，跟隨系統語言。
 
 <details>
@@ -314,9 +314,9 @@ rustyfiles 自己的下載管理員，是一個附加元件：設定 › 附加�
 
 社群製作的附加元件與它們列在一起，每個都標明「社群」，並附有原始碼。這一頁是一個商店：一個清單，點開每一列可以看到詳細資料，並有一個「主題」部分，可安裝色彩主題並套用。
 
-## Windows：HyperGlass（僅限 GPU），以及實驗性的 Dock 與桌面
+## Windows：HyperGlass（僅限 GPU）、Dock 與桌面
 
-預設關閉，且仍處於早期階段：僅在一台配有雙螢幕的電腦上建置與測試。預期會有粗糙的地方，歡迎回報你的發現。在執行 rustyfiles 的四種方式中（設定 › 一般 › rustyfiles 如何執行），前三種裡 Explorer 仍在背後執行，Windows 的任何東西都不會在磁碟上被移除或取代。第四種，把 rustyfiles 當作 Windows 殼層，登入時不會啟動 Explorer；出問題時，一個小小的守護程式會把 Explorer 還給你，解除安裝後一切恢復原狀。
+預設關閉，各有自己的開關。Dock 與桌面不再是實驗功能；下文的殼層模式仍是實驗功能。歡迎回報你的發現。在執行 rustyfiles 的四種方式中（設定 › 一般 › rustyfiles 如何執行），前三種裡 Explorer 仍在背後執行，Windows 的任何東西都不會在磁碟上被移除或取代。第四種，把 rustyfiles 當作 Windows 殼層（實驗功能），登入時不會啟動 Explorer；出問題時，一個小小的守護程式會把 Explorer 還給你，解除安裝後一切恢復原狀。
 
 <img alt="一個桌面，底部有 rustyfiles Dock（三個島狀區塊：開始與搜尋、釘選與執行中的應用程式、系統匣與時鐘），左側開啟了 Dock 的開始面板，顯示釘選的應用程式與最近的檔案；中間是 HyperSearch，顯示搜尋 adobe 找到的應用程式；右側是控制中心，有 Wi-Fi、藍牙、乙太網路、正在播放的歌曲、音量與亮度" src="docs/readme/shell.png" width="100%">
 

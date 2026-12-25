@@ -84,6 +84,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Simgeleri büyüt", "Ctrl+=", L::ZoomIn, ZoomIn),
         cmd!("Rafa ekle", "Ctrl+Shift+S", L::Inbox, AddToShelf),
         cmd!("Rafı göster/gizle", "", L::Inbox, ToggleShelf),
+        cmd!("Yer imleri çubuğunu göster/gizle", "", L::Bookmark, ToggleBookmarksBar),
         cmd!("Tam ekran", "F11", L::Maximize, ToggleFullscreen),
         cmd!("Her zaman üstte", "", L::Pin, ToggleAlwaysOnTop),
         cmd!("Kompakt görünüm", "", L::PictureInPicture2, ToggleCompactOverlay),

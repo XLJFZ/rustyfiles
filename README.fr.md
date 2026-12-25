@@ -253,7 +253,7 @@ Tous les chiffres : une machine (Ryzen 7 9800X3D, 32 GB, SSD NVMe, Windows 11), 
 - **Cloud.** Avec le module hyperdrive, Google Drive, OneDrive, Dropbox et les autres services que rclone connaît s'ouvrent comme des emplacements dans la barre latérale et dans des onglets, et leurs copies s'affichent dans le Centre de statut.
 - **Conversion.** Clic droit › Convertir transforme images, sons, vidéos, documents, tableaux et archives en d'autres formats.
 - **Recherche.** Un index des noms de vos lecteurs, et la recherche rapide (<kbd>Alt</kbd>+<kbd>Space</kbd>) pour les applications, fichiers, signets et pages de paramètres de Windows.
-- **Windows.** En option, le gestionnaire de fichiers par défaut, y compris <kbd>Win</kbd>+<kbd>E</kbd> et les boîtes Ouvrir et Enregistrer des autres applications. Expérimental : le Dock, Démarrer et le bureau, même à la place de l'Explorateur.
+- **Windows.** En option, le gestionnaire de fichiers par défaut, y compris <kbd>Win</kbd>+<kbd>E</kbd> et les boîtes Ouvrir et Enregistrer des autres applications. Le Dock, Démarrer et le bureau, même à la place de l'Explorateur (cette dernière façon, le mode shell, est encore expérimentale).
 - **49 langues**, suivant celle du système.
 
 <details>
@@ -321,9 +321,9 @@ Paramètres › Modules complémentaires en propose d'autres, installés de la m
 
 Les modules de la communauté sont listés à côté, chacun marqué Communauté, avec son code source. La page est une boutique : une liste dont les lignes s'ouvrent pour les détails, avec une partie Thèmes qui installe un thème de couleurs et l'applique.
 
-## Sous Windows : HyperGlass (GPU uniquement), et le Dock et le bureau expérimentaux
+## Sous Windows : HyperGlass (GPU uniquement), le Dock et le bureau
 
-Désactivé par défaut et encore jeune : construit et essayé sur un seul PC à deux écrans. Attendez-vous à des aspérités, et signalez ce que vous trouvez. Dans trois des quatre façons de lancer rustyfiles (Paramètres › Général › Comment rustyfiles fonctionne), l'Explorateur continue de tourner en arrière-plan et rien de Windows n'est retiré ni remplacé sur le disque. La quatrième, rustyfiles comme shell de Windows, ne démarre pas l'Explorateur à l'ouverture de session ; un petit gardien rend l'Explorateur si quelque chose tourne mal, et la désinstallation remet tout en place.
+Désactivés par défaut, chacun avec son propre interrupteur. Le Dock et le bureau ne sont plus expérimentaux ; le mode shell, plus bas, l'est encore. Signalez ce que vous trouvez. Dans trois des quatre façons de lancer rustyfiles (Paramètres › Général › Comment rustyfiles fonctionne), l'Explorateur continue de tourner en arrière-plan et rien de Windows n'est retiré ni remplacé sur le disque. La quatrième, rustyfiles comme shell de Windows (expérimental), ne démarre pas l'Explorateur à l'ouverture de session ; un petit gardien rend l'Explorateur si quelque chose tourne mal, et la désinstallation remet tout en place.
 
 <img alt="Un bureau avec le Dock de rustyfiles en bas (trois îlots : Démarrer et recherche, les applications épinglées et ouvertes, la zone de notification et l'horloge), le panneau Démarrer du Dock ouvert à gauche avec des applications épinglées et des fichiers récents, HyperSearch au milieu avec les applications trouvées pour adobe, et le centre de contrôle à droite avec le Wi-Fi, le Bluetooth, l'Ethernet, le morceau en cours de lecture, le volume et la luminosité" src="docs/readme/shell.png" width="100%">
 

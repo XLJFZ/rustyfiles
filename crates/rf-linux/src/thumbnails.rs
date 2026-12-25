@@ -246,13 +246,25 @@ pub fn mime_of(path: &Path) -> Option<&'static str> {
     map.get(&ext_of(path)?).map(String::as_str)
 }
 
+/// The type a thumbnailer is picked by. A `.ts` or `.mts` file is a video only when it starts like a transport stream,
+/// whatever the glob list names first for its extension (#5961). Reads the file's head, so only from a worker.
+fn thumbnail_mime(path: &Path) -> Option<&'static str> {
+    if crate::mpegts::has_shared_extension(path) {
+        return crate::mpegts::is_transport_stream_file(path).then_some("video/mp2t");
+    }
+    mime_of(path)
+}
+
+fn thumbnailer_for(mime: &str) -> Option<&'static Thumbnailer> {
+    thumbnailers().iter().find(|t| t.mimes.iter().any(|x| x == mime))
+}
+
 pub fn has_system_thumbnailer(path: &Path) -> bool {
-    mime_of(path).is_some_and(|m| thumbnailers().iter().any(|t| t.mimes.iter().any(|x| x == m)))
+    thumbnail_mime(path).is_some_and(|m| thumbnailer_for(m).is_some())
 }
 
 fn run_thumbnailer(path: &Path, px: u32) -> Option<image::RgbaImage> {
-    let mime = mime_of(path)?;
-    let t = thumbnailers().iter().find(|t| t.mimes.iter().any(|x| x == mime))?;
+    let t = thumbnailer_for(thumbnail_mime(path)?)?;
     let out = private_dir()?.join(format!("{}-{:x}.png", std::process::id(), {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -369,6 +381,10 @@ fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
 /// Whether a file with this extension can get a thumbnail.
 pub fn has_provider(ext: &str) -> bool {
     let p = Path::new("x").with_extension(ext);
+    // (asked on the interface thread, with no file behind the name: the file itself is read when its picture is made)
+    if crate::mpegts::has_shared_extension(&p) {
+        return thumbnailer_for("video/mp2t").is_some();
+    }
     decodable(&p) || has_system_thumbnailer(&p)
 }
 

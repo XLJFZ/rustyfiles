@@ -3,11 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
 use windows::core::BOOL;
-use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
+use windows::Win32::System::Com::{CoGetCallerTID, CoTaskMemFree, IDataObject};
 use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, SM_SWAPBUTTON, SW_HIDE, ShowWindow};
@@ -149,23 +150,42 @@ pub fn drag_downloads(owner: HWND, ui_thread: u32, items: &[PathBuf], button: u1
 /// with a deferred `CF_HDROP` `IDataObject` begins the drag while the button is still down, and
 /// `GetData(CF_HDROP)` waits for the background extraction only when the drop target asks for
 /// the paths.
+///
+/// Our own windows ask for them as soon as the pointer comes over them, on the thread that draws them, so the program froze until
+/// the extraction was over (issue 5819). They get `members`, the items' paths inside the archive, while it runs, and extract them
+/// themselves after the drop; `cancel` is then set, as nobody wants this drag's copies any more.
 pub fn drag_out_deferred(
     owner: HWND,
     ui_thread: u32,
+    members: Vec<PathBuf>,
     ready: std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>,
+    cancel: Arc<AtomicBool>,
 ) -> anyhow::Result<DROPEFFECT> {
-    let resolved = std::sync::Arc::new(std::sync::OnceLock::new());
-    let data = deferred_data_object(ready, resolved.clone());
+    let resolved = Arc::new(std::sync::OnceLock::new());
+    let gave_members = Arc::new(AtomicBool::new(false));
+    let own = OwnWindow { thread: ui_thread, members: members.clone(), gave_members: gave_members.clone() };
+    let data = deferred_data_object(ready, resolved.clone(), own);
     let r = drag_data(owner, ui_thread, data, DROPEFFECT_COPY | DROPEFFECT_LINK);
     if let Some(Ok(paths)) = resolved.get() {
         mark_copy_only(paths, AFTER_DRAG);
+    } else if gave_members.load(Ordering::Relaxed) {
+        mark_copy_only(&members, AFTER_DRAG);
+        cancel.store(true, Ordering::Relaxed);
     }
     r
 }
 
+/// What our own windows, all of them on `thread`, are told while the extraction runs.
+struct OwnWindow {
+    thread: u32,
+    members: Vec<PathBuf>,
+    gave_members: Arc<AtomicBool>,
+}
+
 fn deferred_data_object(
     ready: std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>,
-    resolved: std::sync::Arc<std::sync::OnceLock<Result<Vec<PathBuf>, String>>>,
+    resolved: Arc<std::sync::OnceLock<Result<Vec<PathBuf>, String>>>,
+    own: OwnWindow,
 ) -> IDataObject {
     let preferred_fmt = unsafe {
         windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows::core::w!("Preferred DropEffect")) as u16
@@ -174,6 +194,7 @@ fn deferred_data_object(
         ready: Mutex::new(Some(ready)),
         resolved,
         preferred_fmt,
+        own,
     }
     .into()
 }
@@ -181,11 +202,26 @@ fn deferred_data_object(
 #[windows::core::implement(windows::Win32::System::Com::IDataObject)]
 struct DeferredDrop {
     ready: Mutex<Option<std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>>>,
-    resolved: std::sync::Arc<std::sync::OnceLock<Result<Vec<PathBuf>, String>>>,
+    resolved: Arc<std::sync::OnceLock<Result<Vec<PathBuf>, String>>>,
     preferred_fmt: u16,
+    own: OwnWindow,
 }
 
 impl DeferredDrop {
+    /// The members, when one of our own windows asks while the files are still being extracted.
+    fn members_for_own_window(&self) -> Option<&[PathBuf]> {
+        let running = self.ready.lock().is_ok_and(|r| r.as_ref().is_some_and(|h| !h.is_finished()));
+        // (COM may call this object straight on the asking thread, or on the drag's thread for it)
+        // SAFETY: only reads thread ids: this thread's, and the one the COM call being served came from
+        let own = unsafe { GetCurrentThreadId() == self.own.thread || CoGetCallerTID().ok() == Some(self.own.thread) };
+        if !running || !own {
+            return None;
+        }
+        mark_copy_only(&self.own.members, DRAG_LIMIT);
+        self.own.gave_members.store(true, Ordering::Relaxed);
+        Some(&self.own.members)
+    }
+
     fn paths(&self) -> Result<&[PathBuf], &str> {
         let res = self.resolved.get_or_init(|| {
             let Some(handle) = self.ready.lock().ok().and_then(|mut g| g.take()) else {
@@ -266,6 +302,9 @@ impl windows::Win32::System::Com::IDataObject_Impl for DeferredDrop_Impl {
             return hglobal_medium(&DROPEFFECT_COPY.0.to_le_bytes());
         }
         if f.cfFormat == CF_HDROP.0 {
+            if let Some(members) = self.members_for_own_window() {
+                return hglobal_medium(&hdrop_bytes(members));
+            }
             let paths = self.paths().map_err(|_| windows::core::Error::from(E_FAIL))?;
             return hglobal_medium(&hdrop_bytes(paths));
         }
@@ -856,7 +895,8 @@ mod tests {
             Ok(want_clone)
         });
         let resolved = std::sync::Arc::new(std::sync::OnceLock::new());
-        let obj = deferred_data_object(handle, resolved.clone());
+        let own = OwnWindow { thread: u32::MAX, members: Vec::new(), gave_members: Default::default() };
+        let obj = deferred_data_object(handle, resolved.clone(), own);
 
         let fmt = FORMATETC {
             cfFormat: CF_HDROP.0,
@@ -889,5 +929,65 @@ mod tests {
         assert_eq!(PathBuf::from(String::from_utf16_lossy(&buf[..len])), want[0]);
         unsafe { ReleaseStgMedium(&mut medium) };
         assert!(copy_only_at(&want, Instant::now()), "extracted paths are marked copy-only");
+    }
+
+    /// Issue 5819: the window's thread is answered at once while the files are extracted (it froze until they were), and gets the
+    /// extracted ones once they are there. The object lives on the drag's thread, as in a real drag.
+    #[test]
+    fn our_own_window_does_not_wait_for_the_extraction() {
+        use std::sync::mpsc;
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::{CF_HDROP, OleInitialize, OleUninitialize, ReleaseStgMedium};
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        use windows::core::AgileReference;
+
+        fn files(obj: &IDataObject) -> Vec<PathBuf> {
+            let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            unsafe {
+                let mut medium = obj.GetData(&fmt).unwrap();
+                let drop = HDROP(medium.u.hGlobal.0);
+                let out = (0..DragQueryFileW(drop, u32::MAX, None))
+                    .map(|i| {
+                        let mut buf = [0u16; 260];
+                        let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                        PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+                    })
+                    .collect();
+                ReleaseStgMedium(&mut medium);
+                out
+            }
+        }
+
+        let members = vec![PathBuf::from(r"C:\rf-5819\big.zip\film.mkv")];
+        let copies = vec![PathBuf::from(r"C:\rf-5819-temp\film.mkv")];
+        let gave_members = Arc::new(AtomicBool::new(false));
+        let (go, wait) = mpsc::channel::<()>();
+        let (over, is_over) = mpsc::channel::<()>();
+        let (send, receive) = mpsc::channel();
+        unsafe { OleInitialize(None) }.unwrap();
+        let own = OwnWindow { thread: unsafe { GetCurrentThreadId() }, members: members.clone(), gave_members: gave_members.clone() };
+        let extracted = copies.clone();
+        crate::sta::run_drag(move |_| {
+            let ready = std::thread::spawn(move || {
+                let _ = wait.recv();
+                let _ = over.send(());
+                Ok(extracted)
+            });
+            let _ = send.send(AgileReference::new(&deferred_data_object(ready, Default::default(), own)));
+        });
+        let obj = receive.recv().unwrap().unwrap().resolve().unwrap();
+
+        // (it would wait here for ever: nothing lets the extraction go on yet)
+        assert_eq!(files(&obj), members);
+        assert!(gave_members.load(Ordering::Relaxed));
+        assert!(copy_only_at(&members, Instant::now()), "an archive's items are never moved out of it");
+        go.send(()).unwrap();
+        is_over.recv().unwrap();
+        let began = Instant::now();
+        while files(&obj) != copies {
+            assert!(began.elapsed() < Duration::from_secs(5), "the extracted files are given once they are there");
+        }
+        drop(obj);
+        unsafe { OleUninitialize() };
     }
 }

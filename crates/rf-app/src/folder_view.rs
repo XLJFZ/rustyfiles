@@ -760,40 +760,46 @@ fn size_group(size: u64) -> (u32, &'static str) {
 }
 
 /// The groups of a list, each once: a group is told apart by its order number and its label.
-struct GroupTable {
+struct GroupTable<'a> {
     groups: Vec<(u32, std::borrow::Cow<'static, str>)>,
-    by_rank: std::collections::HashMap<u32, Vec<u32>>,
+    first_by_rank: std::collections::HashMap<u32, u32>,
+    by_label: std::collections::HashMap<u32, std::collections::HashMap<std::borrow::Cow<'static, str>, u32>>,
+    /// The group ids already looked up for a name's first letter or a file's extension. A folder has a few
+    /// dozen of these, not one per entry, so each label is made and compared once per group.
+    name_ids: std::collections::HashMap<char, u32>,
+    type_ids: std::collections::HashMap<(u8, &'a str), u32>,
 }
 
-impl GroupTable {
+impl GroupTable<'_> {
     /// The index of the group `(rank, label)`. When the rank alone tells the group (`unique`) the label is made only for the first
     /// entry of it: a list of 100,000 files has a few dozen days, not 100,000 labels.
     fn id(&mut self, rank: u32, unique: bool, label: impl FnOnce() -> std::borrow::Cow<'static, str>) -> u32 {
-        if let Some(ids) = self.by_rank.get(&rank) {
-            if unique {
-                return ids[0];
-            }
-            let label = label();
-            if let Some(&id) = ids.iter().find(|&&id| self.groups[id as usize].1 == label) {
+        if unique {
+            if let Some(&id) = self.first_by_rank.get(&rank) {
                 return id;
             }
-            return self.push(rank, label);
+            return self.push(rank, label());
         }
-        self.push(rank, label())
+        let label = label();
+        if let Some(&id) = self.by_label.get(&rank).and_then(|m| m.get(&label)) {
+            return id;
+        }
+        self.push(rank, label)
     }
 
     fn push(&mut self, rank: u32, label: std::borrow::Cow<'static, str>) -> u32 {
         let id = self.groups.len() as u32;
+        self.first_by_rank.entry(rank).or_insert(id);
+        self.by_label.entry(rank).or_default().insert(label.clone(), id);
         self.groups.push((rank, label));
-        self.by_rank.entry(rank).or_default().push(id);
         id
     }
 }
 
 /// The group (an index into `table`) of an entry for the keys the entry alone gives.
-fn group_id(g: GroupBy, e: &Entry, ctx: &DayCtx, table: &mut GroupTable) -> u32 {
+fn group_id<'a>(g: GroupBy, e: &'a Entry, ctx: &DayCtx, table: &mut GroupTable<'a>) -> u32 {
     use std::borrow::Cow::{Borrowed, Owned};
-    let day = |table: &mut GroupTable, ms| {
+    let day = |table: &mut GroupTable<'a>, ms| {
         let (rank, label) = relative_day_in(ms, ctx);
         table.id(rank, true, || Borrowed(label))
     };
@@ -806,7 +812,20 @@ fn group_id(g: GroupBy, e: &Entry, ctx: &DayCtx, table: &mut GroupTable) -> u32 
             None => table.id(u32::MAX, true, || Borrowed("Bilinmiyor")),
         },
         GroupBy::Type => {
-            if e.is_dir() { table.id(0, true, || Borrowed("Klasörler")) } else { table.id(1, false, || Owned(icons::type_label(e))) }
+            if e.is_dir() {
+                return table.id(0, true, || Borrowed("Klasörler"));
+            }
+            let (kind, key) = match icons::part_of_archive(e) {
+                Some(ext) => (1u8, ext),
+                None => (0u8, &*e.ext),
+            };
+            if let Some(&id) = table.type_ids.get(&(kind, key)) {
+                return id;
+            }
+            let label = if kind == 1 { icons::part_label(key) } else { icons::type_label_of(false, key) };
+            let id = table.id(1, false, || Owned(label));
+            table.type_ids.insert((kind, key), id);
+            id
         }
         GroupBy::Size => {
             if e.is_dir() {
@@ -818,7 +837,12 @@ fn group_id(g: GroupBy, e: &Entry, ctx: &DayCtx, table: &mut GroupTable) -> u32 
         GroupBy::Name => {
             let c = e.name.chars().next().unwrap_or('#');
             if c.is_alphabetic() {
-                table.id(1, false, || Owned(name_initial(c, crate::i18n::is_tr())))
+                if let Some(&id) = table.name_ids.get(&c) {
+                    return id;
+                }
+                let id = table.id(1, false, || Owned(name_initial(c, crate::i18n::is_tr())));
+                table.name_ids.insert(c, id);
+                id
             } else {
                 table.id(0, true, || Borrowed("#"))
             }
@@ -1547,7 +1571,13 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
         let ctx = DayCtx::new(chrono::Local::now());
-        let mut table = GroupTable { groups: Vec::new(), by_rank: Default::default() };
+        let mut table = GroupTable {
+            groups: Vec::new(),
+            first_by_rank: Default::default(),
+            by_label: Default::default(),
+            name_ids: Default::default(),
+            type_ids: Default::default(),
+        };
         // the group of every visible entry, in `v`'s order
         let ids: Vec<u32> = v
             .iter()
@@ -1598,6 +1628,7 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
         v = grouped;
         let mut current: Option<u32> = None;
         let mut header_ix = 0;
+        rows.reserve(v.len() + table.groups.len());
         row_of_vi = Vec::with_capacity(v.len());
         for (vi, &g) in group_of.iter().enumerate() {
             if current != Some(g) {
@@ -2571,6 +2602,7 @@ impl FolderView {
             let s = cx.global::<crate::settings::Settings>();
             (folder_order(s, false), s.folders_follow_sort)
         };
+        let mut mixed_seen = cx.global::<crate::settings::Settings>().folders_first_by_name_only;
         #[cfg(windows)]
         let mut cloud_enabled = cx.global::<crate::settings::Settings>().hyperdrive_enabled;
         cx.observe_global::<crate::settings::Settings>(move |this, cx| {
@@ -2592,6 +2624,10 @@ impl FolderView {
             let order = (folder_order(s, false), s.folders_follow_sort);
             if std::mem::replace(&mut order_seen, order) != order {
                 this.folder_order_changed(cx);
+            }
+            let mixed = cx.global::<crate::settings::Settings>().folders_first_by_name_only;
+            if std::mem::replace(&mut mixed_seen, mixed) != mixed {
+                this.folder_mixing_changed(cx);
             }
             this.follow_settings_columns(cx);
             let s = cx.global::<crate::settings::Settings>();
@@ -5923,6 +5959,17 @@ impl FolderView {
         if !self.sortx_must_wait() {
             self.rebuild_after_sort(cx);
         }
+    }
+
+    /// Settings › "Folders first only when sorting by name" was flipped: this list is sorted again. No layout changes, the switch
+    /// is looked at while sorting (issue 5641).
+    fn folder_mixing_changed(&mut self, cx: &mut Context<Self>) {
+        self.sorted_cache = None;
+        self.invalidate_columns();
+        if !self.props_sort_again(cx) {
+            self.rebuild_after_sort(cx);
+        }
+        cx.notify();
     }
 
     /// Per-folder memory: the user changed the view, sort or grouping of this folder.
@@ -9863,7 +9910,9 @@ impl FolderView {
         // the files, and whether they all come from here, once per drag (a drag may hold thousands of paths)
         let same = r.paths.as_ref().is_some_and(|(p, _)| p.len() == paths.len() && p.first() == paths.first());
         if !same {
-            let here = dir.as_deref().is_some_and(|d| !paths.is_empty() && paths.iter().all(|p| p.parent() == Some(d)));
+            // (not for items still inside an archive, issue 5819: there is no file to convert yet)
+            let here = dir.as_deref().is_some_and(|d| !paths.is_empty() && paths.iter().all(|p| p.parent() == Some(d)))
+                && !crate::archive_view::dropped_from_inside(paths);
             r.paths = Some((std::rc::Rc::new(paths.to_vec()), here));
             r.rest = None;
         }
@@ -12607,11 +12656,12 @@ impl FolderView {
         // the tiles a click selects, in the order they are drawn, for the arrow keys (issue 2072)
         let mut nav: Vec<HomeGroup> = Vec::new();
         if shown("quick") {
-            nav.push(HomeGroup { cols: tile_cols(avail, 140., 220., 12.) as usize, items: pinned.iter().map(|f| (f.path.clone(), true)).collect(), names: pinned.iter().map(crate::places::pin_title).collect(), kind: 0 });
+            nav.push(HomeGroup { cols: tile_cols(avail, 140., 220., 12.) as usize, items: pinned.iter().map(|f| (f.path.clone(), true)).collect(), names: pinned.iter().map(|f| crate::places::pin_title(f, &cx.global::<crate::settings::Settings>().pinned_names)).collect(), kind: 0 });
         }
         let mut pinned_grid = div().grid().grid_cols(tile_cols(avail, 140., 220., 12.)).gap_3();
         let labels = {
-            let named: Vec<(String, &std::path::Path)> = pinned.iter().map(|f| (crate::places::pin_title(f), f.path.as_path())).collect();
+            let names = &cx.global::<crate::settings::Settings>().pinned_names;
+            let named: Vec<(String, &std::path::Path)> = pinned.iter().map(|f| (crate::places::pin_title(f, names), f.path.as_path())).collect();
             crate::places::pin_labels(&named)
         };
         for (i, f) in pinned.into_iter().enumerate() {
@@ -17134,6 +17184,14 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
         }
         if is_dir {
             crate::workspace::drop_files(paths, target.clone(), cx);
+        } else if crate::archive_view::dropped_from_inside(paths.paths()) {
+            // (a program is given files it can open, not paths inside an archive)
+            let (target, window) = (target.clone(), window.window_handle());
+            crate::archive_view::extract_dropped(cx, paths.paths().to_vec(), move |real, cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    if program { crate::ops::drop_on_program(target, real, window, cx) } else { crate::ops::drop_on_handler(target, real, window, cx) }
+                });
+            });
         } else if program {
             crate::ops::drop_on_program(target.clone(), paths.paths().to_vec(), window, cx);
         } else {
@@ -18208,3 +18266,7 @@ mod selection_summary_cache_tests {
         assert_eq!(cache.get_or_compute(3, 1, &selected, &entries), (2, 250, true));
     }
 }
+
+#[cfg(test)]
+#[path = "folder_view/tests/group_cache_tests.rs"]
+mod group_cache_tests;

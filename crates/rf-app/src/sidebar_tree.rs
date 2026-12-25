@@ -1003,11 +1003,12 @@ impl SidebarTree {
             let s = cx.global::<crate::settings::Settings>();
             s.windows_file_explorer_theme || s.sidebar_windows_icons
         };
+        let icon_px = crate::workspace::sidebar_icon_px(cx.global::<crate::settings::Settings>());
         let root_drive_icon = (windows_icons
             && matches!(root, Some(RootKind::Fixed | RootKind::Removable | RootKind::Network | RootKind::Optical)))
         .then(|| {
             self.images.update(cx, |images, cx| {
-                images.shell_icon_ui(&info.path.to_string_lossy(), 16, cx)
+                images.shell_icon_ui(&info.path.to_string_lossy(), icon_px as u32, cx)
             })
         })
         .flatten();
@@ -1036,7 +1037,7 @@ impl SidebarTree {
         let (drop_bg, drop_border) = (p.selection, p.accent);
         let full_name = deep.then(|| SharedString::from(crate::rtl::display_text(&info.label)));
         // a USB stick's or a disc's root: "Güvenle çıkar" at the row's end, as in Explorer's navigation pane
-        let eject_letter = matches!(root, Some(RootKind::Removable | RootKind::Optical | RootKind::External))
+        let eject_letter = (cx.global::<crate::settings::Settings>().sidebar_eject_button && matches!(root, Some(RootKind::Removable | RootKind::Optical | RootKind::External)))
             .then(|| info.path.to_str().and_then(|s| s.chars().next()).filter(|c| c.is_ascii_alphabetic()))
             .flatten();
         let eject_hover = p.pressed;
@@ -1092,15 +1093,15 @@ impl SidebarTree {
             .child(
                 div()
                     .relative()
-                    .size(px(16.))
+                    .size(px(icon_px))
                     .flex_shrink_0()
                     .child(match folder_picture.or(root_drive_icon) {
                         // an animated pack icon plays only with an element id (scoped to this row's id)
-                        Some(picture) if picture.frame_count() > 1 => img(picture).size(icon::MD).id("anim-icon").into_any_element(),
-                        Some(picture) => img(picture).size(icon::MD).into_any_element(),
-                        None if windows_home => crate::icons::windows_home_icon(icon::MD),
+                        Some(picture) if picture.frame_count() > 1 => img(picture).size(px(icon_px)).id("anim-icon").into_any_element(),
+                        Some(picture) => img(picture).size(px(icon_px)).into_any_element(),
+                        None if windows_home => crate::icons::windows_home_icon(px(icon_px)),
                         None => Icon::new(Self::row_icon(root, expanded))
-                            .size(icon::MD)
+                            .size(px(icon_px))
                             .text_color(icon_color)
                             .into_any_element(),
                     })

@@ -2,7 +2,7 @@
 //!
 //! The same names the file list uses (`ctx_menu::create_shortcuts`, `ops::paste_shortcuts`), so a shortcut made here and one made
 //! there look alike: "Notes.txt - Shortcut.lnk" for Create shortcut, "Notes.txt.lnk" for Paste shortcut; never over an existing file:
-//! "... (2).lnk", "... (3).lnk".
+//! "... (2).lnk", "... (3).lnk". With Settings › Short names for new shortcuts both are "Notes.lnk" (`ops::short_shortcut_name`).
 
 /// How the name is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

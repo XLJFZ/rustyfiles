@@ -395,6 +395,7 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Dock'u otomatik gizle", "taskbar auto-hide autohide hide görev çubuğu otomatik gizle sakla auto hide disappear hide when maximized kayboluyor"),
     ("Dock boyutu", "size bigger smaller icons tray scale boyut büyük küçük simge tepsi"),
     ("Tepsi simgeleri sık dursun", "tray icons spacing system tray notification area tepsi simge aralık bildirim alanı"),
+    ("Görev Yöneticisi olarak açılacak program", "task manager taskmgr process explorer görev yöneticisi"),
     ("Windows Görev Yöneticisi yerine HyperTask'ı aç", "task manager taskmgr ctrl shift esc görev yöneticisi"),
     ("Ctrl+Shift+Esc HyperTask'i açsın", "task manager taskmgr ctrl shift esc shortcut keyboard görev yöneticisi kısayol tuş"),
     ("Klasör boyutlarını hesapla", "folder size sizes size column klasör boyutu boyut sütunu"),

@@ -5336,6 +5336,22 @@ pub mod shell {
             .iter()
             .find(|o| crate::on_path(o[0]))
             .ok_or_else(|| anyhow::anyhow!("nothing opens files here: neither xdg-open nor gio is installed (install xdg-utils)"))?;
+        // a video's `.ts` is told by its content, on a thread of its own: the read can wait on a slow mount (#5961)
+        if crate::mpegts::has_shared_extension(path) {
+            let (opener, path) = (*opener, path.to_path_buf());
+            std::thread::spawn(move || {
+                if crate::mpegts::is_transport_stream_file(&path) && crate::openwith::open_as("video/mp2t", &path) {
+                    return;
+                }
+                if let Err(e) = open_by(opener, &path) {
+                    log::warn!("open {}: {e}", path.display());
+                }
+            });
+            return Ok(());
+        }
+        open_by(opener, path)
+    }
+    fn open_by(opener: &[&str], path: &Path) -> anyhow::Result<()> {
         let args = opener[1..].iter().map(std::ffi::OsStr::new).chain(std::iter::once(path.as_os_str()));
         spawn_detached(Path::new(opener[0]), args, None)
     }
@@ -5695,6 +5711,7 @@ pub mod thumbs {
     pub enum Kind { Icon, Thumbnail, ThumbnailOnly, Cloud }
 
     pub fn has_provider(ext: &str) -> bool { crate::thumbnails::has_provider(ext) }
+    pub fn is_transport_stream_file(path: &Path) -> bool { crate::mpegts::is_transport_stream_file(path) }
     pub fn stand_in(_is_dir: bool, _ext: &str) -> PathBuf { PathBuf::new() }
     pub fn keep_gdiplus_alive() {}
     static REFRESHED: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, u32>>> = std::sync::Mutex::new(None);

@@ -961,6 +961,15 @@ impl FolderView {
         true
     }
 
+    /// Sorts by the property column again when the list is sorted by one. `false`: it is not.
+    pub(super) fn props_sort_again(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.props.sort.is_none() {
+            return false;
+        }
+        self.props_start_job(Purpose::Sort, cx);
+        true
+    }
+
     /// The fixed sort a click on a fixed column's header starts, as `SortSpec::toggled` does for a new key.
     pub(super) fn props_fixed_sort(&self, key: SortKey) -> SortSpec {
         let dir = match key {

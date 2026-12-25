@@ -1276,6 +1276,8 @@ pub struct Settings {
     /// (issue 266: the sidebar denser without the rest of the window changing).
     #[serde(skip_serializing_if = "is_zero_u16")]
     pub sidebar_text_percent: u16,
+    /// The sidebar's icons, px (16, 20 or 24; issue 1888: small on a 4K screen). The rows and the text keep their own settings.
+    pub sidebar_icon_px: u16,
     /// Thinner sidebar rows (32 → 24, 36 → 28 in the Windows File Explorer look), for more places without scrolling (issue 266).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sidebar_compact: bool,
@@ -1403,6 +1405,10 @@ pub struct Settings {
     pub saved_sessions: Vec<NamedSession>,
     /// User pins. `None` = the default known folders.
     pub pinned: Option<Vec<PathBuf>>,
+    /// The names the user gave to pinned folders (issue 3382): shown instead of the folder's own, which stays as it is on the disk. A
+    /// pin that is not here shows its folder's name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pinned_names: Vec<(PathBuf, String)>,
     /// Folder aliases: `@name` in the address box (Files' folder aliases).
     pub folder_aliases: std::collections::BTreeMap<String, PathBuf>,
     /// The drives that are not listed (the sidebar, the Home page, the address bar's list of drives), as letters ("V"). A drive
@@ -1506,6 +1512,8 @@ pub struct Settings {
     /// the desktop's icons clean, as Windows users get them with a registry tweak; the name's missing extension still tells a
     /// shortcut apart.
     pub hide_shortcut_arrows: bool,
+    /// A new shortcut is named after its target alone, "qwe" and not "qwe.exe - Shortcut" (issue 3058). Off: the names Explorer gives.
+    pub short_shortcut_names: bool,
     /// Custom shortcuts: keystroke → action, e.g. `"ctrl-k" = "NewFolder"` (names as in the
     /// command palette's actions; `rustyfiles::` prefix optional). Applied at startup.
     /// Several commands may hold the same keys, written as a list ([`keybindings`]).
@@ -1720,6 +1728,9 @@ pub struct Settings {
     /// The icon of the app that opens a file, small in the corner of its thumbnail in the grid (discussion 1282: a PSD's thumbnail
     /// looks like a JPEG's). Off by default.
     pub thumb_app_badge: bool,
+    /// A picture of at most 128 px a side is enlarged into its tile with its pixels as they are, not smoothed into each other: pixel
+    /// art and game textures (issue 3539).
+    pub thumb_sharp_pixels: bool,
     /// In the grid, sliding the pointer over a video's tile goes through its pictures. Off by default.
     pub tile_flip: bool,
     pub backdrop: BackdropPref,
@@ -1813,6 +1824,9 @@ pub struct Settings {
     /// too (issue 3909). Off: Back and Up fold them again within a tab, any other visit opens every group.
     pub remember_folded_groups: bool,
     pub folders_first: bool,
+    /// Folders first (or files first) only in a list sorted by name: by date, size, type or another column the two are mixed. Off
+    /// by default (issue 5641).
+    pub folders_first_by_name_only: bool,
     /// Files before folders (ignored while `folders_first` is on).
     pub files_first: bool,
     /// A list in descending order has its folders at the end, one in ascending order at the top, as in File Explorer (issue
@@ -2076,6 +2090,9 @@ pub struct Settings {
     /// With the numbers on: they say the free space of the total ("120 GB boş / 500 GB", as Home's drive cards and File Explorer do)
     /// instead of the used one (off; discussion 1215).
     pub sidebar_drive_free: bool,
+    /// A USB drive's and a disc's row in the sidebar has the eject button at its end (on; issue 3700: it is pressed by mistake).
+    /// Off: Eject is only in the row's right-click menu.
+    pub sidebar_eject_button: bool,
     /// Network (mapped) drives are listed in the sidebar's Network section instead of under Drives (off; discussion 1174). Only while
     /// the Network section is shown: hidden, they stay with the other drives.
     pub sidebar_network_drives_apart: bool,
@@ -2343,6 +2360,9 @@ pub struct Settings {
     /// Task Manager from the Dock (the menu of a right click on an island's empty glass, Start) is the HyperTask add-on when it is
     /// installed, not Windows' own (off; issue 1096).
     pub dock_hypertask: bool,
+    /// The program that opens as Task Manager from the Dock and Start: a full path. Empty: Windows' own, or HyperTask with
+    /// [`Settings::dock_hypertask`] (issue 4043).
+    pub dock_task_manager_program: String,
     /// Ctrl+Shift+Esc opens the HyperTask add-on instead of Windows' Task Manager, caught by the keyboard layer, so that no
     /// administrator right or registry change is needed (off). Only while the add-on is installed; Windows' Task Manager is the way
     /// out when it fails to start.
@@ -2771,6 +2791,7 @@ impl Default for Settings {
             sidebar_rail: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_text_percent: 0,
+            sidebar_icon_px: 16,
             sidebar_compact: false,
             sidebar_medium: false,
             sidebar_extra_compact: false,
@@ -2816,6 +2837,7 @@ impl Default for Settings {
             session_active: 0,
             saved_sessions: Vec::new(),
             pinned: None,
+            pinned_names: Vec::new(),
             folder_aliases: Default::default(),
             hidden_drives: Vec::new(),
             hidden_places: Vec::new(),
@@ -2861,6 +2883,7 @@ impl Default for Settings {
             show_extensions: true,
             hide_shortcut_extensions: false,
             hide_shortcut_arrows: false,
+            short_shortcut_names: false,
             keybindings: Default::default(),
             dialog_folders: Default::default(),
             dialog_last_folders: Default::default(),
@@ -2939,6 +2962,7 @@ impl Default for Settings {
             video_badge: true,
             video_badge_corner: false,
             thumb_app_badge: false,
+            thumb_sharp_pixels: false,
             tile_flip: false,
             props_size: None,
             app_icon: None,
@@ -2983,6 +3007,7 @@ impl Default for Settings {
             default_group: "none".into(),
             remember_folded_groups: false,
             folders_first: true,
+            folders_first_by_name_only: false,
             files_first: false,
             folders_follow_sort: false,
             columns: ColumnPrefs::default(),
@@ -3094,6 +3119,7 @@ impl Default for Settings {
             sidebar_drive_space: false,
             sidebar_drive_bars: true,
             sidebar_drive_free: false,
+            sidebar_eject_button: true,
             sidebar_network_drives_apart: false,
             sidebar_tree: false,
             sidebar_tree_follow: true,
@@ -3193,6 +3219,7 @@ impl Default for Settings {
             dock_performance: false,
             dock_show_desktop: false,
             dock_hypertask: false,
+            dock_task_manager_program: String::new(),
             hypertask_key: false,
             hypersnip_snip: true,
             dock_clock_seconds: false,
@@ -3316,6 +3343,8 @@ pub static THEME: AtomicU8 = AtomicU8::new(0);
 pub static WINDOWS_FILE_EXPLORER_THEME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `hide_shortcut_arrows`, read where an icon is drawn (folders and the desktop) without a `Settings` global at hand.
 pub static SHORTCUT_ARROWS_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `Settings::short_shortcut_names` for the threads that make shortcuts.
+pub static SHORT_SHORTCUT_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Shortcuts are drawn without their arrow badge (`Settings::hide_shortcut_arrows`).
 pub fn shortcut_arrows_hidden() -> bool {
@@ -3370,6 +3399,21 @@ pub static DOCK_HYPERTASK: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 pub fn dock_hypertask() -> bool {
     DOCK_HYPERTASK.load(Ordering::Relaxed)
+}
+
+/// [`Settings::dock_task_manager_program`], read by the Dock's actions (where there is no `App`).
+pub static TASK_MANAGER_PROGRAM: parking_lot::RwLock<String> = parking_lot::RwLock::new(String::new());
+
+/// The program the user chose as Task Manager, when there is one.
+pub fn task_manager_program() -> Option<std::path::PathBuf> {
+    let path = TASK_MANAGER_PROGRAM.read();
+    let path = path.trim();
+    (!path.is_empty()).then(|| path.into())
+}
+
+/// Whether the Dock's Task Manager is another than Windows' own: one that has to be brought forward by us.
+pub fn other_task_manager() -> bool {
+    dock_hypertask() || task_manager_program().is_some()
 }
 
 /// [`Settings::scrollbar_always`], for the scrollbars' mode (`folder_view::scrollbar_mode`).

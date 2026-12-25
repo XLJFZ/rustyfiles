@@ -87,6 +87,39 @@ fn ready_first(v: MenuFirst) -> oneshot::Receiver<MenuFirst> {
     rx
 }
 
+/// The kinds of menu whose "Show more options" had something the last time it was filled (see [`more_kind`]).
+static MORE_SEEN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// What a menu is for, as far as "Show more options" goes: the folder's background, or items by extension (the shell's commands
+/// depend on the type; a folder and a file without an extension are one kind, as the disk is not asked on the interface thread).
+fn more_kind(background: bool, items: &[PathBuf]) -> String {
+    if background {
+        return "<background>".into();
+    }
+    match items {
+        [one] => one.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "<none>".into()),
+        _ => "<several>".into(),
+    }
+}
+
+/// Keeps what the shell answered for `kind`, for the next menu of that kind.
+fn remember_more(kind: String, has_items: bool) {
+    let mut seen = MORE_SEEN.lock();
+    if has_items {
+        seen.insert(kind);
+    } else {
+        seen.remove(&kind);
+    }
+}
+
+/// Whether "Show more options" waits outside the menu until its items come. Not where this kind had items the last time: the
+/// row then popped in after the menu was already on the screen, whenever the shell took longer than `SHELL_WAIT` (issue 5948).
+/// With the shell's items listed in the menu itself (`inline`) there is no row to show early.
+fn hold_more(inline: bool, kind: &str) -> bool {
+    inline || !MORE_SEEN.lock().contains(kind)
+}
+
 /// What the shell's worker gives for a menu: the classic menu (session, items), Windows 11's packaged commands.
 type MenuFirst = (Result<(u64, Vec<ShellItem>), String>, Vec<Packaged>);
 /// The submenus the worker left for later, filled right after: (`ShellItem::deferred`, items).
@@ -175,7 +208,8 @@ impl FolderView {
                 if self.selected.len() == 1 {
                     menu.items.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(&me, |v, w, cx| v.begin_rename(w, cx))).hint("F2"));
                 }
-                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(false, w, cx))).hint("Del"));
+                // (Shift held at the click deletes for good, as Shift+Del does: Discord 2026-12-25)
+                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).hint("Del"));
             }
             if background || self.selected_is_single_dir() {
                 menu.items.push(Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(&me, move |v, w, cx| {
@@ -261,8 +295,15 @@ impl FolderView {
         // there are none (issue 368), and is added (or, with the shell's items in the menu itself, replaced by them) when something
         // comes after all. It is taken out before the menu's window is made: taken out after, the window opened with its height and
         // then shrank (issues 4146, 4058: it was held back only where it had come back empty the last time for the same kind of
-        // item, so the first menu of each kind opened with it and changed size).
-        let menu_view = fluent_menu::show_context_holding(menu, pos, "more", window, cx);
+        // item, so the first menu of each kind opened with it and changed size). Where this kind of item had some the last time,
+        // the row is there from the start (issue 5948).
+        let more_key = more_kind(background, &items);
+        let inline_more = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+        let menu_view = if hold_more(inline_more, &more_key) {
+            fluent_menu::show_context_holding(menu, pos, "more", window, cx)
+        } else {
+            fluent_menu::show_context(menu, pos, window, cx)
+        };
         // The user's own programs for the first selected file's type (Settings > File types): read with their icons
         // on the Open with task below, never on the UI thread (a registry read here would stall the click).
         let send_to = !background && send_to_fits(&items, cx);
@@ -382,6 +423,9 @@ impl FolderView {
                     packaged.retain(|p| !rf_win::pkgverbs::is_windows_terminal_family(&p.family));
                 }
                 let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
+                if let Pending::Ready(v) = &more {
+                    remember_more(more_key, !v.is_empty());
+                }
                 let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
@@ -479,7 +523,7 @@ impl FolderView {
             .key('p'),
             Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), true, act(me, |v, w, cx| v.rename_selection(w, cx))).key('m'),
             Quick::new(L::Share2, t!("Paylaş"), true, act(me, |v, w, cx| v.share(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(false, w, cx))).key('d'),
+            Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).key('d'),
             Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))).key('r'),
         ];
         // (Share is Windows' share sheet: Linux has none, and the button did nothing there)
@@ -2349,14 +2393,15 @@ pub(crate) fn open_terminal_on_click(d: PathBuf, m: &Modifiers) {
     if wants_admin_terminal(m) { open_terminal_admin(d) } else { open_terminal(d) }
 }
 
-/// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut".
+/// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut"; "<name>.lnk" with Settings › Short names
+/// for new shortcuts.
 fn create_shortcuts(items: Vec<PathBuf>) {
     std::thread::spawn(move || {
         rf_win::shell::ensure_com();
         let mut made = Vec::new();
         for target in items {
             let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
-            let base = format!("{} - {}", name.to_string_lossy(), t!("Kısayol"));
+            let base = crate::ops::short_shortcut_name(&target).unwrap_or_else(|| format!("{} - {}", name.to_string_lossy(), t!("Kısayol")));
             let mut link = parent.join(format!("{base}.lnk"));
             let mut n = 2;
             while link.exists() {
@@ -3559,6 +3604,20 @@ mod first_wait_tests {
         assert!(matches!(waiting.try_recv(), Ok(None)));
         drop(tx);
         assert!(waiting.try_recv().is_err());
+    }
+
+    /// Issue 5948: the row is held back only until a kind of item is known to have something for it.
+    #[test]
+    fn the_row_shows_at_once_where_its_kind_had_items() {
+        use super::{hold_more, more_kind, remember_more};
+        let kind = more_kind(false, &["C:\\a\\b.Issue5948".into()]);
+        assert_eq!(kind, "issue5948");
+        assert!(hold_more(false, &kind), "nothing known yet");
+        remember_more(kind.clone(), true);
+        assert!(!hold_more(false, &kind));
+        assert!(hold_more(true, &kind), "the items are listed in the menu itself: no row");
+        remember_more(kind.clone(), false);
+        assert!(hold_more(false, &kind), "nothing the last time");
     }
 
     #[test]
