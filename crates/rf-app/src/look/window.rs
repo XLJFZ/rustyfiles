@@ -195,6 +195,10 @@ impl Viewer for Opening {
     fn prepare(&mut self, f: &Probe, _cx: &mut App) -> Prepared {
         Opening::prepared(&f.path)
     }
+    fn on_key(&mut self, key: &str, _mods: &Modifiers, _window: &mut Window, _cx: &mut App) -> bool {
+        // A scroll key should not cancel the file that is still opening.
+        matches!(key, "up" | "down")
+    }
     fn render(&mut self, window: &mut Window, _cx: &mut App) -> AnyElement {
         let p = Palette::for_window(window);
         v_flex()
@@ -875,10 +879,10 @@ impl Render for LookWindow {
                     // The previous and the next item of the list the preview was opened from (issue 42: "the left and right arrow keys
                     // do not work for navigating to the previous or next image"). Up and down too, as in the list itself. A viewer
                     // that uses a key of these itself (text scrolls with up and down) has it first.
-                    "left" | "right" | "up" | "down" => {
+                    "left" | "right" | "up" | "down" | "pageup" | "pagedown" => {
                         if v.viewer.on_key(k, m, window, cx) {
                             cx.notify();
-                        } else {
+                        } else if !matches!(k, "pageup" | "pagedown") {
                             crate::look::app::step(matches!(k, "right" | "down"));
                         }
                     }

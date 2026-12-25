@@ -14,6 +14,7 @@ pub mod image;
 pub mod info;
 pub mod markdown;
 pub mod pdf;
+mod reading;
 pub mod rd_video;
 pub mod text;
 mod text_select;

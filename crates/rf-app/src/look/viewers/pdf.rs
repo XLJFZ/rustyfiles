@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rf_ui::scrollbar::Scrollbar;
+use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
+use super::reading;
 use rf_ui::{Icon, IconName as L};
 use gpui::*;
 use rf_ui::{FluentBuilder as _, v_flex};
@@ -131,7 +132,12 @@ impl Viewer for PdfViewer {
         };
         let pages = sizes.len();
         let first = sizes.first().copied().unwrap_or((794.0, 1123.0)); // A4
-        self.view = Some(cx.new(|cx| PdfView::new(sizes, error, req_tx, out_rx, cx)));
+        self.view = Some(cx.new(|cx| {
+            let mut view = PdfView::new(sizes, error, req_tx, out_rx, cx);
+            // The thumb needs an estimate for the pages that have yet to be drawn.
+            view.list = view.list.with_uniform_item_height(px(first.1 + GAP));
+            view
+        }));
         let title = match pages {
             0 => name,
             1 => format!("{}: {name}", t!("1 sayfa")),
@@ -147,6 +153,16 @@ impl Viewer for PdfViewer {
     }
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
         self.view.as_ref().map_or_else(|| div().into_any_element(), |v| v.clone().into_any_element())
+    }
+    fn on_key(&mut self, key: &str, mods: &Modifiers, _window: &mut Window, cx: &mut App) -> bool {
+        let Some(direction) = reading::page_direction(key, mods) else { return false };
+        if let Some(view) = &self.view {
+            view.update(cx, |v, cx| {
+                reading::scroll_list(&v.list, direction);
+                cx.notify();
+            });
+        }
+        true
     }
     fn cleanup(&mut self) {
         // dropping the view closes the request channel: the worker ends
@@ -385,7 +401,8 @@ impl Render for PdfView {
                 .size_full(),
             )
             .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_page(ix, window, cx))).size_full())
-            .when(self.pane.is_some(), |d| d.child(Scrollbar::measured("pdf-scrollbar", &self.list, crate::folder_view::scrollbar_mode())))
+            .child(Scrollbar::measured("pdf-scrollbar", &self.list,
+                if self.pane.is_some() { crate::folder_view::scrollbar_mode() } else { ScrollbarMode::Always }))
             .into_any_element()
     }
 }

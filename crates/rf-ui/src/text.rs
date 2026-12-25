@@ -120,6 +120,11 @@ impl Markdown {
         let scroll = self.footnotes.then(|| window.with_global_id("rf-notes".into(), |id, window| {
             window.with_element_state_mut::<ScrollHandle, _>(id, |slot, _| slot.get_or_insert_default().clone())
         }));
+        self.in_pane_with_scroll(pane, scroll)
+    }
+
+    /// Use the preview's handle for both scrolling and Markdown's internal links.
+    pub fn in_pane_with_scroll(&self, pane: Stateful<Div>, scroll: Option<ScrollHandle>) -> Stateful<Div> {
         pane.when_some(scroll.as_ref(), |pane, handle| pane.track_scroll(handle))
             .child(Page { doc: self.clone(), scroll })
     }

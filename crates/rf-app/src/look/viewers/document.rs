@@ -6,19 +6,23 @@
 //! The file is read on a background thread; "Opening…" shows until it is ready.
 
 use gpui::*;
-use rf_ui::text::Markdown;
+use rf_ui::{FluentBuilder as _, scrollbar::{Scrollbar, ScrollbarMode}, text::Markdown};
 
-use crate::look::viewer::{Prepared, Probe, Viewer};
+use crate::look::viewer::{MoreItem, Prepared, Probe, Viewer};
+use super::reading::{self, FontSize};
 use crate::t;
 use rf_win::docs::{Doc, Kind};
 
 #[derive(Default)]
 pub struct DocumentViewer {
     view: Option<Entity<DocView>>,
+    epub: bool,
 }
 
 pub(super) struct DocView {
     doc: Option<Result<Markdown, String>>,
+    scroll: ScrollHandle,
+    font_size: Option<f32>,
 }
 
 impl DocView {
@@ -34,18 +38,40 @@ impl DocView {
                     cx.notify();
                 });
             }).detach();
-            Self { doc: None }
+            Self { doc: None, scroll: ScrollHandle::new(), font_size: None }
         })
+    }
+
+    pub(super) fn page_key(view: Option<&Entity<Self>>, key: &str, mods: &Modifiers, cx: &mut App) -> bool {
+        let Some(direction) = reading::page_direction(key, mods) else { return false };
+        if let Some(view) = view {
+            let scroll = &view.read(cx).scroll;
+            let offset = scroll.offset();
+            let y = offset.y - reading::page_distance(scroll.bounds().size.height, direction);
+            scroll.set_offset(point(offset.x, y.clamp(-scroll.max_offset().y, px(0.))));
+            view.update(cx, |_, cx| cx.notify());
+        }
+        true
+    }
+
+    fn resize_text(&mut self, size: FontSize, window: &Window, cx: &mut Context<Self>) {
+        let default = f32::from(window.rem_size());
+        self.font_size = Some(size.apply(self.font_size.unwrap_or(default), default));
+        cx.notify();
     }
 }
 
 impl Render for DocView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::Palette::for_window(window);
-        let page = div().id("dl-doc-scroll").size_full().overflow_y_scroll().bg(p.content_bg).text_color(p.text).px_8().py_6();
+        let page = div().id("dl-doc-scroll").size_full().overflow_y_scroll().bg(p.content_bg).text_color(p.text).px_8().py_6()
+            .when_some(self.font_size, |page, size| page.text_size(px(size)));
         match &self.doc {
             Some(Err(e)) => div().size_full().p_4().text_color(p.danger).child(crate::i18n::td(e)).into_any_element(),
-            Some(Ok(text)) => text.in_pane(page, window).into_any_element(),
+            Some(Ok(text)) => div().relative().size_full()
+                .child(text.in_pane_with_scroll(page, Some(self.scroll.clone())))
+                .child(Scrollbar::vertical("dl-doc-scrollbar", &self.scroll, ScrollbarMode::Always))
+                .into_any_element(),
             _ => div().size_full().p_6().text_sm().text_color(p.text_secondary).child(t!("Açılıyor…")).into_any_element(),
         }
     }
@@ -71,7 +97,9 @@ impl Viewer for DocumentViewer {
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let path = f.path.clone();
-        self.view = kind(f).map(|kind| DocView::load(cx, move || {
+        let kind = kind(f);
+        self.epub = matches!(kind, Some(Kind::Epub));
+        self.view = kind.map(|kind| DocView::load(cx, move || {
             let doc = rf_win::docs::read(&path, kind, &|s| crate::i18n::t(s).to_string()).map_err(|e| format!("{e:#}"))?;
             let source = match doc {
                 Doc::Markdown(md) => md,
@@ -86,6 +114,17 @@ impl Viewer for DocumentViewer {
             Some(v) => v.clone().into_any_element(),
             None => div().into_any_element(),
         }
+    }
+    fn more_menu(&self) -> Vec<MoreItem> {
+        let Some(view) = self.view.as_ref().filter(|_| self.epub).cloned() else { return vec![] };
+        FontSize::menu(move |size, window, cx| view.update(cx, |v, cx| v.resize_text(size, window, cx)))
+    }
+    fn on_key(&mut self, key: &str, mods: &Modifiers, window: &mut Window, cx: &mut App) -> bool {
+        if let (true, Some(view), Some(size)) = (self.epub, &self.view, FontSize::key(key, mods)) {
+            view.update(cx, |v, cx| v.resize_text(size, window, cx));
+            return true;
+        }
+        DocView::page_key(self.view.as_ref(), key, mods, cx)
     }
     fn cleanup(&mut self) {
         self.view = None;

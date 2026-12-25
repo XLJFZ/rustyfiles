@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::*;
-use rf_ui::{FluentBuilder as _, h_flex};
+use rf_ui::{FluentBuilder as _, h_flex, scrollbar::{Scrollbar, ScrollbarMode}};
 use parking_lot::RwLock;
 use rf_core::textload::TextFile;
 
-use crate::look::viewer::{Prepared, Probe, Viewer, looks_like_text};
+use crate::look::viewer::{MoreItem, Prepared, Probe, Viewer, looks_like_text};
+use super::reading::{self, FontSize};
 use crate::look::config::LookSettings;
 use super::text_select::{self, Pos, Selection};
 
@@ -35,6 +36,7 @@ const HIGHLIGHT_MAX: u64 = 2 << 20;
 const LINE_MAX_CHARS: usize = 20_000;
 /// The most Ctrl+C puts on the clipboard (bytes): Windows keeps it there twice as long again, in UTF-16.
 const COPY_MAX: usize = 128 << 20;
+const LINE_HEIGHT: f32 = 1.45;
 
 #[derive(Default)]
 pub struct TextViewer {
@@ -71,16 +73,31 @@ impl Viewer for TextViewer {
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
         self.view.as_ref().map_or_else(|| div().into_any_element(), |v| v.clone().into_any_element())
     }
+    fn more_menu(&self) -> Vec<MoreItem> {
+        let Some(view) = self.view.clone() else { return vec![] };
+        FontSize::menu(move |size, _, cx| view.update(cx, |v, cx| v.resize_text(size, cx)))
+    }
     fn on_key(&mut self, key: &str, mods: &Modifiers, _window: &mut Window, cx: &mut App) -> bool {
+        let Some(view) = &self.view else { return false };
+        if let Some(direction) = reading::page_direction(key, mods) {
+            view.update(cx, |v, cx| {
+                reading::scroll_list(&v.list, direction);
+                cx.notify();
+            });
+            return true;
+        }
+        if let Some(size) = FontSize::key(key, mods) {
+            view.update(cx, |v, cx| v.resize_text(size, cx));
+            return true;
+        }
         // Ctrl+A selects the whole file, Ctrl+C copies what is selected
         if mods.control && !mods.alt && !mods.shift && !mods.platform {
-            let Some(v) = &self.view else { return false };
             return match key {
                 "a" => {
-                    v.update(cx, |v, cx| v.select_all(cx));
+                    view.update(cx, |v, cx| v.select_all(cx));
                     true
                 }
-                "c" => v.update(cx, |v, cx| v.copy(cx)),
+                "c" => view.update(cx, |v, cx| v.copy(cx)),
                 _ => false,
             };
         }
@@ -93,9 +110,7 @@ impl Viewer for TextViewer {
             _ => return false,
         };
         crate::look::config::update(cx, |s| toggle(s));
-        if let Some(v) = &self.view {
-            v.update(cx, |v, cx| v.relayout(cx));
-        }
+        view.update(cx, |v, cx| v.relayout(cx));
         true
     }
     fn cleanup(&mut self) {
@@ -110,6 +125,7 @@ pub struct TextView {
     file: Option<Arc<TextFile>>,
     error: Option<String>,
     list: ListState,
+    font_size: Option<f32>,
     spans: Arc<RwLock<Option<Spans>>>,
     _tasks: Vec<Task<()>>,
     /// Horizontal scroll (px) when lines don't wrap.
@@ -153,8 +169,9 @@ pub(crate) fn syntax_highlight(path: &Path, text: &str, dark: bool) -> Option<Sp
 
 impl TextView {
     fn new(path: &Path, cx: &mut Context<Self>) -> Self {
-        let list = ListState::new(0, ListAlignment::Top, px(400.));
-        let mut v = Self { file: None, error: None, list, spans: Default::default(), _tasks: Vec::new(), hoff: 0., cols: Default::default(), view_w: Default::default(), sel: None, dragging: false, copying: None };
+        let font_size = cx.global::<LookSettings>().look_text_font_size.clamp(6., 72.);
+        let list = ListState::new(0, ListAlignment::Top, px(400.)).with_uniform_item_height(px(font_size * LINE_HEIGHT));
+        let mut v = Self { file: None, error: None, list, font_size: None, spans: Default::default(), _tasks: Vec::new(), hoff: 0., cols: Default::default(), view_w: Default::default(), sel: None, dragging: false, copying: None };
         match TextFile::open(path) {
             Ok(f) => {
                 let f = Arc::new(f);
@@ -234,6 +251,20 @@ impl TextView {
                 });
             }
         }));
+    }
+
+    fn resize_text(&mut self, size: FontSize, cx: &mut Context<Self>) {
+        let default = cx.global::<LookSettings>().look_text_font_size.clamp(6., 72.);
+        let current = self.font_size.unwrap_or(default);
+        let next = size.apply(current, default);
+        if next != current {
+            let mut top = self.list.logical_scroll_top();
+            top.offset_in_item = top.offset_in_item * (next / current);
+            self.font_size = Some(next);
+            self.list.reset_with_uniform_height(self.list.item_count(), px(next * LINE_HEIGHT));
+            self.list.scroll_to(top);
+            cx.notify();
+        }
     }
 
     /// Satır numarası ya da kaydırma değişti: satırlar yeniden ölçülür.
@@ -467,7 +498,7 @@ impl Render for TextView {
         let p = crate::theme::Palette::for_window(window);
         let s = cx.global::<LookSettings>();
         let (numbers, wrap) = (s.look_text_line_numbers, s.look_text_wrap);
-        let font_size = s.look_text_font_size.clamp(6.0, 72.0);
+        let font_size = self.font_size.unwrap_or(s.look_text_font_size.clamp(6., 72.));
         let font: SharedString = if s.look_text_font.trim().is_empty() { "Cascadia Mono".into() } else { s.look_text_font.clone().into() };
         // (the built-in Inal Sans is in the font list of Settings: it is loaded where it is asked for)
         crate::ui_font::prepare(&font, cx);
@@ -498,7 +529,7 @@ impl Render for TextView {
                 if wrap {
                     return;
                 }
-                let d = ev.delta.pixel_delta(px(font_size * 1.45));
+                let d = ev.delta.pixel_delta(px(font_size * LINE_HEIGHT));
                 let sideways = if ev.modifiers.shift { f32::from(d.y) } else { f32::from(d.x) };
                 if sideways != 0.0 {
                     this.hoff = (this.hoff - sideways).clamp(0.0, max_off);
@@ -509,7 +540,7 @@ impl Render for TextView {
             .child(canvas(move |b, _, _| vw.set(f32::from(b.size.width)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .font_family(font)
             .text_size(px(font_size))
-            .line_height(px(font_size * 1.45))
+            .line_height(px(font_size * LINE_HEIGHT))
             .child(
                 list(self.list.clone(), move |i, window, _cx| {
                     let mut line = file.line(i).unwrap_or_default();
@@ -679,6 +710,7 @@ impl Render for TextView {
                 })
                 .size_full(),
             )
+            .child(Scrollbar::measured("dl-text-scrollbar", &self.list, ScrollbarMode::Always))
             // a thin horizontal bar: where the view is along the longest line
             .when(!wrap && max_off > 0.0 && view_w > 0.0, |d| {
                 let thumb = (view_w * view_w / total_w).max(24.0);

@@ -373,6 +373,9 @@ impl Viewer for MarkdownViewer {
             None => div().into_any_element(),
         }
     }
+    fn on_key(&mut self, key: &str, mods: &Modifiers, _window: &mut Window, cx: &mut App) -> bool {
+        DocView::page_key(self.view.as_ref(), key, mods, cx)
+    }
     fn cleanup(&mut self) {
         self.view = None;
     }
