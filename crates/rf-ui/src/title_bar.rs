@@ -2,8 +2,8 @@
 
 use gpui::{AnyElement, App, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
     RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, TitlebarOptions,
-    Window, WindowButton, WindowButtonLayout, WindowControlArea, WindowControls, WindowOptions,
-    point, rgb, transparent_black};
+    Window, WindowButton, WindowButtonLayout, WindowControlArea, WindowControls, WindowDecorations,
+    WindowOptions, point, rgb, transparent_black};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use gpui::MouseButton;
 
@@ -18,6 +18,9 @@ pub fn window_options() -> WindowOptions {
             title: None,
         }),
         app_owns_titlebar_drag: true,
+        // Request client-side decorations on Linux so SSD-capable compositors
+        // (such as KWin) do not stack a native title bar above the app's own.
+        window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
     }
 }
@@ -228,6 +231,7 @@ mod tests {
     fn the_platform_still_owns_the_frame() {
         let options = window_options();
         assert!(options.app_owns_titlebar_drag);
+        assert_eq!(options.window_decorations, Some(WindowDecorations::Client));
         let title = options.titlebar.unwrap();
         assert!(title.appears_transparent);
         assert_eq!(title.traffic_light_position, Some(point(px(9.), px(9.))));

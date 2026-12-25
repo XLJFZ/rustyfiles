@@ -6,7 +6,7 @@ members = ["crates/rf-core", "crates/rf-win", "crates/rf-startup", "crates/rf-gl
 exclude = ["crates/rf-mac", "macos", "vendor/velopack", "fuzz"]
 
 [workspace.package]
-version = "1.3.4-beta.3"
+version = "1.3.4"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -108,6 +108,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Threading",
+    # the user's environment read again when it changes (rf-win userenv.rs)
+    "Win32_System_Environment",
     "Win32_System_Search",
     "Win32_System_Variant",
     "Win32_System_SystemServices",
@@ -228,7 +230,6 @@ incremental = true
 
 [patch.crates-io]
 # rf-gpui: our fork of the official GPUI (github.com/gelenmedya/rf-gpui, branch `rf`; what it carries is in its FORK.md).
-gpui_bench_metrics = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
 gpui_derive_refineable = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
 gpui = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
 gpui-macros = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }

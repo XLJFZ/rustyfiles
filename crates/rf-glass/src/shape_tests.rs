@@ -8,7 +8,7 @@ use super::*;
 
 /// A geometry for a window of `w` x `h` at (`x`, `y`) in the picture, scale 1, with a shape and a shadow.
 fn geo(window: (i32, i32, u32, u32), shape: Option<[f32; 4]>, shadow: Option<Shadow>, radius: f32) -> Geometry {
-    Geometry { w: window.2, h: window.3, origin: (window.0, window.1), scale: 1.0, radius_px: radius, cut_corners: true, shape, shadow }
+    Geometry { w: window.2, h: window.3, origin: (window.0, window.1), scale: 1.0, radius_px: radius, cut_corners: true, shape, shadow, notch_ear: None }
 }
 
 fn draw(src: &[u8], sw: u32, sh: u32, g: &Geometry, look: &Look, warp: bool) -> Vec<u8> {
@@ -235,6 +235,45 @@ fn a_shape_is_glass_inside_and_nothing_outside() {
         assert_eq!(visible, 0, "{visible} pixels outside the shape are not transparent (warp {warp})");
         // the capsule's corners are cut by the shape's own radius
         assert_eq!(px(&out, window.2, 61, 71)[3], 0, "the shape's top left corner (warp {warp})");
+    }
+}
+
+/// A notch ear (`GlassOptions::notch_ear`): the `size` square outside each top corner of the shape is glass too, minus the quarter
+/// disk bite centred on the square's bottom outer corner — the concave shoulder a window region's ear cut makes. Outside both the
+/// shape and the ears (and inside the bite) every pixel is fully transparent.
+#[test]
+fn a_notch_ear_is_glass_inside_and_nothing_in_the_bite() {
+    if !can_draw() {
+        return;
+    }
+    let (sw, sh) = (700u32, 400u32);
+    let src = picture(sw, sh, |x, y| [(x % 251) as u8, (y % 241) as u8, 120]);
+    let window = (100, 80, 500u32, 200u32);
+    // the shape's own top edge is the visible top edge the ears hang from: `top` = shape y, size 16
+    let shape = [60.0, 70.0, 300.0, 48.0];
+    let mut g = geo(window, Some(shape), None, 24.0);
+    g.notch_ear = Some([16.0, 70.0]);
+    // at scale 1 the left ear is the box x 44..60, y 70..86 (window-local), the bite a radius-16 disk at its bottom-left (44, 86)
+    let look = Look::regular(true, &LookParams::DEFAULT).sized(48.0);
+    for warp in drivers() {
+        let out = draw(&src, sw, sh, &g, &look, warp);
+        // inside the ear, past the bite's arc (upper right of the tab): glass
+        assert_eq!(px(&out, window.2, 58, 71)[3], 255, "the ear's kept sliver (warp {warp})");
+        assert_eq!(px(&out, window.2, 57, 72)[3], 255, "the ear next to the shape's edge (warp {warp})");
+        // inside the bite disk and outside the tab entirely: nothing
+        assert_eq!(px(&out, window.2, 46, 84)[3], 0, "inside the bite (warp {warp})");
+        assert_eq!(px(&out, window.2, 50, 84)[3], 0, "the bite reaches the tab's bottom (warp {warp})");
+        assert_eq!(px(&out, window.2, 40, 75)[3], 0, "left of the ear (warp {warp})");
+        assert_eq!(px(&out, window.2, 59, 95)[3], 0, "below the ear, left of the shape (warp {warp})");
+        assert_eq!(px(&out, window.2, 50, 65)[3], 0, "above the ear (warp {warp})");
+        // the right ear mirrors it: tab x 360..376, bite centre (376, 86); the kept sliver is its upper left
+        assert_eq!(px(&out, window.2, 361, 71)[3], 255, "the right ear's kept sliver (warp {warp})");
+        assert_eq!(px(&out, window.2, 374, 84)[3], 0, "the right ear's bite (warp {warp})");
+        // the square top corners: the radius-24 arc used to cut these, the corner squares fill them so the
+        // top edge runs straight into the ears (left square x 60..84 y 70..94, right x 336..360)
+        assert_eq!(px(&out, window.2, 62, 72)[3], 255, "the left top corner square (warp {warp})");
+        assert_eq!(px(&out, window.2, 358, 72)[3], 255, "the right top corner square (warp {warp})");
+        assert_eq!(px(&out, window.2, 63, 73)[3], 255, "deeper into the left cut (warp {warp})");
     }
 }
 

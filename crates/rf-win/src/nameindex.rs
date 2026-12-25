@@ -268,12 +268,15 @@ fn flags_of(a: u32, tag: u32) -> u8 {
     }
     if a & attrs::REPARSE_POINT != 0 {
         f |= REPARSE;
-        // A cloud sync folder (OneDrive, Proton Drive, pCloud, …: the Windows Cloud Files API
-        // reparse tags 0x9000xxxx) is a reparse point whose files are all there — its name
+        // A cloud sync folder (OneDrive, Proton Drive, pCloud, ...: the Windows Cloud Files API
+        // reparse tags 0x9000_X01A) is a reparse point whose files are all there - its name
         // records are local metadata, and walking it is how its files get into the index at
         // all (issue 885). It is told from a junction or a symlink by the tag, which the walk
-        // reads (dwReserved0 of WIN32_FIND_DATAW, ReparseTag of FILE_ID_BOTH_DIR_INFO).
-        if tag & 0xF000_0000 == 0x9000_0000 {
+        // reads (dwReserved0 of WIN32_FIND_DATAW, ReparseTag of FILE_ID_BOTH_DIR_INFO). The
+        // match is the exact Cloud Files family, as in listing.rs: the wider 0x9000xxxx also
+        // took in Windows Sandbox's base image (0x9000_1018), and walking that leaks kernel
+        // handles in wcifs.sys until the machine is restarted (issue 5489).
+        if tag & !0x0000_F000 == 0x9000_001A {
             f |= CLOUD;
         }
     }
@@ -551,7 +554,21 @@ fn skipped_by_rule(dir: &Path) -> bool {
             }
         }
     }
+    if name == "containers" && is_sandbox_containers(dir) {
+        return true;
+    }
     name == "windows" && std::env::var_os("WINDIR").is_some_and(|w| Path::new(&w).eq(dir) || w.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+}
+
+/// Windows Sandbox's base image, `%ProgramData%\Microsoft\Windows\Containers`: opening the
+/// folders inside it leaks a kernel handle per folder in wcifs.sys, so the index never goes
+/// in, tagged or not (issue 5489). The folder itself is still listed by name.
+fn is_sandbox_containers(dir: &Path) -> bool {
+    let lower = dir.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    match std::env::var_os("ProgramData") {
+        Some(pd) => lower == format!("{}\\microsoft\\windows\\containers", pd.to_string_lossy().trim_end_matches('\\').to_lowercase()),
+        None => lower.ends_with("\\microsoft\\windows\\containers"),
+    }
 }
 
 fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
@@ -1631,6 +1648,7 @@ mod tests {
         assert!(enters(flags_of(dir, 0x9000_601a)), "a OneDrive folder is searched (issue 1634)");
         assert!(!enters(flags_of(dir, 0xA000_0003)), "a junction is listed, not entered");
         assert!(!enters(flags_of(dir, 0xA000_000C)), "a symbolic link is listed, not entered");
+        assert!(!enters(flags_of(dir, 0x9000_1018)), "a Windows Sandbox image folder is listed, not entered (issue 5489)");
         assert!(!enters(flags_of(attrs::REPARSE_POINT, 0x9000_601a)), "a cloud file is no folder");
     }
 
@@ -1639,7 +1657,9 @@ mod tests {
         let dir = attrs::DIRECTORY | attrs::REPARSE_POINT;
         // OneDrive's own tag, measured with fsutil (issue 885), and the family's first tag
         assert_eq!(flags_of(dir, 0x9000_601a) & CLOUD, CLOUD);
-        assert_eq!(flags_of(dir, 0x9000_0001) & CLOUD, CLOUD);
+        assert_eq!(flags_of(dir, 0x9000_001a) & CLOUD, CLOUD);
+        // Windows Sandbox's image tag is in the same 0x9000 range but is no cloud folder (issue 5489)
+        assert_eq!(flags_of(dir, 0x9000_1018) & CLOUD, 0);
         // a junction and a symlink are reparse points of another family: listed, never entered
         assert_eq!(flags_of(dir, 0xA000_0003) & CLOUD, 0);
         assert_eq!(flags_of(dir, 0xA000_000C) & CLOUD, 0);

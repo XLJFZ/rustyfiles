@@ -31,6 +31,8 @@ pub struct LookSettings {
     pub look_close_on_lost_focus: bool,
     pub look_show_reload: bool,
     pub look_auto_reload: bool,
+    /// Another file shown in the open window gives it that file's size (off; issue 4759). Off: the window keeps its size (PR 1773).
+    pub look_fit_each_file: bool,
     pub look_focus_on_open: bool,
     pub look_transition: bool,
     pub look_software_render: bool,
@@ -39,8 +41,12 @@ pub struct LookSettings {
     pub look_ext_allowlist: String,
     pub look_ext_blocklist: String,
     pub look_image_theme: LookImageTheme,
+    /// Hide the dark border padding around PDF pages in DirectLook (issue 1838).
+    pub look_pdf_borderless: bool,
     pub look_svg_web: bool,
     pub look_loop: bool,
+    /// Start video previews without audio.
+    pub look_muted: bool,
     pub look_volume: f32,
     pub look_text_line_numbers: bool,
     pub look_text_wrap: bool,
@@ -64,6 +70,7 @@ impl Default for LookSettings {
             look_close_on_lost_focus: false,
             look_show_reload: false,
             look_auto_reload: false,
+            look_fit_each_file: false,
             look_focus_on_open: false,
             look_transition: true,
             look_software_render: false,
@@ -71,8 +78,10 @@ impl Default for LookSettings {
             look_ext_allowlist: String::new(),
             look_ext_blocklist: ".insv".into(),
             look_image_theme: LookImageTheme::Dark,
+            look_pdf_borderless: false,
             look_svg_web: true,
             look_loop: false,
+            look_muted: false,
             look_volume: 1.0,
             look_text_line_numbers: true,
             look_text_wrap: true,
@@ -185,9 +194,10 @@ mod tests {
     #[test]
     fn defaults_follow_quicklook() {
         let s = LookSettings::default();
-        assert!(!s.look_topmost && !s.look_system_wide && s.look_hold_to_close && s.look_transition && !s.look_focus_on_open);
+        assert!(!s.look_topmost && !s.look_system_wide && !s.look_fit_each_file && s.look_hold_to_close && s.look_transition && !s.look_focus_on_open);
         assert_eq!(s.look_ext_blocklist, ".insv");
         assert_eq!(s.look_volume, 1.0);
+        assert!(!s.look_muted);
     }
 
     #[test]

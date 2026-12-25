@@ -211,8 +211,6 @@ enum HyperSearchMatch {
         /// The name that is shown: an app's is the one macOS shows.
         let name: String
         let isApp: Bool
-        /// An app with each word at the start of a word of its name: it goes above the files.
-        let appFirst: Bool
         /// `match` for each word, added up.
         let match: Int
         let depth: Int
@@ -222,19 +220,17 @@ enum HyperSearchMatch {
         let score: Int
     }
 
-    /// Best first: an app whose words of its name start with the typed words, then how the name
-    /// has the words, then an app before a file, then the item nearer the top of the disk, then
-    /// a word that is the whole name, then the palette's measure, then by path so that the order
-    /// holds still from one batch to the next. Apps go first as in Spotlight: with "settings"
-    /// typed, System Settings was behind every settings.gradle.kts, because the file's name
-    /// starts with the word and the app's second word does. An app with the word only inside
-    /// a word ("do" in "Shadowdo") is not put first. Nearness comes before the finer measures:
+    /// Best first: the apps, then how the name has the words, then the item nearer the top of
+    /// the disk, then a word that is the whole name, then the palette's measure, then by path so
+    /// that the order holds still from one batch to the next. The apps are a section of their
+    /// own above the files, as on Windows (quick_search.rs `Section`): with "settings" typed,
+    /// System Settings was behind every settings.gradle.kts, because the file's name starts
+    /// with the word and the app's second word does. Nearness comes before the finer measures:
     /// with "do" typed, Documents and Downloads in the home folder were behind every "DO.js"
     /// and "docs" deep inside the projects, and out of the list.
     static func before(_ a: Ranked, _ b: Ranked) -> Bool {
-        if a.appFirst != b.appFirst { return a.appFirst }
-        if a.match != b.match { return a.match > b.match }
         if a.isApp != b.isApp { return a.isApp }
+        if a.match != b.match { return a.match > b.match }
         if a.depth != b.depth { return a.depth < b.depth }
         if a.whole != b.whole { return a.whole > b.whole }
         if a.score != b.score { return a.score > b.score }
@@ -249,7 +245,7 @@ enum HyperSearchMatch {
         // `name` is measured against the words, `shown` is listed
         func add(_ path: String, _ name: String, isApp: Bool, shown: String? = nil) {
             all.append(Ranked(
-                path: path, name: shown ?? name, isApp: isApp, appFirst: isApp && words.allSatisfy { match(name, $0) >= 2 }, match: words.reduce(0) { $0 + match(name, $1) }, depth: path.split(separator: "/").count,
+                path: path, name: shown ?? name, isApp: isApp, match: words.reduce(0) { $0 + match(name, $1) }, depth: path.split(separator: "/").count,
                 whole: words.filter { isName(name, $0) }.count,
                 score: words.reduce(0) { $0 + (CommandPalette.score($1, name) ?? 0) }))
         }
@@ -260,9 +256,12 @@ enum HyperSearchMatch {
         for path in apps {
             // measured by the name macOS shows, or by the file's name when only that one has the
             // words ("calc" finds Calculator.app when macOS shows it as "Kalkulator"); listed by
-            // the name macOS shows either way
+            // the name macOS shows either way. Each word starts a word of the name, as in
+            // Spotlight: the apps go above every file, and "do" inside "Shadowdo" is no reason
+            // to put it above Documents.
             let shown = appName(path), file = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-            if named(shown, words) { add(path, shown, isApp: true) } else if named(file, words) { add(path, file, isApp: true, shown: shown) }
+            func starts(_ name: String) -> Bool { words.allSatisfy { match(name, $0) >= 2 } }
+            if starts(shown) { add(path, shown, isApp: true) } else if starts(file) { add(path, file, isApp: true, shown: shown) }
         }
         all.sort(by: before)
         return Array(all.prefix(kept))
@@ -340,16 +339,19 @@ struct HyperSearchRow {
     let url: URL
     /// What the row shows: the file's name, or for an app the name macOS shows.
     let name: String
+    /// An app, listed under Apps with "App" under its name.
+    let isApp: Bool
     /// A folder that opens as one (a package is one item, so an app starts with Return).
     let isFolder: Bool
     let icon: NSImage
 
     /// nil when the item is gone.
-    init?(_ path: String, name: String? = nil) {
+    init?(_ path: String, name: String? = nil, isApp: Bool = false) {
         let url = URL(fileURLWithPath: path)
         guard let v = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]) else { return nil }
         self.url = url
         self.name = name ?? url.lastPathComponent
+        self.isApp = isApp
         isFolder = v.isDirectory == true && v.isPackage != true
         icon = NSWorkspace.shared.icon(forFile: path)
     }
@@ -422,7 +424,7 @@ private final class HyperSearchRun: @unchecked Sendable {
 
     private func row(_ ranked: HyperSearchMatch.Ranked) -> HyperSearchRow? {
         if let known = rows[ranked.path] { return known }
-        let row = HyperSearchRow(ranked.path, name: ranked.isApp ? ranked.name : nil)
+        let row = HyperSearchRow(ranked.path, name: ranked.isApp ? ranked.name : nil, isApp: ranked.isApp)
         rows[ranked.path] = row
         return row
     }
@@ -513,7 +515,16 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
     /// The self-test: rows without a search (Spotlight does not index its scratch folder), and
     /// a key the way the field hands it on; `reveal` is ⌘Return.
     static func demoRows(_ urls: [URL]) {
-        current?.show(urls.compactMap { HyperSearchRow($0.path) }, done: true)
+        demoRows(urls.compactMap { HyperSearchRow($0.path) })
+    }
+
+    static func demoRows(_ rows: [HyperSearchRow]) {
+        current?.show(rows, done: true)
+    }
+
+    /// The self-test: the section titles over the list, in order.
+    static var demoTitles: [String] {
+        current?.lines.compactMap { if case .title(let t) = $0 { t } else { nil } } ?? []
     }
 
     @discardableResult
@@ -529,17 +540,21 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
     private let panel: HyperSearchPanel
     private let field = NSTextField()
     private let table: NSTableView
+    /// rustyfiles' icon before the field; in the bar look its handle too (HyperSearchHandle)
+    private let logo: NSImageView
+    private let clear = NSButton()
     private let scroll = NSScrollView()
+    private let hints = HyperSearchHints()
     private let nothing = NSTextField(labelWithString: String(localized: "Nothing found"))
     private let width: CGFloat
     private let rowHeight: CGFloat
+    private let titleHeight: CGFloat = 26
+    private let hintsHeight: CGFloat = 30
     private let maxRows = 10
 
     /// The "bar" look (HyperSearchBar), as the setting was when the panel opened, and what only it has.
     private let bar: Bool
     private let card = HyperSearchCard()
-    private let logo = HyperSearchHandle()
-    private let clear = NSButton()
     private let shortcut = NSTextField(labelWithString: "")
     private let keys = NSTextField(labelWithString: "↑↓   ↩   ⌘↩   Esc")
     /// The bar's top edge and middle, and the lowest place its list may reach.
@@ -551,6 +566,8 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
     private var ticks: Timer?
 
     private var rows: [HyperSearchRow] = []
+    /// What the table shows: the section titles and the rows (`rows`' indices) under them.
+    fileprivate private(set) var lines: [HyperSearchLine] = []
     private var run: HyperSearchRun?
     /// Counts the searches: a list that arrives for an older text is dropped.
     private var asked = 0
@@ -564,6 +581,7 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         width = bar ? HyperSearchBar.width : 680
         rowHeight = bar ? HyperSearchBar.rowHeight : 44
         table = bar ? HyperSearchBarTable() : NSTableView()
+        logo = bar ? HyperSearchHandle() : NSImageView()
         panel = HyperSearchPanel(
             contentRect: NSRect(x: 0, y: 0, width: width, height: 56), styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered, defer: false)
@@ -573,6 +591,9 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
 
     // MARK: view
 
+    /// The look of the Windows app's HyperSearch (quick_search.rs): the app's icon by the
+    /// field, the results under "Apps" and "Files and folders", the selected row marked as in
+    /// the file list with what Return does at its right, and the keys in a bar at the bottom.
     private func build() {
         let root: NSView = bar ? card : PaletteBackground()
         panel.contentView = root
@@ -587,6 +608,10 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         panel.onResign = { [weak self] in self?.close() }
         panel.onReveal = { [weak self] in self?.runSelected(reveal: true) }
 
+        logo.image = NSApp.applicationIconImage
+        logo.imageScaling = .scaleProportionallyUpOrDown
+        root.addSubview(logo)
+
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
@@ -597,6 +622,16 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         field.cell?.wraps = false
         root.addSubview(field)
 
+        // empties the field; shown while there is text
+        clear.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: String(localized: "Clear"))
+        clear.isBordered = false
+        clear.contentTintColor = .tertiaryLabelColor
+        clear.refusesFirstResponder = true
+        clear.target = self
+        clear.action = #selector(clearText)
+        clear.isHidden = true
+        root.addSubview(clear)
+
         let col = NSTableColumn(identifier: .init("c"))
         table.addTableColumn(col)
         table.headerView = nil
@@ -604,9 +639,12 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         table.intercellSpacing = .zero
         table.backgroundColor = .clear
         table.style = .plain
-        table.selectionHighlightStyle = .regular
+        // the row draws its own selection, the file list's; the bar's row view draws the bar's
+        table.selectionHighlightStyle = bar ? .regular : .none
         // the field keeps the keyboard when a row is clicked
         table.refusesFirstResponder = true
+        // a row is always selected while there are rows: ↓ then moves from the first one
+        table.allowsEmptySelection = false
         table.dataSource = self
         table.delegate = self
         table.target = self
@@ -617,6 +655,9 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         scroll.autohidesScrollers = true
         root.addSubview(scroll)
 
+        hints.isHidden = true
+        root.addSubview(hints)
+
         nothing.font = .systemFont(ofSize: 13)
         nothing.textColor = .secondaryLabelColor
         nothing.alignment = .center
@@ -625,27 +666,19 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         if bar { buildBar(root) }
     }
 
-    /// What only the bar has: rustyfiles' icon before the field, the button that empties it, and the footer.
+    /// What only the bar has: rustyfiles' icon as its handle, and the footer.
     private func buildBar(_ root: NSView) {
         field.font = .systemFont(ofSize: 16)
         // a scroll bar that takes room (System Settings: always shown) would cut off the end of the selected row
         scroll.scrollerStyle = .overlay
-        logo.image = NSApp.applicationIconImage
-        logo.imageScaling = .scaleProportionallyUpOrDown
-        logo.onMoved = { [weak self] in self?.barMoved() }
-        logo.onHome = { [weak self] in self?.barHome() }
-        clear.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: String(localized: "Clear"))
-        clear.isBordered = false
-        clear.contentTintColor = .tertiaryLabelColor
-        clear.refusesFirstResponder = true
-        clear.target = self
-        clear.action = #selector(empties)
+        (logo as? HyperSearchHandle)?.onMoved = { [weak self] in self?.barMoved() }
+        (logo as? HyperSearchHandle)?.onHome = { [weak self] in self?.barHome() }
         shortcut.stringValue = GlobalHotKey.searchChoices.first { $0.id == AppSettings.hyperSearchHotKey }?.title ?? ""
         shortcut.font = .systemFont(ofSize: 10, weight: .semibold)
         keys.font = .systemFont(ofSize: 10, weight: .semibold)
         keys.alignment = .right
         for label in [shortcut, keys] { label.textColor = .tertiaryLabelColor }
-        for view in [logo, clear, shortcut, keys] { root.addSubview(view) }
+        for view in [shortcut, keys] { root.addSubview(view) }
     }
 
     /// The bar was let go somewhere else: it opens there from now on, on whatever screen it opens.
@@ -671,10 +704,6 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         floor = area.minY + HyperSearchBar.gap
     }
 
-    @objc private func empties() {
-        field.stringValue = ""
-        search()
-    }
 
     /// On the screen the pointer is on, a fifth of the way down, where the eye already is.
     private func present() {
@@ -695,20 +724,37 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         panel.makeFirstResponder(field)
     }
 
-    /// The panel grows downwards from its top edge: the field alone, or with the list (or the
-    /// line that says nothing was found) under it.
+    private func height(_ line: HyperSearchLine) -> CGFloat {
+        if case .title = line { titleHeight } else { rowHeight }
+    }
+
+    /// The panel grows downwards from its top edge: the field alone, or with the list (at most
+    /// `maxRows` rows tall, then it scrolls) and the keys under it, or the line that says
+    /// nothing was found.
     private func resize() {
         if bar { return layoutBar() }
-        let listH = !rows.isEmpty ? CGFloat(min(rows.count, maxRows)) * rowHeight + 8 : empty ? rowHeight + 8 : 0
-        let h = 56 + listH
+        // the lines up to the `maxRows`th row, titles included, so the last one shows whole
+        var linesH: CGFloat = 0, counted = 0
+        for line in lines where counted < maxRows {
+            linesH += height(line)
+            if case .row = line { counted += 1 }
+        }
+        let listH = !rows.isEmpty ? linesH + 8 : empty ? rowHeight + 8 : 0
+        let barH = rows.isEmpty ? 0 : hintsHeight
+        let h = 56 + listH + barH
         var f = panel.frame
         let top = f.maxY
         f.size.height = h
         f.origin.y = top - h
         panel.setFrame(f, display: true)
-        field.frame = NSRect(x: 18, y: h - 44, width: width - 36, height: 26)
-        scroll.frame = NSRect(x: 6, y: 6, width: width - 12, height: max(listH - 4, 0))
+        logo.frame = NSRect(x: 16, y: h - 41, width: 26, height: 26)
+        field.frame = NSRect(x: 52, y: h - 44, width: width - 52 - 46, height: 26)
+        clear.frame = NSRect(x: width - 40, y: h - 41, width: 24, height: 24)
+        clear.isHidden = field.stringValue.isEmpty
+        scroll.frame = NSRect(x: 6, y: barH + 4, width: width - 12, height: max(listH - 4, 0))
         scroll.isHidden = rows.isEmpty
+        hints.frame = NSRect(x: 0, y: 0, width: width, height: barH)
+        hints.isHidden = rows.isEmpty
         nothing.frame = NSRect(x: 18, y: 6 + (rowHeight - 18) / 2, width: width - 36, height: 18)
         nothing.isHidden = !(rows.isEmpty && empty)
         table.tableColumns.first?.width = scroll.frame.width
@@ -731,7 +777,8 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
     /// panel is the shape of the moment, and what is in it keeps its place under that shape.
     private func layoutBar() {
         let room = top - floor - HyperSearchBar.fieldHeight - HyperSearchBar.footerHeight - 2 * HyperSearchBar.listInset
-        let shown = max(min(CGFloat(rows.count) * rowHeight, room, HyperSearchBar.listMax), 0)
+        // the section titles take room as well
+        let shown = max(min(lines.reduce(0) { $0 + height($1) }, room, HyperSearchBar.listMax), 0)
         let open = !rows.isEmpty || empty
         let listH = !rows.isEmpty ? shown : empty ? rowHeight : 0
         let under = open ? listH + 2 * HyperSearchBar.listInset + HyperSearchBar.footerHeight : 0
@@ -783,6 +830,7 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         run = nil
         asked += 1
         moved = false
+        clear.isHidden = field.stringValue.isEmpty
         // typed into while it still opens: the bar is there at once, so that the letters are seen
         opening = nil
         if bar { layoutBar() }
@@ -800,18 +848,39 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         run.start()
     }
 
+    @objc private func clearText() {
+        field.stringValue = ""
+        panel.makeFirstResponder(field)
+        search()
+    }
+
     private func show(_ list: [HyperSearchRow], done: Bool) {
-        let selected = moved && rows.indices.contains(table.selectedRow) ? rows[table.selectedRow].url : nil
+        let selected = moved ? selectedItem.map { rows[$0].url } : nil
         rows = list
         empty = done && list.isEmpty
+        lines = HyperSearchLine.lines(list)
         table.reloadData()
+        // the list has its new height before the selection is scrolled to, or the first title
+        // stays above the top after the list was empty
+        resize()
         if !rows.isEmpty {
             // the best match, or the item the selection was moved to while it is still listed
-            let row = selected.flatMap { url in rows.firstIndex { $0.url == url } } ?? 0
-            table.selectRowIndexes([row], byExtendingSelection: false)
-            table.scrollRowToVisible(row)
+            select(selected.flatMap { url in rows.firstIndex { $0.url == url } } ?? 0)
         }
-        resize()
+    }
+
+    /// The selected row's index in `rows`.
+    private var selectedItem: Int? {
+        guard lines.indices.contains(table.selectedRow), case .row(let i) = lines[table.selectedRow] else { return nil }
+        return i
+    }
+
+    private func select(_ item: Int) {
+        guard let line = lines.firstIndex(where: { if case .row(item) = $0 { true } else { false } }) else { return }
+        table.selectRowIndexes([line], byExtendingSelection: false)
+        // the section's title comes into view with its first row
+        table.scrollRowToVisible(line > 0 && line - 1 < lines.count && height(lines[line - 1]) == titleHeight ? line - 1 : line)
+        table.scrollRowToVisible(line)
     }
 
     // MARK: keys
@@ -820,9 +889,8 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
     /// <folder>` does, so "in a new window or a tab" holds), anything else with its app.
     /// `reveal` (⌘Return): its folder in rustyfiles, with the item selected.
     private func runSelected(reveal: Bool) {
-        let row = table.selectedRow
-        guard rows.indices.contains(row) else { return }
-        let item = rows[row]
+        guard let i = selectedItem else { return }
+        let item = rows[i]
         close()
         if reveal {
             NSApp.activate()
@@ -836,6 +904,7 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
     }
 
     @objc private func clicked() {
+        guard lines.indices.contains(table.clickedRow), case .row = lines[table.clickedRow] else { return }
         runSelected(reveal: NSApp.currentEvent?.modifierFlags.contains(.command) == true)
     }
 
@@ -857,24 +926,62 @@ final class HyperSearch: NSObject, NSTextFieldDelegate, NSTableViewDataSource, N
         return true
     }
 
+    /// Over the rows: the section titles are passed by.
     private func move(_ by: Int) {
         guard !rows.isEmpty else { return }
-        let row = min(max(table.selectedRow + by, 0), rows.count - 1)
-        table.selectRowIndexes([row], byExtendingSelection: false)
-        table.scrollRowToVisible(row)
+        select(min(max((selectedItem ?? 0) + by, 0), rows.count - 1))
         moved = true
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { lines.count }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { height(lines[row]) }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        if case .row = lines[row] { true } else { false }
+    }
+
+    /// The rows draw the selection themselves: the one that had it and the one that has it are
+    /// drawn again.
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        table.enumerateAvailableRowViews { view, _ in view.subviews.forEach { $0.needsDisplay = true } }
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let cell = (tableView.makeView(withIdentifier: HyperSearchRowView.id, owner: nil) as? HyperSearchRowView) ?? HyperSearchRowView()
-        cell.words = bar ? HyperSearchMatch.words(field.stringValue) : nil
-        cell.row = rows[row]
-        return cell
+        switch lines[row] {
+        case .title(let title):
+            let cell = (tableView.makeView(withIdentifier: HyperSearchTitleView.id, owner: nil) as? HyperSearchTitleView) ?? HyperSearchTitleView()
+            cell.title = title
+            return cell
+        case .row(let i):
+            let cell = (tableView.makeView(withIdentifier: HyperSearchRowView.id, owner: nil) as? HyperSearchRowView) ?? HyperSearchRowView()
+            cell.words = bar ? HyperSearchMatch.words(field.stringValue) : nil
+            cell.row = rows[i]
+            return cell
+        }
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { bar ? HyperSearchBarRow() : nil }
+}
+
+/// A line of HyperSearch's list: a section's title, or a row (its index in the rows).
+enum HyperSearchLine {
+    case title(String)
+    case row(Int)
+
+    /// The rows under their sections: Apps, then Files and folders (the rows come in that order).
+    static func lines(_ rows: [HyperSearchRow]) -> [HyperSearchLine] {
+        var lines: [HyperSearchLine] = []
+        var last: Bool?
+        for (i, row) in rows.enumerated() {
+            if row.isApp != last {
+                lines.append(.title(row.isApp ? String(localized: "Apps") : String(localized: "Files and folders")))
+                last = row.isApp
+            }
+            lines.append(.row(i))
+        }
+        return lines
+    }
 }
 
 /// A panel that takes the keyboard while another app stays in front.
@@ -900,7 +1007,29 @@ private final class HyperSearchPanel: NSPanel {
     }
 }
 
-/// A found item: its icon, its name (an app's as macOS shows it), and the folder it is in under the name.
+/// A section's title over its rows, small and quiet (quick_search.rs `section_title`).
+private final class HyperSearchTitleView: NSTableCellView {
+    static let id = NSUserInterfaceItemIdentifier("hyperSearchTitle")
+
+    var title = "" { didSet { needsDisplay = true } }
+
+    init() {
+        super.init(frame: .zero)
+        identifier = Self.id
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let p = Palette.of(self)
+        Draw.text(title, in: NSRect(x: 12, y: 2, width: bounds.width - 24, height: bounds.height - 4),
+                  font: .systemFont(ofSize: 11.5, weight: .medium), color: p.textTertiary)
+    }
+}
+
+/// A found item: its icon, its name (an app's as macOS shows it), and under the name the
+/// folder it is in, or "App". The selected one is marked as in the file list, with what Return
+/// does at its right.
 private final class HyperSearchRowView: NSTableCellView {
     static let id = NSUserInterfaceItemIdentifier("hyperSearchRow")
 
@@ -919,23 +1048,66 @@ private final class HyperSearchRowView: NSTableCellView {
         guard let row else { return }
         let p = Palette.of(self)
         let h = bounds.height
-        row.icon.draw(in: NSRect(x: 10, y: (h - 26) / 2, width: 26, height: 26))
+        let bar = words != nil
+        let selected = (superview as? NSTableRowView)?.isSelected == true
+        // the bar's row view draws its own selection with the Return sign (HyperSearchBarRow)
+        if selected, !bar {
+            let box = bounds.insetBy(dx: 2, dy: 2)
+            Draw.roundedRect(box, radius: Metrics.radiusSmall, fill: p.selection)
+            p.selectionBorder.setStroke()
+            NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: Metrics.radiusSmall, yRadius: Metrics.radiusSmall).stroke()
+            Draw.selectionPill(in: box, accent: p.accent)
+        }
+        let iconSize: CGFloat = bar ? 26 : 28, textX: CGFloat = bar ? 48 : 52
+        row.icon.draw(in: NSRect(x: bar ? 10 : 12, y: (h - iconSize) / 2, width: iconSize, height: iconSize))
+        // what Return does, on the selected row (quick_search.rs: "Enter", and for a file or a
+        // folder the key that shows it in its folder)
+        let hint = !selected || bar ? "" : row.isApp ? "↩" : "⌘↩ " + String(localized: "Show in folder")
+        let hintFont = NSFont.systemFont(ofSize: 11.5)
+        let hintW = hint.isEmpty ? 0 : Draw.textWidth(hint, font: hintFont) + 16
+        if !hint.isEmpty {
+            Draw.text(hint, in: NSRect(x: bounds.width - hintW, y: 0, width: hintW - 12, height: h), font: hintFont, color: p.textTertiary, align: .right)
+        }
         let para = NSMutableParagraphStyle()
         para.lineBreakMode = .byTruncatingMiddle
         // (the bar's selected row has the Return sign at its end)
-        let textW = bounds.width - 48 - (words == nil ? 12 : 32)
-        let nameRect = NSRect(x: 48, y: h / 2 - 1, width: textW, height: 18)
+        let textW = bounds.width - textX - (bar ? 32 : 12 + hintW)
+        let nameRect = NSRect(x: textX, y: h / 2 - 1, width: textW, height: 18)
         if let words {
             HyperSearchBar.title(row.name, words: words, p, para).draw(in: nameRect)
         } else {
             (row.name as NSString).draw(in: nameRect, withAttributes: [.font: NSFont.systemFont(ofSize: 13.5), .foregroundColor: p.text, .paragraphStyle: para])
         }
-        // the folder, with ~ for the home folder
+        // "App", or the folder with ~ for the home folder
         let folder = row.url.deletingLastPathComponent().path
         let home = NSHomeDirectory()
-        let place = folder == home ? "~" : folder.hasPrefix(home + "/") ? "~" + folder.dropFirst(home.count) : folder
+        let place = row.isApp ? String(localized: "App") : folder == home ? "~" : folder.hasPrefix(home + "/") ? "~" + folder.dropFirst(home.count) : folder
         (place as NSString).draw(
-            in: NSRect(x: 48, y: h / 2 - 16, width: textW, height: 15),
+            in: NSRect(x: textX, y: h / 2 - 16, width: textW, height: 15),
             withAttributes: [.font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: p.textSecondary, .paragraphStyle: para])
     }
+}
+
+/// The keys under the list, in a bar with a line over it (quick_search.rs: "Enter: open",
+/// "Ctrl+Enter: show in folder", "Esc: close").
+private final class HyperSearchHints: NSView {
+    private let keys = [
+        "↩ " + String(localized: "Open"), "⌘↩ " + String(localized: "Show in folder"),
+        "↑↓ " + String(localized: "Select"), "esc " + String(localized: "Close"),
+    ]
+
+    override func draw(_ dirtyRect: NSRect) {
+        let p = Palette.of(self)
+        p.divider.setFill()
+        NSRect(x: 12, y: bounds.height - 1, width: bounds.width - 24, height: 1).fill()
+        let font = NSFont.systemFont(ofSize: 11.5)
+        var x: CGFloat = 18
+        for key in keys {
+            let w = Draw.textWidth(key, font: font)
+            Draw.text(key, in: NSRect(x: x, y: 0, width: w, height: bounds.height - 1), font: font, color: p.textTertiary)
+            x += w + 18
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }

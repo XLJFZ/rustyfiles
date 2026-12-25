@@ -16,7 +16,7 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_PARENT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -91,7 +91,7 @@ impl Task {
 pub fn style_is_task(has_owner: bool, ex_style: u32) -> bool {
     let tool = ex_style & WS_EX_TOOLWINDOW.0 != 0;
     let no_activate = ex_style & WS_EX_NOACTIVATE.0 != 0;
-    // A toast banner carries both of these. It is an overlay that never takes focus, so it
+    // Older toast banners carry both of these. An overlay that never takes focus
     // gets no button even when it also carries WS_EX_APPWINDOW (issue 5025).
     if tool && no_activate {
         return false;
@@ -205,14 +205,45 @@ fn identity_of(h: HWND) -> (Option<String>, Option<Relaunch>) {
     }
 }
 
-fn task_of(h: HWND) -> Option<Task> {
-    unsafe {
-        if !IsWindowVisible(h).as_bool() || !top_level(h) {
-            return None;
+// On Windows 11 build 26300 the banner has neither TOOLWINDOW nor NOACTIVATE (issue 5025).
+// It even keeps its title when it shrinks to zero height. Check the shell identity on every
+// lookup, including windows remembered by the Dock, without relying on a translated title.
+fn task_surface(has_owner: bool, ex: u32, shell_overlay: impl FnOnce() -> bool) -> bool {
+    style_is_task(has_owner, ex) && (ex & WS_EX_TOPMOST.0 == 0 || !shell_overlay())
+}
+
+fn task_candidate(h: HWND, elsewhere: &[isize]) -> bool {
+    let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+    let has_owner = unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|o| !o.is_invalid());
+    task_surface(has_owner, ex, || crate::dock::toastpos::is_shell_overlay(h, ex)) && (!cloaked(h) || elsewhere.contains(&(h.0 as isize))) && !fully_see_through(h, ex)
+}
+
+/// The windows of the other virtual desktops among the top-level ones (issue 5261). The shell cloaks them, as it cloaks a suspended
+/// Store app and the empty frame a closed one leaves; Windows' desktop manager tells them apart. A window it does not answer for is
+/// left out: an icon for a window nobody can open would be the worse mistake.
+fn on_other_desktops() -> Vec<isize> {
+    use crate::switcher::rules::{CLOAKED_APP, Desktop};
+    use crate::switcher::source::{ComRoute, cloak_bits, desktops};
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(l.0 as *mut Vec<isize>) };
+        // (one the app itself cloaked is a helper of its own, on whichever desktop)
+        let cloak = cloak_bits(h);
+        if cloak != 0 && cloak & CLOAKED_APP == 0 && unsafe { IsWindowVisible(h) }.as_bool() && unsafe { GetWindowTextLengthW(h) } > 0 {
+            out.push(h.0 as isize);
         }
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-        let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-        if !style_is_task(has_owner, ex) || cloaked(h) || fully_see_through(h, ex) {
+        BOOL(1)
+    }
+    let mut cloaked: Vec<isize> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut cloaked as *mut Vec<isize> as isize));
+    }
+    desktops(cloaked, ComRoute::OwnThread).into_iter().filter(|(_, d)| *d == Desktop::Other).map(|(h, _)| h).collect()
+}
+
+/// `elsewhere`: the windows that are tasks although they are cloaked ([`on_other_desktops`]).
+fn task_of(h: HWND, elsewhere: &[isize]) -> Option<Task> {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || !top_level(h) || !task_candidate(h, elsewhere) {
             return None;
         }
         let mut r = RECT::default();
@@ -254,12 +285,7 @@ pub fn processes_with_task_windows(exe: &std::path::Path) -> Vec<u32> {
 
 fn task_window_pid(h: HWND) -> Option<u32> {
     unsafe {
-        if !IsWindowVisible(h).as_bool() {
-            return None;
-        }
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-        let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-        if !style_is_task(has_owner, ex) || cloaked(h) || fully_see_through(h, ex) {
+        if !IsWindowVisible(h).as_bool() || !task_candidate(h, &[]) {
             return None;
         }
         let mut r = RECT::default();
@@ -294,17 +320,27 @@ pub(crate) fn window_for_program(exe: &std::path::Path) -> Option<isize> {
 
 /// The current task windows, in Z order (the active one first).
 pub fn tasks() -> Vec<Task> {
+    tasks_on(false)
+}
+
+/// [`tasks`], with `all_desktops` also those of the other virtual desktops.
+pub fn tasks_on(all_desktops: bool) -> Vec<Task> {
+    struct Walk {
+        elsewhere: Vec<isize>,
+        out: Vec<Task>,
+    }
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
-        let out = unsafe { &mut *(l.0 as *mut Vec<Task>) };
-        if let Some(t) = task_of(h) {
-            out.push(t);
+        let walk = unsafe { &mut *(l.0 as *mut Walk) };
+        if let Some(t) = task_of(h, &walk.elsewhere) {
+            walk.out.push(t);
         }
         BOOL(1)
     }
-    let mut out: Vec<Task> = Vec::new();
+    let mut walk = Walk { elsewhere: if all_desktops { on_other_desktops() } else { Vec::new() }, out: Vec::new() };
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut Vec<Task> as isize));
+        let _ = EnumWindows(Some(each), LPARAM(&mut walk as *mut Walk as isize));
     }
+    let Walk { elsewhere, out } = walk;
     // The windows seen before, and the one in front, that the enumeration did not give: still tasks while they pass the same rules.
     // WHY (issue 60): a game behind Easy Anti-Cheat showed in the dock only while it had the focus, and left it about a minute after;
     // its reporter found that EnumWindows from another program does not return the game's window at all, though it is on screen and
@@ -312,17 +348,52 @@ pub fn tasks() -> Vec<Task> {
     // long as it exists and is a task.
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
-    let mut asked: Vec<isize> = known.clone();
+    let mut asked = known.windows.clone();
     if front != 0 {
         asked.push(front);
     }
-    let out = with_known(out, &asked, |h| task_of(HWND(h as *mut _)));
-    *known = out.iter().map(|t| t.hwnd).collect();
+    let mut out = with_known(out, &asked, |h| task_of(HWND(h as *mut _), &elsewhere));
+    // Keep even the windows the app took off the taskbar: AddTab can bring them back without a window event (#5642).
+    known.windows.clear();
+    known.windows.extend(out.iter().map(|t| t.hwnd));
+    known.read_marks();
+    out.retain(|t| known.hidden.binary_search(&t.hwnd).is_err());
     out
 }
 
-/// The windows the last listing gave (with those kept by [`with_known`]).
-static KNOWN: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+/// ITaskbarList::DeleteTab leaves this property even on an APPWINDOW (#5642). It is undocumented: a missing
+/// or unreadable property gives null, so on systems without it the usual window rules still decide.
+pub(crate) fn off_taskbar(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    !unsafe { GetPropW(HWND(hwnd as *mut _), windows::core::w!("ITaskList_Deleted")) }.0.is_null()
+}
+
+#[derive(Default)]
+struct Known {
+    windows: Vec<isize>,
+    hidden: Vec<isize>,
+    revision: u64,
+}
+
+static KNOWN: std::sync::LazyLock<std::sync::Mutex<Known>> = std::sync::LazyLock::new(Default::default);
+
+impl Known {
+    // A notification or media command can call tasks() between a DeleteTab and the next check (#5642).
+    // Remember changes even when another caller saw them first. Z-order alone is not a change.
+    fn read_marks(&mut self) {
+        let mut hidden: Vec<_> = self.windows.iter().copied().filter(|&h| off_taskbar(h)).collect();
+        hidden.sort_unstable();
+        if self.hidden != hidden {
+            self.hidden = hidden;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn changed_since(&mut self, seen: &mut u64) -> bool {
+        self.read_marks();
+        std::mem::replace(seen, self.revision) != self.revision
+    }
+}
 
 /// `listed`, then each of `known` it lacks that `check` still finds a task (in `known`'s order, no window twice).
 fn with_known(mut listed: Vec<Task>, known: &[isize], check: impl Fn(isize) -> Option<Task>) -> Vec<Task> {
@@ -458,9 +529,22 @@ pub fn watch(on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<Tas
     })?;
     let thread = ready_rx.recv_timeout(Duration::from_secs(5))?;
     std::thread::Builder::new().name("rf-taskwatch-coalesce".into()).spawn(move || {
-        while let Ok(first) = rx.recv() {
+        // DeleteTab and AddTab need not show, hide or activate the window. Check only the last listing's
+        // properties once a second, also when unrelated events keep arriving. No enumeration while idle.
+        let interval = Duration::from_secs(1);
+        let mut next = std::time::Instant::now() + interval;
+        let mut seen = 0;
+        loop {
             let mut c = Changes::default();
-            classify(first, &mut c);
+            match rx.recv_timeout(next.saturating_duration_since(std::time::Instant::now())) {
+                Ok(first) => classify(first, &mut c),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => return,
+            }
+            if std::time::Instant::now() >= next {
+                next = std::time::Instant::now() + interval;
+                c.list |= KNOWN.lock().unwrap_or_else(|e| e.into_inner()).changed_since(&mut seen);
+            }
             let until = std::time::Instant::now() + Duration::from_millis(16);
             loop {
                 let left = until.saturating_duration_since(std::time::Instant::now());
@@ -493,6 +577,16 @@ mod tests {
         assert!(style_is_task(false, tool | app), "APPWINDOW wins over TOOLWINDOW");
         assert!(!style_is_task(false, WS_EX_NOACTIVATE.0));
         assert!(!style_is_task(false, tool | WS_EX_NOACTIVATE.0 | app), "a toast banner gets no button");
+    }
+
+    #[test]
+    fn a_windows_11_banner_is_not_an_always_on_top_app() {
+        // Measured on 26300.10251, both open (396 x 152) and waiting (396 x 0).
+        let ex = 0x0020_0008;
+        assert!(style_is_task(false, ex), "styles alone admit this banner");
+        assert!(!task_surface(false, ex, || true), "the shell overlay gets no button");
+        assert!(task_surface(false, ex, || false), "another app can have the same styles");
+        assert!(task_surface(false, 0x0020_0000, || panic!("ordinary windows need no shell lookup")));
     }
 
     #[test]
@@ -570,6 +664,50 @@ mod tests {
     }
 
     #[test]
+    fn a_window_can_leave_the_taskbar_and_come_back_without_hiding() {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, RemovePropW, SW_SHOWNOACTIVATE, SetPropW, ShowWindow, WS_POPUP};
+        use windows::core::w;
+        // A desktop pet can request APPWINDOW and then call DeleteTab (#5642). Set the mark on our own
+        // window so the test needs neither Explorer nor a Windows version that implements it this way.
+        unsafe {
+            let h = CreateWindowExW(WS_EX_APPWINDOW, w!("STATIC"), w!("rf pet"), WS_POPUP, -4000, -4000, 100, 100, None, None, None, None).unwrap();
+            let id = h.0 as isize;
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let listed = || tasks().iter().any(|t| t.hwnd == id);
+            let switchable = || {
+                use crate::switcher::{rules, source};
+                let facts = source::gather();
+                let (chosen, _) = rules::select(&facts, &Default::default(), Default::default());
+                chosen.iter().any(|c| facts[c.index].hwnd == id)
+            };
+            assert!(listed());
+            assert!(switchable());
+            let mut known = Known { windows: vec![id], ..Default::default() };
+            let mut seen = 0;
+            assert!(!known.changed_since(&mut seen));
+            SetPropW(h, w!("ITaskList_Deleted"), Some(HANDLE(std::ptr::dangling_mut()))).unwrap();
+            assert!(!listed());
+            assert!(!switchable());
+            known.read_marks();
+            assert!(known.changed_since(&mut seen), "another listing cannot consume DeleteTab");
+            assert!(!known.changed_since(&mut seen));
+            RemovePropW(h, w!("ITaskList_Deleted")).unwrap();
+            assert!(listed());
+            assert!(switchable());
+            known.read_marks();
+            assert!(known.changed_since(&mut seen), "another listing cannot consume AddTab");
+            assert!(!known.changed_since(&mut seen));
+            // A slower watcher missed both transitions, but its consumer may have listed the window in between.
+            let mut slower = 0;
+            assert!(known.changed_since(&mut slower));
+            assert!(!known.changed_since(&mut slower));
+            let _ = DestroyWindow(h);
+            assert!(!off_taskbar(id), "an unreadable mark is not a reason to hide a window");
+        }
+    }
+
+    #[test]
     fn a_window_parented_into_another_is_not_a_task() {
         // WeChat embeds its article view into its main window with SetParent: the view keeps its popup style, is visible and ownerless,
         // but Explorer gives it no button (and EnumWindows stops returning it). A window the dock saw before that must not stay one.
@@ -598,9 +736,9 @@ mod tests {
             let parent = make(&parent_title);
             let child = make(&child_title);
             let _ = ShowWindow(child, SW_SHOWNOACTIVATE);
-            assert!(task_of(child).is_some(), "a plain visible window is a task");
+            assert!(task_of(child, &[]).is_some(), "a plain visible window is a task");
             let _ = SetParent(child, Some(parent));
-            assert!(task_of(child).is_none(), "the same window embedded into another is none");
+            assert!(task_of(child, &[]).is_none(), "the same window embedded into another is none");
             let _ = DestroyWindow(child);
             let _ = DestroyWindow(parent);
         }

@@ -66,6 +66,12 @@ extension AppSettings {
         set { store(newValue, "newTabOpens") }
     }
 
+    /// A new tab of a folder or of Home opens split in two panes (Windows' dual_pane_new_tabs, issue 5621).
+    static var dualPaneNewTabs: Bool {
+        get { flag("dualPaneNewTabs", false) }
+        set { store(newValue, "dualPaneNewTabs") }
+    }
+
     /// Dual pane: each pane shows its own folder's path above it.
     static var dualPanePaths: Bool {
         get { flag("dualPanePaths", true) }

@@ -53,7 +53,7 @@ mod tests {
     fn a_settings_start_after_an_update_looks_for_the_guard_too() {
         assert!(looks_at_start(None));
         assert!(looks_at_start(Some(r"C:\Users")));
-        assert!(looks_at_start(Some("--settings=dock")), "issue 4907");
+        assert!(looks_at_start(Some("--settings=dock/dock")), "issue 4907");
         assert!(!looks_at_start(Some("--background")));
         assert!(!looks_at_start(Some("--pick")));
     }

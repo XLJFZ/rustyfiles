@@ -3,11 +3,13 @@
 //!
 //! Top to bottom: today's long date; the month with the buttons to the month before and after (a click on the month's name goes back to
 //! today); the month grid (six rows, the week starts on the user's own first day, today filled with the accent, the days of the
-//! neighbouring months dimmed, no week numbers); the time WITH SECONDS; and "Tarih ve saat ayarları", which opens Windows' page for it.
+//! neighbouring months dimmed, optional ISO week numbers); the time WITH SECONDS; and "Tarih ve saat ayarları", which opens Windows' page for it.
 //!
 //! THE EVENTS. With a published calendar's address in Settings › Dock (`cal_feed.rs`), the days with events have a dot under their
 //! number, and the chosen day's events are listed under the grid (whole-day ones first, then by time; three at most and how many
-//! more). Without one the panel is as before and nothing is fetched.
+//! more). Without one the panel is as before and nothing is fetched. With several addresses each calendar has a colour of its own (the
+//! one written after its address, or one of ours, the first calendar's being the accent): a day has a dot for each calendar with an event on it, and each event in the list has its calendar's dot
+//! (issue 3589: a lunar calendar has an event every day, and its dots hid the public holidays of the other one).
 //!
 //! NOT IN THIS VERSION: other time zones, alarms.
 //!
@@ -30,6 +32,7 @@ use rf_win::dock::calendar::{self, CalendarLocale, Date, Grid, Key};
 use rf_win::dock::clock;
 use rf_win::dock::panel::{self as geo, CloseCause};
 
+use super::cal_feed::FeedDay;
 use super::panel_parts::{self, Look};
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
@@ -38,6 +41,7 @@ use crate::t;
 pub const WIDTH: f32 = 340.0;
 const PAD: f32 = 16.0;
 const CELL_H: f32 = 36.0;
+const WEEK_W: f32 = 28.0;
 const DATE_H: f32 = 28.0;
 const NAV_H: f32 = 36.0;
 const HEAD_H: f32 = 24.0;
@@ -50,6 +54,83 @@ const OTHER_H: f32 = 22.0;
 const AGENDA_LINES: usize = 3;
 const AGENDA_LINE_H: f32 = 22.0;
 const AGENDA_H: f32 = AGENDA_LINES as f32 * AGENDA_LINE_H + AGENDA_LINE_H;
+/// The widths in a line of the list: the time's, the place's at most, and the calendar's dot.
+const WHEN_W: f32 = 52.0;
+const PLACE_W: f32 = 90.0;
+const DOT: f32 = 4.0;
+/// The panel's text size.
+const TEXT: f32 = 13.0;
+
+/// The dots under a day's number: this many calendars at most (more would not fit in the day's circle).
+const MAX_DOTS: usize = 3;
+
+/// The calendars with an event on each day, in the setting's order.
+fn marks(days: &[FeedDay]) -> HashMap<Date, Vec<usize>> {
+    let mut out: HashMap<Date, Vec<usize>> = HashMap::new();
+    for d in days {
+        let day = &d.event.day;
+        if let Some(date) = Date::new(chrono::Datelike::year(day), chrono::Datelike::month(day) as u8, chrono::Datelike::day(day) as u8) {
+            out.entry(date).or_default().extend(&d.feeds);
+        }
+    }
+    for feeds in out.values_mut() {
+        feeds.sort_unstable();
+        feeds.dedup();
+    }
+    out
+}
+
+/// The colours of the calendars after the first: orange, green, purple, red, blue (the app's tag colours).
+const FEED_COLOURS: [u32; 5] = [0xFF9F0A, 0x30D158, 0xBF5AF2, 0xFF453A, 0x0A84FF];
+
+/// The colour of each calendar, in the setting's order: the one the user wrote (`chosen`), else the accent for the first and the next
+/// of [`FEED_COLOURS`] for the others, without those that look like the accent or like a chosen one. With more calendars than colours
+/// they start over.
+fn feed_colours(chosen: &[Option<u32>], accent: Hsla) -> Vec<Hsla> {
+    let alike = |a: Hsla, b: Hsla| {
+        let turn = (a.h - b.h).abs();
+        a.s > 0.3 && b.s > 0.3 && turn.min(1.0 - turn) < 0.06
+    };
+    let own = |c: u32| Hsla::from(rgb(c));
+    let mut free: Vec<Hsla> = FEED_COLOURS.into_iter().map(own).collect();
+    free.retain(|c| !alike(*c, accent) && !chosen.iter().flatten().any(|o| alike(*c, own(*o))));
+    let mut next = free.iter().copied().cycle();
+    chosen
+        .iter()
+        .enumerate()
+        .map(|(i, c)| match c {
+            Some(c) => own(*c),
+            None if i == 0 => accent,
+            None => next.next().unwrap_or(accent),
+        })
+        .collect()
+}
+
+/// The lines each event of the list gets, of the `room` there is: one each, and what is left goes one by one to those whose text needs
+/// more (`needed`), so a long title is shown whole on a day with room for it instead of being cut (issue 3589).
+fn share_lines(needed: &[usize], room: usize) -> Vec<usize> {
+    let mut lines = vec![1; needed.len()];
+    for _ in needed.len()..room {
+        let short = lines.iter_mut().zip(needed).filter(|(has, needs)| **has < **needs).min_by_key(|(has, _)| **has);
+        match short {
+            Some((has, _)) => *has += 1,
+            None => break,
+        }
+    }
+    lines
+}
+
+/// How many lines a text of the list takes at this width, logical px.
+fn lines_of(text: &str, width: f32, window: &Window) -> usize {
+    let text: SharedString = text.to_string().into();
+    let run = window.text_style().to_run(text.len());
+    let shaped = window.text_system().shape_text(text, px(TEXT), &[run], Some(px(width)), None);
+    shaped.map_or(1, |lines| lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum::<usize>().max(1))
+}
+
+fn dot(colour: Hsla) -> Div {
+    div().size(px(DOT)).flex_shrink_0().rounded_full().bg(colour)
+}
 
 /// The panel's height, logical px: the same whatever the month, as the grid always has six rows; a line more for each of Windows'
 /// additional clocks that is on (issue 767).
@@ -357,21 +438,32 @@ impl CalView {
         let secondary = look.pal.text_secondary().hsla();
         let hover = look.pal.hover_fill().hsla();
         let mut heads = h_flex().w_full().h(px(HEAD_H)).flex_shrink_0();
+        let show_weeks = cx.global::<crate::settings::Settings>().dock_calendar_weeks;
+        // A fixed gutter leaves the seven day columns aligned and their keyboard and hover indices unchanged.
+        let week_label = |text: String| {
+            div().w(px(WEEK_W)).flex_shrink_0().flex().items_center().justify_center()
+                .text_size(px(11.)).text_color(secondary).font_weight(FontWeight::SEMIBOLD).child(text)
+        };
+        if show_weeks {
+            heads = heads.child(week_label("ISO".to_owned()));
+        }
         for wd in calendar::column_weekdays(self.first_dow) {
             heads = heads.child(div().flex_1().min_w_0().flex().items_center().justify_center().text_xs().text_color(secondary).child(labels.day_short(wd).to_owned()));
         }
         let mut rows = v_flex().w_full().flex_shrink_0().child(heads);
         let grid = self.model.grid(self.first_dow);
-        // the days of the grid that have an event: a dot under the number
-        let marked: std::collections::HashSet<Date> = match (grid.first().and_then(|r| r.first()), grid.last().and_then(|r| r.last())) {
-            (Some(a), Some(b)) if super::cal_feed::has_feed() => super::cal_feed::events(a.date, b.date)
-                .into_iter()
-                .filter_map(|o| Date::new(chrono::Datelike::year(&o.day), chrono::Datelike::month(&o.day) as u8, chrono::Datelike::day(&o.day) as u8))
-                .collect(),
+        // the days of the grid that have an event: a dot under the number for each calendar
+        let marked = match (grid.first().and_then(|r| r.first()), grid.last().and_then(|r| r.last())) {
+            (Some(a), Some(b)) if super::cal_feed::has_feed() => marks(&super::cal_feed::events(a.date, b.date)),
             _ => Default::default(),
         };
+        let several = super::cal_feed::several();
+        let colours = feed_colours(&super::cal_feed::colours(), look.accent);
         for (r, row) in grid.iter().enumerate() {
             let mut line = h_flex().w_full().h(px(CELL_H)).flex_shrink_0();
+            if show_weeks {
+                line = line.child(week_label(format!("{:02}", calendar::row_iso_week(row))));
+            }
             for (c, cell) in row.iter().enumerate() {
                 let date = cell.date;
                 let chosen = date == self.model.chosen && !cell.today;
@@ -411,8 +503,14 @@ impl CalView {
                                 .when(is_hot, |d| d.shadow_md())
                                 .relative()
                                 .child(date.day.to_string())
-                                .when(marked.contains(&date), |d| {
-                                    d.child(div().absolute().bottom(px(3.)).size(px(4.)).rounded_full().bg(if cell.today { look.on_accent } else { look.accent }))
+                                .when_some(marked.get(&date), |d, feeds| {
+                                    // on today's accent fill the colours could not be told from it: they stand on a small plate there
+                                    let plate = cell.today && several;
+                                    let dots = feeds.iter().take(MAX_DOTS).map(|f| {
+                                        dot(if cell.today && !several { look.on_accent } else { colours.get(*f).copied().unwrap_or(look.accent) })
+                                    });
+                                    let dots = h_flex().gap(px(2.)).children(dots).when(plate, |d| d.p(px(1.)).rounded_full().bg(look.on_accent));
+                                    d.child(h_flex().absolute().bottom(px(if plate { 2. } else { 3. })).left_0().right_0().justify_center().child(dots))
                                 }),
                         )
                         .on_hover(cx.listener(move |this, on: &bool, _, cx| {
@@ -433,8 +531,9 @@ impl CalView {
         rows.into_any_element()
     }
 
-    /// The chosen day's events (only with a calendar's address): "Tüm gün" or the time, the title, the place in grey.
-    fn render_agenda(&self, look: &Look) -> Option<AnyElement> {
+    /// The chosen day's events (only with a calendar's address): its calendar's dot (with several addresses), "Tüm gün" or the time,
+    /// the title, the place in grey.
+    fn render_agenda(&self, look: &Look, window: &Window) -> Option<AnyElement> {
         if !super::cal_feed::has_feed() {
             return None;
         }
@@ -444,17 +543,40 @@ impl CalView {
         if day.is_empty() {
             col = col.child(div().h(px(AGENDA_LINE_H)).flex().items_center().text_color(secondary).child(t!("Etkinlik yok")));
         }
-        for o in day.iter().take(AGENDA_LINES) {
+        let several = super::cal_feed::several();
+        let colours = feed_colours(&super::cal_feed::colours(), look.accent);
+        let needed: Vec<usize> = day
+            .iter()
+            .take(AGENDA_LINES)
+            .map(|d| {
+                let place = if d.event.location.is_empty() { 0.0 } else { PLACE_W + GAP };
+                let title = WIDTH - 2.0 * PAD - WHEN_W - GAP - place - if several { DOT + GAP } else { 0.0 };
+                let place_lines = if d.event.location.is_empty() { 1 } else { lines_of(&d.event.location, PLACE_W, window) };
+                lines_of(&d.event.summary, title, window).max(place_lines)
+            })
+            .collect();
+        // (the last line says how many more there are, when there are more)
+        let room = if day.len() > AGENDA_LINES { AGENDA_LINES } else { AGENDA_LINES + 1 };
+        for (FeedDay { feeds, event: o }, lines) in day.iter().zip(share_lines(&needed, room)) {
             let when = o.time.map_or_else(|| t!("Tüm gün").to_string(), |t| t.format("%H:%M").to_string());
             col = col.child(
                 h_flex()
-                    .h(px(AGENDA_LINE_H))
+                    .items_start()
+                    .flex_shrink_0()
+                    .max_h(px(lines as f32 * AGENDA_LINE_H))
+                    .overflow_hidden()
+                    .line_height(px(AGENDA_LINE_H))
                     .gap_2()
                     .min_w_0()
-                    .child(div().w(px(52.)).flex_shrink_0().text_color(secondary).child(when))
-                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(o.summary.clone()))
+                    .when(several, |d| {
+                        // one under the other, so that the times stay in one column
+                        let dots = feeds.iter().take(MAX_DOTS).map(|f| dot(colours.get(*f).copied().unwrap_or(look.accent)));
+                        d.child(v_flex().h(px(AGENDA_LINE_H)).flex_shrink_0().justify_center().gap(px(2.)).children(dots))
+                    })
+                    .child(div().w(px(WHEN_W)).flex_shrink_0().text_color(secondary).child(when))
+                    .child(div().flex_1().min_w_0().line_clamp(lines).text_ellipsis().child(o.summary.clone()))
                     .when(!o.location.is_empty(), |d| {
-                        d.child(div().max_w(px(90.)).flex_shrink_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(secondary).child(o.location.clone()))
+                        d.child(div().max_w(px(PLACE_W)).flex_shrink_0().line_clamp(lines).text_ellipsis().text_color(secondary).child(o.location.clone()))
                     }),
             );
         }
@@ -523,7 +645,7 @@ impl Render for CalView {
             .child(div().h(px(DATE_H)).flex_shrink_0().flex().items_center().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(labels.long_date().to_owned()))
             .child(self.render_nav(&look, labels, cx))
             .child(self.render_grid(&look, labels, cx))
-            .children(self.render_agenda(&look))
+            .children(self.render_agenda(&look, window))
             .child(
                 div()
                     .h(px(TIME_H))
@@ -546,7 +668,7 @@ impl Render for CalView {
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))
             .text_color(look.pal.text().hsla())
-            .text_size(px(13.))
+            .text_size(px(TEXT))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
@@ -577,7 +699,7 @@ impl Render for CalView {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: that would bring GPUI's own `test` attribute in and take the place of the built-in one)
-    use super::{CalModel, calendar_lang, height, ms_to_next_second};
+    use super::{CalModel, FeedDay, calendar_lang, feed_colours, height, marks, ms_to_next_second, share_lines};
     use rf_win::dock::calendar::{CalendarLocale, Date, Key};
 
     fn d(y: i32, m: u8, day: u8) -> Date {
@@ -590,6 +712,59 @@ mod tests {
         assert_eq!(calendar_lang(crate::i18n::Lang::Tr), CalendarLocale::Turkish);
         assert_eq!(calendar_lang(crate::i18n::Lang::En), CalendarLocale::English);
         assert_eq!(calendar_lang(crate::i18n::Lang::from_code("ru-RU")), CalendarLocale::Named("ru-RU"));
+    }
+
+    #[test]
+    fn a_day_is_marked_once_for_each_calendar_that_has_an_event_on_it() {
+        let on = |day: u32, feeds: &[usize]| FeedDay {
+            feeds: feeds.to_vec(),
+            event: rf_core::ical::Occurrence { day: chrono::NaiveDate::from_ymd_opt(2026, 10, day).unwrap(), time: None, summary: String::new(), location: String::new() },
+        };
+        // issue 3589: a lunar calendar has an event every day, a holiday calendar on a few
+        let m = marks(&[on(1, &[1]), on(1, &[0]), on(1, &[1]), on(9, &[1]), on(20, &[0, 2])]);
+        assert_eq!(m.get(&d(2026, 10, 1)), Some(&vec![0, 1]), "both calendars, each once, in the setting's order");
+        assert_eq!(m.get(&d(2026, 10, 9)), Some(&vec![1]));
+        assert_eq!(m.get(&d(2026, 10, 20)), Some(&vec![0, 2]));
+        assert_eq!(m.get(&d(2026, 10, 2)), None);
+    }
+
+    #[test]
+    fn calendars_have_colours_of_their_own_and_the_first_keeps_the_accent() {
+        // blue, orange, green, red, purple, grey
+        for accent in [0x0A84FF, 0xFF9F0A, 0x30D158, 0xFF453A, 0xBF5AF2, 0x8E8E93] {
+            let accent = gpui::Hsla::from(gpui::rgb(accent));
+            let shown = feed_colours(&[None; 5], accent);
+            assert_eq!(shown[0], accent);
+            for (i, a) in shown.iter().enumerate() {
+                for b in &shown[i + 1..] {
+                    let turn = (a.h - b.h).abs();
+                    assert!(turn.min(1.0 - turn) > 0.05 || (a.s - b.s).abs() > 0.3, "{a:?} and {b:?} look alike");
+                }
+            }
+            assert_eq!(feed_colours(&[None; 100], accent).len(), 100, "any number of addresses has a colour");
+        }
+    }
+
+    #[test]
+    fn a_colour_the_user_chose_is_kept_and_not_given_to_another_calendar() {
+        let accent = gpui::Hsla::from(gpui::rgb(0x0A84FF));
+        let hsla = |c: u32| gpui::Hsla::from(gpui::rgb(c));
+        // the second would have been orange, which the third chose
+        let shown = feed_colours(&[None, None, Some(0xFF9F0A)], accent);
+        assert_eq!((shown[0], shown[2]), (accent, hsla(0xFF9F0A)));
+        assert_ne!(shown[1], shown[2]);
+        assert_eq!(feed_colours(&[Some(0x123456), Some(0x123456)], accent), [hsla(0x123456), hsla(0x123456)], "the user's own word, the first one's too");
+    }
+
+    #[test]
+    fn a_long_event_has_the_lines_the_day_leaves_free() {
+        assert_eq!(share_lines(&[2, 1, 1], 4), [2, 1, 1], "three events: the free line goes to the long one");
+        assert_eq!(share_lines(&[1, 3], 4), [1, 3]);
+        assert_eq!(share_lines(&[4, 2], 4), [2, 2], "two long ones share");
+        assert_eq!(share_lines(&[9], 4), [4]);
+        assert_eq!(share_lines(&[2, 2, 2], 3), [1, 1, 1], "more events than shown: the last line says how many");
+        assert_eq!(share_lines(&[1], 4), [1]);
+        assert!(share_lines(&[], 4).is_empty());
     }
 
     #[test]

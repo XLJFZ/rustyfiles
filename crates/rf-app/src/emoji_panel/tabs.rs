@@ -60,7 +60,8 @@ const SYMBOLS: [&str; 6] = [
     "…·•‣⁃—–―‘’“”«»‹›„‟‚′″¡¿§¶†‡※©®™°",
     "±×÷−≈≠≤≥∞√∑∏∫∂∆∇∈∉∅∩∪⊂⊃∧∨¬∀∃∴∵∝≡",
     "←↑→↓↔↕↖↗↘↙⇐⇑⇒⇓⇔⇕↩↪↺↻↰↱↲↳➜➝➞➟➠➤➥➦",
-    "₺€£¥$¢₹₽₩₴₫₪฿₱₦₡₲₵₸₿¤ƒ₭₮₨₼₾₢",
+    // ₿ is Bitcoin; Ӿ (U+04FE) is the sign nano.org uses for Nano (XNO).
+    "₺€£¥$¢₹₽₩₴₫₪฿₱₦₡₲₵₸₿Ӿ¤ƒ₭₮₨₼₾₢",
     "αβγδεζηθικλμνξοπρστυφχψωΓΔΘΛΞΠΣΩ",
     "●○◐◑◉◎■□▪▫▲△▼▽◆◇◀▶★☆♥♡♠♣♦✓✔✗✘♪♫♬",
 ];
@@ -126,7 +127,7 @@ mod tests {
         let fit = |w| Layout::at(&a, 1., (0, 0, w, 900)).unwrap();
         for faces in [false, true] {
             let mut t = TextGrid::new(fit(360), faces);
-            assert_eq!(t.items.len(), if faces { 62 } else { 188 });
+            assert_eq!(t.items.len(), if faces { 62 } else { 189 });
             assert_eq!(t.items.iter().collect::<std::collections::HashSet<_>>().len(), t.items.len());
             assert_eq!(t.grid.layout.viewport(), 304.);
             assert_eq!(t.grid.layout.cols, if faces { 2 } else { 8 });

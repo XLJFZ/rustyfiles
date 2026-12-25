@@ -445,6 +445,13 @@ pub fn target_monitor(front: Option<Rect>, monitors: &[Rect], primary: Rect) -> 
     monitors.iter().copied().find(|m| x >= m.left && x < m.right && y >= m.top && y < m.bottom).unwrap_or(primary)
 }
 
+/// Whether an incoming activity should be skipped in full screen (issue 4747): with the switch on,
+/// song-change alerts stay away from full-screen programs (borderless included) while other alerts
+/// still show as before.
+pub fn suppress_in_fullscreen(kind: Kind, full_screen: bool, hide_music_fullscreen: bool) -> bool {
+    full_screen && hide_music_fullscreen && kind == Kind::Music
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,5 +674,25 @@ mod tests {
         let a = rect_for(Form::Compact, Some(Kind::Volume), mid, 1.0, false);
         let b = rect_for(Form::CompactAndMinimal, Some(Kind::Volume), mid, 1.0, false);
         assert_eq!(b.width(), a.width() + 8 + 36);
+    }
+
+    #[test]
+    fn music_alerts_can_be_suppressed_in_full_screen_without_hiding_other_alerts() {
+        assert!(suppress_in_fullscreen(Kind::Music, true, true));
+        assert!(!suppress_in_fullscreen(Kind::Music, false, true));
+        assert!(!suppress_in_fullscreen(Kind::Music, true, false));
+        for kind in [
+            Kind::Volume,
+            Kind::Brightness,
+            Kind::Headset,
+            Kind::Power,
+            Kind::Language,
+            Kind::SafeToRemove,
+            Kind::Transfer,
+            Kind::LockKey,
+            Kind::AddOn,
+        ] {
+            assert!(!suppress_in_fullscreen(kind, true, true), "{kind:?} still shows in full screen");
+        }
     }
 }

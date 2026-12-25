@@ -82,6 +82,10 @@ gpui::actions!(
         SwitchPane,
         /// The two panes' folders compared: what one lacks, what is newer, what differs (Shift+F2, as in Total Commander).
         ComparePanes,
+        /// The list of drives for the left pane (Alt+F1, as in Total Commander; with one pane, for it).
+        DrivePickerLeft,
+        /// The list of drives for the right pane (Alt+F2, as in Total Commander; with one pane, for it).
+        DrivePickerRight,
         /// The files of the same name, size and time in the two compared panes read and compared byte by byte.
         CompareContents,
         /// The subfolders of the two compared panes compared too, or no longer: a folder with something different inside is marked,
@@ -133,6 +137,8 @@ gpui::actions!(
         SplitPaneStacked,
         CloseActivePane,
         OpenInNewWindow,
+        /// The selected folder (or browsable archive) in a new tab, as the context menu's row does (issue 5113).
+        OpenSelectedInNewTab,
         OpenTerminalAdmin,
         OrganizeFolder,
         ToggleAllGroups,
@@ -203,14 +209,15 @@ pub fn rebind(cx: &mut App) {
 fn bind_user(cx: &mut App) {
     let map = cx.global::<crate::settings::Settings>().keybindings.clone();
     let mut bindings = Vec::new();
-    for (keys, action) in map {
+    // (in the order recorded: of two commands on the same keys the one bound last runs, the most recently recorded, issue 5006)
+    for (keys, action) in map.pairs() {
         // a command whose shortcut was taken away: no key (its built-in keys are left out by `bind_defaults`)
-        if crate::keymap_editor::is_cleared(&keys) {
+        if crate::keymap_editor::is_cleared(keys) {
             continue;
         }
-        let name = if action.contains("::") { action.clone() } else { format!("rustyfiles::{action}") };
+        let name = if action.contains("::") { action.to_string() } else { format!("rustyfiles::{action}") };
         match cx.build_action(&name, None) {
-            Ok(a) => match user_binding(&keys, a, cx) {
+            Ok(a) => match user_binding(keys, a, cx) {
                 Ok(b) => bindings.push(b),
                 Err(e) => log::warn!("keybinding {keys:?}: {e}"),
             },
@@ -254,7 +261,7 @@ pub(crate) fn types_text(keys: &str) -> bool {
 /// A shortcut set or reset in Settings binds everything anew ([`rebind`]), so this holds at once.
 fn bind_defaults(cx: &mut App, bindings: impl IntoIterator<Item = KeyBinding>) {
     let custom: std::collections::HashSet<String> =
-        cx.global::<crate::settings::Settings>().keybindings.values().map(|a| short_name(a).to_string()).collect();
+        cx.global::<crate::settings::Settings>().keybindings.pairs().map(|(_, a)| short_name(a).to_string()).collect();
     cx.bind_keys(without_customized(bindings, &custom));
 }
 
@@ -420,6 +427,8 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-t", ToggleTheme, None),
         KeyBinding::new("ctrl-shift-d", ToggleDualPane, None),
         KeyBinding::new("shift-f2", ComparePanes, None),
+        KeyBinding::new("alt-f1", DrivePickerLeft, None),
+        KeyBinding::new("alt-f2", DrivePickerRight, None),
         KeyBinding::new("f6", SwitchPane, None),
         KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, None),
         KeyBinding::new("ctrl-alt-shift-r", RestartApp, None),
@@ -441,6 +450,8 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseTab, None),
         KeyBinding::new("ctrl-shift-w", CloseActivePane, None),
         KeyBinding::new("ctrl-alt-enter", OpenInNewWindow, f),
+        // Shift+Enter: the selected folder in a new tab, the keyboard way to the context menu row (issue 5113)
+        KeyBinding::new("shift-enter", OpenSelectedInNewTab, f),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         // as in browsers (discussion 916: "CTRL+PAGE_UP ... CTRL+PAGE_DOWN ... exactly like the behavior we can see on browser tabs")

@@ -262,7 +262,7 @@ mod tests {
         assert_eq!(access_line(Access::Denied, EN), "Notification access is off. Allow it in Windows.");
         assert_eq!(unknown_app(EN), "Unknown app");
         // the other words of the panel
-        for k in ["Bildirimler", "Bildirim yok", "Tümünü temizle", "Bu bildirimi kaldır", "Bildirim ayarlarını aç"] {
+        for k in ["Bildirimler", "Bildirim yok", "Tümünü temizle", "Bu bildirimi kaldır", "Bu uygulamanın bildirimlerini temizle", "Bildirim ayarlarını aç"] {
             assert!(!tr_en(k).is_empty());
         }
     }

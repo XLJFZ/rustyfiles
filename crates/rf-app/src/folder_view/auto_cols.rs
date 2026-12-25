@@ -80,7 +80,7 @@ pub(super) struct AutoCols {
 
 impl AutoCols {
     /// The stored widths with every automatic column at its measured width. Pure.
-    pub(super) fn apply(&self, mut stored: [f32; 12]) -> [f32; 12] {
+    pub(super) fn apply(&self, mut stored: [f32; 13]) -> [f32; 13] {
         for ix in 0..STOCK_W.len() {
             if let (true, Some(w)) = (automatic(ix, stored[ix]), self.w[ix]) {
                 stored[ix] = w;
@@ -118,12 +118,21 @@ pub(super) fn kinds<'a>(entries: impl Iterator<Item = (bool, &'a Arc<str>)>) -> 
     k
 }
 
+/// Fixed timestamp well in the past (2024-12-28 22:58:00 UTC) for the date probe in [`Key`] and the full-date sample.
+/// Keeping it constant lets [`format::datetime`] hit its per-second cache on every frame instead of formatting a fresh
+/// timestamp and evicting cached row dates, and stops [`Key`] from invalidating every minute when the clock ticks.
+const PROBE_TIME_MS: i64 = 1_735_426_680_000;
+const DAY: i64 = 86_400_000;
+
 /// What the measurement depends on: it is done again when this changes.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Key {
     listing: u64,
-    /// A date and a size as they are written now: they change with the language and with the two style settings.
+    /// A fixed past date and a size as they are written now: they catch regional format, language and size-style changes.
     probes: [String; 2],
+    /// The chosen date style: a past date reads the same in `Application` (relative) and `System` (local), so the style
+    /// itself sits in the key for switching between them to measure again.
+    date_format: crate::settings::DatePref,
     /// The interface language (a translated text's address: another language is another table).
     language: usize,
     explorer_look: bool,
@@ -137,7 +146,22 @@ pub(super) struct Key {
     tags: (usize, u64),
 }
 
-const DAY: i64 = 86_400_000;
+/// The date and size probe texts held in [`Key`]. Pure (reads the current formatter settings).
+fn probes() -> [String; 2] {
+    [format::datetime(PROBE_TIME_MS), format::size(1023)]
+}
+
+/// The tagged items in `dir` when the tag column is enabled, skipping path normalization and the tree lookup when no items
+/// are tagged. Pure.
+fn folder_tagged<'a>(store: &'a rf_core::tags::TagStore, dir: Option<&std::path::Path>, tags_col: bool) -> Vec<&'a rf_core::tags::Tagged> {
+    if !tags_col || store.items.is_empty() {
+        return Vec::new();
+    }
+    match dir {
+        Some(d) => store.tagged_in(d).collect(),
+        None => Vec::new(),
+    }
+}
 
 impl FolderView {
     /// Measures the automatic columns when something they depend on changed (see the module's text). Called at the start of a frame
@@ -145,19 +169,17 @@ impl FolderView {
     pub(super) fn refresh_auto_cols(&mut self, window: &Window, cx: &App) {
         let prefs = cx.global::<crate::settings::Settings>();
         let explorer_look = prefs.windows_file_explorer_theme;
-        let now = chrono::Local::now().timestamp_millis();
+        let date_format = prefs.date_format;
         let style = window.text_style();
         let rem = f32::from(window.rem_size());
-        let dir = if self.is_search() { None } else { self.location().path().map(|p| p.to_path_buf()) };
+        let dir = if self.is_search() { None } else { self.location().path() };
         let store = &cx.global::<crate::tags::Tags>().0;
-        let tagged: Vec<&rf_core::tags::Tagged> = match (&dir, self.col_prefs(cx).tags) {
-            (Some(d), true) => store.tagged_in(d).collect(),
-            _ => Vec::new(),
-        };
+        let tagged = folder_tagged(store, dir, self.col_prefs(cx).tags);
         let tags_sig = tagged.iter().fold(0u64, |h, t| t.tags.iter().fold(h.rotate_left(7) ^ 0x9E37, |h, id| h.wrapping_mul(31).wrapping_add(u64::from(*id))));
         let key = Key {
             listing: self.entries_gen,
-            probes: [format::datetime(now - 400 * DAY), format::size(1023)],
+            probes: probes(),
+            date_format,
             language: t!("Boyut").as_ptr() as usize,
             explorer_look,
             calc_link: !self.folder_sizes_here(cx),
@@ -183,7 +205,8 @@ impl FolderView {
         let heading = |label: &str| width(label, xs);
 
         // dates: the widest forms the formatter gives in the style that is set (a full date; the longest "… ago" forms)
-        let dates: Vec<String> = [400 * DAY, 59 * 60_000, 23 * 3_600_000, 6 * DAY].iter().map(|ago| format::datetime(now - ago)).collect();
+        let now = chrono::Utc::now().timestamp_millis();
+        let dates: Vec<String> = [PROBE_TIME_MS, now - 59 * 60_000, now - 23 * 3_600_000, now - 6 * DAY].into_iter().map(format::datetime).collect();
         let date_w = widest(&dates, sm);
         // sizes: four digits, three with a unit, a decimal point; and the "calculate" link of a folder, which is drawn smaller
         let sizes: Vec<String> = [1023, 1023 << 10, 104_752_742, 10_726_932_152, 1023 << 30].iter().map(|b| format::size(*b)).collect();
@@ -206,10 +229,11 @@ impl FolderView {
             })
             .fold(0., f32::max);
         // git: the states this folder's items have now (a new state is a new status, and the column is measured again)
-        let git_w = match (&self.git, &dir) {
+        let git_w = match (&self.git, dir) {
             (Some(g), Some(d)) => rf_win::git::states_in(g, d).into_iter().map(|s| width(super::git_label(s), sm)).fold(0., f32::max),
             _ => 0.,
         };
+        let tags_any = dir.is_none() || !tagged.is_empty();
 
         let fit_explorer = |width: f32, minimum: f32| if explorer_look { width.max(minimum) } else { width };
         self.auto_cols = AutoCols {
@@ -223,7 +247,7 @@ impl FolderView {
                 None,
             ],
             // (a place that is not a folder, and a search, keep the column as it was: its items are not "this folder's")
-            tags_any: dir.is_none() || !tagged.is_empty(),
+            tags_any,
         };
         self.auto_key = Some(key);
     }
@@ -233,7 +257,22 @@ impl FolderView {
 mod tests {
     use std::sync::Arc;
 
-    use super::{AIR, ARROW, AutoCols, KINDS, Kinds, NARROWEST, PAD, STOCK_W, WIDEST, automatic, fit, kept, kinds};
+    use super::{AIR, ARROW, AutoCols, KINDS, Key, Kinds, NARROWEST, PAD, PROBE_TIME_MS, STOCK_W, WIDEST, automatic, fit, folder_tagged, kept, kinds, probes};
+
+    fn sample_key(date_format: crate::settings::DatePref) -> Key {
+        Key {
+            listing: 1,
+            probes: probes(),
+            date_format,
+            language: 0,
+            explorer_look: false,
+            calc_link: false,
+            git: 0,
+            font: gpui::SharedString::from("Segoe UI"),
+            rem: 16.0f32.to_bits(),
+            tags: (0, 0),
+        }
+    }
 
     #[test]
     fn the_stock_widths_are_the_settings_defaults() {
@@ -259,8 +298,8 @@ mod tests {
     #[test]
     fn a_dragged_column_keeps_its_width_and_only_the_stock_width_is_automatic() {
         let auto = AutoCols { w: [Some(135.), Some(135.), Some(112.), Some(98.), Some(90.), Some(110.), Some(77.)], tags_any: true };
-        let mut stored = [150., 150., 150., 100., 130., 120., 150., 240., 130., 140., 90., 106.];
-        assert_eq!(auto.apply(stored), [135., 135., 112., 98., 90., 110., 150., 240., 130., 140., 90., 106.], "sync, commit columns and file age keep their stored widths");
+        let mut stored = [150., 150., 150., 100., 130., 120., 150., 240., 130., 140., 90., 106., 90.];
+        assert_eq!(auto.apply(stored), [135., 135., 112., 98., 90., 110., 150., 240., 130., 140., 90., 106., 90.], "sync, commit, file age and duration columns keep their stored widths");
         stored[2] = 220.; // the user widened the type column
         assert_eq!(auto.apply(stored)[2], 220.);
         assert_eq!(auto.apply(stored)[0], 135., "the others stay automatic");
@@ -296,5 +335,61 @@ mod tests {
         assert_eq!(k.exts.len(), KINDS);
         assert_eq!(k.longest_more.as_deref(), Some(&*format!("e{}-long-one", KINDS + 1)));
         assert!(!k.dir);
+    }
+
+    static DATE_STYLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_date_probe_is_fixed_and_key_stays_stable() {
+        let _guard = DATE_STYLE_LOCK.lock().unwrap();
+        let p1 = probes();
+        let p2 = probes();
+        assert!(!p1[0].is_empty(), "the fixed probe formats as a real date, never blank");
+        assert_eq!(p1, p2);
+        // The probe comes from a fixed past timestamp, not the wall clock, so the key does not change as time advances.
+        let k1 = sample_key(crate::settings::DatePref::Application);
+        let k2 = sample_key(crate::settings::DatePref::Application);
+        assert_eq!(k1, k2);
+        assert!(PROBE_TIME_MS > 0 && PROBE_TIME_MS < 1_750_000_000_000);
+    }
+
+    #[test]
+    fn switching_between_relative_and_system_date_styles_invalidates_the_key() {
+        use crate::settings::DatePref;
+        use rf_core::format::{self, DateStyle};
+
+        let _guard = DATE_STYLE_LOCK.lock().unwrap();
+        format::set_date_style(DateStyle::Local);
+        let k_local = sample_key(DatePref::System);
+        format::set_date_style(DateStyle::Relative);
+        let k_relative = sample_key(DatePref::Application);
+        // The fixed past probe reads the same in Local and Relative, so `date_format` in Key is what invalidates it.
+        assert_eq!(k_local.probes[0], k_relative.probes[0]);
+        assert_ne!(k_local, k_relative);
+
+        format::set_date_style(DateStyle::Universal);
+        let k_universal = sample_key(DatePref::Universal);
+        assert_ne!(k_local, k_universal);
+        assert_ne!(k_relative, k_universal);
+
+        format::set_date_style(DateStyle::Relative);
+    }
+
+    #[test]
+    fn empty_tag_store_skips_lookup_and_populated_store_returns_folder_items() {
+        use std::path::{Path, PathBuf};
+        use rf_core::tags::TagStore;
+
+        let mut store = TagStore::default();
+        assert!(store.items.is_empty());
+        assert!(folder_tagged(&store, Some(Path::new("work")), true).is_empty());
+        assert!(folder_tagged(&store, None, true).is_empty());
+
+        store.toggle(&[PathBuf::from("work/a.txt"), PathBuf::from("work/sub/b.txt"), PathBuf::from("workshop/c.txt")], 1);
+        let in_work = folder_tagged(&store, Some(Path::new("work")), true);
+        assert_eq!(in_work.len(), 1);
+        assert_eq!(in_work[0].path, PathBuf::from("work/a.txt"));
+        assert!(folder_tagged(&store, Some(Path::new("work")), false).is_empty(), "hidden tag column skips lookup");
+        assert!(folder_tagged(&store, None, true).is_empty());
     }
 }

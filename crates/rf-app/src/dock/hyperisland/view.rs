@@ -84,8 +84,12 @@ fn swap_at(t: f32) -> (f32, f32) {
     (moved, speed / 3.0)
 }
 
-fn capsule_background(fill: Hsla, glass_tint: Hsla, fallback: bool) -> Hsla {
-    if fallback { fill } else { glass_tint }
+/// The capsule's own paint: the Dock's solid fill when the Dock is set to have no glass (`solid`: its solid background, or popups
+/// that follow an app theme without HyperGlass), else the faint tint over the glass. Only the setting decides, not whether the glass
+/// is running at this moment: deciding on the glass's state turned the capsule into a dark slab on 1.3.4-beta.3 wherever its glass
+/// was slow to start or could not start (Mystic on Discord: "hyperglass also turned black in the update, it was glass before").
+fn capsule_background(fill: Hsla, glass_tint: Hsla, solid: bool) -> Hsla {
+    if solid { fill } else { glass_tint }
 }
 
 impl HyperView {
@@ -183,7 +187,7 @@ impl HyperView {
         let hwnd = self.hwnd;
         let radius = radius.max(0.0);
         cx.spawn(async move |_, _| {
-            rf_win::glass::set_options(hwnd, rf_win::glass::GlassOptions { dark, radius_px: Some(radius), cut_corners: true, shape: Some(shape), shadow: None });
+            rf_win::glass::set_options(hwnd, rf_win::glass::GlassOptions { dark, radius_px: Some(radius), cut_corners: true, shape: Some(shape), shadow: None, notch_ear: None });
             let mut rc = windows::Win32::Foundation::RECT::default();
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(windows::Win32::Foundation::HWND(hwnd as *mut _), &mut rc) };
             rf_win::dock::hit::set_region(hwnd, &rf_win::dock::hit::parts(shape, radius, &[], rc.right - rc.left, rc.bottom - rc.top));
@@ -377,7 +381,7 @@ impl Render for HyperView {
             .id("hyperisland")
             .relative()
             .size_full()
-            .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(capsule_background(fill, ink.capsule, fallback)))
+            .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(capsule_background(fill, ink.capsule, super::super::look::plain() || super::super::look::popup_no_glass())))
             .text_size(px(13.))
             .text_color(ink.text)
             .track_focus(&self.focus)
@@ -763,11 +767,12 @@ mod tests {
     }
 
     #[test]
-    fn the_capsule_uses_its_solid_fill_without_glass() {
+    fn the_capsule_is_solid_only_when_the_dock_is_set_to_have_no_glass() {
         let fill = gpui::white();
         let glass_tint = gpui::black().opacity(0.28);
 
-        assert_eq!(capsule_background(fill, glass_tint, true), fill);
+        assert_eq!(capsule_background(fill, glass_tint, true), fill, "the Dock's solid background");
+        // (with glass chosen the capsule keeps its tint while its glass starts or has failed, as before 1.3.4-beta.3: a dark slab then)
         assert_eq!(capsule_background(fill, glass_tint, false), glass_tint);
     }
 }

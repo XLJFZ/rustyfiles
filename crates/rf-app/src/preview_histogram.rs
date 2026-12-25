@@ -2,7 +2,7 @@
 
 use super::{Palette, Preview};
 use crate::t;
-use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
+use rf_ui::v_flex;
 use rf_core::previewpane::PictureSource;
 use gpui::*;
 use std::sync::{Arc, Weak};
@@ -84,27 +84,6 @@ impl Histogram {
             .child(div().text_xs().text_color(p.text_secondary).child(caption))
             .child(plot).into_any_element())
     }
-}
-
-pub(super) fn toggle(p: &Palette, cx: &mut Context<Preview>) -> impl IntoElement + use<> {
-    let on = cx.global::<crate::settings::Settings>().preview_histogram;
-    let label = t!("Önizleme histogramı");
-    h_flex()
-        .id("preview-histogram-toggle")
-        .role(Role::Button)
-        .aria_label(label)
-        .cursor_pointer()
-        .flex_shrink_0()
-        .gap_2()
-        .text_sm()
-        .child(div().size(px(16.)).flex().items_center().justify_center().rounded(px(4.))
-            .border_1().border_color(if on { p.accent } else { p.text_tertiary })
-            .when(on, |d| d.bg(p.accent).child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))))
-        .child(label)
-        .on_click(cx.listener(|_, _, _, cx| {
-            crate::settings::update(cx, |s| s.preview_histogram = !s.preview_histogram);
-            cx.notify();
-        }))
 }
 
 #[cfg(test)]

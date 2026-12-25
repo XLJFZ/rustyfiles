@@ -410,7 +410,23 @@ fn desktop_path_pin(path: &std::path::Path, is_dir: bool, name: String) -> Resul
         return Ok(Some(pin));
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if ext == "lnk" {
+    if ext == "lnk" || ext == "url" {
+        // The shortcut is read the way the taskbar pins are read (issue 3843). The pin keeps the program and the app id it
+        // starts with and the icon location the shortcut names. Saved without them its running window had nothing to match
+        // and stood beside the pin as a second icon.
+        if let Some(parsed) = rf_win::dock::pins::pinned_from_shortcut(path, &name) {
+            let Some(cfg_path) = self::path() else { return Err(ownpins::ChangeError::Disk("no config folder".into())) };
+            let copies = cfg_path.parent().map(|d| d.join(COPIES));
+            let pinned = match copies.as_deref() {
+                Some(dir) => rf_win::dock::startdrag::localized(parsed, dir),
+                None => parsed,
+            };
+            return Ok(Some(OwnPin::from_pinned(&pinned)));
+        }
+        if ext == "url" {
+            return Ok(None);
+        }
+        // A shortcut that names no program and no app id still starts what it points at. It stays a plain launcher.
         let Some(cfg_path) = self::path() else { return Err(ownpins::ChangeError::Disk("no config folder".into())) };
         let copies = cfg_path.parent().map(|d| d.join(COPIES));
         let target = copies.as_deref().and_then(|dir| copy_shortcut(path, dir)).unwrap_or_else(|| path.to_path_buf());
@@ -422,18 +438,6 @@ fn desktop_path_pin(path: &std::path::Path, is_dir: bool, name: String) -> Resul
             icon: IconRec::File { path: target },
         };
         return Ok(Some(pin));
-    }
-    if ext == "url" {
-        let Some(parsed) = rf_win::dock::pins::pinned_from_shortcut(path, &name) else {
-            return Ok(None);
-        };
-        let Some(cfg_path) = self::path() else { return Err(ownpins::ChangeError::Disk("no config folder".into())) };
-        let copies = cfg_path.parent().map(|d| d.join(COPIES));
-        let pinned = match copies.as_deref() {
-            Some(dir) => rf_win::dock::startdrag::localized(parsed, dir),
-            None => parsed,
-        };
-        return Ok(Some(OwnPin::from_pinned(&pinned)));
     }
     if ext == "exe" {
         let pin = OwnPin {
@@ -516,41 +520,57 @@ fn retry_attempts<T>(attempts: usize, mut attempt: impl FnMut() -> Option<T>, mu
 
 /// The taskbar's pins for the seeding, `None` when the read cannot be believed: the shell did not answer, or it answered "no pins" while
 /// the pin folder could not be listed or held shortcuts that could not be read (an empty answer like that would make an empty list the
-/// dock's list for good).
+/// dock's list for good). Shortcuts that still cannot be read when the folder is looked at again a second later are broken: they are
+/// left out and the answer is believed.
 fn read_taskbar_for_seed() -> Option<Vec<PinnedApp>> {
     use rf_win::dock::pins;
-    // (each outcome leaves a line: issue 1336, a Dock that began with only the Recycle Bin and Downloads left nothing in the log to
-    // tell why; issue 3459, a single 15 s STA timeout left dock-pins.json unseeded until the user pinned again, so retry briefly)
-    let Some(reports) = retry_attempts(
-        SEED_ATTEMPTS,
-        || rf_win::sta::call(std::time::Duration::from_secs(15), || pins::inspect_pins(&pins::RealDisk)),
-        |attempt| {
-            log::warn!("dock: the shell did not answer with the taskbar's pins in time (attempt {attempt}/{SEED_ATTEMPTS}); retrying");
-            std::thread::sleep(SEED_RETRY_PAUSE);
-        },
-    ) else {
-        log::warn!("dock: the shell did not answer with the taskbar's pins in time; nothing is seeded now");
-        return None;
-    };
-    let apps: Vec<PinnedApp> = reports.iter().filter_map(|r| r.app.clone()).collect();
-    if !apps.is_empty() {
-        log::info!("dock: {} of the taskbar's {} pins are copied to the Dock", apps.len(), reports.len());
-        return Some(apps);
-    }
-    let listed = match pins::pin_folder() {
-        Some(dir) => match std::fs::read_dir(&dir) {
-            Ok(_) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        },
-        None => false,
-    };
-    let unreadable = reports.iter().filter(|r| r.facts.is_none()).count();
-    if ownpins::empty_read_is_believable(listed, unreadable) {
-        log::info!("dock: the taskbar has no pins that are apps ({} entries, folder listed: {listed}); the Dock begins with its places only", reports.len());
-        Some(apps)
-    } else {
-        log::warn!("dock: the taskbar's pins came back empty but could not be read properly (folder listed: {listed}, unreadable shortcuts: {unreadable}); nothing is seeded");
-        None
+    // the shortcuts that could not be read at the look before, when there was one
+    let mut unreadable_before: Option<Vec<String>> = None;
+    loop {
+        // (each outcome leaves a line: issue 1336, a Dock that began with only the Recycle Bin and Downloads left nothing in the log to
+        // tell why; issue 3459, a single 15 s STA timeout left dock-pins.json unseeded until the user pinned again, so retry briefly)
+        let Some(reports) = retry_attempts(
+            SEED_ATTEMPTS,
+            || rf_win::sta::call(std::time::Duration::from_secs(15), || pins::inspect_pins(&pins::RealDisk)),
+            |attempt| {
+                log::warn!("dock: the shell did not answer with the taskbar's pins in time (attempt {attempt}/{SEED_ATTEMPTS}); retrying");
+                std::thread::sleep(SEED_RETRY_PAUSE);
+            },
+        ) else {
+            log::warn!("dock: the shell did not answer with the taskbar's pins in time; nothing is seeded now");
+            return None;
+        };
+        let apps: Vec<PinnedApp> = reports.iter().filter_map(|r| r.app.clone()).collect();
+        if !apps.is_empty() {
+            log::info!("dock: {} of the taskbar's {} pins are copied to the Dock", apps.len(), reports.len());
+            return Some(apps);
+        }
+        let listed = match pins::pin_folder() {
+            Some(dir) => match std::fs::read_dir(&dir) {
+                Ok(_) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            },
+            None => false,
+        };
+        let unreadable: Vec<String> = reports.iter().filter(|r| r.unreadable()).map(|r| r.file.clone()).collect();
+        if ownpins::empty_read_is_believable(listed, unreadable.len()) {
+            log::info!("dock: the taskbar has no pins that are apps ({} entries, folder listed: {listed}); the Dock begins with its places only", reports.len());
+            return Some(apps);
+        }
+        // (a shortcut that still cannot be read a moment later is broken, not held: it is left out, as it is beside other pins. Without
+        // this one broken shortcut and no other pin made every "Pin to the dock" fail for good - Discord, 1.3.4-beta.3)
+        if listed && let Some(before) = &unreadable_before {
+            if ownpins::unreadable_lasts(before, &unreadable) {
+                log::warn!("dock: {} of the taskbar's shortcuts cannot be read twice in a row ({}); they are left out and the Dock begins with its places only", unreadable.len(), unreadable.join(", "));
+                return Some(apps);
+            }
+        }
+        if !listed || unreadable_before.is_some() {
+            log::warn!("dock: the taskbar's pins came back empty but could not be read properly (folder listed: {listed}, unreadable shortcuts: {}); nothing is seeded", unreadable.len());
+            return None;
+        }
+        unreadable_before = Some(unreadable);
+        std::thread::sleep(SEED_RETRY_PAUSE);
     }
 }
 

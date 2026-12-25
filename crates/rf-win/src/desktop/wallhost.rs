@@ -1162,6 +1162,8 @@ pub fn wallpaper_app_of(exe_name: &str) -> Option<&'static str> {
         Some("Welpeper Live")
     } else if e == "frame-rust.exe" || e == "frame-tools.exe" {
         Some("FrameRust")
+    } else if e == "rustywallpaper.exe" || e == "rustywallpaper-engine.exe" {
+        Some("RustyWallpaper")
     } else {
         None
     }
@@ -1211,11 +1213,14 @@ mod tests {
         assert_eq!(super::wallpaper_app_of("welpeper-live.EXE"), Some("Welpeper Live"));
         assert_eq!(super::wallpaper_app_of("frame-rust.exe"), Some("FrameRust"));
         assert_eq!(super::wallpaper_app_of("Frame-Tools.EXE"), Some("FrameRust"));
+        assert_eq!(super::wallpaper_app_of("rustywallpaper.exe"), Some("RustyWallpaper"));
+        assert_eq!(super::wallpaper_app_of("RustyWallpaper-Engine.EXE"), Some("RustyWallpaper"));
         // the Steam UI of Wallpaper Engine and unrelated names are not players
         assert_eq!(super::wallpaper_app_of("wallpaperui.exe"), None);
         assert_eq!(super::wallpaper_app_of("wallpaper64.dll"), None);
         assert_eq!(super::wallpaper_app_of("frame-rust.dll"), None);
         assert_eq!(super::wallpaper_app_of("frame-other.exe"), None);
+        assert_eq!(super::wallpaper_app_of("rustywallpaper.dll"), None);
         assert_eq!(super::wallpaper_app_of("explorer.exe"), None);
     }
 
