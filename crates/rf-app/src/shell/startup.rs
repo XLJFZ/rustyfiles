@@ -35,8 +35,17 @@ pub fn run_once_per_sign_in(ready: Option<std::sync::mpsc::Receiver<()>>) {
             log::warn!("shell: the start-up programs were not started: no data folder to remember this sign-in in");
             return;
         };
+        // The memory of the sign-in lives with the settings, not in the install folder: installing over rustyfiles with its Setup
+        // empties %LOCALAPPDATA%\rustyfiles, and the next host started every start-up program again (the user, 2026-12-25, after a
+        // local package). A memory left there by an older version is carried over once.
+        let keep = crate::settings::app_dir().unwrap_or_else(|| dir.clone());
+        let file = FileSessionMarker::FILE_NAME;
+        if !keep.join(file).exists() && dir.join(file).exists() {
+            let _ = std::fs::create_dir_all(&keep);
+            let _ = std::fs::copy(dir.join(file), keep.join(file));
+        }
         // (without a memory of the sign-in a host the guard restarts would start everything a second time: better none)
-        let Some(mut marker) = FileSessionMarker::for_this_sign_in(&dir) else {
+        let Some(mut marker) = FileSessionMarker::for_this_sign_in(&keep) else {
             log::warn!("shell: the start-up programs were not started: this sign-in could not be told apart from the next one");
             return;
         };
