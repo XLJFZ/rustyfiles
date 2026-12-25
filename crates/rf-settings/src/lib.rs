@@ -291,6 +291,18 @@ pub enum AnimPref {
     Off,
 }
 
+/// Settings → Appearance → Tabs: how inactive tabs are separated visually from each other (issue 5765).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum InactiveTabStyle {
+    #[default]
+    Off,
+    Dividers,
+    ThickDividers,
+    Outlines,
+    Pills,
+}
+
 /// The desktop selection fade's default: Kirigami's short duration, which Plasma's rubber band fades over.
 pub fn default_selection_fade_ms() -> u16 {
     100
@@ -1854,6 +1866,8 @@ pub struct Settings {
     pub select_on_hover: bool,
     /// Each tab as wide as its name (within the usual limits) instead of all tabs equally wide. Issue 119.
     pub tabs_fit_names: bool,
+    /// Visual separation between inactive tabs in the tab bar (off by default).
+    pub inactive_tab_style: InactiveTabStyle,
     /// The tabs stand in a column down the left of the window instead of a strip across the top, as browsers' vertical tabs
     /// (issue 1790). Off by default.
     pub vertical_tabs: bool,
@@ -2914,6 +2928,7 @@ impl Default for Settings {
             rename_arrows: false,
             select_on_hover: false,
             tabs_fit_names: false,
+            inactive_tab_style: InactiveTabStyle::Off,
             vertical_tabs: false,
             vertical_tabs_width: 200.0,
             vertical_tabs_collapsed: false,
@@ -3974,5 +3989,33 @@ mod layout_direction_tests {
         assert_eq!(LayoutDirection::Auto.is_rtl(Lang::System), Lang::System.resolve().is_rtl());
         assert!(!LayoutDirection::Ltr.is_rtl(Lang::System));
         assert!(LayoutDirection::Rtl.is_rtl(Lang::System));
+    }
+}
+
+#[cfg(test)]
+mod inactive_tab_style_tests {
+    use super::{InactiveTabStyle, Settings};
+
+    #[test]
+    fn inactive_tab_style_defaults_off_and_round_trips() {
+        assert_eq!(Settings::default().inactive_tab_style, InactiveTabStyle::Off);
+        assert_eq!(Settings::parse_lenient("").unwrap().inactive_tab_style, InactiveTabStyle::Off);
+        for (style, text) in [
+            (InactiveTabStyle::Off, "off"),
+            (InactiveTabStyle::Dividers, "dividers"),
+            (InactiveTabStyle::ThickDividers, "thickdividers"),
+            (InactiveTabStyle::Outlines, "outlines"),
+            (InactiveTabStyle::Pills, "pills"),
+        ] {
+            let s = Settings { inactive_tab_style: style, ..Default::default() };
+            let saved = toml::to_string_pretty(&s).unwrap();
+            assert!(saved.contains(&format!("inactive_tab_style = \"{text}\"")), "{style:?} is written as {text}");
+            assert_eq!(Settings::parse_lenient(&saved).unwrap().inactive_tab_style, style, "{style:?} survives a save");
+        }
+        assert_eq!(
+            Settings::parse_lenient("inactive_tab_style = \"unknown\"\n").unwrap().inactive_tab_style,
+            InactiveTabStyle::Off,
+            "an unknown value falls back to off"
+        );
     }
 }

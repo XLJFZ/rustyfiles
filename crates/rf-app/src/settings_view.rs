@@ -22,7 +22,7 @@ use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::select_box::{Choice, select_box};
 use crate::i18n::Lang;
 use crate::settings::{
-    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, DialogPlacement, FolderAnimPref, IconThemePref, IdePref, PlaceholderIconsPref,
+    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, DialogPlacement, FolderAnimPref, IconThemePref, IdePref, InactiveTabStyle, PlaceholderIconsPref,
     LayoutDirection, ProgramCommands, RendererPref, Settings, StartupPref, ThemePref,
 };
 use crate::settings_nav::{self as nav, Cat, Place, Sub};
@@ -4680,6 +4680,25 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             t!("Sekmelerde terminal düğmesi"),
             Some(t!("Her klasör sekmesinde, o klasörde bir terminal açan düğme.")),
             sw("tab-terminal", p, s.tab_terminal_button, |s, v| s.tab_terminal_button = v),
+        )),
+        (ag(AppearanceGroup::Tabs), card(
+            p,
+            L::AppWindow,
+            t!("Etkin olmayan sekmeler"),
+            Some(t!("Etkin olmayan sekmeler arasında ayırıcı çizgi, ince çerçeve ya da yumuşak dolgu gösterir; açık sekmeler birbirinden ayrılır.")),
+            dropdown(
+                "inactive-tab-style",
+                p,
+                s.inactive_tab_style,
+                vec![
+                    (InactiveTabStyle::Off, t!("Kapalı").into()),
+                    (InactiveTabStyle::Dividers, t!("Ayırıcı çizgiler").into()),
+                    (InactiveTabStyle::ThickDividers, t!("Kalın ayırıcılar").into()),
+                    (InactiveTabStyle::Outlines, t!("İnce çerçeve").into()),
+                    (InactiveTabStyle::Pills, t!("Yumuşak dolgu").into()),
+                ],
+                |s, v| s.inactive_tab_style = v,
+            ),
         )),
         // (the collapsed column's row was left out, at the end of the group, while vertical tabs were off)
         (ag(AppearanceGroup::Tabs), {

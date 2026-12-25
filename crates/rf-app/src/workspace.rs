@@ -18,6 +18,7 @@ use crate::folder_view::{FolderEvent, FolderView, ViewMode};
 use crate::image_cache::ImageCache;
 use crate::preview::Preview;
 use crate::places::{self, Places};
+use crate::settings::InactiveTabStyle;
 use crate::theme::{self, Palette};
 
 // the sidebar's folder tree (setting `sidebar_tree`): the view and the window's hooks for it
@@ -5992,6 +5993,8 @@ impl Workspace {
         // tabs of folders with the same name: each gets a folder above it that tells them apart (issue 243)
         let hints = tab_hints(&self.tabs.iter().map(|t| t.view().read(cx).location().path().map(Path::to_path_buf)).collect::<Vec<_>>());
         let mut rendered_tab_widths = Vec::with_capacity(self.tabs.len());
+        let inactive_tab_style = cx.global::<crate::settings::Settings>().inactive_tab_style;
+        let tab_count = self.tabs.len();
         for (i, tab) in self.tabs.iter().enumerate() {
             let (title, icon, location) = {
                 let view = tab.view().read(cx);
@@ -6054,6 +6057,9 @@ impl Workspace {
             };
             rendered_tab_widths.push(tab_w);
             let active = i == self.active;
+            let show_divider = !active && i + 1 < tab_count && i + 1 != self.active;
+            let black = crate::settings::theme_override() == crate::settings::ThemePref::Black;
+            let tab_paint = inactive_tab_paint(p, inactive_tab_style, black, show_divider);
             let tab_h = if self.tab_lens { 32. } else { 28. };
             let drag = TabDrag {
                 ix: i,
@@ -6108,8 +6114,29 @@ impl Workspace {
                     // the active tab names its colour too: an inherited one is the platform's default, white on Linux (the title
                     // of the active tab was not seen there)
                     .when(active, |d| d.text_color(p.text))
-                    // the reach strip above the tab shares this group so hovering the top edge fills the tab too (issue 4216)
-                    .when(!active, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)).group_hover("tab", |s| s.bg(p.hover)))
+                    // subtle separation between inactive tabs stays behind hover fill so hovering still stands out clearly
+                    .when(!active, |d| {
+                        d.when_some(tab_paint.bg, |d, bg| d.bg(bg))
+                            .when_some(tab_paint.border, |d, border| d.border_1().border_color(border))
+                            .text_color(p.text_secondary)
+                            // the reach strip above the tab shares this group so hovering the top edge fills the tab too (issue 4216)
+                            .hover(|s| s.bg(tab_paint.hover_bg))
+                            .group_hover("tab", |s| s.bg(tab_paint.hover_bg))
+                    })
+                    // rendered inside the tab rather than as a sibling so scroll_to_item and tab_widths keep a 1:1 index
+                    .when_some(tab_paint.divider, |d, (thickness, color)| {
+                        d.relative().child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top(px((tab_h - 16.) / 2.))
+                                .w(px(thickness))
+                                .h(px(16.))
+                                .when(thickness > 1., |s| s.rounded_full())
+                                .bg(color)
+                                .group_hover("tab", |s| s.opacity(0.)),
+                        )
+                    })
                     // the ring of Tab's round on the tab bar: laid over the tab, not a border of it, so nothing in it moves
                     .when(ringed == Some(i), |d| {
                         d.child(div().absolute().inset_0().rounded(theme::RADIUS).border_2().border_color(p.accent))
@@ -6654,6 +6681,8 @@ impl Workspace {
         let tab_path = cx.global::<crate::settings::Settings>().tab_shows_path;
         let dual_tab_titles = cx.global::<crate::settings::Settings>().dual_pane_tab_titles;
         let close_buttons = cx.global::<crate::settings::Settings>().tab_close_buttons;
+        let inactive_tab_style = cx.global::<crate::settings::Settings>().inactive_tab_style;
+        let tab_count = self.tabs.len();
         let term_dir = tab_terminal.then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
         // The same front shortening as the strip at the top (issue 3323), in the room this row leaves for its title.
         let chrome_w = 8. + 14. + 8. + 8. + 8. + if term_dir.is_some() { TAB_TERMINAL_W } else { 0. } + if close_buttons && !pinned { TAB_CLOSE_W } else { 0. };
@@ -6677,6 +6706,9 @@ impl Workspace {
             None => path_title.clone().unwrap_or_else(|| title.clone().into()),
         };
         let active = i == self.active;
+        let show_divider = !active && i + 1 < tab_count && i + 1 != self.active;
+        let black = crate::settings::theme_override() == crate::settings::ThemePref::Black;
+        let tab_paint = inactive_tab_paint(p, inactive_tab_style, black, show_divider);
         let drag = TabDrag {
             ix: i,
             title: shown.clone(),
@@ -6705,7 +6737,25 @@ impl Workspace {
             .when(collapsed, |d| d.justify_center())
             .when(!collapsed, |d| d.px_2().gap_2())
             .when(active, |d| d.bg(p.tab_active))
-            .when(!active, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
+            .when(!active, |d| {
+                d.when_some(tab_paint.bg, |d, bg| d.bg(bg))
+                    .when_some(tab_paint.border, |d, border| d.border_1().border_color(border))
+                    .text_color(p.text_secondary)
+                    .hover(|s| s.bg(tab_paint.hover_bg))
+            })
+            .when_some(tab_paint.divider, |d, (thickness, color)| {
+                d.relative().child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_2()
+                        .right_2()
+                        .h(px(thickness))
+                        .when(thickness > 1., |s| s.rounded_full())
+                        .bg(color)
+                        .group_hover("vtab", |s| s.opacity(0.)),
+                )
+            })
             .child(match shell_tab_icon {
                 // an animated pack icon plays only with an element id (scoped to this tab's id)
                 Some(image) if image.frame_count() > 1 => img(image).size(icon::SM).flex_shrink_0().id("anim-icon").into_any_element(),
@@ -11174,6 +11224,55 @@ fn titlebar_drag_width(viewport_width: f32) -> f32 {
 
 fn should_scroll_active_tab(last_scrolled_tab: Option<usize>, active_tab: usize, last_strip_width: f32, strip_width: f32) -> bool {
     last_scrolled_tab != Some(active_tab) || strip_width < last_strip_width
+}
+
+struct InactiveTabPaint {
+    bg: Option<Hsla>,
+    border: Option<Hsla>,
+    hover_bg: Hsla,
+    /// `(thickness_px, color)` for divider styles when this tab sits before another inactive tab.
+    divider: Option<(f32, Hsla)>,
+}
+
+/// Shared visual treatment for inactive tabs across the top strip and the vertical column (issue 5765).
+/// Explicit `Hsla::a` values are used because `Hsla::opacity` multiplies the palette's already low alpha.
+fn inactive_tab_paint(p: &Palette, style: InactiveTabStyle, black: bool, show_divider: bool) -> InactiveTabPaint {
+    match style {
+        InactiveTabStyle::Off => InactiveTabPaint { bg: None, border: None, hover_bg: p.hover, divider: None },
+        InactiveTabStyle::Dividers | InactiveTabStyle::ThickDividers => {
+            let thick = style == InactiveTabStyle::ThickDividers;
+            let min_a = if thick {
+                if p.dark { 0.26 } else { 0.22 }
+            } else if p.dark {
+                0.24
+            } else {
+                0.20
+            };
+            InactiveTabPaint {
+                bg: None,
+                border: None,
+                hover_bg: p.hover,
+                divider: show_divider.then_some((if thick { 2. } else { 1. }, Hsla { a: p.divider.a.max(min_a), ..p.divider })),
+            }
+        }
+        InactiveTabStyle::Outlines => InactiveTabPaint {
+            bg: Some(Hsla { a: if p.dark { 0.03 } else { 0.025 }, ..p.hover }),
+            border: Some(Hsla { a: p.border.a.max(if p.dark { 0.18 } else { 0.16 }), ..p.border }),
+            hover_bg: p.hover,
+            divider: None,
+        },
+        InactiveTabStyle::Pills => {
+            let bg = if black {
+                Hsla { a: 0.045, ..p.text }
+            } else if p.dark {
+                Hsla { h: 0., s: 0., l: 0., a: 0.24 }
+            } else {
+                Hsla { h: 0., s: 0., l: 0., a: 0.055 }
+            };
+            let hover_bg = if p.dark { p.hover } else { Hsla { h: 0., s: 0., l: 0., a: 0.095 } };
+            InactiveTabPaint { bg: Some(bg), border: None, hover_bg, divider: None }
+        }
+    }
 }
 
 /// The width of the sidebar that is coming out of the rail, for how far out it is (0: the rail's own width, 1: the full width;
