@@ -189,11 +189,23 @@ pub fn read_document(source: &Path) -> anyhow::Result<Document> {
 
 /// Writes `doc` as format `to` into bytes. The notes the writer adds (what the target cannot hold) are appended to `notes`.
 pub fn write_document(doc: &Document, to: DocFormat, notes: &mut Vec<String>) -> anyhow::Result<Vec<u8>> {
+    write_document_with_template(doc, to, None, notes)
+}
+
+/// [`write_document`], with a reference `.docx` template for DOCX output (`None`: the built-in layout). The template is ignored
+/// for every other target.
+pub fn write_document_with_template(doc: &Document, to: DocFormat, docx_template: Option<&Path>, notes: &mut Vec<String>) -> anyhow::Result<Vec<u8>> {
     match to {
         DocFormat::Txt => Ok(crate::doc_write::txt(doc, notes).into_bytes()),
         DocFormat::Md => Ok(crate::doc_write::markdown(doc, notes).into_bytes()),
         DocFormat::Html => Ok(crate::doc_write::html(doc).into_bytes()),
-        DocFormat::Docx => crate::doc_write::docx(doc, notes),
+        DocFormat::Docx => match docx_template.filter(|p| !p.as_os_str().is_empty()) {
+            Some(path) => {
+                let template = std::fs::read(path).with_context(|| format!("the DOCX template {} could not be read", path.display()))?;
+                crate::doc_write::docx_with_template(doc, Some(&template), notes)
+            }
+            None => crate::doc_write::docx(doc, notes),
+        },
         DocFormat::Pdf => {
             let fonts = crate::pdf::system_fonts().context("no font was found to write the PDF with (Segoe UI or Arial in the Windows fonts folder)")?;
             crate::pdf::document_pdf(doc, &fonts, notes)
@@ -204,6 +216,11 @@ pub fn write_document(doc: &Document, to: DocFormat, notes: &mut Vec<String>) ->
 
 /// One document file converted: `source` read, written as `to` next to it under a free name. Gives the new file and what was not kept.
 pub fn convert_document_file(source: &Path, to: DocFormat) -> anyhow::Result<Converted> {
+    convert_document_file_with_template(source, to, None)
+}
+
+/// [`convert_document_file`], with a reference `.docx` template for DOCX output (ignored for every other target).
+pub fn convert_document_file_with_template(source: &Path, to: DocFormat, docx_template: Option<&Path>) -> anyhow::Result<Converted> {
     anyhow::ensure!(
         DocFormat::source_of_ext(&crate::ext_of(source)).is_some_and(|f| f.targets().contains(&to)),
         "{} cannot be turned into {}",
@@ -214,6 +231,7 @@ pub fn convert_document_file(source: &Path, to: DocFormat) -> anyhow::Result<Con
     // thread that runs the job, and a stack overflow cannot be caught, it ends the program. The walk gets a stack of its own, big
     // enough for the depth the readers allow, and a panic in it is this file's error)
     let from = source.to_path_buf();
+    let template = if to == DocFormat::Docx { docx_template.map(Path::to_path_buf) } else { None };
     let (bytes, notes) = std::thread::Builder::new()
         .name("rf-convert-document".into())
         .stack_size(128 * 1024 * 1024)
@@ -223,7 +241,7 @@ pub fn convert_document_file(source: &Path, to: DocFormat) -> anyhow::Result<Con
             if to == DocFormat::Pdf && is_document_source(&crate::ext_of(&from)) {
                 notes.insert(0, LAYOUT_NOTE.to_string());
             }
-            let bytes = write_document(&doc, to, &mut notes)?;
+            let bytes = write_document_with_template(&doc, to, template.as_deref(), &mut notes)?;
             Ok((bytes, notes))
         })?
         .join()
@@ -332,6 +350,55 @@ text ![a picture](pic.png) and ![web](https://example.com/x.png)
             assert!(std::fs::read(&from_word.files[0]).unwrap().starts_with(b"%PDF-1.5"));
             assert_eq!(from_word.notes.first().map(String::as_str), Some(LAYOUT_NOTE));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_docx_template_carries_its_styles_theme_and_page_setup() {
+        use std::io::{Read as _, Write as _};
+        let dir = tmp("template");
+        std::fs::write(dir.join("doc.md"), "# Title\n\nText **bold** and `code`.\n").unwrap();
+        let template = {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            {
+                let mut put = |n: &str, d: &str| {
+                    z.start_file(n, o).unwrap();
+                    z.write_all(d.as_bytes()).unwrap();
+                };
+                put("[Content_Types].xml", r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#);
+                put("word/styles.xml", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/><w:sz w:val="28"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:color w:val="123456"/><w:sz w:val="56"/></w:rPr></w:style></w:styles>"#);
+                put("word/document.xml", r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="360" w:footer="360" w:gutter="0"/></w:sectPr></w:body></w:document>"#);
+                put("word/theme/theme1.xml", r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Custom"/>"#);
+            }
+            z.finish().unwrap().into_inner()
+        };
+        let template_path = dir.join("reference.docx");
+        std::fs::write(&template_path, template).unwrap();
+        let made = convert_document_file_with_template(&dir.join("doc.md"), DocFormat::Docx, Some(&template_path)).unwrap();
+        let bytes = std::fs::read(&made.files[0]).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).unwrap();
+        let mut part = |name: &str| {
+            let mut s = String::new();
+            zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+            s
+        };
+        let styles = part("word/styles.xml");
+        assert!(styles.contains("w:ascii=\"Georgia\""), "template defaults kept");
+        assert!(styles.contains("w:color w:val=\"123456\""), "template heading style used");
+        assert!(styles.contains("w:styleId=\"Code\""), "the built-in styles the template lacks are added");
+        let doc = part("word/document.xml");
+        assert!(doc.contains("w:w=\"12240\""), "template page size used");
+        assert!(doc.contains("w:top=\"720\""), "template margins used");
+        let rels = part("word/_rels/document.xml.rels");
+        assert!(rels.contains("relationships/theme"), "theme related");
+        assert!(zip.by_name("word/theme/theme1.xml").is_ok(), "theme part carried");
+        let back = crate::doc_read::docx(&bytes).unwrap();
+        assert!(matches!(&back.blocks[0], Block::Heading(1, s) if spans_text(s) == "Title"));
+        // A template that is not a .docx fails the conversion with a reason instead of silently using the built-in layout.
+        std::fs::write(dir.join("bad.docx"), b"not a zip").unwrap();
+        let err = convert_document_file_with_template(&dir.join("doc.md"), DocFormat::Docx, Some(&dir.join("bad.docx"))).unwrap_err();
+        assert!(format!("{err:#}").contains("template"), "{err:#}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -47,6 +47,7 @@ cbuffer CB : register(b0)
     float4 uClip;    // optional window-local clip rect [x0, y0, x1, y1] device px; x < 0 means unclipped
     float4 uEffect;  // x: overall opacity multiplier in 0..1 (default 1.0)  y: acrylic frosted-blur intensity in 0..1 (default 0.0)
                      // z: blur-bar underlay blend in 0..1 (default 0.0)  w: blur-bar underlay tone (1.0 = dark, 0.0 = light)
+    float4 uEar;     // notch ears, CSS px, shape-centred: x = ear size (0 = none), y = y of the visible top edge the ears hang from
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -366,6 +367,60 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     float2 nE;                                      // outline: coverage, rim light and shadow use the outline's own centre (uSub.zw, zero in normal use); its normal is not used
     float2 pE = (pw - uSub.zw) / s;
     float DE = -ShapeDist(pE, h, r, nE);
+    // Notch ears: a `uEar.x` square tab outside each top corner of the shape, from the visible top edge `uEar.y` down, minus a
+    // quarter disk bite centred on the tab's bottom OUTER corner — the concave shoulder a notch island's window region cuts.
+    // `dEar` is the deepest of the two ear distances (negative inside an ear, CSS px), for the compound depth below.
+    float earCov = 0.0;
+    float dEar = -1.0e9;
+    if (uEar.x > 0.001)
+    {
+        float ee = uEar.x;
+        float et = uEar.y;
+        // left tab: x in [-h.x - ee, -h.x], bite disk centre at its bottom-left (outer) corner
+        {
+            float2 bmin = float2(-h.x - ee, et);
+            float2 bmax = float2(-h.x, et + ee);
+            float2 c = float2(bmin.x, bmax.y);
+            float dsq = max(max(bmin.x - p.x, p.x - bmax.x), max(bmin.y - p.y, p.y - bmax.y));
+            float d = max(dsq, ee - length(p - c));
+            earCov = max(earCov, (uExt.w > 0.5) ? saturate(-d * s * 2.0) : saturate(-d * s + 0.5));
+            dEar = max(dEar, -d);
+        }
+        // right tab, mirrored: bite disk centre at its bottom-right (outer) corner
+        {
+            float2 bmin = float2(h.x, et);
+            float2 bmax = float2(h.x + ee, et + ee);
+            float2 c = float2(bmax.x, bmax.y);
+            float dsq = max(max(bmin.x - p.x, p.x - bmax.x), max(bmin.y - p.y, p.y - bmax.y));
+            float d = max(dsq, ee - length(p - c));
+            earCov = max(earCov, (uExt.w > 0.5) ? saturate(-d * s * 2.0) : saturate(-d * s + 0.5));
+            dEar = max(dEar, -d);
+        }
+        // The shape's top corners are square (the window region cuts them so), but the glass rectangle's
+        // own corner radius still arcs them — a bare strip between the ears and the body's glass. Fill the
+        // two r x r corner squares so the top edge runs straight into the ears, like the region's.
+        {
+            // left top corner square
+            {
+                float2 bmin = float2(-h.x, -h.y);
+                float2 bmax = float2(-h.x + r, -h.y + r);
+                float d = max(max(bmin.x - p.x, p.x - bmax.x), max(bmin.y - p.y, p.y - bmax.y));
+                earCov = max(earCov, (uExt.w > 0.5) ? saturate(-d * s * 2.0) : saturate(-d * s + 0.5));
+                dEar = max(dEar, -d);
+            }
+            // right top corner square, mirrored
+            {
+                float2 bmin = float2(h.x - r, -h.y);
+                float2 bmax = float2(h.x, -h.y + r);
+                float d = max(max(bmin.x - p.x, p.x - bmax.x), max(bmin.y - p.y, p.y - bmax.y));
+                earCov = max(earCov, (uExt.w > 0.5) ? saturate(-d * s * 2.0) : saturate(-d * s + 0.5));
+                dEar = max(dEar, -d);
+            }
+        }
+    }
+    // The compound silhouette's depth (CSS px, positive inside): the deeper of the body and whichever ear covers the pixel.
+    // Ear pixels shade as interior (full frost, no phantom rim), with the bend only near the ear's own arc.
+    float Dc = max(D, dEar);
     // Per-edge rim intensity (default [1,1,1,1] = 1.0 everywhere; 0 along an edge dissolves its highlight, dark line, and edge bend).
     float wx = (nTrue.x < 0.0) ? uRimEdge.x : uRimEdge.z;
     float wy = (nTrue.y < 0.0) ? uRimEdge.y : uRimEdge.w;
@@ -391,11 +446,12 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             clipCov = saturate(min(min(cMin.x, cMax.x), min(cMin.y, cMax.y)) + 0.5);
         }
     }
-    float cov = shapeCov * clipCov;
+    float covGlass = max(shapeCov, earCov);
+    float cov = covGlass * clipCov;
 
     // The read position without dispersion and its footprint (how far it moves per output pixel). Taken here, outside every branch,
     // for all pixels: screen derivatives are not allowed inside varying flow control. Outside the shape t = 0, so v stays continuous.
-    float2 v0 = -n * ((uExt.y == 2.0) ? 0.0 : RimShift(saturate(D / B), B, B * uA.x) * edgeRim);
+    float2 v0 = -n * ((uExt.y == 2.0) ? 0.0 : RimShift(saturate(Dc / B), B, B * uA.x) * edgeRim);
     if (uA.w != 1.0) v0 += -p * (1.0 - 1.0 / uA.w);
     float2 q0 = pos.xy + uExt.z + v0 * s;
     // ddx_fine / ddy_fine (the pixel's own row pair / column pair), not ddx / ddy: those are allowed to take one value for the whole 2 x 2
@@ -422,7 +478,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float2 n2w = n2 * n2;
         float shadowEdge = saturate(n2w.x * swx + n2w.y * swy);
         float t = saturate(d2 / max(uD.w, 0.01));
-        sh = uD.y * (1.0 - t * t * (3.0 - 2.0 * t)) * (1.0 - shapeCov) * shadowEdge * clipCov;
+        sh = uD.y * (1.0 - t * t * (3.0 - 2.0 * t)) * (1.0 - covGlass) * shadowEdge * clipCov;
     }
 
     float3 col = 0;
@@ -430,7 +486,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     {
         // STEP 1: rim width B and thickness T
         float T = B * uA.x;
-        float t = saturate(D / B);
+        float t = saturate(Dc / B);
 
         // STEP 2 + 3: rim shift (inward) and zoom term; dispersion scales the WHOLE vector per channel
         float rim = (uExt.y == 2.0) ? 0.0 : RimShift(t, B, T) * edgeRim;
@@ -536,7 +592,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float facing = dot(n, L);
         float lit = pow(max(0.0, facing), 1.6);
         float back = pow(max(0.0, -facing), 2.2) * 0.55;
-        float Dd = DE * s;                          // device px
+        float Dd = max(DE, dEar) * s;             // device px
         float rw = max(uC.z * s, 1.0);              // line at least 1 device px wide (the sheet's 0.3 px hairline is under a pixel; deliberate deviation)
         float glow = 0.55 * B * s;
         float aa = saturate(Dd + 1.0);

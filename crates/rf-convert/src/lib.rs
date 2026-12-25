@@ -14,8 +14,7 @@
 //!   carried over, EXIF only when asked for ([`Metadata`]; the platform hands the picture upright, so nothing ends up turned);
 //! * WebP is lossy (the `webp-lossy` crate) below quality 100 and lossless at 100; AVIF is written by rav1e (slow for a big photo).
 //!
-//! [`mp3`] is an MP3 encoder of our own (there is none in pure Rust). Nothing calls it yet: [`audio`] writes MP3 through Windows'
-//! encoders.
+//! [`mp3`] is an MP3 encoder of our own (there is none in pure Rust): [`audio::Mp3Sink`] writes the converter's MP3 files with it.
 
 pub mod audio;
 pub mod doc;
@@ -33,7 +32,10 @@ pub mod video;
 pub use picture_more::{Deep, Frame, Metadata, encode_animation, encode_deep, holds_animation, prepare_exif, read_deep, read_exif};
 pub use table::{TableFormat, TableOptions, convert_table_file, table_targets};
 pub use audio::{AudioFormat, AudioOptions, audio_targets, is_audio};
-pub use doc::{Block, Converted, DocFormat, Document, convert_document_file, document_targets, is_document_source, natural_cmp, read_document, write_document};
+pub use doc::{
+    Block, Converted, DocFormat, Document, convert_document_file, convert_document_file_with_template, document_targets, is_document_source, natural_cmp, read_document,
+    write_document, write_document_with_template,
+};
 pub use pdf::PicturePdf;
 pub use text::{TextFormat, convert_text_file, text_targets};
 pub use video::{Encoders, VideoJob, VideoOptions, VideoQuality, VideoTarget, is_video, video_targets};

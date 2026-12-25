@@ -610,15 +610,14 @@ fn open_default_apps() {
 
 fn turn(item: Item, on: bool, cx: &mut App) {
     match item {
-        Item::FileManager => in_background(cx, move || {
-            let classes = rf_win::default_fm::CLASSES;
-            let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
-            let r = if on { rf_win::default_fm::enable(&exe, classes) } else { rf_win::default_fm::disable(classes) };
-            if let Err(e) = r {
-                log::warn!("default file manager: {e:#}");
-            }
-            crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), Relaxed);
-        }),
+        Item::FileManager => {
+            // (queued here, on the interface's thread, on the one worker of these writes: the keep-or-undo's Undo, queued later,
+            // runs after it; the background job only waits for it, then reads the facts again)
+            let done = crate::settings_risky::default_fm(if on { crate::settings_risky::Fm::On } else { crate::settings_risky::Fm::Off });
+            in_background(cx, move || {
+                let _ = done.recv();
+            });
+        }
         Item::CatchExplorer => settings::update(cx, |s| s.catch_explorer_windows = on),
         Item::Dock => settings::update(cx, |s| s.dock_enabled = on),
         Item::Glass => settings::update(cx, |s| {
@@ -662,9 +661,20 @@ fn turn(item: Item, on: bool, cx: &mut App) {
     }
 }
 
+/// [`turn`], and the keep-or-undo question when it turned the default file manager on (design 4.9 ties the question to the
+/// setting, whichever control changed it: review of M30).
+fn turn_asked(item: Item, on: bool, window: &mut Window, cx: &mut App) {
+    let was_on = crate::DEFAULT_FM.load(Relaxed);
+    turn(item, on, cx);
+    if item == Item::FileManager && on && !was_on {
+        crate::settings_risky::ask_default_fm(false, window, cx);
+    }
+}
+
 /// The first start's question answered with Yes (`installer::ask_first_start`): what the rows of Quick setup do, in one go.
-pub(crate) fn open_folders_in_rustyfiles(dialogs: bool, cx: &mut App) {
-    turn(Item::FileManager, true, cx);
+#[cfg(windows)]
+pub(crate) fn open_folders_in_rustyfiles(dialogs: bool, window: &mut Window, cx: &mut App) {
+    turn_asked(Item::FileManager, true, window, cx);
     turn(Item::CatchExplorer, true, cx);
     if dialogs {
         turn(Item::Dialogs, true, cx);
@@ -773,7 +783,7 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
     let n = now();
     let items = shown_items(s, &n);
     let done = items.iter().filter(|i| i.is_on(s, &n)).count();
-    let cols = if width >= 900. { 2 } else { 1 };
+    let cols = if width >= (if crate::i18n::active().is_rtl() { 1200. } else { 900. }) { 2 } else { 1 };
     let mut grid = div().grid().grid_cols(cols).gap_x_4().gap_y_1();
     for item in items.iter().copied() {
         let (icon, title, line) = item.texts();
@@ -782,7 +792,7 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
             crate::settings_view::button("qs-archives", p, t!("Seç"), |_, cx| turn(Item::Archives, true, cx))
         } else {
             crate::settings_view::switch(("qs", item as usize), p, on, move |window, cx| {
-                turn(item, !on, cx);
+                turn_asked(item, !on, window, cx);
                 window.refresh();
             })
         };
@@ -797,8 +807,8 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().text_color(p.text).child(title))
-                        .child(div().text_xs().text_color(p.text_tertiary).child(line)),
+                        .child(div().text_sm().text_color(p.text).when(crate::i18n::active().is_rtl(), |d| d.flex()).child(title))
+                        .child(div().text_xs().text_color(p.text_tertiary).when(crate::i18n::active().is_rtl(), |d| d.flex()).child(line)),
                 )
                 .child(control),
         );
@@ -824,7 +834,7 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
                         .on_click(|_, _, cx| settings::update(cx, |s| s.quick_setup_closed = true)),
                 ),
         )
-        .child(div().text_xs().text_color(p.text_secondary).child(t!(
+        .child(div().when(crate::i18n::active().is_rtl(), |d| d.flex()).text_xs().text_color(p.text_secondary).child(t!(
             "rustyfiles'tan en iyi şekilde yararlanmak için önerilenler. Hiçbiri siz açmadan açılmaz; hepsi Ayarlar'dan geri alınır."
         )))
         .child(grid)
@@ -859,9 +869,9 @@ impl Tip {
         }
     }
 
-    fn take(self, cx: &mut App) {
+    fn take(self, window: &mut Window, cx: &mut App) {
         match self {
-            Tip::FileManager => turn(Item::FileManager, true, cx),
+            Tip::FileManager => turn_asked(Item::FileManager, true, window, cx),
             Tip::CatchExplorer => turn(Item::CatchExplorer, true, cx),
             Tip::Archives => turn(Item::Archives, true, cx),
             Tip::Admin => turn(Item::Admin, true, cx),
@@ -908,9 +918,9 @@ pub fn strip(p: &Palette, busy: bool, cx: &mut App) -> Option<AnyElement> {
             .when(take, |d| d.text_color(p.accent))
             .hover(|st| st.bg(p.hover))
             .child(label)
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
                 if take {
-                    tip.take(cx);
+                    tip.take(window, cx);
                 }
                 let now = chrono::Utc::now().timestamp_millis();
                 settings::update(cx, |s| answered(tip, s, now));

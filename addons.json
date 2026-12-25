@@ -2,21 +2,21 @@
   "addons": [
     {
       "id": "hyperdownload",
-      "name": "HyperDownload",
-      "version": "0.2.2",
+      "name": "hyperdownload",
+      "version": "0.3.0",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/hyperdownload",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.2/hyperdownload-0.2.2-x64.zip",
-          "sha256": "2e018338b24ff821b284397850be0e417df96f97a4cd4cb868c52b3dae27c05d",
-          "size": 7052513
+          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.3.0/hyperdownload-0.3.0-x64.zip",
+          "sha256": "297ae05b5f23676cc6ed89afd4c2e6d47047e0cef585ec1221e627556828f4d7",
+          "size": 16071728
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.2/hyperdownload-0.2.2-arm64.zip",
-          "sha256": "0d2c8c995d7141961f40097cf8f802d29c941df244968a5dae85145d12ef50c3",
-          "size": 6814127
+          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.3.0/hyperdownload-0.3.0-arm64.zip",
+          "sha256": "7047c8eb9855d5ae64501d152a55df74beb2ca86a0aaa18ab7461e0eb298ded6",
+          "size": 15607724
         },
         "macos-arm64": {
           "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.0/hyperdownload-0.2.0-macos-arm64.zip",
@@ -30,9 +30,9 @@
         }
       },
       "extension": {
-        "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.2/hyperdownload-0.2.2-extension.zip",
-        "sha256": "3f50d50b0a73f7bf5b5330cb20f458091b0cc700409520230de10dafe66cc4ee",
-        "size": 24612
+        "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.3.0/hyperdownload-0.3.0-extension.zip",
+        "sha256": "576809c05cc3acaea3ac33f259576a9e30e406bb98b6f179f6fb13cc9410aaef",
+        "size": 24728
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hyperdownload/main/assets/hyperdownload-256.png"
     },
@@ -85,21 +85,21 @@
     {
       "id": "hypersnip",
       "name": "hypersnip",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "license": "MIT",
       "by": "rustyfiles",
       "experimental": true,
       "source": "https://github.com/gelenmedya/hypersnip",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.2/hypersnip-0.2.2-x64.zip",
-          "sha256": "c02e787d358350bfb353e397a20eefe3f33abd4dc8acabf9a96cfb32b101a08c",
-          "size": 13817820
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.3/hypersnip-0.2.3-x64.zip",
+          "sha256": "d8485c2e514aab87ae13655519f1b8e7dfefb47eadf6b6b1ad75aaebda71fe34",
+          "size": 13756355
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.2/hypersnip-0.2.2-arm64.zip",
-          "sha256": "149a10880fe489f42463ec497a2f97933f79ad0bae6451f893754ae1929004c3",
-          "size": 13086440
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.3/hypersnip-0.2.3-arm64.zip",
+          "sha256": "2066953f11a96a05ed732401810acf5a592600419a8cd49053a356f85bf73320",
+          "size": 13187206
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hypersnip/main/assets/hypersnip-256.png",
@@ -273,7 +273,7 @@
     {
       "id": "rustywallpaper",
       "name": "RustyWallpaper",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "license": "MIT",
       "by": "community",
       "author": "pham-noah",
@@ -281,14 +281,14 @@
       "source": "https://github.com/pham-noah/rustywallpaper",
       "files": {
         "x64": {
-          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.5.1/rustywallpaper-0.5.1-x64.zip",
-          "sha256": "fa938dbbde1b1697cdb4fb42043cdaf9de3b03271143e8065d9e03b1bf7f71c2",
-          "size": 22966564
+          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.5.2/rustywallpaper-0.5.2-x64.zip",
+          "sha256": "63be4223c2b71f4790ecdc8ae197f858d198ded76809f1af72a9633cc001bda0",
+          "size": 23397085
         }
       },
-      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/assets-logo/png/mark-256.png",
+      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.2/assets-logo/png/mark-256.png",
       "summary": "Live wallpapers behind the desktop icons: video, pictures, GIFs, web pages and Wallpaper Engine scenes, with a studio to pick and tune them",
-      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.5.1 is the current release.",
+      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.5.2 is the current release.",
       "usage": "Install it, then press Open to start the studio: the engine starts with it and picks up the wallpapers in your library. Press \"+ Add\" or drop files or folders on the window, then Apply to put the selected wallpaper on screen. The update check in Preferences only reports a newer release; nothing downloads by itself.",
       "screenshots": [
         "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-installed.png",

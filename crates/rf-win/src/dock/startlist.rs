@@ -6,7 +6,10 @@ use std::cmp::Ordering;
 
 use crate::apps::App;
 
-/// The Turkish alphabet in the order of CLDR's `tr` collation.
+#[path = "start_pinyin.rs"]
+mod pinyin;
+
+/// Turkish alphabet order, with Q, W and X so Latin and pinyin names beginning with them still have their own headings.
 const TURKISH: &str = "abcçdefgğhıijklmnoöpqrsştuüvwxyz";
 
 /// What a character sorts as, ahead of letters: symbols, then digits, then letters in the alphabet's order.
@@ -110,12 +113,35 @@ pub enum Row {
     App(usize),
 }
 
+/// Sort and build the headings together: a pinyin X and a Latin X need the same sort name rules
+/// or the jump index might only find one of two X sections. Call on Start's worker, not while drawing a row.
+pub fn sort_and_rows(mut apps: Vec<App>, turkish: bool) -> (Vec<App>, Vec<Row>) {
+    let Some(pinyin) = pinyin::Pinyin::new() else {
+        sort_apps(&mut apps, turkish);
+        let rows = rows(&apps, turkish);
+        return (apps, rows);
+    };
+    let mut named: Vec<_> = apps.into_iter().map(|app| {
+        let sort_name = pinyin.name(&app.name);
+        (app, sort_name)
+    }).collect();
+    named.sort_by_cached_key(|(app, sort_name)| {
+        (key(sort_name.as_deref().unwrap_or(&app.name), turkish), app.name.to_lowercase(), app.name.clone())
+    });
+    let rows = rows_for(named.iter().map(|(app, sort_name)| sort_name.as_deref().unwrap_or(&app.name)), turkish);
+    (named.into_iter().map(|(app, _)| app).collect(), rows)
+}
+
 /// The rows for apps that are already sorted: a header before the first app of each letter.
 pub fn rows(sorted: &[App], turkish: bool) -> Vec<Row> {
-    let mut out = Vec::with_capacity(sorted.len() + 32);
+    rows_for(sorted.iter().map(|a| a.name.as_str()), turkish)
+}
+
+fn rows_for<'a>(names: impl Iterator<Item = &'a str>, turkish: bool) -> Vec<Row> {
+    let mut out = Vec::with_capacity(names.size_hint().0 + 32);
     let mut last: Option<String> = None;
-    for (i, a) in sorted.iter().enumerate() {
-        let h = header_of(&a.name, turkish);
+    for (i, name) in names.enumerate() {
+        let h = header_of(name, turkish);
         if last.as_ref() != Some(&h) {
             out.push(Row::Header(h.clone()));
             last = Some(h);
@@ -127,7 +153,7 @@ pub fn rows(sorted: &[App], turkish: bool) -> Vec<Row> {
 
 /// Index cells point to actual list rows, including the first non-Latin group.
 pub fn jump_index(rows: &[Row], turkish: bool) -> Vec<(char, Option<usize>)> {
-    let letters = if turkish { "ABCÇDEFGĞHIİJKLMNOÖPRSŞTUÜVYZ" } else { "ABCDEFGHIJKLMNOPQRSTUVWXYZ" };
+    let letters = if turkish { "ABCÇDEFGĞHIİJKLMNOÖPQRSŞTUÜVWXYZ" } else { "ABCDEFGHIJKLMNOPQRSTUVWXYZ" };
     let mut cells: Vec<_> = "&#".chars().chain(letters.chars()).chain(['🌐']).map(|c| (c, None)).collect();
     let other = cells.len() - 1;
     for (i, row) in rows.iter().enumerate() {
@@ -272,6 +298,32 @@ mod tests {
         let mut a = apps(names);
         sort_apps(&mut a, turkish);
         a.into_iter().map(|x| x.name).collect()
+    }
+
+    #[test]
+    fn chinese_names_share_the_latin_index_and_keep_their_display_names() {
+        let sample = ["Zoom", "  小米互联服务", "微信", "XBox", "阿里云", "7-Zip", "Яндекс"];
+        for turkish in [false, true] {
+            let (sorted, rows) = sort_and_rows(apps(&sample), turkish);
+            if pinyin::Pinyin::new().is_none() {
+                let mut fallback = apps(&sample);
+                sort_apps(&mut fallback, turkish);
+                assert_eq!(rows, super::rows(&fallback, turkish));
+                assert_eq!(sorted.iter().map(|a| &a.id).collect::<Vec<_>>(), fallback.iter().map(|a| &a.id).collect::<Vec<_>>());
+                continue;
+            }
+            let jump = jump_index(&rows, turkish);
+            let at = jump.iter().find(|&&(c, _)| c == 'X').unwrap().1.unwrap();
+            assert_eq!(rows[at], Row::Header("X".into()));
+            assert_eq!(rows[at + 1..at + 3], [Row::App(3), Row::App(4)]);
+            assert_eq!(sorted[3].name, "XBox");
+            assert_eq!(sorted[4].name, sample[1]);
+            assert_eq!(sorted[4].id, "id1");
+            assert_eq!(rows.iter().filter(|r| **r == Row::Header("X".into())).count(), 1);
+            assert!(jump.contains(&('W', Some(at - 2))));
+            assert!(jump.contains(&('A', Some(2))));
+            assert!(jump.iter().any(|&(c, row)| c == '🌐' && row.is_some()));
+        }
     }
 
     #[test]

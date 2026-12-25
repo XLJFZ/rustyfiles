@@ -20,7 +20,8 @@ impl Preview {
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         // (the same decisions as the pane at the right: a Windows handler, our player, else the thumbnail or the icon)
         let real = self.real_of(&path);
-        let handler = !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
+        let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
+        let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
         let playable = !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
@@ -30,7 +31,7 @@ impl Preview {
         let has_block = text.is_some() || has_extra;
         let kind = if has_block {
             VisualKind::Compact
-        } else if handler || (playable && video) {
+        } else if handler || pdf.is_some() || (playable && video) {
             VisualKind::Wide
         } else if playable {
             // audio: the player bar stands under the picture and needs a box wide enough for it
@@ -65,13 +66,15 @@ impl Preview {
                 .child(
                     canvas(
                         move |bounds, window, cx| {
-                            let _ = me.update(cx, |pv, _| pv.place_video(hp.clone(), bounds, window));
+                            let _ = me.update(cx, |pv, cx| pv.place_video(hp.clone(), bounds, window, cx));
                         },
                         |_, _, _, _| {},
                     )
                     .size_full(),
                 )
                 .into_any_element()
+        } else if let Some(pages) = pdf {
+            div().w(px(vw)).h(px(vh)).flex_shrink_0().child(pages).into_any_element()
         } else if handler {
             let me = cx.entity().downgrade();
             let hp = real.unwrap_or_else(|| path.clone());

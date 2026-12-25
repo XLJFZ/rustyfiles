@@ -9,7 +9,13 @@ pub fn set(lang: Lang) {
     rf_win::tr::set_translator(t);
     rf_archive::tr::set_translator(t);
     rf_i18n::set(lang);
-    // Arabic, Hebrew and Persian read from the right: every window is laid out mirrored (rf-gpui's `set_layout_rtl`), but for the
-    // Dock's islands, which keep theirs (`Window::keep_left_to_right`). The windows are drawn again by the settings change.
-    gpui::set_layout_rtl(lang.resolve().is_rtl());
+}
+
+/// Sets which side the windows are laid out from. Arabic, Hebrew and Persian read from the right: by default every window is
+/// then laid out mirrored (rf-gpui's `set_layout_rtl`), but for the Dock's islands, which keep theirs
+/// (`Window::keep_left_to_right`). The user can choose a side of their own whatever the language (issue 4866: Persian menus
+/// with the sidebar on the left). Only the layout follows this: the text itself keeps its own direction (`crate::rtl`).
+/// The windows are drawn again by the settings change.
+pub fn set_layout(dir: crate::settings::LayoutDirection, lang: Lang) {
+    gpui::set_layout_rtl(dir.is_rtl(lang));
 }

@@ -174,7 +174,10 @@ pub struct KeyService<F: KeyFeed> {
     running: Option<Running>,
     watchdog: Watchdog,
     last_beat: Option<u64>,
-    installs: Vec<u64>,
+    /// When the hook was installed, and whether that installation counts toward [`MAX_REINSTALLS`].
+    installs: Vec<(u64, bool)>,
+    /// The canary went in with the current hook (the fourth check is live).
+    canary_ok: bool,
     gave_up: bool,
     /// When the layer gave up (the clock's reading).
     gave_up_at: Option<u64>,
@@ -226,6 +229,7 @@ impl<F: KeyFeed> KeyService<F> {
             watchdog: Watchdog::default(),
             last_beat: None,
             installs: Vec::new(),
+            canary_ok: false,
             gave_up: false,
             gave_up_at: None,
             combos: false,
@@ -470,7 +474,12 @@ impl<F: KeyFeed> KeyService<F> {
             None
         };
         let Some(why) = why else { return Beat::Fine };
-        self.reinstall(why, now, &shared)
+        // A disagreement while the canary is in and heard nothing the hook missed is a key change that NO hook of ours saw: it went to
+        // a window we get no keys from (an elevated game that had the foreground for a moment, or took it back while Alt was held; the
+        // secure desktop). The hook is fine and only its belief is stale: it is started afresh, but that does not count toward giving
+        // up, or a few Alt+Tabs out of an elevated game turn Alt+Tab and the Windows key off for five minutes.
+        let counted = !(why == Why::Disagreement && self.canary_ok && self.unanswered_strikes == 0);
+        self.reinstall(why, now, &shared, counted)
     }
 
     /// A chord held open with Alt up on the keyboard for two beats is ended here (see the module's second check). Fires once per
@@ -489,9 +498,9 @@ impl<F: KeyFeed> KeyService<F> {
         }
     }
 
-    fn reinstall(&mut self, why: Why, now: u64, shared: &Arc<Shared>) -> Beat {
-        self.installs.retain(|t| now.saturating_sub(*t) <= WINDOW_MS);
-        if self.installs.len() >= MAX_REINSTALLS {
+    fn reinstall(&mut self, why: Why, now: u64, shared: &Arc<Shared>, counted: bool) -> Beat {
+        self.installs.retain(|(t, _)| now.saturating_sub(*t) <= WINDOW_MS);
+        if counted && self.installs.iter().filter(|(_, c)| *c).count() >= MAX_REINSTALLS {
             self.gave_up = true;
             self.gave_up_at = Some(now);
             self.canary.stop();
@@ -500,12 +509,13 @@ impl<F: KeyFeed> KeyService<F> {
             log::error!("keys: the hook keeps getting lost; the keyboard layer is off for {} minutes (or until the settings are switched off and on again)", GIVE_UP_COOLDOWN_MS / 60_000);
             return Beat::GaveUp;
         }
-        if self.installs.last().is_some_and(|t| now.saturating_sub(*t) < MIN_GAP_MS) {
+        if self.installs.last().is_some_and(|(t, _)| now.saturating_sub(*t) < MIN_GAP_MS) {
             return Beat::Deferred(why);
         }
         log::warn!("keys: installing the hook again ({})", match why {
             Why::ThreadEnded => "the hook's thread had ended",
             Why::Stall => "the process was away for a long moment",
+            Why::Disagreement if !counted => "a key changed in a window the hook gets no keys from",
             Why::Disagreement => "the hook stopped seeing the keys",
             Why::Unanswered => "keys were struck that the hook was not called for",
             Why::Pause => "the pause after giving up is over",
@@ -516,19 +526,24 @@ impl<F: KeyFeed> KeyService<F> {
         self.unanswered_strikes = 0;
         // whatever chord was open is over; the interface closes a switcher that is still up
         shared.post(Posted::Lost);
-        if let Err(e) = self.install() {
+        if let Err(e) = self.install_counted(counted) {
             log::error!("keys: the hook could not be installed again: {e:#}");
         }
         Beat::Reinstalled(why)
     }
 
+    fn install(&mut self) -> anyhow::Result<()> {
+        self.install_counted(true)
+    }
+
     /// Installs the hook with a fresh layer, seeded from the keyboard's state. The canary goes in after the hook, so that Windows
     /// calls it for every event first.
-    fn install(&mut self) -> anyhow::Result<()> {
+    fn install_counted(&mut self, counted: bool) -> anyhow::Result<()> {
         let Some(shared) = self.running.as_ref().map(|r| r.shared.clone()) else { return Ok(()) };
         let now = self.clock.now_ms();
-        self.installs.push(now);
+        self.installs.push((now, counted));
         self.canary.stop();
+        self.canary_ok = false;
         let (l, r) = (self.probe.down(VK_LWIN), self.probe.down(VK_RWIN));
         let (lalt, ralt) = (self.probe.down(VK_LMENU), self.probe.down(VK_RMENU));
         let mut layer = KeyLayer::new(shared.clone(), self.mask.clone(), l, r).with_alt_held(lalt, ralt).with_probe(self.probe.clone());
@@ -546,9 +561,10 @@ impl<F: KeyFeed> KeyService<F> {
         }));
         match started {
             Ok(()) => {
-                if let Err(e) = self.canary.start() {
+                match self.canary.start() {
+                    Ok(()) => self.canary_ok = true,
                     // (without the canary only the fourth check is missing: the hook itself is in place)
-                    log::warn!("keys: the canary hook could not be installed: {e:#}");
+                    Err(e) => log::warn!("keys: the canary hook could not be installed: {e:#}"),
                 }
                 self.last_canary_events = self.canary.events();
                 self.last_hook_events = shared.hook_events();
@@ -891,6 +907,62 @@ mod tests {
         // the new layer starts from the keyboard's state: the Windows key is down, so its release is no tap
         r.svc.feed_mut().push_raw(VK_LWIN, 0x5B, 0, false);
         assert_eq!(r.mask.sent(), 0);
+    }
+
+    #[test]
+    fn alt_let_go_in_a_window_no_hook_of_ours_sees_restarts_the_hook_without_counting_toward_giving_up() {
+        // Alt+Tab out of an elevated game, the game takes the foreground back while Alt is held, Alt comes up there: neither the hook
+        // nor the canary is called for it, and the belief is stale once the front is an ordinary window again. Repeated, that used to
+        // turn the layer off for five minutes.
+        let mut r = rig();
+        r.svc.set_wanted(true, true).unwrap();
+        let mut t = 1_000u64 + MIN_GAP_MS;
+        for _ in 0..(MAX_REINSTALLS * 3) {
+            r.svc.feed_mut().push_raw(VK_LMENU, 0x38, LLKHF_ALTDOWN, true);
+            r.probe.set(VK_LMENU, true);
+            t += 250;
+            r.clock.set(t);
+            assert_eq!(r.svc.heartbeat(false), Beat::Fine);
+            r.probe.set(VK_LMENU, false); // released where no hook of ours was called
+            t += 250;
+            r.clock.set(t);
+            assert_eq!(r.svc.heartbeat(false), Beat::Fine, "one beat is not yet a verdict");
+            t += 250;
+            r.clock.set(t);
+            assert_eq!(r.svc.heartbeat(false), Beat::Reinstalled(Why::Disagreement));
+            assert!(!r.svc.shared().unwrap().believed().alt, "the fresh layer starts from the keyboard");
+            t += MIN_GAP_MS;
+        }
+        assert!(r.svc.installed(), "never gave up");
+    }
+
+    #[test]
+    fn a_disagreement_without_the_canary_still_counts_toward_giving_up() {
+        let mut r = rig();
+        r.canary.lock().refuse();
+        r.svc.set_wanted(true, true).unwrap();
+        let mut t = 1_000u64;
+        let mut gave_up = false;
+        for _ in 0..(MAX_REINSTALLS * 2) {
+            r.probe.set(VK_LMENU, true);
+            for _ in 0..2 {
+                t += 250;
+                r.clock.set(t);
+                if r.svc.heartbeat(false) == Beat::GaveUp {
+                    gave_up = true;
+                }
+            }
+            r.probe.set(VK_LMENU, false);
+            for _ in 0..2 {
+                t += 250;
+                r.clock.set(t);
+                if r.svc.heartbeat(false) == Beat::GaveUp {
+                    gave_up = true;
+                }
+            }
+            t += MIN_GAP_MS;
+        }
+        assert!(gave_up, "with no canary a disagreement may be a dropped hook");
     }
 
     #[test]

@@ -32,7 +32,7 @@ pub(super) fn expected_centre(grey: u8, look: &Look) -> [f32; 3] {
 
 /// `gpu::render` at scale 1 with a look and the choice between hardware and WARP.
 pub(super) fn render_with(src: &[u8], sw: u32, sh: u32, rect: (i32, i32, u32, u32), radius: f32, look: &Look, force_warp: bool) -> Result<Vec<u8>, String> {
-    let geo = Geometry { w: rect.2, h: rect.3, origin: (rect.0, rect.1), scale: 1.0, radius_px: radius, cut_corners: true, shape: None, shadow: None };
+    let geo = Geometry { w: rect.2, h: rect.3, origin: (rect.0, rect.1), scale: 1.0, radius_px: radius, cut_corners: true, shape: None, shadow: None, notch_ear: None };
     with_renderer(force_warp, |r| unsafe { gpu::render_on(r, src, sw, sh, &geo, look) })
 }
 
@@ -131,7 +131,7 @@ fn corner_is_cut_by_the_radius() {
         assert_eq!(px(&square, rect.2, 0, 0)[3], 255, "corner pixel with radius 0 (warp {warp})");
         assert_eq!(px(&square, rect.2, rect.2 - 1, rect.3 - 1)[3], 255, "far corner with radius 0 (warp {warp})");
         // a window: the system cuts the corners, the glass covers the whole rectangle whatever the radius of its rim line
-        let geo = Geometry { w: rect.2, h: rect.3, origin: (rect.0, rect.1), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None };
+        let geo = Geometry { w: rect.2, h: rect.3, origin: (rect.0, rect.1), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None, notch_ear: None };
         let window = with_renderer(warp, |r| unsafe { gpu::render_on(r, &src, sw, sh, &geo, &look) }).expect("render");
         assert_eq!(px(&window, rect.2, 0, 0)[3], 255, "corner pixel of a window (warp {warp})");
         assert_eq!(px(&window, rect.2, rect.2 - 1, 0)[3], 255, "top right corner pixel of a window (warp {warp})");
@@ -234,14 +234,14 @@ fn constant_buffer_matches_the_shader() {
             }
         })
         .sum();
-    assert_eq!(fields, 12 + 4 + 3 * MAX_LENSES + 3, "float4 fields of the shader's cbuffer");
+    assert_eq!(fields, 12 + 4 + 3 * MAX_LENSES + 4, "float4 fields of the shader's cbuffer");
     assert_eq!(size_of::<Cb>() / 16, fields, "the Rust struct and the shader's cbuffer must have the same number of float4");
     // the lens count of the shader is the engine's
     assert!(src.contains(&format!("static const uint MAX_LENSES = {MAX_LENSES};")), "MAX_LENSES differs between glass.hlsl and mod.rs");
-    // the order of the fields, by name: the lens block comes after uOpt, followed by the rim / clip / effect fields
+    // the order of the fields, by name: the lens block comes after uOpt, followed by the rim / clip / effect / ear fields
     let names: Vec<&str> = body.lines().filter_map(|l| l.trim_start().strip_prefix("float4 ")).filter_map(|l| l.split([';', '[']).next()).collect();
     assert_eq!(names[11], "uOpt");
-    assert_eq!(&names[12..], ["uLensA", "uLensB", "uLensC", "uLensT", "uLens", "uRimEdge", "uClip", "uEffect"]);
+    assert_eq!(&names[12..], ["uLensA", "uLensB", "uLensC", "uLensT", "uLens", "uRimEdge", "uClip", "uEffect", "uEar"]);
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn fingerprint_follows_the_backdrop() {
         return;
     }
     let (sw, sh) = (700u32, 600u32);
-    let geo = Geometry { w: 300, h: 200, origin: (100, 100), scale: 1.0, radius_px: 8.0, cut_corners: true, shape: None, shadow: None };
+    let geo = Geometry { w: 300, h: 200, origin: (100, 100), scale: 1.0, radius_px: 8.0, cut_corners: true, shape: None, shadow: None, notch_ear: None };
     let look = Look::regular(false, &LookParams::DEFAULT);
     with_renderer(true, |r| unsafe {
         let region = Region::new(&r.g, geo.w, geo.h, region_pad(geo.scale)).expect("region");
@@ -305,7 +305,7 @@ fn backdrop_luma_is_the_brightness_under_the_glass() {
         return;
     }
     let (sw, sh) = (700u32, 600u32);
-    let geo = Geometry { w: 300, h: 200, origin: (100, 100), scale: 1.0, radius_px: 8.0, cut_corners: true, shape: None, shadow: None };
+    let geo = Geometry { w: 300, h: 200, origin: (100, 100), scale: 1.0, radius_px: 8.0, cut_corners: true, shape: None, shadow: None, notch_ear: None };
     let look = Look::regular(false, &LookParams::DEFAULT);
     with_renderer(true, |r| unsafe {
         let region = Region::new(&r.g, geo.w, geo.h, region_pad(geo.scale)).expect("region");
@@ -350,7 +350,7 @@ fn an_hdr_backdrop_reads_as_the_sdr_picture_it_shows() {
         return;
     }
     let (sw, sh) = (700u32, 600u32);
-    let geo = Geometry { w: 300, h: 200, origin: (100, 100), scale: 1.0, radius_px: 8.0, cut_corners: true, shape: None, shadow: None };
+    let geo = Geometry { w: 300, h: 200, origin: (100, 100), scale: 1.0, radius_px: 8.0, cut_corners: true, shape: None, shadow: None, notch_ear: None };
     let look = Look::regular(false, &LookParams::DEFAULT);
     with_renderer(true, |r| unsafe {
         let region = Region::new(&r.g, geo.w, geo.h, region_pad(geo.scale)).expect("region");
@@ -395,7 +395,7 @@ fn rotated_source_crops_into_upright_region_for_all_orientations() {
             let mut src = Source::new(&r.g, tw, th, Some(&data)).expect("source");
             src.rotation = rot;
             let (dw, dh) = src.desktop_size();
-            let geo = Geometry { w: 40, h: 40, origin: sample_at, scale: 1.0, radius_px: 0.0, cut_corners: false, shape: None, shadow: None };
+            let geo = Geometry { w: 40, h: 40, origin: sample_at, scale: 1.0, radius_px: 0.0, cut_corners: false, shape: None, shadow: None, notch_ear: None };
             let region = Region::new(&r.g, geo.w, geo.h, 8).expect("region");
             let prepared = prep(r, &region, &src, &geo, &look, false);
             let target = super::gpu::tex2d(
@@ -580,7 +580,7 @@ fn the_radius_is_the_apps_or_the_systems() {
 
 #[test]
 fn options_are_what_attach_always_meant_unless_asked_otherwise() {
-    assert_eq!(GlassOptions::window(true), GlassOptions { dark: true, radius_px: None, cut_corners: false, shape: None, shadow: None });
+    assert_eq!(GlassOptions::window(true), GlassOptions { dark: true, radius_px: None, cut_corners: false, shape: None, shadow: None, notch_ear: None });
     let o = GlassOptions { dark: false, radius_px: Some(f32::NAN), cut_corners: true, ..GlassOptions::window(false) }.sanitized();
     assert_eq!(o.radius_px, None);
     assert!(o.cut_corners);
@@ -656,7 +656,7 @@ fn a_renderer_from_build_time_shaders_draws_the_same_and_starts_much_sooner() {
     use gpu::{Gpu, Shaders};
     use std::time::Instant;
     let src = picture(96, 96, |x, y| [(x * 2) as u8, (y * 2) as u8, ((x ^ y) * 3) as u8]);
-    let geo = Geometry { w: 48, h: 40, origin: (24, 28), scale: 1.0, radius_px: 12.0, cut_corners: true, shape: None, shadow: None };
+    let geo = Geometry { w: 48, h: 40, origin: (24, 28), scale: 1.0, radius_px: 12.0, cut_corners: true, shape: None, shadow: None, notch_ear: None };
     let look = Look::regular(false, &LookParams::DEFAULT);
     with_renderer(false, |shared| unsafe {
         let same_device = || Gpu { dev: shared.g.dev.clone(), ctx: shared.g.ctx.clone() };
@@ -1109,7 +1109,7 @@ fn render_with_effects(
     effects: GlassEffects,
     force_warp: bool,
 ) -> Result<Vec<u8>, String> {
-    let geo = Geometry { w: rect.2, h: rect.3, origin: (rect.0, rect.1), scale: 1.0, radius_px: radius, cut_corners: true, shape: None, shadow: None };
+    let geo = Geometry { w: rect.2, h: rect.3, origin: (rect.0, rect.1), scale: 1.0, radius_px: radius, cut_corners: true, shape: None, shadow: None, notch_ear: None };
     let effects = effects.sanitized();
     with_renderer(force_warp, |r| unsafe {
         let e = |what: &'static str| move |er: windows::core::Error| format!("{what}: {er}");

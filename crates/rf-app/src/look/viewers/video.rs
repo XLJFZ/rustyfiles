@@ -360,7 +360,7 @@ pub struct MediaView {
 impl MediaView {
     fn new(path: PathBuf, kind: Kind, cx: &mut Context<Self>) -> Self {
         let s = cx.global::<LookSettings>();
-        let (volume, looping) = (s.look_volume.clamp(0.0, 1.0), s.look_loop);
+        let (volume, looping, muted) = (s.look_volume.clamp(0.0, 1.0), s.look_loop, s.look_muted);
         let mut v = Self {
             path: path.clone(),
             video: false,
@@ -374,7 +374,7 @@ impl MediaView {
             converting: false,
             target: (0, 0),
             volume,
-            muted: false,
+            muted,
             looping,
             controls: true,
             hovered_controls: false,
@@ -443,6 +443,7 @@ impl MediaView {
                 let (volume, looping) = (self.volume, self.looping);
                 let mut p = Player::new(media, sink());
                 p.set_volume(volume);
+                p.set_mute(self.muted);
                 p.set_loop(looping);
                 p.play();
                 self.player = Some(p);

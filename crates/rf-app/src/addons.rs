@@ -568,6 +568,7 @@ fn windows_proxy() -> Option<String> {
 
 /// The proxy address out of a `ProxyServer` value: the first entry that names a usable protocol, or the bare `host:port`
 /// that counts for every protocol.
+#[cfg(any(windows, test))]
 fn proxy_url(server: &str) -> Option<String> {
     for part in server.split(';') {
         let (protocol, address) = match part.trim().split_once('=') {
@@ -1064,7 +1065,7 @@ mod tests {
         std::fs::create_dir_all(root.join("hypertask")).unwrap();
         assert!(!super::holds_an_addon(&root), "a folder without its installed file is no add-on");
         std::fs::write(root.join("hypertask").join(super::INSTALLED), b"{}").unwrap();
-        assert!(super::holds_an_addon(&root), "HyperTask alone is enough: not only HyperDownload");
+        assert!(super::holds_an_addon(&root), "HyperTask alone is enough: not only hyperdownload");
         let _ = std::fs::remove_dir_all(&root);
     }
 
