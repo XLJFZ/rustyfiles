@@ -1361,6 +1361,12 @@ impl Workspace {
         self.side_tree.in_peek = peek;
     }
 
+    /// Whether the sidebar that is being built is the full one that comes out of the rail (not the rail, not a sidebar that is
+    /// always open).
+    pub(super) fn in_rail_peek(&self) -> bool {
+        self.side_tree.in_peek
+    }
+
     fn on_tree_event(&mut self, ev: &TreeEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             // not `navigate`: that gives the focus to the file list, and the tree keeps it like Explorer's navigation pane does

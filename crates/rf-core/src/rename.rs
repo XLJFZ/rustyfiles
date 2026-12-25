@@ -196,8 +196,8 @@ const RESERVED: [&str; 30] = [
 /// File Explorer's rule for several items renamed to one name (discussion 1214): when every new name is the same, they become
 /// "name (1)", "name (2)", ... in order, the number before the extension ("photo (2).jpg"). `None` when the names differ (a pattern
 /// made them different already) or there is only one. `taken` says whether a name is used by another item of the folder (compared
-/// without case); such a number is skipped, as Explorer skips it.
-pub fn number_same_names(names: &[String], taken: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+/// without case); such a number is skipped, as Explorer skips it. `number` writes the number as Settings has it (issue 5754).
+pub fn number_same_names(names: &[String], number: impl Fn(u32) -> String, taken: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     if names.len() < 2 || names[0].is_empty() || names.iter().any(|n| n.to_lowercase() != names[0].to_lowercase()) {
         return None;
     }
@@ -208,7 +208,7 @@ pub fn number_same_names(names: &[String], taken: impl Fn(&str) -> bool) -> Opti
     let mut out = Vec::with_capacity(names.len());
     let mut n = 1u32;
     while out.len() < names.len() {
-        let candidate = format!("{stem} ({n}){ext}");
+        let candidate = format!("{stem}{}{ext}", number(n));
         n += 1;
         if !taken(&candidate) {
             out.push(candidate);
@@ -508,15 +508,19 @@ mod tests {
     /// Discussion 1214: several items renamed to one name are numbered as File Explorer numbers them.
     #[test]
     fn several_items_renamed_to_one_name_are_numbered() {
+        let explorer = |n: u32| format!(" ({n})");
         let same = vec!["Holiday".to_string(); 3];
-        assert_eq!(super::number_same_names(&same, |_| false).unwrap(), ["Holiday (1)", "Holiday (2)", "Holiday (3)"]);
+        assert_eq!(super::number_same_names(&same, explorer, |_| false).unwrap(), ["Holiday (1)", "Holiday (2)", "Holiday (3)"]);
         let with_ext = vec!["photo.jpg".to_string(), "PHOTO.jpg".to_string()];
-        assert_eq!(super::number_same_names(&with_ext, |_| false).unwrap(), ["photo (1).jpg", "photo (2).jpg"]);
+        assert_eq!(super::number_same_names(&with_ext, explorer, |_| false).unwrap(), ["photo (1).jpg", "photo (2).jpg"]);
         // a number another item of the folder already has is skipped
-        assert_eq!(super::number_same_names(&same[..2], |n| n == "Holiday (1)").unwrap(), ["Holiday (2)", "Holiday (3)"]);
-        assert!(super::number_same_names(&["a".to_string(), "b".to_string()], |_| false).is_none(), "different names stay");
-        assert!(super::number_same_names(&["a".to_string()], |_| false).is_none(), "one item stays");
-        assert_eq!(super::number_same_names(&vec![".env".to_string(); 2], |_| false).unwrap(), [".env (1)", ".env (2)"]);
+        assert_eq!(super::number_same_names(&same[..2], explorer, |n| n == "Holiday (1)").unwrap(), ["Holiday (2)", "Holiday (3)"]);
+        assert!(super::number_same_names(&["a".to_string(), "b".to_string()], explorer, |_| false).is_none(), "different names stay");
+        assert!(super::number_same_names(&["a".to_string()], explorer, |_| false).is_none(), "one item stays");
+        assert_eq!(super::number_same_names(&vec![".env".to_string(); 2], explorer, |_| false).unwrap(), [".env (1)", ".env (2)"]);
+        // the number written another way stays before the extension, and a taken name is still skipped (issue 5754)
+        let low_line = |n: u32| format!("_{n:02}");
+        assert_eq!(super::number_same_names(&with_ext, low_line, |n| n == "photo_01.jpg").unwrap(), ["photo_02.jpg", "photo_03.jpg"]);
     }
 
     /// Issue 370's own examples, and the rest of the characters.

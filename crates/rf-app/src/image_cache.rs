@@ -580,6 +580,30 @@ impl ImageCache {
         self.native_icon(dir, e, size, cx)
     }
 
+    /// [`Self::icon_sized`] for a folder that came as a path alone (a HyperSearch result), with no attributes to say whether it has
+    /// an icon of its own: Windows is asked for this folder, under a key of its own. Taken for a plain folder, Downloads showed
+    /// as one here (issue 5893).
+    pub fn found_folder_icon(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let path = dir.join(&*e.name);
+        if rf_win::sftp::is_sftp(dir) || rf_win::ftp::is_remote(dir) {
+            return self.icon_sized(dir, e, size, cx);
+        }
+        if let Some(f) = crate::themes::icon_file(true, crate::icons::icon_ext(e), false) {
+            return self.theme_icon(f, size, cx);
+        }
+        match self.themed_picture_async(dir, e, false, size, cx) {
+            PackPicture::Ready(icon) => return Some(icon),
+            PackPicture::Pending => return None,
+            PackPicture::Native => {}
+        }
+        let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        let key = key_of(&[&"found-folder", &path, &size, &generation]);
+        let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), true);
+        self.evict_over_budget();
+        self.release_evicted(cx);
+        r
+    }
+
     /// Shell (or theme-folder) icon, without any freedesktop-pack work.
     fn native_icon(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let ext = crate::icons::icon_ext(e);
@@ -607,9 +631,7 @@ impl ImageCache {
         } else {
             key_of(&[&"ext", &ext, &size])
         };
-        // a split archive's part asks for the archive's icon, through a stand-in file of that type
-        let part = crate::icons::part_of_archive(e).is_some();
-        let path = if remote || part { rf_win::thumbs::stand_in(e.is_dir(), ext) } else { dir.join(&*e.name) };
+        let path = picture_path(dir, e, remote, unique);
         // Per-file icons (exe/lnk/…) are unbounded in number: keep them in the LRU too.
         let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), unique);
         self.evict_over_budget();
@@ -1130,8 +1152,7 @@ impl ImageCache {
         } else {
             key_of(&[&"extL", &ext, &key_size])
         };
-        let part = crate::icons::part_of_archive(e).is_some();
-        let path = if sftp || part { rf_win::thumbs::stand_in(e.is_dir(), ext) } else { dir.join(&*e.name) };
+        let path = picture_path(dir, e, sftp, per_file);
         let kind = match (wants_thumb, cloud) {
             (true, true) => Kind::Cloud,
             (true, false) => Kind::Thumbnail,
@@ -1171,8 +1192,7 @@ impl ImageCache {
         } else {
             key_of(&[&"winIconExt", &crate::icons::icon_ext(e), &key_size])
         };
-        let part = crate::icons::part_of_archive(e).is_some();
-        let path = if sftp || part { rf_win::thumbs::stand_in(e.is_dir(), crate::icons::icon_ext(e)) } else { dir.join(&*e.name) };
+        let path = picture_path(dir, e, sftp, own);
         let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), own);
         if own {
             self.evict_over_budget();
@@ -1203,6 +1223,18 @@ impl ImageCache {
 /// custom folders never share or poison the plain folder slot (`"dir"` / `"dirL"`).
 fn shell_own_picture(e: &Entry) -> bool {
     if e.is_dir() { folder_has_own_icon(e.attrs) } else { has_unique_icon(&e.ext) }
+}
+
+/// The path Windows is asked about for the icon of `e` in `dir`; `own`: the picture is kept for this item alone. A stand-in for
+/// an SFTP item (`remote`), for a split archive's part (the archive's icon), and for the picture every plain folder shares: read
+/// from a real folder, that one took whatever icon the first folder asked about had, so Downloads' arrow showed on unrelated
+/// folders (issue 5893).
+fn picture_path(dir: &Path, e: &Entry, remote: bool, own: bool) -> PathBuf {
+    if remote || crate::icons::part_of_archive(e).is_some() || (e.is_dir() && !own) {
+        rf_win::thumbs::stand_in(e.is_dir(), crate::icons::icon_ext(e))
+    } else {
+        dir.join(&*e.name)
+    }
 }
 
 /// Default Windows folder/known-folder icon indices in `shell32.dll` and `imageres.dll`. Any other
@@ -1349,6 +1381,19 @@ mod tests {
         assert_ne!(device_thumb_key(photo, 2_048_000, 1_700_000_000_000, 256), k, "another size of picture");
         let other = photo.replace("88C035FA", "88C035FB");
         assert_ne!(device_thumb_key(&other, 2_048_000, 1_700_000_000_000, 160), k, "another object");
+    }
+
+    /// The plain folders' shared picture is never read from a real folder, which may have an icon of its own (issue 5893).
+    #[test]
+    fn the_shared_folder_picture_comes_from_a_stand_in() {
+        use super::picture_path;
+        use rf_core::{Entry, EntryKind};
+        let home = std::path::Path::new(r"C:\Users\a");
+        let folder = Entry::new("Downloads", EntryKind::Dir, 0, 0, 0, 0);
+        assert_ne!(picture_path(home, &folder, false, false), home.join("Downloads"));
+        assert_eq!(picture_path(home, &folder, false, true), home.join("Downloads"), "a picture of its own");
+        let file = Entry::new("a.txt", EntryKind::File, 0, 0, 0, 0);
+        assert_eq!(picture_path(home, &file, false, false), home.join("a.txt"));
     }
 
     /// Native mode keeps per-folder keys for any READONLY/SYSTEM folder so `Music`, `Videos` and custom folders

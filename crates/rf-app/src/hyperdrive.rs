@@ -378,7 +378,7 @@ pub fn connect() -> Result<RcClient, CloudError> {
     Err(CloudError::Disconnected)
 }
 
-fn command(exe: &Path, dir: &Path, user: &str, pass: &str) -> Command {
+fn command(exe: &Path, dir: &Path, config: &Path, user: &str, pass: &str) -> Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(exe);
     // An inherited RCLONE_CONFIG_* would add accounts from outside our config.
@@ -389,7 +389,7 @@ fn command(exe: &Path, dir: &Path, user: &str, pass: &str) -> Command {
     }
     cmd.env("RCLONE_RC_USER", user).env("RCLONE_RC_PASS", pass)
         .args(["rcd", "--rc-addr", "127.0.0.1:0", "--rc-no-auth=false", "--log-level", "NOTICE", "--ask-password=false"])
-        .arg("--config").arg(dir.join("rclone.conf"))
+        .arg("--config").arg(config)
         .arg("--cache-dir").arg(dir.join("cache"))
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
         .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -446,6 +446,22 @@ fn data_dir() -> Option<std::path::PathBuf> {
     Some(crate::settings::local_data_dir()?.join("rclone"))
 }
 
+/// The accounts (rclone's config) live with the settings, not in the install folder: installing over rustyfiles with its Setup
+/// empties %LOCALAPPDATA%\rustyfiles, and the connected accounts went with it (2026-12-25). The cache, the lock and the staging files
+/// stay in `data_dir`, which can be rebuilt. A config left there by an older version is moved over once.
+fn config_file() -> Option<std::path::PathBuf> {
+    let file = crate::settings::app_dir()?.join("rclone").join("rclone.conf");
+    if !file.exists() {
+        if let Some(old) = data_dir().map(|d| d.join("rclone.conf")).filter(|o| o.exists()) {
+            let _ = std::fs::create_dir_all(file.parent()?);
+            if std::fs::rename(&old, &file).is_err() && std::fs::copy(&old, &file).is_ok() {
+                let _ = std::fs::remove_file(&old);
+            }
+        }
+    }
+    Some(file)
+}
+
 fn launch(generation: u64, attempt: &Attempt) -> Result<(RcClient, Arc<[String]>), CloudError> {
     let deadline = Instant::now() + STARTUP;
     let exe = program().ok_or(CloudError::NotInstalled)?;
@@ -460,13 +476,15 @@ fn launch(generation: u64, attempt: &Attempt) -> Result<(RcClient, Arc<[String]>
     let exe = std::path::absolute(exe).map_err(|_| CloudError::Startup)?;
     let dir = std::path::absolute(dir).map_err(|_| CloudError::Startup)?;
     std::fs::create_dir_all(dir.join("cache")).map_err(|_| CloudError::Startup)?;
+    let config = config_file().and_then(|c| std::path::absolute(c).ok()).ok_or(CloudError::Startup)?;
+    std::fs::create_dir_all(config.parent().ok_or(CloudError::Startup)?).map_err(|_| CloudError::Startup)?;
     let secret = || rf_win::helper::secret().map(|bytes| crate::hyperdownload::base64(&bytes)).ok_or(CloudError::Startup);
     let (user, pass) = (secret()?, secret()?);
     let stderr = {
         let mut slot = attempt.child.lock();
         current(generation)?;
         remaining(deadline)?;
-        let process = command(&exe, &dir, &user, &pass).spawn().map_err(|_| CloudError::Startup)?;
+        let process = command(&exe, &dir, &config, &user, &pass).spawn().map_err(|_| CloudError::Startup)?;
         let mut child = OwnedChild { process, _job: None };
         child._job = Some(rf_win::helper::private_job(&child.process).map_err(|_| CloudError::Startup)?);
         let stderr = child.process.stderr.take().ok_or(CloudError::Startup)?;
@@ -879,7 +897,7 @@ mod tests {
     #[test]
     fn the_config_is_private_and_secrets_are_not_arguments() {
         let dir = Path::new(r"C:\test data\rclone");
-        let cmd = command(Path::new(r"C:\addons\rclone.exe"), dir, "one-user", "one-pass");
+        let cmd = command(Path::new(r"C:\addons\rclone.exe"), dir, &dir.join("rclone.conf"), "one-user", "one-pass");
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(args, ["rcd", "--rc-addr", "127.0.0.1:0", "--rc-no-auth=false", "--log-level", "NOTICE",
             "--ask-password=false", "--config", r"C:\test data\rclone\rclone.conf", "--cache-dir", r"C:\test data\rclone\cache"]);

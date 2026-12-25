@@ -12,7 +12,14 @@
   <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
-  <a href="README.tr.md">Türkçe</a>
+  <a href="README.tr.md">Türkçe</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.it.md">Italiano</a> ·
+  <a href="README.pl.md">Polski</a> ·
+  <a href="README.uk.md">Українська</a> ·
+  <a href="README.id.md">Bahasa Indonesia</a> ·
+  <a href="README.vi.md">Tiếng Việt</a> ·
+  <a href="README.nl.md">Nederlands</a>
 </p>
 
 <img alt="rustyfiles: a file manager for Windows and macOS that never freezes. Written in Rust. Drawn as a rustyfiles window on a folder of 100,000 files, opened in 105 ms" src="docs/readme/cover.png" width="100%">
@@ -37,6 +44,7 @@
   <a href="https://github.com/gelenmedya/rustyfiles/releases"><img alt="Downloads" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgelenmedya%2Frustyfiles%2Fbadges%2Fdownloads.json"></a>
   <img alt="Windows 11, x64 and ARM64" src="https://img.shields.io/badge/Windows_11-x64_%7C_ARM64-3d3d44?labelColor=232326">
   <img alt="macOS 26 on Apple silicon and Intel, beta" src="https://img.shields.io/badge/macOS_26-Apple_silicon_and_Intel_(beta)-3d3d44?labelColor=232326">
+  <img alt="Linux, x86-64 and ARM, beta" src="https://img.shields.io/badge/Linux-x86--64_%7C_ARM_(beta)-3d3d44?labelColor=232326">
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest"><img alt="Every release is scanned on VirusTotal: the reports are linked at the end of its notes" src="https://img.shields.io/badge/VirusTotal-every_release_scanned-3d3d44?labelColor=232326"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-3d3d44?labelColor=232326"></a>
 </p>
@@ -44,6 +52,7 @@
 <p align="center">
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download_for_Windows-FF6A1A?style=for-the-badge&logo=windows11&logoColor=white"></a>
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-mac.dmg"><img alt="Download for macOS (beta)" src="https://img.shields.io/badge/Download_for_macOS_(beta)-232326?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="#linux-beta"><img alt="Linux (beta)" src="https://img.shields.io/badge/Linux_(beta)-232326?style=for-the-badge&logo=linux&logoColor=white"></a>
   <a href="https://sourceforge.net/projects/rustyfiles/"><img alt="Download from SourceForge" src="https://img.shields.io/badge/SourceForge-232326?style=for-the-badge&logo=sourceforge&logoColor=white"></a>
   <br>
   <a href="https://rustyfiles.com"><img alt="Website" src="https://img.shields.io/badge/rustyfiles.com-232326?style=flat-square&logo=googlechrome&logoColor=white"></a>
@@ -257,6 +266,8 @@ All numbers: one machine (Ryzen 7 9800X3D, 32 GB, NVMe SSD, Windows 11), Novembe
 - **Files.** Undo and redo, bulk rename, folder sizes on demand, disk usage with a treemap, the full
   Explorer context menu, drag and drop with every other app.
 - **Archives.** ZIP, 7z, RAR, tar and ISO open like folders; ZIP, 7z and tar can be edited inside.
+- **Cloud.** With the hyperdrive add-on, Google Drive, OneDrive, Dropbox and the other services rclone
+  knows open as places in the sidebar and in tabs, and their copies show in the Status Center.
 - **Convert.** Right-click › Convert turns pictures, sound, video, documents, tables and archives into
   other formats.
 - **Search.** A name index of your drives, and quick search (<kbd>Alt</kbd>+<kbd>Space</kbd>) for
@@ -391,12 +402,21 @@ Install, checked against its SHA-256 first, and removable at any time.
 
 ## Add-ons
 
-Settings › Add-ons has two more, installed the same way and made by us (MIT): **HyperTask**, a task
-manager whose window never hangs ([source](https://github.com/gelenmedya/hypertask)), which the Dock can
-open instead of Windows' Task Manager, and **inalterm**, a GPU terminal for Windows (experimental,
-[source](https://github.com/gelenmedya/inalterm)). The page is a store: a list
-whose rows open for details, each add-on marked rustyfiles or Community, with a Themes part that
-installs a colour theme and applies it.
+Settings › Add-ons has more, installed the same way. Made by us (MIT):
+
+- **hyperdrive**: cloud folders through rclone, Google Drive, OneDrive, Dropbox and the rest
+  ([source](https://github.com/gelenmedya/hyperdrive)).
+- **hypersnip**: screen snips you mark up before you copy them (arrows, shapes, text, numbers, blur,
+  spotlight, crop) and short GIFs ([source](https://github.com/gelenmedya/hypersnip)).
+- **HyperTask**: a task manager whose window never hangs, which the Dock can open instead of
+  Windows' Task Manager ([source](https://github.com/gelenmedya/hypertask)).
+- **RustyEQ**: a tone control for all of Windows, with bass, treble, width and a parametric curve
+  ([source](https://github.com/gelenmedya/rustyeq)).
+- **inalterm**: a GPU terminal for Windows, experimental ([source](https://github.com/gelenmedya/inalterm)).
+
+Add-ons from the community are listed beside them, each marked Community, with its source. The page
+is a store: a list whose rows open for details, with a Themes part that installs a colour theme and
+applies it.
 
 ## On Windows: HyperGlass (GPU only), and the experimental Dock and desktop
 
@@ -426,8 +446,13 @@ back if something goes wrong, and uninstalling puts everything back.
 - **Dock style** (Settings › Dock): separate islands or one bar, and the apps can sit right beside
   Start and search.
 - **HyperIsland** (Settings › Dock › HyperIsland, off by default): the middle island grows upwards to
-  show what just changed: the volume, the brightness, the song that started, a headset, the charger,
-  the keyboard language, a USB drive that is safe to remove.
+  show what just changed: the volume, the brightness, the song that started (with a seek bar), a
+  headset, the charger, the keyboard language, a USB drive that is safe to remove, and long copies,
+  moves and downloads with their progress.
+- **Emoji panel and clipboard history.** <kbd>Win</kbd>+<kbd>.</kbd> opens our own panel of emoji,
+  kaomoji and symbols, with a search in your language, in your theme and window material. In shell
+  mode <kbd>Win</kbd>+<kbd>V</kbd> shows the clipboard history, with a small picture of each copied
+  image. Turn them on in Settings › Keyboard and mouse › Shortcuts.
 - **As the shell.** Without Explorer, <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> and
   <kbd>Win</kbd>+<kbd>Space</kbd> work, Windows Settings opens, and a screen snip is taken with
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, the control centre's button or `rustyfiles --snip`; its
@@ -449,6 +474,16 @@ dual pane, every view, Quick Look on <kbd>Space</kbd>, archives as folders, bulk
 the Shelf, colour tags, Git status, Connect to Server, Ferry and the same 49 languages. The Dock, the
 desktop, HyperSearch and DirectLook stay on Windows for now, and HyperDownload's Mac build follows in
 its own release. Apple silicon and Intel Macs with macOS 26 (Tahoe). It updates itself like the Windows app.
+
+## Linux (beta)
+
+The file manager on Linux, from the same code: tabs, dual pane, the views, archives as folders,
+DirectLook on <kbd>Space</kbd>, search and Freedesktop icon themes, on Wayland and X11. Packages for
+x86-64 and ARM come with every release: a .deb (Debian, Ubuntu), an .rpm (Fedora, openSUSE) and an
+AppImage for the rest, on the [Releases](https://github.com/gelenmedya/rustyfiles/releases) page. The
+Dock, the desktop and the other shell parts are Windows only. Known so far: on some Intel graphics the
+text shows as white squares ([#4156](https://github.com/gelenmedya/rustyfiles/issues/4156)). Reports
+are welcome in the #linux-beta channel on [Discord](https://discord.gg/rustyfiles) or as an issue.
 
 ## Install
 
@@ -483,7 +518,7 @@ scoop install rustyfiles/rustyfiles
 **Portable or ARM64:** a portable zip and an ARM64 installer (`rustyfiles-win-arm64-Setup.exe`) are
 on the [Releases](https://github.com/gelenmedya/rustyfiles/releases) page. Windows 11 is recommended; rustyfiles
 also runs on Windows 10, where it is tested less and a few Windows 11 looks (such as Mica) fall back to a plain one.
-Experimental Linux packages (.deb, .rpm and AppImage, for x86-64 and ARM) are on the same page since 1.3.2.
+Linux packages (.deb, .rpm and AppImage, for x86-64 and ARM) are on the same page: see [Linux (beta)](#linux-beta).
 
 **Folders and <kbd>Win</kbd>+<kbd>E</kbd> in rustyfiles:** turn on Settings › Advanced › Set as
 default file manager. You can turn it off any time.
@@ -629,8 +664,10 @@ beta on the same core, and a Linux port is growing on main. Bug reports and pull
 
 ## In the press
 
+- [Windows File Explorer can't keep up with this snappy, open-source file manager, and it even replaces the taskbar](https://www.xda-developers.com/this-snappy-open-source-file-manager-even-fixes-the-windows-taskbar/), XDA Developers, December 2026
 - [Windows File Explorer feels boring after switching to this free, open-source file manager](https://www.howtogeek.com/windows-file-explorer-boring-switching-to-free-open-source-file-manager/), How-To Geek, December 2026
 - [RustyFiles for Windows 11: File Explorer Alternative Adds Dual Panes, Fast Previews and Malware Warnings](https://windowsforum.com/news/rustyfiles-for-windows-11-file-explorer-alternative-adds-dual-panes-fast-previews-and-malware-warnings.456774/), WindowsForum, December 2026
+- [Explorateur de Windows : 3 alternatives open source à découvrir](https://www.it-connect.fr/3-alternatives-explorateur-fichiers-windows/), IT-Connect, December 2026
 
 ## Listed on
 

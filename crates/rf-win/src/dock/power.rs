@@ -1,5 +1,5 @@
-//! The Start panel's power button: lock, sleep, hibernate (where Windows offers it), sign out, restart, shut down, and the name of the
-//! user shown beside it.
+//! The Start panel's power button: lock, sleep, hibernate and switch user (where Windows offers them), sign out, restart, shut down,
+//! and the name of the user shown beside it.
 //!
 //! Nothing here runs by itself. [`perform`] makes the real call and is reached only from the user's click on the item (restart and
 //! shut down after the "Emin misiniz?" step has been answered with yes); every decision around it is in [`Menu`], which is pure and
@@ -16,6 +16,9 @@ pub enum Action {
     Sleep,
     /// Only where Windows' own power menu has it: see [`hibernate_offered`]. Issue 129.
     Hibernate,
+    /// To the sign-in screen, with this user's programs left running. Only where Windows offers it: see [`switch_user_offered`].
+    /// Issue 5826.
+    SwitchUser,
     SignOut,
     Restart,
     Shutdown,
@@ -23,7 +26,8 @@ pub enum Action {
 
 impl Action {
     /// Every item the menu can have, top to bottom ([`items`] leaves out what this PC does not offer).
-    pub const ALL: [Action; 6] = [Action::Lock, Action::Sleep, Action::Hibernate, Action::SignOut, Action::Restart, Action::Shutdown];
+    pub const ALL: [Action; 7] =
+        [Action::Lock, Action::Sleep, Action::Hibernate, Action::SwitchUser, Action::SignOut, Action::Restart, Action::Shutdown];
 
     /// Restart and shut down close every program: they ask first. Lock, sleep and sign out are what the user asked for with the
     /// click (a sign out asks for unsaved work through the programs themselves).
@@ -32,9 +36,26 @@ impl Action {
     }
 }
 
-/// The items of the menu on this PC, top to bottom: Hibernate only when `hibernate` (see [`hibernate_offered`]).
-pub fn items(hibernate: bool) -> Vec<Action> {
-    Action::ALL.into_iter().filter(|a| hibernate || *a != Action::Hibernate).collect()
+/// The items of the menu on this PC, top to bottom: Hibernate only when `hibernate` (see [`hibernate_offered`]), Switch user only when
+/// `switch_user` (see [`switch_user_offered`]).
+pub fn items(hibernate: bool, switch_user: bool) -> Vec<Action> {
+    Action::ALL.into_iter().filter(|a| (hibernate || *a != Action::Hibernate) && (switch_user || *a != Action::SwitchUser)).collect()
+}
+
+/// Whether Windows itself offers Switch user here: not when the policy "Hide entry points for Fast User Switching" is on
+/// (`hidden_by_policy`), and not in a remote session, where the same call only ends the connection.
+fn can_switch_user(hidden_by_policy: bool, remote: bool) -> bool {
+    !hidden_by_policy && !remote
+}
+
+/// [`can_switch_user`] of this session. Read-only, quick: asked when the menu opens.
+pub fn switch_user_offered() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    let hidden = windows_registry::LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System")
+        .and_then(|k| k.get_u32("HideFastUserSwitching"))
+        .is_ok_and(|v| v == 1);
+    can_switch_user(hidden, unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0)
 }
 
 /// Whether Windows' own power menu shows Hibernate: the PC can hibernate (a hibernation file is there) and Control Panel's "Show in
@@ -176,6 +197,7 @@ fn enter_modern_standby() -> anyhow::Result<()> {
 /// Makes the call. ONLY from the user's click (see the module docs); never from a test or a probe. Blocks briefly: a worker thread.
 pub fn perform(action: Action) -> anyhow::Result<()> {
     use windows::Win32::System::Power::SetSuspendState;
+    use windows::Win32::System::RemoteDesktop::{WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSDisconnectSession};
     use windows::Win32::System::Shutdown::{EWX_LOGOFF, EWX_REBOOT, EWX_SHUTDOWN, EXIT_WINDOWS_FLAGS, ExitWindowsEx, LockWorkStation, SHUTDOWN_REASON};
     // SHTDN_REASON_FLAG_PLANNED | major "other" | minor "other": a planned, ordinary request
     let planned = SHUTDOWN_REASON(0x8000_0000);
@@ -190,6 +212,8 @@ pub fn perform(action: Action) -> anyhow::Result<()> {
             enable_shutdown_privilege()?;
             anyhow::ensure!(unsafe { SetSuspendState(true, false, false) }, "the system refused to hibernate");
         }
+        // (disconnecting this session is what Windows' own Switch user does: the sign-in screen comes, the programs stay)
+        Action::SwitchUser => unsafe { WTSDisconnectSession(Some(WTS_CURRENT_SERVER_HANDLE), WTS_CURRENT_SESSION, false)? },
         Action::SignOut => unsafe { ExitWindowsEx(EWX_LOGOFF, planned)? },
         Action::Restart => {
             enable_shutdown_privilege()?;
@@ -242,7 +266,7 @@ mod tests {
 
     #[test]
     fn lock_sleep_and_sign_out_run_at_once_restart_and_shutdown_ask_first() {
-        for a in [Action::Lock, Action::Sleep, Action::SignOut] {
+        for a in [Action::Lock, Action::Sleep, Action::SwitchUser, Action::SignOut] {
             assert!(!a.needs_confirmation());
             assert_eq!(run(Menu::Open, a), (Menu::Closed, Step::Run(a)));
         }
@@ -255,7 +279,7 @@ mod tests {
     #[test]
     fn restart_and_shutdown_run_at_once_when_confirmation_is_skipped_and_other_actions_are_unaffected() {
         for skip in [false, true] {
-            for a in [Action::Lock, Action::Sleep, Action::Hibernate, Action::SignOut] {
+            for a in [Action::Lock, Action::Sleep, Action::Hibernate, Action::SwitchUser, Action::SignOut] {
                 assert!(!a.needs_confirmation());
                 assert_eq!(Menu::Open.choose(a, skip), (Menu::Closed, Step::Run(a)));
                 assert_eq!(Menu::Confirming(Action::Restart).choose(a, skip), (Menu::Closed, Step::Run(a)));
@@ -319,11 +343,23 @@ mod tests {
 
     #[test]
     fn the_items_in_the_order_of_the_menu_hibernate_only_where_windows_offers_it() {
-        assert_eq!(items(false), [Action::Lock, Action::Sleep, Action::SignOut, Action::Restart, Action::Shutdown]);
-        assert_eq!(items(true), [Action::Lock, Action::Sleep, Action::Hibernate, Action::SignOut, Action::Restart, Action::Shutdown]);
+        assert_eq!(items(false, false), [Action::Lock, Action::Sleep, Action::SignOut, Action::Restart, Action::Shutdown]);
+        assert_eq!(items(true, false), [Action::Lock, Action::Sleep, Action::Hibernate, Action::SignOut, Action::Restart, Action::Shutdown]);
         assert!(!Action::Hibernate.needs_confirmation(), "Windows' own Hibernate does not ask either");
         // read-only
         eprintln!("hibernate offered here: {}", hibernate_offered());
+    }
+
+    /// Issue 5826: Switch user, above Sign out as in Windows' own box, unless a policy hides it or the session is a remote one.
+    #[test]
+    fn switch_user_is_there_only_where_windows_offers_it() {
+        assert_eq!(items(false, true), [Action::Lock, Action::Sleep, Action::SwitchUser, Action::SignOut, Action::Restart, Action::Shutdown]);
+        assert_eq!(items(true, true), Action::ALL);
+        assert!(can_switch_user(false, false));
+        assert!(!can_switch_user(true, false), "an administrator hid it");
+        assert!(!can_switch_user(false, true), "it would only end the remote connection");
+        // read-only
+        eprintln!("switch user offered here: {}", switch_user_offered());
     }
 
     /// Issue 4201: `SetSuspendState` is refused where S0 low power idle is the only kind of sleep.

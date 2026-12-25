@@ -411,13 +411,14 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
                 // compressed folder showed more on the disk than in its files (#2409). A WOF file
                 // can look like an ordinary archive file in the find data so a larger file is
                 // asked what it holds. That answer is its full size when it is not compressed.
-                let path = dir.join(from_wide(n));
+                // (the path is only built in those branches: most files needn't allocate one)
+                let path = || dir.join(from_wide(n));
                 let held = if is_wof_file(a, tag) {
-                    wof_held_bytes(&path, size).unwrap_or(size)
+                    wof_held_bytes(&path(), size).unwrap_or(size)
                 } else if a & (attrs::COMPRESSED | SPARSE_FILE | attrs::REPARSE_POINT) != 0 {
-                    crate::fileinfo::held_bytes(&path).unwrap_or(size)
+                    crate::fileinfo::held_bytes(&path()).unwrap_or(size)
                 } else if size > cl && (compacted_here || probes_left > 0) {
-                    let held = crate::fileinfo::held_bytes(&path).map(|held| held.min(size)).unwrap_or(size);
+                    let held = crate::fileinfo::held_bytes(&path()).map(|held| held.min(size)).unwrap_or(size);
                     if held < size {
                         compacted_here = true;
                     } else {

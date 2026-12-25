@@ -406,6 +406,8 @@ struct Ctx {
     display_off: bool,
     /// A display wake, system resume, or display topology change arrived and will emit [`SystemEvent::DisplayWake`] once `TIMER_DEBOUNCE` fires.
     wake_pending: bool,
+    /// The band was not moved because a program was in full screen (see [`waits_for_fullscreen`]): done when it has left.
+    band_deferred: bool,
 }
 
 impl Ctx {
@@ -452,6 +454,7 @@ impl DockSystem {
                 shell_hooked: false,
                 display_off: false,
                 wake_pending: false,
+                band_deferred: false,
             });
             run(ctx, tx);
             let _ = end_tx.send(());
@@ -944,6 +947,13 @@ impl AppBarCalls for RealBar {
     }
 }
 
+/// Whether the band stays as it is for now. An exclusive full-screen game switches the resolution, and moving the band for the new
+/// one changes the work area under it a second or so later: some games answer by dropping to a small window in the top left corner
+/// (issue 5832). Only a band already held waits; the first registration and giving the band back go through.
+fn waits_for_fullscreen(held: bool, wanted: bool, fullscreen: bool) -> bool {
+    held && wanted && fullscreen
+}
+
 /// Brings the band in line with what the app wants (see `band.rs` for the rules) and tells the app when it changed.
 unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ctx) {
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
@@ -963,6 +973,10 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
     }
     if want.is_none() {
         ctx.register_tries = 0;
+    }
+    ctx.band_deferred = waits_for_fullscreen(ctx.band.registered(), want.is_some(), super::fullscreen::on_primary());
+    if ctx.band_deferred {
+        return;
     }
     let view = primary_monitor().map(|m| (m.rect, m.work));
     let applied = ctx.band.apply_on(&mut RealBar::home(hwnd, edge), want, view, edge);
@@ -1479,6 +1493,10 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 
                     TIMER_POLL => {
                         let _ = check_fullscreen(ctx);
+                        if ctx.band_deferred && !ctx.fullscreen.load(Ordering::Relaxed) {
+                            apply_reservation(hwnd, ctx);
+                            schedule_layout(ctx);
+                        }
                         ctx.ticks = ctx.ticks.wrapping_add(1);
                         // every 2 s: a DPI change does not always come with a message to a window that is not shown
                         if ctx.ticks.is_multiple_of(4) {
@@ -1561,6 +1579,14 @@ mod tests {
             (8,true,false),(34,true,false),(36,true,true),(70,false,false),(72,true,false)] {
             assert_eq!(r.due(Duration::from_secs(t), missing), due);
         }
+    }
+
+    #[test]
+    fn only_a_held_band_waits_for_a_full_screen_program_to_leave() {
+        assert!(waits_for_fullscreen(true, true, true));
+        assert!(!waits_for_fullscreen(true, true, false));
+        assert!(!waits_for_fullscreen(false, true, true), "the first registration goes through");
+        assert!(!waits_for_fullscreen(true, false, true), "giving the band back goes through");
     }
 
     #[test]

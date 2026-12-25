@@ -86,10 +86,12 @@ fn heading(text: &'static str, color: Hsla) -> Div {
 impl StartView {
     // ------------------------------------------------------------------ "Önerilenler": reading and using
 
-    /// When the panel is hidden: the pictures that stay in the cache (see [`keep_icon_on_hide`]).
-    pub(super) fn trim_icons_on_hide(&mut self) {
+    /// When the panel is hidden: the pictures that stay in the cache (see [`keep_icon_on_hide`]); evicted pictures are retired from
+    /// GPUI's sprite atlas.
+    pub(super) fn trim_icons_on_hide(&mut self, cx: &mut Context<Self>) {
         let now: std::collections::HashSet<String> = self.recs.iter().filter_map(|e| if let Source::File(p) = &e.pick.source { Some(rec_key(p)) } else { None }).collect();
-        self.icons.retain(|k| keep_icon_on_hide(k, &now));
+        let evicted = self.icons.retain_returning(|k| keep_icon_on_hide(k, &now));
+        super::super::tray_strip::retire(evicted, cx);
     }
 
     /// Starts reading the recommended entries for this opening (the setting is read now). The entries of the last opening are put away
@@ -467,9 +469,10 @@ impl StartView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_secondary().hsla())
                             .child(h)
-                            .when(overview, |d| d.rounded(px(6.))
-                                .hover(move |s| s.bg(hover)).cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| this.open_alphabet(window, cx))))
+                            .rounded(px(6.))
+                            .hover(move |s| s.bg(hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| this.open_alphabet(window, cx)))
                             .into_any_element(),
                         Row::App(ai) => {
                             let Some(app) = this.apps.get(ai).cloned() else { return div().h(px(ROW_H)).into_any_element() };

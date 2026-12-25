@@ -426,6 +426,14 @@ impl DesktopItems {
         }
     }
 
+    /// The names to leave out changed ("Hide files by name").
+    pub fn set_hide_names(&self, names: Vec<String>) {
+        let changes = self.state.lock().model.set_hide_names(names);
+        if !changes.is_empty() {
+            (self.on_change)(changes);
+        }
+    }
+
     /// Reads the virtual items' settings and the Recycle Bin again (also what the registry watch does).
     pub fn refresh_virtuals(&self) {
         let changes = refresh(&self.state, self.virtuals.as_ref(), Some(&self.bin));
@@ -561,7 +569,7 @@ mod tests {
         assert_eq!((by(|i| i.is_virtual()), by(|i| matches!(i.origin, rf_core::desktop::items::Origin::User)), by(|i| matches!(i.origin, rf_core::desktop::items::Origin::Public))), (2, 3, 1));
 
         // show hidden + system: desktop.ini appears
-        di.set_visibility(Visibility { show_hidden: true, show_system: true, dot_hidden: false });
+        di.set_visibility(Visibility { show_hidden: true, show_system: true, ..Default::default() });
         assert!(ids(&di).contains(&"p:desktop.ini".to_string()));
         di.set_visibility(Visibility::default());
         log.lock().clear();
