@@ -1055,7 +1055,10 @@ impl Places {
             // A pinned folder with the Hidden attribute is not listed while hidden items are off, as in
             // Explorer's Quick access; the pin itself stays in the settings and returns in its place
             // when they are shown again (issue 5075). The attribute is read here, off the UI thread.
-            let pinned: Vec<Pinned> = pinned.into_iter().filter(|p| pin_shown(path_attrs(&p.path), show_hidden, show_system)).collect();
+            // (a drive's root reports itself Hidden and System, and Explorer lists it all the same: a pinned C:\ was gone in 1.3.4,
+            // Discord 2026-12-25)
+            let pinned: Vec<Pinned> =
+                pinned.into_iter().filter(|p| p.path.parent().is_none() || pin_shown(path_attrs(&p.path), show_hidden, show_system)).collect();
             // (less the drives the user hides and the ones Explorer hides)
             let drives = rf_win::drives::visible_drives();
             let libraries = if want_libraries { rf_win::libraries::list() } else { Vec::new() };

@@ -1540,6 +1540,20 @@ fn move_needs_frame(strength: magnify::Strength, entering: bool, delta: f32, set
     strength != magnify::Strength::Off && (entering || !settled || delta >= MIN_MOVE)
 }
 
+/// The extra pointer-region boxes of a frame (icons standing out of the glass, posed icons, and the strips from each icon down to
+/// the window edge), converted once from dock units into physical device pixels.
+fn region_boxes(
+    out_of_glass: &[[f32; 4]],
+    posed: &[[f32; 4]],
+    icons: &[super::empty::IconBox],
+    edge: f32,
+    scale: f32,
+    physical: impl Fn([f32; 4]) -> [f32; 4],
+) -> Vec<[f32; 4]> {
+    let edge_boxes = super::empty::edge_boxes(icons, edge);
+    out_of_glass.iter().chain(posed).chain(&edge_boxes).map(|b| physical(plan::to_device(*b, scale))).collect()
+}
+
 fn icon_count(slots: &[Slot]) -> usize {
     slots.iter().filter(|s| **s == Slot::Icon).count()
 }
@@ -1837,8 +1851,7 @@ impl Render for MiddleIsland {
 
         // the glass and the part of the window that takes the pointer follow the frame (only what moved is sent on)
         let scale = env.unit();
-        let edge_boxes: Vec<[f32; 4]> = super::empty::edge_boxes(&self.last_icons, vh).iter().map(|b| physical(plan::to_device(*b, scale))).collect();
-        let boxes: Vec<[f32; 4]> = pic.out_of_glass.iter().chain(&posed).chain(&edge_boxes).map(|b| physical(plan::to_device(*b, scale))).collect();
+        let boxes = region_boxes(&pic.out_of_glass, &posed, &self.last_icons, vh, scale, &physical);
         let mut glass_px = plan::to_device(pic.glass, scale);
         // (the glass's bottom edge, which does not move while the dock grows or shrinks)
         let bottom_px = (pic.glass[1] + pic.glass[3]) * scale;
@@ -2859,5 +2872,21 @@ mod tests {
         assert!(host.contains("d.tucked || d.fullscreen"), "away is tucked or full-screen");
         assert!(host.contains("visibility_changed"), "a visibility change re-tells at once");
         assert!(text.contains("pub fn visibility_changed"), "the middle island re-tells on a visibility change");
+    }
+
+    #[test]
+    fn edge_boxes_are_transformed_once_into_physical_device_pixels() {
+        let icon = super::super::empty::IconBox { ix: 0, icon: [20.0, 10.0, 44.0, 44.0], mark: [20.0, 54.0, 44.0, 7.0] };
+        let out_of_glass = [[10.0, 2.0, 44.0, 44.0]];
+        let posed = [[30.0, 4.0, 44.0, 44.0]];
+        let edge = 76.0; // 22 dock units below the icon's bottom (54.0)
+
+        // 150 % horizontal: scaled once by 1.5 (not twice by 2.25)
+        let horiz = super::region_boxes(&out_of_glass, &posed, &[icon], edge, 1.5, |b| b);
+        assert_eq!(horiz, vec![[15.0, 3.0, 66.0, 66.0], [45.0, 6.0, 66.0, 66.0], [30.0, 81.0, 66.0, 33.0]]);
+
+        // 150 % vertical: scaled once by 1.5 and swapped once onto the physical axes (not swapped back)
+        let vert = super::region_boxes(&out_of_glass, &posed, &[icon], edge, 1.5, |b| [b[1], b[0], b[3], b[2]]);
+        assert_eq!(vert, vec![[3.0, 15.0, 66.0, 66.0], [6.0, 45.0, 66.0, 66.0], [81.0, 30.0, 33.0, 66.0]]);
     }
 }

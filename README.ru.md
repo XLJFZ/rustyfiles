@@ -1,15 +1,25 @@
 <p align="center">
+  <b>Русский</b> ·
   <a href="README.md">English</a> ·
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="README.zh-TW.md">繁體中文</a> ·
   <a href="README.ja.md">日本語</a> ·
   <a href="README.de.md">Deutsch</a> ·
+  <a href="README.hi.md">हिंदी</a> ·
+  <a href="README.ml.md">മലയാളം</a> ·
+  <a href="README.gu.md">ગુજરાતી</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
-  <b>Русский</b> ·
-  <a href="README.tr.md">Türkçe</a>
+  <a href="README.tr.md">Türkçe</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.it.md">Italiano</a> ·
+  <a href="README.pl.md">Polski</a> ·
+  <a href="README.uk.md">Українська</a> ·
+  <a href="README.id.md">Bahasa Indonesia</a> ·
+  <a href="README.vi.md">Tiếng Việt</a> ·
+  <a href="README.nl.md">Nederlands</a>
 </p>
 
 <p align="center"><sub>Это перевод; основным считается английский <a href="README.md">README</a>.</sub></p>
@@ -36,6 +46,7 @@
   <a href="https://github.com/gelenmedya/rustyfiles/releases"><img alt="Загрузки" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgelenmedya%2Frustyfiles%2Fbadges%2Fdownloads.json"></a>
   <img alt="Windows 11, x64 и ARM64" src="https://img.shields.io/badge/Windows_11-x64_%7C_ARM64-3d3d44?labelColor=232326">
   <img alt="macOS 26 на Apple silicon и Intel, бета" src="https://img.shields.io/badge/macOS_26-Apple_silicon_and_Intel_(beta)-3d3d44?labelColor=232326">
+  <img alt="Linux, x86-64 и ARM, бета" src="https://img.shields.io/badge/Linux-x86--64_%7C_ARM_(beta)-3d3d44?labelColor=232326">
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest"><img alt="Каждый релиз проверяется в VirusTotal: отчёты приведены в конце его заметок" src="https://img.shields.io/badge/VirusTotal-every_release_scanned-3d3d44?labelColor=232326"></a>
   <a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/license-MIT-3d3d44?labelColor=232326"></a>
 </p>
@@ -43,6 +54,7 @@
 <p align="center">
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe"><img alt="Скачать для Windows" src="https://img.shields.io/badge/Download_for_Windows-FF6A1A?style=for-the-badge&logo=windows11&logoColor=white"></a>
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-mac.dmg"><img alt="Скачать для macOS (бета)" src="https://img.shields.io/badge/Download_for_macOS_(beta)-232326?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="#linux-бета"><img alt="Linux (бета)" src="https://img.shields.io/badge/Linux_(beta)-232326?style=for-the-badge&logo=linux&logoColor=white"></a>
   <a href="https://sourceforge.net/projects/rustyfiles/"><img alt="Download from SourceForge" src="https://img.shields.io/badge/SourceForge-232326?style=for-the-badge&logo=sourceforge&logoColor=white"></a>
   <br>
   <a href="https://rustyfiles.com"><img alt="Сайт" src="https://img.shields.io/badge/rustyfiles.com-232326?style=flat-square&logo=googlechrome&logoColor=white"></a>
@@ -237,6 +249,7 @@ rustyfiles ведёт индекс имён локальных дисков и �
 - **Файлы.** Отмена и повтор, массовое переименование, размеры папок по запросу, использование диска с treemap, полное контекстное
   меню Explorer, перетаскивание с любыми другими приложениями.
 - **Архивы.** ZIP, 7z, RAR, tar и ISO открываются как папки; внутри ZIP, 7z и tar можно редактировать.
+- **Облака.** С дополнением hyperdrive Google Drive, OneDrive, Dropbox и другие сервисы, которые знает rclone, открываются как расположения в боковой панели и во вкладках, а их копирование видно в Центре операций.
 - **Конвертация.** Правый клик › Конвертировать превращает изображения, звук, видео, документы, таблицы и архивы в другие форматы.
 - **Поиск.** Индекс имён ваших дисков и быстрый поиск (<kbd>Alt</kbd>+<kbd>Space</kbd>) приложений, файлов, закладок
   и параметров Windows.
@@ -341,7 +354,15 @@ rustyfiles ведёт индекс имён локальных дисков и �
 
 ## Дополнения
 
-В Параметры › Дополнения есть ещё два, они ставятся так же и сделаны нами (MIT): **HyperTask**, диспетчер задач, окно которого никогда не зависает ([исходный код](https://github.com/gelenmedya/hypertask)), его Dock может открывать вместо диспетчера задач Windows, и **inalterm**, терминал с GPU для Windows (экспериментально, [исходный код](https://github.com/gelenmedya/inalterm)). Страница устроена как магазин: это список, строки которого раскрываются с подробностями, каждое дополнение помечено как rustyfiles или «Сообщество», и есть раздел «Темы», который устанавливает цветовую тему и применяет её.
+В Параметры › Дополнения есть и другие, они ставятся так же. Сделаны нами (MIT):
+
+- **hyperdrive**: облачные папки через rclone, Google Drive, OneDrive, Dropbox и прочие ([исходный код](https://github.com/gelenmedya/hyperdrive)).
+- **hypersnip**: снимки фрагментов экрана, которые можно разметить перед копированием (стрелки, фигуры, текст, номера, размытие, подсветка, обрезка), и короткие GIF ([исходный код](https://github.com/gelenmedya/hypersnip)).
+- **HyperTask**: диспетчер задач, окно которого никогда не зависает, его Dock может открывать вместо диспетчера задач Windows ([исходный код](https://github.com/gelenmedya/hypertask)).
+- **RustyEQ**: регулятор тембра для всей Windows: басы, высокие, ширина и параметрическая кривая ([исходный код](https://github.com/gelenmedya/rustyeq)).
+- **inalterm**: терминал с GPU для Windows, экспериментальный ([исходный код](https://github.com/gelenmedya/inalterm)).
+
+Рядом перечислены дополнения от сообщества, каждое с пометкой «Сообщество» и своим исходным кодом. Страница устроена как магазин: это список, строки которого раскрываются с подробностями, и есть раздел «Темы», который устанавливает цветовую тему и применяет её.
 
 ## В Windows: HyperGlass (только GPU), а также экспериментальные Dock и рабочий стол
 
@@ -362,7 +383,8 @@ rustyfiles ведёт индекс имён локальных дисков и �
   открывает его переключатель. Выключите Dock, и вернутся штатные элементы Windows.
 - **Рабочий стол**, нарисованный rustyfiles, идёт вместе с Dock: ваши обои и значки, с возможностью скруглённых углов.
 - **Стиль Dock** (Параметры › Dock): отдельные острова или одна панель, а приложения могут стоять прямо рядом с «Пуском» и поиском.
-- **HyperIsland** (Параметры › Dock › HyperIsland, по умолчанию выключен): средний остров вырастает вверх и показывает, что только что изменилось: громкость, яркость, начавшуюся песню, гарнитуру, зарядное устройство, язык клавиатуры, USB-накопитель, который можно безопасно извлечь.
+- **HyperIsland** (Параметры › Dock › HyperIsland, по умолчанию выключен): средний остров вырастает вверх и показывает, что только что изменилось: громкость, яркость, начавшуюся песню (с полосой перемотки), гарнитуру, зарядное устройство, язык клавиатуры, USB-накопитель, который можно безопасно извлечь, а также долгие копирования, перемещения и загрузки с их ходом выполнения.
+- **Панель эмодзи и история буфера обмена.** <kbd>Win</kbd>+<kbd>.</kbd> открывает нашу собственную панель эмодзи, каомодзи и символов с поиском на вашем языке, в вашей теме и с материалом ваших окон. В режиме оболочки <kbd>Win</kbd>+<kbd>V</kbd> показывает историю буфера обмена с маленькой миниатюрой каждого скопированного изображения. Включаются в Параметры › Клавиатура и мышь › Сочетания клавиш.
 - **Как оболочка.** Без Explorer работают <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> и <kbd>Win</kbd>+<kbd>Space</kbd>, открываются Параметры Windows, а снимок экрана делается по <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, кнопкой центра управления или `rustyfiles --snip`; в его уведомлении можно скопировать текст с картинки, распознанный собственным OCR Windows.
 - **HyperMouse** (по умолчанию выключен): движение указателя размывается, а указатель увеличивается, когда вы встряхиваете мышь.
 - **Яркость для каждого монитора.** Windows даёт ползунок только для встроенного экрана ноутбука; в центре управления Dock
@@ -380,6 +402,15 @@ rustyfiles ведёт индекс имён локальных дисков и �
 пока остаются на Windows, а сборка HyperDownload для Mac выйдет в собственном релизе. Apple silicon и Intel, macOS 26 (Tahoe).
 Обновляется сама, как приложение для Windows.
 
+## Linux (бета)
+
+Файловый менеджер на Linux из того же кода: вкладки, двухпанельный режим, все виды, архивы как папки, DirectLook по <kbd>Space</kbd>,
+поиск и темы значков Freedesktop, на Wayland и X11. Пакеты для x86-64 и ARM выходят с каждым релизом: .deb (Debian, Ubuntu),
+.rpm (Fedora, openSUSE) и AppImage для остальных, на странице [Releases](https://github.com/gelenmedya/rustyfiles/releases).
+Dock, рабочий стол и другие части оболочки есть только в Windows. Известная на сегодня проблема: на некоторых видеокартах Intel
+текст отображается белыми квадратами ([#4156](https://github.com/gelenmedya/rustyfiles/issues/4156)). Сообщения о проблемах
+ждём в канале #linux-beta в [Discord](https://discord.gg/rustyfiles) или в виде issue.
+
 ## Установка
 
 > **Скачивайте rustyfiles только из Releases этого репозитория, с [rustyfiles.com](https://rustyfiles.com), через Scoop или с [SourceForge](https://sourceforge.net/projects/rustyfiles/).** rustyfiles.org и другие похожие сайты не наши: rustyfiles.org раздаёт копию со скрытым криптомайнером ([#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)).
@@ -393,6 +424,11 @@ rustyfiles ведёт индекс имён локальных дисков и �
 **macOS (бета).** [Скачайте rustyfiles-mac.dmg](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-mac.dmg),
 откройте его и перетащите rustyfiles в «Программы». Приложение подписано и нотариально заверено Apple, поэтому открывается
 как любое другое приложение для Mac.
+Или через [Homebrew](https://brew.sh), из собственного [tap-репозитория](https://github.com/gelenmedya/homebrew-rustyfiles):
+
+```
+brew install --cask gelenmedya/rustyfiles/rustyfiles
+```
 
 <details>
 <summary><b>Scoop, портативная версия, ARM64, файловый менеджер по умолчанию, удаление</b></summary>
@@ -406,7 +442,7 @@ scoop install rustyfiles/rustyfiles
 
 **Портативная версия или ARM64:** портативный zip и установщик ARM64 (`rustyfiles-win-arm64-Setup.exe`) есть на странице
 [Releases](https://github.com/gelenmedya/rustyfiles/releases). Рекомендуется Windows 11; rustyfiles работает и в Windows 10, но там он проверяется меньше, а некоторые эффекты Windows 11 (например, Mica) выглядят проще.
-С версии 1.3.2 на той же странице есть экспериментальные пакеты для Linux (.deb, .rpm и AppImage, для x86-64 и ARM).
+Пакеты для Linux (.deb, .rpm и AppImage, для x86-64 и ARM) есть на той же странице: см. [Linux (бета)](#linux-бета).
 
 **Папки и <kbd>Win</kbd>+<kbd>E</kbd> в rustyfiles:** включите Параметры › Дополнительно › Сделать файловым менеджером
 по умолчанию. Это можно отключить в любой момент.
@@ -539,8 +575,10 @@ rustyfiles молод, а его автор пользуется им кажды
 
 ## В прессе
 
+- [Windows File Explorer can't keep up with this snappy, open-source file manager, and it even replaces the taskbar](https://www.xda-developers.com/this-snappy-open-source-file-manager-even-fixes-the-windows-taskbar/), XDA Developers, декабрь 2026
 - [Windows File Explorer feels boring after switching to this free, open-source file manager](https://www.howtogeek.com/windows-file-explorer-boring-switching-to-free-open-source-file-manager/), How-To Geek, декабрь 2026
 - [RustyFiles for Windows 11: File Explorer Alternative Adds Dual Panes, Fast Previews and Malware Warnings](https://windowsforum.com/news/rustyfiles-for-windows-11-file-explorer-alternative-adds-dual-panes-fast-previews-and-malware-warnings.456774/), WindowsForum, декабрь 2026
+- [Explorateur de Windows : 3 alternatives open source à découvrir](https://www.it-connect.fr/3-alternatives-explorateur-fichiers-windows/), IT-Connect, декабрь 2026
 
 ## Где представлен
 
@@ -548,6 +586,7 @@ rustyfiles молод, а его автор пользуется им кажды
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), в разделе Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), в разделе File manager
 - [Scoop](https://scoop.sh), из собственного бакета (см. [Установка](#установка))
+- [Homebrew](https://brew.sh), из собственного tap-репозитория (см. [Установка](#установка))
 
 ## Участники
 
@@ -585,7 +624,24 @@ DirectLook следует идее macOS Quick Look, а [QuickLook](https://gith
 [notify](https://github.com/notify-rs/notify) и многих других крейтов. Изображения используют
 [Bricolage Grotesque](https://github.com/ateliertriay/bricolage) от Atelier Triay,
 [Instrument Sans](https://fonts.google.com/specimen/Instrument+Sans) и
-[Doto](https://fonts.google.com/specimen/Doto).
+[Doto](https://fonts.google.com/specimen/Doto). Встроенный шрифт интерфейса Inal Sans — это
+[Cal Sans UI](https://github.com/calcom/sans-ui) от Mark Davis, переименованный и с добавленным хинтингом (SIL OFL 1.1, в
+`crates/rf-app/assets/fonts`).
+
+## Политика подписи кода
+
+Бесплатную подпись кода предоставляет [SignPath.io](https://about.signpath.io), сертификат — [SignPath Foundation](https://signpath.org).
+
+Подписываются только файлы, собранные из этого репозитория его релизным workflow в GitHub Actions, и каждый релиз перед
+подписанием одобряется вручную. Программы из других проектов, поставляемые вместе с rustyfiles, мы не подписываем.
+
+- Коммитеры и рецензенты: [gelenmedya](https://github.com/gelenmedya). Pull request'ы других участников они проверяют
+  перед слиянием.
+- Утверждающие: [gelenmedya](https://github.com/gelenmedya).
+
+Конфиденциальность: в rustyfiles нет телеметрии. Эта программа не передаёт никакую информацию другим сетевым системам, если этого прямо не запросил
+пользователь или человек, который её устанавливает или эксплуатирует. Соединения, которые она может устанавливать, и то, как отключить каждое из них, перечислены в
+[политике конфиденциальности](PRIVACY.md).
 
 ## Лицензия
 

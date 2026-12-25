@@ -7,6 +7,7 @@
 //! 1. the text is a PLACE, read exactly as before (`parse_location`: absolute or relative path, drive, `%VAR%`, `@alias`, `home`;
 //!    `shell:` places never get here). A relative name is also tried inside the open folder, first, so a folder or file there with
 //!    the typed name always wins over a program of that name. If a place exists the tab goes there.
+//!    A phone's folder has no path: its address is made of names (`This PC\Phone\DCIM`) and is looked for next (`shell_address`).
 //! 2. only when no such place exists is the text a COMMAND: the first word (or the quoted first part) is the program, the rest are
 //!    its arguments as typed. The program is looked for as the Run box would (`rf_win::runcmd`), and started through the shell with
 //!    the open folder as the working directory (the profile folder when the tab shows something that is not a folder on disk). The
@@ -28,12 +29,45 @@
 //! This is a child module of `workspace` (see the `#[path]` line there).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rf_core::addrcmd::{self, Intent};
 use rf_win::runcmd::{self, Started};
 
+use crate::shell_address::Open;
+
 use super::*;
+
+/// One Enter in the address box: its tab, which Enter of that tab it was, and what the tab showed.
+struct Asked {
+    tab: Entity<FolderView>,
+    nth: u32,
+    at: Location,
+}
+
+impl Asked {
+    fn new(tab: Entity<FolderView>, cx: &mut App) -> Self {
+        let (nth, at) = tab.update(cx, |v, _| {
+            v.address_asks = v.address_asks.wrapping_add(1);
+            (v.address_asks, v.location().clone())
+        });
+        Asked { tab, nth, at }
+    }
+
+    /// Whether its answer is still wanted. A phone may take seconds to be looked through (issue 5694): an answer that comes after the
+    /// user went elsewhere, or typed something else, would take the tab away from where they are.
+    fn wanted(&self, cx: &App) -> bool {
+        let v = self.tab.read(cx);
+        still_wanted((self.nth, &self.at), (v.address_asks, v.location()))
+    }
+}
+
+/// [`Asked::wanted`]: the Enter that asked and the place then, against the tab's last Enter and its place now. Pure.
+fn still_wanted(asked: (u32, &Location), now: (u32, &Location)) -> bool {
+    asked == now
+}
 
 /// What the background work came to.
 enum Outcome {
@@ -42,6 +76,8 @@ enum Outcome {
     /// A FILE that exists (typed path): as Explorer does, the tab goes to the folder it is in, selects the file and opens it as a
     /// double-click on its row would (`FolderView::open_file_after_load`). Archives that open as folders here stay `Go`.
     File(PathBuf),
+    /// A folder with no path on a disk, found by the names in its address (a phone's, issue 5694).
+    Shell(Location),
     /// No place and no program: the field does what it did before.
     Neither,
     /// A program was started (or Windows is still starting it, or the user declined its own prompt: nothing to show).
@@ -146,6 +182,15 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let asked = Asked::new(self.active_tab().clone(), cx);
+        let open_shell = asked.tab.read(cx).shell_address.clone().map(|a| (a, asked.at.clone()));
+        // a phone's address as the box showed it: the folder that is open, not the first one of that name (two phones of one model)
+        if !from_completion && open_shell.as_ref().is_some_and(|(a, _)| a == text.trim()) {
+            self.navigate(asked.at, window, cx);
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
         // "*jpg": no path can hold it, so it is a search of the open folder (on Home, of every indexed drive), as typed into
         // the search box, instead of "folder not found" (issue 5247)
         if !from_completion && self.picker.is_none() && rf_core::addrcmd::is_name_pattern(&text) {
@@ -172,27 +217,28 @@ impl Workspace {
             Location::Path(p) => p.clone(),
             _ => PathBuf::new(),
         };
-        let tab = self.active_tab().clone();
-        let open_dir = match tab.read(cx).location() {
+        let open_dir = match &asked.at {
             Location::Path(p) if !rf_core::hyperdrive::is_cloud(p) && !rf_win::ftp::is_remote(p) && rf_win::network::server_root(p).is_none() && crate::archive_view::split(p).is_none() => Some(p.clone()),
             _ => None,
         };
         if self.picker.is_some() {
             if let Location::Path(p) = &loc {
                 let candidate = resolve_typed_path(p, open_dir.as_deref());
-                if picker_file_check_possible(p, &candidate, &text, from_completion) {
-                    let probe = candidate.clone();
-                    let work = cx.background_spawn(async move { path_is_file_in_time(&probe, Instant::now()) });
+                let check_file = picker_file_check_possible(p, &candidate, &text, from_completion);
+                let by_names = !from_completion && crate::shell_address::may_be(p);
+                // (with no folder open, what is no file's path goes there as it was typed)
+                let dest = if check_file || (p.is_relative() && open_dir.is_some()) { Location::Path(candidate.clone()) } else { loc };
+                if check_file || by_names {
+                    let work = cx.background_spawn(async move { resolve_in_picker(&text, candidate, dest, check_file, by_names, open_shell.as_ref()) });
                     self.focus_active(window, cx);
                     cx.spawn_in(window, async move |this, cx| {
-                        let is_file = work.await;
-                        let _ = this.update_in(cx, |ws, window, cx| ws.finish_picker_address(is_file, candidate, tab, window, cx));
+                        let (is_file, dest) = work.await;
+                        let _ = this.update_in(cx, |ws, window, cx| ws.finish_picker_address(is_file, dest, asked, window, cx));
                     })
                     .detach();
                     cx.notify();
                     return;
                 }
-                let dest = if p.is_relative() && open_dir.is_some() { Location::Path(candidate) } else { loc };
                 self.navigate(dest, window, cx);
                 self.focus_active(window, cx);
                 cx.notify();
@@ -215,24 +261,31 @@ impl Workspace {
             &text,
             typed.is_relative() && open_dir.is_some(),
         );
-        if !command_possible {
+        // (an address by names takes the look too, `Libraries\` as well, which is no command)
+        let by_names = matches!(loc, Location::Path(_)) && !from_completion && crate::shell_address::may_be(&typed);
+        if !command_possible && !by_names {
             // the way it always was: go to the place
             self.navigate(loc, window, cx);
             self.focus_active(window, cx);
             cx.notify();
             return;
         }
-        let work = cx.background_spawn(async move { resolve_and_run(&text, &typed, open_dir.as_deref(), commands, browse_archives) });
+        let work = cx.background_spawn(async move { resolve_and_run(&text, &typed, open_dir.as_deref(), open_shell.as_ref(), commands && command_possible, browse_archives) });
         self.focus_active(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = work.await;
-            let _ = this.update_in(cx, |ws, window, cx| ws.finish_address_text(outcome, tab, loc, window, cx));
+            let _ = this.update_in(cx, |ws, window, cx| ws.finish_address_text(outcome, asked, loc, window, cx));
         })
         .detach();
         cx.notify();
     }
 
-    fn finish_address_text(&mut self, outcome: Outcome, tab: Entity<FolderView>, typed: Location, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_address_text(&mut self, outcome: Outcome, asked: Asked, typed: Location, window: &mut Window, cx: &mut Context<Self>) {
+        // (what a program did is told all the same)
+        if !matches!(outcome, Outcome::Started | Outcome::Failed(_)) && !asked.wanted(cx) {
+            return;
+        }
+        let tab = asked.tab;
         let go = |ws: &mut Self, loc: Location, window: &mut Window, cx: &mut Context<Self>| {
             if ws.tabs.get(ws.active).is_some_and(|t| t.view() == &tab) {
                 ws.navigate(loc, window, cx);
@@ -248,6 +301,7 @@ impl Workspace {
                 go(self, Location::Path(dir), window, cx);
                 tab.update(cx, |v, cx| v.open_file_after_load(file, cx));
             }
+            Outcome::Shell(loc) => go(self, loc, window, cx),
             Outcome::Neither => go(self, typed, window, cx),
             Outcome::Started => {}
             Outcome::Failed(why) => {
@@ -258,13 +312,16 @@ impl Workspace {
         cx.notify();
     }
 
-    fn finish_picker_address(&mut self, is_file: bool, candidate: PathBuf, tab: Entity<FolderView>, window: &mut Window, cx: &mut Context<Self>) {
-        if is_file && self.picker.is_some() {
-            crate::picker::pick_address_file(self, tab, candidate, window, cx);
+    fn finish_picker_address(&mut self, is_file: bool, loc: Location, asked: Asked, window: &mut Window, cx: &mut Context<Self>) {
+        if !asked.wanted(cx) {
+            return;
+        }
+        let tab = asked.tab;
+        if is_file && self.picker.is_some() && let Location::Path(file) = loc {
+            crate::picker::pick_address_file(self, tab, file, window, cx);
             cx.notify();
             return;
         }
-        let loc = Location::Path(candidate);
         if self.tabs.get(self.active).is_some_and(|t| t.view() == &tab) {
             self.navigate(loc, window, cx);
         } else {
@@ -325,6 +382,39 @@ fn path_is_file_in_time(p: &Path, began: Instant) -> bool {
     })
 }
 
+/// How long a phone may take to be looked through for a folder by its names (issue 5694): it lists a folder far slower than a disk.
+const SHELL_LOOK_LIMIT: Duration = Duration::from_secs(10);
+
+/// [`crate::shell_address::find`] with a time limit. A device that does not answer in time names no place.
+fn shell_place_in_time(text: &str, open: Option<&Open>) -> Option<Location> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (text, open, stopped) = (text.to_string(), open.cloned(), stop.clone());
+    within(SHELL_LOOK_LIMIT, move || crate::shell_address::find(&text, open.as_ref(), &stopped)).unwrap_or_else(|| {
+        log::warn!("address: the device did not answer in time");
+        // (nor is it kept busy with a look nobody waits for)
+        stop.store(true, Ordering::Relaxed);
+        None
+    })
+}
+
+/// Where the Enter of an Open/Save dialog leads, and whether that is a file to pick. `candidate` is the typed path read against the
+/// open folder, `dest` where it goes when nothing else is found. Runs on a worker thread.
+fn resolve_in_picker(text: &str, candidate: PathBuf, dest: Location, check_file: bool, by_names: bool, open_shell: Option<&Open>) -> (bool, Location) {
+    let began = Instant::now();
+    if check_file && path_is_file_in_time(&candidate, began) {
+        return (true, Location::Path(candidate));
+    }
+    // (a relative path that no folder is open for is not looked for in the folder of the process)
+    if !by_names || (candidate.is_absolute() && path_exists_in_time(&candidate, began)) {
+        return (false, dest);
+    }
+    match shell_place_in_time(text, open_shell) {
+        // (`This PC\Data (D:)\note.txt` is a path after all)
+        Some(Location::Path(p)) => (!has_trailing_sep(text) && path_is_file_in_time(&p, Instant::now()), Location::Path(p)),
+        found => (false, found.unwrap_or(dest)),
+    }
+}
+
 /// The readings of the typed path as a place, in the order they are tried, with `.` and `..` folded away. A relative name is read
 /// against the open folder ONLY when there is one: the folder of the process (the system folder after an autostart) is not where the
 /// user is looking, and a file there must not hide a program (`notepad.exe`).
@@ -362,9 +452,17 @@ fn opens_as_file(p: &Path, is_file: bool, browse_archives: bool) -> bool {
 }
 
 /// Place or command or neither, and the starting itself. Runs on a worker thread.
-fn resolve_and_run(text: &str, typed: &Path, open_dir: Option<&Path>, commands: bool, browse_archives: bool) -> Outcome {
+fn resolve_and_run(text: &str, typed: &Path, open_dir: Option<&Path>, open_shell: Option<&Open>, commands: bool, browse_archives: bool) -> Outcome {
     let began = Instant::now();
-    match addrcmd::decide(text, &place_readings(typed, open_dir), &|p| path_exists_in_time(p, began)) {
+    let intent = addrcmd::decide(text, &place_readings(typed, open_dir), &|p| path_exists_in_time(p, began));
+    if !matches!(intent, Intent::Place(_)) && crate::shell_address::may_be(typed) && let Some(loc) = shell_place_in_time(text, open_shell) {
+        return match loc {
+            // (`This PC\Data (D:)\note.txt` is a path after all)
+            Location::Path(p) if opens_as_file(&p, path_is_file_in_time(&p, Instant::now()), browse_archives) => Outcome::File(p),
+            loc => Outcome::Shell(loc),
+        };
+    }
+    match intent {
         Intent::Place(p) => {
             if opens_as_file(&p, path_is_file_in_time(&p, began), browse_archives) { Outcome::File(p) } else { Outcome::Go(p) }
         }
@@ -454,7 +552,7 @@ mod tests {
 
     fn run(text: &str, open_dir: Option<&std::path::Path>, commands: bool) -> super::Outcome {
         let Some(super::Location::Path(typed)) = super::parse_location(text) else { panic!("not a path: {text}") };
-        super::resolve_and_run(text, &typed, open_dir, commands, true)
+        super::resolve_and_run(text, &typed, open_dir, None, commands, true)
     }
 
     #[test]
@@ -547,15 +645,63 @@ mod tests {
         std::fs::create_dir_all(root.join("cmd")).unwrap();
         std::fs::create_dir_all(root.join("docs")).unwrap();
         // a folder of the same name as the program wins
-        assert!(matches!(super::resolve_and_run("cmd", std::path::Path::new("cmd"), Some(&root), true, true), super::Outcome::Go(p) if p == root.join("cmd")));
-        assert!(matches!(super::resolve_and_run("docs", std::path::Path::new("docs"), Some(&root), true, true), super::Outcome::Go(p) if p == root.join("docs")));
+        assert!(matches!(super::resolve_and_run("cmd", std::path::Path::new("cmd"), Some(&root), None, true, true), super::Outcome::Go(p) if p == root.join("cmd")));
+        assert!(matches!(super::resolve_and_run("docs", std::path::Path::new("docs"), Some(&root), None, true, true), super::Outcome::Go(p) if p == root.join("docs")));
         // an absolute place that exists
-        assert!(matches!(super::resolve_and_run(&root.to_string_lossy(), &root, None, true, true), super::Outcome::Go(p) if p == root));
+        assert!(matches!(super::resolve_and_run(&root.to_string_lossy(), &root, None, None, true, true), super::Outcome::Go(p) if p == root));
         // neither a place nor a program: nothing is started
-        assert!(matches!(super::resolve_and_run("no-such-thing-rustyfiles", std::path::Path::new("no-such-thing-rustyfiles"), Some(&root), true, true), super::Outcome::Neither));
-        assert!(matches!(super::resolve_and_run("https://example.com", std::path::Path::new("https://example.com"), Some(&root), true, true), super::Outcome::Neither));
-        assert!(matches!(super::resolve_and_run(r"Z:\no\such\dir", std::path::Path::new(r"Z:\no\such\dir"), None, true, true), super::Outcome::Neither));
+        assert!(matches!(super::resolve_and_run("no-such-thing-rustyfiles", std::path::Path::new("no-such-thing-rustyfiles"), Some(&root), None, true, true), super::Outcome::Neither));
+        assert!(matches!(super::resolve_and_run("https://example.com", std::path::Path::new("https://example.com"), Some(&root), None, true, true), super::Outcome::Neither));
+        assert!(matches!(super::resolve_and_run(r"Z:\no\such\dir", std::path::Path::new(r"Z:\no\such\dir"), None, None, true, true), super::Outcome::Neither));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue 5694: This PC by its name stands for every address by names (a phone's needs a phone). A folder of that name in the open
+    /// folder is still the one that is meant.
+    #[test]
+    #[cfg(windows)]
+    fn an_address_by_names_is_a_place_unless_the_open_folder_has_one_of_that_name() {
+        use super::Outcome as O;
+        let name = rf_win::shellfolder::display_name(rf_win::shellfolder::THIS_PC).expect("This PC has a name");
+        let d = scratch("by-names");
+        assert!(matches!(run(&name, None, true), O::Shell(l) if l.is_this_pc()));
+        assert!(matches!(run(&format!("{name}\\"), Some(&d), false), O::Shell(l) if l.is_this_pc()));
+        assert!(matches!(run(&format!("{name}\\no such phone"), None, true), O::Neither));
+        // a file on a drive that is named that way is opened, as by its path, and a dialog picks it
+        std::fs::write(d.join("note.txt"), b"x").unwrap();
+        let (drive, rest) = d.to_str().and_then(|s| s.split_once('\\')).expect("the temp folder is on a drive");
+        let mut drives = Vec::new();
+        let _ = rf_win::shellfolder::list(rf_win::shellfolder::THIS_PC, &|| false, &mut |b| drives.extend(b));
+        let drive = drives.into_iter().find(|c| c.fs_path.as_deref() == Some(std::path::Path::new(&format!("{drive}\\"))));
+        if let Some(drive) = drive {
+            let file = format!("{name}\\{}\\{rest}\\note.txt", drive.name);
+            assert!(matches!(run(&file, None, true), O::File(p) if p == d.join("note.txt")));
+            let picked = super::resolve_in_picker(&file, PathBuf::from(&file), super::Location::Home, false, true, None);
+            assert_eq!(picked, (true, super::Location::Path(d.join("note.txt"))));
+        }
+        std::fs::create_dir_all(d.join(&name)).unwrap();
+        assert!(matches!(run(&name, Some(&d), true), O::Go(p) if p == d.join(&name)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 5694: a phone may take seconds to be looked through, and the user may be elsewhere by then.
+    #[test]
+    fn an_answer_counts_only_while_the_tab_stands_where_it_was_asked() {
+        use super::{Location, still_wanted};
+        let (home, docs) = (Location::Home, Location::Path(PathBuf::from("docs")));
+        assert!(still_wanted((3, &home), (3, &home)));
+        assert!(!still_wanted((3, &home), (3, &docs)), "gone elsewhere");
+        assert!(!still_wanted((3, &home), (4, &home)), "another Enter since");
+    }
+
+    /// In a dialog, what names no place goes where it always went: a server that is not known by a name, a missing folder.
+    #[test]
+    fn a_dialog_keeps_the_typed_place_when_no_address_by_names_is_found() {
+        use super::{Location, resolve_in_picker};
+        let dest = Location::Path(PathBuf::from("no-such-place-rustyfiles"));
+        for by_names in [false, true] {
+            assert_eq!(resolve_in_picker("no-such-place-rustyfiles", PathBuf::from("no-such-place-rustyfiles"), dest.clone(), false, by_names, None), (false, dest.clone()));
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 <p align="center">
+  <b>العربية</b> ·
   <a href="README.md">English</a> ·
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="README.zh-TW.md">繁體中文</a> ·
@@ -9,10 +10,16 @@
   <a href="README.gu.md">ગુજરાતી</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
-  <b>العربية</b> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
-  <a href="README.tr.md">Türkçe</a>
+  <a href="README.tr.md">Türkçe</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.it.md">Italiano</a> ·
+  <a href="README.pl.md">Polski</a> ·
+  <a href="README.uk.md">Українська</a> ·
+  <a href="README.id.md">Bahasa Indonesia</a> ·
+  <a href="README.vi.md">Tiếng Việt</a> ·
+  <a href="README.nl.md">Nederlands</a>
 </p>
 
 <p align="center"><sub>هذه ترجمة؛ والمرجع المعتمد هو ملف <a href="README.md">README</a> الإنجليزي.</sub></p>
@@ -41,6 +48,7 @@
   <a href="https://github.com/gelenmedya/rustyfiles/releases"><img alt="التنزيلات" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgelenmedya%2Frustyfiles%2Fbadges%2Fdownloads.json"></a>
   <img alt="Windows 11، بمعالجات x64 وARM64" src="https://img.shields.io/badge/Windows_11-x64_%7C_ARM64-3d3d44?labelColor=232326">
   <img alt="macOS 26 على معالجات Apple silicon وIntel، إصدار تجريبي" src="https://img.shields.io/badge/macOS_26-Apple_silicon_and_Intel_(beta)-3d3d44?labelColor=232326">
+  <img alt="Linux، بمعالجات x86-64 وARM، إصدار تجريبي" src="https://img.shields.io/badge/Linux-x86--64_%7C_ARM_(beta)-3d3d44?labelColor=232326">
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest"><img alt="كل إصدار يُفحص على VirusTotal: تقارير الفحص مرتبطة في نهاية ملاحظات الإصدار" src="https://img.shields.io/badge/VirusTotal-every_release_scanned-3d3d44?labelColor=232326"></a>
   <a href="LICENSE"><img alt="رخصة MIT" src="https://img.shields.io/badge/license-MIT-3d3d44?labelColor=232326"></a>
 </p>
@@ -48,6 +56,7 @@
 <p align="center">
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe"><img alt="التنزيل لنظام Windows" src="https://img.shields.io/badge/Download_for_Windows-FF6A1A?style=for-the-badge&logo=windows11&logoColor=white"></a>
   <a href="https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-mac.dmg"><img alt="التنزيل لنظام macOS (إصدار تجريبي)" src="https://img.shields.io/badge/Download_for_macOS_(beta)-232326?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="#linux-إصدار-تجريبي"><img alt="Linux (إصدار تجريبي)" src="https://img.shields.io/badge/Linux_(beta)-232326?style=for-the-badge&logo=linux&logoColor=white"></a>
   <a href="https://sourceforge.net/projects/rustyfiles/"><img alt="التنزيل من SourceForge" src="https://img.shields.io/badge/SourceForge-232326?style=for-the-badge&logo=sourceforge&logoColor=white"></a>
   <br>
   <a href="https://rustyfiles.com"><img alt="الموقع الإلكتروني" src="https://img.shields.io/badge/rustyfiles.com-232326?style=flat-square&logo=googlechrome&logoColor=white"></a>
@@ -261,6 +270,8 @@ UnRAR الرسمي (فك الترميز والتحقق من كل CRC، والأ�
 - **الملفات.** التراجع والإعادة، وإعادة التسمية الجماعية، وأحجام المجلدات عند الطلب، واستخدام القرص مع خريطة شجرية،
   وقائمة سياق المستكشف الكاملة، والسحب والإفلات مع كل التطبيقات الأخرى.
 - **الأرشيفات.** تُفتح ZIP و7z وRAR وtar وISO كأنها مجلدات؛ ويمكن تعديل ZIP و7z وtar من الداخل.
+- **السحابة.** مع إضافة hyperdrive، تُفتح Google Drive وOneDrive وDropbox وبقية الخدمات التي يعرفها rclone
+  كأماكن في الشريط الجانبي وفي علامات التبويب، وتظهر عمليات نسخها في مركز الحالات.
 - **التحويل.** النقر بزر الماوس الأيمن › Convert يحوّل الصور والصوت والفيديو والمستندات والجداول والأرشيفات إلى
   صيغ أخرى.
 - **البحث.** فهرس لأسماء ملفات أقراصك، وبحث سريع (<kbd>Alt</kbd>+<kbd>Space</kbd>) عن
@@ -395,12 +406,16 @@ Install، ويُتحقق من SHA-256 الخاص به أولًا، ويمكن إ
 
 ## الإضافات
 
-في الإعدادات › Add-ons إضافتان أخريان، تُثبَّتان بالطريقة نفسها وهما من صنعنا (MIT): **HyperTask**، مدير
-مهام لا تتجمّد نافذته ([المصدر](https://github.com/gelenmedya/hypertask))، يمكن للـ Dock أن
-يفتحه بدلًا من مدير المهام في Windows، و**inalterm**، طرفية تعمل بوحدة الرسوميات لنظام Windows (تجريبية،
-[المصدر](https://github.com/gelenmedya/inalterm)). الصفحة أشبه بمتجر: قائمة
-تُفتح صفوفها لعرض التفاصيل، وكل إضافة موسومة بـ rustyfiles أو Community، مع قسم Themes الذي
-يثبّت سمة ألوان ويطبّقها.
+في الإعدادات › Add-ons إضافات أخرى، تُثبَّت بالطريقة نفسها. من صنعنا (MIT):
+
+- **hyperdrive**: مجلدات سحابية عبر rclone: Google Drive وOneDrive وDropbox وغيرها ([المصدر](https://github.com/gelenmedya/hyperdrive)).
+- **hypersnip**: لقطات من الشاشة تضع عليها علاماتك قبل نسخها (أسهم، وأشكال، ونص، وأرقام، وتمويه، وتسليط ضوء، واقتصاص) وصور GIF قصيرة ([المصدر](https://github.com/gelenmedya/hypersnip)).
+- **HyperTask**: مدير مهام لا تتجمّد نافذته، يمكن للـ Dock أن يفتحه بدلًا من مدير المهام في Windows ([المصدر](https://github.com/gelenmedya/hypertask)).
+- **RustyEQ**: تحكّم في نغمة الصوت لنظام Windows كله، مع الصوت الجهير والحاد والاتساع ومنحنى بارامتري ([المصدر](https://github.com/gelenmedya/rustyeq)).
+- **inalterm**: طرفية تعمل بوحدة الرسوميات لنظام Windows، تجريبية ([المصدر](https://github.com/gelenmedya/inalterm)).
+
+وتُعرض بجانبها إضافات من المجتمع، كلٌّ منها موسومة بـ Community، مع مصدرها. الصفحة
+أشبه بمتجر: قائمة تُفتح صفوفها لعرض التفاصيل، مع قسم Themes الذي يثبّت سمة ألوان ويطبّقها.
 
 ## على Windows: ‏HyperGlass (لوحدة معالجة الرسومات فقط)، والـ Dock وسطح المكتب التجريبيان
 
@@ -429,8 +444,12 @@ runs) يبقى المستكشف يعمل في الخلفية ولا يُزال �
 - **نمط الـ Dock** (الإعدادات › Dock): جزر منفصلة أو شريط واحد، ويمكن للتطبيقات أن تجلس بجانب
   Start والبحث مباشرة.
 - **HyperIsland** (الإعدادات › Dock › HyperIsland، معطّل افتراضيًا): تنمو الجزيرة الوسطى إلى الأعلى
-  لتعرض ما تغيّر للتو: الصوت، والسطوع، والأغنية التي بدأت، وسماعة الرأس، والشاحن،
-  ولغة لوحة المفاتيح، وقرص USB الذي صار آمنًا لإزالته.
+  لتعرض ما تغيّر للتو: الصوت، والسطوع، والأغنية التي بدأت (مع شريط للتقديم والترجيع)،
+  وسماعة الرأس، والشاحن، ولغة لوحة المفاتيح، وقرص USB الذي صار آمنًا لإزالته، وعمليات النسخ
+  والنقل والتنزيل الطويلة مع تقدّمها.
+- **لوحة الرموز التعبيرية وسجل الحافظة.** يفتح <kbd>Win</kbd>+<kbd>.</kbd> لوحتنا الخاصة للرموز التعبيرية
+  وkaomoji والرموز، مع بحث بلغتك، وبسمتك وخامة نافذتك. وفي وضع الصَّدَفة يعرض <kbd>Win</kbd>+<kbd>V</kbd>
+  سجل الحافظة، مع صورة مصغّرة لكل صورة منسوخة. فعّلهما من الإعدادات › لوحة المفاتيح والفأرة › الاختصارات.
 - **كصَدَفة.** دون المستكشف تعمل <kbd>Win</kbd>+<kbd>R</kbd> و<kbd>Win</kbd>+<kbd>I</kbd> و
   <kbd>Win</kbd>+<kbd>Space</kbd>، وتُفتح إعدادات Windows، وتُلتقط لقطة الشاشة بـ
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> أو بزر مركز التحكم أو بالأمر `rustyfiles --snip`؛ ويمكن لإشعارها
@@ -452,6 +471,16 @@ runs) يبقى المستكشف يعمل في الخلفية ولا يُزال �
 والرف (Shelf)، والوسوم الملوّنة، وحالة Git، وConnect to Server، وFerry، واللغات الـ 49 نفسها. أما الـ Dock و
 سطح المكتب وHyperSearch وDirectLook فتبقى على Windows حاليًا، وإصدار HyperDownload لنظام Mac يتبع في
 إصداره الخاص. يعمل على أجهزة Mac بمعالجات Apple silicon وIntel مع macOS 26 (Tahoe). ويحدّث نفسه كما يفعل تطبيق Windows.
+
+## Linux (إصدار تجريبي)
+
+مدير الملفات على Linux، من الشيفرة نفسها: علامات التبويب، ولوحتان، وطرق العرض، والأرشيفات كمجلدات،
+وDirectLook عبر <kbd>Space</kbd>، والبحث، وسمات أيقونات Freedesktop، على Wayland وX11. تصدر حزم
+x86-64 وARM مع كل إصدار: ‏.deb (لـ Debian وUbuntu)، و‏.rpm (لـ Fedora وopenSUSE)، و
+AppImage لبقية التوزيعات، في صفحة [Releases](https://github.com/gelenmedya/rustyfiles/releases). أما
+الـ Dock وسطح المكتب وبقية أجزاء الصَّدَفة فهي لنظام Windows فقط. من المشكلات المعروفة حتى الآن: على بعض
+رسوميات Intel يظهر النص مربعات بيضاء ([#4156](https://github.com/gelenmedya/rustyfiles/issues/4156)). نرحّب
+ببلاغاتكم في قناة #linux-beta على [Discord](https://discord.gg/rustyfiles) أو في issue.
 
 ## التثبيت
 
@@ -486,7 +515,7 @@ scoop install rustyfiles/rustyfiles
 **النسخة المحمولة أو ARM64:** أرشيف zip محمول ومثبّت ARM64 (`rustyfiles-win-arm64-Setup.exe`) متاحان
 في صفحة [Releases](https://github.com/gelenmedya/rustyfiles/releases). يُوصى بـ Windows 11؛ ويعمل rustyfiles
 أيضًا على Windows 10، حيث اختباره أقل وتعود بعض مظاهر Windows 11 (مثل Mica) إلى مظهر عادي.
-حزم Linux التجريبية (.deb و.rpm وAppImage، لمعالجات x86-64 وARM) في الصفحة نفسها منذ الإصدار 1.3.2.
+حزم Linux (.deb و.rpm وAppImage، لمعالجات x86-64 وARM) في الصفحة نفسها: انظر [Linux (إصدار تجريبي)](#linux-إصدار-تجريبي).
 
 **المجلدات و<kbd>Win</kbd>+<kbd>E</kbd> في rustyfiles:** فعّل الإعدادات › متقدم › Set as
 default file manager. ويمكنك إيقافه في أي وقت.
@@ -631,8 +660,10 @@ rustyfiles ما زال فتيًّا، ويستخدمه مؤلفه كل يوم ب
 
 ## في الصحافة
 
+- [Windows File Explorer can't keep up with this snappy, open-source file manager, and it even replaces the taskbar](https://www.xda-developers.com/this-snappy-open-source-file-manager-even-fixes-the-windows-taskbar/)، XDA Developers، ديسمبر 2026
 - [Windows File Explorer feels boring after switching to this free, open-source file manager](https://www.howtogeek.com/windows-file-explorer-boring-switching-to-free-open-source-file-manager/)، How-To Geek، ديسمبر 2026
 - [RustyFiles for Windows 11: File Explorer Alternative Adds Dual Panes, Fast Previews and Malware Warnings](https://windowsforum.com/news/rustyfiles-for-windows-11-file-explorer-alternative-adds-dual-panes-fast-previews-and-malware-warnings.456774/)، WindowsForum، ديسمبر 2026
+- [Explorateur de Windows : 3 alternatives open source à découvrir](https://www.it-connect.fr/3-alternatives-explorateur-fichiers-windows/)، IT-Connect، ديسمبر 2026
 
 ## مُدرَج في
 
