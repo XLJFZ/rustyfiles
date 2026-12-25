@@ -1,12 +1,12 @@
 //! Önizleme penceresi için Win32 yardımcıları (üstte tut, konum, görev çubuğu, çalışma alanı).
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetCursorPos, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, IsZoomed, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    IsIconic, IsZoomed, MINMAXINFO, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_STYLE, WM_GETMINMAXINFO, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::PCWSTR;
 
@@ -77,9 +77,26 @@ pub fn set_rect(hwnd: isize, rect: [f32; 4], scale: f32) {
     unsafe {
         // A queued fit can reach the window after it has been maximized (issue 2002).
         if !IsZoomed(hwnd).as_bool() {
-            let _ = SetWindowPos(hwnd, None, p(rect[0]), p(rect[1]), p(rect[2]), p(rect[3]), SWP_NOZORDER | SWP_NOACTIVATE);
+            let mut limits = MINMAXINFO::default();
+            SendMessageW(hwnd, WM_GETMINMAXINFO, None, Some(LPARAM(&mut limits as *mut _ as isize)));
+            let least = (limits.ptMinTrackSize.x, limits.ptMinTrackSize.y);
+            let (x, w) = around((rect[0] + rect[2] / 2.0) * scale, p(rect[2]).max(least.0));
+            let (y, h) = around((rect[1] + rect[3] / 2.0) * scale, p(rect[3]).max(least.1));
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
+}
+
+/// Where a side of `length` pixels begins that has `middle` in its middle, and the length. Pure.
+///
+/// WHY NOT THE ROUNDED CORNER: each file is placed around the middle of the window before it, so an error in one direction adds up and
+/// stepping between wide and narrow pictures walked the window across the screen (seen with the window fitted to each file, issue
+/// 4759). Windows makes a window that is asked to be smaller than it can be larger to the right and below only (20 pixels a step), and
+/// a rounded corner gave a pixel every other step. An odd length has its middle between two pixels: it goes half a pixel back, and
+/// the next even one half a pixel on again.
+fn around(middle: f32, length: i32) -> (i32, i32) {
+    let room = (middle * 2.0).round() as i32 - length;
+    ((room + i32::from(length % 2 == 0)).div_euclid(2), length)
 }
 
 thread_local! {
@@ -179,6 +196,21 @@ pub fn pointer_in_top_strip(hwnd: isize, strip: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_placed_around_each_others_middle_do_not_walk() {
+        assert_eq!(super::around(960.0, 418), (751, 418));
+        assert_eq!(super::around(960.0, 1266), (327, 1266));
+        assert_eq!(super::around(-960.0, 418), (-1169, 418), "a monitor on the left");
+        for start in [960.0f32, 959.5, -320.0] {
+            let mut middle = start;
+            for (i, length) in [418, 1266, 1065, 641, 1065, 418, 641, 1266].into_iter().cycle().take(400).enumerate() {
+                let (at, length) = super::around(middle, length);
+                middle = at as f32 + length as f32 / 2.0;
+                assert!((middle - start).abs() <= 0.5, "step {i}: {start} went to {middle}");
+            }
+        }
+    }
+
     #[test]
     fn a_maximized_preview_keeps_its_bounds_when_a_fit_runs() {
         use super::{CreateWindowExW, IsZoomed, PCWSTR, set_rect};

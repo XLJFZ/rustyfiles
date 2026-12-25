@@ -47,6 +47,9 @@ fn sorted(mut facts: Vec<WindowFacts>, recent: &[isize]) -> Vec<WindowFacts> {
             (a, b) => a.or(b).unwrap_or(usize::MAX),
         }
     };
+    for f in &mut facts {
+        f.last_used = rank(f) != usize::MAX;
+    }
     facts.sort_by_key(|f| rank(f));
     facts
 }

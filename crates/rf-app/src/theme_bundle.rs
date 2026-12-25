@@ -1,5 +1,5 @@
 //! A store bundle is data only. Never extract paths supplied by a general-purpose archive.
-use std::{fs, io::Read, path::{Path, PathBuf}};
+use std::{fs, io::{Read, Seek}, path::{Path, PathBuf}};
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use crate::settings::{self, Settings};
@@ -51,7 +51,11 @@ pub(crate) fn select(name: String, cx: &mut gpui::App) {
     }).detach();
 }
 
-fn member_limit(name: &str) -> Option<u64> {
+/// The most files a theme may hold, and the most they may take together.
+pub(crate) const THEME_MEMBERS: usize = 1024;
+pub(crate) const THEME_LIMIT: u64 = 96 << 20;
+
+pub(crate) fn member_limit(name: &str) -> Option<u64> {
     match name {
         "theme.toml" | "LICENSE" | "LICENSE.txt" | "NOTICE.txt" => Some(256 << 10),
         "background.png" => Some(32 << 20),
@@ -69,45 +73,60 @@ fn member_limit(name: &str) -> Option<u64> {
     }
 }
 
+/// Whether the file at `path`, a theme's `name`, is a picture that can be drawn without costing too much.
+pub(crate) fn check_png(path: &Path, name: &str) -> Result<()> {
+    let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    ensure!(reader.format() == Some(image::ImageFormat::Png), "invalid PNG");
+    let (w,h) = reader.into_dimensions()?;
+    ensure!(w <= 8192 && h <= 8192 && u64::from(w)*u64::from(h) <= 36_000_000, "oversized PNG");
+    // an icon is decoded whole for every tile that shows it: a large one costs that memory many times over
+    ensure!(!name.starts_with("icons/") || (w <= 1024 && h <= 1024), "oversized icon");
+    Ok(())
+}
+
+/// Writes the theme whose files are under `prefix` in `zip` ("": the zip is the theme) to the empty folder `stage`, and says how many
+/// files it had. Anything there that no theme holds is an error; what is outside `prefix` is not looked at.
+pub(crate) fn unpack<R: Read + Seek>(zip: &mut rf_archive::ZipArchive<R>, prefix: &str, stage: &Path, cancelled: &dyn Fn() -> bool) -> Result<usize> {
+    fs::create_dir(stage.join("icons"))?;
+    let mut left = THEME_LIMIT;
+    let mut names = std::collections::HashSet::new();
+    for index in 0..zip.len() {
+        ensure!(!cancelled(), "cancelled");
+        let file = zip.by_index(index)?;
+        let full = file.name()?.into_owned();
+        let Some(name) = full.strip_prefix(prefix) else { continue };
+        ensure!(!file.is_symlink() && file.name_raw() == full.as_bytes(), "invalid entry");
+        if (matches!(name, "icons/" | "fonts/") || (name.is_empty() && !prefix.is_empty())) && file.is_dir() { continue; }
+        let limit = member_limit(name).ok_or_else(|| anyhow::anyhow!("unexpected theme entry: {name}"))?.min(left);
+        ensure!(file.is_file() && names.insert(name.to_ascii_lowercase()), "duplicate or invalid entry");
+        ensure!(names.len() <= THEME_MEMBERS, "too many entries");
+        let size = file.size();
+        if name.starts_with("fonts/") && !stage.join("fonts").exists() {
+            fs::create_dir(stage.join("fonts"))?;
+        }
+        // (a licence or notice file may be empty; a picture, a font or theme.toml may not)
+        let may_be_empty = matches!(name, "LICENSE" | "LICENSE.txt" | "NOTICE.txt" | "fonts/LICENSE.txt");
+        ensure!((size > 0 || may_be_empty) && size <= limit, "invalid asset size");
+        let mut out = fs::File::create_new(stage.join(name))?;
+        ensure!(std::io::copy(&mut file.take(size + 1), &mut out)? == size, "wrong asset size");
+        left -= size;
+        drop(out);
+        if name.ends_with(".png") {
+            check_png(&stage.join(name), name)?;
+        }
+    }
+    Ok(names.len())
+}
+
 pub(crate) fn install(path: &Path, root: &Path, id: &str, cancelled: &dyn Fn() -> bool) -> Result<PathBuf> {
     let target = root.join(id);
     ensure!(!target.try_exists()?, "theme folder already exists");
     let mut zip = rf_archive::ZipArchive::new(std::io::BufReader::new(fs::File::open(path)?))?;
-    ensure!(zip.len() <= 1024, "too many entries");
+    ensure!(zip.len() <= THEME_MEMBERS, "too many entries");
     let stage = root.join(format!(".{id}.{}.install", std::process::id()));
     fs::create_dir(&stage)?;
     let result = (|| -> Result<()> {
-        fs::create_dir(stage.join("icons"))?;
-        let mut left = 96u64 << 20;
-        let mut names = std::collections::HashSet::new();
-        for index in 0..zip.len() {
-            ensure!(!cancelled(), "cancelled");
-            let file = zip.by_index(index)?;
-            let name = file.name()?.into_owned();
-            ensure!(!file.is_symlink() && file.name_raw() == name.as_bytes(), "invalid entry");
-            if matches!(name.as_str(), "icons/" | "fonts/") && file.is_dir() { continue; }
-            let limit = member_limit(&name).ok_or_else(|| anyhow::anyhow!("unexpected theme entry: {name}"))?.min(left);
-            ensure!(file.is_file() && names.insert(name.to_ascii_lowercase()), "duplicate or invalid entry");
-            let size = file.size();
-            if name.starts_with("fonts/") && !stage.join("fonts").exists() {
-                fs::create_dir(stage.join("fonts"))?;
-            }
-            // (a licence or notice file may be empty; a picture, a font or theme.toml may not)
-            let may_be_empty = matches!(name.as_str(), "LICENSE" | "LICENSE.txt" | "NOTICE.txt" | "fonts/LICENSE.txt");
-            ensure!((size > 0 || may_be_empty) && size <= limit, "invalid asset size");
-            let mut out = fs::File::create_new(stage.join(&name))?;
-            ensure!(std::io::copy(&mut file.take(size + 1), &mut out)? == size, "wrong asset size");
-            left -= size;
-            drop(out);
-            if name.ends_with(".png") {
-                let reader = image::ImageReader::open(stage.join(&name))?.with_guessed_format()?;
-                ensure!(reader.format() == Some(image::ImageFormat::Png), "invalid PNG");
-                let (w,h) = reader.into_dimensions()?;
-                ensure!(w <= 8192 && h <= 8192 && u64::from(w)*u64::from(h) <= 36_000_000, "oversized PNG");
-                // an icon is decoded whole for every tile that shows it: a large one costs that memory many times over
-                ensure!(!name.starts_with("icons/") || (w <= 1024 && h <= 1024), "oversized icon");
-            }
-        }
+        unpack(&mut zip, "", &stage, cancelled)?;
         let bytes = fs::read(stage.join("theme.toml"))?;
         let text = crate::themes::toml_text(&bytes).ok_or_else(|| anyhow::anyhow!("invalid theme text"))?;
         let theme = crate::themes::parse(&text).map_err(anyhow::Error::msg)?;

@@ -150,6 +150,8 @@ fn run_shell(args: &cli::Args, dir: &std::path::Path, log: &mut dyn FnMut(&str))
         // (before it: ShellAppRuntime would run the start-up programs itself, the ones switched off in Task Manager included)
         if rf_shellguard::win::procs::mark_startup_run() {
             log("action: mark this session's start-up programs as run, so that ShellAppRuntime leaves them to the host");
+        } else {
+            log("warning: this session's start-up markers could not be written: ShellAppRuntime may start the start-up programs again, the ones switched off in Task Manager included");
         }
         match rf_shellguard::win::procs::start_shell_app_runtime() {
             Ok(true) => log("action: start ShellAppRuntime (the Store apps' host Explorer would start)"),

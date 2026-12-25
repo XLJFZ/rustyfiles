@@ -568,6 +568,7 @@ fn windows_proxy() -> Option<String> {
 
 /// The proxy address out of a `ProxyServer` value: the first entry that names a usable protocol, or the bare `host:port`
 /// that counts for every protocol.
+#[cfg(any(windows, test))]
 fn proxy_url(server: &str) -> Option<String> {
     for part in server.split(';') {
         let (protocol, address) = match part.trim().split_once('=') {

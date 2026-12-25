@@ -86,12 +86,19 @@ pub struct FakeCanary {
     events: AtomicU64,
     starts: AtomicU32,
     stops: AtomicU32,
+    /// The system refuses the canary hook (see `refuse`).
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl FakeCanary {
     /// Keys were struck that the test wants the canary to have heard.
     pub fn advance(&self) {
         self.events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Every later start fails, as when the system refuses a second hook.
+    pub fn refuse(&self) {
+        self.refused.store(true, Ordering::Relaxed);
     }
 
     pub fn started(&self) -> u32 {
@@ -105,6 +112,9 @@ impl FakeCanary {
 
 impl Canary for FakeCanary {
     fn start(&mut self) -> anyhow::Result<()> {
+        if self.refused.load(Ordering::Relaxed) {
+            anyhow::bail!("refused");
+        }
         self.starts.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

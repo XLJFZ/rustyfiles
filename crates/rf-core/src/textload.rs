@@ -218,6 +218,29 @@ fn read_at(file: &File, mut buf: &mut [u8], mut pos: u64) -> std::io::Result<()>
     Ok(())
 }
 
+/// `text` with no line longer than `max` characters: a longer one is broken into pieces. For views that
+/// draw a line as one piece of text: laying it out costs about the square of its length, on the
+/// interface thread (issue 5507: one line of 16,000 Chinese characters stopped the window for 6 s).
+pub fn break_long_lines(text: String, max: usize) -> String {
+    // (a line of at most `max` bytes has at most `max` characters)
+    if text.lines().all(|line| line.len() <= max) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + text.len() / max);
+    for (i, line) in text.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        for (n, c) in line.chars().enumerate() {
+            if n > 0 && n % max == 0 {
+                out.push('\n');
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +297,12 @@ mod tests {
         assert_eq!(f.line_count(), 3);
         assert_eq!(f.line(2).unwrap(), "üç");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn long_lines_are_broken_between_characters() {
+        assert_eq!(break_long_lines("abcdefg\nhi".into(), 3), "abc\ndef\ng\nhi");
+        assert_eq!(break_long_lines("abc\n\nde".into(), 3), "abc\n\nde");
+        assert_eq!(break_long_lines("这是一个很长".into(), 3), "这是一\n个很长");
     }
 }

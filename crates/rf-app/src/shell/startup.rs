@@ -19,9 +19,11 @@ use rf_win::startup::{self, FileSessionMarker, RegistryRunOnce, ShellLauncher, S
 /// The log of the last run, in the app's data folder.
 pub const LOG_FILE: &str = "shell-startup.log";
 
-/// Starts the run on a thread of its own. Call only in a host the guard started as the shell (`shellhost::ready::VAR` is set).
-pub fn run_once_per_sign_in() {
-    let spawned = std::thread::Builder::new().name("start-up programs".into()).spawn(|| {
+/// Starts the run on a thread of its own. Call only in a host the guard started as the Windows shell (`shellhost::ready::VAR` is set).
+/// `ready` is sent on when the host's windows exist: ordinary programs wait for that and for the settle time, so that a program
+/// that starts in the tray finds the shell there (the plan's `WaitShellReady`, issue 2952).
+pub fn run_once_per_sign_in(ready: Option<std::sync::mpsc::Receiver<()>>) {
+    let spawned = std::thread::Builder::new().name("start-up programs".into()).spawn(move || {
         let token = match ShellModeToken::detect() {
             Ok(t) => t,
             Err(why) => {
@@ -42,8 +44,8 @@ pub fn run_once_per_sign_in() {
         let plan = startup::plan::shell_plan(&entries, startup::session_options(), rf_win::desktop::wallhost::is_running());
         let mut launcher = ShellLauncher::new(&token);
         let mut store = RegistryRunOnce::new(&token);
-        // (called after the host's windows exist: the shell counts as ready at once)
-        let mut pacer = ThreadPacer::new(None, None);
+        // (the host sends on `ready` once its windows exist; until then, and for the limit, the shell counts as not ready)
+        let mut pacer = ThreadPacer::new(ready, None);
         match startup::run_session(&entries, &plan, &mut launcher, &mut store, &mut pacer, &mut marker) {
             None => log::info!("shell: the start-up programs ran already in this sign-in"),
             Some(report) => {

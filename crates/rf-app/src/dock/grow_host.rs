@@ -256,7 +256,7 @@ impl Push {
         let glass = || {
             rf_win::glass::set_options(
                 self.hwnd,
-                GlassOptions { dark: self.dark, radius_px: Some(self.radius), cut_corners: true, shape: Some(self.shape), shadow: None },
+                GlassOptions { dark: self.dark, radius_px: Some(self.radius), cut_corners: true, shape: Some(self.shape), shadow: None, notch_ear: None },
             )
         };
         if self.growing {
@@ -347,6 +347,25 @@ pub fn fits(cfg: Cfg, island_glass: Rect, panel: Rect, scale: f32, cx: &App) -> 
             false
         }
     }
+}
+
+/// The width (logical px) the Start panel has before its grown glass would reach the next island, by the rule of [`fits`]: its tiles
+/// give way a little to stay inside it (`startpage::narrowed`, issue 5446). `None` where the panel does not grow out of the left
+/// island whatever its width (the setting is off, a dock at the side, Start in the middle) or no island stands to the right.
+pub fn start_room(cx: &App) -> Option<f32> {
+    config(PanelId::START, Kind::Left, cx)?;
+    if host::vertical(cx) || host::start_in_middle(cx) {
+        return None;
+    }
+    let (scale, _) = host::monitor_work(cx)?;
+    let left = host::visible_glass_rect(Kind::Left, cx)?.left;
+    let next = [Kind::Middle, Kind::Right]
+        .into_iter()
+        .filter_map(|k| host::visible_glass_rect(k, cx))
+        .filter(|r| r.width() > 0 && r.height() > 0 && r.left > left)
+        .map(|r| r.left)
+        .min()?;
+    Some((next - layout::px(rf_win::dock::panel::GAP, scale) - left) as f32 / scale)
 }
 
 /// The corner of its island a panel's growth is anchored by.

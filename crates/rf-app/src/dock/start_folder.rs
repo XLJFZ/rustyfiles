@@ -68,7 +68,7 @@ impl StartView {
         v_flex()
             .id(("pin", i))
             .relative()
-            .w(px(CELL_W))
+            .w(px(self.dims.cell))
             .h(px(page::TILE_H))
             .flex_shrink_0()
             .items_center()

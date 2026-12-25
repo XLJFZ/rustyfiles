@@ -1057,7 +1057,8 @@ setting switched on while the dock runs needs no special case.
   month before and after (a click on the name goes back to today), the month grid, the time WITH SECONDS in the user's own time
   pattern, and "Tarih ve saat ayarları" (opens `ms-settings:dateandtime`).
 * The grid is always six rows of seven (the panel does not change its height from month to month). The week starts on the user's own
-  first day (`GetLocaleInfoEx(LOCALE_IFIRSTDAYOFWEEK)`); week numbers are off. Today is filled with the accent colour, the days of the
+  first day (`GetLocaleInfoEx(LOCALE_IFIRSTDAYOFWEEK)`). The optional `dock_calendar_weeks` switch (off by default)
+  adds the ISO week number of each row's Thursday before the seven days. Today is filled with the accent colour, the days of the
   neighbouring months are dimmed, the chosen day (the keyboard's) has a ring. A click on a day chooses it; on a dimmed day, moves to
   its month. The years are 1900 to 2100; the month buttons stop at the ends.
 * Keys: the arrows move the chosen day (left and right a day, up and down a week: the day above or below in the grid), Page Up and Page
@@ -1467,6 +1468,9 @@ dock floats over Explorer's).
   an icon shows nothing.
 * **Simge sağ tık menüsü** / Right-click menu on icons. On by default (`dock_app_menu`). Off: a right click on an icon does nothing, as
   before.
+* **Sağ tık menüsünde gösterilenler** / Shown in the right-click menu. One chip for each row of that menu; everything is shown by default
+  (`dock_app_menu_hidden`, the names of the hidden rows: `admin`, `location`, `dock_pin`, `start_pin`, `properties`, `monitor`, `fit`,
+  `close`, `end_task`). The app's name always stays, and so do the lines of its jump list. An app whose rows are all hidden keeps them.
 * **Adalar arasındaki boşlukta Dock menüsü** / Dock menu in the gap between islands. Off by default (`dock_gap_menu`). On: a right
   click between two islands, or between the dock and the edge it stands at, opens the Dock's menu instead of the desktop's (see "A
   right click between the islands").

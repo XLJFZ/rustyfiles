@@ -47,7 +47,6 @@ resvg = { version = "0.46", default-features = false, features = ["text", "syste
 mail-parser = "1.0"
 toml.workspace = true
 dirs.workspace = true
-crossbeam-channel.workspace = true
 futures.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "webp"] }
 raw-window-handle.workspace = true
@@ -56,6 +55,7 @@ unicode-bidi = "0.3"
 unicode-segmentation = "1"
 
 [target.'cfg(windows)'.dependencies]
+crossbeam-channel.workspace = true
 rf-win.workspace = true
 rf-elevate = { path = "../rf-elevate" }
 # installer and auto-update (GitHub Releases)

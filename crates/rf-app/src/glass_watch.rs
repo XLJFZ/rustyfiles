@@ -179,7 +179,7 @@ impl PopupGlass {
     /// caller moves both with `rf_win::glass::set_options`. The system's rounding is not asked for here: the caller has put it away
     /// (`rf_win::dock::grow::set_frameless`).
     pub fn start_panel_shaped(hwnd: isize, dark: bool, shape: [f32; 4], radius_px: f32) -> PopupGlass {
-        let opts = rf_win::glass::GlassOptions { dark, radius_px: Some(radius_px), cut_corners: true, shape: Some(shape), shadow: None };
+        let opts = rf_win::glass::GlassOptions { dark, radius_px: Some(radius_px), cut_corners: true, shape: Some(shape), shadow: None, notch_ear: None };
         Self::start_with_options(hwnd, dark, true, Some(opts))
     }
 

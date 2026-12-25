@@ -92,13 +92,18 @@ pub fn is_toast_styles(style: u32, ex_style: u32) -> bool {
     (style & WS_CHILD.0) == 0 && (ex_style & WS_EX_TOPMOST.0) != 0
 }
 
-fn place(hwnd: HWND) {
+/// The banner and notification centre are both shell overlays. Neither needs a Dock button, but only the banner may be moved.
+pub(crate) fn is_shell_overlay(hwnd: HWND, ex_style: u32) -> bool {
     if !is_core_window(hwnd) {
-        return;
+        return false;
     }
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    is_toast_styles(style, ex_style) && is_shell_experience(hwnd)
+}
+
+fn place(hwnd: HWND) {
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-    if !is_toast_styles(style, ex_style) || !is_shell_experience(hwnd) {
+    if !is_shell_overlay(hwnd, ex_style) {
         return;
     }
     let mut win = RECT::default();

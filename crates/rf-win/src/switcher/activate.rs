@@ -144,7 +144,15 @@ impl ActivateOps for Win32Ops {
 
     fn set_foreground(&mut self, hwnd: isize) -> bool {
         let target = crate::dock::launch::focus_target(h(hwnd));
-        unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(target).as_bool() }
+        use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow};
+        unsafe {
+            let ok = SetForegroundWindow(target).as_bool();
+            if ok {
+                // Windows can give a restored window the foreground and leave it under the other windows (issue 3446)
+                let _ = BringWindowToTop(target);
+            }
+            ok
+        }
     }
 
     fn foreground_root(&mut self) -> isize {

@@ -238,6 +238,9 @@ pub mod ctxmenu {
     pub fn parse_label(s: &str) -> (String, Option<String>, Option<char>) {
         (s.replace('&', ""), None, None)
     }
+    pub fn readable_label(label: &str) -> &str {
+        label
+    }
     pub fn build(_owner: isize, _target: &ShellTarget, _extended: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
         Ok((0, Vec::new()))
     }
@@ -601,6 +604,15 @@ pub mod everything {
     pub fn search(_pattern: &str, _dirs_only: bool, _max: usize) -> Vec<(PathBuf, bool)> { Vec::new() }
 }
 
+/// "Continue" on a folder that answers "Access denied" goes through icacls and Windows' prompt (issue 2723): never offered here.
+pub mod grant_access {
+    use std::path::Path;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Outcome { Done, Declined, Failed }
+    pub fn offered_for(_dir: &Path) -> bool { false }
+    pub fn grant_read(_dir: &Path) -> Outcome { Outcome::Failed }
+}
+
 pub mod explorer_catch {
     use std::path::PathBuf;
     use std::time::Duration;
@@ -714,33 +726,6 @@ pub mod hotkey {
     pub fn set_second(_keys: Option<&str>) -> Result<(), HotkeyError> { Ok(()) }
 }
 
-pub mod indexer {
-    use std::path::{Path, PathBuf};
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum State { Building, Ready, Failed }
-    pub fn start(_roots: Vec<PathBuf>, _dir: PathBuf) {}
-    pub fn stop() {}
-    pub fn status() -> Vec<(PathBuf, State, usize, usize)> { Vec::new() }
-    pub fn local_roots(_hard_drives: bool) -> Vec<PathBuf> { Vec::new() }
-    pub fn network_roots() -> Vec<PathBuf> { Vec::new() }
-    pub fn roots_for_letters(_letters: &[String]) -> Vec<PathBuf> { Vec::new() }
-    pub fn running() -> bool { false }
-    pub fn search(_query: &str, _under: &Path, _include_hidden: bool, _max: usize) -> Option<Vec<PathBuf>> { None }
-    pub fn search_ranked(_query: &str, _under: &Path, _include_hidden: bool, _max: usize, _rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> { None }
-    pub fn search_ranked_entries(
-        _pattern: &str,
-        _under: &Path,
-        _include_hidden: bool,
-        _dirs_only: bool,
-        _max: usize,
-        _rank: &(dyn Fn(&str) -> Option<i32> + Sync),
-    ) -> Option<Vec<(i32, PathBuf, bool)>> {
-        None
-    }
-    pub fn entries_so_far() -> Vec<(PathBuf, usize)> { Vec::new() }
-    pub fn release_drive(_letter: char) -> usize { 0 }
-}
-
 pub mod inputlang {
     pub const SETTINGS_ARG: &str = "--ime-settings";
     pub fn settings_helper_main(_args: &[String]) -> i32 { 0 }
@@ -823,7 +808,7 @@ pub mod nameindex {
     pub fn default_excluded_names() -> &'static [&'static str] {
         &[".git", "node_modules", "target", ".cache", "__pycache__"]
     }
-    pub fn set_excluded(_dirs: &[PathBuf]) {}
+    pub fn set_excluded(dirs: &[PathBuf]) { crate::indexer::set_excluded(dirs); }
 }
 
 pub mod neighbours {
@@ -886,6 +871,10 @@ pub mod network {
     pub fn network_shortcuts() -> Vec<(String, PathBuf)> { crate::gvfs::mounts() }
     pub fn map_drive_dialog(_owner: isize) {}
     pub fn disconnect_drive_dialog(_owner: isize) {}
+    /// The Windows windows the Network menu starts. Linux has none of them: the menu's items do nothing here.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NetCmd { SharingCenter, Adapters, Settings, AdvancedSharing, AddLocation }
+    pub fn run_net_command(_c: NetCmd) {}
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum SignInPlace {
         Drive(char),
@@ -1072,6 +1061,7 @@ pub mod recycle_settings {
 
 pub mod removal {
     pub fn start(_on_eject: impl Fn(char, std::sync::mpsc::Sender<()>) + Send + 'static) {}
+    pub fn on_stayed(_f: impl Fn(char) + Send + Sync + 'static) {}
 }
 
 pub mod scrollbars {
@@ -1129,16 +1119,49 @@ pub mod security {
         format!("gid:{gid}")
     }
 
-    /// Formats a POSIX mode bitmask as e.g. `rwxr-xr-x (0755)`.
+    /// Formats a POSIX mode bitmask as e.g. `rwxr-xr-x (0755)`. The setuid, setgid and sticky bits show the way `ls -l` writes
+    /// them: an `s` or `t` in the place of the `x` they sit on, a capital letter when that `x` is not set (`rwsr-xr-x`, `rwxrwxrwt`).
     pub fn format_mode(mode: u32) -> String {
         let bits = mode & 0o7777;
         let mut s = String::with_capacity(9);
-        for shift in [6, 3, 0] {
+        // (the shift of the class's three bits, the special bit that takes the place of its `x`, the letter when `x` is set)
+        for (shift, special, letter) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
             s.push(if bits & (4 << shift) != 0 { 'r' } else { '-' });
             s.push(if bits & (2 << shift) != 0 { 'w' } else { '-' });
-            s.push(if bits & (1 << shift) != 0 { 'x' } else { '-' });
+            let x = bits & (1 << shift) != 0;
+            s.push(match (bits & special != 0, x) {
+                (true, true) => letter,
+                (true, false) => letter.to_ascii_uppercase(),
+                (false, true) => 'x',
+                (false, false) => '-',
+            });
         }
         format!("{s} ({bits:04o})")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::format_mode;
+
+        #[test]
+        fn the_nine_permission_bits_read_like_ls() {
+            assert_eq!(format_mode(0o755), "rwxr-xr-x (0755)");
+            assert_eq!(format_mode(0o644), "rw-r--r-- (0644)");
+            assert_eq!(format_mode(0), "--------- (0000)");
+            // the file type bits of st_mode are not part of the permissions
+            assert_eq!(format_mode(0o100644), "rw-r--r-- (0644)");
+        }
+
+        #[test]
+        fn setuid_setgid_and_sticky_take_the_place_of_x() {
+            assert_eq!(format_mode(0o4755), "rwsr-xr-x (4755)", "passwd: setuid with x");
+            assert_eq!(format_mode(0o4644), "rwSr--r-- (4644)", "setuid without x is a capital S");
+            assert_eq!(format_mode(0o2755), "rwxr-sr-x (2755)");
+            assert_eq!(format_mode(0o2745), "rwxr-Sr-x (2745)");
+            assert_eq!(format_mode(0o1777), "rwxrwxrwt (1777)", "/tmp");
+            assert_eq!(format_mode(0o1776), "rwxrwxrwT (1776)");
+            assert_eq!(format_mode(0o7777), "rwsrwsrwt (7777)");
+        }
     }
 
     pub fn read(path: &Path) -> anyhow::Result<Security> {
@@ -1861,14 +1884,6 @@ pub mod thumb_disk {
     pub fn key_for(_path: &Path, _px: u32, _fit: u32, _kind: u8) -> Option<(Arc<Store>, Key)> { None }
     pub fn get_safe(_store: &Store, _key: &Key) -> Option<Bgra> { None }
     pub fn put_safe(_store: &Store, _key: &Key, _b: &Bgra) {}
-}
-
-pub mod embedded_thumb {
-    use std::path::Path;
-    use crate::thumbs::Bgra;
-    pub fn set_enabled(_on: bool) {}
-    pub fn handles(_path: &Path) -> bool { false }
-    pub fn thumbnail(_path: &Path, _size: u32) -> Option<Bgra> { None }
 }
 
 pub mod wt_profiles {

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{Along, App, Axis, Bounds, Div, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    InspectorElementId, LayoutId, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, Position, ScrollHandle, Style, Styled, TouchDragEvent, TouchPhase, UniformListScrollHandle, Window,
     div, fill, point, px, relative, size};
 
@@ -27,6 +27,54 @@ pub fn vertical_indicator(viewport: Pixels, content: Pixels, top: Pixels, minimu
         .rounded(radius::PILL).bg(ink.opacity(scroll::INDICATOR_OPACITY)))
 }
 
+/// What a bar reads its place from and scrolls.
+#[derive(Clone)]
+enum Handle {
+    Scroll(ScrollHandle),
+    /// A list whose rows are measured as they come into view: its height is still found out while it scrolls.
+    List(ListState),
+}
+
+impl Handle {
+    fn bounds(&self) -> Bounds<Pixels> {
+        match self {
+            Self::Scroll(h) => h.bounds(),
+            Self::List(l) => l.viewport_bounds(),
+        }
+    }
+
+    fn max_offset(&self) -> Point<Pixels> {
+        match self {
+            Self::Scroll(h) => h.max_offset(),
+            Self::List(l) => l.max_offset_for_scrollbar(),
+        }
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        match self {
+            Self::Scroll(h) => h.offset(),
+            Self::List(l) => l.scroll_px_offset_for_scrollbar(),
+        }
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        match self {
+            Self::Scroll(h) => h.set_offset(offset),
+            Self::List(l) => l.set_offset_from_scrollbar(offset),
+        }
+    }
+
+    /// The thumb is taken or let go. A list keeps its height as it is while held: rows measured on the way moved the thumb away
+    /// from under the pointer.
+    fn hold(&self, held: bool) {
+        match self {
+            Self::Scroll(_) => {}
+            Self::List(l) if held => l.scrollbar_drag_started(),
+            Self::List(l) => l.scrollbar_drag_ended(),
+        }
+    }
+}
+
 enum Viewport {
     Handle,
     Layout,
@@ -36,7 +84,7 @@ enum Viewport {
 
 pub struct Scrollbar {
     id: ElementId,
-    handle: ScrollHandle,
+    handle: Handle,
     axis: Axis,
     mode: ScrollbarMode,
     viewport: Viewport,
@@ -45,7 +93,11 @@ pub struct Scrollbar {
 
 impl Scrollbar {
     pub fn vertical(id: impl Into<ElementId>, handle: &ScrollHandle, mode: ScrollbarMode) -> Self {
-        Self { id: id.into(), handle: handle.clone(), axis: Axis::Vertical, mode, viewport: Viewport::Handle, classic: None }
+        Self::on(id.into(), Handle::Scroll(handle.clone()), mode)
+    }
+
+    fn on(id: ElementId, handle: Handle, mode: ScrollbarMode) -> Self {
+        Self { id, handle, axis: Axis::Vertical, mode, viewport: Viewport::Handle, classic: None }
     }
 
     pub fn horizontal(id: impl Into<ElementId>, handle: &ScrollHandle, mode: ScrollbarMode) -> Self {
@@ -54,6 +106,11 @@ impl Scrollbar {
 
     pub fn list(id: impl Into<ElementId>, rows: &UniformListScrollHandle, mode: ScrollbarMode) -> Self {
         Self::vertical(id, &rows.0.borrow().base_handle, mode)
+    }
+
+    /// For a `gpui::list`, whose rows each have their own height (the pages of a PDF).
+    pub fn measured(id: impl Into<ElementId>, rows: &ListState, mode: ScrollbarMode) -> Self {
+        Self::on(id.into(), Handle::List(rows.clone()), mode)
     }
 
     /// The sidebar's track can span pinned rows above the scrolling tree.
@@ -153,7 +210,7 @@ impl Element for Scrollbar {
         let inset = if self.classic.is_some() { scroll::CLASSIC_INSET } else { scroll::INSET };
         let Some(thumb) = Thumb::new(track, self.axis, bounds.size.along(self.axis), extent, offset, inset) else {
             // A resize can remove the track before the pointer is released.
-            state.grab.set(None);
+            state.release(&self.handle);
             state.activity.set(Activity::default());
             return None;
         };
@@ -217,7 +274,7 @@ impl Thumb {
         (self.travel > px(0.)).then(|| -self.extent * (distance / self.travel).clamp(0., 1.))
     }
 
-    fn move_to(self, handle: &ScrollHandle, pointer: Point<Pixels>, grab: Pixels) -> bool {
+    fn move_to(self, handle: &Handle, pointer: Point<Pixels>, grab: Pixels) -> bool {
         let Some(offset) = self.offset(pointer, grab) else { return false };
         let current = handle.offset();
         if current.along(self.axis) == offset {
@@ -356,7 +413,20 @@ impl State {
         }).detach();
     }
 
-    fn listen(self: &Rc<Self>, handle: &ScrollHandle, thumb: Thumb, hit: Hitbox, visible: bool, hover: bool, over_thumb: bool, window: &mut Window) {
+    fn take(&self, handle: &Handle, grab: Option<Pixels>) {
+        self.grab.set(grab);
+        if grab.is_some() {
+            handle.hold(true);
+        }
+    }
+
+    fn release(&self, handle: &Handle) {
+        if self.grab.take().is_some() {
+            handle.hold(false);
+        }
+    }
+
+    fn listen(self: &Rc<Self>, handle: &Handle, thumb: Thumb, hit: Hitbox, visible: bool, hover: bool, over_thumb: bool, window: &mut Window) {
         let view = window.current_view();
         let state = self.clone();
         let scroll = handle.clone();
@@ -388,7 +458,7 @@ impl State {
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase.bubble() && event.button == MouseButton::Left && track.is_hovered(window) {
                 if let Some(grab) = thumb.grab(event.position) {
-                    state.grab.set(Some(grab));
+                    state.take(&scroll, Some(grab));
                 } else {
                     thumb.move_to(&scroll, event.position, thumb.length / 2.);
                 }
@@ -399,8 +469,9 @@ impl State {
         let state = self.clone();
         let scroll = handle.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-            if phase.capture() && event.button == MouseButton::Left && let Some(grab) = state.grab.take() {
+            if phase.capture() && event.button == MouseButton::Left && let Some(grab) = state.grab.get() {
                 thumb.move_to(&scroll, event.position, grab);
+                state.release(&scroll);
                 cx.notify(view);
             }
         });
@@ -414,14 +485,14 @@ impl State {
                 if window.default_prevented() || !hit.is_hovered_at(event.start_position, window) {
                     return;
                 }
-                state.grab.set(thumb.grab(event.start_position));
+                state.take(&scroll, thumb.grab(event.start_position));
             }
             let Some(grab) = state.grab.get() else { return };
             if event.phase != TouchPhase::Cancelled {
                 thumb.move_to(&scroll, event.position, grab);
             }
             if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
-                state.grab.set(None);
+                state.release(&scroll);
             }
             window.prevent_default();
             cx.stop_propagation();
@@ -464,13 +535,26 @@ mod tests {
         let center = thumb.bounds(track, scroll::THUMB, false).center();
         assert_eq!(center.x, track.center().x);
         let grab = thumb.grab(center).unwrap();
-        let handle = ScrollHandle::new();
+        let handle = Handle::Scroll(ScrollHandle::new());
         handle.set_offset(point(px(-120.), px(-23.)));
         assert!(!thumb.move_to(&handle, center, grab));
         assert!(thumb.move_to(&handle, view.origin, grab));
         assert_eq!(handle.offset(), point(px(0.), px(-23.)));
         assert!(thumb.move_to(&handle, point(view.right(), px(0.)), grab));
         assert_eq!(handle.offset(), point(px(-240.), px(-23.)));
+    }
+
+    #[test]
+    fn a_measured_list_keeps_its_height_only_while_the_thumb_is_held() {
+        let list = ListState::new(3, gpui::ListAlignment::Top, px(0.));
+        let (handle, state) = (Handle::List(list.clone()), State::default());
+        // a touch beside the thumb takes nothing
+        state.take(&handle, None);
+        assert!(!list.is_scrollbar_dragging());
+        state.take(&handle, Some(px(4.)));
+        assert!(list.is_scrollbar_dragging());
+        state.release(&handle);
+        assert!(!list.is_scrollbar_dragging() && state.grab.get().is_none());
     }
 
     #[test]

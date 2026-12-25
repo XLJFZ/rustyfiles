@@ -292,9 +292,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(foldersChanged(_:)), name: .rfFoldersChanged, object: nil)
 
-        tabs = [BrowserTab(url: url)]
+        tabs = [Self.freshTab(url)]
         tab.selection = name.map { [$0] } ?? []
-        load(tab)
+        loadPanes(of: tabs[0])
         refreshTabs()
     }
 
@@ -756,12 +756,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         saveTabState()
         // General › A new tab opens: Home, or the folder of the tab it opens from
         let here = tab.isPage ? BrowserTab.homeURL : tab.url
-        let t = BrowserTab(url: AppSettings.newTabOpens == "current" ? here : BrowserTab.homeURL)
+        let t = Self.freshTab(AppSettings.newTabOpens == "current" ? here : BrowserTab.homeURL)
         tabs.insert(t, at: active + 1)
         active += 1
         navBar.omnibar.end()
         leaveDualLayout()
-        load(t)
+        loadPanes(of: t)
         refreshTabs()
         if AppSettings.newTabAddress { DispatchQueue.main.async { [weak self] in self?.navBar.omnibar.begin(.path) } }
     }
@@ -776,7 +776,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// A new tab right after the active one, showing `url`.
     func openTab(_ url: URL, activate: Bool? = nil, selecting name: String? = nil) {
         saveTabState()
-        let t = BrowserTab(url: url)
+        let t = Self.freshTab(url)
         if let name { t.selection = [name] }
         tabs.insert(t, at: active + 1)
         // General › Always switch to a newly opened tab; off: it waits behind the current one
@@ -787,15 +787,32 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         active += 1
         navBar.omnibar.end()
         leaveDualLayout()
-        load(t)
+        loadPanes(of: t)
         refreshTabs()
+    }
+
+    /// A tab for `url`, split at once with Settings › General › Open new tabs in dual pane (issue
+    /// 5621). As on Windows only a folder's tab and Home's are: Settings, a search or a tag stay
+    /// in one pane. The second pane starts where View › Dual Pane starts it.
+    private static func freshTab(_ url: URL) -> BrowserTab {
+        let t = BrowserTab(url: url)
+        if AppSettings.dualPaneNewTabs, t.isHome || (url.isFileURL && !t.isPage) {
+            t.right = BrowserTab(url: t.isHome ? FileManager.default.homeDirectoryForCurrentUser : url)
+        }
+        return t
+    }
+
+    private func loadPanes(of t: BrowserTab) {
+        load(t)
+        if let r = t.right { load(r) }
     }
 
     /// A new tab came in front of a split one: the window is laid out for it at once (issue 969:
     /// Settings opened from a split tab kept the other pane on screen until something else laid
     /// the window out, some seconds later).
     private func leaveDualLayout() {
-        if !dual { rightActive = false }
+        // (a new tab that is split itself starts in its first pane)
+        rightActive = false
         leftList.card.isActivePane = false
         rightList.card.isActivePane = false
         root.needsLayout = true
@@ -840,9 +857,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         let urls = addresses.compactMap(Sessions.url)
         guard !urls.isEmpty else { return }
         tabs.forEach { $0.stopDiskScansInBothPanes() }
-        tabs = urls.map { BrowserTab(url: $0) }
+        tabs = urls.map(Self.freshTab)
         active = min(max(a, 0), tabs.count - 1)
-        load(tab)
+        leaveDualLayout()
+        loadPanes(of: tabs[active])
         refreshTabs()
     }
 
@@ -1746,6 +1764,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func showCards(_ sender: Any?) { list.setViewMode(.cards) }
     @objc func showListStyle(_ sender: Any?) { list.setViewMode(.list) }
     @objc func showColumns(_ sender: Any?) { list.setViewMode(.columns) }
+    @objc func showGallery(_ sender: Any?) { list.setViewMode(.gallery) }
 
     /// Properties of the selection, or of the folder shown when nothing is selected (⌘I).
     @objc func showProperties(_ sender: Any?) { list.showProperties() }
@@ -1818,6 +1837,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             return true
         case #selector(showColumns(_:)):
             item.state = list.viewMode == .columns ? .on : .off
+            return true
+        case #selector(showGallery(_:)):
+            item.state = list.viewMode == .gallery ? .on : .off
             return true
         case #selector(zoomIn(_:)), #selector(zoomOut(_:)): return !tab.isPage
         case #selector(toggleAllGroups(_:)): return list.groupsApply && !list.groupCounts.isEmpty
