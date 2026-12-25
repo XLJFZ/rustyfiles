@@ -119,6 +119,7 @@ fn selection_key(generation: u64, entries_gen: u64, selected: &HashSet<u32>, mar
 
 #[derive(Default)]
 pub(super) struct SelDurationState {
+    fast_key: Option<(u64, u64, u64, bool)>,
     key: Option<SelectionKey>,
     result: Option<SelectionDuration>,
     job_gen: u64,
@@ -374,6 +375,7 @@ impl FolderView {
             c.store(true, Ordering::Relaxed);
         }
         self.sel_dur._task = None;
+        self.sel_dur.fast_key = None;
         self.sel_dur.key = None;
         self.sel_dur.result = None;
         self.sel_dur.job_gen = self.sel_dur.job_gen.wrapping_add(1);
@@ -385,7 +387,8 @@ impl FolderView {
 
     pub(crate) fn sync_selection_duration(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if !enabled || self.loading || self.selected.is_empty() {
-            if self.sel_dur.key.is_some()
+            if self.sel_dur.fast_key.is_some()
+                || self.sel_dur.key.is_some()
                 || self.sel_dur.result.is_some()
                 || self.sel_dur.cancel.is_some()
                 || self.sel_dur._task.is_some()
@@ -395,8 +398,14 @@ impl FolderView {
             return;
         }
 
+        let fast = (self.generation, self.entries_gen, self.selection_gen, self.marquee.is_some());
+        if self.sel_dur.fast_key == Some(fast) {
+            return;
+        }
+
         let key = selection_key(self.generation, self.entries_gen, &self.selected, self.marquee.is_some());
         if self.sel_dur.key == Some(key) {
+            self.sel_dur.fast_key = Some(fast);
             return;
         }
 
@@ -408,6 +417,7 @@ impl FolderView {
         };
         let Some(check_network) = check_network else {
             self.sel_duration_reset();
+            self.sel_dur.fast_key = Some(fast);
             self.sel_dur.key = Some(key);
             return;
         };
@@ -427,6 +437,7 @@ impl FolderView {
 
         if candidates.is_empty() {
             self.sel_duration_reset();
+            self.sel_dur.fast_key = Some(fast);
             self.sel_dur.key = Some(key);
             return;
         }
@@ -473,6 +484,7 @@ impl FolderView {
         self.sel_dur._task = None;
         self.sel_dur.job_gen = self.sel_dur.job_gen.wrapping_add(1);
         let my_gen = self.sel_dur.job_gen;
+        self.sel_dur.fast_key = Some(fast);
         self.sel_dur.key = Some(key);
 
         if todo.is_empty() || self.marquee.is_some() || todo.len() > MAX_FAST_PROBE {

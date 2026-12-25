@@ -449,6 +449,8 @@ pub struct Host {
     last_primary: Option<MonitorInfo>,
     /// Incremented on each display wake so at most one delayed band-backdrop recovery retry stays active.
     wake_gen: u64,
+    /// Polls backdrop brightness for adaptive tone; runs only while `Settings::dock_adaptive_tone` is on.
+    tone_watch: Option<Task<()>>,
 }
 
 impl Global for Host {}
@@ -1254,6 +1256,7 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     super::corners::refresh(cx);
     super::gaps::refresh(cx);
     super::band_backdrop::refresh(cx);
+    super::thin::sync_poller(cx);
 }
 
 /// Per-monitor inputs for the maximised-dock backdrop animator (`band_backdrop.rs`).
@@ -1452,6 +1455,62 @@ pub(super) fn poll_tones_now(cx: &mut App) {
     }
     if changed {
         crate::shell::cover::refresh_dock_windows(cx);
+    }
+}
+
+/// What [`sync_tone_watch`] should do with the 250 ms adaptive-tone poller given the setting and whether it is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToneWatchAct {
+    Keep,
+    Start,
+    StopAndRevert,
+}
+
+/// Decides whether to start, stop, or keep the periodic adaptive-tone poller.
+fn tone_watch_action(adaptive_on: bool, running: bool) -> ToneWatchAct {
+    match (adaptive_on, running) {
+        (true, false) => ToneWatchAct::Start,
+        (false, true) => ToneWatchAct::StopAndRevert,
+        _ => ToneWatchAct::Keep,
+    }
+}
+
+/// Runs the periodic `TONE_EVERY` adaptive-tone poller only while `Settings::dock_adaptive_tone` is enabled.
+/// When toggled off, cancels the timer and polls once immediately so islands ease back to the system tone
+/// while preserving any active `backdrop_dark` lock.
+fn sync_tone_watch(cx: &mut App) {
+    let adaptive_on = cx.try_global::<Settings>().is_some_and(|s| s.dock_adaptive_tone);
+    let Some(host) = cx.try_global::<Host>() else { return };
+    match tone_watch_action(adaptive_on, host.tone_watch.is_some()) {
+        ToneWatchAct::Keep => {}
+        ToneWatchAct::StopAndRevert => {
+            if let Some(h) = host_mut(cx) {
+                h.tone_watch = None;
+            }
+            poll_tones_now(cx);
+        }
+        ToneWatchAct::Start => {
+            // The brightness behind each glass, four times a second: the engine measures it at its draws and keeps the last value
+            // per window; here an island only looks at it. Nothing is drawn unless an island's foreground has to turn.
+            let task = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(TONE_EVERY).await;
+                    let alive = cx.update(|cx| {
+                        if !cx.has_global::<Host>() {
+                            return false;
+                        }
+                        poll_tones_now(cx);
+                        true
+                    });
+                    if !alive {
+                        break;
+                    }
+                }
+            });
+            if let Some(h) = host_mut(cx) {
+                h.tone_watch = Some(task);
+            }
+        }
     }
 }
 
@@ -1671,6 +1730,7 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
         SystemEvent::FullscreenHint => {
             look_for_fullscreen(cx);
         }
+        SystemEvent::WindowChangedMonitor => super::task_feed::window_changed_monitor(),
         SystemEvent::ShellChanged(mode) => crate::shell::live::on_shell_changed(mode, cx),
         SystemEvent::TimeChanged => {
             for right in right_islands(cx) {
@@ -2743,6 +2803,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::notif_state::sync(cx);
     // (read by every island's next look at its backdrop)
     super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
+    sync_tone_watch(cx);
     // the published calendar's events follow its address (fetched again only when it changed)
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
     // (the previews' size is read when one opens)
@@ -3021,6 +3082,7 @@ pub fn shutdown(cx: &mut App) {
     super::panel::shutdown(cx);
     rf_win::dock::system::watch_all_monitors(false);
     host.secondary_watch = None;
+    host.tone_watch = None;
     for dock in &mut host.docks {
         close_windows(dock, cx);
     }
@@ -3085,6 +3147,9 @@ fn open_island<V: Render + 'static>(
 
 /// The dock process's start (called once, with the settings loaded, after the application is running).
 pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
+    // (this process is started with NUL standard handles, and every program it starts would inherit them: issue 5824)
+    #[cfg(windows)]
+    rf_win::stdhandles::drop_null_std_handles();
     let prefs = Prefs::of(cx.global::<Settings>());
     // (before the islands are made: each glass takes the switch and opacity when it is made)
     super::look::set_follows_app_theme(prefs.app_theme);
@@ -3191,6 +3256,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         autohide_watch: None,
         last_primary: rf_win::dock::primary_monitor(),
         wake_gen: 0,
+        tone_watch: None,
     };
     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass
     // is told where it is in its window now, before it starts: it never covers the whole window, not even for a frame.
@@ -3235,6 +3301,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     apply_reserve(cx);
     // auto-hide's watch (nothing runs while the setting is off)
     sync_autohide(cx);
+    // adaptive tone's watch (nothing runs while the setting is off)
+    sync_tone_watch(cx);
     // the screen's bottom corners: Start and Show desktop
     super::corners::start(cx);
     // the room between the islands as a right-click target (nothing runs while the setting is off)
@@ -3375,30 +3443,6 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
             });
             let Some(wait) = wait else { break };
             cx.background_executor().timer(wait).await;
-        }
-    })
-    .detach();
-
-    // The brightness behind each glass, four times a second: the engine measures it at its draws and keeps the last value per window;
-    // here an island only looks at it. Nothing is drawn unless an island's foreground has to turn.
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(TONE_EVERY).await;
-            let alive = cx.update(|cx| {
-                let Some(host) = cx.try_global::<Host>() else { return false };
-                let now = backdrop::now_ms();
-                let mut changed = false;
-                for p in host.docks.iter().flat_map(|d| &d.placed) {
-                    changed |= p.glass.borrow_mut().poll_tone(now);
-                }
-                if changed {
-                    crate::shell::cover::refresh_dock_windows(cx);
-                }
-                true
-            });
-            if !alive {
-                break;
-            }
         }
     })
     .detach();
@@ -3990,5 +4034,15 @@ mod tests {
         assert!(outside(9, 1000), "on the margin, outside the glass (the window is there, the glass is not)");
         assert!(outside(1500, 100), "elsewhere");
         assert!(!outside(300, 500), "on the panel");
+    }
+
+    #[test]
+    fn adaptive_tone_timer_runs_only_while_setting_is_enabled() {
+        use super::{ToneWatchAct, tone_watch_action};
+        assert!(!Settings::default().dock_adaptive_tone, "adaptive tone is off by default");
+        assert_eq!(tone_watch_action(false, false), ToneWatchAct::Keep, "stays stopped while off");
+        assert_eq!(tone_watch_action(true, false), ToneWatchAct::Start, "starts when turned on");
+        assert_eq!(tone_watch_action(true, true), ToneWatchAct::Keep, "keeps running while on");
+        assert_eq!(tone_watch_action(false, true), ToneWatchAct::StopAndRevert, "stops and reverts when turned off");
     }
 }

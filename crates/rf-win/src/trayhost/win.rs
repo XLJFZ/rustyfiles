@@ -868,6 +868,7 @@ fn note_local(msg: u32) {
 fn tick() {
     let Some(core) = core_rc() else { return };
     core.shared.beat();
+    core.end_unshown_balloons();
     // Only probe Explorer's tray window on ticks that will actually mirror it (`MIRROR_EVERY`), outside the lifecycle's cell.
     let need_explorer = LIFE.with(|l| l.try_borrow().ok().and_then(|g| g.as_ref().map(|life| life.next_tick_mirrors())).unwrap_or(false));
     let explorer = if need_explorer { core.explorer_tray() } else { None };

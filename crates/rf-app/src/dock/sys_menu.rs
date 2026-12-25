@@ -619,7 +619,7 @@ impl MenuView {
                 self.finish_chosen(cx);
             }
             Act::TaskManager => {
-                if crate::settings::dock_hypertask() {
+                if crate::settings::other_task_manager() {
                     // The menu has the foreground until its closing animation finishes.
                     cx.spawn(async move |_, cx| {
                         cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;
@@ -641,7 +641,7 @@ impl MenuView {
                 self.finish_chosen(cx);
             }
             Act::Power => {
-                self.power_items = power::items(power::hibernate_offered());
+                self.power_items = power::items(power::hibernate_offered(), power::switch_user_offered());
                 self.power_hi = 1;
                 self.set_power(PowerMenu::Open, window, cx);
             }

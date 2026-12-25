@@ -20,6 +20,8 @@ use crate::settings::Settings;
 
 static SETTINGS: RwLock<Choices> = RwLock::new(Choices { kinds: [IconChoice::Follow; 5], show_icons: IconChoice::Follow });
 static MENU_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// "Hide files by name": the patterns of the files the desktop leaves out (issue 3794), folded.
+static HIDE_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
 /// The choices the settings hold.
 pub fn from_settings(s: &Settings) -> Choices {
@@ -65,13 +67,18 @@ pub fn source() -> Arc<dyn Fn() -> Choices + Send + Sync> {
 
 /// Takes the choices from the settings. `true` when they changed (the desktop must read its items again).
 pub fn update_from_settings(s: &Settings) -> bool {
-    let new = from_settings(s);
-    let mut cur = SETTINGS.write();
-    if *cur == new {
+    let (new, names) = (from_settings(s), crate::settings::hide_names(s));
+    let (mut cur, mut cur_names) = (SETTINGS.write(), HIDE_NAMES.write());
+    if *cur == new && *cur_names == names {
         return false;
     }
-    *cur = new;
+    (*cur, *cur_names) = (new, names);
     true
+}
+
+/// The patterns of the files to leave out, as last taken from the settings.
+pub fn hide_names() -> Vec<String> {
+    HIDE_NAMES.read().clone()
 }
 
 /// The menu's "show desktop icons" switch (from the layout file at load, from the menu after that).
@@ -139,6 +146,11 @@ mod tests {
         update_from_settings(&s);
         assert!(!update_from_settings(&s), "nothing changed the second time");
         assert_eq!(current().of(VirtualKind::Network), IconChoice::Show);
+        (s.hide_names, s.hide_name_list) = (true, "ZZZZZ*; *".into());
+        assert!(update_from_settings(&s), "a name to hide is a change");
+        assert_eq!(hide_names(), ["zzzzz*"], "a pattern for every file is no pattern");
+        s.hide_names = false;
+        assert!(update_from_settings(&s) && hide_names().is_empty(), "the list is kept, but off");
         *SETTINGS.write() = before;
     }
 }

@@ -65,6 +65,28 @@ enum Addons {
 
     static func program(_ id: String) -> URL? { installed(id)?.program }
 
+    /// An add-on that is a Mac app (inalterm: its program in inalterm.app/Contents/MacOS): the app, so it
+    /// opens as an app (its Dock icon, its menu) and not as a bare program.
+    static func app(_ id: String) -> URL? {
+        guard let p = program(id) else { return nil }
+        let bundle = p.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        return bundle.pathExtension == "app" ? bundle : nil
+    }
+
+    /// Opens an add-on that is an app. With arguments (inalterm's `--cwd <folder>`) it starts a new
+    /// instance, since a running one would not see them; false when the add-on is not installed.
+    @MainActor @discardableResult
+    static func open(_ id: String, arguments: [String] = []) -> Bool {
+        guard let app = app(id) else { return false }
+        let config = NSWorkspace.OpenConfiguration()
+        config.arguments = arguments
+        config.createsNewApplicationInstance = !arguments.isEmpty
+        NSWorkspace.shared.openApplication(at: app, configuration: config) { _, e in
+            if let e { NSLog("add-on \(id) did not open: \(e.localizedDescription)") }
+        }
+        return true
+    }
+
     /// Whether `a` is a newer version than `b` ("0.2.0" > "0.1.9"; a leading "v" is ignored).
     static func newer(_ a: String, than b: String) -> Bool {
         func parts(_ s: String) -> [Int] { s.trimmingCharacters(in: CharacterSet(charactersIn: "v")).split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 } }

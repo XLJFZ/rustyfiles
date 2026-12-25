@@ -961,6 +961,15 @@ impl FolderView {
         true
     }
 
+    /// Sorts by the property column again when the list is sorted by one. `false`: it is not.
+    pub(super) fn props_sort_again(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.props.sort.is_none() {
+            return false;
+        }
+        self.props_start_job(Purpose::Sort, cx);
+        true
+    }
+
     /// The fixed sort a click on a fixed column's header starts, as `SortSpec::toggled` does for a new key.
     pub(super) fn props_fixed_sort(&self, key: SortKey) -> SortSpec {
         let dir = match key {
@@ -1102,7 +1111,7 @@ struct JobInput {
     id: u64,
     purpose: Purpose,
     base: PathBuf,
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
     name: Arc<str>,
     kind: PropKind,
     spec: SortSpec,
@@ -1256,6 +1265,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
 
+    use rf_core::propcols::{PropCell, PropValue};
     use rf_core::{SortDir, SortKey, SortSpec};
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
@@ -1268,7 +1278,7 @@ mod tests {
     use {
         std::time::Duration,
         parking_lot::Mutex,
-        rf_core::propcols::{PropCache, PropCell, PropValue},
+        rf_core::propcols::PropCache,
         rf_core::{Entry, EntryKind},
         rf_win::propcols::{FakeSource, ReadFail},
         super::{Progress, RETRY_AFTER, backoff, gather, pc, wp},

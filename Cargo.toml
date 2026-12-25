@@ -154,6 +154,8 @@ windows = { version = "0.62", features = [
     # the dock's notification panel: UserNotificationListener (the list other apps have posted, read-only polling) and the app behind each
     "UI_Notifications",
     "UI_Notifications_Management",
+    # Windows' own question whether to pin rustyfiles to the taskbar (rf-win taskbar_pin.rs)
+    "UI_Shell",
     # our own toasts (Ferry's questions and arrivals: rf-win toast_post.rs)
     "Data_Xml_Dom",
     "ApplicationModel",

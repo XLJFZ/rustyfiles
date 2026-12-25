@@ -46,6 +46,7 @@ struct Run<'a> {
     total_items: u32,
     done_bytes: u64,
     total_bytes: u64,
+    last_report: Option<std::time::Instant>,
     errors: Vec<String>,
 }
 
@@ -59,12 +60,24 @@ impl Run<'_> {
     }
     fn step(&mut self, name: &Path) {
         self.done_items = (self.done_items + 1).min(self.total_items.max(1));
+        self.last_report = Some(std::time::Instant::now());
         let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
-        (self.tracker.on_progress)(self.done_items, self.total_items.max(1), label);
+        (self.tracker.on_progress)(self.total_items.max(1), self.done_items, label);
     }
     fn add_bytes(&mut self, n: u64) {
         self.done_bytes += n;
         self.tracker.bytes.set(self.done_bytes, self.total_bytes);
+    }
+    /// Records a copied chunk and emits a throttled progress report (at most every 50 ms,
+    /// matching Windows' `fastcopy`) so a single large file keeps updating speed, ETA and the
+    /// current filename while it copies instead of stalling until the file finishes.
+    fn add_chunk(&mut self, n: u64, name: &Path) {
+        self.add_bytes(n);
+        if self.last_report.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)) {
+            self.last_report = Some(std::time::Instant::now());
+            let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
+            (self.tracker.on_progress)(self.total_items.max(1), self.done_items, label);
+        }
     }
     /// Bytes that will not go through the engine after all (an item renamed instead of copied):
     /// they leave the total, so the bar stays right without the speed meter seeing them arrive at
@@ -162,7 +175,7 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
         }
         to.write_all(&buf[..n])?;
         copied += n as u64;
-        run.add_bytes(n as u64);
+        run.add_chunk(n as u64, src);
         // the speed limit from Settings (bytes per second, 0 = none)
         if limit > 0 {
             let should = Duration::from_secs_f64(copied as f64 / limit as f64);
@@ -378,9 +391,9 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     for (src, _) in &plan {
         measure(src, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, errors: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new() };
     tracker.bytes.set(0, totals.bytes);
-    (tracker.on_progress)(0, totals.items.max(1), None);
+    (tracker.on_progress)(totals.items.max(1), 0, None);
 
     for item in &mut plan {
         if run.cancelled() {
@@ -482,7 +495,7 @@ pub fn delete_permanent(paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<
     for p in paths {
         measure(p, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, errors: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new() };
     for p in paths {
         if !delete_tree(p, &mut run) {
             return Ok(false);
@@ -501,9 +514,9 @@ fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], trac
     for p in paths {
         measure(p, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, errors: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new() };
     tracker.bytes.set(0, totals.bytes);
-    (tracker.on_progress)(0, totals.items.max(1), None);
+    (tracker.on_progress)(totals.items.max(1), 0, None);
     for p in paths {
         if run.cancelled() {
             return Ok(false);
@@ -723,7 +736,7 @@ mod tests {
             let src = d.join("note.txt");
             std::fs::write(&src, b"second").unwrap();
             let first = out.join("note.txt");
-            let t = Tracker::new(Box::new(move |done, _, _| {
+            let t = Tracker::new(Box::new(move |_, done, _| {
                 if done == 0 {
                     std::fs::write(&first, b"first").unwrap();
                 }
@@ -891,6 +904,55 @@ mod tests {
         }));
         assert!(transfer(Transfer::Move, &[src], &d.join("out"), &t).is_err());
         assert_eq!(std::fs::read(d.join("out/a")).unwrap(), b"old", "a failed move leaves the destination as it was");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn progress_reports_total_before_done_and_emits_mid_file_chunks() {
+        let d = scratch("progress-order");
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::fs::write(d.join("a"), b"1").unwrap();
+        std::fs::write(d.join("b"), b"2").unwrap();
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u32, u32)>::new()));
+        let seen = reports.clone();
+        let t = Tracker::new(
+            Box::new(move |total, done, _| {
+                seen.lock().unwrap().push((total, done));
+            }),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        assert!(transfer(Transfer::Copy, &[d.join("a"), d.join("b")], &d.join("out"), &t).unwrap());
+        let reports = reports.lock().unwrap();
+        assert_eq!(reports.first().copied(), Some((2, 0)));
+        assert_eq!(reports.last().copied(), Some((2, 2)));
+        assert!(reports.iter().all(|&(total, done)| total == 2 && done <= total), "{reports:?}");
+        drop(reports);
+
+        // A single multi-chunk file must also emit mid-file progress with partial bytes so the
+        // speed meter and ETA keep updating while it copies.
+        let big = d.join("big.bin");
+        let size = (2 << 20) as u64;
+        std::fs::write(&big, vec![0xAB; size as usize]).unwrap();
+        let bytes = Arc::new(crate::fileops::ByteProgress::default());
+        let chunk_reports = Arc::new(std::sync::Mutex::new(Vec::<(u32, u32, Option<String>, (u64, u64))>::new()));
+        let seen_chunks = chunk_reports.clone();
+        let bytes_read = bytes.clone();
+        let mut t2 = Tracker::new(
+            Box::new(move |total, done, name| {
+                seen_chunks.lock().unwrap().push((total, done, name, bytes_read.get()));
+            }),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        t2.bytes = bytes;
+        assert!(transfer(Transfer::Copy, &[big], &d.join("out"), &t2).unwrap());
+        let chunk_reports = chunk_reports.lock().unwrap();
+        assert!(
+            chunk_reports.iter().any(|(total, done, name, (bd, bt))| {
+                *total == 1 && *done == 0 && name.as_deref() == Some("big.bin") && *bd > 0 && *bd < *bt
+            }),
+            "expected a mid-file progress report with partial bytes: {chunk_reports:?}"
+        );
+        assert_eq!(chunk_reports.last().map(|(total, done, _, b)| (*total, *done, *b)), Some((1, 1, (size, size))));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

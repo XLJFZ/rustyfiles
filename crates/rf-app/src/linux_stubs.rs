@@ -493,7 +493,8 @@ pub mod admin_helper {
 pub mod video_thumb {
     use std::path::Path;
     pub fn register() {}
-    pub fn is_video_file(_path: &Path) -> bool { false }
+    // (asked about `.ts` files only, from a worker: a transport stream is a video, not TypeScript, #5961)
+    pub fn is_video_file(path: &Path) -> bool { rf_win::thumbs::is_transport_stream_file(path) }
     pub fn handles(_path: &Path) -> bool { false }
     pub fn frame(_path: &Path, _size: u32, _place: f32) -> Option<rf_win::thumbs::Bgra> { None }
 }

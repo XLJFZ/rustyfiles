@@ -416,7 +416,7 @@ impl DesktopView {
         // everything that can block (listing the folders, asking the shell where the Desktop is, reading the wallpaper, asking for the
         // localised names) happens on this thread; the shell's own questions go through `sta::call`
         let settings = cx.global::<crate::settings::Settings>();
-        let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false };
+        let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false, hide_names: crate::settings::hide_names(settings) };
         // the choices for the system icons (Settings -> Masaüstü) are in place before the first read of the items
         super::choices::update_from_settings(settings);
         // (the preview lives in the main app, whose settings can change while it is open; a cover window's host does this itself)
@@ -803,7 +803,7 @@ impl DesktopView {
     /// What changed reaches the view through the item source's own callback.
     pub(super) fn reread_system_icons(&self) {
         if let Some(b) = self.backend.clone() {
-            let spawned = std::thread::Builder::new().name("rf-desktop-icons".into()).spawn(move || b.items.refresh_virtuals());
+            let spawned = std::thread::Builder::new().name("rf-desktop-icons".into()).spawn(move || b.items.reread());
             if let Err(e) = spawned {
                 log::warn!("desktop: could not start the system icons' refresh: {e}");
             }
@@ -1208,19 +1208,22 @@ impl DesktopView {
         };
         let label_top = self.map.len(bounds.label_y as f32);
         let label: AnyElement = match (&renaming, &lines) {
-            (Some(inp), _) => rename_frame(p.card_bg, p.accent)
-                .font_family(frame.family.clone())
-                .absolute()
-                .left(px(self.map.len(tl.text_pad as f32 / 2.0)))
-                .top(px(label_top - 2.0))
-                .w(px(w - self.map.len(tl.text_pad as f32)))
-                .h(rf_ui::tokens::input::RENAME_SLOT)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                // left aligned like every other rename box: centred text left the input cursor and the selection
-                // standing away from the letters they belong to, most of all on a long name (issue 4660)
-                .child(RenameSize::caption().single(crate::text_menu::input(inp).appearance(false)))
-                .into_any_element(),
+            // The name wraps in the box under the icon and the box grows down with it (FOCUSED_LINES at most), drawn over the tiles
+            // below so that nothing moves, as Explorer's desktop and the Grid Tiles view do it.
+            (Some(inp), _) => {
+                let line = px(self.map.len(tl.line_h as f32));
+                let box_el = rename_frame(p.card_bg, p.accent)
+                    .font_family(frame.family.clone())
+                    .absolute()
+                    .left(px(self.map.len(tl.text_pad as f32 / 2.0)))
+                    .top(px(label_top - 2.0))
+                    .w(px(w - self.map.len(tl.text_pad as f32)))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(rf_ui::input::Textarea::rename(inp, crate::text_menu::show_at, RenameSize::caption(), Some(line), px(0.)));
+                deferred(box_el).with_priority(1).into_any_element()
+            }
             (None, Some(l)) => {
                 let lh = self.map.len(tl.line_h as f32);
                 let shadow = area.map_or(Shadow::FIXED, |area| {

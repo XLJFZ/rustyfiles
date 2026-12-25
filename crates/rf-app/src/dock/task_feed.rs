@@ -93,6 +93,11 @@ fn on_change(changes: Changes) {
     }
 }
 
+/// A window went to another monitor: every island lists again, so its app leaves the one dock and comes to the other at once.
+pub fn window_changed_monitor() {
+    on_change(Changes { list: false, titles: false, active: true });
+}
+
 /// Whether a listing made at `at_events` / `age` still answers a request that comes when the counter is `now_events`.
 fn reusable(at_events: u64, now_events: u64, age: Duration) -> bool {
     at_events == now_events && age < FRESH

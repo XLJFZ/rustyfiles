@@ -81,7 +81,7 @@ pub struct KeyLayer {
     // Mouse Without Borders injects both keys. Keep these separate from physical presses and Start taps.
     remote_win: [bool; 2],
     /// None while up, otherwise whether we took the first press. Repeats and release follow it.
-    remote_keys: [Option<bool>; 2],
+    remote_keys: [Option<bool>; 3],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
     combo_down: [bool; 23],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
@@ -109,7 +109,7 @@ impl KeyLayer {
             given_up: false,
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
             remote_win: [false; 2],
-            remote_keys: [None; 2],
+            remote_keys: [None; 3],
             combo_down: [false; 23],
             combo_masked: false,
             clip_down: [None; ClipKey::ALL.len()],
@@ -181,13 +181,14 @@ impl KeyLayer {
             match k.vk {
                 VK_LWIN => self.remote_win[0] = k.down,
                 VK_RWIN => self.remote_win[1] = k.down,
-                VK_E | VK_SPACE => {
+                // (Win+Tab too: a mouse's button that sends it, as its software does, opened nothing in shell mode, issue 5946)
+                VK_E | VK_SPACE | super::machine::VK_TAB => {
                     // An injected pulse still cancels a pending physical Win tap.
                     self.win.feed(k.vk, k.down, true, false);
-                    let (slot, combo) = if k.vk == VK_E {
-                        (0, super::machine::Combo::Explorer)
-                    } else {
-                        (1, super::machine::Combo::NextLayout)
+                    let (slot, combo) = match k.vk {
+                        VK_E => (0, super::machine::Combo::Explorer),
+                        VK_SPACE => (1, super::machine::Combo::NextLayout),
+                        _ => (2, super::machine::Combo::TaskView),
                     };
                     if !k.down {
                         return self.remote_keys[slot].take().unwrap_or(false);
@@ -2278,6 +2279,25 @@ mod tests {
         }
         assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, false));
         assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer), Posted::WinCombo(Combo::NextLayout)]);
+    }
+
+    #[test]
+    fn an_injected_win_tab_opens_the_switcher_only_in_shell_mode() {
+        // issue 5946: a mouse button whose software sends Win+Tab opened nothing with no Explorer
+        use crate::winkey::Combo;
+        for shell in [false, true] {
+            let mut r = rig();
+            r.shared.set_combos(shell);
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, true));
+            assert_eq!(r.feed.push_raw(0x09, 0x0F, LLKHF_INJECTED, true), shell, "the press is taken in shell mode only");
+            assert_eq!(r.feed.push_raw(0x09, 0x0F, LLKHF_INJECTED, false), shell, "and so is its release");
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, false));
+            if shell {
+                assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::TaskView)]);
+            } else {
+                assert!(r.posted().is_empty(), "beside Explorer Win+Tab stays Task View");
+            }
+        }
     }
 
     #[test]

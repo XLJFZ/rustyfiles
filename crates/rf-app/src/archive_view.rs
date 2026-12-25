@@ -969,6 +969,30 @@ pub fn with_real_items(cx: &mut gpui::App, paths: Vec<PathBuf>, action: impl FnO
     });
 }
 
+/// Whether a drop's `sources` are still inside an archive: our own windows get the members themselves while the drag's copies are
+/// being extracted (issue 5819, `rf_win::dnd::drag_out_deferred`). (The names first: `needs_extract` asks the disk.)
+pub(crate) fn dropped_from_inside(sources: &[PathBuf]) -> bool {
+    sources.first().is_some_and(|p| is_browsable_path_by_name(p)) && needs_extract(sources)
+}
+
+/// Extracts such a drop's `sources` with progress in the Status Center, then goes on with the copies on the interface thread.
+/// Nothing is done when the extraction fails or is cancelled.
+pub(crate) fn extract_dropped(cx: &mut gpui::App, sources: Vec<PathBuf>, then: impl FnOnce(Vec<PathBuf>, &mut gpui::App) + 'static) {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    with_real_items(cx, sources, move |real| {
+        // (copied to where they go, like the copies of a drag: a move would be asked for on the same drive)
+        rf_win::dnd::mark_copy_only(&real, std::time::Duration::from_secs(60));
+        let _ = tx.send(real);
+        Ok(())
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(real) = rx.await {
+            cx.update(|cx| then(real, cx));
+        }
+    })
+    .detach();
+}
+
 /// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
 /// paste what was there before), the items are extracted, then the copies go on the clipboard
 /// unless something else was copied meanwhile. Cut copies: the archive is left as it is.
@@ -1291,6 +1315,11 @@ mod tests {
         std::fs::write(&real, b"a").unwrap();
         assert!(needs_extract(&[zip.join("a.txt")]));
         assert!(needs_extract(&[real.clone(), zip.join("alt").join("b.txt")]));
+        // a drop let go before the drag's copies were there (issue 5819); the archive itself and plain files are dropped as they are
+        assert!(dropped_from_inside(&[zip.join("a.txt"), zip.join("b.txt")]));
+        assert!(!dropped_from_inside(std::slice::from_ref(&zip)));
+        assert!(!dropped_from_inside(std::slice::from_ref(&real)));
+        assert!(!dropped_from_inside(&[]));
         assert!(!needs_extract(&[zip]));
         assert!(!needs_extract(&[real]));
         assert!(!needs_extract(&[dir.join("yok.txt")]));

@@ -142,6 +142,7 @@ mod ftp_ask;
 mod sftp_ask;
 #[cfg(windows)]
 mod shell_view;
+mod shell_address;
 mod select_box;
 mod seasonal;
 mod settings_nav;
@@ -158,6 +159,8 @@ mod suggest;
 mod notices;
 mod settings_view;
 mod share;
+#[cfg(windows)]
+mod taskbar_pin;
 #[cfg(windows)]
 mod taskbar_preview;
 #[cfg(windows)]
@@ -1752,8 +1755,8 @@ pub fn main() {
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
-        // (not from tests)
-        if registers {
+        // (not from tests; Windows only: on Linux it warned "no LOCALAPPDATA" at every start, issue 5838's log)
+        if registers && cfg!(windows) {
             match dialog_registration(DialogReg::Follow) {
                 Ok(true) => log::warn!("file dialogs: registration updated"),
                 Ok(false) => {}

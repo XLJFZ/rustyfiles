@@ -77,6 +77,9 @@ pub struct ImageCache {
     /// The keys of the pictures of a phone's items asked for so far ([`Self::device_thumb`]): the ones that failed are asked again
     /// after the folder is read again ([`Self::retry_failed_device_thumbs`]).
     device_keys: std::collections::HashSet<u64>,
+    /// The pictures on their way that are to keep their pixels when they are smaller than their box, and that box's pixels on the
+    /// screen (Settings › Sharp pixels in very small pictures). Taken out by the worker that made the picture.
+    sharp: Arc<Mutex<HashMap<u64, u32>>>,
     _task: Task<()>,
     _settings_sub: Subscription,
 }
@@ -305,6 +308,28 @@ pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
     render_pixels(b.width, b.height, b.data.clone())
 }
 
+/// The longer side up to which a picture is taken for pixel art, px (issue 3539: "small textures ranging from 16×16 to 128×128").
+const SHARP_MAX: u32 = 128;
+
+/// A picture of at most [`SHARP_MAX`] px a side made big enough for a box of `box_px`, each of its pixels a square of the same whole
+/// number of pixels. Drawn as it came, the graphics card smooths the few pixels into each other over the whole tile; from this one it
+/// only ever scales down, by less than half, and the edges stay. Any other picture is handed back as it is.
+fn with_sharp_pixels(b: Arc<Bgra>, box_px: u32) -> Arc<Bgra> {
+    let longest = b.width.max(b.height);
+    if longest == 0 || longest > SHARP_MAX || longest >= box_px || b.data.len() != (b.width * b.height * 4) as usize {
+        return b;
+    }
+    let times = box_px.div_ceil(longest) as usize;
+    let mut data = Vec::with_capacity(b.data.len() * times * times);
+    for row in b.data.chunks_exact(b.width as usize * 4) {
+        let wide: Vec<u8> = row.chunks_exact(4).flat_map(|px| std::iter::repeat_n(px, times).flatten().copied()).collect();
+        for _ in 0..times {
+            data.extend_from_slice(&wide);
+        }
+    }
+    Arc::new(Bgra { width: b.width * times as u32, height: b.height * times as u32, data })
+}
+
 /// A worker's completed picture can usually hand its pixels to GPUI without a second allocation.
 /// If the disk-cache writer still holds the same picture, clone exactly as the borrowed path does.
 fn into_render_image(b: Arc<Bgra>) -> Option<Arc<RenderImage>> {
@@ -327,7 +352,13 @@ impl ImageCache {
         let workers = std::thread::available_parallelism().map(|n| (n.get() / 4).clamp(2, 4)).unwrap_or(2);
         // video thumbnails from our own engine (rf-win does not know it; see video_thumb.rs)
         crate::video_thumb::register();
-        let pool = ThumbPool::with_priority(workers, foreground, move |r| {
+        let sharp: Arc<Mutex<HashMap<u64, u32>>> = Arc::default();
+        let boxes = sharp.clone();
+        let pool = ThumbPool::with_priority(workers, foreground, move |mut r| {
+            // (on the worker's thread)
+            if let Some(box_px) = boxes.lock().ok().and_then(|mut b| b.remove(&r.key)) {
+                r.image = r.image.map(|b| with_sharp_pixels(b, box_px));
+            }
             let _ = tx.unbounded_send(r);
         });
         let task = cx.spawn(async move |this, cx| {
@@ -416,6 +447,7 @@ impl ImageCache {
             budget: crate::thumb_cache::budget(cx),
             stats,
             device_keys: std::collections::HashSet::new(),
+            sharp,
             _task: task,
             _settings_sub: sub,
         }
@@ -580,6 +612,30 @@ impl ImageCache {
         self.native_icon(dir, e, size, cx)
     }
 
+    /// [`Self::icon_sized`] for a folder that came as a path alone (a HyperSearch result), with no attributes to say whether it has
+    /// an icon of its own: Windows is asked for this folder, under a key of its own. Taken for a plain folder, Downloads showed
+    /// as one here (issue 5893).
+    pub fn found_folder_icon(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let path = dir.join(&*e.name);
+        if rf_win::sftp::is_sftp(dir) || rf_win::ftp::is_remote(dir) {
+            return self.icon_sized(dir, e, size, cx);
+        }
+        if let Some(f) = crate::themes::icon_file(true, crate::icons::icon_ext(e), false) {
+            return self.theme_icon(f, size, cx);
+        }
+        match self.themed_picture_async(dir, e, false, size, cx) {
+            PackPicture::Ready(icon) => return Some(icon),
+            PackPicture::Pending => return None,
+            PackPicture::Native => {}
+        }
+        let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        let key = key_of(&[&"found-folder", &path, &size, &generation]);
+        let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), true);
+        self.evict_over_budget();
+        self.release_evicted(cx);
+        r
+    }
+
     /// Shell (or theme-folder) icon, without any freedesktop-pack work.
     fn native_icon(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let ext = crate::icons::icon_ext(e);
@@ -607,9 +663,7 @@ impl ImageCache {
         } else {
             key_of(&[&"ext", &ext, &size])
         };
-        // a split archive's part asks for the archive's icon, through a stand-in file of that type
-        let part = crate::icons::part_of_archive(e).is_some();
-        let path = if remote || part { rf_win::thumbs::stand_in(e.is_dir(), ext) } else { dir.join(&*e.name) };
+        let path = picture_path(dir, e, remote, unique);
         // Per-file icons (exe/lnk/…) are unbounded in number: keep them in the LRU too.
         let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), unique);
         self.evict_over_budget();
@@ -1043,8 +1097,10 @@ impl ImageCache {
     }
 
     fn thumbnail_as(&mut self, dir: &Path, e: &Entry, size: u32, urgent: bool, fit: Option<u32>, bridge_selection: u64, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        // (a very small picture that keeps its pixels, issue 3539: only where the box is known, the grid's tiles)
+        let sharp = fit.filter(|_| cx.global::<crate::settings::Settings>().thumb_sharp_pixels && !e.is_dir() && crate::icons::category(e) == crate::icons::Category::Image);
         // (a picture made to fit a box is another picture than the one left as it came: its own place in the cache)
-        let key_size = (size, fit, bridge_selection);
+        let key_size = (size, fit, sharp.is_some(), bridge_selection);
         // A cloud placeholder can have a thumbnail in Windows' cache (Phone Link, for example). Ask only for that picture:
         // the ordinary thumbnail path can download the whole original, and a missing cache entry must fall back to the icon.
         #[cfg(windows)]
@@ -1130,8 +1186,7 @@ impl ImageCache {
         } else {
             key_of(&[&"extL", &ext, &key_size])
         };
-        let part = crate::icons::part_of_archive(e).is_some();
-        let path = if sftp || part { rf_win::thumbs::stand_in(e.is_dir(), ext) } else { dir.join(&*e.name) };
+        let path = picture_path(dir, e, sftp, per_file);
         let kind = match (wants_thumb, cloud) {
             (true, true) => Kind::Cloud,
             (true, false) => Kind::Thumbnail,
@@ -1139,9 +1194,15 @@ impl ImageCache {
         };
         // every per-file picture (an exe's or a shortcut's icon too) is in the LRU, or browsing
         // folders of programs would keep them all until the app closes
+        let boxes = self.sharp.clone();
         let r = self.lookup(
             key,
             || {
+                if let Some(box_px) = sharp.filter(|_| wants_thumb)
+                    && let Ok(mut b) = boxes.lock()
+                {
+                    b.insert(key, box_px);
+                }
                 let mut req = Request::new(key, path, size, kind);
                 req.urgent = urgent && wants_thumb;
                 req.fit = fit;
@@ -1171,8 +1232,7 @@ impl ImageCache {
         } else {
             key_of(&[&"winIconExt", &crate::icons::icon_ext(e), &key_size])
         };
-        let part = crate::icons::part_of_archive(e).is_some();
-        let path = if sftp || part { rf_win::thumbs::stand_in(e.is_dir(), crate::icons::icon_ext(e)) } else { dir.join(&*e.name) };
+        let path = picture_path(dir, e, sftp, own);
         let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), own);
         if own {
             self.evict_over_budget();
@@ -1203,6 +1263,18 @@ impl ImageCache {
 /// custom folders never share or poison the plain folder slot (`"dir"` / `"dirL"`).
 fn shell_own_picture(e: &Entry) -> bool {
     if e.is_dir() { folder_has_own_icon(e.attrs) } else { has_unique_icon(&e.ext) }
+}
+
+/// The path Windows is asked about for the icon of `e` in `dir`; `own`: the picture is kept for this item alone. A stand-in for
+/// an SFTP item (`remote`), for a split archive's part (the archive's icon), and for the picture every plain folder shares: read
+/// from a real folder, that one took whatever icon the first folder asked about had, so Downloads' arrow showed on unrelated
+/// folders (issue 5893).
+fn picture_path(dir: &Path, e: &Entry, remote: bool, own: bool) -> PathBuf {
+    if remote || crate::icons::part_of_archive(e).is_some() || (e.is_dir() && !own) {
+        rf_win::thumbs::stand_in(e.is_dir(), crate::icons::icon_ext(e))
+    } else {
+        dir.join(&*e.name)
+    }
 }
 
 /// Default Windows folder/known-folder icon indices in `shell32.dll` and `imageres.dll`. Any other
@@ -1335,6 +1407,26 @@ mod tests {
         assert!(into_render_image(Arc::new(Bgra { width: 2, height: 1, data: vec![1] })).is_none());
     }
 
+    #[test]
+    fn a_very_small_picture_keeps_its_pixels() {
+        use std::sync::Arc;
+        use super::{Bgra, with_sharp_pixels};
+
+        // two pixels beside each other, in a box of 5: three times as big, the first whole number that fills it
+        let two = Arc::new(Bgra { width: 2, height: 1, data: vec![1, 2, 3, 255, 9, 8, 7, 255] });
+        let big = with_sharp_pixels(two.clone(), 5);
+        assert_eq!((big.width, big.height, big.data.len()), (6, 3, 6 * 3 * 4));
+        for (i, px) in big.data.chunks_exact(4).enumerate() {
+            assert_eq!(px, if i % 6 < 3 { [1, 2, 3, 255] } else { [9, 8, 7, 255] }, "pixel {i}");
+        }
+        // left as they are: a picture that fills its box, one that is no small picture, one with bytes missing
+        assert!(Arc::ptr_eq(&two, &with_sharp_pixels(two.clone(), 2)));
+        let photo = Arc::new(Bgra { width: 129, height: 1, data: vec![0; 129 * 4] });
+        assert!(Arc::ptr_eq(&photo, &with_sharp_pixels(photo.clone(), 500)));
+        let broken = Arc::new(Bgra { width: 2, height: 2, data: vec![0; 4] });
+        assert!(Arc::ptr_eq(&broken, &with_sharp_pixels(broken.clone(), 50)));
+    }
+
     /// A phone's picture keeps its key across the folder's listings and across F5 (the folder icons' generation is not in it), and
     /// gets a new one when the item changed or another size is asked.
     #[test]
@@ -1349,6 +1441,19 @@ mod tests {
         assert_ne!(device_thumb_key(photo, 2_048_000, 1_700_000_000_000, 256), k, "another size of picture");
         let other = photo.replace("88C035FA", "88C035FB");
         assert_ne!(device_thumb_key(&other, 2_048_000, 1_700_000_000_000, 160), k, "another object");
+    }
+
+    /// The plain folders' shared picture is never read from a real folder, which may have an icon of its own (issue 5893).
+    #[test]
+    fn the_shared_folder_picture_comes_from_a_stand_in() {
+        use super::picture_path;
+        use rf_core::{Entry, EntryKind};
+        let home = std::path::Path::new(r"C:\Users\a");
+        let folder = Entry::new("Downloads", EntryKind::Dir, 0, 0, 0, 0);
+        assert_ne!(picture_path(home, &folder, false, false), home.join("Downloads"));
+        assert_eq!(picture_path(home, &folder, false, true), home.join("Downloads"), "a picture of its own");
+        let file = Entry::new("a.txt", EntryKind::File, 0, 0, 0, 0);
+        assert_eq!(picture_path(home, &file, false, false), home.join("a.txt"));
     }
 
     /// Native mode keeps per-folder keys for any READONLY/SYSTEM folder so `Music`, `Videos` and custom folders

@@ -238,7 +238,8 @@ impl DesktopView {
             let mut made = Vec::new();
             for target in targets {
                 let Some(name) = target.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-                let file = links::unique(&links::base_name(&name, style, &word), |n| dir.join(n).exists());
+                let base = crate::ops::short_shortcut_name(&target).unwrap_or_else(|| links::base_name(&name, style, &word));
+                let file = links::unique(&base, |n| dir.join(n).exists());
                 let link = dir.join(file);
                 match rf_win::shortcut::create(&link, &target) {
                     Ok(()) => made.push(link),

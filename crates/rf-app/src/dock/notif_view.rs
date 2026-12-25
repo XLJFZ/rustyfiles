@@ -56,8 +56,15 @@ use crate::t;
 pub const WIDTH: f32 = notif_model::WIDTH;
 /// A group's heading shows its program's icon at this size, logical px.
 const ICON: f32 = 22.0;
+/// Maximum number of notification app icons kept across hides so the GPU sprite atlas stays bounded.
+const MAX_ICONS: usize = 64;
 /// How often the ages ("5 dk") are written again while the panel is open (they change at most once a minute).
 const AGE_EVERY: Duration = Duration::from_secs(20);
+
+/// Cache key for a notification app icon at a given physical pixel size.
+fn icon_key(app_id: &str, px_size: u32) -> String {
+    format!("n:{app_id}@{px_size}")
+}
 
 pub struct NotifView {
     hwnd: isize,
@@ -239,6 +246,14 @@ impl NotifView {
 
     /// Hidden: the glass comes off, the reader ends and the user's texts are dropped. The count was told to the dot at each reading.
     pub fn on_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let px_size = (ICON * scale.max(1.0)).ceil() as u32;
+        let keep: HashSet<String> = self
+            .groups
+            .iter()
+            .filter(|g| !g.app_id.is_empty())
+            .map(|g| icon_key(&g.app_id, px_size))
+            .collect();
         self.shown = false;
         self.anim = None;
         self.popup = None;
@@ -252,8 +267,9 @@ impl NotifView {
         self.leaving.clear();
         self.mute_busy = false;
         self.mute_gen = self.mute_gen.wrapping_add(1);
-        // (the programs' pictures are small and kept, but not for ever)
-        self.icons.retain(|k| k.starts_with("n:"));
+        // keep only active groups' icons at the current scale (capped) and retire evicted pictures from GPUI's atlas
+        let evicted = self.icons.prune_returning(MAX_ICONS, |k| keep.contains(k));
+        super::tray_strip::retire(evicted, cx);
         notif_state::panel_open(false, cx);
         cx.notify();
     }
@@ -481,7 +497,7 @@ impl NotifView {
     fn picture(&mut self, app_id: &str, name: &str, look: &Look, cx: &mut Context<Self>) -> AnyElement {
         let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
         let px_size = (ICON * scale.max(1.0)).ceil() as u32;
-        let key = format!("n:{app_id}@{px_size}");
+        let key = icon_key(app_id, px_size);
         if !app_id.is_empty() {
             if let Some(img) = self.icons.get(&key) {
                 return gpui::img(img).size(px(ICON)).into_any_element();
