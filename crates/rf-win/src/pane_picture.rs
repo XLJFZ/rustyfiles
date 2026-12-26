@@ -543,8 +543,10 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
             && u64::from(fw) * u64::from(fh) <= 64 * 1024 * 1024
             && (srgb || profile.as_ref().is_some_and(display_p3))
         {
-            if srgb && decoder.GetContainerFormat().ok() == Some(windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg)
-                && let Some(image) = jpeg_fit::resize(&src, (tw, th))
+            use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatJpeg, GUID_ContainerFormatTiff};
+            let container = decoder.GetContainerFormat().ok();
+            if (container == Some(GUID_ContainerFormatJpeg) || container == Some(GUID_ContainerFormatTiff))
+                && let Some(image) = jpeg_fit::resize(&src, (tw, th), !srgb)
                 && let Some(image) = orient_fitted(&factory, image, orientation)
             {
                 return Ok(image);
