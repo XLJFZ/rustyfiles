@@ -213,6 +213,18 @@ fn rec2020_fit(profile: &IWICColorContext, src: &IWICBitmapSource, (w, h): (u32,
 
 
 fn encoded(linear: f32) -> u8 {
+    // Use a cached byte only when both ends round to the same value.
+    // The intervals crossing a rounding boundary keep the original transfer.
+    static LUT: std::sync::OnceLock<[u8; 16385]> = std::sync::OnceLock::new();
+    let table = LUT.get_or_init(|| std::array::from_fn(|i| encode_channel(i as f32 / 16384.0)));
+    if linear <= 0.0 { return 0; }
+    if linear >= 1.0 { return 255; }
+    if linear.is_nan() { return 0; }
+    let i = (linear * 16384.0) as usize;
+    if table[i] == table[i + 1] { table[i] } else { encode_channel(linear) }
+}
+
+fn encode_channel(linear: f32) -> u8 {
     let v = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
     (v * 255.0).round() as u8
 }
@@ -701,6 +713,17 @@ mod tests {
             let out = orient_fitted(&factory, image, index as u16 + 1).unwrap();
             assert_eq!((out.width, out.height), if index < 4 { (3, 2) } else { (2, 3) });
             assert_eq!(out.data, order.into_iter().flat_map(pixel).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn cached_srgb_bytes_keep_the_original_rounding() {
+        for i in 0..=65536 {
+            let x = i as f32 / 65536.0;
+            assert_eq!(super::encoded(x), super::encode_channel(x));
+        }
+        for x in [-0.1, 1.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(super::encoded(x), super::encode_channel(x));
         }
     }
 
