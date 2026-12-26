@@ -54,6 +54,52 @@ const HIDDEN_VERBS: &[&str] = &[
 
 type Me = WeakEntity<FolderView>;
 
+#[cfg(windows)]
+static BRIDGE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Bridge registers its versioned install folder in App Paths. Look it up once off the UI thread
+/// so opening the menu never waits for the registry or for the executable on disk.
+#[cfg(windows)]
+pub(crate) fn find_bridge() {
+    use rf_win::dock::pins::{Disk, RealDisk};
+    if let Some(exe) = RealDisk.registered("Adobe Bridge.exe")
+        && exe.is_absolute() && exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Adobe Bridge.exe")) && exe.is_file()
+    {
+        let _ = BRIDGE.set(exe);
+    }
+}
+
+#[cfg(windows)]
+fn bridge_file(items: &[PathBuf], single_dir: bool, in_archive: bool) -> Option<&PathBuf> {
+    let [file] = items else { return None };
+    (!single_dir && !in_archive && file.is_absolute() && !rf_win::ftp::is_remote(file)).then_some(file)
+}
+
+// A search can have a root and a library a save folder. Neither is the folder on screen.
+// Use cached drive information and names only, even for a possible split archive.
+#[cfg(windows)]
+fn bridge_folder(location: &Location, local: impl FnOnce(char) -> bool) -> Option<&PathBuf> {
+    use std::path::{Component, Prefix};
+    let Location::Path(dir) = location else { return None };
+    let Some(Component::Prefix(prefix)) = dir.components().next() else { return None };
+    let Prefix::Disk(letter) = prefix.kind() else { return None };
+    (dir.is_absolute() && local(letter as char) && !dir.ancestors().any(crate::archive_view::may_be_archive_name)).then_some(dir)
+}
+
+#[cfg(windows)]
+fn bridge_row(me: &Me, exe: &'static PathBuf, path: PathBuf) -> Item {
+    Item::action(t!("Adobe Bridge'de aç"), icon(L::Images), act(me, move |_, _, cx| {
+        let path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { std::process::Command::new(exe).arg(path).spawn() }).await;
+            if let Err(e) = result {
+                let _ = this.update(cx, |v, cx| v.show_error(format!("Adobe Bridge: {e}"), cx));
+            }
+        })
+        .detach();
+    }))
+}
+
 /// A menu action that runs on the folder view.
 fn act(me: &Me, f: impl Fn(&mut FolderView, &mut Window, &mut Context<FolderView>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
     let me = me.clone();
@@ -329,11 +375,12 @@ impl FolderView {
         // background task as the handlers: `programs_for` is a registry read, `get_image` a
         // shell call, and neither may run on the UI executor this coroutine runs on.
         let ow_first = if background { None } else { items.first().cloned() };
+        let ow_only = ow_ext.as_deref().is_some_and(|e| rf_core::openrules::only_these(&rf_win::openrules::rules(), e.trim_start_matches('.')));
         let others_ext = ow_ext.clone();
         cx.spawn(async move |_, cx| {
             let (apps, own, others) = cx
                 .background_spawn(async move {
-                    let apps = rx_ow.await.unwrap_or_default();
+                    let mut apps = rx_ow.await.unwrap_or_default();
                     let own: Vec<OwnProgram> = ow_first
                         .map(|f| rf_win::openrules::programs_for(&f))
                         .unwrap_or_default()
@@ -343,6 +390,10 @@ impl FolderView {
                             (program, icon)
                         })
                         .collect();
+                    // the user wants their own list alone for this type (issue 2970)
+                    if ow_only && !own.is_empty() {
+                        apps.clear();
+                    }
                     // Linux has no chooser to hand "Choose another app" to: its programs are a submenu, read here too
                     #[cfg(target_os = "linux")]
                     let others = others_ext.as_deref().map(rf_win::openwith::other_apps).unwrap_or_default();
@@ -649,6 +700,12 @@ impl FolderView {
                 items: Sub::Pending { key: "openwith", fallback: None },
                 click: None,
             });
+        }
+        #[cfg(windows)]
+        if mp.open_in_bridge && let Some(exe) = BRIDGE.get()
+            && let Some(file) = bridge_file(items, single_dir, in_archive)
+        {
+            v.push(bridge_row(me, exe, file.clone()));
         }
         if explorer_theme && (crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste()) {
             v.push(
@@ -1068,11 +1125,26 @@ impl FolderView {
         let mut v: Vec<Item> = Vec::new();
         v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
         if mp.sort {
-            v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx))));
+            let mut sort_menu = sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx));
+            if self.can_pin_folder_layout(cx) {
+                sort_menu.push(Item::Separator);
+                sort_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
+            v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_menu));
         }
         if mp.group_by {
             let mut group_menu = group_items(me, group, self.items_have_paths());
             group_menu.extend(self.property_group_items(me, cx));
+            if self.can_pin_folder_layout(cx) {
+                group_menu.push(Item::Separator);
+                group_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
             v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
         }
         if mp.refresh {
@@ -1101,6 +1173,11 @@ impl FolderView {
         if !in_archive && !rf_win::ftp::is_remote(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
             v.push(Item::action(t!("Bağlantıdan indir…"), icon(L::Download), act(me, |v, w, cx| v.download_from_link(w, cx))));
         }
+        // the other pane to this folder (issue 2881); a folder's own menu has "Open in other pane" for the folder clicked
+        if self.dual {
+            let here = self.location().clone();
+            v.push(Item::action(t!("Klasörü diğer panelde göster"), icon(L::Columns2), act(me, move |_, _, cx| cx.emit(FolderEvent::OpenInOtherPane(here.clone())))));
+        }
         let d = dir.to_path_buf();
         // (the switches that take these out of an item's menu take them out of the empty space's too)
         if mp.pin {
@@ -1112,6 +1189,12 @@ impl FolderView {
                 let folder = dir.to_path_buf();
                 v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
             }
+        }
+        #[cfg(windows)]
+        if mp.open_in_bridge && let Some(exe) = BRIDGE.get()
+            && let Some(folder) = bridge_folder(self.location(), |letter| self.has_local_drive(letter, cx))
+        {
+            v.push(bridge_row(me, exe, folder.clone()));
         }
         if mp.disk_usage && !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
             let d = dir.to_path_buf();
@@ -1187,7 +1270,7 @@ impl FolderView {
     }
 }
 
-/// The "Open in terminal" row with "as administrator" as its side button, not a row of its own. Linux has no administrator
+/// The "Open in Terminal" row with "as administrator" as its side button, not a row of its own. Linux has no administrator
 /// terminal to open (`rf_linux::shell::open_terminal_admin` fails), so there the row stands alone.
 fn with_admin_terminal(row: Item, dir: &std::path::Path) -> Item {
     if cfg!(target_os = "linux") {
@@ -1553,6 +1636,20 @@ impl FolderView {
                 if !cx.global::<crate::settings::Settings>().sync_layout && matches!(self.location(), Location::Path(_) | Location::Shell { .. }) {
                     v.push(Item::Separator);
                     v.push(Item::action(t!("Tüm klasörler için varsayılan yap"), icon(L::CopyCheck), act(&me, |v, _, cx| v.make_layout_default(cx))));
+                    // this folder's layout and columns as the default its subfolders open with
+                    // (issue 3590); the remove is offered only where this folder has a default of its own
+                    v.push(Item::action(t!("Alt klasörler için varsayılan yap"), icon(L::FolderTree), act(&me, |v, _, cx| v.make_folder_default(cx))));
+                    if let Some(p) = self.location().path() {
+                        if crate::layouts::own_default(p, cx).is_some() {
+                            v.push(Item::action(t!("Klasör varsayılanını kaldır"), icon(L::FolderX), act(&me, |v, _, cx| v.remove_folder_default(cx))));
+                        }
+                    }
+                } else if self.can_pin_folder_layout(cx) {
+                    v.push(Item::Separator);
+                    v.push(
+                        Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                            .checked(self.is_folder_layout_pinned(cx)),
+                    );
                 }
                 v
             }
@@ -1804,6 +1901,12 @@ fn audio_convert_menu(items: &[PathBuf], targets: &[rf_convert::AudioFormat]) ->
             })
         })
         .collect();
+    // the format the files are in already, with its options first, as for pictures (issue 2847: an MP3 at a lower bitrate)
+    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+    if let Some(own) = rf_convert::audio_own_format(exts.iter().map(String::as_str)) {
+        let items = items.to_vec();
+        rows.push(Item::action(format!("{}…", own.label()), icon(L::FileMusic), move |window, cx| audio_options_dialog(items.clone(), own, window, cx)));
+    }
     rows.push(Item::Separator);
     rows.push(Item::action(t!("Shift+tık: seçenekler"), MenuIcon::None, |_, _| {}).enabled(false));
     rows
@@ -2065,6 +2168,13 @@ fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec
             })
         })
         .collect();
+    // the format the files are in already (issue 2847: a smaller JPEG of a JPEG). It always asks for the options first, hence the "…":
+    // at the usual ones the copy would only be the same again, a little worse
+    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+    if let Some(own) = rf_convert::picture_own_format(exts.iter().map(String::as_str)) {
+        let items = items.to_vec();
+        rows.push(Item::action(format!("{}…", own.label()), icon(L::FileImage), move |window, cx| convert_options_dialog(items.clone(), own, window, cx)));
+    }
     rows.push(Item::Separator);
     rows.push(Item::action(t!("Shift+tık: seçenekler"), MenuIcon::None, |_, _| {}).enabled(false));
     rows
@@ -2770,6 +2880,38 @@ fn tidy_separators(items: Vec<Item>) -> Vec<Item> {
     out
 }
 
+#[cfg(all(test, windows))]
+mod bridge_tests {
+    use super::{Location, bridge_file, bridge_folder};
+    use std::path::PathBuf;
+
+    #[test]
+    fn bridge_background_only_offers_the_current_local_folder() {
+        let local = |letter: char| letter == 'D';
+        let folder = PathBuf::from(r"D:\照片 2026");
+        assert_eq!(bridge_folder(&Location::Path(folder.clone()), local), Some(&folder));
+        assert!(bridge_folder(&Location::Search { root: folder.clone(), query: "jpg".into() }, local).is_none());
+        assert!(bridge_folder(&Location::Library { file: folder, name: "Photos".into() }, local).is_none());
+        assert!(bridge_folder(&Location::Home, local).is_none());
+        for path in [r"D:relative", r"Z:\mapped", r"\\host\share", "ftp://host/a", "sftp://host/b",
+            r"D:\photos.ZIP", r"D:\photos.7z\inside", r"D:\photos.001\inside"] {
+            assert!(bridge_folder(&Location::Path(path.into()), local).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn bridge_only_takes_one_file_on_disk() {
+        let file = PathBuf::from(r"C:\Photos\测试 选中.avif");
+        let one = std::slice::from_ref(&file);
+        assert_eq!(bridge_file(one, false, false), Some(&file));
+        assert!(bridge_file(one, true, false).is_none());
+        assert!(bridge_file(one, false, true).is_none());
+        assert!(bridge_file(&[], false, false).is_none());
+        assert!(bridge_file(&[file.clone(), file], false, false).is_none());
+        assert!(bridge_file(&[PathBuf::from("sftp://host/a.nef")], false, false).is_none());
+    }
+}
+
 #[cfg(test)]
 mod terminal_tests {
     use super::can_open_terminal;
@@ -3304,9 +3446,24 @@ impl FolderView {
             // view, sort and group on the folder background, as in a disk folder (issue 1084: a phone's folder had no way to sort)
             let mp = cx.global::<crate::settings::Settings>().menu.clone();
             menu.items.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(&me, self.view_mode, self.grid_style, cx)));
-            menu.items.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx))));
+            let mut sort_menu = sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx));
+            if self.can_pin_folder_layout(cx) {
+                sort_menu.push(Item::Separator);
+                sort_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
+            menu.items.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_menu));
             let mut group_menu = group_items(&me, self.group, self.items_have_paths());
             group_menu.extend(self.property_group_items(&me, cx));
+            if self.can_pin_folder_layout(cx) {
+                group_menu.push(Item::Separator);
+                group_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
             menu.items.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
             if mp.refresh {
                 menu.items.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+R", cx)));

@@ -8,6 +8,7 @@ use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttr
 use windows::Win32::UI::Shell::{PickIconDlg, SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify};
 use windows::core::PCWSTR;
 
+use crate::localized::decode_with_codepage;
 use crate::wide::{from_wide, wide};
 
 const SECTION: &str = ".ShellClassInfo";
@@ -16,25 +17,11 @@ const ATTR_HIDDEN: u32 = 0x2;
 const ATTR_SYSTEM: u32 = 0x4;
 const ATTR_NORMAL: u32 = 0x80;
 
-/// desktop.ini bytes → text: UTF-16 (either byte order) or UTF-8 with a BOM, else ANSI-ish (UTF-8 when it
-/// is valid, otherwise one char per byte).
+/// desktop.ini bytes → text. A file without a mark is the PC's ANSI code page unless it is valid UTF-8, the way the folder's own
+/// name is read from it (`localized`). It was read as one character per byte, so an icon in a folder with a Chinese name was looked
+/// for under a garbled path, and choosing another icon wrote the garbled text of every other key back (issue 6138).
 fn decode(b: &[u8]) -> String {
-    let u16s = |b: &[u8], le: bool| -> String {
-        let v: Vec<u16> = b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
-        String::from_utf16_lossy(&v)
-    };
-    if b.starts_with(&[0xff, 0xfe]) {
-        u16s(&b[2..], true)
-    } else if b.starts_with(&[0xfe, 0xff]) {
-        u16s(&b[2..], false)
-    } else if b.starts_with(&[0xef, 0xbb, 0xbf]) {
-        String::from_utf8_lossy(&b[3..]).into_owned()
-    } else {
-        match std::str::from_utf8(b) {
-            Ok(s) => s.to_string(),
-            Err(_) => b.iter().map(|&c| c as char).collect(),
-        }
-    }
+    decode_with_codepage(b, crate::encoding::legacy_ansi_codepage())
 }
 
 /// What Explorer writes: UTF-16LE with a BOM.
@@ -380,6 +367,23 @@ mod tests {
         set_raw_attrs(&ini, ATTR_NORMAL).unwrap();
         set_raw_attrs(&d, 0x10).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Issue 6138: a desktop.ini in the PC's ANSI code page (here Chinese, 936), as programs write it without a mark.
+    #[test]
+    fn an_ansi_file_is_read_in_the_code_page_of_the_pc() {
+        let mut raw = b"[.ShellClassInfo]\r\nIconResource=E:\\awa\\".to_vec();
+        raw.extend_from_slice(&[0xCE, 0xC4, 0xBC, 0xFE, 0xBC, 0xD0]); // 文件夹
+        raw.extend_from_slice(b"\\imageres.icl,3\r\n");
+        let lines: Vec<String> = decode_with_codepage(&raw, 936).lines().map(str::to_string).collect();
+        assert_eq!(get_key(&lines, SECTION, "IconResource").as_deref(), Some(r"E:\awa\文件夹\imageres.icl,3"));
+        // the other forms: UTF-8 without a mark, UTF-8 and UTF-16 with one
+        let text = "[.ShellClassInfo]\r\nInfoTip=文件夹\r\n";
+        assert_eq!(decode(text.as_bytes()), text);
+        assert_eq!(decode(&[&[0xEF, 0xBB, 0xBF], text.as_bytes()].concat()), text);
+        assert_eq!(decode(&encode(text)), text);
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(decode(&be), text);
     }
 
     #[test]

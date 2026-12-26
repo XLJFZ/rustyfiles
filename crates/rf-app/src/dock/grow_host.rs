@@ -181,6 +181,9 @@ struct Grow {
     /// How many of those frames were drawn with the PLAIN fill (the engine did not report the glass as running at that frame): zero is
     /// what a good opening has; the count is logged at the end of the motion so a live run says whether the dark box came back.
     plain_frames: u32,
+    /// The panel's window has asked to be told of its first frame, and has drawn it (see [`Grow::stands_in`]).
+    asked: bool,
+    drawn: bool,
     /// The last shape and radius queued for the window, and its area (to send the smaller glass before the smaller region).
     sent: Option<(FRect, f32)>,
     arm: Option<Task<()>>,
@@ -270,6 +273,13 @@ impl Push {
 }
 
 impl Grow {
+    /// Whether the panel's window shows the island's ground, so that the island draws none of its own. A glass that runs has been
+    /// presented already (the clock waited for it). Without one (a solid dock) the fill is the panel's own first frame: with the island's
+    /// gone as the clock started, the row stood on nothing for a frame.
+    fn stands_in(&self, glass_up: bool) -> bool {
+        self.run.phase == Phase::Running && (glass_up || self.drawn)
+    }
+
     fn frame(&self, now: u64) -> Frame {
         let mut f = self.spec.at(self.run.s_at(now));
         // (the standing glass on its way to a new size: the motion's own frame is the grown glass, which is where it is going)
@@ -481,6 +491,8 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
         began: Instant::now(),
         frames: 0,
         plain_frames: 0,
+        asked: false,
+        drawn: false,
         sent: None,
         arm: None,
         deadline: None,
@@ -709,6 +721,10 @@ fn settle(cx: &mut App) {
         later(cx, move || send.run());
     }
     if opening {
+        // (also when no view drew a frame)
+        if let Some(g) = grow_mut(cx) {
+            g.drawn = true;
+        }
         keep_island_above(cx);
     }
     nudge_views(cx);
@@ -844,7 +860,7 @@ pub struct ViewFrame {
 /// The panel view's frame, and the sending of the glass's shape and the window's region for it. `None`: no growth is going on, the
 /// view draws as an ordinary panel. Called from `render`: it queues the sending, it does not touch a window. Whether the glass is there
 /// is read from the engine here (a lookup in a table behind a lock, once for each frame drawn).
-pub fn view_frame(id: PanelId, cx: &mut App) -> Option<ViewFrame> {
+pub fn view_frame(id: PanelId, window: &mut Window, cx: &mut App) -> Option<ViewFrame> {
     let now = backdrop::now_ms();
     let g = grow_mut(cx).filter(|g| g.id == id)?;
     let f = g.frame(now);
@@ -857,6 +873,16 @@ pub fn view_frame(id: PanelId, cx: &mut App) -> Option<ViewFrame> {
     let wash = g.run.wash(f.u, glass_running(g.hwnd));
     if running && wash.plain {
         g.plain_frames += 1;
+    }
+    if running && !std::mem::replace(&mut g.asked, true) {
+        // (called when the frame drawn now is on the screen)
+        window.on_next_frame(move |_, cx| {
+            if let Some(g) = grow_mut(cx).filter(|g| g.id == id) {
+                g.drawn = true;
+                // (deferred: this window is being updated, and the panel's redraw goes through it)
+                cx.defer(nudge_views);
+            }
+        });
     }
     let scale = g.scale.max(0.1);
     let origin = (g.window.left as f32, g.window.top as f32);
@@ -954,10 +980,10 @@ pub struct IslandFade {
 }
 
 /// What the island `kind` draws now; `None` when its glass is its own (nothing grows out of it at the moment, or the panel's glass is
-/// not up yet).
+/// not up yet, or it has none and has not painted its fill yet).
 pub fn island_fade(mon: host::MonId, kind: Kind, cx: &App) -> Option<IslandFade> {
     let g = grow_ref(cx)?;
-    if g.cfg.kind != kind || g.mon != mon || g.run.phase != Phase::Running {
+    if g.cfg.kind != kind || g.mon != mon || !g.stands_in(glass_running(g.hwnd)) {
         return None;
     }
     let field_hidden = g.cfg.stays.field_is_the_panels();
@@ -1029,6 +1055,8 @@ mod tests {
             began: Instant::now(),
             frames: 0,
             plain_frames: 0,
+            asked: false,
+            drawn: false,
             sent: None,
             arm: None,
             deadline: None,
@@ -1036,6 +1064,16 @@ mod tests {
             resize: None,
             resize_end: None,
         }
+    }
+
+    /// A solid dock's island keeps its fill until the panel has drawn its own; one with glass hands over as the clock starts.
+    #[test]
+    fn a_solid_island_keeps_its_ground_until_the_panel_has_drawn() {
+        let mut g = a_growth();
+        assert!(!g.stands_in(false), "the clock runs, the panel has drawn nothing yet");
+        assert!(g.stands_in(true), "its glass is on the screen");
+        g.drawn = true;
+        assert!(g.stands_in(false));
     }
 
     /// Every frame sends the glass and the region once, never the same twice, the region first for a bigger glass and last for a smaller

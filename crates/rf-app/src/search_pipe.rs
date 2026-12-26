@@ -278,7 +278,13 @@ pub fn watch_idle(cx: &mut gpui::App) {
         loop {
             cx.background_executor().timer(IDLE_CHECK).await;
             let idle = now_ms().saturating_sub(LAST_ACTIVITY.load(Ordering::Relaxed));
-            let verdict = cx.update(|cx| idle_verdict(crate::workspace::any_main_window(cx), idle));
+            let verdict = cx.update(|cx| {
+                #[cfg(target_os = "linux")]
+                let has_window = crate::workspace::any_main_window(cx) || crate::properties_view::window_open(cx);
+                #[cfg(not(target_os = "linux"))]
+                let has_window = crate::workspace::any_main_window(cx);
+                idle_verdict(has_window, idle)
+            });
             match verdict {
                 Idle::Waiting => {}
                 Idle::Windowed => break,

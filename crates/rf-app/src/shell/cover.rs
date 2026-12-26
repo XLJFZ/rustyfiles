@@ -979,6 +979,9 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
         is_resizable: false,
         is_minimizable: false,
         window_background: cover_background(live_active),
+        // The desktop is hardly ever the active window, and GPUI draws the others at 30 frames a second at most: "Smooth snow" would
+        // change nothing while a program is in front (issue 5099).
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let handle = match cx.open_window_sync(opts, move |_, cx| {

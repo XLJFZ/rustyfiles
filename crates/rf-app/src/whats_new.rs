@@ -34,7 +34,7 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 /// The bundled pages, one file per release. A new release's file is listed here (a test fails for a file in the folder that is not).
-const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml"), include_str!("../whats_new/1.3.4.toml")];
+const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml"), include_str!("../whats_new/1.3.4.toml"), include_str!("../whats_new/1.3.5-beta.1.toml")];
 
 const NOTES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases/tag/v";
 

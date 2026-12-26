@@ -372,6 +372,19 @@ pub fn right_width_with(lines: &ClockLines, widths: &[f32]) -> f32 {
 /// the other symbols have in their 32-wide buttons (7), so its hover plate does not end at the block's edges.
 pub const BATTERY_BLOCK_BUTTON: f32 = 46.0;
 
+/// The speed beside the network symbol (`dock_network_speed`): its two lines' text, their height and their arrows (dock units).
+pub const SPEED_SIZE: f32 = 10.0;
+pub const SPEED_LINE: f32 = 12.0;
+pub const SPEED_ARROW: f32 = 10.0;
+/// Between the network symbol and the speed.
+pub const SPEED_GAP: f32 = 6.0;
+
+/// The network button's width with a speed as wide as `widest` in it (a horizontal dock): the usual button, which has the symbol and
+/// the room at both sides, then the gap, the arrow, 2 units and the text.
+pub fn network_speed_button(widest: &str) -> f32 {
+    BUTTON + SPEED_GAP + SPEED_ARROW + 2.0 + (clock_chars(widest) * CLOCK_CHAR * SPEED_SIZE / CLOCK_DATE_SIZE).ceil()
+}
+
 /// The "Show desktop" strip at the right end of the primary monitor's right island (issue 127): its width, and what it adds to the
 /// island with the gap before it.
 pub const SHOW_DESKTOP_W: f32 = 2.0;

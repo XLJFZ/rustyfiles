@@ -120,6 +120,14 @@ pub fn audio_targets<'a>(exts: impl IntoIterator<Item = &'a str>) -> Vec<AudioFo
     AudioFormat::ALL.into_iter().filter(|f| Some(*f) != all_are).collect()
 }
 
+/// The format every one of these files already is, the one [`audio_targets`] leaves out: offered apart, to write the files again at
+/// another bitrate or sample rate (issue 2847). `None` for a mixed selection, and for a format that is no target (Vorbis).
+pub fn audio_own_format<'a>(exts: impl IntoIterator<Item = &'a str>) -> Option<AudioFormat> {
+    let mut formats = exts.into_iter().map(AudioFormat::of_ext);
+    let first = formats.next()??;
+    formats.all(|f| f == Some(first)).then_some(first)
+}
+
 /// How audio is written.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioOptions {
@@ -226,6 +234,8 @@ impl AudioReader {
         // the first sound: its size says the channels and the rate
         let first = reader.decode_next()?.context("the file has no sound")?;
         ensure!(reader.channels > 0 && reader.sample_rate > 0, "the file's sound has no channels or no sample rate");
+        // (the rate decides how much memory changing it takes: one of thousands of millions, which a header can say, took all there is)
+        ensure!(reader.sample_rate <= RATE_MAX, "the file's sample rate of {} Hz is not one of sound", reader.sample_rate);
         reader.first = Some(first);
         Ok(reader)
     }
@@ -300,6 +310,7 @@ impl AudioReader {
                             self.channels = planar.len() as u16;
                             self.sample_rate = decoder.sample_rate();
                         }
+                        ensure!(planar.len() == self.channels as usize && planar.iter().all(|ch| ch.len() >= frames), "the sound changes its channels in the middle");
                         let mut out = Vec::with_capacity(frames * planar.len());
                         for i in 0..frames {
                             for ch in &planar {
@@ -368,6 +379,8 @@ pub struct Resampler {
 }
 
 const PHASES: usize = 512;
+/// The highest sample rate taken (twice the highest any sound card records in).
+const RATE_MAX: u32 = 1_536_000;
 const ZERO_CROSSINGS: f64 = 12.0;
 
 impl Resampler {
@@ -770,6 +783,16 @@ mod tests {
         assert!(ext_list(&["wav", "png"]).is_empty(), "not all audio");
         assert!(ext_list(&[]).is_empty());
         assert!(is_audio("opus") && is_audio("aiff") && !is_audio("mp4") && !is_audio("txt"));
+    }
+
+    /// Issue 2847: what the targets leave out is offered as the files' own format, and only then.
+    #[test]
+    fn the_own_format_is_the_one_every_file_is() {
+        assert_eq!(audio_own_format(["mp3", "mp3"]), Some(AudioFormat::Mp3));
+        assert_eq!(audio_own_format(["m4a", "aac"]), Some(AudioFormat::M4a));
+        assert_eq!(audio_own_format(["mp3", "wav"]), None);
+        assert_eq!(audio_own_format(["ogg"]), None, "read but not written");
+        assert_eq!(audio_own_format([]), None);
     }
 
     fn sine(rate: u32, secs: f32, freq: f32, channels: usize) -> Vec<f32> {
