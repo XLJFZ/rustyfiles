@@ -511,6 +511,13 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
     let name = wide(path);
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        // Hold a read-only share before WIC opens the TIFF so a concurrent
+        // save cannot swap the pixels underneath the selected ICC profile.
+        let tiff = if size <= 2048 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            std::fs::File::options().read(true).share_mode(FILE_SHARE_READ.0).open(path).ok()
+        } else { None };
         let decoder = factory.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
         let (mut fw, mut fh) = (0u32, 0u32);
@@ -546,7 +553,7 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
             use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatJpeg, GUID_ContainerFormatTiff};
             let container = decoder.GetContainerFormat().ok();
             if (container == Some(GUID_ContainerFormatJpeg) || container == Some(GUID_ContainerFormatTiff))
-                && let Some(image) = jpeg_fit::resize(&src, (tw, th), !srgb)
+                && let Some(image) = jpeg_fit::resize(&src, (tw, th), !srgb, tiff)
                 && let Some(image) = orient_fitted(&factory, image, orientation)
             {
                 return Ok(image);

@@ -5,6 +5,57 @@ use super::{Bgra, IWICBitmapSource, to_bgra};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat48bppRGB, WICRect};
 
+use std::io::{Read, Seek, SeekFrom};
+
+/// Only accept a classic little-endian, uncompressed, single-strip RGB16
+/// first frame. WIC still supplies the profile, orientation and dimensions.
+fn strip(reader: &mut (impl Read + Seek), w: u32, h: u32) -> Option<u64> {
+    let mut header = [0; 8];
+    reader.rewind().ok()?;
+    reader.read_exact(&mut header).ok()?;
+    if &header[..4] != b"II*\0" { return None; }
+    let ifd = u32::from_le_bytes(header[4..].try_into().ok()?);
+    reader.seek(SeekFrom::Start(ifd.into())).ok()?;
+    let mut count = [0; 2];
+    reader.read_exact(&mut count).ok()?;
+    let n = usize::from(u16::from_le_bytes(count));
+    if !(10..=256).contains(&n) { return None; }
+    let mut entries = vec![0; n * 12];
+    reader.read_exact(&mut entries).ok()?;
+    let bytes = w.checked_mul(h)?.checked_mul(6)?;
+    let mut prev = 0;
+    let mut found = 0;
+    let mut bits = 0;
+    let mut offset = 0;
+    for e in entries.chunks_exact(12) {
+        let tag = u16::from_le_bytes([e[0], e[1]]);
+        if tag <= prev { return None; }
+        prev = tag;
+        let kind = u16::from_le_bytes([e[2], e[3]]);
+        let count = u32::from_le_bytes(e[4..8].try_into().ok()?);
+        let value = u32::from_le_bytes(e[8..].try_into().ok()?);
+        match (tag, kind, count, value) {
+            (256, 3 | 4, 1, x) if x == w => (),
+            (257, 3 | 4, 1, x) if x == h => (),
+            (258, 3, 3, x) => bits = x,
+            (259, 3, 1, 1) | (262, 3, 1, 2) | (277, 3, 1, 3) | (284, 3, 1, 1) => (),
+            (273, 4, 1, x) if x >= 8 => offset = x,
+            (278, 3 | 4, 1, x) if x >= h => (),
+            (279, 4, 1, x) if x == bytes => (),
+            // Reject nonstandard layouts, fill order, prediction, tiles,
+            // extra samples and explicit sample formats (including floats).
+            (256..=259 | 262 | 266 | 273 | 277..=279 | 284 | 317 | 322..=325 | 338..=339, ..) => return None,
+            _ => continue,
+        }
+        found += 1;
+    }
+    if found != 10 || u64::from(offset) + u64::from(bytes) > reader.seek(SeekFrom::End(0)).ok()? { return None; }
+    reader.seek(SeekFrom::Start(bits.into())).ok()?;
+    let mut depths = [0; 6];
+    reader.read_exact(&mut depths).ok()?;
+    (depths == [16, 0, 16, 0, 16, 0]).then_some(offset.into())
+}
+
 type Kernel = (usize, Vec<f32>);
 
 // Sample at pixel centres and widen the cubic kernel when reducing.
@@ -14,12 +65,13 @@ fn weights(input: usize, output: usize) -> Vec<Kernel> {
         let mid = (i as f64 + 0.5) * ratio - 0.5;
         let first = (mid - 2.0 * ratio).ceil().max(0.0) as usize;
         let end = ((mid + 2.0 * ratio).ceil() as usize).min(input);
-        let mut taps: Vec<_> = (first..end).map(|j| {
+        let taps: Vec<_> = (first..end).map(|j| {
             let x = (j as f64 - mid).abs() / ratio;
-            (if x < 1.0 { 1.0 + x * x * (1.5 * x - 2.5) } else { 0.5 * (2.0 - x).powi(2) * (1.0 - x) }) as f32
+            if x < 1.0 { 1.0 + x * x * (1.5 * x - 2.5) } else { 0.5 * (2.0 - x).powi(2) * (1.0 - x) }
         }).collect();
-        let sum: f32 = taps.iter().sum();
-        for x in &mut taps { *x /= sum; }
+        // Normalise before rounding to avoid a systematic gain error on long kernels.
+        let sum: f64 = taps.iter().sum();
+        let taps = taps.into_iter().map(|x| (x / sum) as f32).collect();
         (first, taps)
     }).collect()
 }
@@ -30,8 +82,8 @@ struct Band<'a> {
     output: &'a mut [u8],
 }
 
-fn inverse(v: f32) -> f32 {
-    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+fn inverse(v: f64) -> f32 {
+    (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }) as f32
 }
 
 fn filter<const BYTES: usize>(band: &mut Band<'_>, width: usize, columns: &[Kernel], linear: &[f32], p3: bool) {
@@ -50,24 +102,37 @@ fn filter<const BYTES: usize>(band: &mut Band<'_>, width: usize, columns: &[Kern
             };
         }
         for ((first, taps), pixel) in columns.iter().zip(dst) {
-            let mut sum = [0.0f32; 4];
-            for (v, &k) in row[*first..].iter().zip(taps) {
+            // Four independent chains shorten both the dependency path and
+            // the accumulation of rounding error on wide reductions.
+            let samples = &row[*first..*first + taps.len()];
+            let (blocks, tail) = samples.as_chunks::<4>();
+            let (coeffs, rest) = taps.as_chunks::<4>();
+            let mut acc = [[0.0f32; 4]; 4];
+            for (block, weights) in blocks.iter().zip(coeffs) {
+                for i in 0..4 {
+                    for c in 0..4 { acc[i][c] += block[i][c] * weights[i]; }
+                }
+            }
+            let mut sum = std::array::from_fn(|c| (acc[0][c] + acc[1][c]) + (acc[2][c] + acc[3][c]));
+            for (v, &k) in tail.iter().zip(rest) {
                 for c in 0..4 { sum[c] += v[c] * k; }
             }
             *pixel = sum;
         }
     }
-    let mut sums = vec![[0.0f32; 4]; out];
+    // The reduced rows are short. Accumulate in double precision here
+    // to avoid shifting dark P3 colours across the final byte boundary.
+    let mut sums = vec![[0.0f64; 4]; out];
     for ((first, taps), line) in band.rows.iter().zip(band.output.chunks_exact_mut(out * 4)) {
         sums.fill([0.0; 4]);
         let offset = (*first - band.rows[0].0) * out;
         for (row, &k) in scaled[offset..].chunks_exact(out).zip(taps) {
             for (v, sum) in row.iter().zip(&mut sums) {
-                for c in 0..4 { sum[c] += v[c] * k; }
+                for c in 0..4 { sum[c] += f64::from(v[c]) * f64::from(k); }
             }
         }
         for (v, p) in sums.iter().zip(line.chunks_exact_mut(4)) {
-            p.copy_from_slice(&to_bgra([v[0], v[1], v[2], 1.0], p3));
+            p.copy_from_slice(&to_bgra([v[0] as f32, v[1] as f32, v[2] as f32, 1.0], p3));
         }
     }
 }
@@ -79,18 +144,18 @@ impl Drop for Permit {
     fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
 }
 
-pub(super) fn resize(src: &IWICBitmapSource, size: (u32, u32), p3: bool) -> Option<Bgra> {
+pub(super) fn resize(src: &IWICBitmapSource, size: (u32, u32), p3: bool, file: Option<std::fs::File>) -> Option<Bgra> {
     let format = unsafe { src.GetPixelFormat().ok()? };
     if format == GUID_WICPixelFormat24bppBGR {
-        fit::<3>(src, size, p3)
+        fit::<3>(src, size, p3, None)
     } else if format == GUID_WICPixelFormat48bppRGB {
-        fit::<6>(src, size, p3)
+        fit::<6>(src, size, p3, file)
     } else {
         None
     }
 }
 
-fn fit<const BYTES: usize>(src: &IWICBitmapSource, (tw, th): (u32, u32), p3: bool) -> Option<Bgra> {
+fn fit<const BYTES: usize>(src: &IWICBitmapSource, (tw, th): (u32, u32), p3: bool, file: Option<std::fs::File>) -> Option<Bgra> {
     let (mut w, mut h) = (0, 0);
     unsafe { src.GetSize(&mut w, &mut h).ok()?; }
     // Bound strip overlap even on panoramas and tiny thumbnails.
@@ -100,12 +165,17 @@ fn fit<const BYTES: usize>(src: &IWICBitmapSource, (tw, th): (u32, u32), p3: boo
     let _permit = Permit;
     // Both profiles use the sRGB transfer curve. Preserve all 16 bits until filtering.
     static RGB16: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
-    let rgb8: [f32; 256] = std::array::from_fn(|i| inverse(i as f32 / 255.0));
+    let rgb8: [f32; 256] = std::array::from_fn(|i| inverse(i as f64 / 255.0));
     let linear: &[f32] = if BYTES == 3 {
         &rgb8
     } else {
-        RGB16.get_or_init(|| (0..=65535).map(|i| inverse(i as f32 / 65535.0)).collect())
+        RGB16.get_or_init(|| (0..=65535).map(|i| inverse(i as f64 / 65535.0)).collect())
     };
+    let mut raw = file.and_then(|mut f| {
+        let start = strip(&mut f, w, h)?;
+        f.seek(SeekFrom::Start(start)).ok()?;
+        Some(f)
+    });
     let (width, height, out, rows) = (w as usize, h as usize, tw as usize, th as usize);
     let x = weights(width, out);
     let y = weights(height, rows);
@@ -117,7 +187,14 @@ fn fit<const BYTES: usize>(src: &IWICBitmapSource, (tw, th): (u32, u32), p3: boo
     let mut data = vec![0u8; out * rows * 4];
     std::thread::scope(|scope| {
         let mut senders = Vec::new();
-        let workers = if (out >= 1024 || width * height >= 24_000_000) && cores >= 8 { 3 } else { 2 };
+        // Without WIC unpacking the strip, filtering becomes the bottleneck.
+        let workers = if raw.is_some() && cores >= 12 && width * height >= 24_000_000 {
+            5
+        } else if (out >= 1024 || width * height >= 24_000_000) && cores >= 8 {
+            3
+        } else {
+            2
+        };
         // Workers return the source buffer after filtering. Never wait for a
         // buffer here: the first strip and the last partial strip differ in size.
         let (recycle, free) = std::sync::mpsc::sync_channel::<Vec<u8>>(workers);
@@ -147,8 +224,12 @@ fn fit<const BYTES: usize>(src: &IWICBitmapSource, (tw, th): (u32, u32), p3: boo
             pixels[..offset].copy_from_slice(&overlap);
             overlap.clear();
             if hi > last {
-                let rect = WICRect { X: 0, Y: last as i32, Width: w as i32, Height: (hi - last) as i32 };
-                unsafe { src.CopyPixels(&rect, stride as u32, &mut pixels[offset..]).ok()?; }
+                if let Some(f) = &mut raw {
+                    f.read_exact(&mut pixels[offset..]).ok()?;
+                } else {
+                    let rect = WICRect { X: 0, Y: last as i32, Width: w as i32, Height: (hi - last) as i32 };
+                    unsafe { src.CopyPixels(&rect, stride as u32, &mut pixels[offset..]).ok()?; }
+                }
             }
             // Reuse the rows needed by both bands, so the decoder never seeks backwards.
             if end < rows { overlap.extend_from_slice(&pixels[(y[end].0 - lo) * stride..]); }
@@ -163,6 +244,39 @@ fn fit<const BYTES: usize>(src: &IWICBitmapSource, (tw, th): (u32, u32), p3: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_strip_requires_complete_unsigned_chunky_rgb16() {
+        let mut data = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+        for (tag, kind, count, value) in [
+            (256u16, 4u16, 1u32, 2u32), (257, 4, 1, 1), (258, 3, 3, 134),
+            (259, 3, 1, 1), (262, 3, 1, 2), (273, 4, 1, 140), (277, 3, 1, 3),
+            (278, 4, 1, 1), (279, 4, 1, 12), (284, 3, 1, 1),
+        ] {
+            data.extend(tag.to_le_bytes());
+            data.extend(kind.to_le_bytes());
+            data.extend(count.to_le_bytes());
+            data.extend(value.to_le_bytes());
+        }
+        data.extend([0, 0, 0, 0, 16, 0, 16, 0, 16, 0]);
+        data.resize(152, 0);
+        let check = |v: &[u8]| strip(&mut std::io::Cursor::new(v), 2, 1);
+        assert_eq!(check(&data), Some(140));
+        for len in 0..data.len() { assert_eq!(check(&data[..len]), None); }
+        for (at, byte) in [(0, 77), (18, 3), (54, 5), (74, 2), (90, 4), (126, 2), (136, 8)] {
+            let mut bad = data.clone();
+            bad[at] = byte;
+            assert_eq!(check(&bad), None);
+        }
+    }
+
+    #[test]
+    fn wide_kernels_preserve_unit_gain_after_rounding() {
+        for (_, taps) in weights(8256, 384) {
+            let gain: f64 = taps.iter().copied().map(f64::from).sum();
+            assert!((gain - 1.0).abs() < 2e-8);
+        }
+    }
 
     #[test]
     fn cubic_weights_cover_the_edges_without_changing_flat_colours() {
@@ -193,8 +307,8 @@ mod tests {
 
     #[test]
     fn p3_bgr8_and_rgb16_agree_across_channels() {
-        let lut8: [f32; 256] = std::array::from_fn(|i| inverse(i as f32 / 255.0));
-        let lut16: Vec<_> = (0..=65535).map(|i| inverse(i as f32 / 65535.0)).collect();
+        let lut8: [f32; 256] = std::array::from_fn(|i| inverse(i as f64 / 255.0));
+        let lut16: Vec<_> = (0..=65535).map(|i| inverse(i as f64 / 65535.0)).collect();
         let mut a = [0; 4];
         let mut b = [0; 4];
         for [r, g, blue] in [[205u8, 54, 25], [36, 188, 32], [46, 32, 218], [128; 3]] {
@@ -211,7 +325,7 @@ mod tests {
 
     #[test]
     fn rgb16_keeps_low_bytes_and_filters_before_gamut_clipping() {
-        let lut: Vec<_> = (0..=65535).map(|i| inverse(i as f32 / 65535.0)).collect();
+        let lut: Vec<_> = (0..=65535).map(|i| inverse(i as f64 / 65535.0)).collect();
         let mut output = [0; 4];
         let rows = weights(1, 1);
         let pixels = vec![255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255];
