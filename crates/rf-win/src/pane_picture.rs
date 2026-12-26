@@ -293,8 +293,19 @@ fn already_srgb(profile: &IWICColorContext) -> bool {
         }
         let mut bytes = [0; 3144];
         let mut len = 0;
-        profile.GetProfileBytes(&mut bytes, &mut len).is_ok() && len as usize == bytes.len()
-            && format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e"
+        if profile.GetProfileBytes(&mut bytes, &mut len).is_err() {
+            return false;
+        }
+        match len {
+            3144 => format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e",
+            588 => {
+                // Little CMS stamps the profile creation time in the ICC header.
+                // Keep every colour tag, rendering intent and profile ID in the match.
+                bytes[24..36].fill(0);
+                format!("{:x}", Sha256::digest(&bytes[..588])) == "215d9fadbfc938862a82f2633b51fee128b58767f7d7ac55d32cb7e00031bb0d"
+            }
+            _ => false,
+        }
     }
 }
 
@@ -500,6 +511,13 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
     let name = wide(path);
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        // Hold a read-only share before WIC opens the TIFF so a concurrent
+        // save cannot swap the pixels underneath the selected ICC profile.
+        let tiff = if size <= 2048 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            std::fs::File::options().read(true).share_mode(FILE_SHARE_READ.0).open(path).ok()
+        } else { None };
         let decoder = factory.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
         let (mut fw, mut fh) = (0u32, 0u32);
@@ -532,8 +550,10 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
             && u64::from(fw) * u64::from(fh) <= 64 * 1024 * 1024
             && (srgb || profile.as_ref().is_some_and(display_p3))
         {
-            if srgb && decoder.GetContainerFormat().ok() == Some(windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg)
-                && let Some(image) = jpeg_fit::resize(&src, (tw, th))
+            use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatJpeg, GUID_ContainerFormatTiff};
+            let container = decoder.GetContainerFormat().ok();
+            if (container == Some(GUID_ContainerFormatJpeg) || container == Some(GUID_ContainerFormatTiff))
+                && let Some(image) = jpeg_fit::resize(&src, (tw, th), !srgb, tiff)
                 && let Some(image) = orient_fitted(&factory, image, orientation)
             {
                 return Ok(image);
