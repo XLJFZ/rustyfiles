@@ -541,6 +541,12 @@ fn load_picture(src: &str, alt: &str, base: Option<&Path>, lost: &mut Lost) -> O
     };
     let rel = percent_decode(src.split(['#', '?']).next().unwrap_or(""));
     let rel = rel.trim_start_matches("file:///");
+    // A document must not make this PC sign in to a server of its choosing: a `\\server\share` address is a picture elsewhere, as a
+    // web address is (reported privately). One beside a document that is on a share is named by its relative path and still read.
+    if rel.starts_with(['/', '\\']) && rel[1..].starts_with(['/', '\\']) {
+        lost.remote_pictures += 1;
+        return None;
+    }
     let path: PathBuf = if Path::new(rel).is_absolute() { PathBuf::from(rel) } else { base.join(rel) };
     // (a picture is a file of a sane size)
     let ok = std::fs::metadata(&path).map(|m| m.is_file() && m.len() <= 64 * 1024 * 1024).unwrap_or(false);
@@ -1392,7 +1398,7 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                             Some("separate") => {
                                 in_instr = false;
                                 let t = instr.trim();
-                                if t.len() > 9 && t[..9].eq_ignore_ascii_case("HYPERLINK") {
+                                if t.get(..9).is_some_and(|f| f.eq_ignore_ascii_case("HYPERLINK")) {
                                     let url = t[9..].trim().trim_matches('"').trim().to_string();
                                     let url = url.split('"').next().unwrap_or("").to_string();
                                     if !url.is_empty() && !t.contains("\\l ") {
@@ -1726,7 +1732,8 @@ fn odt_inline(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Sp
                 s.link = attr(n, "href").filter(|h| !h.starts_with('#')).map(String::from);
                 odt_inline(n, &s, spans, images, cx);
             }
-            "s" => spans.push(style.span(&" ".repeat(attr(n, "c").and_then(|c| c.parse().ok()).unwrap_or(1)))),
+            // (at most 1000 at a time: the file says how many, and one that said trillions ended the program; reported privately)
+            "s" => spans.push(style.span(&" ".repeat(attr(n, "c").and_then(|c| c.parse().ok()).unwrap_or(1).min(1000)))),
             "tab" => spans.push(style.span("    ")),
             "line-break" => spans.push(Span::line_break()),
             "note" => cx.lost.footnotes = true,
@@ -1755,6 +1762,15 @@ fn odt_inline(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Sp
 mod tests {
     use super::*;
     use crate::doc::spans_text;
+
+    #[test]
+    fn a_picture_on_a_server_is_not_fetched() {
+        for src in ["\\\\server\\share\\a.png", "file:///\\\\server\\share\\a.png", "/\\server/share/a.png", "%5C%5Cserver%5Cshare%5Ca.png", "file://///server/share/a.png"] {
+            let mut lost = Lost::default();
+            assert!(load_picture(src, "", Some(Path::new("C:/none")), &mut lost).is_none());
+            assert_eq!((lost.remote_pictures, lost.pictures), (1, 0), "{src}");
+        }
+    }
 
     #[test]
     fn plain_text_keeps_lines_and_paragraphs() {

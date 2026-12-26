@@ -238,7 +238,8 @@ impl DesktopView {
             let mut made = Vec::new();
             for target in targets {
                 let Some(name) = target.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-                let file = links::unique(&links::base_name(&name, style, &word), |n| dir.join(n).exists());
+                let base = crate::ops::short_shortcut_name(&target).unwrap_or_else(|| links::base_name(&name, style, &word));
+                let file = links::unique(&base, |n| dir.join(n).exists());
                 let link = dir.join(file);
                 match rf_win::shortcut::create(&link, &target) {
                     Ok(()) => made.push(link),
@@ -332,6 +333,14 @@ impl DesktopView {
     /// the wallpaper does.
     pub(super) fn next_background(&mut self) {
         std::thread::spawn(|| {
+            match crate::shell::theme::advance_slideshow() {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => {
+                    log::warn!("desktop: next background: {e:#}");
+                    return;
+                }
+            }
             if let Err(e) = rf_win::desktop::wallpaper::next_slideshow_picture() {
                 log::warn!("desktop: next background: {e:#}");
             }

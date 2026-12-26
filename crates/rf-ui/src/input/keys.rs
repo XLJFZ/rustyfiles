@@ -65,7 +65,7 @@ pub(crate) fn bindings() -> impl Iterator<Item = KeyBinding> {
     shortcuts.into_iter().chain(deletions).chain(movements)
 }
 
-pub(super) fn step(text: &str, at: usize, back: bool, word: bool) -> usize {
+pub fn step(text: &str, at: usize, back: bool, word: bool) -> usize {
     if back {
         if word {
             text[..at].split_word_bound_indices().rev().find(|(_, s)| !s.trim().is_empty()).map_or(0, |(i, _)| i)
@@ -79,7 +79,7 @@ pub(super) fn step(text: &str, at: usize, back: bool, word: bool) -> usize {
     }
 }
 
-pub(super) fn word_at(text: &str, at: usize) -> Range<usize> {
+pub fn word_at(text: &str, at: usize) -> Range<usize> {
     text.split_word_bound_indices().find(|(i, s)| i + s.len() > at.min(text.len().saturating_sub(1)))
         .map_or(0..0, |(i, s)| i..i + s.len())
 }

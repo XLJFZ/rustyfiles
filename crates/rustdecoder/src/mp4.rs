@@ -289,7 +289,9 @@ impl Track {
             Storage::Plain => {}
             Storage::Ts(l) => return l.read(r, s, i, buf),
             Storage::AnnexB(a) => {
-                let mut raw = vec![0u8; *a.raw.get(i).ok_or(Error::Invalid("sample index"))? as usize];
+                let size = *a.raw.get(i).ok_or(Error::Invalid("sample index"))?;
+                in_file(r, s.offset, size)?;
+                let mut raw = vec![0u8; size as usize];
                 r.seek(SeekFrom::Start(s.offset))?;
                 r.read_exact(&mut raw)?;
                 buf.clear();
@@ -297,6 +299,7 @@ impl Track {
                 return Ok(());
             }
         }
+        in_file(r, s.offset, s.size)?;
         buf.clear();
         buf.resize(s.size as usize, 0);
         r.seek(SeekFrom::Start(s.offset))?;
@@ -332,11 +335,33 @@ impl Track {
 }
 
 /// Reads the structure of an ISO base media file.
+/// Refuses a sample that says it is large and is not in the file: its size is only a number in a table, up to 4 GB, and the memory
+/// for it was taken before anything was read (reported privately). A small one is left to the reading itself.
+fn in_file<R: Seek>(r: &mut R, offset: u64, size: u32) -> Result<()> {
+    if size > 4 << 20 && offset.checked_add(size as u64).is_none_or(|e| r.seek(SeekFrom::End(0)).map_or(true, |end| e > end)) {
+        return Err(Error::Invalid("a sample runs past the end of the file"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    fn a_large_sample_that_is_not_in_the_file_is_refused_before_its_memory_is_taken() {
+        let mut f = std::io::Cursor::new(vec![0u8; 5 << 20]);
+        assert!(super::in_file(&mut f, 0, 5 << 20).is_ok());
+        assert!(super::in_file(&mut f, 1, 5 << 20).is_err());
+        assert!(super::in_file(&mut f, 0, u32::MAX).is_err());
+        assert!(super::in_file(&mut f, u64::MAX, 5 << 20).is_err());
+    }
+}
+
 pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
     let end = r.seek(SeekFrom::End(0))?;
     let mut pos = 0u64;
     let mut moov = None;
     let mut moofs: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut moofs_len = 0u64;
     while pos + 8 <= end {
         r.seek(SeekFrom::Start(pos))?;
         let mut h = [0u8; 16];
@@ -371,8 +396,10 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
             }
             b"moof" if moov.is_some() => {
                 let len = size - header;
-                if len > MOOV_MAX {
-                    return Err(Error::Unsupported("fragment header over 256 MB"));
+                // (all of them are held at once)
+                moofs_len += len;
+                if moofs_len > MOOV_MAX {
+                    return Err(Error::Unsupported("fragment headers over 256 MB"));
                 }
                 let mut b = vec![0u8; len as usize];
                 r.read_exact(&mut b)?;
@@ -397,7 +424,7 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
         // a cut last `mdat`: only whole samples count
         for (t, e) in movie.tracks.iter_mut().zip(&extra) {
             let from = e.moov_samples.min(t.samples.len());
-            let whole = t.samples[from..].iter().take_while(|s| s.offset + s.size as u64 <= end).count();
+            let whole = t.samples[from..].iter().take_while(|s| s.offset.saturating_add(s.size as u64) <= end).count();
             t.samples.truncate(from + whole);
         }
         // `empty_moov` leaves the movie duration 0: the longest track's end
@@ -489,7 +516,7 @@ fn add_fragment(tracks: &mut [Track], extra: &mut [Extra], moof_pos: u64, moof: 
             let mut c = Cur::new(trun);
             let (v, f) = c.full()?;
             let n = c.u32()? as usize;
-            let mut off = if f & 0x01 != 0 { (base as i64 + c.i32()? as i64) as u64 } else if first_run { base } else { data_end };
+            let mut off = if f & 0x01 != 0 { (base as i64).wrapping_add(c.i32()? as i64) as u64 } else if first_run { base } else { data_end };
             let first_flags = if f & 0x04 != 0 { Some(c.u32()?) } else { None };
             first_run = false;
             let per = 4 * ((f & 0x100 != 0) as usize + (f & 0x200 != 0) as usize + (f & 0x400 != 0) as usize + (f & 0x800 != 0) as usize);
@@ -513,14 +540,14 @@ fn add_fragment(tracks: &mut [Track], extra: &mut [Extra], moof_pos: u64, moof: 
                 let dts = match extra[ti].next_dts {
                     Some(x) => x,
                     None => match t.samples.as_slice() {
-                        [.., a, b] => b.dts + (b.dts - a.dts),
+                        [.., a, b] => b.dts.saturating_add(b.dts.saturating_sub(a.dts)),
                         [b] => b.dts,
                         [] => extra[ti].shift,
                     },
                 };
-                t.samples.push(Sample { offset: off, size, dts, pts: dts + cts, key: flags & (NON_SYNC | DEPENDS_YES) == 0 });
-                extra[ti].next_dts = Some(dts + dur as i64);
-                off += size as u64;
+                t.samples.push(Sample { offset: off, size, dts, pts: dts.saturating_add(cts), key: flags & (NON_SYNC | DEPENDS_YES) == 0 });
+                extra[ti].next_dts = Some(dts.saturating_add(dur as i64));
+                off = off.saturating_add(size as u64);
             }
             data_end = data_end.max(off);
         }

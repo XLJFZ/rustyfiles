@@ -405,7 +405,23 @@ pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut 
     show_ex(menu, pos, None, explorer_context, true, None, 0., false, window, cx)
 }
 
-/// Desktop menus match the Dock's glass in Automatic mode, even when their own window has no glass.
+/// Desktop menus match the Dock's popups in Automatic mode: glass even when their own window has none, and no glass while the Dock
+/// has none.
+#[cfg(windows)]
+pub fn show_on_desktop(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
+    use crate::dock::look;
+    let glass = desktop_glass(crate::settings::glass_available(), look::plain(), look::popup_no_glass());
+    show_ex(menu, pos, Some(glass), false, false, None, 0., false, window, cx)
+}
+
+/// Whether the desktop's menus ask for glass. A plain Dock ("Solid background", Performance mode) starts none for its popups, and a
+/// menu that starts it anyway is see-through until the glass is there.
+#[cfg(windows)]
+fn desktop_glass(available: bool, plain: bool, popup_no_glass: bool) -> bool {
+    available && !plain && !popup_no_glass
+}
+
+/// A menu of the Alt+Tab switcher: on glass in Automatic mode, even when its own window has no glass.
 #[cfg(windows)]
 pub fn show_on_glass(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., false, window, cx)
@@ -2177,6 +2193,18 @@ fn mnemonic_match(items: &[Item], current_hl: Option<usize>, ch: char) -> Mnemon
 #[cfg(test)]
 mod tests {
     use super::{AfterClose, Capsule, Item, Menu, MenuIcon, Quick, quick_into_rows, split_tip, MnemonicMatch, after_close, capsule_target, expand_sides, level_height, level_scrolls, menu_put_away, mnemonic_candidates, mnemonic_match, popup_height, should_reactivate_menu_owner, without_stray_separators};
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_menus_have_glass_only_while_the_dock_popups_do() {
+        use super::desktop_glass;
+        use rf_ui::look::{Material::Automatic, Popup};
+        let surface = |plain, popup_no_glass| Automatic.resolve(desktop_glass(true, plain, popup_no_glass), false, true, true);
+        assert_eq!(surface(false, false), Popup::Glass);
+        assert_eq!(surface(true, false), Popup::Acrylic, "a plain Dock");
+        assert_eq!(surface(false, true), Popup::Acrylic, "a Dock that follows a theme without glass");
+        assert!(!desktop_glass(false, false, false));
+    }
 
     /// Issue 1400: with the side buttons shown as rows, "Copy in quotation marks (Ctrl+Alt+C)" was the row's name; the shortcut
     /// belongs in the row's shortcut column, as the row above it has its own.

@@ -10,7 +10,7 @@ use rf_win::inputlang::search as keyboard;
 use rf_win::cliphist::{caret, paste};
 use rf_win::dock::panel;
 use rf_win::shellhost::input_panel::{self, View};
-use rf_win::winkey::{EmojiKey, Shared};
+use rf_win::winkey::{EmojiEdit, EmojiKey, Shared};
 
 use super::data;
 use super::grid::{Grid, Layout};
@@ -339,8 +339,16 @@ fn show(layout: Layout, ready: Option<Ready>, generation: u64, cx: &mut App) -> 
                 if !current(generation, cx) {
                     return false;
                 }
+                let button_down = panel::any_button_down();
+                // Keep the panel open while dragging a text selection past the popup edge (issue 5981).
+                let dragging = handle.update(cx, |v, _, cx| {
+                    if !button_down && v.dragging() {
+                        v.end_drag(cx);
+                    }
+                    v.dragging()
+                }).unwrap_or(false);
                 let s = cx.global::<Session>();
-                let outside = panel::any_button_down() && panel::cursor().is_some_and(|(x, y)| !layout.rect.contains(x, y));
+                let outside = !dragging && button_down && panel::cursor().is_some_and(|(x, y)| !layout.rect.contains(x, y));
                 if outside || !valid(s, cx) || !rf_win::cliphist::panel_visible(hwnd) {
                     cancel(cx);
                     return false;
@@ -426,7 +434,8 @@ pub(super) fn dismiss(generation: u64, cx: &mut App) {
 }
 
 fn edits(key: EmojiKey) -> bool {
-    matches!(key, EmojiKey::Text { .. } | EmojiKey::Backspace)
+    matches!(key, EmojiKey::Text { .. } | EmojiKey::Backspace
+        | EmojiKey::Edit(EmojiEdit::Cut | EmojiEdit::Paste | EmojiEdit::WordBackspace | EmojiEdit::Delete | EmojiEdit::WordDelete))
 }
 
 pub(crate) fn key(key: EmojiKey, session: u16, cx: &mut App) {

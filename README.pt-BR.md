@@ -255,7 +255,7 @@ Todos os números: uma máquina (Ryzen 7 9800X3D, 32 GB, SSD NVMe, Windows 11), 
 - **Busca.** Um índice de nomes dos seus discos, e a busca rápida (<kbd>Alt</kbd>+<kbd>Space</kbd>) para
   apps, arquivos, favoritos e as configurações do Windows.
 - **Windows.** Opcionalmente, o gerenciador de arquivos padrão, incluindo <kbd>Win</kbd>+<kbd>E</kbd> e as caixas Abrir e Salvar de outros
-  apps. Experimental: o Dock, o Iniciar e a área de trabalho, até no lugar do Explorer.
+  apps. O Dock, o Iniciar e a área de trabalho, até no lugar do Explorer (essa última maneira, o modo shell, ainda é experimental).
 - **49 idiomas**, seguindo o do sistema.
 
 <details>
@@ -372,10 +372,9 @@ Configurações › Complementos tem mais, instalados do mesmo jeito. Feitos por
 
 Os complementos da comunidade aparecem ao lado, cada um marcado como Comunidade, com o código-fonte. A página é uma loja: uma lista cujas linhas se abrem para os detalhes, com uma parte de Temas que instala um tema de cores e o aplica.
 
-## No Windows: HyperGlass (somente GPU), e o Dock e a área de trabalho experimentais
+## No Windows: HyperGlass (somente GPU), o Dock e a área de trabalho
 
-Desligado por padrão e no começo: construído e testado em um PC com dois monitores. Espere arestas ásperas, e por favor
-relate o que encontrar. Em três das quatro maneiras de rodar o rustyfiles (Configurações › Geral › Como o rustyfiles roda) o Explorer continua rodando por baixo e nada do Windows é removido ou substituído no disco. A quarta, o rustyfiles como shell do Windows, não inicia o Explorer ao entrar; um pequeno guarda devolve o Explorer se algo der errado, e desinstalar põe tudo de volta.
+Desligados por padrão, cada um com sua própria chave. O Dock e a área de trabalho não são mais experimentais; o modo shell, abaixo, ainda é. Relate o que encontrar. Em três das quatro maneiras de rodar o rustyfiles (Configurações › Geral › Como o rustyfiles roda) o Explorer continua rodando por baixo e nada do Windows é removido ou substituído no disco. A quarta, o rustyfiles como shell do Windows (experimental), não inicia o Explorer ao entrar; um pequeno guarda devolve o Explorer se algo der errado, e desinstalar põe tudo de volta.
 
 <img alt="Uma área de trabalho com o Dock do rustyfiles na parte de baixo (três ilhas: Iniciar e busca, os apps fixados e abertos, a bandeja e o relógio), o painel Iniciar do Dock aberto à esquerda com apps fixados e arquivos recentes, o HyperSearch no meio com os apps encontrados para adobe, e a central de controle à direita com Wi-Fi, Bluetooth, Ethernet, a música tocando, volume e brilho" src="docs/readme/shell.png" width="100%">
 

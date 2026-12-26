@@ -532,8 +532,19 @@ struct Build<'a> {
 /// Folders left out of the index: app data, caches, version-control internals and Windows
 /// itself. They hold most of a drive's entries (a developer's user folder: 7 million, most of
 /// them under AppData, node_modules and build caches) and are rarely searched; a search started
-/// inside one walks the disk as before.
-const SKIP_NAMES: &[&str] = &["appdata", "node_modules", ".git", "$recycle.bin", "system volume information", "__pycache__", ".cargo", ".rustup", ".gradle", ".nuget"];
+/// inside one walks the disk as before. Each can be let in (Settings → Search, issue 1230: a shortcut in AppData's SendTo folder).
+const SKIP_NAMES: &[&str] = &["appdata", "node_modules", ".git", "__pycache__", ".cargo", ".rustup", ".gradle", ".nuget"];
+
+/// Left out whatever the settings say: deleted files under made-up names, and a folder nobody may read.
+const SKIP_ALWAYS: &[&str] = &["$recycle.bin", "system volume information"];
+
+/// The names of [`SKIP_NAMES`] the user lets into the index.
+static LET_IN: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Sets which of [`optional_excluded_names`] are indexed after all.
+pub fn set_let_in(names: &[String]) {
+    *LET_IN.write().unwrap() = names.to_vec();
+}
 
 /// Folders the user left out (Settings → Search, or a folder's context menu), lowercase.
 static USER_SKIP: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
@@ -544,8 +555,13 @@ pub fn set_excluded(dirs: &[PathBuf]) {
     *USER_SKIP.write().unwrap() = v;
 }
 
-/// The built-in exclusions, for showing them.
+/// The built-in exclusions that always hold, for showing them.
 pub fn default_excluded_names() -> &'static [&'static str] {
+    SKIP_ALWAYS
+}
+
+/// The built-in exclusions the user can switch off one by one.
+pub fn optional_excluded_names() -> &'static [&'static str] {
     SKIP_NAMES
 }
 
@@ -564,11 +580,8 @@ fn skipped_by_rule(dir: &Path) -> bool {
         lowered = raw.to_lowercase();
         &lowered
     };
-    if if raw.is_ascii() {
-        SKIP_NAMES.iter().any(|s| raw.eq_ignore_ascii_case(s))
-    } else {
-        SKIP_NAMES.contains(&name)
-    } {
+    let named = |list: &[&str]| if raw.is_ascii() { list.iter().any(|s| raw.eq_ignore_ascii_case(s)) } else { list.contains(&name) };
+    if named(SKIP_ALWAYS) || (named(SKIP_NAMES) && !LET_IN.read().unwrap().iter().any(|l| l.eq_ignore_ascii_case(name))) {
         return true;
     }
     {
@@ -1726,6 +1739,27 @@ mod tests {
         std::fs::write(root.join("node_modules/yeni.js"), b"x").unwrap();
         ix.refresh_dirs(&[root.join("node_modules"), root.join("node_modules/pkg")], &AtomicBool::new(false));
         assert!(names(&ix.search("js", None, false, 100).unwrap()).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Issue 1230: a name of the built-in list can be let in; the others, and a folder of the user's own list, stay out.
+    #[test]
+    fn a_built_in_exclusion_can_be_switched_off() {
+        // (a name no other test uses: the list is one for the whole process)
+        let root = tree("letin");
+        for d in [".Gradle/caches", ".rustup/toolchains", "$Recycle.Bin/S-1-5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join("derin.txt"), b"x").unwrap();
+        }
+        let found = || Index::build(&root, &AtomicBool::new(false)).search("derin", None, true, 100).unwrap();
+        assert!(found().is_empty());
+        set_let_in(&[".gradle".into(), "$recycle.bin".into()]);
+        let now = found();
+        let inside = skipped(&root.join(".Gradle"));
+        set_let_in(&[]);
+        assert_eq!(now, [root.join(".Gradle").join("caches").join("derin.txt")]);
+        assert!(!inside, "a search inside it asks the index");
+        assert!(skipped(&root.join(".Gradle")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

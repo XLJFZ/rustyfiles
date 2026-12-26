@@ -386,7 +386,8 @@ fn black(a: f32) -> Hsla {
 impl DesktopView {
     /// Whether the wallpaper read last is a running slideshow (the desktop's menu then offers its next picture, issue 206).
     pub(super) fn slideshow_running(&self) -> bool {
-        self.wall_src.as_ref().is_some_and(|w| w.slideshow.is_some_and(|s| s.running))
+        // (with no Explorer nobody tells the state: the background's type stands for it, issue 5384)
+        self.wall_src.as_ref().is_some_and(|w| w.slideshow.map_or(w.kind == rf_core::desktop::wallpaper::BackgroundKind::Slideshow, |s| s.running))
     }
 
     /// What both kinds of view start with: the picture cache, the link to the Status Center, and the channel the worker threads report on.
@@ -533,7 +534,8 @@ impl DesktopView {
     /// Animations setting: with Animations on System and Windows animation effects off, an On switch silently drew nothing.
     /// Started when the snow should fall, dropped when it should not.
     /// The timer asks for a frame every 33 ms (about 30 a second, half the usual refresh: snow does not need more),
-    /// except while a full-screen program covers this monitor, looked at twice a second instead of every frame.
+    /// except while a full-screen program covers this monitor, looked at twice a second instead of every frame. With "Smooth
+    /// snow" the frames come from the screen (`render` asks for the next one, issue 5099) and the timer only looks, twice a second.
     fn sync_snow(&mut self, cx: &mut Context<Self>) {
         let want = crate::seasonal::desktop_snow_on(cx);
         if !want {
@@ -545,7 +547,8 @@ impl DesktopView {
         }
         self.snow_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(33)).await;
+                let Ok(smooth) = this.update(cx, |_, cx| cx.global::<crate::settings::Settings>().seasonal_snow_smooth) else { break };
+                cx.background_executor().timer(Duration::from_millis(if smooth { 500 } else { 33 })).await;
                 let more = this.update(cx, |v, cx| {
                     if !crate::seasonal::desktop_snow_on(cx) {
                         v.snow_task = None;
@@ -1494,6 +1497,10 @@ impl Render for DesktopView {
         // flakes are where they should be after a pause instead of jumping
         let snow: Option<AnyElement> = crate::seasonal::desktop_snow_on(cx)
             .then(|| crate::seasonal::falling_snow(cx.global::<crate::settings::Settings>().snow(), self.boot.elapsed().as_secs_f32()));
+        // (not while a full-screen program covers it: the timer draws again once it is gone)
+        if snow.is_some() && !self.snow_covered && cx.global::<crate::settings::Settings>().seasonal_snow_smooth {
+            window.request_animation_frame();
+        }
         // (what shows behind a rounded corner: black, as a screen's own corner would be)
         let behind = (!live_wallpaper && radius > 0.0).then(|| div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(gpui::black()));
 

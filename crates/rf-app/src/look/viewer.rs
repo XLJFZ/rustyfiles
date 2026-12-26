@@ -170,6 +170,12 @@ mod tests {
         assert_eq!(pick(&probe("a.zip", b"PK\x03\x04")).name(), "archive");
         // office files are zips, a database is known by its first bytes; HTML is drawn, not listed
         assert_eq!(pick(&probe("book.EPUB", b"PK\x03\x04\x14\0\0\0")).name(), "document");
+        let mut mobi_header = [0; 78];
+        mobi_header[60..68].copy_from_slice(b"BOOKMOBI");
+        for name in ["book.MOBI", "book.azw", "book.azw3", "book.prc"] {
+            assert_eq!(pick(&probe(name, &mobi_header)).name(), "document");
+        }
+        assert_eq!(pick(&probe("other.azw3", &[0; 78])).name(), "hex");
         assert_eq!(pick(&probe("rapor.docx", b"PK\x03\x04")).name(), "document");
         // (a UYAP document is a zip too: it is read as a document, not listed as an archive)
         assert_eq!(pick(&probe("dilekce.udf", b"PK\x03\x04")).name(), "document");

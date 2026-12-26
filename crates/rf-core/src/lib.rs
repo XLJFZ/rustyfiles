@@ -21,11 +21,13 @@ pub mod previewpane;
 pub mod freedesktop_trash;
 pub mod recycle_bin;
 pub mod hyperdrive;
+pub mod launchguard;
 pub mod propcols;
 pub mod rename;
 pub mod shelf;
 pub mod sort;
 pub mod sortkeys;
+pub mod syncstate;
 pub mod dcjpeg;
 pub mod thumbcache;
 pub mod tags;
@@ -66,6 +68,7 @@ pub fn read_config(path: &std::path::Path) -> std::io::Result<String> {
 }
 pub mod desktop;
 pub mod textload;
+pub mod legacynames;
 pub mod wintags;
 #[cfg(kani)]
 mod proofs;

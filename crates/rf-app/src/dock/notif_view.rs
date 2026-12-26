@@ -58,6 +58,9 @@ pub const WIDTH: f32 = notif_model::WIDTH;
 const ICON: f32 = 22.0;
 /// Maximum number of notification app icons kept across hides so the GPU sprite atlas stays bounded.
 const MAX_ICONS: usize = 64;
+/// The x on a notification and the x on a program's heading, logical px: one size, so the two read as the same button, and its glyph
+/// (half of it) is the 14 px of the panels' small icons. At 24 and 22 the glyph was 12 and 11 px, small to see and to hit.
+const X_SIZE: f32 = 28.0;
 /// How often the ages ("5 dk") are written again while the panel is open (they change at most once a minute).
 const AGE_EVERY: Duration = Duration::from_secs(20);
 
@@ -547,7 +550,7 @@ impl NotifView {
         let secondary = look.pal.text_secondary().hsla();
         // (a notification Windows gave no time has no age; it is not "1 January 1970")
         let when = toasts::age_of(t.created, now, today, || toasts::local_day(t.created)).map(|age| notif_model::time_text(age, &self.date_text(t.created), words)).unwrap_or_default();
-        let x = panel_parts::round_button(("notif-x", id as usize), L::X, 24.0, look, None, Some(t!("Bu bildirimi kaldır")), true)
+        let x = panel_parts::round_button(("notif-x", id as usize), L::X, X_SIZE, look, None, Some(t!("Bu bildirimi kaldır")), true)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 // (the click is the x's: the row under it must not start the program)
@@ -609,7 +612,7 @@ impl NotifView {
             let group_ids: Vec<u32> = g.items.iter().map(|&i| snap.toasts[i].id).collect();
             // (a program's heading goes with the last of its notifications)
             let heading = visible_items.iter().map(|&i| self.leave_state(snap.toasts[i].id, at).0).fold(0.0f32, f32::max);
-            let group_x = panel_parts::round_button(("notif-group-x", gi), L::X, 22.0, look, None, Some(t!("Bu uygulamanın bildirimlerini temizle")), true)
+            let group_x = panel_parts::round_button(("notif-group-x", gi), L::X, X_SIZE, look, None, Some(t!("Bu uygulamanın bildirimlerini temizle")), true)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -749,7 +752,7 @@ impl Render for NotifView {
         let look = Look::of(pal);
         let words = Words::current();
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
-        let grown = super::grow_host::view_frame(super::panel::NOTIFICATIONS, cx);
+        let grown = super::grow_host::view_frame(super::panel::NOTIFICATIONS, window, cx);
         let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },

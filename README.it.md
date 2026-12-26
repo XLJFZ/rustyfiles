@@ -275,7 +275,7 @@ Tutti i numeri: una sola macchina (Ryzen 7 9800X3D, 32 GB, SSD NVMe, Windows 11)
 - **Ricerca.** Un indice dei nomi delle tue unità e la ricerca rapida (<kbd>Alt</kbd>+<kbd>Space</kbd>) per
   app, file, segnalibri e impostazioni di Windows.
 - **Windows.** Facoltativamente il gestore di file predefinito, incluso <kbd>Win</kbd>+<kbd>E</kbd> e le finestre
-  Apri e Salva delle altre app. Sperimentali: il Dock, Start e il desktop, anche al posto di Explorer.
+  Apri e Salva delle altre app. Il Dock, Start e il desktop, anche al posto di Explorer (quest'ultimo modo, la modalità shell, è ancora sperimentale).
 - **49 lingue**, seguendo quella del sistema.
 
 <details>
@@ -420,12 +420,11 @@ Accanto a questi sono elencati i componenti della community, ciascuno contrasseg
 è un negozio: un elenco le cui righe si aprono per mostrare i dettagli, con una sezione Temi che installa un tema di colori e
 lo applica.
 
-## Su Windows: HyperGlass (solo GPU), e il Dock e il desktop sperimentali
+## Su Windows: HyperGlass (solo GPU), il Dock e il desktop
 
-Disattivati per impostazione predefinita e ancora acerbi: sviluppati e provati su un solo PC con due monitor. Aspettati qualche spigolo e, per favore,
-segnala ciò che trovi. In tre dei quattro modi di eseguire rustyfiles (Impostazioni › Generale › Come funziona rustyfiles)
+Disattivati per impostazione predefinita, ognuno con il proprio interruttore. Il Dock e il desktop non sono più sperimentali; la modalità shell, più sotto, lo è ancora. Segnala ciò che trovi. In tre dei quattro modi di eseguire rustyfiles (Impostazioni › Generale › Come funziona rustyfiles)
 Explorer continua a girare sotto e nulla di Windows viene rimosso o sostituito sul disco. Il
-quarto, rustyfiles come shell di Windows, non avvia Explorer all'accesso; un piccolo programma di guardia ripristina Explorer
+quarto, rustyfiles come shell di Windows (sperimentale), non avvia Explorer all'accesso; un piccolo programma di guardia ripristina Explorer
 se qualcosa va storto, e la disinstallazione rimette tutto com'era.
 
 <img alt="Un desktop con il Dock di rustyfiles in basso (tre isole: Start e ricerca, le app fissate e in esecuzione, l'area di notifica e l'orologio), il pannello Start del Dock aperto a sinistra con app fissate e file recenti, HyperSearch al centro con le app trovate per adobe, e il centro di controllo a destra con Wi-Fi, Bluetooth, Ethernet, il brano in riproduzione, volume e luminosità" src="docs/readme/shell.png" width="100%">

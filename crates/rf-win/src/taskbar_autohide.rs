@@ -27,6 +27,8 @@ use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS
 
 /// The note of the user's own value, in the settings folder.
 pub const NOTE_FILE: &str = "taskbar-autohide-before";
+/// Command-line flag used by `rustyfiles-shellguard.exe --beside-guard` after a killed Dock to restore the noted value (issue 4697).
+pub const RELEASE_ARG: &str = "--release-taskbar-autohide";
 
 /// Whether Explorer's auto-hide is on now (`None` without Explorer's taskbar or if Explorer did not answer in time).
 ///

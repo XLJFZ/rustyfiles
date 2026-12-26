@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::geom::{Rect, Size};
-use super::grid::{Cell, Grid, IconSize, metrics_spaced};
+use super::grid::{Cell, Grid, GridMetrics, IconSize, Room, metrics_spaced};
 use super::items::ItemId;
 use super::store::{MonitorLayout, Removed, Slot, Store};
 
@@ -534,16 +534,33 @@ impl Store {
         if old == size && self.icon_size == size.px() {
             return;
         }
-        if self.align_to_grid {
-            self.icon_size = size.px();
-            self.mark();
+        let spacing = self.room.of(self.spacing);
+        self.keep_free_places(&|pct| metrics_spaced(old, pct, spacing), &|pct| metrics_spaced(size, pct, spacing));
+        self.icon_size = size.px();
+        self.mark();
+    }
+
+    /// More or less room between the icons (issue 4108). What happens to their places is what a new icon size does to them.
+    pub fn set_room(&mut self, room: Room) {
+        if self.room == room {
             return;
         }
-        let spacing = self.spacing;
+        let (size, before, after) = (self.icon_size_step(), self.room.of(self.spacing), room.of(self.spacing));
+        self.keep_free_places(&|pct| metrics_spaced(size, pct, before), &|pct| metrics_spaced(size, pct, after));
+        self.room = room;
+        self.mark();
+    }
+
+    /// The grid is about to change from `old` to `new` (metrics at a display scale): with "align to grid" off the stored cells are
+    /// mapped so that every icon stays where it stands on the screen. With it on they keep their cells, see `set_icon_size`.
+    fn keep_free_places(&mut self, old: &dyn Fn(u32) -> GridMetrics, new: &dyn Fn(u32) -> GridMetrics) {
+        if self.align_to_grid {
+            return;
+        }
         for by_key in self.layouts.values_mut() {
             for (key, l) in by_key.iter_mut() {
                 let pct = parse_layout_key(key).map_or(100, |(_, _, p)| p);
-                let (a, b) = (metrics_spaced(old, pct, spacing), metrics_spaced(size, pct, spacing));
+                let (a, b) = (old(pct), new(pct));
                 let remap = |c: u32, o: u32, n: u32| ((c as u64 * o as u64 + o as u64 / 2) / n.max(1) as u64) as u32;
                 let off = |d: i32, o: u32, n: u32| (d as i64 * n as i64 / o.max(1) as i64) as i32;
                 for s in l.items.values_mut().chain(l.provisional.values_mut()) {
@@ -555,8 +572,6 @@ impl Store {
                 }
             }
         }
-        self.icon_size = size.px();
-        self.mark();
     }
 
     /// Turning "auto arrange" off: the arrangement on the screen becomes the stored positions.
@@ -1218,6 +1233,44 @@ mod tests {
         let before = s.clone();
         s.set_icon_size(IconSize::Large);
         assert_eq!(s, before, "same size: nothing changes");
+    }
+
+    /// Issue 4108.
+    #[test]
+    fn more_room_keeps_the_cells_or_with_free_places_where_the_icons_stand() {
+        let m = [mon("A", 1920, 1080, 100, true, 0)];
+        let start = |align| {
+            let mut s = Store { align_to_grid: align, spacing: Some(crate::desktop::grid::Spacing::WINDOWS_11), ..Store::default() };
+            let mut l = MonitorLayout::default();
+            l.items.insert("u:a".into(), Slot { col: 0, row: 0, dx: 0, dy: 0, at: 1 });
+            l.items.insert("u:b".into(), Slot { col: 8, row: 6, dx: 0, dy: 0, at: 2 });
+            l.items.insert("u:last".into(), Slot { col: 24, row: 0, dx: 0, dy: 0, at: 3 });
+            s.layouts.entry("A".into()).or_default().insert("1920x1080@100".into(), l);
+            s
+        };
+        let all = ids(&["a", "b", "last"]);
+
+        let mut s = start(true);
+        let before = s.resolve(&m, &all, 0);
+        s.set_room(Room::Wide);
+        assert!(s.is_dirty());
+        let r = s.resolve(&m, &all, 0);
+        assert_eq!([cell(&r, "a"), cell(&r, "b")], [(0, 0, 0), (0, 8, 6)], "aligned: the same cells, further apart");
+        assert_ne!(cell(&r, "last"), (0, 24, 0), "19 columns now: shown elsewhere meanwhile");
+        s.set_room(Room::Normal);
+        assert_eq!(s.resolve(&m, &all, 0).placed, before.placed, "back at the old room everything is where it was");
+
+        let mut s = start(false);
+        s.set_room(Room::Wide); // cell 75 x 99 -> 100 x 119
+        let l = &s.layouts["A"]["1920x1080@100"];
+        assert_eq!((l.items["u:a"].col, l.items["u:a"].row), (0, 0));
+        assert_eq!((l.items["u:b"].col, l.items["u:b"].row), (6, 5)); // (8*75+37)/100 = 6, (6*99+49)/119 = 5
+        let before = s.clone();
+        s.set_room(Room::Wide);
+        assert_eq!(s, before, "the same room: nothing changes");
+        // a larger icon keeps the room that was chosen
+        s.set_icon_size(IconSize::Large);
+        assert_eq!((s.metrics_at(100).pitch_x, s.metrics_at(100).pitch_y), (148, 167));
     }
 
     #[test]

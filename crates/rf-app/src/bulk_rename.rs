@@ -129,10 +129,11 @@ impl BulkRename {
 
         let mut subs = Vec::new();
         for input in [&find, &replace, &pattern, &start, &step, &prefix, &suffix] {
-            subs.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.recompute(cx);
-                }
+            subs.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => this.recompute(cx),
+                // Enter is the Rename button, as in File Explorer's F2 (Discord, 2026-12-25); `apply` checks what the button does
+                InputEvent::PressEnter { .. } => this.apply(cx),
+                _ => {}
             }));
         }
         find.update(cx, |s, cx| s.focus(window, cx));

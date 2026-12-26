@@ -275,7 +275,7 @@ Mọi con số: một máy (Ryzen 7 9800X3D, 32 GB, SSD NVMe, Windows 11), thán
 - **Tìm kiếm.** Chỉ mục tên cho các ổ đĩa, và tìm nhanh (<kbd>Alt</kbd>+<kbd>Space</kbd>) ứng dụng,
   tệp, dấu trang và cài đặt Windows.
 - **Windows.** Có thể đặt làm trình quản lý tệp mặc định, gồm cả <kbd>Win</kbd>+<kbd>E</kbd> và hộp thoại Mở, Lưu
-  của ứng dụng khác. Thử nghiệm: Dock, Start và màn hình nền, thậm chí thay hẳn Explorer.
+  của ứng dụng khác. Dock, Start và màn hình nền, thậm chí thay hẳn Explorer (cách cuối cùng này, chế độ shell, vẫn còn thử nghiệm).
 - **49 ngôn ngữ**, theo ngôn ngữ của hệ thống.
 
 <details>
@@ -420,12 +420,11 @@ Tiện ích của cộng đồng được liệt kê bên cạnh, mỗi cái g�
 là một cửa hàng: danh sách có các dòng mở ra xem chi tiết, kèm phần Chủ đề để cài một bộ màu và
 áp dụng nó.
 
-## Trên Windows: HyperGlass (chỉ GPU), cùng Dock và màn hình nền thử nghiệm
+## Trên Windows: HyperGlass (chỉ GPU), Dock và màn hình nền
 
-Mặc định tắt và còn ở giai đoạn đầu: mới được xây dựng và thử trên một máy có hai màn hình. Hãy chuẩn bị tinh thần còn thô ráp, và vui lòng
-báo lại những gì bạn gặp. Với ba trong bốn cách chạy rustyfiles (Cài đặt › Chung › Cách rustyfiles
+Mặc định tắt, mỗi thứ có công tắc riêng. Dock và màn hình nền không còn là thử nghiệm; chế độ shell, ở bên dưới, vẫn còn thử nghiệm. Vui lòng báo lại những gì bạn gặp. Với ba trong bốn cách chạy rustyfiles (Cài đặt › Chung › Cách rustyfiles
 chạy), Explorer vẫn chạy bên dưới và không có gì của Windows bị gỡ hay thay thế trên đĩa. Cách
-thứ tư, rustyfiles làm shell của Windows, không khởi động Explorer khi đăng nhập; một trình canh nhỏ sẽ gọi Explorer
+thứ tư, rustyfiles làm shell của Windows (thử nghiệm), không khởi động Explorer khi đăng nhập; một trình canh nhỏ sẽ gọi Explorer
 trở lại nếu có sự cố, và gỡ cài đặt sẽ trả mọi thứ về như cũ.
 
 <img alt="Màn hình nền với Dock của rustyfiles ở dưới cùng (ba đảo: Start và tìm kiếm, các ứng dụng đã ghim và đang chạy, khay hệ thống và đồng hồ), bảng Start của Dock mở bên trái với ứng dụng đã ghim và tệp gần đây, HyperSearch ở giữa với các ứng dụng tìm được cho từ adobe, và trung tâm điều khiển bên phải với Wi-Fi, Bluetooth, Ethernet, bài hát đang phát, âm lượng và độ sáng" src="docs/readme/shell.png" width="100%">

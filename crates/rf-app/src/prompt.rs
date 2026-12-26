@@ -299,7 +299,7 @@ fn show_inner(
     // middle is past the screen's edge or behind the taskbar asks that way too (see `card_out_of_sight`).
     let owner_hwnd = crate::look::window::hwnd_of(window);
     let buried = rf_win::desktop::cover::is_cover(owner_hwnd) || rf_win::window::is_topmost(owner_hwnd);
-    if (crate::settings::glass_available() && crate::glass::shown(owner_hwnd)) || buried || card_out_of_sight(window, cx) {
+    if (crate::settings::glass_available() && crate::glass::shown(owner_hwnd)) || buried || card_out_of_sight(RICH_W, window, cx) {
         show_windowed(parts, restore, owner_hwnd, buried, window, cx);
         return;
     }
@@ -313,17 +313,17 @@ fn show_inner(
 /// What stays free above and below the tallest card, together. A maximized window's frame lies past the screen's edges by less.
 const CARD_MARGIN: f32 = 24.;
 
-/// Whether a card in the middle of `window` could lie past the edge of the screen's free area. WHY: a window dragged mostly below
+/// Whether a card `width` wide in the middle of `window` could lie past the edge of the screen's free area. WHY: a window dragged mostly below
 /// the taskbar showed its dialog down there, out of sight, while the dialog's layer took every click, the title bar's too: neither
 /// the buttons nor the window could be reached, and only Esc helped. How tall the card gets is known only once it is laid out (a list,
 /// a long message), so it is taken to be as tall as a dialog gets in this window.
-fn card_out_of_sight(window: &Window, cx: &App) -> bool {
+pub(crate) fn card_out_of_sight(width: f32, window: &Window, cx: &App) -> bool {
     // (Wayland does not say where a window is)
     if !cfg!(windows) {
         return false;
     }
     let win = window.bounds();
-    window.display(cx).is_some_and(|d| !card_fits(win, size(px(RICH_W), win.size.height - px(CARD_MARGIN)), d.visible_bounds()))
+    window.display(cx).is_some_and(|d| !card_fits(win, size(px(width), win.size.height - px(CARD_MARGIN)), d.visible_bounds()))
 }
 
 /// Whether a card of `card` size in the middle of a window at `win` (cut to the window when that is smaller) is all inside `area`.
@@ -336,6 +336,17 @@ fn card_fits(win: Bounds<Pixels>, card: Size<Pixels>, area: Bounds<Pixels>) -> b
 /// `start` moved so that `len` from there stays between `lo` and `hi`; at `lo` when it is longer than that.
 fn kept_in(start: f32, len: f32, lo: f32, hi: f32) -> f32 {
     start.min(hi - len).max(lo)
+}
+
+/// Where a dialog's own window of this size goes: over the middle of `window`, but never past the edge of the screen's free area.
+pub(crate) fn origin_in_sight(width: f32, height: f32, window: &Window, cx: &App) -> Point<Pixels> {
+    let ob = window.bounds();
+    let mut origin = point(ob.origin.x + (ob.size.width - px(width)) / 2., ob.origin.y + (ob.size.height - px(height)) / 2.);
+    if let Some(area) = window.display(cx).map(|d| d.visible_bounds()).filter(|_| cfg!(windows)) {
+        origin.x = px(kept_in(origin.x.into(), width, area.left().into(), area.right().into()));
+        origin.y = px(kept_in(origin.y.into(), height, area.top().into(), area.bottom().into()));
+    }
+    origin
 }
 
 /// What a dialog is made of (see [`show_inner`]).
@@ -363,12 +374,7 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let owner = window.window_handle();
     let width = if parts.rich.is_some() { RICH_W } else { PLAIN_W };
     let height = 220.;
-    let ob = window.bounds();
-    let mut origin = point(ob.origin.x + (ob.size.width - px(width)) / 2., ob.origin.y + (ob.size.height - px(height)) / 2.);
-    if let Some(area) = window.display(cx).map(|d| d.visible_bounds()).filter(|_| cfg!(windows)) {
-        origin.x = px(kept_in(origin.x.into(), width, area.left().into(), area.right().into()));
-        origin.y = px(kept_in(origin.y.into(), height, area.top().into(), area.bottom().into()));
-    }
+    let origin = origin_in_sight(width, height, window, cx);
     let dark = Palette::for_window(window).dark;
     // Automatic keeps the dialog's glass. A chosen menu material takes precedence (issue 3660).
     let surface = theme::popup(cx, true, false);
@@ -561,21 +567,23 @@ pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
     }
     Some(match popup {
         None => view.clone().into_any_element(),
-        Some(popup) => {
-            let popup = *popup;
-            div()
-                .id("dialog-veil")
-                .absolute()
-                .inset_0()
-                .bg(hsla(0., 0., 0., 0.25))
-                .occlude()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    cx.stop_propagation();
-                    let _ = popup.update(cx, |_, w, _| w.activate_window());
-                })
-                .into_any_element()
-        }
+        Some(popup) => veil(*popup),
     })
+}
+
+/// The dim veil over a window whose dialog is the window `popup`: it takes the clicks, and a click on it brings the dialog forward.
+pub(crate) fn veil(popup: AnyWindowHandle) -> AnyElement {
+    div()
+        .id("dialog-veil")
+        .absolute()
+        .inset_0()
+        .bg(hsla(0., 0., 0., 0.25))
+        .occlude()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = popup.update(cx, |_, w, _| w.activate_window());
+        })
+        .into_any_element()
 }
 
 /// A provider can ask its next question after another window has opened a dialog.
@@ -971,7 +979,7 @@ const LOCK_AMBER: Hsla = Hsla { h: 38. / 360., s: 0.95, l: 0.52, a: 1. };
 
 /// A dialog in a window of its own: the window is made as tall as the dialog, keeping its middle where it was (or its top, with
 /// `keep_top`) unless that would put a part of it past the screen's free area, after this paint. Whether the window had the dialog's height already.
-fn fit_window(card: Bounds<Pixels>, keep_top: bool, window: &mut Window, cx: &mut App) -> bool {
+pub(crate) fn fit_window(card: Bounds<Pixels>, keep_top: bool, window: &mut Window, cx: &mut App) -> bool {
     let hwnd = crate::look::window::hwnd_of(window);
     let k = window.scale_factor();
     let want = (f32::from(card.size.height) * k).round() as i32;

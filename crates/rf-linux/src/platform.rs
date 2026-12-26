@@ -587,6 +587,8 @@ pub mod clipboard {
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+    /// Nothing to hand to the desktop's clipboard on exit: the copied files stay in this process.
+    pub fn flush_on_exit() {}
     pub fn has_files() -> bool { files().is_some() }
     pub fn can_paste() -> bool { has_files() }
     pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> { Ok(files().clone()) }
@@ -1306,6 +1308,8 @@ pub mod fastrecycle {
     pub fn bin_names(_item: &Path, _six: &str) -> (String, String) { (String::new(), String::new()) }
     pub fn recycle(paths: &[PathBuf], _tracker: &Arc<Tracker>) -> Vec<PathBuf> { paths.to_vec() }
     pub fn bin_refuses_any(_paths: &[PathBuf]) -> bool { false }
+    /// The trash here has no size to remember between runs.
+    pub fn set_cache_file(_path: PathBuf) {}
 }
 
 pub mod fileactions {
@@ -1863,11 +1867,13 @@ pub mod fileops {
     pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         let base = if ext.is_empty() { stem.to_string() } else { format!("{stem}.{ext}") };
         let first = dir.join(&base);
-        if !first.exists() { return first; }
+        // (a link that leads nowhere has its name all the same: `exists` asks where it leads)
+        let free = |p: &Path| std::fs::symlink_metadata(p).is_err();
+        if free(&first) { return first; }
         for n in 2..=9999 {
             let name = if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") };
             let p = dir.join(name);
-            if !p.exists() { return p; }
+            if free(&p) { return p; }
         }
         first
     }
@@ -1882,7 +1888,8 @@ pub mod fileops {
     pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
         let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
         let p = unique_name(dir, stem, ext);
-        std::fs::write(&p, b"")?;
+        // (never an existing file, whatever took the name meanwhile)
+        std::fs::File::create_new(&p)?;
         Ok(p)
     }
 
@@ -1895,6 +1902,16 @@ pub mod fileops {
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             d
+        }
+
+        #[test]
+        fn a_new_file_never_goes_through_a_link_that_leads_nowhere() {
+            let d = folder("dangling");
+            let elsewhere = d.join("elsewhere");
+            std::os::unix::fs::symlink(&elsewhere, d.join("new.txt")).unwrap();
+            assert_eq!(super::new_text_file(&d, "new.txt").unwrap(), d.join("new (2).txt"));
+            assert!(!elsewhere.exists());
+            let _ = std::fs::remove_dir_all(&d);
         }
 
         #[test]
@@ -2654,7 +2671,8 @@ pub mod git {
     }
 
     fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
-        let mut c = git_base(root).map_err(spawn_err)?;
+        // (`git_cmd`: a switch or a stash runs the programs a repository names as its filters, and those are switched off)
+        let mut c = git_cmd(root)?;
         c.args(args);
         output(&mut c).map_err(spawn_err)
     }
@@ -3142,7 +3160,8 @@ pub mod git {
         c.args(["push", "--progress"]);
         if upstream_of(root, &branch).is_none() {
             let remote = remotes.iter().find(|r| *r == "origin").unwrap_or(&remotes[0]);
-            c.args(["-u", remote, &branch]);
+            // (after `--`: both names are the repository's, and one that starts with a dash was read as an option that names a program)
+            c.args(["-u", "--", remote, &branch]);
         }
         run_streaming(c, "git push", on_progress)
     }
@@ -3162,7 +3181,7 @@ pub mod git {
     pub fn remote_url(root: &Path) -> Option<String> {
         let r = remotes(root).ok()?;
         let name = r.iter().find(|n| *n == "origin").or_else(|| r.first())?;
-        let out = run_git(root, &["remote", "get-url", name]).ok()?;
+        let out = run_git(root, &["remote", "get-url", "--", name]).ok()?;
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (out.status.success() && !s.is_empty()).then_some(s)
     }
@@ -3218,7 +3237,7 @@ pub mod git {
         }
         let last = url.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or("");
         let name = last.strip_suffix(".git").unwrap_or(last);
-        let name = if name.is_empty() { "repo" } else { name };
+        let name = if matches!(name, "" | "." | "..") { "repo" } else { name };
         std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context("the destination folder could not be created"))?;
         let mut c = git_base(dest_parent).map_err(spawn_err)?;
         c.args(["clone", "--progress", "--", url, name]);
@@ -5336,6 +5355,22 @@ pub mod shell {
             .iter()
             .find(|o| crate::on_path(o[0]))
             .ok_or_else(|| anyhow::anyhow!("nothing opens files here: neither xdg-open nor gio is installed (install xdg-utils)"))?;
+        // a video's `.ts` is told by its content, on a thread of its own: the read can wait on a slow mount (#5961)
+        if crate::mpegts::has_shared_extension(path) {
+            let (opener, path) = (*opener, path.to_path_buf());
+            std::thread::spawn(move || {
+                if crate::mpegts::is_transport_stream_file(&path) && crate::openwith::open_as("video/mp2t", &path) {
+                    return;
+                }
+                if let Err(e) = open_by(opener, &path) {
+                    log::warn!("open {}: {e}", path.display());
+                }
+            });
+            return Ok(());
+        }
+        open_by(opener, path)
+    }
+    fn open_by(opener: &[&str], path: &Path) -> anyhow::Result<()> {
         let args = opener[1..].iter().map(std::ffi::OsStr::new).chain(std::iter::once(path.as_os_str()));
         spawn_detached(Path::new(opener[0]), args, None)
     }
@@ -5442,10 +5477,11 @@ pub mod shell {
             d
         }
 
-        /// A script that writes its arguments, one per line, and the folder it runs in to `out`.
+        /// A script that writes its arguments, one per line, and the folder it runs in to `out` (moved there once it is whole: a test
+        /// that read it between two lines failed on a busy machine).
         fn recorder(dir: &Path, out: &Path) -> PathBuf {
             let p = dir.join("recorder");
-            std::fs::write(&p, format!("#!/bin/sh\npwd > '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n", out.display(), out.display())).unwrap();
+            std::fs::write(&p, format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{0}.part'\nmv '{0}.part' '{0}'\n", out.display())).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         }
@@ -5695,6 +5731,7 @@ pub mod thumbs {
     pub enum Kind { Icon, Thumbnail, ThumbnailOnly, Cloud }
 
     pub fn has_provider(ext: &str) -> bool { crate::thumbnails::has_provider(ext) }
+    pub fn is_transport_stream_file(path: &Path) -> bool { crate::mpegts::is_transport_stream_file(path) }
     pub fn stand_in(_is_dir: bool, _ext: &str) -> PathBuf { PathBuf::new() }
     pub fn keep_gdiplus_alive() {}
     static REFRESHED: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, u32>>> = std::sync::Mutex::new(None);

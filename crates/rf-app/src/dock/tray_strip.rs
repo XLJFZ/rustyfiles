@@ -313,7 +313,9 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
     // the island draws again whenever the state changes
     let island = right.clone();
     cx.observe_global::<TrayState>(move |cx| {
-        island.update(cx, |_, cx| cx.notify());
+        if host::dock_frame_visible_on(host::MonId::HOME, cx) {
+            island.update(cx, |_, cx| cx.notify());
+        }
     })
     .detach();
     // the host says something changed: read the snapshot again (a burst is one reading)
