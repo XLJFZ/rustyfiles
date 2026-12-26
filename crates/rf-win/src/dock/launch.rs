@@ -82,16 +82,48 @@ pub fn open_files(launch: &Launch, files: &[std::path::PathBuf]) -> anyhow::Resu
     let_it_come_forward();
     let quoted = quote_all(files);
     match launch {
-        Launch::Exe { path, args } => open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent()),
+        Launch::Exe { path, args } => {
+            only_names(path, args, files)?;
+            open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent())
+        }
         Launch::Packaged(id) => open_packaged(id, files),
         Launch::Link(lnk) => {
             crate::shell::ensure_com();
             match super::pins::read_link(lnk) {
-                Some(f) if f.target.is_file() => open_with_shell(f.target.as_os_str(), &after(&f.args, &quoted), f.target.parent()),
+                Some(f) if f.target.is_file() => {
+                    only_names(&f.target, &f.args, files)?;
+                    open_with_shell(f.target.as_os_str(), &after(&f.args, &quoted), f.target.parent())
+                }
                 Some(f) if f.aumid.as_deref().is_some_and(|a| !a.is_empty()) => open_packaged(f.aumid.as_deref().unwrap_or_default(), files),
                 _ => open_with_shell(lnk.as_os_str(), &quoted, None),
             }
         }
+    }
+}
+
+/// An error for a file whose name the program would read as more than a name (`rf_core::launchguard`): a shell's icon.
+pub fn only_names(exe: &std::path::Path, args: &str, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
+    let names: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    let ok = rf_core::launchguard::takes_as_names(exe, &split(args), names.iter().map(String::as_str));
+    anyhow::ensure!(ok, "{} would read the file's name as a command", exe.display());
+    Ok(())
+}
+
+/// A shortcut's arguments one by one, as Windows' programs read them.
+fn split(args: &str) -> Vec<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::UI::Shell::CommandLineToArgvW;
+    // (the first word is read by other rules, so it is not one of the arguments)
+    let line: Vec<u16> = "program ".encode_utf16().chain(args.encode_utf16().filter(|&c| c != 0)).chain([0]).collect();
+    let mut count = 0;
+    unsafe {
+        let list = CommandLineToArgvW(windows::core::PCWSTR(line.as_ptr()), &mut count);
+        if list.is_null() {
+            return Vec::new();
+        }
+        let out = std::slice::from_raw_parts(list, count.max(0) as usize).iter().skip(1).map(|p| String::from_utf16_lossy(p.as_wide())).collect();
+        let _ = LocalFree(Some(HLOCAL(list.cast())));
+        out
     }
 }
 
@@ -291,6 +323,9 @@ pub(crate) fn plan_restore(hwnd: isize, class: &str, owner: Option<(isize, &str,
     if let Some((owner_hwnd, owner_class, owner_minimized)) = owner
         && owner_hwnd != 0
         && is_delphi_app_class(owner_class)
+        // Issue 5987 (MobaXterm): the form alone is minimized and its owner is not. Such a program ignores SC_RESTORE on the
+        // owner; restoring the form itself works.
+        && (owner_minimized || !hwnd_minimized)
     {
         return (RestorePlan::SysCommand(owner_hwnd), owner_minimized || hwnd_minimized);
     }
@@ -407,6 +442,13 @@ fn wait_restored(h: HWND, limit: std::time::Duration) {
     }
 }
 
+/// Whether an owned Delphi form's `SC_MINIMIZE` sent to its `TApplication` owner ended up minimizing only the hidden owner
+/// while leaving the form itself on screen (issue 5987, MobaXterm 23.2). `form_shown`: other Delphi programs hide the form with its
+/// owner without making it iconic, and there nothing is left to do.
+pub(crate) fn should_fallback_minimize(form_shown: bool, form_minimized: bool, owner_minimized: bool) -> bool {
+    form_shown && !form_minimized && owner_minimized
+}
+
 /// Minimises a task window, without waiting for it.
 pub fn minimize(hwnd: isize) {
     let h = HWND(hwnd as *mut _);
@@ -414,8 +456,44 @@ pub fn minimize(hwnd: isize) {
         return;
     }
     if let Some(app) = delphi_app_window(h) {
+        let app_id = app.0 as isize;
         unsafe {
             let _ = PostMessageW(Some(app), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+        }
+        if app != h {
+            // Issue 5987: if only the hidden TApplication owner minimized (as MobaXterm 23.2 does), restore the owner and
+            // minimize the form directly, off the Dock thread so clicking stays non-blocking.
+            std::thread::spawn(move || {
+                let form = HWND(hwnd as *mut _);
+                let owner = HWND(app_id as *mut _);
+                let start = std::time::Instant::now();
+                let limit = std::time::Duration::from_millis(250);
+                while start.elapsed() < limit {
+                    if !unsafe { IsWindow(Some(form)).as_bool() } || unsafe { IsIconic(form).as_bool() } {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if !unsafe { IsWindow(Some(form)).as_bool() } || !unsafe { IsWindow(Some(owner)).as_bool() } {
+                    return;
+                }
+                let form_shown = unsafe { IsWindowVisible(form).as_bool() };
+                let form_min = unsafe { IsIconic(form).as_bool() };
+                let owner_min = unsafe { IsIconic(owner).as_bool() };
+                if should_fallback_minimize(form_shown, form_min, owner_min) {
+                    unsafe {
+                        let _ = PostMessageW(Some(owner), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                    }
+                    // Wait until the owner is no longer iconic before minimizing the form, because
+                    // ShowWindowAsync can run ahead of the posted SC_RESTORE and bring the form back up.
+                    wait_restored(owner, limit);
+                    if unsafe { IsWindow(Some(form)).as_bool() } {
+                        unsafe {
+                            let _ = ShowWindowAsync(form, SW_MINIMIZE);
+                        }
+                    }
+                }
+            });
         }
         return;
     }
@@ -576,10 +654,22 @@ mod tests {
         assert_eq!(plan_restore(10, "tapplication", None, false), (RestorePlan::SysCommand(10), false));
         // Main form owned by a minimized TApplication: restore the TApplication owner via SC_RESTORE.
         assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", true)), false), (RestorePlan::SysCommand(10), true));
-        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", false)), true), (RestorePlan::SysCommand(10), true));
+        // Issue 5987: the form is minimized and the owner is not: the form is restored.
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", false)), true), (RestorePlan::ShowWindow(20), true));
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", true)), true), (RestorePlan::SysCommand(10), true));
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", false)), false), (RestorePlan::SysCommand(10), false));
         // Ordinary Win32 windows keep ShowWindowAsync on themselves.
         assert_eq!(plan_restore(30, "Notepad", None, true), (RestorePlan::ShowWindow(30), true));
         assert_eq!(plan_restore(40, "Dialog", Some((30, "Notepad", true)), false), (RestorePlan::ShowWindow(40), false));
+    }
+
+    #[test]
+    fn delphi_minimize_falls_back_only_when_owner_minimized_without_the_form() {
+        assert!(should_fallback_minimize(true, false, true));
+        assert!(!should_fallback_minimize(true, true, true));
+        assert!(!should_fallback_minimize(true, true, false));
+        assert!(!should_fallback_minimize(true, false, false));
+        assert!(!should_fallback_minimize(false, false, true), "hidden with its owner: it is minimized already");
     }
 }
 

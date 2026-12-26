@@ -33,6 +33,8 @@ pub struct LeftIsland {
     city: String,
     /// The weather is for the PC's position (the city is the fallback).
     location: bool,
+    /// Show the temperature in Fahrenheit instead of Celsius (issue 3632).
+    fahrenheit: bool,
     weather: Option<Observation>,
     /// The display has room for the condition line under the temperature (see `plan::condition_line_fits`); on a narrow display it is
     /// the first thing to go.
@@ -121,6 +123,7 @@ impl LeftIsland {
             search: content.search,
             city: String::new(),
             location: false,
+            fahrenheit: cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_weather_fahrenheit),
             weather: None,
             condition_room: true,
             weather_gen: 0,
@@ -156,7 +159,7 @@ impl LeftIsland {
             // (no weather here: it is the primary monitor's)
             return plan::left_width_secondary(self.search);
         }
-        let temp = self.weather.map(|o| o.text());
+        let temp = self.weather.map(|o| o.text_in(self.fahrenheit));
         plan::left_width_lines(temp.as_deref(), self.condition_text())
     }
 
@@ -278,7 +281,7 @@ impl LeftIsland {
         let Some(o) = self.weather else { return false };
         let Some(label) = weather_text::code_label(o.code) else { return false };
         let Some((display, right, middle)) = super::host::weather_room(cx) else { return false };
-        let fits = plan::condition_line_fits(display, right, middle, plan::left_width_lines(Some(&o.text()), Some(label)));
+        let fits = plan::condition_line_fits(display, right, middle, plan::left_width_lines(Some(&o.text_in(self.fahrenheit)), Some(label)));
         std::mem::replace(&mut self.condition_room, fits) != fits
     }
 
@@ -402,6 +405,11 @@ impl LeftIsland {
             c.extend(self.pin_boxes());
             c
         };
+        // (the Start button takes the whole end of the island, see `render`)
+        let start = vertical || self.mon.is_home() || plan::secondary_logo(plan::shown_search(self.search));
+        if start && point.0 < plan::SIDE_PAD + plan::LOGO {
+            return false;
+        }
         super::empty::side_is_empty(self.wanted_length(cx), super::host::side_height_on(self.mon, cx), &controls, point)
     }
 
@@ -441,6 +449,17 @@ impl LeftIsland {
     fn sync_content(&mut self, cx: &App) -> bool {
         let search = super::host::content_on(self.mon, cx).search;
         std::mem::replace(&mut self.search, search) != search
+    }
+
+    /// The temperature unit changed (Celsius / Fahrenheit, issue 3632): recompute width and repaint without re-fetching.
+    pub fn set_weather_fahrenheit(&mut self, fahrenheit: bool, cx: &mut Context<Self>) {
+        if self.fahrenheit == fahrenheit {
+            return;
+        }
+        self.fahrenheit = fahrenheit;
+        self.sync_room(cx);
+        self.report_width(cx);
+        cx.notify();
     }
 
     /// The weather's source changed (or is set for the first time): the city, or the switch for the PC's position. With neither, no
@@ -695,13 +714,17 @@ impl Render for LeftIsland {
         let logo = div()
             .id("dock-logo")
             .relative()
-            .size(px(plan::LOGO * k))
+            // the button takes a click on the island's whole end, not on the logo's square alone: up to the glass's edge and as high as
+            // the glass (issue 5797); the logo stays where it was
+            .when(!vertical, |d| d.h_full().ml(px(-plan::SIDE_PAD * k)).pl(px(plan::SIDE_PAD * k)))
+            .when(vertical, |d| d.w_full().mt(px(-plan::SIDE_PAD * k)).pt(px(plan::SIDE_PAD * k)))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .child(logo_el)
-            .child(canvas(|_, _, _| (), move |bounds, _, window, _| pointer_probe(me, bounds, window)).absolute().size_full())
+            .child(div().relative().flex_shrink_0().size(px(plan::LOGO * k)).flex().items_center().justify_center().child(logo_el))
+            .child(canvas(|_, _, _| (), move |bounds, _, window, _| pointer_probe(me, bounds, window)).absolute().top_0().left_0().size_full())
             .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| me.logo_press(cx)))
             // A right click opens the Start button's own menu of system tools in a standalone pop-up window (issue 156).
             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, _, cx| {
@@ -790,16 +813,17 @@ impl Render for LeftIsland {
         let weather = self.weather.map(|o| {
             // the text column is exactly as wide as the plan says (the island's width is the sum), whatever the real font makes of the
             // words: a longer one is cut with an ellipsis inside the column and never pushes into the search field
-            let column = px(plan::weather_text_width(&o.text(), words) * k);
+            let temp = o.text_in(self.fahrenheit);
+            let column = px(plan::weather_text_width(&temp, words) * k);
             let text = match words {
                 Some(words) => v_flex()
                     .w(column)
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .child(text_14(div(), k).line_height(px(17. * k)).child(o.text()))
+                    .child(text_14(div(), k).line_height(px(17. * k)).child(temp))
                     .child(div().text_size(px(11. * k)).line_height(px(14. * k)).text_color(secondary).truncate().child(words))
                     .into_any_element(),
-                None => text_14(div(), k).child(o.text()).into_any_element(),
+                None => text_14(div(), k).child(temp).into_any_element(),
             };
             h_flex()
                 .when(!vertical, |d| d.ml(px(plan::WEATHER_GAP * k)).gap(px(plan::WEATHER_TEXT_GAP * k)))
@@ -879,7 +903,7 @@ impl Render for LeftIsland {
                                 }
                                 // (the app comes forward: its preview goes, as on the middle island)
                                 super::hover_preview::clicked(cx);
-                                super::actions::click_app_reporting(&for_click, rf_win::dock::foreground_root(), |_| {})
+                                super::actions::click_app_reporting(&for_click, rf_win::dock::foreground_root(), super::open_here::wish(me.mon, &for_click, cx), |_| {})
                             }))
                             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, window, cx| {
                                 if ev.modifiers.shift {

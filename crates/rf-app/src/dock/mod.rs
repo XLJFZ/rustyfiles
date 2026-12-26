@@ -76,9 +76,12 @@ mod lang_hint;
 mod left;
 pub(crate) mod look;
 mod middle;
+mod net_speed;
 mod notif_model;
 mod notif_state;
 mod notif_view;
+// an app started from a dock opens on that dock's screen (a setting, off by default)
+mod open_here;
 pub(crate) mod own_pins;
 pub(crate) mod parts;
 pub(crate) mod parts_status;

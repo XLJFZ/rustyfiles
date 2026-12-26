@@ -153,28 +153,43 @@ pub use system::{DockSystem, MonitorInfo, SystemEvent, primary_monitor};
 /// itself - its `GetParent` is null although it is in another's parent chain - while `GA_ROOT` follows that chain to the host. The host
 /// is the app that is in front: without this the dock lit no app for a moment when WeChat embedded a page and the page took the focus
 /// (issue: the front indicator went out and came back; Windows' taskbar does not blink there).
+///
+/// An owned window that asks for its own taskbar button (`WS_EX_APPWINDOW`, a main form owned by a hidden window) stands for itself:
+/// it is the window the Dock lists, so answering its hidden owner made a click raise it again instead of minimising it (issue 5809).
 pub fn foreground_root() -> isize {
     root_in_front(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }).0 as isize
 }
 
 /// [`foreground_root`] as a function of the window in front, with its root owner and root read: [`choose_root`] decides.
 fn root_in_front(fg: windows::Win32::Foundation::HWND) -> windows::Win32::Foundation::HWND {
-    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GA_ROOTOWNER, GetAncestor};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetWindowLongPtrW, WS_EX_APPWINDOW};
     unsafe {
         if fg.0.is_null() {
             return fg;
         }
-        choose_root(fg, GetAncestor(fg, GA_ROOTOWNER), GetAncestor(fg, GA_ROOT))
+        let own_button = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW.0 != 0;
+        choose_root(fg, GetAncestor(fg, GA_ROOTOWNER), GetAncestor(fg, GA_ROOT), own_button)
     }
 }
 
-/// The window that stands for the one in front, from its root owner and its root. Pure.
-fn choose_root(fg: windows::Win32::Foundation::HWND, owner: windows::Win32::Foundation::HWND, root: windows::Win32::Foundation::HWND) -> windows::Win32::Foundation::HWND {
+/// The window that stands for the one in front, from its root owner, its root and whether it asks for a button of its own. Pure.
+fn choose_root(
+    fg: windows::Win32::Foundation::HWND,
+    owner: windows::Win32::Foundation::HWND,
+    root: windows::Win32::Foundation::HWND,
+    own_button: bool,
+) -> windows::Win32::Foundation::HWND {
     let owner = if owner.0.is_null() { fg } else { owner };
     let root = if root.0.is_null() { fg } else { root };
     // (an owned dialog's root owner is its app and its root itself: keep the owner; only an ownerless window that is in a parent chain
     // answers itself as root owner and another window as root)
-    if owner == fg && root != fg { root } else { owner }
+    if owner == fg && root != fg {
+        root
+    } else if own_button && root == fg {
+        fg
+    } else {
+        owner
+    }
 }
 
 #[cfg(test)]
@@ -188,9 +203,10 @@ mod tests {
 
     #[test]
     fn the_window_in_front_is_its_root_owner_or_the_window_it_is_embedded_in() {
-        assert_eq!(choose_root(h(1), h(1), h(1)), h(1), "a plain window stands for itself");
-        assert_eq!(choose_root(h(2), h(1), h(2)), h(1), "a dialog stands for the app that owns it");
-        assert_eq!(choose_root(h(2), h(2), h(1)), h(1), "an embedded view stands for the window that hosts it");
-        assert_eq!(choose_root(h(0), h(0), h(0)), h(0), "nothing in front");
+        assert_eq!(choose_root(h(1), h(1), h(1), false), h(1), "a plain window stands for itself");
+        assert_eq!(choose_root(h(2), h(1), h(2), false), h(1), "a dialog stands for the app that owns it");
+        assert_eq!(choose_root(h(2), h(2), h(1), false), h(1), "an embedded view stands for the window that hosts it");
+        assert_eq!(choose_root(h(0), h(0), h(0), false), h(0), "nothing in front");
+        assert_eq!(choose_root(h(2), h(1), h(2), true), h(2), "an owned window with a button of its own stands for itself (issue 5809)");
     }
 }

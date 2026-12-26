@@ -15,7 +15,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
-use super::{timeconv, unique_path};
+use super::{quarantine, timeconv, unique_path};
 
 /// Files up to this size go to the pool (bigger ones are streamed by the caller).
 pub(crate) const SMALL: u64 = 4 << 20;
@@ -33,6 +33,7 @@ struct Job {
     wanted: PathBuf,
     data: Vec<u8>,
     mtime: Option<SystemTime>,
+    mode: Option<u32>,
 }
 
 #[derive(Default)]
@@ -47,6 +48,7 @@ struct Shared {
     stop: AtomicBool,
     queued: Mutex<u64>,
     room: Condvar,
+    mark: crate::zone::Mark,
     /// Folders already created.
     made: Mutex<HashSet<PathBuf>>,
 }
@@ -59,12 +61,12 @@ pub(crate) struct ParWriter {
 
 /// Creates `wanted` (or a free variant of its name: never overwrites) with `data`.
 /// Returns whether the name had to change.
-pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, made: &Mutex<HashSet<PathBuf>>) -> Result<bool> {
+pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, mode: Option<u32>, mark: &crate::zone::Mark, made: &Mutex<HashSet<PathBuf>>) -> Result<bool> {
     // each folder once (asking the file system again per file costs two calls through the
     // antivirus filter)
     if let Some(parent) = wanted.parent() {
         if !made.lock().unwrap().contains(parent) {
-            fs::create_dir_all(parent).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))?;
+            quarantine::create_dir_all(mark, parent).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))?;
             made.lock().unwrap().insert(parent.to_path_buf());
         }
     }
@@ -84,12 +86,15 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
             Err(e) => return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string())),
         }
     };
+    let mode = quarantine::file(mark, &file, mode);
     let res = file.write_all(data).with_context(|| crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()));
     if res.is_ok() {
+        crate::zone::put(mark, &target);
         if let Some(t) = mtime {
             timeconv::set_created(&file, t);
             let _ = file.set_modified(t);
         }
+        super::links::set_mode(&file, mode);
     }
     drop(file);
     if let Err(e) = res {
@@ -101,7 +106,8 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
 
 impl ParWriter {
     pub(crate) fn new(threads: usize) -> Self {
-        let sh = Arc::new(Shared::default());
+        // (made on the thread that extracts: the mark is that extraction's)
+        let sh = Arc::new(Shared { mark: crate::MARK.with(|m| m.borrow().clone()), ..Default::default() });
         let (tx, rx) = sync_channel::<Job>(1024);
         let rx = Arc::new(Mutex::new(rx));
         let threads = (0..threads.max(1))
@@ -114,7 +120,7 @@ impl ParWriter {
     }
 
     /// Queues a file; waits while the queue holds more than the byte budget.
-    pub(crate) fn submit(&self, wanted: PathBuf, data: Vec<u8>, mtime: Option<SystemTime>) -> Result<()> {
+    pub(crate) fn submit(&self, wanted: PathBuf, data: Vec<u8>, mtime: Option<SystemTime>, mode: Option<u32>) -> Result<()> {
         self.check()?;
         let n = data.len() as u64;
         {
@@ -126,7 +132,7 @@ impl ParWriter {
         }
         self.check()?;
         if let Some(tx) = &self.tx {
-            tx.send(Job { wanted, data, mtime }).map_err(|_| anyhow::anyhow!(crate::tr::tr("yazıcı durdu")))?;
+            tx.send(Job { wanted, data, mtime, mode }).map_err(|_| anyhow::anyhow!(crate::tr::tr("yazıcı durdu")))?;
         }
         Ok(())
     }
@@ -178,7 +184,7 @@ fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
         };
         let n = job.data.len() as u64;
         if !sh.stop.load(Ordering::Relaxed) && !sh.failed.load(Ordering::Relaxed) {
-            match write_new(&job.wanted, &job.data, job.mtime, &sh.made) {
+            match write_new(&job.wanted, &job.data, job.mtime, job.mode, &sh.mark, &sh.made) {
                 Ok(renamed) => {
                     sh.files.fetch_add(1, Ordering::Relaxed);
                     sh.bytes.fetch_add(n, Ordering::Relaxed);
@@ -217,11 +223,11 @@ mod tests {
         let d = tmp("ok");
         let pw = ParWriter::new(8);
         for i in 0..500u32 {
-            pw.submit(d.join(format!("a/b{}/f{i}.txt", i % 7)), format!("içerik {i}").into_bytes(), None).unwrap();
+            pw.submit(d.join(format!("a/b{}/f{i}.txt", i % 7)), format!("içerik {i}").into_bytes(), None, None).unwrap();
         }
         // the same name three times: never overwritten, the later ones get "(2)", "(3)"
         for k in 0..3u8 {
-            pw.submit(d.join("aynı.txt"), vec![k; 10], None).unwrap();
+            pw.submit(d.join("aynı.txt"), vec![k; 10], None, None).unwrap();
         }
         let (files, bytes, renamed) = pw.finish().unwrap();
         assert_eq!((files, renamed), (503, 2));
@@ -239,7 +245,7 @@ mod tests {
         fs::write(d.join("dosya"), b"x").unwrap();
         let pw = ParWriter::new(4);
         // a folder can't be made where a file is
-        pw.submit(d.join("dosya/içinde.txt"), b"y".to_vec(), None).unwrap();
+        pw.submit(d.join("dosya/içinde.txt"), b"y".to_vec(), None, None).unwrap();
         let err = pw.finish().unwrap_err();
         assert!(format!("{err:#}").contains("Klasör oluşturulamadı"), "{err:#}");
         let _ = fs::remove_dir_all(&d);
@@ -250,7 +256,7 @@ mod tests {
         let d = tmp("drop");
         let pw = ParWriter::new(2);
         for i in 0..200u32 {
-            pw.submit(d.join(format!("f{i}")), vec![0; 1000], None).unwrap();
+            pw.submit(d.join(format!("f{i}")), vec![0; 1000], None, None).unwrap();
         }
         pw.abandon();
         drop(pw); // joins the writers

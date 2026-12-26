@@ -241,7 +241,7 @@ fn addons_away(local: &Path) {
     }
     if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
         let programs = roaming.join(r"Microsoft\Windows\Start Menu\Programs");
-        for lnk in ["inalterm.lnk", "HyperTask.lnk"] {
+        for lnk in ["inalterm.lnk", "HyperTask.lnk", "RustyWallpaper.lnk"] {
             let _ = std::fs::remove_file(programs.join(lnk));
         }
     }

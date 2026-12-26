@@ -88,8 +88,26 @@ fn off_ui<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     std::thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
+/// Whether a plain open of `path` can bring up a window of the shell's own that the user must see: SmartScreen asking
+/// about a program, a script, a shortcut or a downloaded file (issue 5595). For anything else the shell's error box
+/// would only double ours: a file whose program was removed gets that box and then our Open with window (issue 1520).
+fn shell_may_ask(path: &Path, downloaded: bool) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    downloaded
+        || rf_core::openrules::runs_by_itself(&ext)
+        || matches!(ext.as_str(), "js" | "jse" | "wsf" | "wsh" | "msc" | "cpl" | "reg")
+}
+
 fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
-    off_ui(|| exec_here(path, verb, args, SEE_MASK_FLAG_NO_UI))
+    // A plain open of something SmartScreen can ask about lets the shell show its prompt: with SEE_MASK_FLAG_NO_UI a
+    // downloaded program never got it and the launch failed silently as "cancelled" (issue 5595). Every other open
+    // and the other verbs (properties, openas) keep the flag: their errors are ours to say.
+    let no_ui = if verb.is_none() && shell_may_ask(path, crate::fileinfo::zone_blocked(path)) {
+        0
+    } else {
+        SEE_MASK_FLAG_NO_UI
+    };
+    off_ui(|| exec_here(path, verb, args, no_ui))
 }
 
 /// `no_ui`: `SEE_MASK_FLAG_NO_UI` for no window of the shell's own when it fails, 0 to let it show one.
@@ -196,7 +214,9 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
     // A file straight under `\\server` can only be a shared printer (disk shares are folders): connect it as File Explorer's double
     // click does (issue 2488).
     if path.parent().is_some_and(|p| crate::network::server_root(p).is_some()) && path.to_str().is_some_and(|s| s.starts_with(r"\\")) {
-        std::process::Command::new("rundll32.exe")
+        // (by its full path, as PowerShell is: by the name alone another rundll32.exe could be found first)
+        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        std::process::Command::new(root.join(r"System32\rundll32.exe"))
             .arg("printui.dll,PrintUIEntry")
             .arg("/in")
             .arg(format!("/n{}", path.display()))
@@ -245,37 +265,8 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
             }
             open_with(path)
         }
-        // A shortcut whose target is gone: Explorer shows Windows' "Missing Shortcut" window, which offers to delete it. Without a
-        // window of its own the shell answers "cancelled" instead, and a double click did nothing at all (issue 3737). The window is
-        // modal and the target may be on a server that does not answer, so both are on a thread of their own.
-        Err(e) if cancelled(&e) && is_shortcut(path) => {
-            let p = path.to_path_buf();
-            std::thread::spawn(move || {
-                if target_is_gone(&p) {
-                    let _ = exec_here(&p, None, None, 0);
-                }
-            });
-            Err(e)
-        }
         r => r,
     }
-}
-
-/// Whether the shell answered "cancelled" (`ERROR_CANCELLED`): the user said no at the consent prompt, or it had a question and was
-/// told to show no window.
-fn cancelled(e: &anyhow::Error) -> bool {
-    use windows::Win32::Foundation::ERROR_CANCELLED;
-    e.chain().filter_map(|c| c.downcast_ref::<windows::core::Error>()).any(|w| w.code() == ERROR_CANCELLED.to_hresult())
-}
-
-fn is_shortcut(path: &Path) -> bool {
-    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
-}
-
-/// Whether the shortcut names a file or folder that is not there. One to something without a path (a packaged app, a Control Panel
-/// page) is not told to be gone.
-fn target_is_gone(link: &Path) -> bool {
-    crate::shortcut::resolve(link).is_ok_and(|s| !s.target.as_os_str().is_empty() && !s.target.exists())
 }
 
 /// Whether an open failed because the program the file's type names cannot be found or the type has no program: `CO_E_APPNOTFOUND`
@@ -286,6 +277,12 @@ fn app_missing(e: &anyhow::Error) -> bool {
 
 fn is_app_missing(hr: u32) -> bool {
     matches!(hr, 0x8004_01F5 | 0x8007_0483)
+}
+
+/// The extension Windows' association lookup uses for `path`: `.txt`, or `.gitignore` for a name that is only a dotfile (issue
+/// 6187: it has its own type, not an empty one).
+fn assoc_ext(path: &Path) -> String {
+    format!(".{}", rf_core::openrules::type_ext(path).unwrap_or_default())
 }
 
 /// Whether `path` is a file of a type Windows knows nothing about: no program name, no command line and no delegate for "open"
@@ -301,7 +298,7 @@ fn no_app_opens(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_else(|| ".".to_string());
+    let ext = assoc_ext(path);
     let ext_w = wide(&ext);
     let has = |what: ASSOCSTR| {
         let mut buf = [0u16; 1024];
@@ -804,7 +801,7 @@ pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
 }
 
 /// Starts `program` with `args` in `dir` as administrator (Windows asks for permission): the terminal add-on, when it is the
-/// terminal chosen, for "Open in terminal as administrator". A "no" at the prompt is not an error.
+/// terminal chosen, for "Open in Terminal as administrator". A "no" at the prompt is not an error.
 pub fn run_elevated(program: &Path, args: &[String], dir: &Path) -> anyhow::Result<()> {
     off_ui(|| {
         ensure_com();
@@ -842,7 +839,12 @@ fn chosen_admin_terminal(chosen: &str, dir: &Path) -> Option<(String, String)> {
     let d = dir.to_string_lossy();
     let args = match name.as_str() {
         "powershell.exe" | "pwsh.exe" => vec!["-NoExit".into(), "-Command".into(), ps_go_to(&d)],
-        "cmd.exe" => vec!["/K".into(), "cd".into(), "/d".into(), d.into_owned()],
+        // (always in quotes: cmd reads its line itself, and an `&` in a folder's name without a space ended the `cd` and began a command)
+        // cmd puts a variable's value in for `%NAME%` even between quotes, and a value can bring quotes of its own (`%CMDCMDLINE%`): a
+        // folder so named could run a command as administrator. There is no way to write the sign there, so such a folder opens in
+        // Windows Terminal or PowerShell (reported privately).
+        "cmd.exe" if d.contains('%') => return None,
+        "cmd.exe" => return Some((chosen.to_string(), format!("/K cd /d \"{d}\""))),
         _ => terminal_dir_args(&name, &d, false),
     };
     Some((chosen.to_string(), command_line(&args)))
@@ -904,7 +906,15 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
 fn terminal_args(dir: &Path, profile: &str, wt_ps: bool) -> String {
     let d = wt_escaped(&dir.to_string_lossy());
     let tail = if d.ends_with('\\') { "\\" } else { "" };
-    let profile = if profile.is_empty() { String::new() } else { format!("-p \"{}\" ", wt_escaped(&profile.replace('"', ""))) };
+    // (a backslash at its end would take the closing quote with it, and the folder's words would be read as arguments: doubled, like
+    // the folder's)
+    let profile = if profile.is_empty() {
+        String::new()
+    } else {
+        let p = wt_escaped(&profile.replace('"', ""));
+        let slashes = "\\".repeat(p.len() - p.trim_end_matches('\\').len());
+        format!("-p \"{p}{slashes}\" ")
+    };
     let ps = if wt_ps && ps_misreads(&d) { format!(" \"{}\" {}", powershell().display(), wt_escaped(&powershell_args(dir))) } else { String::new() };
     format!("{profile}-d \"{d}{tail}\"{ps}")
 }
@@ -1213,25 +1223,25 @@ mod tests {
         }
     }
 
-    /// Issue 3737: only a shortcut whose target is gone brings up Windows' own question, not one whose program was refused at the
-    /// consent prompt (the same answer of the shell's).
+    /// Issue 6187: a name that is only a dot and a word (`.gitignore`) asks Windows for its own type, not for an empty one.
     #[test]
-    fn a_shortcut_without_its_target_is_told_from_a_refused_one() {
-        use windows::core::{Error, HRESULT};
-        let answer = |hr: u32| anyhow::Error::new(Error::from_hresult(HRESULT(hr as i32))).context("open");
-        assert!(super::cancelled(&answer(0x8007_04C7)));
-        assert!(!super::cancelled(&answer(0x8007_0002)));
-        assert!(super::is_shortcut(Path::new(r"C:\a\App.LNK")) && !super::is_shortcut(Path::new(r"C:\a\lnk")));
-        let dir = std::env::temp_dir().join(format!("rf-missing-shortcut-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (target, link) = (dir.join("target.txt"), dir.join("a.lnk"));
-        std::fs::write(&target, "x").unwrap();
-        crate::shortcut::create(&link, &target).unwrap();
-        assert!(!super::target_is_gone(&link), "the target is there");
-        std::fs::remove_file(&target).unwrap();
-        assert!(super::target_is_gone(&link), "the target was deleted");
-        assert!(!super::target_is_gone(&dir.join("none.lnk")), "a shortcut that cannot be read says nothing");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_dotfile_is_looked_up_by_its_own_extension() {
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\notes.txt")), ".txt");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\.gitignore")), ".gitignore");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\README")), ".");
+    }
+
+    /// Issue 5595: only what SmartScreen can ask about lets the shell show its own window on a plain open; a plain
+    /// document keeps SEE_MASK_FLAG_NO_UI, so a missing program is not said twice (issue 1520).
+    #[test]
+    fn only_what_smartscreen_asks_about_lets_the_shell_show_a_window() {
+        for p in [r"C:\x\setup.exe", r"C:\x\run.BAT", r"C:\x\tool.msi", r"C:\x\link.lnk", r"C:\x\a.ps1", r"C:\x\a.js"] {
+            assert!(super::shell_may_ask(Path::new(p), false), "{p}");
+        }
+        assert!(super::shell_may_ask(Path::new(r"C:\x\photo.jpg"), true), "a downloaded file");
+        for p in [r"C:\x\photo.jpg", r"C:\x\notes.txt", r"C:\x\archive.zip", r"C:\x\noext"] {
+            assert!(!super::shell_may_ask(Path::new(p), false), "{p}");
+        }
     }
 
     /// Issue 1520: "no application" from a type whose program is gone leads to the chooser; other failures stay errors.
@@ -1267,6 +1277,10 @@ mod tests {
         std::fs::write(&text, b"x").unwrap();
         assert!(super::no_app_opens(&unknown));
         assert!(!super::no_app_opens(&text), "Notepad opens .txt on every Windows");
+        // a name that is only an extension is of that type for Windows (".gitignore", issue 6187)
+        let dot = dir.join(".txt");
+        std::fs::write(&dot, b"x").unwrap();
+        assert!(!super::no_app_opens(&dot), "a file named .txt is a text file");
         // a program runs itself and a shortcut opens its target: neither is a type nothing opens (the 1.1.3 test package showed
         // "Pick an app" for an .exe)
         for name in ["a.exe", "a.bat", "a.cmd", "a.lnk", "a.cpl"] {
@@ -1405,6 +1419,13 @@ mod wt_argument_tests {
         commands
     }
 
+    #[test]
+    fn a_profile_that_ends_in_a_backslash_stays_one_argument() {
+        for p in ["x\\", "x\\\\", "two words\\", "x"] {
+            assert_eq!(argv(&super::terminal_args(std::path::Path::new(r"C:\My Folder"), p, false)), ["-p", p, "-d", r"C:\My Folder"]);
+        }
+    }
+
     fn opened(text: &str, dir: &str) -> Vec<Vec<String>> {
         terminal_reads(&command_line(&wt_custom_args(&argv(text), dir, &|| false)))
     }
@@ -1528,6 +1549,9 @@ mod terminal_tests {
             Some((r"C:\Tools\inalterm.exe".into(), r#"--cwd "C:\work dir""#.into()))
         );
         assert_eq!(super::chosen_admin_terminal("cmd.exe", dir).map(|(_, a)| a), Some(r#"/K cd /d "C:\work dir""#.into()));
+        assert_eq!(super::chosen_admin_terminal("cmd", std::path::Path::new(r"C:\a&calc")).map(|(_, a)| a), Some(r#"/K cd /d "C:\a&calc""#.into()), "a name is never a command");
+        assert!(super::chosen_admin_terminal("cmd.exe", std::path::Path::new(r"C:\%CMDCMDLINE%&calc&")).is_none(), "nor is a variable in it");
+        assert!(super::chosen_admin_terminal("pwsh.exe", std::path::Path::new(r"C:\100%")).is_some());
         assert!(super::chosen_admin_terminal("", dir).is_none());
         assert!(super::chosen_admin_terminal("wt.exe", dir).is_none());
     }

@@ -386,7 +386,8 @@ fn black(a: f32) -> Hsla {
 impl DesktopView {
     /// Whether the wallpaper read last is a running slideshow (the desktop's menu then offers its next picture, issue 206).
     pub(super) fn slideshow_running(&self) -> bool {
-        self.wall_src.as_ref().is_some_and(|w| w.slideshow.is_some_and(|s| s.running))
+        // (with no Explorer nobody tells the state: the background's type stands for it, issue 5384)
+        self.wall_src.as_ref().is_some_and(|w| w.slideshow.map_or(w.kind == rf_core::desktop::wallpaper::BackgroundKind::Slideshow, |s| s.running))
     }
 
     /// What both kinds of view start with: the picture cache, the link to the Status Center, and the channel the worker threads report on.
@@ -416,7 +417,7 @@ impl DesktopView {
         // everything that can block (listing the folders, asking the shell where the Desktop is, reading the wallpaper, asking for the
         // localised names) happens on this thread; the shell's own questions go through `sta::call`
         let settings = cx.global::<crate::settings::Settings>();
-        let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false };
+        let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false, hide_names: crate::settings::hide_names(settings) };
         // the choices for the system icons (Settings -> Masaüstü) are in place before the first read of the items
         super::choices::update_from_settings(settings);
         // (the preview lives in the main app, whose settings can change while it is open; a cover window's host does this itself)
@@ -533,7 +534,8 @@ impl DesktopView {
     /// Animations setting: with Animations on System and Windows animation effects off, an On switch silently drew nothing.
     /// Started when the snow should fall, dropped when it should not.
     /// The timer asks for a frame every 33 ms (about 30 a second, half the usual refresh: snow does not need more),
-    /// except while a full-screen program covers this monitor, looked at twice a second instead of every frame.
+    /// except while a full-screen program covers this monitor, looked at twice a second instead of every frame. With "Smooth
+    /// snow" the frames come from the screen (`render` asks for the next one, issue 5099) and the timer only looks, twice a second.
     fn sync_snow(&mut self, cx: &mut Context<Self>) {
         let want = crate::seasonal::desktop_snow_on(cx);
         if !want {
@@ -545,7 +547,8 @@ impl DesktopView {
         }
         self.snow_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(33)).await;
+                let Ok(smooth) = this.update(cx, |_, cx| cx.global::<crate::settings::Settings>().seasonal_snow_smooth) else { break };
+                cx.background_executor().timer(Duration::from_millis(if smooth { 500 } else { 33 })).await;
                 let more = this.update(cx, |v, cx| {
                     if !crate::seasonal::desktop_snow_on(cx) {
                         v.snow_task = None;
@@ -803,7 +806,7 @@ impl DesktopView {
     /// What changed reaches the view through the item source's own callback.
     pub(super) fn reread_system_icons(&self) {
         if let Some(b) = self.backend.clone() {
-            let spawned = std::thread::Builder::new().name("rf-desktop-icons".into()).spawn(move || b.items.refresh_virtuals());
+            let spawned = std::thread::Builder::new().name("rf-desktop-icons".into()).spawn(move || b.items.reread());
             if let Err(e) = spawned {
                 log::warn!("desktop: could not start the system icons' refresh: {e}");
             }
@@ -1208,19 +1211,22 @@ impl DesktopView {
         };
         let label_top = self.map.len(bounds.label_y as f32);
         let label: AnyElement = match (&renaming, &lines) {
-            (Some(inp), _) => rename_frame(p.card_bg, p.accent)
-                .font_family(frame.family.clone())
-                .absolute()
-                .left(px(self.map.len(tl.text_pad as f32 / 2.0)))
-                .top(px(label_top - 2.0))
-                .w(px(w - self.map.len(tl.text_pad as f32)))
-                .h(rf_ui::tokens::input::RENAME_SLOT)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                // left aligned like every other rename box: centred text left the input cursor and the selection
-                // standing away from the letters they belong to, most of all on a long name (issue 4660)
-                .child(RenameSize::caption().single(crate::text_menu::input(inp).appearance(false)))
-                .into_any_element(),
+            // The name wraps in the box under the icon and the box grows down with it (FOCUSED_LINES at most), drawn over the tiles
+            // below so that nothing moves, as Explorer's desktop and the Grid Tiles view do it.
+            (Some(inp), _) => {
+                let line = px(self.map.len(tl.line_h as f32));
+                let box_el = rename_frame(p.card_bg, p.accent)
+                    .font_family(frame.family.clone())
+                    .absolute()
+                    .left(px(self.map.len(tl.text_pad as f32 / 2.0)))
+                    .top(px(label_top - 2.0))
+                    .w(px(w - self.map.len(tl.text_pad as f32)))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(rf_ui::input::Textarea::rename(inp, crate::text_menu::show_at, RenameSize::caption(), Some(line), px(0.)));
+                deferred(box_el).with_priority(1).into_any_element()
+            }
             (None, Some(l)) => {
                 let lh = self.map.len(tl.line_h as f32);
                 let shadow = area.map_or(Shadow::FIXED, |area| {
@@ -1269,6 +1275,8 @@ impl DesktopView {
         let id = it.id.clone();
         let radius = px(self.map.len(6.0 * self.scale_percent() as f32 / 100.0).max(3.0));
         let sel_bg = Hsla { a: label_shadow::SELECTION_ALPHA, ..p.accent };
+        // (an item that was cut is faded until it is pasted, as in the file list and on Explorer's desktop)
+        let dimmed = it.dimmed || (crate::cut_marks::any() && self.path_of(&it.id).is_some_and(|path| crate::cut_marks::is_cut(&path)));
         let mut el = div()
             .id(("dtile", ix + if ghost { 100_000 } else { 0 }))
             .absolute()
@@ -1279,7 +1287,7 @@ impl DesktopView {
             .rounded(radius)
             .border_1()
             .border_color(transparent_black())
-            .when(it.dimmed || look != Look::Normal, |d| d.opacity(match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }))
+            .when(dimmed || look != Look::Normal, |d| d.opacity(match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }))
             // (no accent bar at the left edge here: that is the file list's mark; on the desktop a selected icon has the quiet fill
             // and outline only, as on Explorer's desktop)
             .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))
@@ -1491,6 +1499,10 @@ impl Render for DesktopView {
         // flakes are where they should be after a pause instead of jumping
         let snow: Option<AnyElement> = crate::seasonal::desktop_snow_on(cx)
             .then(|| crate::seasonal::falling_snow(cx.global::<crate::settings::Settings>().snow(), self.boot.elapsed().as_secs_f32()));
+        // (not while a full-screen program covers it: the timer draws again once it is gone)
+        if snow.is_some() && !self.snow_covered && cx.global::<crate::settings::Settings>().seasonal_snow_smooth {
+            window.request_animation_frame();
+        }
         // (what shows behind a rounded corner: black, as a screen's own corner would be)
         let behind = (!live_wallpaper && radius > 0.0).then(|| div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(gpui::black()));
 

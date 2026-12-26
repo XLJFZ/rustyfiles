@@ -33,6 +33,8 @@ pub enum Kind {
     Web,
     /// A page of Windows' Settings or a Control Panel tool.
     Setting,
+    /// The answer to a typed calculation: opening it copies it.
+    Answer,
     /// The row that starts the main app in the background (the file index lives there).
     StartMain,
 }
@@ -118,7 +120,7 @@ pub fn actions(kind: Kind, f: Facts) -> Vec<Act> {
             v
         }
         Kind::Link => vec![Act::Open, Act::CopyLink],
-        Kind::Web | Kind::Setting | Kind::StartMain => vec![Act::Open],
+        Kind::Web | Kind::Setting | Kind::Answer | Kind::StartMain => vec![Act::Open],
     }
 }
 
@@ -192,7 +194,7 @@ mod tests {
 
     #[test]
     fn opening_is_always_first_and_every_kind_has_it() {
-        for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::StartMain] {
+        for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
             for f in [Facts::default(), Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, pin_start: true }] {
                 let a = actions(kind, f);
                 assert_eq!(a[0], Act::Open, "{kind:?}");
@@ -235,7 +237,7 @@ mod tests {
         assert!(!is_program_ext("txt") && !is_program_ext("") && !is_program_ext("lnk") && !is_program_ext("msi"));
         assert_eq!(actions(Kind::Folder, Facts::default()), [Act::Open, Act::Location, Act::CopyPath]);
         assert_eq!(actions(Kind::Link, Facts::default()), [Act::Open, Act::CopyLink]);
-        for kind in [Kind::Web, Kind::Setting, Kind::StartMain] {
+        for kind in [Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
             assert_eq!(actions(kind, Facts::default()), [Act::Open]);
         }
         let file = actions(Kind::File, Facts::default());

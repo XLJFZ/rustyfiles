@@ -34,6 +34,14 @@ the same press and release once; one opened by a press on the logo does not play
 state changes at once. The states are a pure function of the events and the time (`StartButton`, tested); a frame is asked for only while something
 moves, so the button at rest costs nothing.
 
+**The network's speed** (setting "Ağ hızını göster" / Show the network speed, `dock_network_speed`, off by default; `net_speed.rs`,
+`rf_win::sysstatus::netspeed`). The network button gets the download and upload speed in two lines beside its symbol. Windows has no
+event for it, so the adapters' counters (`GetIfTable2`) are read once a second on a background thread, and not at all while the setting
+is off, the dock is away (auto-hide, a full-screen program) or the button is hidden. Only the network cards in the PC are counted: a
+VPN's traffic goes through one of them too. The button is as wide as the widest speed, so the island stands still while the numbers
+change, and it is the plain symbol while there is no speed to show. On a dock at the screen's side the speed is in the tooltip only,
+which names the connection and its state with the setting off too.
+
 ## Magnification (the middle island)
 
 Like the Mac's dock. Icons rest at 44 px. With the pointer over the island every icon grows by a smooth bell of the horizontal
@@ -148,8 +156,13 @@ input (not built).
 A click in the very bottom-left corner of a screen does what the Start button does, one in the very bottom-right corner shows the
 desktop (and the next brings the windows back), as with Windows' taskbar (issue 313). On every monitor that has a Dock, also while the
 Dock is auto-hidden (it comes up for Start). Only while the Dock has hidden Windows' taskbar, whose own corners are there otherwise,
-and not under a full-screen program. No setting; the "Show desktop strip" switch does not matter. A right click in a corner does
-nothing.
+and not under a full-screen program. No setting. A right click in a corner does nothing.
+
+With the "Show desktop strip" on, the bottom-right corner is larger (issue 3286): all the room from the end of the right island's glass,
+where the strip is, to the screen's edge, as high as the glass and down to the bottom edge (`corners::beside_strip`; on a Dock at the
+right, the room under the island). Only on the monitor with the strip, and only while the Dock is on show and "Reserve room" is on:
+with it off a maximized window lies there for good, and its scroll bar would lose its clicks. An auto-hidden Dock keeps no room, but
+has the larger corner while it is out, since it is over the window then anyway. Else it is the small square.
 
 The side islands stand in from the edges and their windows are clipped to the glass, so each corner is a window of its own: a square of
 6 logical px (the monitor's scale, not the Dock's size), topmost, never activated, a tool window, layered with alpha 1 (alpha 0 or
@@ -1185,6 +1198,15 @@ one at a time under a lock, each reading the file again.
 An app is found again among the pins by its AppUserModelID, then its program, then the program it starts, and by NAME only when the
 dock already shows it as pinned (a second build of the same app with the same name is not "pinned"). Not yet done: dragging to reorder
 or to pin.
+
+A PIN OF ONE SCREEN (issue 3636). With more than one dock, the app's menu offers "Yalnızca bu ekrana sabitle" / "Her ekrana sabitle":
+the pin gets the monitor's device path (`OwnPin::screen`, left out of the file for a pin of every dock) and only that monitor's dock
+holds it; on the others its app is a running app like any other. It stays one list in one order. A pin whose monitor has no dock of
+its own (not connected, the main one, or the other monitors' docks are off) stands on the main dock and goes back when the monitor
+does. The row acts on the pin that surely is the app's (`ownpins::sure_in`), never on another pin of the same program. A launcher
+of the left island is given to a screen by the same row, and a pin that moves between the left island and the middle keeps its screen.
+With "Sabit uygulamalar yalnızca ana ekranda" on (`dock_pins_main_only`, issue 1644) that setting says where the pins are: all of them
+stand on the main dock, the ones given to another screen too, and the two rows are not offered; the screens stay in the file.
 
 ### The hover previews (setting "Simge üzerinde pencere önizlemesi", on by default for the dock; the dock itself is opt-in)
 

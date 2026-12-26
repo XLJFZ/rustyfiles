@@ -381,34 +381,35 @@ fn bonus(k: Kind) -> i32 {
 // ---------------------------------------------------------------- what people call a setting (design 3.4 to 3.6)
 
 /// The words people use for a setting when they ask for it (Discord and GitHub, December 2026; design 3.4) that its title and
-/// description do not hold, in English and in Turkish: the search finds the setting by them in every interface language.
+/// description do not hold, in English, Turkish and Russian: the search finds the setting by them in every interface language.
 /// Keyed by the setting's title (its Turkish source, as the pages draw it today); a test checks that every title still exists.
 /// The first 33 lines are the search words of origin/main, all kept.
 pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Güncelleme kanalı", "update channel stable canary nightly beta test builds prerelease güncelleme kanal beta test experimental updates test version new beta test sürümü"),
-    ("Pencere arka planı", "glass transparent see-through blur acrylic mica solid screenshot screen sharing cam şeffaf saydam bulanık ekran görüntüsü paylaşım hyperglass liquid glass transparency opacity not transparent opaque obs record recording screen share discord call stream capture black invisible snip kayıt yayın görünmüyor siyah"),
-    ("Menü arka planı", "glass transparent blur right-click context menu cam şeffaf saydam sağ tık acrylic mica transparency"),
-    ("Düz Dock (camsız)", "glass transparent see-through blur opaque taskbar screenshot screen sharing cam şeffaf saydam bulanık görev çubuğu ekran görüntüsü hyperglass transparency opacity not transparent obs record recording stream capture invisible black"),
-    ("Simge büyütme", "zoom magnify hover grow bigger animation icons taskbar yakınlaştır büyüt büyüme hover animasyon simge görev çubuğu growing enlarge expand pop up fixed size same size no animation keep it small sabit boyut küçük kalsın"),
-    ("Pencere büyütülünce Dock küçülsün", "zoom grow hover bigger smaller shrink taskbar animation maximized büyüme küçülme görev çubuğu animasyon growing fixed size same size keep it small"),
-    ("Windows görev çubuğu hiç kayarak çıkmasın", "taskbar slides pops up auto-hide autohide windows taskbar shows görev çubuğu otomatik gizle çıkıyor beliriyor disappear kayboluyor"),
-    ("Dock'u otomatik gizle", "taskbar auto-hide autohide hide görev çubuğu otomatik gizle sakla auto hide disappear hide when maximized kayboluyor"),
-    ("Dock boyutu", "size bigger smaller icons tray scale boyut büyük küçük simge tepsi"),
-    ("Tepsi simgeleri sık dursun", "tray icons spacing system tray notification area tepsi simge aralık bildirim alanı"),
-    ("Windows Görev Yöneticisi yerine HyperTask'ı aç", "task manager taskmgr ctrl shift esc görev yöneticisi"),
-    ("Ctrl+Shift+Esc HyperTask'i açsın", "task manager taskmgr ctrl shift esc shortcut keyboard görev yöneticisi kısayol tuş"),
-    ("Klasör boyutlarını hesapla", "folder size sizes size column klasör boyutu boyut sütunu"),
-    ("Küçük resimleri göster", "thumbnails previews pictures images önizleme resim görsel"),
-    ("Boşluk şunu açsın", "space spacebar preview quick look quicklook seer boşluk tuşu önizleme"),
-    ("Tüm komutları göster", "right-click context menu missing commands shift create shortcut sağ tık eksik komut kısayol oluştur old context menu show more options long menu git bash here eski sağ tık"),
-    ("Animasyonlar", "animation motion effects reduce animasyon hareket efekt disable animations reduce motion performance mode low-end turn off effects animasyonları kapat"),
-    ("Hızlı dosya işlemleri", "copy move speed slow stuck engine kopyala taşı hız yavaş takılıyor motor"),
-    ("Başka programlardan açılan klasörler şurada açılsın", "new tab new window separate windows open folder tabs explorer win+e double click desktop yeni sekme yeni pencere ayrı pencere klasör aç sekmeler masaüstü disable tabs no tabs virtual desktop open in new window sekmesiz"),
-    ("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın", "default file explorer win+e replace explorer open folders varsayılan dosya gezgini explorer yerine default explorer instead of explorer hijack file explorer opens win+r disable file explorer explorer.exe varsayılan dosya yöneticisi"),
-    ("Explorer pencereleri rustyfiles'a taşınsın", "file explorer windows replace explorer catch dosya gezgini explorer yerine open folders file explorer opens"),
-    ("Windows kabuğu olarak rustyfiles (deneysel)", "shell explorer.exe replace explorer desktop taskbar start menu kabuk masaüstü görev çubuğu başlat"),
-    ("Pencere kapatılınca arka planda çalışmaya devam et", "background tray fast start win+e speed arka plan tepsi hızlı açılış"),
-    ("Windows başladığında rustyfiles'ı aç", "startup autostart boot sign in başlangıç otomatik başlat açılış"),
+    ("Pencere arka planı", "glass transparent see-through blur acrylic mica solid screenshot screen sharing cam şeffaf saydam bulanık ekran görüntüsü paylaşım hyperglass liquid glass transparency opacity not transparent opaque obs record recording screen share discord call stream capture black invisible snip kayıt yayın görünmüyor siyah стекло прозрачный размытие акрил слюда непрозрачный скриншот демонстрация экрана"),
+    ("Menü arka planı", "glass transparent blur right-click context menu cam şeffaf saydam sağ tık acrylic mica transparency стекло прозрачный размытие контекстное меню правая кнопка"),
+    ("Düz Dock (camsız)", "glass transparent see-through blur opaque taskbar screenshot screen sharing cam şeffaf saydam bulanık görev çubuğu ekran görüntüsü hyperglass transparency opacity not transparent obs record recording stream capture invisible black стекло прозрачный размытие непрозрачный панель задач скриншот демонстрация экрана убрать прозрачность"),
+    ("Simge büyütme", "zoom magnify hover grow bigger animation icons taskbar yakınlaştır büyüt büyüme hover animasyon simge görev çubuğu growing enlarge expand pop up fixed size same size no animation keep it small sabit boyut küçük kalsın увеличение значков значки иконки растут при наведении ховер анимация док панель задач"),
+    ("Pencere büyütülünce Dock küçülsün", "zoom grow hover bigger smaller shrink taskbar animation maximized büyüme küçülme görev çubuğu animasyon growing fixed size same size keep it small док растет уменьшается тонкий развернутое окно на весь экран"),
+    ("Windows görev çubuğu hiç kayarak çıkmasın", "taskbar slides pops up auto-hide autohide windows taskbar shows görev çubuğu otomatik gizle çıkıyor beliriyor disappear kayboluyor панель задач всплывает показывается автоскрытие скрыть совсем"),
+    ("Dock'u otomatik gizle", "taskbar auto-hide autohide hide görev çubuğu otomatik gizle sakla auto hide disappear hide when maximized kayboluyor док автоскрытие скрывать панель задач прячется"),
+    ("Dock boyutu", "size bigger smaller icons tray scale boyut büyük küçük simge tepsi размер дока больше меньше значки масштаб панель задач"),
+    ("Tepsi simgeleri sık dursun", "tray icons spacing system tray notification area tepsi simge aralık bildirim alanı трей значки тесно область уведомлений системный трей расстояние"),
+    ("Görev Yöneticisi olarak açılacak program", "task manager taskmgr process explorer görev yöneticisi"),
+    ("Windows Görev Yöneticisi yerine HyperTask'ı aç", "task manager taskmgr ctrl shift esc görev yöneticisi диспетчер задач процессы"),
+    ("Ctrl+Shift+Esc HyperTask'i açsın", "task manager taskmgr ctrl shift esc shortcut keyboard görev yöneticisi kısayol tuş диспетчер задач горячие клавиши сочетание"),
+    ("Klasör boyutlarını hesapla", "folder size sizes size column klasör boyutu boyut sütunu размер папок сколько весит папка столбец размер"),
+    ("Küçük resimleri göster", "thumbnails previews pictures images önizleme resim görsel миниатюры превью картинки изображения фото эскизы"),
+    ("Boşluk şunu açsın", "space spacebar preview quick look quicklook seer boşluk tuşu önizleme пробел предпросмотр быстрый просмотр"),
+    ("Tüm komutları göster", "right-click context menu missing commands shift create shortcut sağ tık eksik komut kısayol oluştur old context menu show more options long menu git bash here eski sağ tık контекстное меню правая кнопка нет пунктов отсутствуют команды создать ярлык"),
+    ("Animasyonlar", "animation motion effects reduce animasyon hareket efekt disable animations reduce motion performance mode low-end turn off effects animasyonları kapat анимации движение эффекты отключить уменьшить"),
+    ("Hızlı dosya işlemleri", "copy move speed slow stuck engine kopyala taşı hız yavaş takılıyor motor копирование перемещение скорость медленно зависло движок"),
+    ("Başka programlardan açılan klasörler şurada açılsın", "new tab new window separate windows open folder tabs explorer win+e double click desktop yeni sekme yeni pencere ayrı pencere klasör aç sekmeler masaüstü disable tabs no tabs virtual desktop open in new window sekmesiz новая вкладка новое окно отдельные окна папка открывается браузер рабочий стол двойной щелчок"),
+    ("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın", "default file explorer win+e replace explorer open folders varsayılan dosya gezgini explorer yerine default explorer instead of explorer hijack file explorer opens win+r disable file explorer explorer.exe varsayılan dosya yöneticisi файловый менеджер по умолчанию проводник заменить"),
+    ("Explorer pencereleri rustyfiles'a taşınsın", "file explorer windows replace explorer catch dosya gezgini explorer yerine open folders file explorer opens проводник окна папок перехватывать заменить"),
+    ("Windows kabuğu olarak rustyfiles (deneysel)", "shell explorer.exe replace explorer desktop taskbar start menu kabuk masaüstü görev çubuğu başlat оболочка заменить проводник рабочий стол панель задач пуск"),
+    ("Pencere kapatılınca arka planda çalışmaya devam et", "background tray fast start win+e speed arka plan tepsi hızlı açılış фон трей быстрый запуск скорость закрыл окно работает"),
+    ("Windows başladığında rustyfiles'ı aç", "startup autostart boot sign in başlangıç otomatik başlat açılış автозапуск загрузка вход в систему старт"),
     ("Oturum açıldığında rustyfiles'ı aç", "startup autostart boot sign in login başlangıç otomatik başlat açılış"),
     ("Güncellemeden sonra yenilikleri göster", "whats new changelog release notes update tab page yenilikler sürüm notları güncelleme sekme"),
     ("Masaüstüne kar yağsın", "snow falling desktop wallpaper new year christmas winter flakes kar masaüstü yılbaşı снег рабочий стол новый год снежинки"),
@@ -416,8 +417,8 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Kar tanesi boyutu", "snow flake size big small kar büyüklük снег размер снежинок крупные мелкие"),
     ("Düşme hızı", "snow falling speed fast slow kar hız снег скорость падения быстро медленно"),
     ("Yana salınım", "snow sway wind sideways drift kar rüzgar снег ветер качание вбок"),
-    ("Ses simgesine sağ tık menüyü açsın", "sound volume right click menu output devices speakers mixer ses sağ tık menü çıkış aygıtı hoparlör karıştırıcı"),
-    ("Yeniden başlat ve kapat sormadan çalışsın", "shutdown power confirm confirmation restart yeniden başlat kapat onay"),
+    ("Ses simgesine sağ tık menüyü açsın", "sound volume right click menu output devices speakers mixer ses sağ tık menü çıkış aygıtı hoparlör karıştırıcı звук громкость правая кнопка меню устройства вывода динамики микшер"),
+    ("Yeniden başlat ve kapat sormadan çalışsın", "shutdown power confirm confirmation restart yeniden başlat kapat onay выключение перезагрузка подтверждение спрашивает питание"),
     // (design 3.4, step M11: the rows that were not in the search words before)
     ("Cam, arkasındakine uysun", "glass transparent transparency blur cam şeffaf"),
     ("Dock saydamlığı", "glass transparent transparency see-through opacity cam şeffaf saydam"),
@@ -432,7 +433,7 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Görev çubuğu düzeni", "center centre centered middle windows 11 style like win11 start in the middle search in the middle align ortala ortada windows 11 gibi apps left like windows 10 taskbar layout"),
     ("rustyfiles Başlat menüsünü kullan", "start11 open-shell startallback other start menu windows start menu windows key win key lmeta two start menus başlat menüsü windows tuşu iki başlat"),
     ("Tüm tepsi simgeleri adada (^ paneli olmadan)", "tray system tray notification area hidden icons overflow ^ chevron pin tray icon eartrumpet show all tray icons tepsi bildirim alanı gizli simgeler"),
-    ("Tepsi iki satırda", "tray system tray notification area tepsi"),
+    ("Tepsi iki satırda", "tray system tray notification area tepsi трей два ряда значки область уведомлений"),
     ("rustyfiles Dock'unu kullan", "tray system tray taskbar görev çubuğu tepsi"),
     // (design 3.4, M28: the parts' own switches)
     ("Alt+Tab rustyfiles'ın pencere değiştiricisini açsın", "alt tab alt+tab switcher task switcher window switcher win+tab panels so small windows' own alt+tab pencere değiştirici"),
@@ -456,6 +457,7 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Her klasörde aynı düzen ve sıralama", "column order same columns everywhere global columns every folder same view make default for all folders column width her klasör aynı sütun sırası"),
     ("Windows'un adlarda izin vermediği karakterleri düzelt", "dot at the end trailing dot trailing space dot disappears spaces before extension sondaki nokta"),
     ("Arşivleri klasör gibi aç", "winrar 7-zip open zip in archive program zip opens inside arşiv programı"),
+    ("Ad çakışmasını pencerenin ortasında sor", "overwrite replace skip keep both prompt popup dialog conflict already exists same name üzerine yaz değiştir atla aynı ad"),
     ("İlerleme nerede görünsün", "status center copy progress progress popup too small progress window kopyalama ilerlemesi"),
     ("Önizlemede orta tıkla pencereyi kapat", "middle click wheel click close window mouse wheel close orta tık"),
     ("Masaüstünü göster şeridi", "show desktop win+d peek aero peek desktop button masaüstünü göster"),
@@ -472,7 +474,16 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Total Commander tuşları", "total commander f5 copy f6 move orthodox"),
     // (design 3.4, M24: the Alt+Tab page's rows lost "Alt+Tab" from their titles; the page's words are theirs too)
     ("Kartı fare seçsin", "alt tab alt+tab switcher task switcher window switcher pencere değiştirici"),
-    ("Değiştiricinin arkasında cam", "alt tab alt+tab switcher task switcher window switcher pencere değiştirici glass transparent cam"),
+    ("Değiştiricinin arkasında cam", "alt tab alt+tab switcher task switcher window switcher pencere değiştirici glass transparent cam стекло прозрачный жидкое стекло убрать прозрачность сплошной фон переключатель окон"),
+    // (issue 3546: the same words in Russian, for a Russian interface or a Russian question)
+    ("Öğeleri tek tıklamayla aç", "один клик двойной щелчок открывать папки одним кликом нажатием сразу главная быстрый доступ плитки"),
+    ("Dosya uzantılarını göster", "расширения файлов показывать скрывать тип файла"),
+    ("Önizleme paneli", "предпросмотр панель справа превью"),
+    ("Tema", "тема оформление цвета темная светлая"),
+    ("Yazı tipi", "шрифт размер текста"),
+    ("Akıcı kaydırma", "плавная прокрутка скролл мышь колесо"),
+    ("Kaydırma çubuğu hep görünsün", "полоса прокрутки скроллбар всегда показывать"),
+    ("Simge boyutu", "размер значков иконок крупные мелкие"),
 ];
 
 /// The names a setting had before (design 3.6), as people and our own answers still write them: they find it, and the result
@@ -598,6 +609,8 @@ const PHRASES: &[(&str, &[&str], &str)] = &[
     ("Win+V ile rustyfiles pano geçmişini aç", &["win+v"], ""),
     ("Sürücü alanı sayıyla", &["free space"], ""),
     ("Dock boyutu", &["dock bigger", "dock smaller"], ""),
+    // (issue 3546: in Russian the words alone tie with the flat Dock, which is the more asked setting and came first)
+    ("Değiştiricinin arkasında cam", &["убрать стекло"], ""),
 ];
 
 /// The settings people ask about most (faq-discord section 1, in its order): among equals, the first gets 30 points, the last 1.
@@ -1101,6 +1114,10 @@ mod tests {
             // ("cam" is the Glass choice's own title since it exists, design 3.9: M15)
             for (q, want) in [("cam", "Cam"), ("görev çubuğu çıkıyor", "Windows görev çubuğu hiç kayarak çıkmasın"), ("gorev cubugu cikiyor", "Windows görev çubuğu hiç kayarak çıkmasın")] {
                 assert_eq!(first(docs, q).as_deref(), Some(want), "{q:?}");
+            }
+            // issue 3546: Russian everyday words find their setting in any interface language, a typo forgiven
+            for (q, want) in [("значки растут при наведении", "Simge büyütme"), ("открывать папки одним кликом", "Öğeleri tek tıklamayla aç"), ("убрать стекло", "Değiştiricinin arkasında cam"), ("значкм растут", "Simge büyütme")] {
+                assert_eq!(first(docs, q).as_deref(), Some(want), "{q:?}: {:?}", search(docs, q).iter().take(4).map(|h| &docs[h.index].title).collect::<Vec<_>>());
             }
         });
         in_lang(Lang::En, |docs| {

@@ -187,7 +187,10 @@ pub mod shell {
 pub mod snip {
     use gpui::*;
     pub fn active(_cx: &App) -> bool { false }
+    pub fn going_on(_cx: &App) -> bool { false }
+    pub fn start(_cx: &mut App) {}
     pub fn is_arg(_arg: Option<&str>) -> bool { false }
+    pub fn hand_over() -> bool { false }
     pub fn run_standalone(cx: &mut App) { cx.quit(); }
     pub fn settings_cards(_p: &crate::theme::Palette, _s: &crate::settings::Settings) -> Vec<AnyElement> { Vec::new() }
 }
@@ -372,7 +375,7 @@ pub mod picker {
     pub fn begin(pipe: String, _cx: &mut App) {
         log::warn!("picker request: the picker does not run on Linux yet, ignored: {pipe:?}");
     }
-    pub(crate) fn mirror_windows_apps(_apps: Vec<String>) {}
+    pub(crate) fn mirror_windows_apps(_apps: Vec<String>, _off: Vec<String>) {}
     pub(crate) fn renamed_for_type(_name: &str, _old: &str, _new: &str) -> Option<String> { None }
     pub(crate) fn cancel(_ws: &mut Workspace, _window: &mut Window) {}
     pub(crate) fn answer_cancel(_ws: &mut Workspace) {}
@@ -493,7 +496,8 @@ pub mod admin_helper {
 pub mod video_thumb {
     use std::path::Path;
     pub fn register() {}
-    pub fn is_video_file(_path: &Path) -> bool { false }
+    // (asked about `.ts` files only, from a worker: a transport stream is a video, not TypeScript, #5961)
+    pub fn is_video_file(path: &Path) -> bool { rf_win::thumbs::is_transport_stream_file(path) }
     pub fn handles(_path: &Path) -> bool { false }
     pub fn frame(_path: &Path, _size: u32, _place: f32) -> Option<rf_win::thumbs::Bgra> { None }
 }
@@ -504,10 +508,81 @@ pub mod video_thumb_helper {
     pub fn run() -> i32 { 0 }
 }
 
+/// The helper process of the video conversions on Linux: the same command line and the same lines on stdout as the Windows one
+/// (`convert_video.rs` starts it and reads them); the work is ffmpeg's (`rf_linux::ffmpeg_video`).
 pub mod convert_video_helper {
+    use std::io::Write;
+    use std::path::Path;
+    use rf_convert::VideoJob;
+
     pub const ARG: &str = "--convert-video-helper";
-    pub fn is_arg(_first: Option<&str>) -> bool { false }
-    pub fn run(_args: &[String]) -> i32 { 0 }
+
+    pub fn is_arg(first: Option<&str>) -> bool {
+        first == Some(ARG)
+    }
+
+    /// Writes the protocol's lines. Progress is told when its thousandth changes, and at least every two seconds while the work goes
+    /// on: the file manager ends a helper that says nothing for a few minutes (`SILENCE` in `convert_video.rs`), and a long GIF or a
+    /// video of no known length can stay at the same thousandth for that long.
+    struct Lines {
+        last: i32,
+        said: std::time::Instant,
+    }
+
+    impl Lines {
+        /// Whether the line could be written (a parent that is gone closes the pipe).
+        fn say(&self, line: &str) -> bool {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{}", line.replace(['\r', '\n'], " ")).and_then(|_| out.flush()).is_ok()
+        }
+    }
+
+    impl rf_win::convert_video::Reporter for Lines {
+        fn progress(&mut self, done: f64) -> bool {
+            let permille = (done * 1000.0) as i32;
+            if permille != self.last || self.said.elapsed() >= std::time::Duration::from_secs(2) {
+                self.last = permille;
+                self.said = std::time::Instant::now();
+                // (no one to hear it: stop the work)
+                return self.say(&format!("P {permille}"));
+            }
+            true
+        }
+
+        fn note(&mut self, what: &str) {
+            self.say(&format!("N {what}"));
+        }
+    }
+
+    /// What the helper agrees to do: a file of a container the converter takes to a full path of the target's extension.
+    fn allowed(job: &VideoJob) -> bool {
+        job.source != job.dest
+            && job.source.is_absolute()
+            && job.dest.is_absolute()
+            && std::fs::metadata(&job.source).is_ok_and(|m| m.is_file())
+            && rf_convert::is_video(&rf_convert::ext_of(&job.source))
+            && rf_convert::ext_of(&job.dest) == job.target.ext()
+            && std::fs::metadata(&job.dest).is_ok_and(|m| m.is_file())
+    }
+
+    /// Runs the helper on the arguments after its flag; the exit code of the process.
+    pub fn run(args: &[String]) -> i32 {
+        let mut lines = Lines { last: -1, said: std::time::Instant::now() };
+        let Some(job) = VideoJob::from_args(args).filter(allowed) else {
+            lines.say("E the converter was not asked for a video it takes");
+            return 2;
+        };
+        match rf_win::convert_video::run(&job, &mut lines) {
+            Ok(()) => {
+                lines.say("OK");
+                0
+            }
+            Err(e) => {
+                lines.say(&format!("E {e:#}"));
+                1
+            }
+        }
+    }
 }
 
 pub mod cursor_blur {

@@ -587,6 +587,8 @@ pub mod clipboard {
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+    /// Nothing to hand to the desktop's clipboard on exit: the copied files stay in this process.
+    pub fn flush_on_exit() {}
     pub fn has_files() -> bool { files().is_some() }
     pub fn can_paste() -> bool { has_files() }
     pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> { Ok(files().clone()) }
@@ -1306,6 +1308,8 @@ pub mod fastrecycle {
     pub fn bin_names(_item: &Path, _six: &str) -> (String, String) { (String::new(), String::new()) }
     pub fn recycle(paths: &[PathBuf], _tracker: &Arc<Tracker>) -> Vec<PathBuf> { paths.to_vec() }
     pub fn bin_refuses_any(_paths: &[PathBuf]) -> bool { false }
+    /// The trash here has no size to remember between runs.
+    pub fn set_cache_file(_path: PathBuf) {}
 }
 
 pub mod fileactions {
@@ -1863,11 +1867,13 @@ pub mod fileops {
     pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         let base = if ext.is_empty() { stem.to_string() } else { format!("{stem}.{ext}") };
         let first = dir.join(&base);
-        if !first.exists() { return first; }
+        // (a link that leads nowhere has its name all the same: `exists` asks where it leads)
+        let free = |p: &Path| std::fs::symlink_metadata(p).is_err();
+        if free(&first) { return first; }
         for n in 2..=9999 {
             let name = if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") };
             let p = dir.join(name);
-            if !p.exists() { return p; }
+            if free(&p) { return p; }
         }
         first
     }
@@ -1882,7 +1888,8 @@ pub mod fileops {
     pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
         let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
         let p = unique_name(dir, stem, ext);
-        std::fs::write(&p, b"")?;
+        // (never an existing file, whatever took the name meanwhile)
+        std::fs::File::create_new(&p)?;
         Ok(p)
     }
 
@@ -1895,6 +1902,16 @@ pub mod fileops {
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             d
+        }
+
+        #[test]
+        fn a_new_file_never_goes_through_a_link_that_leads_nowhere() {
+            let d = folder("dangling");
+            let elsewhere = d.join("elsewhere");
+            std::os::unix::fs::symlink(&elsewhere, d.join("new.txt")).unwrap();
+            assert_eq!(super::new_text_file(&d, "new.txt").unwrap(), d.join("new (2).txt"));
+            assert!(!elsewhere.exists());
+            let _ = std::fs::remove_dir_all(&d);
         }
 
         #[test]
@@ -2654,7 +2671,8 @@ pub mod git {
     }
 
     fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
-        let mut c = git_base(root).map_err(spawn_err)?;
+        // (`git_cmd`: a switch or a stash runs the programs a repository names as its filters, and those are switched off)
+        let mut c = git_cmd(root)?;
         c.args(args);
         output(&mut c).map_err(spawn_err)
     }
@@ -3142,7 +3160,8 @@ pub mod git {
         c.args(["push", "--progress"]);
         if upstream_of(root, &branch).is_none() {
             let remote = remotes.iter().find(|r| *r == "origin").unwrap_or(&remotes[0]);
-            c.args(["-u", remote, &branch]);
+            // (after `--`: both names are the repository's, and one that starts with a dash was read as an option that names a program)
+            c.args(["-u", "--", remote, &branch]);
         }
         run_streaming(c, "git push", on_progress)
     }
@@ -3162,7 +3181,7 @@ pub mod git {
     pub fn remote_url(root: &Path) -> Option<String> {
         let r = remotes(root).ok()?;
         let name = r.iter().find(|n| *n == "origin").or_else(|| r.first())?;
-        let out = run_git(root, &["remote", "get-url", name]).ok()?;
+        let out = run_git(root, &["remote", "get-url", "--", name]).ok()?;
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (out.status.success() && !s.is_empty()).then_some(s)
     }
@@ -3218,7 +3237,7 @@ pub mod git {
         }
         let last = url.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or("");
         let name = last.strip_suffix(".git").unwrap_or(last);
-        let name = if name.is_empty() { "repo" } else { name };
+        let name = if matches!(name, "" | "." | "..") { "repo" } else { name };
         std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context("the destination folder could not be created"))?;
         let mut c = git_base(dest_parent).map_err(spawn_err)?;
         c.args(["clone", "--progress", "--", url, name]);
@@ -4281,11 +4300,48 @@ pub mod look {
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
         pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
-        pub fn decode_full(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            decode(path, max_side)
         }
-        pub fn decode_picture(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        pub fn decode_picture(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            decode(path, max_side)
+        }
+        /// The picture itself on Linux (issue 5784). DirectLook shows a small thumbnail first and then asks here for
+        /// the full picture. This was a stub that always failed, so the thumbnail stayed on screen stretched over
+        /// the window. The decoders are the ones Linux thumbnails already use, with the EXIF turn applied.
+        fn decode(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            if crate::thumbnails::decodable(path) {
+                let img = crate::thumbnails::open_oriented(path)?;
+                let (width, height) = img.dimensions();
+                let frame = crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side.max(16)));
+                return Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height });
+            }
+            // A type our decoders do not read still gets its largest thumbnail here rather than the small one
+            // DirectLook shows first: a camera RAW preview or a system thumbnailer picture at up to 1024 px.
+            let t = crate::thumbnails::thumbnail(path, max_side.min(1024))
+                .ok_or_else(|| anyhow::anyhow!("no picture could be made for {}", path.display()))?;
+            let (width, height) = (t.width, t.height);
+            Ok(Decoded { source: DecodedSource::ShellThumbnail, frames: vec![(t, 0)], orientation: 1, exif: Vec::new(), width, height })
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn a_linux_picture_decodes_at_its_own_size_not_the_thumbnail_size() {
+                let dir = std::env::temp_dir().join(format!("rf-look-decode-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let p = dir.join("pic.png");
+                image::RgbaImage::from_pixel(800, 400, image::Rgba([10, 20, 30, 255])).save(&p).unwrap();
+                let d = decode_full(&p, 8192).unwrap();
+                assert_eq!((d.width, d.height), (800, 400));
+                assert_eq!((d.frames[0].0.width, d.frames[0].0.height), (800, 400), "the picture itself, not a 256 px thumbnail");
+                let small = decode_full(&p, 256).unwrap();
+                assert_eq!((small.frames[0].0.width, small.frames[0].0.height), (256, 128), "still fitted to the size asked for");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
         pub fn decode_raw_detail(
             _path: &Path,
@@ -4298,32 +4354,82 @@ pub mod look {
         pub fn same_raw_aspect(_a: (u32, u32), _b: (u32, u32)) -> bool { true }
     }
 
+    /// The pages of a PDF for DirectLook and the preview pane, as `rf_win::look::pdf` gives them from Windows' own engine: here
+    /// poppler draws them (`pdfinfo` for the pages and their sizes, `pdftoppm` for a page), the way the pictures made from a PDF's
+    /// pages are drawn (convert_documents.rs). Without poppler's programs a PDF does not open and the log says which package is missing.
     pub mod pdf {
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
         use crate::thumbs::Bgra;
 
         pub const MAX_WIDTH: u32 = 4096;
+
+        /// The tallest page picture drawn: a page far narrower than it is tall would be 4096 px wide and enormous.
+        const MAX_HEIGHT: u32 = 16_384;
 
         #[derive(Debug, PartialEq, Eq)]
         pub enum PdfError { Password, Unreadable }
         impl std::fmt::Display for PdfError {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("PDF password error")
+                f.write_str(match self {
+                    PdfError::Password => "PDF password error",
+                    PdfError::Unreadable => "PDF cannot be read",
+                })
             }
         }
         impl std::error::Error for PdfError {}
 
         pub fn end_process_after_use(_code: i32) {}
 
-        pub struct Pdf;
+        pub struct Pdf {
+            path: PathBuf,
+            info: crate::convert_documents::PdfInfo,
+        }
+
         impl Pdf {
-            pub fn open(_path: &Path, _password: Option<&str>) -> anyhow::Result<Pdf> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+            pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
+                // poppler takes a password only on its command line, where every user of the computer can read it (`ps`): it is
+                // never sent. Nothing asks for one yet (DirectLook says the PDF has a password and stops).
+                if password.is_some() {
+                    return Err(PdfError::Password.into());
+                }
+                if let Err(e) = crate::convert_documents::need_poppler() {
+                    log::warn!("pdf: {e}");
+                    return Err(PdfError::Unreadable.into());
+                }
+                match crate::convert_documents::pdf_info(path) {
+                    Ok(info) => Ok(Pdf { path: path.to_path_buf(), info }),
+                    Err(e) => {
+                        let said = format!("{e:#}");
+                        log::warn!("pdf: {}: {said}", path.display());
+                        Err(if said.to_lowercase().contains("password") { PdfError::Password } else { PdfError::Unreadable }.into())
+                    }
+                }
             }
-            pub fn page_count(&self) -> u32 { 0 }
-            pub fn page_size(&self, _index: u32) -> anyhow::Result<(f32, f32)> { Ok((0.0, 0.0)) }
-            pub fn render(&self, _index: u32, _width: u32) -> anyhow::Result<Bgra> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+
+            pub fn page_count(&self) -> u32 {
+                self.info.pages
+            }
+
+            /// The page's size in DIPs (96 to the inch), as Windows' engine says it: poppler says it in points (72 to the inch).
+            pub fn page_size(&self, index: u32) -> anyhow::Result<(f32, f32)> {
+                let (w, h) = *self.info.sizes.get(index as usize).ok_or_else(|| anyhow::anyhow!("page {index} is not in the PDF"))?;
+                Ok(((w * 96.0 / 72.0) as f32, (h * 96.0 / 72.0) as f32))
+            }
+
+            /// Page `index` (0-based) exactly `width` pixels wide (16 to [`MAX_WIDTH`]), on white.
+            pub fn render(&self, index: u32, width: u32) -> anyhow::Result<Bgra> {
+                anyhow::ensure!(index < self.info.pages, "page {index} is not in the PDF");
+                let want = width.clamp(16, MAX_WIDTH);
+                if let Some(&(w, h)) = self.info.sizes.get(index as usize) {
+                    let want_h = (f64::from(want) * h / w.max(1.0)).round();
+                    anyhow::ensure!(want_h <= f64::from(MAX_HEIGHT), "page {index} is too tall to draw {want} px wide");
+                }
+                let mut img = crate::convert_documents::render_page(&self.path, index + 1, want)?;
+                if img.width() != want {
+                    let h = (f64::from(want) * f64::from(img.height()) / f64::from(img.width().max(1))).round().max(1.0) as u32;
+                    img = image::imageops::resize(&img, want, h, image::imageops::FilterType::Triangle);
+                }
+                Ok(crate::thumbnails::to_bgra(&img))
             }
         }
     }
@@ -5249,6 +5355,22 @@ pub mod shell {
             .iter()
             .find(|o| crate::on_path(o[0]))
             .ok_or_else(|| anyhow::anyhow!("nothing opens files here: neither xdg-open nor gio is installed (install xdg-utils)"))?;
+        // a video's `.ts` is told by its content, on a thread of its own: the read can wait on a slow mount (#5961)
+        if crate::mpegts::has_shared_extension(path) {
+            let (opener, path) = (*opener, path.to_path_buf());
+            std::thread::spawn(move || {
+                if crate::mpegts::is_transport_stream_file(&path) && crate::openwith::open_as("video/mp2t", &path) {
+                    return;
+                }
+                if let Err(e) = open_by(opener, &path) {
+                    log::warn!("open {}: {e}", path.display());
+                }
+            });
+            return Ok(());
+        }
+        open_by(opener, path)
+    }
+    fn open_by(opener: &[&str], path: &Path) -> anyhow::Result<()> {
         let args = opener[1..].iter().map(std::ffi::OsStr::new).chain(std::iter::once(path.as_os_str()));
         spawn_detached(Path::new(opener[0]), args, None)
     }
@@ -5355,10 +5477,11 @@ pub mod shell {
             d
         }
 
-        /// A script that writes its arguments, one per line, and the folder it runs in to `out`.
+        /// A script that writes its arguments, one per line, and the folder it runs in to `out` (moved there once it is whole: a test
+        /// that read it between two lines failed on a busy machine).
         fn recorder(dir: &Path, out: &Path) -> PathBuf {
             let p = dir.join("recorder");
-            std::fs::write(&p, format!("#!/bin/sh\npwd > '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n", out.display(), out.display())).unwrap();
+            std::fs::write(&p, format!("#!/bin/sh\n{{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{0}.part'\nmv '{0}.part' '{0}'\n", out.display())).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         }
@@ -5608,6 +5731,7 @@ pub mod thumbs {
     pub enum Kind { Icon, Thumbnail, ThumbnailOnly, Cloud }
 
     pub fn has_provider(ext: &str) -> bool { crate::thumbnails::has_provider(ext) }
+    pub fn is_transport_stream_file(path: &Path) -> bool { crate::mpegts::is_transport_stream_file(path) }
     pub fn stand_in(_is_dir: bool, _ext: &str) -> PathBuf { PathBuf::new() }
     pub fn keep_gdiplus_alive() {}
     static REFRESHED: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, u32>>> = std::sync::Mutex::new(None);

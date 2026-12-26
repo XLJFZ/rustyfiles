@@ -313,6 +313,9 @@ pub fn precheck(attributes: u32) -> Result<(), ReadFail> {
 /// The one property a folder can answer from its own `desktop.ini` (issue 2038).
 pub const COMMENT: &str = "System.Comment";
 
+/// Explorer's star rating (0..=99 integer scale; issue 6058).
+pub const RATING: &str = "System.Rating";
+
 /// The target of a link: a shortcut answers it from the property system and an NTFS symbolic
 /// link or junction from its reparse point (issue 4784).
 pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
@@ -346,24 +349,30 @@ fn ini_text(bytes: &[u8], acp: u32) -> String {
     }
 }
 
-/// The cells of a folder. Only the Comment column from the folder note and the Link target
-/// column of a symbolic link or junction have a value.
+/// The cells of a folder. The Comment column comes from the folder note, Rating from its
+/// `desktop.ini` property set (issue 6058), and Link target from a symbolic link or junction.
 /// Explorer only honours `desktop.ini` in a folder marked read only or system so only those are read.
 fn folder_cells(path: &Path, attributes: u32, names: &[Arc<str>], target: Option<&Path>) -> Vec<PropCell> {
-    let note = if attributes & (attrs::READONLY | attrs::SYSTEM) != 0 {
-        std::fs::read(path.join("desktop.ini")).ok().and_then(|bytes| {
+    let want_ini = attributes & (attrs::READONLY | attrs::SYSTEM) != 0 && names.iter().any(|n| &**n == COMMENT || &**n == RATING);
+    let ini = want_ini.then(|| {
+        std::fs::read(path.join("desktop.ini")).ok().map(|bytes| {
             let acp = unsafe { windows::Win32::Globalization::GetACP() };
-            rf_core::wintags::folder_note(&ini_text(&bytes, acp))
+            ini_text(&bytes, acp)
         })
-    } else {
-        None
-    };
+    }).flatten();
+    let note = ini.as_deref().and_then(rf_core::wintags::folder_note);
+    let rating = ini.as_deref().and_then(rf_core::wintags::folder_rating);
     names
         .iter()
         .map(|n| {
             if &**n == COMMENT {
                 match &note {
                     Some(text) => PropCell::new(text, PropValue::text(text)),
+                    None => PropCell::empty(),
+                }
+            } else if &**n == RATING {
+                match rating {
+                    Some(r) => PropCell::new(&r.to_string(), PropValue::Int(i64::from(r))),
                     None => PropCell::empty(),
                 }
             } else if &**n == LINK_TARGET {
@@ -563,9 +572,9 @@ impl PropSource for SystemSource {
                     None
                 };
                 if attributes & attrs::DIRECTORY != 0 {
-                    // a folder answers only the Comment column from its note (issue 2038) and a
-                    // folder link the Link target column (issue 4784)
-                    if target.is_some() || names.iter().any(|n| &**n == COMMENT) {
+                    // a folder answers the Comment column from its note (issue 2038), Rating from
+                    // its desktop.ini (issue 6058), and a folder link the Link target column (issue 4784)
+                    if target.is_some() || names.iter().any(|n| &**n == COMMENT || &**n == RATING) {
                         return Ok(folder_cells(path, attributes, names, target.as_deref()));
                     }
                     return Err(ReadFail::Unavailable);

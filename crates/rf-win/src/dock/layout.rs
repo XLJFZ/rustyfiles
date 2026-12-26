@@ -120,7 +120,8 @@ pub const SHADOW_MARGIN: f32 = 28.0;
 /// What the middle island's window keeps beyond its side margin on each side, for the glass widening while icons grow, logical px.
 /// `magnify::the_widest_the_glass_ever_gets_fits_the_reserve` keeps it honest.
 pub const MIDDLE_RESERVE: f32 = 40.0;
-/// The space between Start and the apps when the two are centred together, logical px, unless the user chose another (issue 971): the
+/// The space between Start and the apps when the two stand side by side (centred together, or the apps on the left; issue 3158),
+/// logical px, unless the user chose another (issue 971): the
 /// least gap and the middle island's whole reserve, so the glass widens on that side as much as on the other.
 pub const LEFT_CENTRE_SPACE: f32 = MIN_GAP + MIDDLE_RESERVE;
 
@@ -214,17 +215,26 @@ fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, 
     // The apps beside Start and search, as Windows 10 had them (issue 2004). Not right against the left island: the glass widens on
     // both sides while the icons grow under the pointer (`growth_room` takes the smaller side), so it keeps the room its window
     // reserves for that, as far as the screen allows; a centred island has it on both sides anyway.
-    let x = if apps_left { room_l + px(MIDDLE_RESERVE, scale).min((room_r - w - room_l).max(0)) } else { centred.clamp(room_l, (room_r - w).max(room_l)) };
+    // The space between the left island and the apps is the one the user chose, in both layouts that put the two side by side (issue
+    // 3158: with the apps on the left it was always the default, and the setting did nothing). From the least gap up it is that gap
+    // and the rest, as before; below it the two come as close as the number says: 0 is glass against glass, and less than 0 lets the
+    // glass overlap, which the app asks for in the One bar, where both parts have a padding of their own at that seam.
+    let (seam, wide) = match left_centred {
+        Some(space) if space < MIN_GAP => (px(space, scale), 0),
+        Some(space) => (gap, px(space - MIN_GAP, scale)),
+        None => (gap, px(MIDDLE_RESERVE, scale)),
+    };
+    let x = if apps_left { left.right + seam + wide.min((room_r - w - room_l).max(0)) } else { centred.clamp(room_l, (room_r - w).max(room_l)) };
     // Start and search right before the apps, the two centred together as one group, as Windows 11 has them (issue 971), with the
-    // space between them that the user chose, never less than the least gap. The default (`LEFT_CENTRE_SPACE`) keeps the room the
+    // space between them that the user chose. The default (`LEFT_CENTRE_SPACE`) keeps the room the
     // glass widens into while the icons grow (as the apps on the left do); a smaller space leaves the icons less of it, because
     // `growth_room` takes the smaller side. As far as the screen allows: on a screen too narrow to centre the group the left island
     // stays at its usual margin and the apps give way as they always do.
-    let (left, x) = if let Some(space) = left_centred.filter(|_| !apps_left) {
-        let extra = px((space - MIN_GAP).max(0.0), scale).min((room_r - room_l - w).max(0));
-        let group = lw + gap + extra + w;
+    let (left, x) = if left_centred.is_some() && !apps_left {
+        let extra = wide.min((room_r - room_l - w).max(0));
+        let group = lw + seam + extra + w;
         let start = (work.left + (work.width() - group) / 2).clamp(left.left, (room_r - group).max(left.left));
-        (Rect::from_xywh(start, left.top, lw, sh), start + lw + gap + extra)
+        (Rect::from_xywh(start, left.top, lw, sh), start + lw + seam + extra)
     } else {
         (left, x)
     };
@@ -257,7 +267,8 @@ pub fn islands_on_edge(work: Rect, scale: f32, widths: Widths, side_height: f32,
 /// vertical content like the clock never gets squeezed into a narrow `SIDE_HEIGHT` column when `side_scale > scale`.
 /// `apps_left`: the middle island stands right beside the left one instead of in the middle of the edge (the bottom edge only; issue 2004).
 /// `left_centred`: the left island stands this many design units before the middle one and the two are centred together (the bottom
-/// edge only, and not with `apps_left`, which already puts the two side by side; issue 971). `None`: the left island at the edge.
+/// edge only; issue 971). With `apps_left` it is only the space between the two, which then stand at the left edge (issue 3158).
+/// `None`: the left island at the edge, and the usual space.
 pub fn islands_sized_on_edge(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, edge: DockEdge, apps_left: bool, left_centred: Option<f32>) -> Islands {
     let side_base = if edge == DockEdge::Right && side_tall { MIDDLE_HEIGHT } else { SIDE_HEIGHT };
     // A vertical dock's side columns are as wide as their OWN size makes them, not at least the middle island: smaller side islands
@@ -459,10 +470,47 @@ mod tests {
         assert!(((close.left.left + close.middle.right) - (work.left + work.right)).abs() <= 1, "still centred together");
         // a smaller space leaves the icons less room to grow on that side, and so on both (the smaller side counts)
         assert_eq!(growth_room(&close, 1.25), px(20.0, 1.25) - px(MIN_GAP, 1.25));
-        // never closer than the least gap between two islands
+        // "Touching" is glass against glass (issue 3158; it used to stop at the least gap between two islands)
         let closest = place(0.0);
-        assert_eq!(closest.middle.left - closest.left.right, px(MIN_GAP, 1.25));
+        assert_eq!(closest.middle.left, closest.left.right);
+        assert!(((closest.left.left + closest.middle.right) - (work.left + work.right)).abs() <= 1, "still centred together");
         assert_eq!(growth_room(&closest, 1.25), 0);
+    }
+
+    #[test]
+    fn the_space_beside_start_counts_with_the_apps_on_the_left() {
+        // (issue 3158; MCcover's pull request 2850 did this down to the least gap)
+        for width in [1920, 900] {
+            let work = Rect::from_xywh(-1920, 0, width, 1080);
+            let place = |space: Option<f32>| islands_sized_on_edge(work, 1.25, 1.0, W, false, DockEdge::Bottom, true, space);
+            let usual = place(None);
+            // the default is what it always was, to the pixel
+            assert_eq!(place(Some(LEFT_CENTRE_SPACE)), usual);
+            // (64: more than the default, as a hand-edited file can hold; the icons then have their whole room and no more)
+            for space in [-10.0, 0.0, 8.0, 20.0, 64.0] {
+                let i = place(Some(space));
+                // only the apps move: the side islands stay, and the apps keep their size and never reach the right island
+                assert_eq!((i.left, i.right, i.middle.width()), (usual.left, usual.right, usual.middle.width()), "{space}");
+                assert!(i.middle.right + px(MIN_GAP, 1.25) <= i.right.left, "{space}");
+                if width == 1920 {
+                    assert_eq!(i.middle.left - i.left.right, px(space, 1.25), "{space}");
+                } else {
+                    // a narrow screen: no wider than the room that is there
+                    assert!(i.middle.left - i.left.right <= px(space.max(MIN_GAP), 1.25), "{space}");
+                }
+                // the icons grow into what the space leaves beyond the least gap, never into less than nothing
+                let room = if width == 1920 { px((space - MIN_GAP).clamp(0.0, MIDDLE_RESERVE), 1.25) } else { 0 };
+                assert_eq!(growth_room(&i, 1.25), room, "{space}");
+            }
+            // touching islands share an edge and no pixel: a drop at the seam belongs to the apps alone
+            let i = place(Some(0.0));
+            let (x, y) = (i.left.right, i.left.bottom - 1);
+            assert!(i.middle.contains(x, y) && !i.left.contains(x, y));
+            assert!(i.left.contains(x - 1, y) && !i.middle.contains(x - 1, y));
+            // no effect on the right edge
+            let side = |space| islands_sized_on_edge(work, 1.25, 1.0, W, false, DockEdge::Right, true, space);
+            assert_eq!(side(Some(0.0)), side(None));
+        }
     }
 
     #[test]

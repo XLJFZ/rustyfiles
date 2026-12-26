@@ -117,8 +117,8 @@ pub(super) fn kind_of(entry: &Entry) -> Kind {
             Target::Url { .. } => Kind::Link,
             Target::Web { .. } => Kind::Web,
             Target::RecycleBin => Kind::Folder,
-            // (a calculation's answer is the quick search's alone: it never comes here)
-            Target::Setting { .. } | Target::Calc { .. } => Kind::Setting,
+            Target::Setting { .. } => Kind::Setting,
+            Target::Calc { .. } => Kind::Answer,
         },
     }
 }
@@ -129,6 +129,7 @@ fn face(act: Act, kind: Kind) -> (L, &'static str) {
         Act::Open => match kind {
             Kind::Web => (L::Search, t!("Webde ara")),
             Kind::StartMain => (L::Play, t!("Başlat")),
+            Kind::Answer => (L::Copy, t!("Panoya kopyala")),
             _ => (L::SquareArrowOutUpRight, t!("Aç")),
         },
         Act::Admin => (L::ShieldCheck, t!("Yönetici olarak çalıştır")),
@@ -427,7 +428,9 @@ impl StartView {
                     Some(web_engine_name(cx.global::<Settings>().web_search).to_string()),
                 ),
                 Target::RecycleBin => (item.title.clone().into(), glyph(L::Trash), (!item.detail.is_empty()).then(|| item.detail.clone())),
-                Target::Setting { .. } | Target::Calc { .. } => (item.title.clone().into(), glyph(L::Settings), (!item.detail.is_empty()).then(|| item.detail.clone())),
+                // (the sum under its answer: "Copy to clipboard" is the action below)
+                Target::Calc { .. } => (item.title.clone().into(), glyph(L::Copy), Some(self.query.trim().to_string())),
+                Target::Setting { .. } => (item.title.clone().into(), glyph(L::Settings), (!item.detail.is_empty()).then(|| item.detail.clone())),
             },
         }
     }
@@ -564,7 +567,7 @@ mod tests {
     #[test]
     fn the_actions_of_a_kind_can_be_told_apart() {
         crate::dock_page::while_turkish(|| {
-            for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::StartMain] {
+            for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
                 for f in [pane::Facts::default(), pane::Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, pin_start: true }] {
                     let acts = pane::actions(kind, f);
                     let labels: std::collections::HashSet<&str> = acts.iter().map(|a| face(*a, kind).1).collect();

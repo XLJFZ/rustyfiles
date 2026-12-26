@@ -29,7 +29,7 @@ impl Render for GroupFolderDrag {
 impl Workspace {
     /// Adds the folder groups to the sidebar column, with the New group button under them, while they are on. Also says whether one
     /// of their rows is the open folder (the folder tree then draws no second selection).
-    pub(super) fn append_sidebar_groups(&mut self, mut col: Stateful<Div>, cur: &Location, rail: bool, p: &Palette, cx: &mut Context<Self>) -> (Stateful<Div>, bool) {
+    pub(super) fn append_sidebar_groups(&mut self, mut col: Stateful<Div>, cur: &Location, rail: bool, rail_peek: bool, p: &Palette, cx: &mut Context<Self>) -> (Stateful<Div>, bool) {
         let s = cx.global::<crate::settings::Settings>();
         if !s.sidebar_groups_on {
             return (col, false);
@@ -38,7 +38,7 @@ impl Workspace {
         let mut active_shown = false;
         let count = list.len();
         for (gi, g) in list.into_iter().enumerate() {
-            col = col.child(self.group_heading(gi, count, &g, rail, p, cx));
+            col = col.child(self.group_heading(gi, count, &g, rail, rail_peek, p, cx));
             // folded, its rows are not made at all (as the other sections'); not on the rail, which has no heading to open them with
             if g.folded && !rail {
                 continue;
@@ -53,15 +53,13 @@ impl Workspace {
                 col = col.child(self.group_row(gi * 10_000 + j, j, &g.name, path, title, row, p, cx));
             }
         }
-        if !rail {
-            col = col.child(self.new_group_button(p, cx));
-        }
+        col = col.child(self.new_group_button(rail, rail_peek, p, cx));
         (col, active_shown)
     }
 
     /// A group's heading: its name, + (the open folder into the group), ⋯ (the group's menu) and the chevron. A click folds the group;
     /// folders dropped on it go into the group (at its end), and so does a pinned folder or another group's folder dragged onto it.
-    fn group_heading(&self, gi: usize, count: usize, g: &SidebarGroup, rail: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn group_heading(&self, gi: usize, count: usize, g: &SidebarGroup, rail: bool, rail_peek: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let (compact, extra_compact) = {
             let s = cx.global::<crate::settings::Settings>();
@@ -69,7 +67,7 @@ impl Workspace {
         };
         if rail {
             // (on the rail every heading is a bare divider, the sections' too)
-            return div().mx_2().my(px(if extra_compact { 4. } else { 8. })).h(px(1.)).bg(p.divider).when(explorer_look, |d| d.flex_shrink_0()).into_any_element();
+            return rail_section_line(extra_compact, p.divider).into_any_element();
         }
         let name = g.name.clone();
         let folded = g.folded;
@@ -112,12 +110,15 @@ impl Workspace {
             .group(group_id.clone())
             .when(explorer_look, |d| d.flex_shrink_0())
             .px_2()
-            .pt(px(if extra_compact { 4. } else if compact { 8. } else { 12. }))
-            .pb(px(if extra_compact { 2. } else { 4. }))
+            .map(|d| {
+                if rail_peek {
+                    return rail_peek_heading(d, extra_compact);
+                }
+                d.pt(px(if extra_compact { 4. } else if compact { 8. } else { 12. })).pb(px(if extra_compact { 2. } else { 4. })).text_xs()
+            })
             .gap_1()
             .items_center()
             .rounded(theme::RADIUS_SM)
-            .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.text_tertiary)
             .child(div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().group_hover(group_id, move |s| s.text_color(hover_text)).child(name.clone()))
@@ -145,7 +146,7 @@ impl Workspace {
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
             // Windows' pointer says Link, as over the Pinned heading: the folders are not moved, the group only lists them
             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
-                if ev.bounds.contains(&ev.event.position) && this.drag_has_dir(ev.drag(cx).paths()) {
+                if ev.bounds.contains(&ev.event.position) && this.drag_has_dir(ev, cx) {
                     gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::LINK);
                 }
             }))
@@ -206,8 +207,10 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The button under the groups that makes a new one (it asks for the name).
-    fn new_group_button(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// The button under the groups that makes a new one (it asks for the name). On the rail it is its icon, and in the sidebar that
+    /// comes out of it the icon stays there (while the button was in that sidebar alone, it moved all under it down, issue 5330).
+    fn new_group_button(&self, rail: bool, rail_peek: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         h_flex()
             .id("sb-new-group")
             .role(Role::Button)
@@ -219,12 +222,13 @@ impl Workspace {
             .gap_1()
             .items_center()
             .justify_center()
+            .when(rail_peek, |d| d.mx_0().justify_start().pl(px(rail_peek_icon_pad(explorer_look, f32::from(icon::SM), crate::settings::text_rem()))))
             .rounded(theme::RADIUS_SM)
             .text_sm()
             .text_color(p.text_secondary)
             .hover(|d| d.bg(p.hover).text_color(p.text))
             .child(Icon::new(L::Plus).size(icon::SM))
-            .child(t!("Yeni grup"))
+            .when(!rail, |d| d.child(t!("Yeni grup")))
             .on_click(cx.listener(|_, _, window, cx| groups::new_group_dialog(Vec::new(), window, cx)))
             .into_any_element()
     }

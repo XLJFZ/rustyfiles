@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::SystemTime;
@@ -51,6 +50,7 @@ struct Written {
     dos: (u16, u16),
     unix: Option<u32>,
     is_dir: bool,
+    mode: u32,
 }
 
 fn dos_time(t: Option<SystemTime>) -> (u16, u16) {
@@ -67,10 +67,13 @@ fn unix_secs(t: Option<SystemTime>) -> Option<u32> {
     t?.duration_since(SystemTime::UNIX_EPOCH).ok().and_then(|d| u32::try_from(d.as_secs()).ok())
 }
 
-/// Reads and compresses one file in memory (stored when Deflate doesn't help).
-fn pack(path: &Path, level: u32) -> Result<Packed> {
-    let raw = std::fs::read(path).with_context(|| crate::tr::tr("Dosya okunamadı: {path}").replace("{path}", &path.display().to_string()))?;
-    pack_bytes(raw, level)
+/// Reads and compresses one file in memory (stored when Deflate doesn't help, and for a link).
+fn pack(item: &Item, level: u32) -> Result<Packed> {
+    let mut raw = Vec::new();
+    item.open()
+        .and_then(|mut f| f.read_to_end(&mut raw))
+        .with_context(|| crate::tr::tr("Dosya okunamadı: {path}").replace("{path}", &item.path.display().to_string()))?;
+    pack_bytes(raw, if item.is_link() { 0 } else { level })
 }
 
 fn pack_bytes(raw: Vec<u8>, level: u32) -> Result<Packed> {
@@ -284,7 +287,7 @@ fn central_entry(w: &Written, force64: bool) -> Vec<u8> {
     let pick = |big: bool, v: u64| if big { U32_MAX as u32 } else { v as u32 };
     let mut h = Le::default();
     h.u32(0x0201_4b50)
-        .u16(45) // made by: MS-DOS, spec 4.5
+        .u16(if w.mode != 0 { 3 << 8 } else { 0 } | 45) // made by: Unix (readers then look for a mode) or MS-DOS, spec 4.5
         .u16(if zip64 { 45 } else { 20 })
         .u16(1 << 11)
         .u16(w.method)
@@ -298,7 +301,7 @@ fn central_entry(w: &Written, force64: bool) -> Vec<u8> {
         .u16(0)
         .u16(0)
         .u16(0)
-        .u32(if w.is_dir { 0x10 } else { 0x20 })
+        .u32((w.mode << 16) | if w.is_dir { 0x10 } else { 0x20 })
         .u32(pick(big_off, w.offset))
         .bytes(&w.name)
         .bytes(&extra);
@@ -308,7 +311,7 @@ fn central_entry(w: &Written, force64: bool) -> Vec<u8> {
 /// Writes `items` as a ZIP to `part`. `force64` (tests) writes every ZIP64 record.
 pub(crate) fn write(items: &[Item], part: &mut crate::Part, level: u32, ctx: &mut CompressCtx, force64: bool) -> Result<()> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
-    let pack_one = |item: &Item| pack(&item.path, level);
+    let pack_one = |item: &Item| pack(item, level);
     let pool = Pool::new(items, &pack_one);
     let shown = part.path().display().to_string();
     let mut out = Out { w: BufWriter::with_capacity(1 << 20, part), pos: 0 };
@@ -334,6 +337,7 @@ pub(crate) fn write(items: &[Item], part: &mut crate::Part, level: u32, ctx: &mu
                     dos: dos_time(item.mtime),
                     unix: unix_secs(item.mtime),
                     is_dir: item.is_dir,
+                    mode: item.mode,
                 };
                 ctx.current = item.name.clone();
                 if item.is_dir {
@@ -402,7 +406,7 @@ pub(crate) fn write_stream(s: &mut crate::convert::Stream, part: &mut crate::Par
                 let Some(m) = s.next_member()? else { break };
                 let t = Some(m.mtime.unwrap_or_else(SystemTime::now));
                 let name = if m.is_dir { format!("{}/", m.name) } else { m.name.clone() };
-                let mut w = Written { name: name.into_bytes(), method: STORED, crc: 0, size: 0, packed: 0, offset: 0, dos: dos_time(t), unix: unix_secs(t), is_dir: m.is_dir };
+                let mut w = Written { name: name.into_bytes(), method: STORED, crc: 0, size: 0, packed: 0, offset: 0, dos: dos_time(t), unix: unix_secs(t), is_dir: m.is_dir, mode: 0 };
                 if m.is_dir {
                     q.waiting.push_back((w, None));
                 } else if m.size <= IN_MEMORY {
@@ -594,7 +598,7 @@ pub(crate) fn write_aes(items: &[Item], part: &mut crate::Part, level: u32, pass
 
 /// One file as a one-entry archive in memory, with a salt of its own; and the bytes read.
 fn seal(item: &Item, level: u32, password: &str) -> Result<(Vec<u8>, u64)> {
-    let src = File::open(&item.path).with_context(|| crate::tr::tr("Dosya açılamadı: {path}").replace("{path}", &item.path.display().to_string()))?;
+    let src = item.open().with_context(|| crate::tr::tr("Dosya açılamadı: {path}").replace("{path}", &item.path.display().to_string()))?;
     let mut zw = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
     zw.start_file(item.name.clone(), crate::zip_options(item, level).with_aes_encryption(zip::AesMode::Aes256, password))?;
     let n = io::copy(&mut io::BufReader::with_capacity(crate::CHUNK, src), &mut zw).with_context(|| format!("Eklenemedi: {}", item.path.display()))?;
@@ -605,7 +609,7 @@ fn seal(item: &Item, level: u32, password: &str) -> Result<(Vec<u8>, u64)> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn tree(root: &Path) {
         let _ = fs::remove_dir_all(root);

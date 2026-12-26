@@ -175,7 +175,7 @@ fn package_icon_file(location: &str) -> Option<(String, String)> {
 /// same one. `None` for a folder's background or mixed types (the menu then offers only the
 /// chooser).
 pub fn ext_for_items(items: &[PathBuf]) -> Option<String> {
-    let ext = |p: &Path| p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase()));
+    let ext = |p: &Path| rf_core::openrules::type_ext(p).map(|e| format!(".{}", e.to_lowercase()));
     let first = ext(items.first()?)?;
     items.iter().all(|p| ext(p).as_ref() == Some(&first)).then_some(first)
 }
@@ -231,6 +231,8 @@ mod tests {
         assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b.glb"), PathBuf::from(r"C:\a\c.glb")]).as_deref(), Some(".glb"));
         assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b.glb"), PathBuf::from(r"C:\a\c.mkv")]), None);
         assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b")]), None);
+        assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\.gitignore")]).as_deref(), Some(".gitignore"));
+        assert_eq!(ext_for_items(&[PathBuf::from(".gitignore")]).as_deref(), Some(".gitignore"));
         assert_eq!(ext_for_items(&[]), None);
     }
 

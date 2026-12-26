@@ -91,6 +91,54 @@ impl Entry {
     }
 }
 
+/// The choices of the "Filter by" strip beside its name. Files alone are judged: folders stay, so that one can go on through them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Picks {
+    /// Extensions (lower case) of the types chosen; empty = every type.
+    pub exts: std::collections::BTreeSet<String>,
+    /// Changed at this time or later.
+    pub since_ms: Option<i64>,
+    /// The smallest and the largest size.
+    pub sizes: Option<(u64, u64)>,
+    /// The files that have a tag chosen; `None` = tags do not matter.
+    pub tagged: Option<Tagged>,
+}
+
+/// Which files have a tag chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tagged {
+    /// Names (lower case) in the one folder that is listed.
+    Names(std::sync::Arc<std::collections::HashSet<String>>),
+    /// Paths (`navtree::norm`), for a list from several folders, such as a search's results. An entry does not know its folder, so
+    /// the list itself compares these.
+    Paths(std::sync::Arc<std::collections::HashSet<String>>),
+}
+
+impl Picks {
+    pub fn is_empty(&self) -> bool {
+        *self == Picks::default()
+    }
+
+    /// The paths the list has to compare itself.
+    pub fn tagged_paths(&self) -> Option<&std::collections::HashSet<String>> {
+        match &self.tagged {
+            Some(Tagged::Paths(paths)) => Some(paths),
+            _ => None,
+        }
+    }
+
+    fn keeps(&self, e: &Entry) -> bool {
+        e.is_dir()
+            || ((self.exts.is_empty() || self.exts.contains(&*e.ext))
+                && self.since_ms.is_none_or(|since| e.modified_ms >= since)
+                && self.sizes.is_none_or(|(least, most)| (least..=most).contains(&e.size))
+                && match &self.tagged {
+                    Some(Tagged::Names(names)) => names.contains(&e.name.to_lowercase()),
+                    Some(Tagged::Paths(_)) | None => true,
+                })
+    }
+}
+
 /// Visibility filter applied on top of a listing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
@@ -98,6 +146,9 @@ pub struct Filter {
     pub show_system: bool,
     /// Names starting with "." count as hidden (Settings: "show dot files" off).
     pub dot_hidden: bool,
+    /// Files whose name matches one of these are left out, hidden items shown or not (Settings: "Hide files by name", issue 3794).
+    /// Made by [`name_patterns`]; empty = none.
+    pub hide_names: Vec<String>,
     /// Case-insensitive substring on the name; empty = no filter.
     pub query: String,
     /// Open/Save dialog: files are shown only when they match these patterns ("*.txt;*.md");
@@ -105,9 +156,37 @@ pub struct Filter {
     pub patterns: String,
     /// Open/Save dialog picking a folder: files are hidden.
     pub folders_only: bool,
+    pub picks: Picks,
 }
 
 impl Filter {
+    /// The filter with its query and patterns taken apart once, for matching many entries (also
+    /// from several threads): unlike [`accepts`](Self::accepts) it neither borrows a per-thread
+    /// cache nor compares the query text for every name.
+    pub fn prepare(&self) -> PreparedFilter<'_> {
+        let query = (!self.query.is_empty()).then(|| Query::new(&self.query));
+        let patterns = if self.patterns.is_empty() {
+            Vec::new()
+        } else {
+            self.patterns.split(';').map(|p| fold_case(p.trim())).filter(|p| !p.is_empty()).collect()
+        };
+        PreparedFilter { filter: self, query, patterns }
+    }
+
+    /// The indices of `sorted` whose entries the filter accepts, in the same order as `sorted`.
+    /// For a large list with a query or dialog patterns the pass is spread over the cores.
+    pub fn filter_indices(&self, entries: &[Entry], sorted: &[u32]) -> Vec<u32> {
+        const SPREAD_FROM: usize = 20_000;
+        let plan = self.prepare();
+        let expensive = !self.query.is_empty() || !self.patterns.is_empty() || !self.hide_names.is_empty();
+        if expensive && sorted.len() >= SPREAD_FROM && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            sorted.par_iter().copied().filter(|&i| plan.accepts(&entries[i as usize])).collect()
+        } else {
+            sorted.iter().copied().filter(|&i| plan.accepts(&entries[i as usize])).collect()
+        }
+    }
+
     pub fn accepts(&self, e: &Entry) -> bool {
         if !self.show_hidden && (e.is_hidden() || (self.dot_hidden && e.name.starts_with('.'))) {
             return false;
@@ -115,9 +194,15 @@ impl Filter {
         if !self.show_system && e.is_system() && e.is_hidden() {
             return false;
         }
+        if self.hides_by_name(e) {
+            return false;
+        }
         // (a shortcut is kept whatever the type filter: it may lead to a folder, and Windows' own dialog shows it; issue 1298)
         let shortcut = &*e.ext == "lnk";
         if !e.is_dir() && (self.folders_only || (!self.patterns.is_empty() && !shortcut && !matches_patterns(&self.patterns, &e.name))) {
+            return false;
+        }
+        if !self.picks.keeps(e) {
             return false;
         }
         // the shown (localized) name or the real one: "İndir" and "Down" both find Downloads
@@ -130,6 +215,54 @@ impl Filter {
                 !(q.by_ext.as_ref().is_some_and(|f| !f.ext_ok(&e.name)) || (!found(&e.name) && !e.label.as_deref().is_some_and(found)))
             });
             if !kept {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A folder is never left out by its name: what is in it would be out of reach.
+    fn hides_by_name(&self, e: &Entry) -> bool {
+        !self.hide_names.is_empty() && !e.is_dir() && matches_folded(&self.hide_names, &e.name)
+    }
+}
+
+/// [`Filter`] prepared once for matching many entries (see [`Filter::prepare`]).
+pub struct PreparedFilter<'a> {
+    filter: &'a Filter,
+    query: Option<Query>,
+    /// `filter.patterns`, folded; empty when there is none.
+    patterns: Vec<String>,
+}
+
+impl PreparedFilter<'_> {
+    pub fn accepts(&self, e: &Entry) -> bool {
+        let filter = self.filter;
+        if !filter.show_hidden && (e.is_hidden() || (filter.dot_hidden && e.name.starts_with('.'))) {
+            return false;
+        }
+        if !filter.show_system && e.is_system() && e.is_hidden() {
+            return false;
+        }
+        if filter.hides_by_name(e) {
+            return false;
+        }
+        if !e.is_dir() {
+            // (a shortcut is kept whatever the type filter: see `Filter::accepts`)
+            let shortcut = &*e.ext == "lnk";
+            if filter.folders_only || (!filter.patterns.is_empty() && !shortcut && !matches_folded(&self.patterns, &e.name)) {
+                return false;
+            }
+        }
+        if !filter.picks.keeps(e) {
+            return false;
+        }
+        if let Some(q) = &self.query {
+            let found = |name: &str| q.finds(name);
+            if q.by_ext.as_ref().is_some_and(|f| !f.ext_ok(&e.name)) {
+                return false;
+            }
+            if !found(&e.name) && !e.label.as_deref().is_some_and(found) {
                 return false;
             }
         }
@@ -177,12 +310,16 @@ impl Query {
     }
 
     fn finds(&self, name: &str) -> bool {
-        self.conds.is_empty()
-            || self.conds.iter().any(|c| match c {
-                Cond::Regex(re) => re.is_match(name),
-                Cond::Patterns(p) => matches_folded(p, name),
-                Cond::Text(t) => contains_folded(name, t),
-            })
+        let matches = |c: &Cond| match c {
+            Cond::Regex(re) => re.is_match(name),
+            Cond::Patterns(p) => matches_folded(p, name),
+            Cond::Text(t) => contains_folded(name, t),
+        };
+        match self.conds.as_slice() {
+            [] => true,
+            [one] => matches(one),
+            conds => conds.iter().any(matches),
+        }
     }
 }
 
@@ -198,6 +335,12 @@ fn with_query<R>(query: &str, f: impl FnOnce(&Query) -> R) -> R {
         }
         f(last.as_ref().unwrap())
     })
+}
+
+/// The patterns of a list the user wrote ("ZZZZZ*; *.tmp"), folded for [`Filter::hide_names`]. One that says nothing about the name
+/// (`*`, `*.*`) is left out: it would empty every folder.
+pub fn name_patterns(spec: &str) -> Vec<String> {
+    spec.split(';').map(|p| fold_case(p.trim())).filter(|p| p.chars().any(|c| !matches!(c, '*' | '?' | '.'))).collect()
 }
 
 /// [`matches_patterns`] with the patterns folded beforehand.
@@ -605,6 +748,118 @@ mod tests {
         assert_eq!(buf, fold_case("ÇALIŞ"));
     }
 
+    /// Issue 3794: decoy files of a security program, some with no attribute that says so.
+    #[test]
+    fn files_named_in_the_list_are_left_out_and_folders_never() {
+        let f = Filter { show_hidden: true, show_system: true, hide_names: name_patterns(" ZZZZZ*.doc ;!!!!!*;; *; *.*;??"), ..Default::default() };
+        assert_eq!(f.hide_names, ["zzzzz*.doc", "!!!!!*"], "a pattern for every name would empty the folder");
+        let file = |n: &str| Entry::new(n, EntryKind::File, 0, 0, 0, 0);
+        assert!(!f.accepts(&file("zzzzz1757762254.DOC")) && !f.accepts(&file("!!!!!776999041.doc")));
+        assert!(f.accepts(&file("ZZZZZ.txt")) && f.accepts(&file("plan.doc")));
+        assert!(f.accepts(&Entry::new("!!!!!folder", EntryKind::Dir, 0, 0, 0, 0)), "what is in a folder stays within reach");
+    }
+
+    /// A prepared filter (made once for a whole folder) answers exactly as `accepts` does for
+    /// every kind of condition: hidden/system/dot flags, text, patterns, `ext:`, regex, dialog
+    /// patterns and folders only, a localized label and a shortcut alike.
+    #[test]
+    fn a_prepared_filter_matches_accepts_for_every_kind_of_filter() {
+        let mut labeled = Entry::new("Down", EntryKind::Dir, 0, 0, 0, 0);
+        labeled.label = Some("İndirilenler".into());
+        let entries = [
+            Entry::new("Rapor Şubat.PDF", EntryKind::File, 0, 0, 0, 0),
+            Entry::new("notes-1.txt", EntryKind::File, 0, 0, 0, 0),
+            Entry::new("Çalışma.docx", EntryKind::File, 0, 0, 0, 0),
+            Entry::new("IMG_000123.JPG", EntryKind::File, 0, 0, 0, 0),
+            Entry::new("Projeler.lnk", EntryKind::File, 0, 0, 0, 0),
+            Entry::new("hidden.txt", EntryKind::File, 0, 0, 0, attrs::HIDDEN),
+            Entry::new("system.dat", EntryKind::File, 0, 0, 0, attrs::SYSTEM | attrs::HIDDEN),
+            Entry::new(".dotfile", EntryKind::File, 0, 0, 0, 0),
+            Entry::new("folder", EntryKind::Dir, 0, 0, 0, 0),
+            labeled,
+        ];
+        let filters = [
+            Filter::default(),
+            Filter { show_hidden: true, show_system: true, dot_hidden: true, ..Default::default() },
+            Filter { show_hidden: true, ..Default::default() },
+            Filter { show_system: true, ..Default::default() },
+            Filter { hide_names: name_patterns("rapor*;*.TXT"), ..Default::default() },
+            Filter { query: "rapor".into(), ..Default::default() },
+            Filter { query: "ŞUBAT".into(), ..Default::default() },
+            Filter { query: "çalış".into(), ..Default::default() },
+            Filter { query: "indir".into(), ..Default::default() },
+            Filter { query: "İndir".into(), ..Default::default() },
+            Filter { query: "*.pdf".into(), ..Default::default() },
+            Filter { query: "rap?r*".into(), ..Default::default() },
+            Filter { query: "ext:pdf".into(), ..Default::default() },
+            Filter { query: "notes ext:txt".into(), ..Default::default() },
+            Filter { query: r"re:^rapor-\d+\.pdf$".into(), ..Default::default() },
+            Filter { query: r"re:^rapor.*;*.docx".into(), ..Default::default() },
+            Filter { patterns: "*.txt;*.MD".into(), ..Default::default() },
+            Filter { patterns: "*".into(), ..Default::default() },
+            Filter { patterns: ";".into(), ..Default::default() },
+            Filter { patterns: "*.txt".into(), folders_only: true, ..Default::default() },
+            Filter { folders_only: true, ..Default::default() },
+            Filter { picks: Picks { exts: ["pdf".to_string(), "jpg".into()].into(), ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { since_ms: Some(1), ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { sizes: Some((1, 10)), ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { tagged: Some(Tagged::Names(std::sync::Arc::new(["notes-1.txt".to_string()].into()))), ..Default::default() }, ..Default::default() },
+        ];
+        for f in &filters {
+            let plan = f.prepare();
+            for e in &entries {
+                assert_eq!(plan.accepts(e), f.accepts(e), "filter {f:?} entry {:?}", e.name);
+            }
+        }
+    }
+
+    /// The list goes through `filter_indices`: the strip's choices have to count there, not only in `accepts`.
+    #[test]
+    fn the_strips_choices_narrow_the_list_itself() {
+        let entries = [
+            Entry::new("old.wav", EntryKind::File, 5, 10, 0, 0),
+            Entry::new("new.wav", EntryKind::File, 500, 90, 0, 0),
+            Entry::new("new.png", EntryKind::File, 5, 90, 0, 0),
+            Entry::new("folder", EntryKind::Dir, 0, 0, 0, 0),
+        ];
+        let kept = |picks: Picks| Filter { picks, ..Default::default() }.filter_indices(&entries, &[0, 1, 2, 3]);
+        assert_eq!(kept(Picks::default()), [0, 1, 2, 3]);
+        assert_eq!(kept(Picks { exts: ["wav".to_string()].into(), ..Default::default() }), [0, 1, 3]);
+        assert_eq!(kept(Picks { since_ms: Some(50), ..Default::default() }), [1, 2, 3]);
+        assert_eq!(kept(Picks { sizes: Some((0, 100)), ..Default::default() }), [0, 2, 3]);
+        let tagged = Some(Tagged::Names(std::sync::Arc::new(["new.png".to_string()].into())));
+        assert_eq!(kept(Picks { tagged, ..Default::default() }), [2, 3]);
+    }
+
+    /// Filtering a big list in parallel keeps the listing order and never differs from the
+    /// one-by-one filter, including non-ASCII queries and names.
+    #[test]
+    fn filtering_indices_keeps_the_order_and_matches_accepts() {
+        let mut entries = Vec::with_capacity(15_000);
+        for i in 0..15_000 {
+            let name = match i % 5 {
+                0 => format!("Rapor Şubat {i}.PDF"),
+                1 => format!("IMG_{i:06}.JPG"),
+                2 => format!("notes-{}-{i}.txt", i * 7 % 997),
+                3 => format!("Çalışma_{i}.docx"),
+                _ => format!("Photo {i}.png"),
+            };
+            entries.push(Entry::new(&name, EntryKind::File, 0, 0, 0, 0));
+        }
+        let all: Vec<u32> = (0..entries.len() as u32).collect();
+        let base = Filter { show_hidden: true, show_system: true, ..Filter::default() };
+        for query in ["ş", "rapor", "çalış", "IMG_00", "ext:pdf", "*.png", ""] {
+            let f = Filter { query: query.into(), ..base.clone() };
+            let fast = f.filter_indices(&entries, &all);
+            let expected: Vec<u32> = all.iter().copied().filter(|&i| f.accepts(&entries[i as usize])).collect();
+            assert_eq!(fast, expected, "query {query:?}");
+        }
+        let dialog = Filter { patterns: "*.pdf;*.png".into(), show_hidden: true, ..Filter::default() };
+        let fast = dialog.filter_indices(&entries, &all);
+        let expected: Vec<u32> = all.iter().copied().filter(|&i| dialog.accepts(&entries[i as usize])).collect();
+        assert_eq!(fast, expected);
+    }
+
     #[test]
     fn a_query_with_a_star_is_a_pattern() {
         let pdf = Entry::new("Rapor.PDF", EntryKind::File, 0, 0, 0, 0);
@@ -623,6 +878,32 @@ mod tests {
         assert!(f.accepts(&txt) && !f.accepts(&pdf));
         let f = Filter { query: "rapor ext:txt".into(), ..Default::default() };
         assert!(!f.accepts(&txt) && !f.accepts(&pdf));
+    }
+
+    #[test]
+    #[ignore]
+    fn view_cost_filter_of_100000_entries() {
+        let names: Vec<String> = (0..100_000)
+            .map(|i| match i % 5 {
+                0 => format!("Rapor Şubat {i}.PDF"),
+                1 => format!("IMG_{i:06}.JPG"),
+                2 => format!("notes-{}-{i}.txt", i * 7 % 997),
+                3 => format!("Çalışma_{i}.docx"),
+                _ => format!("Photo {i}.png"),
+            })
+            .collect();
+        let entries: Vec<Entry> = names.iter().map(|n| Entry::new(n, EntryKind::File, 0, 0, 0, 0)).collect();
+        let all: Vec<u32> = (0..entries.len() as u32).collect();
+        let base = Filter { show_hidden: true, show_system: true, ..Filter::default() };
+        for q in ["ş", "rapor", "çalış", "IMG_00"] {
+            let f = Filter { query: q.into(), ..base.clone() };
+            let t = std::time::Instant::now();
+            let kept: Vec<u32> = all.iter().copied().filter(|&i| f.accepts(&entries[i as usize])).collect();
+            println!("filter {q:?} with accepts: {:?} ({} kept)", t.elapsed(), kept.len());
+            let t = std::time::Instant::now();
+            let kept = f.filter_indices(&entries, &all);
+            println!("filter {q:?} with filter_indices: {:?} ({} kept)", t.elapsed(), kept.len());
+        }
     }
 }
 

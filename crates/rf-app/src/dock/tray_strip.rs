@@ -313,7 +313,9 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
     // the island draws again whenever the state changes
     let island = right.clone();
     cx.observe_global::<TrayState>(move |cx| {
-        island.update(cx, |_, cx| cx.notify());
+        if host::dock_frame_visible_on(host::MonId::HOME, cx) {
+            island.update(cx, |_, cx| cx.notify());
+        }
     })
     .detach();
     // the host says something changed: read the snapshot again (a burst is one reading)
@@ -758,6 +760,8 @@ pub struct OverflowData {
     pub limits: ts::OvfLimits,
     pub dragged: Option<usize>,
     pub drop_into: bool,
+    /// Gap index (`0..=count`) where a dragged icon would land inside the overflow panel (issue 2483).
+    pub drop_gap: Option<usize>,
     pub hover: Option<usize>,
     /// The cell a button is held on (not yet a drag).
     pub pressed: Option<usize>,
@@ -765,7 +769,7 @@ pub struct OverflowData {
 
 pub fn overflow_data(cx: &App) -> OverflowData {
     let Some(st) = cx.try_global::<TrayState>() else {
-        return OverflowData { count: 0, total: 0, limits: ts::OvfLimits::UNBOUNDED, dragged: None, drop_into: false, hover: None, pressed: None };
+        return OverflowData { count: 0, total: 0, limits: ts::OvfLimits::UNBOUNDED, dragged: None, drop_into: false, drop_gap: None, hover: None, pressed: None };
     };
     let dragged = st.drag.as_ref().and_then(|d| st.index_of(d.key)).and_then(|i| st.lay.overflow.iter().position(|&o| o == i));
     let hover = match st.hover {
@@ -779,12 +783,20 @@ pub fn overflow_data(cx: &App) -> OverflowData {
     let total = st.lay.overflow.len();
     // (the frame that says "drop here" is for an icon coming from the strip)
     let limits = panel_limits(st, cx);
+    let drop_gap = match st.drag.as_ref().map(|d| d.target) {
+        Some(DropTarget::OverflowAt(gap)) => match dragged {
+            Some(src) if gap == src || gap == src + 1 => None,
+            _ => Some(gap),
+        },
+        _ => None,
+    };
     OverflowData {
         count: ts::ovf_grid(total, limits).shown,
         total,
         limits,
         dragged,
-        drop_into: dragged.is_none() && st.drag.as_ref().is_some_and(|d| d.target == DropTarget::Overflow),
+        drop_into: dragged.is_none() && st.drag.as_ref().is_some_and(|d| matches!(d.target, DropTarget::Overflow | DropTarget::OverflowAt(_))),
+        drop_gap,
         hover,
         pressed,
     }
@@ -1027,22 +1039,23 @@ fn sync_tip_block(cx: &mut App) {
 fn drop_target_at(cursor: (i32, i32), cx: &App) -> Option<DropTarget> {
     let st = cx.try_global::<TrayState>()?;
     let (glass, unit) = glass_and_unit(cx)?;
+    if let Some(ovf) = overflow_rect(cx)
+        && ovf.contains(cursor.0, cursor.1)
+    {
+        return Some(DropTarget::OverflowAt(ts::ovf_drop_slot(ovf, unit, st.lay.overflow.len(), panel_limits(st, cx), cursor)));
+    }
     let edge = host::dock_edge(cx);
     if edge == rf_win::dock::layout::DockEdge::Right {
-        if overflow_rect(cx).is_some_and(|r| r.contains(cursor.0, cursor.1)) {
-            return Some(ts::drop_target(&Geometry { glass: Rect::new(0, 0, 0, 0), scale: unit, visible: st.lay.visible.len(), chevron: false, overflow: overflow_rect(cx) }, cursor));
-        }
         return Some(ts::drop_target(&Geometry { glass: rf_win::dock::layout::edge_axes(glass, edge), scale: unit, visible: st.lay.visible.len(), chevron: st.lay.chevron, overflow: None }, (cursor.1, cursor.0)));
     }
-    Some(ts::drop_target(&Geometry { glass, scale: unit, visible: st.lay.visible.len(), chevron: st.lay.chevron, overflow: overflow_rect(cx) }, cursor))
+    Some(ts::drop_target(&Geometry { glass, scale: unit, visible: st.lay.visible.len(), chevron: st.lay.chevron, overflow: None }, cursor))
 }
 
 /// A dragged icon was let go on `target`: the order changes (and is written) when that moves something.
 fn drop_icon(key: IconKey, target: DropTarget, cx: &mut App) {
     let Some(st) = cx.try_global::<TrayState>() else { return };
     let Some(icon) = st.index_of(key) else { return };
-    let in_overflow = st.lay.overflow.contains(&icon);
-    let Some((dest, at)) = ts::drop_move(&st.lay.visible, icon, in_overflow, target, ts::capacity(st.limit)) else { return };
+    let Some((dest, at)) = ts::drop_move_in(&st.lay.visible, &st.lay.overflow, icon, target, ts::capacity(st.limit)) else { return };
     let changed = cx.update_global::<TrayState, _>(|s, _| s.move_icon(icon, dest, at));
     if changed {
         save_order(cx);

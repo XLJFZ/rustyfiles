@@ -48,12 +48,17 @@ pub(crate) fn dialog_owner() -> Option<windows::Win32::Foundation::HWND> {
 }
 
 pub(crate) fn new_op(flags: u32) -> anyhow::Result<IFileOperation> {
-    ensure_com();
-    let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
-    unsafe { op.SetOperationFlags(FILEOPERATION_FLAGS(flags))? };
+    let op = ownerless_op(flags)?;
     if let Some(hwnd) = dialog_owner() {
         let _ = unsafe { op.SetOwnerWindow(hwnd) };
     }
+    Ok(op)
+}
+
+fn ownerless_op(flags: u32) -> anyhow::Result<IFileOperation> {
+    ensure_com();
+    let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+    unsafe { op.SetOperationFlags(FILEOPERATION_FLAGS(flags))? };
     Ok(op)
 }
 
@@ -92,13 +97,23 @@ fn needs_shell(op: Op) -> anyhow::Result<()> {
     }
 }
 
+/// Copies `sources` into `dest_dir` with the shell's engine, without a window, a question or an undo record: a copy the interface
+/// thread waits for (a window owned by the thread that waits would wait for it in turn).
+pub fn copy_quietly(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<()> {
+    shell_copy_by(sources, dest_dir, || ownerless_op(windows::Win32::UI::Shell::FOF_NO_UI.0 as u32))
+}
+
 /// Copies `sources` into `dest_dir` with the shell's engine and the given FOF_* flags (no undo
 /// record unless the flags ask for one).
 pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, flags: u32) -> anyhow::Result<()> {
+    shell_copy_by(sources, dest_dir, move || new_op(flags))
+}
+
+fn shell_copy_by(sources: &[PathBuf], dest_dir: &Path, make: impl FnOnce() -> anyhow::Result<IFileOperation> + Send + 'static) -> anyhow::Result<()> {
     needs_shell(Op::Copy)?;
     let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
     engine(Op::Copy, move |life| {
-        let op = new_op(flags)?;
+        let op = make()?;
         let dest = item(&dest_dir)?;
         for s in &sources {
             let it = item(s)?;

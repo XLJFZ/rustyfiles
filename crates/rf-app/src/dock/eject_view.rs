@@ -252,7 +252,7 @@ impl Render for EjectView {
         }
         let pal = super::panel::palette(cx);
         let look = Look::of(pal);
-        let grown = super::grow_host::view_frame(super::panel::EJECT, cx);
+        let grown = super::grow_host::view_frame(super::panel::EJECT, window, cx);
         let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },

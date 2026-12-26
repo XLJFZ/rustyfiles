@@ -42,6 +42,8 @@ const ROW_H: f32 = 46.;
 const LIST_ROWS: f32 = 17.;
 /// The height of a section title over its rows (`render`: text_xs, 8 above and 4 below).
 const TITLE_H: f32 = 28.;
+/// How long the window waits for the recent list before it opens without it.
+const FIRST_LIST_WAIT: Duration = Duration::from_millis(30);
 /// What a match on an app's program file name is worth less than the same match on its display name.
 const FILE_NAME_MATCH: i32 = 60;
 /// A run command's rank: under an app whose own name is exactly the query (1000), above every other app.
@@ -1085,9 +1087,14 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     }
     let mut items = merge(query, local, files.items);
     if let Some(result) = answer {
-        items.insert(0, Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0 });
+        items.insert(0, calc_item(result));
     }
     Found { items, index_building: files.index_building, index_off: files.index_off }
+}
+
+/// The row of a typed calculation's answer.
+pub(crate) fn calc_item(result: String) -> Item {
+    Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0 }
 }
 
 /// Whether the app `id` is among the installed apps. An empty list (not read yet, or the read failed) keeps everything: nothing is
@@ -1112,6 +1119,16 @@ pub(crate) fn recent() -> Vec<Item> {
         .take(8)
         .map(|u| Item { target: u.target.clone(), title: u.title.clone(), detail: u.detail.clone(), section: Section::Recent, score: 0 })
         .collect()
+}
+
+/// The list for the window's first frame, or `None` when it is not there within `limit`: a file on a sleeping or network drive, or the
+/// very first list of the apps, must not hold the window back. `read` runs on a thread of its own, as [`recent`] may block.
+fn list_within(limit: Duration, read: impl FnOnce() -> Vec<Item> + Send + 'static) -> Option<Vec<Item>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    rx.recv_timeout(limit).ok()
 }
 
 /// The Recycle Bin as a search result when the query matches its name: the interface language's
@@ -1391,6 +1408,10 @@ fn search_background(backdrop: BackdropPref, glassy: bool, opaque: bool) -> Wind
     }
 }
 
+fn blocked_by_fullscreen(allow_over_fullscreen: bool, foreground_is_fullscreen: bool) -> bool {
+    !allow_over_fullscreen && foreground_is_fullscreen
+}
+
 /// The hotkey: opens the window, or closes it when it is open.
 pub fn toggle(cx: &mut App) {
     if let Some(w) = host(cx).window {
@@ -1401,9 +1422,10 @@ pub fn toggle(cx: &mut App) {
         }
         host(cx).window = None;
     }
-    // A full screen game or video keeps the screen: the hotkey stays closed over it (issue 4248). Closing an open
+    // A full screen game or video keeps the screen unless the user opts in (issues 4248, 5667). Closing an open
     // window above still works. A maximised window is not full screen and still opens the search.
-    if rf_win::dock::fullscreen::foreground_is_fullscreen() {
+    let allow_over_fullscreen = cx.try_global::<Settings>().is_some_and(|s| s.quick_search_allow_fullscreen);
+    if blocked_by_fullscreen(allow_over_fullscreen, rf_win::dock::fullscreen::foreground_is_fullscreen()) {
         log::info!("quick search: a full screen program is in front and the window stays closed");
         return;
     }
@@ -1425,7 +1447,15 @@ pub fn toggle(cx: &mut App) {
     } else {
         (point(px(work[0] + (work[2] - WIDTH) / 2.), px(work[1] + work[3] * 0.22)), (work[3] * 0.78 - 24.).max(200.))
     };
-    let first = if bar { size(px(bar_look::WIDTH + 2. * bar_look::MARGIN), px(bar_look::FIELD_H + 2. * bar_look::MARGIN)) } else { size(px(WIDTH), px(60.)) };
+    // The recent list is read before the window is made, and the window opens as tall as it: opened with the search box alone, it
+    // showed an empty box of the full height for a frame or two while it grew. The bar opens with an animation of its own.
+    let show_recent = cx.try_global::<Settings>().is_some_and(|s| s.quick_search_recent);
+    let ready = if bar || !show_recent { None } else { list_within(FIRST_LIST_WAIT, recent) };
+    let first = if bar {
+        size(px(bar_look::WIDTH + 2. * bar_look::MARGIN), px(bar_look::FIELD_H + 2. * bar_look::MARGIN))
+    } else {
+        size(px(WIDTH), px(first_height(max_h, ready.as_ref().map_or(0, Vec::len))))
+    };
     let display_id = cx
         .displays()
         .into_iter()
@@ -1442,12 +1472,14 @@ pub fn toggle(cx: &mut App) {
     // (the bar look is a card of its own in a transparent window: no material, no glass)
     let glassy = backdrop == BackdropPref::Glass && crate::settings::glass_available() && !black && !bar;
     let opaque = (black || theme::cleartype_solid()) && !bar;
+    // (the glass needs a window on the screen to start behind, and the bar is transparent until its card is drawn)
+    let drawn_first = cfg!(windows) && !bar && !glassy && !test;
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, first))),
         display_id,
         titlebar: None,
         focus: !test,
-        show: true,
+        show: !drawn_first,
         kind: WindowKind::PopUp,
         is_movable: bar,
         is_resizable: false,
@@ -1478,10 +1510,23 @@ pub fn toggle(cx: &mut App) {
         #[cfg(windows)]
         rf_win::dock::searchmark::mark(hwnd);
         // summoned from another app: take the keyboard (the hotkey press allows it)
-        if !test {
+        if drawn_first {
+            // A hidden window draws its first frame as it is shown, before it is on the screen, but only while the app is free. From
+            // here it is not, and the window stood there as an outline or an empty box for a few frames. Cloaked meanwhile, not even
+            // one empty frame gets through.
+            let handle = window.window_handle();
+            cx.spawn(async move |cx| {
+                if handle.update(cx, |_, _, _| ()).is_ok() {
+                    rf_win::window::set_cloaked(hwnd, true);
+                    rf_win::window::bring_to_front(hwnd);
+                    rf_win::window::set_cloaked(hwnd, false);
+                }
+            })
+            .detach();
+        } else if !test {
             rf_win::window::bring_to_front(hwnd);
         }
-        cx.new(|cx| QuickSearch::new(images, max_h, glassy, bar, origin, window, cx))
+        cx.new(|cx| QuickSearch::new(images, ready, max_h, glassy, bar, origin, window, cx))
     }) {
         Ok(w) => host(cx).window = Some(w),
         Err(e) => log::warn!("quick search window: {e:#}"),
@@ -1538,7 +1583,8 @@ pub struct QuickSearch {
 }
 
 impl QuickSearch {
-    fn new(images: Entity<ImageCache>, max_h: f32, glassy: bool, bar: bool, asked: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(images: Entity<ImageCache>, ready: Option<Vec<Item>>, max_h: f32, glassy: bool, bar: bool, asked: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Uygulama, dosya ya da web'de ara")));
         let mut subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
@@ -1621,7 +1667,10 @@ impl QuickSearch {
             _search: None,
             _subs: subs,
         };
-        this.run_search(cx);
+        match ready {
+            Some(items) => this.items = items,
+            None => this.run_search(cx),
+        }
         this
     }
 
@@ -2047,7 +2096,11 @@ impl QuickSearch {
                 let name = file_name(path);
                 let e = rf_core::Entry::new(&name, if *dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, 0, 0, 0, 0);
                 let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-                self.images.update(cx, |c, cx| c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx))
+                self.images.update(cx, |c, cx| match dir {
+                    // (no attributes here: the folder itself is asked, so Downloads keeps its own icon, issue 5893)
+                    true => c.found_folder_icon(&parent, &e, crate::image_cache::ICON_PX, cx),
+                    false => c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx),
+                })
             }
             _ => None,
         };
@@ -2096,6 +2149,18 @@ fn list_height(max_h: f32, notes: f32, titles: usize) -> f32 {
 /// [`list_height`] with `room` left under the search box and over the key hints.
 fn list_height_under(room: f32, notes: f32, titles: usize) -> f32 {
     (room - notes).min(ROW_H * LIST_ROWS + TITLE_H * titles as f32).max(ROW_H * 2.)
+}
+
+/// How tall the window opens with `rows` recent items: the search box, the line under it, the list with its title and foot, and the
+/// key hints, as `render` lays them out. Its first layout corrects a difference.
+fn first_height(max_h: f32, rows: usize) -> f32 {
+    if rows == 0 {
+        return 60.;
+    }
+    // (the title is a 12 px line, 1.618 high, with 8 px over it and 4 under it; `TITLE_H` is only what the list's limit gives it)
+    let title = 12. * 1.618 + 12.;
+    let list = (title + ROW_H * rows as f32 + 8.).min(list_height(max_h, 0., 1));
+    (61. + list + 30.).ceil().min(max_h)
 }
 
 /// Small rustyfiles mark shown in the HyperSearch box so users know which app owns the Alt+Space overlay (issue 2295).
@@ -2563,6 +2628,31 @@ mod tests {
     }
 
     #[test]
+    fn the_window_opens_as_tall_as_its_recent_list() {
+        use super::first_height;
+        // nothing to show: the search box alone
+        assert_eq!(first_height(800., 0), 60.);
+        // measured on the screen with eight items: 60 for the search box, 1 for the line, 407 for the list, 30 for the hints. A
+        // difference of more than 1 px makes the window change its size after it is shown.
+        assert!((first_height(800., 8) - 498.).abs() <= 1., "{}", first_height(800., 8));
+        // a low screen: the list scrolls and the window stays on it
+        let low = first_height(300., 8);
+        assert!(low > 60. && low <= 300., "{low}");
+    }
+
+    #[test]
+    fn a_slow_recent_list_does_not_hold_the_window_back() {
+        use std::time::{Duration, Instant};
+        assert_eq!(super::list_within(Duration::from_secs(20), Vec::new).map(|l| l.len()), Some(0));
+        let asked = Instant::now();
+        let slow = super::list_within(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Vec::new()
+        });
+        assert!(slow.is_none() && asked.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
     fn an_empty_list_takes_no_room_under_the_search_box() {
         use super::list_has_foot;
         for bar in [false, true] {
@@ -3019,5 +3109,13 @@ mod installed_tests {
         assert!(!still_installed(r"{6D809377-6AF0-444B-8957-A3773F02200E}\Image-Line\FL Studio 2025\FL64.exe", &list));
         assert!(still_installed(r"{6d809377-6af0-444b-8957-a3773f02200e}\Image-Line\FL Studio 2026\FL64.exe", &list), "letters' case does not matter");
         assert!(still_installed("anything", &[]), "no list yet: nothing is taken away");
+    }
+
+    #[test]
+    fn fullscreen_only_blocks_when_the_setting_is_off() {
+        assert!(super::blocked_by_fullscreen(false, true));
+        assert!(!super::blocked_by_fullscreen(false, false));
+        assert!(!super::blocked_by_fullscreen(true, true));
+        assert!(!super::blocked_by_fullscreen(true, false));
     }
 }

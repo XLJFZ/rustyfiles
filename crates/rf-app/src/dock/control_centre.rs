@@ -105,6 +105,23 @@ const SL_APP: usize = 100;
 /// A row of the mixer under a device's name, as in EarTrumpet's flyout: a picture (the program's icon, or the device's speaker),
 /// the slider, the level in per cent. The program's name is the picture's tooltip.
 const MIXER_ICON: f32 = 18.0;
+/// Cap on cached mixer app icons in the persistent Control Centre window so GPU sprite-atlas usage stays bounded.
+const MIXER_ICON_LIMIT: usize = 64;
+
+/// Resolves the icon source for a volume-mixer application row (`None` for the system sounds row or unknown apps).
+fn mixer_icon_source(app: &MixerApp) -> Option<IconSource> {
+    match (&app.package, &app.exe) {
+        _ if app.system => None,
+        (Some(id), _) => Some(IconSource::Packaged(id.clone())),
+        (None, Some(exe)) => Some(IconSource::File(exe.clone())),
+        (None, None) => None,
+    }
+}
+
+/// Cache key for a volume-mixer application icon at a given physical pixel size.
+fn mixer_icon_key(src: &IconSource, px_size: u32) -> String {
+    format!("{src:?}@{px_size}")
+}
 #[cfg(test)]
 const MIXER_SLIDER_W: f32 = cc_model::SLIDER_W;
 const MIXER_VALUE_W: f32 = 30.0;
@@ -269,10 +286,10 @@ pub struct CcView {
     /// The same two for the microphone: its level while dragged, and what the last click on it asked for.
     mic_drag: Option<f32>,
     mic_mute_ask: Option<(bool, Instant)>,
-    /// The mixer: the output devices and the programs that play on them, and the level a slider shows while it is dragged (the list
-    /// is read again only every few seconds): the device's id and the program's name (`None`: the device's own slider).
+    /// The mixer: the output devices and the programs that play on them, and the level of each slider set since the list was last
+    /// read (it is read again only every few seconds): the device's id and the program's name (`None`: the device's own slider).
     mixer: Vec<MixerDevice>,
-    mixer_drag: Option<((String, Option<String>), f32)>,
+    mixer_drag: Vec<((String, Option<String>), f32)>,
     /// The programs' icons in the mixer (the dock's own loading, `icons.rs`), kept while the panel lives.
     icons: RefCell<IconCache>,
     /// The height last given to the window (logical px).
@@ -367,7 +384,7 @@ impl CcView {
             mic_drag: None,
             mic_mute_ask: None,
             mixer: Vec::new(),
-            mixer_drag: None,
+            mixer_drag: Vec::new(),
             icons: RefCell::new(IconCache::default()),
             reported: 0.0,
             _subs: subs,
@@ -653,7 +670,23 @@ impl CcView {
         self.live = None;
         self._volume_chime = None;
         self._tasks.clear();
+        self.prune_mixer_icons(cx);
         cx.notify();
+    }
+
+    /// Evicts stale-scale and inactive mixer icons above the cache cap and retires them from GPUI's sprite atlas.
+    fn prune_mixer_icons(&self, cx: &mut Context<Self>) {
+        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let px_size = (MIXER_ICON * scale.max(1.0)).ceil() as u32;
+        let keep: std::collections::HashSet<String> = self
+            .mixer
+            .iter()
+            .flat_map(|dev| &dev.apps)
+            .filter_map(mixer_icon_source)
+            .map(|src| mixer_icon_key(&src, px_size))
+            .collect();
+        let evicted = self.icons.borrow_mut().prune_returning(MIXER_ICON_LIMIT, |k| keep.contains(k));
+        super::tray_strip::retire(evicted, cx);
     }
 
     /// Opens a detail out, or folds it back when it is the open one. (A detail takes the place of other cards and grows out of the
@@ -1001,8 +1034,12 @@ impl CcView {
             Ev::Mixer(mixer) => {
                 // (a level being dragged is not taken back by an older reading)
                 if !self.drag.is_some_and(|d| d >= SL_APP) {
-                    self.mixer_drag = None;
+                    self.mixer_drag.clear();
                     self.mixer = mixer;
+                    let over = self.icons.borrow().len() > MIXER_ICON_LIMIT;
+                    if over {
+                        self.prune_mixer_icons(cx);
+                    }
                 }
             }
             Ev::Seen(using, dark, power) => {
@@ -1272,7 +1309,7 @@ impl CcView {
                     Some(n) => appvolume::set_mixer_level(&device, n, level),
                     None => appvolume::set_device_level(&device, level),
                 }
-                self.mixer_drag = Some(((device, name), level));
+                cc_model::mixer_set(&mut self.mixer_drag, (device, name), level);
             }
             SL_MIC => {
                 let steps = self.mic.as_ref().map_or(0, |a| a.steps);
@@ -1607,7 +1644,7 @@ impl CcView {
         }
         let key = (dev.id.as_str(), app.map(|a| a.name.as_str()));
         let read = app.map_or(dev.level.volume, |a| a.level.volume);
-        self.mixer_drag.as_ref().filter(|((d, n), _)| (d.as_str(), n.as_deref()) == key).map_or(read, |(_, v)| *v)
+        self.mixer_drag.iter().find(|((d, n), _)| (d.as_str(), n.as_deref()) == key).map_or(read, |(_, v)| *v)
     }
 
     /// Whether a slider of the mixer is muted (its symbol says so): the default output's as the sound card knows it.
@@ -1617,7 +1654,7 @@ impl CcView {
         }
         // (a level above nothing that was just dragged to took the mute off: `appvolume::set_mixer_level`)
         let key = (dev.id.as_str(), app.map(|a| a.name.as_str()));
-        let raised = self.mixer_drag.as_ref().is_some_and(|((d, n), v)| (d.as_str(), n.as_deref()) == key && *v > 0.0);
+        let raised = self.mixer_drag.iter().any(|((d, n), v)| (d.as_str(), n.as_deref()) == key && *v > 0.0);
         !raised && app.map_or(dev.level.muted, |a| a.level.muted)
     }
 
@@ -1983,18 +2020,12 @@ impl CcView {
     /// A program's icon in the mixer: its package's logo or its file's icon, loaded as the dock loads its own (`icons.rs`), a box with
     /// its first letter until it has come or when there is none; the system's own sounds are a speaker.
     fn mixer_picture(&self, app: &MixerApp, look: &Look, cx: &mut Context<Self>) -> AnyElement {
-        let src = match (&app.package, &app.exe) {
-            _ if app.system => None,
-            (Some(id), _) => Some(IconSource::Packaged(id.clone())),
-            (None, Some(exe)) => Some(IconSource::File(exe.clone())),
-            (None, None) => None,
-        };
-        let Some(src) = src else {
+        let Some(src) = mixer_icon_source(app) else {
             return Icon::new(L::Volume2).size(px(MIXER_ICON * 0.85)).text_color(look.pal.text().hsla()).into_any_element();
         };
         let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
         let px_size = (MIXER_ICON * scale.max(1.0)).ceil() as u32;
-        let key = format!("{src:?}@{px_size}");
+        let key = mixer_icon_key(&src, px_size);
         if let Some(img) = self.icons.borrow().get(&key) {
             return gpui::img(img).size(px(MIXER_ICON)).into_any_element();
         }
@@ -2428,7 +2459,7 @@ impl Render for CcView {
         let words = Words::current();
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is
         // seen (the glass's shape, the content's opacity) and the panel's own 120 ms easing stays out of it (`grow_host.rs`).
-        let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, cx);
+        let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, window, cx);
         let panel_width = grown.map_or(f32::from(window.viewport_size().width), |frame| frame.area[2]).max(0.0);
         let fill = glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {

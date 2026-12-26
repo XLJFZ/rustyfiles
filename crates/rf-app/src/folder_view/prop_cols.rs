@@ -131,9 +131,9 @@ fn label_of(name: &str) -> String {
 
 // ------------------------------------------------------------------ the view's state
 
-/// Drag payload of a property column's edge.
+/// Drag payload of a property column's edge: the view it belongs to, as `ColumnResize`.
 #[derive(Clone)]
-pub(super) struct PropResize;
+pub(super) struct PropResize(EntityId);
 
 enum Ev {
     /// A value arrived (repaint).
@@ -364,7 +364,7 @@ impl FolderView {
                                     }
                                     // as the other columns: from the first drag the Name column keeps its width (see `render_header`)
                                     let name = this.name_now(cx).round();
-                                    if this.name_fixed(cx).is_none() {
+                                    if this.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
                                         this.name_live = Some(name);
                                     }
                                     this.drag_room = (name, this.spare_width(cx));
@@ -372,7 +372,7 @@ impl FolderView {
                                     this.props.drag = Some((ix, f32::from(ev.position.x), cur));
                                 }),
                             )
-                            .on_drag(PropResize, |_, _, _, cx| cx.new(|_| ColumnGhost)),
+                            .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost)),
                     )
                     .into_any_element(),
             );
@@ -383,6 +383,9 @@ impl FolderView {
     /// The mouse moves while a property column's edge is dragged.
     pub(super) fn props_drag_move(&mut self, e: &DragMoveEvent<PropResize>, cx: &mut Context<Self>) {
         let Some((ix, sx, sw)) = self.props.drag else { return };
+        if e.drag(cx).0 != cx.entity_id() {
+            return;
+        }
         let mut widths: Vec<u16> = self.props_chosen(cx).iter().map(|c| c.width).collect();
         if widths.get(ix).is_none() {
             return;
@@ -404,8 +407,11 @@ impl FolderView {
                 if v.props.save_gen != generation {
                     return;
                 }
-                v.props.drag = None;
-                if let Some(n) = v.name_live.take() {
+                // (the drag stays: the button may still be held after a pause, issue 5994)
+                if cx.global::<crate::settings::Settings>().name_column_fills {
+                    // (the Name column takes the spare room again once the button is up)
+                    v.schedule_col_save(cx);
+                } else if let Some(n) = v.name_live.take() {
                     v.update_cols(cx, |c| c.name_width = n.round().clamp(120., 4000.) as u16);
                 }
                 if let Some(widths) = v.props.live.take() {
@@ -466,9 +472,9 @@ impl FolderView {
     /// The cells of one row: the text of each value that has arrived, nothing for the others.
     pub(super) fn props_cells(&self, ctx: &PropRowCtx, ei: u32, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
         let e = &self.entries[ei as usize];
-        // a folder has a value only in the Comment column from its note (issue 2038) and a
-        // folder link in the Link target column (issue 4784)
-        let folder_note = ctx.cols.iter().any(|(name, _)| &**name == wp::COMMENT);
+        // a folder has a value in the Comment column from its note (issue 2038), in Rating from
+        // its desktop.ini (issue 6058), and a folder link in the Link target column (issue 4784)
+        let folder_note = ctx.cols.iter().any(|(name, _)| &**name == wp::COMMENT || &**name == wp::RATING);
         let folder_link = e.link && ctx.cols.iter().any(|(name, _)| &**name == wp::LINK_TARGET);
         let path = ((!e.is_dir() || folder_note || folder_link) && !e.is_cloud_placeholder()).then(|| self.path_of(ei)).flatten();
         let guard = path.as_ref().map(|_| cache().lock());
@@ -476,10 +482,17 @@ impl FolderView {
             .iter()
             .map(|(name, width)| {
                 let text: Option<Arc<str>> = match (&path, &guard) {
-                    (Some(path), Some(g)) => g.get(path, e.size, e.modified_ms, name).map(|c| c.text.clone()).filter(|t| !t.is_empty()),
+                    (Some(path), Some(g)) => g.get(path, e.size, e.modified_ms, name).and_then(|c| {
+                        if &**name == wp::RATING {
+                            // Show Windows' 0-99 rating tiers as five star glyphs instead of a raw number (issue 6058).
+                            pc::rating_cell_stars(c).map(|s| Arc::from(pc::rating_stars_text(s)))
+                        } else {
+                            (!c.text.is_empty()).then(|| c.text.clone())
+                        }
+                    }),
                     _ => None,
                 };
-                let right = kind_of(name) == PropKind::Number;
+                let right = &**name != wp::RATING && kind_of(name) == PropKind::Number;
                 div()
                     .w(px(*width))
                     .flex_shrink_0()
@@ -531,13 +544,13 @@ impl FolderView {
             let now = Instant::now();
             // true: nothing to read for this row (a folder, an online-only file, its values are in, or it
             // ran out of time a moment ago)
-            let comment_wanted = names.iter().any(|n| &**n == wp::COMMENT);
+            let comment_wanted = names.iter().any(|n| &**n == wp::COMMENT || &**n == wp::RATING);
             let link_wanted = names.iter().any(|n| &**n == wp::LINK_TARGET);
             let done = |vi: usize| -> bool {
                 let Some(&ei) = self.visible.get(vi) else { return true };
                 let e = &self.entries[ei as usize];
-                // a folder is read only for its note and only when Explorer would honour it
-                // (issue 2038), and a folder link for its target (issue 4784)
+                // a folder is read only for its note or rating and only when Explorer would honour
+                // desktop.ini (issues 2038, 6058), and a folder link for its target (issue 4784)
                 let folder_read = (comment_wanted && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
                     || (link_wanted && e.link);
                 if e.is_cloud_placeholder() || (e.is_dir() && !folder_read) {
@@ -961,6 +974,15 @@ impl FolderView {
         true
     }
 
+    /// Sorts by the property column again when the list is sorted by one. `false`: it is not.
+    pub(super) fn props_sort_again(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.props.sort.is_none() {
+            return false;
+        }
+        self.props_start_job(Purpose::Sort, cx);
+        true
+    }
+
     /// The fixed sort a click on a fixed column's header starts, as `SortSpec::toggled` does for a new key.
     pub(super) fn props_fixed_sort(&self, key: SortKey) -> SortSpec {
         let dir = match key {
@@ -1102,7 +1124,7 @@ struct JobInput {
     id: u64,
     purpose: Purpose,
     base: PathBuf,
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
     name: Arc<str>,
     kind: PropKind,
     spec: SortSpec,
@@ -1138,7 +1160,7 @@ fn gather(
     for (ci, chunk) in entries.chunks(2048).enumerate() {
         let guard = cache.lock();
         for (k, e) in chunk.iter().enumerate() {
-            let folder_read = (&**name == wp::COMMENT && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
+            let folder_read = ((&**name == wp::COMMENT || &**name == wp::RATING) && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
                 || (&**name == wp::LINK_TARGET && e.link);
             if e.is_cloud_placeholder() || (e.is_dir() && !folder_read) {
                 cells.push(PropCell::empty());
@@ -1256,6 +1278,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
 
+    use rf_core::propcols::{PropCell, PropValue};
     use rf_core::{SortDir, SortKey, SortSpec};
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
@@ -1268,7 +1291,7 @@ mod tests {
     use {
         std::time::Duration,
         parking_lot::Mutex,
-        rf_core::propcols::{PropCache, PropCell, PropValue},
+        rf_core::propcols::PropCache,
         rf_core::{Entry, EntryKind},
         rf_win::propcols::{FakeSource, ReadFail},
         super::{Progress, RETRY_AFTER, backoff, gather, pc, wp},

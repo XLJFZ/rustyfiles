@@ -224,6 +224,8 @@ pub struct CalView {
     pattern: String,
     am: String,
     pm: String,
+    /// Windows' enabled additional clocks, read once when the panel opens rather than on every render frame.
+    other_clocks: Vec<clock::OtherClock>,
     /// The seconds' ticker; it exists only while the panel is open.
     _tick: Option<Task<()>>,
     /// The day under the pointer (cell index in the grid). The hover look comes from this state and a repaint at once: a style-only
@@ -249,6 +251,7 @@ impl CalView {
             pattern: "HH:mm:ss".into(),
             am: "AM".into(),
             pm: "PM".into(),
+            other_clocks: Vec::new(),
             _tick: None,
         }
     }
@@ -271,6 +274,7 @@ impl CalView {
         let f = clock::system_formats();
         self.am = f.am;
         self.pm = f.pm;
+        self.other_clocks = clock::other_clocks();
         self.start_ticker(cx);
         cx.notify();
     }
@@ -358,10 +362,13 @@ impl CalView {
     /// Windows' additional clocks, a line each: the clock's name, and its time without the seconds (and the day, when it is another
     /// day there).
     fn render_others(&self, look: &Look) -> Vec<AnyElement> {
+        if self.other_clocks.is_empty() {
+            return Vec::new();
+        }
         let today = clock::local_time();
         let short = self.pattern.replace(":ss", "").replace(".ss", "");
-        clock::other_clocks()
-            .into_iter()
+        self.other_clocks
+            .iter()
             .filter_map(|c| {
                 let t = c.now()?;
                 let mut when = clock::format_pattern(&short, &t, &self.am, &self.pm);
@@ -375,7 +382,7 @@ impl CalView {
                         .justify_between()
                         .items_center()
                         .px_2()
-                        .child(div().text_color(look.pal.text_secondary().hsla()).truncate().child(c.name))
+                        .child(div().text_color(look.pal.text_secondary().hsla()).truncate().child(c.name.clone()))
                         .child(div().child(when))
                         .into_any_element(),
                 )
@@ -626,7 +633,7 @@ impl Render for CalView {
         self.labels.update(lang, self.model.chosen.year, self.model.chosen.month, self.model.today);
         let labels = &self.labels;
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
-        let grown = super::grow_host::view_frame(super::panel::CALENDAR, cx);
+        let grown = super::grow_host::view_frame(super::panel::CALENDAR, window, cx);
         let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },

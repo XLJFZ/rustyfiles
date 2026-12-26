@@ -134,16 +134,21 @@ fn thumbnail_windows(path: &Path, size: u32) -> Option<Bgra> {
         Preview::Jpeg(bytes, orientation, raw) => (bytes, orientation, raw),
         Preview::JpegXl(image) => return Some(image),
     };
+    let dng = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dng"));
     // (a broken preview must not take the worker down: a decoder's panic is an answer of "none" here)
     std::panic::catch_unwind(move || {
         use image::ImageDecoder;
-        let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
-        // Keep ImageReader::decode's allocation limit when reading the profile separately.
-        let mut limits = image::Limits::default();
-        limits.reserve(decoder.total_bytes()).ok()?;
-        decoder.set_limits(limits).ok()?;
-        let profile = decoder.icc_profile().ok().flatten();
-        let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+        let (mut img, profile) = if dng && let Some(rgba) = dng_jpeg(&jpeg) {
+            (image::DynamicImage::ImageRgba8(rgba), None)
+        } else {
+            let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
+            // Keep ImageReader::decode's allocation limit when reading the profile separately.
+            let mut limits = image::Limits::default();
+            limits.reserve(decoder.total_bytes()).ok()?;
+            decoder.set_limits(limits).ok()?;
+            let profile = decoder.icc_profile().ok().flatten();
+            (image::DynamicImage::from_decoder(decoder).ok()?, profile)
+        };
         if let Some(o) = image::metadata::Orientation::from_exif(orientation) {
             img.apply_orientation(o);
         }
@@ -201,6 +206,49 @@ struct JxlStrip {
     at: u64,
     len: usize,
     dims: (u32, u32),
+}
+
+// Small DNG screen JPEGs show colour differences at edges
+// before we even resize (#2171). Use the Windows JPEG decoder at native size.
+// Keep tagged pictures on the existing profile and EXIF paths.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn dng_jpeg(bytes: &[u8]) -> Option<image::RgbaImage> {
+    use image::ImageDecoder;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, CLSID_WICJpegDecoder, GUID_WICPixelFormat32bppRGBA, IWICBitmapDecoder, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+
+    if bytes.len() > 4 << 20 || !bytes.starts_with(b"\xff\xd8\xff\xe0\0\x10JFIF\0") {
+        return None;
+    }
+    let mut header = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (w, h) = header.dimensions();
+    if w.max(h) > 2048 || header.color_type() != image::ColorType::Rgb8
+        || header.icc_profile().ok()?.is_some() || header.exif_metadata().ok()?.is_some()
+    {
+        return None;
+    }
+    crate::shell::ensure_com();
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder: IWICBitmapDecoder = CoCreateInstance(&CLSID_WICJpegDecoder, None, CLSCTX_INPROC_SERVER).ok()?;
+        decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height).ok()?;
+        if (width, height) != (w, h) {
+            return None;
+        }
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter.Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut image = image::RgbaImage::new(w, h);
+        converter.CopyPixels(std::ptr::null(), w * 4, image.as_mut()).ok()?;
+        Some(image)
+    }
 }
 
 /// Where the file places its previews and which way up to show them.
@@ -593,6 +641,25 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();
         p
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn dng_jpeg_keeps_channels_and_leaves_metadata_to_the_regular_reader() {
+        let jpeg = halves_jpeg(64, 32);
+        let img = dng_jpeg(&jpeg).unwrap();
+        assert_eq!(img.dimensions(), (64, 32));
+        assert!(img.get_pixel(5, 5)[0] > 200 && img.get_pixel(58, 5)[1] > 200);
+        assert!(dng_jpeg(&jpeg[..12]).is_none());
+        assert!(dng_jpeg(&halves_jpeg(2049, 8)).is_none());
+        let mut exif = b"Exif\0\0".to_vec();
+        exif.extend(tiff_naming(6, 0, 0));
+        let mut tagged = jpeg[..20].to_vec();
+        tagged.extend([0xff, 0xe1]);
+        tagged.extend(((exif.len() + 2) as u16).to_be_bytes());
+        tagged.extend(exif);
+        tagged.extend(&jpeg[20..]);
+        assert!(dng_jpeg(&tagged).is_none());
     }
 
     #[test]

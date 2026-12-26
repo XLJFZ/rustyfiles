@@ -51,15 +51,75 @@ pub struct Bookmarks {
 
 impl Global for Bookmarks {}
 
+type PendingEdit = Box<dyn FnOnce(&mut Vec<Bookmark>)>;
+
+/// Tracks the one-time background read of `bookmarks.json` and edits queued before it finishes.
+#[derive(Default)]
+struct BookmarkLoad {
+    /// True once the initial read has completed (or there is no config folder to read from).
+    ready: bool,
+    /// Edits submitted via [`update`] while the initial read is still in flight.
+    pending: Vec<PendingEdit>,
+}
+
+impl Global for BookmarkLoad {}
+
 fn file() -> Option<PathBuf> {
     crate::settings::app_dir().map(|d| d.join("bookmarks.json"))
 }
 
-/// The bar's bookmarks (read from the file the first time).
-pub fn items(cx: &mut App) -> Vec<Bookmark> {
-    if !cx.has_global::<Bookmarks>() {
-        cx.set_global(file().map(|f| load(&f)).unwrap_or_default());
+/// Starts the one-time background read of `bookmarks.json` if it has not been started yet.
+fn ensure_loaded(cx: &mut App) {
+    if cx.has_global::<BookmarkLoad>() {
+        return;
     }
+    if !cx.has_global::<Bookmarks>() {
+        cx.set_global(Bookmarks::default());
+    }
+    let Some(path) = file() else {
+        cx.set_global(BookmarkLoad { ready: true, pending: Vec::new() });
+        return;
+    };
+    cx.set_global(BookmarkLoad { ready: false, pending: Vec::new() });
+    cx.spawn(async move |cx| {
+        let loaded = cx.background_executor().spawn(async move { load(&path) }).await;
+        cx.update(|cx| finish_load(loaded, cx));
+    })
+    .detach();
+}
+
+/// Applies edits queued before the initial disk read finished and reports whether the result needs saving.
+fn apply_loaded(mut loaded: Bookmarks, pending: Vec<PendingEdit>) -> (Bookmarks, bool) {
+    let had_pending = !pending.is_empty();
+    for edit in pending {
+        edit(&mut loaded.items);
+    }
+    (loaded, had_pending)
+}
+
+/// Installs the bookmarks read off the UI thread, replays any queued edits, and redraws open windows.
+fn finish_load(loaded: Bookmarks, cx: &mut App) {
+    let pending = {
+        let state = cx.global_mut::<BookmarkLoad>();
+        state.ready = true;
+        std::mem::take(&mut state.pending)
+    };
+    let (store, should_save) = apply_loaded(loaded, pending);
+    cx.set_global(store.clone());
+    if should_save {
+        spawn_save(store);
+    }
+    cx.refresh_windows();
+}
+
+/// Whether the initial background read of `bookmarks.json` is still in flight.
+pub fn is_loading(cx: &App) -> bool {
+    cx.try_global::<BookmarkLoad>().is_some_and(|state| !state.ready)
+}
+
+/// The bar's bookmarks (starts an asynchronous read from the file the first time).
+pub fn items(cx: &mut App) -> Vec<Bookmark> {
+    ensure_loaded(cx);
     cx.global::<Bookmarks>().items.clone()
 }
 
@@ -119,30 +179,37 @@ fn save(path: &Path, store: &Bookmarks) -> std::io::Result<()> {
     written
 }
 
+/// Writes `store` to `bookmarks.json` on a background thread, serializing writes and skipping stale snapshots.
+fn spawn_save(store: Bookmarks) {
+    let Some(path) = file() else { return };
+    // writes take turns, and a write that a newer change has already passed is skipped:
+    // two quick changes must not land in the wrong order and bring the older list back
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mine = LATEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    std::thread::spawn(move || {
+        let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if mine < LATEST.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Err(e) = save(&path, &store) {
+            log::warn!("bookmarks save: {e}");
+        }
+    });
+}
+
 /// Changes the bar's bookmarks, writes them to the file (off this thread) and draws the windows again.
-pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>)) {
-    if !cx.has_global::<Bookmarks>() {
-        cx.set_global(file().map(|f| load(&f)).unwrap_or_default());
+/// Edits made before the initial disk read completes are queued so unread bookmarks are never overwritten.
+pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>) + 'static) {
+    ensure_loaded(cx);
+    if !cx.global::<BookmarkLoad>().ready {
+        cx.global_mut::<BookmarkLoad>().pending.push(Box::new(f));
+        return;
     }
     let mut store = cx.global::<Bookmarks>().clone();
     f(&mut store.items);
     cx.set_global(store.clone());
-    if let Some(path) = file() {
-        // writes take turns, and a write that a newer change has already passed is skipped:
-        // two quick changes must not land in the wrong order and bring the older list back
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let mine = LATEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        std::thread::spawn(move || {
-            let _turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if mine < LATEST.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            if let Err(e) = save(&path, &store) {
-                log::warn!("bookmarks save: {e}");
-            }
-        });
-    }
+    spawn_save(store);
     cx.refresh_windows();
 }
 
@@ -323,7 +390,7 @@ pub fn to_html(items: &[Bookmark]) -> String {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: GPUI's own `test` attribute would come with it and stand for the standard one)
-    use super::{Bookmark, Bookmarks, load, parse_html, save, to_html};
+    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, load, parse_html, save, to_html};
 
     const SAMPLE: &str = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
 <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
@@ -454,5 +521,73 @@ mod tests {
         save(&path, &recovered).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_edits_apply_to_loaded_bookmarks_in_order() {
+        let loaded = Bookmarks {
+            items: vec![Bookmark::Link { name: "Docs".into(), target: r"C:\Docs".into() }],
+            unreadable: false,
+        };
+        let pending: Vec<PendingEdit> = vec![
+            Box::new(|b| b.push(Bookmark::Link { name: "Tools".into(), target: r"C:\Tools".into() })),
+            Box::new(|b| {
+                if let Some(Bookmark::Link { name, .. }) = b.get_mut(0) {
+                    *name = "Documents".into();
+                }
+            }),
+        ];
+        let (store, should_save) = apply_loaded(loaded, pending);
+        assert!(should_save);
+        assert_eq!(
+            store.items,
+            vec![
+                Bookmark::Link { name: "Documents".into(), target: r"C:\Docs".into() },
+                Bookmark::Link { name: "Tools".into(), target: r"C:\Tools".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_loaded_without_pending_edits_does_not_request_save() {
+        let loaded = Bookmarks {
+            items: vec![Bookmark::Link { name: "Docs".into(), target: r"C:\Docs".into() }],
+            unreadable: false,
+        };
+        let (store, should_save) = apply_loaded(loaded.clone(), Vec::new());
+        assert!(!should_save);
+        assert_eq!(store, loaded);
+    }
+
+    #[test]
+    fn queued_edits_preserve_unreadable_flag_and_existing_bookmarks() {
+        let unreadable = Bookmarks { items: Vec::new(), unreadable: true };
+        let pending: Vec<PendingEdit> = vec![Box::new(|b| {
+            b.push(Bookmark::Link { name: "New".into(), target: r"C:\New".into() });
+        })];
+        let (store, should_save) = apply_loaded(unreadable, pending);
+        assert!(should_save);
+        assert!(store.unreadable);
+        let dir = std::env::temp_dir().join(format!("rf-bookmarks-unreadable-pending-{}", std::process::id()));
+        let err = save(&dir.join("bookmarks.json"), &store).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // An import queued while disk bookmarks are still loading appends as a folder rather than replacing them.
+        let disk = Bookmarks {
+            items: vec![Bookmark::Link { name: "Existing".into(), target: r"D:\Existing".into() }],
+            unreadable: false,
+        };
+        let imported = vec![Bookmark::Link { name: "Imported".into(), target: "https://example.com".into() }];
+        let import_edit: Vec<PendingEdit> = vec![Box::new(move |b| {
+            if b.is_empty() {
+                *b = imported;
+            } else {
+                b.push(Bookmark::Folder { name: "browser".into(), children: imported });
+            }
+        })];
+        let (merged, should_save) = apply_loaded(disk, import_edit);
+        assert!(should_save);
+        assert_eq!(merged.items.len(), 2);
+        assert!(matches!(&merged.items[1], Bookmark::Folder { name, children } if name == "browser" && children.len() == 1));
     }
 }

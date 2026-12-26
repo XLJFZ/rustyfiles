@@ -49,6 +49,21 @@ pub fn walks_its_neighbours(aumid: &str) -> bool {
     ["microsoft.windows.photos_", "microsoft.photoslegacy_", "microsoft.zunemusic_", "microsoft.zunevideo_"].iter().any(|f| family.starts_with(f))
 }
 
+/// Whether Windows opens files of this kind with Photos, which takes a descending order from the folder view the shell hands it
+/// (`openrules::open_in_order`).
+pub fn opens_in_photos(path: &Path) -> bool {
+    default_packaged_aumid(path).is_some_and(|id| follows_the_view(&id))
+}
+
+/// Photos, by the family of its AppUserModelID. Pure.
+///
+/// WHY only it (issue 2098): it is the app seen to walk a descending list backwards and to follow the view. Movies & TV needs the
+/// helper that stays alive ([`keeps_its_query`]), and Media Player was not tried this way; both keep [`launch`].
+pub fn follows_the_view(aumid: &str) -> bool {
+    let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
+    ["microsoft.windows.photos_", "microsoft.photoslegacy_"].iter().any(|f| family.starts_with(f))
+}
+
 /// Whether Windows opens files of this kind with Media Player, which plays several files given to it at once as a list
 /// (`openrules::open_many`).
 pub fn opens_in_media_player(path: &Path) -> bool {
@@ -361,6 +376,15 @@ mod tests {
         assert!(!plays_a_selection("Microsoft.Windows.Photos_8wekyb3d8bbwe!App"), "Photos opens each picture with its folder");
         assert!(!plays_a_selection("Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo"));
         assert!(!plays_a_selection(""));
+    }
+
+    #[test]
+    fn only_photos_follows_the_folder_view() {
+        assert!(follows_the_view("Microsoft.Windows.Photos_8wekyb3d8bbwe!App"));
+        assert!(follows_the_view("microsoft.photoslegacy_8wekyb3d8bbwe!App"), "the older version, in any letter case");
+        assert!(!follows_the_view("Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo"), "Movies & TV needs the helper that stays alive");
+        assert!(!follows_the_view("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "Media Player is left as it was");
+        assert!(!follows_the_view(""));
     }
 
     #[test]

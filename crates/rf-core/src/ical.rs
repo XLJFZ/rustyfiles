@@ -3,9 +3,9 @@
 //! Google calendar", read-only, no sign-in). Pure: the text in, the events and their days out; fetching is the caller's.
 //!
 //! What is read: VEVENTs with SUMMARY, LOCATION, DTSTART / DTEND (or DURATION in whole days), all-day or timed; RRULE with FREQ
-//! DAILY / WEEKLY / MONTHLY / YEARLY, INTERVAL, COUNT, UNTIL and (weekly) BYDAY; EXDATE; a RECURRENCE-ID that moves or changes one
-//! occurrence; STATUS:CANCELLED. Not read (yet): time zones by name (a TZID time is taken as the PC's own local time, which is right
-//! for most people's own calendars), BYDAY of a month ("the second Monday"), BYMONTHDAY, BYSETPOS.
+//! DAILY / WEEKLY / MONTHLY / YEARLY, INTERVAL, COUNT, UNTIL, WKST, BYDAY ("the second Monday" and "the last Friday" too), BYMONTHDAY,
+//! BYMONTH and BYSETPOS; EXDATE; a RECURRENCE-ID that moves or changes one occurrence; STATUS:CANCELLED. Not read (yet): time zones by
+//! name (a TZID time is taken as the PC's own local time, which is right for most people's own calendars), BYYEARDAY, BYWEEKNO.
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 
@@ -49,8 +49,17 @@ pub struct Rule {
     pub count: Option<u32>,
     /// The last day an occurrence may fall on (UNTIL, read as a whole day on the PC's own date).
     pub until: Option<When>,
-    /// WEEKLY: the days of the week (empty: the start's own).
-    pub by_day: Vec<Weekday>,
+    /// BYDAY: the days of the week, each with its place in the month (or in the year, for a yearly rule with no month): 2 is the
+    /// second, -1 the last, 0 every one. Empty: the start's own.
+    pub by_day: Vec<(i32, Weekday)>,
+    /// BYMONTHDAY: the days of the month, a negative one counted from its end (-1: the last day). Empty: the start's own.
+    pub by_month_day: Vec<i32>,
+    /// BYMONTH, 1 to 12. Empty: the start's own month in a yearly rule, every month in the others.
+    pub by_month: Vec<u32>,
+    /// BYSETPOS: which of a period's days are kept, the way BYMONTHDAY counts. Empty: all of them.
+    pub by_set_pos: Vec<i32>,
+    /// WKST: the day a week begins on, which decides the weeks an "every other week" leaves out.
+    pub week_start: Weekday,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,12 +95,16 @@ pub fn parse(text: &str) -> Vec<Event> {
     let mut events = Vec::new();
     let mut moved: Vec<(String, When)> = Vec::new();
     let mut cur: Option<Draft> = None;
+    // the part of an event being passed over, by name: a reminder (VALARM) has a SUMMARY, a UID and a DURATION of its own, which
+    // took the event's place (a reminder by mail named its event "Alarm notification")
+    let mut inner: Option<String> = None;
     for line in unfold(text) {
         let Some((name, params, value)) = split_property(&line) else { continue };
         match (name.as_str(), &mut cur) {
             ("BEGIN", None) if value.eq_ignore_ascii_case("VEVENT") => cur = Some(Draft::default()),
             ("END", Some(_)) if value.eq_ignore_ascii_case("VEVENT") => {
                 let d = cur.take().unwrap_or_default();
+                inner = None;
                 if d.cancelled {
                     // a cancelled occurrence of a series: that day goes
                     if let Some(day) = d.recurrence_id {
@@ -115,6 +128,9 @@ pub fn parse(text: &str) -> Vec<Event> {
                     });
                 }
             }
+            ("END", Some(_)) if inner.as_ref().is_some_and(|part| value.eq_ignore_ascii_case(part)) => inner = None,
+            (_, Some(_)) if inner.is_some() => {}
+            ("BEGIN", Some(_)) if !value.eq_ignore_ascii_case("VEVENT") => inner = Some(value),
             (_, Some(d)) => d.take(&name, &params, &value),
             _ => {}
         }
@@ -225,67 +241,102 @@ pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minu
 /// The starts of a rule's occurrences from `first`, up to `to` (or `until`, its UNTIL's day, or its COUNT).
 fn starts(first: NaiveDate, r: &Rule, until: Option<NaiveDate>, to: NaiveDate) -> Vec<NaiveDate> {
     let mut out = Vec::new();
-    let interval = r.interval.max(1);
+    let mut days = Vec::new();
     let last = until.map_or(to, |u| u.min(to));
-    let mut made = 0u32;
-    let full = |made: u32| r.count.is_some_and(|c| made >= c);
-    match r.freq {
-        Freq::Weekly if !r.by_day.is_empty() => {
-            // week by week from the start's own week (Monday first), each listed day in it
-            let week0 = first - Duration::days(i64::from(first.weekday().num_days_from_monday()));
-            let mut days: Vec<u32> = r.by_day.iter().map(|d| d.num_days_from_monday()).collect();
-            days.sort_unstable();
-            days.dedup();
-            for step in 0..MAX_STEPS {
-                // an interval too big to count with lands past any day that can be named, so the series is over
-                let Some(week) = Duration::try_weeks(i64::from(step) * i64::from(interval)).and_then(|w| week0.checked_add_signed(w)) else { break };
-                if week > last {
-                    break;
-                }
-                for &d in &days {
-                    let Some(day) = week.checked_add_signed(Duration::days(i64::from(d))) else { return out };
-                    if day < first {
-                        continue;
-                    }
-                    if day > last || full(made) {
-                        return out;
-                    }
-                    made += 1;
-                    out.push(day);
-                }
-            }
+    for step in 0..MAX_STEPS {
+        days.clear();
+        // (a step too big to name a day with is past any range, so the series is over)
+        let Some(begin) = period(first, r, i64::from(step) * i64::from(r.interval.max(1)), &mut days) else { break };
+        if begin > last {
+            break;
         }
-        _ => {
-            for step in 0..MAX_STEPS {
-                let n = i64::from(step) * i64::from(interval);
-                let day = match r.freq {
-                    Freq::Daily => Duration::try_days(n).and_then(|n| first.checked_add_signed(n)),
-                    Freq::Weekly => Duration::try_weeks(n).and_then(|n| first.checked_add_signed(n)),
-                    Freq::Monthly => add_months(first, n),
-                    Freq::Yearly => add_months(first, n * 12),
-                };
-                // (the 31st in a month without one, the 29th of February in a year without it: that month has no occurrence;
-                // a step too big to name a day with is past the range, so a daily or weekly series is over)
-                let Some(day) = day else {
-                    if matches!(r.freq, Freq::Daily | Freq::Weekly) {
-                        break;
-                    }
-                    continue;
-                };
-                if day > last || full(made) {
-                    break;
-                }
-                made += 1;
-                out.push(day);
+        for (i, &day) in days.iter().enumerate() {
+            if day < first || !(r.by_set_pos.is_empty() || r.by_set_pos.iter().any(|&n| is_nth(n, i, days.len()))) {
+                continue;
             }
+            if day > last || r.count.is_some_and(|c| out.len() >= c as usize) {
+                return out;
+            }
+            out.push(day);
         }
     }
     out
 }
 
+/// The `n`th day, week, month or year of a rule after the one `first` is in: the days its BY parts name there go into `days`, in
+/// order (none in a month without a 31st), and its first day is given back; `None` when there is no such date.
+fn period(first: NaiveDate, r: &Rule, n: i64, days: &mut Vec<NaiveDate>) -> Option<NaiveDate> {
+    match r.freq {
+        Freq::Daily => {
+            let day = first.checked_add_signed(Duration::try_days(n)?)?;
+            let kept = (r.by_day.is_empty() || r.by_day.iter().any(|&(_, w)| w == day.weekday())) && in_months(r, day) && on_month_days(r, day);
+            days.extend(kept.then_some(day));
+            Some(day)
+        }
+        Freq::Weekly => {
+            let back = Duration::days(i64::from(first.weekday().days_since(r.week_start)));
+            let week = first.checked_sub_signed(back)?.checked_add_signed(Duration::try_weeks(n)?)?;
+            // (a place in the month means nothing in a week: "2MO" is Monday there)
+            let named = |d: Weekday| if r.by_day.is_empty() { d == first.weekday() } else { r.by_day.iter().any(|&(_, w)| w == d) };
+            days.extend(week.iter_days().take(7).filter(|d| named(d.weekday()) && in_months(r, *d)));
+            Some(week)
+        }
+        Freq::Monthly => {
+            let month = add_months(first.with_day(1)?, n)?;
+            if in_months(r, month) {
+                name_days(month, usize::from(month.num_days_in_month()), first, r, days);
+            }
+            Some(month)
+        }
+        Freq::Yearly => {
+            let year = add_months(first.with_day(1)?.with_month(1)?, n.checked_mul(12)?)?;
+            if r.by_month.is_empty() && !(r.by_day.is_empty() && r.by_month_day.is_empty()) {
+                name_days(year, 365 + usize::from(year.leap_year()), first, r, days);
+            } else {
+                for m in (1..=12).filter(|m| if r.by_month.is_empty() { *m == first.month() } else { r.by_month.contains(m) }) {
+                    let month = add_months(year, i64::from(m) - 1)?;
+                    name_days(month, usize::from(month.num_days_in_month()), first, r, days);
+                }
+            }
+            Some(year)
+        }
+    }
+}
+
+/// The days BYDAY and BYMONTHDAY name in the `len` days from `begin` (a month, or a year); the start's own day of that month when there
+/// is neither.
+fn name_days(begin: NaiveDate, len: usize, first: NaiveDate, r: &Rule, days: &mut Vec<NaiveDate>) {
+    if r.by_day.is_empty() && r.by_month_day.is_empty() {
+        // (nothing in a month without a 31st)
+        days.extend(begin.with_day(first.day()));
+        return;
+    }
+    for (i, d) in begin.iter_days().take(len).enumerate() {
+        // how many of its day of the week come before it in these days, and after it
+        let (before, after) = (i / 7, (len - 1 - i) / 7);
+        let on_day = |&(n, w): &(i32, Weekday)| w == d.weekday() && (n == 0 || is_nth(n, before, before + 1 + after));
+        if (r.by_day.is_empty() || r.by_day.iter().any(on_day)) && on_month_days(r, d) {
+            days.push(d);
+        }
+    }
+}
+
+/// Is `i` (from 0) the `n`th of `len`, a negative `n` counted from the end?
+fn is_nth(n: i32, i: usize, len: usize) -> bool {
+    n.unsigned_abs() as usize == if n > 0 { i + 1 } else { len - i }
+}
+
+fn in_months(r: &Rule, d: NaiveDate) -> bool {
+    r.by_month.is_empty() || r.by_month.contains(&d.month())
+}
+
+fn on_month_days(r: &Rule, d: NaiveDate) -> bool {
+    r.by_month_day.is_empty() || r.by_month_day.iter().any(|&n| is_nth(n, d.day0() as usize, usize::from(d.num_days_in_month())))
+}
+
 /// The same day of the month `n` months later; `None` when that month has no such day.
 fn add_months(d: NaiveDate, n: i64) -> Option<NaiveDate> {
-    let total = i64::from(d.year()) * 12 + i64::from(d.month0()) + n;
+    let total = n.checked_add(i64::from(d.year()) * 12 + i64::from(d.month0()))?;
     NaiveDate::from_ymd_opt(i32::try_from(total.div_euclid(12)).ok()?, total.rem_euclid(12) as u32 + 1, d.day())
 }
 
@@ -364,7 +415,9 @@ fn whole_days(v: &str) -> Option<i64> {
 
 fn rule(v: &str) -> Option<Rule> {
     let mut freq = None;
-    let (mut interval, mut count, mut until, mut by_day) = (1u32, None, None, Vec::new());
+    let (mut interval, mut count, mut until, mut week_start) = (1u32, None, None, Weekday::Mon);
+    let (mut by_day, mut by_month_day, mut by_month, mut by_set_pos) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut unread = false;
     for part in v.split(';') {
         let (k, val) = part.split_once('=')?;
         match k.trim().to_ascii_uppercase().as_str() {
@@ -381,27 +434,57 @@ fn rule(v: &str) -> Option<Rule> {
             "INTERVAL" => interval = val.trim().parse().unwrap_or(1),
             "COUNT" => count = val.trim().parse().ok(),
             "UNTIL" => until = when("", val),
-            "BYDAY" => {
-                by_day = val
-                    .split(',')
-                    // ("2MO", the second Monday, is a month's rule: not read, see the module's notes)
-                    .filter(|d| d.trim().len() == 2)
-                    .filter_map(|d| match d.trim().to_ascii_uppercase().as_str() {
-                        "MO" => Some(Weekday::Mon),
-                        "TU" => Some(Weekday::Tue),
-                        "WE" => Some(Weekday::Wed),
-                        "TH" => Some(Weekday::Thu),
-                        "FR" => Some(Weekday::Fri),
-                        "SA" => Some(Weekday::Sat),
-                        "SU" => Some(Weekday::Sun),
-                        _ => None,
-                    })
-                    .collect()
-            }
+            "WKST" => week_start = weekday(val.trim()).unwrap_or(Weekday::Mon),
+            "BYDAY" => by_day = nth_weekdays(val),
+            "BYMONTHDAY" => by_month_day = numbers(val, -31..=31),
+            "BYMONTH" => by_month = numbers(val, 1..=12),
+            "BYSETPOS" => by_set_pos = numbers(val, -366..=366),
+            "BYYEARDAY" | "BYWEEKNO" => unread = true,
             _ => {}
         }
     }
-    Some(Rule { freq: freq?, interval, count, until, by_day: if freq == Some(Freq::Weekly) { by_day } else { Vec::new() } })
+    let freq = freq?;
+    if unread && freq == Freq::Yearly {
+        // (without the part that is not read, "the Monday of week 20" would be every Monday: such a rule keeps its start's own date)
+        (by_day, by_month_day, by_month, by_set_pos) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+    Some(Rule { freq, interval, count, until, by_day, by_month_day, by_month, by_set_pos, week_start })
+}
+
+/// The numbers of a list ("1,15,-1"), each once; what is not one, or is out of `range`, is left out. (Every day of a long series is
+/// held against them, so a broken feed must not make the list long.)
+fn numbers<T: std::str::FromStr + Ord>(list: &str, range: std::ops::RangeInclusive<T>) -> Vec<T> {
+    let mut out: Vec<T> = list.split(',').filter_map(|n| n.trim().parse().ok()).filter(|n| range.contains(n)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The days of a BYDAY list, each once, as [`numbers`] does it: a year has no 54th Monday.
+fn nth_weekdays(list: &str) -> Vec<(i32, Weekday)> {
+    let mut out: Vec<(i32, Weekday)> = list.split(',').filter_map(|d| nth_weekday(d.trim())).filter(|(n, _)| (-53..=53).contains(n)).collect();
+    out.sort_unstable_by_key(|(n, w)| (*n, w.num_days_from_monday()));
+    out.dedup();
+    out
+}
+
+/// "MO" is every Monday (0), "2MO" the second, "-1MO" the last.
+fn nth_weekday(v: &str) -> Option<(i32, Weekday)> {
+    let (n, day) = v.split_at_checked(v.len().checked_sub(2)?)?;
+    Some((if n.is_empty() { 0 } else { n.parse().ok()? }, weekday(day)?))
+}
+
+fn weekday(v: &str) -> Option<Weekday> {
+    Some(match v.to_ascii_uppercase().as_str() {
+        "MO" => Weekday::Mon,
+        "TU" => Weekday::Tue,
+        "WE" => Weekday::Wed,
+        "TH" => Weekday::Thu,
+        "FR" => Weekday::Fri,
+        "SA" => Weekday::Sat,
+        "SU" => Weekday::Sun,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -475,6 +558,21 @@ BEGIN:VEVENT\nUID:w\nSUMMARY:Choir (moved)\nRECURRENCE-ID:20261204T020000Z\nDTST
         assert_eq!(of("Choir (moved)"), [d(2026, 12, 10)]);
     }
 
+    #[test]
+    fn a_reminder_in_an_event_leaves_the_events_own_texts() {
+        // a reminder by mail has to have a SUMMARY (RFC 5545, 3.6.6); others carry a UID, and a DURATION for how long they repeat
+        let text = "BEGIN:VEVENT\nUID:g\nSUMMARY:Dentist\nDTSTART;VALUE=DATE:20261201\nRRULE:FREQ=WEEKLY;COUNT=3\n\
+BEGIN:VALARM\nACTION:EMAIL\nUID:reminder-1\nSUMMARY:Alarm notification\nDESCRIPTION:This is an event reminder\nTRIGGER:-P1D\nREPEAT:2\nDURATION:P2D\nEND:VALARM\n\
+LOCATION:Erzincan\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:g\nSUMMARY:Dentist (moved)\nRECURRENCE-ID;VALUE=DATE:20261208\nDTSTART;VALUE=DATE:20261209\nEND:VEVENT\n";
+        let dec = occurrences(&parse(text), d(2026, 12, 1), d(2026, 12, 31), 0);
+        let got: Vec<(NaiveDate, &str, &str)> = dec.iter().map(|o| (o.day, o.summary.as_str(), o.location.as_str())).collect();
+        assert_eq!(got, [(d(2026, 12, 1), "Dentist", "Erzincan"), (d(2026, 12, 9), "Dentist (moved)", ""), (d(2026, 12, 15), "Dentist", "Erzincan")]);
+        // a reminder that is never closed ends with its event
+        let two = parse("BEGIN:VEVENT\nSUMMARY:a\nDTSTART:20261201T090000\nBEGIN:VALARM\nSUMMARY:x\nEND:VEVENT\nBEGIN:VEVENT\nSUMMARY:b\nDTSTART:20261202T090000\nEND:VEVENT\n");
+        assert_eq!(two.iter().map(|e| e.summary.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    }
+
     /// A real calendar file named by RF_ICS_FILE (a published calendar saved to disk): every event read, the days of its first year
     /// printed. `cargo test -p rf-core ical -- --ignored --nocapture`.
     #[test]
@@ -490,6 +588,38 @@ BEGIN:VEVENT\nUID:w\nSUMMARY:Choir (moved)\nRECURRENCE-ID:20261204T020000Z\nDTST
     }
 
     #[test]
+    fn a_series_falls_on_the_days_its_rule_names() {
+        let days_of = |start: &str, rule: &str, to: NaiveDate| {
+            let text = format!("BEGIN:VEVENT\nSUMMARY:x\nDTSTART;VALUE=DATE:{start}\nRRULE:{rule}\nEND:VEVENT\n");
+            days(&occurrences(&parse(&text), d(2026, 1, 1), to, 0))
+        };
+        // the second Monday, and the last Friday, of each month
+        assert_eq!(days_of("20261214", "FREQ=MONTHLY;BYDAY=2MO", d(2027, 3, 31)), [d(2026, 12, 14), d(2027, 1, 11), d(2027, 2, 8), d(2027, 3, 8)]);
+        assert_eq!(days_of("20261225", "FREQ=MONTHLY;BYDAY=-1FR", d(2027, 2, 28)), [d(2026, 12, 25), d(2027, 1, 29), d(2027, 2, 26)]);
+        // the last working day (one way to write it), the last day, and two days of a month
+        assert_eq!(days_of("20270129", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=3", d(2027, 12, 31)), [d(2027, 1, 29), d(2027, 2, 26), d(2027, 3, 31)]);
+        assert_eq!(days_of("20261231", "FREQ=MONTHLY;BYMONTHDAY=-1", d(2027, 3, 31)), [d(2026, 12, 31), d(2027, 1, 31), d(2027, 2, 28), d(2027, 3, 31)]);
+        assert_eq!(days_of("20261201", "FREQ=MONTHLY;BYMONTHDAY=1,15", d(2027, 1, 31)), [d(2026, 12, 1), d(2026, 12, 15), d(2027, 1, 1), d(2027, 1, 15)]);
+        // a year's: the fourth Thursday of November, one day in two months, and the first Monday of the year
+        assert_eq!(days_of("20261126", "FREQ=YEARLY;BYMONTH=11;BYDAY=4TH", d(2028, 12, 31)), [d(2026, 11, 26), d(2027, 11, 25), d(2028, 11, 23)]);
+        assert_eq!(days_of("20260610", "FREQ=YEARLY;BYMONTH=6,12", d(2027, 6, 30)), [d(2026, 6, 10), d(2026, 12, 10), d(2027, 6, 10)]);
+        assert_eq!(days_of("20260105", "FREQ=YEARLY;BYDAY=1MO", d(2027, 12, 31)), [d(2026, 1, 5), d(2027, 1, 4)]);
+        // every working day, and every other week when the week begins on Sunday
+        assert_eq!(days_of("20261203", "FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR", d(2026, 12, 8)), [d(2026, 12, 3), d(2026, 12, 4), d(2026, 12, 7), d(2026, 12, 8)]);
+        assert_eq!(days_of("20261206", "FREQ=WEEKLY;WKST=SU;INTERVAL=2;BYDAY=SU,MO", d(2026, 12, 31)), [d(2026, 12, 6), d(2026, 12, 7), d(2026, 12, 20), d(2026, 12, 21)]);
+        // a part that is not read: the start's own date each year, not every Monday
+        assert_eq!(days_of("20260511", "FREQ=YEARLY;BYWEEKNO=20;BYDAY=MO", d(2027, 12, 31)), [d(2026, 5, 11), d(2027, 5, 11)]);
+    }
+
+    #[test]
+    fn a_rule_keeps_each_part_once_and_only_what_a_calendar_has() {
+        let long = format!("FREQ=YEARLY;BYDAY={}-1FR,MO,MO,54TU;BYMONTHDAY=32,1,-31,1,-32;BYMONTH=13,12,0,12;BYSETPOS=367,-1,-1", "99MO,".repeat(1000));
+        let r = rule(&long).unwrap();
+        assert_eq!(r.by_day, [(-1, Weekday::Fri), (0, Weekday::Mon)]);
+        assert_eq!((r.by_month_day, r.by_month, r.by_set_pos), (vec![-31, 1], vec![12], vec![-1]));
+    }
+
+    #[test]
     fn broken_text_never_panics() {
         for t in ["", "BEGIN:VEVENT", "BEGIN:VEVENT\nDTSTART:garbage\nEND:VEVENT", "BEGIN:VEVENT\nDTSTART;VALUE=DATE:2026\nRRULE:FREQ=DAILY;INTERVAL=0\nEND:VEVENT",
             "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDTEND;VALUE=DATE:29991231\nRRULE:FREQ=WEEKLY;BYDAY=XX,2MO\nEND:VEVENT", "END:VEVENT\nSUMMARY:x",
@@ -497,7 +627,10 @@ BEGIN:VEVENT\nUID:w\nSUMMARY:Choir (moved)\nRECURRENCE-ID:20261204T020000Z\nDTST
             "BEGIN:VEVENT\nDTSTART;VALUE=DATE:€€€\nEND:VEVENT",
             "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=DAILY;INTERVAL=4294967295\nEND:VEVENT",
             "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=YEARLY;INTERVAL=4294967295\nEND:VEVENT",
-            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDURATION:P999999999999999999W\nEND:VEVENT"] {
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDURATION:P999999999999999999W\nEND:VEVENT",
+            // BY parts that name nothing: no such place, day or month, an empty list, and a day that is not ASCII
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=MONTHLY;BYDAY=0MO,9TU,-2147483648WE,MO€,€,M;BYMONTHDAY=0,99,-99;BYSETPOS=0,-400\nEND:VEVENT",
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=YEARLY;BYMONTH=0,13;BYDAY=;BYMONTHDAY=;WKST=XX\nEND:VEVENT"] {
             let e = parse(t);
             let _ = occurrences(&e, d(2026, 1, 1), d(2026, 12, 31), 0);
         }

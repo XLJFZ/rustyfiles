@@ -160,6 +160,7 @@ strip. Keep the entire catalogue below 8 MiB. Test with a local
 Pictures in `.svg`, `.png` or `.ico`, named for what they stand for:
 
 - `folder`: every folder;
+- `folder-empty`: empty local folders (used when Settings › Appearance › "Use a separate theme icon for empty folders" is on);
 - an extension (`pdf`, `zip`, `mp4` ...): files of that type;
 - `file`: every other file.
 

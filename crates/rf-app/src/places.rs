@@ -56,9 +56,12 @@ pub fn pin_labels(pins: &[(String, &std::path::Path)]) -> Vec<String> {
 
 /// The name a pinned folder is shown with. A pin named after its folder keeps that name as it is (issue 2934: a folder
 /// named Test was shown with the Chinese word for test because the name went through the interface translation). Only a
-/// built in folder title is translated. A folder with a name of its own in desktop.ini shows that name.
-pub fn pin_title(pin: &Pinned) -> String {
-    if pin.title == rf_core::history::pin_name(&pin.path) {
+/// built in folder title is translated. A folder with a name of its own in desktop.ini shows that name. The name the user gave the
+/// pin (`names`: `Settings::pinned_names`, issue 3382) comes before all of them, as it was typed.
+pub fn pin_title(pin: &Pinned, names: &[(PathBuf, String)]) -> String {
+    if let Some((_, name)) = names.iter().find(|(p, _)| *p == pin.path) {
+        name.clone()
+    } else if pin.title == rf_core::history::pin_name(&pin.path) {
         rf_win::localized::label_if_known(&pin.path).map_or_else(|| pin.title.clone(), |l| l.to_string())
     } else {
         crate::i18n::td(&pin.title)
@@ -81,7 +84,37 @@ mod pin_label_tests {
     #[test]
     fn a_pin_named_after_its_folder_keeps_that_name() {
         let pin = super::Pinned { title: "Test".to_string(), path: std::path::PathBuf::from(r"C:\work\Test"), icon: super::L::Folder, shell_icon: None };
-        assert_eq!(super::pin_title(&pin), "Test");
+        assert_eq!(super::pin_title(&pin, &[]), "Test");
+    }
+
+    #[test]
+    fn a_pin_shows_the_name_the_user_gave_it() {
+        let at = |p: &str| std::path::PathBuf::from(p);
+        let pin = super::Pinned { title: "2026-Q4".to_string(), path: at(r"C:\work\2026-Q4"), icon: super::L::Folder, shell_icon: None };
+        let names = super::with_pin_name(&[], &pin.path, "  Reports ");
+        assert_eq!(super::pin_title(&pin, &names), "Reports");
+        // another one takes its place, an empty one gives the folder's own back
+        let names = super::with_pin_name(&names, &pin.path, "Accounts");
+        assert_eq!(names, [(pin.path.clone(), "Accounts".to_string())]);
+        assert!(super::with_pin_name(&names, &pin.path, " ").is_empty());
+        // it follows the folder, and goes with it
+        assert_eq!(super::pin_names_after(&names, &at(r"C:\work"), Some(&at(r"D:\old"))).unwrap(), [(at(r"D:\old\2026-Q4"), "Accounts".to_string())]);
+        assert_eq!(super::pin_names_after(&names, &pin.path, None).unwrap(), []);
+        assert!(super::pin_names_after(&names, &at(r"C:\other"), None).is_none(), "nothing to save");
+    }
+
+    #[test]
+    fn a_localized_pin_can_be_renamed_to_its_folder_name() {
+        // On Polish Windows, Downloads shows as "Pobrane" while its folder name on disk is "Downloads" (issue 6140).
+        // Typing "Downloads" must be kept as a custom name instead of being cleared against the on-disk name.
+        let at = |p: &str| std::path::PathBuf::from(p);
+        let path = at(r"C:\Users\u\Downloads");
+        let kept = super::typed_pin_name("Downloads", "Pobrane");
+        let names = super::with_pin_name(&[], &path, kept);
+        assert_eq!(names, [(path.clone(), "Downloads".to_string())]);
+        // Typing the shown localized name again clears the custom name so it keeps following Windows' label.
+        assert_eq!(super::typed_pin_name("  Pobrane  ", "Pobrane"), "");
+        assert!(super::with_pin_name(&names, &path, super::typed_pin_name("Pobrane", "Pobrane")).is_empty());
     }
 
     /// The sidebar's user folders section lists them in the alphabetical order of their names, as "This PC" did (accents aside).
@@ -793,7 +826,10 @@ impl Places {
         cx.spawn(async move |this, cx| {
             let mut mask = rf_win::drives::drive_mask();
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                // (every second while the user looks at a window of ours: at every three, a USB stick came and went up to 3 s late,
+                // Discord, 2026-12-26; the look itself is one cheap call)
+                let wait = if rf_win::window::app_in_front() { 1 } else { 3 };
+                cx.background_executor().timer(std::time::Duration::from_secs(wait)).await;
                 // (the window's sidebar is gone: stop. The loop looked only when the mask changed, so every closed window left a
                 // wake-up every 3 s behind for the rest of the run, found in Codex's audit of 2026-12-21)
                 if this.upgrade().is_none() {
@@ -1055,7 +1091,10 @@ impl Places {
             // A pinned folder with the Hidden attribute is not listed while hidden items are off, as in
             // Explorer's Quick access; the pin itself stays in the settings and returns in its place
             // when they are shown again (issue 5075). The attribute is read here, off the UI thread.
-            let pinned: Vec<Pinned> = pinned.into_iter().filter(|p| pin_shown(path_attrs(&p.path), show_hidden, show_system)).collect();
+            // (a drive's root reports itself Hidden and System, and Explorer lists it all the same: a pinned C:\ was gone in 1.3.4,
+            // Discord 2026-12-25)
+            let pinned: Vec<Pinned> =
+                pinned.into_iter().filter(|p| p.path.parent().is_none() || pin_shown(path_attrs(&p.path), show_hidden, show_system)).collect();
             // (less the drives the user hides and the ones Explorer hides)
             let drives = rf_win::drives::visible_drives();
             let libraries = if want_libraries { rf_win::libraries::list() } else { Vec::new() };
@@ -1224,6 +1263,38 @@ pub fn pins_after(pins: &[std::path::PathBuf], from: &std::path::Path, to: Optio
     )
 }
 
+/// The custom name to save for a pin: typing its shown default name again (or blank) clears it so it goes on following the folder.
+/// Compared against the shown default (`default_name`), not the on-disk folder name, so a localized system folder like "Pobrane"
+/// can be renamed to "Downloads" (issue 6140).
+pub fn typed_pin_name<'a>(typed: &'a str, default_name: &str) -> &'a str {
+    let trimmed = typed.trim();
+    if trimmed == default_name { "" } else { trimmed }
+}
+
+/// The names given to pins (`Settings::pinned_names`) with `path`'s now `name`: an empty one gives the folder's own name back.
+pub fn with_pin_name(names: &[(PathBuf, String)], path: &std::path::Path, name: &str) -> Vec<(PathBuf, String)> {
+    let mut next: Vec<_> = names.iter().filter(|(p, _)| p != path).cloned().collect();
+    if !name.trim().is_empty() {
+        next.push((path.to_path_buf(), name.trim().to_string()));
+    }
+    next
+}
+
+/// The names given to pins after `from` was deleted or moved, as [`pins_after`] does for the pins. `None` when none is touched.
+fn pin_names_after(names: &[(PathBuf, String)], from: &std::path::Path, to: Option<&std::path::Path>) -> Option<Vec<(PathBuf, String)>> {
+    names.iter().any(|(p, _)| p.starts_with(from)).then(|| {
+        let now = |p: &PathBuf| pins_after(std::slice::from_ref(p), from, to).map_or_else(|| Some(p.clone()), |moved| moved.into_iter().next());
+        names.iter().filter_map(|(p, name)| Some((now(p)?, name.clone()))).collect()
+    })
+}
+
+/// The names given to pins follow a folder renamed, moved or deleted in rustyfiles.
+pub fn pin_names_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::Path>) {
+    if let Some(next) = pin_names_after(&cx.global::<crate::settings::Settings>().pinned_names, from, to) {
+        crate::settings::update(cx, move |s| s.pinned_names = next);
+    }
+}
+
 /// Whether a pinned folder with these Windows attributes is listed: the same rule a folder listing
 /// applies (`rf_core::Filter`), so a hidden pin follows "Show hidden items" and a hidden system pin
 /// also follows "Show protected operating system files" (issue 5075). Pure.
@@ -1252,6 +1323,7 @@ fn path_attrs(_path: &std::path::Path) -> u32 {
 pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::Path>) {
     // (the sidebar's folder groups follow it too)
     crate::sidebar_groups::follow(cx, from, to);
+    pin_names_follow(cx, from, to);
     // (and the folders of the projects that are not open)
     let mut after = cx.global::<crate::settings::Settings>().clone();
     if crate::projects::follow(&mut after, from, to) {

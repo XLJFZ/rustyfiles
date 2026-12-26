@@ -133,8 +133,7 @@ pub fn type_name(path: &Path) -> Option<String> {
 }
 
 fn assoc_string(path: &Path, what: ASSOCSTR, verb: PCWSTR) -> Option<String> {
-    let ext = path.extension()?.to_string_lossy().to_string();
-    let ext = wide(format!(".{ext}"));
+    let ext = wide(format!(".{}", rf_core::openrules::type_ext(path)?));
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     unsafe {

@@ -346,7 +346,7 @@ pub fn on_settings(cx: &mut App) {
     if cx.try_global::<Settings>().is_some_and(super::desktop::choices::update_from_settings)
         && let Some(items) = cx.try_global::<CoverHost>().and_then(|h| h.shared.as_ref()).map(|s| super::desktop::source::SharedItems(s.template.items.0.clone()))
     {
-        let spawned = std::thread::Builder::new().name("rf-desktop-icons".into()).spawn(move || items.refresh_virtuals());
+        let spawned = std::thread::Builder::new().name("rf-desktop-icons".into()).spawn(move || items.reread());
         if let Err(e) = spawned {
             log::warn!("cover: could not start the system icons' refresh: {e}");
         }
@@ -668,7 +668,7 @@ fn start(cx: &mut App) {
     // "Copy Windows' desktop layout" (Settings > Masaüstü): the loader below imports again for it. It is cleared only once that copy was
     // made (`on_event`), so that one that fails is tried again at the next start
     let copy_windows = settings.desktop_copy_windows;
-    let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false };
+    let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false, hide_names: crate::settings::hide_names(settings) };
     let config_dir = crate::settings::app_dir();
 
     let load_tx = tx.clone();
@@ -979,6 +979,9 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
         is_resizable: false,
         is_minimizable: false,
         window_background: cover_background(live_active),
+        // The desktop is hardly ever the active window, and GPUI draws the others at 30 frames a second at most: "Smooth snow" would
+        // change nothing while a program is in front (issue 5099).
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let handle = match cx.open_window_sync(opts, move |_, cx| {

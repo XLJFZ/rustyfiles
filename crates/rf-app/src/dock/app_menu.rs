@@ -355,6 +355,8 @@ pub fn close(cause: CloseCause, cx: &mut App) {
 /// What the menu is open for.
 struct Active {
     app: DockApp,
+    /// The dock the menu was opened on: "pin to this screen only" means that dock's screen.
+    mon: host::MonId,
     /// The app's windows as seen when the menu opened (handle and process): "close" acts on these only while they are still the same
     /// windows, however long the menu has been open.
     windows: Vec<WinRef>,
@@ -421,10 +423,13 @@ impl MenuView {
         };
         // rustyfiles' Start: the app's pin there too, when Start is ours and the app is in its "All apps" (issue 174)
         let fixed = model::with_start_row(fixed, super::start::dock_pin_state(&app, cx));
+        // with a dock on every monitor: the pin can be this screen's only (the dock that was clicked is the active one by now)
+        let mon = host::active(cx);
+        let fixed = model::with_screen_row(fixed, host::middle_island_on(mon, cx).and_then(|m| m.read(cx).pin_screen(&app, cx)));
         let fixed = model::with_window_rows(fixed, &monitors);
         // the rows the user took out of the menu, last: the ones above are placed by rows that may be hidden
         let fixed = model::without_hidden(fixed, &cx.global::<crate::settings::Settings>().dock_app_menu_hidden);
-        self.active = Some(Active { app, windows, jump, icon, display_name: None, menu: Menu::new(fixed), sections: Vec::new() });
+        self.active = Some(Active { app, mon, windows, jump, icon, display_name: None, menu: Menu::new(fixed), sections: Vec::new() });
         self.shown = true;
         self.closing = false;
         // (a menu that moves from one icon to another does not ease in again from nothing)
@@ -563,7 +568,7 @@ impl MenuView {
                     });
                 }
             }
-            RowId::Fixed(Fixed::Open) => super::actions::middle_click_app(&a.app),
+            RowId::Fixed(Fixed::Open) => super::actions::middle_click_app(&a.app, super::open_here::wish(a.mon, &a.app, cx)),
             RowId::Fixed(Fixed::RunAsAdmin) => {
                 if let Some(file) = a.app.launch.as_ref().and_then(|l| l.file()).map(|p| p.to_path_buf()) {
                     // Windows shows its consent prompt: the user asked for it with this row. (A shortcut brings its arguments
@@ -598,6 +603,14 @@ impl MenuView {
             }
             RowId::Fixed(Fixed::Pin) => super::own_pins::set_pinned(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::Unpin) => super::own_pins::set_pinned(a.app.clone(), false, cx),
+            RowId::Fixed(Fixed::PinHere) => {
+                // (a dock that went while the menu was open has no screen to give the pin to)
+                let dock = host::monitor_name_on(a.mon, cx);
+                if a.mon.is_home() || dock.is_some() {
+                    super::own_pins::pin_to_screen(a.app.clone(), dock, cx);
+                }
+            }
+            RowId::Fixed(Fixed::PinEverywhere) => super::own_pins::set_pinned(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::PinStart) => super::start::pin_dock_app(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::UnpinStart) => super::start::pin_dock_app(a.app.clone(), false, cx),
             RowId::Fixed(Fixed::MoveToMonitor(number)) => {
@@ -653,11 +666,7 @@ impl MenuView {
             RowId::Fixed(Fixed::EndTask) => {
                 // The user chose "end task": the app's processes are ended without being asked (off the UI thread; the windows are
                 // checked again there, so a handle that went to another program meanwhile ends nothing).
-                let (windows, name) = (a.windows.clone(), a.app.name.clone());
-                std::thread::spawn(move || {
-                    let (ended, refused) = winops::end_task(&windows);
-                    log::info!("dock: end task for {name:?}: {ended} process(es) ended, {refused} refused");
-                });
+                super::actions::end_task_app(a.windows.clone(), a.app.name.clone());
             }
         }
         self.closing = true;
@@ -783,6 +792,8 @@ pub(super) fn fixed_label(f: Fixed, app_name: &str) -> (Option<L>, String) {
         Fixed::FitToScreen => (Some(L::Maximize2), t!("Ekrana sığdır").to_string()),
         Fixed::Pin => (Some(L::Pin), t!("Dock'a sabitle").to_string()),
         Fixed::Unpin => (Some(L::PinOff), t!("Dock'tan kaldır").to_string()),
+        Fixed::PinHere => (Some(L::Pin), t!("Yalnızca bu ekrana sabitle").to_string()),
+        Fixed::PinEverywhere => (Some(L::Pin), t!("Her ekrana sabitle").to_string()),
         Fixed::PinStart => (Some(L::Pin), t!("Başlat'a sabitle").to_string()),
         Fixed::UnpinStart => (Some(L::PinOff), t!("Başlat'tan kaldır").to_string()),
         Fixed::CloseWindow => (Some(L::X), t!("Pencereyi kapat").to_string()),
@@ -905,6 +916,8 @@ mod tests {
     fn the_fixed_rows_read_in_turkish_and_the_count_is_in_brackets() {
         assert_eq!(fixed_label(Fixed::Pin, "x").1, "Dock'a sabitle");
         assert_eq!(fixed_label(Fixed::Unpin, "x").1, "Dock'tan kaldır");
+        assert_eq!(fixed_label(Fixed::PinHere, "x").1, "Yalnızca bu ekrana sabitle");
+        assert_eq!(fixed_label(Fixed::PinEverywhere, "x").1, "Her ekrana sabitle");
         assert_eq!(fixed_label(Fixed::CloseWindow, "x").1, "Pencereyi kapat");
         assert_eq!(fixed_label(Fixed::CloseAll(3), "x").1, "Tüm pencereleri kapat (3)");
         assert_eq!(fixed_label(Fixed::EndTask, "x").1, "Görevi sonlandır");

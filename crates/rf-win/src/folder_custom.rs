@@ -8,33 +8,21 @@ use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttr
 use windows::Win32::UI::Shell::{PickIconDlg, SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify};
 use windows::core::PCWSTR;
 
+use crate::localized::decode_with_codepage;
 use crate::wide::{from_wide, wide};
 
 const SECTION: &str = ".ShellClassInfo";
+const TAGS_SECTION: &str = "{F29F85E0-4FF9-1068-AB91-08002B27B3D9}";
 const ATTR_READONLY: u32 = 0x1;
 const ATTR_HIDDEN: u32 = 0x2;
 const ATTR_SYSTEM: u32 = 0x4;
 const ATTR_NORMAL: u32 = 0x80;
 
-/// desktop.ini bytes → text: UTF-16 (either byte order) or UTF-8 with a BOM, else ANSI-ish (UTF-8 when it
-/// is valid, otherwise one char per byte).
+/// desktop.ini bytes → text. A file without a mark is the PC's ANSI code page unless it is valid UTF-8, the way the folder's own
+/// name is read from it (`localized`). It was read as one character per byte, so an icon in a folder with a Chinese name was looked
+/// for under a garbled path, and choosing another icon wrote the garbled text of every other key back (issue 6138).
 fn decode(b: &[u8]) -> String {
-    let u16s = |b: &[u8], le: bool| -> String {
-        let v: Vec<u16> = b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
-        String::from_utf16_lossy(&v)
-    };
-    if b.starts_with(&[0xff, 0xfe]) {
-        u16s(&b[2..], true)
-    } else if b.starts_with(&[0xfe, 0xff]) {
-        u16s(&b[2..], false)
-    } else if b.starts_with(&[0xef, 0xbb, 0xbf]) {
-        String::from_utf8_lossy(&b[3..]).into_owned()
-    } else {
-        match std::str::from_utf8(b) {
-            Ok(s) => s.to_string(),
-            Err(_) => b.iter().map(|&c| c as char).collect(),
-        }
-    }
+    decode_with_codepage(b, crate::encoding::legacy_ansi_codepage())
 }
 
 /// What Explorer writes: UTF-16LE with a BOM.
@@ -221,6 +209,111 @@ pub fn set_folder_icon(dir: &Path, icon: Option<(&str, i32)>) -> anyhow::Result<
     Ok(())
 }
 
+/// Writes `bytes` to `ini` via a sibling temp file and rename so a failed write leaves the old file intact (issue 6059).
+fn write_ini_atomic(ini: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = ini.with_file_name("desktop.ini.rf-tmp");
+    let existed = ini.exists();
+    let old_attrs = if existed { attrs_of(ini) } else { None };
+    let write_res = (|| -> std::io::Result<()> {
+        // (a new file, never one that lies there already: under a link of that name the write would go elsewhere)
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::File::create_new(&tmp)?;
+        use std::io::Write;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if existed {
+        // hidden + system must come off before replacing on Windows
+        if let Err(e) = set_raw_attrs(ini, ATTR_NORMAL) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, ini) {
+        let _ = std::fs::remove_file(&tmp);
+        if let Some(a) = old_attrs {
+            let _ = set_raw_attrs(ini, a);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Normalizes folder tag entries: trims whitespace, drops empties, and deduplicates case-insensitively.
+pub fn normalize_folder_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in tags.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Reads a folder's Windows Explorer tags from its `desktop.ini` (ANSI, UTF-8, or UTF-16LE/BE; issue 6059).
+pub fn folder_tags(dir: &Path) -> Vec<String> {
+    let text = match std::fs::read(dir.join("desktop.ini")) {
+        Ok(b) => decode(&b),
+        Err(_) => return Vec::new(),
+    };
+    rf_core::wintags::folder_tags(&text)
+}
+
+/// Writes or clears a folder's Windows Explorer tags (`Prop5=31,Tag1;Tag2`) in `desktop.ini` (issue 6059).
+/// Preserves all other sections and keys (including ANSI-encoded ones decoded in the system code page),
+/// replaces the file atomically via a temp file + rename, sets hidden + system on `desktop.ini`, and
+/// ensures the folder keeps `READONLY` so Explorer reads it.
+pub fn set_folder_tags(dir: &Path, tags: &[String]) -> anyhow::Result<()> {
+    let ini = dir.join("desktop.ini");
+    // a file that is there but cannot be read is left alone: written from nothing it would lose the folder's icon and the rest
+    let (mut lines, existed) = match std::fs::read(&ini) {
+        Ok(b) => (decode(&b).lines().map(str::to_string).collect::<Vec<_>>(), true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+        Err(e) => return Err(e.into()),
+    };
+    let clean = normalize_folder_tags(tags);
+    if !clean.is_empty() {
+        set_key(&mut lines, TAGS_SECTION, "Prop5", &format!("31,{}", clean.join(";")));
+        tidy(&mut lines);
+        let mut text = lines.join("\r\n");
+        text.push_str("\r\n");
+        write_ini_atomic(&ini, &encode(&text))?;
+        set_raw_attrs(&ini, ATTR_HIDDEN | ATTR_SYSTEM)?;
+        let cur = attrs_of(dir).unwrap_or(0);
+        if cur & ATTR_READONLY == 0 {
+            set_raw_attrs(dir, cur | ATTR_READONLY)?;
+        }
+    } else if existed {
+        remove_key(&mut lines, TAGS_SECTION, "Prop5");
+        let empty = tidy(&mut lines);
+        if empty {
+            set_raw_attrs(&ini, ATTR_NORMAL)?;
+            std::fs::remove_file(&ini)?;
+            let cur = attrs_of(dir).unwrap_or(0);
+            if cur & ATTR_READONLY != 0 {
+                let a = cur & !ATTR_READONLY;
+                set_raw_attrs(dir, if a == 0 { ATTR_NORMAL } else { a })?;
+            }
+        } else {
+            let mut text = lines.join("\r\n");
+            text.push_str("\r\n");
+            write_ini_atomic(&ini, &encode(&text))?;
+            set_raw_attrs(&ini, ATTR_HIDDEN | ATTR_SYSTEM)?;
+        }
+    } else {
+        return Ok(());
+    }
+    let w = wide(dir);
+    // SAFETY: a NUL-terminated wide path, read during the call
+    unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(w.as_ptr() as *const _), None) };
+    Ok(())
+}
+
 /// The variables a folder's `desktop.ini` may use in the path of its icon: the places Windows and programs keep icon files in.
 ///
 /// WHY NOT EVERY VARIABLE (a private security report, 2026-12-15). The path is written by whoever made the folder, which on a share,
@@ -382,6 +475,23 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Issue 6138: a desktop.ini in the PC's ANSI code page (here Chinese, 936), as programs write it without a mark.
+    #[test]
+    fn an_ansi_file_is_read_in_the_code_page_of_the_pc() {
+        let mut raw = b"[.ShellClassInfo]\r\nIconResource=E:\\awa\\".to_vec();
+        raw.extend_from_slice(&[0xCE, 0xC4, 0xBC, 0xFE, 0xBC, 0xD0]); // 文件夹
+        raw.extend_from_slice(b"\\imageres.icl,3\r\n");
+        let lines: Vec<String> = decode_with_codepage(&raw, 936).lines().map(str::to_string).collect();
+        assert_eq!(get_key(&lines, SECTION, "IconResource").as_deref(), Some(r"E:\awa\文件夹\imageres.icl,3"));
+        // the other forms: UTF-8 without a mark, UTF-8 and UTF-16 with one
+        let text = "[.ShellClassInfo]\r\nInfoTip=文件夹\r\n";
+        assert_eq!(decode(text.as_bytes()), text);
+        assert_eq!(decode(&[&[0xEF, 0xBB, 0xBF], text.as_bytes()].concat()), text);
+        assert_eq!(decode(&encode(text)), text);
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(decode(&be), text);
+    }
+
     #[test]
     fn env_expansion() {
         assert_eq!(expand_env("100%"), "100%");
@@ -415,5 +525,36 @@ mod tests {
         assert!(!icon_on_another_computer(p(r"\\?\UNC\nas\media\a.ico"), Some(p(r"\\nas\media\Films"))));
         // a device path is no icon file
         assert!(icon_on_another_computer(p(r"\\.\pipe\x"), Some(p(r"D:\Music"))));
+    }
+
+    #[test]
+    fn folder_tags_round_trip_preserves_other_keys_and_cleans_up() {
+        let d = std::env::temp_dir().join(format!("rf-wintags-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ini = d.join("desktop.ini");
+        std::fs::write(&ini, "[.ShellClassInfo]\r\nIconResource=x.ico,0\r\nInfoTip=KeepMe\r\n").unwrap();
+
+        set_folder_tags(&d, &["Games".into(), " Work ".into(), "games".into()]).unwrap();
+        assert_eq!(folder_tags(&d), ["Games", "Work"]);
+        assert!(attrs_of(&d).unwrap() & ATTR_READONLY != 0);
+        let text = decode(&std::fs::read(&ini).unwrap());
+        assert!(text.contains("IconResource=x.ico,0") && text.contains("InfoTip=KeepMe"), "{text}");
+
+        // what lies under the temporary name is not written into, and nothing is left there
+        std::fs::write(d.join("desktop.ini.rf-tmp"), "old").unwrap();
+        set_folder_tags(&d, &["Work".into()]).unwrap();
+        assert_eq!(folder_tags(&d), ["Work"]);
+        assert!(!d.join("desktop.ini.rf-tmp").exists());
+
+        // Clearing tags removes Prop5 while leaving existing icon & note intact.
+        set_folder_tags(&d, &[]).unwrap();
+        assert!(folder_tags(&d).is_empty());
+        let text = decode(&std::fs::read(&ini).unwrap());
+        assert!(text.contains("IconResource=x.ico,0") && text.contains("InfoTip=KeepMe") && !text.contains("Prop5"), "{text}");
+
+        set_raw_attrs(&ini, ATTR_NORMAL).unwrap();
+        set_raw_attrs(&d, 0x10).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

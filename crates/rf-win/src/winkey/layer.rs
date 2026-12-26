@@ -44,7 +44,7 @@ use std::sync::Arc;
 use super::machine::{VK_D, VK_E, VK_I, VK_LWIN, VK_X, VK_OEM_PERIOD, VK_R, VK_RWIN, VK_S, VK_SPACE, VK_V, WinMachine, WinOutcome};
 use super::mask::MaskSender;
 use super::shared::PanelMode;
-use super::queue::{ClipKey, EmojiKey, Posted};
+use super::queue::{ClipKey, EmojiEdit, EmojiKey, Posted};
 use super::service::KeyProbe;
 use super::shared::{Shared, Tracked};
 use crate::switcher::chord::{Chord, Effect, Key};
@@ -81,14 +81,18 @@ pub struct KeyLayer {
     // Mouse Without Borders injects both keys. Keep these separate from physical presses and Start taps.
     remote_win: [bool; 2],
     /// None while up, otherwise whether we took the first press. Repeats and release follow it.
-    remote_keys: [Option<bool>; 2],
+    remote_keys: [Option<bool>; 5],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
     combo_down: [bool; 23],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The clipboard panel's keys whose press was swallowed and whose release is still to come, indexed by `ClipKey::index`.
     clip_down: [Option<u16>; ClipKey::ALL.len()],
+    /// True when the held `clip_down` key was taken as a non-repeating edit chord (issue 5981).
+    clip_once: [bool; ClipKey::ALL.len()],
     text_down: [u16; 256],
+    /// True when the held `text_down` key was taken as a non-repeating shortcut like Ctrl+A/C/V/X (issue 5981).
+    text_once: [bool; 256],
     locks: [bool; 2],
     lock_down: [bool; 2],
     /// The Esc of Ctrl+Shift+Esc was swallowed and its release is still to come (rule 10).
@@ -109,11 +113,13 @@ impl KeyLayer {
             given_up: false,
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
             remote_win: [false; 2],
-            remote_keys: [None; 2],
+            remote_keys: [None; 5],
             combo_down: [false; 23],
             combo_masked: false,
             clip_down: [None; ClipKey::ALL.len()],
+            clip_once: [false; ClipKey::ALL.len()],
             text_down: [0; 256],
+            text_once: [false; 256],
             locks: [false; 2],
             lock_down: [false; 2],
             task_manager_down: false,
@@ -181,13 +187,14 @@ impl KeyLayer {
             match k.vk {
                 VK_LWIN => self.remote_win[0] = k.down,
                 VK_RWIN => self.remote_win[1] = k.down,
-                VK_E | VK_SPACE => {
+                // (Win+Tab too: a mouse's button that sends it, as its software does, opened nothing in shell mode, issue 5946)
+                VK_E | VK_SPACE | super::machine::VK_TAB => {
                     // An injected pulse still cancels a pending physical Win tap.
                     self.win.feed(k.vk, k.down, true, false);
-                    let (slot, combo) = if k.vk == VK_E {
-                        (0, super::machine::Combo::Explorer)
-                    } else {
-                        (1, super::machine::Combo::NextLayout)
+                    let (slot, combo) = match k.vk {
+                        VK_E => (0, super::machine::Combo::Explorer),
+                        VK_SPACE => (1, super::machine::Combo::NextLayout),
+                        _ => (2, super::machine::Combo::TaskView),
                     };
                     if !k.down {
                         return self.remote_keys[slot].take().unwrap_or(false);
@@ -216,6 +223,38 @@ impl KeyLayer {
                         self.shared.post(Posted::WinCombo(combo));
                         return !log_only;
                     }
+                }
+                // Win+. and Win+V from a mouse's button, as its software sends them: Windows' own panel came up (issue 6166). Only while
+                // such a Windows key is down, or for the release of a press seen then: a period or V a program types goes its usual way.
+                VK_OEM_PERIOD | VK_V if self.remote_win.contains(&true) || self.remote_keys[3 + usize::from(k.vk == VK_V)].is_some() => {
+                    use crate::shellhost::input_panel::View;
+                    self.win.feed(k.vk, k.down, true, false);
+                    let (slot, view, on) = match k.vk {
+                        VK_V => (4, View::Clipboard, self.shared.history_on()),
+                        _ => (3, View::Emoji, self.shared.emoji_on()),
+                    };
+                    if !k.down {
+                        return self.remote_keys[slot].take().unwrap_or(false);
+                    }
+                    if let Some(taken) = self.remote_keys[slot] {
+                        return taken;
+                    }
+                    self.remote_keys[slot] = Some(false);
+                    let ours = on && ((self.shared.win_on() && self.shared.combos_on()) || self.shared.panel_available(view));
+                    if !ours || stand_down || log_only || self.shared.remote_in_front()
+                        || k.mods.shift() || k.mods.ctrl() || k.flags & LLKHF_ALTDOWN != 0 {
+                        return false;
+                    }
+                    if let Some(probe) = &self.probe {
+                        self.remote_win[0] = self.remote_win[0] && probe.down(VK_LWIN);
+                        self.remote_win[1] = self.remote_win[1] && probe.down(VK_RWIN);
+                    }
+                    // (a post that fails leaves the shortcut to Windows, as for the keyboard's own)
+                    if !self.remote_win.contains(&true) || !self.shared.try_post_with_mask(Posted::WinCombo(super::machine::Combo::InputPanel(view)), true) {
+                        return false;
+                    }
+                    self.remote_keys[slot] = Some(true);
+                    return true;
                 }
                 _ => {}
             }
@@ -367,28 +406,53 @@ impl KeyLayer {
         }
         let key = ClipKey::from_vk(k.vk);
         let (session, mode) = self.shared.panel_route();
-        if matches!(k.vk, 0x08 | 0x20 | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x6f | 0xba..=0xc2 | 0xdb..=0xdf | 0xe2) {
+        let no_alt = k.flags & LLKHF_ALTDOWN == 0 && !self.held.lalt && !self.held.ralt;
+        let search_edit = if mode == PanelMode::Search {
+            search_text_edit(k.vk, k.mods.ctrl(), k.mods.shift(), no_alt)
+        } else {
+            None
+        };
+        if matches!(k.vk, 0x08 | 0x20 | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x6f | 0xba..=0xc2 | 0xdb..=0xdf | 0xe2)
+            || (k.vk == 0x2d && (self.text_down[0x2d] != 0 || search_edit.is_some()))
+        {
             let slot = &mut self.text_down[k.vk as usize];
+            let once = &mut self.text_once[k.vk as usize];
             let held = *slot;
             if held != 0 && !k.down {
                 *slot = 0;
+                *once = false;
+                return Some(!log_only);
+            }
+            if held != 0 && *once {
+                // Swallow auto-repeats of a non-repeating edit chord even if Ctrl came up first (issue 5981).
                 return Some(!log_only);
             }
             let altgr = self.held.ralt && !self.held.lalt && k.mods.ctrl();
-            let plain = !k.mods.ctrl() && k.flags & LLKHF_ALTDOWN == 0 && !self.held.lalt && !self.held.ralt;
-            if session != 0 && mode == PanelMode::Search && !log_only && !k.late && k.down && !self.shared.standing_down()
-                && !self.win.any_down() && (plain || (altgr && k.vk != 0x08)) && (held == 0 || held == session) {
-                let key = if k.vk == 0x08 {
-                    EmojiKey::Backspace
-                } else {
-                    EmojiKey::Text { vk: k.vk as u8, scan: k.scan as u16, extended: k.flags & 1 != 0,
-                        shift: k.mods.shift(), altgr, caps: self.locks[0], num: self.locks[1] }
-                };
-                if self.shared.try_post(Posted::EmojiKey { key, session }) {
-                    *slot = session;
-                    return Some(true);
+            let plain = !k.mods.ctrl() && no_alt;
+            if session != 0 && mode == PanelMode::Search && !log_only && !stale && !k.late && k.down && !self.shared.standing_down()
+                && !self.win.any_down() && (held == 0 || held == session)
+            {
+                if let Some(edit) = search_edit {
+                    if self.shared.try_post(Posted::EmojiKey { key: EmojiKey::Edit(edit), session }) {
+                        *slot = session;
+                        *once = !edit.repeats();
+                        return Some(true);
+                    }
+                    return Some(held != 0);
                 }
-                return Some(held != 0);
+                if k.vk != 0x2d && (plain || (altgr && k.vk != 0x08)) {
+                    let key = if k.vk == 0x08 {
+                        EmojiKey::Backspace
+                    } else {
+                        EmojiKey::Text { vk: k.vk as u8, scan: k.scan as u16, extended: k.flags & 1 != 0,
+                            shift: k.mods.shift(), altgr, caps: self.locks[0], num: self.locks[1] }
+                    };
+                    if self.shared.try_post(Posted::EmojiKey { key, session }) {
+                        *slot = session;
+                        return Some(true);
+                    }
+                    return Some(held != 0);
+                }
             }
             if held != 0 {
                 return Some(!log_only);
@@ -399,17 +463,35 @@ impl KeyLayer {
             self.shared.revoke_emoji(session);
             return None;
         }
-        let plain = !stale && !k.late && !k.mods.ctrl() && k.flags & LLKHF_ALTDOWN == 0 && !self.win.any_down();
+        let clean = !stale && !k.late && no_alt && !self.win.any_down();
+        let plain = clean && !k.mods.ctrl();
         if let Some(key) = key && let Some(held) = self.clip_down[key.index()] {
             if !k.down {
                 self.clip_down[key.index()] = None;
-            } else if plain && held == session && key.repeats() {
+                self.clip_once[key.index()] = false;
+            } else if !self.clip_once[key.index()] && held == session && clean {
                 if session != 0 && !self.shared.standing_down() {
-                    self.shared.post(Posted::EmojiKey { key: EmojiKey::Nav(key), session });
-                } else if session == 0 && self.shared.clip_open() {
+                    if mode == PanelMode::Search && let Some(edit) = search_nav_edit(key, k.mods.ctrl(), k.mods.shift()) {
+                        if edit.repeats() {
+                            self.shared.post(Posted::EmojiKey { key: EmojiKey::Edit(edit), session });
+                        }
+                    } else if !k.mods.ctrl() && !k.mods.shift() && key.repeats() {
+                        self.shared.post(Posted::EmojiKey { key: EmojiKey::Nav(key), session });
+                    }
+                } else if session == 0 && plain && !k.mods.shift() && key.repeats() && self.shared.clip_open() {
                     self.shared.post(Posted::ClipKey(key));
                 }
             }
+            return Some(!log_only);
+        }
+        if session != 0 && mode == PanelMode::Search && clean && k.down && !self.shared.standing_down()
+            && let Some(key) = key && let Some(edit) = search_nav_edit(key, k.mods.ctrl(), k.mods.shift())
+        {
+            if !self.shared.try_post(Posted::EmojiKey { key: EmojiKey::Edit(edit), session }) {
+                return None;
+            }
+            self.clip_down[key.index()] = Some(session);
+            self.clip_once[key.index()] = !edit.repeats();
             return Some(!log_only);
         }
         if !plain || !k.down {
@@ -591,6 +673,38 @@ fn combo_slot(vk: u32) -> Option<usize> {
         // (Win+A and Win+N: the dock's control centre and notifications)
         super::machine::VK_A => Some(21),
         super::machine::VK_N => Some(22),
+        _ => None,
+    }
+}
+
+/// Editing shortcuts belonging to the Emoji search box when Alt and Win are up (issue 5981).
+fn search_text_edit(vk: u32, ctrl: bool, shift: bool, no_alt: bool) -> Option<EmojiEdit> {
+    if !no_alt {
+        return None;
+    }
+    match (vk, ctrl, shift) {
+        (0x08, true, false) => Some(EmojiEdit::WordBackspace),
+        (0x41, true, false) => Some(EmojiEdit::SelectAll),
+        (0x43, true, false) | (0x2D, true, false) => Some(EmojiEdit::Copy),
+        (0x56, true, _) | (0x2D, false, true) => Some(EmojiEdit::Paste),
+        (0x58, true, false) => Some(EmojiEdit::Cut),
+        _ => None,
+    }
+}
+
+/// Cursor-movement, selection, and delete keys belonging to the Emoji search box (issue 5981).
+fn search_nav_edit(key: ClipKey, ctrl: bool, shift: bool) -> Option<EmojiEdit> {
+    match key {
+        ClipKey::Left if ctrl || shift => Some(EmojiEdit::MoveLeft { word: ctrl, extend: shift }),
+        ClipKey::Right if ctrl || shift => Some(EmojiEdit::MoveRight { word: ctrl, extend: shift }),
+        ClipKey::Home if ctrl || shift => Some(EmojiEdit::MoveHome { extend: shift }),
+        ClipKey::End if ctrl || shift => Some(EmojiEdit::MoveEnd { extend: shift }),
+        ClipKey::Delete => match (ctrl, shift) {
+            (false, false) => Some(EmojiEdit::Delete),
+            (true, false) => Some(EmojiEdit::WordDelete),
+            (false, true) => Some(EmojiEdit::Cut),
+            (true, true) => None,
+        },
         _ => None,
     }
 }
@@ -1319,6 +1433,29 @@ mod tests {
     }
 
     #[test]
+    fn an_injected_win_period_or_v_opens_our_panel_once_per_press() {
+        // issue 6166: a mouse button whose software sends Win+. brought up Windows' panel
+        use crate::shellhost::input_panel::View;
+        use crate::winkey::Combo;
+        for (vk, scan, view) in [(VK_OEM_PERIOD, 0x34, View::Emoji), (VK_V, 0x2F, View::Clipboard)] {
+            for on in [false, true] {
+                let mut r = rig_with(false, false, false);
+                r.shared.set_emoji(on && vk == VK_OEM_PERIOD);
+                r.shared.set_history(on && vk == VK_V);
+                assert!(!r.feed.push_raw(vk, scan, LLKHF_INJECTED, true), "typed by a program, with no Windows key");
+                assert!(!r.feed.push_raw(vk, scan, LLKHF_INJECTED, false));
+                assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, true));
+                assert_eq!(r.feed.push_raw(vk, scan, LLKHF_INJECTED, true), on);
+                assert_eq!(r.feed.push_raw(vk, scan, LLKHF_INJECTED, true), on, "a repeat follows its press");
+                assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, false));
+                assert_eq!(r.feed.push_raw(vk, scan, LLKHF_INJECTED, false), on, "the release too, also after the Windows key's");
+                assert!(!r.feed.push_raw(vk, scan, LLKHF_INJECTED, true));
+                assert_eq!(r.posted(), if on { vec![Posted::WinCombo(Combo::InputPanel(view))] } else { vec![] });
+            }
+        }
+    }
+
+    #[test]
     fn an_undeliverable_period_passes_without_masking() {
         let mut r = rig_with(false, false, false);
         r.shared.set_emoji(true);
@@ -1359,9 +1496,10 @@ mod tests {
 
     #[test]
     fn only_tab_accepts_shift_in_the_grid() {
+        use super::PanelMode;
         let mut r = rig_with(false, false, false);
         r.shared.set_emoji(true);
-        r.shared.set_emoji_session(9);
+        r.shared.set_panel_session(9, PanelMode::Browse);
         assert!(!r.key(VK_LSHIFT, 0x2A, true, false));
         assert!(!r.key(LEFT, 0x4B, true, false));
         assert!(!r.key(LEFT, 0x4B, false, false));
@@ -1373,13 +1511,14 @@ mod tests {
     }
 
     #[test]
-    fn emoji_takes_altgr_but_leaves_shortcuts_and_ime_keys_alone() {
+    fn emoji_takes_altgr_but_leaves_unrelated_shortcuts_and_ime_keys_alone() {
         let mut r = rig_with(false, false, false);
         r.shared.set_emoji(true);
         r.shared.set_emoji_session(3);
+        // Unrelated Ctrl shortcuts (e.g. Ctrl+F) and Ctrl+Alt+A still pass through.
         assert!(!r.key(VK_LCONTROL, 0, true, false));
-        assert!(!r.key(A, 0, true, false));
-        assert!(!r.key(A, 0, false, false));
+        assert!(!r.key(0x46, 0, true, false));
+        assert!(!r.key(0x46, 0, false, false));
         assert!(!r.alt_down());
         assert!(!r.key(A, 0, true, true));
         assert!(!r.key(A, 0, false, true));
@@ -1393,6 +1532,80 @@ mod tests {
         assert!(!r.key(0xe5, 0, true, false));
         assert!(!r.shared.renew_emoji(3));
         assert!(r.key(A, 0x1e, false, false));
+    }
+
+    #[test]
+    fn emoji_search_swallows_edit_shortcuts_and_selection_keys_without_leaking() {
+        use super::super::queue::EmojiEdit;
+        use super::PanelMode;
+        let mut r = rig_with(false, false, false);
+        r.shared.set_emoji(true);
+        r.shared.set_emoji_session(5);
+
+        // Ctrl+A/C/V/X and Ctrl+Backspace are swallowed in Search mode; repeats of Ctrl+A do not re-post
+        // even if Ctrl is released while A is still held.
+        assert!(!r.key(VK_LCONTROL, 0x1D, true, false));
+        assert!(r.key(A, 0x1E, true, false));
+        assert!(r.key(A, 0x1E, true, false));
+        assert!(!r.key(VK_LCONTROL, 0x1D, false, false));
+        assert!(r.key(A, 0x1E, true, false), "held A after Ctrl+A must not start typing plain 'a'");
+        assert!(r.key(A, 0x1E, false, false));
+
+        assert!(!r.key(VK_LCONTROL, 0x1D, true, false));
+        for (vk, scan) in [(0x43, 0x2E), (0x56, 0x2F), (0x58, 0x2D), (0x08, 0x0E)] {
+            assert!(r.key(vk, scan, true, false));
+            assert!(r.key(vk, scan, false, false));
+        }
+        // Ctrl+Left, Ctrl+Shift+Right, Ctrl+Delete
+        assert!(r.key(LEFT, 0x4B, true, false));
+        assert!(r.key(LEFT, 0x4B, false, false));
+        assert!(!r.key(VK_LSHIFT, 0x2A, true, false));
+        assert!(r.key(0x27, 0x4D, true, false));
+        assert!(r.key(0x27, 0x4D, false, false));
+        assert!(!r.key(VK_LSHIFT, 0x2A, false, false));
+        assert!(r.key(DELETE, 0x53, true, false));
+        assert!(r.key(DELETE, 0x53, false, false));
+        assert!(!r.key(VK_LCONTROL, 0x1D, false, false));
+
+        // Plain Delete, Shift+Left, Shift+Home, Shift+End, Shift+Insert, Ctrl+Insert
+        assert!(r.key(DELETE, 0x53, true, false));
+        assert!(r.key(DELETE, 0x53, false, false));
+        assert!(!r.key(VK_LSHIFT, 0x2A, true, false));
+        assert!(r.key(LEFT, 0x4B, true, false));
+        assert!(r.key(LEFT, 0x4B, true, false), "Shift+Left repeats");
+        assert!(r.key(LEFT, 0x4B, false, false));
+        assert!(r.key(0x24, 0x47, true, false));
+        assert!(r.key(0x24, 0x47, false, false));
+        assert!(r.key(0x23, 0x4F, true, false));
+        assert!(r.key(0x23, 0x4F, false, false));
+        assert!(r.key(0x2D, 0x52, true, false));
+        assert!(r.key(0x2D, 0x52, false, false));
+        assert!(!r.key(VK_LSHIFT, 0x2A, false, false));
+
+        assert_eq!(r.posted(), vec![
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::SelectAll), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::Copy), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::Paste), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::Cut), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::WordBackspace), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::MoveLeft { word: true, extend: false }), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::MoveRight { word: true, extend: true }), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::WordDelete), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::Delete), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::MoveLeft { word: false, extend: true }), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::MoveLeft { word: false, extend: true }), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::MoveHome { extend: true }), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::MoveEnd { extend: true }), session: 5 },
+            Posted::EmojiKey { key: EmojiKey::Edit(EmojiEdit::Paste), session: 5 },
+        ]);
+
+        // On non-search tabs (Browse / Clipboard), Ctrl+A/C/V/X pass through untouched.
+        r.shared.set_panel_session(6, PanelMode::Browse);
+        assert!(!r.key(VK_LCONTROL, 0x1D, true, false));
+        assert!(!r.key(A, 0x1E, true, false));
+        assert!(!r.key(A, 0x1E, false, false));
+        assert!(!r.key(VK_LCONTROL, 0x1D, false, false));
+        assert!(r.posted().is_empty());
     }
 
     #[test]
@@ -2278,6 +2491,25 @@ mod tests {
         }
         assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, false));
         assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer), Posted::WinCombo(Combo::NextLayout)]);
+    }
+
+    #[test]
+    fn an_injected_win_tab_opens_the_switcher_only_in_shell_mode() {
+        // issue 5946: a mouse button whose software sends Win+Tab opened nothing with no Explorer
+        use crate::winkey::Combo;
+        for shell in [false, true] {
+            let mut r = rig();
+            r.shared.set_combos(shell);
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, true));
+            assert_eq!(r.feed.push_raw(0x09, 0x0F, LLKHF_INJECTED, true), shell, "the press is taken in shell mode only");
+            assert_eq!(r.feed.push_raw(0x09, 0x0F, LLKHF_INJECTED, false), shell, "and so is its release");
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5b, LLKHF_INJECTED, false));
+            if shell {
+                assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::TaskView)]);
+            } else {
+                assert!(r.posted().is_empty(), "beside Explorer Win+Tab stays Task View");
+            }
+        }
     }
 
     #[test]

@@ -281,6 +281,8 @@ pub fn paste_enabled(ctx: &BgCtx) -> bool {
 pub enum ViewCmd {
     /// One of the three sizes; the chosen one is marked with a dot.
     Size(IconSize),
+    /// "Simge aralığı": how much room is between the icons, one of `Room::ALL` in a menu of its own (issue 4108).
+    Spacing,
     AutoArrange,
     /// "Simgeleri kılavuz çizgisine hizala".
     AlignToGrid,
@@ -288,13 +290,14 @@ pub enum ViewCmd {
     ShowIcons,
 }
 
-/// Görünüm: the three sizes (largest first, as Windows lists them), the two arrangement switches, the switch for the icons.
+/// Görünüm: the three sizes (largest first, as Windows lists them), the room between the icons, the two arrangement switches, the
+/// switch for the icons.
 pub fn view_menu(ctx: &BgCtx) -> Vec<Row<ViewCmd>> {
     use ViewCmd::*;
     join(vec![
         vec![Row::Cmd(Size(IconSize::Large), true), Row::Cmd(Size(IconSize::Medium), true), Row::Cmd(Size(IconSize::Small), true)],
         // (the arrangement is our own layout file: allowed in the protected preview, like moving an icon)
-        vec![Row::Cmd(AutoArrange, true), Row::Cmd(AlignToGrid, true)],
+        vec![Row::Cmd(Spacing, true), Row::Cmd(AutoArrange, true), Row::Cmd(AlignToGrid, true)],
         vec![Row::Cmd(ShowIcons, !ctx.icons_forced_hidden)],
     ])
 }
@@ -680,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn gorunum_holds_the_three_sizes_the_two_arrangement_switches_and_the_icons_switch() {
+    fn gorunum_holds_the_three_sizes_the_spacing_the_two_arrangement_switches_and_the_icons_switch() {
         use ViewCmd::*;
         let m = view_menu(&BgCtx::default());
         assert_eq!(
@@ -690,6 +693,7 @@ mod tests {
                 Row::Cmd(Size(IconSize::Medium), true),
                 Row::Cmd(Size(IconSize::Small), true),
                 Row::Sep,
+                Row::Cmd(Spacing, true),
                 Row::Cmd(AutoArrange, true),
                 Row::Cmd(AlignToGrid, true),
                 Row::Sep,

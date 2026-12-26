@@ -14,7 +14,7 @@ use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 
 use crate::settings::{self, Settings};
 use crate::settings_nav::{Place, Sub};
-use crate::settings_view::{button, mark_found, open_place, path_text, shell};
+use crate::settings_view::{WORDS_MIN, button, mark_found, open_place, path_text, shell};
 use crate::t;
 use crate::theme::{self, Palette};
 
@@ -172,16 +172,20 @@ fn row(p: &Palette, title: String, line: String, right: Vec<AnyElement>) -> AnyE
                 .pl_4()
                 .pr_2()
                 .py_2()
-                .gap_3()
+                .gap_x_3()
+                .gap_y(space::SM)
                 .items_center()
+                // (as on the pages' cards, what stands at the right goes under the words when both don't fit: the taskbar layout's
+                // long value left its title one letter wide in a tile of two columns)
+                .flex_wrap()
                 .child(
                     v_flex()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(WORDS_MIN))
                         .child(div().text_sm().whitespace_normal().child(title))
                         .when(!line.is_empty(), |d| d.child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(line))),
                 )
-                .children(right),
+                .child(h_flex().flex_shrink_0().max_w_full().ml_auto().gap_3().items_center().children(right)),
         )
         .into_any_element()
 }
@@ -208,7 +212,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 return None;
             }
             let (value, control) = value_and_control(t.id, p, s, cx);
-            let mut right: Vec<AnyElement> = control.into_iter().map(|c| div().flex_shrink_0().child(c).into_any_element()).collect();
+            let mut right: Vec<AnyElement> = control.into_iter().map(|c| div().min_w_0().child(c).into_any_element()).collect();
             right.push(go_button(p, ("ov-go", i), sub, mark));
             Some(row(p, title, value, right))
         })
@@ -247,7 +251,8 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         });
         out.push(row(p, title.clone(), line, vec![undo, go_button(p, ("ov-recent", i), sub, Some(title))]));
     }
-    let changed = drawn(s, |d| d.differ);
+    // (DirectLook's own file counts too, issue 6082: worked out fresh, as it has no change count of its own)
+    let changed = drawn(s, |d| d.differ) + crate::settings_changed::look_changed(&crate::look::config::get(cx).clone()).len();
     if changed > 0 {
         // (the Changed view, design 4.6, M29: grouped by page, each with its own reset; the reset-all stays on Backup and reset)
         let title = t!("Varsayılandan farklı ayarlar: {n}").replace("{n}", &changed.to_string());
@@ -558,35 +563,39 @@ mod tests {
         }
         assert!(!super::recordable("starts") && !super::recordable("settings_recent") && !super::recordable("window"));
         // a merged choice (design 4.7) is one change of its row, whichever of its switches changed, and its Undo puts all of them
-        // back: the taskbar layout's 0 to 1 changes only dock_left_centre, which has no row of its own
-        let layout = |v: u8| {
-            let mut s = Settings::default();
-            crate::dock_page::set_taskbar_layout(&mut s, v);
-            s
-        };
-        let (zero, one) = (layout(0), layout(1));
-        let l = recorded(&toml::Table::try_from(&zero).unwrap(), &toml::Table::try_from(&one).unwrap(), &[], 7, super::recordable).unwrap();
-        assert_eq!(l.len(), 1, "{l:?}");
-        assert_eq!(l[0].0, "dock_apps_left");
-        let back = with_old_value(&one, &l[0].0, &l[0].1).unwrap();
-        assert_eq!(crate::dock_page::taskbar_layout_of(&back), 0);
-        // the scroll choice from "the app's volume" to "the system's": one record, and Undo turns the overall switch off again (with
-        // only dock_scroll_volume put back, both would be on and read as the system's volume still)
-        let app = Settings { dock_scroll_volume: true, dock_scroll_volume_overall: false, ..Default::default() };
-        let mut system = app.clone();
-        crate::dock_page::set_scroll_volume(&mut system, 2);
-        assert_ne!(crate::dock_page::scroll_volume_of(&system), crate::dock_page::scroll_volume_of(&app));
-        let l = recorded(&toml::Table::try_from(&app).unwrap(), &toml::Table::try_from(&system).unwrap(), &[], 8, super::recordable).unwrap();
-        assert_eq!(l.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["dock_scroll_volume"]);
-        let back = with_old_value(&system, &l[0].0, &l[0].1).unwrap();
-        assert_eq!((back.dock_scroll_volume, back.dock_scroll_volume_overall), (true, false));
-        // a merged row's other field that has a row of its own (the style's maximized backdrop) stays a record of its own
-        assert!(crate::dock_page::merged_row_of("dock_maximized_backdrop").is_none());
-        // the old value in words, as the row says it (design 4.6): a labelled switch, the Dock's merged choice, the scroll's
-        let rows = super::recent_rows(&Settings { settings_recent: vec![l[0].clone(), list[0].clone()], ..system.clone() });
-        let words: Vec<Option<String>> = rows.into_iter().map(|r| r.and_then(|r| r.2)).collect();
-        let tr = |on: bool| if on { crate::t!("Açık") } else { crate::t!("Kapalı") }.to_string();
-        assert_eq!(words, [Some(crate::t!("Uygulamanın sesi").to_string()), Some(tr(d.show_hidden))]);
+        // back: the taskbar layout's 0 to 1 changes only dock_left_centre, which has no row of its own.
+        // Linux uses a dock_page stub without the taskbar layout or scroll volume helpers (#5071).
+        #[cfg(windows)]
+        {
+            let layout = |v: u8| {
+                let mut s = Settings::default();
+                crate::dock_page::set_taskbar_layout(&mut s, v);
+                s
+            };
+            let (zero, one) = (layout(0), layout(1));
+            let l = recorded(&toml::Table::try_from(&zero).unwrap(), &toml::Table::try_from(&one).unwrap(), &[], 7, super::recordable).unwrap();
+            assert_eq!(l.len(), 1, "{l:?}");
+            assert_eq!(l[0].0, "dock_apps_left");
+            let back = with_old_value(&one, &l[0].0, &l[0].1).unwrap();
+            assert_eq!(crate::dock_page::taskbar_layout_of(&back), 0);
+            // the scroll choice from "the app's volume" to "the system's": one record, and Undo turns the overall switch off again (with
+            // only dock_scroll_volume put back, both would be on and read as the system's volume still)
+            let app = Settings { dock_scroll_volume: true, dock_scroll_volume_overall: false, ..Default::default() };
+            let mut system = app.clone();
+            crate::dock_page::set_scroll_volume(&mut system, 2);
+            assert_ne!(crate::dock_page::scroll_volume_of(&system), crate::dock_page::scroll_volume_of(&app));
+            let l = recorded(&toml::Table::try_from(&app).unwrap(), &toml::Table::try_from(&system).unwrap(), &[], 8, super::recordable).unwrap();
+            assert_eq!(l.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["dock_scroll_volume"]);
+            let back = with_old_value(&system, &l[0].0, &l[0].1).unwrap();
+            assert_eq!((back.dock_scroll_volume, back.dock_scroll_volume_overall), (true, false));
+            // a merged row's other field that has a row of its own (the style's maximized backdrop) stays a record of its own
+            assert!(crate::dock_page::merged_row_of("dock_maximized_backdrop").is_none());
+            // the old value in words, as the row says it (design 4.6): a labelled switch, the Dock's merged choice, the scroll's
+            let rows = super::recent_rows(&Settings { settings_recent: vec![l[0].clone(), list[0].clone()], ..system.clone() });
+            let words: Vec<Option<String>> = rows.into_iter().map(|r| r.and_then(|r| r.2)).collect();
+            let tr = |on: bool| if on { crate::t!("Açık") } else { crate::t!("Kapalı") }.to_string();
+            assert_eq!(words, [Some(crate::t!("Uygulamanın sesi").to_string()), Some(tr(d.show_hidden))]);
+        }
     }
 
     fn list_value(t: &toml::Table, f: &str) -> String {

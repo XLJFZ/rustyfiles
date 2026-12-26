@@ -44,7 +44,13 @@ pub struct Observation {
 impl Observation {
     /// "12°".
     pub fn text(&self) -> String {
-        temperature_text(self.temp_c)
+        self.text_in(false)
+    }
+
+    /// "12°" in Celsius or "54°" in Fahrenheit (issue 3632).
+    pub fn text_in(&self, fahrenheit: bool) -> String {
+        let t = if fahrenheit { self.temp_c * 9.0 / 5.0 + 32.0 } else { self.temp_c };
+        temperature_text(t)
     }
 
     /// The glyph for the condition, in Segoe Fluent Icons.
@@ -561,5 +567,16 @@ mod tests {
         assert!(http_get("http://api.open-meteo.com/v1/forecast", 100).is_err());
         assert!(http_get("ftp://x/y", 100).is_err());
         assert!(http_get("https://", 100).is_err());
+    }
+
+    #[test]
+    fn fahrenheit_conversion_rounds_and_formats() {
+        let o = |temp_c| Observation { temp_c, code: 0, is_day: true };
+        assert_eq!(o(0.0).text_in(false), "0°");
+        assert_eq!(o(0.0).text_in(true), "32°");
+        assert_eq!(o(100.0).text_in(true), "212°");
+        assert_eq!(o(-40.0).text_in(true), "-40°");
+        assert_eq!(o(20.0).text_in(true), "68°");
+        assert_eq!(o(-17.8).text_in(true), "0°");
     }
 }

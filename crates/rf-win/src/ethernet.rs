@@ -116,11 +116,18 @@ pub fn set_enabled(name: &str, on: bool) -> Outcome {
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     let args = wide(&netsh_args(name, on));
+    // (by its full path: it runs with administrator rights, and by the name alone another netsh.exe could be found first)
+    let mut dir = [0u16; 260];
+    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut dir)) } as usize;
+    if n == 0 || n > dir.len() {
+        return Outcome::Failed;
+    }
+    let netsh = wide(&format!(r"{}\netsh.exe", String::from_utf16_lossy(&dir[..n])));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: w!("runas"),
-        lpFile: w!("netsh.exe"),
+        lpFile: PCWSTR(netsh.as_ptr()),
         lpParameters: PCWSTR(args.as_ptr()),
         nShow: SW_HIDE.0,
         ..Default::default()
