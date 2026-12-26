@@ -23,13 +23,30 @@ pub struct TrustedDevice {
 pub struct TrustStore {
     path: PathBuf,
     devices: Vec<TrustedDevice>,
+    /// The file is there and could not be read: it is not written over, or every pairing in it would be gone.
+    unread: bool,
 }
 
 impl TrustStore {
     pub fn load(dir: &Path) -> TrustStore {
         let path = dir.join(FILE);
-        let devices = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        TrustStore { path, devices }
+        let (mut devices, mut unread) = (Vec::new(), false);
+        match std::fs::read(&path) {
+            Ok(b) => match serde_json::from_slice(&b) {
+                Ok(d) => devices = d,
+                Err(e) => {
+                    // (kept beside the new one: a file of pairings is not thrown away because something damaged it)
+                    log::warn!("nearby: {} is damaged ({e}); kept as {FILE}.damaged", path.display());
+                    unread = std::fs::rename(&path, dir.join(format!("{FILE}.damaged"))).is_err();
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                log::warn!("nearby: cannot read {}: {e}", path.display());
+                unread = true;
+            }
+        }
+        TrustStore { path, devices, unread }
     }
 
     pub fn devices(&self) -> &[TrustedDevice] {
@@ -71,11 +88,14 @@ impl TrustStore {
     }
 
     fn save(&self) -> std::io::Result<()> {
+        if self.unread {
+            return Err(std::io::Error::other(format!("{} could not be read, so it is not replaced", self.path.display())));
+        }
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.devices).unwrap_or_default())?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.devices)?)?;
         std::fs::rename(&tmp, &self.path)
     }
 }
@@ -83,6 +103,22 @@ impl TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_file_is_kept_aside_and_an_unreadable_one_is_not_replaced() {
+        let device = || TrustedDevice { id: "a1".into(), name: "Desk".into(), fingerprint: "ff".into(), ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), b"[{\"id\":").unwrap();
+        TrustStore::load(dir.path()).add(device()).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("trusted.json.damaged")).unwrap(), b"[{\"id\":");
+        assert!(TrustStore::load(dir.path()).trusts("ff"));
+
+        // (a folder in the file's place: there, and not readable as a file)
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(FILE)).unwrap();
+        assert!(TrustStore::load(dir.path()).add(device()).is_err());
+        assert!(dir.path().join(FILE).is_dir());
+    }
 
     #[test]
     fn trusted_devices_are_kept_and_forgotten() {

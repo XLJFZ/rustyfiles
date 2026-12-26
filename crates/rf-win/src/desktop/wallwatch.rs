@@ -9,7 +9,8 @@
 //! 3. A file watch on the Themes folder (`%APPDATA%\Microsoft\Windows\Themes`): the transcoded copy is rewritten IN PLACE, so the path
 //!    stays the same and only the modified time moves: [`SystemWatch`] with `rf-win`'s directory watcher.
 //!
-//! A slideshow tick has no documented event; with Explorer gone the app runs the slideshow itself.
+//! A slideshow tick has no documented event; with Explorer gone the shell host rotates pictures listed in the active theme itself
+//! (issue 5384).
 //!
 //! WHAT IS DONE. Events arrive in bursts (Windows writes several values for one change). [`Follower`] waits until `debounce` passes
 //! with no new event, reads the wallpaper once, and reports it only when `rf_core::desktop::wallpaper::Tracker` says something is

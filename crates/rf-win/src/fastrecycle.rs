@@ -16,9 +16,10 @@
 //! The `$I` format (version 2, Windows 10 and later): 8 bytes version (2), 8 bytes size in bytes, 8 bytes deletion time (FILETIME,
 //! UTC), 4 bytes the path's length in UTF-16 units with its ending NUL, then the path in UTF-16 with that NUL.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, MOVE_FILE_FLAGS, MoveFileExW};
 use windows::core::PCWSTR;
@@ -152,21 +153,141 @@ fn is_ntfs(root: &str) -> bool {
         && String::from_utf16_lossy(&fs[..fs.iter().position(|&c| c == 0).unwrap_or(0)]).eq_ignore_ascii_case("NTFS")
 }
 
-/// Bytes in the bin folder `bin` (this user's on one drive), from its records: each `$I` file gives the size of its item at byte 8,
-/// as Windows writes it and reads it back (40.5 GB here, 123 KB from Windows' own count). `None` when the folder can't be read.
-fn held_in(bin: &Path) -> Option<u64> {
+/// The size an `$I` record gives at byte 8, or `None` when it can't be read.
+fn record_size(path: &Path) -> Option<u64> {
     use std::io::Read;
-    let mut total = 0u64;
-    for e in std::fs::read_dir(bin).ok()?.flatten() {
-        if !e.file_name().to_string_lossy().starts_with("$I") {
-            continue;
-        }
-        let mut head = [0u8; 16];
-        if std::fs::File::open(e.path()).and_then(|mut f| f.read_exact(&mut head)).is_ok() {
-            total += u64::from_le_bytes(head[8..16].try_into().unwrap());
+    let mut head = [0u8; 16];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    Some(u64::from_le_bytes(head[8..16].try_into().unwrap()))
+}
+
+/// Bytes in the bin folder `bin` (this user's on one drive): each `$R` item's size. A `$R` file is the item itself, so its size
+/// comes from the directory listing; only a `$R` folder's record is read (`$I`, at byte 8). On a bin of 90,000 files that was
+/// 9,000 reads instead of all 90,000 (the old way opened every `$I` record: 54 s on a slow D: here). A `$R` folder without a
+/// record is walked, and a record whose `$R` item is gone still counts, as before. `None` when the folder can't be read.
+fn held_in(bin: &Path) -> Option<u64> {
+    let rd = std::fs::read_dir(bin).ok()?;
+    let mut records: HashMap<String, PathBuf> = HashMap::new();
+    let mut items: Vec<(String, PathBuf, bool, u64)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if let Some(key) = name.strip_prefix("$I") {
+            records.insert(key.to_string(), e.path());
+        } else if let Some(key) = name.strip_prefix("$R") {
+            let Ok(m) = e.metadata() else { continue };
+            items.push((key.to_string(), e.path(), m.is_dir(), m.len()));
         }
     }
+    let (mut files, mut folders) = (0u64, Vec::new());
+    let mut walked = Vec::new();
+    for (key, path, is_dir, len) in items {
+        match records.remove(&key) {
+            Some(record) if is_dir => folders.push(record),
+            Some(_) => files += len,
+            None if is_dir => walked.push(path),
+            None => files += len,
+        }
+    }
+    let mut total = files;
+    if !folders.is_empty() {
+        use rayon::prelude::*;
+        total += folders.par_iter().filter_map(|p| record_size(p)).sum::<u64>();
+    }
+    for dir in walked {
+        total += size_of(&dir).0;
+    }
+    for record in records.into_values() {
+        total += record_size(&record).unwrap_or(0);
+    }
     Some(total)
+}
+
+/// The app's file for the bin sizes across runs, set at startup (`recycle-bins.tsv` in its data folder); without it the sizes
+/// are kept in memory for this process only (tests, other callers).
+static CACHE_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// bin folder path (lowercase) -> (its modified time in ns since 1970, bytes in it).
+static BIN_SIZES: OnceLock<Mutex<HashMap<String, (u128, u64)>>> = OnceLock::new();
+
+pub fn set_cache_file(path: PathBuf) {
+    let _ = CACHE_FILE.set(Some(path));
+}
+
+fn load_cache(path: &Path) -> HashMap<String, (u128, u64)> {
+    let mut map = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else { return map };
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        let (Some(key), Some(stamp), Some(bytes), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else { continue };
+        if let (Ok(stamp), Ok(bytes)) = (stamp.parse::<u128>(), bytes.parse::<u64>()) {
+            map.insert(key.to_string(), (stamp, bytes));
+        }
+    }
+    map
+}
+
+fn save_cache(path: &Path, map: &HashMap<String, (u128, u64)>) {
+    let mut text = String::new();
+    for (key, (stamp, bytes)) in map {
+        text.push_str(&format!("{key}\t{stamp}\t{bytes}\n"));
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn cache_map() -> &'static Mutex<HashMap<String, (u128, u64)>> {
+    BIN_SIZES.get_or_init(|| {
+        let map = CACHE_FILE.get().and_then(|p| p.as_deref()).map(load_cache).unwrap_or_default();
+        Mutex::new(map)
+    })
+}
+
+fn bin_stamp(bin: &Path) -> Option<u128> {
+    let t = std::fs::metadata(bin).ok()?.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())
+}
+
+fn cached_size(key: &str, stamp: u128) -> Option<u64> {
+    let map = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(key).filter(|(s, _)| *s == stamp).map(|(_, b)| *b)
+}
+
+fn remember_size(key: &str, stamp: u128, bytes: u64) {
+    let mut map = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(key.to_string(), (stamp, bytes));
+    if let Some(path) = CACHE_FILE.get().and_then(|p| p.as_deref()) {
+        save_cache(path, &map);
+    }
+}
+
+/// Bytes in `bin`, from the cache while the bin folder's modified time is the one the size was measured at, else measured from
+/// the bin itself and remembered. WHY: with tens of thousands of items a measurement takes seconds to minutes on a slow disk,
+/// and a delete has to know the bin's size before it renames anything.
+fn bin_held(bin: &Path) -> Option<u64> {
+    let key = bin.to_string_lossy().to_lowercase();
+    let stamp = bin_stamp(bin);
+    if let Some(stamp) = stamp
+        && let Some(bytes) = cached_size(&key, stamp)
+    {
+        return Some(bytes);
+    }
+    let bytes = held_in(bin)?;
+    if let Some(stamp) = stamp
+        && bin_stamp(bin) == Some(stamp)
+    {
+        remember_size(&key, stamp, bytes);
+    }
+    Some(bytes)
+}
+
+/// Remembers what the bin holds after our renames added `bytes` to `already`. Also for items of no size (an empty file or folder):
+/// they change the bin folder's time too, and without this the next delete would measure the whole bin again.
+fn remember_added(bin: &Path, already: u64, bytes: u64) {
+    if let Some(stamp) = bin_stamp(bin) {
+        remember_size(&bin.to_string_lossy().to_lowercase(), stamp, already + bytes);
+    }
 }
 
 /// Bytes already in the bin of the drive `root`.
@@ -220,20 +341,26 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
         return all();
     }
     let bin_lower = PathBuf::from(format!(r"{root}$recycle.bin")).to_string_lossy().to_lowercase();
-    if paths.iter().any(|p| p.to_string_lossy().to_lowercase().starts_with(&bin_lower) || p.parent().is_none()) {
+    // (the same place, however it is written: `\\?\` in front or `/` between the names)
+    let in_bin = |p: &Path| {
+        let p = p.to_string_lossy().to_lowercase().replace('/', "\\");
+        p.strip_prefix(r"\\?\").unwrap_or(&p).starts_with(&bin_lower)
+    };
+    if paths.iter().any(|p| in_bin(p) || p.parent().is_none()) {
         return all();
     }
-    // The items' sizes (a walk of every file under them, on a few threads) and what the bin already holds, read from its own
-    // records: Windows' count of it (SHQueryRecycleBinW) took 3 to 7 ms, the longest step before the first rename, which is when the
-    // items leave the folder (Arke's Recycle Bin race, 2026-12-08: 20,000 files in 18 ms against our 27)
+    // The items' sizes (a walk of every file under them, on a few threads) and what the bin already holds, from the bin's own
+    // listing (a bin of tens of thousands of items made Windows' count, SHQueryRecycleBinW, take 96 s here, and every record's
+    // read 54 s: what is remembered from the last time and checked against the bin folder's modified time is read at once)
     let sizes: Vec<(u64, bool)> = paths.iter().map(|p| size_of_parallel(p)).collect();
     let settings = crate::organize::bin_settings(Path::new(&root));
-    let Some(already) = held_in(&bin).or_else(|| bin_size(&root)) else { return all() };
+    let Some(already) = bin_held(&bin).or_else(|| bin_size(&root)) else { return all() };
     if !crate::organize::bin_accepts(settings, already + sizes.iter().filter(|(_, cloud)| !cloud).map(|(size, _)| size).sum::<u64>()) {
         return all();
     }
 
     let mut rest = Vec::new();
+    let mut added = 0u64;
     let deleted = now_filetime();
     let mut seed = deleted ^ (std::process::id() as u64).rotate_left(32);
     for (i, (p, &(size, cloud))) in paths.iter().zip(&sizes).enumerate() {
@@ -253,6 +380,7 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
             Some(r) => {
                 notify_gone(p, r.is_dir);
                 tracker.results.lock().unwrap().push((p.clone(), r.path));
+                added += size;
             }
             None => rest.push(p.clone()),
         }
@@ -260,6 +388,7 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     (tracker.on_progress)(paths.len() as u32, (paths.len() - rest.len()) as u32, None);
     if rest.len() < paths.len() {
         notify_bin();
+        remember_added(&bin, already, added);
     }
     rest
 }
@@ -360,17 +489,21 @@ fn notify_gone(p: &Path, is_dir: bool) {
 
 #[cfg(test)]
 mod tests {
-    /// Arke's Recycle Bin race (2026-12-08): what the bin holds is read from its records, and a folder's size is walked on several
-    /// threads; both give what the slower ways gave.
+    /// Arke's Recycle Bin race (2026-12-08): what the bin holds is measured from the disk, and a folder's size is walked on
+    /// several threads; both give what the slower ways gave. A file's size comes from the listing (its $R entry is the item
+    /// itself); only a folder's record is read.
     #[test]
     fn the_bin_and_the_items_are_measured_from_the_disk() {
         let dir = std::env::temp_dir().join(format!("rf-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("$IABC123.txt"), super::info_bytes(1000, 0, r"C:\a.txt")).unwrap();
+        std::fs::write(dir.join("$RABC123.txt"), vec![0u8; 1000]).unwrap();
+        std::fs::create_dir_all(dir.join("$RDEF456")).unwrap();
+        std::fs::write(dir.join("$RDEF456").join("inside.bin"), [0u8; 3]).unwrap();
         std::fs::write(dir.join("$IDEF456"), super::info_bytes(2500, 0, r"C:\b")).unwrap();
-        std::fs::write(dir.join("$RABC123.txt"), [0u8; 77]).unwrap();
-        assert_eq!(super::held_in(&dir), Some(3500), "the sizes the $I records give, not the $R items' own");
+        std::fs::write(dir.join("$IGHI789"), super::info_bytes(300, 0, r"C:\c")).unwrap();
+        assert_eq!(super::held_in(&dir), Some(3800), "files from their $R listing, folders and loose records from their $I record");
         let tree = dir.join("tree");
         for f in 0..5 {
             let d = tree.join(format!("part {f}"));
@@ -382,6 +515,41 @@ mod tests {
         assert_eq!(super::size_of_parallel(&tree), super::size_of(&tree));
         assert_eq!(super::size_of(&tree), (7 + (100 + 101 + 102 + 103 + 104) + 5 * 10, false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The remembered bin sizes survive a restart in the app's data folder; a bad file gives no sizes rather than a wrong one.
+    #[test]
+    fn the_bin_size_cache_round_trips_and_ignores_bad_lines() {
+        let path = std::env::temp_dir().join(format!("rf-bin-sizes-{}.tsv", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut map = HashMap::new();
+        map.insert(r"d:\$recycle.bin\sid".to_string(), (123456789u128, 42u64));
+        map.insert(r"c:\$recycle.bin\sid".to_string(), (987u128, 7u64));
+        super::save_cache(&path, &map);
+        assert!(!path.with_extension("tmp").exists(), "no temporary file left behind");
+        assert_eq!(super::load_cache(&path), map);
+        std::fs::write(&path, "bad line without fields\nd:\\$recycle.bin\\sid\tnotanumber\t5\n").unwrap();
+        assert!(super::load_cache(&path).is_empty(), "bad lines are skipped");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A bin's size is taken from memory only while nothing else changed the bin, and an item of no size keeps it.
+    #[test]
+    fn a_remembered_bin_size_holds_until_the_bin_changes() {
+        let bin = std::env::temp_dir().join(format!("rf-bin-memory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bin);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("$RAAA111.bin"), [0u8; 500]).unwrap();
+        assert_eq!(super::bin_held(&bin), Some(500));
+        // (our own delete of an empty file, told with no bytes: a size no listing gives shows that it comes from memory)
+        std::fs::write(bin.join("$RBBB222.txt"), []).unwrap();
+        super::remember_added(&bin, 501, 0);
+        assert_eq!(super::bin_held(&bin), Some(501), "remembered, not measured again");
+        // someone else's change: the folder's time is another one
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(bin.join("$RCCC333.bin"), [0u8; 40]).unwrap();
+        assert_eq!(super::bin_held(&bin), Some(540), "measured again");
+        let _ = std::fs::remove_dir_all(&bin);
     }
 
     /// Issue 2833: an online only file was downloaded before it reached the bin.

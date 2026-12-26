@@ -215,6 +215,16 @@ pub fn run_clipboard(f: impl FnOnce(HWND) + Send + 'static) {
     post(CLIPBOARD_THREAD.get_or_init(|| start("rf-clipboard-sta", false)), Box::new(f));
 }
 
+pub(crate) fn is_clipboard_owner(owner: HWND) -> bool {
+    CLIPBOARD_THREAD.get().is_some_and(|thread| thread.hwnd.load(std::sync::atomic::Ordering::SeqCst) == owner.0 as isize)
+}
+
+pub(crate) fn run_clipboard_if_started(f: impl FnOnce(HWND) + Send + 'static) {
+    if let Some(thread) = CLIPBOARD_THREAD.get() {
+        post(thread, Box::new(f));
+    }
+}
+
 /// Runs `f` on the menu thread: a thread like the shell thread that builds and runs the context menus' shell parts (their
 /// sessions, "Open with", the packaged apps' commands) and nothing else.
 ///

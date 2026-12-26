@@ -6,6 +6,7 @@ use std::path::Path;
 pub struct InternetShortcut {
     original: Vec<u8>,
     pub url: String,
+    pub icon: Option<(String, i32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -97,7 +98,7 @@ fn encode(s: &str, enc: Encoding) -> Result<Vec<u8>, String> {
     }
 }
 
-fn url_range(s: &str) -> Result<std::ops::Range<usize>, String> {
+fn section_entry_range(s: &str, key: &str) -> Result<Option<(std::ops::Range<usize>, std::ops::Range<usize>)>, String> {
     let mut section = false;
     let mut found = None;
     let mut offset = 0;
@@ -108,19 +109,112 @@ fn url_range(s: &str) -> Result<std::ops::Range<usize>, String> {
             section = trimmed[1..trimmed.len() - 1].eq_ignore_ascii_case("InternetShortcut");
         } else if section {
             if let Some(eq) = text.find('=') {
-                if text[..eq].trim().eq_ignore_ascii_case("URL") {
+                if text[..eq].trim().eq_ignore_ascii_case(key) {
                     if found.is_some() {
-                        return Err("Shortcut contains multiple URL entries".into());
+                        return Err(format!("Shortcut contains multiple {key} entries"));
                     }
-                    found = Some(offset + eq + 1..offset + text.len());
+                    found = Some((offset..offset + line.len(), offset + eq + 1..offset + text.len()));
                 }
             }
         }
         offset += line.len();
     }
-    found.ok_or_else(|| "Internet shortcut has no URL entry".into())
+    Ok(found)
 }
 
+fn url_range(s: &str) -> Result<std::ops::Range<usize>, String> {
+    section_entry_range(s, "URL")?
+        .map(|(_, value)| value)
+        .ok_or_else(|| "Internet shortcut has no URL entry".into())
+}
+
+fn read_icon(s: &str) -> Option<(String, i32)> {
+    let (_, file_range) = section_entry_range(s, "IconFile").ok()??;
+    let file = s[file_range].trim();
+    if file.is_empty() {
+        return None;
+    }
+    let index = section_entry_range(s, "IconIndex")
+        .ok()
+        .flatten()
+        .and_then(|(_, r)| s[r].trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    Some((file.to_owned(), index))
+}
+
+fn section_insert_point(s: &str) -> Result<(usize, &'static str), String> {
+    let eol = if s.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut section = false;
+    let mut end = None;
+    let mut offset = 0;
+    for line in s.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let trimmed = text.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if section {
+                return Ok((end.unwrap_or(offset), eol));
+            }
+            section = trimmed[1..trimmed.len() - 1].eq_ignore_ascii_case("InternetShortcut");
+            end = if section { Some(offset + line.len()) } else { None };
+        } else if section && !trimmed.is_empty() {
+            end = Some(offset + line.len());
+        }
+        offset += line.len();
+    }
+    if section {
+        return Ok((end.unwrap_or(s.len()), eol));
+    }
+    Err("Internet shortcut has no [InternetShortcut] section".into())
+}
+
+fn set_key(s: &mut String, key: &str, value: Option<&str>) -> Result<(), String> {
+    match (section_entry_range(s, key)?, value) {
+        (Some((_, val_range)), Some(v)) => {
+            s.replace_range(val_range, v);
+        }
+        (Some((line_range, _)), None) => {
+            s.replace_range(line_range, "");
+        }
+        (None, Some(v)) => {
+            let (at, eol) = section_insert_point(s)?;
+            let prefix = if at > 0 && !s[..at].ends_with('\n') { eol } else { "" };
+            s.insert_str(at, &format!("{prefix}{key}={v}{eol}"));
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+fn replace_fields(
+    data: &[u8],
+    new_url: &str,
+    new_icon: Option<(&str, i32)>,
+) -> Result<Vec<u8>, String> {
+    if new_url.contains(['\r', '\n', '\0']) {
+        return Err("URL must be a single line".into());
+    }
+    if let Some((file, _)) = new_icon {
+        if file.contains(['\r', '\n', '\0']) {
+            return Err("Icon path must be a single line".into());
+        }
+    }
+    let (mut s, enc) = decode(data)?;
+    let range = url_range(&s)?;
+    s.replace_range(range, new_url);
+    match new_icon {
+        Some((file, index)) => {
+            set_key(&mut s, "IconFile", Some(file))?;
+            set_key(&mut s, "IconIndex", Some(&index.to_string()))?;
+        }
+        None => {
+            set_key(&mut s, "IconFile", None)?;
+            set_key(&mut s, "IconIndex", None)?;
+        }
+    }
+    encode(&s, enc)
+}
+
+#[cfg(test)]
 fn replace_url(data: &[u8], new_url: &str) -> Result<Vec<u8>, String> {
     if new_url.contains(['\r', '\n', '\0']) {
         return Err("URL must be a single line".into());
@@ -138,15 +232,29 @@ pub fn read(path: &Path) -> Result<InternetShortcut, String> {
     }
     let (s, _) = decode(&original)?;
     let url = s[url_range(&s)?].to_owned();
-    Ok(InternetShortcut { original, url })
+    let icon = read_icon(&s);
+    Ok(InternetShortcut { original, url, icon })
 }
 
 pub fn save(
     path: &Path,
     shortcut: &InternetShortcut,
     url: &str,
+    icon: Option<(&str, i32)>,
 ) -> Result<InternetShortcut, String> {
-    let bytes = replace_url(&shortcut.original, url)?;
+    let icon_owned = icon.map(|(f, i)| (f.to_owned(), i));
+    let bytes = if icon_owned == shortcut.icon {
+        // Leave existing IconFile/IconIndex lines untouched when only the URL changed.
+        if url.contains(['\r', '\n', '\0']) {
+            return Err("URL must be a single line".into());
+        }
+        let (mut s, enc) = decode(&shortcut.original)?;
+        let range = url_range(&s)?;
+        s.replace_range(range, url);
+        encode(&s, enc)?
+    } else {
+        replace_fields(&shortcut.original, url, icon)?
+    };
     if std::fs::read(path).map_err(|e| e.to_string())? != shortcut.original {
         return Err("Internet shortcut changed on disk; reopen Properties".into());
     }
@@ -177,9 +285,11 @@ pub fn save(
     std::fs::write(path, &bytes).map_err(|e| {
         format!("Windows may already have saved the URL, but restoring the shortcut's other data failed: {e}. Reopen Properties and check the file.")
     })?;
+    crate::shell::notify_updated(path);
     Ok(InternetShortcut {
         original: bytes,
         url: url.to_string(),
+        icon: icon_owned,
     })
 }
 
@@ -232,14 +342,14 @@ mod tests {
         )
         .unwrap();
         let shortcut = read(&file).unwrap();
-        let saved = save(&file, &shortcut, "https://new.test").unwrap();
+        let saved = save(&file, &shortcut, "https://new.test", None).unwrap();
         assert_eq!(read(&file).unwrap().url, "https://new.test");
         assert_eq!(
             std::fs::read(&file).unwrap(),
             b"[InternetShortcut]\r\nURL=https://new.test\r\nIconIndex=4\r\n"
         );
         std::fs::write(&file, b"changed externally").unwrap();
-        assert!(save(&file, &saved, "https://third.test").is_err());
+        assert!(save(&file, &saved, "https://third.test", None).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"changed externally");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -275,10 +385,10 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         assert_eq!(shell_url(&path), "https://example.com/before");
         let shortcut = read(&path).unwrap();
-        let saved = save(&path, &shortcut, "https://example.com/after").unwrap();
+        let saved = save(&path, &shortcut, "https://example.com/after", shortcut.icon.as_ref().map(|(f, i)| (f.as_str(), *i))).unwrap();
         assert_eq!(shell_url(&path), "https://example.com/after");
         assert_eq!(std::fs::read(&path).unwrap(), b"[InternetShortcut]\r\nURL=https://example.com/after\r\nIconFile=custom.ico\r\nCustomKey=keep\r\n");
-        save(&path, &saved, "https://example.com/again").unwrap();
+        save(&path, &saved, "https://example.com/again", saved.icon.as_ref().map(|(f, i)| (f.as_str(), *i))).unwrap();
         assert_eq!(shell_url(&path), "https://example.com/again");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -327,7 +437,7 @@ mod tests {
         }
         assert!(dir.join("ready").exists(), "reader did not start");
         let shortcut = read(&path).unwrap();
-        save(&path, &shortcut, "https://example.com/after").unwrap();
+        save(&path, &shortcut, "https://example.com/after", shortcut.icon.as_ref().map(|(f, i)| (f.as_str(), *i))).unwrap();
         std::fs::write(dir.join("go"), b"go").unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(
@@ -359,9 +469,55 @@ mod tests {
         std::fs::write(&path, &original).unwrap();
         assert_eq!(shell_url(&path), "https://example.com/before");
         let shortcut = read(&path).unwrap();
-        save(&path, &shortcut, "https://example.com/after").unwrap();
+        save(&path, &shortcut, "https://example.com/after", shortcut.icon.as_ref().map(|(f, i)| (f.as_str(), *i))).unwrap();
         assert_eq!(shell_url(&path), "https://example.com/after");
         assert_eq!(std::fs::read(&path).unwrap(), expected);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reads_adds_updates_and_removes_url_icon() {
+        let bare = b"[Other]\r\nIconFile=ignored.ico\r\n[InternetShortcut]\r\nURL=https://example.com\r\n";
+        let added = replace_fields(bare, "https://example.com", Some((r"C:\icons\site.ico", 2))).unwrap();
+        assert_eq!(
+            added,
+            b"[Other]\r\nIconFile=ignored.ico\r\n[InternetShortcut]\r\nURL=https://example.com\r\nIconFile=C:\\icons\\site.ico\r\nIconIndex=2\r\n"
+        );
+        let parsed = std::str::from_utf8(&added).unwrap();
+        assert_eq!(read_icon(parsed), Some((r"C:\icons\site.ico".to_string(), 2)));
+
+        let updated = replace_fields(&added, "https://example.com", Some((r"C:\Windows\System32\shell32.dll", 13))).unwrap();
+        assert_eq!(
+            updated,
+            b"[Other]\r\nIconFile=ignored.ico\r\n[InternetShortcut]\r\nURL=https://example.com\r\nIconFile=C:\\Windows\\System32\\shell32.dll\r\nIconIndex=13\r\n"
+        );
+
+        let cleared = replace_fields(&updated, "https://example.com", None).unwrap();
+        assert_eq!(cleared, bare);
+        assert_eq!(read_icon(std::str::from_utf8(&cleared).unwrap()), None);
+    }
+
+    #[test]
+    fn rejects_newline_injection_in_icon_path() {
+        assert!(
+            replace_fields(
+                b"[InternetShortcut]\nURL=https://example.com\n",
+                "https://example.com",
+                Some(("a.ico\nURL=https://evil.test", 0)),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn edits_icon_while_preserving_other_sections_and_utf16() {
+        let input = "[InternetShortcut]\r\nURL=https://example.com\r\nIDList=123\r\n[Other]\r\nKeep=yes\r\n";
+        let source = encode(input, Encoding::Utf16(true)).unwrap();
+        let expected = encode(
+            "[InternetShortcut]\r\nURL=https://example.com\r\nIDList=123\r\nIconFile=іконка.ico\r\nIconIndex=0\r\n[Other]\r\nKeep=yes\r\n",
+            Encoding::Utf16(true),
+        )
+        .unwrap();
+        assert_eq!(replace_fields(&source, "https://example.com", Some(("іконка.ico", 0))).unwrap(), expected);
     }
 }

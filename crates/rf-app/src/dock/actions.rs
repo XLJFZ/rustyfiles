@@ -172,19 +172,29 @@ fn addon_launch(path: std::path::PathBuf, lang: &str, theme: crate::settings::Th
 
 /// A click on an app: start, bring forward or minimise, as `rf_win::dock::model::click_action` decides.
 pub fn click_app(app: &DockApp, foreground: isize) {
-    perform(rf_win::dock::model::click_action(&app.windows, foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), |_| {});
+    perform(rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), |_| {});
 }
 
 /// [`click_app`] that says how it went: `done` is called from the worker thread when the action is over, with `None` when it worked and
 /// with the sentence for the user (`shellless::start_failure_text`, the one the Start panel shows) when it failed. The dock's icon shakes
 /// on it.
 pub fn click_app_reporting(app: &DockApp, foreground: isize, done: impl FnOnce(Option<String>) + Send + 'static) {
-    perform(rf_win::dock::model::click_action(&app.windows, foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), done);
+    perform(rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), done);
 }
 
 /// A middle click on an app: another instance.
 pub fn middle_click_app(app: &DockApp) {
     perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), |_| {});
+}
+
+/// A middle click on an app with `dock_middle_click_end_task` on: the app's task ends without being asked, as the app menu's "End
+/// task" row ends it (issue 4209). Off the interface thread, and the windows are checked again there, so a handle that went to
+/// another program meanwhile ends nothing; Explorer, the dock and rustyfiles itself are never ended (`winops::end_targets`).
+pub fn end_task_app(windows: Vec<rf_win::dock::winops::WinRef>, name: String) {
+    std::thread::spawn(move || {
+        let (ended, refused) = rf_win::dock::winops::end_task(&windows);
+        log::info!("dock: end task for {name:?}: {ended} process(es) ended, {refused} refused");
+    });
 }
 
 /// A middle click on a running app's icon when Settings › Dock › "middle click closes" is on: asks the window used last to close,

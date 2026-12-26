@@ -353,13 +353,13 @@ impl Setup {
         // Presets skip the common option list, never the backend's own
         // questions. Other backends supply all fields, including passwords.
         let all = !matches!(self.backend.as_str(), "drive" | "onedrive" | "dropbox");
-        let mut opt = json!({"all":all, "obscure":true});
+        // Said with every answer too: without it rclone 1.76 takes the answer and returns an empty object in place of the next question,
+        // so the setup ended in an error right after the first field, SFTP's host (Discord, 2026-12-25).
+        let mut opt = json!({"all":all, "obscure":true, "nonInteractive":true});
         if let Some((state, result)) = answer {
             opt["continue"] = json!(true);
             opt["state"] = json!(state);
             opt["result"] = json!(result);
-        } else {
-            opt["nonInteractive"] = json!(true);
         }
         let mut body = json!({"name":self.name, "parameters":self.parameters, "opt":opt, "_async":true});
         if answer.is_none() { body["type"] = json!(self.backend); }
@@ -479,6 +479,7 @@ mod tests {
         let next = own.body(Some(("opaque", "true")));
         assert_eq!(first["parameters"], json!({"scope":"drive","client_id":"example","client_secret":"example-secret"}));
         assert_eq!(first["parameters"], next["parameters"]);
+        assert_eq!((&first["opt"]["nonInteractive"], &next["opt"]["nonInteractive"]), (&json!(true), &json!(true)), "or rclone returns no question");
         assert_eq!(next["opt"]["obscure"], true);
         assert!(next.get("type").is_none());
     }

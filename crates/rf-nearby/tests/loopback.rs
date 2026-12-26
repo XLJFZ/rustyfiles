@@ -289,6 +289,21 @@ fn a_device_cannot_pile_up_offers() {
 }
 
 #[test]
+fn strangers_cannot_pile_up_pairings() {
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let strangers: Vec<Device> = (0..6).map(|i| device(&format!("S{i}"), true)).collect();
+    for s in &strangers {
+        s.nearby.pair_with_address(addr(&b), b.nearby.id()).unwrap();
+    }
+    let mut asked = 0;
+    while let Ok(e) = b.events.recv_timeout(Duration::from_secs(3)) {
+        asked += matches!(e, Ev::Code(..)) as usize;
+    }
+    assert_eq!(asked, 4, "the user is asked about the first four only");
+}
+
+#[test]
 fn a_speed_test_measures_both_ways_and_is_not_repeated_at_once() {
     let a = device("A", true);
     let b = device("B", true);

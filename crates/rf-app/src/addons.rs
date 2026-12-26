@@ -201,10 +201,49 @@ fn old_root() -> Option<PathBuf> {
 /// The file in an add-on's folder that names its installed version.
 const INSTALLED: &str = "installed.json";
 
+/// The name beside the version folders that always leads to the installed one (a junction): a shortcut or a script of the user's
+/// own that points in there keeps working after an update (hypertask issue 42).
+const CURRENT: &str = "current";
+
+/// Turns [`CURRENT`] in the add-on's folder `dir` to `version`. Nothing goes wrong without it (a disk that knows no junctions).
+fn point_current(dir: &Path, version: &str) {
+    let (link, target) = (dir.join(CURRENT), dir.join(version));
+    if version.eq_ignore_ascii_case(CURRENT) || std::fs::read_link(&link).is_ok_and(|t| t == target) {
+        return;
+    }
+    #[cfg(windows)]
+    if let Err(e) = rf_win::junction::point(&link, &target) {
+        log::warn!("add-ons: {} does not lead to {version}: {e}", link.display());
+    }
+}
+
+/// [`CURRENT`] of every installed add-on. Blocking, small reads: off the interface thread. The portable copy has none: a junction
+/// holds a full path, and that folder travels.
+pub fn sync_current() {
+    if keeps_own_folder() {
+        return;
+    }
+    let Some(entries) = root().and_then(|r| std::fs::read_dir(r).ok()) else { return };
+    for id in entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()) {
+        if let (Some(i), Some(dir)) = (installed(&id), dir_of(&id)) {
+            point_current(&dir, &i.version);
+        }
+    }
+}
+
+/// The installed program of `id` by the path that stays the same: through [`CURRENT`].
+fn steady_program(id: &str) -> Option<PathBuf> {
+    Some(dir_of(id)?.join(CURRENT).join(installed(id)?.exe))
+}
+
 /// The add-ons that are programs of their own, with a window, and the name of their Start menu entry. Without one they were not
 /// found by a search in Start (Windows' or the Dock's), which reads the Start menu's shortcuts (2026-12-16). HyperDownload is not
 /// here: started on its own it has no window, its downloads show in rustyfiles.
-const IN_START: [(&str, &str); 2] = [("inalterm", "inalterm"), ("hypertask", "HyperTask")];
+const IN_START: [(&str, &str); 3] = [
+    ("inalterm", "inalterm"),
+    ("hypertask", "HyperTask"),
+    ("rustywallpaper", "RustyWallpaper"),
+];
 
 /// The user's Start menu programs folder.
 fn start_menu_dir() -> Option<PathBuf> {
@@ -253,16 +292,31 @@ pub fn add_desktop_link(id: &str) -> Result<(), String> {
 /// shortcuts where the user made one. Blocking (COM, a few small files): off the interface thread. A test copy and the portable
 /// copy leave the Start menu and the desktop alone.
 pub fn sync_start_entries() {
+    // (read without touching what the running copy compares its saves with; a file that cannot be read now: the entries wait)
+    if let Some(s) = crate::settings::Settings::load_readonly() {
+        sync_start_entries_with(s.addons_in_start);
+    }
+}
+
+/// [`sync_start_entries`] with the setting's value given (the switch turns it before the file is written): with `in_start` off the
+/// Start menu entries we made are taken out. The desktop's shortcuts, made only when asked for, are kept up either way.
+pub fn sync_start_entries_with(in_start: bool) {
     if keeps_own_folder() {
         return;
     }
     let start = start_menu_dir();
     for (id, name) in IN_START {
         let program = program(id);
+        let steady = steady_program(id);
         let places = [start.as_ref().map(|d| (d.join(format!("{name}.lnk")), true)), desktop_link(id).map(|l| (l, false))];
         for (link, create) in places.into_iter().flatten() {
             let existing = link.is_file().then(|| rf_win::shortcut::resolve(&link).map(|i| i.target).unwrap_or_default());
-            match start_entry_action(existing.as_deref(), program.as_deref(), create, in_our_folders) {
+            // (one that goes through `current` is right after every update: the user's own)
+            if existing.is_some() && existing == steady {
+                continue;
+            }
+            let wanted = program.as_deref().filter(|_| in_start || !create);
+            match start_entry_action(existing.as_deref(), wanted, create, in_our_folders) {
                 Some(true) => {
                     if let Some(p) = &program
                         && let Err(e) = rf_win::shortcut::create(&link, p)
@@ -520,12 +574,10 @@ pub fn newer(a: &str, b: &str) -> bool {
 /// again for the rest when it runs out ([`download`]).
 const BODY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn agent() -> ureq::Agent {
-    agent_with(BODY_LIMIT)
-}
-
-fn agent_with(body_limit: std::time::Duration) -> ureq::Agent {
+/// The agent for a request to `url`. One that begins with https stays with it: a redirect to plain http is refused.
+fn agent_with(body_limit: std::time::Duration, url: &str) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder()
+        .https_only(url.starts_with("https://"))
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
         .timeout_recv_body(Some(body_limit))
         .http_status_as_error(false)
@@ -602,7 +654,7 @@ pub(crate) fn read_source(from: &str) -> Result<Vec<u8>, String> {
 /// and the store's theme list (1.17 MB) came out as "EOF while parsing a string".
 pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
     if from.starts_with("http://") || from.starts_with("https://") {
-        let resp = agent().get(from).call().map_err(|e| e.to_string())?;
+        let resp = agent_with(BODY_LIMIT, from).get(from).call().map_err(|e| e.to_string())?;
         if resp.status().as_u16() != 200 {
             return Err(format!("HTTP {}", resp.status().as_u16()));
         }
@@ -652,7 +704,7 @@ fn downloads_in(releases: &serde_json::Value) -> Option<u64> {
 
 /// One answer of GitHub's API, at most 8 MB (a page of a hundred releases with their files is about 1 MB).
 fn github_json(path: &str) -> Result<serde_json::Value, String> {
-    let resp = agent_with(std::time::Duration::from_secs(20))
+    let resp = agent_with(std::time::Duration::from_secs(20), "https://api.github.com/")
         .get(format!("https://api.github.com/{path}"))
         .header("User-Agent", concat!("rustyfiles/", env!("CARGO_PKG_VERSION")))
         .header("Accept", "application/vnd.github+json")
@@ -712,6 +764,9 @@ struct Sink<'a> {
 
 impl Sink<'_> {
     fn take(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.done + bytes.len() as u64 > DOWNLOAD_MAX {
+            return Err("the file is too large".into());
+        }
         std::io::Write::write_all(&mut self.out, bytes).map_err(|e| e.to_string())?;
         self.hash.update(bytes);
         self.done += bytes.len() as u64;
@@ -737,11 +792,19 @@ enum Got {
     Cut(String),
 }
 
+/// The most an add-on's download may write. (The list's own size of a file is only what the progress shows.)
+const DOWNLOAD_MAX: u64 = 2 << 30;
+
+/// Whether a `Content-Range` value ("bytes 100-199/200") starts at the byte `from`.
+fn starts_at(range: &str, from: u64) -> bool {
+    range.trim().strip_prefix("bytes ").and_then(|r| r.trim_start().split('-').next()?.parse::<u64>().ok()) == Some(from)
+}
+
 /// One request for `url` from the byte the sink stands at. A transfer that breaks off is not an error here: the caller asks again
 /// from where it stopped.
 fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled: &dyn Fn() -> bool) -> Result<Got, String> {
     let from = sink.done;
-    let mut req = agent_with(body_limit).get(url);
+    let mut req = agent_with(body_limit, url).get(url);
     if from > 0 {
         req = req.header("Range", format!("bytes={from}-"));
     }
@@ -750,7 +813,13 @@ fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled:
         Err(e) => return Ok(Got::Cut(e.to_string())),
     };
     match (resp.status().as_u16(), from) {
-        (200, 0) | (206, _) => {}
+        (200, 0) => {}
+        (206, _) if resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).is_none_or(|v| starts_at(v, from)) => {}
+        // (another part than the one asked for: all of it again)
+        (206, _) => {
+            sink.restart()?;
+            return Ok(Got::Cut("the server sent another part of the file".into()));
+        }
         (200, _) => sink.restart()?,
         (status, _) => return Err(format!("HTTP {status}")),
     }
@@ -890,12 +959,15 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     }
     let now = Installed { version: info.version.clone(), exe };
     std::fs::write(dir.join(INSTALLED), serde_json::to_vec_pretty(&now).unwrap_or_default()).map_err(|e| e.to_string())?;
+    if !keeps_own_folder() {
+        point_current(&dir, &now.version);
+    }
     // the older versions (one still running keeps its files until it ends: what cannot be removed now is left)
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            // (the browser extension's folder is no version: it stays where the browser knows it)
-            if e.path().is_dir() && n != info.version && n != EXTENSION_DIR && !n.starts_with('.') {
+            // (the browser extension's folder is no version: it stays where the browser knows it, and so does `current`)
+            if e.path().is_dir() && n != info.version && n != EXTENSION_DIR && n != CURRENT && !n.starts_with('.') {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
@@ -998,6 +1070,33 @@ mod hypersnip_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The real list and one real release file (GitHub sends that one on to another host). Needs the network.
+    #[test]
+    #[ignore = "downloads from the network"]
+    fn the_real_list_and_a_release_file_arrive() {
+        let list = super::fetch_manifest().unwrap();
+        let file = list.addons.iter().filter_map(|a| a.file()).filter(|f| f.size > 0).min_by_key(|f| f.size).unwrap();
+        let to = std::env::temp_dir().join(format!("rf-addon-live-{}.zip", std::process::id()));
+        let sha = super::download(&file.url, &to, file.size, &|_| {}, &|| false).unwrap();
+        let _ = std::fs::remove_file(&to);
+        assert!(sha.eq_ignore_ascii_case(&file.sha256), "{}", file.url);
+    }
+
+    #[test]
+    fn a_part_of_a_file_is_taken_only_where_it_was_asked_for() {
+        assert!(super::starts_at("bytes 100-199/200", 100));
+        assert!(super::starts_at("bytes 0-9/*", 0));
+        for bad in ["bytes 0-199/200", "bytes */200", "100-199/200", ""] {
+            assert!(!super::starts_at(bad, 100), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_addons_agent_builds_with_platform_certificates() {
+        // Without ureq's platform-verifier feature this panics: Linux opened Add-ons with no response.
+        drop(super::agent_with(std::time::Duration::from_secs(1), "https://"));
+    }
+
     #[test]
     fn an_addons_systems_come_from_the_names_of_its_files() {
         let parse = |files: &str| -> super::AddonInfo {
@@ -1037,6 +1136,51 @@ mod tests {
         assert_eq!(super::downloads_in(&releases), Some(123), "every file of every release");
         assert_eq!(super::downloads_in(&serde_json::json!([])), Some(0), "no release yet");
         assert_eq!(super::downloads_in(&serde_json::json!({"message": "Not Found"})), None, "an error is not a count of zero");
+    }
+
+    #[test]
+    fn a_start_menu_entry_names_each_windowed_add_on_once() {
+        assert!(
+            super::IN_START.contains(&("rustywallpaper", "RustyWallpaper")),
+            "installing RustyWallpaper from the add-ons page leaves a Start menu shortcut"
+        );
+        for (i, (id, name)) in super::IN_START.iter().enumerate() {
+            assert!(!super::IN_START[i + 1..].iter().any(|(o, _)| o == id), "duplicate id {id}");
+            assert!(
+                !super::IN_START[i + 1..].iter().any(|(_, n)| n.eq_ignore_ascii_case(name)),
+                "two add-ons would rewrite one shortcut: {name}"
+            );
+        }
+    }
+
+    /// hypertask issue 42: a shortcut of the user's own through `current` opens the new version after an update, and removing the
+    /// add-on's folder does not reach through the link.
+    #[cfg(windows)]
+    #[test]
+    fn current_leads_to_the_installed_version_and_goes_with_the_folder() {
+        let root = std::env::temp_dir().join(format!("rf-addons-current-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("hypertask");
+        for v in ["2.0.0", "2.1.0"] {
+            std::fs::create_dir_all(dir.join(v)).unwrap();
+            std::fs::write(dir.join(v).join("hypertask.exe"), v).unwrap();
+        }
+        let steady = dir.join(super::CURRENT).join("hypertask.exe");
+        for v in ["2.0.0", "2.1.0", "2.1.0"] {
+            super::point_current(&dir, v);
+            assert_eq!(std::fs::read_to_string(&steady).unwrap(), v);
+        }
+        // (an update removes the older version's folder; the link stays right)
+        std::fs::remove_dir_all(dir.join("2.0.0")).unwrap();
+        assert_eq!(std::fs::read_to_string(&steady).unwrap(), "2.1.0");
+        // a link out of the folder is removed as a link
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.txt"), "a").unwrap();
+        rf_win::junction::point(&dir.join(super::CURRENT), &outside).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists() && outside.join("a.txt").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

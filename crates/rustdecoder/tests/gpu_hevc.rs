@@ -171,6 +171,28 @@ fn main_8bit_no_bframes() {
     check("m8_p.mp4", "yuv420p", "bframes=0:keyint=20:ref=3");
 }
 
+/// A film whose hvcC lists no parameter sets has them in the stream, ahead of each sync sample (issue 5878).
+#[test]
+fn parameter_sets_only_in_the_stream() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    let made = make_clip("m10_inband.mp4", "yuv420p10le", "bframes=3:keyint=30:min-keyint=30:repeat-headers=1");
+    let mut bytes = std::fs::read(&made).unwrap();
+    let movie = rustdecoder::container::read(&mut std::io::Cursor::new(&bytes)).unwrap();
+    let rustdecoder::mp4::Codec::Hevc { config } = &movie.video().unwrap().codec else { panic!("not HEVC") };
+    let at = bytes.windows(config.len()).position(|w| w == &config[..]).expect("the hvcC in the file");
+    // (the number of arrays that follow)
+    bytes[at + 22] = 0;
+    let clip = temp_dir().join(format!("{}-m10_inband_only.mp4", std::process::id()));
+    std::fs::write(&clip, &bytes).unwrap();
+    let r = compare(&clip, 1000);
+    let _ = std::fs::remove_file(&clip);
+    let Some(r) = r else { return };
+    assert_eq!((r.frames, r.first_mismatch), (90, None));
+}
+
 /// Any clip named in RD_CLIP, for debugging (does nothing without it).
 #[test]
 fn clip_from_env() {

@@ -33,6 +33,9 @@ pub fn open_oriented(path: &Path) -> anyhow::Result<image::RgbaImage> {
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    // (`from_decoder` sets the whole picture's memory aside from the header's numbers and asks no limit: a tiny file could ask for
+    // terabytes, and the program ended; reported privately)
+    image::Limits::default().reserve(decoder.total_bytes())?;
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
     Ok(img.into_rgba8())

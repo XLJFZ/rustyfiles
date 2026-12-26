@@ -1390,24 +1390,28 @@ mod com {
         }
     }
 
-    /// Apps that get Windows' own dialog object, untouched (not wrapped), whatever they do with it.
-    /// * PickerHost.exe shows the dialog for packaged apps' FileSavePicker / FileOpenPicker (Snipping Tool's Save as). It drives
-    ///   Windows' dialog through a private interface ({9EA5491C-89C8-4BEF-93D3-7F665FB82A33}) we can't pass on, and fails the pick
-    ///   without it.
-    /// * SLDWORKS.exe: SolidWorks' "Save as PDF" failed with the wrapper in between, although Windows' dialog itself was shown (it adds
-    ///   its own controls) (issue 163: "Corrupts the ability of my CAD software from being able to save a drawing as a pdf").
-    /// * WindowsTerminal.exe: Terminal crashed a few seconds after its icon picker opened rustyfiles' window (issue 1162: Windows 11
-    ///   24H2 26100.9711, Terminal 1.25; "Application Error" in Windows.UI.Xaml.dll, exception 0xC000027B, a stowed exception of
-    ///   XAML's, while our window was up and the app's thread waited in Show). The same calls made by a plain program here pick and
-    ///   return normally, so it is something of Terminal's XAML while its UI thread pumps inside our Show. Until that is found, Terminal
-    ///   keeps Windows' dialog.
-    /// * dia.exe: Dia from the Store showed no dialog at all on an upload button while the wrapper was in between (issue 2979). Edge
-    ///   on the same PC opened rustyfiles fine. The reporter put dia.exe on the Windows dialog list by hand and uploads worked again.
-    ///   Until the wrapper works inside Dia it keeps the Windows dialog.
-    /// * reaper.exe: REAPER closed with no crash log on Ctrl+S in a new project while the dialog was on (1.3.0-beta.1, Windows 11 24H2
-    ///   26100.9711, Discord "Reaper crash when this setting is on", 2026-12-16), and saved normally with the dialog off. REAPER is not
-    ///   here to find where it fails, so until then it keeps the Windows dialog.
-    const UNTOUCHED: [&str; 5] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe"];
+    // Apps that get Windows' own dialog object, untouched (not wrapped), whatever they do with it.
+    // * PickerHost.exe shows the dialog for packaged apps' FileSavePicker / FileOpenPicker (Snipping Tool's Save as). It drives
+    //   Windows' dialog through a private interface ({9EA5491C-89C8-4BEF-93D3-7F665FB82A33}) we can't pass on, and fails the pick
+    //   without it.
+    // * SLDWORKS.exe: SolidWorks' "Save as PDF" failed with the wrapper in between, although Windows' dialog itself was shown (it adds
+    //   its own controls) (issue 163: "Corrupts the ability of my CAD software from being able to save a drawing as a pdf").
+    // * WindowsTerminal.exe: Terminal crashed a few seconds after its icon picker opened rustyfiles' window (issue 1162: Windows 11
+    //   24H2 26100.9711, Terminal 1.25; "Application Error" in Windows.UI.Xaml.dll, exception 0xC000027B, a stowed exception of
+    //   XAML's, while our window was up and the app's thread waited in Show). The same calls made by a plain program here pick and
+    //   return normally, so it is something of Terminal's XAML while its UI thread pumps inside our Show. Until that is found, Terminal
+    //   keeps Windows' dialog.
+    // * dia.exe: Dia from the Store showed no dialog at all on an upload button while the wrapper was in between (issue 2979). Edge
+    //   on the same PC opened rustyfiles fine. The reporter put dia.exe on the Windows dialog list by hand and uploads worked again.
+    //   Until the wrapper works inside Dia it keeps the Windows dialog.
+    // * reaper.exe: REAPER closed with no crash log on Ctrl+S in a new project while the dialog was on (1.3.0-beta.1, Windows 11 24H2
+    //   26100.9711, Discord "Reaper crash when this setting is on", 2026-12-16), and saved normally with the dialog off. REAPER is not
+    //   here to find where it fails, so until then it keeps the Windows dialog.
+    // * firefox.exe: with the wrapper in between, Firefox's file picker fails before it asks: the upload button and Save Image As
+    //   show Firefox's own "The Windows file dialog could not be opened" bar and the rustyfiles picker never appears (issues 2724
+    //   and 2809, rustyfiles 1.2.2; dragging the file from rustyfiles works). Firefox picked fine on a PC here, and no dialog.log
+    //   from a failing one has said which step stops yet. Until it does, Firefox keeps the Windows dialog.
+    // (the list is proto::BUILT_IN_WINDOWS_APPS: Settings shows it and can switch one off, issue 3325)
 
     /// Modules other programs put into every app that hook Windows' dialog object: where one is loaded, the app gets Windows' own
     /// class straight from comdlg32.dll (not even our factory), so the object it hooks is the one it expects.
@@ -1457,18 +1461,16 @@ mod com {
             if outer.is_some() {
                 return Err(CLASS_E_NOAGGREGATION.into());
             }
-            // some apps need Windows' own dialog object (see UNTOUCHED), and the user may have chosen it for others (issue 371)
+            // some apps need Windows' own dialog object (see BUILT_IN_WINDOWS_APPS), and the user may have chosen it for others (issue 371)
             let exe = exe_name();
             let listed = || {
-                crate::proto::windows_apps_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| crate::proto::windows_app_listed(&t, &exe))
+                let text = crate::proto::windows_apps_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+                crate::proto::keeps_windows_dialog(&text, &exe)
             };
             let env_bypass = || crate::env_bypass_enabled(std::env::var("RUSTYFILES_WINDOWS_DIALOG").ok().as_deref());
-            if let Some(app) = UNTOUCHED
-                .iter()
-                .copied()
-                .find(|a| exe.eq_ignore_ascii_case(a))
-                .or_else(|| env_bypass().then_some("RUSTYFILES_WINDOWS_DIALOG"))
-                .or_else(|| listed().then_some("listed by the user"))
+            if let Some(app) = env_bypass()
+                .then_some("RUSTYFILES_WINDOWS_DIALOG")
+                .or_else(|| listed().then_some("built in or listed by the user"))
             {
                 crate::log(&format!("create: {app}, Windows' dialog"));
                 let real = real_dialog(if self.save { &FileSaveDialog } else { &FileOpenDialog })?;

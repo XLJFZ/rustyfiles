@@ -501,6 +501,14 @@ pub fn mixer_slot(apps: &[usize], slot: usize) -> Option<(usize, Option<usize>)>
     None
 }
 
+/// A slider of the mixer was set to `level`: it is kept beside the levels of the other sliders set since the list was last read
+/// (the list is read only every few seconds: with one place for all of them, moving the next slider drew the one before at its old
+/// level again until then).
+pub fn mixer_set<K: PartialEq>(set: &mut Vec<(K, f32)>, key: K, level: f32) {
+    set.retain(|(k, _)| *k != key);
+    set.push((key, level));
+}
+
 /// The width the open item of a row of `items` has, when the row is `room` wide: what the others, as round buttons, leave it.
 pub fn open_width(items: usize, room: f32) -> f32 {
     (room - items.saturating_sub(1) as f32 * (HEAD + ROW_GAP)).max(0.0)
@@ -1981,7 +1989,7 @@ mod tests {
 
 #[cfg(test)]
 mod mixer_tests {
-    use super::{Detail, detail_rows, mixer_rows, mixer_slot};
+    use super::{Detail, detail_rows, mixer_rows, mixer_set, mixer_slot};
 
     /// The mixer opens from the sound card like the lists of devices, and its rows are the devices' sections.
     #[test]
@@ -2001,6 +2009,16 @@ mod mixer_tests {
         assert_eq!(all, [Some((0, None)), Some((0, Some(0))), Some((0, Some(1))), Some((1, None)), Some((2, None)), Some((2, Some(0))), None]);
         assert_eq!(mixer_slot(&[], 0), None);
         assert_eq!(mixer_slot(&[0], 1), None);
+    }
+
+    /// A program's level set in the mixer stays when the next program's slider is moved, and a slider moved again has its newest.
+    #[test]
+    fn a_level_set_in_the_mixer_stays_when_the_next_slider_is_moved() {
+        let mut set = Vec::new();
+        mixer_set(&mut set, "first", 0.4);
+        mixer_set(&mut set, "second", 0.7);
+        mixer_set(&mut set, "second", 0.6);
+        assert_eq!(set, [("first", 0.4), ("second", 0.6)]);
     }
 }
 
