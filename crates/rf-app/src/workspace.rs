@@ -14744,7 +14744,7 @@ impl Render for Workspace {
             // follows once the rename ends.
             if self.active_tab().read(cx).renaming.is_none() {
                 let target = self.pane_target(cx);
-                self.preview.update(cx, |pv, cx| pv.set_target(target, cx));
+                self.preview.update(cx, |pv, cx| pv.set_browsing_target(target, self.active_tab(), cx));
             }
             let pair = self.preview_pair(cx);
             self.preview.update(cx, |pv, cx| pv.set_pair(pair, cx));

@@ -10084,6 +10084,20 @@ impl FolderView {
         self.preview_target().is_some()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn photo_neighbours(&self, selected: &Path) -> Option<[Option<Entry>; 2]> {
+        let row = self.cursor?;
+        let current = *self.visible.get(row)?;
+        if self.cursor_entry()? != current || self.path_of(current)? != selected { return None; }
+        Some([-1isize, 1].map(|delta| {
+            let index = *self.visible.get(row.checked_add_signed(delta)?)?;
+            let e = self.entries.get(index as usize)?;
+            if !prefetchable_jpeg(e)
+                || self.path_of(index)? != selected.parent()?.join(&*e.name) { return None; }
+            Some(e.clone())
+        }))
+    }
+
     /// Item shown in the preview pane.
     pub fn preview_target(&self) -> Option<(PathBuf, Entry)> {
         // Home: the recent item a click selected (issue 440)
@@ -19061,3 +19075,25 @@ mod selection_summary_cache_tests {
 #[cfg(test)]
 #[path = "folder_view/tests/group_cache_tests.rs"]
 mod group_cache_tests;
+
+#[cfg(windows)]
+fn prefetchable_jpeg(e: &Entry) -> bool {
+    !e.is_dir() && !e.is_symlink() && !e.is_cloud_placeholder()
+        && (1..=32 << 20).contains(&e.size)
+        && (e.ext.eq_ignore_ascii_case("jpg") || e.ext.eq_ignore_ascii_case("jpeg"))
+}
+
+#[cfg(all(test, windows))]
+mod adjacent_tests {
+    use super::prefetchable_jpeg;
+    #[test]
+    fn jpeg_prefetch_skips_placeholders_and_large_files() {
+        use rf_core::{Entry, EntryKind};
+        let file = |name: &str, size, attrs| Entry::new(name, EntryKind::File, size, 0, 0, attrs);
+        assert!(prefetchable_jpeg(&file("a.JpEg", 32 << 20, 0)));
+        assert!(!prefetchable_jpeg(&file("a.jpg", (32 << 20) + 1, 0)));
+        assert!(!prefetchable_jpeg(&file("a.jpg", 1, 0x0040_0000)));
+        assert!(!prefetchable_jpeg(&file("a.png", 1, 0)));
+        assert!(!prefetchable_jpeg(&file("a.jpg", 0, 0)));
+    }
+}
