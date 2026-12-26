@@ -321,6 +321,8 @@ pub mod default_fm {
             .map_err(|e| anyhow::anyhow!("xdg-mime (xdg-utils) could not be started: {e}"))?
             .success();
         anyhow::ensure!(ok, "xdg-mime could not set the default file manager");
+        let _ = crate::dbus::filemanager1::install_service(launch);
+        crate::dbus::filemanager1::sync_registration(true);
         Ok(())
     }
 
@@ -344,6 +346,8 @@ pub mod default_fm {
     }
 
     pub fn disable(_classes: &str) -> anyhow::Result<()> {
+        crate::dbus::filemanager1::remove_service();
+        crate::dbus::filemanager1::sync_registration(false);
         let Some(path) = dirs::config_dir().map(|d| d.join("mimeapps.list")) else { return Ok(()) };
         let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
         let new = without_us(&text);
@@ -354,6 +358,7 @@ pub mod default_fm {
     }
     pub fn heal(_exe: &str, _classes: &str) -> bool { false }
     pub fn add_archives(_exe: &str, _classes: &str) -> bool { false }
+    pub fn set_app_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
     pub fn forwarded_recently(_arg: &str) -> bool { false }
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }
@@ -427,10 +432,13 @@ pub mod dnd {
     pub fn our_drag_running() -> bool { false }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn drag_out_copy_only(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
+    pub fn mark_copy_only(_items: &[PathBuf], _for_how_long: std::time::Duration) {}
     pub fn drag_out_deferred(
         _owner: isize,
         _ui_thread: u32,
+        _members: Vec<PathBuf>,
         _ready: std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>,
+        _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> anyhow::Result<DropEffect> {
         Ok(DropEffect(0))
     }
@@ -736,19 +744,35 @@ pub mod internet_shortcut {
     #[derive(Debug, Clone, Default)]
     pub struct InternetShortcut {
         pub url: String,
+        pub icon: Option<(String, i32)>,
     }
     pub fn read(path: &Path) -> Result<InternetShortcut, String> {
         let txt = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut url = String::new();
+        let mut icon_file = None;
+        let mut icon_index = 0;
         for line in txt.lines() {
-            if let Some(u) = line.trim().strip_prefix("URL=") {
-                return Ok(InternetShortcut { url: u.trim().to_string() });
+            let trimmed = line.trim();
+            if let Some(u) = trimmed.strip_prefix("URL=") {
+                url = u.trim().to_string();
+            } else if let Some(f) = trimmed.strip_prefix("IconFile=") {
+                let f = f.trim();
+                if !f.is_empty() {
+                    icon_file = Some(f.to_string());
+                }
+            } else if let Some(i) = trimmed.strip_prefix("IconIndex=") {
+                icon_index = i.trim().parse::<i32>().unwrap_or(0);
             }
         }
-        Ok(InternetShortcut::default())
+        Ok(InternetShortcut { url, icon: icon_file.map(|f| (f, icon_index)) })
     }
-    pub fn save(path: &Path, _shortcut: &InternetShortcut, url: &str) -> Result<InternetShortcut, String> {
-        std::fs::write(path, format!("[InternetShortcut]\nURL={url}\n")).map_err(|e| e.to_string())?;
-        Ok(InternetShortcut { url: url.to_string() })
+    pub fn save(path: &Path, _shortcut: &InternetShortcut, url: &str, icon: Option<(&str, i32)>) -> Result<InternetShortcut, String> {
+        let mut body = format!("[InternetShortcut]\nURL={url}\n");
+        if let Some((file, index)) = icon {
+            body.push_str(&format!("IconFile={file}\nIconIndex={index}\n"));
+        }
+        std::fs::write(path, body).map_err(|e| e.to_string())?;
+        Ok(InternetShortcut { url: url.to_string(), icon: icon.map(|(f, i)| (f.to_string(), i)) })
     }
 }
 
@@ -809,6 +833,9 @@ pub mod nameindex {
         &[".git", "node_modules", "target", ".cache", "__pycache__"]
     }
     pub fn set_excluded(dirs: &[PathBuf]) { crate::indexer::set_excluded(dirs); }
+    /// (none to switch off: what else is left out is KDE's setting)
+    pub fn optional_excluded_names() -> &'static [&'static str] { &[] }
+    pub fn set_let_in(_names: &[String]) {}
 }
 
 pub mod neighbours {
@@ -894,6 +921,13 @@ pub mod overlays {
     pub fn picture(_index: i32, _size: u32) -> Option<crate::thumbs::Bgra> { None }
 }
 
+pub mod syncstatus {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    pub fn read(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, rf_core::syncstate::SyncStatus)> { Vec::new() }
+}
+
 pub mod pkgverbs {
     use std::path::PathBuf;
     #[derive(Debug, Clone)]
@@ -961,84 +995,6 @@ pub mod preview_host {
     pub fn media_reposition(_rect: [i32; 4]) {}
     pub fn media_state() -> Option<MediaState> { None }
     pub fn media_set_sound(_volume: f32, _muted: bool) {}
-}
-
-pub mod propcols {
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
-    use rf_core::propcols::{PropCell, PropKind};
-
-    pub const COMMENT: &str = "System.Comment";
-    pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
-
-    #[derive(Debug, Clone)]
-    pub struct PropInfo {
-        pub canonical: String,
-        pub display: String,
-        pub kind: PropKind,
-        pub default_width: u16,
-        pub multiple: bool,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Listing { Viewable, Column }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ReadFail { Timeout, Unavailable, OnlineOnly }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum BatchEnd { Finished, Cancelled, Stalled }
-
-    pub trait PropSource: Send + Sync {
-        fn read(&self, path: &Path, names: &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail>;
-    }
-
-    pub struct SystemSource;
-    impl SystemSource {
-        pub fn new(_limit: Duration) -> Self { Self }
-        pub fn with_flags(_limit: Duration, _flags: i32) -> Self { Self }
-    }
-    impl PropSource for SystemSource {
-        fn read(&self, _path: &Path, _names: &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail> {
-            Err(ReadFail::Unavailable)
-        }
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct QueueJob {
-        pub path: PathBuf,
-        pub size: u64,
-        pub modified_ms: i64,
-    }
-
-    pub struct Done {
-        pub job: QueueJob,
-        pub names: Arc<[Arc<str>]>,
-        pub result: Result<Vec<PropCell>, ReadFail>,
-    }
-
-    pub struct ReadQueue;
-    impl ReadQueue {
-        pub fn new(_src: Arc<dyn PropSource>, _sink: impl Fn(Done) + Send + Sync + 'static) -> Self { Self }
-        pub fn replace(&self, _names: Arc<[Arc<str>]>, _jobs: Vec<QueueJob>) {}
-        pub fn clear(&self) {}
-        pub fn waiting(&self) -> usize { 0 }
-        pub fn paused(&self) -> bool { false }
-    }
-
-    pub fn list_properties(_which: Listing) -> Vec<PropInfo> { Vec::new() }
-    pub fn describe(names: &[Arc<str>]) -> Vec<Option<PropInfo>> { vec![None; names.len()] }
-    pub fn read_batch<T>(
-        _src: &dyn PropSource,
-        _jobs: impl IntoIterator<Item = (T, PathBuf)>,
-        _names: &[Arc<str>],
-        _cancel: &AtomicBool,
-        _on_result: impl FnMut(T, Result<Vec<PropCell>, ReadFail>),
-    ) -> BatchEnd {
-        BatchEnd::Finished
-    }
 }
 
 pub mod recycle_settings {
@@ -1460,6 +1416,7 @@ pub mod sysparams {
 pub mod sysstatus {}
 pub mod taskbar_autohide {
     pub const NOTE_FILE: &str = "taskbar-autohide-before";
+    pub const RELEASE_ARG: &str = "--release-taskbar-autohide";
 }
 pub mod taskbar_hide {}
 
@@ -1863,6 +1820,7 @@ pub mod convert_audio {
 }
 
 pub mod convert_video {
+    pub use crate::ffmpeg_video::{Reporter, Stopped, available, run};
     pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }

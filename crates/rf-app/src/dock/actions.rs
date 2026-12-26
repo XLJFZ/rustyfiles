@@ -110,25 +110,32 @@ fn gate_ms() -> u64 {
 ///
 /// With Settings › Dock › "Open HyperTask" on and the HyperTask add-on installed, HyperTask is started instead (issue 1096), with
 /// rustyfiles' language and theme; a second start brings its window forward, as with Windows' one. If it cannot be started, Windows'
-/// Task Manager is, so the click is never lost.
+/// Task Manager is, so the click is never lost. A program chosen in Settings › Dock comes before both, with the same way out (issue
+/// 4043).
 pub fn open_task_manager() {
-    open_task_manager_using(crate::settings::dock_hypertask());
+    open_task_manager_using(crate::settings::task_manager_program(), crate::settings::dock_hypertask());
 }
 
 /// [`open_task_manager`] with the choice made by the caller: Ctrl+Shift+Esc (`hypertask_key`) asks for HyperTask whatever the Dock's
 /// own switch says, and still falls back to Windows' Task Manager when the add-on is gone or does not start.
-pub fn open_task_manager_using(hypertask: bool) {
+pub fn open_task_manager_using(chosen: Option<std::path::PathBuf>, hypertask: bool) {
     let go = TASK_MANAGER.lock().map(|mut g| g.begin(gate_ms())).unwrap_or(false);
     if !go {
         return;
     }
-    let addon = if hypertask { crate::addons::program(HYPERTASK_ADDON) } else { None };
+    let is_chosen = chosen.is_some();
+    let addon = if hypertask && !is_chosen { crate::addons::program(HYPERTASK_ADDON) } else { None };
     let addon = addon.map(|path| addon_launch(path, crate::i18n::active().code(), crate::settings::theme_override()));
+    let other = chosen.map(|path| Launch::Exe { path, args: String::new() }).or(addon);
     let front = rf_win::dock::foreground_root();
     rf_win::sta::run(move |_| {
-        let started = match addon {
-            Some(launch) => rf_win::dock::launch::start_and_activate(&launch, front).or_else(|e| {
-                log::warn!("dock: cannot start HyperTask, starting Windows' Task Manager: {e:#}");
+        let started = match other {
+            Some(launch) => start_other(&launch, front).or_else(|e| {
+                // (a no at the prompt of a chosen program is an answer, below: Windows' own does not open instead of it)
+                if is_chosen && rf_win::dock::taskmgr::was_cancelled(&e) {
+                    return Err(e);
+                }
+                log::warn!("dock: cannot start {}, starting Windows' Task Manager: {e:#}", if is_chosen { "the chosen task manager" } else { "HyperTask" });
                 rf_win::dock::launch::start(&rf_win::dock::taskmgr::launch())
             }),
             None => rf_win::dock::launch::start(&rf_win::dock::taskmgr::launch()),
@@ -143,6 +150,15 @@ pub fn open_task_manager_using(hypertask: bool) {
             g.finished(gate_ms());
         }
     });
+}
+
+/// Starts another task manager than Windows' own. A program that is gone is an error here: the shell would say it in a box of its own,
+/// over the Task Manager that opens in its place.
+fn start_other(launch: &Launch, front: isize) -> anyhow::Result<()> {
+    if let Launch::Exe { path, .. } = launch {
+        anyhow::ensure!(path.is_file(), "{} is not there", path.display());
+    }
+    rf_win::dock::launch::start_and_activate(launch, front)
 }
 
 /// HyperTask's id in `addons.json` (issue 1096).
@@ -169,6 +185,16 @@ pub fn click_app_reporting(app: &DockApp, foreground: isize, done: impl FnOnce(O
 /// A middle click on an app: another instance.
 pub fn middle_click_app(app: &DockApp) {
     perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), |_| {});
+}
+
+/// A middle click on an app with `dock_middle_click_end_task` on: the app's task ends without being asked, as the app menu's "End
+/// task" row ends it (issue 4209). Off the interface thread, and the windows are checked again there, so a handle that went to
+/// another program meanwhile ends nothing; Explorer, the dock and rustyfiles itself are never ended (`winops::end_targets`).
+pub fn end_task_app(windows: Vec<rf_win::dock::winops::WinRef>, name: String) {
+    std::thread::spawn(move || {
+        let (ended, refused) = rf_win::dock::winops::end_task(&windows);
+        log::info!("dock: end task for {name:?}: {ended} process(es) ended, {refused} refused");
+    });
 }
 
 /// A middle click on a running app's icon when Settings › Dock › "middle click closes" is on: asks the window used last to close,
@@ -217,6 +243,14 @@ mod tests {
         let body = src.split("pub fn open_task_manager_using(").nth(1).and_then(|rest| rest.split("\n}").next()).expect("the function is there");
         assert!(body.contains("rf_win::sta::run("), "the shell call belongs on the shell thread");
         assert!(!body.contains("thread::spawn"), "a worker that calls the shell becomes an apartment that never pumps");
+    }
+
+    #[test]
+    fn a_task_manager_that_was_removed_is_an_error_and_not_a_box_of_the_shell() {
+        let gone = std::env::temp_dir().join("rf-no-such-task-manager.exe");
+        let e = start_other(&Launch::Exe { path: gone, args: String::new() }, 0).unwrap_err();
+        assert!(e.to_string().contains("is not there"), "{e:#}");
+        assert!(!rf_win::dock::taskmgr::was_cancelled(&e), "so Windows' Task Manager opens");
     }
 
     #[test]

@@ -22,11 +22,14 @@ pub struct OpenRule {
     /// A double click (and Enter) opens the file with the first program. Off: the programs are only offered under "Open with", and a
     /// double click does what Windows does (the choice for `.exe`, which should still run).
     pub double_click: bool,
+    /// "Open with" shows these programs only, without the ones Windows offers for the type (issue 2970: the same players stood there
+    /// twice, once from the list and once from Windows). "Choose another app" stays.
+    pub only_these: bool,
 }
 
 impl Default for OpenRule {
     fn default() -> Self {
-        OpenRule { exts: Vec::new(), programs: Vec::new(), double_click: true }
+        OpenRule { exts: Vec::new(), programs: Vec::new(), double_click: true, only_these: false }
     }
 }
 
@@ -72,6 +75,12 @@ pub fn default_program<'a>(rules: &'a [OpenRule], ext: &str) -> Option<&'a str> 
     rule_for(rules, ext).filter(|r| r.double_click).and_then(|r| r.programs.first()).map(String::as_str)
 }
 
+/// Whether "Open with" leaves out what Windows offers for this extension. A list without a program yet hides nothing: the menu would
+/// have nothing in it.
+pub fn only_these(rules: &[OpenRule], ext: &str) -> bool {
+    rule_for(rules, ext).is_some_and(|r| r.only_these && !r.programs.is_empty())
+}
+
 /// The ones of `exts` that another list already names (`except`: the index of the list being changed). An extension belongs to one
 /// list: two lists for it would leave the second one never looked at.
 pub fn taken(rules: &[OpenRule], except: Option<usize>, exts: &[String]) -> Vec<String> {
@@ -100,7 +109,7 @@ pub fn runs_by_itself(ext: &str) -> bool {
 /// A new list for these extensions.
 pub fn new_rule(exts: Vec<String>) -> OpenRule {
     let double_click = !exts.iter().any(|e| runs_by_itself(e));
-    OpenRule { exts, programs: Vec::new(), double_click }
+    OpenRule { exts, programs: Vec::new(), double_click, only_these: false }
 }
 
 /// The list with the item at `ix` moved `by` places (clamped to the ends); the same list when `ix` is not in it.
@@ -132,7 +141,7 @@ mod tests {
     use super::*;
 
     fn rule(exts: &[&str], programs: &[&str], double_click: bool) -> OpenRule {
-        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click }
+        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click, only_these: false }
     }
 
     #[test]
@@ -177,6 +186,16 @@ mod tests {
         assert!(programs_for(&rules, "txt").is_empty());
         assert_eq!(default_program(&rules, "txt"), None);
         assert_eq!(default_program(&[], "dll"), None);
+    }
+
+    #[test]
+    fn a_list_can_be_all_that_open_with_shows() {
+        let mut rules = vec![rule(&["wav", "mp4"], &[r"C:\VLC\vlc.exe"], true), rule(&["txt"], &[], true)];
+        assert!(!only_these(&rules, "wav"), "off until asked for");
+        rules.iter_mut().for_each(|r| r.only_these = true);
+        assert!(only_these(&rules, "wav") && only_these(&rules, "MP4"));
+        assert!(!only_these(&rules, "txt"), "a list without a program hides nothing");
+        assert!(!only_these(&rules, "png"), "a type without a list");
     }
 
     #[test]

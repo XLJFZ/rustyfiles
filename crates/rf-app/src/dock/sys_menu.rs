@@ -619,7 +619,7 @@ impl MenuView {
                 self.finish_chosen(cx);
             }
             Act::TaskManager => {
-                if crate::settings::dock_hypertask() {
+                if crate::settings::other_task_manager() {
                     // The menu has the foreground until its closing animation finishes.
                     cx.spawn(async move |_, cx| {
                         cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;

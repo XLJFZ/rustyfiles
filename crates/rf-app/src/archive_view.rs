@@ -270,6 +270,10 @@ pub fn add_into(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: V
     let title = format!("{} {} → {}", t!("Arşive ekleniyor:"), crate::i18n::items(sources.len()), rf_core::history::display_name(&archive));
     let inner_dir = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
     let (started, done) = (archive.clone(), archive);
+    // a protected archive takes new files with its password only: it is asked for when it is not known (or was wrong), and the files
+    // are added then
+    let asks: Arc<Mutex<Option<bool>>> = Arc::default();
+    let (asks_done, again) = (asks.clone(), sources.clone());
     crate::status_center::start_with(
         cx,
         title,
@@ -279,16 +283,28 @@ pub fn add_into(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: V
             let opts = options(&started);
             // names already inside: asked as a copy into a folder asks (Discord thread 1584951157380485440: a file pasted over one of
             // the same name always came in as "name (2)"); no answer is a cancel
-            let Some(answers) = ask_clashes(&t, &started, &sources, &inner_dir, &opts)? else { return Ok(false) };
-            let taken_as = |top: &str| answers.get(top).cloned().unwrap_or(rf_archive::Taken::KeepBoth);
-            let mut prog = crate::status_center::archive_progress_pub(&t);
-            match rf_archive::add_with(&started, &sources, &inner_dir, &opts, &taken_as, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
-                Ok(_) => Ok(true),
+            let added = (|| {
+                let Some(answers) = ask_clashes(&t, &started, &sources, &inner_dir, &opts)? else { return Ok(false) };
+                let taken_as = |top: &str| answers.get(top).cloned().unwrap_or(rf_archive::Taken::KeepBoth);
+                let mut prog = crate::status_center::archive_progress_pub(&t);
+                rf_archive::add_with(&started, &sources, &inner_dir, &opts, &taken_as, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)).map(|_| true)
+            })();
+            match added {
                 Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
-                Err(e) => Err(e),
+                Err(e) if password_problem(&e).is_some() => {
+                    set_password(&started, None);
+                    *asks.lock().unwrap() = password_problem(&e);
+                    Ok(false)
+                }
+                r => r,
             }
         },
-        Some(Box::new(move |_, cx| finish_write(&done, cx))),
+        Some(Box::new(move |_, cx| {
+            finish_write(&done, cx);
+            let Some(wrong) = asks_done.lock().unwrap().take() else { return };
+            let (archive, inner, sources) = (done.clone(), inner.clone(), again.clone());
+            crate::status_center::ask_password_in_front(cx, done, wrong, move |cx| add_into(cx, archive.clone(), inner.clone(), sources.clone()));
+        })),
     );
 }
 
@@ -573,6 +589,14 @@ fn nested_place(archive: &Path, place: &Path) -> bool {
     nested_at(archive, place).is_some()
 }
 
+/// Where the member `inner` of an archive is under `dir`, the folder it was taken out to. `None` for a place that is not under it: a
+/// member may be called `C:/Windows/x` or `../x`, and joined to the folder that is another file of this computer, which would then
+/// have been opened as the archive's (a private security report).
+fn taken_out(dir: &Path, inner: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    inner.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)).then(|| dir.join(inner))
+}
+
 /// The real file a nested archive member was taken out to. It is kept while the outer
 /// archive is unchanged. None when it cannot be taken out for example without its password.
 fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool) -> Option<PathBuf> {
@@ -594,11 +618,10 @@ fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool) -> Op
         let _ = std::fs::remove_dir_all(&dir);
         return None;
     }
-    let real = dir.join(inner);
-    if !real.exists() {
+    let Some(real) = taken_out(&dir, inner).filter(|p| p.exists()) else {
         let _ = std::fs::remove_dir_all(&dir);
         return None;
-    }
+    };
     let mut g = NESTED_COPIES.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     if m.len() > 64 {
@@ -838,11 +861,10 @@ pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &
             return Err(e);
         }
         for (i, inner) in idx.into_iter().zip(inners) {
-            let p = dir.join(&inner);
-            if !p.exists() {
+            let Some(p) = taken_out(&dir, &inner).filter(|p| p.exists()) else {
                 let _ = std::fs::remove_dir_all(&dir);
                 anyhow::bail!("{}: {}", t!("Arşivde bulunamadı"), inner.display());
-            }
+            };
             out[i] = p;
         }
     }
@@ -967,6 +989,30 @@ pub fn with_real_items(cx: &mut gpui::App, paths: Vec<PathBuf>, action: impl FnO
         action(real)?;
         Ok(true)
     });
+}
+
+/// Whether a drop's `sources` are still inside an archive: our own windows get the members themselves while the drag's copies are
+/// being extracted (issue 5819, `rf_win::dnd::drag_out_deferred`). (The names first: `needs_extract` asks the disk.)
+pub(crate) fn dropped_from_inside(sources: &[PathBuf]) -> bool {
+    sources.first().is_some_and(|p| is_browsable_path_by_name(p)) && needs_extract(sources)
+}
+
+/// Extracts such a drop's `sources` with progress in the Status Center, then goes on with the copies on the interface thread.
+/// Nothing is done when the extraction fails or is cancelled.
+pub(crate) fn extract_dropped(cx: &mut gpui::App, sources: Vec<PathBuf>, then: impl FnOnce(Vec<PathBuf>, &mut gpui::App) + 'static) {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    with_real_items(cx, sources, move |real| {
+        // (copied to where they go, like the copies of a drag: a move would be asked for on the same drive)
+        rf_win::dnd::mark_copy_only(&real, std::time::Duration::from_secs(60));
+        let _ = tx.send(real);
+        Ok(())
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(real) = rx.await {
+            cx.update(|cx| then(real, cx));
+        }
+    })
+    .detach();
 }
 
 /// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
@@ -1126,6 +1172,93 @@ mod tests {
         }
     }
 
+    /// A zip whose names are these bytes, without the UTF-8 flag; a name that ends in a slash is a folder.
+    fn coded_zip(names: &[&[u8]]) -> Vec<u8> {
+        use std::io::Write as _;
+        // the names are written as letters of the same length, then changed in the file
+        let letters: Vec<String> = names
+            .iter()
+            .zip('a'..)
+            .map(|(n, c)| if n.ends_with(b"/") { format!("{}/", c.to_string().repeat(n.len() - 1)) } else { c.to_string().repeat(n.len()) })
+            .collect();
+        let mut w = rf_archive::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in &letters {
+            if name.ends_with('/') {
+                w.add_directory(name.as_str(), rf_archive::SimpleFileOptions::default()).unwrap();
+            } else {
+                w.start_file(name.as_str(), rf_archive::SimpleFileOptions::default()).unwrap();
+                w.write_all(b"1").unwrap();
+            }
+        }
+        let mut bytes = w.finish().unwrap().into_inner();
+        for (from, to) in letters.iter().zip(names) {
+            for at in 0..bytes.len() - from.len() {
+                if bytes[at..].starts_with(from.as_bytes()) {
+                    bytes[at..at + to.len()].copy_from_slice(to);
+                }
+            }
+        }
+        bytes
+    }
+
+    /// The archive's paths, sorted, folders without their slash.
+    fn listed(zip: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = rf_archive::list(zip).unwrap().into_iter().map(|e| e.path.trim_end_matches('/').to_string()).collect();
+        v.sort();
+        v
+    }
+
+    /// (PR 5974) 表, ソ, 功 and 許 have a backslash as their second byte, which the reader takes for a folder's slash.
+    #[test]
+    fn a_letter_with_a_backslash_in_it_is_no_folder() {
+        crate::i18n::set(crate::i18n::Lang::En);
+        let dir = std::env::temp_dir().join(format!("rf-backslash-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("old.zip");
+        // Shift-JIS: 表/, 表/ソース一覧.txt, 予定表.txt; Big5: 功課/, 功課/許可說明.txt, 成功.txt
+        let japanese: [&[u8]; 3] = [b"\x95\x5C/", b"\x95\x5C/\x83\x5C\x81\x5B\x83\x58\x88\xEA\x97\x97.txt", b"\x97\x5C\x92\xE8\x95\x5C.txt"];
+        let chinese: [&[u8]; 3] = [b"\xA5\x5C\xBD\xD2/", b"\xA5\x5C\xBD\xD2/\xB3\x5C\xA5\x69\xBB\xA1\xA9\xFA.txt", b"\xA6\xA8\xA5\x5C.txt"];
+        for (names, folder, inside, beside) in
+            [(japanese, "表", "ソース一覧.txt", "予定表.txt"), (chinese, "功課", "許可說明.txt", "成功.txt")]
+        {
+            std::fs::write(&zip, coded_zip(&names)).unwrap();
+            let mut want = vec![folder.to_string(), format!("{folder}/{inside}"), beside.to_string()];
+            want.sort();
+            assert_eq!(listed(&zip), want);
+
+            let out = dir.join(folder);
+            rf_archive::extract(&zip, &out, &mut |_| {}, &|| false).unwrap();
+            assert!(out.join(folder).join(inside).is_file() && out.join(beside).is_file());
+
+            rf_archive::delete(&zip, &[beside.to_string()], &Default::default(), &mut |_| {}, &|| false).unwrap();
+            want.retain(|n| n != beside);
+            assert_eq!(listed(&zip), want);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (issue 5201) A Chinese zip on a PC of another region: listed, extracted and edited under its real names.
+    #[test]
+    fn a_chinese_zip_shows_its_names_in_any_region() {
+        crate::i18n::set(crate::i18n::Lang::En);
+        let dir = std::env::temp_dir().join(format!("rf-gbk-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("old.zip");
+        // GBK: 迁移/, 迁移/会议记录.txt, 照片.txt
+        let gbk: [&[u8]; 3] = [b"\xC7\xA8\xD2\xC6/", b"\xC7\xA8\xD2\xC6/\xBB\xE1\xD2\xE9\xBC\xC7\xC2\xBC.txt", b"\xD5\xD5\xC6\xAC.txt"];
+        std::fs::write(&zip, coded_zip(&gbk)).unwrap();
+        assert_eq!(listed(&zip), ["照片.txt", "迁移", "迁移/会议记录.txt"]);
+
+        let out = dir.join("out");
+        rf_archive::extract(&zip, &out, &mut |_| {}, &|| false).unwrap();
+        assert!(out.join("迁移").join("会议记录.txt").is_file() && out.join("照片.txt").is_file());
+
+        // one short name is left, too little to guess from: the edit has stored it as it was read
+        rf_archive::delete(&zip, &["迁移".to_string()], &Default::default(), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(listed(&zip), ["照片.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_split_archives_parts_are_known_by_name() {
         assert_eq!(split_part("AmazingGame.zip.004"), Some(("zip", 4)));
@@ -1150,7 +1283,7 @@ mod tests {
     #[test]
     fn archived_folder_size_counts_descendants_from_the_listing() {
         let item = |path: &str, size, is_dir| rf_archive::ArchiveEntry {
-            path: path.into(), size, is_dir, packed: 0, modified_ms: 0, encrypted: false,
+            path: path.into(), size, is_dir, packed: 0, modified_ms: 0, encrypted: false, is_link: false,
         };
         let entries = [
             item("album/photos/", 0, true),
@@ -1291,6 +1424,11 @@ mod tests {
         std::fs::write(&real, b"a").unwrap();
         assert!(needs_extract(&[zip.join("a.txt")]));
         assert!(needs_extract(&[real.clone(), zip.join("alt").join("b.txt")]));
+        // a drop let go before the drag's copies were there (issue 5819); the archive itself and plain files are dropped as they are
+        assert!(dropped_from_inside(&[zip.join("a.txt"), zip.join("b.txt")]));
+        assert!(!dropped_from_inside(std::slice::from_ref(&zip)));
+        assert!(!dropped_from_inside(std::slice::from_ref(&real)));
+        assert!(!dropped_from_inside(&[]));
         assert!(!needs_extract(&[zip]));
         assert!(!needs_extract(&[real]));
         assert!(!needs_extract(&[dir.join("yok.txt")]));
@@ -1551,8 +1689,20 @@ mod search_tests {
     use std::path::Path;
 
     #[test]
+    fn a_member_named_like_another_place_is_not_looked_for_there() {
+        let dir = Path::new("out");
+        assert_eq!(super::taken_out(dir, Path::new("a/b.txt")), Some(dir.join("a/b.txt")));
+        assert_eq!(super::taken_out(dir, Path::new("../b.txt")), None);
+        assert_eq!(super::taken_out(dir, Path::new("/b.txt")), None);
+        #[cfg(windows)]
+        for bad in [r"C:\Windows\win.ini", "C:win.ini", r"\\server\share\x"] {
+            assert_eq!(super::taken_out(dir, Path::new(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn a_search_finds_files_and_unlisted_folders_below_the_place_searched() {
-        let e = |path: &str, is_dir| rf_archive::ArchiveEntry { path: path.into(), size: 3, packed: 0, is_dir, modified_ms: 0, encrypted: false };
+        let e = |path: &str, is_dir| rf_archive::ArchiveEntry { path: path.into(), size: 3, packed: 0, is_dir, modified_ms: 0, encrypted: false, is_link: false };
         let list = [e("top/in/INSTALL.txt", false), e("top/in/other.dll", false), e("top/install_dir/a.bin", false), e("elsewhere/install.txt", false)];
         let found = |max| -> Vec<(String, bool, String)> {
             matching(&list, "top/", Path::new(r"C:\a.zip\top"), &|n| n.to_lowercase().contains("in"), max)

@@ -1294,13 +1294,19 @@ impl Element for RichText {
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, paragraph: &mut Rc<Paragraph>, registration: &mut Registration, window: &mut Window, cx: &mut App) {
+        let clip = window.content_mask().bounds;
+        // Skip drawing and per-frame mouse-event registration for paragraphs scrolled out of view (#3548).
+        // Selection bounds and footnote jump targets are registered in `prepaint`, so keeping this cull
+        // in `paint` leaves Ctrl+A, drag-scroll selection, and footnote jumps working.
+        if !bounds.intersects(&clip) {
+            return;
+        }
         let selected = registration.range();
         let selection = cx.global::<crate::Theme>().selection();
         let laid = paragraph.laid.borrow();
         let lh = laid.line_height;
-        let clip = window.content_mask().bounds;
         if lh <= px(0.) { return; }
-        let first = ((clip.top() - bounds.top()) / lh).floor() as usize;
+        let first = ((clip.top() - bounds.top()).max(px(0.)) / lh).floor() as usize;
         for (i, row) in laid.rows.iter().enumerate().skip(first) {
             let origin = point(bounds.left(), bounds.top() + lh * i as f32);
             if origin.y >= clip.bottom() { break; }

@@ -1810,10 +1810,11 @@ impl Engine {
     /// Desktop Duplication with the display-affinity exclusion from now on: the flag goes on every window of ours that must stay out of the
     /// picture BEFORE any capture is made, and the sessions (if there are any) are closed. `fell_back`: a session was in use and failed.
     fn use_affinity(&mut self, why: &str, fell_back: bool, failure: bool) {
+        // at warn: it is the only trace in a normal rustyfiles.log of why the windows are missing from screenshots (#5901)
         if fell_back {
-            log::info!("glass: the capture session failed ({why}); falling back to Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings");
+            log::warn!("glass: the capture session failed ({why}); falling back to Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings");
         } else {
-            log::info!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
+            log::warn!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
         }
         self.mode = CaptureMode::Affinity;
         set_mode(CaptureMode::Affinity);

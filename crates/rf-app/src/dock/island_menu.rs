@@ -690,8 +690,8 @@ impl MenuView {
         let before = super::control::MenuSettings::of(cx.global::<crate::settings::Settings>());
         match row {
             Row::TaskManager => {
-                if crate::settings::dock_hypertask() {
-                    // Wait for the menu to give up the foreground before opening HyperTask.
+                if crate::settings::other_task_manager() {
+                    // Wait for the menu to give up the foreground before opening another program than Windows' own.
                     cx.spawn(async move |_, cx| {
                         cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;
                         super::actions::open_task_manager();

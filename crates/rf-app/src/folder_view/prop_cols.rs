@@ -131,9 +131,9 @@ fn label_of(name: &str) -> String {
 
 // ------------------------------------------------------------------ the view's state
 
-/// Drag payload of a property column's edge.
+/// Drag payload of a property column's edge: the view it belongs to, as `ColumnResize`.
 #[derive(Clone)]
-pub(super) struct PropResize;
+pub(super) struct PropResize(EntityId);
 
 enum Ev {
     /// A value arrived (repaint).
@@ -364,7 +364,7 @@ impl FolderView {
                                     }
                                     // as the other columns: from the first drag the Name column keeps its width (see `render_header`)
                                     let name = this.name_now(cx).round();
-                                    if this.name_fixed(cx).is_none() {
+                                    if this.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
                                         this.name_live = Some(name);
                                     }
                                     this.drag_room = (name, this.spare_width(cx));
@@ -372,7 +372,7 @@ impl FolderView {
                                     this.props.drag = Some((ix, f32::from(ev.position.x), cur));
                                 }),
                             )
-                            .on_drag(PropResize, |_, _, _, cx| cx.new(|_| ColumnGhost)),
+                            .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost)),
                     )
                     .into_any_element(),
             );
@@ -383,6 +383,9 @@ impl FolderView {
     /// The mouse moves while a property column's edge is dragged.
     pub(super) fn props_drag_move(&mut self, e: &DragMoveEvent<PropResize>, cx: &mut Context<Self>) {
         let Some((ix, sx, sw)) = self.props.drag else { return };
+        if e.drag(cx).0 != cx.entity_id() {
+            return;
+        }
         let mut widths: Vec<u16> = self.props_chosen(cx).iter().map(|c| c.width).collect();
         if widths.get(ix).is_none() {
             return;
@@ -404,8 +407,11 @@ impl FolderView {
                 if v.props.save_gen != generation {
                     return;
                 }
-                v.props.drag = None;
-                if let Some(n) = v.name_live.take() {
+                // (the drag stays: the button may still be held after a pause, issue 5994)
+                if cx.global::<crate::settings::Settings>().name_column_fills {
+                    // (the Name column takes the spare room again once the button is up)
+                    v.schedule_col_save(cx);
+                } else if let Some(n) = v.name_live.take() {
                     v.update_cols(cx, |c| c.name_width = n.round().clamp(120., 4000.) as u16);
                 }
                 if let Some(widths) = v.props.live.take() {
@@ -958,6 +964,15 @@ impl FolderView {
         self.sorted_cache = None;
         self.props_start_job(Purpose::Sort, cx);
         self.remember_layout(cx);
+        true
+    }
+
+    /// Sorts by the property column again when the list is sorted by one. `false`: it is not.
+    pub(super) fn props_sort_again(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.props.sort.is_none() {
+            return false;
+        }
+        self.props_start_job(Purpose::Sort, cx);
         true
     }
 

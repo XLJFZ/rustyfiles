@@ -50,6 +50,9 @@ fn commands() -> Vec<Cmd> {
         // (in the list so that Settings › Keyboard shortcuts shows them and they can be given other keys: issue 1066)
         cmd!("Sonraki sekme", "Ctrl+Tab", L::ChevronRight, NextTab),
         cmd!("Önceki sekme", "Ctrl+Shift+Tab", L::ChevronLeft, PrevTab),
+        // (no key of their own: whoever wants them on Ctrl+Tab gives them the keys in Settings, issue 5967)
+        cmd!("Son kullanım sırasına göre sonraki sekme", "", L::ChevronRight, NextRecentTab),
+        cmd!("Son kullanım sırasına göre önceki sekme", "", L::ChevronLeft, PrevRecentTab),
         cmd!("Sekmeyi çoğalt", "Ctrl+Shift+K", L::Copy, DuplicateTab),
         cmd!("Diğer sekmeleri kapat", "", L::X, CloseOtherTabs),
         cmd!("Tüm sekmeleri kapat", "", L::X, CloseAllTabs),
@@ -84,6 +87,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Simgeleri büyüt", "Ctrl+=", L::ZoomIn, ZoomIn),
         cmd!("Rafa ekle", "Ctrl+Shift+S", L::Inbox, AddToShelf),
         cmd!("Rafı göster/gizle", "", L::Inbox, ToggleShelf),
+        cmd!("Yer imleri çubuğunu göster/gizle", "", L::Bookmark, ToggleBookmarksBar),
         cmd!("Tam ekran", "F11", L::Maximize, ToggleFullscreen),
         cmd!("Her zaman üstte", "", L::Pin, ToggleAlwaysOnTop),
         cmd!("Kompakt görünüm", "", L::PictureInPicture2, ToggleCompactOverlay),
@@ -116,6 +120,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Bölmeyi yan yana böl", "", L::Columns2, SplitPaneSideBySide),
         cmd!("Bölmeyi üst üste böl", "", L::Rows2, SplitPaneStacked),
         cmd!("Etkin bölmeyi kapat", "Ctrl+Shift+W", L::X, CloseActivePane),
+        cmd!("Klasörü diğer panelde göster", "", L::Columns2, ShowInOtherPane),
         cmd!("Önizleme paneli", "Alt+P", L::PanelRight, TogglePreview),
         cmd!("Kenar çubuğu", "Ctrl+B", L::PanelLeft, ToggleSidebar),
         cmd!("Terminalde aç", "Ctrl+Shift+`", L::SquareTerminal, OpenTerminal),

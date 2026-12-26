@@ -101,6 +101,9 @@ pub enum SystemEvent {
     /// A window focus or size change arrived that may affect full-screen state on a secondary monitor
     /// (sent only while [`watch_all_monitors`] is on and the primary monitor's own state did not change).
     FullscreenHint,
+    /// A window is on another monitor now (dragged, Win+Shift+Arrow, or moved by a program): a dock that shows only its own monitor's
+    /// windows lists them again. The task list's events do not say this: the window keeps its place in the list.
+    WindowChangedMonitor,
     /// The system time or time zone changed, or the machine woke up: show the clock again.
     TimeChanged,
     /// The shell window came, went or is another one (Explorer closed, restarted or replaced), and the mode is now this. Sent from the
@@ -1171,6 +1174,8 @@ const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 /// borderless resize-only transitions and secondary monitors (even in shell mode without Explorer).
 const HSHELL_FULLSCREEN_ENTER: usize = 0x0035;
 const HSHELL_FULLSCREEN_EXIT: usize = 0x0036;
+/// `HSHELL_MONITORCHANGED` (winuser.h): a window went to another monitor. Not sent for moves on one monitor.
+const HSHELL_MONITORCHANGED: usize = 16;
 
 /// Pure filter for `"SHELLHOOK"` messages on the system window: wakes full-screen checking only on activation, destruction,
 /// or full-screen transitions (ignoring flashes, title redraws, and `HSHELL_GETMINRECT`).
@@ -1387,6 +1392,9 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
         if sh != 0 && msg == sh {
             if shellhook_may_toggle_fullscreen(wp.0) {
                 request_fullscreen_check();
+            }
+            if wp.0 == HSHELL_MONITORCHANGED {
+                ctx.emit(SystemEvent::WindowChangedMonitor);
             }
             return LRESULT(0);
         }

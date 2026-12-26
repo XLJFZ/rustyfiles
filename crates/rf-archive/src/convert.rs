@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow};
 
 use super::{
     CHUNK, Cancelled, CompressCtx, CompressOptions, Format, Kind, Options, Part, PasswordError, Progress, SOLID_BLOCK, compress_with, create_part,
-    extract, is_tar, kind_of, open_stream, own, own_archive, sanitize, source_len, split_name, sz_content_methods_mt, tar_mtime, unique_path,
+    extract, is_tar, kind_of, names, open_stream, own, own_archive, sanitize, source_len, split_name, sz_content_methods_mt, tar_mtime, unique_path,
     zipwrite, zstd_encoder,
 };
 
@@ -58,7 +58,8 @@ pub(crate) fn convert(
     // listed first, so names are checked before anything is written; a 7z needs the list too (a tar is read twice for it)
     let (list, total, base) = match &src {
         Source::Own(a) => {
-            let list = a.entries().iter().map(own_member).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
+            let names = names::Names::of(a);
+            let list = a.entries().iter().map(|e| own_member(&names, e)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
             let total = list.iter().map(|m| m.size).sum();
             (list, total, 0)
         }
@@ -187,7 +188,7 @@ impl Source {
     fn send(&self, archive: &Path, tx: SyncSender<Msg>, packed: &AtomicU64) -> Result<()> {
         match self {
             Source::Own(a) => {
-                let mut sink = ChanSink { tx, buf: Vec::new(), open: false, gone: false, error: None };
+                let mut sink = ChanSink { tx, names: names::Names::of(a), buf: Vec::new(), open: false, gone: false, error: None };
                 let r = a.extract(&mut sink);
                 if sink.gone {
                     return Ok(());
@@ -226,8 +227,8 @@ impl Source {
 }
 
 /// A rarchive member as the new archive gets it; `None` for the archive's root and for links, which extraction skips too.
-fn own_member(e: &rarchive::Entry) -> Result<Option<Member>> {
-    let Some(rel) = sanitize(&own::display_name(e))? else { return Ok(None) };
+fn own_member(names: &names::Names, e: &rarchive::Entry) -> Result<Option<Member>> {
+    let Some(rel) = sanitize(&names.of_entry(e))? else { return Ok(None) };
     if e.is_link {
         return Ok(None);
     }
@@ -242,6 +243,7 @@ fn path_name(rel: &Path) -> String {
 /// Hands what rarchive decodes to the channel, in chunks of [`CHUNK`].
 struct ChanSink {
     tx: SyncSender<Msg>,
+    names: names::Names,
     buf: Vec<u8>,
     /// A member was sent and its end is still to come.
     open: bool,
@@ -260,7 +262,7 @@ impl ChanSink {
 
 impl rarchive::Sink for ChanSink {
     fn begin(&mut self, e: &rarchive::Entry) -> io::Result<bool> {
-        let m = match own_member(e) {
+        let m = match own_member(&self.names, e) {
             Ok(Some(m)) => m,
             Ok(None) => return Ok(false),
             Err(x) => {

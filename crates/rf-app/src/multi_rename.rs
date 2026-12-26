@@ -3,7 +3,7 @@
 //!
 //! F2 on a selection of several items opens the usual rename box on one of them (the item under the cursor, the LEADING one); the
 //! other selected rows show the names they are getting, live. Every edit in the box (a character typed or deleted, a paste, a
-//! selection replaced) is made in the other names too, from their start or from their end (`rf_core::rename::apply_edit` says how it
+//! selection replaced) is made in the other names too, from their start or from their end (`rf_core::rename::carry_edit` says how it
 //! chooses), so Home, Delete takes the first character off all of them and typing at the end adds to all of them. A right click in
 //! the box inserts, at the cursor, a number (each item its place in the view, from the top), today's date, or the item's own date of
 //! creation or change. Enter (or a click elsewhere) applies the names with the bulk rename's swap-safe plan, each one undoable; Escape
@@ -27,6 +27,9 @@ pub struct Item {
     pub text: String,
     /// The extension the list hides for it (with its dot), put back when the name is applied.
     pub hidden_ext: Option<String>,
+    /// The extension `text` shows (with its dot; empty for a folder, or when the list hides it): an edit of the names leaves it alone
+    /// (`rename::carry_edit`).
+    shown_ext: String,
 }
 
 /// The rename under way.
@@ -93,7 +96,9 @@ impl FolderView {
                     Some(ext) => name[..name.len() - ext.len()].to_string(),
                     None => name,
                 };
-                Item { ei, old: self.entry(ei).name.to_string(), text, hidden_ext }
+                let e = self.entry(ei);
+                let shown_ext = if e.is_dir() || hidden_ext.is_some() { String::new() } else { e.name[e.stem_len()..].to_string() };
+                Item { ei, old: e.name.to_string(), text, hidden_ext, shown_ext }
             })
             .collect();
         let lead_text = items.iter().find(|i| i.ei == lead).map(|i| i.text.clone()).unwrap_or_default();
@@ -142,14 +147,15 @@ impl FolderView {
 
     /// The leading box changed: the same edit is made in the other names.
     fn multi_sync(&mut self, cx: &mut Context<Self>) {
-        let Some(now) = self.renaming.as_ref().map(|(_, i)| crate::rtl::strip_edit_marks(&crate::folder_view::strip_rename_newlines(&i.value(cx)))) else { return };
+        let own = |text: &str| crate::rtl::strip_edit_marks(&crate::folder_view::strip_rename_newlines(text));
+        let Some((now, replaced)) = self.renaming.as_ref().map(|(_, i)| (own(&i.value(cx)), i.replaced(cx).map(|t| own(&t)))) else { return };
         let Some(m) = self.multi.as_mut() else { return };
         if now == m.before {
             return;
         }
-        let edit = rename::edit_between(&m.before, &now);
+        let lead_ext = m.items.iter().find(|i| i.ei == m.lead).map(|i| i.shown_ext.clone()).unwrap_or_default();
         for it in &mut m.items {
-            it.text = if it.ei == m.lead { now.clone() } else { rename::apply_edit(&it.text, &edit) };
+            it.text = if it.ei == m.lead { now.clone() } else { rename::carry_edit(&it.text, &it.shown_ext, &m.before, &now, &lead_ext, replaced.as_deref()) };
         }
         m.before = now;
         cx.notify();
@@ -338,8 +344,8 @@ mod tests {
         let mut m = Multi {
             lead: 0,
             items: vec![
-                Item { ei: 0, old: "a.txt".into(), text: "x".into(), hidden_ext: None },
-                Item { ei: 1, old: "b.txt".into(), text: "y".into(), hidden_ext: None },
+                Item { ei: 0, old: "a.txt".into(), text: "x".into(), hidden_ext: None, shown_ext: ".txt".into() },
+                Item { ei: 1, old: "b.txt".into(), text: "y".into(), hidden_ext: None, shown_ext: ".txt".into() },
             ],
             before: "x".into(),
             tokens: false,

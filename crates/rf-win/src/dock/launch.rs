@@ -82,16 +82,48 @@ pub fn open_files(launch: &Launch, files: &[std::path::PathBuf]) -> anyhow::Resu
     let_it_come_forward();
     let quoted = quote_all(files);
     match launch {
-        Launch::Exe { path, args } => open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent()),
+        Launch::Exe { path, args } => {
+            only_names(path, args, files)?;
+            open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent())
+        }
         Launch::Packaged(id) => open_packaged(id, files),
         Launch::Link(lnk) => {
             crate::shell::ensure_com();
             match super::pins::read_link(lnk) {
-                Some(f) if f.target.is_file() => open_with_shell(f.target.as_os_str(), &after(&f.args, &quoted), f.target.parent()),
+                Some(f) if f.target.is_file() => {
+                    only_names(&f.target, &f.args, files)?;
+                    open_with_shell(f.target.as_os_str(), &after(&f.args, &quoted), f.target.parent())
+                }
                 Some(f) if f.aumid.as_deref().is_some_and(|a| !a.is_empty()) => open_packaged(f.aumid.as_deref().unwrap_or_default(), files),
                 _ => open_with_shell(lnk.as_os_str(), &quoted, None),
             }
         }
+    }
+}
+
+/// An error for a file whose name the program would read as more than a name (`rf_core::launchguard`): a shell's icon.
+pub fn only_names(exe: &std::path::Path, args: &str, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
+    let names: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    let ok = rf_core::launchguard::takes_as_names(exe, &split(args), names.iter().map(String::as_str));
+    anyhow::ensure!(ok, "{} would read the file's name as a command", exe.display());
+    Ok(())
+}
+
+/// A shortcut's arguments one by one, as Windows' programs read them.
+fn split(args: &str) -> Vec<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::UI::Shell::CommandLineToArgvW;
+    // (the first word is read by other rules, so it is not one of the arguments)
+    let line: Vec<u16> = "program ".encode_utf16().chain(args.encode_utf16().filter(|&c| c != 0)).chain([0]).collect();
+    let mut count = 0;
+    unsafe {
+        let list = CommandLineToArgvW(windows::core::PCWSTR(line.as_ptr()), &mut count);
+        if list.is_null() {
+            return Vec::new();
+        }
+        let out = std::slice::from_raw_parts(list, count.max(0) as usize).iter().skip(1).map(|p| String::from_utf16_lossy(p.as_wide())).collect();
+        let _ = LocalFree(Some(HLOCAL(list.cast())));
+        out
     }
 }
 
@@ -291,6 +323,9 @@ pub(crate) fn plan_restore(hwnd: isize, class: &str, owner: Option<(isize, &str,
     if let Some((owner_hwnd, owner_class, owner_minimized)) = owner
         && owner_hwnd != 0
         && is_delphi_app_class(owner_class)
+        // Issue 5987 (MobaXterm): the form alone is minimized and its owner is not. Such a program ignores SC_RESTORE on the
+        // owner; restoring the form itself works.
+        && (owner_minimized || !hwnd_minimized)
     {
         return (RestorePlan::SysCommand(owner_hwnd), owner_minimized || hwnd_minimized);
     }
@@ -576,7 +611,10 @@ mod tests {
         assert_eq!(plan_restore(10, "tapplication", None, false), (RestorePlan::SysCommand(10), false));
         // Main form owned by a minimized TApplication: restore the TApplication owner via SC_RESTORE.
         assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", true)), false), (RestorePlan::SysCommand(10), true));
-        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", false)), true), (RestorePlan::SysCommand(10), true));
+        // Issue 5987: the form is minimized and the owner is not: the form is restored.
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", false)), true), (RestorePlan::ShowWindow(20), true));
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", true)), true), (RestorePlan::SysCommand(10), true));
+        assert_eq!(plan_restore(20, "TMainForm", Some((10, "TApplication", false)), false), (RestorePlan::SysCommand(10), false));
         // Ordinary Win32 windows keep ShowWindowAsync on themselves.
         assert_eq!(plan_restore(30, "Notepad", None, true), (RestorePlan::ShowWindow(30), true));
         assert_eq!(plan_restore(40, "Dialog", Some((30, "Notepad", true)), false), (RestorePlan::ShowWindow(40), false));

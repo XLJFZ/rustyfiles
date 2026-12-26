@@ -707,7 +707,15 @@ mod com {
         }
         fn GetResult(&self) -> Result<IShellItem> {
             trace("GetResult");
-            if let Some(first) = self.first_picked() {
+            // WHY (issue 5943: an MFC app read only the first of many picked files). Windows says GetResult fails when many
+            // items were chosen and the app must read them with GetResults. An app that trusts that answer takes a success
+            // here as one file and never asks for the rest.
+            if let Some(picked) = self.picked() {
+                if picked.len() != 1 {
+                    crate::log(&format!("GetResult -> FAILED ({} items picked)", picked.len()));
+                    return Err(E_FAIL.into());
+                }
+                let first = picked.into_iter().next().unwrap();
                 let r = item_for(&first);
                 // whether the app gets a file system item (what print drivers check)
                 let fs = r.as_ref().ok().and_then(|i| unsafe { i.GetAttributes(windows::Win32::System::SystemServices::SFGAO_FILESYSTEM) }.ok()).is_some_and(|a| a.0 & windows::Win32::System::SystemServices::SFGAO_FILESYSTEM.0 != 0);
@@ -1280,6 +1288,32 @@ mod com {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// Issue 5943: GetResult fails when many files are picked so an app that trusts Windows reads them all with
+        /// GetResults. One picked file still comes back from GetResult.
+        #[test]
+        fn get_result_fails_when_many_files_are_picked() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let temp = std::env::temp_dir();
+            let temp = temp.canonicalize().map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(temp);
+            let dir = temp.join(format!("rf-dialog-many-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let paths: Vec<String> = ["one.dwg", "two.dwg"].iter().map(|name| dir.join(name).to_string_lossy().into_owned()).collect();
+            for path in &paths {
+                std::fs::write(path, b"x").unwrap();
+            }
+            for count in [1, 2] {
+                let dialog: IFileOpenDialog = Dialog::new(false).unwrap().into();
+                CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: paths[..count].to_vec(), filter_index: 1, windows: false }));
+                unsafe { dialog.Show(None).unwrap() };
+                let one = unsafe { dialog.cast::<IFileDialog>().unwrap().GetResult() };
+                assert_eq!(one.is_ok(), count == 1, "picked: {count}");
+                assert_eq!(unsafe { dialog.GetResults().unwrap().GetCount().unwrap() }, count as u32, "picked: {count}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         /// Issue 4300: an app that takes a folder too (the JetBrains runtime) is never told a folder
         /// change before the picker. After that one it takes a cancelled dialog for use the folder
         /// that was open. A plain app is still told, as Firefox needs it (issue 116).
@@ -1356,24 +1390,28 @@ mod com {
         }
     }
 
-    /// Apps that get Windows' own dialog object, untouched (not wrapped), whatever they do with it.
-    /// * PickerHost.exe shows the dialog for packaged apps' FileSavePicker / FileOpenPicker (Snipping Tool's Save as). It drives
-    ///   Windows' dialog through a private interface ({9EA5491C-89C8-4BEF-93D3-7F665FB82A33}) we can't pass on, and fails the pick
-    ///   without it.
-    /// * SLDWORKS.exe: SolidWorks' "Save as PDF" failed with the wrapper in between, although Windows' dialog itself was shown (it adds
-    ///   its own controls) (issue 163: "Corrupts the ability of my CAD software from being able to save a drawing as a pdf").
-    /// * WindowsTerminal.exe: Terminal crashed a few seconds after its icon picker opened rustyfiles' window (issue 1162: Windows 11
-    ///   24H2 26100.9711, Terminal 1.25; "Application Error" in Windows.UI.Xaml.dll, exception 0xC000027B, a stowed exception of
-    ///   XAML's, while our window was up and the app's thread waited in Show). The same calls made by a plain program here pick and
-    ///   return normally, so it is something of Terminal's XAML while its UI thread pumps inside our Show. Until that is found, Terminal
-    ///   keeps Windows' dialog.
-    /// * dia.exe: Dia from the Store showed no dialog at all on an upload button while the wrapper was in between (issue 2979). Edge
-    ///   on the same PC opened rustyfiles fine. The reporter put dia.exe on the Windows dialog list by hand and uploads worked again.
-    ///   Until the wrapper works inside Dia it keeps the Windows dialog.
-    /// * reaper.exe: REAPER closed with no crash log on Ctrl+S in a new project while the dialog was on (1.3.0-beta.1, Windows 11 24H2
-    ///   26100.9711, Discord "Reaper crash when this setting is on", 2026-12-16), and saved normally with the dialog off. REAPER is not
-    ///   here to find where it fails, so until then it keeps the Windows dialog.
-    const UNTOUCHED: [&str; 5] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe"];
+    // Apps that get Windows' own dialog object, untouched (not wrapped), whatever they do with it.
+    // * PickerHost.exe shows the dialog for packaged apps' FileSavePicker / FileOpenPicker (Snipping Tool's Save as). It drives
+    //   Windows' dialog through a private interface ({9EA5491C-89C8-4BEF-93D3-7F665FB82A33}) we can't pass on, and fails the pick
+    //   without it.
+    // * SLDWORKS.exe: SolidWorks' "Save as PDF" failed with the wrapper in between, although Windows' dialog itself was shown (it adds
+    //   its own controls) (issue 163: "Corrupts the ability of my CAD software from being able to save a drawing as a pdf").
+    // * WindowsTerminal.exe: Terminal crashed a few seconds after its icon picker opened rustyfiles' window (issue 1162: Windows 11
+    //   24H2 26100.9711, Terminal 1.25; "Application Error" in Windows.UI.Xaml.dll, exception 0xC000027B, a stowed exception of
+    //   XAML's, while our window was up and the app's thread waited in Show). The same calls made by a plain program here pick and
+    //   return normally, so it is something of Terminal's XAML while its UI thread pumps inside our Show. Until that is found, Terminal
+    //   keeps Windows' dialog.
+    // * dia.exe: Dia from the Store showed no dialog at all on an upload button while the wrapper was in between (issue 2979). Edge
+    //   on the same PC opened rustyfiles fine. The reporter put dia.exe on the Windows dialog list by hand and uploads worked again.
+    //   Until the wrapper works inside Dia it keeps the Windows dialog.
+    // * reaper.exe: REAPER closed with no crash log on Ctrl+S in a new project while the dialog was on (1.3.0-beta.1, Windows 11 24H2
+    //   26100.9711, Discord "Reaper crash when this setting is on", 2026-12-16), and saved normally with the dialog off. REAPER is not
+    //   here to find where it fails, so until then it keeps the Windows dialog.
+    // * firefox.exe: with the wrapper in between, Firefox's file picker fails before it asks: the upload button and Save Image As
+    //   show Firefox's own "The Windows file dialog could not be opened" bar and the rustyfiles picker never appears (issues 2724
+    //   and 2809, rustyfiles 1.2.2; dragging the file from rustyfiles works). Firefox picked fine on a PC here, and no dialog.log
+    //   from a failing one has said which step stops yet. Until it does, Firefox keeps the Windows dialog.
+    // (the list is proto::BUILT_IN_WINDOWS_APPS: Settings shows it and can switch one off, issue 3325)
 
     /// Modules other programs put into every app that hook Windows' dialog object: where one is loaded, the app gets Windows' own
     /// class straight from comdlg32.dll (not even our factory), so the object it hooks is the one it expects.
@@ -1423,18 +1461,16 @@ mod com {
             if outer.is_some() {
                 return Err(CLASS_E_NOAGGREGATION.into());
             }
-            // some apps need Windows' own dialog object (see UNTOUCHED), and the user may have chosen it for others (issue 371)
+            // some apps need Windows' own dialog object (see BUILT_IN_WINDOWS_APPS), and the user may have chosen it for others (issue 371)
             let exe = exe_name();
             let listed = || {
-                crate::proto::windows_apps_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| crate::proto::windows_app_listed(&t, &exe))
+                let text = crate::proto::windows_apps_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+                crate::proto::keeps_windows_dialog(&text, &exe)
             };
             let env_bypass = || crate::env_bypass_enabled(std::env::var("RUSTYFILES_WINDOWS_DIALOG").ok().as_deref());
-            if let Some(app) = UNTOUCHED
-                .iter()
-                .copied()
-                .find(|a| exe.eq_ignore_ascii_case(a))
-                .or_else(|| env_bypass().then_some("RUSTYFILES_WINDOWS_DIALOG"))
-                .or_else(|| listed().then_some("listed by the user"))
+            if let Some(app) = env_bypass()
+                .then_some("RUSTYFILES_WINDOWS_DIALOG")
+                .or_else(|| listed().then_some("built in or listed by the user"))
             {
                 crate::log(&format!("create: {app}, Windows' dialog"));
                 let real = real_dialog(if self.save { &FileSaveDialog } else { &FileOpenDialog })?;

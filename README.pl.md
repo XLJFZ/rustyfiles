@@ -275,7 +275,7 @@ Wszystkie liczby: jeden komputer (Ryzen 7 9800X3D, 32 GB, SSD NVMe, Windows 11),
 - **Wyszukiwanie.** Indeks nazw z Twoich dysków oraz szybkie wyszukiwanie (<kbd>Alt</kbd>+<kbd>Space</kbd>)
   aplikacji, plików, zakładek i ustawień Windows.
 - **Windows.** Opcjonalnie domyślny menedżer plików, łącznie z <kbd>Win</kbd>+<kbd>E</kbd> i oknami Otwórz oraz Zapisz
-  w innych aplikacjach. Eksperymentalnie: Dock, Start i pulpit, nawet zamiast Eksploratora.
+  w innych aplikacjach. Dock, Start i pulpit, nawet zamiast Eksploratora (ten ostatni sposób, tryb powłoki, jest nadal eksperymentalny).
 - **49 języków**, zgodnie z językiem systemu.
 
 <details>
@@ -420,12 +420,11 @@ Obok nich znajdują się dodatki od społeczności, każdy oznaczony jako Społe
 to sklep: lista, której wiersze otwierają się ze szczegółami, z sekcją Motywy, która instaluje motyw kolorystyczny i
 go stosuje.
 
-## W Windows: HyperGlass (tylko GPU) oraz eksperymentalny Dock i pulpit
+## W Windows: HyperGlass (tylko GPU), Dock i pulpit
 
-Domyślnie wyłączone i na wczesnym etapie: zbudowane i wypróbowane na jednym komputerze z dwoma monitorami. Spodziewaj się niedoróbek i
-zgłaszaj to, co znajdziesz. W trzech z czterech sposobów działania rustyfiles (Ustawienia › Ogólne › Jak działa rustyfiles)
+Domyślnie wyłączone, każde z własnym przełącznikiem. Dock i pulpit nie są już eksperymentalne; tryb powłoki, opisany niżej, nadal jest. Zgłaszaj to, co znajdziesz. W trzech z czterech sposobów działania rustyfiles (Ustawienia › Ogólne › Jak działa rustyfiles)
 Eksplorator nadal działa w tle i nic z Windows nie jest usuwane ani zastępowane na dysku. W
-czwartym, rustyfiles jako powłoka Windows, przy logowaniu nie uruchamia się Eksplorator; mały strażnik przywraca Eksploratora,
+czwartym, rustyfiles jako powłoka Windows (eksperymentalna), przy logowaniu nie uruchamia się Eksplorator; mały strażnik przywraca Eksploratora,
 jeśli coś pójdzie nie tak, a odinstalowanie przywraca wszystko do poprzedniego stanu.
 
 <img alt="Pulpit z Dockiem rustyfiles na dole (trzy wyspy: Start i wyszukiwanie, przypięte i uruchomione aplikacje, zasobnik i zegar), otwartym po lewej panelem Start Docka z przypiętymi aplikacjami i ostatnimi plikami, HyperSearch pośrodku z aplikacjami znalezionymi dla hasła adobe oraz centrum sterowania po prawej z Wi-Fi, Bluetooth, Ethernet, odtwarzanym utworem, głośnością i jasnością" src="docs/readme/shell.png" width="100%">

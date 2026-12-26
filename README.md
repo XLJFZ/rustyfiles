@@ -194,7 +194,8 @@ The index stores each different name once: a drive with 4.8 million entries but 
 different names takes 61 MB. A folder watcher keeps it current while rustyfiles runs; between runs,
 NTFS's change journal (read without administrator rights) says which folders changed, so a start
 lists only those again: 0.2 s for C: here, where a walk takes 30 s. App data, caches,
-`node_modules` and `.git` are left out; a search started inside one walks the disk:
+`node_modules` and `.git` are left out (each can be let in, under Settings > Search); a search
+started inside one walks the disk:
 
 | `*.dll` under `C:\Windows` (342,492 items, 116,851 folders, cache warm) | Time |
 |---|--:|
@@ -273,7 +274,8 @@ All numbers: one machine (Ryzen 7 9800X3D, 32 GB, NVMe SSD, Windows 11), Novembe
 - **Search.** A name index of your drives, and quick search (<kbd>Alt</kbd>+<kbd>Space</kbd>) for
   apps, files, bookmarks and Windows' settings.
 - **Windows.** Optionally the default file manager, including <kbd>Win</kbd>+<kbd>E</kbd> and other
-  apps' Open and Save dialogs. Experimental: the Dock, Start and the desktop, even in place of Explorer.
+  apps' Open and Save dialogs. The Dock, Start and the desktop, even in place of Explorer (that
+  last way, the shell mode, is still experimental).
 - **49 languages**, following the system's.
 
 <details>
@@ -418,12 +420,12 @@ Add-ons from the community are listed beside them, each marked Community, with i
 is a store: a list whose rows open for details, with a Themes part that installs a colour theme and
 applies it.
 
-## On Windows: HyperGlass (GPU only), and the experimental Dock and desktop
+## On Windows: HyperGlass (GPU only), the Dock and the desktop
 
-Off by default and early: built and tried on one PC with two monitors. Expect rough edges, and please
-report what you find. In three of the four ways to run rustyfiles (Settings › General › How rustyfiles
+Off by default, each with its own switch. The Dock and the desktop are no longer experimental; the shell
+mode, below, still is. Please report what you find. In three of the four ways to run rustyfiles (Settings › General › How rustyfiles
 runs) Explorer keeps running underneath and nothing of Windows is removed or replaced on disk. The
-fourth, rustyfiles as the Windows shell, starts no Explorer at sign-in; a small guard gives Explorer
+fourth, rustyfiles as the Windows shell (experimental), starts no Explorer at sign-in; a small guard gives Explorer
 back if something goes wrong, and uninstalling puts everything back.
 
 <img alt="A desktop with the rustyfiles Dock at the bottom (three islands: Start and search, the pinned and running apps, the tray and the clock), the Dock's Start panel open on the left with pinned apps and recent files, HyperSearch in the middle with the apps found for adobe, and the control centre on the right with Wi-Fi, Bluetooth, Ethernet, the song playing, volume and brightness" src="docs/readme/shell.png" width="100%">

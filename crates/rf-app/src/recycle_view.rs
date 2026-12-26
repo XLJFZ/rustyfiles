@@ -534,6 +534,7 @@ impl RecycleView {
             sort_property: None,
             group_property: None,
             photo_group_off: false,
+            pinned: false,
         };
         crate::layouts::set(std::path::Path::new(BIN_LAYOUT), layout, cx);
         self.rearrange(false, cx);
@@ -926,7 +927,9 @@ impl RecycleView {
     /// bin's listing before and after, not from the shell's answer alone).
     fn delete_now(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
         self.activity.busy = true;
-        self.status = None;
+        // Issue 5976: the shell's engine shows no window here (issue 870), and tens of thousands of items take minutes: the page says
+        // that it is at work, until the answer takes this line's place.
+        self.status = Some((format!("{} {}", t!("Kalıcı olarak siliniyor:"), crate::i18n::items(keys.len())), false));
         let work = cx.background_spawn(async move { rf_core::recycle_bin::delete_through(&rf_win::recycle::ShellBin::new(&keys), &keys) });
         cx.spawn(async move |this, cx| {
             let report = work.await;

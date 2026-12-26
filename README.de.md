@@ -250,7 +250,7 @@ Alle Zahlen: ein Rechner (Ryzen 7 9800X3D, 32 GB, NVMe-SSD, Windows 11), Novembe
 - **Cloud.** Mit dem Add-on hyperdrive öffnen sich Google Drive, OneDrive, Dropbox und die anderen Dienste, die rclone kennt, als Orte in der Seitenleiste und in Tabs, und ihre Kopiervorgänge erscheinen im Statuscenter.
 - **Konvertieren.** Rechtsklick › Konvertieren wandelt Bilder, Ton, Video, Dokumente, Tabellen und Archive in andere Formate um.
 - **Suche.** Ein Namensindex Ihrer Laufwerke und die Schnellsuche (<kbd>Alt</kbd>+<kbd>Space</kbd>) für Apps, Dateien, Lesezeichen und die Einstellungen von Windows.
-- **Windows.** Optional der Standard-Dateimanager, einschließlich <kbd>Win</kbd>+<kbd>E</kbd> und der Öffnen- und Speichern-Dialoge anderer Apps. Experimentell: das Dock, Start und der Desktop, auch anstelle des Explorers.
+- **Windows.** Optional der Standard-Dateimanager, einschließlich <kbd>Win</kbd>+<kbd>E</kbd> und der Öffnen- und Speichern-Dialoge anderer Apps. Das Dock, Start und der Desktop, auch anstelle des Explorers (dieser letzte Weg, der Shell-Modus, ist noch experimentell).
 - **49 Sprachen**, die der Systemsprache folgen.
 
 <details>
@@ -318,9 +318,9 @@ Unter Einstellungen › Add-ons gibt es weitere, auf dieselbe Weise installiert.
 
 Add-ons aus der Community stehen daneben, jedes als Community gekennzeichnet und mit seinem Quellcode. Die Seite ist ein Store: eine Liste, deren Zeilen sich für Details öffnen, mit einem Teil Themes, der ein Farbthema installiert und anwendet.
 
-## Unter Windows: HyperGlass (nur GPU) sowie das experimentelle Dock und der Desktop
+## Unter Windows: HyperGlass (nur GPU), das Dock und der Desktop
 
-Standardmäßig aus und noch früh: gebaut und auf einem PC mit zwei Monitoren getestet. Erwarten Sie raue Kanten und melden Sie bitte, was Ihnen auffällt. Bei drei der vier Arten, rustyfiles laufen zu lassen (Einstellungen › Allgemein › Wie rustyfiles läuft), läuft der Explorer im Hintergrund weiter, und nichts von Windows wird auf der Festplatte entfernt oder ersetzt. Die vierte, rustyfiles als Windows-Shell, startet beim Anmelden keinen Explorer; ein kleiner Wächter gibt den Explorer zurück, wenn etwas schiefgeht, und die Deinstallation stellt alles wieder her.
+Standardmäßig aus, jedes mit eigenem Schalter. Das Dock und der Desktop sind nicht mehr experimentell; der Shell-Modus, weiter unten, ist es noch. Bitte melden Sie, was Ihnen auffällt. Bei drei der vier Arten, rustyfiles laufen zu lassen (Einstellungen › Allgemein › Wie rustyfiles läuft), läuft der Explorer im Hintergrund weiter, und nichts von Windows wird auf der Festplatte entfernt oder ersetzt. Die vierte, rustyfiles als Windows-Shell (experimentell), startet beim Anmelden keinen Explorer; ein kleiner Wächter gibt den Explorer zurück, wenn etwas schiefgeht, und die Deinstallation stellt alles wieder her.
 
 <img alt="Ein Desktop mit dem rustyfiles-Dock unten (drei Inseln: Start und Suche, die angehefteten und laufenden Apps, der Infobereich und die Uhr), links das geöffnete Start-Panel des Docks mit angehefteten Apps und zuletzt verwendeten Dateien, in der Mitte HyperSearch mit den gefundenen Apps für adobe, und rechts das Kontrollzentrum mit WLAN, Bluetooth, Ethernet, dem gerade laufenden Lied, Lautstärke und Helligkeit" src="docs/readme/shell.png" width="100%">
 

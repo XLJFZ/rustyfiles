@@ -4,7 +4,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::Ime::ImmIsIME;
 use windows::Win32::UI::Input::KeyboardAndMouse::{HKL, ToUnicodeEx};
 
-use crate::winkey::{ClipKey, EmojiKey};
+use crate::winkey::{ClipKey, EmojiEdit, EmojiKey};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
@@ -31,6 +31,7 @@ pub enum Stroke {
     Nav(ClipKey),
     BackTab,
     Backspace,
+    Edit(EmojiEdit),
     Dead(char),
     Text(String),
     Ignore,
@@ -53,6 +54,7 @@ pub fn translate(target: isize, key: EmojiKey) -> Option<(Layout, Stroke)> {
         EmojiKey::Nav(key) => Stroke::Nav(key),
         EmojiKey::BackTab => Stroke::BackTab,
         EmojiKey::Backspace => Stroke::Backspace,
+        EmojiKey::Edit(e) => Stroke::Edit(e),
         EmojiKey::Text { vk, scan, extended, shift, altgr, caps, num } => {
             let mut state = [0u8; 256];
             state[vk as usize] = 0x80;
