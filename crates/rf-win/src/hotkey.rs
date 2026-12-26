@@ -183,6 +183,34 @@ pub fn set_third(keys: Option<&str>) -> Result<(), HotkeyError> {
     set_on(&hotkey().pending_third, WM_SET_THIRD, keys)
 }
 
+/// A `VkKeyScanW` result as the modifiers and key to register: the low byte is the virtual key,
+/// the high byte the modifiers that type the character (1 Shift, 2 Ctrl, 4 Alt). They have to join
+/// the ones written in the shortcut, because GPUI records Shift+digit as the character it types,
+/// without Shift ("ctrl-@" for Ctrl+Shift+2 on a US layout): keeping only the key would register
+/// Ctrl+2 and take it from every program. AltGr types as Ctrl+Alt, so a character that needs it
+/// keeps both. A bit with no `RegisterHotKey` modifier (hankaku, 8, or a layout driver's reserved
+/// bits) is refused rather than registered as different keys, and so is -1, no key types it.
+fn scanned_key(scan: i16, mods: HOT_KEY_MODIFIERS) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+    if scan == -1 {
+        return None;
+    }
+    let needed = (scan as u16 >> 8) as u8;
+    if needed & !0b111 != 0 {
+        return None;
+    }
+    let mut mods = mods;
+    if needed & 1 != 0 {
+        mods |= MOD_SHIFT;
+    }
+    if needed & 2 != 0 {
+        mods |= MOD_CONTROL;
+    }
+    if needed & 4 != 0 {
+        mods |= MOD_ALT;
+    }
+    Some((mods, (scan & 0xFF) as u32))
+}
+
 /// "alt-space" → (MOD_ALT, VK_SPACE). A modifier is required (a bare key would be taken from
 /// every app).
 pub fn parse(keys: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
@@ -230,11 +258,9 @@ pub fn parse(keys: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
                 c.to_ascii_uppercase() as u32
             } else {
                 // a punctuation key: where it sits on the current keyboard layout
-                let r = unsafe { VkKeyScanW(c as u16) };
-                if r == -1 {
-                    return None;
-                }
-                (r & 0xFF) as u32
+                let (scanned_mods, vk) = scanned_key(unsafe { VkKeyScanW(c as u16) }, mods)?;
+                mods = scanned_mods;
+                vk
             }
         }
         _ => return None,
@@ -256,6 +282,24 @@ mod tests {
         assert_eq!(parse("space"), None);
         assert_eq!(parse("ctrl-nothing"), None);
         assert_eq!(parse("ctrl-escape"), None);
+        // a typed character alone is still no shortcut: it does not become Shift+2
+        assert_eq!(parse("@"), None);
+    }
+
+    /// Ctrl+Shift+2 is recorded as the character Shift+2 types ("ctrl-@" on a US layout), so the
+    /// scan of that character has to give Shift back, or Ctrl+2 alone would fire the hotkey.
+    #[test]
+    fn a_scanned_character_keeps_the_modifiers_that_type_it() {
+        // Shift (1) over the 2 key (0x32), with Ctrl written in the shortcut
+        assert_eq!(scanned_key(0x132, MOD_CONTROL), Some((MOD_CONTROL | MOD_SHIFT, 0x32)));
+        // a character typed with no modifier adds none
+        assert_eq!(scanned_key(0x0BD, MOD_CONTROL), Some((MOD_CONTROL, 0xBD)));
+        // AltGr types as Ctrl+Alt (6): both stay, and one already written is not lost or doubled
+        assert_eq!(scanned_key(0x645, MOD_ALT), Some((MOD_CONTROL | MOD_ALT, 0x45)));
+        assert_eq!(scanned_key(0x645, MOD_CONTROL | MOD_ALT), Some((MOD_CONTROL | MOD_ALT, 0x45)));
+        // no key types it, or it needs a key RegisterHotKey has no modifier for (hankaku, 8)
+        assert_eq!(scanned_key(-1, MOD_CONTROL), None);
+        assert_eq!(scanned_key(0x832, MOD_CONTROL), None);
     }
 
     /// Registers a shortcut nobody uses, then takes it back (no key is pressed).

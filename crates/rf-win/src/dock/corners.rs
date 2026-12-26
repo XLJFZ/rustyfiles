@@ -21,12 +21,12 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, IsWindowVisible, LWA_ALPHA, LoadCursorW, RegisterClassExW, SW_SHOWNOACTIVATE,
-    SetLayeredWindowAttributes, ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WNDCLASSEXW, WS_EX_LAYERED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use super::layout::{Rect, px};
+use super::layout::{DockEdge, Rect, edge_axes, px};
 
 /// A side of the corner's square, logical px.
 pub const ZONE: f32 = 6.0;
@@ -64,6 +64,27 @@ pub fn zone(monitor: Rect, scale: f32, corner: Corner) -> Rect {
         Corner::Desktop => monitor.right - s,
     };
     Rect::from_xywh(x, monitor.bottom - s, s, s)
+}
+
+/// The room between the "Show desktop" strip and the screen's corner (issue 3286): from the end of the right island's glass, which the
+/// strip fills, to the monitor's edge, and from the glass's top to the edge the dock stands at. The strip is a few pixels wide and the
+/// island stops short of the screen's edge, so a pointer pushed to the side missed it. None when the glass reaches the edge. Pure.
+pub fn beside_strip(glass: Rect, monitor: Rect, edge: DockEdge) -> Option<Rect> {
+    let (glass, monitor) = (edge_axes(glass, edge), edge_axes(monitor, edge));
+    let room = Rect::new(glass.right, glass.top, monitor.right, monitor.bottom);
+    (room.width() > 0 && room.height() > 0).then(|| edge_axes(room, edge))
+}
+
+/// The corners of one monitor that are wanted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Want {
+    /// The dock's (its monitor's) id.
+    pub mon: u32,
+    pub monitor: Rect,
+    /// The monitor's DPI scale.
+    pub scale: f32,
+    /// The room beside the "Show desktop" strip ([`beside_strip`]), which then is the bottom right corner in place of the small square.
+    pub strip: Option<Rect>,
 }
 
 /// One corner window that exists.
@@ -104,16 +125,29 @@ pub fn hit(mon: u32, corner: Corner, x: i32, y: i32) -> bool {
     list().iter().any(|w| w.mon == mon && w.corner == corner && w.rect.contains(x, y))
 }
 
-/// The corner windows become exactly both corners of each `(monitor id, monitor rect, DPI scale)`. Cheap when nothing changed: a
-/// window that stays is not touched.
-pub fn sync(want: &[(u32, Rect, f32)]) {
+/// The corner windows become exactly both corners of each monitor in `want`. Cheap when nothing changed: a window that stays is not
+/// touched, and one whose place changed is moved (the room beside the strip follows the glass of a tall side island frame by frame).
+pub fn sync(want: &[Want]) {
     let target: Vec<(u32, Corner, Rect)> = want
         .iter()
-        .flat_map(|&(mon, rect, scale)| [Corner::Start, Corner::Desktop].map(|c| (mon, c, zone(rect, scale, c))))
+        .flat_map(|w| {
+            let square = |c| zone(w.monitor, w.scale, c);
+            [(w.mon, Corner::Start, square(Corner::Start)), (w.mon, Corner::Desktop, w.strip.unwrap_or_else(|| square(Corner::Desktop)))]
+        })
         .collect();
     let have: Vec<Win> = list().clone();
-    let gone: Vec<Win> = have.iter().filter(|w| !target.contains(&(w.mon, w.corner, w.rect))).copied().collect();
-    let new: Vec<(u32, Corner, Rect)> = target.iter().filter(|t| !have.iter().any(|w| (w.mon, w.corner, w.rect) == **t)).copied().collect();
+    for &(mon, corner, r) in &target {
+        if let Some(w) = have.iter().find(|w| (w.mon, w.corner) == (mon, corner) && w.rect != r) {
+            // SAFETY: a window of ours, on the thread that made it
+            if unsafe { SetWindowPos(hwnd_of(w.hwnd), None, r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER) }.is_ok()
+                && let Some(moved) = list().iter_mut().find(|m| m.hwnd == w.hwnd)
+            {
+                moved.rect = r;
+            }
+        }
+    }
+    let gone: Vec<Win> = have.iter().filter(|w| !target.iter().any(|t| (t.0, t.1) == (w.mon, w.corner))).copied().collect();
+    let new: Vec<(u32, Corner, Rect)> = target.iter().filter(|t| !have.iter().any(|w| (w.mon, w.corner) == (t.0, t.1))).copied().collect();
     if gone.is_empty() && new.is_empty() {
         return;
     }
@@ -134,7 +168,7 @@ pub fn sync(want: &[(u32, Rect, f32)]) {
 /// (made topmost once); a click pushed into the corner then hit the bar and opened the Dock's menu instead of Start. Just above the
 /// bar, not to the very top: what is put over the corners on purpose (the snip screen, the switcher) stays over them.
 pub fn stay_above(band: isize) {
-    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos};
+    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetWindow, HWND_TOPMOST};
     let corners: Vec<isize> = list().iter().map(|w| w.hwnd).collect();
     for corner in corners {
         if !super::island::is_above(band, corner) {
@@ -305,6 +339,23 @@ mod tests {
                 assert!(zone(FULL_HD, dpi_scale, Corner::Desktop).left >= islands.right.right, "{dpi_scale} {size}");
             }
         }
+    }
+
+    /// Issue 3286: from the strip's end to the screen's edge there is no pixel that is nobody's, on a dock at the bottom and on one at
+    /// the right, and the corner itself stays in it.
+    #[test]
+    fn the_room_beside_the_show_desktop_strip_reaches_the_screens_corner() {
+        let widths = Widths { left: 330.0, middle: 600.0, right: 280.0 };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let glass = islands_with(FULL_HD, scale, widths, SIDE_HEIGHT).right;
+            let room = beside_strip(glass, FULL_HD, DockEdge::Bottom).unwrap();
+            assert_eq!(room, Rect::new(glass.right, glass.top, 1920, 1080), "{scale}");
+            let square = zone(FULL_HD, scale, Corner::Desktop);
+            assert!(room.contains(square.left, square.top) && room.contains(1919, 1079), "{scale}");
+        }
+        let down_the_side = Rect::new(1876, 700, 1916, 1068);
+        assert_eq!(beside_strip(down_the_side, FULL_HD, DockEdge::Right), Some(Rect::new(1876, 1068, 1920, 1080)));
+        assert_eq!(beside_strip(Rect::new(1600, 1036, 1920, 1080), FULL_HD, DockEdge::Bottom), None, "the glass is at the edge");
     }
 
     /// Whether these, in order, give a click at the end.

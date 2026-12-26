@@ -23,7 +23,7 @@ use windows::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetVolumeInformationW, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     WriteFile,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PeekNamedPipe,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
@@ -49,7 +49,8 @@ pub fn user_sid() -> Option<String> {
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
+        // (whole u64s: the TOKEN_USER read from it holds a pointer, which a buffer of bytes need not be aligned for)
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
         let ok = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as *mut _), len, &mut len);
         let _ = CloseHandle(token);
         ok.ok()?;
@@ -78,9 +79,17 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// `C:\Program Files` (the native one: ProgramW6432 is set for every process on a 64-bit Windows, ProgramFiles otherwise).
+/// `C:\Program Files`, asked of Windows. Not of the environment: a user can set its variables, and the task that runs with
+/// administrator rights must never start a program from a folder the user can write to (reported privately).
 fn program_files() -> PathBuf {
-    std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: the string is Windows' own and is freed once copied.
+    unsafe {
+        let Ok(p) = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) else { return PathBuf::from(r"C:\Program Files") };
+        let path = p.to_string().ok().filter(|s| !s.is_empty());
+        CoTaskMemFree(Some(p.0 as *const _));
+        path.map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from)
+    }
 }
 
 /// Where the task's copy of the helper lies.
@@ -246,7 +255,8 @@ fn read_line(h: HANDLE) -> Option<String> {
             break;
         }
     }
-    let end = out.iter().position(|&c| c == b'\n').unwrap_or(out.len());
+    // (a line that did not end is a request cut in two, and half a request is not answered)
+    let end = out.iter().position(|&c| c == b'\n')?;
     String::from_utf8(out[..end].to_vec()).ok()
 }
 
@@ -408,8 +418,9 @@ fn may_list(sd: &[u8], token: &ClientToken) -> bool {
         return false;
     }
     let mapping = GENERIC_MAPPING { GenericRead: FILE_GENERIC_READ.0, GenericWrite: FILE_GENERIC_WRITE.0, GenericExecute: FILE_GENERIC_EXECUTE.0, GenericAll: FILE_ALL_ACCESS.0 };
-    let mut privileges = [0u8; 256];
-    let mut privileges_len = privileges.len() as u32;
+    // (u64s, so that it is aligned for the PRIVILEGE_SET written into it)
+    let mut privileges = [0u64; 32];
+    let mut privileges_len = size_of_val(&privileges) as u32;
     let (mut granted, mut status) = (0u32, windows::core::BOOL(0));
     let checked = unsafe {
         AccessCheck(psd, token.0, FILE_LIST_DIRECTORY.0, &mapping, Some(privileges.as_mut_ptr() as *mut PRIVILEGE_SET), &mut privileges_len, &mut granted, &mut status)
@@ -540,7 +551,18 @@ fn save_shortcut_com(path: &Path, d: &crate::ShortcutDetails) -> windows::core::
         // Startup folder at every sign-in). The pipe takes requests from any program of this user, so a change of what it starts is
         // never made silently: this helper asks in its own window, which runs with administrator rights, so that no program of the
         // user can press its buttons (Windows keeps a lower program's input away from it). Reported privately.
-        if new_target != old_target || d.args != old_args || d.working_dir != old_dir {
+        let mut icon_buf = vec![0u16; 32768];
+        let mut old_index = 0i32;
+        let _ = link.GetIconLocation(&mut icon_buf, &mut old_index);
+        let old_icon = from_wide(&icon_buf);
+        // An icon on another computer makes every user who sees the shortcut sign in there: not through this helper (reported
+        // privately). One that is there already may stay.
+        if d.icon != old_icon && crate::is_remote_path(&d.icon) {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, "an icon on another computer is not set through the helper"));
+        }
+        // (a hotkey starts the shortcut, for every user, without it being clicked: asked about too)
+        let old_hotkey = link.GetHotkey().unwrap_or(0);
+        if new_target != old_target || d.args != old_args || d.working_dir != old_dir || (d.hotkey != old_hotkey && d.hotkey != 0) {
             if !confirm_shortcut_change(path, &old_target, &old_args, &new_target, &d.args, &d.working_dir) {
                 return Err(windows::core::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, "the change was not confirmed"));
             }
@@ -644,10 +666,7 @@ fn confirm_shared_delete(names: &[String]) -> bool {
     let lang = unsafe { GetUserDefaultUILanguage() } & 0x3FF;
     let turkish = lang == 0x1F;
     let russian = lang == 0x19;
-    let mut list: String = names.iter().take(12).map(|n| format!("\n  {n}")).collect();
-    if names.len() > 12 {
-        list.push_str(&format!("\n  … (+{})", names.len() - 12));
-    }
+    let list: String = names.iter().map(|n| format!("\n  {n}")).collect();
     let (title, text) = if russian {
         (
             "rustyfiles — помощник администратора",
@@ -689,7 +708,8 @@ fn serve_delete_shared(pipe: HANDLE, paths: &[String]) {
         items.push(p);
     }
     let names: Vec<String> = items.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-    if !confirm_shared_delete(&names) {
+    // (every name is shown: what the question does not name is not deleted. Many are asked about in turns, all before the first goes)
+    if !names.chunks(25).all(confirm_shared_delete) {
         write_line(pipe, "declined");
         return;
     }
@@ -923,7 +943,7 @@ pub fn serve() -> u32 {
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
-                let idle = started.elapsed().as_millis() as u64 - last.load(Ordering::Relaxed);
+                let idle = (started.elapsed().as_millis() as u64).saturating_sub(last.load(Ordering::Relaxed));
                 if idle > crate::IDLE_EXIT_MS && !busy.load(Ordering::Relaxed) {
                     std::process::exit(exit::OK as i32);
                 }
@@ -1162,4 +1182,20 @@ pub fn run_elevated(helper: &Path, args: &str) -> PromptResult {
         let _ = CloseHandle(info.hProcess);
     }
     PromptResult::Ran(code)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The helper's place is Windows' own Program Files, in a process where the variables were changed too.
+    #[test]
+    fn the_helpers_place_does_not_come_from_the_environment() {
+        let before = super::installed_exe();
+        assert!(before.is_absolute() && before.ends_with(std::path::Path::new(super::INSTALL_DIR_NAME).join(super::EXE_NAME)), "{before:?}");
+        // SAFETY: the other tests of this crate read no environment.
+        unsafe {
+            std::env::set_var("ProgramW6432", r"C:\Users\Public");
+            std::env::set_var("ProgramFiles", r"C:\Users\Public");
+        }
+        assert_eq!(super::installed_exe(), before);
+    }
 }

@@ -187,6 +187,16 @@ pub fn middle_click_app(app: &DockApp) {
     perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), |_| {});
 }
 
+/// A middle click on an app with `dock_middle_click_end_task` on: the app's task ends without being asked, as the app menu's "End
+/// task" row ends it (issue 4209). Off the interface thread, and the windows are checked again there, so a handle that went to
+/// another program meanwhile ends nothing; Explorer, the dock and rustyfiles itself are never ended (`winops::end_targets`).
+pub fn end_task_app(windows: Vec<rf_win::dock::winops::WinRef>, name: String) {
+    std::thread::spawn(move || {
+        let (ended, refused) = rf_win::dock::winops::end_task(&windows);
+        log::info!("dock: end task for {name:?}: {ended} process(es) ended, {refused} refused");
+    });
+}
+
 /// A middle click on a running app's icon when Settings › Dock › "middle click closes" is on: asks the window used last to close,
 /// as the app menu's "Close window" does. `app.windows` is last used first, and a handle that went to another program meanwhile is
 /// not closed (`rf_win::dock::winops::WinRef`).

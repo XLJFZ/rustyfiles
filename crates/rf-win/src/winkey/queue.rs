@@ -30,12 +30,97 @@ pub enum Posted {
     TaskManager,
 }
 
+/// Search-box editing commands intercepted while the Emoji tab is active (issue 5981).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmojiEdit {
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    WordBackspace,
+    Delete,
+    WordDelete,
+    MoveLeft { word: bool, extend: bool },
+    MoveRight { word: bool, extend: bool },
+    MoveHome { extend: bool },
+    MoveEnd { extend: bool },
+}
+
+impl EmojiEdit {
+    pub const ALL: [EmojiEdit; 19] = [
+        EmojiEdit::SelectAll,
+        EmojiEdit::Copy,
+        EmojiEdit::Cut,
+        EmojiEdit::Paste,
+        EmojiEdit::WordBackspace,
+        EmojiEdit::Delete,
+        EmojiEdit::WordDelete,
+        EmojiEdit::MoveLeft { word: false, extend: false },
+        EmojiEdit::MoveLeft { word: false, extend: true },
+        EmojiEdit::MoveLeft { word: true, extend: false },
+        EmojiEdit::MoveLeft { word: true, extend: true },
+        EmojiEdit::MoveRight { word: false, extend: false },
+        EmojiEdit::MoveRight { word: false, extend: true },
+        EmojiEdit::MoveRight { word: true, extend: false },
+        EmojiEdit::MoveRight { word: true, extend: true },
+        EmojiEdit::MoveHome { extend: false },
+        EmojiEdit::MoveHome { extend: true },
+        EmojiEdit::MoveEnd { extend: false },
+        EmojiEdit::MoveEnd { extend: true },
+    ];
+
+    /// Repeats while held for deletion and arrow movement, never for clipboard or select-all chords.
+    pub const fn repeats(self) -> bool {
+        !matches!(
+            self,
+            EmojiEdit::SelectAll | EmojiEdit::Copy | EmojiEdit::Cut | EmojiEdit::Paste | EmojiEdit::MoveHome { .. } | EmojiEdit::MoveEnd { .. }
+        )
+    }
+
+    const fn pack(self) -> u64 {
+        let (kind, word, extend) = match self {
+            EmojiEdit::SelectAll => (0u64, false, false),
+            EmojiEdit::Copy => (1, false, false),
+            EmojiEdit::Cut => (2, false, false),
+            EmojiEdit::Paste => (3, false, false),
+            EmojiEdit::WordBackspace => (4, false, false),
+            EmojiEdit::Delete => (5, false, false),
+            EmojiEdit::WordDelete => (6, false, false),
+            EmojiEdit::MoveLeft { word, extend } => (7, word, extend),
+            EmojiEdit::MoveRight { word, extend } => (8, word, extend),
+            EmojiEdit::MoveHome { extend } => (9, false, extend),
+            EmojiEdit::MoveEnd { extend } => (10, false, extend),
+        };
+        0x63 | (kind << 32) | ((word as u64) << 40) | ((extend as u64) << 41)
+    }
+
+    const fn unpack(bits: u64) -> Option<EmojiEdit> {
+        let word = bits & (1 << 40) != 0;
+        let extend = bits & (1 << 41) != 0;
+        Some(match ((bits >> 32) & 0xFF) as u8 {
+            0 => EmojiEdit::SelectAll,
+            1 => EmojiEdit::Copy,
+            2 => EmojiEdit::Cut,
+            3 => EmojiEdit::Paste,
+            4 => EmojiEdit::WordBackspace,
+            5 => EmojiEdit::Delete,
+            6 => EmojiEdit::WordDelete,
+            7 => EmojiEdit::MoveLeft { word, extend },
+            8 => EmojiEdit::MoveRight { word, extend },
+            9 => EmojiEdit::MoveHome { extend },
+            10 => EmojiEdit::MoveEnd { extend },
+            _ => return None,
+        })
+    }
+}
+
 /// Only an open Emoji session takes text. Layout lookup and decoding belong to its worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmojiKey {
     Nav(ClipKey),
     BackTab,
     Backspace,
+    Edit(EmojiEdit),
     Text { vk: u8, scan: u16, extended: bool, shift: bool, altgr: bool, caps: bool, num: bool },
 }
 
@@ -194,6 +279,7 @@ impl Posted {
                     EmojiKey::Nav(k) => u64::from(CODE_EMOJI_KEY) + k.index() as u64,
                     EmojiKey::BackTab => 0x60,
                     EmojiKey::Backspace => 0x61,
+                    EmojiKey::Edit(e) => e.pack(),
                     EmojiKey::Text { vk, scan, extended, shift, altgr, caps, num } => {
                         0x62 | (u64::from(vk) << 32) | (u64::from(scan) << 40)
                             | ((extended as u64) << 56) | ((shift as u64) << 57) | ((altgr as u64) << 58)
@@ -232,6 +318,7 @@ impl Posted {
             c @ CODE_EMOJI_KEY..=0x5B => emoji(EmojiKey::Nav(ClipKey::ALL[(c - CODE_EMOJI_KEY) as usize])),
             0x60 => emoji(EmojiKey::BackTab),
             0x61 => emoji(EmojiKey::Backspace),
+            0x63 => EmojiEdit::unpack(bits).and_then(|e| emoji(EmojiKey::Edit(e))),
             0x62 => emoji(EmojiKey::Text {
                 vk: (bits >> 32) as u8, scan: (bits >> 40) as u16, extended: bits & (1 << 56) != 0,
                 shift: bits & (1 << 57) != 0, altgr: bits & (1 << 58) != 0,
@@ -317,12 +404,17 @@ mod tests {
     fn text_and_navigation_share_one_ordered_ring() {
         let queue = Queue::new();
         let keys = [EmojiKey::Text { vk: 0xe2, scan: 0x1234, extended: true, shift: false, altgr: true, caps: true, num: false },
-            EmojiKey::BackTab, EmojiKey::Backspace, EmojiKey::Nav(ClipKey::Enter)];
+            EmojiKey::BackTab, EmojiKey::Backspace, EmojiKey::Edit(EmojiEdit::SelectAll),
+            EmojiKey::Edit(EmojiEdit::MoveLeft { word: true, extend: true }), EmojiKey::Nav(ClipKey::Enter)];
         for key in keys {
             assert!(queue.push(Posted::EmojiKey { key, session: 65535 }));
         }
         for key in keys {
             assert_eq!(queue.pop(), Some(Posted::EmojiKey { key, session: 65535 }));
+        }
+        for edit in EmojiEdit::ALL {
+            let p = Posted::EmojiKey { key: EmojiKey::Edit(edit), session: 42 };
+            assert_eq!(Posted::decode(p.encode()), Some(p), "{edit:?}");
         }
     }
 

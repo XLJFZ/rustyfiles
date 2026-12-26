@@ -784,6 +784,13 @@ impl DesktopView {
         self.refresh_peers(cx);
     }
 
+    pub(super) fn set_room(&mut self, room: rf_core::desktop::grid::Room, cx: &mut Context<Self>) {
+        self.touch_layout();
+        self.store.edit().set_room(room);
+        self.recompute(cx);
+        self.refresh_peers(cx);
+    }
+
     pub(super) fn set_align(&mut self, on: bool, cx: &mut Context<Self>) {
         self.touch_layout();
         self.store.edit().set_align_to_grid(on);
@@ -852,6 +859,8 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
     enum Outcome {
         Started,
         IntoFolder(PathBuf),
+        /// The program is a shell that would read a file's name as a command.
+        Unsafe(String),
         Failed(String),
     }
     let files_for_folder = files.clone();
@@ -873,6 +882,9 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
             let cwd = program.parent().map(PathBuf::from).unwrap_or_default();
             (program, String::new(), cwd)
         };
+        if let Err(e) = rf_win::dock::launch::only_names(&exe, &extra, &files) {
+            return Outcome::Unsafe(format!("{e:#}"));
+        }
         let mut cmd = std::process::Command::new(&exe);
         if !extra.trim().is_empty() {
             cmd.raw_arg(extra);
@@ -926,6 +938,10 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
                     let _ = this.update(cx, |v, cx| v.refuse(why, cx));
                 }
             }
+        }
+        Outcome::Unsafe(why) => {
+            log::warn!("desktop: the files were not handed to the program: {why}");
+            let _ = this.update(cx, |v, cx| v.say(t!("Bu dosya adı komut satırı programına verilmedi: program onu komut olarak okurdu."), cx));
         }
         Outcome::Failed(why) => {
             log::warn!("desktop: could not hand the files to the program: {why}");

@@ -255,7 +255,7 @@ Tüm sayılar: tek bir makineden (Ryzen 7 9800X3D, 32 GB, NVMe SSD, Windows 11),
 - **Arama.** Sürücülerinizin bir ad dizini ve uygulamalar, dosyalar, yer imleri ile Windows ayarları için hızlı arama
   (<kbd>Alt</kbd>+<kbd>Space</kbd>).
 - **Windows.** İsteğe bağlı olarak varsayılan dosya yöneticisi; <kbd>Win</kbd>+<kbd>E</kbd> ve diğer uygulamaların
-  Aç ve Kaydet pencereleri dahil. Deneysel: Dock, Başlat ve masaüstü, Explorer'ın yerine bile.
+  Aç ve Kaydet pencereleri dahil. Dock, Başlat ve masaüstü, Explorer'ın yerine bile (bu son yol, yani kabuk modu, hâlâ deneysel).
 - **49 dil**, sistem diline göre.
 
 <details>
@@ -368,10 +368,9 @@ Topluluğun eklentileri de bunların yanında listelenir; her biri Topluluk olar
 gelir. Sayfa bir mağazadır: satırları ayrıntılar için açılan bir liste; Temalar bölümü bir renk temasını kurar ve
 uygular.
 
-## Windows'ta: HyperGlass (yalnızca GPU), deneysel Dock ve masaüstü
+## Windows'ta: HyperGlass (yalnızca GPU), Dock ve masaüstü
 
-Varsayılan olarak kapalı ve erken aşamada: tek bir bilgisayarda, iki monitörle yapılıp denendi. Pürüzler bekleyin ve
-bulduklarınızı bildirin. rustyfiles'ı çalıştırmanın dört yolundan üçünde (Ayarlar › General › How rustyfiles runs) Explorer arka planda çalışmaya devam eder ve diskte Windows'tan hiçbir şey kaldırılmaz ya da değiştirilmez. Dördüncüsü, rustyfiles'ın Windows kabuğu olması, oturum açılırken Explorer'ı başlatmaz; küçük bir bekçi bir şey ters giderse Explorer'ı geri verir ve kaldırınca her şey yerine döner.
+Varsayılan olarak kapalı, her birinin kendi anahtarı var. Dock ve masaüstü artık deneysel değil; aşağıda anlatılan kabuk modu hâlâ deneysel. Bulduklarınızı bildirin. rustyfiles'ı çalıştırmanın dört yolundan üçünde (Ayarlar › General › How rustyfiles runs) Explorer arka planda çalışmaya devam eder ve diskte Windows'tan hiçbir şey kaldırılmaz ya da değiştirilmez. Dördüncüsü, rustyfiles'ın Windows kabuğu olması (deneysel), oturum açılırken Explorer'ı başlatmaz; küçük bir bekçi bir şey ters giderse Explorer'ı geri verir ve kaldırınca her şey yerine döner.
 
 <img alt="Altta rustyfiles Dock'u olan bir masaüstü (üç ada: Başlat ve arama, sabitlenmiş ve çalışan uygulamalar, tepsi ve saat); solda Dock'un Başlat panelinin açık olduğu, sabitlenmiş uygulamalar ve son dosyalarla; ortada adobe için bulunan uygulamaların olduğu HyperSearch; sağda Wi-Fi, Bluetooth, Ethernet, çalan şarkı, ses ve parlaklığın olduğu denetim merkezi" src="docs/readme/shell.png" width="100%">
 

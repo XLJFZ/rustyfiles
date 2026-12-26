@@ -1391,6 +1391,10 @@ fn search_background(backdrop: BackdropPref, glassy: bool, opaque: bool) -> Wind
     }
 }
 
+fn blocked_by_fullscreen(allow_over_fullscreen: bool, foreground_is_fullscreen: bool) -> bool {
+    !allow_over_fullscreen && foreground_is_fullscreen
+}
+
 /// The hotkey: opens the window, or closes it when it is open.
 pub fn toggle(cx: &mut App) {
     if let Some(w) = host(cx).window {
@@ -1401,9 +1405,10 @@ pub fn toggle(cx: &mut App) {
         }
         host(cx).window = None;
     }
-    // A full screen game or video keeps the screen: the hotkey stays closed over it (issue 4248). Closing an open
+    // A full screen game or video keeps the screen unless the user opts in (issues 4248, 5667). Closing an open
     // window above still works. A maximised window is not full screen and still opens the search.
-    if rf_win::dock::fullscreen::foreground_is_fullscreen() {
+    let allow_over_fullscreen = cx.try_global::<Settings>().is_some_and(|s| s.quick_search_allow_fullscreen);
+    if blocked_by_fullscreen(allow_over_fullscreen, rf_win::dock::fullscreen::foreground_is_fullscreen()) {
         log::info!("quick search: a full screen program is in front and the window stays closed");
         return;
     }
@@ -3023,5 +3028,13 @@ mod installed_tests {
         assert!(!still_installed(r"{6D809377-6AF0-444B-8957-A3773F02200E}\Image-Line\FL Studio 2025\FL64.exe", &list));
         assert!(still_installed(r"{6d809377-6af0-444b-8957-a3773f02200e}\Image-Line\FL Studio 2026\FL64.exe", &list), "letters' case does not matter");
         assert!(still_installed("anything", &[]), "no list yet: nothing is taken away");
+    }
+
+    #[test]
+    fn fullscreen_only_blocks_when_the_setting_is_off() {
+        assert!(super::blocked_by_fullscreen(false, true));
+        assert!(!super::blocked_by_fullscreen(false, false));
+        assert!(!super::blocked_by_fullscreen(true, true));
+        assert!(!super::blocked_by_fullscreen(true, false));
     }
 }

@@ -139,3 +139,13 @@ fn grouping_by_folder_keeps_every_parent_together() {
     assert_eq!(hs.iter().map(|(_, n)| *n).sum::<usize>(), entries.len());
     assert_eq!(hs.iter().map(|(l, _)| l.as_str()).collect::<HashSet<_>>().len(), 120);
 }
+
+#[test]
+fn tagged_rows_follow_the_visible_photo_indices() {
+    let entries = [file("a.jpg"), file("b.jpg"), file("c.jpg")];
+    let sorted = Arc::new(vec![0, 1, 2]);
+    let view = super::view_of_kept(&entries, sorted, Some(&|i| i == 1), &shown_filter(), SortSpec::default(), SortThen::NONE, GroupBy::Folder, Some(&|_| (0, String::from("album"))), true);
+    assert_eq!(view.visible, [1]);
+    assert_eq!(view.rows.len(), 2);
+    assert_eq!(view.row_of_vi, [1]);
+}

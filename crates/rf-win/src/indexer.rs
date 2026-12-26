@@ -339,6 +339,54 @@ pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
     *service().lock() = Some(Service { slots, cancel, threads });
 }
 
+/// Throws away the saved indexes in `dir` that were made while other folders were left out than `left_out` (the user's choices:
+/// paths, and names that count on every drive), so that the next [`start`] walks those roots anew. A saved index is only brought up to date with what changed on the disk:
+/// it kept the contents of a folder left out since, and answered "nothing found" inside one let in again (issue 1230). The choices
+/// are kept beside the indexes, so one made while rustyfiles did not run, or while the index was off, counts too. Stops a running
+/// set when there is something to throw away: it would save its indexes again.
+pub fn forget_made_otherwise(dir: &Path, left_out: &[String]) {
+    let kept = dir.join("left-out.txt");
+    let mut now: Vec<String> = left_out.iter().map(|f| f.trim_end_matches('\\').to_lowercase()).collect();
+    now.sort();
+    now.dedup();
+    // (no file: a version before this one made the indexes, and may have missed every choice there is)
+    let text = std::fs::read_to_string(&kept).unwrap_or_default();
+    let before: Vec<&str> = text.lines().collect();
+    let gone = before.iter().copied().filter(|b| !now.iter().any(|n| n == b));
+    let changed: Vec<&str> = gone.chain(now.iter().map(String::as_str).filter(|n| !before.contains(n))).collect();
+    if changed.is_empty() {
+        return;
+    }
+    stop();
+    // (by the files' names, not by the roots of today: a drive that is not indexed now can be again later)
+    let mut files: HashSet<PathBuf> = changed.iter().flat_map(|c| Path::new(c).ancestors()).map(|root| file_for(dir, root)).collect();
+    if changed.iter().any(|c| !Path::new(c).is_absolute()) {
+        files.extend(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|x| x == "rfidx")));
+    }
+    // (one that could not be removed: the choices are not noted, so the next start tries again)
+    if !files.iter().map(|f| remove_saved(f)).fold(true, |all, gone| all & gone) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    if let Err(e) = std::fs::write(&kept, now.join("\n")) {
+        log::info!("indexer: writing {}: {e}", kept.display());
+    }
+}
+
+/// Whether the index file is gone.
+fn remove_saved(file: &Path) -> bool {
+    let _ = std::fs::remove_file(Index::position_file(file));
+    match std::fs::remove_file(file) {
+        Ok(()) => log::info!("indexer: {} is made again: other folders are left out now", file.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            log::info!("indexer: removing {}: {e}", file.display());
+            return false;
+        }
+    }
+    true
+}
+
 /// Stops indexing (the indexes are dropped; saved files stay).
 pub fn stop() {
     if let Some(s) = service().lock().take() {
@@ -939,6 +987,43 @@ mod tests {
         assert!(on_drive(Path::new(r"d:\photos"), 'D'));
         assert!(!on_drive(Path::new(r"E:\"), 'D'));
         assert!(!on_drive(Path::new(r"\\nas\share"), 'n'));
+    }
+
+    /// Issue 1230: a folder left out or let in again makes the saved indexes above it wrong, and only those.
+    #[test]
+    fn a_saved_index_is_kept_only_with_the_folders_it_was_made_with() {
+        let dir = std::env::temp_dir().join(format!("rf-indexer-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = [r"C:\", r"D:\", r"D:\Cloud", r"D:\Other"].map(|r| file_for(&dir, Path::new(r)));
+        let save = || {
+            for f in &roots {
+                std::fs::write(f, b"x").unwrap();
+                std::fs::write(Index::position_file(f), b"x").unwrap();
+            }
+        };
+        let there = || {
+            assert_eq!(roots.each_ref().map(|f| f.exists()), roots.each_ref().map(|f| Index::position_file(f).exists()));
+            roots.each_ref().map(|f| f.exists())
+        };
+        let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        save();
+        forget_made_otherwise(&dir, &[]);
+        assert_eq!(there(), [true; 4], "nothing was ever left out");
+        forget_made_otherwise(&dir, &list(&[r"D:\Cloud\Photos"]));
+        assert_eq!(there(), [true, false, false, true]);
+        save();
+        forget_made_otherwise(&dir, &list(&[r"d:\cloud\photos\"]));
+        assert_eq!(there(), [true; 4], "the same folder, written another way");
+        forget_made_otherwise(&dir, &list(&[r"D:\Cloud\Photos", r"C:\Old"]));
+        assert_eq!(there(), [false, true, true, true]);
+        save();
+        forget_made_otherwise(&dir, &[]);
+        assert_eq!(there(), [false, false, false, true], "let in again");
+        save();
+        forget_made_otherwise(&dir, &list(&["AppData"]));
+        assert_eq!(there(), [false; 4], "a name counts on every drive");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn drive(kind: crate::drives::DriveKind, fs: &str, external: bool) -> crate::drives::Drive {

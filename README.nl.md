@@ -276,7 +276,7 @@ Alle cijfers: één machine (Ryzen 7 9800X3D, 32 GB, NVMe-SSD, Windows 11), nove
 - **Zoeken.** Een index van de namen op je schijven, en snel zoeken (<kbd>Alt</kbd>+<kbd>Space</kbd>) naar
   apps, bestanden, favorieten en de instellingen van Windows.
 - **Windows.** Als je wilt de standaardbestandsbeheerder, ook voor <kbd>Win</kbd>+<kbd>E</kbd> en de vensters Openen en
-  Opslaan van andere apps. Experimenteel: de Dock, Start en het bureaublad, zelfs in plaats van Verkenner.
+  Opslaan van andere apps. De Dock, Start en het bureaublad, zelfs in plaats van Verkenner (die laatste manier, de shell-modus, is nog experimenteel).
 - **49 talen**, volgens de taal van je systeem.
 
 <details>
@@ -419,12 +419,11 @@ Invoegtoepassingen van de community staan ernaast, elk gemarkeerd als Community,
 is een winkel: een lijst waarvan de rijen openklappen voor details, met een onderdeel Thema's dat een kleurthema
 installeert en toepast.
 
-## Op Windows: HyperGlass (alleen GPU), en de experimentele Dock en het bureaublad
+## Op Windows: HyperGlass (alleen GPU), de Dock en het bureaublad
 
-Staat standaard uit en is nog pril: gebouwd en geprobeerd op één pc met twee schermen. Reken op ruwe randjes, en
-meld alsjeblieft wat je tegenkomt. Bij drie van de vier manieren om rustyfiles te draaien (Instellingen › Algemeen › Hoe
+Staan standaard uit, elk met een eigen schakelaar. De Dock en het bureaublad zijn niet meer experimenteel; de shell-modus, hieronder, nog wel. Meld alsjeblieft wat je tegenkomt. Bij drie van de vier manieren om rustyfiles te draaien (Instellingen › Algemeen › Hoe
 rustyfiles werkt) blijft Verkenner eronder draaien en wordt er niets van Windows op de schijf verwijderd of vervangen. De
-vierde, rustyfiles als de shell van Windows, start bij het aanmelden geen Verkenner; een kleine bewaker geeft Verkenner
+vierde, rustyfiles als de shell van Windows (experimenteel), start bij het aanmelden geen Verkenner; een kleine bewaker geeft Verkenner
 terug als er iets misgaat, en bij het verwijderen wordt alles teruggezet.
 
 <img alt="Een bureaublad met de rustyfiles-Dock onderaan (drie eilanden: Start en zoeken, de vastgemaakte en actieve apps, het systeemvak en de klok), links het geopende Start-paneel van de Dock met vastgemaakte apps en recente bestanden, in het midden HyperSearch met de apps die bij adobe zijn gevonden, en rechts het bedieningscentrum met wifi, Bluetooth, ethernet, het nummer dat speelt, volume en helderheid" src="docs/readme/shell.png" width="100%">

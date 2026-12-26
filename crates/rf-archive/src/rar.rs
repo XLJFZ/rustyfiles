@@ -21,7 +21,7 @@ fn open(path: &Path, opts: &Options) -> Result<rarchive::Archive> {
 fn extractable(path: &Path, opts: &Options) -> Result<rarchive::Archive> {
     let a = open(path, opts)?;
     if let Some((e, why)) = a.unsupported() {
-        return Err(anyhow!("{} (\"{}\")", crate::own::describe(&why), crate::own::display_name(e)));
+        return Err(anyhow!("{} (\"{}\")", crate::own::describe(&why), crate::names::Names::of(&a).of_entry(e)));
     }
     Ok(a)
 }
@@ -54,6 +54,7 @@ pub fn extract(
     path: &Path,
     dest: &Path,
     opts: &Options,
+    collision: &crate::collision::CollisionFilter,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -64,7 +65,7 @@ pub fn extract(
         }
         a.verify_password().map_err(crate::own::map_err)?;
     }
-    crate::own::extract(a, dest, &crate::Only::new(opts), progress, cancelled)
+    crate::own::extract(a, true, dest, &crate::Only::new(opts), collision, progress, cancelled)
 }
 
 #[cfg(test)]
@@ -97,6 +98,9 @@ pub(crate) mod fixture {
     pub enum Item<'a> {
         Dir(&'a str),
         File(&'a str, &'a [u8]),
+        /// Made on Unix: with its mode (the tests with one don't run on Windows).
+        #[cfg_attr(windows, allow(dead_code))]
+        Unix(&'a str, u32, &'a [u8]),
     }
 
     /// One volume. `number` 0 = first (or only) volume; `more` = another volume follows.
@@ -115,9 +119,10 @@ pub(crate) mod fixture {
         }
         out.extend(block(body, &[]));
         for it in items {
-            let (name, data, dir) = match it {
-                Item::Dir(n) => (*n, &[][..], true),
-                Item::File(n, d) => (*n, *d, false),
+            let (name, data, dir, mode) = match it {
+                Item::Dir(n) => (*n, &[][..], true, 0),
+                Item::File(n, d) => (*n, *d, false, 0),
+                Item::Unix(n, mode, d) => (*n, *d, mode & 0o170000 == 0o040000, *mode),
             };
             let mut body = vint(2);
             body.extend(vint(if dir { 0 } else { 2 })); // header flags: data area follows
@@ -126,12 +131,12 @@ pub(crate) mod fixture {
             }
             body.extend(vint(if dir { 1 } else { 4 })); // file flags: directory / CRC present
             body.extend(vint(data.len() as u64)); // unpacked size
-            body.extend(vint(0)); // attributes
+            body.extend(vint(mode.into())); // attributes
             if !dir {
                 body.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
             }
             body.extend(vint(0)); // compression info: v0, store
-            body.extend(vint(0)); // host os
+            body.extend(vint((mode != 0).into())); // host os: Windows, Unix
             body.extend(vint(name.len() as u64));
             body.extend_from_slice(name.as_bytes());
             out.extend(block(body, data));
@@ -140,6 +145,38 @@ pub(crate) mod fixture {
         body.extend(vint(0));
         body.extend(vint(if more { 1 } else { 0 }));
         out.extend(block(body, &[]));
+        out
+    }
+
+    /// A RAR 4 archive made on Unix: names, modes with the file type, and bytes (for a link, what it points to).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn rar4(items: &[(&str, u32, &str)]) -> Vec<u8> {
+        fn block(kind: u8, flags: u16, rest: &[u8]) -> Vec<u8> {
+            let mut b = vec![kind];
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&(7 + rest.len() as u16).to_le_bytes());
+            b.extend_from_slice(rest);
+            let mut out = (crc32fast::hash(&b) as u16).to_le_bytes().to_vec();
+            out.extend(b);
+            out
+        }
+        let mut out = b"Rar!\x1a\x07\x00".to_vec();
+        out.extend(block(0x73, 0, &[0; 6]));
+        for (name, mode, data) in items {
+            let dir = mode & 0o170000 == 0o040000;
+            let size = (data.len() as u32).to_le_bytes();
+            let mut h = [size, size].concat();
+            h.push(3); // host os: Unix
+            h.extend_from_slice(&crc32fast::hash(data.as_bytes()).to_le_bytes());
+            h.extend_from_slice(&0x5000_0000u32.to_le_bytes()); // DOS time
+            h.extend_from_slice(&[29, 0x30]); // unpack version, stored
+            h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            h.extend_from_slice(&mode.to_le_bytes());
+            h.extend_from_slice(name.as_bytes());
+            out.extend(block(0x74, if dir { 0x80E0 } else { 0x8000 }, &h));
+            out.extend_from_slice(data.as_bytes());
+        }
+        out.extend(block(0x7b, 0x4000, &[]));
         out
     }
 }

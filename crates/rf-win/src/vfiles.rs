@@ -124,9 +124,7 @@ fn parse_group_as(bytes: &[u8], descriptor: usize, name: impl Fn(&[u8]) -> Strin
 
 /// Names Windows keeps for devices: a file of such a name is the device, whatever its extension.
 fn is_device_name(stem: &str) -> bool {
-    let s = stem.trim_end().to_ascii_uppercase();
-    matches!(s.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) && s.as_bytes()[3].is_ascii_digit() && s.as_bytes()[3] != b'0')
+    rf_core::rename::is_device_name(stem)
 }
 
 /// An item's name as a path under the folder pasted into: its parts, each a name a file can have. `None` for a name that tries to
@@ -202,11 +200,19 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
     let mut folders: HashMap<String, Option<String>> = HashMap::new();
     let mut used: HashSet<String> = HashSet::new();
     let (mut out, mut tops) = (Vec::new(), Vec::new());
+    // (an item that another one is under can only be a folder, whatever its attributes say: issue 5524's list is "PasteFile\x7f" and
+    // a file in it)
+    let parents: HashSet<String> = items
+        .iter()
+        .filter_map(|i| safe_rel(&i.name))
+        .flat_map(|rel| rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()).collect::<Vec<_>>())
+        .collect();
     for (index, item) in items.iter().enumerate() {
         let Some(rel) = safe_rel(&item.name) else { continue };
+        let is_dir = item.is_dir || parents.contains(&rel.to_string_lossy().to_lowercase());
         let mut parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let first = parts[0].clone();
-        let folder = item.is_dir || parts.len() > 1;
+        let folder = is_dir || parts.len() > 1;
         let known = if folder { folders.get(&first.to_lowercase()).cloned() } else { None };
         let name = known.unwrap_or_else(|| {
             let there = !used.contains(&first.to_lowercase()) && taken(&dest.join(&first));
@@ -230,7 +236,7 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
         out.push(Planned {
             index,
             path: parts.iter().fold(dest.to_path_buf(), |p, s| p.join(s)),
-            is_dir: item.is_dir,
+            is_dir,
             size: item.size,
             modified: item.modified,
             replace: clash == Clash::Replace,
@@ -1253,6 +1259,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What OTi's SmartData offers (issue 5524): a folder, then the file in it, and contents for the second only. The folder is one
+    /// even without the attribute: another entry is under it.
+    #[test]
+    fn a_folder_entry_and_the_file_in_it_are_written() {
+        for (n, folder) in [true, false].into_iter().enumerate() {
+            let dir = scratch(&format!("oti-{n}"));
+            let told: [Told; 2] = [("PasteFile\x7f", None, folder, None), ("PasteFile\x7f\\\x7f", Some(3), false, None)];
+            let files = vec![None, Some(b"one".to_vec())];
+            let data: IDataObject = Source { formats: formats(), ansi: true, group: group_ansi(&told), files, streams: true, storages: false }.into();
+            let got = write_all(&data, &dir, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+            assert_eq!(got.failed, 0, "attribute {folder}: {:?}", got.first_error);
+            assert_eq!(got.arrived, vec![dir.join("PasteFile\x7f")], "attribute {folder}");
+            assert_eq!(std::fs::read(dir.join("PasteFile\x7f").join("\x7f")).unwrap(), b"one");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Issue 5524: an item that another is under is a folder, at any depth and whatever the case.
+    #[test]
+    fn an_item_with_others_under_it_is_planned_as_a_folder() {
+        let item = |name: &str| Item { name: name.into(), is_dir: false, size: None, modified: None };
+        let dest = Path::new(r"D:\hedef");
+        let (planned, tops) = plan(&[item("A"), item(r"a\B"), item(r"a\b\c.txt"), item("d")], dest, &|_| false);
+        assert_eq!(planned.iter().map(|p| p.is_dir).collect::<Vec<_>>(), [true, true, false, false]);
+        assert_eq!(planned[2].path, dest.join(r"A\b\c.txt"), "under the folder's name, not beside it");
+        assert_eq!(tops, [dest.join("A"), dest.join("d")]);
+    }
+
     #[test]
     fn a_name_from_the_source_never_leaves_the_folder_and_is_a_name_a_file_can_have() {
         let rel = |s: &str| safe_rel(s).map(|p| p.to_string_lossy().into_owned());
@@ -1839,11 +1873,14 @@ mod tests {
         let stalled = std::sync::Arc::new(AtomicBool::new(false));
         let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        // (cancelled only once the first file is done: on a busy PC the stall came before it was written)
+        let first_done = std::sync::Arc::new(AtomicBool::new(false));
+        let first_wait = first_done.clone();
         let stalled_wait = stalled.clone();
         let cancel_trigger = cancel.clone();
         let canceller = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !stalled_wait.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            while !(stalled_wait.load(Ordering::Acquire) && first_wait.load(Ordering::Acquire)) && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert!(stalled_wait.load(Ordering::Acquire), "mock stream never entered its stalled Read");
@@ -1853,7 +1890,7 @@ mod tests {
         let stalled_src = stalled.clone();
         let gate_src = gate.clone();
         let started = std::time::Instant::now();
-        let got = paste_from_sta_source(&dir, Clash::KeepBoth, &mut |_| {}, &cancel, move || {
+        let got = paste_from_sta_source(&dir, Clash::KeepBoth, &mut |p| first_done.store(p.files.0 >= 1, Ordering::Release), &cancel, move || {
             let told: [Told; 2] = [("done.txt", Some(8), false, None), ("stalled.pptx", Some(200_000), false, None)];
             let src: IDataObject = StallingSource {
                 formats: formats(),

@@ -197,7 +197,7 @@ impl Render for OverflowView {
         let pal = super::panel::palette(cx);
         let look = Look::of(pal);
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
-        let grown = super::grow_host::view_frame(super::panel::OVERFLOW, cx);
+        let grown = super::grow_host::view_frame(super::panel::OVERFLOW, window, cx);
         let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },

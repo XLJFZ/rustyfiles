@@ -1,4 +1,4 @@
-//! Settings -> Masaüstü (deneysel): the settings of the desktop that rustyfiles draws itself, on a page of their own, built the way the
+//! Settings -> Masaüstü: the settings of the desktop that rustyfiles draws itself, on a page of their own, built the way the
 //! Dock page is (`dock_page.rs`): ONE list, [`entries`], that the page draws and the Settings search reads, so the two cannot drift
 //! apart, and plain data that is tested without a window.
 //!
@@ -9,7 +9,7 @@
 //! THE DESKTOP HAS NO SWITCH OF ITS OWN. It comes with the dock (the one switch on the Dock page, `dock/parts.rs`): a dock over
 //! Explorer's desktop is two desktops. The page says so in one line.
 //!
-//! WHAT IS NOT, AND WHY: the icon size, "align to grid", auto arrange and the sort. They are the desktop's layout (`desktop-layout.json`),
+//! WHAT IS NOT, AND WHY: the icon size and spacing, "align to grid", auto arrange and the sort. They are the desktop's layout (`desktop-layout.json`),
 //! which the process that draws the desktop owns and writes; this page lives in the main app, and a second writer of that file would
 //! lose what the first one wrote. They are on the desktop's own right-click menu, and the page says so.
 
@@ -98,7 +98,7 @@ pub(crate) fn whose_line() -> &'static str {
 
 /// Where the settings that are not on this page are.
 pub(crate) fn layout_line() -> &'static str {
-    t!("Simge boyutu, ızgaraya hizalama, otomatik düzenleme ve sıralama masaüstünün yerleşimine aittir: masaüstüne sağ tıklayınca açılan menüden değiştirilir.")
+    t!("Simge boyutu, simge aralığı, ızgaraya hizalama, otomatik düzenleme ve sıralama masaüstünün yerleşimine aittir: masaüstüne sağ tıklayınca açılan menüden değiştirilir.")
 }
 
 /// The line under the icons while the desktop itself is off.
@@ -467,7 +467,7 @@ mod tests {
     fn the_page_says_what_is_not_on_it_and_where_it_is() {
         while_turkish(|| {
             assert!(layout_line().contains("sağ tıklayınca"));
-            for word in ["Simge boyutu", "ızgaraya hizalama", "otomatik düzenleme", "sıralama"] {
+            for word in ["Simge boyutu", "simge aralığı", "ızgaraya hizalama", "otomatik düzenleme", "sıralama"] {
                 assert!(layout_line().contains(word), "{word}");
             }
             assert!(whose_line().contains("hiçbir zaman değiştirilmez"));

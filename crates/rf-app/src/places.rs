@@ -103,6 +103,20 @@ mod pin_label_tests {
         assert!(super::pin_names_after(&names, &at(r"C:\other"), None).is_none(), "nothing to save");
     }
 
+    #[test]
+    fn a_localized_pin_can_be_renamed_to_its_folder_name() {
+        // On Polish Windows, Downloads shows as "Pobrane" while its folder name on disk is "Downloads" (issue 6140).
+        // Typing "Downloads" must be kept as a custom name instead of being cleared against the on-disk name.
+        let at = |p: &str| std::path::PathBuf::from(p);
+        let path = at(r"C:\Users\u\Downloads");
+        let kept = super::typed_pin_name("Downloads", "Pobrane");
+        let names = super::with_pin_name(&[], &path, kept);
+        assert_eq!(names, [(path.clone(), "Downloads".to_string())]);
+        // Typing the shown localized name again clears the custom name so it keeps following Windows' label.
+        assert_eq!(super::typed_pin_name("  Pobrane  ", "Pobrane"), "");
+        assert!(super::with_pin_name(&names, &path, super::typed_pin_name("Pobrane", "Pobrane")).is_empty());
+    }
+
     /// The sidebar's user folders section lists them in the alphabetical order of their names, as "This PC" did (accents aside).
     #[test]
     fn user_folders_are_in_the_order_of_their_names() {
@@ -812,7 +826,10 @@ impl Places {
         cx.spawn(async move |this, cx| {
             let mut mask = rf_win::drives::drive_mask();
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                // (every second while the user looks at a window of ours: at every three, a USB stick came and went up to 3 s late,
+                // Discord, 2026-12-26; the look itself is one cheap call)
+                let wait = if rf_win::window::app_in_front() { 1 } else { 3 };
+                cx.background_executor().timer(std::time::Duration::from_secs(wait)).await;
                 // (the window's sidebar is gone: stop. The loop looked only when the mask changed, so every closed window left a
                 // wake-up every 3 s behind for the rest of the run, found in Codex's audit of 2026-12-21)
                 if this.upgrade().is_none() {
@@ -1244,6 +1261,14 @@ pub fn pins_after(pins: &[std::path::PathBuf], from: &std::path::Path, to: Optio
             })
             .collect(),
     )
+}
+
+/// The custom name to save for a pin: typing its shown default name again (or blank) clears it so it goes on following the folder.
+/// Compared against the shown default (`default_name`), not the on-disk folder name, so a localized system folder like "Pobrane"
+/// can be renamed to "Downloads" (issue 6140).
+pub fn typed_pin_name<'a>(typed: &'a str, default_name: &str) -> &'a str {
+    let trimmed = typed.trim();
+    if trimmed == default_name { "" } else { trimmed }
 }
 
 /// The names given to pins (`Settings::pinned_names`) with `path`'s now `name`: an empty one gives the folder's own name back.

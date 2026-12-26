@@ -275,14 +275,6 @@ impl Place {
     }
 }
 
-/// One level up (Back in Settings): a later sub-page to its category's first, the page the category itself opens and the path
-/// above every page leads to (design 4.2); `None` on that first page, the top now that the lists of cards are gone (design 6.5), so
-/// the tab's own Back goes on from there.
-pub fn up(place: Place) -> Option<Place> {
-    let first = Place::cat(place.cat);
-    (place.sub.is_some() && first != place).then_some(first)
-}
-
 /// The place the old flat page is drawn on while the pages are split (and what a caller that still names a `Page` opens).
 pub fn from_old(page: Page) -> Place {
     Place::sub(match page {
@@ -608,23 +600,6 @@ mod tests {
             assert_eq!(Place::cat(cat).cat, cat);
         }
         assert_eq!(Place::cat(Cat::Files), Place::sub(Sub::FilesView));
-    }
-
-    #[test]
-    fn going_up_from_a_sub_page_lands_on_its_categorys_first_page() {
-        // a later page of a category: up to the first, and no further
-        assert_eq!(up(Place::sub(Sub::FilesLayout)), Some(Place::sub(Sub::FilesView)));
-        assert_eq!(up(Place::sub(Sub::FilesView)), None);
-        assert_eq!(up(Place::cat(Cat::Files)), None);
-        // a category of one sub-page: its sub-page is the top
-        assert_eq!(up(Place::sub(Sub::About)), None);
-        // every later page goes up to a page of its own category
-        for info in &SUBS {
-            if let Some(to) = up(Place::sub(info.sub)) {
-                assert_eq!(to.cat, info.cat, "{:?}", info.sub);
-                assert_eq!(up(to), None, "{:?}: one step is the top", info.sub);
-            }
-        }
     }
 
     #[test]

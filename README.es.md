@@ -259,7 +259,7 @@ Todas las cifras: un equipo (Ryzen 7 9800X3D, 32 GB, SSD NVMe, Windows 11), novi
 - **Nube.** Con el complemento hyperdrive, Google Drive, OneDrive, Dropbox y los demás servicios que conoce rclone se abren como ubicaciones en la barra lateral y en pestañas, y sus copias aparecen en el Centro de estado.
 - **Convertir.** Clic derecho › Convertir pasa imágenes, sonido, vídeo, documentos, tablas y archivos comprimidos a otros formatos.
 - **Búsqueda.** Un índice de nombres de tus unidades, y búsqueda rápida (<kbd>Alt</kbd>+<kbd>Space</kbd>) para apps, archivos, marcadores y las configuraciones de Windows.
-- **Windows.** Opcionalmente, el gestor de archivos predeterminado, incluidos <kbd>Win</kbd>+<kbd>E</kbd> y los cuadros Abrir y Guardar de otras apps. Experimental: el Dock, Inicio y el escritorio, incluso en lugar del Explorador.
+- **Windows.** Opcionalmente, el gestor de archivos predeterminado, incluidos <kbd>Win</kbd>+<kbd>E</kbd> y los cuadros Abrir y Guardar de otras apps. El Dock, Inicio y el escritorio, incluso en lugar del Explorador (esta última forma, el modo shell, sigue siendo experimental).
 - **49 idiomas**, siguiendo el del sistema.
 
 <details>
@@ -370,10 +370,9 @@ Configuración › Complementos tiene más, que se instalan igual. Hechos por no
 
 Los complementos de la comunidad aparecen junto a ellos, cada uno marcado como Comunidad y con su código fuente. La página es una tienda: una lista cuyas filas se abren para ver los detalles, con una parte de Temas que instala un tema de colores y lo aplica.
 
-## En Windows: HyperGlass (solo GPU), y el Dock y el escritorio experimentales
+## En Windows: HyperGlass (solo GPU), el Dock y el escritorio
 
-Desactivado por defecto y en fase temprana: construido y probado en un equipo con dos monitores. Espera asperezas y, por favor,
-cuéntanos lo que encuentres. En tres de las cuatro formas de ejecutar rustyfiles (Configuración › General › Cómo se ejecuta rustyfiles) el Explorador sigue ejecutándose por debajo y no se elimina ni se reemplaza nada de Windows en el disco. La cuarta, rustyfiles como shell de Windows, no inicia el Explorador al iniciar sesión; un pequeño guardián devuelve el Explorador si algo sale mal, y al desinstalar todo vuelve a su sitio.
+Desactivados por defecto, cada uno con su propio interruptor. El Dock y el escritorio ya no son experimentales; el modo shell, más abajo, todavía lo es. Cuéntanos lo que encuentres. En tres de las cuatro formas de ejecutar rustyfiles (Configuración › General › Cómo se ejecuta rustyfiles) el Explorador sigue ejecutándose por debajo y no se elimina ni se reemplaza nada de Windows en el disco. La cuarta, rustyfiles como shell de Windows (experimental), no inicia el Explorador al iniciar sesión; un pequeño guardián devuelve el Explorador si algo sale mal, y al desinstalar todo vuelve a su sitio.
 
 <img alt="Un escritorio con el Dock de rustyfiles abajo (tres islas: Inicio y búsqueda, las apps fijadas y en ejecución, la bandeja y el reloj), el panel Inicio del Dock abierto a la izquierda con apps fijadas y archivos recientes, HyperSearch en el centro con las apps encontradas para adobe, y el centro de control a la derecha con Wi-Fi, Bluetooth, Ethernet, la canción que suena, volumen y brillo" src="docs/readme/shell.png" width="100%">
 

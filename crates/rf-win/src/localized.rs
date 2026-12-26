@@ -104,9 +104,13 @@ fn decode(raw: &[u8]) -> String {
     decode_with_codepage(raw, crate::encoding::legacy_ansi_codepage())
 }
 
-fn decode_with_codepage(raw: &[u8], codepage: u32) -> String {
+/// The text of a `desktop.ini`: UTF-16 (either byte order) or UTF-8 with a mark, else UTF-8 when it is valid, else `codepage`.
+pub(crate) fn decode_with_codepage(raw: &[u8], codepage: u32) -> String {
     if raw.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = raw[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else if raw.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = raw[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&units)
     } else {
         crate::encoding::decode_ini_ansi(raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw), codepage)

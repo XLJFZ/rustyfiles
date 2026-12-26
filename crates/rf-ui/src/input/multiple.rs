@@ -97,6 +97,7 @@ impl InputState {
     pub(super) fn batch(&mut self, text: &str, paste: bool, delete: Option<(bool, bool)>, window: &mut Window, cx: &mut Context<Self>) {
         let before = self.value.clone();
         self.value.replace_many(text, paste, self.rows, delete);
+        self.replaced = None;
         self.commit(before, false, window, cx);
     }
 }

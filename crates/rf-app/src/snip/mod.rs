@@ -5,8 +5,10 @@
 //! HOW TO START IT
 //! * Win+Shift+S, through the key layer (`shell/keylayer.rs`), only while Explorer is not the shell;
 //! * the "Ekran alıntısı" button of the dock's control centre;
-//! * `rustyfiles.exe --snip`: a process of its own that does only this and ends when it is over ([`run_standalone`]); it does not
-//!   forward to a running rustyfiles and needs neither the dock nor the key layer.
+//! * `rustyfiles.exe --snip`: the running dock, or the running rustyfiles without a dock, is asked for the snip and the new process
+//!   ends at once ([`hand_over`], issue 2810).
+//!   With none running it is a process of its own that does only this and ends when it is over ([`run_standalone`]); it needs neither
+//!   the dock nor the key layer.
 //!
 //! WHAT RUNS WHEN. Nothing exists until a snip is asked for: no thread, no hook, no window, no memory. A snip is: one thread takes the
 //! picture of every monitor (`BitBlt`, tens of milliseconds) and ends; the pictures live inside the textures the overlays draw (once:
@@ -100,11 +102,16 @@ struct NoticeHost {
 
 impl Global for NoticeHost {}
 
+/// Whether anything of a snip is going on in this process: a picture being taken, the overlay, a copy being made, the notice. The main
+/// app asks it when a window closes: in the notification area the overlay's windows are the only ones, and the first of them to
+/// close would take the others and the notice with it as left-overs of the last window (`last_window::settle`).
+pub fn going_on(cx: &App) -> bool {
+    !plan::nothing_left(CAPTURING.load(Ordering::Relaxed), WORKING.load(Ordering::Relaxed), cx.has_global::<Session>(), cx.has_global::<NoticeHost>())
+}
+
 /// A snip is over; a `--snip` process has nothing more to do when nothing of it is left.
 fn ended(cx: &mut App) {
-    if STANDALONE.load(Ordering::Relaxed)
-        && plan::nothing_left(CAPTURING.load(Ordering::Relaxed), WORKING.load(Ordering::Relaxed), cx.has_global::<Session>(), cx.has_global::<NoticeHost>())
-    {
+    if STANDALONE.load(Ordering::Relaxed) && !going_on(cx) {
         cx.quit();
     }
 }
@@ -118,6 +125,21 @@ fn work_begin() {
 fn work_end(cx: &mut App) {
     WORKING.fetch_sub(1, Ordering::Relaxed);
     ended(cx);
+}
+
+/// `--snip` while rustyfiles runs (issue 2810): the running one is asked for the snip over its pipe and this process ends, so a snip
+/// from a hotkey tool comes as fast as from the dock's own button (a new process has the program, its settings and the graphics
+/// devices to load first). False when nobody answers (none runs, or it runs as administrator and this one does not): this process
+/// takes the snip itself, as before. Called before anything else of the start-up.
+pub fn hand_over() -> bool {
+    // (a copy started for a test never hands over)
+    if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() {
+        return false;
+    }
+    // the dock first: its own panels stay open while a snip of its own is up, so they can be in the picture (see `active`); then the
+    // main app, which may have no window at all (the notification area)
+    use rf_win::single_instance::{instance_name, send_to};
+    send_to(crate::dock::control::APP, ARG) || send_to(&instance_name(), ARG)
 }
 
 /// `--snip`: the process is only this. Called once the application runs.

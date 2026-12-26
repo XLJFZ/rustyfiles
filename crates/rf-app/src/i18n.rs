@@ -5,9 +5,11 @@ pub use rf_i18n::*;
 
 /// Sets the UI language (see [`rf_i18n::set`]). The shared crates' own texts (errors of file operations and archives) go through
 /// the same translations (issue 1225); rf-i18n reaches rf-core itself, and rf-win and rf-archive are handed the function here.
+/// rf-archive also gets the guess of old archives' name encoding, which lives in rf-core (issue 5201).
 pub fn set(lang: Lang) {
     rf_win::tr::set_translator(t);
     rf_archive::tr::set_translator(t);
+    rf_archive::set_name_guess(rf_core::legacynames::guess);
     rf_i18n::set(lang);
 }
 

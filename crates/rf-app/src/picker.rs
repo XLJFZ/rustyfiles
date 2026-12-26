@@ -159,10 +159,19 @@ pub(crate) fn folder_choice(takes: bool, sel: &[(PathBuf, bool)], typed: &str, d
     }
 }
 
-/// Writes `Settings::dialog_windows_apps` to the file the dialog DLL reads (issue 371). Off the interface's thread.
-pub(crate) fn mirror_windows_apps(apps: Vec<String>) {
+/// The lines of the file the dialog DLL reads (issue 371): the user's own programs, and "!name" for a built-in one that was switched
+/// off (issue 3325). A switch-off wins over an own entry for the same program. The built-ins themselves stay in the DLL: a program that
+/// cannot work with our window is safe before rustyfiles has written anything. Pure.
+pub(crate) fn windows_app_lines(apps: &[String], off: &[String]) -> Vec<String> {
+    let is_off = |a: &str| off.iter().any(|o| o.eq_ignore_ascii_case(a));
+    apps.iter().filter(|a| !is_off(a)).cloned().chain(off.iter().map(|o| format!("!{o}"))).collect()
+}
+
+/// Writes [`windows_app_lines`] to the file the dialog DLL reads (issue 371). Off the interface's thread.
+pub(crate) fn mirror_windows_apps(apps: Vec<String>, off: Vec<String>) {
     std::thread::spawn(move || {
         let Some(path) = rustyfiles_dialog::proto::windows_apps_path() else { return };
+        let apps = windows_app_lines(&apps, &off);
         if apps.is_empty() && !path.exists() {
             return;
         }
@@ -182,6 +191,8 @@ fn use_windows_dialog(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
     let key = app_key(&s.req);
     if !key.is_empty() {
         crate::settings::update(cx, move |st| {
+            // (a built-in program that was switched off goes back to Windows' dialog, issue 3325)
+            st.dialog_windows_off.retain(|o| !o.eq_ignore_ascii_case(&key));
             if !st.dialog_windows_apps.contains(&key) {
                 st.dialog_windows_apps.push(key);
                 st.dialog_windows_apps.sort();
@@ -289,7 +300,8 @@ fn ok_label(req: &Request) -> SharedString {
         return req.ok_label.replace('&', "").into();
     }
     match req.mode {
-        Mode::Open => t!("Aç"),
+        // (not "Open": the button picks the file for the app, and Open in the right-click menu opens it in its program, issue 1267)
+        Mode::Open => t!("Seç"),
         Mode::Save => t!("Kaydet"),
         Mode::Folder => t!("Klasörü seç"),
     }
@@ -338,9 +350,27 @@ fn display_area(display: Option<DisplayId>, cx: &App) -> Bounds<Pixels> {
 fn placement_bounds(placement: DialogPlacement, area: Bounds<Pixels>, want: Size<Pixels>) -> Bounds<Pixels> {
     let sz = size(want.width.min(area.size.width), want.height.min(area.size.height));
     match placement {
-        DialogPlacement::Center => Bounds::centered_at(area.center(), sz),
+        // (`Last` comes here only while there is no place to go back to, see `left_at`)
+        DialogPlacement::Center | DialogPlacement::Last => Bounds::centered_at(area.center(), sz),
         DialogPlacement::TopLeft => Bounds::new(area.origin, sz),
     }
+}
+
+/// The display the user left the dialog on and its place there, when it is to open where it was left (issue 5924). None when that
+/// display is not connected now: the dialog then opens with the app that asked, not at a place nobody sees.
+fn left_at(cx: &App) -> Option<(DisplayId, Point<Pixels>)> {
+    let s = cx.try_global::<crate::settings::Settings>().filter(|s| s.dialog_placement == DialogPlacement::Last)?;
+    let (key, [x, y]) = s.picker_place.as_ref().filter(|(_, at)| at.iter().all(|v| v.is_finite()))?;
+    let d = cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|id| id.to_string() == *key))?;
+    Some((d.id(), d.bounds().origin + point(px(*x), px(*y))))
+}
+
+/// The dialog back at `at`, moved in from the edges of the monitor's work area where it would lie beyond them (the monitor got
+/// smaller, or the dialog was left half outside): its buttons are at its bottom right. Pure, in logical pixels.
+fn left_bounds(at: Point<Pixels>, area: Bounds<Pixels>, want: Size<Pixels>) -> Bounds<Pixels> {
+    let sz = size(want.width.min(area.size.width), want.height.min(area.size.height));
+    let last = area.bottom_right() - point(sz.width, sz.height);
+    Bounds::new(point(at.x.min(last.x).max(area.origin.x), at.y.min(last.y).max(area.origin.y)), sz)
 }
 
 /// An empty layer over a part of the picker that tells the UI Automation provider where the part was drawn, in the window's client
@@ -402,6 +432,21 @@ mod pasted_text_tests {
 
 #[cfg(test)]
 mod size_tests {
+    /// Issue 3325: what is written, read back as the DLL reads it.
+    #[test]
+    fn a_built_in_program_can_be_switched_off_and_an_own_one_added() {
+        use rustyfiles_dialog::proto::{keeps_windows_dialog, windows_apps_text};
+        let file = |apps: &[&str], off: &[&str]| {
+            let own = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            windows_apps_text(&super::windows_app_lines(&own(apps), &own(off)))
+        };
+        assert!(keeps_windows_dialog(&file(&[], &[]), "firefox.exe"));
+        let off = file(&["myapp.exe"], &["firefox.exe"]);
+        assert!(!keeps_windows_dialog(&off, "Firefox.exe") && keeps_windows_dialog(&off, "dia.exe") && keeps_windows_dialog(&off, "MyApp.exe"));
+        // added by hand while it is switched off: the switch wins
+        assert!(!keeps_windows_dialog(&file(&["FIREFOX.EXE"], &["firefox.exe"]), "firefox.exe"));
+    }
+
     #[test]
     fn only_a_dialogs_pipe_is_opened() {
         assert!(super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-1234-0-0123456789abcdef0123456789abcdef"));
@@ -412,7 +457,7 @@ mod size_tests {
     }
 
     // (not `super::*`: GPUI's own `test` attribute would come with it)
-    use super::{picker_size_for, placement_bounds};
+    use super::{left_bounds, picker_size_for, placement_bounds};
     use gpui::{Bounds, point, px, size};
 
     #[test]
@@ -450,6 +495,20 @@ mod size_tests {
         let clamped = placement_bounds(super::DialogPlacement::Center, secondary, size(px(3000.), px(1200.)));
         assert_eq!(clamped.center(), secondary.center());
         assert_eq!(clamped.size, secondary.size);
+        // to open where it was left, but not moved yet: centered
+        assert_eq!(placement_bounds(super::DialogPlacement::Last, secondary, want), centered);
+    }
+
+    /// Issue 5924: the dialog opens where it was left, and moves in where that lies past the monitor's edges by now.
+    #[test]
+    fn the_dialog_opens_where_it_was_left() {
+        let secondary = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1040.)));
+        let want = size(px(1100.), px(700.));
+        let there = point(px(-1500.), px(120.));
+        assert_eq!(left_bounds(there, secondary, want), Bounds::new(there, want));
+        assert_eq!(left_bounds(point(px(-300.), px(900.)), secondary, want).origin, point(px(-1100.), px(340.)));
+        assert_eq!(left_bounds(point(px(-2500.), px(-80.)), secondary, want).origin, secondary.origin);
+        assert_eq!(left_bounds(there, secondary, size(px(3000.), px(1200.))), secondary);
     }
 }
 
@@ -472,9 +531,7 @@ fn is_usable_active_folder(path: &Path) -> bool {
 
 /// The folders the window may start in, in priority order (the first valid one wins):
 /// 1. The folder pinned for this app (`dialog_folders`).
-/// 2. When `dialog_auto_jump` is on (`active` is `Some`), the active rustyfiles folder — unless the calling app
-///    explicitly chose an initial folder (`folder_from_app == Some(true)`, or an older DLL that sent `folder` without
-///    `folder_from_app`).
+/// 2. When `dialog_auto_jump` is on (`active` is `Some`), the active rustyfiles folder (ahead of any folder set by the calling app).
 /// 3. When the app named no folder itself (`folder_from_app == Some(false)`), the folder it last finished in (`dialog_last_folders`).
 /// 4. The folder sent by the calling app (`req.folder`). Pure.
 ///
@@ -487,11 +544,8 @@ fn start_folders(pinned: Option<String>, active: Option<String>, last: Option<St
     if let Some(p) = pinned {
         out.push(StartCandidate { path: p, require_confirmed: false });
     }
-    let app_explicit = req.folder_from_app == Some(true) || (req.folder_from_app.is_none() && req.folder.is_some());
-    if !app_explicit {
-        if let Some(a) = active {
-            out.push(StartCandidate { path: a, require_confirmed: true });
-        }
+    if let Some(a) = active {
+        out.push(StartCandidate { path: a, require_confirmed: true });
     }
     if req.folder_from_app == Some(false) {
         if let Some(l) = last {
@@ -557,10 +611,16 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
     let owner = req.owner;
     // On the monitor of the window that asked, as Windows' own dialog is (issue 1022: an app on the second monitor got its Open
     // dialog in the middle of the primary one). Without an owner, or with one whose monitor the toolkit does not list: the primary.
-    let display = owner_display(owner, cx);
+    // Left on another monitor and to open where it was left (issue 5924): there.
+    let left = left_at(cx);
+    let display = left.map(|(d, _)| d).or_else(|| owner_display(owner, cx));
     // The user's placement preference decides where on that monitor's work area the dialog sits (issue 1022).
     let placement = cx.try_global::<crate::settings::Settings>().map(|s| s.dialog_placement).unwrap_or_default();
-    let bounds = placement_bounds(placement, display_area(display, cx), picker_size(display, cx));
+    let (area, want) = (display_area(display, cx), picker_size(display, cx));
+    let bounds = match left {
+        Some((_, at)) => left_bounds(at, area, want),
+        None => placement_bounds(placement, area, want),
+    };
     let options = gpui::WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display,
@@ -1542,6 +1602,14 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[test]
+    fn the_button_of_an_open_dialog_selects_unless_the_app_names_it() {
+        use rustyfiles_dialog::proto::{Mode, Request};
+        let open = Request { mode: Mode::Open, ..Default::default() };
+        assert_eq!(super::ok_label(&open), crate::t!("Seç"));
+        assert_eq!(super::ok_label(&Request { ok_label: "&Open".into(), ..open }), "Open", "the app's own words stay");
+    }
+
+    #[test]
     fn a_folder_typed_as_the_name_gives_the_save_name_back() {
         use rustyfiles_dialog::proto::{Filter, Mode, Request};
         let filter = |name: &str, spec: &str| Filter { name: name.into(), spec: spec.into() };
@@ -1653,10 +1721,10 @@ mod start_folder_tests {
         assert_eq!(paths(start_folders(None, None, last(), &req(Some(r"C:\Old"), None))), [r"C:\Old"], "an older DLL: as before");
     }
 
-    /// Issue 5544: auto-jump puts the active rustyfiles folder ahead of last/default folders,
-    /// while respecting per-app pins and explicit folders chosen by the calling app.
+    /// Issue 5544: auto-jump puts the active rustyfiles folder ahead of the app's own folder and last/default folders,
+    /// while still keeping per-app pinned folders first.
     #[test]
-    fn auto_jump_precedence_respects_pins_and_explicit_app_folders() {
+    fn auto_jump_precedence_overrides_app_folder_but_respects_pins() {
         let active = || Some(r"F:\ActiveTab".to_string());
         let last = || Some(r"D:\LastUsed".to_string());
         // Common case: app gave only a default folder -> active rustyfiles folder comes first
@@ -1665,16 +1733,20 @@ mod start_folder_tests {
         assert!(c[0].require_confirmed && !c[1].require_confirmed && !c[2].require_confirmed);
         // No folder from app at all -> active rustyfiles folder comes first
         assert_eq!(paths(start_folders(None, active(), last(), &req(None, Some(false)))), [r"F:\ActiveTab", r"D:\LastUsed"]);
-        // Explicit initial folder from calling app -> app's folder wins over auto-jump
-        assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Work"), Some(true)))), [r"C:\Work"]);
-        // Per-app pinned folder -> pin wins over auto-jump, with active folder as fallback
+        // Explicit initial folder from calling app (e.g. Chromium SetFolder) -> active folder wins, with app's folder as fallback
+        assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Work"), Some(true)))), [r"F:\ActiveTab", r"C:\Work"]);
+        // Per-app pinned folder -> pin still wins over auto-jump, with active folder as fallback
         assert_eq!(
             paths(start_folders(Some(r"E:\Pinned".into()), active(), last(), &req(Some(r"C:\Docs"), Some(false)))),
             [r"E:\Pinned", r"F:\ActiveTab", r"D:\LastUsed", r"C:\Docs"]
         );
-        // Older DLL without folder_from_app: jump only when no folder was provided
+        assert_eq!(
+            paths(start_folders(Some(r"E:\Pinned".into()), active(), last(), &req(Some(r"C:\Work"), Some(true)))),
+            [r"E:\Pinned", r"F:\ActiveTab", r"C:\Work"]
+        );
+        // Older DLL without folder_from_app -> active folder wins with old folder as fallback
         assert_eq!(paths(start_folders(None, active(), last(), &req(None, None))), [r"F:\ActiveTab"]);
-        assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Old"), None))), [r"C:\Old"]);
+        assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Old"), None))), [r"F:\ActiveTab", r"C:\Old"]);
     }
 
     /// Issue 5544: an inaccessible or timed-out active folder falls back cleanly instead of sticking on a dead path,

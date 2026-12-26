@@ -275,7 +275,7 @@ Semua angka: satu mesin (Ryzen 7 9800X3D, 32 GB, SSD NVMe, Windows 11), November
 - **Pencarian.** Indeks nama untuk drive Anda, dan pencarian cepat (<kbd>Alt</kbd>+<kbd>Space</kbd>) untuk
   aplikasi, file, bookmark, dan pengaturan Windows.
 - **Windows.** Bisa dijadikan manajer file default, termasuk <kbd>Win</kbd>+<kbd>E</kbd> dan dialog Open serta Save
-  milik aplikasi lain. Eksperimental: Dock, Start, dan desktop, bahkan sebagai pengganti Explorer.
+  milik aplikasi lain. Dock, Start, dan desktop, bahkan sebagai pengganti Explorer (cara terakhir itu, mode shell, masih eksperimental).
 - **49 bahasa**, mengikuti bahasa sistem.
 
 <details>
@@ -420,12 +420,11 @@ Add-on dari komunitas didaftar di sampingnya, masing-masing bertanda Komunitas, 
 berupa toko: daftar yang barisnya bisa dibuka untuk melihat detail, dengan bagian Tema yang memasang tema warna dan
 langsung menerapkannya.
 
-## Di Windows: HyperGlass (hanya GPU), serta Dock dan desktop eksperimental
+## Di Windows: HyperGlass (hanya GPU), Dock, dan desktop
 
-Mati secara bawaan dan masih tahap awal: dibuat dan dicoba di satu PC dengan dua monitor. Bersiaplah menemui hal yang belum mulus, dan
-tolong laporkan apa yang Anda temukan. Dalam tiga dari empat cara menjalankan rustyfiles (Pengaturan › Umum › Cara rustyfiles
+Mati secara bawaan, masing-masing dengan sakelarnya sendiri. Dock dan desktop tidak lagi eksperimental; mode shell, di bawah, masih eksperimental. Tolong laporkan apa yang Anda temukan. Dalam tiga dari empat cara menjalankan rustyfiles (Pengaturan › Umum › Cara rustyfiles
 berjalan), Explorer tetap berjalan di bawahnya dan tidak ada bagian Windows di disk yang dihapus atau diganti. Cara
-keempat, rustyfiles sebagai shell Windows, tidak menjalankan Explorer saat masuk; sebuah penjaga kecil mengembalikan
+keempat, rustyfiles sebagai shell Windows (eksperimental), tidak menjalankan Explorer saat masuk; sebuah penjaga kecil mengembalikan
 Explorer jika ada yang salah, dan mencopot pemasangan mengembalikan semuanya.
 
 <img alt="Desktop dengan Dock rustyfiles di bagian bawah (tiga pulau: Start dan pencarian, aplikasi yang disematkan dan sedang berjalan, tray dan jam), panel Start milik Dock terbuka di kiri dengan aplikasi tersemat dan file terbaru, HyperSearch di tengah dengan aplikasi yang ditemukan untuk adobe, dan pusat kontrol di kanan dengan Wi-Fi, Bluetooth, Ethernet, lagu yang sedang diputar, volume, dan kecerahan" src="docs/readme/shell.png" width="100%">
