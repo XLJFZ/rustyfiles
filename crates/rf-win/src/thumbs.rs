@@ -988,14 +988,23 @@ fn refresh_path_key(path: &Path) -> String {
     trimmed.to_ascii_lowercase()
 }
 
-/// The folders refreshed (F5) since the start -> monotonic refresh generation counter.
-static REFRESHED: Mutex<Option<std::collections::HashMap<String, u32>>> = Mutex::new(None);
-/// Global monotonic epoch bumped under `REFRESHED` on every F5 refresh so hot-path callers (`file_picture_key`)
-/// skip both the mutex and string allocation when no folder has been refreshed (or when the current folder is cached).
+#[derive(Clone, Default)]
+struct PictureRefresh {
+    folder: u32,
+    files: std::collections::HashMap<Arc<str>, u32>,
+}
+
+impl PictureRefresh {
+    fn generation(&self, name: &str) -> u32 {
+        self.files.get(name).copied().unwrap_or(self.folder)
+    }
+}
+
+static REFRESHED: Mutex<Option<std::collections::HashMap<String, Arc<PictureRefresh>>>> = Mutex::new(None);
 static REFRESH_EPOCH: AtomicU64 = AtomicU64::new(0);
 thread_local! {
-    /// Per-thread 1-entry cache of `(epoch, dir, dir_gen)` for [`refresh_generation`].
-    static REFRESH_GEN_CACHE: RefCell<(u64, PathBuf, u32)> = const { RefCell::new((0, PathBuf::new(), 0)) };
+    // Scrolling a folder reuses one snapshot without taking a lock or allocating per tile.
+    static REFRESH_GEN_CACHE: RefCell<(u64, PathBuf, Option<Arc<PictureRefresh>>)> = const { RefCell::new((0, PathBuf::new(), None)) };
 }
 /// Requests `(normalised path, size, fit, kind)` already rebuilt for a given folder refresh generation so F5 forces a fresh
 /// decode once without permanently bypassing the on-disk thumbnail cache on subsequent scrolls.
@@ -1005,39 +1014,48 @@ const REBUILT_FOR_GEN_LIMIT: usize = 8192;
 /// F5 in `dir`. Invalidates cached thumbnails and per-file icons for `dir` so images rewritten externally (even when
 /// `Date Modified` is preserved, issue #4192) and replaced programs/shortcuts are decoded freshly from disk.
 pub fn refresh_pictures_of(dir: &Path) {
-    let mut map = REFRESHED.lock();
-    let entry = map.get_or_insert_with(Default::default).entry(refresh_path_key(dir)).or_insert(0);
-    *entry = entry.wrapping_add(1).max(1);
-    REFRESH_EPOCH.fetch_add(1, Ordering::Release);
+    refresh_named_pictures(dir, &[]);
 }
 
-/// The manual-refresh (F5) generation for `dir` (`0` until [`refresh_pictures_of`] is called on `dir`).
-///
-/// Uses a lock-free atomic fast path (`0` refreshes) plus a per-thread single-folder cache so per-tile render calls
-/// incur zero mutex locks and zero heap allocations during scrolling.
-pub fn refresh_generation(dir: &Path) -> u32 {
-    let epoch = REFRESH_EPOCH.load(Ordering::Acquire);
-    if epoch == 0 {
-        return 0;
+/// A watcher patch lists the exact names from the directory. An empty list means F5.
+/// Bound the exceptions per folder by falling back to one folder refresh after a large batch.
+pub fn refresh_named_pictures(dir: &Path, names: &[Arc<str>]) {
+    let mut map = REFRESHED.lock();
+    let entry = map.get_or_insert_with(Default::default).entry(refresh_path_key(dir)).or_default();
+    let generation = (REFRESH_EPOCH.fetch_add(1, Ordering::Release).wrapping_add(1) as u32).max(1);
+    if names.is_empty() || entry.files.len() + names.len() > 1024 {
+        *entry = Arc::new(PictureRefresh { folder: generation, ..Default::default() });
+    } else {
+        let state = Arc::make_mut(entry);
+        state.files.extend(names.iter().map(|name| (name.clone(), generation)));
     }
+}
+
+pub fn refresh_generation(dir: &Path) -> u32 {
+    picture_generation(dir, "")
+}
+
+pub fn picture_generation(dir: &Path, name: &str) -> u32 {
+    let epoch = REFRESH_EPOCH.load(Ordering::Acquire);
+    if epoch == 0 { return 0; }
     if let Ok(Some(cached)) = REFRESH_GEN_CACHE.try_with(|cell| {
         let c = cell.borrow();
-        (c.0 == epoch && c.1.as_path() == dir).then_some(c.2)
+        (c.0 == epoch && c.1.as_path() == dir).then(|| c.2.as_ref().map_or(0, |s| s.generation(name)))
     }) {
         return cached;
     }
-    let (generation, snap_epoch) = {
+    let (state, snap_epoch) = {
         let map = REFRESHED.lock();
         let snap = REFRESH_EPOCH.load(Ordering::Acquire);
-        let generation = map.as_ref().and_then(|m| m.get(&refresh_path_key(dir)).copied()).unwrap_or(0);
-        (generation, snap)
+        (map.as_ref().and_then(|m| m.get(&refresh_path_key(dir)).cloned()), snap)
     };
+    let generation = state.as_ref().map_or(0, |s| s.generation(name));
     let _ = REFRESH_GEN_CACHE.try_with(|cell| {
         let mut c = cell.borrow_mut();
         c.0 = snap_epoch;
         c.1.clear();
         c.1.push(dir);
-        c.2 = generation;
+        c.2 = state;
     });
     generation
 }
@@ -1132,7 +1150,9 @@ fn make_or_read_with_cache(
     if matches!(req.kind, Kind::Cloud) || (!matches!(req.kind, Kind::Icon) && is_online_only_path(&req.path)) {
         return make();
     }
-    let dir_gen = req.path.parent().map(refresh_generation).unwrap_or(0);
+    let dir_gen = req.path.parent().map(|dir| {
+        picture_generation(dir, req.path.file_name().and_then(|s| s.to_str()).unwrap_or(""))
+    }).unwrap_or(0);
     if !matches!(req.kind, Kind::ThumbnailOnly | Kind::CachedThumbnail)
         && req.path.to_str().is_some_and(has_own_picture)
         && dir_gen > 0
@@ -2072,6 +2092,21 @@ mod tests {
             out.extend_from_slice(&[b, g, r]);
         }
         out
+    }
+
+    #[test]
+    fn named_refresh_leaves_neighbours_alone_until_f5() {
+        let dir = Path::new("named-refresh-4192");
+        let name = "a.b.JPG";
+        refresh_named_pictures(dir, &[name.into()]);
+        let first = picture_generation(dir, name);
+        assert_ne!(first, 0);
+        assert_eq!(picture_generation(dir, "a.b.NEF"), 0);
+        refresh_named_pictures(dir, &[name.into()]);
+        assert_ne!(picture_generation(dir, name), first);
+        refresh_pictures_of(dir);
+        assert_eq!(picture_generation(dir, name), refresh_generation(dir));
+        assert_ne!(picture_generation(dir, "a.b.NEF"), 0);
     }
 
     /// Issue #4192: pressing F5 bumps the generation only for the refreshed folder (case-insensitive, trailing-slash safe).

@@ -6736,6 +6736,14 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Seçili öğelerin adları birlikte düzenlenir: kutuda yazılan ya da silinen hepsinde olur, sağ tık sıra numarası ve tarih ekler. Kapalıyken toplu yeniden adlandırma penceresi açılır.")),
         sw("multi-rename", p, s.rename_several_in_place, |s, v| s.rename_several_in_place = v),
     ));
+    let select_all = card(
+        p,
+        L::TextCursorInput,
+        t!("F2 ile birkaç öğe yeniden adlandırılırken adın tamamı seçili gelir"),
+        Some(t!("Kutu açıldığında adın tamamı seçili olur: yazılan ad eskisinin yerine geçer ve hepsi aynı adı alınca Windows Gezgini gibi numaralanır. Kapalıyken imleç adın sonuna konur ve yazılan sona eklenir.")),
+        sw("multi-rename-select-all", p, s.rename_several_select_all, |s, v| s.rename_several_select_all = v),
+    );
+    v.push(needs_on(p, "multi-rename-select-all-on", s.rename_several_in_place, t!("F2 birden çok öğeyi yerinde yeniden adlandırır"), select_all, |_, cx| settings::update(cx, |s| s.rename_several_in_place = true)));
     // (issue 5754: "Project(1).jpg, Project1.jpg, Project_01.jpg")
     let number = {
         use crate::settings::SameNameNumber as N;

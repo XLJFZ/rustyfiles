@@ -1932,6 +1932,11 @@ pub struct Settings {
     pub fix_name_characters: bool,
     /// F2 on several items edits their names in place, all at once (issue 435); off: the bulk rename window opens.
     pub rename_several_in_place: bool,
+    /// When several names are edited in place, the box opens with the whole name selected, so a typed name replaces it in every one of
+    /// them and they end up the same name, numbered as File Explorer numbers them. Off: the cursor sits at the end of the name and what
+    /// is typed is added to all of them, the box's own design (issue 435). Off by default: whoever uses `rename_several_in_place`
+    /// already types at the end of the names, and with the whole name selected the same keys would replace them.
+    pub rename_several_select_all: bool,
     /// How F2 numbers several items that were given the same name (issue 5754: a name without the space before the number). " (1)", as
     /// File Explorer writes it, by default.
     pub same_name_number: SameNameNumber,
@@ -3141,6 +3146,7 @@ impl Default for Settings {
             warn_extension_change: true,
             fix_name_characters: true,
             rename_several_in_place: false,
+            rename_several_select_all: false,
             same_name_number: SameNameNumber::Spaced,
             rename_new_item: true,
             rename_arrows: false,
