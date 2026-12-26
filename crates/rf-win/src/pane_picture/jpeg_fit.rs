@@ -34,7 +34,7 @@ fn inverse(v: f32) -> f32 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
-fn filter<const BYTES: usize>(band: Band<'_>, width: usize, columns: &[Kernel], linear: &[f32], p3: bool) {
+fn filter<const BYTES: usize>(band: &mut Band<'_>, width: usize, columns: &[Kernel], linear: &[f32], p3: bool) {
     let stride = width * BYTES;
     let out = columns.len();
     // A fourth lane lets the compiler vectorise the multiply-adds.
@@ -110,17 +110,27 @@ fn fit<const BYTES: usize>(src: &IWICBitmapSource, (tw, th): (u32, u32), p3: boo
     let x = weights(width, out);
     let y = weights(height, rows);
     let stride = width * BYTES;
-    let band = (128 * rows / height).clamp(1, 64);
+    // Amortise WIC calls on large photos. Keep wide strips near 8 MiB
+    // before the cubic overlap and retain the old bound on narrow images.
+    let lines = ((8 << 20) / stride).clamp(128, 256);
+    let band = (lines * rows / height).clamp(1, 64);
     let mut data = vec![0u8; out * rows * 4];
     std::thread::scope(|scope| {
         let mut senders = Vec::new();
-        let workers = if out >= 1024 && cores >= 8 { 3 } else { 2 };
+        let workers = if (out >= 1024 || width * height >= 24_000_000) && cores >= 8 { 3 } else { 2 };
+        // Workers return the source buffer after filtering. Never wait for a
+        // buffer here: the first strip and the last partial strip differ in size.
+        let (recycle, free) = std::sync::mpsc::sync_channel::<Vec<u8>>(workers);
         for _ in 0..workers {
+            let recycle = recycle.clone();
             let (tx, rx) = std::sync::mpsc::sync_channel::<Band<'_>>(0);
             let columns = &x;
             let lut = linear;
             std::thread::Builder::new().spawn_scoped(scope, move || {
-                for task in rx { filter::<BYTES>(task, width, columns, lut, p3); }
+                for mut task in rx {
+                    filter::<BYTES>(&mut task, width, columns, lut, p3);
+                    let _ = recycle.try_send(task.pixels);
+                }
             }).ok()?;
             senders.push(tx);
         }
@@ -131,9 +141,11 @@ fn fit<const BYTES: usize>(src: &IWICBitmapSource, (tw, th): (u32, u32), p3: boo
             let end = (start + band).min(rows);
             let lo = y[start].0;
             let hi = y[end - 1].0 + y[end - 1].1.len();
-            let mut pixels = std::mem::take(&mut overlap);
-            let offset = pixels.len();
+            let mut pixels = free.try_recv().unwrap_or_default();
+            let offset = overlap.len();
             pixels.resize((hi - lo) * stride, 0);
+            pixels[..offset].copy_from_slice(&overlap);
+            overlap.clear();
             if hi > last {
                 let rect = WICRect { X: 0, Y: last as i32, Width: w as i32, Height: (hi - last) as i32 };
                 unsafe { src.CopyPixels(&rect, stride as u32, &mut pixels[offset..]).ok()?; }
@@ -172,8 +184,8 @@ mod tests {
         let mut output = vec![0; 128 * 4];
         let mut linear = [0.0; 256];
         linear[255] = 1.0;
-        let band = Band { pixels, rows: &weights(1, 1), output: &mut output };
-        filter::<3>(band, 1024, &weights(1024, 128), &linear, false);
+        let mut band = Band { pixels, rows: &weights(1, 1), output: &mut output };
+        filter::<3>(&mut band, 1024, &weights(1024, 128), &linear, false);
         for p in output.chunks_exact(4).skip(2).take(124) {
             assert_eq!(p, [188, 188, 188, 255]);
         }
@@ -187,11 +199,11 @@ mod tests {
         let mut b = [0; 4];
         for [r, g, blue] in [[205u8, 54, 25], [36, 188, 32], [46, 32, 218], [128; 3]] {
             let rows = weights(1, 1);
-            let small = Band { pixels: [blue, g, r].repeat(8), rows: &rows, output: &mut a };
-            let large = Band { pixels: [r, r, g, g, blue, blue].repeat(8), rows: &rows, output: &mut b };
+            let mut small = Band { pixels: [blue, g, r].repeat(8), rows: &rows, output: &mut a };
+            let mut large = Band { pixels: [r, r, g, g, blue, blue].repeat(8), rows: &rows, output: &mut b };
             let columns = weights(8, 1);
-            filter::<3>(small, 8, &columns, &lut8, true);
-            filter::<6>(large, 8, &columns, &lut16, true);
+            filter::<3>(&mut small, 8, &columns, &lut8, true);
+            filter::<6>(&mut large, 8, &columns, &lut16, true);
             assert_eq!(a, b);
             assert_eq!(a, to_bgra([lut8[r as usize], lut8[g as usize], lut8[blue as usize], 1.0], true));
         }
@@ -203,10 +215,10 @@ mod tests {
         let mut output = [0; 4];
         let rows = weights(1, 1);
         let pixels = vec![255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255];
-        filter::<6>(Band { pixels, rows: &rows, output: &mut output }, 2, &weights(2, 1), &lut, true);
+        filter::<6>(&mut Band { pixels, rows: &rows, output: &mut output }, 2, &weights(2, 1), &lut, true);
         assert_eq!(output, [188, 188, 188, 255]);
         let pixels = [255, 0, 255, 0, 255, 0].repeat(2);
-        filter::<6>(Band { pixels, rows: &rows, output: &mut output }, 2, &weights(2, 1), &lut, true);
+        filter::<6>(&mut Band { pixels, rows: &rows, output: &mut output }, 2, &weights(2, 1), &lut, true);
         assert_eq!(output, [1, 1, 1, 255]);
     }
 }
