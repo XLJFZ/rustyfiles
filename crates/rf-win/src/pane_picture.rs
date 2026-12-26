@@ -13,6 +13,7 @@
 //! every file this cannot read goes the shell's way, as before.
 
 mod colour;
+mod jpeg_fit;
 
 use std::path::Path;
 
@@ -530,9 +531,16 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
             && fw.max(fh) > 2048 && size <= 2048 && fw.max(fh) <= 16384
             && u64::from(fw) * u64::from(fh) <= 64 * 1024 * 1024
             && (srgb || profile.as_ref().is_some_and(display_p3))
-            && let Some(image) = linear_fit(&factory, &src, (tw, th), !srgb, orientation)
         {
-            return Ok(image);
+            if srgb && decoder.GetContainerFormat().ok() == Some(windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg)
+                && let Some(image) = jpeg_fit::resize(&src, (tw, th))
+                && let Some(image) = orient_fitted(&factory, image, orientation)
+            {
+                return Ok(image);
+            }
+            if let Some(image) = linear_fit(&factory, &src, (tw, th), !srgb, orientation) {
+                return Ok(image);
+            }
         }
         let profile = profile.filter(|_| !srgb);
         if fw.max(fh) > 2048 && size <= 2048
