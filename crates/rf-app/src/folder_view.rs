@@ -1474,6 +1474,8 @@ fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, then:
 
 /// A folder's entries after the watcher's changes (see `apply_patch`).
 struct EntryPatch {
+    // Only a named write can distinguish an in-place export from an unchanged file (#4192).
+    overwritten: Vec<Arc<str>>,
     /// The entries that stayed, in their old order, then the new and changed ones.
     fresh: Vec<Entry>,
     /// The new index of each old entry (`u32::MAX`: it is gone or changed).
@@ -1511,6 +1513,7 @@ fn patch_entries(old: &[Entry], found: Vec<(String, Option<Entry>)>, old_ranks: 
     let few: Option<Vec<&str>> = (gone.len() <= 8).then(|| gone.iter().map(String::as_str).collect());
     let mut gone_ranks: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut remap = vec![u32::MAX; old.len()];
+    let mut pictures = std::collections::HashMap::new();
     let mut fresh = Vec::with_capacity(old.len() + found.len());
     for (i, e) in old.iter().enumerate() {
         let is_gone = match &few {
@@ -1522,6 +1525,11 @@ fn patch_entries(old: &[Entry], found: Vec<(String, Option<Entry>)>, old_ranks: 
             None => gone.contains(folded(&e.name, &mut buf)),
         };
         if is_gone {
+            if !e.is_dir() && !e.is_cloud_placeholder() && !e.link && !e.is_symlink()
+                && matches!(&*e.ext, "jpg" | "jpeg" | "jfif" | "tif" | "tiff")
+            {
+                pictures.insert(&e.name, (e.size, e.modified_ms));
+            }
             if let Some(r) = old_ranks {
                 gone_ranks.insert(folded(&e.name, &mut buf).to_string(), r[i]);
             }
@@ -1537,7 +1545,18 @@ fn patch_entries(old: &[Entry], found: Vec<(String, Option<Entry>)>, old_ranks: 
             fresh.push(e);
         }
     }
-    EntryPatch { fresh, remap, kept, gone_ranks }
+    // An editor can remove the original and move its temporary file into place in a
+    // later notification (#4192). Retire the old key while we still know the name.
+    // Only size and last-write time are part of the disk key, not creation time.
+    for e in &fresh[kept..] {
+        if let Some(old) = pictures.get(&e.name)
+            && (*old != (e.size, e.modified_ms) || e.is_dir() || e.is_cloud_placeholder() || e.link || e.is_symlink())
+        {
+            pictures.remove(&e.name);
+        }
+    }
+    let overwritten = pictures.into_keys().cloned().collect();
+    EntryPatch { fresh, remap, kept, gone_ranks, overwritten }
 }
 
 /// Entries from which a new sort is made off the interface thread (the listing streams in and sorts at the end from the same
@@ -3219,7 +3238,7 @@ impl FolderView {
         }
     }
 
-    /// The folder being returned to (Back, Up) gets its remembered place, and the folder one came out of (`reselect`) is brought to
+    /// The folder being returned to (Back, Up, Forward) gets its remembered place, and the folder one came out of (`reselect`) is brought to
     /// the middle when there is none. The place is kept also with "Select the previous folder when going up" off, when nothing is
     /// selected there (issue 668: back in a long folder, the list started at the top again).
     fn return_to_place(&mut self, to: &Location) {
@@ -3260,7 +3279,10 @@ impl FolderView {
         self.remember_scroll();
         if self.history.forward().is_some() {
             self.arm_nav_anim(Some(crate::nav_anim::NavTransition::RightToLeft));
-            self.col_start.went_back_to(self.history.current().path());
+            let to = self.location().clone();
+            // Forward returns to a folder just like Back does, so keep its folded groups and scroll place (issue 5895).
+            self.return_to_place(&to);
+            self.col_start.went_back_to(to.path());
             self.load(cx);
         }
     }
@@ -3274,10 +3296,11 @@ impl FolderView {
             self.arm_nav_anim(Some(if back { crate::nav_anim::NavTransition::LeftToRight } else { crate::nav_anim::NavTransition::RightToLeft }));
             if back {
                 self.select_where_i_came_from(&from, cx);
-                let to = self.location().clone();
-                self.return_to_place(&to);
             }
-            self.col_start.went_back_to(self.history.current().path());
+            // Forward jumps return to a folder just like Back jumps do, so keep its folded groups and scroll place (issue 5895).
+            let to = self.location().clone();
+            self.return_to_place(&to);
+            self.col_start.went_back_to(to.path());
             self.load(cx);
         }
     }
@@ -5503,7 +5526,13 @@ impl FolderView {
         // (a sort by tag keeps the ranks of the changed files, so that a modified tagged file stays where it was)
         let old_ranks = self.sortx_fresh_ranks();
         let old_n = self.entries.len();
-        let EntryPatch { fresh, remap, kept, gone_ranks } = patch_entries(&self.entries, found, old_ranks.as_deref().map(|r| r.as_slice()));
+        let EntryPatch { fresh, remap, kept, gone_ranks, overwritten } = patch_entries(&self.entries, found, old_ranks.as_deref().map(|r| r.as_slice()));
+        #[cfg(not(windows))]
+        let _ = overwritten;
+        #[cfg(windows)]
+        if !overwritten.is_empty() && let Some(dir) = self.location().path() {
+            rf_win::thumbs::refresh_named_pictures(dir, &overwritten);
+        }
         let sorted = match &self.sorted_cache {
             // (a sort by tag or path has its ranks by entry index: the order is made again, not patched)
             Some((sort, generation, s)) if *sort == self.sort && *generation == self.entries_gen && s.len() == old_n && !sort.key.needs_ranks() => {
@@ -18436,6 +18465,34 @@ mod view_cost_tests {
 
     fn file(name: &str) -> Entry {
         Entry::new(name, EntryKind::File, 1, 1, 0, 0)
+    }
+
+    #[test]
+    fn a_replaced_or_removed_export_retires_its_picture_key() {
+        let old = [file("a.JPG"), file("a.NEF"), file("b.tif"), file("gone.jpeg")];
+        let mut changed = file("b.tif");
+        changed.modified_ms += 1;
+        let found = vec![
+            ("a.jpg".into(), Some(file("a.JPG"))),
+            ("b.tif".into(), Some(changed)),
+            ("gone.jpeg".into(), None),
+            ("new.jpg".into(), Some(file("new.jpg"))),
+        ];
+        let patch = super::patch_entries(&old, found, None);
+        assert_eq!(patch.overwritten.len(), 2);
+        assert!(patch.overwritten.iter().any(|n| &**n == "a.JPG"));
+        assert!(patch.overwritten.iter().any(|n| &**n == "gone.jpeg"));
+        let mut replaced = file("a.JPG");
+        replaced.created_ms += 1;
+        let recreated = super::patch_entries(&old, vec![("a.jpg".into(), Some(replaced))], None);
+        assert_eq!(recreated.overwritten.len(), 1);
+        assert_eq!(&*recreated.overwritten[0], "a.JPG");
+        let next = super::patch_entries(&patch.fresh, vec![("gone.jpeg".into(), Some(file("gone.jpeg")))], None);
+        assert!(next.overwritten.is_empty());
+        for name in ["a.xmp", "a.acr"] {
+            let patch = super::patch_entries(&old, vec![(name.into(), Some(file(name)))], None);
+            assert!(patch.overwritten.is_empty());
+        }
     }
 
     #[test]

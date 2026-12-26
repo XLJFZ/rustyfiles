@@ -253,6 +253,19 @@ impl Render for OverflowView {
                 .child(tray_strip::overflow_picture(k, ts::OVF_ICON, pal, cx));
             body = body.child(tray_strip::wire(cell, Source::Overflow(k)));
         }
+        // where a dragged icon would land inside the overflow panel (issue 2483)
+        if let Some(gap) = data.drop_gap
+            && data.count > 0
+        {
+            let [mx, my] = if gap < data.count {
+                let [cx_cell, cy_cell, _, _] = ts::ovf_cell_in(data.total, gap, data.limits);
+                [cx_cell - 1.0, cy_cell + 3.0]
+            } else {
+                let [cx_cell, cy_cell, cw_cell, _] = ts::ovf_cell_in(data.total, data.count - 1, data.limits);
+                [cx_cell + cw_cell - 1.0, cy_cell + 3.0]
+            };
+            body = body.child(div().absolute().left(px(mx)).top(px(my)).w(px(2.)).h(px(ts::OVF_CELL - 6.0)).rounded_full().bg(ring));
+        }
         // a dragged icon over the panel: the panel is the place to let it go
         if data.drop_into {
             let mut edge = ring;

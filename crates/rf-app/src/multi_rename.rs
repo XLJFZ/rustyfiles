@@ -4,10 +4,12 @@
 //! F2 on a selection of several items opens the usual rename box on one of them (the item under the cursor, the LEADING one); the
 //! other selected rows show the names they are getting, live. Every edit in the box (a character typed or deleted, a paste, a
 //! selection replaced) is made in the other names too, from their start or from their end (`rf_core::rename::carry_edit` says how it
-//! chooses), so Home, Delete takes the first character off all of them and typing at the end adds to all of them. A right click in
-//! the box inserts, at the cursor, a number (each item its place in the view, from the top), today's date, or the item's own date of
-//! creation or change. Enter (or a click elsewhere) applies the names with the bulk rename's swap-safe plan, each one undoable; Escape
-//! leaves them as they were.
+//! chooses), so Home, Delete takes the first character off all of them and typing at the end adds to all of them. With "the whole name
+//! is selected" on (off by default) the box opens with the name selected instead, as File Explorer opens it: a typed name replaces the
+//! whole name in every one of them, and they are numbered when they end up the same (`rf_core::rename::number_same_names`). A right
+//! click in the box inserts, at the cursor, a number (each item its place in the view, from the top), today's date, or the item's own
+//! date of creation or change. Enter (or a click elsewhere) applies the names with the bulk rename's swap-safe plan, each one
+//! undoable; Escape leaves them as they were.
 //!
 //! The pure part (the edit, the tokens) is `rf_core::rename`; this file holds the state of one such rename and its wiring.
 
@@ -138,7 +140,14 @@ impl FolderView {
         };
         input.set_context_menu_enabled(false, cx);
         input.focus(window, cx);
-        input.set_selected_range(name_at + at..name_at + at, cx);
+        // the whole name selected, when the setting says so: a typed name then replaces it in every one of them, and `number_same_names`
+        // numbers them when they end up the same, like File Explorer. Otherwise the cursor at the end of the name (before a shown
+        // extension), the box as issue 435 has it: what is typed is added to all of them
+        if cx.global::<crate::settings::Settings>().rename_several_select_all {
+            input.set_selected_range(name_at..name_at + at, cx);
+        } else {
+            input.set_selected_range(name_at + at..name_at + at, cx);
+        }
         self.set_renaming(Some((lead, input)), Some(sub));
         self.multi = Some(Multi { lead, items, before: lead_text, tokens: false });
         cx.notify();
