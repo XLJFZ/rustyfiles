@@ -293,8 +293,19 @@ fn already_srgb(profile: &IWICColorContext) -> bool {
         }
         let mut bytes = [0; 3144];
         let mut len = 0;
-        profile.GetProfileBytes(&mut bytes, &mut len).is_ok() && len as usize == bytes.len()
-            && format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e"
+        if profile.GetProfileBytes(&mut bytes, &mut len).is_err() {
+            return false;
+        }
+        match len {
+            3144 => format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e",
+            588 => {
+                // Little CMS stamps the profile creation time in the ICC header.
+                // Keep every colour tag, rendering intent and profile ID in the match.
+                bytes[24..36].fill(0);
+                format!("{:x}", Sha256::digest(&bytes[..588])) == "215d9fadbfc938862a82f2633b51fee128b58767f7d7ac55d32cb7e00031bb0d"
+            }
+            _ => false,
+        }
     }
 }
 
