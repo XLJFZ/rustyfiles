@@ -97,7 +97,7 @@ fn unescape(s: &str) -> String {
 
 /// The path of a `file://` URI on this computer (`file:///a%20b`, `file://localhost/a`); other places (sftp, smb, a
 /// trash or a recent: URI) have none.
-fn file_uri_path(uri: &str) -> Option<PathBuf> {
+pub(crate) fn file_uri_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     if !rest.starts_with('/') {

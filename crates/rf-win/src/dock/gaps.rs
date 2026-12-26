@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::island;
-use super::layout::{DockEdge, Rect, edge_axes};
+use super::layout::{DockEdge, Rect, edge_axes, edge_axes_back};
 use super::panel::{any_button_down, cursor};
 
 /// Not 0: a layered window with alpha 0 lets the mouse through.
@@ -64,7 +64,7 @@ pub fn between(glass: &[Rect], edge: DockEdge) -> Vec<Rect> {
         .windows(2)
         .map(|pair| Rect::new(pair[0].right, pair[0].top.max(pair[1].top), pair[1].left, pair[0].bottom.min(pair[1].bottom)))
         .filter(|r| r.width() > 0 && r.height() > 0)
-        .map(|r| edge_axes(r, edge))
+        .map(|r| edge_axes_back(r, edge))
         .collect()
 }
 
@@ -78,7 +78,7 @@ pub fn under(glass: &[Rect], area: Rect, edge: DockEdge) -> Option<Rect> {
     // (from the glass that ends furthest from the edge: the strip stands behind the islands, so it may lie under one that ends nearer)
     let top = along.iter().map(|r| r.bottom).min()?;
     let strip = Rect::new(first, top, last, edge_axes(area, edge).bottom);
-    (strip.width() > 0 && strip.height() > 0).then(|| edge_axes(strip, edge))
+    (strip.width() > 0 && strip.height() > 0).then(|| edge_axes_back(strip, edge))
 }
 
 /// One gap that is wanted.
@@ -396,6 +396,14 @@ mod tests {
         // on the right edge the strip stands between the glass and the screen's right edge
         let (top, mid, bottom) = (Rect::new(1868, 12, 1916, 300), Rect::new(1844, 400, 1916, 700), Rect::new(1868, 800, 1916, 1068));
         assert_eq!(under(&[top, mid, bottom], FULL_HD, DockEdge::Right), Some(Rect::new(1916, 12, 1920, 1068)));
+        // (issue 1996: on the left edge the strip stands between the glass and the screen's left edge, and the gaps between the islands)
+        let (a, b, c) = (Rect::new(4, 12, 52, 300), Rect::new(4, 400, 76, 700), Rect::new(4, 800, 52, 1068));
+        assert_eq!(between(&[a, b, c], DockEdge::Left), [Rect::new(4, 300, 52, 400), Rect::new(4, 700, 52, 800)]);
+        assert_eq!(under(&[a, b, c], FULL_HD, DockEdge::Left), Some(Rect::new(0, 12, 4, 1068)));
+        // (and on the top edge the strip stands between the glass and the screen's top edge)
+        let (l, m, r) = (Rect::new(12, 4, 342, 52), Rect::new(660, 4, 1260, 76), Rect::new(1628, 4, 1908, 52));
+        assert_eq!(between(&[l, m, r], DockEdge::Top), [Rect::new(342, 4, 660, 52), Rect::new(1260, 4, 1628, 52)]);
+        assert_eq!(under(&[l, m, r], FULL_HD, DockEdge::Top), Some(Rect::new(12, 0, 1908, 4)));
     }
 
     #[test]

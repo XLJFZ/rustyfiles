@@ -1,7 +1,7 @@
 //! The dock's slots (icons and thin separators) and the hit test along it. The growth of the icons under the pointer is `magnify`.
-//! Pure: everything is an argument.
+//! Pure: everything is an argument, except the gap between the items chosen in Settings (`layout::icon_gap`).
 
-use super::layout::{DOCK_PADDING, ICON_GAP, ICON_REST, SEPARATOR_WIDTH};
+use super::layout::{DOCK_PADDING, ICON_REST, SEPARATOR_WIDTH, icon_gap};
 
 /// What the dock holds, left to right: icons (apps and places) and thin separators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,12 +13,13 @@ pub enum Slot {
 /// Where each item of the dock lies along its width: `(x, width)` in logical px from the island's left edge, for the given slots
 /// and the icon sizes (one per [`Slot::Icon`], in order). The padding is included, so the first item starts at `DOCK_PADDING`.
 pub fn slot_spans(slots: &[Slot], icon_sizes: &[f32]) -> Vec<(f32, f32)> {
+    let gap = icon_gap();
     let mut x = DOCK_PADDING;
     let mut icon = 0usize;
     let mut out = Vec::with_capacity(slots.len());
     for (i, s) in slots.iter().enumerate() {
         if i > 0 {
-            x += ICON_GAP;
+            x += gap;
         }
         let w = match s {
             Slot::Icon => {

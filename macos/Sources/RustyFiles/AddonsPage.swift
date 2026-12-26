@@ -64,6 +64,10 @@ enum AddonsPage {
                 continue
             }
             if let have {
+                // an add-on that is an app of its own (inalterm) opens from here; HyperDownload has no window
+                if Addons.app(info.id) != nil {
+                    buttons.append((String(localized: "Open"), { Addons.open(info.id) }))
+                }
                 if Addons.newer(info.version, than: have.version) {
                     buttons.append((String(localized: "Update to \(info.version)"), { install(info) }))
                 }

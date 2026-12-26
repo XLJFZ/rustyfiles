@@ -4,6 +4,7 @@ use gpui::{App, AvailableSpace, Bounds, ContentMask, DecorationRun, Element, Ele
     GlobalElementId, Hsla, InspectorElementId, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Style, TextAlign,
     TextRun, Window, WrapAffinity, WrappedLine, fill, point, relative, size};
 use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
@@ -43,6 +44,20 @@ struct Paragraph {
     rtl: OnceCell<Option<Box<[visual::Edges]>>>,
 }
 
+/// A drawn row of a text with right-to-left letters.
+struct CaretRow {
+    y: Pixels,
+    width: Pixels,
+    /// (byte, x) in reading order, see [`visual::caret_stops`].
+    stops: Vec<(usize, Pixels)>,
+}
+
+struct Carets {
+    rows: Vec<CaretRow>,
+    /// The bytes the arrow keys stop at, from left to right in each row.
+    path: Vec<usize>,
+}
+
 // A field has one ink colour. Keep GPUI's cached glyphs directly, without
 // allocating paragraph, wrap and decoration lists for every keystroke.
 enum Lines {
@@ -62,6 +77,7 @@ pub(super) struct Layout {
     metrics: Metrics,
     wrap: Option<Pixels>,
     lines: Lines,
+    carets: OnceCell<Option<Box<Carets>>>,
     mask: Vec<usize>,
     empty: bool,
     rows: usize,
@@ -78,12 +94,12 @@ fn mask(text: &str) -> (SharedString, Vec<usize>) {
     (BULLET.repeat(offsets.len() - 1).into(), offsets)
 }
 
-fn reveal(offset: Pixels, at: Pixels, extent: Pixels, viewport: Pixels, room: Pixels) -> Pixels {
+pub fn reveal(offset: Pixels, at: Pixels, extent: Pixels, viewport: Pixels, room: Pixels) -> Pixels {
     let end = (viewport - room).max(Pixels::ZERO);
     offset.min(at).max(at - end).min((extent - end).max(Pixels::ZERO)).max(Pixels::ZERO)
 }
 
-fn inset(align: TextAlign, available: Pixels, width: Pixels) -> Pixels {
+pub fn inset(align: TextAlign, available: Pixels, width: Pixels) -> Pixels {
     let spare = (available - width).max(Pixels::ZERO);
     match align {
         TextAlign::Left => Pixels::ZERO,
@@ -92,7 +108,7 @@ fn inset(align: TextAlign, available: Pixels, width: Pixels) -> Pixels {
     }
 }
 
-fn grapheme_stop(text: &str, byte: usize) -> usize {
+pub fn grapheme_stop(text: &str, byte: usize) -> usize {
     if byte >= text.len() { return text.len(); }
     if byte == 0 || text.is_ascii() { return byte; }
     text.grapheme_indices(true).map(|(i, _)| i).find(|&i| i >= byte).unwrap_or(text.len())
@@ -137,7 +153,7 @@ impl InputState {
             // previous viewport until placement can reveal a rewrapped caret.
             let view = self.layout.as_ref().map_or_else(Bounds::default, |l| l.view);
             self.layout = Some(Layout {
-                metrics: metrics.clone(), wrap, lines, mask, empty, rows, width: widest,
+                metrics: metrics.clone(), wrap, lines, carets: OnceCell::new(), mask, empty, rows, width: widest,
                 view, origin: Point::default(),
             });
         }
@@ -191,6 +207,60 @@ impl Layout {
         self.origin + point(inset(self.align(), self.view.size.width, self.width), Pixels::ZERO)
     }
 
+    /// Where the caret stands in a text with right-to-left letters. `None` for any other: its glyphs give the place themselves.
+    fn carets(&self) -> Option<&Carets> {
+        self.carets.get_or_init(|| {
+            let rtl = |text: &str| !text.is_ascii() && visual::has_rtl(text);
+            let mut out = Carets { rows: Vec::new(), path: Vec::new() };
+            let mut seen = HashSet::new();
+            let mut add = |text: &str, start: usize, y: Pixels, rows: Vec<(Vec<(usize, Pixels)>, Pixels)>| {
+                for (n, (mut stops, (_, width))) in visual::caret_stops(text, &rows).into_iter().zip(&rows).enumerate() {
+                    if text.is_empty() { stops.push((0, Pixels::ZERO)); }
+                    let mut places: Vec<_> = stops.iter().copied().filter(|s| visual::is_place(text, s.0)).collect();
+                    places.sort_by_key(|s| s.1);
+                    out.path.extend(places.iter().map(|s| start + s.0).filter(|&at| seen.insert(at)));
+                    for s in &mut stops { s.0 += start; }
+                    out.rows.push(CaretRow { y: y + self.metrics.line * n, width: *width, stops });
+                }
+            };
+            match &self.lines {
+                _ if self.empty => return None,
+                Lines::Single { line, text, .. } => {
+                    if !rtl(text) { return None; }
+                    let glyphs = line.runs.iter().flat_map(|r| r.glyphs.iter()).map(|g| (g.index, g.position.x)).collect();
+                    add(text, 0, Pixels::ZERO, vec![(glyphs, self.width)]);
+                }
+                Lines::Wrapped { lines, .. } => {
+                    if !lines.iter().any(|p| rtl(&p.line.text)) { return None; }
+                    for p in lines {
+                        add(&p.line.text, p.start, p.y, p.line.rows().map(|row| {
+                            let glyphs = row.runs().flat_map(|(_, glyphs)| glyphs.iter());
+                            (glyphs.map(|g| (g.index, g.position.x - row.start_x())).collect(), row.width())
+                        }).collect());
+                    }
+                }
+            }
+            Some(Box::new(out))
+        }).as_deref()
+    }
+
+    /// The arrow keys' places from left to right, as drawn; `None` for a text without right-to-left letters.
+    pub(super) fn path(&self) -> Option<&[usize]> {
+        self.carets().map(|c| c.path.as_slice())
+    }
+
+    fn row_x(&self, row: &CaretRow) -> Pixels {
+        inset(self.align(), self.view.size.width, row.width)
+    }
+
+    fn is_place(&self, at: usize) -> bool {
+        match &self.lines {
+            Lines::Single { text, .. } => visual::is_place(text, at),
+            Lines::Wrapped { lines, .. } => lines.get(lines.partition_point(|l| l.start <= at).saturating_sub(1))
+                .is_none_or(|p| visual::is_place(&p.line.text, at - p.start)),
+        }
+    }
+
     pub(super) fn set_upstream(&mut self, byte: Option<usize>) {
         if let Lines::Wrapped { upstream, .. } = &mut self.lines { *upstream = byte; }
     }
@@ -202,6 +272,11 @@ impl Layout {
 
     fn position_on_row(&self, byte: usize, affinity: WrapAffinity) -> Point<Pixels> {
         let i = self.display(byte);
+        if let Some(carets) = self.carets() {
+            let mut found = carets.rows.iter().filter_map(|row| row.stops.iter().find(|s| s.0 == i).map(|s| (row, s.1)));
+            let at = if affinity == WrapAffinity::Upstream { found.next() } else { found.last() };
+            if let Some((row, x)) = at { return self.origin + point(self.row_x(row) + x, row.y); }
+        }
         let lines = match &self.lines {
             Lines::Single { line, .. } => {
                 if self.empty && self.metrics.align == TextAlign::Right {
@@ -232,6 +307,12 @@ impl Layout {
 
     pub(super) fn hit(&self, at: Point<Pixels>) -> usize {
         if self.empty { return 0; }
+        if let Some(carets) = self.carets() {
+            let local = at - self.origin;
+            let Some(row) = carets.rows.get(carets.rows.partition_point(|r| r.y <= local.y).saturating_sub(1)) else { return 0 };
+            let x = local.x - self.row_x(row);
+            return row.stops.iter().filter(|s| self.is_place(s.0)).min_by_key(|s| (s.1 - x).abs()).map_or(0, |s| s.0);
+        }
         let lines = match &self.lines {
             Lines::Single { line, text, .. } => {
                 let x = at.x - self.line_origin().x;
@@ -258,6 +339,11 @@ impl Layout {
 
     pub(super) fn edge(&self, head: usize, start: bool) -> usize {
         let mut p = self.position(head);
+        // Home and End are where the row begins and ends for the reader, whatever side that is
+        if let Some(row) = self.carets().and_then(|c| c.rows.iter().rev().find(|r| self.origin.y + r.y <= p.y)) {
+            let places = row.stops.iter().map(|s| s.0).filter(|&at| self.is_place(at));
+            return if start { places.min() } else { places.max() }.unwrap_or(head);
+        }
         p.x = self.origin.x + if start { Pixels::ZERO } else { self.width.max(self.view.size.width) };
         self.hit(p)
     }
@@ -507,7 +593,7 @@ mod tests {
         Layout {
             metrics: Metrics { font: Font::default(), em: px(14.), line: px(20.), color: gpui::black(), align, scale: 1. },
             lines: Lines::Single { line, text: text.into(), rtl: OnceCell::new() },
-            width, rows: 1, wrap: None, mask: Vec::new(), empty: false, origin,
+            carets: OnceCell::new(), width, rows: 1, wrap: None, mask: Vec::new(), empty: false, origin,
             view: Bounds::new(origin, size(px(80.), px(20.))),
         }
     }
@@ -618,6 +704,44 @@ mod tests {
             assert_eq!(bands, [Bounds::new(point(px(left + 10.), px(7.)), size(px(20.), px(20.)))]);
             assert_eq!(l.bounds(1..3), bands[0]);
         }
+    }
+
+    // "\u{2067}אבג.png\u{2069}" as DirectWrite draws it: the isolate marks have no glyph and the extension is on the right (issue 153).
+    #[test]
+    fn a_right_to_left_name_has_its_caret_where_the_next_letter_goes() {
+        let l = single("\u{2067}אבג.png\u{2069}", &[7, 5, 3, 9, 10, 11, 12], TextAlign::Left);
+        let x = |i| f32::from((l.position(i) - l.origin).x);
+        assert_eq!([3, 5, 7, 9].map(x), [30., 20., 10., 0.], "each letter is left of the caret before it");
+        assert_eq!([10, 13].map(x), [40., 70.]);
+        assert_eq!([0, 16].map(x), [30., 70.], "the marks take no room");
+        assert_eq!(l.path().unwrap(), [9, 7, 5, 3, 10, 11, 12, 13]);
+        assert_eq!((l.edge(7, true), l.edge(7, false)), (3, 13));
+        for at in [9, 7, 5, 3, 10, 13] { assert_eq!(l.hit(l.position(at)), at); }
+    }
+
+    #[test]
+    fn a_wrapped_right_to_left_name_has_a_caret_on_both_rows() {
+        let mut l = wrapped();
+        let Lines::Wrapped { lines, .. } = &mut l.lines else { panic!() };
+        *lines = vec![paragraph("אב גד", &[2, 0, 7, 5, 4], Some(2), 0, 0.)];
+        l.rows = 2;
+        assert_eq!(l.position(0), l.origin + point(px(20.), px(0.)));
+        assert_eq!(l.position(2), l.origin + point(px(10.), px(0.)));
+        assert_eq!(l.position_on_row(4, WrapAffinity::Upstream), l.origin);
+        assert_eq!(l.position_on_row(4, WrapAffinity::Downstream), l.origin + point(px(30.), px(20.)));
+        assert_eq!(l.position(9), l.origin + point(px(0.), px(20.)));
+        assert_eq!((l.edge(7, true), l.edge(7, false)), (4, 9));
+    }
+
+    // The toolkit can wrap a right-to-left name in screen order: its end is then on the first row, before the extension on the second.
+    #[test]
+    fn a_name_wrapped_in_screen_order_keeps_the_caret_at_its_last_letter() {
+        let mut l = wrapped();
+        let Lines::Wrapped { lines, .. } = &mut l.lines else { panic!() };
+        *lines = vec![paragraph("אב גד.t", &[7, 5, 2, 0, 9, 10], Some(2), 0, 0.)];
+        l.rows = 2;
+        assert_eq!(l.position(9), l.origin);
+        assert_eq!(l.position(10), l.origin + point(px(30.), px(20.)));
     }
 
     #[test]

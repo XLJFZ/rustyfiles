@@ -311,6 +311,10 @@ final class Transfer: @unchecked Sendable {
             }
         }
 
+        // out of an archive: their links were made elsewhere, and are looked at again here (also after an error or Stop)
+        let extracted = steps.filter { ArchiveStore.isScratch($0.source) }.map(\.target.path)
+        defer { if !extracted.isEmpty { _ = recheckLinks(dest: dest.standardizedFileURL.path, items: extracted) } }
+
         // how much there is to do, for the progress
         let sameVolume = kind == .move && Self.defaultKind(steps.map(\.source), into: dest) == .move
         total = sameVolume ? UInt64(steps.count) : steps.reduce(0) { $0 + Self.size(of: $1.source) }

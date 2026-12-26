@@ -344,7 +344,7 @@ impl Island {
 
 // ---------------------------------------------------------------- sizes
 
-use super::layout::Rect;
+use super::layout::{DockEdge, Rect};
 
 /// The compact island's height, logical px (times the Dock's unit).
 pub const COMPACT_H: f32 = 36.0;
@@ -437,6 +437,22 @@ pub fn rect_sized(form: Form, kind: Kind, compact_w: f32, anchor: Rect, unit: f3
     Rect::new(left, bottom - h, left + w, bottom)
 }
 
+/// Where a capsule (or the window it moves in) of `size` device px stands beside the middle island of a dock that is not at the bottom:
+/// on the island's side facing the desktop, centred on it, inside the `work` area. Risen from the glass's top as on the bottom edge it
+/// was off the screen on a top dock, and hung over the screen's side on a vertical one.
+pub fn beside_dock(anchor: Rect, work: Rect, edge: DockEdge, unit: f32, (w, h): (i32, i32)) -> Rect {
+    let gap = (GAP * unit).round() as i32;
+    let (w, h) = (w.min(work.width().max(1)), h.min(work.height().max(1)));
+    let (x, y) = (anchor.left + (anchor.width() - w) / 2, anchor.top + (anchor.height() - h) / 2);
+    let (x, y) = match edge {
+        DockEdge::Bottom => (x, anchor.top - gap - h),
+        DockEdge::Top => (x, anchor.bottom + gap),
+        DockEdge::Right => (anchor.left - gap - w, y),
+        DockEdge::Left => (anchor.right + gap, y),
+    };
+    Rect::from_xywh(x.clamp(work.left, (work.right - w).max(work.left)), y.clamp(work.top, (work.bottom - h).max(work.top)), w, h)
+}
+
 /// The monitor HyperIsland shows on: the one that holds the centre of the window in front (the user is looking there), else the
 /// primary one. `monitors` are the monitors that have a Dock. Pure.
 pub fn target_monitor(front: Option<Rect>, monitors: &[Rect], primary: Rect) -> Rect {
@@ -458,6 +474,26 @@ mod tests {
 
     fn copying(pct: f32) -> Activity {
         Activity::Transfer { title: "Copying 3 items".into(), fraction: Some(pct), state: TransferState::Running }
+    }
+
+    #[test]
+    fn beside_every_edge_the_capsule_is_on_the_screen_and_inside_its_window() {
+        for (edge, glass, work) in [
+            (DockEdge::Top, Rect::new(660, 4, 1260, 76), Rect::new(0, 80, 1920, 1080)),
+            (DockEdge::Left, Rect::new(4, 240, 76, 840), Rect::new(80, 0, 1920, 1080)),
+            (DockEdge::Right, Rect::new(1844, 240, 1916, 840), Rect::new(0, 0, 1840, 1080)),
+        ] {
+            let frame = beside_dock(glass, work, edge, 1.0, (648, 480));
+            let capsule = beside_dock(glass, work, edge, 1.0, (220, 36));
+            assert!(work.covers(&frame), "{edge:?}: {frame:?}");
+            assert!(frame.covers(&capsule), "{edge:?}: {capsule:?} in {frame:?}");
+            let gap = match edge {
+                DockEdge::Top => capsule.top - glass.bottom,
+                DockEdge::Left => capsule.left - glass.right,
+                _ => glass.left - capsule.right,
+            };
+            assert_eq!(gap, GAP as i32, "{edge:?}");
+        }
     }
 
     #[test]

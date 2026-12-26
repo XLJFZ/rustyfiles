@@ -496,7 +496,7 @@ impl StartView {
             app_hi: 0,
             power: PowerMenu::Closed,
             power_hi: 0,
-            power_items: power::items(false),
+            power_items: power::items(false, false),
             power_since: None,
             confirm_yes: false,
             _grace: None,
@@ -688,7 +688,7 @@ impl StartView {
         self.popup = None;
         self._watch = None;
         // (the pictures of the entries recommended now stay too: at most six, and the next opening shows them at once)
-        self.trim_icons_on_hide();
+        self.trim_icons_on_hide(cx);
         self._recs_task = None;
         self.reset_query(window, cx);
         cx.notify();
@@ -1315,7 +1315,6 @@ impl StartView {
                         });
                         self.finish(cx);
                     }
-                    // (the quick search's alone: the Start panel's results have no calculations)
                     (Target::Calc { result }, _) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(result.clone()));
                         self.finish(cx);
@@ -1390,7 +1389,7 @@ impl StartView {
         let before = self.power;
         self.power = menu;
         if menu == PowerMenu::Open && before == PowerMenu::Closed {
-            self.power_items = power::items(power::hibernate_offered());
+            self.power_items = power::items(power::hibernate_offered(), power::switch_user_offered());
         }
         if matches!(menu, PowerMenu::Confirming(_)) {
             if before != menu {
@@ -1571,7 +1570,7 @@ impl StartView {
             cx.stop_propagation();
             return;
         }
-        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && self.overview && self.apps_ready {
+        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && page::letters_offered(self.page, self.overview) && self.apps_ready {
             self.open_alphabet(window, cx);
             cx.stop_propagation();
             return;
@@ -1711,7 +1710,7 @@ impl StartView {
     }
 
     fn open_alphabet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.overview || !self.live() || !self.apps_ready {
+        if !page::letters_offered(self.page, self.overview) || !self.live() || !self.apps_ready {
             return;
         }
         let cells = startlist::jump_index(&self.rows, self.turkish);
@@ -1832,13 +1831,14 @@ impl Render for StartView {
         let scale = cx.global::<Env>().scale;
         if (scale - self.icon_scale).abs() > 0.001 {
             self.icon_scale = scale;
-            self.icons.clear();
+            let evicted = self.icons.clear_returning();
+            super::tray_strip::retire(evicted, cx);
         }
         let pal = super::panel::palette(cx);
         let dark = pal.mix < 0.5;
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is seen
         // (the glass's shape, the content's opacity, the field's place) and the panel's own 120 ms easing stays out of it.
-        let grown = super::grow_host::view_frame(PanelId::START, cx);
+        let grown = super::grow_host::view_frame(PanelId::START, window, cx);
         // (whether the plain fill is whole: while the glass grows, the engine's own report at this frame decides, not this view's watch,
         // which is up to 50 ms late and used to paint one opaque dark frame at the start of the motion, see `Run::wash`)
         let plain = grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain);
@@ -1970,7 +1970,10 @@ impl StartView {
                 Entry::Item(i) => i.section,
                 Entry::StartMain => Section::Files,
             };
-            if last != Some(section) {
+            if section == Section::Calc {
+                // (a sum's answer has no header, as in the quick search)
+                list = list.pt(px(8.));
+            } else if last != Some(section) {
                 last = Some(section);
                 list = list.child(div().px(px(10.)).pt(px(10.)).pb(px(4.)).text_xs().text_color(tertiary).child(quick_search::section_title(section)));
                 child += 1;
@@ -2117,7 +2120,7 @@ impl StartView {
 
     /// The power menu and the app menu, drawn over the panel with a backdrop that closes them. They are placed from the panel's real
     /// size (its window is shorter than the design size on a small screen), the power menu from the bottom edge.
-    fn render_overlays(&mut self, pal: Palette, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_overlays(&mut self, pal: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let dark = pal.mix < 0.5;
         let menu_fill = glass_watch::dock_panel_fill(dark, true);
@@ -2148,6 +2151,9 @@ impl StartView {
         };
         let dismiss = dismiss_listener;
         let backdrop = backdrop_of;
+        // ---- the open folder (under the app menu, which an app in it opens)
+        out.extend(self.render_folder(pal, view_w, view_h, window, cx));
+
         // A menu as wide as its longest row, never narrower than it was and never wider than the panel: a longer translation ran
         // out of the fixed width (Discord, 2026-12-09: Russian "Run as administrator" in a pinned app's menu).
         let (row_px, row_style) = (rems(0.875).to_pixels(window.rem_size()), window.text_style());
@@ -2159,9 +2165,6 @@ impl StartView {
             // the column's padding, the row's padding, the icon and the gap beside it
             (widest + 2.0 * 6.0 + 2.0 * 10.0 + 16.0 + 12.0 + 2.0).max(at_least).min((view_w - 16.0).max(at_least))
         };
-
-        // ---- the open folder (under the app menu, which an app in it opens)
-        out.extend(self.render_folder(pal, view_w, view_h, cx));
 
         // ---- the app menu
         if let Some(m) = &self.app_menu {
@@ -2310,6 +2313,7 @@ pub(super) fn power_label(a: PowerAction) -> &'static str {
         PowerAction::Lock => t!("Kilitle"),
         PowerAction::Sleep => t!("Uyku"),
         PowerAction::Hibernate => t!("Hazırda beklet"),
+        PowerAction::SwitchUser => t!("Kullanıcı değiştir"),
         PowerAction::SignOut => t!("Oturumu kapat"),
         PowerAction::Restart => t!("Yeniden başlat"),
         PowerAction::Shutdown => t!("Bilgisayarı kapat"),
@@ -2321,6 +2325,7 @@ pub(super) fn power_icon(a: PowerAction) -> L {
         PowerAction::Lock => L::Lock,
         PowerAction::Sleep => L::Moon,
         PowerAction::Hibernate => L::Snowflake,
+        PowerAction::SwitchUser => L::Users,
         PowerAction::SignOut => L::LogOut,
         PowerAction::Restart => L::RotateCw,
         PowerAction::Shutdown => L::Power,

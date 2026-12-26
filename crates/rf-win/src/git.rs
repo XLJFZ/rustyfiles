@@ -904,7 +904,9 @@ pub fn push(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     c.args(["push", "--progress"]);
     if upstream_of(root, &branch).is_none() {
         let remote = remotes.iter().find(|r| *r == "origin").unwrap_or(&remotes[0]);
-        c.args(["-u", remote, &branch]);
+        // (after `--`: both names are the repository's, and one that starts with a dash was read as an option that names a program;
+        // reported privately)
+        c.args(["-u", "--", remote, &branch]);
     }
     run_streaming(c, "git push", on_progress)
 }
@@ -927,7 +929,7 @@ pub fn remote_url(root: &Path) -> Option<String> {
     let out = if git_program::may_use_shell() {
         run_git(root, &["config", "--get", &format!("remote.{name}.url")])
     } else {
-        run_git(root, &["remote", "get-url", name])
+        run_git(root, &["remote", "get-url", "--", name])
     };
     let out = out.ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -995,7 +997,7 @@ pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -
     }
     let last = url.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or("");
     let name = last.strip_suffix(".git").unwrap_or(last);
-    let name = if name.is_empty() { "repo" } else { name };
+    let name = if matches!(name, "" | "." | "..") { "repo" } else { name };
     std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context(crate::tr::tr("Hedef klasör oluşturulamadı")))?;
     let mut c = git_cmd(dest_parent)?;
     // (a repository named "remote" is one wslgit would take for a command, see `git_program`; "./remote" is not)

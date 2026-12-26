@@ -58,11 +58,24 @@ pub fn place(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect) 
 }
 
 /// Places a panel inward from the active dock edge, keeping the panel upright.
-/// In a right-side dock the first and last islands align the panel to their top
-/// and bottom respectively, just as they align left and right on the bottom dock.
+/// In a side dock the first and last islands align the panel to their top
+/// and bottom respectively, just as they align left and right on the bottom dock; on the top edge the panel hangs below its island,
+/// aligned left and right as on the bottom.
 pub fn place_on_edge(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect, edge: DockEdge) -> Rect {
     match edge {
         DockEdge::Bottom => place(glass, size, scale, side, work),
+        DockEdge::Top => {
+            let w = px(size.0, scale).clamp(1, work.width().max(1));
+            let room = (work.bottom - glass.bottom - px(GAP, scale)).max(1);
+            let h = px(size.1, scale).clamp(1, room);
+            let top = glass.bottom + px(GAP, scale);
+            let wanted = match side {
+                Side::Left => glass.left,
+                Side::Right => glass.right - w,
+            };
+            let left = wanted.clamp(work.left, (work.right - w).max(work.left));
+            Rect::from_xywh(left, top, w, h)
+        }
         DockEdge::Right => {
             let right = (glass.left - px(GAP, scale)).min(work.right).max(work.left + 1);
             let w = px(size.0, scale).clamp(1, right - work.left);
@@ -73,6 +86,18 @@ pub fn place_on_edge(glass: Rect, size: (f32, f32), scale: f32, side: Side, work
             };
             let top = wanted.clamp(work.top, (work.bottom - h).max(work.top));
             Rect::from_xywh(right - w, top, w, h)
+        }
+        DockEdge::Left => {
+            let left = (glass.right + px(GAP, scale)).max(work.left).min(work.right - 1);
+            let room = (work.right - left).max(1);
+            let w = px(size.0, scale).clamp(1, room);
+            let h = px(size.1, scale).clamp(1, work.height().max(1));
+            let wanted = match side {
+                Side::Left => glass.top,
+                Side::Right => glass.bottom - h,
+            };
+            let top = wanted.clamp(work.top, (work.bottom - h).max(work.top));
+            Rect::from_xywh(left, top, w, h)
         }
     }
 }
@@ -103,6 +128,16 @@ pub fn clear_of_islands(panel: Rect, others: &[Rect], scale: f32, work: Rect, ed
             let top = (bottom - panel.height()).max(work.top);
             Rect::from_xywh(panel.left, top, panel.width(), (bottom - top).max(1))
         }
+        DockEdge::Top => {
+            let top = others
+                .iter()
+                .filter(|o| o.width() > 0 && o.height() > 0 && o.left < panel.right && o.right > panel.left)
+                .map(|o| o.bottom + gap)
+                .fold(panel.top, i32::max)
+                .min(work.bottom - 1);
+            let bottom = (top + panel.height()).min(work.bottom);
+            Rect::from_xywh(panel.left, top, panel.width(), (bottom - top).max(1))
+        }
         DockEdge::Right => {
             let right = others
                 .iter()
@@ -111,6 +146,16 @@ pub fn clear_of_islands(panel: Rect, others: &[Rect], scale: f32, work: Rect, ed
                 .fold(panel.right, i32::min)
                 .max(work.left + 1);
             let left = (right - panel.width()).max(work.left);
+            Rect::from_xywh(left, panel.top, (right - left).max(1), panel.height())
+        }
+        DockEdge::Left => {
+            let left = others
+                .iter()
+                .filter(|o| o.width() > 0 && o.height() > 0 && o.top < panel.bottom && o.bottom > panel.top)
+                .map(|o| o.right + gap)
+                .fold(panel.left, i32::max)
+                .min(work.right - 1);
+            let right = (left + panel.width()).min(work.right);
             Rect::from_xywh(left, panel.top, (right - left).max(1), panel.height())
         }
     }

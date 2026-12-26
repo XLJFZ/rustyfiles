@@ -110,6 +110,12 @@ pub fn wanted(reserve: bool, fullscreen: bool, tucked: bool, maximized: bool, al
     reserve && !fullscreen && !tucked && if hide_maximized { maximized } else { always || maximized }
 }
 
+/// Whether the one Dock ("Tek ada") stands: it is a look at rest, so it stands while the dock is up, whatever the work area or a
+/// maximised window is, and hides only with the dock (a full-screen program, auto hide).
+pub fn wanted_unified(fullscreen: bool, tucked: bool) -> bool {
+    !fullscreen && !tucked
+}
+
 /// Smooth S-curve cubic ease-in-out (`0.0..=1.0` -> `0.0..=1.0`).
 #[inline]
 pub fn ease_in_out_cubic(t: f32) -> f32 {
@@ -140,12 +146,28 @@ pub fn band_rect(monitor: Rect, work: Rect, edge: DockEdge, fallback_thickness: 
                 Rect::new(monitor.left, monitor.bottom - t, monitor.right, monitor.bottom)
             }
         }
+        DockEdge::Top => {
+            if work.top > monitor.top && work.top < monitor.bottom {
+                Rect::new(monitor.left, monitor.top, monitor.right, work.top)
+            } else {
+                let t = fallback_thickness.clamp(1, monitor.height().max(1));
+                Rect::new(monitor.left, monitor.top, monitor.right, monitor.top + t)
+            }
+        }
         DockEdge::Right => {
             if work.right < monitor.right && work.right > monitor.left {
                 Rect::new(work.right, monitor.top, monitor.right, monitor.bottom)
             } else {
                 let t = fallback_thickness.clamp(1, monitor.width().max(1));
                 Rect::new(monitor.right - t, monitor.top, monitor.right, monitor.bottom)
+            }
+        }
+        DockEdge::Left => {
+            if work.left > monitor.left && work.left < monitor.right {
+                Rect::new(monitor.left, monitor.top, work.left, monitor.bottom)
+            } else {
+                let t = fallback_thickness.clamp(1, monitor.width().max(1));
+                Rect::new(monitor.left, monitor.top, monitor.left + t, monitor.bottom)
             }
         }
     }
@@ -177,7 +199,7 @@ pub fn progressive_wipe_clips(
     let mid_clip = middle_win.map(|_| [0.0; 4]);
 
     let left_clip = left_win.and_then(|w| match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let bar_l = bar_ltrb[0];
             if bar_l >= w.right as f32 {
                 None
@@ -187,7 +209,7 @@ pub fn progressive_wipe_clips(
                 Some([0.0, 0.0, (bar_l - w.left as f32).max(0.0), w.height().max(0) as f32])
             }
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let bar_t = bar_ltrb[1];
             if bar_t >= w.bottom as f32 {
                 None
@@ -200,7 +222,7 @@ pub fn progressive_wipe_clips(
     });
 
     let right_clip = right_win.and_then(|w| match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let bar_r = bar_ltrb[2];
             if bar_r <= w.left as f32 {
                 None
@@ -210,7 +232,7 @@ pub fn progressive_wipe_clips(
                 Some([(bar_r - w.left as f32).max(0.0), 0.0, w.width().max(0) as f32, w.height().max(0) as f32])
             }
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let bar_b = bar_ltrb[3];
             if bar_b <= w.top as f32 {
                 None
@@ -252,8 +274,8 @@ pub fn pill_wipe_effects(
     let mut left_fx = GlassEffects::default();
     if let Some((g, w)) = left {
         let (bar_edge, g_outer, g_inner, w_origin, inner_rim_idx) = match edge {
-            DockEdge::Bottom => (bar_ltrb[0], g.left as f32, g.right as f32, w.left as f32, 2usize),
-            DockEdge::Right => (bar_ltrb[1], g.top as f32, g.bottom as f32, w.top as f32, 3usize),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[0], g.left as f32, g.right as f32, w.left as f32, 2usize),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[1], g.top as f32, g.bottom as f32, w.top as f32, 3usize),
         };
         left_fx.rim_edges[inner_rim_idx] = ((bar_edge - g_inner) / fade_dist).clamp(0.0, 1.0);
         let span = (g_inner - g_outer).max(1.0);
@@ -266,8 +288,8 @@ pub fn pill_wipe_effects(
         } else {
             let extent = (cut - w_origin).max(0.0);
             Some(match edge {
-                DockEdge::Bottom => [0.0, 0.0, extent, w.height().max(0) as f32],
-                DockEdge::Right => [0.0, 0.0, w.width().max(0) as f32, extent],
+                DockEdge::Bottom | DockEdge::Top => [0.0, 0.0, extent, w.height().max(0) as f32],
+                DockEdge::Right | DockEdge::Left => [0.0, 0.0, w.width().max(0) as f32, extent],
             })
         };
     }
@@ -275,8 +297,8 @@ pub fn pill_wipe_effects(
     let mut right_fx = GlassEffects::default();
     if let Some((g, w)) = right {
         let (bar_edge, g_inner, g_outer, w_origin, inner_rim_idx) = match edge {
-            DockEdge::Bottom => (bar_ltrb[2], g.left as f32, g.right as f32, w.left as f32, 0usize),
-            DockEdge::Right => (bar_ltrb[3], g.top as f32, g.bottom as f32, w.top as f32, 1usize),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[2], g.left as f32, g.right as f32, w.left as f32, 0usize),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[3], g.top as f32, g.bottom as f32, w.top as f32, 1usize),
         };
         right_fx.rim_edges[inner_rim_idx] = ((g_inner - bar_edge) / fade_dist).clamp(0.0, 1.0);
         let span = (g_outer - g_inner).max(1.0);
@@ -289,8 +311,8 @@ pub fn pill_wipe_effects(
         } else {
             let start = (cut - w_origin).max(0.0);
             Some(match edge {
-                DockEdge::Bottom => [start, 0.0, w.width().max(0) as f32, w.height().max(0) as f32],
-                DockEdge::Right => [0.0, start, w.width().max(0) as f32, w.height().max(0) as f32],
+                DockEdge::Bottom | DockEdge::Top => [start, 0.0, w.width().max(0) as f32, w.height().max(0) as f32],
+                DockEdge::Right | DockEdge::Left => [0.0, start, w.width().max(0) as f32, w.height().max(0) as f32],
             })
         };
     }
@@ -318,8 +340,8 @@ pub fn blur_under_weights(
     }
     let overlap_frac = |rect: Rect| -> f32 {
         let (bar_min, bar_max, isl_min, isl_max) = match edge {
-            DockEdge::Bottom => (bar_ltrb[0], bar_ltrb[2], rect.left as f32, rect.right as f32),
-            DockEdge::Right => (bar_ltrb[1], bar_ltrb[3], rect.top as f32, rect.bottom as f32),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[0], bar_ltrb[2], rect.left as f32, rect.right as f32),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[1], bar_ltrb[3], rect.top as f32, rect.bottom as f32),
         };
         let span = isl_max - isl_min;
         if !bar_min.is_finite() || !bar_max.is_finite() || span <= 0.0 {
@@ -374,7 +396,7 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
     let cross_rim = 1.0 - smoothstep(0.25, 0.92, t);
 
     match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let raw_l = lerp(start.left as f32, band.left as f32 - overshoot, e);
             let raw_r = lerp(start.right as f32, band.right as f32 + overshoot, e);
             let l = raw_l.clamp(band.left as f32, band.right as f32);
@@ -388,7 +410,7 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
             let rim = [smoothstep(0.0, 1.0, l_rem), cross_rim, smoothstep(0.0, 1.0, r_rem), cross_rim];
             ([l, top, r, bottom], radius, rim)
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let raw_t = lerp(start.top as f32, band.top as f32 - overshoot, e);
             let raw_b = lerp(start.bottom as f32, band.bottom as f32 + overshoot, e);
             let top = raw_t.clamp(band.top as f32, band.bottom as f32);
@@ -403,6 +425,15 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
             ([l, top, r, bottom], radius, rim)
         }
     }
+}
+
+/// Pure unified-island frame for the "Tek ada" style: from the middle island's own pill out to `pill`, the bounding rectangle of the
+/// three islands' glasses. Unlike [`merge_bar_frame`] nothing is dissolved: this is still an island (its rim all round, its corner
+/// radius), only one wide enough to hold the three.
+pub fn unified_frame(start: Rect, pill: Rect, radius: f32, t: f32) -> ([f32; 4], f32, [f32; 4]) {
+    let r = radius.max(0.0);
+    let (ltrb, rad) = morph_rect(start, pill, r, r, t.clamp(0.0, 1.0));
+    (ltrb, rad, [1.0; 4])
 }
 
 /// Converts a screen-space `[left, top, right, bottom]` rectangle into window-local `[x, y, w, h]` relative to `win`.
@@ -463,6 +494,26 @@ pub fn render_solid_pixels(width: usize, height: usize, edge: DockEdge, dark: bo
     render_solid_pixels_themed(width, height, edge, dark, None)
 }
 
+/// Moves an existing backdrop window to `(left, top)` preserving its exact size (used during autohide slides).
+pub fn move_monitor_pos(mon: u32, left: i32, top: i32) {
+    let hwnd = {
+        let mut wins = list();
+        let Some(w) = wins.iter_mut().find(|w| w.mon == mon) else { return };
+        let rw = w.spec.rect.width();
+        let rh = w.spec.rect.height();
+        let next = Rect::from_xywh(left, top, rw, rh);
+        if w.spec.rect == next {
+            return;
+        }
+        w.spec.rect = next;
+        w.hwnd
+    };
+    let h = hwnd_of(hwnd);
+    unsafe {
+        let _ = SetWindowPos(h, None, left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
 pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, dark: bool, solid_theme: Option<(u32, u32)>) -> Vec<u32> {
     if width == 0 || height == 0 {
         return Vec::new();
@@ -473,9 +524,20 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
         let mut pixels = vec![fill; width * height];
         match edge {
             DockEdge::Bottom => pixels[0..width].fill(border),
+            DockEdge::Top => {
+                // (the hairline is the LAST row on the top edge: the band's inner edge, facing the desktop)
+                let last = (height - 1) * width;
+                pixels[last..last + width].fill(border);
+            }
             DockEdge::Right => {
                 for y in 0..height {
                     pixels[y * width] = border;
+                }
+            }
+            DockEdge::Left => {
+                let at = width.saturating_sub(1);
+                for y in 0..height {
+                    pixels[y * width + at] = border;
                 }
             }
         }
@@ -495,6 +557,15 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
                 pixels[y * width..(y + 1) * width].fill(px);
             }
         }
+        DockEdge::Top => {
+            // (the inner edge is the band's last row here: the gradient runs outwards from it, as on the bottom)
+            let den = height.saturating_sub(1);
+            for y in 0..height {
+                let t = den.saturating_sub(y);
+                let px = premul_bgra(lerp_u8(start.0, end.0, t, den), lerp_u8(start.1, end.1, t, den), lerp_u8(start.2, end.2, t, den), lerp_u8(start.3, end.3, t, den));
+                pixels[y * width..(y + 1) * width].fill(px);
+            }
+        }
         DockEdge::Right => {
             let den = width.saturating_sub(1);
             let mut row_colors = vec![0u32; width];
@@ -503,6 +574,16 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
             }
             for y in 0..height {
                 pixels[y * width..(y + 1) * width].copy_from_slice(&row_colors);
+            }
+        }
+        DockEdge::Left => {
+            // (the inner edge is the band's last column here, as the top edge's last row)
+            let den = width.saturating_sub(1);
+            for y in 0..height {
+                for x in 0..width {
+                    let t = den.saturating_sub(x);
+                    pixels[y * width + x] = premul_bgra(lerp_u8(start.0, end.0, t, den), lerp_u8(start.1, end.1, t, den), lerp_u8(start.2, end.2, t, den), lerp_u8(start.3, end.3, t, den));
+                }
             }
         }
     }
@@ -976,6 +1057,11 @@ mod tests {
     #[test]
     fn wanted_requires_reserve_visible_and_maximized() {
         assert!(wanted(true, false, false, true, false, false));
+        // the unified Dock needs no reserved band and no maximised window: it stands while the dock is up
+        assert!(wanted_unified(false, false));
+        assert!(!wanted_unified(true, false));
+        assert!(!wanted_unified(false, true));
+        assert!(!wanted_unified(true, true));
         assert!(!wanted(false, false, false, true, false, false));
         assert!(!wanted(true, true, false, true, false, false));
         assert!(!wanted(true, false, true, true, false, false));
@@ -1028,11 +1114,18 @@ mod tests {
         let px = render_solid_pixels_themed(8, 4, DockEdge::Right, true, Some((fill, border)));
         assert!((0..4).all(|y| px[y * 8] == premul_bgra(0x40, 0x40, 0x40, 255) && px[y * 8 + 1] == premul_bgra(0x20, 0x20, 0x20, 255)));
         assert_eq!(render_solid_pixels_themed(8, 4, DockEdge::Bottom, true, None), render_solid_pixels(8, 4, DockEdge::Bottom, true));
+        // (issue 1996: the top edge's hairline is its last row — the band's inner edge, facing the desktop — and the left
+        // edge's its last column, the mirrors of the bottom and right cases)
+        let px = render_solid_pixels_themed(8, 4, DockEdge::Top, true, Some((fill, border)));
+        assert!(px[24..].iter().all(|&p| p == premul_bgra(0x40, 0x40, 0x40, 255)), "top: the last row is the border");
+        assert!(px[..24].iter().all(|&p| p == premul_bgra(0x20, 0x20, 0x20, 255)), "top: the rest is the fill");
+        let px = render_solid_pixels_themed(8, 4, DockEdge::Left, true, Some((fill, border)));
+        assert!((0..4).all(|y| px[y * 8 + 7] == premul_bgra(0x40, 0x40, 0x40, 255) && px[y * 8 + 6] == premul_bgra(0x20, 0x20, 0x20, 255)), "left: the last column is the border");
     }
 
     #[test]
     fn solid_pixels_are_valid_premultiplied_bgra() {
-        for edge in [DockEdge::Bottom, DockEdge::Right] {
+        for edge in [DockEdge::Bottom, DockEdge::Right, DockEdge::Left, DockEdge::Top] {
             for dark in [true, false] {
                 let pixels = render_solid_pixels(16, 12, edge, dark);
                 assert_eq!(pixels.len(), 16 * 12);
@@ -1040,6 +1133,9 @@ mod tests {
                 match edge {
                     DockEdge::Bottom => assert!(pixels[..16].iter().all(|&p| p == expected_start)),
                     DockEdge::Right => assert!((0..12).all(|y| pixels[y * 16] == expected_start)),
+                    // (the mirrored starts: the last row on the top edge, the last column on the left — issue 1996)
+                    DockEdge::Top => assert!(pixels[pixels.len() - 16..].iter().all(|&p| p == expected_start)),
+                    DockEdge::Left => assert!((0..12).all(|y| pixels[y * 16 + 15] == expected_start)),
                 }
                 for &p in &pixels {
                     let a = (p >> 24) & 0xff;
@@ -1122,6 +1218,48 @@ mod tests {
         assert_eq!(rr1, [2480.0, 0.0, 2560.0, 1440.0]);
         assert_eq!(rrad1, 0.0);
         assert_eq!(rrim1, [0.0; 4]);
+    }
+
+    #[test]
+    fn unified_frame_starts_at_the_middle_island_and_ends_as_one_bordered_pill() {
+        let mid = Rect::new(900, 1364, 1660, 1436);
+        let pill = Rect::new(12, 1364, 2548, 1436);
+
+        // t = 0: exactly the middle island, as it is drawn today
+        let (rect0, rad0, rim0) = unified_frame(mid, pill, 24.0, 0.0);
+        assert_eq!(rect0, [900.0, 1364.0, 1660.0, 1436.0]);
+        assert!((rad0 - 24.0).abs() < 0.01);
+        assert_eq!(rim0, [1.0; 4]);
+
+        // halfway: one glass growing over the gaps, still an island: its radius and all four rims stay
+        let (rect_mid, rad_mid, rim_mid) = unified_frame(mid, pill, 24.0, 0.5);
+        assert!(rect_mid[0] < 900.0 && rect_mid[0] > 12.0);
+        assert!(rect_mid[2] > 1660.0 && rect_mid[2] < 2548.0);
+        assert_eq!((rect_mid[1], rect_mid[3]), (1364.0, 1436.0), "its height never changes");
+        assert!((rad_mid - 24.0).abs() < 0.01);
+        assert_eq!(rim_mid, [1.0; 4]);
+
+        // t = 1: exactly the bounding rectangle of the three islands, still rounded and bordered
+        let (rect1, rad1, rim1) = unified_frame(mid, pill, 24.0, 1.0);
+        assert_eq!(rect1, [12.0, 1364.0, 2548.0, 1436.0]);
+        assert_eq!(rad1, 24.0);
+        assert_eq!(rim1, [1.0; 4]);
+    }
+
+    #[test]
+    fn the_unified_pill_is_the_bounding_box_of_the_islands() {
+        let l = Rect::new(10, 1392, 310, 1440);
+        let m = Rect::new(900, 1368, 1660, 1440);
+        let r = Rect::new(2250, 1392, 2550, 1440);
+        // the tallest island sets the top, the outer edges the ends: nothing is squeezed or moved
+        assert_eq!(union_rects(&[l, m, r]), Some(Rect::new(10, 1368, 2550, 1440)));
+        assert_eq!(union_rects(&[l]), Some(l));
+        assert_eq!(union_rects(&[]), None);
+        // a zero-size rectangle (an island that is not drawn) adds nothing
+        assert_eq!(union_rects(&[l, Rect::new(500, 1400, 500, 1440), r]), Some(Rect::new(10, 1392, 2550, 1440)));
+        // a taller side island is followed too
+        let tall = Rect::new(2250, 1368, 2550, 1440);
+        assert_eq!(union_rects(&[l, m, tall]), Some(Rect::new(10, 1368, 2550, 1440)));
     }
 
     #[test]

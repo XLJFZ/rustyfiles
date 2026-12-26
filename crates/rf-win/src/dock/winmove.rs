@@ -140,6 +140,55 @@ pub fn wait_for_new_window(program: &Path, known: &HashSet<isize>, limit: Durati
     }
 }
 
+/// What a window that has just come is to a caller that moves an app's first window (issue 5627).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opened {
+    /// Not the app's real window, which comes after it: a splash screen (a popup window with neither a title bar nor a sizing
+    /// frame; a splash that is no popup is not told from a real window), or a window that is gone again already.
+    Passing,
+    /// It stays where it is: it stands on the wished monitor, or it covers its whole monitor and is not maximised (a game, which
+    /// may have changed the screen mode).
+    Stay,
+    /// It is to go to the wished monitor, which has this number.
+    Move(u32),
+}
+
+/// [`Opened`] of this window for a caller that wants it on the monitor `wished` (its handle), by the Dock's own full-screen rule.
+/// The monitors are listed once for all of it. Not for the UI thread.
+pub fn opened(hwnd: isize, wished: isize) -> Opened {
+    let _aware = super::system::aware_thread();
+    let Some(info) = super::fullscreen::window_info(windows::Win32::Foundation::HWND(hwnd as *mut _)) else { return Opened::Passing };
+    let (all, on) = (screens(), monitors::monitor_of_window(hwnd));
+    if all.iter().any(|s| Some(s.handle) == on && super::fullscreen::is_fullscreen(Some(&info), s.rect)) {
+        Opened::Stay
+    } else if !info.caption && info.borderless_popup {
+        Opened::Passing
+    } else {
+        all.iter().find(|s| s.handle == wished && on != Some(wished)).map_or(Opened::Stay, |s| Opened::Move(s.number))
+    }
+}
+
+/// The visible top-level windows there are now, those of the other virtual desktops too: taken BEFORE an app is started, so that
+/// no window that was there is taken for its new one. Unlike [`known_windows`] it asks nothing of the windows themselves (no title,
+/// no program), so a window that does not answer cannot hold up the start (issue 1711).
+pub fn windows_before_start() -> HashSet<isize> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        if unsafe { IsWindowVisible(h) }.as_bool() {
+            // SAFETY: `l` is the address of the set on the caller's stack, alive during EnumWindows.
+            unsafe { &mut *(l.0 as *mut HashSet<isize>) }.insert(h.0 as isize);
+        }
+        true.into()
+    }
+    let mut out = HashSet::new();
+    // SAFETY: `out` lives on this stack frame through EnumWindows, which calls back on this thread only.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut HashSet<isize> as isize));
+    }
+    out
+}
+
 /// Converts a `WINDOWPLACEMENT::rcNormalPosition` (workspace coordinates relative to docked appbars) to screen coordinates.
 pub fn workspace_to_screen(r: Rect, monitor_rect: Rect, monitor_work: Rect) -> Rect {
     let dx = monitor_work.left - monitor_rect.left;

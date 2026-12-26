@@ -44,6 +44,9 @@ pub struct ExplorerPositions {
     /// The icon's edge as the view reports it (`IFolderView2::GetViewModeAndIconSize`): the size at 100 % on every display
     /// scale (issue 3687).
     pub icon_px: Option<i32>,
+    /// The view's window is laid out from the right (`WS_EX_LAYOUTRTL`, a Windows in Arabic or Hebrew): its positions count from the
+    /// right edge.
+    pub mirrored: bool,
 }
 
 /// What a parsing name from Explorer's view is, in our identities. A file-system item comes as its full path
@@ -79,6 +82,13 @@ fn com(step: &str, e: windows::core::Error) -> ImportFailure {
     ImportFailure::Com(format!("{step}: {e}"))
 }
 
+/// The desktop's view, or the list inside it, is laid out from the right.
+fn from_the_right(view: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GWL_EXSTYLE, GetWindow, GetWindowLongW, WS_EX_LAYOUTRTL};
+    let rtl = |h| unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_LAYOUTRTL.0 != 0;
+    rtl(view) || unsafe { GetWindow(view, GW_CHILD) }.is_ok_and(rtl)
+}
+
 /// Must run on the shell thread (an STA that pumps).
 fn read_on_shell_thread(user_dir: Option<PathBuf>, public_dir: Option<PathBuf>) -> Result<ExplorerPositions, ImportFailure> {
     unsafe {
@@ -107,6 +117,7 @@ fn read_on_shell_thread(user_dir: Option<PathBuf>, public_dir: Option<PathBuf>) 
                 out.icon_px = Some(icon);
             }
         }
+        out.mirrored = view.GetWindow().is_ok_and(from_the_right);
         loop {
             let mut batch = [std::ptr::null_mut::<ITEMIDLIST>(); 32];
             let mut got = 0u32;

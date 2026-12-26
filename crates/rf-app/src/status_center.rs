@@ -4,7 +4,7 @@
 use crate::t;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -472,6 +472,11 @@ impl Ops {
         (q.count == 1).then(|| q.list.first().map(|c| c.dst.clone())).flatten()
     }
 
+    /// The oldest question nobody has answered, and the window its paste began in.
+    fn waiting_question(&self) -> Option<(Question, Option<AnyWindowHandle>)> {
+        self.ops.iter().find_map(|o| o.question.clone().filter(Question::pending).map(|q| (q, o.paste_window)))
+    }
+
     pub(crate) fn toggle_pause(&mut self, id: u64, cx: &mut Context<Self>) {
         self.pause_toggled(id);
         cx.notify();
@@ -509,7 +514,14 @@ impl Ops {
     pub(crate) fn choose_each(&mut self, id: u64, window: AnyWindowHandle, cx: &mut Context<Self>) {
         let Some(q) = self.ops.iter().find(|o| o.id == id).and_then(|o| o.question.clone()).filter(Question::pending) else { return };
         // (not now: the click is inside that window's update)
-        cx.defer(move |cx| crate::conflict_dialog::show_shared(q.list, q.reply, Some(window), cx));
+        cx.defer(move |cx| {
+            // with every question in the dialog one is often open already, in another window: opening it here would answer that
+            // one "cancel"
+            if cx.global::<crate::settings::Settings>().conflict_in_dialog && crate::conflict_dialog::bring_forward(cx) {
+                return;
+            }
+            crate::conflict_dialog::show_shared(q.list, q.reply, Some(window), cx)
+        });
     }
 
     /// Opens the Status Center from a strip or card in `owner`.
@@ -923,7 +935,8 @@ fn start_tracked(
             }
             for (list, reply) in asks {
                 cx.update(|cx| {
-                    let mode = cx.global::<crate::settings::Settings>().transfer_progress;
+                    let s = cx.global::<crate::settings::Settings>();
+                    let (mode, always_dialog) = (s.transfer_progress, s.conflict_in_dialog);
                     // Only a browser window draws the strip or the card. Work started on the
                     // desktop would wait for an answer on a surface that is not there. It
                     // asks in the dialog instead. The dialog goes to a browser window when
@@ -933,7 +946,10 @@ fn start_tracked(
                     let asking = origin
                         .filter(|o| browsers.iter().any(|b| b.window_id() == o.window_id()))
                         .or_else(|| origin.is_none().then(|| browsers.first().copied()).flatten());
-                    if crate::transfer_view::question_in_dialog(mode, asking.is_some()) {
+                    if always_dialog && crate::conflict_dialog::is_open(cx) {
+                        // one dialog at a time, and a second one would answer the first "cancel": this question waits on its
+                        // strip or card until that one is answered (`ask_waiting`)
+                    } else if crate::transfer_view::question_in_dialog(mode, always_dialog, asking.is_some()) {
                         crate::conflict_dialog::show_shared(list, reply, asking.or_else(|| browsers.first().copied()).or(origin), cx);
                     } else if let Some(w) = asking {
                         // the question is on the strip or the card of that window: it comes forward as the dialog would have brought it
@@ -1035,6 +1051,17 @@ pub(crate) fn transfer_paste(
     after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static,
 ) {
     transfer_inner(cx, kind, sources, dest, None, Some(Box::new(after)), Some(window));
+}
+
+/// Opens the dialog for a question that came while another one had it (only with the setting that asks every question there).
+pub(crate) fn ask_waiting(cx: &mut App) {
+    if !cx.global::<crate::settings::Settings>().conflict_in_dialog || crate::conflict_dialog::is_open(cx) {
+        return;
+    }
+    let Some(ops) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    let Some((q, owner)) = ops.read(cx).waiting_question() else { return };
+    let window = owner.and_then(|w| paste_prompt_window(w, cx));
+    crate::conflict_dialog::show_shared(q.list, q.reply, window, cx);
 }
 
 /// The window a paste's questions go to: the one it was started from while that is open, else a browser window that is left
@@ -1317,11 +1344,8 @@ fn transfer_now(
                     None => &no_ask,
                 };
                 let Some(plan) = plan_upload(&sources, &dest, &there, &same, ask) else { return Ok(false) };
-                for (s, name) in &plan {
-                    rf_win::remote::upload_tree_as(s, &url, name)?;
-                }
+                let Some(sent) = upload_planned(plan, &t.cancel, |s, name| rf_win::remote::upload_tree_as(s, &url, name))? else { return Ok(false) };
                 // (a move takes away here only what went up: what was skipped stays)
-                let sent: Vec<std::path::PathBuf> = plan.into_iter().map(|(s, _)| s).collect();
                 if kind == Transfer::Move && !sent.is_empty() {
                     fileops::delete(&sent, false)?;
                 }
@@ -1921,28 +1945,28 @@ pub fn move_pick(cx: &mut App, sources: Vec<std::path::PathBuf>) {
     .detach();
 }
 
-/// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
-fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: ExtractTo) {
-    let Some(archive) = rest.pop() else { return };
+/// Asks for `archive`'s password in a main window; `then` runs once one was entered. False when there is no window to ask in.
+pub(crate) fn ask_password_in_front(cx: &mut App, archive: std::path::PathBuf, wrong: bool, then: impl Fn(&mut App) + 'static) -> bool {
     // The question goes to a main window. The window in front can be the right-click menu's own, which is closing: the prompt was
     // drawn there and went with it, so no password was asked and nothing was extracted.
     let main = crate::workspace::main_windows(cx);
     let front = cx.active_window().filter(|a| main.iter().any(|m| m.window_id() == a.window_id())).or_else(|| main.first().copied());
-    if let Some(w) = front {
-        let (a, t, r) = (archive.clone(), to.clone(), rest.clone());
-        let asked = w
-            .update(cx, |_, window, cx| {
-                crate::archive_view::ask_password(archive.clone(), false, window, cx, move |cx| {
-                    extract_now(cx, a.clone(), t.clone());
-                    // (the prompt is still closing: the next one opens after it)
-                    let (r, t) = (r.clone(), t.clone());
-                    cx.defer(move |cx| ask_then_extract(cx, r, t));
-                })
-            })
-            .is_ok();
-        if asked {
-            return;
-        }
+    let Some(w) = front else { return false };
+    w.update(cx, |_, window, cx| crate::archive_view::ask_password(archive, wrong, window, cx, then)).is_ok()
+}
+
+/// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
+fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: ExtractTo) {
+    let Some(archive) = rest.pop() else { return };
+    let (a, t, r) = (archive.clone(), to.clone(), rest.clone());
+    let asked = ask_password_in_front(cx, archive.clone(), false, move |cx| {
+        extract_now(cx, a.clone(), t.clone());
+        // (the prompt is still closing: the next one opens after it)
+        let (r, t) = (r.clone(), t.clone());
+        cx.defer(move |cx| ask_then_extract(cx, r, t));
+    });
+    if asked {
+        return;
     }
     extract_now(cx, archive, to.clone());
     ask_then_extract(cx, rest, to);
@@ -1967,6 +1991,30 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     // the folder holding the result, when it is a new one: opened afterwards if the user wants
     let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
     let made2 = made.clone();
+    // links extraction had to skip, for the notice after it ends (issue 5103)
+    let links = Arc::new(AtomicU64::new(0));
+    let links_work = links.clone();
+    let links_done = links.clone();
+    // Archive-internal name collisions are asked on the UI thread while the extraction thread waits
+    // (issue 5103); the question goes to a main window, since the context menu's own window closes.
+    let (ask_tx, mut ask_rx) = futures::channel::mpsc::unbounded::<crate::archive_collision::Ask>();
+    let mains = crate::workspace::main_windows(cx);
+    let ask_window = cx.active_window().filter(|a| mains.iter().any(|m| m.window_id() == a.window_id())).or_else(|| mains.first().copied());
+    cx.spawn(async move |cx| {
+        while let Some(q) = ask_rx.next().await {
+            let answer = if let Some(w) = ask_window {
+                match w.update(cx, |_, window, cx| crate::archive_collision::prompt(&q.conflicts, window, cx)) {
+                    Ok(rx) => rx.await.ok().and_then(crate::archive_collision::choice),
+                    Err(_) => crate::archive_collision::choice_when_no_window(),
+                }
+            } else {
+                // (no main window could show the question: extract as before, keeping both)
+                crate::archive_collision::choice_when_no_window()
+            };
+            let _ = q.reply.send(answer);
+        }
+    })
+    .detach();
     let (taken, recycle) = {
         let s = cx.global::<crate::settings::Settings>();
         (s.extract_taken, s.recycle_after_extract)
@@ -2009,17 +2057,35 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         let stop = || cancel.load(Ordering::Relaxed);
-        let mut skipped = false;
+        let skipped = AtomicBool::new(false);
         let mut ask = |found: &[rf_archive::Clash]| {
             let answers = ask_taken(&t, taken, &archive, found);
-            skipped = answers.iter().flatten().any(|a| *a == rf_archive::Taken::Skip);
+            skipped.fetch_or(answers.iter().flatten().any(|a| *a == rf_archive::Taken::Skip), Ordering::Relaxed);
             answers
         };
-        match rf_archive::extract_asking(&archive, &into, place, &opts, &mut ask, &mut prog, &stop) {
+        let col_cancel = t.cancel.clone();
+        let mut resolve = |found: &[rf_archive::CaseConflict]| -> Option<rf_archive::CollisionChoice> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if ask_tx.unbounded_send(crate::archive_collision::Ask { conflicts: found.to_vec(), reply: tx }).is_err() {
+                return None;
+            }
+            loop {
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(answer) => {
+                        skipped.fetch_or(crate::archive_collision::choice_leaves_entries_out(answer), Ordering::Relaxed);
+                        break answer;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !col_cancel.load(Ordering::Relaxed) => {}
+                    Err(_) => break None,
+                }
+            }
+        };
+        match rf_archive::extract_asking_planned(&archive, &into, place, &opts, &mut ask, &mut resolve, &mut prog, &stop) {
             Ok((stats, result)) => {
+                links_work.store(stats.skipped, Ordering::Relaxed);
                 *made2.lock() = (result != parent).then_some(result);
                 if recycle && own_file {
-                    *spent2.lock() = extracted_to_recycle(&archive, skipped || stats.skipped > 0, &rf_win::fastrecycle::bin_refuses_any);
+                    *spent2.lock() = extracted_to_recycle(&archive, skipped.load(Ordering::Relaxed) || stats.skipped > 0, &rf_win::fastrecycle::bin_refuses_any);
                 }
                 Ok(true)
             }
@@ -2045,6 +2111,9 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         let spent = std::mem::take(&mut *spent.lock());
         if ok && !spent.is_empty() {
             delete(cx, spent, false);
+        }
+        if ok {
+            crate::archive_collision::notify_skipped_links(links_done.load(Ordering::Relaxed), cx);
         }
     });
     start_with(cx, title, work, Some(done));
@@ -2107,6 +2176,24 @@ fn plan_upload(
         plan.push((c.src, name));
     }
     Some(plan)
+}
+
+/// Sends the items of a [`plan_upload`] one after another and gives the ones that are up. `None`: cancelled, also while the last one
+/// went up; a move then takes nothing away here.
+fn upload_planned(
+    plan: Vec<(std::path::PathBuf, String)>,
+    cancel: &AtomicBool,
+    mut upload: impl FnMut(&std::path::Path, &str) -> std::io::Result<()>,
+) -> std::io::Result<Option<Vec<std::path::PathBuf>>> {
+    let mut sent = Vec::new();
+    for (s, name) in plan {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        upload(&s, &name)?;
+        sent.push(s);
+    }
+    Ok((!cancel.load(Ordering::Relaxed)).then_some(sent))
 }
 
 /// What happens to the files whose names are taken where an archive is extracted: the question a copy asks, or what Settings says
@@ -2745,7 +2832,7 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
 }
 
 fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyElement {
-    let frac = if op.total > 0 { op.done as f32 / op.total as f32 } else { 0.0 };
+    let frac = fraction_of(op.done, op.total, op.bytes.get());
     let is_paused = op.paused.load(Ordering::Relaxed);
     let running = op.phase == OpPhase::Running;
     let (ops_e, op_id) = (ops.clone(), op.id);
@@ -2755,16 +2842,17 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
             let elapsed = op.started.elapsed().as_secs_f32();
             // speed and time left from the moving average of the last few seconds
             let pace = op.stats.pace(op.secs(), (op.done, op.total), op.bytes.get());
-            let text = if op.total == 0 {
-                format!("{} {}", elapsed as u64, t!("sn"))
-            } else {
-                let mut text = crate::i18n::pct(frac * 100.0);
-                if let Some(v) = pace.speed.filter(|v| *v >= 1.0) {
-                    text = format!("{text} · {}", crate::transfer_view::speed_text(v));
-                }
-                match pace.eta_secs {
-                    Some(r) => format!("{text} · {}", time_left(r as f32)),
-                    None => format!("{text} · {} {}", elapsed as u64, t!("sn")),
+            let text = match frac {
+                None => format!("{} {}", elapsed as u64, t!("sn")),
+                Some(frac) => {
+                    let mut text = crate::i18n::pct(frac * 100.0);
+                    if let Some(v) = pace.speed.filter(|v| *v >= 1.0) {
+                        text = format!("{text} · {}", crate::transfer_view::speed_text(v));
+                    }
+                    match pace.eta_secs {
+                        Some(r) => format!("{text} · {}", time_left(r as f32)),
+                        None => format!("{text} · {} {}", elapsed as u64, t!("sn")),
+                    }
                 }
             };
             (text, p.text_secondary, L::LoaderCircle)
@@ -2831,7 +2919,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                             .rounded_full()
                             .bg(p.pressed)
                             // unknown total (git, network): a short accent segment
-                            .child(div().h_full().rounded_full().bg(p.accent).w(relative(if op.total == 0 { 0.15 } else { frac.max(0.02) }))),
+                            .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac.map_or(0.15, |f| f.max(0.02))))),
                     )
                 })
                 .child(
@@ -3248,6 +3336,22 @@ mod tests {
     }
 
     #[test]
+    fn the_oldest_question_nobody_answered_is_the_next_one_in_the_dialog() {
+        let mut o = Ops::blank();
+        assert!(o.waiting_question().is_none());
+        let ((a, _rx_a), (b, _rx_b), (c, _rx_c)) = (asking(1, 1), asking(2, 2), asking(3, 3));
+        o.ops = vec![op(9, "plain", OpPhase::Running, 1, 4), a, b, c];
+        assert_eq!(o.waiting_question().unwrap().0.count, 1);
+        // answered in the dialog (it takes the reply), then one on its strip
+        o.ops[1].question.as_ref().unwrap().reply.borrow_mut().take();
+        assert_eq!(o.waiting_question().unwrap().0.count, 2);
+        assert!(o.answered(2, Resolve::Skip).is_some());
+        assert_eq!(o.waiting_question().unwrap().0.count, 3);
+        assert!(o.cancelled(3).is_some());
+        assert!(o.waiting_question().is_none());
+    }
+
+    #[test]
     fn cancelling_stops_that_operation_and_answers_its_question_cancel() {
         let mut o = Ops::blank();
         let ((a, rx_a), (b, rx_b)) = (asking(1, 2), asking(2, 2));
@@ -3388,6 +3492,23 @@ mod tests {
         assert_eq!(bad.view().stage, Stage::Result(xfer::Outcome::Failed));
         bad.dismissed = true;
         assert_eq!(bad.view().stage, Stage::Hidden);
+    }
+
+    #[test]
+    fn a_cancelled_upload_stops_and_leaves_a_move_nothing_to_delete() {
+        use super::{AtomicBool, upload_planned};
+        let plan = || vec![("a".into(), "a".into()), ("b".into(), "b".into())];
+        for cancel_at in ["a", "b"] {
+            let (cancel, mut up) = (AtomicBool::new(false), Vec::new());
+            let sent = upload_planned(plan(), &cancel, |_, name| {
+                up.push(name.to_string());
+                cancel.store(name == cancel_at, Ordering::Relaxed);
+                Ok(())
+            });
+            assert_eq!(sent.unwrap(), None);
+            assert_eq!(up.last().map(String::as_str), Some(cancel_at), "nothing after it is sent");
+        }
+        assert_eq!(upload_planned(plan(), &AtomicBool::new(false), |_, _| Ok(())).unwrap().unwrap().len(), 2);
     }
 
     /// An upload onto a server asks about the names already there, as a copy on this PC does (#1716: it wrote over them).

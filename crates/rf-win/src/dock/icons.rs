@@ -307,7 +307,7 @@ pub(crate) fn hicon_to_bgra(icon: windows::Win32::UI::WindowsAndMessaging::HICON
         }
         let (w, h) = (bm.bmWidth as u32, bm.bmHeight as u32);
         let read = |bmp: windows::Win32::Graphics::Gdi::HBITMAP| -> Option<Vec<u8>> {
-            let mut data = vec![0u8; (w * h * 4) as usize];
+            let mut data = vec![0u8; crate::thumbs::bgra_bytes(w, h)?];
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,

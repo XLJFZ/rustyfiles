@@ -23,7 +23,7 @@ pub mod keys;
 mod view;
 
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::*;
 use rf_win::dock::panel as geo;
@@ -201,6 +201,17 @@ pub fn apply_effect(effect: Effect, cx: &mut App) {
     let _ = active.update(cx, |v, _, cx| v.apply(effect, cx));
 }
 
+/// How long the switcher waits for the chosen window to come forward. The ordinary waits of `activate` end within about half a second.
+const ACTIVATE_LIMIT: Duration = Duration::from_millis(1500);
+
+/// What `answer` brings before `limit` is over, or nothing.
+async fn within<T>(answer: impl Future<Output = T>, limit: impl Future<Output = ()>) -> Option<T> {
+    match futures::future::select(std::pin::pin!(answer), std::pin::pin!(limit)).await {
+        futures::future::Either::Left((t, _)) => Some(t),
+        futures::future::Either::Right(_) => None,
+    }
+}
+
 /// Closes the switcher: a chosen window is brought to the front (while the switcher still holds the foreground), the pictures are
 /// unregistered, the glass is let go and the window removed; then the request's `on_closed` is called. Does nothing when it is
 /// closed.
@@ -212,8 +223,21 @@ pub fn close(how: Closing, cx: &mut App) {
         // The activation can wait for a minimised window to restore and for a cloaked window to show itself. That wait
         // runs off the interface thread. The switcher window is removed only after it ends so the switcher still holds
         // the foreground while the chosen window is brought forward.
+        // (never without an end: from here on nothing else can close the switcher's window, and a chosen program that hung kept it on
+        // the screen until the Dock was ended, issue 5515. On a thread of its own, as such a call may stay for as long as the program)
         let outcome = match how {
-            Closing::Chosen(hwnd) => Some(cx.background_spawn(async move { activate::activate(&mut Win32Ops, hwnd) }).await),
+            Closing::Chosen(hwnd) => {
+                let (tx, rx) = futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(activate::activate(&mut Win32Ops, hwnd));
+                });
+                let limit = cx.background_executor().timer(ACTIVATE_LIMIT);
+                let came = within(rx, limit).await;
+                if came.is_none() {
+                    log::warn!("switcher: the chosen window's program does not answer; the switcher goes without waiting for it");
+                }
+                came.and_then(Result::ok)
+            }
             _ => None,
         };
         let gone = cx.update(|cx| {
@@ -246,4 +270,17 @@ pub fn close(how: Closing, cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    /// Issue 5515: a chosen program that never answers does not keep the switcher on the screen.
+    #[test]
+    fn the_switcher_does_not_wait_for_ever_for_the_chosen_window() {
+        use super::within;
+        use futures::executor::block_on;
+        use std::future::{pending, ready};
+        assert_eq!(block_on(within(pending::<u8>(), ready(()))), None);
+        assert_eq!(block_on(within(ready(7u8), pending())), Some(7));
+    }
 }

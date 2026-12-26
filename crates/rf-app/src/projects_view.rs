@@ -25,7 +25,8 @@ impl Workspace {
     /// Puts the project's name and its menu into `heading`, an empty heading of the sidebar.
     pub(super) fn project_heading(&self, heading: Div, p: &Palette, cx: &mut Context<Self>) -> Div {
         if let Some(naming) = &self.project_naming {
-            return heading.child(
+            // (as high as the field needs, in the thin heading of the sidebar that comes out of the rail too)
+            return heading.h(gpui::auto()).child(
                 div()
                     .flex_1()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -54,6 +55,8 @@ impl Workspace {
                 .gap_1p5()
                 .items_center()
                 .ml(px(-4.))
+                // Cancel py_0p5 so the heading keeps the same height and text baseline as when projects are off (issue 6141).
+                .my(px(-2.))
                 // (the heading spreads what it holds: the name stays at its left, the chevron at its right)
                 .mr_auto()
                 .px_1()

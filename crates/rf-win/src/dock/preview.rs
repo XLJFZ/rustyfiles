@@ -297,6 +297,39 @@ pub fn beside_icon_with_gap(icon_center: i32, glass_left: i32, size: (f32, f32),
     Rect::from_xywh(right - w, top, w, h)
 }
 
+/// [`above_icon`] mirrored for a dock on the top edge: the pop-up hangs below the glass (`glass_bottom`, its bottom edge), centred
+/// on its icon, kept inside the work area; one taller than the room below the dock is shortened to that room.
+pub fn below_icon(icon_center: i32, glass_bottom: i32, size: (f32, f32), scale: f32, dock: f32, work: Rect) -> Rect {
+    below_icon_with_gap(icon_center, glass_bottom, size, scale, icon_gap(dock), work)
+}
+
+/// [`below_icon`] with an explicit gap in logical px, for the near-preview setting.
+pub fn below_icon_with_gap(icon_center: i32, glass_bottom: i32, size: (f32, f32), scale: f32, gap: f32, work: Rect) -> Rect {
+    let w = px(size.0, scale).clamp(1, work.width().max(1));
+    let gap = px(gap, scale);
+    let room = (work.bottom - glass_bottom - gap).max(1);
+    let h = px(size.1, scale).clamp(1, room);
+    let top = glass_bottom + gap;
+    let left = (icon_center - w / 2).clamp(work.left, (work.right - w).max(work.left));
+    Rect::from_xywh(left, top, w, h)
+}
+
+/// [`beside_icon`] mirrored for a dock on the left edge: the pop-up stands to the right of the glass (`glass_right`, its right edge),
+/// centred on its icon, kept inside the work area.
+pub fn beside_icon_right(icon_center: i32, glass_right: i32, size: (f32, f32), scale: f32, dock: f32, work: Rect) -> Rect {
+    beside_icon_right_with_gap(icon_center, glass_right, size, scale, icon_gap(dock), work)
+}
+
+/// [`beside_icon_right`] with an explicit gap in logical px, for the near-preview setting.
+pub fn beside_icon_right_with_gap(icon_center: i32, glass_right: i32, size: (f32, f32), scale: f32, gap: f32, work: Rect) -> Rect {
+    let left = (glass_right + px(gap, scale)).max(work.left).min(work.right - 1);
+    let room = (work.right - left).max(1);
+    let w = px(size.0, scale).clamp(1, room);
+    let h = px(size.1, scale).clamp(1, work.height().max(1));
+    let top = (icon_center - h / 2).clamp(work.top, (work.bottom - h).max(work.top));
+    Rect::from_xywh(left, top, w, h)
+}
+
 /// The rectangle (device px, screen coordinates) of a menu of `size` logical px opened by a right click on a bottom dock's empty glass
 /// at `cursor`: as a context menu, its bottom left corner at the pointer, opening upward, or its bottom right corner there when it has
 /// no room on the pointer's right. Kept inside the monitor's `work` area sideways and at its top (a tall menu is cut to the room above
@@ -341,6 +374,12 @@ pub fn pointer_away(cursor: (i32, i32), preview: Rect, glasses: &[Rect], scale: 
     let grow = px(ICON_GROW * super::size::sane(dock), scale);
     !preview.contains(cursor.0, cursor.1)
         && !glasses.iter().any(|glass| Rect::new(glass.left, glass.top - grow, glass.right, glass.bottom).contains(cursor.0, cursor.1))
+}
+
+/// The room below the dock's glass for a pop-up on the top edge, logical px (what [`below_icon`] shortens a tall pop-up to).
+pub fn room_below(glass_bottom: i32, scale: f32, dock: f32, work: Rect) -> f32 {
+    let room = (work.bottom - glass_bottom - px(icon_gap(dock), scale)).max(1);
+    room as f32 / scale.max(0.01)
 }
 
 // ---------------------------------------------------------------- the preview's cards

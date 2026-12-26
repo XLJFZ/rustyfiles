@@ -146,7 +146,7 @@ fn take_view(store: &mut Store, specs: &[MonitorSpec], view: &RawView) -> Import
     // step is read from that number as it stands. A view that does not say keeps the store size.
     let step = view.icon_px.filter(|icon| (16..=256).contains(icon)).map_or_else(|| store.icon_size_step(), |icon| IconSize::from_px(icon as u32));
     let spacing = store.spacing;
-    match convert_with(&view.positions, specs, &|pct| metrics_spaced(step, pct, spacing), Assumption::default()) {
+    match convert_with(&view.positions, specs, &|pct| metrics_spaced(step, pct, spacing), Assumption { mirrored: view.mirrored, ..Default::default() }) {
         Ok(c) => {
             // before the cells land so cells already stored move to the new grid and the imported cells stay as converted
             store.set_icon_size(step);
@@ -346,7 +346,7 @@ pub fn on_settings(cx: &mut App) {
     if cx.try_global::<Settings>().is_some_and(super::desktop::choices::update_from_settings)
         && let Some(items) = cx.try_global::<CoverHost>().and_then(|h| h.shared.as_ref()).map(|s| super::desktop::source::SharedItems(s.template.items.0.clone()))
     {
-        let spawned = std::thread::Builder::new().name("rf-desktop-icons".into()).spawn(move || items.refresh_virtuals());
+        let spawned = std::thread::Builder::new().name("rf-desktop-icons".into()).spawn(move || items.reread());
         if let Err(e) = spawned {
             log::warn!("cover: could not start the system icons' refresh: {e}");
         }
@@ -668,7 +668,7 @@ fn start(cx: &mut App) {
     // "Copy Windows' desktop layout" (Settings > Masaüstü): the loader below imports again for it. It is cleared only once that copy was
     // made (`on_event`), so that one that fails is tried again at the next start
     let copy_windows = settings.desktop_copy_windows;
-    let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false };
+    let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false, hide_names: crate::settings::hide_names(settings) };
     let config_dir = crate::settings::app_dir();
 
     let load_tx = tx.clone();
@@ -683,7 +683,7 @@ fn start(cx: &mut App) {
         let (user, public) = (rf_win::desktop::items::user_desktop_dir(), rf_win::desktop::items::public_desktop_dir());
         // (the screens are listed anew around the question to Explorer, not taken from the list the load made before it listed the folders)
         let screens = || monitors::list().iter().map(|m| m.spec()).collect::<Vec<_>>();
-        let read = || rf_win::desktop::import::read_explorer_positions(user.clone(), public.clone()).map(|p| RawView { positions: p.positions, spacing: p.spacing, icon_px: p.icon_px });
+        let read = || rf_win::desktop::import::read_explorer_positions(user.clone(), public.clone()).map(|p| RawView { positions: p.positions, spacing: p.spacing, icon_px: p.icon_px, mirrored: p.mirrored });
         // (a protected Desktop imports nothing either: it is not meant to be touched, and the layout file is not ours to settle yet)
         let outcome = import_at_start(&mut loaded.store, scratch || loaded.backend.read_only, copy_windows, screens, read, || std::thread::sleep(IMPORT_RETRY));
         let copied = copy_windows && matches!(outcome, ImportOutcome::Imported { .. });
@@ -979,6 +979,9 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
         is_resizable: false,
         is_minimizable: false,
         window_background: cover_background(live_active),
+        // The desktop is hardly ever the active window, and GPUI draws the others at 30 frames a second at most: "Smooth snow" would
+        // change nothing while a program is in front (issue 5099).
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let handle = match cx.open_window_sync(opts, move |_, cx| {
@@ -1122,7 +1125,7 @@ mod tests {
     fn the_import_takes_explorers_own_spacing_so_rows_of_99_become_neighbouring_rows() {
         // what Explorer's view reports on this machine: icons 13 right of and 2 below their cell's corner, cells of 75 x 99
         let specs = [spec("A", 1920, 1080)];
-        let view = || RawView { positions: vec![raw("a", 13, 2), raw("b", 13, 101), raw("c", 13, 200), raw("d", 13, 299), raw("e", 88, 2)], spacing: Some((75, 99)), icon_px: Some(48) };
+        let view = || RawView { positions: vec![raw("a", 13, 2), raw("b", 13, 101), raw("c", 13, 200), raw("d", 13, 299), raw("e", 88, 2)], spacing: Some((75, 99)), icon_px: Some(48), mirrored: false };
         let mut s = Store::default();
         let out = import_view_once(&mut s, false, &specs, || Ok(view()));
         assert!(matches!(out, ImportOutcome::Imported { fit: 5, total: 5 }), "{out:?}");
@@ -1142,7 +1145,7 @@ mod tests {
 
         // an import that is refused leaves the grid as it was
         let mut refused = Store::default();
-        let out = import_view_once(&mut refused, false, &specs, || Ok(RawView { positions: vec![raw("a", 90_000, 90_000)], spacing: Some((123, 147)), icon_px: Some(96) }));
+        let out = import_view_once(&mut refused, false, &specs, || Ok(RawView { positions: vec![raw("a", 90_000, 90_000)], spacing: Some((123, 147)), icon_px: Some(96), mirrored: false }));
         assert!(matches!(out, ImportOutcome::Failed(_)));
         assert_eq!(refused.spacing, None);
         assert_eq!(refused.icon_size, 48);
@@ -1152,13 +1155,13 @@ mod tests {
         let mut big = Store::default();
         let mut hi = spec("A", 2880, 1620);
         hi.scale_percent = 150;
-        import_view_once(&mut big, false, &[hi], || Ok(RawView { positions: vec![raw("a", 20, 3)], spacing: Some((113, 149)), icon_px: Some(48) }));
+        import_view_once(&mut big, false, &[hi], || Ok(RawView { positions: vec![raw("a", 20, 3)], spacing: Some((113, 149)), icon_px: Some(48), mirrored: false }));
         assert_eq!(big.spacing, Some(Spacing::WINDOWS_11));
         assert_eq!(big.icon_size, 48);
 
         // the size step comes over too: a view with small icons leaves the store on small
         let mut small = Store::default();
-        import_view_once(&mut small, false, &specs, || Ok(RawView { positions: vec![raw("a", 13, 2)], spacing: Some((59, 83)), icon_px: Some(32) }));
+        import_view_once(&mut small, false, &specs, || Ok(RawView { positions: vec![raw("a", 13, 2)], spacing: Some((59, 83)), icon_px: Some(32), mirrored: false }));
         assert_eq!(small.icon_size, 32);
         assert_eq!(small.spacing, Some(Spacing { icon: 32, x: 59, y: 83 }));
     }

@@ -145,6 +145,16 @@ pub fn at_trailing_edge<E: Styled>(el: E, rtl: bool) -> E {
     if rtl { el.left_0() } else { el.right_0() }
 }
 
+/// The opposite of [`at_trailing_edge`]: where a column begins.
+pub fn at_leading_edge<E: Styled>(el: E, rtl: bool) -> E {
+    if rtl { el.right_0() } else { el.left_0() }
+}
+
+/// An element `width` wide, standing just past the edge a column ends at.
+pub fn past_trailing_edge<E: Styled>(el: E, width: f32, rtl: bool) -> E {
+    if rtl { el.left(gpui::px(-width)) } else { el.right(gpui::px(-width)) }
+}
+
 /// How much wider a drag of its handle from `from` to `to` makes a column. The pointer's place is never mirrored, and right to left
 /// a column grows to the left. (issue 5608)
 pub fn widened(from: f32, to: f32, rtl: bool) -> f32 {

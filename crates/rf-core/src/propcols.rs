@@ -248,6 +248,41 @@ impl PropCell {
     }
 }
 
+/// Maps Windows' `System.Rating` integer scale (0..=99) to 0..=5 stars (issue 6058).
+pub fn rating_stars(value: u64) -> u8 {
+    match value {
+        0 => 0,
+        1..=12 => 1,
+        13..=37 => 2,
+        38..=62 => 3,
+        63..=87 => 4,
+        _ => 5,
+    }
+}
+
+/// Five star glyphs for a 1..=5 star rating, or empty for unrated (issue 6058).
+pub fn rating_stars_text(stars: u8) -> &'static str {
+    match stars {
+        1 => "★☆☆☆☆",
+        2 => "★★☆☆☆",
+        3 => "★★★☆☆",
+        4 => "★★★★☆",
+        5 => "★★★★★",
+        _ => "",
+    }
+}
+
+/// Extracts the star count (1..=5) from a `System.Rating` cell, if rated.
+pub fn rating_cell_stars(cell: &PropCell) -> Option<u8> {
+    let raw = match &cell.value {
+        PropValue::Int(v) if *v > 0 => *v as u64,
+        PropValue::Float(v) if *v > 0.0 => *v as u64,
+        _ => return None,
+    };
+    let stars = rating_stars(raw);
+    (stars > 0).then_some(stars)
+}
+
 // ------------------------------------------------------------------ sorting and grouping
 
 /// Every entry's index in the order of a sort by a property. `values` is aligned with `entries`.
@@ -256,12 +291,14 @@ impl PropCell {
 pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> Vec<u32> {
     let empty = PropValue::Empty;
     let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
+    // (a property is never the name: see `set_folders_first_by_name_only`)
+    let mixed = crate::sort::folders_first_by_name_only();
     idx.sort_unstable_by(|&x, &y| {
         let (a, b) = (&entries[x as usize], &entries[y as usize]);
-        if spec.dirs_first && a.is_dir() != b.is_dir() {
+        if spec.dirs_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Less } else { Ordering::Greater };
         }
-        if spec.files_first && a.is_dir() != b.is_dir() {
+        if spec.files_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Greater } else { Ordering::Less };
         }
         let (va, vb) = (values.get(x as usize).unwrap_or(&empty), values.get(y as usize).unwrap_or(&empty));
@@ -888,5 +925,27 @@ mod tests {
         assert_eq!(chooser_rows(&all, "system.zeta"), vec![ChooserRow::Item(4)]);
         assert_eq!(chooser_rows(&all, "  "), chooser_rows(&all, ""));
         assert!(chooser_rows(&all, "yok böyle").is_empty());
+    }
+
+    #[test]
+    fn rating_values_map_to_windows_star_tiers() {
+        assert_eq!(rating_stars(0), 0);
+        assert_eq!(rating_stars(1), 1);
+        assert_eq!(rating_stars(12), 1);
+        assert_eq!(rating_stars(13), 2);
+        assert_eq!(rating_stars(25), 2);
+        assert_eq!(rating_stars(37), 2);
+        assert_eq!(rating_stars(38), 3);
+        assert_eq!(rating_stars(50), 3);
+        assert_eq!(rating_stars(62), 3);
+        assert_eq!(rating_stars(63), 4);
+        assert_eq!(rating_stars(75), 4);
+        assert_eq!(rating_stars(87), 4);
+        assert_eq!(rating_stars(88), 5);
+        assert_eq!(rating_stars(99), 5);
+        assert_eq!(rating_stars_text(0), "");
+        assert_eq!(rating_stars_text(4), "★★★★☆");
+        assert_eq!(rating_cell_stars(&PropCell::new("75", PropValue::Int(75))), Some(4));
+        assert_eq!(rating_cell_stars(&PropCell::new("0", PropValue::Int(0))), None);
     }
 }

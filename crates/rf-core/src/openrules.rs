@@ -22,11 +22,14 @@ pub struct OpenRule {
     /// A double click (and Enter) opens the file with the first program. Off: the programs are only offered under "Open with", and a
     /// double click does what Windows does (the choice for `.exe`, which should still run).
     pub double_click: bool,
+    /// "Open with" shows these programs only, without the ones Windows offers for the type (issue 2970: the same players stood there
+    /// twice, once from the list and once from Windows). "Choose another app" stays.
+    pub only_these: bool,
 }
 
 impl Default for OpenRule {
     fn default() -> Self {
-        OpenRule { exts: Vec::new(), programs: Vec::new(), double_click: true }
+        OpenRule { exts: Vec::new(), programs: Vec::new(), double_click: true, only_these: false }
     }
 }
 
@@ -51,9 +54,17 @@ pub fn parse_exts(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// A file's extension as the rules keep it; `None` for a name without one (and for a name that is only an extension, ".gitignore").
+/// What Windows takes for a file's type: everything after the last dot of its name, so ".gitignore" is of the type "gitignore"
+/// (issue 6187). `Path::extension` says such a name has none, and a program chosen for the type was then never found.
+pub fn type_ext(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    let (_, ext) = name.rsplit_once('.')?;
+    (!ext.is_empty()).then(|| ext.to_string())
+}
+
+/// A file's extension as the rules keep it; `None` for a name without one.
 pub fn ext_of(path: &Path) -> Option<String> {
-    path.extension().and_then(|e| clean_ext(&e.to_string_lossy()))
+    clean_ext(&type_ext(path)?)
 }
 
 /// The list for an extension: the first that names it.
@@ -70,6 +81,12 @@ pub fn programs_for<'a>(rules: &'a [OpenRule], ext: &str) -> &'a [String] {
 /// The program a double click opens a file of this extension with; `None`: Windows' own default.
 pub fn default_program<'a>(rules: &'a [OpenRule], ext: &str) -> Option<&'a str> {
     rule_for(rules, ext).filter(|r| r.double_click).and_then(|r| r.programs.first()).map(String::as_str)
+}
+
+/// Whether "Open with" leaves out what Windows offers for this extension. A list without a program yet hides nothing: the menu would
+/// have nothing in it.
+pub fn only_these(rules: &[OpenRule], ext: &str) -> bool {
+    rule_for(rules, ext).is_some_and(|r| r.only_these && !r.programs.is_empty())
 }
 
 /// The ones of `exts` that another list already names (`except`: the index of the list being changed). An extension belongs to one
@@ -100,7 +117,7 @@ pub fn runs_by_itself(ext: &str) -> bool {
 /// A new list for these extensions.
 pub fn new_rule(exts: Vec<String>) -> OpenRule {
     let double_click = !exts.iter().any(|e| runs_by_itself(e));
-    OpenRule { exts, programs: Vec::new(), double_click }
+    OpenRule { exts, programs: Vec::new(), double_click, only_these: false }
 }
 
 /// The list with the item at `ix` moved `by` places (clamped to the ends); the same list when `ix` is not in it.
@@ -132,7 +149,7 @@ mod tests {
     use super::*;
 
     fn rule(exts: &[&str], programs: &[&str], double_click: bool) -> OpenRule {
-        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click }
+        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click, only_these: false }
     }
 
     #[test]
@@ -158,13 +175,25 @@ mod tests {
     }
 
     #[test]
+    fn a_dotfile_name_is_its_own_extension() {
+        assert_eq!(ext_of(Path::new(".gitignore")), Some("gitignore".into()));
+        assert_eq!(ext_of(Path::new(".GITIGNORE")), Some("gitignore".into()));
+        assert_eq!(ext_of(Path::new(".env.local")), Some("local".into()));
+        assert_eq!(ext_of(Path::new("README")), None);
+        assert_eq!(ext_of(Path::new(".")), None);
+        assert_eq!(ext_of(Path::new("..")), None);
+    }
+
+    #[test]
 
     #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
     fn a_files_extension() {
         assert_eq!(ext_of(Path::new(r"C:\a\Lib.DLL")), Some("dll".into()));
         assert_eq!(ext_of(Path::new(r"C:\a\arşiv.tar.gz")), Some("gz".into()));
         assert_eq!(ext_of(Path::new(r"C:\a\README")), None);
-        assert_eq!(ext_of(Path::new(r"C:\a\.gitignore")), None);
+        assert_eq!(ext_of(Path::new("a/.gitignore")).as_deref(), Some("gitignore"), "Windows' type of such a name (issue 6187)");
+        assert_eq!(ext_of(Path::new("a/name.")), None);
+        assert_eq!(ext_of(Path::new(r"C:\a\.gitignore")), Some("gitignore".into()));
     }
 
     #[test]
@@ -177,6 +206,16 @@ mod tests {
         assert!(programs_for(&rules, "txt").is_empty());
         assert_eq!(default_program(&rules, "txt"), None);
         assert_eq!(default_program(&[], "dll"), None);
+    }
+
+    #[test]
+    fn a_list_can_be_all_that_open_with_shows() {
+        let mut rules = vec![rule(&["wav", "mp4"], &[r"C:\VLC\vlc.exe"], true), rule(&["txt"], &[], true)];
+        assert!(!only_these(&rules, "wav"), "off until asked for");
+        rules.iter_mut().for_each(|r| r.only_these = true);
+        assert!(only_these(&rules, "wav") && only_these(&rules, "MP4"));
+        assert!(!only_these(&rules, "txt"), "a list without a program hides nothing");
+        assert!(!only_these(&rules, "png"), "a type without a list");
     }
 
     #[test]

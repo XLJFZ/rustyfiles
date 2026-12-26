@@ -619,6 +619,75 @@ impl Feed {
         icon_was_there(outcome)
     }
 
+    /// Whether a live (non-log-only) tray host is currently attached.
+    pub fn has_host(&self) -> bool {
+        self.lock().port.as_ref().is_some_and(|p| !p.log_only())
+    }
+
+    /// Delivers a tray icon click directly to a running program's icon in the attached tray host.
+    /// Matches both GUID-keyed and HWND-keyed icons by resolved full executable path first and by file name second,
+    /// skipping dead/stale icons and returning `true` only when at least one callback message was actually sent.
+    pub fn click_program(&self, target_exe: &std::path::Path, kind: ClickKind, at: (i32, i32)) -> bool {
+        let port = self.lock().port.clone();
+        let Some(port) = port else { return false };
+        if port.log_only() {
+            return false;
+        }
+        Self::click_program_in(&*port, target_exe, kind, at, |pid| {
+            rf_win::tasklist::process_exe_path(pid).map(|p| p.to_string_lossy().into_owned())
+        })
+    }
+
+    fn click_program_in(
+        port: &dyn HostPort,
+        target_exe: &std::path::Path,
+        kind: ClickKind,
+        at: (i32, i32),
+        mut resolve_path: impl FnMut(u32) -> Option<String>,
+    ) -> bool {
+        let want_full = normalize_target_path(target_exe);
+        let want_name = target_exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if want_name.is_empty() {
+            return false;
+        }
+        let snap = port.snapshot();
+        let mut candidates: Vec<((u8, bool), IconId, OwnerRef)> = Vec::new();
+        for ic in &snap.icons {
+            if ic.callback.is_none() || ic.owner_pid == 0 {
+                continue;
+            }
+            let resolved = resolve_path(ic.owner_pid);
+            let rank = if let Some(ref p) = resolved {
+                if normalize_target_path(std::path::Path::new(p)) == want_full {
+                    2
+                } else if path_is_program(p, &want_name) {
+                    1
+                } else {
+                    0
+                }
+            } else if !ic.owner_exe.trim().is_empty() && ic.owner_exe.trim().eq_ignore_ascii_case(&want_name) {
+                1
+            } else {
+                0
+            };
+            if rank > 0 {
+                candidates.push(((rank, !ic.hidden()), ic.id, (ic.hwnd_handle(), ic.owner_pid)));
+            }
+        }
+        // Prefer exact full-path matches and visible icons first.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let pt = Point { x: at.0, y: at.1 };
+        let event = host_event(kind);
+        let opts = click_options(kind);
+        for (_, id, owner) in candidates {
+            let req = ClickRequest { id, event, cursor: pt, icon_top_left: pt, opts };
+            if matches!(port.click(&req, owner), ClickOutcome::Sent(n) if n > 0) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Tells the host where the icons are on the screen now.
     pub fn report_icon_rects(&self, rects: &[(IconKey, Rect)]) {
         let (port, current) = {
@@ -739,6 +808,20 @@ pub(super) fn subscribe(on_change: Callback) -> Subscription {
 
 pub(super) fn deliver_click(key: IconKey, click: TrayClick) -> bool {
     global().deliver_click(key, click)
+}
+
+pub(super) fn has_host() -> bool {
+    global().has_host()
+}
+
+pub(super) fn click_program(path: &std::path::Path, kind: ClickKind, at: (i32, i32)) -> bool {
+    global().click_program(path, kind, at)
+}
+
+fn normalize_target_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.replace('/', "\\").to_lowercase()
 }
 
 pub(super) fn report_icon_rects(rects: &[(IconKey, Rect)]) {
@@ -1431,6 +1514,43 @@ mod tests {
         assert_eq!(seen.len(), before, "no lookup on the caller's thread");
         let me = std::thread::current().id();
         assert!(seen.iter().all(|(id, name)| *id != me && name.as_deref() == Some("rf-tray-feed")), "{seen:?}");
+    }
+
+    #[test]
+    fn click_program_matches_guid_and_hwnd_icons_skips_dead_owners_and_requires_sent_messages() {
+        let h = FakeHost::new(false);
+        let mut guid_qq = spec(0x100, 1, 10, "QQ.exe", "QQ");
+        guid_qq.guid = Some(WireGuid::from_parts(0x11223344, 0x5566, 0x7788, [1, 2, 3, 4, 5, 6, 7, 8]));
+        h.add(&guid_qq);
+        h.owners.add_window(0x100, 10);
+
+        // Weixin: first icon is stale (owner gone), second is live with matching basename only.
+        h.add(&spec(0x200, 1, 20, "Weixin.exe", "old"));
+        h.owners.remove_window(0x200);
+        h.add(&spec(0x201, 2, 21, "Weixin.exe", "live"));
+        h.owners.add_window(0x201, 21);
+
+        // Unrelated app must never be touched.
+        h.add(&spec(0x300, 1, 30, "chrome.exe", "Chrome"));
+        h.owners.add_window(0x300, 30);
+
+        let paths: HashMap<u32, String> = HashMap::from([
+            (10, r"C:\Program Files\Tencent\QQNT\QQ.exe".into()),
+            (20, r"C:\Program Files\Tencent\Weixin\Weixin.exe".into()),
+            (30, r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()),
+        ]);
+
+        // GUID-keyed QQ icon is clicked with the provided pointer position.
+        assert!(Feed::click_program_in(&h.view, std::path::Path::new(r"C:\Program Files\Tencent\QQNT\QQ.exe"), ClickKind::Left, (320, 900), |pid| paths.get(&pid).cloned()));
+        assert!(h.owners.sent().iter().any(|s| s.0 == 0x100));
+
+        // Stale Weixin icon (pid 20) is skipped and live Weixin icon (pid 21, basename fallback) is clicked.
+        assert!(Feed::click_program_in(&h.view, std::path::Path::new(r"C:\Program Files\Tencent\Weixin\Weixin.exe"), ClickKind::Left, (400, 900), |pid| paths.get(&pid).cloned()));
+        assert!(h.owners.sent().iter().any(|s| s.0 == 0x201));
+        assert!(!h.owners.sent().iter().any(|s| s.0 == 0x300), "unrelated app icon was not clicked");
+
+        // Program not in tray returns false.
+        assert!(!Feed::click_program_in(&h.view, std::path::Path::new(r"C:\Apps\Other.exe"), ClickKind::Left, (0, 0), |pid| paths.get(&pid).cloned()));
     }
 
     fn code() -> String {

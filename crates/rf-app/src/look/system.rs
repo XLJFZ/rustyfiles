@@ -79,11 +79,22 @@ impl LookFilter {
 
 /// Süzgeçten geçerse gösterir.
 pub fn show_filtered(path: PathBuf, opts: ShowOpts, cx: &mut App) {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if !LookFilter::from_settings(cx.global::<LookSettings>()).allows(&name) {
+    if !allowed(&path, cx) {
         return;
     }
     LookManager::show(path, opts, cx);
+}
+
+/// Whether the user lets DirectLook preview this file (Settings › DirectLook › File types).
+pub(super) fn allowed(path: &Path, cx: &App) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    LookFilter::from_settings(cx.global::<LookSettings>()).allows(&name)
+}
+
+/// The list's selection moved while a preview is open: the preview shows that file. A type the user left out is not shown, and the
+/// preview closes: the file it showed is no longer the selected one (issue 6176, where the left out file was previewed).
+pub fn follow(path: PathBuf, cx: &mut App) {
+    if allowed(&path, cx) { LookManager::switch(path, cx) } else { LookManager::close(cx) }
 }
 
 /// Sistem geneli Hızlı Bakış: kanca ve Explorer'dan açılan önizlemenin kaynağı.
@@ -170,7 +181,7 @@ fn handle(m: HookMsg, cx: &mut App) {
         },
         LookAction::SelectionMoved if visible => {
             if let Some(p) = m.path {
-                LookManager::switch(p, cx);
+                follow(p, cx);
             }
         }
         LookAction::RunAndClose if visible => {
@@ -214,7 +225,7 @@ fn watch_selection(cx: &mut App) {
                 })
                 .await;
             if let Some(p) = path {
-                cx.update(|cx| LookManager::switch(p, cx));
+                cx.update(|cx| follow(p, cx));
             }
         }
         cx.update(|cx| cx.default_global::<LookSystem>().watching = false);

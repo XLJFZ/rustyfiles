@@ -334,6 +334,9 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
         ..Default::default()
     };
     let key_open = key.clone();
+    // The app window keeps its active look while the popup has the keyboard. Before the popup opens: it takes the foreground while it
+    // opens, and Windows tells the app window then; told too late, its Mica or Acrylic went flat under an open list (issue 6183).
+    gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
     let opened = cx.open_window_sync(opts, move |w, cx| {
         let hwnd = theme::style_popup(w, cx, dark, liquid);
         crate::glass::keep_out_of_capture(hwnd);
@@ -341,8 +344,6 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
     });
     match opened {
         Ok(h) => {
-            // the app window keeps its active look while the popup has the keyboard
-            gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
             cx.default_global::<Host>().open = Some(OpenPopup {
                 window: h.into(),
                 owner: main,
@@ -353,7 +354,10 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
                 restore: None,
             });
         }
-        Err(e) => log::warn!("select popup: {e:#}"),
+        Err(e) => {
+            gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+            log::warn!("select popup: {e:#}");
+        }
     }
 }
 

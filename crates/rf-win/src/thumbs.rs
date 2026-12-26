@@ -13,7 +13,10 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DIBSECTION, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP,
     HGDIOBJ, ReleaseDC,
 };
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_BELOW_NORMAL,
+    THREAD_PRIORITY_NORMAL,
+};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
@@ -205,6 +208,129 @@ pub fn set_video_thumbnail(f: fn(&Path, u32) -> Option<Bgra>) {
     let _ = VIDEO_THUMBNAIL.set(f);
 }
 
+thread_local! {
+    /// Set on a pool worker while it is making the tiles of a folder that was just opened (`Burst`).
+    static BURST_TILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_burst() -> bool {
+    BURST_TILE.with(|c| c.get())
+}
+
+/// After a folder opens, its first tiles are the ones the user is looking at: for this long they are made at normal
+/// priority instead of the background one (issue 1342). After it the workers are back in background mode, however much
+/// is left in the folder. 48 cold PNGs at 256 px on 8 cores: 2.7 s through the shell in background mode, 0.64 s here.
+const BURST: std::time::Duration = std::time::Duration::from_millis(2000);
+/// The pool counts as quiet after this long with nothing to do: only a folder that was just opened gets a burst, not
+/// a folder being scrolled through for minutes (whose workers never go idle for this long).
+const QUIET: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether the workers may run at normal priority right now, and until when.
+struct Burst {
+    until: Mutex<Option<std::time::Instant>>,
+    quiet_since: Mutex<Option<std::time::Instant>>,
+}
+
+impl Default for Burst {
+    fn default() -> Self {
+        // a pool that has just been made is quiet: the first folder opened in the app gets its burst too
+        Self { until: Mutex::new(None), quiet_since: Mutex::new(Some(std::time::Instant::now())) }
+    }
+}
+
+impl Burst {
+    /// Called when a worker finds nothing left to do. The burst is not cut short by it: the grid asks for its tiles a
+    /// frame at a time, so the queue is empty between frames while the folder is still being filled.
+    fn quiet(&self) {
+        let mut q = self.quiet_since.lock();
+        if q.is_none() {
+            *q = Some(std::time::Instant::now());
+        }
+    }
+
+    fn start(&self) {
+        let mut u = self.until.lock();
+        let now = std::time::Instant::now();
+        // A deadline that already ran out is replaced: no worker may have called `wanted` since the last folder ended,
+        // and the spent deadline would otherwise refuse the next folder opened within the same breath (issue 1342).
+        if u.is_none_or(|t| now >= t) {
+            *u = Some(now + BURST);
+        }
+    }
+
+    /// Called for every request the pool is given: only the first of a folder that was just opened starts a burst.
+    fn arm(&self) {
+        let mut q = self.quiet_since.lock();
+        let quiet = q.is_some_and(|t| t.elapsed() >= QUIET);
+        *q = None;
+        drop(q);
+        if quiet {
+            self.start();
+        }
+    }
+
+    /// Whether the next picture should be made at normal priority.
+    fn wanted(&self) -> bool {
+        let mut u = self.until.lock();
+        match *u {
+            Some(t) if std::time::Instant::now() < t => true,
+            Some(_) => {
+                *u = None;
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// A maker of the shell's own picture in a process of its own, which the program registers (`set_outside_shell`): the helper is the
+/// program's exe, so rf-app starts it. It answers `None` when the helper has no picture, dies or takes too long.
+static OUTSIDE_SHELL: std::sync::OnceLock<fn(&Path, u32) -> Option<Bgra>> = std::sync::OnceLock::new();
+
+/// Registers the maker of the shell's pictures outside this process (once; a second call is ignored).
+pub fn set_outside_shell(f: fn(&Path, u32) -> Option<Bgra>) {
+    let _ = OUTSIDE_SHELL.set(f);
+}
+
+/// The shell's picture made in this process, for the helper that [`set_outside_shell`]'s maker asks: a folder's preview (or its icon),
+/// a file's own picture or nothing. Blocking.
+pub fn shell_picture_here(path: &Path, size: u32) -> Option<Bgra> {
+    keep_gdiplus_alive();
+    shell_image(path, size, if path.is_dir() { Kind::Thumbnail } else { Kind::ThumbnailOnly }).ok()
+}
+
+/// Whether the shell's picture of `path` would load a DLL from outside Windows that must not run in this process: a PDF's provider, or
+/// for a folder the provider of any file in it.
+///
+/// WHY a folder (issue 5483: a folder of folders with PDFs ended the program): the shell draws a folder's first files on its preview,
+/// and loads their providers into the process that asks, exactly as for the files themselves.
+fn loads_foreign_provider(path: &Path) -> Result<bool, thumb_limit::NoAnswer> {
+    if path.is_dir() {
+        return holds_foreign_within(thumb_limit::LIMIT, path, foreign_picture_provider);
+    }
+    Ok(path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) && foreign_picture_provider("pdf"))
+}
+
+/// [`holds_foreign`] with a time limit: a share can answer for the folder itself and never list it, and the worker that waited for
+/// the list would be held for good, as with the shell's own call (issue 2193).
+fn holds_foreign_within(wait: std::time::Duration, folder: &Path, foreign: impl Fn(&str) -> bool + Send + 'static) -> Result<bool, thumb_limit::NoAnswer> {
+    let f = folder.to_path_buf();
+    thumb_limit::run_within(wait, folder, move || holds_foreign(&f, foreign))
+}
+
+/// How many names of a folder are looked at by [`holds_foreign`]; a folder with more counts as holding such a file.
+const FOREIGN_LOOK: usize = 2000;
+
+/// Whether a file directly in `folder` (the shell does not look deeper) has an extension that `foreign` says yes to.
+fn holds_foreign(folder: &Path, foreign: impl Fn(&str) -> bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else { return false };
+    entries.flatten().enumerate().any(|(i, e)| {
+        i >= FOREIGN_LOOK
+            || Path::new(&e.file_name()).extension().and_then(|x| x.to_str()).is_some_and(|x| x.len() <= 32 && foreign(&x.to_ascii_lowercase()))
+                && e.file_type().is_ok_and(|t| !t.is_dir())
+    })
+}
+
 /// The folder of [`stand_in`]s.
 fn stand_in_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("rustyfiles-icon-types")
@@ -283,6 +409,19 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         {
             return Ok(b);
         }
+        // An ordinary picture file (JPEG, PNG, BMP, GIF, TIFF, WebP) decoded where the call is made: the shell hands a
+        // thumbnail of such a file over through its thumbnail cache, a handler and another apartment, and with several
+        // tiles asked for at once it is both slower and unsteadier (issue 1342). 48 cold tiles at 256 px, five
+        // alternating runs: PNG 1.4 s through the shell and 0.65 s here (2.2x), progressive JPEG 9.8 s and 3.7 s
+        // (2.6x), baseline JPEG 0.56 s and 0.47 s.
+        //
+        // Read by our own decoder rather than by WIC's: on a 6 MP progressive JPEG zune-jpeg took 130 to 230 ms a tile
+        // where WIC took 200 to 2400 ms, the same picture in the same process. Only while the folder's first tiles are
+        // being made at normal priority (`Burst`): in background mode the shell is the better deal, because it decodes
+        // in another process at its own priority.
+        if in_burst() && crate::pane_picture::handles(path) && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size) {
+            return Ok(b);
+        }
     }
     // A customised folder's icon straight from the file its desktop.ini names. The shell keeps a folder's desktop.ini in this
     // process: asked again after the icon was changed a second time, it gave the first icon back (issue 65). A file that gives no
@@ -313,13 +452,33 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         return Ok(b);
     }
     // The same for a PDF with a provider from outside Windows: Adobe's PDFShell64.dll ended the program seven times on one folder
-    // of PDFs (issue 5483). A PDF Windows cannot draw (a password) still goes to the shell.
+    // of PDFs (issue 5483). A PDF Windows cannot draw (a password) goes to the shell in the helper process below.
     if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
         && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
         && foreign_picture_provider("pdf")
         && let Some(b) = pdf_first_page(path, size)
     {
         return Ok(b);
+    }
+    // What is left that would load such a DLL is asked of the shell in a process of its own: a crash there costs one picture.
+    if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        && let Some(outside) = OUTSIDE_SHELL.get()
+    {
+        match loads_foreign_provider(path) {
+            Ok(false) => {}
+            Ok(true) => {
+                return match (outside(path, size), kind) {
+                    (Some(b), _) => Ok(b),
+                    (None, Kind::Thumbnail) => shell_image(path, size, Kind::Icon),
+                    (None, _) => Err(anyhow::anyhow!("no picture for {}", path.display())),
+                };
+            }
+            // (the helper is not asked either: it would wait for the same share, and a few such waits switch it off for every folder)
+            Err(why) => {
+                log::warn!("thumbnail: the folder {} was not listed ({why:?})", path.display());
+                return Err(anyhow::anyhow!("the folder did not answer: {why:?}"));
+            }
+        }
     }
     keep_gdiplus_alive();
     // A provider that never answers must not hold a worker for good (issue 2193): the shell call is made on a thread of its own,
@@ -621,6 +780,12 @@ fn picture_only_shell(path: &Path, size: u32) -> Option<Bgra> {
     r
 }
 
+/// How many bytes a 32-bit picture takes; `None` for one past 1 GB. A thumbnail handler can hand over any size, and in 32 bits the
+/// product wrapped to a small buffer that Windows then wrote past (reported privately).
+pub(crate) fn bgra_bytes(w: u32, h: u32) -> Option<usize> {
+    (w as usize).checked_mul(h as usize)?.checked_mul(4).filter(|n| *n <= 1 << 30)
+}
+
 fn hbitmap_to_bgra(hbmp: HBITMAP, icon_or_folder: bool) -> anyhow::Result<Bgra> {
     unsafe {
         let mut ds = DIBSECTION::default();
@@ -633,7 +798,7 @@ fn hbitmap_to_bgra(hbmp: HBITMAP, icon_or_folder: bool) -> anyhow::Result<Bgra> 
         // Let GDI hand the rows over top-down: the DIB's own row order can't be trusted (for
         // EXIF-rotated photos the shell returns a top-down section that GetObject reports as
         // bottom-up, which turned those thumbnails upside down).
-        let mut data = vec![0u8; (w * h * 4) as usize];
+        let mut data = vec![0u8; bgra_bytes(w, h).ok_or_else(|| anyhow::anyhow!("picture of {w} x {h}"))?];
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -823,14 +988,23 @@ fn refresh_path_key(path: &Path) -> String {
     trimmed.to_ascii_lowercase()
 }
 
-/// The folders refreshed (F5) since the start -> monotonic refresh generation counter.
-static REFRESHED: Mutex<Option<std::collections::HashMap<String, u32>>> = Mutex::new(None);
-/// Global monotonic epoch bumped under `REFRESHED` on every F5 refresh so hot-path callers (`file_picture_key`)
-/// skip both the mutex and string allocation when no folder has been refreshed (or when the current folder is cached).
+#[derive(Clone, Default)]
+struct PictureRefresh {
+    folder: u32,
+    files: std::collections::HashMap<Arc<str>, u32>,
+}
+
+impl PictureRefresh {
+    fn generation(&self, name: &str) -> u32 {
+        self.files.get(name).copied().unwrap_or(self.folder)
+    }
+}
+
+static REFRESHED: Mutex<Option<std::collections::HashMap<String, Arc<PictureRefresh>>>> = Mutex::new(None);
 static REFRESH_EPOCH: AtomicU64 = AtomicU64::new(0);
 thread_local! {
-    /// Per-thread 1-entry cache of `(epoch, dir, dir_gen)` for [`refresh_generation`].
-    static REFRESH_GEN_CACHE: RefCell<(u64, PathBuf, u32)> = const { RefCell::new((0, PathBuf::new(), 0)) };
+    // Scrolling a folder reuses one snapshot without taking a lock or allocating per tile.
+    static REFRESH_GEN_CACHE: RefCell<(u64, PathBuf, Option<Arc<PictureRefresh>>)> = const { RefCell::new((0, PathBuf::new(), None)) };
 }
 /// Requests `(normalised path, size, fit, kind)` already rebuilt for a given folder refresh generation so F5 forces a fresh
 /// decode once without permanently bypassing the on-disk thumbnail cache on subsequent scrolls.
@@ -840,39 +1014,48 @@ const REBUILT_FOR_GEN_LIMIT: usize = 8192;
 /// F5 in `dir`. Invalidates cached thumbnails and per-file icons for `dir` so images rewritten externally (even when
 /// `Date Modified` is preserved, issue #4192) and replaced programs/shortcuts are decoded freshly from disk.
 pub fn refresh_pictures_of(dir: &Path) {
-    let mut map = REFRESHED.lock();
-    let entry = map.get_or_insert_with(Default::default).entry(refresh_path_key(dir)).or_insert(0);
-    *entry = entry.wrapping_add(1).max(1);
-    REFRESH_EPOCH.fetch_add(1, Ordering::Release);
+    refresh_named_pictures(dir, &[]);
 }
 
-/// The manual-refresh (F5) generation for `dir` (`0` until [`refresh_pictures_of`] is called on `dir`).
-///
-/// Uses a lock-free atomic fast path (`0` refreshes) plus a per-thread single-folder cache so per-tile render calls
-/// incur zero mutex locks and zero heap allocations during scrolling.
-pub fn refresh_generation(dir: &Path) -> u32 {
-    let epoch = REFRESH_EPOCH.load(Ordering::Acquire);
-    if epoch == 0 {
-        return 0;
+/// A watcher patch lists the exact names from the directory. An empty list means F5.
+/// Bound the exceptions per folder by falling back to one folder refresh after a large batch.
+pub fn refresh_named_pictures(dir: &Path, names: &[Arc<str>]) {
+    let mut map = REFRESHED.lock();
+    let entry = map.get_or_insert_with(Default::default).entry(refresh_path_key(dir)).or_default();
+    let generation = (REFRESH_EPOCH.fetch_add(1, Ordering::Release).wrapping_add(1) as u32).max(1);
+    if names.is_empty() || entry.files.len() + names.len() > 1024 {
+        *entry = Arc::new(PictureRefresh { folder: generation, ..Default::default() });
+    } else {
+        let state = Arc::make_mut(entry);
+        state.files.extend(names.iter().map(|name| (name.clone(), generation)));
     }
+}
+
+pub fn refresh_generation(dir: &Path) -> u32 {
+    picture_generation(dir, "")
+}
+
+pub fn picture_generation(dir: &Path, name: &str) -> u32 {
+    let epoch = REFRESH_EPOCH.load(Ordering::Acquire);
+    if epoch == 0 { return 0; }
     if let Ok(Some(cached)) = REFRESH_GEN_CACHE.try_with(|cell| {
         let c = cell.borrow();
-        (c.0 == epoch && c.1.as_path() == dir).then_some(c.2)
+        (c.0 == epoch && c.1.as_path() == dir).then(|| c.2.as_ref().map_or(0, |s| s.generation(name)))
     }) {
         return cached;
     }
-    let (generation, snap_epoch) = {
+    let (state, snap_epoch) = {
         let map = REFRESHED.lock();
         let snap = REFRESH_EPOCH.load(Ordering::Acquire);
-        let generation = map.as_ref().and_then(|m| m.get(&refresh_path_key(dir)).copied()).unwrap_or(0);
-        (generation, snap)
+        (map.as_ref().and_then(|m| m.get(&refresh_path_key(dir)).cloned()), snap)
     };
+    let generation = state.as_ref().map_or(0, |s| s.generation(name));
     let _ = REFRESH_GEN_CACHE.try_with(|cell| {
         let mut c = cell.borrow_mut();
         c.0 = snap_epoch;
         c.1.clear();
         c.1.push(dir);
-        c.2 = generation;
+        c.2 = state;
     });
     generation
 }
@@ -919,6 +1102,14 @@ pub fn has_own_picture(name: &str) -> bool {
 // Pictures kept under 4 and 5 had the colours of straight-alpha icons divided by their alpha a second time.
 const KEPT_ICON: u8 = 6;
 const KEPT_FOLDER: u8 = 7;
+// Videos kept under 1 that start black had Windows' choice: the player's icon, or the same intro on every episode (issue 5878).
+const KEPT_VIDEO: u8 = 8;
+
+/// Whether `path` has the name of a video our own engine makes the picture of (`rustdecoder::container::EXTENSIONS`).
+fn is_video_name(path: &Path) -> bool {
+    const EXTS: [&str; 16] = ["mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
 
 /// The picture of a refreshed program or shortcut: Windows is told the file changed, and a program's icon is read from the
 /// file itself.
@@ -959,7 +1150,9 @@ fn make_or_read_with_cache(
     if matches!(req.kind, Kind::Cloud) || (!matches!(req.kind, Kind::Icon) && is_online_only_path(&req.path)) {
         return make();
     }
-    let dir_gen = req.path.parent().map(refresh_generation).unwrap_or(0);
+    let dir_gen = req.path.parent().map(|dir| {
+        picture_generation(dir, req.path.file_name().and_then(|s| s.to_str()).unwrap_or(""))
+    }).unwrap_or(0);
     if !matches!(req.kind, Kind::ThumbnailOnly | Kind::CachedThumbnail)
         && req.path.to_str().is_some_and(has_own_picture)
         && dir_gen > 0
@@ -967,6 +1160,7 @@ fn make_or_read_with_cache(
         return remade(req);
     }
     let kind = match req.kind {
+        Kind::Thumbnail if is_video_name(&req.path) => KEPT_VIDEO,
         Kind::Thumbnail => 1,
         Kind::ThumbnailOnly => 2,
         // Windows already keeps these pictures. Do not query file metadata or write another disk-cache entry.
@@ -1176,6 +1370,7 @@ pub struct ThumbPool {
     wake_quick: Sender<()>,
     on_done: Arc<dyn Fn(Response) + Send + Sync>,
     lane: std::sync::OnceLock<Lane>,
+    burst: Arc<Burst>,
 }
 
 impl ThumbPool {
@@ -1194,29 +1389,62 @@ impl ThumbPool {
         // (the pictures of a portable device being made by the workers right now: see `DEVICE_AT_ONCE`)
         let device_busy = Arc::new(AtomicUsize::new(0));
         keep_gdiplus_alive();
+        let burst = Arc::new(Burst::default());
         for i in 0..=workers {
             let quick_only = i == workers;
             let stack = stack.clone();
             let device_busy = device_busy.clone();
             let rx = if quick_only { rx_quick.clone() } else { rx.clone() };
             let on_done = on_done.clone();
+            let burst = burst.clone();
             std::thread::Builder::new()
                 .name(if quick_only { "rf-thumb-quick".to_string() } else { format!("rf-thumb-{i}") })
                 .spawn(move || {
-                    if !foreground {
+                    // Background mode lowers CPU *and* I/O priority: never compete with the user's work. Except for
+                    // the first tiles of a folder the user has just opened, which are the ones they are looking at
+                    // (`Burst`): a tile made while the burst lasts is decoded here, which is the point of it (issue 1342).
+                    // A pool made for the foreground (`with_priority`, the desktop at sign-in) stays at normal priority
+                    // throughout, burst or not, and never decodes in-process — these are shell icons, not a folder's
+                    // tiles: `want` below holds such a worker at normal priority and off the burst.
+                    let mut normal = foreground;
+                    let set = |want: bool| {
                         unsafe {
-                            // Background mode lowers CPU *and* I/O priority: never compete with the user's work.
-                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                            let _ = SetThreadPriority(GetCurrentThread(), if want { THREAD_MODE_BACKGROUND_END } else { THREAD_MODE_BACKGROUND_BEGIN });
+                            let _ = SetThreadPriority(GetCurrentThread(), if want { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL });
                         }
-                        // (the shell calls this worker makes run on threads of their own: they start in background mode too)
-                        thumb_limit::set_background(true);
-                    }
+                        // (the shell calls this worker makes run on threads of their own: they follow this too)
+                        thumb_limit::set_background(!want);
+                    };
+                    set(foreground);
                     ensure_com();
                     while rx.recv().is_ok() {
                         loop {
                             let req = take_next(&mut stack.lock(), quick_only, &device_busy);
-                            let Some(req) = req else { break };
+                            let Some(req) = req else {
+                                burst.quiet();
+                                // Going idle ends this worker's part in the burst, whatever is left in the folder: its
+                                // next request is a new frame or a new folder, and `arm`/`start` decide then whether
+                                // that one is a burst. Without this the thread-local would stay set and the worker
+                                // would decode in-process at background priority — the case the burst exists to avoid.
+                                // A foreground worker instead returns to the priority it was made with.
+                                BURST_TILE.with(|c| c.set(false));
+                                if foreground {
+                                    set(true);
+                                    normal = true;
+                                } else {
+                                    set(false);
+                                    normal = false;
+                                }
+                                break;
+                            };
+                            let want = foreground || burst.wanted();
+                            if want != normal {
+                                set(want);
+                                normal = want;
+                                // In-process decoding is the burst's, not the foreground pool's: the desktop's workers
+                                // are at normal priority already and make shell icons, so the flag stays off for them.
+                                BURST_TILE.with(|c| c.set(!foreground && want));
+                            }
                             let started = std::time::Instant::now();
                             let image = make_or_read(&req);
                             if on_device(&req.path) {
@@ -1232,13 +1460,14 @@ impl ThumbPool {
                 })
                 .ok();
         }
-        Self { stack, wake, wake_quick, on_done, lane: std::sync::OnceLock::new() }
+        Self { stack, wake, wake_quick, on_done, lane: std::sync::OnceLock::new(), burst }
     }
 
     pub fn request(&self, req: Request) {
         if req.urgent {
             return self.request_urgent(req);
         }
+        self.burst.arm();
         let quick = is_quick(&req);
         let mut s = self.stack.lock();
         // Bound the backlog: drop the oldest (scrolled-away) requests.
@@ -1275,11 +1504,47 @@ impl ThumbPool {
         if let Some(l) = self.lane.get() {
             l.queue.lock().clear();
         }
+        // Navigating to another folder: what it asks for next is what the user is about to look at (issue 1342).
+        self.burst.start();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A size that wraps in 32 bits is refused, not read into a buffer of what is left of it.
+    #[test]
+    fn a_picture_too_big_for_its_size_to_be_counted_is_refused() {
+        assert_eq!(super::bgra_bytes(256, 256), Some(262_144));
+        assert_eq!(super::bgra_bytes(65_536, 16_385), None, "in 32 bits this came to 262144");
+        assert_eq!(super::bgra_bytes(u32::MAX, u32::MAX), None);
+    }
+
+    /// Issue 1342: the tiles of a folder just opened are made at normal priority, and asking for them a frame at a time
+    /// (which empties the queue between frames) must not end that early.
+    #[test]
+    fn a_folder_just_opened_keeps_its_tiles_at_normal_priority() {
+        let b = super::Burst::default();
+        assert!(!b.wanted(), "a pool with nothing to do runs in background mode");
+        b.start();
+        assert!(b.wanted(), "an opened folder starts the burst");
+        b.quiet();
+        assert!(b.wanted(), "the queue empty between two frames is not the end of it");
+        b.start();
+        assert!(b.wanted(), "a second clear does not push the end further out");
+    }
+
+    /// A burst whose deadline has run out while the queue was empty is replaced when the next folder opens, rather
+    /// than leaving that folder with no burst until a worker happens to call `wanted` (issue 1342).
+    #[test]
+    fn an_expired_burst_is_replaced_when_the_next_folder_opens() {
+        let b = super::Burst::default();
+        b.start();
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        *b.until.lock() = Some(expired);
+        b.start();
+        assert!(b.wanted(), "the next folder opens with a burst of its own");
+    }
+
     #[test]
     fn the_newest_frame_is_served_first_and_in_the_order_it_asked() {
         use std::time::{Duration, Instant};
@@ -1345,6 +1610,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(super::is_common_picture(Path::new("a.JPG")) && super::is_common_picture(Path::new("b.png")));
         assert!(!super::is_common_picture(Path::new("c.mp4")) && !super::is_common_picture(Path::new("d")));
+    }
+
+    /// Issue 5483: a folder is judged by the files directly in it, as the shell draws only those on its preview.
+    #[test]
+    fn a_folder_with_a_file_of_a_foreign_provider_is_told_from_one_without() {
+        let dir = std::env::temp_dir().join(format!("rf-foreign-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("deep")).unwrap();
+        std::fs::create_dir_all(dir.join("a folder.pdf")).unwrap();
+        std::fs::write(dir.join("deep").join("a.pdf"), b"").unwrap();
+        std::fs::write(dir.join("a.txt"), b"").unwrap();
+        let holds = || super::holds_foreign(&dir, |e| e == "pdf");
+        assert!(!holds(), "only a folder of that name, and a file deeper down");
+        std::fs::write(dir.join("b.PDF"), b"").unwrap();
+        assert!(holds());
+        assert!(!super::holds_foreign(&dir, |_| false));
+        assert!(!super::holds_foreign(&dir.join("not there"), |_| true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder whose list never comes must not hold the worker (issue 5483), and one that answers is still judged.
+    #[test]
+    fn a_folder_that_is_never_listed_is_given_up_on() {
+        use std::time::{Duration, Instant};
+        // (an ending of its own: calls given up on are counted by drive and ending, for every test here)
+        let dir = std::env::temp_dir().join(format!("rf-stalled-folder.t{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.pdf"), b"").unwrap();
+        assert_eq!(super::holds_foreign_within(Duration::from_secs(5), &dir, |e| e == "pdf"), Ok(true));
+        let started = Instant::now();
+        let stalled = super::holds_foreign_within(Duration::from_millis(100), &dir, |_| {
+            std::thread::sleep(Duration::from_secs(3));
+            true
+        });
+        assert_eq!(stalled, Err(super::thumb_limit::NoAnswer::TooSlow));
+        assert!(started.elapsed() < Duration::from_secs(2), "not waited out: {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1790,6 +2092,21 @@ mod tests {
             out.extend_from_slice(&[b, g, r]);
         }
         out
+    }
+
+    #[test]
+    fn named_refresh_leaves_neighbours_alone_until_f5() {
+        let dir = Path::new("named-refresh-4192");
+        let name = "a.b.JPG";
+        refresh_named_pictures(dir, &[name.into()]);
+        let first = picture_generation(dir, name);
+        assert_ne!(first, 0);
+        assert_eq!(picture_generation(dir, "a.b.NEF"), 0);
+        refresh_named_pictures(dir, &[name.into()]);
+        assert_ne!(picture_generation(dir, name), first);
+        refresh_pictures_of(dir);
+        assert_eq!(picture_generation(dir, name), refresh_generation(dir));
+        assert_ne!(picture_generation(dir, "a.b.NEF"), 0);
     }
 
     /// Issue #4192: pressing F5 bumps the generation only for the refreshed folder (case-insensitive, trailing-slash safe).

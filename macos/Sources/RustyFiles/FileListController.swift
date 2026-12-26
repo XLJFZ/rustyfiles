@@ -2301,7 +2301,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         b.menu.addItem(FerryMenu.make(for: urls))
         if singleDir, let u = urls.first {
             b.separator()
-            b.add(String(localized: "Open in Terminal"), "square-terminal") { MenuActions.openInTerminal(u) }
+            MenuActions.addTerminalRows(b, u)
             b.add(String(localized: "Disk usage"), "chart-pie") { [weak self] in self?.onDiskUsage?(u) }
             if Editors.offered(for: u) { b.add(String(localized: "Open in \(Editors.name)"), "code") { Editors.open([u]) } }
             // Advanced › Show “Flatten folder”
@@ -2458,7 +2458,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
         if let dir = url, dir.isFileURL {
             b.separator()
-            b.add(String(localized: "Open in Terminal"), "square-terminal") { MenuActions.openInTerminal(dir) }
+            MenuActions.addTerminalRows(b, dir)
             // Developer tools › “Open in editor”
             if Editors.offered(for: dir) { b.add(String(localized: "Open in \(Editors.name)"), "code") { Editors.open([dir]) } }
             if archive == nil, !isGathered { gitBackgroundMenu(b, dir: dir) }

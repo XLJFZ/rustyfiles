@@ -61,6 +61,7 @@ pub mod sysparams;
 pub mod overlays;
 pub mod press_activate;
 pub mod syncroots;
+pub mod syncstatus;
 pub mod git;
 pub mod grant_access;
 pub mod git_program;
@@ -86,6 +87,7 @@ pub mod nameindex;
 pub mod netprobe;
 pub mod organize;
 pub mod osver;
+pub mod vblank;
 pub mod pkgverbs;
 pub mod portable;
 pub mod neighbours;
@@ -95,6 +97,7 @@ pub mod ownfolder;
 pub mod picker_uia;
 pub mod taskbar_autohide;
 pub mod taskbar_hide;
+pub mod taskbar_pin;
 pub mod taskbar_progress;
 pub mod usn;
 pub mod ethernet;
@@ -127,9 +130,11 @@ pub mod search;
 pub mod runcmd;
 pub mod runfind;
 pub mod settingscat;
+pub mod stdhandles;
 pub mod shell;
 pub mod shellfolder;
 pub mod sysstatus;
+pub mod junction;
 pub mod shortcut;
 pub mod internet_shortcut;
 pub mod app_icon;
@@ -212,5 +217,31 @@ pub fn process_age_ms() -> u64 {
         let now = GetSystemTimePreciseAsFileTime();
         let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
         t(now).saturating_sub(t(created)) / 10_000
+    }
+}
+
+/// Loads one of Windows' own DLLs from System32 and nowhere else. By a bare name Windows looks beside our program first, and a DLL
+/// put there under that name would run inside rustyfiles.
+///
+/// # Safety
+/// As `LoadLibraryW`: the DLL's start code runs.
+pub(crate) unsafe fn load_system_dll(name: windows::core::PCWSTR) -> windows::core::Result<windows::Win32::Foundation::HMODULE> {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn windows_own_dlls_load_and_their_calls_are_found() {
+        use windows::Win32::System::LibraryLoader::GetProcAddress;
+        use windows::core::{s, w};
+        unsafe {
+            let mpr = super::load_system_dll(w!("mpr.dll")).unwrap();
+            assert!(GetProcAddress(mpr, s!("WNetRestoreSingleConnectionW")).is_some());
+            let power = super::load_system_dll(w!("powrprof.dll")).unwrap();
+            assert!(GetProcAddress(power, s!("PowerGetEffectiveOverlayScheme")).is_some());
+            assert!(super::load_system_dll(w!("rf-no-such-library.dll")).is_err());
+        }
     }
 }

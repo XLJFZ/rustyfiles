@@ -130,6 +130,30 @@ fn head_only_reading_stops_after_the_first_clusters() {
     assert_eq!(again.video().unwrap().samples.len(), fv.samples.len());
 }
 
+/// A thumbnail from further in reads the clusters there through the file's index, and what it has is a piece of the full table.
+#[test]
+fn a_part_further_in_is_found_through_the_index() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    let small = ["-cluster_size_limit", "30000", "-cluster_time_limit", "300"];
+    let clip = make_mkv("mkv_h264_part.mkv", H264, &["-c:a", "aac"], &small);
+    let full = mkv::read(&mut File::open(&clip).unwrap()).unwrap();
+    let part = mkv::with_part_at(0.5, || mkv::read(&mut File::open(&clip).unwrap()).unwrap());
+    let (fv, pv) = (full.video().unwrap(), part.video().unwrap());
+    assert!(!pv.samples.is_empty() && pv.samples.len() < fv.samples.len(), "{} of {}", pv.samples.len(), fv.samples.len());
+    let key = pv.samples.iter().find(|s| s.key).expect("a sync sample");
+    assert!(key.pts > 0 && key.pts <= 1500, "the sync sample before the middle of 3 s, not {}", key.pts);
+    for s in &pv.samples {
+        assert!(fv.samples.iter().any(|f| (f.offset, f.size, f.pts, f.key) == (s.offset, s.size, s.pts, s.key)));
+    }
+    // a stream without an index gives its start
+    let live = make_mkv("mkv_h264_part_live.mkv", H264, &["-c:a", "aac"], &["-live", "1"]);
+    let part = mkv::with_part_at(0.5, || mkv::read(&mut File::open(&live).unwrap()).unwrap());
+    assert_eq!(part.video().unwrap().samples[0].pts, mkv::read(&mut File::open(&live).unwrap()).unwrap().video().unwrap().samples[0].pts);
+}
+
 #[test]
 fn live_stream_unknown_sizes() {
     check_clip("mkv_h264_live.mkv", H264, &["-c:a", "aac"], &["-live", "1"], is_aac);

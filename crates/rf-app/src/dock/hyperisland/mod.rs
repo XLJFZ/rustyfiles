@@ -22,7 +22,7 @@ use std::time::Duration;
 use gpui::*;
 use rf_win::dock::hyperisland::{self as rules, Activity, Form, Island};
 use rf_win::dock::hyperisland::notice::{Action, Notice};
-use rf_win::dock::layout::Rect;
+use rf_win::dock::layout::{DockEdge, Rect};
 use rf_win::dock::panel as geo;
 
 use super::backdrop;
@@ -69,6 +69,8 @@ struct Hyper {
     scale: f32,
     /// The monitor it stands on (another monitor: it rises anew there).
     mon: Option<host::MonId>,
+    /// The dock's edge it stands beside (the bottom in full screen, whatever the dock's edge).
+    edge: DockEdge,
 }
 
 impl Global for Hyper {}
@@ -122,6 +124,7 @@ fn start(cx: &mut App) {
         motion: Motion::instant(none, none),
         scale,
         mon: None,
+        edge: DockEdge::Bottom,
     });
     let started = sources::start(cx);
     if let Some(h) = hyper_mut(cx) {
@@ -220,11 +223,17 @@ pub fn apply(event: Event, cx: &mut App) {
     refresh(cx);
 }
 
-/// The small pill on the island's top edge (or the monitor's bottom) the capsule grows out of and shrinks back into.
-fn seed_of(target: Rect, scale: f32) -> Rect {
+/// The small pill on the capsule's side facing the dock (or the monitor's bottom) it grows out of and shrinks back into; beside a
+/// vertical dock on its middle line, so that it stays inside the window.
+fn seed_of(target: Rect, scale: f32, edge: DockEdge) -> Rect {
     let w = (44.0 * scale).round() as i32;
     let cx = (target.left + target.right) / 2;
-    Rect::new(cx - w / 2, target.bottom, cx - w / 2 + w, target.bottom)
+    let y = match edge {
+        DockEdge::Bottom => target.bottom,
+        DockEdge::Top => target.top,
+        DockEdge::Left | DockEdge::Right => (target.top + target.bottom) / 2,
+    };
+    Rect::new(cx - w / 2, y, cx - w / 2 + w, y)
 }
 
 /// Shows what the model says: rises, changes size, or shrinks back.
@@ -319,7 +328,8 @@ fn refresh_with_notice(request: Option<rules::pipe::Request>, cx: &mut App) {
         schedule(cx);
         return;
     }
-    let Some((scale, _)) = host::monitor_work(cx) else { return };
+    let Some((scale, work)) = host::monitor_work(cx) else { return };
+    let edge = if full_screen { DockEdge::Bottom } else { host::dock_edge(cx) };
     let anchor = if full_screen {
         docks.iter().find(|(m, _)| *m == mon).map_or(target_mon, |(_, r)| *r)
     } else {
@@ -341,13 +351,19 @@ fn refresh_with_notice(request: Option<rules::pipe::Request>, cx: &mut App) {
     // the window: centred on the capsule's place, as large as the largest capsule, standing on the same bottom edge
     let (fw, fh) = frame_size();
     let (fw, fh) = ((fw * scale).round() as i32, (fh * scale).round() as i32);
-    let mid = (target.left + target.right) / 2;
-    let frame = Rect::new(mid - fw / 2, target.bottom - fh, mid - fw / 2 + fw, target.bottom);
+    let (target, frame) = if edge == DockEdge::Bottom {
+        let mid = (target.left + target.right) / 2;
+        (target, Rect::new(mid - fw / 2, target.bottom - fh, mid - fw / 2 + fw, target.bottom))
+    } else {
+        let place = |size| rules::beside_dock(anchor, work, edge, scale, size);
+        (place((target.width(), target.height())), place((fw, fh)))
+    };
     let animate = crate::settings::animations();
     let Some(h) = hyper_mut(cx) else { return };
-    let moved = h.mon.is_some_and(|m| m != mon);
+    let moved = h.mon.is_some_and(|m| m != mon) || h.edge != edge;
+    h.edge = edge;
     let rising = !shown || moved || closing;
-    let from = if rising && !(closing && !moved) { seed_of(target, scale) } else { h.motion.at(now) };
+    let from = if rising && !(closing && !moved) { seed_of(target, scale, edge) } else { h.motion.at(now) };
     h.motion = if animate { Motion::new(from, target, now) } else { Motion::instant(from, target) };
     let place = h.frame != frame || !shown || moved;
     h.frame = frame;
@@ -384,7 +400,7 @@ fn close(cx: &mut App) {
     let animate = crate::settings::animations();
     let Some(h) = hyper_mut(cx) else { return };
     let from = h.motion.at(now);
-    let seed = seed_of(from, h.scale);
+    let seed = seed_of(from, h.scale, h.edge);
     h.motion = if animate { Motion::new(from, seed, now) } else { Motion::instant(from, seed) };
     h.closing = true;
     h.timer = None;

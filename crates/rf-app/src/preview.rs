@@ -99,9 +99,8 @@ pub struct Preview {
     player: Option<PlayerUi>,
     /// The file whose playback was last stopped part way, where (seconds) and its length: Play on it goes on from there (`left_at`).
     resume: Option<(PathBuf, f64, f64)>,
-    /// The last picture shown: it stays briefly while the next file of the same kind loads, so arrowing through photos or videos
-    /// doesn't flash a type icon.
-    last_thumb: Option<std::sync::Arc<RenderImage>>,
+    /// Keep a picture briefly between files of one kind, until the target is refreshed.
+    last_thumb: Option<(std::sync::Arc<RenderImage>, u32)>,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
     archive_copy: Option<(PathBuf, PathBuf)>,
     _archive_task: Option<Task<()>>,
@@ -109,6 +108,8 @@ pub struct Preview {
     in_archive: bool,
     /// Set when the target changes: an extraction still running for the previous one stops there.
     archive_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Stops reading the selected folder's contents when another item is selected.
+    contents_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// An extraction for the target is on its way (or resting before it starts).
     fetching: bool,
     /// Play was pressed on a member that is not extracted yet: (video, owner window). It starts once the copy is there.
@@ -255,8 +256,23 @@ impl Drop for Preview {
 enum Extra {
     /// (name, is folder, size) of the top-level entries, and how many there are in total.
     Archive(Vec<(String, bool, u64)>, usize),
+    /// The same of a selected folder (issue 4163).
+    Folder(Vec<(String, bool, u64)>, usize),
     Shortcut { target: String, args: String, dir: String },
 }
+
+/// What the pane lists of a folder: the items the file list would show (`shown`), folders first and by name, no more of them than an
+/// archive's list has, and how many there are.
+fn folder_rows(mut all: Vec<Entry>, shown: &rf_core::entry::Filter) -> (Vec<(String, bool, u64)>, usize) {
+    let shown = shown.prepare();
+    all.retain(|e| shown.accepts(e));
+    all.sort_by(|a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| rf_core::sort::natural_cmp(a.shown(), b.shown())));
+    let total = all.len();
+    (all.into_iter().take(LISTED).map(|e| (e.shown().to_string(), e.is_dir(), e.size)).collect(), total)
+}
+
+/// The most rows of an archive's or a folder's list.
+const LISTED: usize = 200;
 
 fn is_markdown(e: &Entry) -> bool {
     matches!(&*e.ext, "md" | "markdown" | "mdx")
@@ -353,13 +369,22 @@ fn pane_ask_px(e: &Entry, want: u32) -> u32 {
     if icons::has_own_icon(e) { want.min(256) } else { want }
 }
 
-/// Whether the picture of the file shown may stand in, for a moment, for the next file's: between two files of one kind only
-/// (photo to photo, video to video), as it always did there. Across kinds a video's picture stood over a document (issue 3667).
+/// Avoid flashing a type icon between photos or videos (issue 3667). A new export
+/// at the same path must not keep the picture it replaced (#4192).
 fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> bool {
     match (shown, next) {
-        (Some((_, a)), Some((_, b))) => icons::category(a) == icons::category(b),
+        (Some((old, a)), Some((new, b))) => {
+            let kind = icons::category(a);
+            kind == icons::category(b) && (kind != Category::Image || old != new
+                || (a.size == b.size && a.modified_ms == b.modified_ms && a.created_ms == b.created_ms))
+        }
         _ => false,
     }
+}
+
+/// F5 also invalidates a held photo when an editor preserved its size and timestamp (#4192).
+fn hold_generation(dir: &Path, e: &Entry) -> u32 {
+    if icons::category(e) == Category::Image { crate::image_cache::picture_generation(dir, &e.name) } else { 0 }
 }
 
 /// What [`Preview::set_target`] does with the item the workspace now points at.
@@ -367,7 +392,7 @@ fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathB
 enum TargetDecision {
     /// Nothing changed in a way the pane shows: keep the stored entry and its picture.
     Same,
-    /// The same path, size and time, but the entry's name or localized label changed (a rename's
+    /// The same path, size and timestamps, but the entry's name or localized label changed (a rename's
     /// listing just landed, issue 3526): keep the picture and text open and refresh the stored
     /// entry only, so the name line follows. A reload here would flash the pane for no reason.
     Renamed,
@@ -378,7 +403,8 @@ enum TargetDecision {
 /// Whether the pane keeps, refreshes or reloads for `next` beside the entry it already shows.
 fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> TargetDecision {
     match (shown, next) {
-        (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size => {
+        (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size
+            && (ea.created_ms == eb.created_ms || icons::category(eb) != Category::Image) => {
             if ea.shown() == eb.shown() { TargetDecision::Same } else { TargetDecision::Renamed }
         }
         (None, None) => TargetDecision::Same,
@@ -428,6 +454,7 @@ impl Preview {
             _archive_task: None,
             in_archive: false,
             archive_cancel: Default::default(),
+            contents_cancel: Default::default(),
             fetching: false,
             play_wait: None,
             changed_at: std::time::Instant::now(),
@@ -475,10 +502,13 @@ impl Preview {
         match thumb {
             Some(im) => {
                 self.trace.shown();
-                self.last_thumb = Some(im.clone());
+                self.last_thumb = Some((im.clone(), hold_generation(dir, e)));
                 Some(im)
             }
-            None if wants && self.changed_at.elapsed() < HOLD => self.last_thumb.clone(),
+            None if wants && self.changed_at.elapsed() < HOLD => {
+                let (picture, generation) = self.last_thumb.as_ref()?;
+                (*generation == hold_generation(dir, e)).then(|| picture.clone())
+            }
             None => None,
         }
     }
@@ -1312,6 +1342,13 @@ impl Preview {
         // A video poster must not stand in for a document while its handler is being looked up.
         if !hold_between_same_kind(&self.target, &target) {
             self.last_thumb = None;
+        } else if let (Some((_, generation)), Some((path, entry))) = (&mut self.last_thumb, &target)
+            && self.target.as_ref().is_some_and(|(old, _)| old != path)
+            && let Some(dir) = path.parent()
+        {
+            // A named refresh belongs to one file. Compare future refreshes with the
+            // incoming file's generation, never with its neighbour's.
+            *generation = hold_generation(dir, entry);
         }
         if should_reset_scroll(&self.target, &target) {
             self.scroll.set_offset(point(px(0.), px(0.)));
@@ -1336,6 +1373,7 @@ impl Preview {
         self._media_task = None;
         self.extra = None;
         self._extra_task = None;
+        self.contents_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         // (an extraction still running for the previous target stops)
         self.archive_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self._archive_task = None;
@@ -1346,15 +1384,50 @@ impl Preview {
         self.in_archive = in_archive;
         if let Some((path, e)) = &self.target {
             let p = path.clone();
-            let work: Option<Task<Option<Extra>>> = if e.is_dir() || e.is_cloud_placeholder() {
+            let work: Option<Task<Option<Extra>>> = if e.is_cloud_placeholder() {
                 None
+            } else if e.is_dir() {
+                // with the setting on, what is in the folder (issue 4163); read off this thread, and not to the end when the
+                // selection goes on
+                let s = cx.global::<crate::settings::Settings>();
+                s.preview_folder_contents.then(|| {
+                    let shown = rf_core::entry::Filter {
+                        show_hidden: s.show_hidden,
+                        show_system: s.show_system_files,
+                        dot_hidden: !s.show_dot_files,
+                        hide_names: crate::settings::hide_names(s),
+                        ..Default::default()
+                    };
+                    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    self.contents_cancel = stop.clone();
+                    cx.background_spawn(async move {
+                        let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+                        let mut all = Vec::new();
+                        match crate::archive_view::split_inside(&p) {
+                            // a folder inside an archive is not on disk: the archive's own list has what is in it
+                            Some((archive, _)) if crate::archive_view::password_gate(&archive).is_some() => return None,
+                            Some((archive, inner)) => all = crate::archive_view::list_inside(&archive, &inner).ok()?,
+                            // (a drive that is not there is left alone: on Linux listing one mounts it, which is for opening it)
+                            None if !p.is_dir() => return None,
+                            // (a folder that cannot be read has no list: opening it says why)
+                            None => {
+                                rf_win::list_dir(&p, 512, &stopped, &mut |b| all.extend(b)).ok()?;
+                            }
+                        }
+                        if stopped() {
+                            return None;
+                        }
+                        let (rows, total) = folder_rows(all, &shown);
+                        Some(Extra::Folder(rows, total))
+                    })
+                })
             } else if crate::archive_view::is_browsable(path) {
                 Some(cx.background_spawn(async move {
                     let all = crate::archive_view::list_inside(&p, Path::new("")).ok()?;
                     let total = all.len();
                     let mut v: Vec<(String, bool, u64)> = all.into_iter().map(|e| (e.name.to_string(), e.is_dir(), e.size)).collect();
                     v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-                    v.truncate(200);
+                    v.truncate(LISTED);
                     Some(Extra::Archive(v, total))
                 }))
             } else if &*e.ext == "lnk" {
@@ -1609,16 +1682,16 @@ fn read_text_head(path: &Path) -> Option<String> {
     let mut buf = vec![0u8; TEXT_LIMIT];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
-    if buf.iter().take(4096).filter(|&&b| b == 0).count() > 2 {
-        return None; // binary
-    }
-    // UTF-16 LE BOM
-    if buf.starts_with(&[0xFF, 0xFE]) {
+    // UTF-16 LE BOM: check before the null-byte binary sniff because ASCII characters in UTF-16 LE have zero high bytes.
+    let s = if buf.starts_with(&[0xFF, 0xFE]) {
         let u: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        return Some(String::from_utf16_lossy(&u));
-    }
-    // UTF-8 (with or without BOM), else the locale's legacy ANSI page (Turkish: Windows-1254)
-    let s = rf_win::encoding::decode_text(buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf));
+        String::from_utf16_lossy(&u)
+    } else if buf.iter().take(4096).filter(|&&b| b == 0).count() > 2 {
+        return None; // binary
+    } else {
+        // UTF-8 (with or without BOM), else the locale's legacy ANSI page (Turkish: Windows-1254)
+        rf_win::encoding::decode_text(buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf))
+    };
     // keep it light: at most 400 lines
     Some(s.lines().take(400).collect::<Vec<_>>().join("\n"))
 }
@@ -1631,7 +1704,8 @@ fn render_extra(p: &Palette, x: &Extra) -> AnyElement {
 /// `tall`: the block fills the height of its box (the pane at the bottom) instead of stopping at 300 px.
 fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
     match x {
-        Extra::Archive(list, total) => {
+        Extra::Archive(list, total) | Extra::Folder(list, total) => {
+            let title = if matches!(x, Extra::Folder(..)) { t!("Klasör içeriği") } else { t!("Arşiv içeriği") };
             let rows = list.iter().map(|(name, dir, size)| {
                 h_flex()
                     .gap_2()
@@ -1644,7 +1718,8 @@ fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
             v_flex()
                 .id("pv-archive")
                 .w_full()
-                .when(!tall, |d| d.max_h(px(300.)))
+                // (its own height, and the pane scrolls: as the thing in the pane that could shrink, it was cut to a row or two)
+                .when(!tall, |d| d.max_h(px(300.)).flex_shrink_0())
                 .when(tall, |d| d.h_full())
                 .overflow_y_scroll()
                 .p_2()
@@ -1653,7 +1728,7 @@ fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
                 .bg(p.tile_bg)
                 .border_1()
                 .border_color(p.border)
-                .child(div().text_xs().text_color(p.text_secondary).child(format!("{} — {}", t!("Arşiv içeriği"), crate::i18n::items(*total))))
+                .child(div().text_xs().text_color(p.text_secondary).child(format!("{title} — {}", crate::i18n::items(*total))))
                 .children(rows)
                 .into_any_element()
         }
@@ -2008,7 +2083,7 @@ impl Preview {
         if !cx.global::<crate::settings::Settings>().preview_details {
             return self.with_scrollbar(col.into_any_element());
         }
-        self.with_scrollbar(col.child(div().w_full().h(px(1.)).bg(p.divider)).child(props).children(hash_section).into_any_element())
+        self.with_scrollbar(col.child(div().w_full().h(px(1.)).flex_shrink_0().bg(p.divider)).child(props).children(hash_section).into_any_element())
     }
 }
 
@@ -2281,6 +2356,22 @@ mod tests {
         assert!(cloud.is_cloud_placeholder() && !super::own_pdf_for(true, &cloud));
     }
 
+    /// Issue 4163: the pane lists what the file list would show of the folder, folders first.
+    #[test]
+    fn a_folders_contents_are_listed_as_the_file_list_shows_them() {
+        use rf_core::entry::Filter;
+        use rf_core::{Entry, EntryKind};
+        let file = |name: &str, attrs: u32| Entry { attrs, ..Entry::new(name, EntryKind::File, 7, 0, 0, 0) };
+        let all = vec![file("file10.txt", 0), file("file9.txt", 0), file("secret.txt", 0x2), Entry::new("Work", EntryKind::Dir, 0, 0, 0, 0x10), Entry::new("archive", EntryKind::Dir, 0, 0, 0, 0x10)];
+        let names = |f: &Filter| super::folder_rows(all.clone(), f).0.into_iter().map(|r| r.0).collect::<Vec<_>>();
+        assert_eq!(names(&Filter::default()), ["archive", "Work", "file9.txt", "file10.txt"]);
+        assert_eq!(names(&Filter { show_hidden: true, ..Filter::default() }), ["archive", "Work", "file9.txt", "file10.txt", "secret.txt"]);
+        let (rows, total) = super::folder_rows((0..500).map(|i| file(&format!("{i}"), 0)).collect(), &Filter::default());
+        assert_eq!((rows.len(), total), (super::LISTED, 500), "the count is of all of them");
+        assert_eq!(super::folder_rows(Vec::new(), &Filter::default()).1, 0);
+        assert!(!crate::settings::Settings::default().preview_folder_contents, "off by default");
+    }
+
     /// A size under one unit is said once (the hover card showed "14 bytes (14 bytes)").
     #[test]
     fn a_small_size_is_not_said_twice() {
@@ -2401,7 +2492,40 @@ mod tests {
         assert!(!super::hold_between_same_kind(&photo, &pdf));
         assert!(!super::hold_between_same_kind(&photo, &None));
         assert!(super::hold_between_same_kind(&photo, &file("two.png")));
+        assert!(super::hold_between_same_kind(&photo, &file("two.jpg")));
+        assert!(super::hold_between_same_kind(&photo, &file("other/one.jpg")));
+        assert!(super::hold_between_same_kind(&photo, &photo));
+        let changed = |size, time| Some((PathBuf::from("one.jpg"), Entry::new("one.jpg", EntryKind::File, size, time, 0, 0)));
+        assert!(!super::hold_between_same_kind(&photo, &changed(65, 0)));
+        assert!(!super::hold_between_same_kind(&photo, &changed(64, 1)));
+        // Re-exporting can preserve the size and modification time (#4192).
+        let mut replaced = photo.clone();
+        replaced.as_mut().unwrap().1.created_ms = 1;
+        assert!(!super::hold_between_same_kind(&photo, &replaced));
+        assert_eq!(super::target_decision(&photo, &replaced), super::TargetDecision::New);
         assert!(super::hold_between_same_kind(&video, &file("other.mkv")));
+    }
+
+    #[test]
+    fn refreshing_a_photo_expires_its_hold() {
+        let dir = std::path::PathBuf::from("preview-hold-refresh");
+        let file = |name: &str| Some((dir.join(name), Entry::new(name, EntryKind::File, 64, 0, 0, 0)));
+        let photo = file("one.jpg");
+        let video = file("clip.mp4");
+        let generation = |item: &Option<(std::path::PathBuf, Entry)>| super::hold_generation(&dir, &item.as_ref().unwrap().1);
+        #[cfg(windows)]
+        {
+            let other = file("two.jpg");
+            let previous = generation(&other);
+            rf_win::thumbs::refresh_named_pictures(&dir, &["one.jpg".into()]);
+            assert_ne!(generation(&photo), previous);
+            assert_eq!(generation(&other), previous);
+            assert!(super::hold_between_same_kind(&photo, &other));
+        }
+        let before = generation(&photo);
+        rf_win::thumbs::refresh_pictures_of(&dir);
+        assert_ne!(before, generation(&photo));
+        assert_eq!(generation(&video), 0);
     }
 
     #[test]
@@ -2552,6 +2676,27 @@ mod tests {
         assert!(super::should_reset_scroll(&None, &b));
         assert!(!super::should_reset_scroll(&a, &a_grown));
         assert!(!super::should_reset_scroll(&None, &None));
+    }
+
+    #[test]
+    fn read_text_head_decodes_utf16_le_and_caps_lines() {
+        let dir = std::env::temp_dir().join(format!("rf-preview-utf16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text: String = (0..500).map(|i| format!("line {i}\n")).collect();
+        let mut bytes = vec![0xFFu8, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let path = dir.join("sample.txt");
+        std::fs::write(&path, &bytes).unwrap();
+        let out = super::read_text_head(&path).expect("UTF-16 LE text should not be treated as binary");
+        assert_eq!(out.lines().count(), 400);
+        assert!(out.starts_with("line 0\n"));
+
+        let bin = dir.join("sample.bin");
+        std::fs::write(&bin, [0u8, 1, 0, 2, 0, 3, 4]).unwrap();
+        assert_eq!(super::read_text_head(&bin), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

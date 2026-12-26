@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::band::{AppBarCalls, Applied, Band, MAX_REGISTER_TRIES, TrayId, announcement_is_restart};
-use super::layout::{DockEdge, Rect, placement_area_on_edge};
+use super::layout::{DockEdge, Rect, edge_axes, edge_axes_back, placement_area_on_edge};
 use crate::shellhost::ShellMode;
 use crate::shellhost::watch::{Cause, ModeWatch, Seen, SystemLook};
 
@@ -101,6 +101,9 @@ pub enum SystemEvent {
     /// A window focus or size change arrived that may affect full-screen state on a secondary monitor
     /// (sent only while [`watch_all_monitors`] is on and the primary monitor's own state did not change).
     FullscreenHint,
+    /// A window is on another monitor now (dragged, Win+Shift+Arrow, or moved by a program): a dock that shows only its own monitor's
+    /// windows lists them again. The task list's events do not say this: the window keeps its place in the list.
+    WindowChangedMonitor,
     /// The system time or time zone changed, or the machine woke up: show the clock again.
     TimeChanged,
     /// The shell window came, went or is another one (Explorer closed, restarted or replaced), and the mode is now this. Sent from the
@@ -406,6 +409,8 @@ struct Ctx {
     display_off: bool,
     /// A display wake, system resume, or display topology change arrived and will emit [`SystemEvent::DisplayWake`] once `TIMER_DEBOUNCE` fires.
     wake_pending: bool,
+    /// The band was not moved because a program was in full screen (see [`waits_for_fullscreen`]): done when it has left.
+    band_deferred: bool,
 }
 
 impl Ctx {
@@ -452,6 +457,7 @@ impl DockSystem {
                 shell_hooked: false,
                 display_off: false,
                 wake_pending: false,
+                band_deferred: false,
             });
             run(ctx, tx);
             let _ = end_tx.send(());
@@ -505,8 +511,18 @@ impl DockSystem {
         let m = primary_monitor()?;
         let shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         let band = edge_band().or(shared.band).or(own_band());
-        // The active band may still belong to the previous edge during a change.
-        let edge = band.map_or(shared.edge, |b| if b.width() < b.height() { DockEdge::Right } else { DockEdge::Bottom });
+        // The active band may still belong to the previous edge during a change: its SHAPE tells the orientation (tall or wide),
+        // and within that orientation the edge the dock now stands at (`shared.edge`) tells which side — the shape alone cannot
+        // tell left from right or top from bottom. Before `shared.edge` was ever set on this orientation it keeps the old default.
+        let edge = band.map_or(shared.edge, |b| {
+            let vertical = b.width() < b.height();
+            match (vertical, shared.edge) {
+                (true, e @ (DockEdge::Left | DockEdge::Right)) => e,
+                (true, _) => DockEdge::Right,
+                (false, e @ (DockEdge::Bottom | DockEdge::Top)) => e,
+                (false, _) => DockEdge::Bottom,
+            }
+        });
         Some((m, placement_area_on_edge(m.work, band, m.rect, edge)))
     }
 
@@ -855,21 +871,14 @@ fn secondary_taskbars() -> Vec<Rect> {
 /// stands across that monitor (its rectangle, shown or slid away, overlaps it along the edge). Any other cut (another program's
 /// toolbar) is kept. Pure.
 fn untrim_autohidden(asked: Rect, got: Rect, bars: &[Rect], edge: DockEdge) -> Rect {
-    let across = |b: &Rect| match edge {
-        DockEdge::Bottom => b.left < asked.right && b.right > asked.left && b.right - b.left >= (asked.right - asked.left) / 2,
-        DockEdge::Right => b.top < asked.bottom && b.bottom > asked.top && b.bottom - b.top >= (asked.bottom - asked.top) / 2,
-    };
-    let (cut, thick): (i32, fn(&Rect) -> i32) = match edge {
-        DockEdge::Bottom => (asked.bottom - got.bottom, |b| b.bottom - b.top),
-        DockEdge::Right => (asked.right - got.right, |b| b.right - b.left),
-    };
-    if cut <= 0 || !bars.iter().any(|b| across(b) && (thick(b) - cut).abs() <= 1) {
+    // (in the dock's own axes its edge is always the bottom: one rule for the four edges)
+    let (a, g) = (edge_axes(asked, edge), edge_axes(got, edge));
+    let cut = a.bottom - g.bottom;
+    let across = |b: &Rect| b.left < a.right && b.right > a.left && b.width() >= a.width() / 2;
+    if cut <= 0 || !bars.iter().map(|b| edge_axes(*b, edge)).any(|b| across(&b) && (b.height() - cut).abs() <= 1) {
         return got;
     }
-    match edge {
-        DockEdge::Bottom => Rect::new(got.left, got.top, got.right, asked.bottom),
-        DockEdge::Right => Rect::new(got.left, got.top, asked.right, got.bottom),
-    }
+    edge_axes_back(Rect { bottom: a.bottom, ..g }, edge)
 }
 
 struct RealBar {
@@ -912,7 +921,9 @@ impl AppBarCalls for RealBar {
         let mut d = bar_data(self.hwnd);
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: edge.left, top: edge.top, right: edge.right, bottom: edge.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_QUERYPOS, &mut d) };
@@ -931,7 +942,9 @@ impl AppBarCalls for RealBar {
         let mut d = bar_data(self.hwnd);
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_SETPOS, &mut d) };
@@ -942,6 +955,13 @@ impl AppBarCalls for RealBar {
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_REMOVE, &mut d) };
         self.note(false);
     }
+}
+
+/// Whether the band stays as it is for now. An exclusive full-screen game switches the resolution, and moving the band for the new
+/// one changes the work area under it a second or so later: some games answer by dropping to a small window in the top left corner
+/// (issue 5832). Only a band already held waits; the first registration and giving the band back go through.
+fn waits_for_fullscreen(held: bool, wanted: bool, fullscreen: bool) -> bool {
+    held && wanted && fullscreen
 }
 
 /// Brings the band in line with what the app wants (see `band.rs` for the rules) and tells the app when it changed.
@@ -963,6 +983,10 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
     }
     if want.is_none() {
         ctx.register_tries = 0;
+    }
+    ctx.band_deferred = waits_for_fullscreen(ctx.band.registered(), want.is_some(), super::fullscreen::on_primary());
+    if ctx.band_deferred {
+        return;
     }
     let view = primary_monitor().map(|m| (m.rect, m.work));
     let applied = ctx.band.apply_on(&mut RealBar::home(hwnd, edge), want, view, edge);
@@ -1157,6 +1181,8 @@ const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 /// borderless resize-only transitions and secondary monitors (even in shell mode without Explorer).
 const HSHELL_FULLSCREEN_ENTER: usize = 0x0035;
 const HSHELL_FULLSCREEN_EXIT: usize = 0x0036;
+/// `HSHELL_MONITORCHANGED` (winuser.h): a window went to another monitor. Not sent for moves on one monitor.
+const HSHELL_MONITORCHANGED: usize = 16;
 
 /// Pure filter for `"SHELLHOOK"` messages on the system window: wakes full-screen checking only on activation, destruction,
 /// or full-screen transitions (ignoring flashes, title redraws, and `HSHELL_GETMINRECT`).
@@ -1374,6 +1400,9 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
             if shellhook_may_toggle_fullscreen(wp.0) {
                 request_fullscreen_check();
             }
+            if wp.0 == HSHELL_MONITORCHANGED {
+                ctx.emit(SystemEvent::WindowChangedMonitor);
+            }
             return LRESULT(0);
         }
         match msg {
@@ -1479,6 +1508,10 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 
                     TIMER_POLL => {
                         let _ = check_fullscreen(ctx);
+                        if ctx.band_deferred && !ctx.fullscreen.load(Ordering::Relaxed) {
+                            apply_reservation(hwnd, ctx);
+                            schedule_layout(ctx);
+                        }
                         ctx.ticks = ctx.ticks.wrapping_add(1);
                         // every 2 s: a DPI change does not always come with a message to a window that is not shown
                         if ctx.ticks.is_multiple_of(4) {
@@ -1564,6 +1597,14 @@ mod tests {
     }
 
     #[test]
+    fn only_a_held_band_waits_for_a_full_screen_program_to_leave() {
+        assert!(waits_for_fullscreen(true, true, true));
+        assert!(!waits_for_fullscreen(true, true, false));
+        assert!(!waits_for_fullscreen(false, true, true), "the first registration goes through");
+        assert!(!waits_for_fullscreen(true, false, true), "giving the band back goes through");
+    }
+
+    #[test]
     fn the_primary_monitor_is_readable() {
         // read-only: this machine has a display (the suite needs a desktop session anyway)
         let m = primary_monitor().expect("a primary monitor");
@@ -1644,6 +1685,15 @@ mod tests {
         assert_eq!(untrim_autohidden(mon, offered, &[Rect::new(0, 1392, 2560, 1440)], DockEdge::Bottom), offered);
         // nothing cut: as offered
         assert_eq!(untrim_autohidden(mon, mon, &[Rect::new(-2560, 1392, 0, 1440)], DockEdge::Bottom), mon);
+        // the same on the other edges, each with a taskbar 48 px thick along it
+        for (edge, offered, bar) in [
+            (DockEdge::Top, Rect::new(-2560, 48, 0, 1440), Rect::new(-2560, 0, 0, 48)),
+            (DockEdge::Left, Rect::new(-2512, 0, 0, 1440), Rect::new(-2560, 0, -2512, 1440)),
+            (DockEdge::Right, Rect::new(-2560, 0, -48, 1440), Rect::new(-48, 0, 0, 1440)),
+        ] {
+            assert_eq!(untrim_autohidden(mon, offered, &[bar], edge), mon, "{edge:?}");
+            assert_eq!(untrim_autohidden(mon, offered, &[], edge), offered, "{edge:?}: another program's cut is kept");
+        }
     }
 
     #[test]

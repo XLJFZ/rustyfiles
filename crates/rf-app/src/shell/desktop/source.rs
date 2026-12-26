@@ -47,6 +47,15 @@ impl std::ops::Deref for SharedItems {
     }
 }
 
+impl SharedItems {
+    /// The desktop's settings changed (see `choices::update_from_settings`): the files to leave out and the system icons are taken
+    /// again. Not on the interface's thread, the shell answers for the Recycle Bin.
+    pub fn reread(&self) {
+        self.set_hide_names(super::choices::hide_names());
+        self.refresh_virtuals();
+    }
+}
+
 /// What the view needs of its surroundings, apart from the layout [`Store`] it owns.
 pub struct Backend {
     pub mode: Mode,
@@ -75,7 +84,7 @@ impl Clone for Backend {
             specs: self.specs.clone(),
             canvas: self.canvas,
             layout_path: self.layout_path.clone(),
-            visibility: self.visibility,
+            visibility: self.visibility.clone(),
             label_shadow: self.label_shadow,
         }
     }
@@ -264,7 +273,7 @@ pub fn load(args: &PreviewArgs, visibility: Visibility, config_dir: Option<PathB
     };
     // (the wrapper above is what makes this Arc fit for threads)
     #[allow(clippy::arc_with_non_send_sync)]
-    let items = SharedItems(Arc::new(DesktopItems::start(folders.clone(), virtuals, visibility, watch_registry, on_change)));
+    let items = SharedItems(Arc::new(DesktopItems::start(folders.clone(), virtuals, visibility.clone(), watch_registry, on_change)));
     // the Recycle Bin's icon follows full / empty whoever fills or empties it
     items.watch_recycle_bin();
     let infos = monitors::list();

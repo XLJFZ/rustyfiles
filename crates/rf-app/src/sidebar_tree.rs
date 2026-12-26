@@ -34,6 +34,10 @@ const NAME_ROOM: f32 = 96.;
 /// What stands between a row's indent and its name (the row's padding, the chevron, the icon and their gaps), and after the name.
 const ROW_LEAD: f32 = 8. + 16. + 4. + 16. + 4.;
 const ROW_TAIL: f32 = 8.;
+/// What a drive's capacity bar adds to its row's height (its gap and itself, `DriveSpace::lines`), and its line of numbers in rems
+/// (`text_xs`, 0.75 rem, at the interface's line height).
+const BAR_ROOM: f32 = 7.;
+const TEXT_ROOM: f32 = 0.75 * 1.618;
 /// How long the tree's move sideways takes.
 const SLIDE_MS: f32 = 180.;
 
@@ -45,6 +49,16 @@ const SLIDE_MS: f32 = 180.;
 /// step, and a tree too deep for the sidebar's width is moved sideways instead, as Explorer's is ([`sideways_goal`]).
 fn indent_of(depth: u16) -> f32 {
     INDENT * f32::from(depth)
+}
+
+/// Where a row starts, from the top of the tree: `taller` are the rows that are more than `row_h` tall and by how much.
+fn row_top(row: usize, row_h: f32, taller: &[(usize, f32)]) -> f32 {
+    row as f32 * row_h + taller.iter().filter(|(ix, _)| *ix < row).map(|(_, more)| more).sum::<f32>()
+}
+
+/// How tall a row is (see [`row_top`]).
+fn row_height(row: usize, row_h: f32, taller: &[(usize, f32)]) -> f32 {
+    row_h + taller.iter().find(|(ix, _)| *ix == row).map_or(0., |(_, more)| *more)
 }
 
 /// How far the tree stands moved to the left so that a row with this indent can be read in a tree `width` wide: its name keeps
@@ -183,8 +197,10 @@ pub struct SidebarTree {
     tree_top: Rc<Cell<f32>>,
     /// The tree's width (measured with `tree_top`).
     tree_w: Rc<Cell<f32>>,
-    /// Shared by drawing, virtualisation, keyboard menus and scrolling.
+    /// Shared by drawing, virtualisation, keyboard menus and scrolling: a row's height without what `taller` adds.
     row_h: f32,
+    /// The drives' rows that are taller, by how much, for the bar and the numbers under the name (issue 2954); in the rows' order.
+    taller: Vec<(usize, f32)>,
     /// How far the tree is moved to the left for a deep row (see `sideways_goal`).
     slide: Slide,
     /// What the tree was last moved for: the open folder's row and the keyboard's row (node and depth), and the width it had.
@@ -415,6 +431,7 @@ impl SidebarTree {
             tree_top: Rc::new(Cell::new(0.)),
             tree_w: Rc::new(Cell::new(0.)),
             row_h: ROW_H,
+            taller: Vec::new(),
             slide: Slide::REST,
             slid_marked: None,
             slid_cursor: None,
@@ -464,6 +481,8 @@ impl SidebarTree {
         }
         let key: Vec<(PathBuf, String, RootKind)> = specs.iter().map(|s| (s.path.clone(), s.label.clone(), s.kind)).collect();
         if key == self.last_roots {
+            // (the drives' space may be another)
+            cx.notify();
             return;
         }
         self.last_roots = key;
@@ -894,13 +913,31 @@ impl SidebarTree {
         x
     }
 
+    /// The drive whose root this folder is.
+    fn drive_at<'a>(&self, path: &Path, cx: &'a App) -> Option<&'a rf_win::drives::Drive> {
+        self.places.read(cx).drives.iter().find(|d| d.root == path)
+    }
+
+    /// See `taller`. The text under a name grows with the interface's text size (`rem`).
+    fn taller_rows(&self, rem: f32, cx: &App) -> Vec<(usize, f32)> {
+        let space = DriveSpace::of(cx.global::<crate::settings::Settings>());
+        let roots = self.model.rows().iter().enumerate().filter(|(_, r)| r.depth == 0);
+        roots
+            .filter_map(|(ix, r)| {
+                let (bar, text) = space.shown(self.drive_at(self.model.path_of(r.id)?, cx)?);
+                let more = if bar { BAR_ROOM } else { 0. } + if text { 2. + (rem * TEXT_ROOM).ceil() } else { 0. };
+                (more > 0.).then_some((ix, more))
+            })
+            .collect()
+    }
+
     // ---- drawing -----------------------------------------------------------------------------
 
     /// Where a menu for a row opens when it comes from the keyboard: under the row, kept inside the sidebar's visible part.
     fn row_anchor(&self, row: usize) -> Point<Pixels> {
         let b = self.scroll.bounds();
-        let top = f32::from(b.origin.y) + f32::from(self.scroll.offset().y) + self.tree_top.get() + row as f32 * self.row_h;
-        let y = (top + self.row_h).clamp(f32::from(b.origin.y) + self.row_h, f32::from(b.origin.y + b.size.height).max(f32::from(b.origin.y) + self.row_h));
+        let top = f32::from(b.origin.y) + f32::from(self.scroll.offset().y) + self.tree_top.get() + row_top(row, self.row_h, &self.taller);
+        let y = (top + row_height(row, self.row_h, &self.taller)).clamp(f32::from(b.origin.y) + self.row_h, f32::from(b.origin.y + b.size.height).max(f32::from(b.origin.y) + self.row_h));
         point(b.origin.x + px(40.), px(y))
     }
 
@@ -913,8 +950,8 @@ impl SidebarTree {
             return; // the scroll area has not been measured yet: keep the goal
         }
         let cur = -f32::from(self.scroll.offset().y);
-        let row_top = self.tree_top.get() + goal.row as f32 * self.row_h;
-        let want = scroll_goal(cur, view_h, row_top, self.row_h, goal.centre);
+        let top = self.tree_top.get() + row_top(goal.row, self.row_h, &self.taller);
+        let want = scroll_goal(cur, view_h, top, row_height(goal.row, self.row_h, &self.taller), goal.centre);
         if (want - cur).abs() > 0.5 {
             self.scroll.set_offset(point(self.scroll.offset().x, px(-want)));
         }
@@ -1003,11 +1040,12 @@ impl SidebarTree {
             let s = cx.global::<crate::settings::Settings>();
             s.windows_file_explorer_theme || s.sidebar_windows_icons
         };
+        let icon_px = crate::workspace::sidebar_icon_px(cx.global::<crate::settings::Settings>());
         let root_drive_icon = (windows_icons
             && matches!(root, Some(RootKind::Fixed | RootKind::Removable | RootKind::Network | RootKind::Optical)))
         .then(|| {
             self.images.update(cx, |images, cx| {
-                images.shell_icon_ui(&info.path.to_string_lossy(), 16, cx)
+                images.shell_icon_ui(&info.path.to_string_lossy(), icon_px as u32, cx)
             })
         })
         .flatten();
@@ -1036,11 +1074,12 @@ impl SidebarTree {
         let (drop_bg, drop_border) = (p.selection, p.accent);
         let full_name = deep.then(|| SharedString::from(crate::rtl::display_text(&info.label)));
         // a USB stick's or a disc's root: "Güvenle çıkar" at the row's end, as in Explorer's navigation pane
-        let eject_letter = matches!(root, Some(RootKind::Removable | RootKind::Optical | RootKind::External))
+        let eject_letter = (cx.global::<crate::settings::Settings>().sidebar_eject_button && matches!(root, Some(RootKind::Removable | RootKind::Optical | RootKind::External)))
             .then(|| info.path.to_str().and_then(|s| s.chars().next()).filter(|c| c.is_ascii_alphabetic()))
             .flatten();
         let eject_hover = p.pressed;
-        let row_h = self.row_h;
+        let row_h = row_height(ix, self.row_h, &self.taller);
+        let space = root.and_then(|_| self.drive_at(info.path, cx)).and_then(|d| DriveSpace::of(cx.global::<crate::settings::Settings>()).lines(d, p));
         h_flex()
             .id(("tree-row", id as usize))
             // (a folder the screen reader reads by its name, its level and whether its branch is open)
@@ -1049,7 +1088,7 @@ impl SidebarTree {
             .aria_level(usize::from(row.depth) + 1)
             .aria_selected(selected)
             .when(can_expand, |d| d.aria_expanded(expanded))
-            .h(px(self.row_h))
+            .h(px(row_h))
             .w_full()
             .pl(px(pad))
             .pr_2()
@@ -1073,7 +1112,7 @@ impl SidebarTree {
                 div()
                     .id(("tree-chev", id as usize))
                     .w(px(16.))
-                    .h(px(self.row_h))
+                    .h(px(row_h))
                     .flex_shrink_0()
                     .when(cut < 0., |d| d.ml(px(cut)))
                     .flex()
@@ -1092,15 +1131,15 @@ impl SidebarTree {
             .child(
                 div()
                     .relative()
-                    .size(px(16.))
+                    .size(px(icon_px))
                     .flex_shrink_0()
                     .child(match folder_picture.or(root_drive_icon) {
                         // an animated pack icon plays only with an element id (scoped to this row's id)
-                        Some(picture) if picture.frame_count() > 1 => img(picture).size(icon::MD).id("anim-icon").into_any_element(),
-                        Some(picture) => img(picture).size(icon::MD).into_any_element(),
-                        None if windows_home => crate::icons::windows_home_icon(icon::MD),
+                        Some(picture) if picture.frame_count() > 1 => img(picture).size(px(icon_px)).id("anim-icon").into_any_element(),
+                        Some(picture) => img(picture).size(px(icon_px)).into_any_element(),
+                        None if windows_home => crate::icons::windows_home_icon(px(icon_px)),
                         None => Icon::new(Self::row_icon(root, expanded))
-                            .size(icon::MD)
+                            .size(px(icon_px))
                             .text_color(icon_color)
                             .into_any_element(),
                     })
@@ -1114,7 +1153,8 @@ impl SidebarTree {
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .when(hidden, |d| d.opacity(0.7))
-                    .child(crate::rtl::display_text(&info.label)),
+                    .child(crate::rtl::display_text(&info.label))
+                    .children(space),
             )
             .when_some(eject_letter, |d, letter| {
                 d.child(
@@ -1195,6 +1235,7 @@ impl Render for SidebarTree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
         self.row_h = if cx.global::<crate::settings::Settings>().sidebar_extra_compact { 22. } else { ROW_H };
+        self.taller = self.taller_rows(f32::from(window.rem_size()), cx);
         let now = self.now();
         if let Some(row) = self.model.take_scroll_target() {
             // The sidebar is never scrolled under the pointer: a click on a pinned folder, a drive or a tag is a navigation too, and
@@ -1217,7 +1258,9 @@ impl Render for SidebarTree {
         // where the scroll area is now tells which rows are in view.
         let view_h = f32::from(self.scroll.bounds().size.height);
         let into_tree = -f32::from(self.scroll.offset().y) - self.tree_top.get();
-        let (first, last) = visible_range(n, into_tree, view_h, self.row_h, OVERSCAN, FIRST_FRAME_ROWS);
+        // (the taller rows put a row at most `more` further down than equal rows would: a view that starts that much earlier has them all)
+        let more: f32 = self.taller.iter().map(|(_, h)| h).sum();
+        let (first, last) = visible_range(n, into_tree - more, if view_h > 1. { view_h + more } else { view_h }, self.row_h, OVERSCAN, FIRST_FRAME_ROWS);
         let in_view = self.model.marked_row().is_none_or(|(row, _)| (first..last).contains(&row));
         if in_view != self.selected_in_view {
             // (the window decides who has the lens when it builds the sidebar: it is asked again)
@@ -1262,7 +1305,7 @@ impl Render for SidebarTree {
             .aria_label(t!("Klasörler"))
             .relative()
             .w_full()
-            .h(px(n as f32 * self.row_h))
+            .h(px(row_top(n, self.row_h, &self.taller)))
             .track_focus(&self.focus)
             .key_context(crate::actions::TREE_CTX)
             // (Tab: the keyboard goes to the file list. As an action, see `actions::TREE_CTX`.)
@@ -1299,7 +1342,7 @@ impl Render for SidebarTree {
                 }
             }))
             .child(probe)
-            .child(v_flex().absolute().top(px(first as f32 * self.row_h)).left_0().w_full().children(rows))
+            .child(v_flex().absolute().top(px(row_top(first, self.row_h, &self.taller))).left_0().w_full().children(rows))
     }
 }
 
@@ -1359,6 +1402,12 @@ impl Workspace {
 
     pub(super) fn set_tree_peek(&mut self, peek: bool) {
         self.side_tree.in_peek = peek;
+    }
+
+    /// Whether the sidebar that is being built is the full one that comes out of the rail (not the rail, not a sidebar that is
+    /// always open).
+    pub(super) fn in_rail_peek(&self) -> bool {
+        self.side_tree.in_peek
     }
 
     fn on_tree_event(&mut self, ev: &TreeEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1573,6 +1622,19 @@ mod tests {
     }
 
     /// A folder's children stand to the right of it at every depth a tree is opened to, by the same step.
+    /// Issue 2954: a drive with its bar or numbers is taller than a folder, and every row starts where the one above it ends.
+    #[test]
+    fn a_taller_drive_moves_the_rows_under_it_down() {
+        let taller = [(1, 7.), (4, 28.)];
+        let mut top = 0.;
+        for row in 0..8 {
+            assert_eq!(super::row_top(row, 30., &taller), top, "row {row}");
+            top += super::row_height(row, 30., &taller);
+        }
+        assert_eq!(top, 8. * 30. + 35.);
+        assert_eq!(super::row_top(8, 30., &[]), 240.);
+    }
+
     #[test]
     fn every_level_is_indented_more_than_its_parent() {
         use super::indent_of;

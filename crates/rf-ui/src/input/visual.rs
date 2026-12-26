@@ -160,9 +160,88 @@ pub(super) fn move_on_path(
     (start..end, extend && next < anchor)
 }
 
+/// Bidi marks draw nothing: a caret has the same place on both sides of one.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+struct Cell {
+    range: Range<usize>,
+    left: Pixels,
+    right: Pixels,
+    rtl: bool,
+}
+
+/// The caret's places in the drawn rows of one paragraph, as (byte, x) in reading order. Each row is its glyphs (byte, left x) and
+/// its width. The caret stands after the letter before it, so it follows the typing in either direction; only where a row starts
+/// does it stand before the next letter.
+///
+/// WHY (issue 153): a glyph's x is its left edge, which is where a right-to-left letter ends. And the order on the screen is the
+/// shaper's: DirectWrite passes over the isolate marks of a rename box, so it cannot be worked out from the text alone.
+pub(super) fn caret_stops(text: &str, rows: &[(Vec<(usize, Pixels)>, Pixels)]) -> Vec<Vec<(usize, Pixels)>> {
+    let mark_at = |i: usize| text.get(i..).and_then(|s| s.chars().next()).is_none_or(is_mark);
+    let mut starts: Vec<usize> = rows.iter().flat_map(|(glyphs, _)| glyphs.iter().map(|g| g.0)).filter(|&i| !mark_at(i)).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    rows.iter().map(|(glyphs, width)| {
+        let mut glyphs: Vec<_> = glyphs.iter().copied().filter(|g| !mark_at(g.0)).collect();
+        // one place for each letter: the parts of one (an accent) share its byte
+        glyphs.sort_unstable();
+        glyphs.dedup_by_key(|g| g.0);
+        glyphs.sort_unstable_by_key(|g| (g.1, std::cmp::Reverse(g.0)));
+        let mut cells = Vec::with_capacity(glyphs.len());
+        for (n, &(from, left)) in glyphs.iter().enumerate() {
+            let right = glyphs.get(n + 1).map_or(*width, |g| g.1);
+            let to = starts.get(starts.partition_point(|&i| i <= from)).copied().unwrap_or(text.len());
+            let rtl = match text[from..].chars().next().map(bidi_class) {
+                Some(BidiClass::R | BidiClass::AL) => true,
+                Some(BidiClass::L | BidiClass::EN | BidiClass::AN) => false,
+                // a space or a dot runs the way its neighbours lie
+                _ => match (glyphs.get(n + 1), n.checked_sub(1).map(|n| glyphs[n])) {
+                    (Some(next), _) => next.0 < from,
+                    (None, Some(before)) => before.0 > from,
+                    (None, None) => false,
+                },
+            };
+            // a ligature (lam-alef) is several letters in one glyph
+            let letters: Vec<_> = text[from..to].grapheme_indices(true).filter(|(_, g)| !g.chars().all(is_mark)).collect();
+            let step = (right - left) / letters.len().max(1) as f32;
+            for (k, (at, g)) in letters.iter().enumerate() {
+                let k = if rtl { letters.len() - 1 - k } else { k } as f32;
+                cells.push(Cell { range: from + at..from + at + g.len(), left: left + step * k, right: left + step * (k + 1.), rtl });
+            }
+        }
+        cells.sort_unstable_by_key(|c| c.range.start);
+        let mut stops: Vec<(usize, Pixels)> = Vec::with_capacity(cells.len() + 1);
+        for cell in cells {
+            let (before, after) = if cell.rtl { (cell.right, cell.left) } else { (cell.left, cell.right) };
+            // (a letter further on that does not follow the one before it: that one is on another row, with the caret's place)
+            if stops.is_empty() {
+                let marks = text[..cell.range.start].chars().rev().take_while(|&c| is_mark(c)).map(char::len_utf8).sum::<usize>();
+                if marks == cell.range.start {
+                    stops.extend(text[..marks].char_indices().map(|(i, _)| (i, before)));
+                }
+                stops.push((cell.range.start, before));
+            }
+            stops.push((cell.range.end, after));
+            let mut at = cell.range.end;
+            for c in text[at..].chars().take_while(|&c| is_mark(c)) {
+                at += c.len_utf8();
+                stops.push((at, after));
+            }
+        }
+        stops
+    }).collect()
+}
+
+/// Whether the caret stops at `at`, rather than at the far side of an isolate mark: what is typed there goes inside the isolate.
+pub(super) fn is_place(text: &str, at: usize) -> bool {
+    !text[at..].starts_with(['\u{2066}', '\u{2067}', '\u{2068}']) && !text[..at].ends_with('\u{2069}')
+}
+
 // A shaper may return glyphs in reading order. Sort their physical edges
 // once, only when a right-to-left paragraph has a selection (issue 3527).
-pub(crate) struct Edges {
+pub struct Edges {
     glyphs: Vec<(usize, Pixels)>,
     width: Pixels,
 }

@@ -148,7 +148,7 @@ impl Workspace {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 let at = this.bookmark_drop.take().filter(|pv| pv.from.is_none()).map(|pv| pv.to);
                 let list: Vec<Bookmark> = paths.paths().iter().map(|p| Bookmark::for_path(p)).collect();
-                bookmarks::update(cx, |b| {
+                bookmarks::update(cx, move |b| {
                     let at = at.unwrap_or(b.len()).min(b.len());
                     b.splice(at..at, list);
                 });
@@ -156,7 +156,7 @@ impl Workspace {
             .on_drop(cx.listener(|this, d: &BookmarkDrag, _, cx| {
                 let from = d.ix;
                 let at = this.bookmark_drop.take().filter(|pv| pv.from == Some(from)).map(|pv| pv.to);
-                bookmarks::update(cx, |b| {
+                bookmarks::update(cx, move |b| {
                     if from < b.len() {
                         let item = b.remove(from);
                         b.insert(at.unwrap_or(b.len()).min(b.len()), item);
@@ -166,11 +166,11 @@ impl Workspace {
             .on_drop(cx.listener(|this, d: &PinDrag, _, cx| {
                 let at = this.bookmark_drop.take().filter(|pv| pv.from.is_none()).map(|pv| pv.to);
                 let b = Bookmark::for_path(&d.path);
-                bookmarks::update(cx, |list| list.insert(at.unwrap_or(list.len()).min(list.len()), b));
+                bookmarks::update(cx, move |list| list.insert(at.unwrap_or(list.len()).min(list.len()), b));
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.bookmarks_bar_menu(None, ev.position, window, cx)));
         let preview = self.bookmark_drop.clone();
-        if items.is_empty() && preview.is_none() {
+        if items.is_empty() && preview.is_none() && !bookmarks::is_loading(cx) {
             bar = bar.child(
                 div()
                     .px_1()
@@ -433,7 +433,7 @@ impl Workspace {
                 .on_drop(cx.listener(move |_, d: &BookmarkDrag, _, cx| {
                     cx.stop_propagation();
                     let from = d.ix;
-                    bookmarks::update(cx, |b| {
+                    bookmarks::update(cx, move |b| {
                         if from < b.len() && from != i {
                             let item = b.remove(from);
                             b.insert(i.min(b.len()), item);
@@ -444,7 +444,7 @@ impl Workspace {
                 .on_drop(cx.listener(move |_, d: &PinDrag, _, cx| {
                     cx.stop_propagation();
                     let b = Bookmark::for_path(&d.path);
-                    bookmarks::update(cx, |list| list.insert(i.min(list.len()), b));
+                    bookmarks::update(cx, move |list| list.insert(i.min(list.len()), b));
                 })),
         };
         button
@@ -493,33 +493,64 @@ impl Workspace {
     /// `new_tab`: `None` opens it in the active tab, `Some(shift)` in a new tab placed as the setting says (see `open_tab_as_set`).
     pub(super) fn open_bookmark(&mut self, target: &str, new_tab: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
         match bookmarks::local_path(target) {
-            Some(path) if !path.is_file() => {
-                let loc = Location::Path(path);
-                if let Some(shift) = new_tab {
-                    self.open_tab_as_set(loc, shift, window, cx);
-                } else {
-                    self.active_tab().clone().update(cx, |v, cx| v.open_place(loc, cx));
-                }
-            }
             Some(path) => {
-                if let Err(e) = rf_win::shell::open(&path) {
-                    log::warn!("bookmark: {e:#}");
-                }
+                // Probe and shell-open off the UI thread so unreachable shares or slow disks never freeze the window.
+                let target_tab = new_tab.is_none().then(|| {
+                    let tab = self.active_tab();
+                    (tab.downgrade(), tab.read(cx).location().clone())
+                });
+                let probe = path.clone();
+                let opened = cx.background_spawn(async move {
+                    if probe.is_file() {
+                        if let Err(e) = rf_win::shell::open(&probe) {
+                            log::warn!("bookmark: {e:#}");
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    if opened.await {
+                        return;
+                    }
+                    let _ = this.update_in(cx, |ws, window, cx| {
+                        let loc = Location::Path(path);
+                        if let Some(shift) = new_tab {
+                            ws.open_tab_as_set(loc, shift, window, cx);
+                        } else if let Some((tab, start_loc)) = target_tab
+                            && let Some(tab) = tab.upgrade()
+                            && tab.read(cx).location() == &start_loc
+                        {
+                            tab.update(cx, |v, cx| v.open_place(loc, cx));
+                        }
+                    });
+                })
+                .detach();
             }
             None => {
-                if let Err(e) = rf_win::shell::open(Path::new(target)) {
-                    log::warn!("bookmark: {e:#}");
-                }
+                let url = PathBuf::from(target);
+                cx.background_spawn(async move {
+                    if let Err(e) = rf_win::shell::open(&url) {
+                        log::warn!("bookmark: {e:#}");
+                    }
+                })
+                .detach();
             }
         }
     }
 
-    /// The right-click menu of the bar, or of its bookmark `ix`.
-    fn bookmarks_bar_menu(&mut self, ix: Option<usize>, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    /// The right-click menu of the bar, or of its bookmark `ix`; also the command bar's, which shows the bar again when it is hidden.
+    pub(super) fn bookmarks_bar_menu(&mut self, ix: Option<usize>, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
         let now = bookmarks::items(cx);
         let icon = |l: L| MenuIcon::Lucide(l);
         let mut v: Vec<Item> = Vec::new();
+        let shown = cx.global::<crate::settings::Settings>().bookmarks_bar;
+        if !shown {
+            v.push(Item::action(t!("Yer imleri çubuğunu göster"), icon(L::Bookmark), |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar = true)));
+            v.push(Item::Separator);
+        }
         if let Some(i) = ix
             && let Some(b) = now.get(i)
         {
@@ -541,7 +572,7 @@ impl Workspace {
             }));
             if i > 0 {
                 v.push(Item::action(t!("Sola taşı"), icon(L::ArrowLeft), move |_, cx| {
-                    bookmarks::update(cx, |b| {
+                    bookmarks::update(cx, move |b| {
                         if i < b.len() {
                             b.swap(i - 1, i)
                         }
@@ -550,7 +581,7 @@ impl Workspace {
             }
             if i + 1 < now.len() {
                 v.push(Item::action(t!("Sağa taşı"), icon(L::ArrowRight), move |_, cx| {
-                    bookmarks::update(cx, |b| {
+                    bookmarks::update(cx, move |b| {
                         if i + 1 < b.len() {
                             b.swap(i, i + 1)
                         }
@@ -558,7 +589,7 @@ impl Workspace {
                 }));
             }
             v.push(Item::action(t!("Çubuktan kaldır"), icon(L::Trash), move |_, cx| {
-                bookmarks::update(cx, |b| {
+                bookmarks::update(cx, move |b| {
                     if i < b.len() {
                         b.remove(i);
                     }
@@ -577,30 +608,39 @@ impl Workspace {
             let _ = m.update(cx, |ws, cx| ws.import_bookmarks(cx));
         }));
         let m = me.clone();
-        v.push(Item::action(t!("Yer imlerini dışa aktar…"), icon(L::Upload), move |_, cx| {
-            let _ = m.update(cx, |ws, cx| ws.export_bookmarks(cx));
-        }));
-        let tall = cx.global::<crate::settings::Settings>().bookmarks_bar_tab_height;
-        v.push(Item::Separator);
-        v.push(Item::sub(
-            t!("Çubuğun yüksekliği"),
-            icon(L::MoveVertical),
-            vec![
-                Item::action(t!("Otomatik, yazıya göre"), MenuIcon::None, |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar_tab_height = false)).checked(!tall),
-                Item::action(t!("Sekme satırı kadar"), MenuIcon::None, |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar_tab_height = true)).checked(tall),
-            ],
-        ));
-        v.push(Item::action(t!("Yer imleri çubuğunu gizle"), icon(L::EyeOff), |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar = false)));
+        v.push(
+            Item::action(t!("Yer imlerini dışa aktar…"), icon(L::Upload), move |_, cx| {
+                let _ = m.update(cx, |ws, cx| ws.export_bookmarks(cx));
+            })
+            .enabled(!bookmarks::is_loading(cx)),
+        );
+        if shown {
+            let tall = cx.global::<crate::settings::Settings>().bookmarks_bar_tab_height;
+            v.push(Item::Separator);
+            v.push(Item::sub(
+                t!("Çubuğun yüksekliği"),
+                icon(L::MoveVertical),
+                vec![
+                    Item::action(t!("Otomatik, yazıya göre"), MenuIcon::None, |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar_tab_height = false)).checked(!tall),
+                    Item::action(t!("Sekme satırı kadar"), MenuIcon::None, |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar_tab_height = true)).checked(tall),
+                ],
+            ));
+            v.push(Item::action(t!("Yer imleri çubuğunu gizle"), icon(L::EyeOff), |_, cx| crate::settings::update(cx, |s| s.bookmarks_bar = false)));
+        }
         crate::fluent_menu::show(Menu { quick: Vec::new(), items: v }, pos, window, cx);
     }
 
     /// A bookmark dropped on the sidebar's pinned folders: its folder is pinned (the bookmark stays on the bar).
     pub(super) fn pin_bookmark(&mut self, d: &BookmarkDrag, cx: &mut Context<Self>) {
-        if let Some(path) = d.target.as_deref().and_then(bookmarks::local_path)
-            && path.is_dir()
-        {
-            self.set_pinned(path, true, cx);
-        }
+        let Some(path) = d.target.as_deref().and_then(bookmarks::local_path) else { return };
+        let probe = path.clone();
+        let is_dir = cx.background_spawn(async move { probe.is_dir() });
+        cx.spawn(async move |this, cx| {
+            if is_dir.await {
+                let _ = this.update(cx, |ws, cx| ws.set_pinned(path, true, cx));
+            }
+        })
+        .detach();
     }
 
     /// Puts a text field in the place of bookmark `i`'s name: Enter, or a click elsewhere, keeps what was typed.
@@ -627,7 +667,7 @@ impl Workspace {
         let Some((i, _, _)) = self.bookmark_rename.take() else { return };
         let name = typed.trim().to_string();
         if !name.is_empty() {
-            bookmarks::update(cx, |b| match b.get_mut(i) {
+            bookmarks::update(cx, move |b| match b.get_mut(i) {
                 Some(Bookmark::Link { name: n, .. } | Bookmark::Folder { name: n, .. }) => *n = name,
                 None => {}
             });
@@ -644,15 +684,25 @@ impl Workspace {
         });
         cx.spawn(async move |_, cx| {
             let Ok(Some(path)) = rx.await else { return };
-            let Ok(text) = std::fs::read_to_string(&path) else { return };
-            let found = bookmarks::parse_html(text.trim_start_matches('\u{feff}'));
-            log::info!("bookmarks: {} read from {}", found.len(), path.display());
-            if found.is_empty() {
-                return;
-            }
+            let parsed = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = match std::fs::read_to_string(&path) {
+                        Ok(text) => text,
+                        Err(e) => {
+                            log::warn!("bookmarks import: {e}");
+                            return None;
+                        }
+                    };
+                    let found = bookmarks::parse_html(text.trim_start_matches('\u{feff}'));
+                    log::info!("bookmarks: {} read from {}", found.len(), path.display());
+                    (!found.is_empty()).then_some((path, found))
+                })
+                .await;
+            let Some((path, found)) = parsed else { return };
             let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t!("İçe aktarılanlar").into());
             cx.update(|cx| {
-                bookmarks::update(cx, |b| {
+                bookmarks::update(cx, move |b| {
                     if b.is_empty() {
                         *b = found;
                     } else {

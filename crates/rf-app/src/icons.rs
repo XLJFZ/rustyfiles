@@ -61,6 +61,12 @@ impl RowIcons {
         (!self.windows.applies(is_dir)).then(classify)
     }
 
+    /// Windows' own icon of a drive, once it has come (see `FolderView::drive_root`).
+    pub fn drive(&self, images: &Entity<ImageCache>, root: &Path, cx: &mut App) -> Option<AnyElement> {
+        let im = images.update(cx, |c, cx| c.shell_icon_ui(&root.to_string_lossy(), f32::from(self.side) as u32, cx))?;
+        Some(img(im).size(self.side).flex_shrink_0().into_any_element())
+    }
+
     pub fn render(&self, images: &Entity<ImageCache>, dir: Option<&Path>, e: &Entry, animated_row: Option<usize>, cx: &mut App) -> AnyElement {
         let Some(dir) = dir else {
             // (no folder to ask Windows about, a phone's items: nothing is on its way, so ours is drawn whatever "Windows' icons

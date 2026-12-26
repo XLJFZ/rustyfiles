@@ -35,7 +35,8 @@ const HOST_KEYS: &[&str] = &[
 /// rustyfiles' data folder, the Downloads folder and its own exe, so that the host started by a browser finds the same running
 /// program and shows its downloads here) and the browsers' registration of the host (current user's registry, its own keys only).
 pub fn register_host() {
-    register_host_with(&crate::settings::Settings::load())
+    // (read only: `load` also moves the base that this process's next save is compared with, and this runs on a worker thread)
+    register_host_with(&crate::settings::Settings::load_readonly().unwrap_or_default())
 }
 
 /// What `host.json` says: the add-on's data folder, the folder downloads go to (`settings`' own, else Windows' Downloads) and
@@ -369,7 +370,7 @@ pub fn connect() -> Result<Rpc, Unavailable> {
     register_host();
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::remove_file(dir.join("rpc.json"));
-    let downloads = download_folder(&crate::settings::Settings::load()).unwrap_or_else(|| dir.clone());
+    let downloads = download_folder(&crate::settings::Settings::load_readonly().unwrap_or_default()).unwrap_or_else(|| dir.clone());
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("serve").arg("--data").arg(&dir).arg("--downloads").arg(&downloads);
     #[cfg(windows)]

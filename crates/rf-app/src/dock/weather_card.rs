@@ -43,6 +43,14 @@ pub fn cards(p: &Palette, s: &Settings) -> Vec<AnyElement> {
             }),
         ));
     }
+    let fahrenheit = s.dock_weather_fahrenheit;
+    out.push(card(
+        p,
+        L::Sun,
+        t!("Fahrenheit kullan"),
+        None,
+        switch("dock-weather-fahrenheit", p, fahrenheit, move |_, cx| settings::update(cx, |s| s.dock_weather_fahrenheit = !fahrenheit)),
+    ));
     out
 }
 

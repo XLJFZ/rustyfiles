@@ -560,7 +560,10 @@ impl DesktopView {
         let shown = cx.global::<crate::settings::Settings>().show_extensions && !names::extension_never_shown(&it.name);
         let (text, select_to) = rename_check::edit_text(&it.name, it.is_dir, shown);
         let hidden_ext = rename_check::hidden_extension(&it.name, it.is_dir, shown);
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        // a box that wraps the name under the icon and grows with it, as Explorer's does on the desktop and as the Grid Tiles view's
+        // does (issue 1700): one line in a tile this narrow showed a few letters of a long name and scrolled sideways (the owner,
+        // 2026-12-25)
+        let input = cx.new(|cx| crate::text_menu::rename_area(text, super::label::FOCUSED_LINES, window, cx));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
             InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
@@ -781,6 +784,13 @@ impl DesktopView {
         self.refresh_peers(cx);
     }
 
+    pub(super) fn set_room(&mut self, room: rf_core::desktop::grid::Room, cx: &mut Context<Self>) {
+        self.touch_layout();
+        self.store.edit().set_room(room);
+        self.recompute(cx);
+        self.refresh_peers(cx);
+    }
+
     pub(super) fn set_align(&mut self, on: bool, cx: &mut Context<Self>) {
         self.touch_layout();
         self.store.edit().set_align_to_grid(on);
@@ -849,6 +859,8 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
     enum Outcome {
         Started,
         IntoFolder(PathBuf),
+        /// The program is a shell that would read a file's name as a command.
+        Unsafe(String),
         Failed(String),
     }
     let files_for_folder = files.clone();
@@ -870,11 +882,16 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
             let cwd = program.parent().map(PathBuf::from).unwrap_or_default();
             (program, String::new(), cwd)
         };
+        if let Err(e) = rf_win::dock::launch::only_names(&exe, &extra, &files) {
+            return Outcome::Unsafe(format!("{e:#}"));
+        }
         let mut cmd = std::process::Command::new(&exe);
         if !extra.trim().is_empty() {
             cmd.raw_arg(extra);
         }
         cmd.args(&files);
+        // (a console program's window stayed empty: issue 5824)
+        rf_win::stdhandles::drop_null_std_handles();
         if cwd.is_dir() {
             cmd.current_dir(cwd);
         }
@@ -921,6 +938,10 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
                     let _ = this.update(cx, |v, cx| v.refuse(why, cx));
                 }
             }
+        }
+        Outcome::Unsafe(why) => {
+            log::warn!("desktop: the files were not handed to the program: {why}");
+            let _ = this.update(cx, |v, cx| v.say(t!("Bu dosya adı komut satırı programına verilmedi: program onu komut olarak okurdu."), cx));
         }
         Outcome::Failed(why) => {
             log::warn!("desktop: could not hand the files to the program: {why}");

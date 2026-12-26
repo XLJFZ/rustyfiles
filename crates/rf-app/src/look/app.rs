@@ -150,7 +150,7 @@ fn handle(msg: Msg, cx: &mut App) {
         },
         Msg::Follow(p) => {
             if LookManager::is_visible(cx) {
-                LookManager::switch(p, cx);
+                super::system::follow(p, cx);
             }
         }
         Msg::Compare(a, b) => {
@@ -159,8 +159,8 @@ fn handle(msg: Msg, cx: &mut App) {
             LookManager::compare(a, b, cx);
         }
         Msg::Close => LookManager::close(cx),
-        Msg::AfterDelete(Some(p)) => LookManager::show_after_delete(p, cx),
-        Msg::AfterDelete(None) => LookManager::close(cx),
+        Msg::AfterDelete(Some(p)) if super::system::allowed(&p, cx) => LookManager::show_after_delete(p, cx),
+        Msg::AfterDelete(_) => LookManager::close(cx),
         Msg::Reload => {
             cx.set_global(LookSettings::load());
             // rustyfiles' settings too: language, theme, and whether it has a tray icon
