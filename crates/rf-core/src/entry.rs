@@ -91,6 +91,54 @@ impl Entry {
     }
 }
 
+/// The choices of the "Filter by" strip beside its name. Files alone are judged: folders stay, so that one can go on through them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Picks {
+    /// Extensions (lower case) of the types chosen; empty = every type.
+    pub exts: std::collections::BTreeSet<String>,
+    /// Changed at this time or later.
+    pub since_ms: Option<i64>,
+    /// The smallest and the largest size.
+    pub sizes: Option<(u64, u64)>,
+    /// The files that have a tag chosen; `None` = tags do not matter.
+    pub tagged: Option<Tagged>,
+}
+
+/// Which files have a tag chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tagged {
+    /// Names (lower case) in the one folder that is listed.
+    Names(std::sync::Arc<std::collections::HashSet<String>>),
+    /// Paths (`navtree::norm`), for a list from several folders, such as a search's results. An entry does not know its folder, so
+    /// the list itself compares these.
+    Paths(std::sync::Arc<std::collections::HashSet<String>>),
+}
+
+impl Picks {
+    pub fn is_empty(&self) -> bool {
+        *self == Picks::default()
+    }
+
+    /// The paths the list has to compare itself.
+    pub fn tagged_paths(&self) -> Option<&std::collections::HashSet<String>> {
+        match &self.tagged {
+            Some(Tagged::Paths(paths)) => Some(paths),
+            _ => None,
+        }
+    }
+
+    fn keeps(&self, e: &Entry) -> bool {
+        e.is_dir()
+            || ((self.exts.is_empty() || self.exts.contains(&*e.ext))
+                && self.since_ms.is_none_or(|since| e.modified_ms >= since)
+                && self.sizes.is_none_or(|(least, most)| (least..=most).contains(&e.size))
+                && match &self.tagged {
+                    Some(Tagged::Names(names)) => names.contains(&e.name.to_lowercase()),
+                    Some(Tagged::Paths(_)) | None => true,
+                })
+    }
+}
+
 /// Visibility filter applied on top of a listing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
@@ -108,6 +156,7 @@ pub struct Filter {
     pub patterns: String,
     /// Open/Save dialog picking a folder: files are hidden.
     pub folders_only: bool,
+    pub picks: Picks,
 }
 
 impl Filter {
@@ -151,6 +200,9 @@ impl Filter {
         // (a shortcut is kept whatever the type filter: it may lead to a folder, and Windows' own dialog shows it; issue 1298)
         let shortcut = &*e.ext == "lnk";
         if !e.is_dir() && (self.folders_only || (!self.patterns.is_empty() && !shortcut && !matches_patterns(&self.patterns, &e.name))) {
+            return false;
+        }
+        if !self.picks.keeps(e) {
             return false;
         }
         // the shown (localized) name or the real one: "İndir" and "Down" both find Downloads
@@ -201,6 +253,9 @@ impl PreparedFilter<'_> {
             if filter.folders_only || (!filter.patterns.is_empty() && !shortcut && !matches_folded(&self.patterns, &e.name)) {
                 return false;
             }
+        }
+        if !filter.picks.keeps(e) {
+            return false;
         }
         if let Some(q) = &self.query {
             let found = |name: &str| q.finds(name);
@@ -745,6 +800,10 @@ mod tests {
             Filter { patterns: ";".into(), ..Default::default() },
             Filter { patterns: "*.txt".into(), folders_only: true, ..Default::default() },
             Filter { folders_only: true, ..Default::default() },
+            Filter { picks: Picks { exts: ["pdf".to_string(), "jpg".into()].into(), ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { since_ms: Some(1), ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { sizes: Some((1, 10)), ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { tagged: Some(Tagged::Names(std::sync::Arc::new(["notes-1.txt".to_string()].into()))), ..Default::default() }, ..Default::default() },
         ];
         for f in &filters {
             let plan = f.prepare();
@@ -752,6 +811,24 @@ mod tests {
                 assert_eq!(plan.accepts(e), f.accepts(e), "filter {f:?} entry {:?}", e.name);
             }
         }
+    }
+
+    /// The list goes through `filter_indices`: the strip's choices have to count there, not only in `accepts`.
+    #[test]
+    fn the_strips_choices_narrow_the_list_itself() {
+        let entries = [
+            Entry::new("old.wav", EntryKind::File, 5, 10, 0, 0),
+            Entry::new("new.wav", EntryKind::File, 500, 90, 0, 0),
+            Entry::new("new.png", EntryKind::File, 5, 90, 0, 0),
+            Entry::new("folder", EntryKind::Dir, 0, 0, 0, 0),
+        ];
+        let kept = |picks: Picks| Filter { picks, ..Default::default() }.filter_indices(&entries, &[0, 1, 2, 3]);
+        assert_eq!(kept(Picks::default()), [0, 1, 2, 3]);
+        assert_eq!(kept(Picks { exts: ["wav".to_string()].into(), ..Default::default() }), [0, 1, 3]);
+        assert_eq!(kept(Picks { since_ms: Some(50), ..Default::default() }), [1, 2, 3]);
+        assert_eq!(kept(Picks { sizes: Some((0, 100)), ..Default::default() }), [0, 2, 3]);
+        let tagged = Some(Tagged::Names(std::sync::Arc::new(["new.png".to_string()].into())));
+        assert_eq!(kept(Picks { tagged, ..Default::default() }), [2, 3]);
     }
 
     /// Filtering a big list in parallel keeps the listing order and never differs from the

@@ -110,6 +110,22 @@ fn restore_now(sys: &mut Sys, rec: &tbmodel::HideRecord, log: &mut dyn FnMut(&st
     true
 }
 
+/// Asks `rustyfiles.exe` next to this guard to put Explorer's taskbar auto-hide back to the user's noted value (issue 4697).
+/// Kept out of the guard itself so this crate stays free of `rf-win` and never writes the app-bar state.
+fn release_taskbar_autohide(log: &mut dyn FnMut(&str)) {
+    let Ok(me) = std::env::current_exe() else { return };
+    let Some(dir) = me.parent() else { return };
+    let exe = dir.join("rustyfiles.exe");
+    if !exe.is_file() {
+        return;
+    }
+    match std::process::Command::new(&exe).arg("--release-taskbar-autohide").status() {
+        Ok(s) if s.success() => log("beside-guard: asked rustyfiles to restore taskbar auto-hide"),
+        Ok(s) => log(&format!("beside-guard: rustyfiles --release-taskbar-autohide exited with {s}")),
+        Err(e) => log(&format!("beside-guard: could not start rustyfiles to restore taskbar auto-hide: {e}")),
+    }
+}
+
 /// `pending_restore` is one flag for everything the host changed: work areas as well as the taskbar. Clearing it after only the
 /// taskbar came back would leave a shrunk work area that no later start looks for, so the work areas are put back first, and if
 /// that fails the flag (and the record) stay.
@@ -131,6 +147,7 @@ fn clear_pending(sys: &mut Sys, log: &mut dyn FnMut(&str)) {
             log(&format!("beside-guard: state file: {e}"));
         }
     }
+    release_taskbar_autohide(log);
 }
 
 /// A record left by another host (it crashed, the power went) is undone before this guard says it is armed.

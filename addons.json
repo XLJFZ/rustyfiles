@@ -283,7 +283,7 @@
     {
       "id": "rustywallpaper",
       "name": "RustyWallpaper",
-      "version": "0.5.2",
+      "version": "0.5.3",
       "license": "MIT",
       "by": "community",
       "author": "pham-noah",
@@ -291,20 +291,20 @@
       "source": "https://github.com/pham-noah/rustywallpaper",
       "files": {
         "x64": {
-          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.5.2/rustywallpaper-0.5.2-x64.zip",
-          "sha256": "63be4223c2b71f4790ecdc8ae197f858d198ded76809f1af72a9633cc001bda0",
-          "size": 23397085
+          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.5.3/rustywallpaper-0.5.3-x64.zip",
+          "sha256": "018e4db654ee1e78ad84ea55bd93b8f1dd9204f6c75c88fafe4a43167a13c6d0",
+          "size": 18941317
         }
       },
-      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.2/assets-logo/png/mark-256.png",
+      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.3/assets-logo/png/mark-256.png",
       "summary": "Live wallpapers behind the desktop icons: video, pictures, GIFs, web pages and Wallpaper Engine scenes, with a studio to pick and tune them",
-      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.5.2 is the current release.",
+      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.5.3 is the current release.",
       "usage": "Install it, then press Open to start the studio: the engine starts with it and picks up the wallpapers in your library. Press \"+ Add\" or drop files or folders on the window, then Apply to put the selected wallpaper on screen. The update check in Preferences only reports a newer release; nothing downloads by itself.",
       "screenshots": [
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-installed.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-widgets.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-displays.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.1/docs/screenshots/studio-performance.png"
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.3/docs/screenshots/studio-installed.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.3/docs/screenshots/studio-widgets.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.3/docs/screenshots/studio-displays.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.3/docs/screenshots/studio-performance.png"
       ],
       "uninstall": "--uninstall"
     },

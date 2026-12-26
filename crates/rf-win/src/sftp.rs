@@ -434,16 +434,10 @@ pub fn local_name_ok(name: &str) -> bool {
 
 #[cfg(windows)]
 pub fn local_name_ok(name: &str) -> bool {
-    const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
-    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.len() == 4
-        && stem[3..].chars().all(|c| c.is_ascii_digit() || "¹²³".contains(c));
     safe_name(name)
         && !name.ends_with(['.', ' '])
         && !name.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
-        && !DEVICES.contains(&stem.as_str())
-        && !numbered
+        && !rf_core::rename::is_device_name(name)
 }
 
 fn entry(name: &str, dir: bool, size: u64, mtime: Option<u32>) -> Entry {
@@ -839,7 +833,7 @@ mod tests {
         for ok in ["readme.txt", ".profile", "console.log", "COM10", "nul-ish.txt", "a b"] {
             assert!(local_name_ok(ok), "{ok}");
         }
-        for bad in ["CON", "con.txt", "NUL", "aux.tar.gz", "COM1", "lpt9.log", "a.", "a ", "a?b", "a*", "x|y", "..."] {
+        for bad in ["COM¹", "lpt³.txt", "CONIN$", "conout$.log", "CON", "con.txt", "NUL", "aux.tar.gz", "COM1", "lpt9.log", "a.", "a ", "a?b", "a*", "x|y", "..."] {
             assert!(!local_name_ok(bad), "{bad}");
         }
     }

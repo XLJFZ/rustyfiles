@@ -68,8 +68,10 @@ pub(crate) fn surface(mode: TransferProgress, status_bar_on: bool, picker: bool)
 /// window the work started from the question is on them. The dialog opens only from the
 /// choose button there. Work started on the desktop has no strip or card to ask on. The
 /// same holds for the Status Center setting and for work with no asking window at all.
-pub(crate) fn question_in_dialog(mode: TransferProgress, asking_window: bool) -> bool {
-    mode == TransferProgress::StatusCenter || !asking_window
+/// `always_dialog` is the user's own choice of the dialog, wherever the progress shows
+/// (issues 1524 and 4288).
+pub(crate) fn question_in_dialog(mode: TransferProgress, always_dialog: bool, asking_window: bool) -> bool {
+    always_dialog || mode == TransferProgress::StatusCenter || !asking_window
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -277,19 +279,19 @@ fn open_center(ops: &Entity<Ops>, window: &mut Window, cx: &mut App) {
 }
 
 /// The answer of the three that is drawn highlighted: the one the setting names (issue 4492).
-fn is_primary(answer: &Resolve, chosen: crate::settings::ConflictPrimary) -> bool {
+pub(crate) fn is_primary(answer: &Resolve, chosen: crate::settings::ConflictPrimary) -> bool {
     use crate::settings::ConflictPrimary as C;
     matches!((answer, chosen), (Resolve::KeepBoth, C::KeepBoth) | (Resolve::Replace, C::Replace) | (Resolve::Skip, C::Skip))
 }
 
 /// The highlighted answer among those that are offered: a clash of cloud folders has no Replace, and Keep both stands in for it.
-fn offered_primary(chosen: crate::settings::ConflictPrimary, folder_conflict: bool) -> crate::settings::ConflictPrimary {
+pub(crate) fn offered_primary(chosen: crate::settings::ConflictPrimary, folder_conflict: bool) -> crate::settings::ConflictPrimary {
     use crate::settings::ConflictPrimary as C;
     if folder_conflict && chosen == C::Replace { C::KeepBoth } else { chosen }
 }
 
 /// The answer the settings highlight (Keep both while the settings are not loaded).
-fn primary_answer(cx: &App) -> crate::settings::ConflictPrimary {
+pub(crate) fn primary_answer(cx: &App) -> crate::settings::ConflictPrimary {
     cx.try_global::<crate::settings::Settings>().map(|s| s.conflict_primary).unwrap_or_default()
 }
 
@@ -780,12 +782,27 @@ mod tests {
     #[test]
     fn a_question_opens_its_dialog_at_once_only_where_nothing_else_can_ask_it() {
         use TransferProgress::{FloatingCard, StatusBar, StatusCenter};
-        assert!(question_in_dialog(StatusCenter, true));
-        assert!(!question_in_dialog(StatusBar, true), "the strip asks in its own window");
-        assert!(!question_in_dialog(FloatingCard, true));
+        assert!(question_in_dialog(StatusCenter, false, true));
+        assert!(!question_in_dialog(StatusBar, false, true), "the strip asks in its own window");
+        assert!(!question_in_dialog(FloatingCard, false, true));
         // no asking window: the dialog asks where the work started
-        assert!(question_in_dialog(StatusBar, false));
-        assert!(question_in_dialog(FloatingCard, false));
+        for mode in [StatusBar, FloatingCard, StatusCenter] {
+            assert!(question_in_dialog(mode, false, false), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_dialog_setting_opens_the_question_in_the_dialog_wherever_progress_shows() {
+        use TransferProgress::{FloatingCard, StatusBar, StatusCenter};
+        for mode in [StatusBar, FloatingCard, StatusCenter] {
+            for asking_window in [true, false] {
+                assert!(question_in_dialog(mode, true, asking_window), "{mode:?}, asking window: {asking_window}");
+            }
+        }
+        assert!(!crate::settings::Settings::default().conflict_in_dialog, "off by default");
+        // the strip and the card stay: where the progress shows does not depend on the setting
+        assert_eq!(surface(StatusBar, true, false), Surface::Strip);
+        assert_eq!(surface(FloatingCard, true, false), Surface::Card);
     }
 
     #[test]

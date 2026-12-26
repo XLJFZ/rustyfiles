@@ -402,6 +402,11 @@ impl LeftIsland {
             c.extend(self.pin_boxes());
             c
         };
+        // (the Start button takes the whole end of the island, see `render`)
+        let start = vertical || self.mon.is_home() || plan::secondary_logo(plan::shown_search(self.search));
+        if start && point.0 < plan::SIDE_PAD + plan::LOGO {
+            return false;
+        }
         super::empty::side_is_empty(self.wanted_length(cx), super::host::side_height_on(self.mon, cx), &controls, point)
     }
 
@@ -695,13 +700,17 @@ impl Render for LeftIsland {
         let logo = div()
             .id("dock-logo")
             .relative()
-            .size(px(plan::LOGO * k))
+            // the button takes a click on the island's whole end, not on the logo's square alone: up to the glass's edge and as high as
+            // the glass (issue 5797); the logo stays where it was
+            .when(!vertical, |d| d.h_full().ml(px(-plan::SIDE_PAD * k)).pl(px(plan::SIDE_PAD * k)))
+            .when(vertical, |d| d.w_full().mt(px(-plan::SIDE_PAD * k)).pt(px(plan::SIDE_PAD * k)))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .child(logo_el)
-            .child(canvas(|_, _, _| (), move |bounds, _, window, _| pointer_probe(me, bounds, window)).absolute().size_full())
+            .child(div().relative().flex_shrink_0().size(px(plan::LOGO * k)).flex().items_center().justify_center().child(logo_el))
+            .child(canvas(|_, _, _| (), move |bounds, _, window, _| pointer_probe(me, bounds, window)).absolute().top_0().left_0().size_full())
             .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| me.logo_press(cx)))
             // A right click opens the Start button's own menu of system tools in a standalone pop-up window (issue 156).
             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, _, cx| {

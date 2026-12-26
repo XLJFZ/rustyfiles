@@ -34,6 +34,10 @@ pub fn new_file(dir_url: &str, name: &str) -> std::io::Result<()> {
     if is_sftp(dir_url) {
         return sftp::new_file(dir_url, name);
     }
+    // (it is made on this computer first: a name that is a path would be written, and deleted, somewhere else)
+    if rf_core::rename::validate(name).is_err() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     let tmp = std::env::temp_dir().join(format!("rustyfiles-new-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
     let file = tmp.join(name);

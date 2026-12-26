@@ -110,6 +110,9 @@ struct MonThin {
     mon: MonId,
     /// The facts (the setting, a maximised window seen, near, open) and the two rules; every sequence of them is tested in rf_win.
     model: Model,
+    /// A window the walk really found on the band. `model.inputs.maximized` is also true without one while the style keeps the dock
+    /// thin (`ThinHost::one_bar`); the bar behind the Dock must not take that for a window (issue 6012).
+    on_band: bool,
     /// Where "near" is, from the last layout.
     zone: Option<Zone>,
     /// 1: the full dock, 0: the thin one. Starts full and settled.
@@ -128,7 +131,19 @@ impl MonThin {
         model.inputs.enabled = enabled;
         model.inputs.keep_thin_on_hover = keep_thin_on_hover;
         model.inputs.thin_when_idle = thin_when_idle;
-        MonThin { mon, model, zone: None, grow, last_maximized: false, waker: None, wake_gen: 0 }
+        MonThin { mon, model, on_band: false, zone: None, grow, last_maximized: false, waker: None, wake_gen: 0 }
+    }
+
+    /// Takes a walk's answer. The first of the two: the real window came or went (the bar's business); the second: the thin dock's
+    /// `maximized` changed, which `one_bar` holds true without any window (issue 6012).
+    fn saw(&mut self, on_band: bool, one_bar: bool) -> (bool, bool) {
+        let now = on_band || one_bar;
+        let real = std::mem::replace(&mut self.on_band, on_band) != on_band;
+        let thin = std::mem::replace(&mut self.model.inputs.maximized, now) != now;
+        if thin && !now {
+            self.model.inputs.near = false;
+        }
+        (real, thin)
     }
 }
 
@@ -207,7 +222,7 @@ pub fn animating(mon: MonId, cx: &App) -> bool {
 
 /// Whether a maximised (or edge-docked) window is currently seen on this monitor.
 pub fn is_maximized_on(mon: MonId, cx: &App) -> bool {
-    cx.try_global::<ThinHost>().and_then(|h| h.mon(mon).map(|m| m.model.inputs.maximized)).unwrap_or(false)
+    cx.try_global::<ThinHost>().and_then(|h| h.mon(mon).map(|m| m.on_band)).unwrap_or(false)
 }
 
 /// Whether a window the user can see is maximised on this monitor (a window only docked to the band does not count).
@@ -427,6 +442,7 @@ pub fn on_settings(cx: &mut App) {
         h.watch = None;
         for m in &mut h.mons {
             m.model.inputs.maximized = false;
+            m.on_band = false;
             m.model.inputs.idle = false;
             m.model.inputs.near = false;
         }
@@ -567,21 +583,20 @@ fn apply_maximized(seen: Vec<(MonId, bool, bool, bool)>, cx: &mut App) -> bool {
     let one_bar = h.one_bar;
     let mut changed = Vec::new();
     let thin_when_idle = h.thin_when_idle;
-    for (id, now, zoomed, idle) in seen {
-        // (the one-bar style: as if a window stood on every band, see `ThinHost::one_bar`)
-        let now = now || one_bar;
+    for (id, on_band, zoomed, idle) in seen {
         // (at info, and a dock the walk asked about but that has no thin state of its own at warn: on a second monitor the thin dock and
         // the one bar did not follow a maximised window that the walk itself does find, 2026-12-12, and this is where the two part)
         let Some(m) = h.mon_mut(id) else {
             log::warn!("dock: the walk asked about dock {} but the thin dock keeps no state for it", id.0);
             continue;
         };
-        if m.model.inputs.maximized != now {
-            m.model.inputs.maximized = now;
-            if !now {
-                m.model.inputs.near = false;
-            }
-            log::info!("dock: a window on the band is {} on the monitor of dock {}", if now { "there" } else { "gone" }, id.0);
+        // (the one-bar style: as if a window stood on every band, see `ThinHost::one_bar`; the bar still hears of a real window
+        // when the dock is thin already, issue 6012)
+        let (real, thin) = m.saw(on_band, one_bar);
+        if thin {
+            log::info!("dock: a window on the band is {} on the monitor of dock {}", if m.model.inputs.maximized { "there" } else { "gone" }, id.0);
+        }
+        if real || thin {
             changed.push(id);
         }
         // (no window open at all: thin as well, while "keep the dock thin while no window is open" is on, issue 3834)
@@ -791,7 +806,20 @@ fn reevaluate(mon: MonId, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (explicit names: `super::*` would bring the toolkit's own `test` attribute along and shadow the standard one)
-    use super::{ENABLED, MAXIMIZED_TRANSITION_MS, Model, Ordering, Slot, Squeeze, compact_picture, fit_glass, picture, plan, popup_grows_thin, should_poll, task_changed, titles_wanted, transition_duration};
+    use super::{ENABLED, MAXIMIZED_TRANSITION_MS, MonId, MonThin, Model, Ordering, Slot, Squeeze, compact_picture, fit_glass, picture, plan, popup_grows_thin, should_poll, task_changed, titles_wanted, transition_duration};
+
+    #[test]
+    fn a_dock_kept_thin_without_a_window_does_not_show_the_bar_one() {
+        let mut m = MonThin::new(MonId::HOME, true, false, false);
+        // "middle island as low as the side islands": thin, and nothing for the bar to stand behind (issue 6012)
+        assert_eq!(m.saw(false, true), (false, true));
+        assert!(m.model.inputs.maximized && !m.on_band);
+        // a window then maximised leaves the dock as thin, and the bar must still hear of it
+        assert_eq!(m.saw(true, true), (true, false));
+        assert!(m.on_band);
+        assert_eq!(m.saw(false, true), (true, false));
+        assert!(m.model.inputs.maximized && !m.on_band);
+    }
 
     #[test]
     fn maximized_transition_uses_200ms_and_hover_keeps_160ms() {

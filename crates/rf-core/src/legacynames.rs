@@ -1,0 +1,102 @@
+//! The code page of an archive's old names. A ZIP without the UTF-8 flag doesn't say which code page its names are in; the user's
+//! own region is the usual answer, but a Chinese, Japanese or Korean archive opened on a PC of another region then shows
+//! mojibake (issue 5201). All the names together mostly tell.
+
+use encoding_rs::{BIG5, EUC_KR, Encoding, GBK, SHIFT_JIS};
+
+/// Reads a name in the code page that was found; `None` when its bytes don't fit it.
+pub type Decoder = Box<dyn Fn(&[u8]) -> Option<String> + Send + Sync>;
+
+/// Fewer different characters than this say too little about the language.
+const MIN_CHARS: usize = 4;
+
+/// The code page of `names` when they are clearly Chinese, Japanese or Korean, else `None`.
+///
+/// chardetng alone is not enough: it knows Windows' European code pages, not the DOS ones old ZIPs use, and takes a few French
+/// or Greek names for Chinese. Such names decode into rare characters, so nearly all of them have to be everyday ones.
+pub fn guess(names: &[&[u8]]) -> Option<Decoder> {
+    let mut d = chardetng::EncodingDetector::new();
+    for n in names {
+        d.feed(n, false);
+        d.feed(b"\n", false);
+    }
+    d.feed(b"", true);
+    let enc = d.guess(None, false);
+    if ![GBK, BIG5, SHIFT_JIS, EUC_KR].contains(&enc) {
+        return None;
+    }
+    let mut chars = std::collections::HashSet::new();
+    for n in names {
+        chars.extend(decode(enc, n)?.chars().filter(|c| !c.is_ascii() && !is_punctuation(*c)));
+    }
+    let common = chars.iter().filter(|c| is_common(enc, **c)).count();
+    (chars.len() >= MIN_CHARS && common * 10 >= chars.len() * 9).then(|| Box::new(move |n: &[u8]| decode(enc, n)) as Decoder)
+}
+
+fn decode(enc: &'static Encoding, name: &[u8]) -> Option<String> {
+    enc.decode_without_bom_handling_and_without_replacement(name).map(|s| s.into_owned())
+}
+
+/// Brackets, commas and full width letters, which say nothing about the language.
+fn is_punctuation(c: char) -> bool {
+    matches!(c, '\u{2010}'..='\u{203f}' | '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ff60}')
+}
+
+/// In the part of the code page that holds the everyday characters (level 1 of each standard, plus kana).
+fn is_common(enc: &'static Encoding, c: char) -> bool {
+    if enc == SHIFT_JIS && matches!(c, '\u{3040}'..='\u{30ff}') {
+        return true;
+    }
+    let mut buf = [0; 4];
+    let (bytes, _, _) = enc.encode(c.encode_utf8(&mut buf));
+    let [lead, trail] = bytes[..] else { return false };
+    if enc == GBK {
+        (0xB0..=0xD7).contains(&lead) && trail >= 0xA1
+    } else if enc == BIG5 {
+        (0xA4..=0xC6).contains(&lead)
+    } else if enc == SHIFT_JIS {
+        (0x88..=0x98).contains(&lead)
+    } else {
+        (0xB0..=0xC8).contains(&lead) && trail >= 0xA1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(raw: &[Vec<u8>]) -> Option<Vec<String>> {
+        let names: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
+        let d = guess(&names)?;
+        names.iter().map(|n| d(n)).collect()
+    }
+
+    #[test]
+    fn finds_chinese_japanese_and_korean() {
+        for (enc, names) in [
+            (GBK, ["迁移/", "迁移/会议记录（2024）.docx", "迁移/plan.txt"]),
+            (BIG5, ["新增資料夾/", "新增資料夾/會議記錄.docx", "照片.zip"]),
+            (SHIFT_JIS, ["新しいフォルダー/", "会議資料.docx", "テスト.txt"]),
+            (EUC_KR, ["새폴더/", "새폴더/회의록.docx", "사진.jpg"]),
+        ] {
+            let raw: Vec<Vec<u8>> = names.iter().map(|n| enc.encode(n).0.into_owned()).collect();
+            assert_eq!(read(&raw).expect(enc.name()), names, "{}", enc.name());
+        }
+    }
+
+    #[test]
+    fn leaves_other_languages_and_too_little_text_alone() {
+        // DOS code pages: "Élèves.xls", "Modèle.doc", "Congés.xls" (850) and "Şirket", "Özgeçmiş.doc", "Bütçe" (857)
+        let french: [&[u8]; 3] = [b"\x90l\x8Aves.xls", b"Mod\x8Ale.doc", b"Cong\x82s.xls"];
+        let turkish: [&[u8]; 3] = [b"\x9Eirket", b"\x99zge\x87mi\x9F.doc", b"B\x81t\x87e"];
+        // "Отчет.docx", "Договор.pdf" (866)
+        let russian: [&[u8]; 2] = [b"\x8E\xE2\xE7\xA5\xE2.docx", b"\x84\xAE\xA3\xAE\xA2\xAE\xE0.pdf"];
+        assert!(guess(&french).is_none());
+        assert!(guess(&turkish).is_none());
+        assert!(guess(&russian).is_none());
+        // two characters, however often they come back
+        let one = GBK.encode("照片").0.into_owned();
+        assert!(guess(&[&one, &one, &one]).is_none());
+        assert!(guess(&[]).is_none());
+    }
+}

@@ -67,7 +67,7 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 /// A shell item id list from the shell's allocator, freed on drop.
-struct Pidl(*mut ITEMIDLIST);
+pub(crate) struct Pidl(pub(crate) *mut ITEMIDLIST);
 
 impl Drop for Pidl {
     fn drop(&mut self) {

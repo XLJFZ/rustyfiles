@@ -75,7 +75,7 @@ pub fn copy_items(cx: &mut gpui::App, items: Vec<ShellChild>, cut: bool) {
         let kind = if cut { rf_win::fileops::Transfer::Move } else { rf_win::fileops::Transfer::Copy };
         let (tx, rx) = std::sync::mpsc::channel();
         let on_clip = real.clone();
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_clipboard(move |owner| {
             let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| rf_win::clipboard::sequence()));
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;
@@ -212,7 +212,7 @@ pub fn copy_ftp(cx: &mut gpui::App, items: Vec<(String, bool)>, cut: bool) {
         let kind = if cut { rf_win::fileops::Transfer::Move } else { rf_win::fileops::Transfer::Copy };
         let (tx, rx) = std::sync::mpsc::channel();
         let on_clip = real.clone();
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_clipboard(move |owner| {
             let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| rf_win::clipboard::sequence()));
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;

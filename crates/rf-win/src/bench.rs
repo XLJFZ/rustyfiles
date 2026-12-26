@@ -299,6 +299,10 @@ struct Grabber {
 
 impl Grabber {
     fn new(w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let len = crate::thumbs::bgra_bytes(w as u32, h as u32)?;
         unsafe {
             let screen = GetDC(None);
             let dc = CreateCompatibleDC(Some(screen));
@@ -318,7 +322,7 @@ impl Grabber {
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
             let bmp = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
             SelectObject(dc, bmp.into());
-            Some(Self { dc, bmp, bits: bits as *mut u8, len: (w * h * 4) as usize })
+            Some(Self { dc, bmp, bits: bits as *mut u8, len })
         }
     }
 

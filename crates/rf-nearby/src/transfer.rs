@@ -13,6 +13,9 @@ use crate::{EstimateSource, Inner, Offer, SpeedResult, TransferResult, Visibilit
 
 /// Files sent at once, each on its own stream.
 const PARALLEL: usize = 4;
+/// How many files are taken in at once, whatever the other side opens: each holds a thread and what the disk has not taken yet (many
+/// small files to a slow disk held all of them in memory; reported privately).
+const RECEIVING: usize = 16;
 const CHUNK: usize = 1 << 20;
 /// What the sender reads and the receiver writes at a time.
 const BLOCK: usize = 4 << 20;
@@ -109,8 +112,9 @@ pub async fn connect(inner: &Inner, addrs: &[SocketAddr], peer_id: &str) -> anyh
 
 pub async fn send(inner: Arc<Inner>, tid: u64, addrs: Vec<SocketAddr>, peer_id: String, paths: Vec<PathBuf>) -> TransferResult {
     let r = send_inner(&inner, tid, &addrs, &peer_id, paths).await;
+    let result = result_of(&inner, tid, r.map(|_| Vec::new()));
     inner.forget_transfer(tid);
-    result_of(&inner, tid, r.map(|_| Vec::new()))
+    result
 }
 
 async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id: &str, paths: Vec<PathBuf>) -> anyhow::Result<()> {
@@ -267,28 +271,39 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
     let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("no certificate"))?;
     let (mut ctl_send, mut ctl_recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await??;
     // the hello within a time too (a private security report: a peer that opened a stream and sent nothing kept the connection forever)
-    let hello: Hello = tokio::time::timeout(Duration::from_secs(30), proto::read_frame(&mut ctl_recv)).await??;
+    let max = if inner.trusts(&fp) { proto::MAX_FRAME } else { proto::MAX_STRANGER_HELLO };
+    let mut hello: Hello = tokio::time::timeout(Duration::from_secs(30), proto::read_frame_within(&mut ctl_recv, max)).await??;
+    hello.name = proto::device_name(&hello.name);
     // one of the few connections that may be waiting for their hello at once (`lib.rs`): this one is past it
     drop(before_hello);
     if hello.proto != proto::PROTOCOL || hello.id != crate::identity::id_of(&fp) {
         conn.close(1u32.into(), b"bad hello");
         bail!("a peer sent a hello that does not match its certificate");
     }
-    match hello.purpose.clone() {
+    // (taken out, not copied: an offer can be large)
+    match std::mem::replace(&mut hello.purpose, Purpose::Speed) {
         Purpose::Send { items } => {
             let tid = inner.next_id();
             inner.track(tid, conn.clone());
             let r = receive(&inner, tid, &conn, &mut ctl_send, &mut ctl_recv, &hello, &fp, items).await;
-            inner.forget_transfer(tid);
             let declined = matches!(&r, Err(e) if e.downcast_ref::<Declined>().is_some());
-            if !declined {
-                inner.listener.finished(tid, result_of(&inner, tid, r));
+            let result = (!declined).then(|| result_of(&inner, tid, r));
+            inner.forget_transfer(tid);
+            if let Some(result) = result {
+                inner.listener.finished(tid, result);
             }
             Ok(())
         }
         Purpose::Pair => pair(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &hello.name, &fp, false).await,
         Purpose::Speed => speed_serve(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &fp).await,
     }
+}
+
+/// The first part of every item's path, each once, in the offer's order. (With a set: looking through the list for every item took
+/// hours for an offer made for it, on one of the few threads everything here runs on; reported privately.)
+fn top_names(items: &[Item]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items.iter().map(|i| i.path.split('/').next().unwrap_or_default()).filter(|top| seen.insert(*top)).map(String::from).collect()
 }
 
 /// An offer this side said no to (or the user did, or nobody answered): nothing to report as a failed transfer.
@@ -329,13 +344,7 @@ async fn receive(
         return Err(Declined.into());
     }
     // the destination: a trusted device's files go straight to the inbox when the app says so; everything else is asked
-    let mut names: Vec<String> = Vec::new();
-    for i in &items {
-        let top = i.path.split('/').next().unwrap_or_default().to_string();
-        if !names.contains(&top) {
-            names.push(top);
-        }
-    }
+    let names = top_names(&items);
     let dest = if trusted && inner.cfg.auto_accept_trusted {
         let offer = Offer {
             id: 0,
@@ -379,6 +388,11 @@ async fn receive(
     let targets = targets(&dest, &items);
     // everything is written at its staging path and takes its real name only once the whole transfer checks out
     let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
+    // (what an earlier attempt left there is a file or a folder of ours; a link in its place would be written through)
+    for t in &targets {
+        let top = staging(&dest, &top_of(&dest, t));
+        anyhow::ensure!(!std::fs::symlink_metadata(&top).is_ok_and(|m| m.is_symlink()), "{} is a link", top.display());
+    }
     let resume: Vec<u64> = items
         .iter()
         .zip(&stages)
@@ -393,13 +407,19 @@ async fn receive(
     let stages = Arc::new(stages);
     let sizes: Arc<Vec<u64>> = Arc::new(items.iter().map(|i| i.size).collect());
     let resume = Arc::new(resume);
+    let is_file: Arc<Vec<bool>> = Arc::new(items.iter().map(|i| i.is_file()).collect());
+    let room = Arc::new(tokio::sync::Semaphore::new(RECEIVING));
     let mut tasks = Vec::new();
     for _ in 0..files {
+        let place = room.clone().acquire_owned().await?;
         let mut stream = conn.accept_uni().await?;
+        let is_file = is_file.clone();
         let (stages, sizes, resume, done) = (stages.clone(), sizes.clone(), resume.clone(), done.clone());
         tasks.push(tokio::spawn(async move {
+            let _place = place;
             let header: FileHeader = proto::read_frame(&mut stream).await?;
             let index = header.index as usize;
+            anyhow::ensure!(is_file.get(index) == Some(&true), "item {index} is no file");
             let stage = stages.get(index).ok_or_else(|| anyhow!("no item {index}"))?;
             // (a stream may start no later than what this side said it already has: a later start made the file that long
             // without its bytes being sent, and the sender can hash zeros as easily as anything; reported privately)
@@ -488,9 +508,15 @@ async fn receive(
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
-        let links: std::collections::HashSet<&str> = items.iter().filter(|i| i.link.is_some()).map(|i| i.path.as_str()).collect();
+        let links: std::collections::HashSet<String> = items.iter().filter(|i| i.link.is_some()).map(|i| folded(&i.path)).collect();
         for (index, item) in items.iter().enumerate() {
             if let Some(to) = &item.link {
+                // (one that had to take another name because its own was taken is left out: the checks go by the names sent, and
+                // another link could go through it by its new one; reported privately)
+                if !kept_its_name(&targets[index], &item.path) {
+                    log::warn!("nearby: the link {} has the name of another item; left out", item.path);
+                    continue;
+                }
                 make_link(&stages[index], to, &item.path, &links);
             }
         }
@@ -582,21 +608,36 @@ fn keep_attributes(target: &Path, item: &Item) {
     if let Some(ms) = item.mtime
         && let Ok(f) = std::fs::OpenOptions::new().write(true).open(target)
     {
-        let when = std::time::UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64);
-        if let Err(e) = f.set_modified(when) {
+        // (the sender's number: one past what a time can hold was a panic, which ends the program; reported privately)
+        let when = std::time::UNIX_EPOCH.checked_add(Duration::from_millis(ms.max(0) as u64));
+        if let Some(Err(e)) = when.map(|w| f.set_modified(w)) {
             log::info!("nearby: cannot set the time of {}: {e}", target.display());
         }
     }
     #[cfg(unix)]
     if let Some(mode) = item.mode {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o7777));
+        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o777));
     }
+}
+
+/// A path as the Mac's file system compares it: letter case and the two ways to write an accented letter make no difference. (By the
+/// letters alone, a link written the other way was not recognised and could be gone through; reported privately.)
+fn folded(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    path.nfc().collect::<String>().to_lowercase().nfc().collect()
+}
+
+/// Whether an item's own name at `target` is the one it was sent with. (A top-level name taken before the transfer changes for
+/// everything under it alike, which moves nothing inside.)
+fn kept_its_name(target: &Path, rel: &str) -> bool {
+    let sent = rel.rsplit('/').next().unwrap_or_default();
+    target.file_name().is_some_and(|n| n.to_string_lossy() == proto::local_name(sent))
 }
 
 /// Makes a received symbolic link, when its target stays inside the item it came with (a bundle's own links do); one that points
 /// elsewhere, or absolutely, is left out. On Windows links are left out (making one needs a privilege most users don't have).
-fn make_link(target: &Path, to: &str, rel: &str, links: &std::collections::HashSet<&str>) {
+fn make_link(target: &Path, to: &str, rel: &str, links: &std::collections::HashSet<String>) {
     if !link_stays_inside_of(rel, to, links) {
         log::warn!("nearby: the link {rel} -> {to} points outside what was sent; left out");
         return;
@@ -634,7 +675,7 @@ pub fn link_stays_inside(rel: &str, to: &str) -> bool {
 ///
 /// The link's own place counts the same way: a link whose folder runs through another link of the transfer would be made
 /// wherever that one points, and its target followed from there (a private security report; macOS only).
-pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashSet<&str>) -> bool {
+pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashSet<String>) -> bool {
     if to.is_empty() || to.starts_with('/') || to.contains([':', '\\']) {
         return false;
     }
@@ -643,10 +684,7 @@ pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashS
     if at.is_empty() {
         return false;
     }
-    let is_link = |path: &str| {
-        let path = path.to_lowercase();
-        links.iter().any(|l| l.to_lowercase() == path)
-    };
+    let is_link = |path: &str| links.contains(&folded(path));
     if (1..=at.len()).any(|n| is_link(&at[..n].join("/"))) {
         return false;
     }
@@ -664,8 +702,7 @@ pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashS
                 // (a link on the way, not the last part: what lies after it is not where the text says;
                 // case-insensitive match for APFS/HFS+ on macOS)
                 if i + 1 < parts.len() {
-                    let joined = at.join("/").to_lowercase();
-                    if links.iter().any(|l| l.to_lowercase() == joined) {
+                    if is_link(&at.join("/")) {
                         return false;
                     }
                 }
@@ -915,7 +952,7 @@ async fn pair(
     }
     let code = crate::tls::pairing_code(conn).ok_or_else(|| anyhow!("no pairing code"))?;
     let Some((ticket, rx)) = inner.ask_pairing(peer_id, outgoing) else {
-        log::info!("nearby: pairing with {peer_id} started both ways at once; the other one goes on");
+        log::info!("nearby: pairing with {peer_id} is not asked: it started both ways at once, or too many are waiting");
         conn.close(3u32.into(), b"pairing crossed");
         return Ok(());
     };
@@ -995,13 +1032,16 @@ mod tests {
         assert!(!link_stays_inside("App.app/x", "/etc/passwd"));
         assert!(!link_stays_inside("App.app/x", "C:/Windows"));
         // a private security report: through another link of the same transfer, then up
-        let links: std::collections::HashSet<&str> = ["App.app/a/l"].into_iter().collect();
+        let accented: std::collections::HashSet<String> = [folded("App/d/caf\u{e9}")].into();
+        assert!(!link_stays_inside_of("App/d/x", "cafe\u{301}/../..", &accented), "the same name written the other way");
+        assert!(kept_its_name(Path::new("in/App (2)/d/SUB"), "App/d/SUB") && !kept_its_name(Path::new("in/App/d/SUB (2)"), "App/d/SUB"));
+        let links: std::collections::HashSet<String> = [folded("App.app/a/l")].into();
         assert!(!link_stays_inside_of("App.app/x", "a/l/../../y", &links), "through the link a/l");
         assert!(!link_stays_inside_of("App.app/x", "a/L/../../y", &links), "case-variant through the link a/l");
         assert!(link_stays_inside_of("App.app/x", "a/l", &links), "a link to the link itself is fine");
         assert!(link_stays_inside_of("App.app/x", "a/m/../y", &links), "another folder on the way is fine");
         // the link's own folder runs through another link: it would be made wherever that one points
-        let chain: std::collections::HashSet<&str> = ["Top/x/l1", "Top/x/l1/l2"].into_iter().collect();
+        let chain: std::collections::HashSet<String> = ["Top/x/l1", "Top/x/l1/l2"].into_iter().map(folded).collect();
         assert!(link_stays_inside_of("Top/x/l1", "..", &chain), "the first link itself stays inside");
         assert!(!link_stays_inside_of("Top/x/l1/l2", "../..", &chain), "made through l1");
         assert!(!link_stays_inside_of("Top/X/L1/l2/l3", "a", &chain), "case-variant, deeper");

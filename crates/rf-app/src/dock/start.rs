@@ -1839,7 +1839,7 @@ impl Render for StartView {
         let dark = pal.mix < 0.5;
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is seen
         // (the glass's shape, the content's opacity, the field's place) and the panel's own 120 ms easing stays out of it.
-        let grown = super::grow_host::view_frame(PanelId::START, cx);
+        let grown = super::grow_host::view_frame(PanelId::START, window, cx);
         // (whether the plain fill is whole: while the glass grows, the engine's own report at this frame decides, not this view's watch,
         // which is up to 50 ms late and used to paint one opaque dark frame at the start of the motion, see `Run::wash`)
         let plain = grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain);

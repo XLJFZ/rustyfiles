@@ -4,10 +4,13 @@
 //! WHY ITS OWN PROCESS. The release profile aborts on a panic, and a graphics driver can crash outright: whichever of them happens
 //! while a file is decoded ends only this process, and the file manager shows the shell's thumbnail for that file.
 //!
-//! WHAT IT CAN DO. Only what its parent asks on stdin, one request after another: read the named video (read only), answer on stdout.
+//! It also asks the shell for the picture of a folder or a PDF, so that another program's thumbnail provider is loaded here and not into
+//! the file manager (issue 5483).
+//!
+//! WHAT IT CAN DO. Only what its parent asks on stdin, one request after another: read the named file (read only), answer on stdout.
 //! It writes no file, opens no window, makes no connection, and logs nothing (stdout is the protocol). Nobody else can talk to it: its
 //! stdin and stdout are the anonymous pipes of the process that started it. It still looks at what it is asked: an absolute path of a
-//! file (not a device or a pipe) with the extension of a container it reads, and a size within limits.
+//! file (not a device or a pipe) with the extension of a container it reads, of a PDF or of a folder, and a size within limits.
 //!
 //! LIFETIME. It keeps its GPU device and compiled shaders between requests (the point of a helper over a process per file). It ends
 //! when stdin closes or holds a request it cannot read (the reading thread ends the process even while a decode hangs), and after
@@ -36,6 +39,10 @@ const HELD: Duration = Duration::from_secs(2);
 const SEEK_LIMIT: Duration = Duration::from_millis(200);
 /// A thumbnail whose mean brightness (0-255) is below this is a black frame.
 const BLACK: f64 = 10.0;
+/// Where a video that starts black is looked at instead (0 the start, 1 the end), the first that is not black.
+const FURTHER_IN: [f64; 3] = [0.1, 0.25, 0.5];
+/// No further place is tried this long after the file was opened: the file manager waits for one answer 5 s at most, then ends the helper.
+const FURTHER_LIMIT: Duration = Duration::from_millis(1500);
 
 pub fn is_arg(first: Option<&str>) -> bool {
     first == Some(ARG)
@@ -82,6 +89,7 @@ pub fn run() -> i32 {
         let size = size.clamp(16, 1024);
         let work = || match place {
             Some(place) => frame(&mut converters, &mut held, &path, size, place),
+            None if crate::video_thumb::is_for_shell(&path) => rf_win::thumbs::shell_picture_here(&path, size),
             None => make(&mut converters, &path, size),
         };
         let pic = if allowed(&path) { std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(None) } else { None };
@@ -91,22 +99,75 @@ pub fn run() -> i32 {
     }
 }
 
-/// What the helper agrees to open: a file (not a device name or a pipe) given by a full path, of a container it reads.
+/// What the helper agrees to open: a file (not a device name or a pipe) given by a full path, of a container it reads, or what it asks
+/// the shell about.
 fn allowed(path: &Path) -> bool {
+    let for_shell = crate::video_thumb::is_for_shell(path);
     path.is_absolute()
-        && crate::video_thumb::is_video_file(path)
+        && (for_shell || crate::video_thumb::is_video_file(path))
         && !path.to_string_lossy().starts_with(r"\\.\")
         && !path.to_string_lossy().starts_with(r"\\?\GLOBALROOT")
-        && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() || for_shell)
 }
 
-/// Opens the file, decodes its first picture and makes the thumbnail on the GPU.
+/// Opens the file, decodes its first picture and makes the thumbnail on the GPU. A video that starts black (a fade, a film's or an
+/// episode's titles) gives a picture from further in: left to Windows, a folder of episodes showed the streaming service's intro on
+/// every one, or only the player's icon where Windows has no decoder for the codec.
 fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> Option<Bgra> {
+    // (counted from here: opening a long film and its first picture take from the same 5 s)
+    let until = Instant::now() + FURTHER_LIMIT;
     // (only the start of a Matroska file is indexed: its whole table of a long film took over 5 s, issue 2116)
     let mut dec = rustdecoder::mkv::with_head_only(|| rustdecoder::VideoDecoder::open(path)).ok()?;
     let frame = dec.next_frame().ok()??;
     let pic = shrink(converters, &dec, &frame, size)?;
-    (!is_black(&pic.data) && !is_empty_green(&pic.data)).then_some(pic)
+    if is_empty_green(&pic.data) {
+        return None;
+    }
+    if !is_black(&pic.data) {
+        return Some(pic);
+    }
+    // (a Matroska file's table is only its start here: it is opened again at each place, the others have their whole table)
+    let mut whole = (!is_matroska(path)).then_some(dec);
+    for place in FURTHER_IN {
+        if Instant::now() >= until {
+            break;
+        }
+        let pic = match &mut whole {
+            Some(dec) => key_picture(converters, dec, size, |s| {
+                let (first, last) = (s.iter().map(|s| s.pts).min()?, s.iter().map(|s| s.pts).max()?);
+                Some(seek_point(s.iter().map(|s| (s.key, s.pts)), first + ((last - first) as f64 * place) as i64).0)
+            }),
+            None => rustdecoder::mkv::with_part_at(place, || VideoDecoder::open(path))
+                .ok()
+                .and_then(|mut dec| key_picture(converters, &mut dec, size, part_key)),
+        };
+        if let Some(pic) = pic.filter(|p| !is_black(&p.data) && !is_empty_green(&p.data)) {
+            return Some(pic);
+        }
+    }
+    None
+}
+
+/// The picture at the sync sample `pick` chooses.
+fn key_picture(converters: &mut HashMap<usize, Converter>, dec: &mut VideoDecoder, size: u32, pick: impl FnOnce(&[rustdecoder::mp4::Sample]) -> Option<usize>) -> Option<Bgra> {
+    let key = pick(&dec.track().samples)?;
+    dec.seek_to_sample(key);
+    let frame = dec.next_frame().ok()??;
+    shrink(converters, dec, &frame, size)
+}
+
+/// The sync sample to show from the part of a Matroska file that was read: its first, or its last when the file has no index and the
+/// part is the file's start, whose first picture is known to be black.
+fn part_key(samples: &[rustdecoder::mp4::Sample]) -> Option<usize> {
+    let first = samples.iter().position(|s| s.key)?;
+    if samples[first].pts > 0 { Some(first) } else { samples.iter().rposition(|s| s.key) }
+}
+
+/// Whether the file is Matroska / WebM by its first bytes (its name can say something else).
+fn is_matroska(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(1024).read_to_end(&mut head)).is_ok() && rustdecoder::mkv::is_ebml(&head)
 }
 
 /// A video opened for its pictures, and the last one shown.
@@ -259,6 +320,15 @@ mod tests {
         assert!(!is_black(&[]), "nothing to look at is not black");
     }
 
+    /// The part of a film further in shows its first sync sample; the start of one without an index, its last.
+    #[test]
+    fn a_part_of_a_film_shows_a_sync_sample_that_is_not_the_first_picture() {
+        let of = |v: &[(bool, i64)]| v.iter().map(|&(key, pts)| rustdecoder::mp4::Sample { offset: 0, size: 1, dts: pts, pts, key }).collect::<Vec<_>>();
+        assert_eq!(part_key(&of(&[(false, 90), (true, 100), (false, 110), (true, 120)])), Some(1));
+        assert_eq!(part_key(&of(&[(true, 0), (false, 10), (true, 20), (false, 30)])), Some(2));
+        assert_eq!(part_key(&of(&[(false, 5)])), None);
+    }
+
     /// An empty green picture is not a thumbnail; a green scene with blue and red in it is.
     #[test]
     fn an_empty_green_first_picture_is_told_from_a_green_scene() {
@@ -270,7 +340,7 @@ mod tests {
         assert!(!is_empty_green(&[]), "nothing to look at is not green");
     }
 
-    /// The helper opens full paths of real video files only.
+    /// The helper opens full paths of real video files, and asks the shell about folders and PDFs, only.
     #[test]
     fn the_helper_refuses_what_is_not_a_file_of_a_container_it_reads() {
         let dir = std::env::temp_dir().join(format!("rf-video-helper-{}", std::process::id()));
@@ -279,7 +349,9 @@ mod tests {
         std::fs::write(&ok, b"x").unwrap();
         std::fs::create_dir_all(dir.join("folder.mp4")).unwrap();
         assert!(allowed(&ok));
-        assert!(!allowed(&dir.join("folder.mp4")), "a folder");
+        // (a folder is the shell's to draw, whatever its name; never opened as a video. Issue 5483)
+        assert!(allowed(&dir.join("folder.mp4")) && crate::video_thumb::is_for_shell(&dir.join("folder.mp4")));
+        assert!(!allowed(&dir.join("missing.pdf")) && !allowed(Path::new(r"\\.\pipe\x.pdf")) && !allowed(Path::new("a.pdf")));
         assert!(!allowed(&dir.join("missing.mp4")));
         assert!(!allowed(Path::new("a.mp4")), "not a full path");
         assert!(!allowed(Path::new(r"\\.\pipe\x.mp4")));

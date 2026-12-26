@@ -78,12 +78,12 @@ fn mask(text: &str) -> (SharedString, Vec<usize>) {
     (BULLET.repeat(offsets.len() - 1).into(), offsets)
 }
 
-fn reveal(offset: Pixels, at: Pixels, extent: Pixels, viewport: Pixels, room: Pixels) -> Pixels {
+pub fn reveal(offset: Pixels, at: Pixels, extent: Pixels, viewport: Pixels, room: Pixels) -> Pixels {
     let end = (viewport - room).max(Pixels::ZERO);
     offset.min(at).max(at - end).min((extent - end).max(Pixels::ZERO)).max(Pixels::ZERO)
 }
 
-fn inset(align: TextAlign, available: Pixels, width: Pixels) -> Pixels {
+pub fn inset(align: TextAlign, available: Pixels, width: Pixels) -> Pixels {
     let spare = (available - width).max(Pixels::ZERO);
     match align {
         TextAlign::Left => Pixels::ZERO,
@@ -92,7 +92,7 @@ fn inset(align: TextAlign, available: Pixels, width: Pixels) -> Pixels {
     }
 }
 
-fn grapheme_stop(text: &str, byte: usize) -> usize {
+pub fn grapheme_stop(text: &str, byte: usize) -> usize {
     if byte >= text.len() { return text.len(); }
     if byte == 0 || text.is_ascii() { return byte; }
     text.grapheme_indices(true).map(|(i, _)| i).find(|&i| i >= byte).unwrap_or(text.len())

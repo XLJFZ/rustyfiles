@@ -29,6 +29,36 @@ pub fn set_editable(_path: &Path, _old: &Editable, _new: &Editable) -> anyhow::R
     Ok(())
 }
 
+/// Structured picture metadata read from image headers + EXIF (shared between hover/preview and Details property columns).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PictureInfo {
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u16,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub taken_text: Option<String>,
+    pub taken_ms: Option<i64>,
+}
+
+/// Structured audio header metadata (shared between hover/preview and Details property columns).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AudioInfo {
+    pub secs: Option<f64>,
+    pub rate: u32,
+    pub channels: u32,
+}
+
+pub(crate) fn picture_info(path: &Path) -> Option<PictureInfo> {
+    let (f, _) = open_file(path)?;
+    read_picture(f)
+}
+
+pub(crate) fn audio_info(path: &Path) -> Option<(AudioInfo, u64)> {
+    let (mut f, len) = open_file(path)?;
+    audio(&mut f, len, path).map(|a| (a, len))
+}
+
 /// Returns non-empty properties as (label, value), in rf-win's order.
 pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
@@ -41,8 +71,17 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
         out.push(("Kanal", a.channels.to_string()));
     } else if let Some(ticks) = rf_core::media_duration::duration_100ns_reader(&mut f, len) {
         out.push(("Süre", clock(ticks as f64 / 10_000_000.0)));
-    } else if f.seek(SeekFrom::Start(0)).is_ok() {
-        picture(f, &mut out);
+    } else if f.seek(SeekFrom::Start(0)).is_ok()
+        && let Some(pic) = read_picture(f)
+    {
+        out.push(("Boyutlar", format!("{} × {}", pic.width, pic.height)));
+        out.push(("Bit derinliği", pic.bit_depth.to_string()));
+        if let Some(c) = pic.model {
+            out.push(("Kamera", c));
+        }
+        if let Some(t) = pic.taken_text {
+            out.push(("Çekim tarihi", t));
+        }
     }
     out
 }
@@ -69,24 +108,20 @@ fn khz(rate: u32) -> String {
 
 // ---------------------------------------------------------------- pictures
 
-fn picture(f: File, out: &mut Vec<(&'static str, String)>) -> Option<()> {
+fn read_picture(f: File) -> Option<PictureInfo> {
     let reader = image::ImageReader::new(BufReader::new(f)).with_guessed_format().ok()?;
     reader.format()?;
     let mut decoder = reader.into_decoder().ok()?;
-    let (w, h) = decoder.dimensions();
-    out.push(("Boyutlar", format!("{w} × {h}")));
+    let (width, height) = decoder.dimensions();
     // (as stored: an 8-bit palette PNG is 8, not the 24 it opens as)
-    out.push(("Bit derinliği", decoder.original_color_type().bits_per_pixel().to_string()));
-    if let Some(raw) = decoder.exif_metadata().ok().flatten() {
-        let (camera, taken) = exif_fields(&raw);
-        if let Some(c) = camera {
-            out.push(("Kamera", c));
-        }
-        if let Some(t) = taken {
-            out.push(("Çekim tarihi", t));
-        }
-    }
-    Some(())
+    let bit_depth = decoder.original_color_type().bits_per_pixel();
+    let (make, model, taken_text, taken_ms) = decoder
+        .exif_metadata()
+        .ok()
+        .flatten()
+        .map(|raw| exif_all(&raw))
+        .unwrap_or((None, None, None, None));
+    Some(PictureInfo { width, height, bit_depth, make, model, taken_text, taken_ms })
 }
 
 /// An EXIF note (the bytes of a TIFF structure) read in its own byte order.
@@ -123,35 +158,36 @@ impl Tiff<'_> {
     }
 }
 
-/// The camera model and the time the picture was taken (`2024-05-01 14:32`, as the file says it: EXIF keeps no time zone) of an
-/// EXIF note. Explorer's Camera model is the Model field alone, and its Date taken is DateTimeOriginal.
-fn exif_fields(raw: &[u8]) -> (Option<String>, Option<String>) {
+/// Make, model, and DateTimeOriginal (formatted text + Unix ms) of an EXIF note.
+fn exif_all(raw: &[u8]) -> (Option<String>, Option<String>, Option<String>, Option<i64>) {
     let little = match raw.get(..4) {
         Some(b"II*\0") => true,
         Some(b"MM\0*") => false,
-        _ => return (None, None),
+        _ => return (None, None, None, None),
     };
     let t = Tiff { d: raw, little };
-    let Some(ifd0) = t.u32(4).map(|v| v as usize) else { return (None, None) };
-    let camera = t.text(ifd0, 0x0110);
-    let taken = t
+    let Some(ifd0) = t.u32(4).map(|v| v as usize) else { return (None, None, None, None) };
+    let make = t.text(ifd0, 0x010f);
+    let model = t.text(ifd0, 0x0110);
+    let taken_dt = t
         .find(ifd0, 0x8769)
         .and_then(|e| t.u32(e + 8))
         .and_then(|exif| t.text(exif as usize, 0x9003))
-        .and_then(|s| chrono::NaiveDateTime::parse_from_str(&s, "%Y:%m:%d %H:%M:%S").ok())
-        .map(|d| d.format("%Y-%m-%d %H:%M").to_string());
-    (camera, taken)
+        .and_then(|s| chrono::NaiveDateTime::parse_from_str(&s, "%Y:%m:%d %H:%M:%S").ok());
+    let taken_text = taken_dt.map(|d| d.format("%Y-%m-%d %H:%M").to_string());
+    let taken_ms = taken_dt.map(|d| d.and_utc().timestamp_millis());
+    (make, model, taken_text, taken_ms)
+}
+
+#[cfg(test)]
+fn exif_fields(raw: &[u8]) -> (Option<String>, Option<String>) {
+    let (_, model, taken, _) = exif_all(raw);
+    (model, taken)
 }
 
 // ---------------------------------------------------------------- sound
 
-struct Audio {
-    secs: Option<f64>,
-    rate: u32,
-    channels: u32,
-}
-
-fn audio(f: &mut File, len: u64, path: &Path) -> Option<Audio> {
+fn audio(f: &mut File, len: u64, path: &Path) -> Option<AudioInfo> {
     f.seek(SeekFrom::Start(0)).ok()?;
     let mut head = [0u8; 12];
     f.read_exact(&mut head).ok()?;
@@ -184,7 +220,7 @@ fn id3_end(head: &[u8]) -> u64 {
 }
 
 /// WAV: the `fmt ` chunk gives the rate, the channels and the bytes per second; the `data` chunk's size gives the length.
-fn wav(f: &mut File, len: u64) -> Option<Audio> {
+fn wav(f: &mut File, len: u64) -> Option<AudioInfo> {
     let mut at = 12u64;
     let mut fmt: Option<(u32, u32, u32)> = None;
     let mut data: Option<u64> = None;
@@ -219,11 +255,11 @@ fn wav(f: &mut File, len: u64) -> Option<Audio> {
         return None;
     }
     let secs = data.filter(|_| per_sec > 0).map(|d| d as f64 / per_sec as f64);
-    Some(Audio { secs, rate, channels })
+    Some(AudioInfo { secs, rate, channels })
 }
 
 /// FLAC: the STREAMINFO block, always the first, holds the rate, the channels and the number of samples.
-fn flac(f: &mut File) -> Option<Audio> {
+fn flac(f: &mut File) -> Option<AudioInfo> {
     let mut b = [0u8; 4 + 18];
     f.read_exact(&mut b).ok()?;
     if b[0] & 0x7f != 0 {
@@ -238,7 +274,7 @@ fn flac(f: &mut File) -> Option<Audio> {
     }
     // (0 samples: the encoder did not know the length)
     let secs = (total > 0).then(|| total as f64 / rate as f64);
-    Some(Audio { secs, rate, channels })
+    Some(AudioInfo { secs, rate, channels })
 }
 
 /// One MPEG audio frame header.
@@ -299,7 +335,7 @@ fn frame(b: &[u8]) -> Option<Frame> {
 
 /// MP3: the first frame gives the rate and the channels; the length comes from its Xing/Info or VBRI note (a variable bit rate
 /// file has one), or else from the bit rate and the size (a constant one).
-fn mp3(f: &mut File, start: u64, len: u64) -> Option<Audio> {
+fn mp3(f: &mut File, start: u64, len: u64) -> Option<AudioInfo> {
     let mut buf = Vec::with_capacity(64 << 10);
     f.seek(SeekFrom::Start(start)).ok()?;
     f.take(64 << 10).read_to_end(&mut buf).ok()?;
@@ -330,7 +366,7 @@ fn mp3(f: &mut File, start: u64, len: u64) -> Option<Audio> {
         Some(n) => n as f64 * fr.samples as f64 / fr.rate as f64,
         None => len.saturating_sub(start + at as u64) as f64 * 8.0 / fr.bitrate as f64,
     };
-    Some(Audio { secs: Some(secs), rate: fr.rate, channels: if fr.mono { 1 } else { 2 } })
+    Some(AudioInfo { secs: Some(secs), rate: fr.rate, channels: if fr.mono { 1 } else { 2 } })
 }
 
 #[cfg(test)]

@@ -333,6 +333,14 @@ impl DesktopView {
     /// the wallpaper does.
     pub(super) fn next_background(&mut self) {
         std::thread::spawn(|| {
+            match crate::shell::theme::advance_slideshow() {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => {
+                    log::warn!("desktop: next background: {e:#}");
+                    return;
+                }
+            }
             if let Err(e) = rf_win::desktop::wallpaper::next_slideshow_picture() {
                 log::warn!("desktop: next background: {e:#}");
             }

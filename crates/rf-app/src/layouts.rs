@@ -37,6 +37,9 @@ pub struct FolderLayout {
     /// The user turned grouping off in the Photos layout: entering Photos must not put the Month
     /// grouping back on (issue 3848). A file without it reads as false.
     pub photo_group_off: bool,
+    /// Keeps this folder's layout (view, sort, group-by) even when "Use the same layout and
+    /// sorting in all folders" (`sync_layout`) is on.
+    pub pinned: bool,
 }
 
 /// The shape in the file. `sort` is always a key every build knows; `sort_x` names a newer one.
@@ -65,6 +68,8 @@ struct FolderLayoutFile {
     group_property: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     photo_group_off: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
 }
 
 impl From<FolderLayout> for FolderLayoutFile {
@@ -84,6 +89,7 @@ impl From<FolderLayout> for FolderLayoutFile {
             sort_property: l.sort_property,
             group_property: l.group_property,
             photo_group_off: l.photo_group_off,
+            pinned: l.pinned,
         }
     }
 }
@@ -104,6 +110,7 @@ impl From<FolderLayoutFile> for FolderLayout {
             sort_property: f.sort_property,
             group_property: f.group_property,
             photo_group_off: f.photo_group_off,
+            pinned: f.pinned,
         }
     }
 }
@@ -128,6 +135,7 @@ const MAX: usize = 4000;
 enum WriteJob {
     Layouts(std::path::PathBuf, HashMap<String, FolderLayout>),
     Columns(std::path::PathBuf, HashMap<String, crate::settings::ColumnPrefs>),
+    FolderDefaults(std::path::PathBuf, HashMap<String, FolderDefault>),
     Folds(std::path::PathBuf, HashMap<String, FoldedGroups>),
 }
 
@@ -135,6 +143,7 @@ fn write_job(job: WriteJob) -> Result<(), String> {
     let (path, text) = match job {
         WriteJob::Layouts(path, map) => (path, serde_json::to_vec(&map)),
         WriteJob::Columns(path, map) => (path, serde_json::to_vec(&map)),
+        WriteJob::FolderDefaults(path, map) => (path, serde_json::to_vec(&map)),
         WriteJob::Folds(path, map) => (path, serde_json::to_vec(&map)),
     };
     let text = text.map_err(|e| format!("{}: {e}", path.display()))?;
@@ -194,17 +203,34 @@ pub fn get(path: &Path, cx: &mut App) -> Option<FolderLayout> {
     store(cx).map.get(&key(path)).cloned()
 }
 
+pub fn pinned(path: &Path, cx: &mut App) -> Option<FolderLayout> {
+    get(path, cx).filter(|l| l.pinned)
+}
+
+pub fn is_pinned(path: &Path, cx: &mut App) -> bool {
+    pinned(path, cx).is_some()
+}
+
+/// Drops half the remembered layouts when the map hits `MAX`, preferring unpinned entries so
+/// user-pinned folder overrides survive eviction.
+fn evict_half(map: &mut HashMap<String, FolderLayout>) {
+    let mut drop: Vec<String> = map.iter().filter(|(_, v)| !v.pinned).map(|(k, _)| k.clone()).take(MAX / 2).collect();
+    if drop.len() < MAX / 2 {
+        let need = MAX / 2 - drop.len();
+        drop.extend(map.iter().filter(|(_, v)| v.pinned).map(|(k, _)| k.clone()).take(need));
+    }
+    for k in drop {
+        map.remove(&k);
+    }
+}
+
 pub fn set(path: &Path, layout: FolderLayout, cx: &mut App) {
     let s = store(cx);
     if s.map.get(&key(path)) == Some(&layout) {
         return;
     }
     if s.map.len() >= MAX {
-        // forget an arbitrary half; layouts are a convenience, not data
-        let drop: Vec<String> = s.map.keys().take(MAX / 2).cloned().collect();
-        for k in drop {
-            s.map.remove(&k);
-        }
+        evict_half(&mut s.map);
     }
     s.map.insert(key(path), layout);
     write_soon(cx);
@@ -358,6 +384,160 @@ pub fn set_columns(path: &Path, cols: crate::settings::ColumnPrefs, cx: &mut App
     .detach();
 }
 
+/// The default a folder hands down to the folders inside it: its layout and, when it has columns
+/// of its own, those too (issue 3590: a folder such as Downloads should be able to lay out its own
+/// subfolders without changing every folder on the computer, which is what `sync_layout` and
+/// "make default for all folders" do). `columns` is `None` when the folder never set columns of its
+/// own: a subfolder then keeps the columns it would otherwise get, from Settings. Kept in a file of
+/// its own (`folder-defaults.json`), so `layouts.json` stays as older builds read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderDefault {
+    pub layout: FolderLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<crate::settings::ColumnPrefs>,
+}
+
+/// Default per subtree, with the same cap as the remembered layouts above: a folder default is
+/// set by hand and stays useful for the life of the machine, so the cap is a large one.
+const MAX_DEFAULTS: usize = 2000;
+
+#[derive(Default)]
+struct FolderDefaults {
+    map: HashMap<String, FolderDefault>,
+    loaded: bool,
+    dirty_gen: u64,
+}
+impl Global for FolderDefaults {}
+
+fn defaults_file() -> Option<std::path::PathBuf> {
+    crate::settings::app_dir().map(|d| d.join("folder-defaults.json"))
+}
+
+fn defaults_store(cx: &mut App) -> &mut FolderDefaults {
+    if !cx.has_global::<FolderDefaults>() {
+        cx.set_global(FolderDefaults::default());
+    }
+    let s = cx.global_mut::<FolderDefaults>();
+    if !s.loaded {
+        s.loaded = true;
+        if let Some(text) = defaults_file().and_then(|f| std::fs::read_to_string(f).ok()) {
+            s.map = serde_json::from_str(&text).unwrap_or_default();
+        }
+    }
+    s
+}
+
+/// Inserts `value` into `map` with the same eviction `set` and `set_columns` use (forget an
+/// arbitrary half once the cap is reached; these are conveniences, not data). Returns whether
+/// anything changed, so a repeated identical value does not queue a write.
+fn put_capped<K, V: PartialEq>(map: &mut HashMap<K, V>, k: K, v: V, cap: usize) -> bool
+where
+    K: std::hash::Hash + Eq + Clone,
+{
+    if map.get(&k) == Some(&v) {
+        return false;
+    }
+    if map.len() >= cap {
+        let drop: Vec<K> = map.keys().take(cap / 2).cloned().collect();
+        for dk in drop {
+            map.remove(&dk);
+        }
+    }
+    map.insert(k, v);
+    true
+}
+
+fn write_defaults_later(cx: &mut App) {
+    let s = defaults_store(cx);
+    s.dirty_gen += 1;
+    let gen_ = s.dirty_gen;
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
+        let _ = cx.update(|cx| {
+            let s = defaults_store(cx);
+            if s.dirty_gen != gen_ {
+                return;
+            }
+            if let Some(f) = defaults_file() {
+                write_later(WriteJob::FolderDefaults(f, s.map.clone()));
+            } else {
+                log::error!("layout: no configuration directory");
+            }
+        });
+    })
+    .detach();
+}
+
+/// Keeps `value` as the default `path` hands down (written in the background, a burst of changes once).
+pub fn set_default(path: &Path, value: FolderDefault, cx: &mut App) {
+    if put_capped(&mut defaults_store(cx).map, key(path), value, MAX_DEFAULTS) {
+        write_defaults_later(cx);
+    }
+}
+
+/// Drops the default `path` hands down, if there was one (written in the background).
+pub fn remove_default(path: &Path, cx: &mut App) {
+    if defaults_store(cx).map.remove(&key(path)).is_some() {
+        write_defaults_later(cx);
+    }
+}
+
+/// The default `path` itself hands down, if any.
+pub fn own_default(path: &Path, cx: &mut App) -> Option<FolderDefault> {
+    defaults_store(cx).map.get(&key(path)).cloned()
+}
+
+/// The nearest default covering `path`: `path`'s own first, then each ancestor up to the drive
+/// root, the map consulted at every step (issue 3590). The key form `path`'s own `key` takes is
+/// also returned, for the caller may need the folder that handed the default down. A folder
+/// default covers only its own subtree: the walk never leaves the ancestors of `path`.
+pub fn covering_default(path: &Path, cx: &mut App) -> Option<(String, FolderDefault)> {
+    let s = defaults_store(cx);
+    covering_in(&s.map, &key(path))
+}
+
+/// The nearest default in `map` covering `k`: `k` itself, then each parent of it (the key form
+/// trims a trailing '\\' and lowercases, so a parent is the text before the last '\\').
+fn covering_in(map: &HashMap<String, FolderDefault>, k: &str) -> Option<(String, FolderDefault)> {
+    let mut cur = k;
+    loop {
+        if let Some(v) = map.get(cur) {
+            return Some((cur.to_string(), v.clone()));
+        }
+        match cur.rfind('\\') {
+            Some(i) if i > 0 => cur = &cur[..i],
+            _ => return None,
+        }
+    }
+}
+
+
+/// The columns of the nearest folder default above `path` that hands columns down, if any
+/// (issue 3590): a nearer default without columns of its own does not stop the walk, since it
+/// never set any (the `columns` field is `None` exactly then).
+pub fn covering_default_columns(path: &Path, cx: &mut App) -> Option<crate::settings::ColumnPrefs> {
+    covering_columns_in(&defaults_store(cx).map, &key(path))
+}
+
+/// The columns of the nearest default in `map` above `k` that hands columns down: a nearer
+/// default without columns of its own does not stop the walk (see `covering_default_columns`).
+fn covering_columns_in(map: &HashMap<String, FolderDefault>, k: &str) -> Option<crate::settings::ColumnPrefs> {
+    let mut cur = k.to_string();
+    loop {
+        match cur.rfind('\\') {
+            Some(i) if i > 0 => {
+                cur.truncate(i);
+                if let Some(d) = map.get(&cur) {
+                    if let Some(c) = &d.columns {
+                        return Some(c.clone());
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
 // ------------------------------------------------------------------ the groups folded in a folder
 
 /// The groups folded in a folder, with the grouping they belong to (`GroupBy::index`): their names mean nothing under another one.
@@ -459,10 +639,10 @@ mod tests {
     use serde::Deserialize;
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
-    use super::{FolderLayout, WriteJob, apply_order, default_grid, default_row, folds_of, forget_folders, put_folds, write_job, write_jobs};
+    use super::{FolderDefault, FolderLayout, MAX, WriteJob, apply_order, covering_columns_in, covering_in, default_grid, default_row, evict_half, folds_of, forget_folders, put_capped, put_folds, write_job, write_jobs};
 
     fn layout(sort: SortKey) -> FolderLayout {
-        FolderLayout { view: 0, sort, desc: true, dirs_first: true, files_first: false, row_size: 1, grid_size: 2, group: 0, then: rf_core::SortThen::NONE, sort_property: None, group_property: None, photo_group_off: false }
+        FolderLayout { view: 0, sort, desc: true, dirs_first: true, files_first: false, row_size: 1, grid_size: 2, group: 0, then: rf_core::SortThen::NONE, sort_property: None, group_property: None, photo_group_off: false, pinned: false }
     }
 
     #[test]
@@ -631,6 +811,67 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_default_covers_its_subtree_and_only_its_subtree() {
+        // (issue 3590) the nearest default covering a folder: its own first, then each ancestor
+        let dl = FolderDefault { layout: layout(SortKey::Size), columns: None };
+        let mut map = HashMap::from([("c:\\users\\noah\\downloads".to_string(), dl.clone())]);
+        assert_eq!(covering_in(&map, "c:\\users\\noah\\downloads").map(|(k, _)| k).as_deref(), Some("c:\\users\\noah\\downloads"), "a folder's own default covers itself");
+        assert_eq!(covering_in(&map, "c:\\users\\noah\\downloads\\media\\2026").map(|(k, _)| k).as_deref(), Some("c:\\users\\noah\\downloads"), "a subfolder is covered by the nearest ancestor above it");
+        assert_eq!(covering_in(&map, "c:\\users\\noah\\documents"), None, "a folder outside the subtree is not covered");
+        assert_eq!(covering_in(&map, "c:\\users\\noah\\download"), None, "a name that merely starts alike is not inside the subtree");
+        assert_eq!(covering_in(&map, "c:\\"), None, "the drive root is not inside any folder's subtree");
+        assert_eq!(covering_in(&map, ""), None, "an empty key has no ancestors");
+        // a nearer ancestor's default wins over a farther one's
+        map.insert("c:\\users\\noah".to_string(), FolderDefault { layout: layout(SortKey::Name), columns: None });
+        assert_eq!(covering_in(&map, "c:\\users\\noah\\downloads\\media").unwrap().1.layout.sort, SortKey::Size, "the nearest ancestor's default is the one that applies");
+        assert_eq!(covering_in(&map, "c:\\users\\noah\\documents").map(|(k, _)| k).as_deref(), Some("c:\\users\\noah"), "a folder with no nearer default takes the next one up");
+    }
+
+    #[test]
+    fn a_folder_default_round_trips_and_an_old_file_has_no_default() {
+        let with_cols = FolderDefault { layout: layout(SortKey::Modified), columns: Some(crate::settings::ColumnPrefs::default()) };
+        let text = serde_json::to_string(&with_cols).unwrap();
+        assert_eq!(serde_json::from_str::<FolderDefault>(&text).unwrap(), with_cols);
+        let without = FolderDefault { layout: layout(SortKey::Size), columns: None };
+        let text = serde_json::to_string(&without).unwrap();
+        assert!(!text.contains("columns"), "columns the folder never set are not written: {text}");
+        assert_eq!(serde_json::from_str::<FolderDefault>(&text).unwrap(), without, "a file without columns reads as none");
+        // and the whole map, as it sits in folder-defaults.json
+        let map: HashMap<String, FolderDefault> = HashMap::from([("c:\\a".to_string(), without.clone())]);
+        let text = serde_json::to_string(&map).unwrap();
+        assert_eq!(serde_json::from_str::<HashMap<String, FolderDefault>>(&text).unwrap(), map);
+    }
+
+    #[test]
+    fn a_folder_default_without_columns_of_its_own_leaves_the_walk_running() {
+        // (issue 3590) columns come from the nearest default above that hands columns down; a
+        // nearer default that never set columns does not stop the walk
+        let cols = crate::settings::ColumnPrefs { modified: false, ..Default::default() };
+        let mut map = HashMap::from([
+            ("c:\\a".to_string(), FolderDefault { layout: layout(SortKey::Name), columns: Some(cols.clone()) }),
+            ("c:\\a\\b".to_string(), FolderDefault { layout: layout(SortKey::Size), columns: None }),
+        ]);
+        assert_eq!(covering_columns_in(&map, "c:\\a\\b\\c"), Some(cols.clone()), "a default without columns of its own hands nothing down, so the walk reaches the one above it");
+        assert_eq!(covering_columns_in(&map, "c:\\a\\b"), Some(cols.clone()), "the folder's own default without columns leaves its own columns to the one above");
+        assert_eq!(covering_columns_in(&map, "c:\\a"), None, "a folder's own default is not above itself");
+        assert_eq!(covering_columns_in(&map, "c:\\x"), None, "no default above, no columns");
+        map.insert("c:\\a\\b".to_string(), FolderDefault { layout: layout(SortKey::Size), columns: Some(crate::settings::ColumnPrefs { size: false, ..Default::default() }) });
+        assert_eq!(covering_columns_in(&map, "c:\\a\\b\\c").map(|c| c.size), Some(false), "a nearer default with columns of its own is the one that hands them down");
+    }
+
+    #[test]
+    fn a_full_default_map_forgets_half_and_the_same_value_changes_nothing() {
+        let mut map: HashMap<String, FolderDefault> = HashMap::new();
+        let d = FolderDefault { layout: layout(SortKey::Name), columns: None };
+        assert!(put_capped(&mut map, "c:\\a".to_string(), d.clone(), 4));
+        assert!(!put_capped(&mut map, "c:\\a".to_string(), d.clone(), 4), "the same value again changes nothing");
+        for n in 0..4 {
+            put_capped(&mut map, format!("c:\\{n}"), d.clone(), 4);
+        }
+        assert!(map.len() <= 4, "the cap holds: {} entries", map.len());
+    }
+
+    #[test]
     fn property_sort_and_group_survive_a_round_trip_and_old_readers() {
         let mut l = layout(SortKey::Modified);
         l.sort_property = Some("System.Photo.DateTaken".into());
@@ -643,5 +884,35 @@ mod tests {
         let old: FolderLayout = serde_json::from_str(old_file).unwrap();
         assert_eq!(old.sort_property, None);
         assert_eq!(old.group_property, None);
+    }
+
+    #[test]
+    fn pinned_layout_round_trips_and_omits_when_false() {
+        let mut l = layout(SortKey::Modified);
+        l.group = 3;
+        let plain = serde_json::to_string(&l).unwrap();
+        assert!(!plain.contains("pinned"), "{plain}");
+        assert!(!serde_json::from_str::<FolderLayout>(&plain).unwrap().pinned);
+
+        l.pinned = true;
+        let text = serde_json::to_string(&l).unwrap();
+        assert!(text.contains(r#""pinned":true"#), "{text}");
+        let back: FolderLayout = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, l);
+    }
+
+    #[test]
+    fn eviction_prefers_unpinned_layouts() {
+        let mut map = HashMap::new();
+        let mut pinned = layout(SortKey::Modified);
+        pinned.pinned = true;
+        map.insert("c:\\users\\me\\downloads".to_string(), pinned);
+        for i in 0..MAX {
+            map.insert(format!("c:\\tmp\\f{i}"), layout(SortKey::Name));
+        }
+        evict_half(&mut map);
+        assert!(map.contains_key("c:\\users\\me\\downloads"), "pinned folder must survive eviction");
+        assert!(map["c:\\users\\me\\downloads"].pinned);
+        assert_eq!(map.len(), MAX + 1 - MAX / 2);
     }
 }

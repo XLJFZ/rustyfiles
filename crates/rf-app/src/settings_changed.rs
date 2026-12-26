@@ -4,7 +4,9 @@
 //! its default and a reset of that one row: the Overview's "Settings changed from their defaults" opens it, and a page's own
 //! "Changed N" chip opens it for that page alone. The other chips narrow the search's results (or, with an empty box, list every
 //! setting) to the new, the experimental and the ones that ask for administrator rights. Private and bookkeeping fields never
-//! count: the list is `settings_reset::changed_all`, the reset-all's own list.
+//! count: the list is `settings_reset::changed_all`, the reset-all's own list, plus DirectLook's own file
+//! (`settings_reset::look_changed_on` for its two pages, issue 6082: its settings were counted nowhere here) and each
+//! changed shortcut by its command (issue 6082: all of them together were one unnamed field).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -13,6 +15,7 @@ use gpui::{AnyElement, InteractiveElement as _, IntoElement, ParentElement, Stat
 use rf_ui::tokens::{space, typography};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
+use crate::look::config::LookSettings;
 use crate::settings::{self, Settings};
 use crate::settings_nav::Sub;
 use crate::t;
@@ -83,6 +86,9 @@ pub(crate) struct Changed {
     /// Its value now and its default in words, where a short word says them.
     pub now: Option<String>,
     pub default: Option<String>,
+    /// The command whose shortcut this row is (issue 6082): its reset takes only that command's entry out of
+    /// `keybindings`, so the other changed shortcuts stay. `None` for a plain field row.
+    pub action: Option<String>,
 }
 
 /// Every setting that differs from its default, one row per row of a page, in the left list's order of pages.
@@ -91,6 +97,10 @@ pub(crate) fn changed(s: &Settings) -> Vec<Changed> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut out: Vec<Changed> = Vec::new();
     for f in crate::settings_reset::changed_all(s) {
+        // (the shortcuts stand by command below, not as the one unnamed `keybindings` field)
+        if f == "keybindings" {
+            continue;
+        }
         let (key, fields) = crate::dock_page::merged_row_of(f).unwrap_or((f, vec![f]));
         if !seen.insert(key) {
             continue;
@@ -98,10 +108,37 @@ pub(crate) fn changed(s: &Settings) -> Vec<Changed> {
         let Some((sub, title)) = crate::settings_view::row_of_id(key).or_else(|| crate::settings_reset::sub_of_field(key).map(|sub| (sub, None))) else {
             continue;
         };
-        out.push(Changed { sub, title, fields, now: crate::settings_spec::value_words(key, s), default: crate::settings_spec::value_words(key, &d) });
+        out.push(Changed { sub, title, fields, now: crate::settings_spec::value_words(key, s), default: crate::settings_spec::value_words(key, &d), action: None });
     }
+    out.extend(shortcut_rows(s));
     let order = |sub: Sub| crate::settings_nav::SUBS.iter().position(|i| i.sub == sub).unwrap_or(usize::MAX);
     out.sort_by_key(|c| order(c.sub));
+    out
+}
+
+/// Each shortcut the user changed or cleared as its own row by command (issue 6082: `keybindings` is one field with no
+/// title, so four changed shortcuts counted as one unnamed change and none of them was listed). The row shows the keys
+/// now and the built in keys they replaced; a command with no built in keys shows only its keys now. A name no command
+/// has still counts, under that name, and its reset takes the entry away.
+fn shortcut_rows(s: &Settings) -> Vec<Changed> {
+    let entries = crate::command_palette::shortcut_entries();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<Changed> = Vec::new();
+    for (keys, action) in s.keybindings.pairs() {
+        let short = action.strip_prefix("rustyfiles::").unwrap_or(action);
+        if !seen.insert(short.to_string()) {
+            continue;
+        }
+        let found = entries.iter().find(|(_, _, a)| a == short);
+        out.push(Changed {
+            sub: Sub::Shortcuts,
+            title: Some(found.map(|(label, _, _)| label.to_string()).unwrap_or_else(|| short.to_string())),
+            fields: vec!["keybindings"],
+            now: Some(crate::keymap_editor::pretty(keys)),
+            default: found.and_then(|(_, built_in, _)| (!built_in.is_empty()).then(|| built_in.to_string())),
+            action: Some(short.to_string()),
+        });
+    }
     out
 }
 
@@ -123,6 +160,26 @@ pub(crate) fn changed_now(s: &Settings) -> Vec<Changed> {
     })
 }
 
+/// DirectLook's settings that differ from their defaults, one row each on the page that draws it (issue 6082). No row names
+/// them yet, so they are counted under their page, as a field of `settings.toml` with no label is; the page's own reset puts
+/// them back. Its bookkeeping never counts: `look_changed_on` names only the fields a page reset touches.
+pub(crate) fn look_changed(look: &LookSettings) -> Vec<Changed> {
+    [Sub::LookWindow, Sub::LookContent]
+        .into_iter()
+        .flat_map(|sub| crate::settings_reset::look_changed_on(look, sub).into_iter().map(move |f| Changed { sub, title: None, fields: vec![f], now: None, default: None, action: None }))
+        .collect()
+}
+
+/// Every changed setting of both files, in the left list's order of pages. DirectLook's rows are worked out fresh: its file
+/// has no change count of its own, and its switches update this process's copy as they are used.
+pub(crate) fn changed_all_now(s: &Settings, look: &LookSettings) -> Vec<Changed> {
+    let mut out = changed_now(s);
+    out.extend(look_changed(look));
+    let order = |sub: Sub| crate::settings_nav::SUBS.iter().position(|i| i.sub == sub).unwrap_or(usize::MAX);
+    out.sort_by_key(|c| order(c.sub));
+    out
+}
+
 /// `s` with `fields` back at their defaults: through the Dock's own setter where the row is the Dock's (its style keeps the backdrop
 /// it needs), else by the default's value as the file would hold it.
 pub(crate) fn reset_row(s: &Settings, fields: &[&'static str]) -> Option<Settings> {
@@ -142,6 +199,13 @@ pub(crate) fn reset_row(s: &Settings, fields: &[&'static str]) -> Option<Setting
         }
     }
     Settings::parse_lenient_pub(&toml::to_string(&table).ok()?).ok()
+}
+
+/// `s` with one command's shortcut back at its built in keys: only its entry goes, the other changed shortcuts stay.
+pub(crate) fn reset_shortcut(s: &Settings, action: &str) -> Settings {
+    let mut back = s.clone();
+    back.keybindings.remove(action);
+    back
 }
 
 /// The pages and titles a chip keeps among the settings found (`None`: the chip keeps by a mark of the row, not by a list).
@@ -195,43 +259,47 @@ pub(crate) fn chips(p: &Palette, active: Option<Filter>, page: Option<Sub>) -> A
         .into_any_element()
 }
 
-/// The page's own "Changed N" chip, under its title (design 4.2; only while N > 0): opens the Changed view for this page.
-pub(crate) fn page_chip(p: &Palette, s: &Settings, sub: Sub) -> Option<AnyElement> {
-    let n = changed_now(s).iter().filter(|c| c.sub == sub).count();
-    if n == 0 {
+/// The page's own "Changed N" chip, placed at the right of its title (issue 6083) so appearing never shifts rows down.
+/// When `active` is true it shows the filled state and clicking it returns to the full page.
+pub(crate) fn page_chip(p: &Palette, s: &Settings, look: &LookSettings, sub: Sub, active: bool) -> Option<AnyElement> {
+    let n = changed_all_now(s, look).iter().filter(|c| c.sub == sub).count();
+    if n == 0 && !active {
         return None;
     }
     let pp = *p;
     Some(
-        h_flex()
-            .child(
-                div()
-                    .id("set-page-changed")
-                    .h(px(26.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(p.accent)
-                    .text_xs()
-                    .text_color(p.accent)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(pp.pressed))
-                    .child(t!("Değiştirilenler: {n}").replace("{n}", &n.to_string()))
-                    .on_click(move |_, window, cx| {
-                        crate::settings_view::set_filter(Some(Filter::Changed), Some(sub), cx);
-                        window.refresh();
-                    }),
-            )
+        div()
+            .id("set-page-changed")
+            .flex_shrink_0()
+            .h(px(26.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded_full()
+            .border_1()
+            .border_color(p.accent)
+            .when(active, |d| d.bg(p.accent.opacity(0.14)))
+            .text_xs()
+            .text_color(p.accent)
+            .cursor_pointer()
+            .hover(move |d| d.bg(pp.pressed))
+            .child(t!("Değiştirilenler: {n}").replace("{n}", &n.to_string()))
+            .on_click(move |_, window, cx| {
+                if active {
+                    crate::settings_view::set_filter(None, None, cx);
+                } else {
+                    crate::settings_view::set_filter(Some(Filter::Changed), Some(sub), cx);
+                }
+                window.refresh();
+            })
             .into_any_element(),
     )
 }
 
 /// The Changed view (design 4.6): the rows that differ, grouped by page, each with its value now and its default, a reset, and a
 /// way to its page. `page`: only that page's (its "Changed N" chip). A field no row names is counted under its page.
-pub(crate) fn view(p: &Palette, s: &Settings, page: Option<Sub>) -> Vec<AnyElement> {
-    let rows: Vec<Changed> = changed_now(s).into_iter().filter(|c| page.is_none_or(|x| x == c.sub)).collect();
+pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<Sub>) -> Vec<AnyElement> {
+    let rows: Vec<Changed> = changed_all_now(s, look).into_iter().filter(|c| page.is_none_or(|x| x == c.sub)).collect();
     if rows.is_empty() {
         return vec![typography::BODY.apply(div()).pt_4().px_1().text_color(p.text_secondary).child(t!("Varsayılanından farklı bir ayar yok.")).into_any_element()];
     }
@@ -240,21 +308,34 @@ pub(crate) fn view(p: &Palette, s: &Settings, page: Option<Sub>) -> Vec<AnyEleme
     let mut subs: Vec<Sub> = rows.iter().map(|c| c.sub).collect();
     subs.dedup();
     for (gi, sub) in subs.into_iter().enumerate() {
-        out.push(typography::CAPTION.apply(div()).pt_2().px_1().text_color(p.text_secondary).child(crate::settings_view::path_text(sub)).into_any_element());
+        // (one page's own list stands under that page's path and title already)
+        if page.is_none() {
+            out.push(typography::CAPTION.apply(div()).pt_2().px_1().text_color(p.text_secondary).child(crate::settings_view::path_text(sub)).into_any_element());
+        }
         let here: Vec<&Changed> = rows.iter().filter(|c| c.sub == sub).collect();
         let unnamed = here.iter().filter(|c| c.title.is_none()).count();
         for c in here.into_iter().filter(|c| c.title.is_some()) {
             let title = c.title.clone().unwrap_or_default();
             let line = match (&c.now, &c.default) {
                 (Some(now), Some(d)) => format!("{now} → {d}"),
+                (Some(now), None) => now.clone(),
                 (_, Some(d)) => format!("{} {d}", t!("varsayılan:")),
                 _ => String::new(),
             };
             let fields = c.fields.clone();
+            let action = c.action.clone();
             let reset = crate::settings_view::button(("set-changed-reset", i), p, t!("Varsayılana döndür"), move |window, cx| {
                 let was = crate::settings_risky::win_key_on(cx);
-                if let Some(back) = reset_row(cx.global::<Settings>(), &fields) {
+                let back = match &action {
+                    Some(a) => Some(reset_shortcut(cx.global::<Settings>(), a)),
+                    None => reset_row(cx.global::<Settings>(), &fields),
+                };
+                if let Some(back) = back {
                     settings::update(cx, move |s| *s = back);
+                }
+                // (a shortcut put back is bound anew at once, as its own row's reset in Settings does)
+                if action.is_some() {
+                    crate::actions::rebind(cx);
                 }
                 // (the Windows key's default is on: a reset that brings it back asks as its switch does, design 4.9)
                 crate::settings_risky::ask_if_win_key_turned_on(was, window, cx);
@@ -308,7 +389,8 @@ pub(crate) fn view(p: &Palette, s: &Settings, page: Option<Sub>) -> Vec<AnyEleme
 
 #[cfg(test)]
 mod tests {
-    use super::{Filter, changed, keeps, reset_row};
+    use super::{Filter, changed, keeps, look_changed, reset_row, reset_shortcut};
+    use crate::look::config::LookSettings;
     use crate::settings::Settings;
     use crate::settings_nav::Sub;
 
@@ -337,6 +419,39 @@ mod tests {
         // private and bookkeeping fields never count
         let private = Settings { settings_page: "dock/dock".into(), whats_new_seen: "1.0.0".into(), ..Default::default() };
         assert!(changed(&private).is_empty());
+    }
+
+    /// Issue 6082: DirectLook's own settings count too, on their pages, and its bookkeeping does not.
+    #[test]
+    fn directlooks_settings_count_in_the_changed_list() {
+        assert!(look_changed(&LookSettings::default()).is_empty(), "nothing differs from the defaults");
+        let look = LookSettings { look_loop: true, look_topmost: true, look_volume: 0.5, look_topmost_settled: false, ..LookSettings::default() };
+        let rows = look_changed(&look);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().any(|c| c.sub == Sub::LookContent && c.fields == ["look_loop"]), "{rows:?}");
+        assert!(rows.iter().any(|c| c.sub == Sub::LookWindow && c.fields == ["look_topmost"]), "{rows:?}");
+    }
+
+    /// Issue 6082: each changed shortcut stands by its command, shared keys and a cleared one included, and one
+    /// row's reset puts only that command back.
+    #[test]
+    fn changed_shortcuts_stand_by_command() {
+        let mut s = Settings::default();
+        s.keybindings.record("f8", "CloseOtherTabs");
+        s.keybindings.record("f8", "CloseAllTabs");
+        s.keybindings.record("none:DeleteItems", "DeleteItems");
+        s.keybindings.record("f9", "NoSuchCommand");
+        let rows = changed(&s);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows.iter().all(|c| c.sub == Sub::Shortcuts && c.title.is_some() && c.action.is_some()), "{rows:?}");
+        let other = rows.iter().find(|c| c.action.as_deref() == Some("CloseOtherTabs")).expect("the shared keys row");
+        assert_eq!((other.now.as_deref(), other.default.as_deref()), (Some("F8"), None), "{other:?}");
+        let cleared = rows.iter().find(|c| c.action.as_deref() == Some("DeleteItems")).expect("the cleared row");
+        assert_eq!((cleared.now.as_deref(), cleared.default.as_deref()), (Some("—"), Some("Del")), "{cleared:?}");
+        let back = reset_shortcut(&s, "CloseOtherTabs");
+        let rows = changed(&back);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows.iter().any(|c| c.action.as_deref() == Some("CloseAllTabs")), "the other command on F8 stays: {rows:?}");
     }
 
     #[test]
