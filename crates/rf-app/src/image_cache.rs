@@ -1024,7 +1024,7 @@ impl ImageCache {
         let (path, index) = mark.icon.clone()?;
         let key = key_of(&[&"sync-mark", &path, &index, &px]);
         match self.map.get(&key) {
-            Some(Slot::Ready(im)) => return Some(im.clone()),
+            Some(Slot::Ready(im, _)) => return Some(im.clone()),
             Some(_) => return None,
             None => {}
         }
@@ -1033,7 +1033,7 @@ impl ImageCache {
         cx.spawn(async move |this, cx| {
             let b = work.await;
             let _ = this.update(cx, |c, cx| {
-                c.map.insert(key, b.as_ref().and_then(to_render_image).map_or(Slot::Failed, Slot::Ready));
+                c.map.insert(key, b.as_ref().and_then(to_render_image).map_or(Slot::Failed, |im| Slot::Ready(im, None)));
                 cx.notify();
             });
         })

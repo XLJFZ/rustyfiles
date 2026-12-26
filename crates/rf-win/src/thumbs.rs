@@ -297,7 +297,7 @@ pub fn set_outside_shell(f: fn(&Path, u32) -> Option<Bgra>) {
 /// a file's own picture or nothing. Blocking.
 pub fn shell_picture_here(path: &Path, size: u32) -> Option<Bgra> {
     keep_gdiplus_alive();
-    shell_image(path, size, if path.is_dir() { Kind::Thumbnail } else { Kind::ThumbnailOnly }).ok()
+    shell_image(path, size, if path.is_dir() { Kind::Thumbnail } else { Kind::ThumbnailOnly }).ok().map(|(picture, _)| picture)
 }
 
 /// Whether the shell's picture of `path` would load a DLL from outside Windows that must not run in this process: a PDF's provider, or
@@ -427,7 +427,7 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
         // being made at normal priority (`Burst`): in background mode the shell is the better deal, because it decodes
         // in another process at its own priority.
         if in_burst() && crate::pane_picture::handles(path) && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size) {
-            return Ok(b);
+            return Ok((b, Some(PictureSource::File)));
         }
     }
     // A customised folder's icon straight from the file its desktop.ini names. The shell keeps a folder's desktop.ini in this
@@ -475,7 +475,7 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
             Ok(false) => {}
             Ok(true) => {
                 return match (outside(path, size), kind) {
-                    (Some(b), _) => Ok(b),
+                    (Some(b), _) => Ok((b, Some(PictureSource::Thumbnail))),
                     (None, Kind::Thumbnail) => shell_image(path, size, Kind::Icon),
                     (None, _) => Err(anyhow::anyhow!("no picture for {}", path.display())),
                 };
