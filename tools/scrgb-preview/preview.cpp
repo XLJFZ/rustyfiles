@@ -184,6 +184,27 @@ static LRESULT CALLBACK preview_window(HWND window, UINT message, WPARAM key, LP
     return DefWindowProcW(window, message, key, data);
 }
 
+constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+
+static void fit_window(HWND window, UINT width, UINT height) {
+    RECT old{};
+    GetWindowRect(window, &old);
+    const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{sizeof(MONITORINFO)};
+    if (!GetMonitorInfoW(monitor, &info)) throw Failure{"getting monitor work area", HRESULT_FROM_WIN32(GetLastError())};
+    const auto& area = info.rcWork;
+    const LONG avail_width = area.right - area.left, avail_height = area.bottom - area.top;
+    const double scale = std::min({1., .8 * avail_width / width, .8 * avail_height / height});
+    RECT bounds{0, 0, std::max(1L, std::lround(scale * width)), std::max(1L, std::lround(scale * height))};
+    if (!AdjustWindowRectExForDpi(&bounds, style, FALSE, 0, GetDpiForWindow(window)))
+        throw Failure{"measuring preview window", HRESULT_FROM_WIN32(GetLastError())};
+    const LONG w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
+    const LONG x = std::max(area.left, std::min((old.left + old.right - w) / 2, area.right - w));
+    const LONG y = std::max(area.top, std::min((old.top + old.bottom - h) / 2, area.bottom - h));
+    if (!SetWindowPos(window, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE))
+        throw Failure{"fitting preview window", HRESULT_FROM_WIN32(GetLastError())};
+}
+
 static HWND make_window(const wchar_t* path, const Image& image) {
     const auto instance = GetModuleHandleW(nullptr);
     WNDCLASSW cls{};
@@ -198,26 +219,41 @@ static HWND make_window(const wchar_t* path, const Image& image) {
     MONITORINFO info{sizeof(MONITORINFO)};
     if (!GetMonitorInfoW(monitor, &info)) throw Failure{"getting monitor work area", HRESULT_FROM_WIN32(GetLastError())};
     const auto& area = info.rcWork;
-    const LONG avail_width = area.right - area.left, avail_height = area.bottom - area.top;
-    const double scale = std::min({1., .8 * avail_width / image.width, .8 * avail_height / image.height});
-    RECT bounds{0, 0, std::max(1L, std::lround(scale * image.width)), std::max(1L, std::lround(scale * image.height))};
-    constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    AdjustWindowRect(&bounds, style, FALSE);
-    const LONG width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
     const wchar_t* basename = std::wcsrchr(path, L'\\');
     std::wstring title = image.adobe ? L"DirectLook - Adobe RGB / scRGB - " : L"DirectLook - Display P3 / scRGB - ";
     title += basename ? basename + 1 : path;
     HWND window = CreateWindowW(cls.lpszClassName, title.c_str(), style,
-                                area.left + (avail_width - width) / 2, area.top + (avail_height - height) / 2,
-                                width, height, nullptr, nullptr, instance, nullptr);
+                                area.left, area.top, area.right - area.left, area.bottom - area.top,
+                                nullptr, nullptr, instance, nullptr);
     if (!window) throw Failure{"creating preview window", HRESULT_FROM_WIN32(GetLastError())};
     return window;
 }
 
+static std::vector<Pixel> rotated(const Image& image, unsigned turn) {
+    if (turn == 2) return {image.pixels.rbegin(), image.pixels.rend()};
+    std::vector<Pixel> result(image.pixels.size());
+    const UINT w = image.width, h = image.height;
+    // Work in strips so adjacent writes can reuse the same cache line.
+    constexpr UINT strip = 32;
+    for (UINT top = 0; top < h; top += strip) {
+        const UINT end = std::min(top + strip, h);
+        for (UINT x = 0; x < w; ++x) {
+            const auto row = std::size_t(turn == 1 ? x : w - 1 - x) * h;
+            for (UINT y = top; y < end; ++y)
+                result[row + (turn == 1 ? h - 1 - y : y)] = image.pixels[std::size_t(y) * w + x];
+        }
+    }
+    return result;
+}
+
 static std::size_t verify_pixels(ID3D11Device* device, ID3D11DeviceContext* context,
-                                 ID3D11Texture2D* buffer, const Image& image) {
+                                 ID3D11Texture2D* buffer, const Image& image, unsigned turn) {
     D3D11_TEXTURE2D_DESC desc{};
     buffer->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        desc.Width != (turn % 2 ? image.height : image.width) ||
+        desc.Height != (turn % 2 ? image.width : image.height))
+        throw Failure{"unexpected FP16 swap buffer", E_FAIL};
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     desc.BindFlags = desc.MiscFlags = 0;
@@ -227,15 +263,24 @@ static std::size_t verify_pixels(ID3D11Device* device, ID3D11DeviceContext* cont
     D3D11_MAPPED_SUBRESOURCE mapped{};
     check(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "reading back FP16 swap buffer");
     std::size_t different = 0;
-    for (UINT y = 0; y < image.height; ++y) {
+    for (UINT y = 0; y < desc.Height; ++y) {
         const auto* actual = static_cast<const BYTE*>(mapped.pData) + std::size_t(y) * mapped.RowPitch;
-        different += std::memcmp(actual, image.pixels.data() + std::size_t(y) * image.width, image.width * sizeof(Pixel)) != 0;
+        // Map the readback to the original so a wrong rotation cannot verify itself.
+        for (UINT x = 0; x < desc.Width; ++x) {
+            const UINT sx = turn == 1 ? y : turn == 2 ? image.width - 1 - x : turn == 3 ? image.width - 1 - y : x;
+            const UINT sy = turn == 1 ? image.height - 1 - x : turn == 2 ? image.height - 1 - y : turn == 3 ? x : y;
+            const auto& expected = image.pixels[std::size_t(sy) * image.width + sx];
+            if (std::memcmp(actual + x * sizeof(Pixel), &expected, sizeof(Pixel))) {
+                ++different;
+                break;
+            }
+        }
     }
     context->Unmap(staging.Get(), 0);
     return different;
 }
 
-static void run(const wchar_t* path, bool verify) {
+static void run(const wchar_t* path, bool verify, bool rotations) {
     Apartment apartment;
     const Image image = decode(path, verify);
     ComPtr<ID3D11Device> device;
@@ -270,28 +315,65 @@ static void run(const wchar_t* path, bool verify) {
     check(chain->CheckColorSpaceSupport(space, &support), "checking scRGB presentation");
     if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
         throw Failure{"scRGB presentation unsupported", DXGI_ERROR_UNSUPPORTED};
-    check(chain->SetColorSpace1(space), "setting scRGB color space");
-
-    ComPtr<ID3D11Texture2D> buffer;
-    check(chain->GetBuffer(0, IID_PPV_ARGS(&buffer)), "getting FP16 swap buffer");
-    context->UpdateSubresource(buffer.Get(), 0, nullptr, image.pixels.data(), image.width * sizeof(Pixel), 0);
-    const auto different = verify ? verify_pixels(device.Get(), context.Get(), buffer.Get(), image) : 0;
-    ShowWindow(window, SW_SHOW);
-    const HRESULT presented = chain->Present(1, 0);
-    if (presented != S_OK) throw Failure{"presenting scRGB frame", presented};
-    if (verify) {
-        std::printf("FP16 HWND scRGB support=0x%x Present=%08lx dimensions=%ux%u negative=%zu above_one=%zu mismatched_rows=%zu\n",
-                    support, presented, image.width, image.height, image.negative, image.above_one, different);
-        if (different) throw Failure{"FP16 swap buffer readback mismatch", E_FAIL};
-        SetTimer(window, 1, 700, nullptr);
-    }
+    auto present = [&](unsigned turn) {
+        const UINT width = turn % 2 ? image.height : image.width;
+        const UINT height = turn % 2 ? image.width : image.height;
+        if (desc.Width != width) {
+            check(chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0), "resizing FP16 swap chain");
+            desc.Width = width;
+            desc.Height = height;
+        }
+        check(chain->SetColorSpace1(space), "setting scRGB color space");
+        ComPtr<ID3D11Texture2D> buffer;
+        check(chain->GetBuffer(0, IID_PPV_ARGS(&buffer)), "getting FP16 swap buffer");
+        if (turn) {
+            const auto pixels = rotated(image, turn);
+            context->UpdateSubresource(buffer.Get(), 0, nullptr, pixels.data(), width * sizeof(Pixel), 0);
+        } else {
+            context->UpdateSubresource(buffer.Get(), 0, nullptr, image.pixels.data(), width * sizeof(Pixel), 0);
+        }
+        const auto different = verify ? verify_pixels(device.Get(), context.Get(), buffer.Get(), image, turn) : 0;
+        fit_window(window, width, height);
+        if (!IsWindowVisible(window)) ShowWindow(window, SW_SHOW);
+        const HRESULT presented = chain->Present(1, 0);
+        if (presented != S_OK) throw Failure{"presenting scRGB frame", presented};
+        if (verify) {
+            if (rotations) std::printf("degrees=%u ", turn * 90);
+            std::printf("FP16 HWND scRGB support=0x%x Present=%08lx dimensions=%ux%u negative=%zu above_one=%zu mismatched_rows=%zu\n",
+                        support, presented, width, height, image.negative, image.above_one, different);
+            if (different) throw Failure{"FP16 swap buffer readback mismatch", E_FAIL};
+        }
+    };
+    unsigned step = 0;
+    present(0);
+    if (verify && !SetTimer(window, 1, rotations ? 250 : 700, nullptr)) throw Failure{"starting verification timer", E_FAIL};
     MSG message{};
     BOOL received;
     while ((received = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-        if (message.hwnd == window && message.message == WM_TIMER && message.wParam == 1) DestroyWindow(window);
-        else DispatchMessageW(&message);
+        if (message.hwnd == window && message.message == WM_TIMER && message.wParam == 1) {
+            if (rotations && step < 4) present(++step % 4);
+            else DestroyWindow(window);
+        } else if (!verify && message.hwnd == window && message.message == WM_KEYDOWN && message.wParam == 'R'
+                   && (GetKeyState(VK_CONTROL) & 0x8000) && !(message.lParam & (1L << 30))) {
+            present(++step % 4);
+        } else DispatchMessageW(&message);
     }
     if (received < 0) throw Failure{"processing preview window messages", HRESULT_FROM_WIN32(GetLastError())};
+    if (rotations && step != 4) throw Failure{"rotation verification interrupted", E_ABORT};
+}
+
+static void test_rotation() {
+    const Pixel a{1}, b{2}, c{3}, d{4}, e{5}, f{6};
+    const Image source{3, 2, {a, b, c, d, e, f}};
+    if (rotated(source, 1) != std::vector<Pixel>{d, a, e, b, f, c}
+        || rotated(source, 2) != std::vector<Pixel>{f, e, d, c, b, a}
+        || rotated(source, 3) != std::vector<Pixel>{c, f, b, e, a, d})
+        throw Failure{"quarter-turn direction test", E_FAIL};
+    Image strip{17, 33, {}};
+    for (std::uint16_t i = 0; i < 17 * 33; ++i) strip.pixels.push_back({i, i, i, i});
+    const Image portrait{strip.height, strip.width, rotated(strip, 1)};
+    if (rotated(portrait, 3) != strip.pixels) throw Failure{"partial strip rotation test", E_FAIL};
+    std::puts("FP16 rotation tests passed");
 }
 
 static void test_conversion() {
@@ -330,18 +412,20 @@ static void test_conversion() {
 
 int wmain(int argc, wchar_t** argv) {
     const bool test = argc == 2 && std::wcscmp(argv[1], L"--test") == 0;
-    const bool verify = argc == 3 && std::wcscmp(argv[1], L"--verify") == 0;
+    const bool rotations = argc == 3 && std::wcscmp(argv[1], L"--verify-rotations") == 0;
+    const bool verify = rotations || (argc == 3 && std::wcscmp(argv[1], L"--verify") == 0);
     if ((!verify && argc != 2) || (!test && !verify && argv[1][0] == L'-')) {
-        std::fputs("Usage: scRGB-preview.exe [--verify] image | --test\n", stderr);
+        std::fputs("Usage: scRGB-preview.exe [--verify | --verify-rotations] image | --test\n", stderr);
         return 2;
     }
 
     try {
         if (test) {
             test_conversion();
+            test_rotation();
         } else {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            run(argv[argc - 1], verify);
+            run(argv[argc - 1], verify, rotations);
         }
     } catch (const Failure& error) {
         std::fprintf(stderr, "%s (0x%08lx)\n", error.operation, error.result);
