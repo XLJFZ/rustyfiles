@@ -155,7 +155,7 @@ The list is [`addons.json`](../addons.json) at the top of this repository. Add o
 - `version` is a plain version (digits and dots). An update is a newer `version` with new files.
 - `uninstall` is one argument starting with `--`, never a command line.
 - `icon` and `screenshots` are `https` addresses of PNG, JPEG or WebP pictures (an icon may also be ICO or SVG).
-- `summary`, `description` and `usage` are in English; rustyfiles shows them as they are.
+- `summary`, `description` and `usage` are in English; rustyfiles shows them as they are unless an optional `locales` map provides translations keyed by language code (e.g. `"zh-Hans"`), with missing fields falling back to English.
 
 Before you open the pull request, run the list's tests: `cargo test -p rf-app --lib addons_page`. To try your entry in rustyfiles
 before it is listed, point a test copy at your own list: `RUSTYFILES_ADDONS_MANIFEST=<path to your addons.json>`, together with

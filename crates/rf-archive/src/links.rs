@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::Result;
 
@@ -87,9 +88,10 @@ pub(crate) fn set_mode(made: &File, mode: Option<u32>) {
     let _ = (made, mode);
 }
 
-/// The links of an archive, each with what it points to, until every file is written.
+/// The links of an archive, each with what it points to, until every file is written; and the folders it made with their dates,
+/// which every file written into them would change.
 #[derive(Default)]
-pub(crate) struct Links(Vec<(PathBuf, PathBuf)>);
+pub(crate) struct Links(Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, SystemTime)>);
 
 impl Links {
     pub(crate) fn add(&mut self, rel: PathBuf, to: Vec<u8>) {
@@ -98,6 +100,14 @@ impl Links {
         #[cfg(windows)]
         let to = String::from_utf8_lossy(&to).into_owned();
         self.0.push((rel, to.into()));
+    }
+
+    /// A folder the extraction made, and the date the archive has for it.
+    pub(crate) fn folder(&mut self, path: PathBuf, date: Option<SystemTime>) {
+        // (Windows does not open a folder like a file; there it keeps the date it was made)
+        if cfg!(not(windows)) {
+            self.1.extend(date.map(|d| (path, d)));
+        }
     }
 
     /// Makes them; the ones left out are counted as skipped.
@@ -128,6 +138,9 @@ impl Links {
                 let _ = fs::remove_file(&path);
                 stats.skipped += 1;
             }
+        }
+        for (path, date) in self.1 {
+            let _ = File::open(&path).and_then(|d| d.set_modified(date));
         }
         Ok(())
     }

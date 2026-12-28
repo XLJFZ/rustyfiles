@@ -14,6 +14,8 @@ use rf_ui::{Icon, IconName as L};
 use gpui::*;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::monitors::{Content, Search};
+use rf_win::dock::panel as geo;
+use rf_win::dock::status_order;
 use rf_win::weather::{Observation, Outcome};
 use rf_win::weather_location::LocatedWeather;
 
@@ -49,11 +51,16 @@ pub struct LeftIsland {
     /// How many launchers stand at the island's right end: the pinned apps that are not running, with `Settings::dock_pins_left` (this
     /// dock's middle island holds them and tells this one, `MiddleIsland::set_left_pins`).
     pins_n: usize,
+    /// Custom width in dock units from dragging the island's right edge (`0.0`: automatic width).
+    custom_width: f32,
+    /// Active edge resize drag, if any.
+    resize: Option<ResizeDrag>,
     custom_icon_key: (String, u32),
     custom_icon_gen: u64,
     custom_icon: Option<start_button::CustomIcon>,
     icon_timer_armed: bool,
-    /// A launcher that is pressed, and in the hand once the pointer has moved: what a drag to the middle island carries.
+    /// A launcher that is pressed, and in the hand once the pointer has moved: what a drag to the middle island, or to another place
+    /// among the launchers, carries.
     carry: Option<Carry>,
     carry_watch: Option<gpui::Task<()>>,
     /// The release that ended a carry is not a click on the launcher it began on.
@@ -70,6 +77,9 @@ pub struct LeftIsland {
 /// A pressed launcher. `moving`: the pointer has left the place of the press, so it is a drag and no longer a click.
 struct Carry {
     app: rf_win::dock::DockApp,
+    /// Its place among the launchers, and the gap between two of them it would be let go in now (a drag over the launchers).
+    index: usize,
+    target: Option<usize>,
     picture: Option<std::sync::Arc<RenderImage>>,
     from: (i32, i32),
     moving: bool,
@@ -97,6 +107,29 @@ fn island_at_screen(kind: Kind, at: Option<(i32, i32)>, cx: &App) -> bool {
         let Some((_, hwnd)) = super::host::island_window_on(mon, kind, cx) else { return false };
         rf_win::dock::startdrag::dropped_on_island(at, super::host::visible_glass_rect_on(mon, kind, cx)) && !rf_win::window::other_window_at_cursor(hwnd)
     })
+}
+
+/// An edge drag that sizes the island: where the pointer and the width were when it began, and the px a dock unit takes.
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    start_cursor: i32,
+    start_width: f32,
+    unit: f32,
+}
+
+/// Maximum non-overlapping left-island length (dock units) that keeps `MIN_GAP` beside the middle and right islands.
+fn max_left_width(display_units: f32, right_units: f32, middle_units: f32, min_width: f32) -> f32 {
+    use rf_win::dock::layout::{MARGIN_SIDE, MIN_GAP};
+    let reserved = 2.0 * MARGIN_SIDE + 2.0 * MIN_GAP + right_units + middle_units;
+    (display_units - reserved).max(min_width)
+}
+
+/// Target 0-based index among `len` launchers when dropping before insertion slot `insert`, or `None` for a no-op.
+fn drop_destination(len: usize, from: usize, insert: usize) -> Option<usize> {
+    if from >= len || !status_order::drop_moves(from, insert) {
+        return None;
+    }
+    Some(if insert > from { insert - 1 } else { insert }.min(len - 1))
 }
 
 /// A launcher's square, the space between two, and the space before the first (dock units).
@@ -138,6 +171,8 @@ impl LeftIsland {
             button: StartButton::new(),
             t0: Instant::now(),
             pins_n: 0,
+            custom_width: if mon.is_home() { cx.try_global::<crate::settings::Settings>().map_or(0.0, |s| s.dock_left_width.max(0.0)) } else { 0.0 },
+            resize: None,
             custom_icon_key: (String::new(), 0),
             custom_icon_gen: 0,
             custom_icon: None,
@@ -286,13 +321,13 @@ impl LeftIsland {
         );
     }
 
-    fn launcher_pressed(&mut self, app: rf_win::dock::DockApp, picture: Option<std::sync::Arc<RenderImage>>, cx: &mut Context<Self>) {
+    fn launcher_pressed(&mut self, index: usize, app: rf_win::dock::DockApp, picture: Option<std::sync::Arc<RenderImage>>, cx: &mut Context<Self>) {
         self.swallow_click = false;
         if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_lock_icons) {
             return;
         }
         let Some(from) = rf_win::dock::panel::cursor() else { return };
-        self.carry = Some(Carry { app, picture, from, moving: false, ghost: None });
+        self.carry = Some(Carry { app, index, target: None, picture, from, moving: false, ghost: None });
         self.carry_watch = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
@@ -312,8 +347,15 @@ impl LeftIsland {
             return false;
         }
         if !rf_win::dock::panel::any_button_down() {
-            let drop = c.moving && island_at_screen(Kind::Middle, at, cx);
+            let (moving, index) = (c.moving, c.index);
+            let drop = moving && island_at_screen(Kind::Middle, at, cx);
+            let place = at.filter(|_| moving && !drop).and_then(|at| self.pin_target(at, cx)).and_then(|insert| drop_destination(self.pins_n, index, insert));
             self.end_carry(drop, cx);
+            if let Some(to) = place
+                && let Some(mid) = super::host::middle_island_on(self.mon, cx)
+            {
+                mid.update(cx, |m, cx| m.reorder_left_pin(index, to, cx));
+            }
             return false;
         }
         let Some(at) = at else { return true };
@@ -330,6 +372,13 @@ impl LeftIsland {
         } else if let Some(g) = &c.ghost {
             g.move_to(at);
         }
+        let target = self.pin_target(at, cx);
+        if let Some(c) = self.carry.as_mut()
+            && c.target != target
+        {
+            c.target = target;
+            cx.notify();
+        }
         // the middle island is where it can go: outlined from the first step, lit when the pointer is over it
         super::drop_hint::show(super::drop_hint::hint(true, island_at_screen(Kind::Middle, Some(at), cx)), super::drop_hint::Hint::Off, cx);
         true
@@ -340,6 +389,7 @@ impl LeftIsland {
         let Some(c) = self.carry.take() else { return };
         if c.moving {
             super::drop_hint::clear(cx);
+            cx.notify();
         }
         if drop {
             super::own_pins::unpin_left_to_middle(c.app, cx);
@@ -355,9 +405,90 @@ impl LeftIsland {
         cx.notify();
     }
 
-    /// The launchers' boxes (dock units from the glass's top left corner), after the rest of the row.
-    fn pin_boxes(&self) -> Vec<[f32; 4]> {
-        pin_boxes_from(self.base_width(), self.pins_n)
+    /// The launchers' boxes (dock units from the glass's top left corner), at the right end of the island: right after the rest of the
+    /// row, or further on when the user made the island wider.
+    fn pin_boxes(&self, cx: &App) -> Vec<[f32; 4]> {
+        pin_boxes_from(self.wanted_length(cx) - pins_extra(self.pins_n), self.pins_n)
+    }
+
+    /// The gap among the launchers a point of the screen (device px) is at, as an insertion slot; `None` away from them.
+    fn pin_target(&self, cursor: (i32, i32), cx: &App) -> Option<usize> {
+        if self.pins_n == 0 {
+            return None;
+        }
+        let cursor = if super::host::vertical(cx) { (cursor.1, cursor.0) } else { cursor };
+        let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Left, cx)?, super::host::dock_edge(cx));
+        let unit = super::host::side_unit_on(self.mon, cx)?;
+        let u = |v: f32| rf_win::dock::layout::px(v, unit);
+        let (first, gap, button) = (glass.right - u(plan::SIDE_PAD) - u(pins_extra(self.pins_n) - PIN_START_GAP), u(PIN_GAP), u(PIN));
+        let near = cursor.1 >= glass.top && cursor.1 < glass.bottom && cursor.0 >= first - (button + gap) && cursor.0 < glass.right;
+        near.then(|| status_order::drop_index(first, gap, &vec![button; self.pins_n], cursor.0))
+    }
+
+    /// The custom dock width changed on disk (e.g. from another window): update outside an active drag.
+    pub fn width_setting_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.mon.is_home() || self.resize.is_some() {
+            return;
+        }
+        let next = cx.try_global::<crate::settings::Settings>().map_or(0.0, |s| s.dock_left_width.max(0.0));
+        if (self.custom_width - next).abs() > 0.5 {
+            self.custom_width = next;
+            self.report_width(cx);
+            cx.notify();
+        }
+    }
+
+    /// The button went down on the island's right edge: the edge follows the pointer until it is let go. A double click gives the
+    /// automatic width back.
+    fn resize_down(&mut self, click_count: usize, cx: &mut Context<Self>) {
+        if !self.mon.is_home() || self.carry.is_some() {
+            return;
+        }
+        if click_count >= 2 {
+            self.resize = None;
+            self.custom_width = 0.0;
+            self.report_width(cx);
+            crate::settings::update(cx, |s| s.dock_left_width = 0.0);
+            cx.notify();
+            return;
+        }
+        if self.resize.is_some() {
+            return;
+        }
+        let Some(at) = geo::cursor() else { return };
+        let start_cursor = if super::host::vertical(cx) { at.1 } else { at.0 };
+        let unit = super::host::side_unit_on(self.mon, cx).unwrap_or(1.0).max(0.01);
+        self.resize = Some(ResizeDrag { start_cursor, start_width: self.wanted_length(cx), unit });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                if !this.update(cx, |me, cx| me.resize_poll(cx)).unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn resize_poll(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.resize else { return false };
+        let vertical = super::host::vertical(cx);
+        let cursor = geo::cursor().map_or(r.start_cursor, |c| if vertical { c.1 } else { c.0 });
+        let delta = (cursor - r.start_cursor) as f32 / r.unit;
+        let (min_w, max_w) = self.width_bounds(cx);
+        let next = (r.start_width + delta).clamp(min_w, max_w);
+        let down = geo::any_button_down();
+        // (pushed back to its content, or pressed and not moved: the width stays automatic)
+        self.custom_width = if !down && next <= min_w + 2.0 { 0.0 } else { next };
+        self.report_width(cx);
+        cx.notify();
+        if !down {
+            self.resize = None;
+            let saved = self.custom_width;
+            crate::settings::update(cx, move |s| s.dock_left_width = saved);
+        }
+        down
     }
 
     /// The condition in words, when there is weather and the display has room for the line.
@@ -493,7 +624,7 @@ impl LeftIsland {
             c
         } else {
             let mut c = if self.mon.is_home() { super::empty::left_controls() } else { super::empty::left_controls_secondary(self.search) };
-            c.extend(self.pin_boxes());
+            c.extend(self.pin_boxes(cx));
             c
         };
         // (the Start button takes the whole end of the island, see `render`)
@@ -513,7 +644,23 @@ impl LeftIsland {
         cx.notify();
     }
 
+    /// The shortest the island can be (its content) and the longest (what the other islands leave).
+    fn width_bounds(&self, cx: &App) -> (f32, f32) {
+        let min_w = self.auto_length(cx);
+        let max_w = super::host::weather_room(cx).map_or_else(|| min_w.max(self.custom_width), |(d, r, m)| max_left_width(d, r, m, min_w));
+        (min_w, max_w)
+    }
+
+    /// The island's length: what the content needs, or the one the user dragged it to within the bounds.
     fn wanted_length(&self, cx: &App) -> f32 {
+        if !self.mon.is_home() || super::host::leading_is_merged(self.mon, cx) || self.custom_width <= 0.0 {
+            return self.auto_length(cx);
+        }
+        let (min_w, max_w) = self.width_bounds(cx);
+        self.custom_width.clamp(min_w, max_w)
+    }
+
+    fn auto_length(&self, cx: &App) -> f32 {
         let temp = self.weather.map(|o| o.text_in(self.fahrenheit));
         plan::left_length(self.mon.is_home(), self.search, super::host::vertical(cx), super::host::leading_is_merged(self.mon, cx), temp.as_deref(), self.condition_text())
             + pins_extra(self.pins_n)
@@ -615,9 +762,62 @@ impl LeftIsland {
     }
 }
 
+/// How far the search field stands above the foot of the shared island's icons (dock units), so that its middle is on theirs. Less than
+/// zero when the icons are lower than the field, as in a thin dock: held at zero, the field stood on their foot and stuck out above.
+fn field_lift(icon: f32) -> f32 {
+    (icon - plan::SEARCH_H) * 0.5
+}
+
 /// The width (logical px) to tell the host, if any: the content's width when it differs from the one told last.
 fn width_to_report(reported: f32, wanted: f32) -> Option<f32> {
     ((wanted - reported).abs() > 0.5).then_some(wanted)
+}
+
+/// Natural colour for each weather icon (warm golden sun, luminous lunar moon, cool rain/snow),
+/// tuned for legibility on both dark and light glass surfaces.
+fn weather_icon_color(p: WeatherPicture, dark: bool) -> Hsla {
+    let hex = match (p, dark) {
+        (WeatherPicture::Sun, true) => 0xFBBF24,
+        (WeatherPicture::Sun, false) => 0xD97706,
+        (WeatherPicture::CloudSun, true) => 0xF59E0B,
+        (WeatherPicture::CloudSun, false) => 0xB45309,
+        (WeatherPicture::Moon, true) => 0xC7DCFF,
+        (WeatherPicture::Moon, false) => 0x4B6399,
+        (WeatherPicture::CloudMoon, true) => 0xA5C0F0,
+        (WeatherPicture::CloudMoon, false) => 0x475E8E,
+        (WeatherPicture::Cloud | WeatherPicture::Fog, true) => 0xCBD5E1,
+        (WeatherPicture::Cloud | WeatherPicture::Fog, false) => 0x64748B,
+        (WeatherPicture::Drizzle | WeatherPicture::Rain, true) => 0x60A5FA,
+        (WeatherPicture::Drizzle | WeatherPicture::Rain, false) => 0x2563EB,
+        (WeatherPicture::Snow | WeatherPicture::Hail, true) => 0xBAE6FD,
+        (WeatherPicture::Snow | WeatherPicture::Hail, false) => 0x0284C7,
+        (WeatherPicture::Thunder, true) => 0xFACC15,
+        (WeatherPicture::Thunder, false) => 0xCA8A04,
+    };
+    rgb(hex).into()
+}
+
+/// Temperature-appropriate colour (freezing icy blue → cold blue → cool teal → mild green →
+/// warm amber → hot orange → extreme red-orange), tuned for dark and light glass surfaces.
+fn temperature_color(temp_c: f32, dark: bool) -> Hsla {
+    let hex = if !temp_c.is_finite() {
+        if dark { 0xE2E8F0 } else { 0x334155 }
+    } else if temp_c <= 0.0 {
+        if dark { 0x7DD3FC } else { 0x0284C7 }
+    } else if temp_c <= 12.0 {
+        if dark { 0x60A5FA } else { 0x2563EB }
+    } else if temp_c <= 19.0 {
+        if dark { 0x5EEAD4 } else { 0x0D9488 }
+    } else if temp_c <= 26.0 {
+        if dark { 0x86EFAC } else { 0x16A34A }
+    } else if temp_c <= 31.0 {
+        if dark { 0xFCD34D } else { 0xD97706 }
+    } else if temp_c <= 36.0 {
+        if dark { 0xFB923C } else { 0xEA580C }
+    } else {
+        if dark { 0xF87171 } else { 0xDC2626 }
+    };
+    rgb(hex).into()
 }
 
 fn picture_icon(p: WeatherPicture) -> L {
@@ -656,7 +856,7 @@ fn pointer_probe(me: Entity<LeftIsland>, bounds: Bounds<Pixels>, window: &mut Wi
 
 /// Whether a click is a primary activation (a left mouse click, a key, or a touch that was not held): GPUI's `on_click`
 /// delivers non-left mouse clicks too, so controls that also handle a right click must ignore them (issue 3470).
-fn is_left_click(ev: &ClickEvent) -> bool {
+pub(super) fn is_left_click(ev: &ClickEvent) -> bool {
     match ev {
         ClickEvent::Mouse(click) => click.down.button == MouseButton::Left && click.up.button == MouseButton::Left,
         ClickEvent::Keyboard(_) => true,
@@ -876,7 +1076,7 @@ impl Render for LeftIsland {
 
         let search_btn_size = search_btn_base * search_mag;
         let search_k = if button { k * (search_btn_size / plan::SEARCH_BUTTON) } else { k };
-        let field_align = if merged && !button && !vertical { ((logo_base - plan::SEARCH_H) * 0.5).max(0.0) } else { 0.0 };
+        let field_align = if merged && !button && !vertical { field_lift(logo_base) } else { 0.0 };
         let search = shown.is_some().then(|| h_flex()
             .id("dock-search")
             .flex_shrink_0()
@@ -886,7 +1086,7 @@ impl Render for LeftIsland {
             .when(button && !show_logo && non_compact_pad > 0.0 && vertical, |d| d.mt(px(non_compact_pad * k)))
             .when(button && non_compact_pad > 0.0 && !vertical, |d| d.mr(px(non_compact_pad * k)))
             .when(button && non_compact_pad > 0.0 && vertical, |d| d.mb(px(non_compact_pad * k)))
-            .when(field_align > 0.0, |d| if edge == DockEdge::Top { d.mt(px(field_align * k)) } else { d.mb(px(field_align * k)) })
+            .when(field_align != 0.0, |d| if edge == DockEdge::Top { d.mt(px(field_align * k)) } else { d.mb(px(field_align * k)) })
             .w(px(if button { search_btn_size } else { plan::SEARCH_W } * k))
             .h(px(if button { search_btn_size } else { plan::SEARCH_H } * k))
             .when(!button, |d| d.px(px(plan::FIELD_PAD_X * k)).gap(px(plan::FIELD_GAP * k)))
@@ -942,20 +1142,25 @@ impl Render for LeftIsland {
 
         // the picture at the left of the temperature and, when the display has room, the condition in words under it
         let words = if vertical { None } else { self.condition_text() };
+        let dark_glass = pal.mix < 0.5;
+        let weather_colors = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_weather_colors);
         let weather = self.weather.map(|o| {
             // the text column is exactly as wide as the plan says (the island's width is the sum), whatever the real font makes of the
             // words: a longer one is cut with an ellipsis inside the column and never pushes into the search field
             let temp = o.text_in(self.fahrenheit);
+            let pic = plan::weather_picture(o.code, o.is_day);
+            let icon_color = if weather_colors { weather_icon_color(pic, dark_glass) } else { pal.text().hsla() };
+            let temp_color = weather_colors.then(|| temperature_color(o.temp_c, dark_glass));
             let column = px(plan::weather_text_width(&temp, words) * k);
             let text = match words {
                 Some(words) => v_flex()
                     .w(column)
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .child(text_14(div(), k).line_height(px(17. * k)).child(temp))
+                    .child(text_14(div(), k).line_height(px(17. * k)).when_some(temp_color, |d, c| d.text_color(c)).child(temp))
                     .child(div().text_size(px(11. * k)).line_height(px(14. * k)).text_color(secondary).truncate().child(words))
                     .into_any_element(),
-                None => text_14(div(), k).child(temp).into_any_element(),
+                None => text_14(div(), k).when_some(temp_color, |d, c| d.text_color(c)).child(temp).into_any_element(),
             };
             h_flex()
                 .when(!vertical, |d| d.ml(px(plan::WEATHER_GAP * k)).gap(px(plan::WEATHER_TEXT_GAP * k)))
@@ -972,22 +1177,28 @@ impl Render for LeftIsland {
                             cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
                         })
                 })
-                .child(Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day))).size(px(plan::WEATHER_ICON * k)).text_color(pal.text().hsla()))
+                .child(Icon::new(picture_icon(pic)).size(px(plan::WEATHER_ICON * k)).text_color(icon_color))
                 .child(text)
         });
 
         // The launchers at the island's right end: the island's own (apps dropped on it, which stand here whether they run or not)
         // and, with the setting, the middle island's pinned apps that are not running (issue 137). A click starts the app or brings
         // its window, a right click opens its menu, as on the middle island; a running one has the middle island's mark under it.
+        // One in the hand is dimmed, with a line where it would go among the others.
+        let dragged = self.carry.as_ref().filter(|c| c.moving).map(|c| (c.index, c.target));
+        let accent_rgb = cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent);
+        let accent: Hsla = rgb(accent_rgb).into();
+        let active_accent = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_active_accent);
         let launchers = (self.pins_n > 0)
             .then(|| super::host::middle_island_on(self.mon, cx).map(|m| m.read(cx).left_pins(24.0 * k * scale_factor)))
             .flatten()
             .filter(|p| !p.is_empty())
             .map(|pins| {
                 let hover = pal.hover_fill().hsla();
+                let count = pins.len();
                 // (the Start panel's field stops before the launchers, so they keep their place and take clicks while it is open:
                 // only the weather fades into the room the field takes)
-                let mut row = h_flex().when(!vertical, |d| d.ml(px(PIN_START_GAP * k))).when(vertical, |d| d.flex_col().mt(px(PIN_START_GAP * k))).gap(px(PIN_GAP * k)).items_center();
+                let mut row = h_flex().relative().when(vertical, |d| d.flex_col()).gap(px(PIN_GAP * k)).items_center();
                 for (i, (app, picture)) in pins.into_iter().enumerate() {
                     let glass = self.glass.clone();
                     let (for_click, for_menu, menu_pic) = (app.clone(), app.clone(), picture.clone());
@@ -996,7 +1207,7 @@ impl Render for LeftIsland {
                     let mon = self.mon;
                     let (running, in_front) = (app.running(), app.active);
                     let (dw, dh) = super::look::running_dot_size(in_front);
-                    let dot = pal.running_dot(in_front).hsla();
+                    let dot = super::look::running_mark_color(pal, in_front, accent_rgb, active_accent).hsla();
                     let pin_mag = mag_at(pins_base + i as f32 * (PIN + PIN_GAP) + PIN / 2.0);
                     let pk = k * pin_mag;
                     let face: AnyElement = match picture {
@@ -1012,6 +1223,7 @@ impl Render for LeftIsland {
                             .justify_center()
                             .rounded(px(8. * pk))
                             .cursor_pointer()
+                            .when(dragged.is_some_and(|(from, _)| from == i), |d| d.opacity(0.35))
                             .hover(move |s| s.bg(hover))
                             .active(move |s| s.bg(plate))
                             .relative()
@@ -1020,7 +1232,9 @@ impl Render for LeftIsland {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .map(|d| super::middle::stand(d, edge, px((PIN * pin_mag - dw) / 2. * k), px(1. * k)))
+                                        // (as far under the 24 px icon as the middle island's marks are under theirs; it touched the
+                                        // icon before)
+                                        .map(|d| super::middle::stand(d, edge, px((PIN * pin_mag - dw) / 2. * k), px(((PIN - 24.) / 2. * pin_mag - super::middle::DOT_DROP) * k)))
                                         .when(!vertical, |d| d.w(px(dw * k)).h(px(dh * k)))
                                         .when(vertical, |d| d.w(px(dh * k)).h(px(dw * k)))
                                         .rounded_full()
@@ -1030,15 +1244,20 @@ impl Render for LeftIsland {
                             // a running app's windows, as over its icon on the middle island (the user, 2026-12-23: the left island's apps
                             // had no preview)
                             .on_hover(cx.listener(move |me, on: &bool, window, cx| me.launcher_hover(*on, &for_preview, &preview_pic, window, cx)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| me.launcher_pressed(for_carry.clone(), carry_pic.clone(), cx)))
-                            .on_click(cx.listener(move |me, _, _, cx| {
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| me.launcher_pressed(i, for_carry.clone(), carry_pic.clone(), cx)))
+                            .on_click(cx.listener(move |me, ev, _, cx| {
+                                if !is_left_click(ev) { return; }
                                 // (the release that ended a drag is not a click on the launcher)
                                 if std::mem::take(&mut me.swallow_click) {
                                     return;
                                 }
                                 // (the app comes forward: its preview goes, as on the middle island)
                                 super::hover_preview::clicked(cx);
-                                super::actions::click_app_reporting(&for_click, rf_win::dock::foreground_root(), super::open_here::wish(me.mon, &for_click, cx), |_| {})
+                                let mut app = for_click.clone();
+                                if let Some(mid) = super::host::middle_island_on(me.mon, cx) {
+                                    mid.read(cx).target_for_click(&mut app, cx);
+                                }
+                                super::actions::click_app_reporting(&app, rf_win::dock::foreground_root(), super::open_here::wish(me.mon, &app, cx), |_| {})
                             }))
                             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, window, cx| {
                                 if ev.modifiers.shift {
@@ -1056,8 +1275,47 @@ impl Render for LeftIsland {
                             }),
                     );
                 }
+                if let Some((from, Some(insert))) = dragged
+                    && drop_destination(count, from, insert).is_some()
+                {
+                    let x = insert as f32 * (PIN + PIN_GAP) - PIN_GAP / 2.0;
+                    row = row.child(
+                        div()
+                            .absolute()
+                            .when(!vertical, |d| d.left(px(x * k - 1.0)).top(px(4. * k)).w(px(2.)).h(px((PIN - 8.) * k)))
+                            .when(vertical, |d| d.top(px(x * k - 1.0)).left(px(4. * k)).h(px(2.)).w(px((PIN - 8.) * k)))
+                            .rounded_full()
+                            .bg(accent),
+                    );
+                }
                 row
             });
+
+        let resizing = self.resize.is_some();
+        let resize_handle = (!merged && self.mon.is_home() && grown.is_none()).then(|| {
+            let grip = pal.separator().hsla();
+            div()
+                .id("dock-left-resize")
+                .group("dock-left-resize")
+                .absolute()
+                .when(!vertical, |d| d.right_0().top_0().bottom_0().w(px(plan::SIDE_PAD * k)).cursor_col_resize())
+                .when(vertical, |d| d.left_0().right_0().bottom_0().h(px(plan::SIDE_PAD * k)).cursor_row_resize())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .rounded_full()
+                        .when(!vertical, |d| d.w(px(2. * k)).h(px(16. * k)))
+                        .when(vertical, |d| d.h(px(2. * k)).w(px(16. * k)))
+                        .bg(if resizing { accent } else { transparent_black() })
+                        .when(!resizing, |d| d.group_hover("dock-left-resize", move |s| s.bg(grip))),
+                )
+                .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    me.resize_down(ev.click_count, cx);
+                }))
+        });
 
         // The shared row is only content. The middle window paints the one glass and handles gestures on its empty parts.
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
@@ -1065,9 +1323,18 @@ impl Render for LeftIsland {
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
         // where an icon in the hand can go (`drop_hint.rs`: nothing at rest). The box is exactly the glass; the shared row has no
         // glass of its own (the middle island's does, and its hint is the middle island's).
-        let hint = if merged { None } else { super::drop_hint::overlay(super::drop_hint::left(cx), pal, None, px(rf_win::dock::layout::radius() * k), true) };
-        (if merged { div().size_full() } else { super::host::island_box(pal, fallback, k).children(snow) })
+        // The outline draws under the icons; the "+" badge draws after them so the last icon never covers it (issue 6529).
+        let left_hint = if merged { super::drop_hint::Hint::Off } else { super::drop_hint::left(cx) };
+        let hint = super::drop_hint::overlay(left_hint, pal, None, px(rf_win::dock::layout::radius() * k), false);
+        let hint_badge = super::drop_hint::plus_badge(left_hint, pal, vertical);
+        let line = super::host::bar_line_side(cx);
+        (if merged { div().size_full() } else { super::host::island_box(pal, fallback, k, line).children(snow) })
+            .relative()
             .children(hint)
+            .child(super::drop_hint::end_lost_drag())
+            // (flush on the bar's line the fill is a child of the box, `host::island_box`, and lies over the box's own highlight for
+            // files held over the island, below: the same highlight over that fill)
+            .when(!merged && line.is_some(), |d| d.child(div().absolute().inset_0().drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k)))))
             // a right click on the glass between and around the controls (or Shift+Right-click anywhere on the island): dock menu
             // (the controls are told from the glass by their boxes, `empty.rs::left_controls`, which mirror the row below: padding,
             // logo, gap, field; change one, change both)
@@ -1092,13 +1359,18 @@ impl Render for LeftIsland {
                         DockEdge::Right => d.items_end().pr(foot),
                         DockEdge::Left => d.items_start().pl(foot),
                     }
-                }).when(show_logo, |d| d.child(logo)).children(search).children(weather).children(launchers))
+                }).when(show_logo, |d| d.child(logo)).children(search).children(weather)
+                // (the launchers stand at the right end, also when the island is wider than its content)
+                .when(launchers.is_some(), |d| d.child(div().flex_1().when(!vertical, |s| s.min_w(px(PIN_START_GAP * k))).when(vertical, |s| s.min_h(px(PIN_START_GAP * k)))))
+                .children(launchers))
+            .children(hint_badge)
+            .children(resize_handle)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{WeatherPicture, carry_begins, is_left_click, island_width, pin_boxes_from, picture_icon, start_hover_grows, width_to_report};
+    use super::{WeatherPicture, carry_begins, drop_destination, is_left_click, island_width, max_left_width, pin_boxes_from, picture_icon, start_hover_grows, width_to_report};
 
     #[test]
     fn a_pressed_launcher_is_in_the_hand_only_after_the_pointer_has_moved_away() {
@@ -1146,6 +1418,25 @@ mod tests {
     }
 
     #[test]
+    fn left_width_cap_preserves_gaps_and_min_width() {
+        // 1920 display: 2*12 margin + 2*8 gap + 240 right + 500 middle = 780 reserved -> max 1140.
+        assert_eq!(max_left_width(1920.0, 240.0, 500.0, 330.0), 1140.0);
+        // Very wide middle never shrinks max below min_width.
+        assert_eq!(max_left_width(900.0, 240.0, 700.0, 330.0), 330.0);
+    }
+
+    #[test]
+    fn drop_destination_handles_moves_and_ignores_noops() {
+        assert_eq!(drop_destination(4, 0, 0), None);
+        assert_eq!(drop_destination(4, 0, 1), None);
+        assert_eq!(drop_destination(4, 0, 2), Some(1));
+        assert_eq!(drop_destination(4, 0, 4), Some(3));
+        assert_eq!(drop_destination(4, 3, 0), Some(0));
+        assert_eq!(drop_destination(4, 3, 3), None);
+        assert_eq!(drop_destination(4, 3, 4), None);
+    }
+
+    #[test]
     fn a_secondary_island_holds_its_launchers_inside_its_width() {
         use rf_win::dock::monitors::Search;
         // issue 3072: the launchers stand on the other monitors too, after the logo and the search and inside the island's width
@@ -1161,10 +1452,30 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_islands_search_field_is_centred_on_the_icons_at_every_size() {
+        // full size, as high as the field, thin
+        for icon in [super::plan::MERGED_ICON, super::plan::SEARCH_H, 26.0] {
+            let middle = super::field_lift(icon) + super::plan::SEARCH_H / 2.0;
+            assert!((middle - icon / 2.0).abs() < 1e-4, "{icon}: the field's middle is at {middle}");
+        }
+    }
+
+    #[test]
     fn different_conditions_get_different_pictures() {
         use WeatherPicture::*;
         let all = [Sun, Moon, CloudSun, CloudMoon, Cloud, Fog, Drizzle, Rain, Snow, Thunder, Hail];
         let icons: std::collections::HashSet<_> = all.iter().map(|p| format!("{:?}", picture_icon(*p))).collect();
         assert_eq!(icons.len(), all.len(), "two conditions share a picture");
+    }
+
+    #[test]
+    fn sun_moon_and_temperature_brackets_get_distinct_colors() {
+        use super::{temperature_color, weather_icon_color};
+        assert!(!crate::settings::Settings::default().dock_weather_colors, "colored weather must be off by default");
+        assert_ne!(weather_icon_color(WeatherPicture::Sun, true), weather_icon_color(WeatherPicture::Moon, true));
+        assert_ne!(weather_icon_color(WeatherPicture::Sun, false), weather_icon_color(WeatherPicture::Moon, false));
+        let temps = [-5.0f32, 8.0, 16.0, 23.0, 29.0, 34.0, 40.0];
+        let dark_cols: std::collections::HashSet<_> = temps.iter().map(|&t| format!("{:?}", temperature_color(t, true))).collect();
+        assert_eq!(dark_cols.len(), temps.len(), "every temperature range should map to a distinct color");
     }
 }

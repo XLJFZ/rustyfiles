@@ -1,5 +1,7 @@
 //! The MP4 reader against ffprobe's view of the same files (tests/data, made with ffmpeg).
 
+mod common;
+
 use std::fs::File;
 use std::path::Path;
 
@@ -66,6 +68,22 @@ fn h264_with_b_frames_and_aac() {
     assert!((m.duration_secs() - 1.0).abs() < 0.05);
 }
 
+/// Dolby Vision video is HEVC under a name of its own.
+#[test]
+fn hevc_named_as_dolby_vision() {
+    let plain = open("hevc10_rot.mov");
+    let mut bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hevc10_rot.mov")).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"hvc1").unwrap();
+    for name in [b"dvh1", b"dvhe"] {
+        bytes[at..at + 4].copy_from_slice(name);
+        let m = rustdecoder::mp4::read(&mut std::io::Cursor::new(&bytes)).unwrap();
+        let v = m.video().unwrap();
+        assert_eq!(&v.fourcc, name);
+        assert!(matches!(&v.codec, Codec::Hevc { config } if config[0] == 1));
+        assert_eq!(v.samples.len(), plain.video().unwrap().samples.len());
+    }
+}
+
 #[test]
 fn hevc_10_bit_rotated_mov() {
     let m = open("hevc10_rot.mov");
@@ -96,6 +114,24 @@ fn samples_read_back() {
     // length-prefixed NAL units: the first length fits in the sample
     let n = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
     assert!(n + 4 <= buf.len());
+}
+
+/// MP4 calls MP2 and MP3 sound the same: the frames tell them apart.
+#[test]
+fn mp2_and_mp3_sound_are_told_apart() {
+    if !common::have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for (name, codec, fourcc) in [("s_mp2.mp4", "mp2", b"mp2 "), ("s_mp3.mp4", "libmp3lame", b"mp4a")] {
+        let clip = common::temp_dir().join(name);
+        let made = std::process::Command::new("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1", "-c:a", codec, "-b:a", "128k"]).arg(&clip).status().unwrap();
+        assert!(made.success(), "{name}");
+        let m = mp4::read(&mut File::open(&clip).unwrap()).unwrap();
+        let a = m.tracks.iter().find(|t| t.kind == Kind::Audio).unwrap();
+        assert_eq!((&a.fourcc, a.codec == Codec::Mp3), (fourcc, codec != "mp2"), "{name}");
+        assert!(!a.samples.is_empty(), "{name}");
+    }
 }
 
 #[test]

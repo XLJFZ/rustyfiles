@@ -101,6 +101,8 @@ struct AppMenu {
     pinned_dock: bool,
     /// The menu of an app in the open folder (it can be taken out of it).
     in_folder: bool,
+    /// The menu of a recommended document, not of an app: its path (`app` then carries only the name).
+    file: Option<PathBuf>,
 }
 
 /// The rows of the app menu, top to bottom.
@@ -130,6 +132,13 @@ enum AppMenuItem {
     /// A shortcut on the user's desktop, for a packaged app too (it has no file of its own to drag: Claude, reported on Discord on
     /// 2026-12-13).
     DesktopShortcut,
+    // the rows of a recommended document (with `Location`)
+    Open,
+    OpenWith,
+    CopyPath,
+    /// Off the recent items, as on Home.
+    Forget,
+    Properties,
 }
 
 /// Where the shortcuts made for packaged apps are kept (`startdrag::link_for`): made once, read after that, made again if gone.
@@ -148,6 +157,9 @@ fn free_link_path(dir: &std::path::Path, name: &str) -> PathBuf {
 
 impl AppMenu {
     fn items(&self) -> Vec<AppMenuItem> {
+        if self.file.is_some() {
+            return vec![AppMenuItem::Open, AppMenuItem::OpenWith, AppMenuItem::Location, AppMenuItem::CopyPath, AppMenuItem::Forget, AppMenuItem::Properties];
+        }
         let mut v = vec![AppMenuItem::Pin];
         if self.pinned_dock || self.can_pin_dock {
             v.push(AppMenuItem::PinDock);
@@ -1144,7 +1156,7 @@ impl StartView {
                 Some(Entry::Item(Item { target: Target::App { id: sel, .. }, .. })) if sel.eq_ignore_ascii_case(&id)
             )
             && self.detail.pinned_dock;
-        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, pinned_dock, in_folder });
+        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, pinned_dock, in_folder, file: None });
         cx.spawn(async move |this, cx| {
             let (loc, (can_pin_dock, pinned_dock)) = cx
                 .background_executor()
@@ -1171,6 +1183,12 @@ impl StartView {
             return;
         }
         let Some(m) = self.app_menu.take() else { return };
+        if let Some(path) = m.file {
+            self.file_menu_do(item, path, cx);
+            self.quiet();
+            cx.notify();
+            return;
+        }
         // The quiet time starts AFTER the row's work: each of these checks `live()` itself, and with the quiet time set first that
         // check said no, so the menu's rows did nothing at all (issue 76: "when I try to pin an application in the start menu,
         // nothing happens").
@@ -1210,6 +1228,8 @@ impl StartView {
                 }
             }
             AppMenuItem::DesktopShortcut => Self::desktop_shortcut(m.app),
+            // (a document's rows: `file_menu_do`)
+            AppMenuItem::Open | AppMenuItem::OpenWith | AppMenuItem::CopyPath | AppMenuItem::Forget | AppMenuItem::Properties => {}
         }
         self.quiet();
         cx.notify();
@@ -1236,7 +1256,6 @@ impl StartView {
                 let top = RESULTS_TOP + page::HEAD_H;
                 Some((app, point(px(PAD + col as f32 * self.dims.cell + self.dims.cell / 2.0), px(top + row as f32 * page::TILE_H + page::TILE_H / 2.0))))
             }
-            // (a recommended entry is a document: it has no app menu)
             (_, _, Some(Cursor::App(j))) => {
                 let app = self.apps.get(j).cloned()?;
                 Some((app, point(px(PAD + 80.0), px(RESULTS_TOP + page::HEAD_H + PANEL_H / 4.0))))
@@ -1606,7 +1625,12 @@ impl StartView {
             }
             "menu" | "f10" if key == "menu" || m.shift => {
                 cx.stop_propagation();
-                if let Some((app, at)) = self.keyboard_menu_target() {
+                if let (true, Page::Home, Some(Spot::Rec(j))) = (self.query.trim().is_empty(), self.page, self.spot) {
+                    let top = RESULTS_TOP + 2.0 * page::HEAD_H + self.layout.rows as f32 * page::TILE_H + page::SECTION_GAP;
+                    let (col, row) = (j % page::REC_COLS, j / page::REC_COLS);
+                    let half = (self.dims.w - 2.0 * PAD) / page::REC_COLS as f32;
+                    self.open_rec_menu(j, point(px(PAD + col as f32 * half + 60.0), px(top + (row as f32 + 0.5) * page::REC_ROW_H)), cx);
+                } else if let Some((app, at)) = self.keyboard_menu_target() {
                     self.open_menu(app, at, cx);
                 }
             }
@@ -1905,10 +1929,12 @@ impl Render for StartView {
         let ghost = self.render_ghost(pal, cx);
         let drag_listeners = self.drag_listeners(cx);
 
+        let font = super::host::dock_font(cx);
         div()
             .id("start-panel")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .when(grown.is_none(), |d| d.bg(fill))
             .text_color(pal.text().hsla())
             .text_size(px(13.))
@@ -2089,7 +2115,7 @@ impl StartView {
                         div()
                             .id("start-results")
                             .h_full()
-                            .when(has_pane, |d| d.w(px(rf_win::dock::startpane::LIST_W)).flex_shrink_0())
+                            .when(has_pane, |d| d.w(px(rf_win::dock::startpane::list_w(self.dims.w))).flex_shrink_0())
                             .when(!has_pane, |d| d.flex_1())
                             .min_h_0()
                             .overflow_y_scroll()
@@ -2156,7 +2182,10 @@ impl StartView {
 
         // A menu as wide as its longest row, never narrower than it was and never wider than the panel: a longer translation ran
         // out of the fixed width (Discord, 2026-12-09: Russian "Run as administrator" in a pinned app's menu).
-        let (row_px, row_style) = (rems(0.875).to_pixels(window.rem_size()), window.text_style());
+        let (row_px, mut row_style) = (rems(0.875).to_pixels(window.rem_size()), window.text_style());
+        if let Some(fam) = super::host::dock_font(cx) {
+            row_style.font_family = fam.into();
+        }
         let fit_w = |labels: &[&str], at_least: f32| -> f32 {
             let widest = labels
                 .iter()
@@ -2180,6 +2209,11 @@ impl StartView {
                 AppMenuItem::Location => (L::FolderOpen, t!("Dosya konumunu aç")),
                 AppMenuItem::OutOfFolder => (L::LogOut, t!("Klasörden çıkar")),
                 AppMenuItem::DesktopShortcut => (L::Link, t!("Masaüstünde kısayol oluştur")),
+                AppMenuItem::Open => (L::SquareArrowOutUpRight, t!("Aç")),
+                AppMenuItem::OpenWith => (L::AppWindow, t!("Birlikte aç…")),
+                AppMenuItem::CopyPath => (L::ClipboardCopy, t!("Yolu kopyala")),
+                AppMenuItem::Forget => (L::ListX, t!("Son kullanılanlardan kaldır")),
+                AppMenuItem::Properties => (L::Info, t!("Özellikler")),
             };
             let menu_w = fit_w(&items.iter().map(|&it| label_of(it).1).collect::<Vec<_>>(), MENU_W);
             let h = items.len() as f32 * MENU_ROW + 12.0;
@@ -2350,7 +2384,7 @@ mod tests {
     }
 
     fn menu(location: Option<&str>) -> AppMenu {
-        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, pinned_dock: false, in_folder: false }
+        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, pinned_dock: false, in_folder: false, file: None }
     }
 
     /// The field in the island's row shows the word the island's own field shows (a long sentence was cut mid-word in the 220 unit pill:
@@ -2375,6 +2409,13 @@ mod tests {
         let mut unpinnable = menu(None);
         unpinnable.can_pin_dock = false;
         assert_eq!(unpinnable.items(), [AppMenuItem::Pin, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app that cannot be pinned hides PinDock");
+    }
+
+    #[test]
+    fn a_recommended_document_has_its_own_rows() {
+        let mut m = menu(None);
+        m.file = Some(r"C:\Docs\a.txt".into());
+        assert_eq!(m.items(), [AppMenuItem::Open, AppMenuItem::OpenWith, AppMenuItem::Location, AppMenuItem::CopyPath, AppMenuItem::Forget, AppMenuItem::Properties]);
     }
 
     #[test]

@@ -6,13 +6,16 @@
 //! of Windows notifications runs while at least one caller is listening, and ends when the last one leaves (issue 1698).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Power::{
-    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, PowerSettingRegisterNotification, PowerSettingUnregisterNotification, SYSTEM_POWER_STATUS,
+    CallNtPowerInformation, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, PowerSettingRegisterNotification, PowerSettingUnregisterNotification,
+    SYSTEM_BATTERY_STATE, SYSTEM_POWER_STATUS, SystemBatteryState,
 };
 use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
 use windows::core::GUID;
@@ -61,7 +64,33 @@ pub fn read() -> BatterySnapshot {
     }
     let mut b = from_status(s.ACLineStatus, s.BatteryFlag, s.BatteryLifePercent, s.SystemStatusFlag, s.BatteryLifeTime);
     b.saver |= b.present && ENERGY_SAVER.load(Ordering::Relaxed);
+    b.charging |= b.present && b.on_ac && (charging_by_the_battery() || charging_by_winrt());
     b
+}
+
+/// Whether the battery is filling, as its driver says. Two people with build 26300 saw no bolt while their laptop charged (issues 6490
+/// and 6600). Why is not known yet; one possible cause is the "charging" bit of `SYSTEM_POWER_STATUS` staying off, so Windows is asked
+/// in its two other ways too. Only with the charger in and that bit missing; both only read what Windows knows.
+fn charging_by_the_battery() -> bool {
+    let mut s = SYSTEM_BATTERY_STATE::default();
+    // SAFETY: the level's output is one SYSTEM_BATTERY_STATE, and the size given is its own.
+    let status = unsafe { CallNtPowerInformation(SystemBatteryState, None, 0, Some((&raw mut s).cast()), size_of::<SYSTEM_BATTERY_STATE>() as u32) };
+    status.is_ok() && s.BatteryPresent && s.Charging
+}
+
+fn charging_by_winrt() -> bool {
+    use windows::System::Power::{BatteryStatus, PowerManager};
+    // `windows` keeps the pointer to PowerManager's factory for good, but when the last thread leaves COM, Windows unloads the library
+    // it points into, and the next reading ended the program (0xC0000005). A program with a window is safe, GPUI keeps COM open there;
+    // the tests have none. So it is kept open here too, before the pointer is made. Never let go again, as the pointer.
+    static COM_STAYS: Once = Once::new();
+    COM_STAYS.call_once(|| {
+        // SAFETY: only counts one more user of the process' multithreaded apartment.
+        if let Err(e) = unsafe { CoIncrementMTAUsage() } {
+            log::debug!("power: COM could not be kept open: {e}");
+        }
+    });
+    PowerManager::BatteryStatus().is_ok_and(|s| s == BatteryStatus::Charging)
 }
 
 /// Windows 11's energy saver is on, as its last notification said. Energy saver took the place of battery saver (22H2 and later),
@@ -92,6 +121,28 @@ struct Reg {
 
 static REG: Mutex<Reg> = Mutex::new(Reg { count: 0, handles: Vec::new() });
 
+/// When the battery is read again after the charger went in or out: Windows tells of the power source at once, but whether the battery
+/// is charging may be known only a few seconds later, and that comes without a word (the Dock looks by itself every 30 s only).
+const AFTER_CHARGER: [Duration; 4] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(12)];
+
+/// Counts the changes of the power source, so that an older round of readings ends when a newer one begins.
+static CHARGER: AtomicU32 = AtomicU32::new(0);
+
+fn read_again_after_the_charger() {
+    let mine = CHARGER.fetch_add(1, Ordering::Relaxed) + 1;
+    let started = std::thread::Builder::new().name("power-settle".into()).stack_size(256 * 1024).spawn(move || {
+        for wait in AFTER_CHARGER {
+            std::thread::sleep(wait);
+            let Some(hub) = HUB.get().filter(|_| CHARGER.load(Ordering::Relaxed) == mine) else { return };
+            // (a reading that says the same as the last one reaches nobody)
+            hub.publish(read());
+        }
+    });
+    if let Err(e) = started {
+        log::debug!("power: no thread to read the battery again: {e}");
+    }
+}
+
 /// Windows' callback. The system calls it on a thread of its own; it reads the battery again and tells every follower.
 unsafe extern "system" fn on_power(_context: *const c_void, _kind: u32, setting: *const c_void) -> u32 {
     // (a POWERBROADCAST_SETTING: the setting's GUID, the data's length, the data)
@@ -101,6 +152,9 @@ unsafe extern "system" fn on_power(_context: *const c_void, _kind: u32, setting:
         if let Some(on) = energy_saver_from(&s.PowerSetting, data) {
             ENERGY_SAVER.store(on, Ordering::Relaxed);
         }
+        if s.PowerSetting == POWER_SOURCE {
+            read_again_after_the_charger();
+        }
     }
     if let Some(hub) = HUB.get() {
         hub.publish(read());
@@ -108,11 +162,14 @@ unsafe extern "system" fn on_power(_context: *const c_void, _kind: u32, setting:
     0
 }
 
+/// `GUID_ACDC_POWER_SOURCE`: the charger went in or out.
+const POWER_SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
+
 /// `GUID_BATTERY_PERCENTAGE_REMAINING`, `GUID_ACDC_POWER_SOURCE`, `GUID_POWER_SAVING_STATUS`, `GUID_ENERGY_SAVER_STATUS` (Windows
 /// 11's energy saver; on older Windows its registration fails and is left out).
 const SETTINGS: [GUID; 4] = [
     GUID::from_u128(0xa7ad8041_b45a_4cae_87a3_eecbb468a9e1),
-    GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548),
+    POWER_SOURCE,
     GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5),
     ENERGY_SAVER_STATUS,
 ];
@@ -128,6 +185,15 @@ pub fn subscribe(callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> 
         return Subscription::new(|| {});
     }
     let sub = hub().subscribe(move |b| callback(*b));
+    let watch = watch_energy_saver();
+    Subscription::new(move || {
+        drop(sub);
+        drop(watch);
+    })
+}
+
+/// Windows 11 can save energy even on a desktop with no battery. Share the dock's notifications.
+pub fn watch_energy_saver() -> Subscription {
     // The parameters are what the "recipient" handle points at; Windows may read them again later, so they live for the process (one
     // small block, made once; they only name the callback and carry no context).
     static PARAMS: OnceLock<usize> = OnceLock::new();
@@ -151,7 +217,6 @@ pub fn subscribe(callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> 
         }
     }
     Subscription::new(move || {
-        drop(sub);
         let mut reg = REG.lock();
         reg.count = reg.count.saturating_sub(1);
         if reg.count == 0 {
@@ -167,9 +232,62 @@ pub fn subscribe(callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> 
     })
 }
 
+/// Read AC directly because the battery tile discards it on desktops.
+pub fn can_prefetch() -> bool {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s) }.is_ok()
+        && prefetch_power(s.ACLineStatus, s.SystemStatusFlag, ENERGY_SAVER.load(Ordering::Relaxed))
+}
+
+fn prefetch_power(ac: u8, saver: u8, energy_saver: bool) -> bool {
+    ac == 1 && saver == 0 && !energy_saver
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_needs_known_ac_and_both_savers_off() {
+        assert!(prefetch_power(1, 0, false));
+        assert!(!prefetch_power(0, 0, false));
+        assert!(!prefetch_power(255, 0, false));
+        assert!(!prefetch_power(1, 1, false));
+        assert!(!prefetch_power(1, 0, true));
+    }
+
+    #[test]
+    fn the_two_other_ways_answer_and_agree_on_a_pc_without_a_battery() {
+        let b = read();
+        let (driver, winrt) = (charging_by_the_battery(), charging_by_winrt());
+        assert!(b.present || !(driver || winrt), "no battery, yet one is charging: {driver} {winrt}");
+    }
+
+    /// In a process of its own: another test may keep COM open, and without the fix the second reading ends the whole process.
+    #[test]
+    fn the_battery_can_be_asked_after_the_last_thread_left_com() {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+        const CHILD: &str = "RF_TEST_BATTERY_AFTER_COM";
+        if std::env::var_os(CHILD).is_some() {
+            for _ in 0..2 {
+                std::thread::spawn(|| {
+                    // SAFETY: a fresh thread enters COM and leaves it again.
+                    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+                    charging_by_winrt();
+                    unsafe { CoUninitialize() };
+                })
+                .join()
+                .unwrap();
+            }
+            println!("asked twice");
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &name, "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        // (a filter that finds no test ends well too, so what it says counts)
+        assert!(out.status.success() && said.contains("asked twice"), "{}: {said}", out.status);
+    }
 
     #[test]
     fn a_desktop_has_no_battery() {

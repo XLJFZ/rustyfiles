@@ -246,6 +246,7 @@ pub mod dock_page {
     pub(crate) fn switch_of(_s: &Settings, _field: &str) -> Option<(bool, bool, fn(&mut Settings, bool))> { None }
     pub fn while_turkish(_body: impl Fn()) {}
     pub fn switch_on_for_shell(_cx: &mut App) {}
+    pub(crate) fn as_the_dock_is(s: &Settings) -> std::borrow::Cow<'_, Settings> { std::borrow::Cow::Borrowed(s) }
     pub(crate) fn draws_glass(_s: &crate::settings::Settings) -> bool { false }
     pub(crate) fn opacity_slider(_p: &crate::theme::Palette, _s: &crate::settings::Settings, _cx: &mut App) -> AnyElement {
         div().into_any_element()

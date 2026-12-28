@@ -135,10 +135,11 @@ pub fn host_event(kind: ClickKind) -> HostEvent {
     }
 }
 
-/// The options a strip event is delivered with. A hover asks for the rich popup pair so a version 4 program can show its own
-/// hover list and take it away again on the way out. Issue 3084 is QQ and its unread list.
-pub fn click_options(kind: ClickKind) -> ClickOptions {
-    ClickOptions { rich_popups: matches!(kind, ClickKind::HoverIn | ClickKind::HoverMove | ClickKind::HoverOut) }
+/// The options a strip event is delivered with. A hover tells the program that the pointer moves over its icon (what QQ's unread list
+/// waits for, issue 3084) but does not ask for the rich popup pair, as Windows 11's own tray does not: a program that answers it with
+/// a plain tooltip (every WPF one that uses Hardcodet's NotifyIcon) put that over the strip's own.
+pub fn click_options(_kind: ClickKind) -> ClickOptions {
+    ClickOptions { rich_popups: false }
 }
 
 /// What a click's outcome means for [`Feed::deliver_click`]: false when the icon is not there (any more), or is another program's now.
@@ -1068,9 +1069,9 @@ mod tests {
         ] {
             assert_eq!(host_event(k), e);
         }
-        assert!(click_options(ClickKind::HoverIn).rich_popups);
-        assert!(click_options(ClickKind::HoverOut).rich_popups);
-        assert!(!click_options(ClickKind::Left).rich_popups);
+        for k in [ClickKind::HoverIn, ClickKind::HoverMove, ClickKind::HoverOut, ClickKind::Left] {
+            assert!(!click_options(k).rich_popups, "the strip draws the tooltip, the program is not asked for one");
+        }
         assert!(icon_was_there(ClickOutcome::Sent(2)));
         assert!(icon_was_there(ClickOutcome::NoCallback));
         assert!(icon_was_there(ClickOutcome::Failed { sent: 0 }));

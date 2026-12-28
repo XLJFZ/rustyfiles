@@ -1,0 +1,66 @@
+# The "What's new" page of 1.3.5-beta.3 (src/whats_new.rs), for someone coming from 1.3.5-beta.2. One file per release, betas included; a
+# new file is listed in `FILES` there. `icon` is a name from the `icon_named` table, `action` (optional) a Settings page from `action_place`.
+version = "1.3.5-beta.3"
+
+[title]
+en = "What's new in 1.3.5 beta 3"
+tr = "1.3.5 beta 3'te neler yeni"
+
+[subtitle]
+en = "Glass in Alt+Tab, a panel with every filter, and 393 pull requests from contributors since beta 2."
+tr = "Alt+Tab'da cam, her filtreyi içeren bir panel ve beta 2'den bu yana katkıcılardan 393 PR."
+
+[[card]]
+icon = "keyboard"
+[card.title]
+en = "Glass in Alt+Tab"
+tr = "Alt+Tab'da cam"
+[card.text]
+en = "The selected window is marked by a piece of glass that slides from one card to the next. Tabs over glass are rounder too."
+tr = "Seçili pencereyi, kartlar arasında kayarak ilerleyen bir cam parçası gösteriyor. Camın üstündeki sekmeler de daha yuvarlak."
+
+[[card]]
+icon = "panel-bottom"
+action = "dock"
+[card.title]
+en = "App buttons in the Dock's previews"
+tr = "Dock önizlemelerinde uygulama düğmeleri"
+[card.text]
+en = "The previews of a program's windows can show its own buttons, such as play and pause. The desktop can also run without the Dock."
+tr = "Bir programın pencere önizlemeleri, oynat ve duraklat gibi kendi düğmelerini gösterebiliyor. Masaüstü artık Dock olmadan da çalışabiliyor."
+
+[[card]]
+icon = "eye"
+[card.title]
+en = "Every filter in one panel"
+tr = "Her filtre tek panelde"
+[card.text]
+en = "The filter strip has a panel that stays open while you choose. Pick single extensions or several sizes, or hide a type instead of showing it."
+tr = "Filtre şeridinin, siz seçerken açık kalan bir paneli var. Tek tek uzantı ya da birkaç boyut seçebilir, bir türü göstermek yerine gizleyebilirsiniz."
+
+[[card]]
+icon = "archive"
+[card.title]
+en = "Edit a file inside an archive"
+tr = "Arşivdeki dosyayı düzenleyin"
+[card.text]
+en = "Open a file from an archive, change it and save it: rustyfiles offers to put it back into the archive."
+tr = "Arşivden bir dosya açın, değiştirip kaydedin; rustyfiles onu arşive geri koymayı öneriyor."
+
+[[card]]
+icon = "pointer"
+[card.title]
+en = "Drag a tab to another window's side"
+tr = "Sekmeyi başka pencerenin kenarına sürükleyin"
+[card.text]
+en = "A tab dropped on the edge of any rustyfiles window splits that window's view. While you drag, you see where it will go."
+tr = "Bir rustyfiles penceresinin kenarına bırakılan sekme o pencerenin görünümünü ikiye bölüyor. Sürüklerken nereye gideceğini görüyorsunuz."
+
+[[card]]
+icon = "sparkles"
+[card.title]
+en = "More 3D models"
+tr = "Daha çok 3B model"
+[card.text]
+en = "With the free program F3D installed, DirectLook can show STEP, USD and other models."
+tr = "Ücretsiz F3D programı kuruluysa DirectLook; STEP, USD ve başka modelleri de gösterebiliyor."

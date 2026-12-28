@@ -241,14 +241,17 @@ pub fn expand_vars(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
             Some(end) => {
                 let name = &after[..end];
                 match lookup(name).filter(|_| !name.is_empty()) {
-                    Some(v) => out.push_str(&v),
+                    Some(v) => {
+                        out.push_str(&v);
+                        rest = &after[end + 1..];
+                    }
+                    // (this "%" was only a sign of the text: the next one may still begin a name, as in `D:\100% new\%USERNAME%`)
                     None => {
                         out.push('%');
                         out.push_str(name);
-                        out.push('%');
+                        rest = &after[end..];
                     }
                 }
-                rest = &after[end + 1..];
             }
             None => {
                 out.push_str(&rest[start..]);
@@ -498,6 +501,8 @@ mod tests {
         assert_eq!(expand_vars(r"%NOPE%\x", &lookup), r"%NOPE%\x");
         assert_eq!(expand_vars("100% sure", &lookup), "100% sure");
         assert_eq!(expand_vars("%%", &lookup), "%%");
+        assert_eq!(expand_vars(r"D:\100% new\%WINDIR%\a", &lookup), r"D:\100% new\C:\Windows\a", "a percent sign before a name");
+        assert_eq!(expand_vars(r"%NOPE%WINDIR%", &lookup), r"%NOPEC:\Windows");
         assert_eq!(expand_vars("a%WINDIR", &lookup), "a%WINDIR");
     }
 

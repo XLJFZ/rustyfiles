@@ -22,7 +22,7 @@ pub enum Activity {
     /// A Bluetooth headset connected (its battery when it reports one).
     Headset { name: String, battery: Option<u8> },
     /// The charger was plugged or unplugged, or the battery is low.
-    Power { plugged: bool, percent: Option<u8>, low: bool },
+    Power { plugged: bool, charging: bool, percent: Option<u8>, low: bool },
     /// The keyboard language changed: its short code (TR, EN...).
     Language { code: String },
     /// A drive may be pulled out now.
@@ -383,7 +383,7 @@ pub fn content_width(a: &Activity) -> f32 {
         Activity::Volume { .. } | Activity::Brightness { .. } | Activity::LockKey { .. } => compact_width(a.kind()),
         Activity::Language { code } => chrome + letters(code) * 9.0,
         Activity::Headset { name, battery } => chrome + letters(name) * 7.5 + battery.map_or(0.0, |_| 44.0),
-        Activity::Power { percent, low, plugged } => chrome + if *plugged || *low { 92.0 } else { 46.0 } + percent.map_or(0.0, |_| 40.0),
+        Activity::Power { percent, low, plugged, .. } => chrome + if *plugged || *low { 92.0 } else { 46.0 } + percent.map_or(0.0, |_| 40.0),
         Activity::SafeToRemove { label, .. } => chrome + 90.0 + letters(label) * 6.5,
         Activity::Music { title, artist, .. } => chrome + letters(title) * 7.5 + letters(artist) * 6.5 + 24.0,
         Activity::AddOn(n) => chrome + (letters(&n.title) * 7.5).max(letters(&n.app) * 6.5 + n.subtitle.as_deref().map_or(0.0, |s| 10.0 + letters(s) * 6.5)),
@@ -575,7 +575,7 @@ mod tests {
     #[test]
     fn the_newer_kind_takes_the_compact_place_and_the_older_becomes_minimal() {
         let mut i = Island::new();
-        i.push(Activity::Power { plugged: true, percent: Some(40), low: false }, 0);
+        i.push(Activity::Power { plugged: true, charging: true, percent: Some(40), low: false }, 0);
         i.push(Activity::Volume { level: 0.3, muted: false }, 100);
         assert_eq!(i.form(), Form::CompactAndMinimal);
         assert_eq!(i.compact().map(Activity::kind), Some(Kind::Volume));
@@ -589,7 +589,7 @@ mod tests {
     fn never_more_than_two_on_screen_and_cycle_brings_the_others() {
         let mut i = Island::new();
         i.push(Activity::Language { code: "TR".into() }, 0);
-        i.push(Activity::Power { plugged: false, percent: Some(80), low: false }, 10);
+        i.push(Activity::Power { plugged: false, charging: false, percent: Some(80), low: false }, 10);
         i.push(Activity::Volume { level: 0.2, muted: false }, 20);
         assert_eq!(i.form(), Form::CompactAndMinimal);
         i.cycle(30);

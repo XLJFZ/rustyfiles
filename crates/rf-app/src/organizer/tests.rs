@@ -1,5 +1,5 @@
 // (not `use super::*`: gpui's own `test` attribute would come with it)
-use super::{Problem, Source, blank_rule, classify, editor, from_outcome, kind_labels, make_plan, mark_undone, plural, refusal, result_title, rules_of_folder, starter_rule, was_undone};
+use super::{Problem, Rule, Source, blank_rule, classify, editor, from_outcome, kind_labels, make_plan, mark_undone, plural, refusal, result_title, rules_of_folder, starter_rule, was_undone};
 use rf_core::organize::store::RulesFile;
 use rf_core::organize::{Action, Condition, FileKind, ProtectedPaths};
 use std::path::{Path, PathBuf};
@@ -250,4 +250,18 @@ fn skipped_files_are_named_by_reason() {
     assert!(lines[0].contains("a.zip, b.zip, d.zip +2"), "{lines:?}");
     assert!(lines[1].contains("c.txt"), "{lines:?}");
     assert!(super::skipped_lines(&[]).is_empty());
+}
+
+#[test]
+fn rules_follow_a_renamed_folder_and_where_they_move_to() {
+    let p = |path: &str| path.split('/').fold(PathBuf::from("top"), |dir, part| dir.join(part));
+    let template = |path: &str| Action::MoveToTemplate { template: p(path).to_string_lossy().into_owned() };
+    let rule = |folder: &str, action| Rule { folder: p(folder), action, ..Rule::default() };
+    let mut rules = vec![rule("a", Action::MoveTo { folder: p("b/in") }), rule("a/in", template("a/{year}")), rule("ab", Action::Recycle)];
+    assert!(!super::followed(&mut rules, &[(p("x"), p("y"))]), "no rule names it");
+    assert!(super::followed(&mut rules, &[(p("a"), p("b")), (p("b"), p("a"))]));
+    assert_eq!(rules, [rule("b", Action::MoveTo { folder: p("a/in") }), rule("b/in", template("b/{year}")), rule("ab", Action::Recycle)]);
+
+    let mut rules = vec![rule("ab", template("a/{year}"))];
+    assert!(!super::followed(&mut rules, &[(p("a"), p("{month}"))]), "the name would be a placeholder");
 }

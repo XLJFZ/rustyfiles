@@ -226,6 +226,12 @@ pub fn icon_middle_click(running: bool, close: bool) -> IconMiddleClick {
 const MICROSOFT_PUBLISHER: &str = "8wekyb3d8bbwe";
 
 pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
+    pin_matches_with(pin, group, tasks, |hwnd| crate::look::target::class_of(windows::Win32::Foundation::HWND(hwnd as *mut _)).starts_with("Mozilla"))
+}
+
+/// [`pin_matches`] with the reading of a window's class given (whether it is a Firefox-based browser's), so the rule for such a
+/// browser's sites is tested without a window.
+fn pin_matches_with(pin: &PinnedApp, group: &str, tasks: &[Task], is_mozilla: impl Fn(isize) -> bool) -> bool {
     if let Some(id) = &pin.aumid
         && id == group
     {
@@ -253,9 +259,12 @@ pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
     }
     // Firefox gives a taskbar tab window a plain UUID as its id (issue 2687: that window matched the Firefox pin by program alone and
     // the site picture stood on the Firefox pin). A UUID id on a Firefox window or a Firefox pin is a site of its own in the same way.
+    // A browser built on Firefox (Waterfox, LibreWolf) does the same under another program name: by the name alone its site's pin
+    // took the browser's window, and a click on it never started the site. Its windows have Firefox's window class, which is asked
+    // for only when a UUID is there at all (it sends the window no message).
     let firefox = pin.exe.as_deref().is_some_and(|exe| exe.ends_with("\\firefox.exe") || exe.ends_with("/firefox.exe"))
         || tasks.iter().any(|t| t.exe.as_deref().and_then(|exe| exe.file_name()).is_some_and(|name| name.eq_ignore_ascii_case("firefox.exe")));
-    let firefox_site = firefox && (is_uuid(group) || pin.aumid.as_deref().is_some_and(is_uuid));
+    let firefox_site = (is_uuid(group) || pin.aumid.as_deref().is_some_and(is_uuid)) && (firefox || tasks.iter().any(|t| is_mozilla(t.hwnd)));
     if firefox_site
         || is_web_app(group)
         || (looks_packaged(group) && !same_publisher)
@@ -421,6 +430,7 @@ fn running_app_with(group: &str, tasks: &[Task], foreground: isize, has_icon: im
 /// and the Downloads folder. A group is taken by the first pin that matches it and by no other.
 pub fn merge(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: isize) -> Vec<DockItem> {
     let mut items = merge_with(pins, groups, foreground, super::iconload::has_own_icon_cached, &apps_folder_knows);
+    use_site_shortcuts(&mut items, super::linkicon::shortcut_by_id);
     use_start_menu_icons(&mut items, super::linkicon::start_menu_icon);
     apply_own_app_icon(&mut items, super::linkicon::own_app_icon_override());
     items
@@ -447,6 +457,24 @@ fn apply_own_app_icon(items: &mut [DockItem], own: Option<Option<IconSource>>) {
             Some(src) => src.clone(),
             None => IconSource::File(exe),
         };
+    }
+}
+
+/// A running window whose id is a plain UUID is a site of Firefox or of a browser built on it: the window says neither a name nor
+/// what starts it, so by its program it was the browser, and a pin made from it a second pin of the browser. Its Start menu
+/// shortcut carries the same id and has both, and the site's picture: the app is that shortcut. (Not asked of the shell's apps
+/// folder, as a Chromium site is: that does not know a site made a moment ago, and can neither name nor start it.) A pin keeps
+/// what it was given.
+fn use_site_shortcuts(items: &mut [DockItem], shortcut: impl Fn(&str) -> Option<(PathBuf, super::linkicon::StartMenuShortcut)>) {
+    for item in items {
+        let DockItem::App(app) = item else { continue };
+        if !app.pinned && is_uuid(&app.key) && let Some((link, site)) = shortcut(&app.key) {
+            app.name = site.name;
+            app.launch = Some(Launch::Link(link));
+            if let Some(icon) = &site.icon {
+                app.icon = super::linkicon::icon_source(icon);
+            }
+        }
     }
 }
 
@@ -617,6 +645,43 @@ pub fn drop_lone_separator(items: &mut Vec<DockItem>) {
     }
 }
 
+/// Whether `found` is `program` or the program it hands over to, by their file names: Argus set to run as administrator starts as
+/// `argus.exe` and shows its window from `argus-admin.exe`, so the island had two icons of it. Pure.
+fn is_program_or_its_copy(found: &str, program: &str) -> bool {
+    let stem = |n: &str| n.to_lowercase().trim_end_matches(".exe").to_string();
+    let (found, program) = (stem(found), stem(program));
+    !program.is_empty() && found.strip_prefix(program.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+/// The running Task Manager stands where its place stands (`Settings::dock_show_task_manager`): the place only starts it, so while its
+/// window was open the island had two icons of it, the place and the running app. `program` is the file name of the program that place
+/// starts. One the user pinned keeps its pin: both are there because the user asked for both. Pure.
+pub fn task_manager_in_its_place(items: &mut Vec<DockItem>, program: &str) {
+    if !items.iter().any(|i| matches!(i, DockItem::Place(Place::TaskManager))) {
+        return;
+    }
+    let is_it = |a: &DockApp| matches!(&a.launch, Some(Launch::Exe { path, .. }) if path.file_name().is_some_and(|n| is_program_or_its_copy(&n.to_string_lossy(), program)));
+    let mut open = None;
+    // (not running, it is one of the apps used last, which the place already offers)
+    items.retain(|i| match i {
+        DockItem::App(a) if !a.pinned && is_it(a) => {
+            if open.is_none() && a.running() {
+                open = Some(i.clone());
+            }
+            false
+        }
+        _ => true,
+    });
+    // a line with nothing left before it, or beside another line, parts nothing
+    items.dedup_by(|b, a| matches!(a, DockItem::Separator) && matches!(b, DockItem::Separator));
+    if matches!(items.first(), Some(DockItem::Separator)) {
+        items.remove(0);
+    }
+    if let (Some(app), Some(at)) = (open, items.iter().position(|i| matches!(i, DockItem::Place(Place::TaskManager)))) {
+        items[at] = app;
+    }
+}
+
 /// Puts the running groups in the order they were FIRST SEEN in, whatever order they come in now. The task list comes in Z order
 /// (the active window first), so without this every click on a running app that is not pinned moved it to the front of the
 /// running ones and its neighbours shifted. `seen` is the
@@ -666,6 +731,35 @@ mod shape_tests {
                 DockItem::Place(p) => format!("{p:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn an_open_task_manager_takes_the_place_that_starts_it() {
+        let open = |exe: &str, pinned: bool| {
+            let DockItem::App(mut a) = app("Task Manager", exe, pinned) else { unreachable!() };
+            a.windows = vec![7];
+            DockItem::App(a)
+        };
+        let placed = |apps: Vec<DockItem>, hidden: HiddenPlaces, divider: bool, on: bool, program: &str| {
+            let mut items: Vec<DockItem> = apps.into_iter().chain([DockItem::Separator, DockItem::Place(Place::RecycleBin), DockItem::Place(Place::Downloads)]).collect();
+            items = shape(items, hidden, "", divider, on);
+            task_manager_in_its_place(&mut items, program);
+            items
+        };
+        let code = || app("Code", "code.exe", true);
+        let chrome = || app("Chrome", "chrome.exe", false);
+        let items = placed(vec![code(), open("Taskmgr.exe", false), chrome()], HiddenPlaces::NONE, false, true, "taskmgr.exe");
+        assert_eq!(names(&items), ["Code", "Chrome", "|", "RecycleBin", "Downloads", "Task Manager"], "one icon, where the place stood");
+        assert!(matches!(items.last(), Some(DockItem::App(a)) if a.windows == [7]), "and it is the running app: a click brings its window");
+        assert_eq!(names(&placed(vec![code(), open("taskmgr.exe", false)], HiddenPlaces::NONE, true, true, "taskmgr.exe")), ["Code", "|", "RecycleBin", "Downloads", "Task Manager"], "the line between pinned and running apps goes with it");
+        assert_eq!(names(&placed(vec![open("taskmgr.exe", false)], HiddenPlaces::NONE, false, true, "taskmgr.exe")), ["RecycleBin", "Downloads", "Task Manager"], "no line with no app before it");
+        assert_eq!(names(&placed(vec![open("taskmgr.exe", false)], HiddenPlaces::ALL, false, true, "taskmgr.exe")), ["Task Manager"]);
+        assert_eq!(names(&placed(vec![code(), app("Task Manager", "taskmgr.exe", false)], HiddenPlaces::ALL, false, true, "taskmgr.exe")), ["Code", "|", "TaskManager"], "one used last and closed again is not offered twice");
+        assert_eq!(names(&placed(vec![open("taskmgr.exe", true)], HiddenPlaces::ALL, false, true, "taskmgr.exe")), ["Task Manager", "|", "TaskManager"], "a pin stays where the user put it");
+        assert_eq!(names(&placed(vec![open("argus-admin.exe", false)], HiddenPlaces::ALL, false, true, "argus.exe")), ["Task Manager"], "the copy it runs as administrator");
+        assert_eq!(names(&placed(vec![open("argusview.exe", false)], HiddenPlaces::ALL, false, true, "argus.exe")), ["Task Manager", "|", "TaskManager"], "another program");
+        assert_eq!(names(&placed(vec![open("taskmgr.exe", false)], HiddenPlaces::ALL, false, true, "hypertask.exe")), ["Task Manager", "|", "TaskManager"], "the place starts another program");
+        assert_eq!(names(&placed(vec![code(), open("taskmgr.exe", false)], HiddenPlaces::ALL, false, false, "taskmgr.exe")), ["Code", "Task Manager"], "without the place it is an app like any other");
     }
 
     #[test]
@@ -1033,6 +1127,65 @@ mod tests {
         let items = merge(&[site, browser], vec![group(vec![tab])], 0);
         assert!(matches!(&items[0], DockItem::App(a) if a.windows.is_empty()));
         assert!(matches!(&items[1], DockItem::App(a) if a.windows == vec![2]));
+    }
+
+    const WATERFOX: &str = r"C:\Program Files\Waterfox\waterfox.exe";
+    const WATERFOX_SITE: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    #[test]
+    fn a_site_of_a_browser_built_on_firefox_and_its_browser_keep_their_own_windows() {
+        let browser = pin("Waterfox", Some(WATERFOX), Some("0123456789ABCDEF"));
+        let site = pin("Example", Some(WATERFOX), Some(WATERFOX_SITE));
+        let site_window = [task(1, WATERFOX, Some(WATERFOX_SITE))];
+        let tab = [task(2, WATERFOX, Some("0123456789ABCDEF"))];
+        let matches = |pin: &PinnedApp, window: &[Task], mozilla: bool| pin_matches_with(pin, &window[0].group(), window, |_| mozilla);
+        // each pin has its own window only, so neither order of the pins and neither one being closed gives a window away
+        assert!(matches(&site, &site_window, true) && matches(&browser, &tab, true));
+        assert!(!matches(&site, &tab, true), "the site closed: its pin does not take the browser window");
+        assert!(!matches(&browser, &site_window, true), "the browser closed: its pin does not take the site window");
+        // a browser pin without an id (a portable copy) keeps the browser's windows and leaves the site's alone
+        let plain = pin("Waterfox", Some(WATERFOX), None);
+        assert!(matches(&plain, &tab, true) && !matches(&plain, &site_window, true));
+        // not a Firefox window: a program that names itself with a UUID stays with the pin of its program
+        assert!(matches(&plain, &site_window, false) && matches(&site, &tab, false));
+    }
+
+    #[test]
+    fn a_running_site_of_a_browser_built_on_firefox_is_its_start_menu_shortcut() {
+        use crate::dock::linkicon::{LinkIcon, StartMenuShortcut};
+        const SAME_NAME: &str = "223e4567-e89b-12d3-a456-426614174000";
+        const OLD: &str = "323e4567-e89b-12d3-a456-426614174000";
+        const BARE: &str = "423e4567-e89b-12d3-a456-426614174000";
+        // the Start menu: the site, and the same site made in another browser (the same name in another folder, its own id)
+        let shortcut = |id: &str| {
+            let folder = match id {
+                WATERFOX_SITE => "Waterfox Web Apps",
+                SAME_NAME => "Firefox Web Apps",
+                _ => return None,
+            };
+            let icon = Some(LinkIcon { file: PathBuf::from(format!(r"C:\icons\{id}.ico")), index: 0 });
+            Some((PathBuf::from(format!(r"C:\Start\{folder}\Example.lnk")), StartMenuShortcut { target: WATERFOX.into(), name: "Example".into(), icon, has_arguments: true }))
+        };
+        let browser = pin("Waterfox", Some(WATERFOX), Some("0123456789ABCDEF"));
+        // a pin of a site saved as "start by id" (made by an earlier version, or by hand)
+        let old = PinnedApp { name: "Old".into(), aumid: Some(OLD.into()), exe: None, launch: Launch::Packaged(OLD.into()), icon: IconSource::Packaged(OLD.into()) };
+        let window = |hwnd, id| group(vec![task(hwnd, WATERFOX, Some(id))]);
+        let groups = vec![window(1, "0123456789ABCDEF"), window(2, OLD), window(3, WATERFOX_SITE), window(4, SAME_NAME), window(5, BARE)];
+        let mut items = merge_with(&[browser, old.clone()], groups, 0, |_| true, &|_| true);
+        use_site_shortcuts(&mut items, shortcut);
+        let a = apps(&items);
+        assert_eq!((a[0].name.as_str(), &a[0].windows), ("Waterfox", &vec![1]), "the browser's pin is untouched");
+        assert_eq!((a[1].name.as_str(), a[1].launch.as_ref(), &a[1].icon, &a[1].windows), ("Old", Some(&old.launch), &old.icon, &vec![2]), "a pin keeps what it was given, and its window");
+        // the window says neither a name nor what starts it: its shortcut has both, and the site's picture
+        let link = |folder: &str| Some(Launch::Link(PathBuf::from(format!(r"C:\Start\{folder}\Example.lnk"))));
+        assert_eq!((a[2].name.as_str(), &a[2].launch, &a[2].icon), ("Example", &link("Waterfox Web Apps"), &IconSource::File(format!(r"C:\icons\{WATERFOX_SITE}.ico").into())));
+        assert_eq!((a[3].name.as_str(), &a[3].launch), ("Example", &link("Firefox Web Apps")), "the same name, its own shortcut");
+        assert_eq!(a[4].launch, Some(Launch::Exe { path: WATERFOX.into(), args: String::new() }), "no shortcut with its id: the browser's window, as before");
+        // pinned from the dock, each is its own pin by its id, beside the pin saved the old way
+        let pins: Vec<PinnedApp> = [a[2], a[3]].iter().map(|app| crate::dock::ownpins::pin_from_app(app).unwrap().to_pinned()).chain([old]).collect();
+        assert_eq!(pins.iter().map(|p| (p.aumid.as_deref(), p.exe.as_deref())).collect::<Vec<_>>(), [(Some(WATERFOX_SITE), None), (Some(SAME_NAME), None), (Some(OLD), None)]);
+        let idle = merge_with(&pins, vec![window(1, "0123456789ABCDEF"), window(3, WATERFOX_SITE)], 0, |_| true, &|_| true);
+        assert_eq!(apps(&idle).iter().map(|a| a.windows.clone()).collect::<Vec<_>>(), [vec![3], vec![], vec![], vec![1]], "only its own window, never the browser's");
     }
 
     #[test]

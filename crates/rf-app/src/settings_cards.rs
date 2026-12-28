@@ -242,7 +242,7 @@ pub(crate) fn theme_preview(p: &Palette, v: View, theme: crate::settings::ThemeP
             .child(v.left(6., 6., 30., 4., text))
             .child(v.left(6., 16., 44., 3., text.opacity(0.6)))
             .child(v.left(6., 24., 36., 3., text.opacity(0.6)))
-            .child(div().absolute().right(px(6. * v.k)).top(px(6. * v.k)).size(px(6. * v.k)).rounded_full().bg(p.accent))
+            .child(div().absolute().right(px(6. * v.k)).bottom(px(6. * v.k)).size(px(6. * v.k)).rounded_full().bg(p.accent))
     };
     let white: Hsla = rgb(0xFFFFFF).into();
     let ink: Hsla = rgb(0x1A1A1A).into();
@@ -311,17 +311,17 @@ pub(crate) fn icon_preview(p: &Palette, ic: L) -> AnyElement {
 /// Glass preset: the window and the Dock, see-through (stripes behind show), Mica (tinted), or solid.
 pub(crate) fn glass_preview(p: &Palette, v: View, preset: Option<crate::glass_preset::Preset>) -> AnyElement {
     use crate::glass_preset::Preset;
-    // (what is behind the window: two stripes, which a see-through surface lets through)
-    let mut s = frame(p.accent.opacity(0.25), p.border).child(v.wide(0., 14., 6., p.accent.opacity(0.6))).child(v.wide(0., 32., 6., p.text.opacity(0.35)));
+    // (what is behind: stripes, two behind the window and one behind the Dock, which a see-through surface lets through)
+    let mut s = frame(p.accent.opacity(0.25), p.border).child(v.wide(0., 14., 6., p.accent.opacity(0.6))).child(v.wide(0., 27., 6., p.text.opacity(0.35))).child(v.wide(0., 45., 6., p.accent.opacity(0.6)));
     let (window_glass, dock_glass) = match preset {
         Some(Preset::Everywhere) => (true, true),
         Some(Preset::DockOnly) => (false, true),
         Some(Preset::None) => (false, false),
         None => (true, false),
     };
-    let solid = p.hover;
-    s = s.child(v.left(8., 4., 70., 36., if window_glass { solid.opacity(0.45) } else { solid }));
-    s = s.child(v.mid(28., 44., 60., 8., if dock_glass { solid.opacity(0.45) } else { solid }));
+    let solid = p.window_bg.alpha(1.);
+    s = s.child(v.left(8., 4., 70., 36., if window_glass { p.hover.opacity(0.45) } else { solid }));
+    s = s.child(v.mid(28., 44., 60., 8., if dock_glass { p.hover.opacity(0.45) } else { solid }));
     s.into_any_element()
 }
 

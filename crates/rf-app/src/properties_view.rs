@@ -516,6 +516,23 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
 }
 
+/// Whether another item has the name `to` that `from` is to get. `from` itself, where only the case of letters changes, is not one:
+/// the disk says so, as `Ö` and `ö` are one name to Windows, while `A` and `a` are two on most Linux disks.
+fn name_taken(from: &Path, to: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    std::fs::symlink_metadata(to).is_ok() && real(to) != real(from)
+}
+
+/// Gives `from` the name `to` in the same folder; an item that has the name is never replaced.
+fn rename_item(from: &Path, to: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let done = rf_win::fileops::rename_no_replace(from, to);
+    // (its rename also changes only the case on a FAT disk, where the plain call finds the item itself in the way)
+    #[cfg(not(windows))]
+    let done = rf_win::fileops::rename(from, &file_name(to)).map(drop);
+    done.map_err(|e| if name_taken(from, to) { t!("Bu adla bir öğe zaten var").to_string() } else { e.to_string() })
+}
+
 fn ext_of(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
@@ -686,7 +703,8 @@ impl PropsView {
                         v.label_loaded = d.label.clone();
                         // A placeholder, as an empty box is all but invisible on the card.
                         let label = d.label.clone();
-                        v.label_input = Some(cx.new(|cx| {
+                        // (on Linux the label is only shown: nothing writes it there yet)
+                        v.label_input = (!cfg!(target_os = "linux")).then(|| cx.new(|cx| {
                             let mut i = InputState::new(window, cx).placeholder(t!("Etiket yok"));
                             i.set_value(label, window, cx);
                             i
@@ -1027,8 +1045,7 @@ impl PropsView {
             // Avoid saving the URL when the requested rename already conflicts.
             if web_shortcut.is_some() {
                 if let Some(n) = &new_name {
-                    let to = paths[0].with_file_name(n);
-                    if to.exists() && !n.eq_ignore_ascii_case(&file_name(&paths[0])) {
+                    if name_taken(&paths[0], &paths[0].with_file_name(n)) {
                         return Err(t!("Bu adla bir öğe zaten var").to_string());
                     }
                 }
@@ -1112,10 +1129,7 @@ impl PropsView {
             if let Some(n) = new_name {
                 let from = paths[0].clone();
                 let to = from.with_file_name(&n);
-                if to.exists() && !n.eq_ignore_ascii_case(&file_name(&from)) {
-                    return Err(t!("Bu adla bir öğe zaten var").to_string());
-                }
-                std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+                rename_item(&from, &to)?;
                 renamed = Some((from, to.clone()));
                 paths[0] = to;
             }
@@ -1133,6 +1147,8 @@ impl PropsView {
                             v.web_shortcut = Some(Ok(shortcut));
                         }
                         if let Some((from, to)) = renamed {
+                            crate::tags::renamed(cx, &[(from.clone(), to.clone())]);
+                            crate::places::pins_follow(cx, &from, Some(&to));
                             crate::undo::push(crate::undo::UndoOp::Renamed { from, to });
                         }
                         items_changed(window.window_handle(), &paths);
@@ -1208,7 +1224,37 @@ impl PropsView {
         }
     }
 
+    /// Linux has no chooser of its own to hand this to (the portal's needs a window of the desktop's toolkit to sit on): the programs
+    /// for the type are a menu, the way "Open with" lists them, and the one picked becomes the type's default.
+    #[cfg(target_os = "linux")]
+    fn change_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{self, Item, Menu, MenuIcon};
+        let Some(ext) = self.single().and_then(|p| p.extension()).and_then(|e| e.to_str()).map(str::to_owned) else { return };
+        let at = window.mouse_position();
+        let task = cx.background_spawn({
+            let ext = ext.clone();
+            async move { (rf_win::openwith::handlers(&ext), rf_win::openwith::other_apps(&ext)) }
+        });
+        let view = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let (apps, others) = task.await;
+            let _ = cx.update(|window, cx| {
+                // (the first program offered is the one in use now: it is checked)
+                let mut items: Vec<Item> = apps.iter().enumerate().map(|(i, app)| default_app_row(app, i == 0, &ext, view.clone(), cx)).collect();
+                if !others.is_empty() {
+                    let rows: Vec<Item> = others.iter().map(|app| default_app_row(app, false, &ext, view.clone(), cx)).collect();
+                    items.push(Item::sub(t!("Başka bir uygulama seç"), MenuIcon::Lucide(L::LayoutGrid), rows));
+                }
+                if !items.is_empty() {
+                    fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Windows' "Open with" chooser for the type; the new default shows when it closes.
+    #[cfg(not(target_os = "linux"))]
     fn change_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.single().map(Path::to_path_buf) else { return };
         let owner = Self::hwnd(window);
@@ -1530,7 +1576,15 @@ impl PropsView {
                 },
             ],
         )];
-        out.push(if cloud_mount {
+        out.push(if d.no_media {
+            card(
+                p,
+                vec![
+                    row(p, t!("Durum"), if cfg!(target_os = "linux") { t!("Bağlanmamış") } else { t!("Sürücüde medya yok") }.to_string()),
+                    row(p, t!("Kapasite"), if d.total > 0 { bytes(d.total) } else { "—".into() }),
+                ],
+            )
+        } else if cloud_mount {
             card(p, vec![div().py(px(7.)).text_sm().text_color(p.text_secondary).child(t!("Bulut kotası için Google One’a bakın")).into_any_element()])
         } else { card(
             p,
@@ -1557,7 +1611,7 @@ impl PropsView {
                     .into_any_element(),
             ],
         ) });
-        if !cloud_mount && d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
+        if !d.no_media && !cloud_mount && d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
             let letter = d.letter;
             out.push(
                 link_button(p, "cleanup", L::Eraser, t!("Disk Temizleme…"))
@@ -2417,6 +2471,29 @@ fn note(p: &Palette, text: &str) -> AnyElement {
     div().text_xs().text_color(p.text_secondary).child(text.to_string()).into_any_element()
 }
 
+/// One program of the menu of "Change..." (Linux): picking it makes it the default for the file's type, and the row shows its name.
+#[cfg(target_os = "linux")]
+fn default_app_row(app: &rf_win::openwith::App, current: bool, ext: &str, view: WeakEntity<PropsView>, cx: &mut App) -> crate::fluent_menu::Item {
+    use crate::fluent_menu::{self, Item, MenuIcon};
+    // (set by the program's identity, never by its name: two programs can share one, issue 3725)
+    let (id, name, ext) = (app.id.clone(), app.name.clone(), ext.to_string());
+    let picture = app.icon.as_ref().map(|i| fluent_menu::shell_menu_icon(i, cx)).unwrap_or(MenuIcon::Lucide(L::AppWindow));
+    Item::action(app.name.clone(), picture, move |_, cx| {
+        if let Err(e) = rf_win::openwith::set_default(&ext, &id) {
+            log::warn!("default program {id:?} for .{ext}: {e:#}");
+            return;
+        }
+        let name = name.clone();
+        let _ = view.update(cx, |v, cx| {
+            if let Some(Ok(i)) = &mut v.info {
+                i.opens_with = Some(name);
+            }
+            cx.notify();
+        });
+    })
+    .checked(current)
+}
+
 fn link_button(p: &Palette, id: &'static str, icon: L, label: &'static str) -> Stateful<Div> {
     h_flex()
         .id(id)
@@ -2493,7 +2570,7 @@ fn check_row(
 
 impl Render for PropsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut p = Palette::for_window(window);
+        let mut p = Palette::for_window(window).on_material(crate::theme::properties_material(), window);
         // over HyperGlass the cards take the light wash the Settings cards have, as the window's own ground does: the opaque card
         // colour covered the glass, so only the title bar and the gaps between the cards showed it (the user, 2026-12-20)
         if crate::glass::shown(Self::hwnd(window)) {
@@ -2698,6 +2775,8 @@ impl Render for PropsView {
                             .on_click(cx.listener(|v, _, window, cx| v.apply(false, window, cx))),
                     ),
             )
+            // (the menu of "Change..." is drawn inside the window on Linux, by the window that opened it)
+            .children(crate::fluent_menu::current(window, cx))
     }
 }
 
@@ -2718,6 +2797,32 @@ mod tests {
         assert_eq!(unbreakable("3,53 MB (3.699.550 bayt)"), "3,53 MB (3.699.550 bayt)");
         assert_eq!(unbreakable(&breakable("a\u{200B}b.txt")), "a\u{200B}b.txt");
         assert_eq!(unbreakable(r"C:\a\ b"), r"C:\a\ b");
+    }
+
+    #[test]
+    fn a_rename_may_change_only_the_case_and_never_replaces_another_item() {
+        let dir = std::env::temp_dir().join(format!("rf-props-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = || std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        std::fs::write(dir.join("ÖZET.txt"), "one").unwrap();
+        // "ÖZET" to "özet" was refused as a name another item has: only the case of A to Z was looked at
+        for (from, to) in [("ÖZET.txt", "özet.txt"), ("özet.txt", "Özet.TXT")] {
+            assert!(!super::name_taken(&dir.join(from), &dir.join(to)), "{from} to {to}");
+            super::rename_item(&dir.join(from), &dir.join(to)).unwrap();
+            assert_eq!(names(), [to]);
+        }
+        std::fs::write(dir.join("b.txt"), "two").unwrap();
+        assert!(super::name_taken(&dir.join("b.txt"), &dir.join("Özet.TXT")));
+        assert_eq!(super::rename_item(&dir.join("b.txt"), &dir.join("Özet.TXT")).unwrap_err(), crate::t!("Bu adla bir öğe zaten var"));
+        // where the case makes two names (most Linux disks), "B.txt" is another file and was replaced without a word
+        std::fs::write(dir.join("B.txt"), "three").unwrap();
+        if names().len() == 3 {
+            assert!(super::rename_item(&dir.join("b.txt"), &dir.join("B.txt")).is_err());
+            assert_eq!(std::fs::read_to_string(dir.join("B.txt")).unwrap(), "three");
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("Özet.TXT")).unwrap(), "one");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

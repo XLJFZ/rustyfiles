@@ -794,6 +794,13 @@ fn ps_single_quoted(s: &str) -> String {
     out
 }
 
+/// The window Windows is told the question comes from. With none, or with one that is not in front, the consent prompt opens
+/// minimized, as a button on the taskbar, and with rustyfiles as the shell it is easily missed. The dock's own windows never come to
+/// the front, so it is whichever window is there now (Start's own while it is open).
+pub(crate) fn asking_window() -> windows::Win32::Foundation::HWND {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+}
+
 /// Opens an elevated terminal in `dir` (Windows asks for permission: UAC): the terminal chosen in
 /// Settings, else Windows Terminal if present, else PowerShell. Declining the permission prompt is not an error.
 pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
@@ -809,6 +816,7 @@ pub fn run_elevated(program: &Path, args: &[String], dir: &Path) -> anyhow::Resu
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: asking_window(),
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(args.as_ptr()),
@@ -857,6 +865,7 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: asking_window(),
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(args.as_ptr()),

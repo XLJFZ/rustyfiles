@@ -78,10 +78,14 @@ fn mp4_filter(short_side: Option<u32>) -> String {
     }
 }
 
+/// Makes the pixels square: a DVD's or a TV recording's picture is stored narrower than it is shown, which a GIF cannot say and most
+/// programs do not read from a PNG or a JPEG.
+const SQUARE: &str = "scale=w='if(eq(sar,1),iw,trunc(iw*sar+0.5))':h=ih,setsar=1";
+
 /// The filter of a GIF: `fps` pictures a second, at most `side` pixels on the longest side, one palette made from the whole video.
 fn gif_filter(fps: f64, side: u32) -> String {
     format!(
-        "fps={fps:.3},scale=w='if(gt(iw,ih),min(iw,{side}),-1)':h='if(gt(iw,ih),-1,min(ih,{side}))':flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
+        "fps={fps:.3},{SQUARE},scale=w='if(gt(iw,ih),min(iw,{side}),-1)':h='if(gt(iw,ih),-1,min(ih,{side}))':flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
     )
 }
 
@@ -129,10 +133,10 @@ pub fn ffmpeg_args(job: &VideoJob, duration: Option<f64>) -> Result<Vec<OsString
             let filter = gif_filter(fps, o.gif_side);
             put(&["-an", "-sn", "-dn", "-vf", &filter, "-loop", "0", "-f", "gif"]);
         }
-        VideoTarget::FramePng => put(&["-an", "-sn", "-dn", "-frames:v", "1", "-update", "1", "-c:v", "png", "-f", "image2"]),
+        VideoTarget::FramePng => put(&["-an", "-sn", "-dn", "-vf", SQUARE, "-frames:v", "1", "-update", "1", "-c:v", "png", "-f", "image2"]),
         VideoTarget::FrameJpeg => {
             let q = jpeg_q(o.quality).to_string();
-            put(&["-an", "-sn", "-dn", "-frames:v", "1", "-update", "1", "-c:v", "mjpeg", "-q:v", &q, "-f", "image2"]);
+            put(&["-an", "-sn", "-dn", "-vf", SQUARE, "-frames:v", "1", "-update", "1", "-c:v", "mjpeg", "-q:v", &q, "-f", "image2"]);
         }
         VideoTarget::Mp4Hevc | VideoTarget::Mp4Av1 => bail!("{} is not offered on Linux yet", job.target.label()),
     }
@@ -423,6 +427,27 @@ mod tests {
         let (r, jpg, _) = convert(&s.0, &src, VideoTarget::FrameJpeg, VideoOptions { at_secs: 60.0, ..VideoOptions::default() });
         r.unwrap();
         assert_eq!(probe(&jpg, "stream=codec_name,width,height"), "mjpeg 320 240");
+    }
+
+    /// A DVD's widescreen video is stored as 720x576 and shown 1024 wide: its GIF and its pictures came out squeezed.
+    #[test]
+    fn a_widescreen_dvd_gives_pictures_of_the_shape_it_is_shown_in() {
+        if !tools() {
+            return;
+        }
+        let s = Scratch::new("dvd");
+        let src = s.0.join("dvd.mpg");
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=720x576:rate=25:duration=1", "-vf", "setsar=64/45", "-c:v", "mpeg2video", "-y"])
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok);
+        for (target, size) in [(VideoTarget::FramePng, "1024 576"), (VideoTarget::FrameJpeg, "1024 576"), (VideoTarget::Gif, "512 288")] {
+            let (r, made, _) = convert(&s.0, &src, target, VideoOptions { gif_side: 512, ..VideoOptions::default() });
+            r.unwrap();
+            assert_eq!(probe(&made, "stream=width,height"), size, "{}", made.display());
+        }
     }
 
     #[test]

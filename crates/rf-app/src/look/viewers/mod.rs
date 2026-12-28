@@ -9,6 +9,8 @@ pub mod csv;
 pub mod document;
 pub mod email;
 pub mod font;
+#[cfg(windows)]
+pub mod f3d;
 pub mod hex;
 pub mod image;
 pub mod info;

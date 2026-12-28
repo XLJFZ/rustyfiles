@@ -11,6 +11,16 @@
 
 /// The result list's width while the pane stands beside it, logical px (the panel is 642 wide: the pane has the rest).
 pub const LIST_W: f32 = 296.0;
+/// Under this width the pane's rows leave out the keys beside their words: "Ctrl+Shift+Enter" alone filled a row there.
+pub const KEYS_MIN_W: f32 = 280.0;
+
+/// The result list's width in a panel `panel` px wide: [`LIST_W`], and in a narrower panel (Start's size 85 or 70 %, or one made
+/// narrower for its place) the same share of it. The list kept its 296 px there, so at 70 % the pane had about 150 px left and its
+/// words were cut to nothing.
+pub fn list_w(panel: f32) -> f32 {
+    let full = super::startpage::PANEL_W;
+    if panel >= full { LIST_W } else { (LIST_W * panel / full).round() }
+}
 /// The picture at the head of the pane.
 pub const ICON: f32 = 56.0;
 /// A row of the pane: an action, or a line of the app's jump list.
@@ -299,5 +309,18 @@ mod tests {
         let pane = super::super::startpage::PANEL_W - LIST_W;
         assert!(pane >= 320.0, "room for an action with its keys beside it: {pane}");
         assert!(LIST_W >= 260.0, "room for a result's name");
+    }
+
+    #[test]
+    fn a_small_start_shares_its_width_too() {
+        use super::super::startpage::{SIZE_CHOICES, dims};
+        for size in SIZE_CHOICES {
+            let w = dims(size).w;
+            let (list, pane) = (list_w(w), w - list_w(w));
+            assert!(list >= 200.0 && pane >= 230.0, "{size} %: list {list}, pane {pane}");
+            assert_eq!(size >= 85, pane >= KEYS_MIN_W, "{size} %: the keys beside the actions, pane {pane}");
+        }
+        assert_eq!(list_w(dims(100).w), LIST_W);
+        assert_eq!(list_w(dims(145).w), LIST_W);
     }
 }

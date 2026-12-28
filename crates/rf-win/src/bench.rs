@@ -823,22 +823,19 @@ pub struct Picture {
 /// `fonts`: font files the card names besides the system's (the brand fonts); read once, by the first call.
 pub fn render_card(svg: &str, scale: f32, fonts: &'static [&'static [u8]]) -> anyhow::Result<Picture> {
     use resvg::{tiny_skia, usvg};
-    static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    let opt = usvg::Options {
-        fontdb: FONTS
-            .get_or_init(|| {
-                let mut db = usvg::fontdb::Database::new();
-                db.load_system_fonts();
-                for f in fonts {
-                    db.load_font_data(f.to_vec());
-                }
-                std::sync::Arc::new(db)
-            })
-            .clone(),
-        font_family: "Segoe UI".into(),
-        ..Default::default()
-    };
-    let tree = usvg::Tree::from_data(svg.as_bytes(), &opt)?;
+    static FONTS: std::sync::OnceLock<usvg::FontdbResolver> = std::sync::OnceLock::new();
+    let font = FONTS.get_or_init(|| {
+        usvg::FontdbResolver::new(move || {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            for f in fonts {
+                db.load_font_data(f.to_vec());
+            }
+            db
+        })
+    });
+    let opt = usvg::Options { font_family: "Segoe UI".into(), ..Default::default() };
+    let tree = usvg::Tree::from_data(svg.as_bytes(), &opt, &usvg::Resolvers { font, ..Default::default() })?;
     let size = tree.size();
     let (w, h) = ((size.width() * scale).ceil() as u32, (size.height() * scale).ceil() as u32);
     let mut pix = tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or_else(|| anyhow::anyhow!("card size"))?;

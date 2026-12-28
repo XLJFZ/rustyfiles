@@ -174,8 +174,7 @@ pub struct Planned {
     pub replace: bool,
 }
 
-fn free_name(name: &str, folder: bool, dest: &Path, taken: &dyn Fn(&Path) -> bool, used: &HashSet<String>) -> String {
-    let free = |n: &str| !used.contains(&n.to_lowercase()) && !taken(&dest.join(n));
+fn free_name(name: &str, folder: bool, free: impl Fn(&str) -> bool) -> String {
     if free(name) {
         return name.to_string();
     }
@@ -202,15 +201,36 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
     let (mut out, mut tops) = (Vec::new(), Vec::new());
     // (an item that another one is under can only be a folder, whatever its attributes say: issue 5524's list is "PasteFile\x7f" and
     // a file in it)
+    let mut reserved = HashSet::new();
+    let mut written = HashSet::new();
     let parents: HashSet<String> = items
         .iter()
         .filter_map(|i| safe_rel(&i.name))
+        .inspect(|rel| {
+            if clash == Clash::Replace {
+                reserved.insert(rel.to_string_lossy().to_lowercase());
+            }
+        })
         .flat_map(|rel| rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()).collect::<Vec<_>>())
         .collect();
     for (index, item) in items.iter().enumerate() {
         let Some(rel) = safe_rel(&item.name) else { continue };
-        let is_dir = item.is_dir || parents.contains(&rel.to_string_lossy().to_lowercase());
+        let key = rel.to_string_lossy().to_lowercase();
+        let is_dir = item.is_dir || parents.contains(&key);
         let mut parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        // Replace applies to the file on disk, never to another attachment of this paste (as in issue 2190).
+        // Number just the leaf, leaving the folder together and the source's own numbered names free for their files.
+        let mut replace = clash == Clash::Replace;
+        if replace && !is_dir && !written.insert(key) {
+            let leaf = parts.last_mut().expect("safe_rel returned a name");
+            *leaf = free_name(leaf, false, |name| {
+                let candidate = rel.with_file_name(name);
+                let key = candidate.to_string_lossy().to_lowercase();
+                !reserved.contains(&key) && !parents.contains(&key) && !taken(&dest.join(candidate))
+            });
+            reserved.insert(rel.with_file_name(&*leaf).to_string_lossy().to_lowercase());
+            replace = false;
+        }
         let first = parts[0].clone();
         let folder = is_dir || parts.len() > 1;
         let known = if folder { folders.get(&first.to_lowercase()).cloned() } else { None };
@@ -219,7 +239,7 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
             let name = match clash {
                 Clash::Skip if there => None,
                 Clash::Replace => Some(first.clone()),
-                _ => Some(free_name(&first, folder, dest, taken, &used)),
+                _ => Some(free_name(&first, folder, |n| !used.contains(&n.to_lowercase()) && !taken(&dest.join(n)))),
             };
             if folder {
                 folders.insert(first.to_lowercase(), name.clone());
@@ -239,7 +259,7 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
             is_dir,
             size: item.size,
             modified: item.modified,
-            replace: clash == Clash::Replace,
+            replace,
         });
     }
     (out, tops)
@@ -285,14 +305,30 @@ pub struct Pasted {
     pub cancelled: bool,
 }
 
+/// Lazily registers a clipboard format once (only caching nonzero format IDs).
+fn cached_format(slot: &std::sync::atomic::AtomicU32, name: windows::core::PCWSTR) -> u16 {
+    let cached = slot.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached as u16;
+    }
+    let fmt = unsafe { RegisterClipboardFormatW(name) };
+    if fmt != 0 {
+        slot.store(fmt, std::sync::atomic::Ordering::Relaxed);
+    }
+    fmt as u16
+}
+
 /// The two clipboard formats: the list and the contents.
 fn formats() -> (u16, u16) {
-    unsafe { (RegisterClipboardFormatW(w!("FileGroupDescriptorW")) as u16, RegisterClipboardFormatW(w!("FileContents")) as u16) }
+    static GROUP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static CONTENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    (cached_format(&GROUP, w!("FileGroupDescriptorW")), cached_format(&CONTENTS, w!("FileContents")))
 }
 
 /// The ANSI form of the list (issue 5524).
 fn ansi_format() -> u16 {
-    unsafe { RegisterClipboardFormatW(w!("FileGroupDescriptor")) as u16 }
+    static ANSI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    cached_format(&ANSI, w!("FileGroupDescriptor"))
 }
 
 /// Does the clipboard hold virtual files and no ordinary ones? (Files with paths are pasted as files: `clipboard::get_files`.)
@@ -419,6 +455,7 @@ pub fn write_all(data: &IDataObject, dest: &Path, progress: &mut dyn FnMut(Progr
 
 /// [`write_all`] with what to do about names that are there already.
 pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> anyhow::Result<Pasted> {
+    crate::fileops::refuse_look_alike(dest)?;
     let (_, contents) = formats();
     let items = listed_result(data)?;
     let (planned, arrived) = plan_with(&items, dest, &|p| p.symlink_metadata().is_ok(), clash);
@@ -729,6 +766,7 @@ fn paste_from_sta_source<F>(
 where
     F: FnOnce() -> anyhow::Result<IDataObject> + Send + 'static,
 {
+    crate::fileops::refuse_look_alike(dest)?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<StreamEvent>(STREAM_QUEUE);
     let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(STREAM_QUEUE + 1);
     let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -992,6 +1030,8 @@ fn delayed_paths(data: &IDataObject, later: &IDataObjectAsyncCapability, fetch: 
                 })
                 .collect::<Vec<_>>()
         });
+        // (kept before the source hears that all is well: it may take its files away at that word, issue 590)
+        let got = got.map(|paths| keep_under(paths, &std::env::temp_dir(), root));
         let result = got.as_ref().map_or_else(|e| e.code(), |_| windows::core::HRESULT(0));
         let _ = later.EndOperation(result, None, DROPEFFECT_COPY.0);
         got.inspect_err(|e| log::warn!("a drop of files made at the drop: {e}")).ok().filter(|paths| !paths.is_empty())
@@ -1065,6 +1105,11 @@ fn keep_under(paths: Vec<PathBuf>, temp: &Path, root: &Path) -> Vec<PathBuf> {
     if !paths.iter().any(|p| inside(p)) {
         return paths;
     }
+    // Only empty folders: there is no data to keep, and FileZilla and WinSCP drag exactly such a folder. FileZilla's copy hook compares
+    // the full path of what is copied with the folder it made, so one of ours was not its own and nothing was downloaded (issue 5064).
+    if paths.iter().all(|p| std::fs::read_dir(p).is_ok_and(|mut entries| entries.next().is_none())) {
+        return paths;
+    }
     let dir = new_drop_dir(root);
     if std::fs::create_dir_all(&dir).is_err() {
         return paths;
@@ -1072,9 +1117,18 @@ fn keep_under(paths: Vec<PathBuf>, temp: &Path, root: &Path) -> Vec<PathBuf> {
     sweep_old_drops(root, DROP_KEEP);
     let kept: Vec<PathBuf> = paths
         .into_iter()
-        .map(|p| {
+        .enumerate()
+        .map(|(n, p)| {
             let Some(name) = p.file_name().filter(|_| inside(&p)) else { return p };
-            let to = dir.join(name);
+            let mut to = dir.join(name);
+            // (two of one name out of two folders: the second has a folder of its own, or its failure took the first away)
+            if std::fs::symlink_metadata(&to).is_ok() {
+                let own = dir.join(format!("{n}~"));
+                if std::fs::create_dir(&own).is_err() {
+                    return p;
+                }
+                to = own.join(name);
+            }
             let mut budget = KEEP_MAX_ENTRIES;
             match link_tree(&p, &to, &mut budget) {
                 Ok(()) => to,
@@ -1148,9 +1202,33 @@ mod tests {
         std::fs::remove_dir_all(&given[1]).unwrap();
         assert_eq!(std::fs::read(&kept[0]).unwrap(), b"two");
         assert_eq!(std::fs::read(kept[1].join("page 4.pdf")).unwrap(), b"four");
+        // two of one name out of two folders: both are kept, each with its own content
+        let twins = [temp.join("a").join("same.txt"), temp.join("b").join("same.txt")];
+        for (i, t) in twins.iter().enumerate() {
+            std::fs::create_dir_all(t.parent().unwrap()).unwrap();
+            std::fs::write(t, i.to_string()).unwrap();
+        }
+        let kept = keep_under(twins.to_vec(), &temp, &root);
+        assert!(kept[0] != kept[1] && kept.iter().all(|k| k.starts_with(&root) && k.file_name() == twins[0].file_name()), "{kept:?}");
+        assert_eq!((std::fs::read(&kept[0]).unwrap(), std::fs::read(&kept[1]).unwrap()), (b"0".to_vec(), b"1".to_vec()));
         // nothing in the temporary folder: the very same list back, no folder made
         let same = vec![elsewhere.join("mine.txt")];
         assert_eq!(keep_under(same.clone(), &temp, &root), same);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue 5064: FileZilla's empty stand-in folder keeps its own path, which its copy hook looks for; beside a file it is kept as before.
+    #[test]
+    fn an_empty_stand_in_folder_keeps_its_own_path() {
+        let base = std::env::temp_dir().join(format!("rf-keep-empty-{}", std::process::id()));
+        let (temp, root) = (base.join("temp"), base.join("temp").join("rustyfiles-drop"));
+        let _ = std::fs::remove_dir_all(&base);
+        let (stand_in, page) = (temp.join("fz3-17"), temp.join("page.pdf"));
+        std::fs::create_dir_all(&stand_in).unwrap();
+        std::fs::write(&page, b"x").unwrap();
+        assert_eq!(keep_under(vec![stand_in.clone()], &temp, &root), [stand_in.clone()]);
+        assert!(!root.exists(), "no folder made for it");
+        assert!(keep_under(vec![stand_in, page], &temp, &root).iter().all(|p| p.starts_with(&root)));
         let _ = std::fs::remove_dir_all(&base);
     }
     use std::mem::ManuallyDrop;
@@ -1548,6 +1626,37 @@ mod tests {
         assert!(plan_with(&items, dest, &on_disk, Clash::Replace).0.iter().all(|p| p.replace));
         let (_, tops) = plan_with(&items, dest, &on_disk, Clash::Replace);
         assert_eq!(tops.len(), 3, "each top once");
+    }
+
+    #[test]
+    fn replacing_a_file_keeps_both_attachments_of_that_name() {
+        let dir = std::env::temp_dir().join(format!("rf-vfiles-attachments-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("report.txt"), b"old").unwrap();
+        std::fs::write(dir.join("REPORT (2).TXT"), b"other").unwrap();
+        std::fs::create_dir(dir.join("Notes")).unwrap();
+        std::fs::write(dir.join(r"Notes\report.txt"), b"old").unwrap();
+        let told: [Told; 6] = [
+            ("report.txt", Some(3), false, None),
+            ("REPORT.TXT", Some(3), false, None),
+            ("report (3).txt", Some(3), false, None),
+            (r"report (4).txt\child", Some(3), false, None),
+            (r"Notes\report.txt", Some(3), false, None),
+            (r"notes\report.txt", Some(3), false, None),
+        ];
+        let files = [b"one", b"two", b"tri", b"sub", b"abc", b"def"].map(|bytes| Some(bytes.to_vec()));
+        let data = source(&told, files.into(), true);
+        let got = write_all_with(&data, &dir, Clash::Replace, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(got.failed, 0, "{:?}", got.first_error);
+        assert_eq!(got.arrived, ["report.txt", "REPORT (5).TXT", "report (3).txt", "report (4).txt", "Notes"].map(|n| dir.join(n)));
+        assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(dir.join("REPORT (2).TXT")).unwrap(), b"other");
+        assert_eq!(std::fs::read(dir.join("REPORT (5).TXT")).unwrap(), b"two");
+        assert_eq!(std::fs::read(dir.join("report (3).txt")).unwrap(), b"tri");
+        assert_eq!(std::fs::read(dir.join(r"report (4).txt\child")).unwrap(), b"sub");
+        assert_eq!(std::fs::read(dir.join(r"Notes\report.txt")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(dir.join(r"Notes\report (2).txt")).unwrap(), b"def");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

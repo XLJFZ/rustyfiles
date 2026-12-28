@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::island;
 use rf_win::dock::layout::{DockEdge, Rect};
 use rf_win::dock::panel as geo;
@@ -253,7 +254,8 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
         return;
     };
     // (measured in the tip window's own font, which is the one it is drawn in)
-    let (width, lines) = handle.update(cx, |_, window, _| measure(&anchor.text, window)).ok().flatten()
+    let font = host::dock_font(cx);
+    let (width, lines) = handle.update(cx, |_, window, _| measure(&anchor.text, font.as_deref(), window)).ok().flatten()
         .unwrap_or_else(|| (rules::MAX_TEXT_W, anchor.text.lines().count().max(4)));
     let size = rules::size(width, lines);
     let edge = host::dock_edge(cx);
@@ -301,9 +303,12 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
 
 /// The tip's text as the tip window draws it (its font at 12 px): the widest line's width, logical px, and how many lines it takes when
 /// a line wider than [`rules::MAX_TEXT_W`] wraps there (`rules::size` makes the window's size from them).
-fn measure(text: &str, window: &Window) -> Option<(f32, usize)> {
+fn measure(text: &str, font: Option<&str>, window: &Window) -> Option<(f32, usize)> {
     let text: SharedString = text.to_string().into();
-    let run = window.text_style().to_run(text.len());
+    let mut run = window.text_style().to_run(text.len());
+    if let Some(fam) = font {
+        run.font.family = fam.to_string().into();
+    }
     match window.text_system().shape_text(text, px(TEXT_PX), &[run], Some(px(rules::MAX_TEXT_W)), None) {
         Ok(lines) => Some((
             lines.iter().map(|l| f32::from(l.width())).fold(0.0, f32::max),
@@ -409,7 +414,7 @@ impl TipView {
 }
 
 impl Render for TipView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // hidden: nothing to build
         if !self.shown {
             return div().size_full().into_any_element();
@@ -418,8 +423,10 @@ impl Render for TipView {
         let dark = pal.mix < 0.5;
         let fill = glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
         let lines = rules::lines_in_height(f32::from(window.viewport_size().height));
+        let font = host::dock_font(cx);
         div()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .bg(fill)
             .text_color(pal.text().hsla())
             .text_size(px(TEXT_PX))

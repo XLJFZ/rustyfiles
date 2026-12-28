@@ -29,7 +29,7 @@ use rf_core::desktop::cover::plan::{self, Debounce, Have, Op, Want};
 use rf_core::desktop::geom::Rect;
 use rf_core::desktop::grid::{IconSize, Spacing, metrics_spaced};
 use rf_core::desktop::import::{Assumption, ImportFailure, RawPosition, RawView, convert_with};
-use rf_core::desktop::items::{ItemChange, Visibility};
+use rf_core::desktop::items::ItemChange;
 use rf_core::desktop::layout::MonitorSpec;
 use rf_core::desktop::store::Store;
 use rf_core::desktop::virtuals::VirtualKind;
@@ -668,7 +668,7 @@ fn start(cx: &mut App) {
     // "Copy Windows' desktop layout" (Settings > Masaüstü): the loader below imports again for it. It is cleared only once that copy was
     // made (`on_event`), so that one that fails is tried again at the next start
     let copy_windows = settings.desktop_copy_windows;
-    let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false, hide_names: crate::settings::hide_names(settings) };
+    let visibility = super::desktop::choices::visibility_from(settings);
     let config_dir = crate::settings::app_dir();
 
     let load_tx = tx.clone();

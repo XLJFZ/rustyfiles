@@ -17,6 +17,8 @@ pub(super) struct Clipboard {
     status: Status,
     revision: u64,
     pending: bool,
+    /// Puts the copied files' pictures into the rows as they come. A newer list replaces it, which stops the older one's work.
+    pictures: Option<Task<()>>,
 }
 
 fn page(layout: Layout) -> usize {
@@ -27,7 +29,7 @@ impl Clipboard {
     pub(super) fn new(layout: Layout, cx: &App) -> Self {
         let mut list = Self {
             rows: Vec::new(), selected: 0, top: 0, page: page(layout), scroll: 0.,
-            focus: Stop::List, status: clip::status(cx), revision: 0, pending: false,
+            focus: Stop::List, status: clip::status(cx), revision: 0, pending: false, pictures: None,
         };
         list.enter();
         list
@@ -80,6 +82,24 @@ impl Clipboard {
     }
 }
 
+fn file_pictures(generation: u64, cx: &mut Context<Panel>) -> Option<Task<()>> {
+    use futures::StreamExt as _;
+    let mut made = clip::file_pictures(cx)?;
+    Some(cx.spawn(async move |this, cx| {
+        while let Some((id, picture)) = made.next().await {
+            let shown = this.update(cx, |v, cx| {
+                let Some(p) = v.pages.as_mut().filter(|p| p.generation == generation && p.opening) else { return false };
+                if let Some(row) = p.clipboard.rows.iter_mut().find(|r| r.id == id) {
+                    row.thumb = Some(picture);
+                    cx.notify();
+                }
+                true
+            });
+            if !shown.unwrap_or(false) { return; }
+        }
+    }))
+}
+
 impl Panel {
     pub(in crate::emoji_panel) fn refresh_clipboard(&mut self, cx: &mut Context<Self>) {
         let Some(pages) = &mut self.pages else { return };
@@ -104,6 +124,7 @@ impl Panel {
                 if revision == clip::revision(cx) {
                     c.revision = revision;
                     c.refresh(rows);
+                    c.pictures = file_pictures(generation, cx);
                 }
                 cx.notify();
             });
@@ -214,7 +235,7 @@ impl Panel {
             let (icon, label) = match &row.shown {
                 clip::Preview::Text(s) => (L::FileText, s.clone()),
                 clip::Preview::File(n) => (L::File, n.clone()),
-                clip::Preview::Files(n) => (L::Files, t!("{n} dosya").replace("{n}", &n.to_string())),
+                clip::Preview::Files(n, first) => (L::Files, format!("{} · {first}", t!("{n} dosya").replace("{n}", &n.to_string()))),
                 clip::Preview::Image(Some((w, h))) => (L::Image, t!("Resim {w} x {h}").replace("{w}", &w.to_string()).replace("{h}", &h.to_string())),
                 clip::Preview::Image(None) => (L::Image, t!("Resim").to_owned()),
             };
@@ -238,6 +259,9 @@ impl Panel {
                 .child(match row.thumb.clone() {
                     // a picture shows itself, at the row's height (its size stays in the label)
                     Some(t) => img(t).flex_none().w(px(64.)).h(px(36.)).object_fit(ObjectFit::Contain).rounded(radius::SMALL).into_any_element(),
+                    // (a copied file's picture comes a moment after its row: its room is kept, or the name would jump aside)
+                    None if matches!(row.shown, clip::Preview::File(_) | clip::Preview::Files(..)) => h_flex().flex_none().w(px(64.)).justify_center()
+                        .child(Icon::new(icon).size(icon::MD).text_color(p.text_secondary)).into_any_element(),
                     None => Icon::new(icon).size(icon::MD).text_color(p.text_secondary).into_any_element(),
                 })
                 .child(div().flex_1().min_w_0().truncate().child(label))
@@ -258,7 +282,7 @@ mod tests {
     fn list(status: Status) -> Clipboard {
         let mut c = Clipboard {
             rows: vec![], selected: 0, top: 0, page: 2, scroll: 0.,
-            focus: Stop::List, status, revision: 0, pending: false,
+            focus: Stop::List, status, revision: 0, pending: false, pictures: None,
         };
         c.enter();
         c

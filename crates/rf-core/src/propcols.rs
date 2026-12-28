@@ -561,7 +561,11 @@ pub const COMMON: &[(Category, &[&str])] = &[
 pub fn category_of_ext(ext: &str) -> Option<Category> {
     let e = ext.to_ascii_lowercase();
     let is = |list: &[&str]| list.contains(&e.as_str());
-    if is(&["jpg", "jpeg", "jpe", "png", "heic", "heif", "webp", "avif", "jxl", "tif", "tiff", "gif", "bmp", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "srw", "pef"]) {
+    if is(&[
+        "jpg", "jpeg", "jpe", "jfif", "png", "heic", "heif", "hif", "webp", "avif", "jxl", "tif", "tiff", "gif", "bmp",
+        "psd", "psb", "pdd", "arw", "cr2", "cr3", "crw", "dng", "erf", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf",
+        "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
+    ]) {
         Some(Category::Pictures)
     } else if is(&["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac"]) {
         Some(Category::Music)
@@ -666,6 +670,19 @@ mod tests {
         assert_eq!(dominant_category([Some("mp3"), Some("flac")]), Some(Category::Music));
         assert_eq!(dominant_category(std::iter::empty::<Option<&str>>()), None);
         assert!(common_of(Category::Pictures).contains(&"System.Photo.DateTaken"));
+    }
+
+    #[test]
+    fn camera_and_photoshop_files_offer_picture_properties() {
+        for ext in ["CRW", "erf", "kdc", "mef", "mos", "mrw", "NRW", "raw", "rwl", "sr2", "srf", "x3f", "HIF", "JFIF", "PSD", "psb", "pdd"] {
+            assert_eq!(category_of_ext(ext), Some(Category::Pictures), "{ext}");
+        }
+        for ext in ["xmp", "ACR"] {
+            assert_eq!(category_of_ext(ext), None, "{ext}");
+        }
+        let photos = [Some("NRW"), Some("HIF"), Some("psb"), Some("xmp"), Some("ACR")];
+        assert_eq!(dominant_category(photos), Some(Category::Pictures));
+        assert_eq!(dominant_category([Some("NRW"), Some("xmp")]), None);
     }
 
     use super::*;

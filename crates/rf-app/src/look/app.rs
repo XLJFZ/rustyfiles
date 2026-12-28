@@ -163,6 +163,7 @@ fn handle(msg: Msg, cx: &mut App) {
         Msg::AfterDelete(_) => LookManager::close(cx),
         Msg::Reload => {
             cx.set_global(LookSettings::load());
+            look_for_f3d(cx);
             // rustyfiles' settings too: language, theme, and whether it has a tray icon
             let settings = crate::settings::Settings::load();
             let changed = crate::settings::window_theme_changed(cx.global::<crate::settings::Settings>(), &settings);
@@ -265,7 +266,10 @@ pub fn main() {
         }
         crate::settings::apply_window_theme(cx);
         crate::theme::follow_system_accent(cx);
+        #[cfg(windows)]
+        crate::image_cache::follow_default_apps(cx);
         cx.set_global(LookSettings::load());
+        look_for_f3d(cx);
         sync_tray(cx);
         // önizleme penceresi kapanınca DirectLook çalışmayı sürdürür (arka planda bekler)
         cx.set_quit_mode(QuitMode::Explicit);
@@ -333,6 +337,16 @@ pub fn main() {
         .detach();
         drop(tx);
     });
+}
+
+/// F3D is looked for ahead of the first model, off the UI thread.
+fn look_for_f3d(cx: &App) {
+    #[cfg(windows)]
+    if cx.global::<LookSettings>().look_f3d {
+        cx.background_executor().spawn(async { crate::f3d::look_for() }).detach();
+    }
+    #[cfg(not(windows))]
+    let _ = cx;
 }
 
 #[cfg(test)]

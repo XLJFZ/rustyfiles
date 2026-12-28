@@ -21,6 +21,9 @@ use windows::core::w;
 const ID: i32 = 0x5251; // "RQ"
 const ID_SECOND: i32 = 0x5252; // "RR"
 const ID_THIRD: i32 = 0x5253; // "RS"
+/// The chords of the Windows key held for the shell ([`set_chords`]): the id is this plus the virtual key.
+const ID_CHORDS: i32 = 0x5300;
+const WM_SET_CHORDS: u32 = WM_APP + 34;
 const WM_SET: u32 = WM_APP + 31;
 const WM_SET_SECOND: u32 = WM_APP + 32;
 const WM_SET_THIRD: u32 = WM_APP + 33;
@@ -46,6 +49,9 @@ struct Hotkey {
     /// see it (a program running as administrator is in front).
     pending_third: Mutex<Option<(Option<(HOT_KEY_MODIFIERS, u32)>, Sender<Result<(), HotkeyError>>)>>,
     on_press_third: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// The keys wanted together with the Windows key, and the ones Windows has given us.
+    chords: Mutex<(Vec<u32>, Vec<u32>)>,
+    on_chord: Mutex<Option<Box<dyn Fn(u32) + Send>>>,
 }
 
 fn hotkey() -> &'static Hotkey {
@@ -78,6 +84,8 @@ fn hotkey() -> &'static Hotkey {
             on_press_second: Mutex::new(None),
             pending_third: Mutex::new(None),
             on_press_third: Mutex::new(None),
+            chords: Mutex::new((Vec::new(), Vec::new())),
+            on_chord: Mutex::new(None),
         }
     })
 }
@@ -93,6 +101,30 @@ fn apply_pending(hwnd: HWND, id: i32, pending: &Mutex<Option<(Option<(HOT_KEY_MO
             Some((mods, vk)) => unsafe { RegisterHotKey(Some(hwnd), id, mods | MOD_NOREPEAT, vk) }.map_err(|_| HotkeyError::Taken),
         };
         let _ = reply.send(r);
+    }
+}
+
+/// What to let go of and what to ask Windows for, so that `held` becomes `wanted`.
+fn chord_changes(wanted: &[u32], held: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let not_in = |a: &[u32], b: &[u32]| a.iter().copied().filter(|v| !b.contains(v)).collect::<Vec<u32>>();
+    (not_in(held, wanted), not_in(wanted, held))
+}
+
+fn apply_chords(hwnd: HWND) {
+    let mut chords = hotkey().chords.lock();
+    let (drop, take) = chord_changes(&chords.0, &chords.1);
+    for vk in drop {
+        // SAFETY: the window belongs to this thread, which registered the hotkey
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), ID_CHORDS + vk as i32) };
+        chords.1.retain(|v| *v != vk);
+    }
+    for vk in take {
+        // SAFETY: as above
+        match unsafe { RegisterHotKey(Some(hwnd), ID_CHORDS + vk as i32, MOD_WIN | MOD_NOREPEAT, vk) } {
+            Ok(()) => chords.1.push(vk),
+            // (no fault: Windows' host for Store apps may hold some of them)
+            Err(e) => log::info!("the Windows key with key {vk:#x} could not be registered as a hotkey: {e}"),
+        }
     }
 }
 
@@ -114,6 +146,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(f) = hotkey().on_press_third.lock().as_ref() {
                 f();
             }
+            LRESULT(0)
+        }
+        WM_HOTKEY if (ID_CHORDS..ID_CHORDS + 256).contains(&(wp.0 as i32)) => {
+            if let Some(f) = hotkey().on_chord.lock().as_ref() {
+                f((wp.0 as i32 - ID_CHORDS) as u32);
+            }
+            LRESULT(0)
+        }
+        WM_SET_CHORDS => {
+            apply_chords(hwnd);
             LRESULT(0)
         }
         WM_SET_THIRD => {
@@ -181,6 +223,23 @@ pub fn set_third_handler(f: impl Fn() + Send + 'static) {
 /// [`set`].
 pub fn set_third(keys: Option<&str>) -> Result<(), HotkeyError> {
     set_on(&hotkey().pending_third, WM_SET_THIRD, keys)
+}
+
+/// Where a press of one of the [`set_chords`] goes, with its virtual key (called on the hotkey thread; the newest caller wins).
+pub fn set_chord_handler(f: impl Fn(u32) + Send + 'static) {
+    *hotkey().on_chord.lock() = Some(Box::new(f));
+}
+
+/// Holds the Windows key together with each of these virtual keys as hotkeys, and lets go of the others. Does not wait for Windows:
+/// one that another program has is written to the log.
+pub fn set_chords(vks: &[u32]) {
+    let h = hotkey();
+    if h.hwnd == 0 {
+        return;
+    }
+    h.chords.lock().0 = vks.iter().copied().filter(|v| (1..256).contains(v)).collect();
+    // SAFETY: a message to a window of this process
+    let _ = unsafe { PostMessageW(Some(HWND(h.hwnd as *mut _)), WM_SET_CHORDS, WPARAM(0), LPARAM(0)) };
 }
 
 /// A `VkKeyScanW` result as the modifiers and key to register: the low byte is the virtual key,
@@ -271,6 +330,15 @@ pub fn parse(keys: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_changed_is_registered_or_let_go() {
+        use super::chord_changes;
+        assert_eq!(chord_changes(&[0x41, 0x4E], &[]), (vec![], vec![0x41, 0x4E]));
+        assert_eq!(chord_changes(&[0x41], &[0x41, 0x4E]), (vec![0x4E], vec![]));
+        assert_eq!(chord_changes(&[0x41], &[0x41]), (vec![], vec![]));
+        assert_eq!(chord_changes(&[], &[0x41]), (vec![0x41], vec![]));
+    }
 
     #[test]
     fn parses_shortcuts() {

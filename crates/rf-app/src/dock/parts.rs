@@ -48,12 +48,30 @@ fn hold_on(as_shell: bool, s: &mut Settings) {
     if as_shell {
         s.dock_enabled = true;
         s.shell_desktop_cover = true;
+        // (no Explorer taskbar under the shell: desktop only would leave the session with no Start, tray or taskbar)
+        s.desktop_only = false;
     }
 }
 
-/// Whether the part runs with these settings: the one switch is on and the part is not held off by its own value.
+/// Whether the host process is wanted at all: the Dock switch, or desktop only (`desktop_only`, Settings -> Desktop).
+pub fn host_wanted(s: &Settings) -> bool {
+    s.dock_enabled || s.desktop_only
+}
+
+/// Whether the Dock itself runs: its switch is on and desktop only is not. Desktop only wins over the Dock switch, so turning it
+/// on takes the islands and the other parts away and turning it off brings the Dock back as the switch says.
+pub fn dock_runs(s: &Settings) -> bool {
+    s.dock_enabled && !s.desktop_only
+}
+
+/// Whether the part runs with these settings. The desktop runs with the Dock (its own value not held off) or on its own under
+/// desktop only, which is itself the ask for our desktop, so the cover's own value does not hold it off there. Every other part
+/// runs only with the Dock.
 pub fn runs(s: &Settings, part: Part) -> bool {
-    s.dock_enabled && part.own_value(s)
+    match part {
+        Part::Desktop => s.desktop_only || (s.dock_enabled && part.own_value(s)),
+        _ => dock_runs(s) && part.own_value(s),
+    }
 }
 
 /// [`runs`] for every part, in [`Part::ALL`] order.
@@ -83,9 +101,15 @@ pub fn taskbar_warning() -> &'static str {
     t!("Windows'un hiçbir görev çubuğu ayarı değiştirilmez. Görev çubuğu, Dock durunca geri gelir. Dock beklenmedik biçimde ölürse küçük bir yardımcı program (rustyfiles-shellguard.exe) onu bir iki saniye içinde geri getirir; yardımcı çalışmıyorsa görev çubuğu hiç gizlenmez.")
 }
 
-/// The line on the Masaüstü page: the desktop has no switch of its own.
+/// The line under the Dock switch while desktop only is on: the switch reads on and nothing appears, so the page says why and
+/// where the switch that brings the Dock back is. None while desktop only is off.
+pub fn desktop_only_note(s: &Settings) -> Option<&'static str> {
+    s.desktop_only.then(|| t!("Yalnızca masaüstü açık: Dock, bu anahtar açık olsa bile çalışmaz. Dock'u geri getirmek için Masaüstü sayfasındaki \"Yalnızca rustyfiles masaüstünü kullan\" anahtarını kapatın."))
+}
+
+/// The line on the Masaüstü page: the desktop comes with the Dock, or on its own under desktop only.
 pub fn desktop_comes_with_the_dock() -> &'static str {
-    t!("Masaüstü Dock'la birlikte gelir: açıp kapatmak için Dock sayfasındaki Dock anahtarı kullanılır. Burada yalnızca masaüstünün kendi seçimleri vardır.")
+    t!("Masaüstü Dock'la birlikte gelir: açıp kapatmak için Dock sayfasındaki Dock anahtarı kullanılır. Dock olmadan yalnızca masaüstü için aşağıdaki anahtar açılır.")
 }
 
 // ---------------------------------------------------------------- a part that could not start
@@ -164,11 +188,11 @@ mod tests {
     /// its own desktop, and the Dock's switch on, whatever the file says. Outside the shell nothing changes.
     #[test]
     fn as_the_shell_the_dock_and_its_desktop_run_whatever_the_file_says() {
-        let mut s = Settings { dock_enabled: false, shell_desktop_cover: false, ..Default::default() };
+        let mut s = Settings { dock_enabled: false, shell_desktop_cover: false, desktop_only: true, ..Default::default() };
         hold_on(false, &mut s);
-        assert!(!s.dock_enabled && !s.shell_desktop_cover);
+        assert!(!s.dock_enabled && !s.shell_desktop_cover && s.desktop_only);
         hold_on(true, &mut s);
-        assert!(s.dock_enabled && s.shell_desktop_cover);
+        assert!(s.dock_enabled && s.shell_desktop_cover && !s.desktop_only, "as the shell, desktop only would leave no Start, tray or taskbar");
     }
 
     fn on() -> Settings {
@@ -197,6 +221,28 @@ mod tests {
         }
         assert_eq!(run_flags(&d), [false; 6]);
         assert_eq!(run_flags(&on()), [true; 6]);
+    }
+
+    #[test]
+    fn desktop_only_runs_the_desktop_alone_whatever_the_dock_switch_says() {
+        // off by default, and the host is not wanted for it alone
+        let d = Settings::default();
+        assert!(!d.desktop_only && !host_wanted(&d) && !dock_runs(&d));
+        // dock off, desktop only on: the desktop runs, nothing else does, and the host is wanted for it
+        let only = Settings { desktop_only: true, ..Default::default() };
+        assert!(host_wanted(&only) && !dock_runs(&only));
+        assert_eq!(run_flags(&only), [true, false, false, false, false, false]);
+        // even with the cover held off: desktop only is itself the ask for our desktop
+        let held = Settings { shell_desktop_cover: false, ..only.clone() };
+        assert!(runs(&held, Part::Desktop));
+        // dock on and desktop only on: desktop only wins, the other parts stop
+        let both = Settings { dock_enabled: true, ..only };
+        assert!(host_wanted(&both) && !dock_runs(&both));
+        assert_eq!(run_flags(&both), [true, false, false, false, false, false]);
+        // and turning desktop only off brings the Dock back as its switch says
+        let back = Settings { desktop_only: false, ..both };
+        assert!(dock_runs(&back));
+        assert_eq!(run_flags(&back), [true; 6]);
     }
 
     #[test]

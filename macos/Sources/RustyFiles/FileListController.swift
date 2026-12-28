@@ -772,7 +772,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     /// Everything the file browser shows, hidden while a full-card page (Settings, Home, Disk usage) is up.
     private func hideBrowserViews() {
-        ([commandBar, header, scroll, tileScroll, status, message, privacyButton] as [NSView]
+        ([commandBar, header, scroll, tileScroll, status, message, searchSpinner, privacyButton] as [NSView]
             + millerLeft + [millerNext, millerDivider]).forEach { $0.isHidden = true }
     }
 

@@ -135,11 +135,16 @@ pub fn wait_vsync() {
     }
 }
 
+/// A strip of the monitor's edge narrower than this is no room for a dock. As the Windows shell the work area of a dock that keeps no
+/// room (auto-hide) is the monitor less one pixel (`shellhost::workarea`): the bar was then one pixel high, and the islands that leave
+/// their glass to it stood over a maximised window with no background.
+const LEAST_BAND: i32 = 8;
+
 /// Pure geometry: screen rectangle (device px) of the reserved band on `monitor`.
 pub fn band_rect(monitor: Rect, work: Rect, edge: DockEdge, fallback_thickness: i32) -> Rect {
     match edge {
         DockEdge::Bottom => {
-            if work.bottom < monitor.bottom && work.bottom > monitor.top {
+            if work.bottom <= monitor.bottom - LEAST_BAND && work.bottom > monitor.top {
                 Rect::new(monitor.left, work.bottom, monitor.right, monitor.bottom)
             } else {
                 let t = fallback_thickness.clamp(1, monitor.height().max(1));
@@ -147,7 +152,7 @@ pub fn band_rect(monitor: Rect, work: Rect, edge: DockEdge, fallback_thickness: 
             }
         }
         DockEdge::Top => {
-            if work.top > monitor.top && work.top < monitor.bottom {
+            if work.top >= monitor.top + LEAST_BAND && work.top < monitor.bottom {
                 Rect::new(monitor.left, monitor.top, monitor.right, work.top)
             } else {
                 let t = fallback_thickness.clamp(1, monitor.height().max(1));
@@ -155,7 +160,7 @@ pub fn band_rect(monitor: Rect, work: Rect, edge: DockEdge, fallback_thickness: 
             }
         }
         DockEdge::Right => {
-            if work.right < monitor.right && work.right > monitor.left {
+            if work.right <= monitor.right - LEAST_BAND && work.right > monitor.left {
                 Rect::new(work.right, monitor.top, monitor.right, monitor.bottom)
             } else {
                 let t = fallback_thickness.clamp(1, monitor.width().max(1));
@@ -163,7 +168,7 @@ pub fn band_rect(monitor: Rect, work: Rect, edge: DockEdge, fallback_thickness: 
             }
         }
         DockEdge::Left => {
-            if work.left > monitor.left && work.left < monitor.right {
+            if work.left >= monitor.left + LEAST_BAND && work.left < monitor.right {
                 Rect::new(monitor.left, monitor.top, work.left, monitor.bottom)
             } else {
                 let t = fallback_thickness.clamp(1, monitor.width().max(1));
@@ -757,11 +762,21 @@ pub fn clear() {
     sync(&[]);
 }
 
+/// Whether the bar is no longer an always-on-top window while the islands are. Windows takes that place away from a window put behind
+/// one that has lost it for a moment, and nothing gave it back: the bar then lay under every maximised window, and the islands, which
+/// leave their own glass to it, stood there with no background.
+fn slipped(bar: isize, island: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW};
+    let on_top = |h: isize| h != 0 && unsafe { GetWindowLongPtrW(hwnd_of(h), GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    on_top(island) && !on_top(bar)
+}
+
 fn update_existing(existing: Win, spec: Spec) {
     let h = hwnd_of(existing.hwnd);
     let rect_changed = existing.spec.rect != spec.rect;
     let z_changed = existing.spec.behind_hwnd != spec.behind_hwnd
-        || (spec.behind_hwnd != 0 && island::is_above(existing.hwnd, spec.behind_hwnd));
+        || (spec.behind_hwnd != 0 && island::is_above(existing.hwnd, spec.behind_hwnd))
+        || slipped(existing.hwnd, spec.behind_hwnd);
 
     match existing.kind {
         SurfaceKind::Glass => {
@@ -1039,6 +1054,41 @@ mod tests {
         assert_eq!(kind_for(Style::MergeBar, false, false), SurfaceKind::Layered);
     }
 
+    /// A bar that lost its always-on-top place gets it back at the next look, right behind the islands. Real windows, far off the screen.
+    #[test]
+    fn a_bar_that_fell_under_the_other_windows_comes_back_behind_the_islands() {
+        use windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST;
+        let rect = Rect::new(-30000, -30000, -29900, -29960);
+        let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let island = unsafe { CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP, rect.left, rect.top, 10, 10, None, None, None, None) }.unwrap();
+        let spec = Spec {
+            mon: 4_000_001,
+            rect,
+            edge: DockEdge::Bottom,
+            style: Style::Solid,
+            dark: true,
+            use_glass: false,
+            shape: [0.0, 0.0, 100.0, 40.0],
+            radius_px: 0.0,
+            rim_edges: [0.0; 4],
+            alpha: 1.0,
+            solid_theme: None,
+            behind_hwnd: island.0 as isize,
+        };
+        let bar = create(spec).unwrap();
+        let low = |after: HWND| unsafe { SetWindowPos(hwnd_of(bar.hwnd), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+        assert!(!slipped(bar.hwnd, spec.behind_hwnd));
+        low(HWND_NOTOPMOST);
+        assert!(slipped(bar.hwnd, spec.behind_hwnd));
+        update_existing(bar, spec);
+        assert!(!slipped(bar.hwnd, spec.behind_hwnd));
+        assert!(island::is_above(spec.behind_hwnd, bar.hwnd));
+        unsafe {
+            let _ = DestroyWindow(hwnd_of(bar.hwnd));
+            let _ = DestroyWindow(island);
+        }
+    }
+
     #[test]
     fn wake_recovery_clears_refused_monitors_and_reports_pending_retry() {
         let _ = recover_after_wake();
@@ -1260,6 +1310,17 @@ mod tests {
         // a taller side island is followed too
         let tall = Rect::new(2250, 1368, 2550, 1440);
         assert_eq!(union_rects(&[l, m, tall]), Some(Rect::new(10, 1368, 2550, 1440)));
+    }
+
+    #[test]
+    fn a_work_area_less_one_pixel_keeps_no_room_and_the_bar_has_its_own_height() {
+        let one = |l, t, r, b| Rect::new(MON.left + l, MON.top + t, MON.right - r, MON.bottom - b);
+        assert_eq!(band_rect(MON, one(0, 0, 0, 1), DockEdge::Bottom, 48), Rect::new(0, 1392, 2560, 1440));
+        assert_eq!(band_rect(MON, one(0, 1, 0, 0), DockEdge::Top, 48), Rect::new(0, 0, 2560, 48));
+        assert_eq!(band_rect(MON, one(0, 0, 1, 0), DockEdge::Right, 48), Rect::new(2512, 0, 2560, 1440));
+        assert_eq!(band_rect(MON, one(1, 0, 0, 0), DockEdge::Left, 48), Rect::new(0, 0, 48, 1440));
+        // room that is kept is taken as it is
+        assert_eq!(band_rect(MON, one(0, 0, 0, 40), DockEdge::Bottom, 48), Rect::new(0, 1400, 2560, 1440));
     }
 
     #[test]

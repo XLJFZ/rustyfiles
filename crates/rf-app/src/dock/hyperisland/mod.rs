@@ -81,7 +81,7 @@ fn hyper_mut(cx: &mut App) -> Option<&mut Hyper> {
 
 /// The settings were read (at the Dock's start, and whenever the file is read again): HyperIsland starts or stops with its switch.
 pub(crate) fn on_settings(cx: &mut App) {
-    let want = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland);
+    let want = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland && !s.desktop_only);
     sources::set_lock_keys(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland_lock_keys));
     match (want, cx.has_global::<Hyper>()) {
         (true, false) => start(cx),

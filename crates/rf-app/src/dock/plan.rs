@@ -484,6 +484,13 @@ pub(super) fn leading_rect(glass: Rect, edge: rf_win::dock::layout::DockEdge, wi
     edge_axes_back(Rect::new(r.left, r.top, r.left + px(width, unit).clamp(0, r.width()), r.bottom), edge)
 }
 
+/// `glass` (screen coordinates) with its beginning along the edge `by` device px later, and never past its end.
+pub(super) fn begun_later(glass: Rect, edge: rf_win::dock::layout::DockEdge, by: i32) -> Rect {
+    use rf_win::dock::layout::{edge_axes, edge_axes_back};
+    let r = edge_axes(glass, edge);
+    edge_axes_back(Rect { left: (r.left + by).min(r.right), ..r }, edge)
+}
+
 /// Keep the leading row fixed while the app icons magnify or compact (issue 1939).
 pub(super) fn align_leading(mut frame: Frame) -> Frame {
     for (x, _) in &mut frame.spans {
@@ -715,6 +722,21 @@ pub fn initial(name: &str) -> String {
 mod tests {
     use super::*;
     use rf_win::dock::hover::slot_spans;
+
+    #[test]
+    fn a_glass_that_begins_later_keeps_its_end_and_its_height() {
+        use rf_win::dock::layout::DockEdge;
+        let glass = Rect::new(800, 1980, 3480, 2088);
+        for edge in [DockEdge::Bottom, DockEdge::Top] {
+            assert_eq!(super::begun_later(glass, edge, 458), Rect::new(1258, 1980, 3480, 2088));
+            assert_eq!(super::begun_later(glass, edge, 0), glass);
+            assert_eq!(super::begun_later(glass, edge, 9000).width(), 0);
+        }
+        let side = Rect::new(5000, 300, 5108, 1900);
+        for edge in [DockEdge::Right, DockEdge::Left] {
+            assert_eq!(super::begun_later(side, edge, 100), Rect::new(5000, 400, 5108, 1900));
+        }
+    }
 
     /// The islands are made before the host holds their dock, so the first width an island asks for is dropped. It must not be
     /// remembered as sent: the next frame has to ask again with the width the vertical edge really needs (issue 2192).

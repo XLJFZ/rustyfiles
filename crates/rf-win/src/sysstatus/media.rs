@@ -387,6 +387,58 @@ fn take_off(mgr: &GlobalSystemMediaTransportControlsSessionManager, sessions: Op
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewMedia {
+    pub source: String,
+    pub playing: bool,
+    pub actions: Vec<Transport>,
+}
+
+// Never send a global media key. A browser can have several media sessions under
+// one ID, so only expose actions when there is exactly one matching session.
+pub fn preview_media(win: crate::dock::winops::WinRef, key: &str, action: Option<(&PreviewMedia, Transport)>) -> Option<PreviewMedia> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    struct Apartment;
+    impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize() } } }
+    let _guard = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok().then(|| Apartment);
+    if !win.is_still() { return None; }
+    let manager = manager()?;
+    let exe = crate::tasklist::process_exe_path(win.pid);
+    let id = crate::dock::identity::process_aumid(win.pid);
+    // (a browser's installed site runs in the browser's own process, so only its own id tells it: its window never gets the browser's player)
+    let site = key.contains("_crx_");
+    let mut matched = Reader::sessions(&manager).into_iter().filter(|s| {
+        let src = id_of(s);
+        !src.is_empty() && (src.eq_ignore_ascii_case(key)
+            || !site && (id.as_ref().is_some_and(|id| src.eq_ignore_ascii_case(id))
+                || exe.as_ref().is_some_and(|p| is_program_of(&src, p))))
+    });
+    let session = matched.next()?;
+    if matched.next().is_some() { return None; }
+    let info = session.GetPlaybackInfo().ok()?;
+    let playing = info.PlaybackStatus().ok()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let c = info.Controls().ok()?;
+    let toggle = c.IsPlayPauseToggleEnabled().unwrap_or(false);
+    let mut actions = Vec::new();
+    if c.IsPreviousEnabled().unwrap_or(false) { actions.push(Transport::Previous); }
+    if toggle || (if playing { c.IsPauseEnabled() } else { c.IsPlayEnabled() }).unwrap_or(false) { actions.push(Transport::PlayPause); }
+    if c.IsNextEnabled().unwrap_or(false) { actions.push(Transport::Next); }
+    if actions.is_empty() { return None; }
+    let state = PreviewMedia { source: id_of(&session), playing, actions };
+    if let Some((expected, command)) = action {
+        if &state != expected || !state.actions.contains(&command) || !win.is_still() { return None; }
+        let op = match command {
+            Transport::Previous => session.TrySkipPreviousAsync(),
+            Transport::Next => session.TrySkipNextAsync(),
+            Transport::PlayPause if toggle => session.TryTogglePlayPauseAsync(),
+            Transport::PlayPause if playing => session.TryPauseAsync(),
+            Transport::PlayPause => session.TryPlayAsync(),
+        };
+        let _ = op.ok()?.join();
+    }
+    Some(state)
+}
+
 fn manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
     GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()
 }

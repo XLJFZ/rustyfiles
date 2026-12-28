@@ -234,10 +234,16 @@ pub enum SharedDelete {
     Unavailable,
 }
 
+/// Whether the helper reaches the very items `paths` name: it makes plain calls, so asked for `Notes.` it would delete the `Notes`
+/// beside it. The caller's other way takes such a name as written, or refuses it.
+fn helper_takes(paths: &[std::path::PathBuf]) -> bool {
+    paths.iter().all(|p| rf_win::fileops::refuse_look_alike(p).is_ok())
+}
+
 /// Deletes items of the Public Desktop through the helper when the switch is on: the helper asks the user itself (any program of the
 /// user can reach it, so the yes is never the caller's to give) and Windows asks nothing. Blocking: not on the interface's thread.
 pub fn delete_shared(paths: &[std::path::PathBuf]) -> SharedDelete {
-    if !ON.load(Ordering::Relaxed) {
+    if !ON.load(Ordering::Relaxed) || !helper_takes(paths) {
         return SharedDelete::Unavailable;
     }
     let req = rf_elevate::Request::DeleteShared(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect());
@@ -338,4 +344,17 @@ pub fn toggle(on: bool, cx: &mut App) {
         cx.update(|cx| cx.refresh_windows());
     })
     .detach();
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn a_name_with_a_dot_or_a_space_at_its_end_is_not_deleted_through_the_helper() {
+        let desktop = std::path::Path::new(r"C:\Users\Public\Desktop");
+        let takes = |names: &[&str]| super::helper_takes(&names.iter().map(|n| desktop.join(n)).collect::<Vec<_>>());
+        assert!(takes(&["Notes", "Steam.lnk"]));
+        for name in ["Notes.", "Notes ", "nul"] {
+            assert!(!takes(&["Steam.lnk", name]), "{name:?}");
+        }
+    }
 }

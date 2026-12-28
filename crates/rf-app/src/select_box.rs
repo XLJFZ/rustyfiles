@@ -420,7 +420,7 @@ fn close_open(cx: &mut App) {
         return;
     }
     let w = p.window;
-    gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    crate::fluent_menu::end_active_look(p.owner, cx);
     cx.defer(move |cx| {
         let _ = w.update(cx, |_, window, _| window.remove_window());
     });

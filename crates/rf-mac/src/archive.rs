@@ -13,9 +13,10 @@ use rf_core::entry::{Entry, EntryKind, attrs};
 use crate::{Folder, SortColumn};
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi::export(Display)]
 pub enum ArchiveError {
     /// The archive is encrypted and no password (or a wrong one) was given.
-    #[error("password needed")]
+    #[error("{}", rf_archive::PasswordError::Required)]
     PasswordNeeded,
     #[error("{message}")]
     Failed { message: String },
@@ -62,7 +63,7 @@ pub fn is_archive(path: String) -> bool {
 #[derive(uniffi::Object)]
 pub struct Archive {
     path: PathBuf,
-    password: Option<String>,
+    password: Option<rf_archive::Password>,
     /// Every folder inside the archive (by its path, "" for the top) and what is directly in it.
     /// Folders the archive implies without storing them ("a/b/c.txt" alone) are made up here.
     tree: BTreeMap<String, Vec<Entry>>,
@@ -79,7 +80,7 @@ impl Archive {
     #[uniffi::constructor]
     pub fn open(path: String, password: Option<String>) -> Result<Arc<Self>, ArchiveError> {
         let p = PathBuf::from(&path);
-        let opts = rf_archive::Options { password: password.clone(), only: Vec::new(), max_bytes: None, taken: Default::default() };
+        let opts = rf_archive::Options { password: password.map(Into::into), ..Default::default() };
         let entries = rf_archive::list_with(&p, &opts).map_err(ArchiveError::from_anyhow)?;
         let mut tree: BTreeMap<String, BTreeMap<String, Entry>> = BTreeMap::new();
         tree.entry(String::new()).or_default();
@@ -114,7 +115,7 @@ impl Archive {
             }
         }
         let tree = tree.into_iter().map(|(k, v)| (k, v.into_values().collect())).collect();
-        Ok(Arc::new(Archive { path: p, password, tree }))
+        Ok(Arc::new(Archive { path: p, password: opts.password, tree }))
     }
 
     /// Whether `inner` ("" for the top, "a/b") is a folder in the archive.
@@ -188,7 +189,7 @@ impl Archive {
 impl Archive {
     fn extract_max(&self, inner_paths: Vec<String>, dest: String, max_bytes: Option<u64>) -> Result<u64, ArchiveError> {
         let only = inner_paths.iter().map(|p| norm(p)).collect();
-        let opts = rf_archive::Options { password: self.password.clone(), only, max_bytes, taken: Default::default() };
+        let opts = rf_archive::Options { password: self.password.clone(), only, max_bytes, ..Default::default() };
         let stats = rf_archive::extract_with(&self.path, Path::new(&dest), &opts, &mut |_| {}, &|| false)
             .map_err(ArchiveError::from_anyhow)?;
         // (without an error, opening or copying the selection would do nothing and not say so)
@@ -203,7 +204,7 @@ impl Archive {
     }
 
     fn options(&self) -> rf_archive::Options {
-        rf_archive::Options { password: self.password.clone(), only: Vec::new(), max_bytes: None, taken: Default::default() }
+        rf_archive::Options { password: self.password.clone(), ..Default::default() }
     }
 }
 

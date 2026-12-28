@@ -165,7 +165,7 @@ impl LookManager {
         let options = gpui::WindowOptions {
             display_id,
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(r.x), px(r.y)), size: gpui::size(px(r.w), px(r.h)) })),
-            window_min_size: Some(gpui::size(px(320.), px(180.))),
+            window_min_size: Some(gpui::size(px(geometry::MIN_SIZE.0), px(geometry::MIN_SIZE.1))),
             window_background: backdrop(&s),
             focus: s.look_focus_on_open,
             ..rf_ui::title_bar::window_options()

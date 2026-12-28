@@ -370,6 +370,19 @@ pub fn is_open(cx: &App) -> bool {
     panel(cx).is_some_and(|p| p.open.is_some() || p.after.is_some())
 }
 
+/// The panel that is open on this monitor's dock (not one that is on its way out).
+pub(super) fn open_on(mon: MonId, cx: &App) -> Option<PanelId> {
+    panel(cx).and_then(|p| p.open).filter(|_| host::active(cx) == mon)
+}
+
+/// A panel opened or closed: the right islands draw their buttons again (the open panel's button keeps a plate, `right.rs`). Not an
+/// update of the island: a key pressed in the tray strip opens a panel from inside one.
+fn right_islands_follow(cx: &mut App) {
+    for right in host::right_islands(cx) {
+        cx.notify(right.entity_id());
+    }
+}
+
 /// Whether `hwnd` is one of the dock's panel windows.
 pub(super) fn is_panel_window(hwnd: isize, cx: &App) -> bool {
     hwnd != 0 && panel(cx).is_some_and(|p| p.slots.iter().any(|s| s.hwnd == hwnd))
@@ -574,8 +587,10 @@ fn open_waiting(cx: &mut App) {
 /// With "Start and search in the middle" the Start panel opens in the middle of the screen, as Windows 11's does, not lined up with
 /// its island's left edge (that put it off-centre once there were many apps; Discord, 2026-12-15). It then no longer shares its
 /// island's corner, so it opens as an ordinary pop-up (`grow_host::fits`) rather than growing out of the island.
+/// Start's island is the left one, or the middle one where the two are shared (one island): asked only about the left one, the panel
+/// lined up with the shared island's edge. No other panel opens from the middle island.
 fn centred_for_start(kind: Kind, rect: Rect, work: Rect, cx: &App) -> Rect {
-    if kind == Kind::Left && host::start_in_middle(cx) { geo::centred_in(rect, work) } else { rect }
+    if kind == host::leading_kind(cx) && host::start_in_middle(cx) { geo::centred_in(rect, work) } else { rect }
 }
 
 /// Where a panel of `size` stands above the island `kind`. A panel that grows keeps the place its grown glass is counted from. An
@@ -722,6 +737,7 @@ fn open_panel(id: PanelId, cx: &mut App) {
         p.serial
     };
     start_state_changed(id, true, cx);
+    right_islands_follow(cx);
     // Reversing the close animation can reopen Start in a different tone.
     let palette = panel_palette(dark);
     palette.install(cx.global::<rf_ui::Theme>().font_family.clone(), cx);
@@ -816,6 +832,14 @@ pub fn side_glass_moved(mon: MonId, cx: &mut App) {
     }
     let Some(id) = panel(cx).and_then(|p| p.open) else { return };
     cx.defer(move |cx| refit(id, None, cx));
+}
+
+/// The middle island's glass begins somewhere else on this monitor (a low dock whose apps changed): Start opened from it follows.
+/// Deferred like [`side_glass_moved`].
+pub(super) fn lead_moved(mon: MonId, cx: &mut App) {
+    if host::active(cx) == mon && shared_start_open(cx) {
+        cx.defer(|cx| refit(PanelId::START, None, cx));
+    }
 }
 
 /// The open panel's window is placed again with the size it has (its glass has finished going to a new size: `grow_host::end_resize`).
@@ -1096,6 +1120,7 @@ pub fn close(cause: CloseCause, cx: &mut App) {
     if let Some(left) = left {
         left.update(cx, |l, cx| if id == PanelId::START { l.panel_changed(false, cx) } else { cx.notify() });
     }
+    right_islands_follow(cx);
     hooks.on_close(cx);
     let restore = cause.restores_foreground();
     let wait_ms = match wait {
@@ -1156,6 +1181,7 @@ fn put_away_now(id: PanelId, cx: &mut App) {
         p.typed.clear();
     }
     start_state_changed(id, false, cx);
+    right_islands_follow(cx);
     hooks.on_close(cx);
     // (a panel that was growing out of its island: the island has its glass, the window its region and frame back; before the window
     // goes, so the island never stands without a glass for a frame)

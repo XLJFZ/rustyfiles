@@ -286,10 +286,12 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("windows_file_explorer_theme", Some(AppearanceWindow), Top),
     p("explorer_metrics", Some(AppearanceWindow), Child),
     p("compact_menus", Some(AppearanceWindow), Child),
+    p("menu_close_submenu_on_leave", Some(AppearanceWindow), Child),
     p("commandbar_over_list", Some(AppearanceWindow), Child),
     p("animations", Some(AppearanceWindow), Top),
     p("selection_fade_ms", Some(AppearanceWindow), Top),
     p("folder_animations", Some(AppearanceWindow), Child),
+    p("folder_animation_speed", Some(AppearanceWindow), Child),
     p("folder_animations_on_tabs", Some(AppearanceWindow), Child),
     p("show_scrollbar", Some(AppearanceWindow), Top),
     p("scrollbar_always", Some(AppearanceWindow), Child),
@@ -314,12 +316,14 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("toolbar_commands", Some(AppearanceBars), Child),
     p("address_commands", Some(AppearanceBars), Top),
     p("address_real_names", Some(AppearanceBars), Top),
+    p("address_slashes", Some(AppearanceBars), Top),
     p("drive_menu_on_path_click", Some(AppearanceBars), Top),
     p("bookmarks_bar", Some(AppearanceBars), Top),
     p("bookmarks_live_drag", Some(AppearanceBars), Child),
     p("bookmarks_bar_tab_height", Some(AppearanceBars), State),
     // 1.2 appearance/sidebar
     p("sidebar_rail", Some(AppearanceSidebar), Top),
+    p("sidebar_rail_opens_on_hover", Some(AppearanceSidebar), Top),
     p("sidebar_user_folders", Some(AppearanceSidebar), Top),
     p("sidebar_recent", Some(AppearanceSidebar), Top),
     p("history_excluded", Some(AppearanceSidebar), Top),
@@ -337,6 +341,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("sidebar_eject_button", Some(AppearanceSidebar), Child),
     p("hidden_drives", Some(AppearanceSidebar), Child),
     p("hidden_places", Some(AppearanceSidebar), Child),
+    p("drive_order", Some(AppearanceSidebar), State),
     p("drive_places", Some(AppearanceSidebar), State),
     p("drive_place_icons", Some(AppearanceSidebar), State),
     p("show_libraries", Some(AppearanceSidebar), Top),
@@ -394,6 +399,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_leave_digits", Some(DockStart), Top),
     p("dock_start_main_only", Some(Dock), Child),
     p("dock_autohide", Some(Dock), Top),
+    p("dock_autohide_keep_room", Some(Dock), Child),
     p("dock_autohide_windows", Some(Dock), Child),
     p("dock_autohide_delay", Some(Dock), Child),
     p("dock_autohide_slide", Some(Dock), Child),
@@ -404,6 +410,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("shell_taskbar_fully_hidden", Some(Dock), Child),
     p("dock_minimize_flight", Some(Dock), Child),
     p("dock_gap_menu", Some(Dock), Top),
+    p("dock_gap_click_at_once", Some(Dock), Top),
     // 1.3 dock/look
     p("dock_backdrop_always", Some(DockLook), Top),
     p("dock_unified", Some(DockLook), Top),
@@ -421,6 +428,8 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_icon_gap", Some(DockLook), Top),
     p("dock_labels", Some(DockLook), Top),
     p("dock_text_color", Some(DockLook), Top),
+    p("dock_windows_font", Some(DockLook), Top),
+    p("dock_active_accent", Some(DockLook), Top),
     p("dock_lively", Some(DockLook), Top),
     p("dock_start_grow", Some(DockLook), Top),
     p("dock_lock_icons", Some(DockLook), Top),
@@ -428,6 +437,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_apps_left", Some(DockStart), Top),
     p("dock_left_centre", Some(DockStart), Top),
     p("dock_left_centre_space", Some(DockStart), Child),
+    p("dock_left_width", Some(DockStart), Child),
     p("dock_own_start", Some(DockStart), Top),
     p("dock_start_icon", Some(DockStart), Child),
     p("dock_start_app_overview", Some(DockStart), Child),
@@ -441,12 +451,15 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_weather_city", Some(DockStart), Top),
     p("dock_weather_location", Some(DockStart), Child),
     p("dock_weather_fahrenheit", Some(DockStart), Child),
+    p("dock_weather_colors", Some(DockStart), Child),
     // 1.3 dock/apps
     p("dock_hyperisland", Some(DockApps), Top),
     p("dock_hyperisland_lock_keys", Some(DockApps), Child),
     p("dock_hover_previews", Some(DockApps), Top),
     p("dock_preview_size", Some(DockApps), Child),
+    p("dock_preview_close_ms", Some(DockApps), Child),
     p("dock_preview_near", Some(DockApps), Child),
+    p("dock_preview_controls", Some(DockApps), Child),
     p("dock_preview_middle_close", Some(DockApps), Child),
     p("dock_middle_click_end_task", Some(DockApps), Top),
     p("dock_app_menu", Some(DockApps), Top),
@@ -476,6 +489,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_tray_all_icons", Some(DockTray), Child),
     p("dock_tray_compact", Some(DockTray), Child),
     p("dock_tray_two_rows", Some(DockTray), Child),
+    p("dock_tray_chevron_left", Some(DockTray), Child),
     p("dock_status_order", Some(DockTray), Top),
     p("dock_status_hidden", Some(DockTray), Top),
     p("dock_show_desktop", Some(DockTray), Top),
@@ -486,6 +500,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_volume_mixer", Some(DockTray), Child),
     p("dock_volume_right_click_menu", Some(DockTray), Top),
     p("shell_volume_keys", Some(DockTray), Top),
+    p("dock_hide_volume_popup", Some(DockTray), Top),
     p("dock_own_calendar", Some(DockTray), Top),
     p("dock_calendar_url", Some(DockTray), Child),
     p("dock_clock_seconds", Some(DockTray), Top),
@@ -502,6 +517,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_switcher_leave_grave", Some(DockAltTab), Top),
     // 1.3 dock/desktop
     p("shell_desktop_cover", Some(DockDesktop), Hero),
+    p("desktop_only", Some(DockDesktop), Top),
     p("desktop_show_icons", Some(DockDesktop), Top),
     p("desktop_corner_radius", Some(DockDesktop), Top),
     p("desktop_live_wallpaper", Some(DockDesktop), Top),
@@ -531,6 +547,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("tile_flip", Some(FilesView), Child),
     p("thumb_app_badge", Some(FilesView), Child),
     p("thumb_sharp_pixels", Some(FilesView), Child),
+    p("thumb_real_size", Some(FilesView), Child),
     p("sound_waves", Some(FilesView), Child),
     p("sound_hover_play", Some(FilesView), Child),
     p("windows_placeholder_icons", Some(FilesView), Child),
@@ -546,13 +563,16 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("tile_name_lines", Some(FilesView), Top),
     p("tile_size_line", Some(FilesView), Top),
     p("grid_fill_width", Some(FilesView), Top),
+    p("grid_center", Some(FilesView), Top),
     p("heatmap", Some(FilesView), Top),
     p("heatmap_style", Some(FilesView), Child),
+    p("heatmap_date", Some(FilesView), Child),
     // 1.4 files/layout
     p("sync_layout", Some(FilesLayout), Top),
     p("default_view", Some(FilesLayout), Top),
     p("column_view_start_at_folder", Some(FilesLayout), Top),
     p("column_view_keep_open", Some(FilesLayout), Top),
+    p("column_view_open_unselected", Some(FilesLayout), Top),
     p("folders_follow_sort", Some(FilesLayout), Top),
     p("remember_folded_groups", Some(FilesLayout), Top),
     p("name_column_fills", Some(FilesLayout), Top),
@@ -573,6 +593,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("double_click_up", Some(FilesBehaviour), Top),
     p("middle_click_up", Some(FilesBehaviour), Top),
     p("ctrl_double_new_tab", Some(FilesBehaviour), Top),
+    p("ctrl_double_other_pane", Some(FilesBehaviour), Top),
     p("this_pc_opens_home", Some(FilesBehaviour), Top),
     p("item_hover_details", Some(FilesBehaviour), Top),
     p("type_to_filter", Some(FilesBehaviour), Top),
@@ -614,6 +635,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     // 1.4 files/archives
     p("browse_archives", Some(FilesArchives), Top),
     p("archives_open_in", Some(FilesArchives), Child),
+    p("mount_disk_images_on_open", Some(FilesArchives), Top),
     p("archive_remember_passwords", Some(FilesArchives), Top),
     p("quick_compress", Some(FilesArchives), Top),
     p("quick_extract", Some(FilesArchives), Top),
@@ -628,6 +650,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("folder_sizes_on_network", Some(FilesSizes), Child),
     p("folder_size_on_disk", Some(FilesSizes), Child),
     p("folder_size_on_hover", Some(FilesSizes), Top),
+    p("folder_contents_on_hover", Some(FilesSizes), Top),
     p("preview_folder_size_on_request", Some(FilesSizes), Top),
     p("folder_sizes_everything", Some(FilesSizes), Top),
     p("duplicates_min_mb", Some(FilesSizes), Top),
@@ -673,6 +696,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("tab_shows_path", Some(Tabs), Top),
     p("tab_terminal_button", Some(Tabs), Top),
     p("tabs_reach_top", Some(Tabs), Top),
+    p("tab_wheel_switch", Some(Tabs), Top),
     p("vertical_tabs", Some(Tabs), Top),
     p("vertical_tabs_collapsed", Some(Tabs), Child),
     p("vertical_tabs_width", Some(Tabs), State),
@@ -687,6 +711,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("pane_nav_buttons", Some(DualPane), Top),
     p("dual_pane_tab_titles", Some(DualPane), Top),
     p("dual_pane_tab_card", Some(DualPane), Top),
+    p("dual_pane_status", Some(DualPane), Top),
     p("dual_pane_split", Some(DualPane), State),
     // 1.6 contextmenu
     p("menu", Some(ContextMenu), Top),
@@ -699,8 +724,10 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("preview_details", Some(PreviewPane), Child),
     p("preview_folder_contents", Some(PreviewPane), Child),
     p("preview_autoplay_video", Some(PreviewPane), Child),
+    p("preview_autoplay_audio", Some(PreviewPane), Child),
     p("preview_narrow_mode", Some(PreviewPane), Child),
     p("preview_compare", Some(PreviewPane), Child),
+    p("preview_prefetch_jpeg", Some(PreviewPane), Top),
     p("preview_pdf_own", Some(PreviewPane), Top),
     p("preview_width", Some(PreviewPane), State),
     p("preview_height", Some(PreviewPane), State),
@@ -719,6 +746,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("web_search", Some(HyperSearch), Top),
     p("quick_search_bookmarks", Some(HyperSearch), Top),
     p("quick_search_recent", Some(HyperSearch), Top),
+    p("quick_search_preview_keys", Some(HyperSearch), Top),
     p("quick_search_bar", Some(HyperSearch), Top),
     p("quick_search_bar_moved", Some(HyperSearch), Child),
     p("quick_search_allow_fullscreen", Some(HyperSearch), Top),
@@ -737,12 +765,14 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("keybindings", Some(Shortcuts), Top),
     p("palette_folder_history", Some(Shortcuts), Top),
     p("tab_focus_cycle", Some(Shortcuts), Top),
+    p("tab_switches_panes", Some(Shortcuts), Top),
     p("backspace_to_parent", Some(Shortcuts), Top),
     p("tc_keys", Some(Shortcuts), Top),
     p("tc_confirm_ops", Some(Shortcuts), Child),
     p("tc_arrows_unmark", Some(Shortcuts), Child),
     // 1.9 input/global
     p("shell_clip_panel", Some(ShortcutsGlobal), Top),
+    p("clip_keep_pins", Some(ShortcutsGlobal), Child),
     // (new in M33, design 6.11: group "As the Windows shell")
     p("dock_leave_win_shift_s", Some(ShortcutsGlobal), Top),
     p("dock_leave_win_v", Some(ShortcutsGlobal), Top),
@@ -896,6 +926,8 @@ pub(crate) enum Needs {
     AsShellNoHistory,
     /// The dock runs in separate-islands layout (not One island or Always one bar).
     SeparateIslands,
+    /// The normal battery icon is shown (not the filled block look, which always shows the number).
+    NormalBatteryIcon,
 }
 
 /// Whether rustyfiles is the Windows shell (never on Linux, which has no Dock).
@@ -928,6 +960,7 @@ impl Needs {
             Needs::AsShell => as_shell(),
             Needs::AsShellNoHistory => as_shell() && !s.shell_clip_panel,
             Needs::SeparateIslands => s.dock_enabled && !s.dock_unified && !s.dock_backdrop_always,
+            Needs::NormalBatteryIcon => s.dock_enabled && !s.dock_battery_block,
         }
     }
 
@@ -944,7 +977,7 @@ impl Needs {
             }),
             Needs::Switcher => Some(|s| s.shell_own_switcher = true),
             Needs::TrayHost => Some(|s| s.shell_tray_host = true),
-            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory | Needs::SeparateIslands => None,
+            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory | Needs::SeparateIslands | Needs::NormalBatteryIcon => None,
         }
     }
 
@@ -965,6 +998,7 @@ impl Needs {
             Needs::Switcher => t!("Alt+Tab Windows'unkini açıyor: bu ayar yalnızca “Alt+Tab rustyfiles'ın pencere değiştiricisini açsın” açıkken işe yarar."),
             Needs::TrayHost => t!("Programların tepsi simgeleri Dock'ta değil: bu ayar yalnızca “Programların tepsi simgeleri Dock'ta” açıkken işe yarar."),
             Needs::SeparateIslands => t!("Bu ayar yalnızca ayrı adalar düzeninde geçerlidir; Tek ada veya Her zaman tek çubuk seçiliyken kullanılamaz."),
+            Needs::NormalBatteryIcon => t!("Bu ayar yalnızca normal pil simgesini değiştirir; dolu blok görünümü sayıyı her zaman gösterir."),
         }
     }
 }
@@ -1268,8 +1302,10 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("tint", "Arka plan rengi", Shown::Name),
     ("animations", "Animasyonlar", Shown::Name),
     ("folder_animations", "Klasör geçişleri", Shown::Name),
+    ("folder_animation_speed", "Klasör geçişlerinin hızı", Shown::Name),
     ("folder_animations_on_tabs", "Sekme değiştirirken de geçiş oynat", Shown::Switch),
     ("compact_menus", "Kompakt menüler", Shown::Switch),
+    ("menu_close_submenu_on_leave", "İmleç çıkınca alt menüleri kapat", Shown::Switch),
     ("compact_window", "Kompakt pencere", Shown::Switch),
     ("explorer_metrics", "Dosya Gezgini'nin boyutları ve aralıkları", Shown::Switch),
     ("scrollbar_always", "Kaydırma çubuğu hep görünsün", Shown::Switch),
@@ -1301,6 +1337,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("sidebar_medium", "Kenar çubuğu satırları", Shown::Name),
     ("sidebar_network_drives_apart", "Ağ sürücüleri Ağ bölümünde", Shown::Switch),
     ("sidebar_rail", "Dar kenar çubuğu (yalnızca simgeler)", Shown::Switch),
+    ("sidebar_rail_opens_on_hover", "Dar kenar çubuğu üzerine gelince açılsın", Shown::Switch),
     ("sidebar_recycle_place", "Geri Dönüşüm Kutusu'nun yeri", Shown::Name),
     ("sidebar_text_percent", "Kenar çubuğunda yazı boyutu", Shown::Name),
     ("sidebar_tree", "Klasör ağacı", Shown::Switch),
@@ -1335,11 +1372,13 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("tabs_fit_names", "Sekmeler adları kadar geniş", Shown::Switch),
     ("inactive_tab_style", "Etkin olmayan sekmeler", Shown::Name),
     ("tabs_reach_top", "Pencere büyükken sekmeler ekranın üst kenarına kadar", Shown::Switch),
+    ("tab_wheel_switch", "Geniş pencerelerde fare tekerleğiyle sekme değiştir", Shown::Switch),
     ("dual_pane_close", "Çift bölme kapanınca kapanan bölme", Shown::Name),
     ("dual_pane_new_tabs", "Yeni sekmeleri çift bölmeyle aç", Shown::Switch),
     ("dual_pane_paths", "Çift bölmede her bölmenin yolu", Shown::Switch),
     ("pane_nav_buttons", "Çift bölmede her bölmenin Geri ve Yukarı düğmeleri", Shown::Switch),
     ("dual_pane_tab_card", "Sekmenin üzerine gelince öbür bölmenin klasörü", Shown::Switch),
+    ("dual_pane_status", "Çift bölmede her bölmenin durum bilgisi", Shown::Switch),
     ("dual_pane_tab_titles", "Sekme başlığında iki klasör", Shown::Switch),
     ("dual_pane_vertical", "Bölmeler", Shown::Name),
     ("reveal_single_pane", "\"Klasörde göster\" istekleri tek bölmede açılsın", Shown::Switch),
@@ -1350,6 +1389,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("compact_items", "Sıkışık öğeler", Shown::Switch),
     ("heatmap", "Son değişiklikler ısı haritası", Shown::Switch),
     ("heatmap_style", "Isı haritası stili", Shown::Name),
+    ("heatmap_date", "Isı haritası tarihi", Shown::Name),
     ("hide_shortcut_arrows", "Kısayol oklarını gizle", Shown::Switch),
     ("hide_shortcut_extensions", "Kısayol uzantılarını gizle", Shown::Switch),
     ("list_thumbnails", "Liste düzeninde de", Shown::Switch),
@@ -1365,11 +1405,13 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("show_thumbnails", "Küçük resimleri göster", Shown::Switch),
     ("thumb_app_badge", "Küçük resimlerde uygulamanın simgesi", Shown::Switch),
     ("thumb_sharp_pixels", "Çok küçük resimlerin pikselleri keskin", Shown::Switch),
+    ("thumb_real_size", "Küçük resim dosyaları gerçek boyutunda", Shown::Switch),
     ("sound_waves", "Seslerin dalga biçimi", Shown::Name),
     ("sound_hover_play", "Seslerin dalga biçimi", Shown::Name),
     ("tile_name_lines", "Izgarada ad satırları", Shown::Name),
     ("tile_size_line", "Izgarada adın altında boyut", Shown::Switch),
     ("grid_fill_width", "Döşemeler satırı doldurur", Shown::Switch),
+    ("grid_center", "Döşemeleri ortala", Shown::Switch),
     ("video_badge", "Videolarda oynat işareti", Shown::Name),
     ("video_badge_corner", "Videolarda oynat işareti", Shown::Name),
     ("tile_flip", "Videoların üzerinde kaydırarak gezin", Shown::Switch),
@@ -1390,8 +1432,10 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("sync_layout", "Her klasörde aynı düzen ve sıralama", Shown::Switch),
     ("address_commands", "Adres çubuğundan komut çalıştır", Shown::Switch),
     ("address_real_names", "Adres çubuğunda klasörlerin gerçek adları", Shown::Switch),
+    ("address_slashes", "Adres çubuğunda ok yerine eğik çizgi", Shown::Switch),
     ("backspace_to_parent", "Backspace ile üst klasöre git", Shown::Switch),
     ("ctrl_double_new_tab", "Ctrl+çift tıklamayla klasörü yeni sekmede aç", Shown::Switch),
+    ("ctrl_double_other_pane", "Çift bölmede Ctrl+çift tıklamayla klasörü diğer bölmede aç", Shown::Switch),
     ("details_box_in_columns", "Ayrıntılar'da seçim kutusu yalnızca sütunların içinden başlasın", Shown::Switch),
     ("details_name_only", "Ayrıntılar'da yalnızca ad ve simge seçsin", Shown::Switch),
     ("double_click_up", "Boş alana çift tıklayınca üst klasöre çık", Shown::Switch),
@@ -1437,6 +1481,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("quick_extract", "Çıkar'a tıklayınca", Shown::Name),
     ("calculate_folder_sizes", "Klasör boyutlarını hesapla", Shown::Switch),
     ("folder_size_on_hover", "Üzerine gelince klasör boyutlarını hesapla", Shown::Switch),
+    ("folder_contents_on_hover", "Üzerine gelince klasör içeriğini göster", Shown::Switch),
     ("duplicates_min_mb", "En küçük kopya dosya", Shown::Name),
     ("folder_size_on_disk", "Klasörlerde disk üzerindeki boyutu göster", Shown::Switch),
     ("folder_sizes_everything", "Klasör boyutlarını Everything'den al", Shown::Switch),
@@ -1444,8 +1489,10 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("preview_details", "Önizlemede dosya bilgileri", Shown::Switch),
     ("preview_folder_contents", "Önizlemede klasör içeriği", Shown::Switch),
     ("preview_autoplay_video", "Videolar kendiliğinden oynasın", Shown::Switch),
+    ("preview_autoplay_audio", "Ses dosyaları kendiliğinden oynasın", Shown::Switch),
     ("preview_narrow_mode", "Pencere darken önizleme paneli", Shown::Name),
     ("preview_compare", "Önizlemede iki dosyayı karşılaştır", Shown::Switch),
+    ("preview_prefetch_jpeg", "Sonraki JPEG fotoğrafı önceden yükle", Shown::Switch),
     ("preview_folder_size_on_request", "Klasör boyutu yalnızca istenince", Shown::Switch),
     ("preview_open", "Önizleme paneli", Shown::Switch),
     ("preview_position", "Önizleme paneli yeri", Shown::Name),
@@ -1456,10 +1503,12 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("menu_windows_icons", "Windows'un simgeleri: menülerde", Shown::Switch),
     ("show_flatten", "Düzleştirme seçeneğini göster", Shown::Switch),
     ("shell_clip_panel", "Win+V ile rustyfiles pano geçmişini aç", Shown::Switch),
+    ("clip_keep_pins", "Sabitlenenler yeniden başlatınca da kalsın", Shown::Switch),
     ("emoji_panel", "Win+. ile rustyfiles emoji panelini aç", Shown::Switch),
     ("emoji_panel_stay_open", "Emoji ekledikten sonra paneli açık tut", Shown::Switch),
     ("palette_folder_history", "Komut paletinde geçmiş klasörleri göster", Shown::Switch),
-    ("tab_focus_cycle", "Tab ile sekmeler, kenar çubuğu ve paneller arasında dolaş", Shown::Switch),
+    ("tab_focus_cycle", "Tab ile gezinme", Shown::Name),
+    ("tab_switches_panes", "Tab ile gezinme", Shown::Name),
     ("usb_stop_hotkey", "USB sürücüyü zorla durdurma ya da yeniden bağlama kısayolu", Shown::Switch),
     ("smooth_scroll", "Akıcı kaydırma", Shown::Switch),
     ("cursor_blur", "İmleç hareket bulanıklığı", Shown::Switch),
@@ -1514,6 +1563,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("hide_folder_thumbnails", "Klasörlerin küçük resimlerini gizle", Shown::Switch),
     ("column_view_start_at_folder", "Sütun görünümünü açılan klasörden başlat", Shown::Switch),
     ("column_view_keep_open", "Boş yere tıklayınca sonraki sütunlar açık kalsın", Shown::Switch),
+    ("column_view_open_unselected", "Sütun görünümünde klasör hiçbir şey seçilmeden açılsın", Shown::Switch),
     ("folders_follow_sort", "Klasörler sıralamayla birlikte döner", Shown::Switch),
     ("remember_folded_groups", "Daraltılan grupları hatırla", Shown::Switch),
     ("name_column_fills", "Boş kalan genişliği Ad sütunu alsın", Shown::Switch),
@@ -1523,6 +1573,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("conflict_primary", "Ad çakışmasında öne çıkan yanıt", Shown::Name),
     ("conflict_in_dialog", "Ad çakışmasını pencerenin ortasında sor", Shown::Switch),
     ("extract_on_open", "Arşivleri çift tıklayınca çıkar", Shown::Switch),
+    ("mount_disk_images_on_open", "Disk kalıplarını çift tıklayınca bağla", Shown::Switch),
     ("recycle_after_extract", "Çıkardıktan sonra arşivi Geri Dönüşüm Kutusu'na taşı", Shown::Switch),
     ("folder_sizes_button", "Tüm klasör boyutları için düğme", Shown::Switch),
     ("preview_pdf_own", "PDF dosyalarını rustyfiles gösterir", Shown::Switch),
@@ -1579,7 +1630,7 @@ pub(crate) fn reset_lines(s: &Settings, changed: &[&'static str], page: &str) ->
             Shown::Flipped => switch(f).map(|(now, default)| (words(!now), words(!default))),
         };
         // (a label is a Turkish source; the Dock's titles above are shown texts already)
-        lines.push((change_line(crate::i18n::t(title), values), 1));
+        lines.push((change_line(&crate::settings_keys::title_now(crate::i18n::t(title), s), values), 1));
     }
     let kept = lines.len().min(RESET_LINES);
     let more = lines[kept..].iter().map(|(_, n)| n).sum::<usize>() + unnamed;
@@ -1587,7 +1638,7 @@ pub(crate) fn reset_lines(s: &Settings, changed: &[&'static str], page: &str) ->
     if out.is_empty() && more > 0 {
         out.push(t!("{page} sayfasının ayarları: {n}").replace("{page}", page).replace("{n}", &more.to_string()));
     } else if more > 0 {
-        out.push(t!("ve {n} ayar daha").replace("{n}", &more.to_string()));
+        out.push(crate::organizer::plural(more, t!("ve 1 ayar daha"), t!("ve {n} ayar daha")));
     }
     out
 }
@@ -1866,6 +1917,10 @@ impl Knob {
             let s = Settings { tips_off: !d.tips_off, ..Default::default() };
             let lines = reset_lines(&s, &changed_on(&s, Sub::GeneralStartup), "Yardım ve ipuçları");
             assert_eq!(lines, [format!("Öneriler: {} → {}", word(!s.tips_off), word(!d.tips_off))]);
+            // a label that names a key names the one its command has now (issue 6326)
+            let mut s = Settings { show_toolbar: !d.show_toolbar, ..Default::default() };
+            s.keybindings.record("ctrl-f8", "ToggleToolbar");
+            assert_eq!(reset_lines(&s, &["show_toolbar"], "Araç çubuğu"), [format!("Araç çubuğunu göster (Ctrl+F8): {} → {}", word(s.show_toolbar), word(d.show_toolbar))]);
             // two fields of one row: one line, by the label alone
             let s = Settings { decimal_sizes: !d.decimal_sizes, binary_prefixes: !d.binary_prefixes, ..Default::default() };
             assert_eq!(reset_lines(&s, &changed_on(&s, Sub::GeneralLanguage), "Dil"), ["Boyut biçimi"]);
@@ -1876,6 +1931,16 @@ impl Knob {
             // nothing changed, nothing listed
             assert!(reset_lines(&d, &changed_on(&d, Sub::FilesView), "Görünüm").is_empty());
         });
+    }
+
+    #[test]
+    fn resetting_the_preview_page_turns_jpeg_prefetch_off() {
+        use crate::settings_nav::Sub;
+        use crate::settings_reset::{changed_on, reset_fields};
+        let mut settings = Settings { preview_prefetch_jpeg: true, ..Default::default() };
+        assert_eq!(changed_on(&settings, Sub::FilesPreview), ["preview_prefetch_jpeg"]);
+        reset_fields(&mut settings, Sub::FilesPreview);
+        assert!(!settings.preview_prefetch_jpeg);
     }
 
     /// Changed settings that have no label: with no line named before it, the count says the page ("and 2 more settings" alone

@@ -350,17 +350,24 @@ impl NotifView {
             return;
         }
         let app = AppEntry { name: t.app.clone(), id: t.app_id.clone() };
+        let remove_after = self.can_remove();
         self.closing = true;
         cx.background_executor()
             .spawn(async move {
-                // A program that is running comes to the front instead of being started again: started again, Chrome opened a new
-                // tab for every notification clicked (Discord, 2026-12-14). The notification's own action (the page it is about) is
-                // the program's to run, and Windows offers no way to run it from another program's list.
-                let groups = rf_win::dock::identity::running_groups();
-                if let Some(hwnd) = window_of(&groups, &app.id) {
-                    rf_win::dock::launch::activate(hwnd);
-                } else if let Err(e) = startapps::launch(&app) {
-                    log::debug!("notifications: a program could not be started: {e:#}");
+                // Run the notification's own activation (protocol URI, CustomActivator, or packaged launch args) before removing
+                // it from Windows' database so its XML payload is still readable (issues 6479, 6481). When it has no launch
+                // action of its own, fall back to focusing a running window or starting the app (so Chrome does not open an
+                // extra blank tab for notifications without an activator).
+                if !rf_win::toasts::activate::activate_toast(id, &app.id) {
+                    let groups = rf_win::dock::identity::running_groups();
+                    if let Some(hwnd) = window_of(&groups, &app.id) {
+                        rf_win::dock::launch::activate(hwnd);
+                    } else if let Err(e) = startapps::launch(&app) {
+                        log::debug!("notifications: a program could not be started: {e:#}");
+                    }
+                }
+                if remove_after {
+                    rf_win::toasts::listener::remove_one(id);
                 }
             })
             .detach();
@@ -788,10 +795,12 @@ impl Render for NotifView {
         self.snapshot = snap;
 
         let body = v_flex().size_full().p(px(notif_model::PAD)).gap(px(notif_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px)).child(header).child(content);
+        let font = super::host::dock_font(cx);
         div()
             .id("notifications-panel")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))

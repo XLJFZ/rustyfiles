@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
 use windows::core::BOOL;
-use windows::Win32::System::Com::{CoGetCallerTID, CoTaskMemFree, IDataObject};
+use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoGetCallerTID, CoTaskMemFree, IDataObject};
 use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, SM_SWAPBUTTON, SW_HIDE, ShowWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{ILFindLastID, SHCreateDataObject, SHDoDragDrop, SHParseDisplayName};
+use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, ILFindLastID, SHCreateDataObject, SHDRAGIMAGE, SHDoDragDrop, SHParseDisplayName};
 use windows::core::PCWSTR;
 
 use std::sync::Mutex;
@@ -32,6 +34,7 @@ impl Drop for Pidl {
 }
 
 pub(crate) fn parse(path: &Path) -> anyhow::Result<Pidl> {
+    crate::fileops::refuse_look_alike(path)?;
     let w = crate::wide::shell_name(path);
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None)? };
@@ -98,6 +101,10 @@ pub fn data_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
 }
 
 fn parse_child_pidl(sf: &windows::Win32::UI::Shell::IShellFolder, name: &std::ffi::OsStr) -> Option<Pidl> {
+    // (the folder answers `Studio Inc.` with `Studio Inc`, and the drag would carry that one off: `parse` refuses it by its path)
+    if crate::wide::trailing_dot_or_space(Path::new(name)).is_some() {
+        return None;
+    }
     let w: Vec<u16> = name.to_string_lossy().encode_utf16().chain(Some(0)).collect();
     let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
     unsafe { sf.ParseDisplayName(HWND::default(), None, PCWSTR(w.as_ptr()), None, &mut child, std::ptr::null_mut()) }.ok()?;
@@ -109,6 +116,40 @@ fn parse_child_pidl(sf: &windows::Win32::UI::Shell::IShellFolder, name: &std::ff
 /// state is attached so this thread can take mouse capture while the button is still down.
 pub fn drag_out(owner: HWND, ui_thread: u32, items: &[PathBuf]) -> anyhow::Result<DROPEFFECT> {
     drag_out_allowing(owner, ui_thread, items, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
+}
+
+/// [`drag_out`] with a picture of our own (straight BGRA) and the point of it the pointer holds. Without one, or when Windows does not
+/// take it, the drag has Windows' own picture (issue 6418).
+pub fn drag_out_with_picture(owner: HWND, ui_thread: u32, items: &[PathBuf], picture: Option<(crate::thumbs::Bgra, (i32, i32))>) -> anyhow::Result<DROPEFFECT> {
+    let data = data_object(items)?;
+    if let Some((bgra, grab)) = picture
+        && let Err(e) = set_picture(&data, &bgra, grab)
+    {
+        log::warn!("drag: our own picture was not taken: {e:#}");
+    }
+    drag_data(owner, ui_thread, data, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
+}
+
+/// Puts `bgra` into `data` as the picture of its drag. The pixels go in as they are: Windows multiplies them by their alpha itself.
+fn set_picture(data: &IDataObject, bgra: &crate::thumbs::Bgra, grab: (i32, i32)) -> anyhow::Result<()> {
+    let (w, h) = (bgra.width as i32, bgra.height as i32);
+    anyhow::ensure!(w > 0 && h > 0 && bgra.data.len() == w as usize * h as usize * 4, "no picture");
+    let header = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+    let info = BITMAPINFO { bmiHeader: header, ..Default::default() };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    unsafe {
+        let source: IDragSourceHelper = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)?;
+        let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        // SAFETY: a 32-bit section of w x h holds exactly the bytes checked above
+        std::ptr::copy_nonoverlapping(bgra.data.as_ptr(), bits.cast::<u8>(), bgra.data.len());
+        let image = SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: h }, ptOffset: POINT { x: grab.0, y: grab.1 }, hbmpDragImage: bmp, crColorKey: COLORREF(0xFFFF_FFFF) };
+        let set = source.InitializeFromBitmap(&image, data);
+        // (a picture that was taken belongs to the helper)
+        if set.is_err() {
+            let _ = DeleteObject(bmp.into());
+        }
+        Ok(set?)
+    }
 }
 
 /// [`drag_out`] for files that must not be MOVED by the target: a copy or a link only (the Start panel's recommended files and the
@@ -929,6 +970,33 @@ pub fn is_invalid_drop_as(sources: &[PathBuf], dest_dir: &Path, kind: Transfer) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 6418: the picture in the data is ours, at its own size, see-through where it was, and Windows deletes the bitmap itself.
+    #[test]
+    fn a_drag_carries_our_own_picture_at_its_own_size() {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+        use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        crate::shell::ensure_com();
+        let dir = std::env::temp_dir().join(format!("rf-dragpic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let data = data_object(std::slice::from_ref(&file)).unwrap();
+        let mut bgra = crate::thumbs::Bgra { width: 40, height: 48, data: [0x1A, 0x6A, 0xFF, 0xFF].repeat(40 * 48) };
+        bgra.data[..4].copy_from_slice(&[0, 0, 0, 0]);
+        set_picture(&data, &bgra, (7, 9)).unwrap();
+        unsafe {
+            let format = FORMATETC { cfFormat: RegisterClipboardFormatW(windows::core::w!("DragImageBits")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            let mut got = data.GetData(&format).unwrap();
+            let p = GlobalLock(got.u.hGlobal) as *const u8;
+            assert_eq!(std::slice::from_raw_parts(p as *const i32, 4), &[40, 48, 7, 9]);
+            let _ = GlobalUnlock(got.u.hGlobal);
+            windows::Win32::System::Ole::ReleaseStgMedium(&mut got);
+        }
+        assert!(set_picture(&data, &crate::thumbs::Bgra { width: 4, height: 4, data: vec![0; 8] }, (0, 0)).is_err(), "too few pixels");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_taken_drop_on_another_program_brings_it_forward() {

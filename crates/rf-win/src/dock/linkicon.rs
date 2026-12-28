@@ -42,6 +42,11 @@ enum OwnAppIcon {
 #[derive(Default)]
 struct Index {
     shortcuts: Vec<StartMenuShortcut>,
+    /// The shortcuts whose AppUserModelID is a plain UUID (a site of a Firefox-based browser), each with that id in lower case and
+    /// its own path.
+    by_id: Vec<(String, PathBuf, StartMenuShortcut)>,
+    /// The ids looked for and not found: each was worth one rebuild.
+    missed: Vec<String>,
     built_at: Option<Instant>,
     building: bool,
     own_app_icon: OwnAppIcon,
@@ -146,6 +151,28 @@ pub fn start_menu_icon(program: &Path) -> Option<IconSource> {
     own_icon(&ix.shortcuts, program).map(|icon| icon_source(&icon))
 }
 
+/// The Start menu shortcut that carries the AppUserModelID `id` (a plain UUID, lower case) and its path, out of the index: nothing
+/// is read here. An id the index does not have is looked for once more, by a rebuild on its own thread (a site made a moment ago).
+pub fn shortcut_by_id(id: &str) -> Option<(PathBuf, StartMenuShortcut)> {
+    let mut ix = index().lock().ok()?;
+    let ix = &mut *ix;
+    let found = ix.by_id.iter().find(|(known, _, _)| known == id).map(|(_, link, shortcut)| (link.clone(), shortcut.clone()));
+    if found.is_none() && looks_again(&mut ix.missed, ix.building, id) {
+        ix.building = std::thread::Builder::new().name("dock-link-icons".into()).spawn(rebuild).is_ok();
+    }
+    found
+}
+
+/// Whether an id the index does not have is worth a rebuild now: not while one runs, and once for each id, since a window with such
+/// an id and no shortcut stays open for hours. Pure.
+fn looks_again(missed: &mut Vec<String>, building: bool, id: &str) -> bool {
+    let first = !building && !missed.iter().any(|m| m == id);
+    if first {
+        missed.push(id.to_string());
+    }
+    first
+}
+
 /// The program's file name without `.exe`, lower case: what its own shortcut is called.
 fn program_stem(program: &Path) -> String {
     let key = program_key(program);
@@ -173,25 +200,26 @@ pub fn own_icon(shortcuts: &[StartMenuShortcut], program: &Path) -> Option<LinkI
 }
 
 fn rebuild() {
-    let mut found = Vec::new();
+    let (mut found, mut by_id) = (Vec::new(), Vec::new());
     for root in crate::apps_direct::start_menu_roots() {
-        collect(&root, SEARCH_DEPTH, &mut found);
+        collect(&root, SEARCH_DEPTH, &mut found, &mut by_id);
     }
     if let Ok(mut ix) = index().lock() {
         ix.shortcuts = found;
+        ix.by_id = by_id;
         ix.built_at = Some(Instant::now());
         ix.building = false;
     }
 }
 
-fn collect(dir: &Path, depth: usize, found: &mut Vec<StartMenuShortcut>) {
+fn collect(dir: &Path, depth: usize, found: &mut Vec<StartMenuShortcut>, by_id: &mut Vec<(String, PathBuf, StartMenuShortcut)>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_dir() {
             if depth > 0 {
-                collect(&path, depth - 1, found);
+                collect(&path, depth - 1, found, by_id);
             }
             continue;
         }
@@ -199,13 +227,17 @@ fn collect(dir: &Path, depth: usize, found: &mut Vec<StartMenuShortcut>) {
             continue;
         }
         let Some(facts) = super::pins::read_link(&path) else { continue };
-        found.push(StartMenuShortcut {
+        let shortcut = StartMenuShortcut {
             target: facts.target.clone(),
             name: path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             // (a shortcut's icon on another computer is not looked for: `folder_custom::icon_on_another_computer`)
             icon: custom_icon_of(&facts.target, &facts.icon_file, facts.icon_index, |p| !crate::folder_custom::icon_on_another_computer(p, None) && p.is_file()),
             has_arguments: !facts.args.trim().is_empty(),
-        });
+        };
+        if let Some(id) = facts.aumid.filter(|id| super::model::is_uuid(id)) {
+            by_id.push((id.to_lowercase(), path, shortcut.clone()));
+        }
+        found.push(shortcut);
     }
 }
 
@@ -239,6 +271,15 @@ mod tests {
     #[test]
     fn only_programs_are_looked_up() {
         assert_eq!(start_menu_icon(Path::new(r"C:\Users\u\Pictures\cat.png")), None);
+    }
+
+    #[test]
+    fn an_id_without_a_shortcut_is_looked_for_once() {
+        let mut missed = Vec::new();
+        assert!(!looks_again(&mut missed, true, "a"), "a rebuild is running: it may bring the shortcut");
+        assert!(looks_again(&mut missed, false, "a"));
+        assert!(!looks_again(&mut missed, false, "a"), "its window stays open: not at every listing");
+        assert!(looks_again(&mut missed, false, "b"));
     }
 
     #[test]

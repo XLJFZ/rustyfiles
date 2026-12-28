@@ -86,18 +86,43 @@ fn joined_target(dir: &Path, target: std::path::PathBuf) -> std::path::PathBuf {
 /// While it lives, this thread is shown Cloud Files placeholders as they are. Windows hides their reparse point and its tag from a
 /// program that does not ask, so a file of a connected OneDrive read as an ordinary one and the sync status column went away.
 /// For the listing only: everything else keeps seeing plain files.
+///
+/// The call is asked for by name while the program runs and is not linked into it. It arrived with Windows 10 1709. A linked name
+/// that an older Windows does not have stops the whole program before it opens (issue 7089: Windows 10 LTSB 1607). Such a Windows
+/// has no Cloud Files placeholders either. There is nothing to expose there and the listing goes on as it is.
 struct SeePlaceholders(i8);
 
-#[link(name = "ntdll")]
+type SetPlaceholderMode = unsafe extern "system" fn(i8) -> i8;
+
+#[link(name = "kernel32")]
 unsafe extern "system" {
-    fn RtlSetThreadPlaceholderCompatibilityMode(mode: i8) -> i8;
+    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> Option<SetPlaceholderMode>;
+}
+
+/// The placeholder mode call of this Windows. Nothing on a Windows too old to have it. Asked once.
+fn set_placeholder_mode() -> Option<SetPlaceholderMode> {
+    static SET: std::sync::OnceLock<Option<SetPlaceholderMode>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let ntdll = crate::wide::wide("ntdll.dll");
+        // SAFETY: ntdll stands in every process and both names end with a NUL. The call found this way takes and returns a mode
+        // by value for the calling thread only.
+        unsafe {
+            let module = GetModuleHandleW(ntdll.as_ptr());
+            if module.is_null() {
+                None
+            } else {
+                GetProcAddress(module, c"RtlSetThreadPlaceholderCompatibilityMode".as_ptr().cast())
+            }
+        }
+    })
 }
 
 impl SeePlaceholders {
     fn new() -> Self {
         const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
-        // SAFETY: takes and returns a mode by value, for the calling thread only
-        Self(unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) })
+        // (nothing found means no earlier mode to go back to, as a negative answer from the call itself does)
+        Self(set_placeholder_mode().map_or(-1, |set| unsafe { set(PHCM_EXPOSE_PLACEHOLDERS) }))
     }
 }
 
@@ -105,8 +130,10 @@ impl Drop for SeePlaceholders {
     fn drop(&mut self) {
         // (a negative answer is an error: there is no earlier mode to go back to)
         if self.0 >= 0 {
-            // SAFETY: as above
-            unsafe { RtlSetThreadPlaceholderCompatibilityMode(self.0) };
+            if let Some(set) = set_placeholder_mode() {
+                // SAFETY: as above
+                unsafe { set(self.0) };
+            }
         }
     }
 }
@@ -698,6 +725,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(listed.ok(), Some(1));
         assert!(seen.iter().any(|e| &*e.name == "inside.txt"));
+    }
+
+    /// Issue 7089: the placeholder mode call is found by name while the program runs and is not linked into it. A Windows too old
+    /// to have the call must still start. This Windows has it so the lookup finds it and the guard can be made and dropped.
+    #[test]
+    fn the_placeholder_mode_call_is_found_by_name() {
+        assert!(set_placeholder_mode().is_some());
+        let _see = SeePlaceholders::new();
     }
 
     #[test]

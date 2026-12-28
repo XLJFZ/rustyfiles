@@ -294,6 +294,18 @@ pub fn running_dot(dark: bool, in_front: bool) -> Tint {
     }
 }
 
+/// The colour of the running mark under a dock icon: Windows' accent colour (using `light2` on dark glass and `dark1` on light
+/// glass so it stays legible and matches the app's accent) when `use_accent` is on and the app's window is active in front,
+/// and the palette's running dot otherwise.
+pub fn running_mark_color(pal: Palette, in_front: bool, accent: u32, use_accent: bool) -> Tint {
+    if in_front && use_accent {
+        let shades = rf_win::accent::from_color(accent);
+        Tint::mix(Tint::new(shades.light2(), 0.95), Tint::new(shades.dark1(), 0.95), pal.mix)
+    } else {
+        pal.running_dot(in_front)
+    }
+}
+
 /// The mark under an icon whose start failed: a soft red, the same on either look of the glass.
 pub fn failed_dot() -> Tint {
     Tint::new(0xE5484D, 0.95)
@@ -432,6 +444,19 @@ mod tests {
         assert!(w1 > w0);
         assert_eq!(h0, h1);
         assert!(running_dot(true, true).alpha > running_dot(true, false).alpha);
+    }
+
+    #[test]
+    fn the_active_window_mark_uses_the_windows_accent_colour() {
+        let accent = 0xE74856;
+        let shades = rf_win::accent::from_color(accent);
+        assert_eq!(running_mark_color(Palette::of(true), true, accent, true), Tint::new(shades.light2(), 0.95));
+        assert_eq!(running_mark_color(Palette::of(false), true, accent, true), Tint::new(shades.dark1(), 0.95));
+        for pal in [Palette::of(true), Palette::of(false)] {
+            assert_eq!(running_mark_color(pal, false, accent, true), pal.running_dot(false));
+            assert_eq!(running_mark_color(pal, true, accent, false), pal.running_dot(true));
+            assert_eq!(running_mark_color(pal, false, accent, false), pal.running_dot(false));
+        }
     }
 
     #[test]

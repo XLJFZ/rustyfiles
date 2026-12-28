@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail, ensure};
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, Decoder, DecoderOptions};
+use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CodecParameters, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
@@ -185,6 +185,19 @@ enum Engine {
     Opus { decoder: filmcraft_opus::Decoder },
 }
 
+impl Engine {
+    fn new(params: &CodecParameters) -> anyhow::Result<Self> {
+        if params.codec == CODEC_TYPE_OPUS {
+            let head = params.extra_data.as_deref().context("the Opus file has no header")?;
+            let mut decoder = filmcraft_opus::Decoder::new(head).map_err(|e| anyhow::anyhow!("Opus: {e}"))?;
+            decoder.set_trim_pre_skip(true);
+            return Ok(Engine::Opus { decoder });
+        }
+        let decoder = symphonia::default::get_codecs().make(params, &DecoderOptions::default()).map_err(|_| anyhow::anyhow!("the sound's coding is not one the converter reads"))?;
+        Ok(Engine::Symphonia { decoder, buf: None })
+    }
+}
+
 /// An audio file being decoded to interleaved 32-bit float samples.
 pub struct AudioReader {
     format: Box<dyn FormatReader>,
@@ -196,6 +209,13 @@ pub struct AudioReader {
     block: Vec<f32>,
     /// The first block, decoded while opening (the channels and the rate of some codecs are known only from it).
     first: Option<Vec<f32>>,
+    /// The channels and the rate of the recording being read, 0 before its first sound. An Ogg can hold several, one after the other,
+    /// each with its own; the file as a whole has those of the first ([`Self::channels`], [`Self::sample_rate`]).
+    now: (u16, u32),
+    /// Brings a later recording of another rate to the first one's.
+    resampler: Option<Resampler>,
+    /// What the resampler still held when its recording ended.
+    tail: Vec<f32>,
     pub sample_rate: u32,
     pub channels: u16,
     /// The bits a sample has in the file, when the codec says (PCM, FLAC, ALAC): a 24-bit source is not made 16-bit by default.
@@ -221,16 +241,8 @@ impl AudioReader {
         let track_id = track.id;
         let params = track.codec_params.clone();
         let bits_per_sample = params.bits_per_sample.or(params.bits_per_coded_sample);
-        let engine = if params.codec == CODEC_TYPE_OPUS {
-            let head = params.extra_data.as_deref().context("the Opus file has no header")?;
-            let mut decoder = filmcraft_opus::Decoder::new(head).map_err(|e| anyhow::anyhow!("Opus: {e}"))?;
-            decoder.set_trim_pre_skip(true);
-            Engine::Opus { decoder }
-        } else {
-            let decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(|_| anyhow::anyhow!("the sound's coding is not one the converter reads"))?;
-            Engine::Symphonia { decoder, buf: None }
-        };
-        let mut reader = Self { format, engine, track_id, pos, len, block: Vec::new(), first: None, sample_rate: 0, channels: 0, bits_per_sample };
+        let engine = Engine::new(&params)?;
+        let mut reader = Self { format, engine, track_id, pos, len, block: Vec::new(), first: None, now: (0, 0), resampler: None, tail: Vec::new(), sample_rate: 0, channels: 0, bits_per_sample };
         // the first sound: its size says the channels and the rate
         let first = reader.decode_next()?.context("the file has no sound")?;
         ensure!(reader.channels > 0 && reader.sample_rate > 0, "the file's sound has no channels or no sample rate");
@@ -260,13 +272,56 @@ impl AudioReader {
         }
     }
 
+    /// The next decoded samples, with the channels and at the rate of the file's first recording.
     fn decode_next(&mut self) -> anyhow::Result<Option<Vec<f32>>> {
+        let Some(block) = self.decode_own()? else {
+            self.end_resampler();
+            return Ok((!self.tail.is_empty()).then(|| std::mem::take(&mut self.tail)));
+        };
+        let (channels, rate) = self.now;
+        if self.channels == 0 {
+            (self.channels, self.sample_rate) = (channels, rate);
+        }
+        if (channels, rate) == (self.channels, self.sample_rate) && self.tail.is_empty() {
+            return Ok(Some(block));
+        }
+        ensure!(channels == self.channels || self.channels <= 2, "the sound changes its channels in the middle");
+        ensure!((1..=RATE_MAX).contains(&rate), "the file's sample rate of {rate} Hz is not one of sound");
+        let mut mixed = Vec::new();
+        mix_channels(&block, channels as usize, self.channels as usize, &mut mixed);
+        let mut out = std::mem::take(&mut self.tail);
+        if rate == self.sample_rate {
+            out.extend_from_slice(&mixed);
+        } else {
+            let (to, channels) = (self.sample_rate, self.channels as usize);
+            self.resampler.get_or_insert_with(|| Resampler::new(rate, to, channels)).push(&mixed, &mut out);
+        }
+        Ok(Some(out))
+    }
+
+    fn end_resampler(&mut self) {
+        if let Some(mut r) = self.resampler.take() {
+            r.finish(&mut self.tail);
+        }
+    }
+
+    /// The next decoded samples as the recording being read has them ([`Self::now`]).
+    fn decode_own(&mut self) -> anyhow::Result<Option<Vec<f32>>> {
         let mut bad = 0u32;
         loop {
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
-                // the end of the file, or the end of a stream that then starts anew (a chained Ogg): done
-                Err(SymError::IoError(_)) | Err(SymError::ResetRequired) => return Ok(None),
+                Err(SymError::IoError(_)) => return Ok(None),
+                // one recording ends and the next begins in the same file, as in the Ogg a web radio sends, one a song: it has a
+                // header of its own, and so a decoder of its own
+                Err(SymError::ResetRequired) => {
+                    let Some(track) = self.format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL) else { return Ok(None) };
+                    self.track_id = track.id;
+                    self.engine = Engine::new(&track.codec_params)?;
+                    self.end_resampler();
+                    self.now = (0, 0);
+                    continue;
+                }
                 Err(e) => bail!("the file could not be read: {e}"),
             };
             if packet.track_id() != self.track_id {
@@ -279,12 +334,11 @@ impl AudioReader {
                         if decoded.frames() == 0 {
                             continue;
                         }
-                        if self.channels == 0 {
-                            self.channels = spec.channels.count() as u16;
-                            self.sample_rate = spec.rate;
+                        if self.now.0 == 0 {
+                            self.now = (spec.channels.count() as u16, spec.rate);
                         }
                         // (a change of channels or rate in the middle of a file would make a mess of the result: say so)
-                        ensure!(spec.channels.count() as u16 == self.channels && spec.rate == self.sample_rate, "the sound changes its channels or sample rate in the middle");
+                        ensure!((spec.channels.count() as u16, spec.rate) == self.now, "the sound changes its channels or sample rate in the middle");
                         if buf.as_ref().is_none_or(|b| b.capacity() < decoded.capacity() * spec.channels.count()) {
                             *buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
                         }
@@ -306,14 +360,15 @@ impl AudioReader {
                         if frames == 0 {
                             continue;
                         }
-                        if self.channels == 0 {
-                            self.channels = planar.len() as u16;
-                            self.sample_rate = decoder.sample_rate();
+                        if self.now.0 == 0 {
+                            self.now = (planar.len() as u16, decoder.sample_rate());
                         }
-                        ensure!(planar.len() == self.channels as usize && planar.iter().all(|ch| ch.len() >= frames), "the sound changes its channels in the middle");
+                        ensure!(planar.len() == self.now.0 as usize && planar.iter().all(|ch| ch.len() >= frames), "the sound changes its channels in the middle");
+                        let order = opus_order(decoder.head().mapping_family, planar.len());
+                        let planes: Vec<&Vec<f32>> = order.map_or_else(|| planar.iter().collect(), |o| o.iter().map(|&c| &planar[c]).collect());
                         let mut out = Vec::with_capacity(frames * planar.len());
                         for i in 0..frames {
-                            for ch in &planar {
+                            for ch in &planes {
                                 out.push(ch[i]);
                             }
                         }
@@ -327,6 +382,19 @@ impl AudioReader {
             }
         }
     }
+}
+
+/// Which channel of an Opus file stands at each place in the order the rest here has (WAV's: L R C LFE and the back ones): surround
+/// Opus is in Vorbis' order, the centre second and the bass last. `None`: they are in place already.
+fn opus_order(family: u8, channels: usize) -> Option<&'static [usize]> {
+    Some(match (family, channels) {
+        (1, 3) => &[0, 2, 1],
+        (1, 5) => &[0, 2, 1, 3, 4],
+        (1, 6) => &[0, 2, 1, 5, 3, 4],
+        (1, 7) => &[0, 2, 1, 6, 5, 3, 4],
+        (1, 8) => &[0, 2, 1, 7, 5, 6, 3, 4],
+        _ => return None,
+    })
 }
 
 /// Takes interleaved samples to `dst` channels: two from more by a downmix (centre and surrounds into the front pair, the bass
@@ -346,6 +414,12 @@ pub fn mix_channels(input: &[f32], src: usize, dst: usize, out: &mut Vec<f32>) {
             3 => ((frame[0] + K * frame[2]) / (1.0 + K), (frame[1] + K * frame[2]) / (1.0 + K)),
             4 => ((frame[0] + K * frame[2]) / (1.0 + K), (frame[1] + K * frame[3]) / (1.0 + K)),
             5 => ((frame[0] + K * frame[2] + K * frame[3]) / (1.0 + 2.0 * K), (frame[1] + K * frame[2] + K * frame[4]) / (1.0 + 2.0 * K)),
+            // (6.1 has one channel behind, before the two at the sides: L R C LFE Cb Ls Rs)
+            7 => {
+                let back = K * frame[4];
+                let norm = 1.0 + 2.0 * K + K * K;
+                ((frame[0] + K * (frame[2] + frame[5] + back)) / norm, (frame[1] + K * (frame[2] + frame[6] + back)) / norm)
+            }
             _ => {
                 let (ls, rs) = (frame.get(4).copied().unwrap_or(0.0), frame.get(5).copied().unwrap_or(0.0));
                 let (lb, rb) = (frame.get(6).copied().unwrap_or(0.0), frame.get(7).copied().unwrap_or(0.0));
@@ -774,6 +848,30 @@ mod tests {
     }
 
     #[test]
+    fn surround_opus_comes_in_the_order_of_a_wav() {
+        let named = |names: &[&'static str]| opus_order(1, names.len()).map(|o| o.iter().map(|&c| names[c]).collect::<Vec<_>>().join(" "));
+        assert_eq!(named(&["L", "C", "R", "Ls", "Rs", "LFE"]).unwrap(), "L R C LFE Ls Rs");
+        assert_eq!(named(&["L", "C", "R", "Ls", "Rs", "Lb", "Rb", "LFE"]).unwrap(), "L R C LFE Lb Rb Ls Rs");
+        assert_eq!(named(&["L", "R"]), None);
+        assert_eq!(opus_order(255, 6), None, "a file that says no order keeps its own");
+    }
+
+    /// Reported privately, 2026-12-26: AAC data that starts about halfway into a tiny file made the decoder step through it by 0
+    /// (`vendor/symphonia-codec-aac`), a panic, and a panic ends the program. It is a file that cannot be read, no more.
+    #[test]
+    fn aac_data_halfway_into_a_tiny_file_is_an_error_not_a_panic() {
+        let bytes = [
+            0xff, 0xd8, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0xff, 0xf1, 0xf1, 0xf1, 0xf1, 0xf1, 0x00,
+            0x33, 0x33, 0x33, 0x25, 0xff, 0xd8, 0x00, 0x00, 0x00, 0x5b,
+        ];
+        let path = std::env::temp_dir().join(format!("rf-convert-aac-halfway-{}.mp3", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let opened = AudioReader::open(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(opened.is_err());
+    }
+
+    #[test]
     fn targets_leave_out_what_every_file_already_is() {
         assert_eq!(ext_list(&["wav"]), [AudioFormat::Mp3, AudioFormat::Flac, AudioFormat::M4a]);
         assert_eq!(ext_list(&["flac", "flac"]), [AudioFormat::Mp3, AudioFormat::M4a, AudioFormat::Wav]);
@@ -845,6 +943,28 @@ mod tests {
         assert!(out[0] > 0.0 && out[0] < 0.1 && (out[0] - out[1]).abs() < 1e-6, "{out:?}");
         mix_channels(&[0.5; 12], 6, 6, &mut out);
         assert_eq!(out.len(), 12);
+    }
+
+    /// 6.1 is L R C LFE Cb Ls Rs: the side channels stay on their side, and the one behind is on both.
+    #[test]
+    fn the_sides_of_a_6_1_mix_stay_where_they_are() {
+        let stereo = |channel: usize| {
+            let mut frame = [0.0f32; 7];
+            frame[channel] = 1.0;
+            let mut out = Vec::new();
+            mix_channels(&frame, 7, 2, &mut out);
+            (out[0], out[1])
+        };
+        let (left, right) = stereo(5);
+        assert!(left > 0.1 && right == 0.0, "left side: {left} {right}");
+        let (left, right) = stereo(6);
+        assert!(left == 0.0 && right > 0.1, "right side: {left} {right}");
+        let (left, right) = stereo(4);
+        assert!(left > 0.1 && left == right, "behind: {left} {right}");
+        // all of them at full scale do not clip
+        let mut out = Vec::new();
+        mix_channels(&[1.0; 7], 7, 2, &mut out);
+        assert!(out.iter().all(|v| *v <= 1.0), "{out:?}");
     }
 
     #[test]
@@ -974,6 +1094,66 @@ mod tests {
         assert_eq!((rate, ch), (22_050, 1));
         assert!((b.len() as i64 - 22_050).abs() <= 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two recordings put one after the other are one Ogg file, which is how a web radio's is made.
+    #[test]
+    fn a_joined_ogg_is_read_to_its_end() {
+        // (a tenth of a second of a tone each, made with ffmpeg: Opus in mono and in stereo, and Vorbis at 24000 Hz)
+        let mono = include_bytes!("../tests/data/tone.opus").as_slice();
+        let stereo = include_bytes!("../tests/data/tone-stereo.opus").as_slice();
+        let slow = include_bytes!("../tests/data/tone-24k.ogg").as_slice();
+        let dir = tmp("joined");
+        let read = |parts: &[&[u8]]| {
+            let p = dir.join("joined.ogg");
+            std::fs::write(&p, parts.concat()).unwrap();
+            let (samples, rate, channels) = decode_all(&p);
+            (samples.len() / channels as usize, rate, channels, rms(&samples[samples.len() * 3 / 4..]))
+        };
+        let (one, ..) = read(&[mono]);
+        assert!(one >= 4800, "{one}");
+        let (three, rate, channels, _) = read(&[mono, mono, mono]);
+        assert_eq!((three, rate, channels), (3 * one, 48000, 1));
+        // a later recording with other channels takes the first one's
+        let (two, ..) = read(&[stereo]);
+        for (parts, wanted) in [([mono, stereo], 1), ([stereo, mono], 2)] {
+            let (frames, rate, channels, loud) = read(&parts);
+            assert_eq!((frames, rate, channels), (one + two, 48000, wanted));
+            assert!(loud > 0.02, "the second recording is heard: {loud}");
+        }
+        // and one at another rate is as long as before, not half or twice that
+        let (own, own_rate, ..) = read(&[slow]);
+        assert_eq!(own_rate, 24000);
+        let (frames, rate, ..) = read(&[mono, slow, mono]);
+        assert_eq!(rate, 48000);
+        assert!(frames.abs_diff(2 * one + 2 * own) <= 2, "{frames} for {one} + 2 * {own} + {one}");
+        let (frames, rate, ..) = read(&[slow, mono]);
+        assert_eq!(rate, 24000);
+        assert!(frames.abs_diff(own + one / 2) <= 2, "{frames} for {own} + {one} / 2");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_joined_vorbis_is_read_to_its_end() {
+        // (a tenth of a second of a tone each, made with ffmpeg: 24000 Hz in mono and 16000 Hz in stereo)
+        let one = include_bytes!("../tests/data/tone-24k.ogg").as_slice();
+        let other = include_bytes!("../tests/data/tone-16k-stereo.ogg").as_slice();
+        let dir = tmp("joined-vorbis");
+        let read = |parts: &[&[u8]]| {
+            let p = dir.join("joined.ogg");
+            std::fs::write(&p, parts.concat()).unwrap();
+            let (samples, rate, channels) = decode_all(&p);
+            (samples.len() / channels as usize, rate, channels)
+        };
+        let (single, ..) = read(&[one]);
+        assert!(single >= 2000, "{single}");
+        assert_eq!(read(&[one, one, one]), (3 * single, 24000, 1));
+        // a part with other channels and another rate, both at once, takes the first one's
+        let (own, ..) = read(&[other]);
+        let (frames, rate, channels) = read(&[one, other, one]);
+        assert_eq!((rate, channels), (24000, 1));
+        assert!(frames.abs_diff(2 * single + own * 3 / 2) <= 2, "{frames} for 2 * {single} + {own} * 3 / 2");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

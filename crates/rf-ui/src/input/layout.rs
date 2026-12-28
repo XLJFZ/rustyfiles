@@ -21,12 +21,20 @@ struct Metrics {
     scale: f32,
 }
 
+/// The height of a line. In a one-line field it is rounded to a device pixel, as GPUI rounds a label's: `Window::line_height` rounds
+/// to a whole logical pixel, and a name's field stood a pixel lower than its label at 125% and 200% (issue 1146).
+fn line_height(window: &Window, wraps: bool) -> Pixels {
+    if wraps { return window.line_height(); }
+    let (style, rem) = (window.text_style(), window.rem_size());
+    window.pixel_snap(style.line_height.to_pixels(style.font_size.to_pixels(rem).into(), rem))
+}
+
 impl Metrics {
-    fn read(window: &Window, cx: &App, empty: bool) -> Self {
+    fn read(window: &Window, cx: &App, state: &InputState) -> Self {
         let style = window.text_style();
         Self {
-            font: style.font(), em: style.font_size.to_pixels(window.rem_size()), line: window.line_height(),
-            color: if empty { cx.global::<Theme>().text_secondary } else { style.color },
+            font: style.font(), em: style.font_size.to_pixels(window.rem_size()), line: line_height(window, state.rows.is_some()),
+            color: if state.value.text.is_empty() { cx.global::<Theme>().text_secondary } else { style.color },
             align: if window.is_layout_rtl() { gpui::mirrored_text_align(style.text_align) } else { style.text_align },
             scale: window.scale_factor(),
         }
@@ -183,8 +191,9 @@ impl InputState {
         } else if resized {
             self.scroll.x = self.scroll.x.min(l.width + input::CARET_ROOM - bounds.size.width);
         }
+        // (a one-line field is one line tall, so its line starts at the top, as a label's does: centred again, it took up half a pixel
+        // that the bounds had lost to rounding)
         l.origin = bounds.origin - self.scroll;
-        if self.rows.is_none() { l.origin.y += (bounds.size.height - h) / 2.; }
     }
 }
 
@@ -468,10 +477,10 @@ impl Element for Text {
         let state = self.0.read(cx);
         let (min, max) = state.rows.map_or((1, 1), Rows::limits);
         if min == max {
-            style.size.height = (window.line_height() * min).into();
+            style.size.height = (line_height(window, state.rows.is_some()) * min).into();
             return (window.request_layout(style, None, cx), ());
         }
-        let metrics = Metrics::read(window, cx, state.value.text.is_empty());
+        let metrics = Metrics::read(window, cx, state);
         let entity = self.0.clone();
         let id = window.request_measured_layout(style, move |known, available, window, cx| {
             let width = known.width.unwrap_or_else(|| match available.width {
@@ -487,7 +496,7 @@ impl Element for Text {
     }
 
     fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
-        let metrics = Metrics::read(window, cx, self.0.read(cx).value.text.is_empty());
+        let metrics = Metrics::read(window, cx, self.0.read(cx));
         self.0.update(cx, |s, _| s.place(bounds, &metrics, window));
     }
 
@@ -551,8 +560,11 @@ impl Element for Text {
                         }
                     }
                     if let Some(c) = &s.composition {
+                        // (a name's box in a row can be lower than its line: the bar stays in what is seen of it)
+                        let seen = s.rows.is_none().then(|| window.content_mask().bounds.bottom());
                         l.selection(c.marked.clone(), true, |b| {
-                            let bar = Bounds::new(point(b.left(), b.bottom() - BORDER), size(b.size.width, BORDER));
+                            let bottom = seen.map_or(b.bottom(), |seen| seen.min(b.bottom()));
+                            let bar = Bounds::new(point(b.left(), bottom - BORDER), size(b.size.width, BORDER));
                             window.paint_quad(fill(bar, l.metrics.color));
                         });
                     }

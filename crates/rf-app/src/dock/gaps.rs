@@ -36,7 +36,7 @@ fn step(want: bool, running: bool) -> Option<bool> {
 
 /// The setting was read (at the start, and whenever the settings file is read again): the gaps start or stop with it.
 pub(super) fn on_settings(cx: &mut App) {
-    let want = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_gap_menu);
+    let want = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_gap_menu && !s.desktop_only);
     match step(want, cx.has_global::<Watch>()) {
         Some(true) => start(cx),
         Some(false) => stop(cx),

@@ -25,7 +25,7 @@ use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, MOVE_FILE_FLAGS
 use windows::core::PCWSTR;
 
 use crate::fileops::Tracker;
-use crate::wide::{long_path, wide};
+use crate::wide::{exact, long_path, wide};
 
 /// The `$I` file's content for an item of `size` bytes that came from `original`, recycled at `deleted` (FILETIME).
 pub fn info_bytes(size: u64, deleted: u64, original: &str) -> Vec<u8> {
@@ -42,9 +42,11 @@ pub fn info_bytes(size: u64, deleted: u64, original: &str) -> Vec<u8> {
 }
 
 /// The name an item gets in the bin, from six characters: `$R` + them + the item's extension (as Windows names them; a folder
-/// with a dot in its name keeps that "extension" too).
+/// with a dot in its name keeps that "extension" too). A dot or a space at the end stays out of them: the bin's items are looked up
+/// by plain paths, which lose it, and then an item recycled as `$RABC123.` was not found again (Ctrl+Z said it was not in the bin).
 pub fn bin_names(item: &Path, six: &str) -> (String, String) {
     let ext = item.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let ext = ext.trim_end_matches(['.', ' ']);
     (format!("$R{six}{ext}"), format!("$I{six}{ext}"))
 }
 
@@ -75,7 +77,7 @@ fn attrs_of(m: &std::fs::Metadata) -> u32 {
 /// Bytes in a file or a folder and everything under it (links and junctions are not followed: their targets are not moved).
 /// The second answer says whether the item or anything under it lives only in the cloud. Such a folder is not entered.
 fn size_of(p: &Path) -> (u64, bool) {
-    let Ok(m) = std::fs::symlink_metadata(p) else { return (0, false) };
+    let Ok(m) = std::fs::symlink_metadata(exact(p)) else { return (0, false) };
     let cloud = online_only(attrs_of(&m));
     if !m.is_dir() || cloud {
         return (m.len(), cloud);
@@ -84,14 +86,14 @@ fn size_of(p: &Path) -> (u64, bool) {
     let mut cloud = false;
     let mut stack = vec![p.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(exact(&dir)) else { continue };
         for e in rd.flatten() {
             // (on Windows the entry's metadata comes from the directory listing itself: no extra call per file)
             let Ok(m) = e.metadata() else { continue };
             let entry_cloud = online_only(attrs_of(&m));
             cloud |= entry_cloud;
             if m.is_dir() && !m.file_type().is_symlink() && !entry_cloud {
-                stack.push(e.path());
+                stack.push(dir.join(e.file_name()));
             } else {
                 total += m.len();
             }
@@ -103,12 +105,12 @@ fn size_of(p: &Path) -> (u64, bool) {
 /// [`size_of`] with a folder's subfolders shared among a few threads (20 subfolders of 1,000 files: 4.5 ms on one thread, 2.1 ms
 /// on eight).
 pub(crate) fn size_of_parallel(p: &Path) -> (u64, bool) {
-    let Ok(m) = std::fs::symlink_metadata(p) else { return (0, false) };
+    let Ok(m) = std::fs::symlink_metadata(exact(p)) else { return (0, false) };
     let cloud = online_only(attrs_of(&m));
     if !m.is_dir() || cloud {
         return (m.len(), cloud);
     }
-    let Ok(rd) = std::fs::read_dir(p) else { return (0, false) };
+    let Ok(rd) = std::fs::read_dir(exact(p)) else { return (0, false) };
     let mut total = 0;
     let mut cloud = false;
     let mut dirs = Vec::new();
@@ -117,7 +119,7 @@ pub(crate) fn size_of_parallel(p: &Path) -> (u64, bool) {
         let entry_cloud = online_only(attrs_of(&m));
         cloud |= entry_cloud;
         if m.is_dir() && !m.file_type().is_symlink() && !entry_cloud {
-            dirs.push(e.path());
+            dirs.push(p.join(e.file_name()));
         } else {
             total += m.len();
         }
@@ -422,7 +424,7 @@ struct Done {
 /// One item: its `$I` written first, then the item renamed to its `$R` name; when the rename fails the `$I` goes again and
 /// `None` says the engine is to try.
 fn recycle_one(p: &Path, original: &str, size: u64, deleted: u64, bin: &Path, seed: &mut u64) -> Option<Done> {
-    let is_dir = std::fs::symlink_metadata(p).ok()?.is_dir();
+    let is_dir = std::fs::symlink_metadata(exact(p)).ok()?.is_dir();
     for _ in 0..20 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let (r, i) = bin_names(p, &six_of(*seed >> 16));
@@ -483,6 +485,10 @@ pub(crate) fn notify_bin() {
 /// Tells open folder windows (Explorer's, the desktop) that the item is gone, as the engine does.
 fn notify_gone(p: &Path, is_dir: bool) {
     use windows::Win32::UI::Shell::{SHCNE_DELETE, SHCNE_RMDIR, SHCNF_PATHW, SHChangeNotify};
+    // (the shell would take the item beside it off its lists: it reads the folder again instead)
+    if matches!(exact(p), std::borrow::Cow::Owned(_)) {
+        return p.parent().map(crate::shell::notify_updated).unwrap_or_default();
+    }
     let w = wide(p);
     unsafe { SHChangeNotify(if is_dir { SHCNE_RMDIR } else { SHCNE_DELETE }, SHCNF_PATHW, Some(w.as_ptr().cast()), None) };
 }
@@ -494,7 +500,7 @@ mod tests {
     /// itself); only a folder's record is read.
     #[test]
     fn the_bin_and_the_items_are_measured_from_the_disk() {
-        let dir = std::env::temp_dir().join(format!("rf-held-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rf-bin-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("$IABC123.txt"), super::info_bytes(1000, 0, r"C:\a.txt")).unwrap();

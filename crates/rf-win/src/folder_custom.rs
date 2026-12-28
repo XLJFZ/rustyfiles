@@ -157,6 +157,7 @@ pub fn folder_icon(dir: &Path) -> Option<(String, i32)> {
 /// (what makes Explorer read desktop.ini). Removing drops the icon keys, deletes desktop.ini when nothing else
 /// is left in it and then clears the folder's READONLY bit; either way the shell is told to refresh the folder.
 pub fn set_folder_icon(dir: &Path, icon: Option<(&str, i32)>) -> anyhow::Result<()> {
+    let dir = &*crate::wide::exact(dir);
     let ini = dir.join("desktop.ini");
     let mut lines = read_lines(&ini);
     let existed = ini.exists();
@@ -269,6 +270,7 @@ pub fn folder_tags(dir: &Path) -> Vec<String> {
 /// replaces the file atomically via a temp file + rename, sets hidden + system on `desktop.ini`, and
 /// ensures the folder keeps `READONLY` so Explorer reads it.
 pub fn set_folder_tags(dir: &Path, tags: &[String]) -> anyhow::Result<()> {
+    let dir = &*crate::wide::exact(dir);
     let ini = dir.join("desktop.ini");
     // a file that is there but cannot be read is left alone: written from nothing it would lose the folder's icon and the rest
     let (mut lines, existed) = match std::fs::read(&ini) {

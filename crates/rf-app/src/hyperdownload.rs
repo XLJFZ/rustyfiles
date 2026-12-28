@@ -147,6 +147,7 @@ pub fn unregister_host() {
 }
 
 /// A browser the extension can be loaded into by hand: its name and its program.
+#[derive(Clone)]
 pub struct Browser {
     pub name: &'static str,
     pub exe: PathBuf,
@@ -159,18 +160,36 @@ pub fn browsers() -> Vec<Browser> {
     // Yandex Browser, Vivaldi, Opera and Opera GX read the hosts from Chromium's and Chrome's keys (both in [`HOST_KEYS`]; their
     // DLLs name those two, and each one's extension said "Connected" in a profile of its own), so they only lacked a button here.
     // Yandex Browser's program is plain `browser.exe`.
-    const KNOWN: [(&str, &str, Option<&str>); 6] = [
-        ("Chrome", "chrome.exe", None),
-        ("Edge", "msedge.exe", None),
-        ("Brave", "brave.exe", None),
-        ("Yandex Browser", "browser.exe", Some("yandex")),
-        ("Vivaldi", "vivaldi.exe", None),
-        ("Opera", "opera.exe", None),
+    // The last one is where the browser's own setup puts it, under one of [`install_roots`].
+    const KNOWN: [(&str, &str, Option<&str>, &str); 6] = [
+        ("Chrome", "chrome.exe", None, r"Google\Chrome\Application"),
+        ("Edge", "msedge.exe", None, r"Microsoft\Edge\Application"),
+        ("Brave", "brave.exe", None, r"BraveSoftware\Brave-Browser\Application"),
+        ("Yandex Browser", "browser.exe", Some("yandex"), r"Yandex\YandexBrowser\Application"),
+        ("Vivaldi", "vivaldi.exe", None, r"Vivaldi\Application"),
+        ("Opera", "opera.exe", None, r"Programs\Opera"),
     ];
+    let roots = install_roots();
     KNOWN
         .iter()
-        .filter_map(|&(name, exe, folder)| app_path(exe).filter(|p| in_folder(p, folder)).map(|exe| Browser { name: opera_name(name, &exe), exe }))
+        .filter_map(|&(name, exe, folder, home)| {
+            let places = app_paths(exe).into_iter().chain(roots.iter().map(|r| r.join(home).join(exe)));
+            first_program(places, folder, |p| p.is_file()).map(|exe| Browser { name: opera_name(name, &exe), exe })
+        })
         .collect()
+}
+
+/// The first of `places` that is there and is the browser meant (see `folder` in [`browsers`]). Pure.
+///
+/// WHY not simply the first entry: a browser installed for the user and later for the whole PC leaves the user's old "App Paths"
+/// entry behind, and it hid the one that works (Discord, 2026-12-26: Brave in Program Files was "not found").
+fn first_program(places: impl IntoIterator<Item = PathBuf>, folder: Option<&str>, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    places.into_iter().find(|p| in_folder(p, folder) && is_file(p))
+}
+
+/// The folders programs are installed into: the PC's two and the user's own.
+fn install_roots() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect()
 }
 
 /// Opera GX is `opera.exe` too, and Windows keeps one entry for the name: the one installed last. Its folder tells which. Pure.
@@ -183,20 +202,20 @@ fn in_folder(path: &Path, folder: Option<&str>) -> bool {
     folder.is_none_or(|f| path.components().any(|c| c.as_os_str().to_string_lossy().to_lowercase().starts_with(f)))
 }
 
-/// A program's path from Windows' "App Paths" (the user's entry first, then the machine's), when the file is there.
+/// A program's paths from Windows' "App Paths": the user's entry first, then the machine's. Not looked at whether they are there.
 #[cfg(windows)]
-fn app_path(exe: &str) -> Option<PathBuf> {
+fn app_paths(exe: &str) -> Vec<PathBuf> {
     let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
     [windows_registry::CURRENT_USER, windows_registry::LOCAL_MACHINE]
         .iter()
-        .find_map(|root| root.open(&key).ok()?.get_string("").ok())
+        .filter_map(|root| root.open(&key).ok()?.get_string("").ok())
         .map(|p| PathBuf::from(p.trim().trim_matches('"')))
-        .filter(|p| p.is_file())
+        .collect()
 }
 
 #[cfg(not(windows))]
-fn app_path(_exe: &str) -> Option<PathBuf> {
-    None
+fn app_paths(_exe: &str) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 /// hyperdownload's own window program, beside its engine, when the installed version has one (0.3 and later).
@@ -307,7 +326,8 @@ impl Rpc {
         let mut p = vec![json!(format!("token:{}", self.token))];
         p.extend(params);
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": p });
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
+        // (never through a proxy: with HTTP_PROXY or ALL_PROXY set, a call to this PC went to the proxy and the add-on "did not start")
+        let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
         let resp = agent
             .post(&format!("http://127.0.0.1:{}/jsonrpc", self.port))
             .header("Content-Type", "application/json")
@@ -328,7 +348,12 @@ fn read_rpc(dir: &Path) -> Option<Rpc> {
 }
 
 fn answers(r: &Rpc) -> bool {
-    r.call("aria2.getVersion", vec![]).is_ok()
+    is_there(&r.call("aria2.getVersion", vec![]))
+}
+
+/// One too busy to answer in time is there too: taken for a dead one, its `rpc.json` was removed and nobody found it any more.
+fn is_there(answer: &Result<Value, String>) -> bool {
+    answer.as_ref().map_or_else(|e| e.starts_with("timeout"), |_| true)
 }
 
 /// The running add-on, if it is running (it is not started: a page that only looks must not start it). Blocking: off the UI thread.
@@ -788,6 +813,17 @@ mod tests {
 
     /// A download taken from the browser keeps its address, not its GID; a link or a torrent file keeps what it was started with.
     #[test]
+    fn a_browsers_old_entry_does_not_hide_the_one_that_is_there() {
+        let (old, new) = (PathBuf::from("/user/BraveSoftware/brave.exe"), PathBuf::from("/pc/BraveSoftware/brave.exe"));
+        let there = |p: &std::path::Path| p.starts_with("/pc");
+        assert_eq!(super::first_program([old.clone(), new.clone()], None, there), Some(new.clone()));
+        assert_eq!(super::first_program([old.clone()], None, there), None);
+        // `browser.exe` of another program is not Yandex Browser, and the next place is still looked at
+        let yandex = PathBuf::from("/pc/Yandex/YandexBrowser/browser.exe");
+        assert_eq!(super::first_program([PathBuf::from("/pc/Other/browser.exe"), yandex.clone()], Some("yandex"), there), Some(yandex));
+    }
+
+    #[test]
     fn a_download_from_the_browser_keeps_its_address_not_its_id() {
         let status = json!({ "files": [{ "uris": [{ "uri": "https://example.com/a/photo.jpg", "status": "used" }] }] });
         let follow = Source::Follow("0000000000000006".into());
@@ -834,6 +870,13 @@ mod tests {
         assert_eq!((s.status.as_str(), s.total, s.done, s.speed), ("active", 1000, 250, 50));
         assert_eq!(s.path, Some(PathBuf::from("C:\\d\\a.zip")));
         assert_eq!(seen(&json!({ "files": [{ "path": "" }] })).path, None);
+    }
+
+    #[test]
+    fn a_busy_add_on_is_not_taken_for_a_dead_one() {
+        assert!(super::is_there(&Ok(serde_json::json!({ "version": "1.37.0" }))));
+        assert!(super::is_there(&Err(ureq::Error::Timeout(ureq::Timeout::Global).to_string())));
+        assert!(!super::is_there(&Err(ureq::Error::ConnectionFailed.to_string())));
     }
 
     #[test]
@@ -894,7 +937,7 @@ mod e2e {
         // the add-on, installed as the Add-ons page does it
         use sha2::Digest;
         let sha: String = sha2::Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "hyperdownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
+        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "hyperdownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, locales: Default::default(), screenshots: Vec::new(), uninstall: None };
         info.files.insert(crate::addons::arch().into(), crate::addons::FileRef { url: zip.display().to_string(), sha256: sha, size: 0 });
         crate::addons::install(&info, &|_, _| {}, &|| false).unwrap();
         // a server: 3 MB with ranges

@@ -20,6 +20,7 @@
 //! the window that was in front before its place back.
 
 pub mod keys;
+mod plate;
 mod view;
 
 use std::rc::Rc;
@@ -133,9 +134,13 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
+        // (opened by the hook it is never the active window, and GPUI would draw it at 30 frames a second: the selection slides)
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let hooked = req.hooked;
+    // (read before the switcher's own window is there)
+    let take_front = !hooked || rf_win::switcher::pointer_is_held();
     let opened = cx.open_window_sync(opts, move |window, cx| cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, window, cx)));
     let handle = match opened {
         Ok(h) => h,
@@ -163,7 +168,9 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         // size Windows suggests for the new DPI (which GPUI takes) is the old one scaled, so the cards were cut off (issue 282:
         // 125 % and 100 % monitors). The second time the DPI is the monitor's and the size stays as planned.
         geo::show_at(hwnd, plan.window);
-        if !hooked {
+        // A switcher the keyboard hook opened leaves the window in front where it is, so a full-screen program is not disturbed. A game
+        // that holds the pointer is the exception: it has to go to the back to let go of it, as with Windows' own Alt+Tab.
+        if take_front {
             // (the quiet kind: no tap of the Alt key into the program that is in front)
             rf_win::window::bring_to_front_quietly(hwnd);
         }

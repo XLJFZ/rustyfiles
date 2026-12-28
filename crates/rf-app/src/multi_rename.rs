@@ -243,7 +243,8 @@ impl FolderView {
         // another item of the folder (not one of these) already has is skipped
         let news: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
         let style = cx.global::<crate::settings::Settings>().same_name_number;
-        if let Some(numbered) = rename::number_same_names(&news, |n| style.text(n), |n| !olds.contains(&lower(n)) && dir.join(n).exists()) {
+        let is_dir = |i: usize| self.entry(m.items[i].ei).is_dir();
+        if let Some(numbered) = rename::number_same_names(&news, is_dir, |n| style.text(n), |n| !olds.contains(&lower(n)) && dir.join(n).exists()) {
             problems.clear();
             for ((old, new), n) in pairs.iter_mut().zip(numbered) {
                 *new = n;
@@ -285,7 +286,11 @@ impl FolderView {
         self.select_when_listed(names, cx);
         let work = cx.background_spawn(async move { crate::bulk_rename::run_plan(&dir, &pairs) });
         cx.spawn_in(window, async move |_, cx| {
-            let errors = work.await;
+            let (done, errors) = work.await;
+            let _ = cx.update(|_, cx| {
+                crate::tags::renamed(cx, &done);
+                crate::places::pins_follow_batch(cx, &done);
+            });
             if !errors.is_empty() {
                 let _ = cx.update(|window, cx| {
                     crate::prompt::notice(t!("Yeniden adlandır").to_string(), errors.join("\n"), window, cx);

@@ -1408,6 +1408,8 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
         match msg {
             WM_CHECK_FULLSCREEN => {
                 FS_CHECK_QUEUED.store(false, Ordering::Release);
+                // (another window came to the front: the islands are looked at too)
+                super::island::put_back_on_top();
                 if !check_fullscreen(ctx) && WATCH_ALL.load(Ordering::Relaxed) {
                     ctx.emit(SystemEvent::FullscreenHint);
                 }

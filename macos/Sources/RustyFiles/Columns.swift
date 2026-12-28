@@ -29,6 +29,8 @@ final class MillerColumn: OverlayScrollView {
 
     private(set) var dir: URL?
     private var folder: Folder?
+    /// Why `dir` could not be listed, shown in place of its items.
+    private(set) var problem: String?
     private var loadID = 0
     private let rows = MillerRows()
 
@@ -53,15 +55,18 @@ final class MillerColumn: OverlayScrollView {
         guard dir != self.dir else { return }
         self.dir = dir
         folder = nil
+        problem = nil
         loadID += 1
         let id = loadID
         resize()
         guard let dir else { return }
         Task.detached(priority: .userInitiated) {
-            let f = try? Folder.open(path: dir.path, column: .name, ascending: true, foldersFirst: true, showHidden: showHidden)
+            let result = Result { try Folder.open(path: dir.path, column: .name, ascending: true, foldersFirst: true, showHidden: showHidden) }
+            let problem: String? = if case .failure(let e) = result { BrowserWindowController.describe(e, at: dir).text } else { nil }
             await MainActor.run { [weak self] in
                 guard let self, self.loadID == id else { return }
-                self.folder = f
+                self.folder = try? result.get()
+                self.problem = problem
                 self.resize()
                 self.scrollToMarked()
             }
@@ -141,6 +146,12 @@ final class MillerRows: HoverView {
         guard let column else { return }
         let p = Palette.of(self)
         guard column.dir != nil else { return }
+        if let problem = column.problem {
+            (problem as NSString).draw(
+                with: NSRect(x: 16, y: 12, width: bounds.width - 32, height: bounds.height - 24), options: .usesLineFragmentOrigin,
+                attributes: [.font: Metrics.textXs, .foregroundColor: p.textTertiary])
+            return
+        }
         // Appearance › Alternating row colors, as in Details; the folder on the path is as dark as
         // a hovered row, so that it still stands out from the shaded rows
         let alternating = AppSettings.alternatingRows

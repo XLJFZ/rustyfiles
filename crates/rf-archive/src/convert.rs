@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow};
 
 use super::{
     CHUNK, Cancelled, CompressCtx, CompressOptions, Format, Kind, Options, Part, PasswordError, Progress, SOLID_BLOCK, compress_with, create_part,
-    extract, is_tar, kind_of, names, open_stream, own, own_archive, sanitize, source_len, split_name, sz_content_methods_mt, tar_mtime, unique_path,
+    extract, is_tar, kind_of, links, names, open_stream, own, own_archive, sanitize, source_len, split_name, sz_content_methods_mt, tar_mtime, unique_path,
     zipwrite, zstd_encoder,
 };
 
@@ -23,6 +23,15 @@ pub(crate) struct Member {
     pub(crate) is_dir: bool,
     pub(crate) size: u64,
     pub(crate) mtime: Option<SystemTime>,
+    /// Its Unix permissions, when the source has them (never on Windows, as for an extraction).
+    pub(crate) mode: Option<u32>,
+}
+
+impl Member {
+    /// The Unix mode as a ZIP and a 7z store it, with the kind of the member; 0 when the source has none.
+    pub(crate) fn unix_mode(&self) -> u32 {
+        self.mode.map_or(0, |m| m & 0o777 | if self.is_dir { 0o040000 } else { 0o100000 })
+    }
 }
 
 enum Msg {
@@ -49,12 +58,9 @@ pub(crate) fn convert(
     let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, _) = split_name(&name);
     let stem = if stem.is_empty() { "Arşiv" } else { stem };
-    let dest = unique_path(&dir.join(format!("{stem}.{}", format.extension())), true);
-    let part_path = {
-        let mut s = dest.clone().into_os_string();
-        s.push(".part");
-        PathBuf::from(s)
-    };
+    let requested = dir.join(format!("{stem}.{}", format.extension()));
+    let dest = unique_path(&requested, true);
+    let part_path = crate::part_path(&dest);
     // listed first, so names are checked before anything is written; a 7z needs the list too (a tar is read twice for it)
     let (list, total, base) = match &src {
         Source::Own(a) => {
@@ -112,10 +118,10 @@ pub(crate) fn convert(
     });
     drop(part);
     let res = res.and_then(|()| {
-        fs::rename(&part_path, &dest).with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &dest.display().to_string()))
+        crate::rename_free(&part_path, &requested, true).with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &dest.display().to_string()))
     });
     match res {
-        Ok(()) => {
+        Ok(dest) => {
             s.done = s.total.saturating_sub(s.base);
             s.packed = None;
             s.emit(true);
@@ -154,9 +160,9 @@ fn through_folder(
     let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, _) = split_name(&name);
     let stem = if stem.is_empty() { "Arşiv" } else { stem };
-    let dest = unique_path(&dir.join(format!("{stem}.{}", format.extension())), true);
-    compress_with(&sources, &dest, format, level, &CompressOptions::default(), &mut |p| half(p, true), cancelled)?;
-    Ok(dest)
+    let dest = dir.join(format!("{stem}.{}", format.extension()));
+    let made = compress_with(&sources, &dest, format, level, &CompressOptions::default(), &mut |p| half(p, true), cancelled)?;
+    Ok(made.path)
 }
 
 /// What the members are read from.
@@ -232,7 +238,7 @@ fn own_member(names: &names::Names, e: &rarchive::Entry) -> Result<Option<Member
     if e.is_link {
         return Ok(None);
     }
-    Ok(Some(Member { name: path_name(&rel), is_dir: e.is_dir, size: if e.is_dir { 0 } else { e.size }, mtime: own::mtime(e) }))
+    Ok(Some(Member { name: path_name(&rel), is_dir: e.is_dir, size: if e.is_dir { 0 } else { e.size }, mtime: own::mtime(e), mode: links::mode_of(e.attributes) }))
 }
 
 /// The name the new archive stores for a path `sanitize` made.
@@ -304,10 +310,11 @@ fn tar_walk(kind: Kind, archive: &Path, each: &mut dyn FnMut(Member, &mut dyn Re
         let mut e = e.context(crate::tr::tr("Tar girdisi okunamadı"))?;
         let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
         let t = e.header().entry_type();
-        if t.is_dir() || t.is_file() || t.is_contiguous() {
+        if t.is_dir() || t.is_file() || t.is_contiguous() || t.is_gnu_sparse() {
             let Some(rel) = sanitize(&name)? else { continue };
             let mtime = e.header().mtime().ok().and_then(tar_mtime);
-            let m = Member { name: path_name(&rel), is_dir: t.is_dir(), size: if t.is_dir() { 0 } else { e.size() }, mtime };
+            let mode = e.header().mode().ok().filter(|_| cfg!(not(windows)));
+            let m = Member { name: path_name(&rel), is_dir: t.is_dir(), size: if t.is_dir() { 0 } else { e.size() }, mtime, mode };
             each(m, &mut e, &read)?;
         } else if t.is_symlink() || t.is_hard_link() {
             sanitize(&name)?;
@@ -468,12 +475,12 @@ fn tar_members<W: Write>(w: W, s: &mut Stream) -> Result<W> {
         h.set_gid(0);
         h.set_mtime(m.mtime.unwrap_or_else(SystemTime::now).duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
         if m.is_dir {
-            h.set_mode(0o755);
+            h.set_mode(m.mode.map_or(0o755, |m| m & 0o777));
             h.set_entry_type(tar::EntryType::Directory);
             h.set_size(0);
             tb.append_data(&mut h, format!("{}/", m.name), io::empty())?;
         } else {
-            h.set_mode(0o644);
+            h.set_mode(m.mode.map_or(0o644, |m| m & 0o777));
             h.set_entry_type(tar::EntryType::Regular);
             h.set_size(m.size);
             tb.append_data(&mut h, &m.name, &mut *s)?;
@@ -490,6 +497,11 @@ fn write_7z(list: &[Member], s: &mut Stream, part: &mut Part, level: u32) -> Res
         if let Ok(t) = NtTime::try_from(m.mtime.unwrap_or_else(SystemTime::now)) {
             e.last_modified_date = t;
             e.has_last_modified_date = true;
+        }
+        if m.mode.is_some() {
+            // (as `compress` writes it)
+            e.has_windows_attributes = true;
+            e.windows_attributes = (m.unix_mode() << 16) | 0x8000 | if m.is_dir { 0x10 } else { 0x20 };
         }
         e
     };
@@ -679,6 +691,38 @@ mod tests {
         let tgz = source(&base, Format::TarGz, "kaynak.tar.gz");
         round_trip(&tgz, Format::Zip);
         round_trip(&tgz, Format::SevenZ);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A script stays one that runs, and a private file private, whatever the archive is turned into.
+    #[cfg(unix)]
+    #[test]
+    fn a_conversion_keeps_the_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("modes");
+        let root = base.join("app");
+        fs::create_dir_all(root.join("private")).unwrap();
+        let set = |name: &str, mode| fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        for (name, mode) in [("run.sh", 0o755), ("key.txt", 0o600), ("empty.sh", 0o700)] {
+            fs::write(root.join(name), if name == "empty.sh" { "" } else { "x" }).unwrap();
+            set(name, mode);
+        }
+        set("private", 0o700);
+        for (from, name) in [(Format::Zip, "a.zip"), (Format::SevenZ, "b.7z"), (Format::TarGz, "c.tar.gz")] {
+            let src = base.join(name);
+            compress(&[root.clone()], &src, from, 5, &mut |_| {}, &|| false).unwrap();
+            for into in [Format::Zip, Format::SevenZ, Format::Tar] {
+                let made = convert(&src, into, 5, &mut |_| {}, &|| false).unwrap();
+                let got = tmp("modes-got");
+                extract(&made, &got, &mut |_| {}, &|| false).unwrap();
+                for (name, mode) in [("run.sh", 0o755), ("key.txt", 0o600), ("empty.sh", 0o700), ("private", 0o700)] {
+                    let m = fs::metadata(got.join("app").join(name)).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(format!("{m:o}"), format!("{mode:o}"), "{name}: {} -> {into:?}", src.display());
+                }
+                let _ = fs::remove_file(&made);
+                let _ = fs::remove_dir_all(&got);
+            }
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
