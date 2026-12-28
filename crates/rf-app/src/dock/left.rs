@@ -354,7 +354,8 @@ impl LeftIsland {
             if let Some(to) = place
                 && let Some(mid) = super::host::middle_island_on(self.mon, cx)
             {
-                mid.update(cx, |m, cx| m.reorder_left_pin(index, to, cx));
+                // the reorder comes back into this island through pins_changed, so it waits until this update has ended (issue 7233)
+                cx.defer(move |cx| mid.update(cx, |m, cx| m.reorder_left_pin(index, to, cx)));
             }
             return false;
         }

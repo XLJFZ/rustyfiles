@@ -104,10 +104,11 @@ fn edge_over(at: Point<Pixels>, b: Bounds<Pixels>, cx: &App) -> Option<bool> {
     }
 }
 
-/// The tab that dragged tab `ix` joins: of the others, the one used last. WHY not the tab in front: the press that starts a drag
-/// brings the dragged tab itself to the front. `order` is [`recent_order`]'s.
-fn partner_of(ix: usize, order: &[usize]) -> Option<usize> {
-    order.iter().copied().find(|i| *i != ix)
+/// The tab that dragged tab `ix` joins: of the others that `can_split`, the one used last. WHY not the tab in front: the press that
+/// starts a drag brings the dragged tab itself to the front. WHY not simply the one used last: with Settings looked at just before,
+/// no edge took the tab, though a folder was open next to it. `order` is [`recent_order`]'s.
+fn partner_of(ix: usize, order: &[usize], can_split: impl Fn(usize) -> bool) -> Option<usize> {
+    order.iter().copied().find(|i| *i != ix && can_split(*i))
 }
 
 /// The split shown in the other window a dragged tab is over, if it is over an edge there.
@@ -187,8 +188,9 @@ impl Workspace {
 
     fn tab_split_at(&mut self, ix: usize, at: Point<Pixels>, b: Bounds<Pixels>, cx: &App) -> Option<TabSplit> {
         let first = edge_over(at, b, cx)?;
-        let partner = partner_of(ix, &recent_order(&self.tab_uses()))?;
-        (self.can_be_pane(ix, cx) && self.can_split(partner, cx)).then_some(TabSplit { partner, first })
+        let order = recent_order(&self.tab_uses());
+        let partner = partner_of(ix, &order, |i| self.can_split(i, cx))?;
+        self.can_be_pane(ix, cx).then_some(TabSplit { partner, first })
     }
 
     /// Tab `ix` was let go of over an edge: it becomes a pane of the tab it joins, with its history and selection, and has the focus.
@@ -391,8 +393,18 @@ mod tests {
     #[test]
     fn a_dragged_tab_joins_the_tab_used_before_it() {
         // tab 2 was pressed, so it is the one used last; tab 0 was in front until then
-        assert_eq!(partner_of(2, &[2, 0, 1]), Some(0));
-        assert_eq!(partner_of(0, &[2, 0, 1]), Some(2));
-        assert_eq!(partner_of(0, &[0]), None);
+        assert_eq!(partner_of(2, &[2, 0, 1], |_| true), Some(0));
+        assert_eq!(partner_of(0, &[2, 0, 1], |_| true), Some(2));
+        assert_eq!(partner_of(0, &[0], |_| true), None);
+    }
+
+    #[test]
+    fn a_dragged_tab_passes_over_settings_to_the_folder_used_before() {
+        // tab 1 was pressed, Settings (tab 2) were in front until then, and the folder (tab 0) before them
+        assert_eq!(partner_of(1, &[1, 2, 0], |i| i != 2), Some(0));
+        // nothing but Settings next to it
+        assert_eq!(partner_of(0, &[0, 1], |i| i != 1), None);
+        // the dragged tab is never its own partner
+        assert_eq!(partner_of(1, &[1, 2], |i| i == 1), None);
     }
 }

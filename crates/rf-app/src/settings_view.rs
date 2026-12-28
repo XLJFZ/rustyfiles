@@ -1485,6 +1485,18 @@ pub(crate) fn card(p: &Palette, icon: L, title: &str, desc: Option<&str>, contro
         .into_any_element()
 }
 
+/// A [`card`] whose text is steps to follow: all of it stands under the row, none of it behind "More" (Discord 2026-12-28: someone
+/// pressed the browser's button and never saw what to do next). A line break begins a new line.
+pub(crate) fn steps_card(p: &Palette, icon: L, title: &str, steps: &str, control: AnyElement) -> AnyElement {
+    note_setting(title, Some(steps));
+    let title = SharedString::from(title.to_string());
+    let lines = steps.lines().map(|l| div().whitespace_normal().child(l.to_string()));
+    shell(p)
+        .child(card_body_linked(p, icon, title.clone(), title, Vec::new(), false, None, Some(control)))
+        .child(v_flex().px(space::LG).pb(space::MD).gap(space::XXS).text_sm().text_color(p.text_secondary).children(lines))
+        .into_any_element()
+}
+
 /// The row of a setting whose text names the key of a command (`settings_keys`, issue 6326): the key the command has now stands
 /// after the title and leads to the command's row on the Shortcuts page.
 fn key_card(p: &Palette, s: &Settings, icon: L, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {

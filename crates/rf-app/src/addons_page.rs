@@ -21,7 +21,7 @@ use rf_ui::input::InputState;
 
 use crate::addons::{self, AddonInfo, Manifest};
 use crate::themes_market::{self, ThemeInfo, ThemeList};
-use crate::settings_view::{button, card};
+use crate::settings_view::{button, card, steps_card};
 use crate::t;
 use crate::theme::Palette;
 
@@ -1101,7 +1101,7 @@ fn extension_card(info: &AddonInfo, p: &Palette, cx: &mut App) -> Option<AnyElem
         }
         row.into_any_element()
     };
-    Some(card(p, L::Puzzle, t!("Tarayıcı uzantısı"), Some(&desc), control))
+    Some(steps_card(p, L::Puzzle, t!("Tarayıcı uzantısı"), &desc, control))
 }
 
 /// A browser's button of [`extension_card`]: the folder ready (as it is when it already is this version's), its path on the

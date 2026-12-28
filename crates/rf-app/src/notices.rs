@@ -182,7 +182,11 @@ pub fn strip(p: &Palette, cx: &mut App) -> Option<AnyElement> {
             .child(button("notice-ok", t!("Tamam"), notice != Notice::Seasonal).on_click(move |_, _, cx| settings::update(cx, |s| notice.answer(false, s))))
             .child(button("notice-settings", t!("Ayarlar"), false).on_click(move |_, _, cx| {
                 settings::update(cx, |s| notice.answer(false, s));
-                crate::settings_view::open_place(notice.place(), cx);
+                // (deferred: this click runs inside the window's update, which Settings' own window update cannot nest in)
+                cx.defer(move |cx| {
+                    crate::settings_view::open_place(notice.place(), cx);
+                    crate::workspace::show_settings(cx);
+                });
             }))
             .when(notice != Notice::Seasonal, |d| d.child(button("notice-off", off_label, false).on_click(move |_, _, cx| settings::update(cx, |s| notice.answer(true, s)))))
             .into_any_element(),
