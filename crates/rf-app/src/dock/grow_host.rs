@@ -122,6 +122,8 @@ pub struct Cfg {
 /// asked here.
 pub fn config(id: PanelId, kind: Kind, cx: &App) -> Option<Cfg> {
     let s = cx.try_global::<Settings>()?;
+    // Growing the Start glass hides its original window. In the shared island that would also hide the apps (issue 1939).
+    if id == PanelId::START && host::leading_kind(cx) == Kind::Middle { return None; }
     stays_for(id, kind, s.dock_start_grow, s.dock_own_start).map(|stays| Cfg { kind, stays })
 }
 
@@ -273,6 +275,11 @@ impl Push {
 }
 
 impl Grow {
+    /// Whether this is the growth of the panel `id` out of the dock of the monitor `mon`.
+    fn stands_on(&self, id: PanelId, mon: host::MonId) -> bool {
+        self.id == id && self.mon == mon
+    }
+
     /// Whether the panel's window shows the island's ground, so that the island draws none of its own. A glass that runs has been
     /// presented already (the clock waited for it). Without one (a solid dock) the fill is the panel's own first frame: with the island's
     /// gone as the clock started, the row stood on nothing for a frame.
@@ -418,8 +425,11 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
     let now = backdrop::now_ms();
     let work_top = host::monitor_work(cx).map_or(grown.top, |(_, w)| w.top);
     let base_window = window_with_headroom(p.id, grown, p.scale, work_top);
+    // WHY the monitor too (issue 1842): a press on the clock of ANOTHER monitor is a click outside the open calendar, which starts to
+    // shrink, and the click that follows found it shrinking and turned it round, with the first monitor's island and scale. From a
+    // 125 % display to a 100 % one its content came out 0.8 of its width. There it is a new growth, out of the island pressed.
     if let Some(g) = grow_mut(cx)
-        && g.id == p.id
+        && g.stands_on(p.id, mon)
     {
         // already there (the second look after the view has opened, or the button pressed again during a closing): the rectangles may
         // have moved, the clock is kept
@@ -429,6 +439,8 @@ pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
         let vel_now = g.resize.map_or([0.0; 4], |r| r.glass(was, now).1);
         let standing = g.run.phase == Phase::Running && !g.run.is_closing() && !g.run.moving(now);
         g.spec = spec;
+        // (the display's scale can be changed while the panel stands)
+        g.scale = p.scale;
         g.extra = extra;
         g.content = content;
         g.head = head;
@@ -536,7 +548,8 @@ fn end_resize(cx: &mut App) {
 /// Whether this panel is on its way back into its island right now: the button pressed now is a REVERSAL of the motion (the panel keeps
 /// what it shows: the typed text, the page), not a new opening.
 pub fn is_closing(id: PanelId, cx: &App) -> bool {
-    grow_ref(cx).is_some_and(|g| g.id == id && g.run.is_closing())
+    let mon = host::active(cx);
+    grow_ref(cx).is_some_and(|g| g.stands_on(id, mon) && g.run.is_closing())
 }
 
 /// Called from the task that shows the panel's window, BEFORE it is shown: what to do (outside any update of the app, the window calls
@@ -1064,6 +1077,16 @@ mod tests {
             resize: None,
             resize_end: None,
         }
+    }
+
+    /// Issue 1842: a panel that shrinks on one monitor and is asked for on another is a new opening there, not a turn round.
+    #[test]
+    fn a_growth_belongs_to_its_monitor() {
+        use crate::dock::host::MonId;
+        let g = a_growth();
+        assert!(g.stands_on(PanelId::START, MonId::HOME));
+        assert!(!g.stands_on(PanelId::START, MonId(7)));
+        assert!(!g.stands_on(PanelId::CONTROL_CENTRE, MonId::HOME));
     }
 
     /// A solid dock's island keeps its fill until the panel has drawn its own; one with glass hands over as the clock starts.

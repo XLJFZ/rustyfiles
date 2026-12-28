@@ -927,10 +927,11 @@ fn find_on_dock(file: &PinFile, p: &PinnedApp) -> Option<(bool, usize)> {
             if pin.aumid.is_some() {
                 return false;
             }
-            match &pin.exe {
+            let program = match &pin.exe {
                 Some(e) => e.to_lowercase() == exe,
                 None => matches!(&pin.launch, super::ownpins::LaunchRec::Exe { path, .. } if path.to_string_lossy().to_lowercase() == exe),
-            }
+            };
+            program && !super::ownpins::other_arguments(pin, &p.launch)
         };
         if let Some(i) = file.pins.iter().position(same_exe) {
             return Some((false, i));

@@ -20,7 +20,7 @@
 //! never start the thread.
 
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -51,6 +51,15 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 /// having one, and the next start of the host undoes a record the guard could not).
 fn guard_creation_flag_sets() -> [u32; 2] {
     [CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW]
+}
+
+/// The guard with this process's own rights, whatever is ticked for its file: "Run this program as an administrator" (Properties >
+/// Compatibility) on the guard's exe made every start fail with error 740 from a rustyfiles that runs without those rights, and
+/// Windows' taskbar stayed under the Dock (reported on Discord, 2026-12-26). The guard needs no more rights than the host.
+fn guard_command(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.env("__COMPAT_LAYER", "RunAsInvoker");
+    cmd
 }
 
 /// Counts the guards of THIS PROCESS (not of one `RealWorld`: the world is made again every time the feature is switched on, and
@@ -305,7 +314,7 @@ impl HideWorld for RealWorld {
         }
         self.ready = Some(made[0]);
         self.done = Some(made[1]);
-        let mut cmd = Command::new(&self.cfg.guard_exe);
+        let mut cmd = guard_command(&self.cfg.guard_exe);
         cmd.arg("--beside-guard")
             .arg(self.host_pid.to_string())
             .arg("--ready-event")
@@ -432,11 +441,86 @@ const TIMER_FOLLOW: usize = 4;
 /// While the dock lets go of its band: a short look, so that the work area is set within a fraction of a second.
 const TIMER_EDGE: usize = 5;
 const EDGE_LOOK_MS: u32 = 100;
+/// Explorer has just shown its taskbar: a look at once instead of at the next tick.
+const TIMER_SHOWN: usize = 6;
 const TICK_MS: u32 = 1_000;
 const DISPLAY_DEBOUNCE_MS: u32 = 400;
 const WORK_DEBOUNCE_MS: u32 = 300;
 /// Explorer creates the secondary taskbars a moment after `TaskbarCreated`: look again after these.
 const FOLLOW_MS: [u32; 2] = [700, 2_500];
+
+/// When Explorer's showing its taskbar again is looked at before the next tick. A program that asks for attention (a game just left
+/// makes its taskbar button flash) has Explorer bring its hidden taskbar up, and it stood over the dock until the once-a-second tick
+/// put it away. At most one hide a second in all, the tick's included: the number of re-hides is bounded (`tbctl::FIGHT_MOST`), and a
+/// button that flashes for a while must not use it up faster than the tick alone did.
+#[derive(Clone, Copy, Default)]
+struct ShowLooks {
+    /// The last look that had something to put away.
+    last: Option<u64>,
+    /// Shown since that look.
+    pending: bool,
+}
+
+impl ShowLooks {
+    /// The taskbar was shown: whether to look now (otherwise the tick does it).
+    fn shown(&mut self, now: u64) -> bool {
+        self.pending = true;
+        self.last.is_none_or(|at| now.saturating_sub(at) >= u64::from(TICK_MS))
+    }
+
+    /// A look is made now.
+    fn looked(&mut self, now: u64) {
+        if std::mem::take(&mut self.pending) {
+            self.last = Some(now);
+        }
+    }
+}
+
+thread_local! {
+    /// The watch window of this thread, for the hook's callback (0: none).
+    static WATCH: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static LOOKS: std::cell::Cell<ShowLooks> = const { std::cell::Cell::new(ShowLooks { last: None, pending: false }) };
+}
+
+/// Marks that the taskbar is looked at now.
+fn note_look() {
+    LOOKS.with(|l| {
+        let mut v = l.get();
+        v.looked(now_ms());
+        l.set(v);
+    });
+}
+
+/// A window was shown somewhere: when it is one of Explorer's taskbars, it is looked at at once. Only a timer is set here, the
+/// controller is never called from the hook (it may be at work further down this thread's stack).
+unsafe extern "system" fn on_window_shown(_hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _event: u32, hwnd: HWND, object: i32, child: i32, _thread: u32, _time: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, OBJID_WINDOW, SetTimer, USER_TIMER_MINIMUM};
+    let watch = WATCH.with(|w| w.get());
+    if watch == 0 || object != OBJID_WINDOW.0 || child != 0 {
+        return;
+    }
+    let mut buf = [0u16; 32];
+    // SAFETY: the buffer is valid for its length; the timer is set on this thread's own window.
+    unsafe {
+        let n = GetClassNameW(hwnd, &mut buf) as usize;
+        if !is_taskbar_class(&buf[..n.min(buf.len())]) {
+            return;
+        }
+        let now = LOOKS.with(|l| {
+            let mut v = l.get();
+            let now = v.shown(now_ms());
+            l.set(v);
+            now
+        });
+        if now {
+            SetTimer(Some(HWND(watch as *mut c_void)), TIMER_SHOWN, USER_TIMER_MINIMUM, None);
+        }
+    }
+}
+
+fn is_taskbar_class(class: &[u16]) -> bool {
+    ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"].iter().any(|c| c.encode_utf16().eq(class.iter().copied()))
+}
 
 fn taskbar_created_message() -> u32 {
     static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -572,7 +656,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TIMER => {
                 match wp.0 {
+                    TIMER_SHOWN => {
+                        let _ = KillTimer(Some(hwnd), TIMER_SHOWN);
+                        if ctx.wanted {
+                            note_look();
+                            ctx.guarded(|c, w| c.tick(w));
+                            // (the tick begins its second again)
+                            sync_timer(hwnd, ctx);
+                        }
+                    }
                     TIMER_TICK => {
+                        note_look();
                         ctx.guarded(|c, w| c.tick(w));
                         if ctx.stopping && !(ctx.ctl.restore_pending() && !ctx.dead) {
                             // the owed restore is done (or given up): the thread can end now
@@ -630,8 +724,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn run_thread(ctx: Box<Ctx>, tx: Sender<Result<isize, String>>) {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
-    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DispatchMessageW, GetMessageW, MSG, RegisterClassExW, TranslateMessage, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DispatchMessageW, EVENT_OBJECT_SHOW, GetMessageW, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, RegisterClassExW, TranslateMessage, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
     use windows::core::w;
     // SAFETY: standard window-class registration, creation and message loop on this thread.
     unsafe {
@@ -663,10 +758,17 @@ fn run_thread(ctx: Box<Ctx>, tx: Sender<Result<isize, String>>) {
         (*raw).guarded(|c, w| c.startup(w));
         // (a restore that could not be finished at once is retried by the timer)
         sync_timer(hwnd, &*raw);
+        // (without the hook the tick alone puts a shown taskbar away, up to a second later)
+        WATCH.with(|w| w.set(hwnd.0 as isize));
+        let hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_window_shown), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        WATCH.with(|w| w.set(0));
+        if !hook.is_invalid() {
+            let _ = UnhookWinEvent(hook);
         }
     }
 }
@@ -886,6 +988,13 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_marked_as_administrator_is_asked_for_with_our_own_rights() {
+        let cmd = guard_command(Path::new("guard.exe"));
+        let layer = cmd.get_envs().find(|(k, _)| *k == "__COMPAT_LAYER").and_then(|(_, v)| v);
+        assert_eq!(layer, Some(std::ffi::OsStr::new("RunAsInvoker")));
+    }
+
+    #[test]
     fn the_guard_is_started_out_of_the_hosts_job_first_and_inside_it_as_the_fallback() {
         let [first, second] = guard_creation_flag_sets();
         assert!(first & CREATE_BREAKAWAY_FROM_JOB != 0 && first & CREATE_NO_WINDOW != 0);
@@ -937,5 +1046,29 @@ mod tests {
         assert!(!cached_autohide(Some(false), None, true));
         assert!(cached_autohide(None, None, true));
         assert!(!cached_autohide(None, None, false));
+    }
+
+    #[test]
+    fn a_shown_taskbar_is_put_away_at_once_but_at_most_once_a_second() {
+        let mut l = ShowLooks::default();
+        assert!(l.shown(10_000), "the first one at once");
+        l.looked(10_010);
+        assert!(!l.shown(10_300), "a flashing button: the tick has it, a second after the last look");
+        l.looked(11_010);
+        assert!(!l.shown(11_500), "the tick's look counts too");
+        l.looked(12_010);
+        // quiet ticks put nothing away and hold nothing back
+        l.looked(13_010);
+        assert!(l.shown(13_020));
+        // a clock set back holds back the hook only, the tick goes on
+        l.looked(13_030);
+        assert!(!l.shown(5_000));
+    }
+
+    #[test]
+    fn only_explorers_taskbars_are_looked_at() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(is_taskbar_class(&w("Shell_TrayWnd")) && is_taskbar_class(&w("Shell_SecondaryTrayWnd")));
+        assert!(!is_taskbar_class(&w("Shell_TrayWndX")) && !is_taskbar_class(&w("")) && !is_taskbar_class(&w("CabinetWClass")));
     }
 }

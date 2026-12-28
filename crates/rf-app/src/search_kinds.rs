@@ -76,7 +76,7 @@ mod tests {
         let docs = rf_core::namefilter::parse(&expand("kind:document"));
         assert!(docs.ext_ok("a.docx") && docs.ext_ok("a.pdf") && docs.ext_ok("a.xlsx") && docs.ext_ok("a.txt") && !docs.ext_ok("a.mp3"));
         let pics = rf_core::namefilter::parse(&expand("tür:resim"));
-        assert!(pics.ext_ok("a.jpg") && pics.ext_ok("a.heic") && !pics.ext_ok("a.mp4"));
+        assert!(pics.ext_ok("a.jpg") && pics.ext_ok("a.heic") && pics.ext_ok("a.HIF") && pics.ext_ok("a.hif") && !pics.ext_ok("a.mp4"));
     }
 
     #[test]

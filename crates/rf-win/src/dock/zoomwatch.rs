@@ -351,7 +351,7 @@ pub fn band_on_edge_open(monitor: isize, glass: Option<Rect>, position: super::l
     // the edge a docked window stands on: the monitor's work area as it is now
     let edge = glass.and_then(|glass| {
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        unsafe { GetMonitorInfoW(HMONITOR(monitor as *mut _), &mut mi) }.as_bool().then_some(Edge { work_bottom: if position == super::layout::DockEdge::Right { mi.rcWork.right } else { mi.rcWork.bottom }, glass: super::layout::edge_axes(glass, position), position })
+        unsafe { GetMonitorInfoW(HMONITOR(monitor as *mut _), &mut mi) }.as_bool().then_some(Edge { work_bottom: super::layout::edge_axes(Rect::new(mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom), position).bottom, glass: super::layout::edge_axes(glass, position), position })
     });
     let mut walk = Walk { monitor, pid: std::process::id(), edge, found: false, zoomed: false, holder: None, want_open, open: false };
     unsafe {

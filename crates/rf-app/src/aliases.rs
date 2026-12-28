@@ -43,8 +43,10 @@ fn resolve_in(text: &str, list: &[(String, PathBuf)]) -> Option<String> {
     let (name, sub) = split(text)?;
     let (_, path) = list.iter().find(|(n, _)| n.eq_ignore_ascii_case(name) || n.to_lowercase() == name.to_lowercase())?;
     let base = path.to_string_lossy();
+    // a folder of Linux or macOS goes on with its own separator
+    let sep = if base.starts_with('/') { "/" } else { "\\" };
     let base = base.trim_end_matches(['\\', '/']);
-    Some(if sub.is_empty() { format!("{base}\\") } else { format!("{base}{}", sub.replace('/', "\\")) })
+    Some(if sub.is_empty() { format!("{base}{sep}") } else { format!("{base}{}", sub.replace(['\\', '/'], sep)) })
 }
 
 /// Aliases starting with the typed name, while only the name is typed (`@pro`).
@@ -116,6 +118,15 @@ pub fn edit_dialog(dir: PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_of_linux_keeps_its_slashes() {
+        let list = vec![("work".to_string(), PathBuf::from("/home/me/My Work")), ("root".to_string(), PathBuf::from("/"))];
+        assert_eq!(resolve_in("@work", &list).as_deref(), Some("/home/me/My Work/"));
+        assert_eq!(resolve_in("@work/src/lib", &list).as_deref(), Some("/home/me/My Work/src/lib"));
+        assert_eq!(resolve_in("@root", &list).as_deref(), Some("/"));
+        assert_eq!(resolve_in("@root/etc", &list).as_deref(), Some("/etc"));
+    }
 
     #[test]
     fn resolves_names_and_sub_paths() {

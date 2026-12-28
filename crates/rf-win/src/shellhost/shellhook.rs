@@ -144,7 +144,7 @@ pub fn min_target(all: &[(u32, Vec<(isize, [i32; 4])>)], hwnd: isize, on_windows
 
 /// Answers `HSHELL_GETMINRECT`: fills the 16-bit rectangle in and says so. `false`: not a window of ours to place (Windows does
 /// as it would alone).
-unsafe fn answer_min_rect(lp: isize) -> bool {
+pub(crate) unsafe fn answer_min_rect(lp: isize) -> bool {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow};
     if lp == 0 {

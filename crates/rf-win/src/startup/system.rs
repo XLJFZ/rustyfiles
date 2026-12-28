@@ -586,6 +586,23 @@ fn wait_for_handle(h: HANDLE, total_ms: u32, stop: &dyn Fn() -> bool) -> Result<
     })
 }
 
+/// Runs `f` on a thread of its own and waits for its answer for `limit` at most; an answer that comes later goes to `late`.
+///
+/// WHY: `CreateProcess` can itself hold for good. With K7's antivirus the start of its own tray program never came back in the shell
+/// mode, and none of the start-up programs after it was started (Discord, 1.3.5-beta.3).
+fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static, late: impl FnOnce(T) + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("start-up program".into())
+        .spawn(move || {
+            if let Err(e) = tx.send(f()) {
+                late(e.0);
+            }
+        })
+        .ok()?;
+    rx.recv_timeout(limit).ok()
+}
+
 impl Launcher for ShellLauncher {
     fn already_running(&mut self, entry: &StartupEntry) -> bool {
         // a fresh look: the list was read some time ago
@@ -598,7 +615,17 @@ impl Launcher for ShellLauncher {
         let wait = req.wait_exit_ms;
         let show = e.show.unwrap_or(SW_SHOWNORMAL.0);
         let handle = if !e.program.is_empty() && is_exe(&e.program) {
-            match create_process(&e.program, &e.args, &e.working_dir, show, wait.is_some()) {
+            let (file, params, dir) = (e.program.clone(), e.args.clone(), e.working_dir.clone());
+            let made = within(LAUNCH_LIMIT, move || create_process(&file, &params, &dir, show, wait.is_some()), |late| {
+                if let Ok(Some(h)) = late {
+                    // SAFETY: a process handle nobody took over.
+                    unsafe {
+                        let _ = CloseHandle(HANDLE(h as *mut _));
+                    }
+                }
+            })
+            .unwrap_or_else(|| Err(LaunchError::Failed("Windows did not answer in time; the program may still start".into())));
+            match made {
                 // a program that asks for administrator rights: through the shell as Explorer does, only where Windows raises it with
                 // no question (`elevates_silently`); otherwise it stays not started, and no sign-in shows a UAC prompt
                 Err(LaunchError::Failed(m)) if m == NEEDS_ADMIN && this_session_elevates_silently() => {
@@ -833,6 +860,21 @@ mod tests {
         }
         assert!(!elevates_silently(None, true), "no policy value: the default, which asks");
         assert!(!elevates_silently(Some(0), false), "a standard user or an elevated token: not this case");
+    }
+
+    /// A start that does not come back is given up after the limit, and what it answers later is not lost.
+    #[test]
+    fn a_start_that_holds_does_not_hold_the_list() {
+        assert_eq!(within(Duration::from_secs(20), || 7, |_| ()), Some(7));
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let held = move || {
+            let _ = gone.recv();
+            8
+        };
+        assert_eq!(within(Duration::from_millis(30), held, move |v| tell.send(v).unwrap()), None);
+        go.send(()).unwrap();
+        assert_eq!(told.recv_timeout(Duration::from_secs(20)), Ok(8));
     }
 
     /// Read-only: lists the machine's own sources. Whatever is there, the list must be consistent.

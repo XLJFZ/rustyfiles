@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::layout::{DockEdge, Rect, edge_axes, px};
+use super::layout::{DockEdge, Rect, edge_axes, edge_axes_back, px};
 
 /// A side of the corner's square, logical px.
 pub const ZONE: f32 = 6.0;
@@ -44,9 +44,9 @@ const CLASS: PCWSTR = w!("rustyfiles.DockCorner");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Corner {
-    /// Bottom left.
+    /// Bottom left; on a left or top Dock the end of its edge where Start stands.
     Start,
-    /// Bottom right.
+    /// Bottom right; on a left or top Dock the other end of its edge.
     Desktop,
 }
 
@@ -57,13 +57,17 @@ pub fn wanted(taskbar_hidden: bool, fullscreen: bool) -> bool {
 }
 
 /// The corner's square on `monitor` (device px, screen coordinates). `scale` is the monitor's DPI scale, not the Dock's size.
-pub fn zone(monitor: Rect, scale: f32, corner: Corner) -> Rect {
+/// The corners lie at the two ends of the Dock's edge. (A Dock on the right edge keeps the bottom two, as it had them before the
+/// Dock could stand on the left and the top, issue 1996.)
+pub fn zone(monitor: Rect, scale: f32, corner: Corner, edge: DockEdge) -> Rect {
     let s = px(ZONE, scale).max(2);
+    let edge = if edge == DockEdge::Right { DockEdge::Bottom } else { edge };
+    let m = edge_axes(monitor, edge);
     let x = match corner {
-        Corner::Start => monitor.left,
-        Corner::Desktop => monitor.right - s,
+        Corner::Start => m.left,
+        Corner::Desktop => m.right - s,
     };
-    Rect::from_xywh(x, monitor.bottom - s, s, s)
+    edge_axes_back(Rect::from_xywh(x, m.bottom - s, s, s), edge)
 }
 
 /// The room between the "Show desktop" strip and the screen's corner (issue 3286): from the end of the right island's glass, which the
@@ -72,7 +76,7 @@ pub fn zone(monitor: Rect, scale: f32, corner: Corner) -> Rect {
 pub fn beside_strip(glass: Rect, monitor: Rect, edge: DockEdge) -> Option<Rect> {
     let (glass, monitor) = (edge_axes(glass, edge), edge_axes(monitor, edge));
     let room = Rect::new(glass.right, glass.top, monitor.right, monitor.bottom);
-    (room.width() > 0 && room.height() > 0).then(|| edge_axes(room, edge))
+    (room.width() > 0 && room.height() > 0).then(|| edge_axes_back(room, edge))
 }
 
 /// The corners of one monitor that are wanted.
@@ -83,6 +87,8 @@ pub struct Want {
     pub monitor: Rect,
     /// The monitor's DPI scale.
     pub scale: f32,
+    /// The edge the Dock stands at.
+    pub edge: DockEdge,
     /// The room beside the "Show desktop" strip ([`beside_strip`]), which then is the bottom right corner in place of the small square.
     pub strip: Option<Rect>,
 }
@@ -131,7 +137,7 @@ pub fn sync(want: &[Want]) {
     let target: Vec<(u32, Corner, Rect)> = want
         .iter()
         .flat_map(|w| {
-            let square = |c| zone(w.monitor, w.scale, c);
+            let square = |c| zone(w.monitor, w.scale, c, w.edge);
             [(w.mon, Corner::Start, square(Corner::Start)), (w.mon, Corner::Desktop, w.strip.unwrap_or_else(|| square(Corner::Desktop)))]
         })
         .collect();
@@ -314,19 +320,25 @@ mod tests {
 
     #[test]
     fn each_square_lies_flush_in_its_corner() {
-        assert_eq!(zone(FULL_HD, 1.0, Corner::Start), Rect::new(0, 1074, 6, 1080));
-        assert_eq!(zone(FULL_HD, 1.0, Corner::Desktop), Rect::new(1914, 1074, 1920, 1080));
-        assert_eq!(zone(FULL_HD, 1.5, Corner::Start), Rect::new(0, 1071, 9, 1080));
-        assert_eq!(zone(FULL_HD, 1.5, Corner::Desktop), Rect::new(1911, 1071, 1920, 1080));
+        assert_eq!(zone(FULL_HD, 1.0, Corner::Start, DockEdge::Bottom), Rect::new(0, 1074, 6, 1080));
+        assert_eq!(zone(FULL_HD, 1.0, Corner::Desktop, DockEdge::Bottom), Rect::new(1914, 1074, 1920, 1080));
+        // (the ends of a left and a top Dock's edge, issue 1996; a right one keeps the bottom two)
+        assert_eq!(zone(FULL_HD, 1.0, Corner::Start, DockEdge::Left), Rect::new(0, 0, 6, 6));
+        assert_eq!(zone(FULL_HD, 1.0, Corner::Desktop, DockEdge::Left), Rect::new(0, 1074, 6, 1080));
+        assert_eq!(zone(FULL_HD, 1.0, Corner::Start, DockEdge::Top), Rect::new(0, 0, 6, 6));
+        assert_eq!(zone(FULL_HD, 1.0, Corner::Desktop, DockEdge::Top), Rect::new(1914, 0, 1920, 6));
+        assert_eq!(zone(FULL_HD, 1.0, Corner::Start, DockEdge::Right), Rect::new(0, 1074, 6, 1080));
+        assert_eq!(zone(FULL_HD, 1.5, Corner::Start, DockEdge::Bottom), Rect::new(0, 1071, 9, 1080));
+        assert_eq!(zone(FULL_HD, 1.5, Corner::Desktop, DockEdge::Bottom), Rect::new(1911, 1071, 1920, 1080));
         // a monitor left of and above the primary one
         let m = Rect::new(-2560, -360, 0, 1080);
-        assert_eq!(zone(m, 2.0, Corner::Start), Rect::new(-2560, 1068, -2548, 1080));
-        assert_eq!(zone(m, 2.0, Corner::Desktop), Rect::new(-12, 1068, 0, 1080));
+        assert_eq!(zone(m, 2.0, Corner::Start, DockEdge::Bottom), Rect::new(-2560, 1068, -2548, 1080));
+        assert_eq!(zone(m, 2.0, Corner::Desktop, DockEdge::Bottom), Rect::new(-12, 1068, 0, 1080));
         // never too small to hit
-        assert_eq!(zone(FULL_HD, 0.1, Corner::Start).width(), 2);
+        assert_eq!(zone(FULL_HD, 0.1, Corner::Start, DockEdge::Bottom).width(), 2);
         // the pointer pushed into the corner is inside
-        assert!(zone(FULL_HD, 1.0, Corner::Start).contains(0, 1079));
-        assert!(zone(FULL_HD, 1.0, Corner::Desktop).contains(1919, 1079));
+        assert!(zone(FULL_HD, 1.0, Corner::Start, DockEdge::Bottom).contains(0, 1079));
+        assert!(zone(FULL_HD, 1.0, Corner::Desktop, DockEdge::Bottom).contains(1919, 1079));
     }
 
     #[test]
@@ -335,8 +347,8 @@ mod tests {
         for dpi_scale in [1.0, 1.25, 1.5, 2.0] {
             for size in [0.75, 1.0, 1.5] {
                 let islands = islands_with(FULL_HD, dpi_scale * size, widths, SIDE_HEIGHT);
-                assert!(zone(FULL_HD, dpi_scale, Corner::Start).right <= islands.left.left, "{dpi_scale} {size}");
-                assert!(zone(FULL_HD, dpi_scale, Corner::Desktop).left >= islands.right.right, "{dpi_scale} {size}");
+                assert!(zone(FULL_HD, dpi_scale, Corner::Start, DockEdge::Bottom).right <= islands.left.left, "{dpi_scale} {size}");
+                assert!(zone(FULL_HD, dpi_scale, Corner::Desktop, DockEdge::Bottom).left >= islands.right.right, "{dpi_scale} {size}");
             }
         }
     }
@@ -350,7 +362,7 @@ mod tests {
             let glass = islands_with(FULL_HD, scale, widths, SIDE_HEIGHT).right;
             let room = beside_strip(glass, FULL_HD, DockEdge::Bottom).unwrap();
             assert_eq!(room, Rect::new(glass.right, glass.top, 1920, 1080), "{scale}");
-            let square = zone(FULL_HD, scale, Corner::Desktop);
+            let square = zone(FULL_HD, scale, Corner::Desktop, DockEdge::Bottom);
             assert!(room.contains(square.left, square.top) && room.contains(1919, 1079), "{scale}");
         }
         let down_the_side = Rect::new(1876, 700, 1916, 1068);

@@ -164,7 +164,7 @@ fn paint(peaks: &[u8], place: Option<f32>, base: Hsla, played: Hsla, bounds: Bou
 }
 
 /// The peaks as `bars` bars: each is the loudest of the values it stands for.
-fn bar_heights(peaks: &[u8], bars: usize) -> Vec<f32> {
+pub(crate) fn bar_heights(peaks: &[u8], bars: usize) -> Vec<f32> {
     (0..bars)
         .map(|i| {
             let from = i * peaks.len() / bars;
@@ -174,7 +174,7 @@ fn bar_heights(peaks: &[u8], bars: usize) -> Vec<f32> {
         .collect()
 }
 
-fn wave(path: &Path, e: &Entry, view: EntityId, cx: &mut App) -> Option<Kept> {
+pub(crate) fn wave(path: &Path, e: &Entry, view: EntityId, cx: &mut App) -> Option<Kept> {
     let key = crate::sound_waves::key(path, e.size, e.modified_ms);
     let st = cx.default_global::<State>();
     if let Some(got) = st.known.as_ref().and_then(|known| known.get(&key)) {

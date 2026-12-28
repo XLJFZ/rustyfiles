@@ -1,6 +1,17 @@
-use gpui::{App, Entity, Styled, Window};
+use gpui::{App, Entity, ParentElement, SharedString, Styled, TextOverflow, Window, div};
 use rf_ui::input::InputState;
 pub use rf_ui::input::{first_strong_is_rtl, has_rtl};
+
+/// The filled part of a slider's track, held at the track's left whichever way the window reads. A slider's thumb and the pointer on
+/// it are measured from the left; an ordinary child of the track went to its right in Arabic, away from the thumb (issue 6929).
+pub fn from_the_left<E: Styled>(part: E) -> E {
+    part.absolute().top_0().left_0()
+}
+
+/// Which of `n` places, counted from the left, the `i`th child of a row stands at (a row runs from the right in a right-to-left window).
+pub fn place_from_the_left(i: usize, n: usize, rtl: bool) -> usize {
+    if rtl { n.saturating_sub(i + 1) } else { i }
+}
 
 /// Isolate each component only in the displayed copy. Adjacent Arabic folder names
 /// otherwise swap places around neutral separators in a single text run.
@@ -21,6 +32,23 @@ pub fn display_path(path: &str) -> String {
     out
 }
 
+/// Puts `text` into its `cell`, at the side its line starts from. In a right-to-left window the cell is a flex row for that; a text
+/// that is itself the item of such a row never gets narrower than its line: a long name lost its beginning, without an ellipsis, or
+/// ran out of its card. In an element of its own it is cut or wrapped as the cell says.
+///
+/// The "…" of a right-to-left text is followed by a mark that keeps it at the end of the text, on the left: in the isolate of
+/// [`display_text`] it stood on the right, before the first word (issue 115). Such a text is one line here; a cell that wraps is
+/// given its lines one by one.
+pub fn at_start<E: Styled + ParentElement>(cell: E, text: impl Into<SharedString>) -> E {
+    let text = text.into();
+    let cell = if first_strong_is_rtl(&text) { cell.text_overflow(TextOverflow::Truncate("…\u{200f}".into())) } else { cell };
+    if crate::i18n::active().is_rtl() {
+        cell.flex().child(div().min_w_0().overflow_hidden().child(text))
+    } else {
+        cell.child(text)
+    }
+}
+
 pub fn display_text(text: &str) -> String {
     if text.starts_with('\u{2067}') && text.ends_with('\u{2069}') {
         return text.to_owned();
@@ -30,6 +58,19 @@ pub fn display_text(text: &str) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// What stands for the part of `name` that does not fit. The isolate of [`display_text`] makes the line run left to right, and a bare
+/// "…" went to the right of a Hebrew or Arabic name, before its first word. A right-to-left mark after it keeps it at the name's end,
+/// as the grid's own cut has it (issue 115). A name that starts in Latin letters gets the plain "…".
+fn ellipsis(name: &str) -> &'static str {
+    if first_strong_is_rtl(name) { "…\u{200f}" } else { "…" }
+}
+
+/// Puts `name`, as [`display_text`] gives it, into its `cell` on one line, cut at its end when it does not fit.
+pub fn cut_name<E: Styled + gpui::ParentElement>(cell: E, name: impl Into<gpui::SharedString>) -> E {
+    let name = name.into();
+    cell.text_overflow(gpui::TextOverflow::Truncate(ellipsis(&name).into())).child(name)
 }
 
 /// The text a rename box holds for `name` and the byte offset of the name inside it. The box holds the same isolate the
@@ -145,6 +186,26 @@ pub fn at_trailing_edge<E: Styled>(el: E, rtl: bool) -> E {
     if rtl { el.left_0() } else { el.right_0() }
 }
 
+/// The opposite of [`at_trailing_edge`]: where a column begins.
+pub fn at_leading_edge<E: Styled>(el: E, rtl: bool) -> E {
+    if rtl { el.right_0() } else { el.left_0() }
+}
+
+/// An element `width` wide, standing just past the edge a column ends at.
+pub fn past_trailing_edge<E: Styled>(el: E, width: f32, rtl: bool) -> E {
+    if rtl { el.left(gpui::px(-width)) } else { el.right(gpui::px(-width)) }
+}
+
+/// The key a Left or Right arrow stands for in a row or a tree that runs along the text: right to left, Left goes on and Right goes
+/// back. Every other key is itself.
+pub fn key_along_reading(key: &str, rtl: bool) -> &str {
+    match key {
+        "left" if rtl => "right",
+        "right" if rtl => "left",
+        _ => key,
+    }
+}
+
 /// How much wider a drag of its handle from `from` to `to` makes a column. The pointer's place is never mirrored, and right to left
 /// a column grows to the left. (issue 5608)
 pub fn widened(from: f32, to: f32, rtl: bool) -> f32 {
@@ -178,6 +239,19 @@ mod tests {
         assert_eq!(display_text("\u{2067}سلام\u{2069}"), "\u{2067}سلام\u{2069}");
         assert_eq!(display_text("Folder سلام"), "Folder سلام");
         assert_eq!(display_text("123 سلام"), "\u{2067}123 سلام\u{2069}");
+    }
+
+    #[test]
+    fn a_cut_right_to_left_name_ends_in_its_ellipsis() {
+        // Hebrew only; Hebrew, then Latin, with an extension; Arabic: the mark stands behind the "…"
+        for name in ["תיקייה ארוכה מאוד עם שם שלא נכנס", "דוחות Final Report 2025.pdf", "تقارير المشروع الكبير"] {
+            assert_eq!(ellipsis(name), "…\u{200f}", "{name:?}");
+            assert_eq!(ellipsis(&display_text(name)), "…\u{200f}", "{name:?}");
+        }
+        // a name that starts in Latin letters, and one without letters, are cut as they were
+        for name in ["A very long folder name.pdf", "Report דוחות.pdf", "2025-12-28"] {
+            assert_eq!(ellipsis(&display_text(name)), "…", "{name:?}");
+        }
     }
 
     #[test]
@@ -246,5 +320,19 @@ mod tests {
         assert_eq!(size_after_name("3.70 غيغابايت"), "\u{202B}3.70 غيغابايت\u{202C}");
         assert_eq!(size_after_name("3.70 GB"), "3.70 GB");
         assert_eq!(size_after_name("3,70 ГБ"), "3,70 ГБ");
+    }
+
+    #[test]
+    fn a_rows_children_are_counted_from_the_left() {
+        assert_eq!((0..4).map(|i| place_from_the_left(i, 4, false)).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!((0..4).map(|i| place_from_the_left(i, 4, true)).collect::<Vec<_>>(), [3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn only_left_and_right_change_with_the_reading_direction() {
+        for (key, rtl) in [("left", "right"), ("right", "left"), ("up", "up"), ("home", "home"), ("enter", "enter")] {
+            assert_eq!(key_along_reading(key, true), rtl);
+            assert_eq!(key_along_reading(key, false), key);
+        }
     }
 }

@@ -212,6 +212,7 @@ pub(crate) fn read_link(path: &Path) -> Option<LinkFacts> {
         let mut fd = WIN32_FIND_DATAW::default();
         let _ = link.GetPath(&mut buf, &mut fd, 0);
         let target = PathBuf::from(crate::wide::from_wide(&buf));
+        let target = super::msilink::program_behind(path, &target).unwrap_or(target);
         buf.fill(0);
         let _ = link.GetArguments(&mut buf);
         let args = crate::wide::from_wide(&buf);

@@ -157,7 +157,7 @@ impl Workspace {
         self.preview_dock.told_wide = true;
         self.preview.update(cx, |pv, cx| {
             if !renaming {
-                pv.set_target(target, cx);
+                pv.set_browsing_target(target, self.active_tab(), cx);
             }
             pv.set_pair(pair, cx);
             // (the top border takes one pixel of the frame)
@@ -225,7 +225,7 @@ impl Workspace {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             cx.update(|cx| {
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
-                std::thread::spawn(move || snapshot.save());
+                snapshot.save_in_background(|_| {});
             });
         }));
         cx.notify();

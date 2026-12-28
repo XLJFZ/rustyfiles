@@ -90,6 +90,8 @@ fn on_change(changes: Changes) {
     if changes.list {
         // A window appeared, hid, closed, or cloaked (e.g. an unfocused window closed over a full-screen game).
         rf_win::dock::system::check_fullscreen_now();
+        // (a start that waits for its window, to move it to the clicked dock's screen; one atomic read when none waits)
+        super::open_here::task_changed();
     }
 }
 

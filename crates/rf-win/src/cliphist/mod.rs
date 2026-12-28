@@ -6,6 +6,7 @@
 pub mod caret;
 pub mod listener;
 pub mod paste;
+pub mod pins;
 pub mod read;
 
 /// GPUI explicitly answers WM_MOUSEACTIVATE with MA_ACTIVATE, overriding the extended style.
@@ -58,6 +59,7 @@ mod scans {
             ("listener.rs", include_str!("listener.rs")),
             ("read.rs", include_str!("read.rs")),
             ("paste.rs", include_str!("paste.rs")),
+            ("pins.rs", include_str!("pins.rs")),
             ("caret.rs", include_str!("caret.rs")),
         ] {
             let code = code_of(src);

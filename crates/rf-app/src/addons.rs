@@ -62,6 +62,10 @@ pub struct AddonInfo {
     /// How it is used once installed (English): shown under the description.
     #[serde(default)]
     pub usage: Option<String>,
+    /// Optional per-locale card texts keyed by language code (e.g. `"zh-Hans"`, `"de-DE"`, `"tr"`), falling back to the
+    /// top-level English fields (issue 6538).
+    #[serde(default)]
+    pub locales: std::collections::HashMap<String, AddonLocaleText>,
     /// Pictures of it (PNG, JPEG or WebP on the web, `https` only): shown in the opened row, read when it is first opened and kept
     /// on disk for when there is no connection.
     #[serde(default)]
@@ -71,6 +75,17 @@ pub struct AddonInfo {
     /// Without it nothing is started: an add-on that does not know the argument would only open.
     #[serde(default)]
     pub uninstall: Option<String>,
+}
+
+/// Translated card texts for one locale in `addons.json` (issue 6538).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct AddonLocaleText {
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub usage: Option<String>,
 }
 
 /// Who made an add-on or a theme, for the badge on its card.
@@ -122,6 +137,56 @@ impl AddonInfo {
         self.files.get(arch())
     }
 
+    /// One-line summary for `lang`, falling back to the top-level English summary (issue 6538).
+    pub fn summary_for(&self, lang: &str) -> Option<&str> {
+        self.locale_entry(lang)
+            .and_then(|l| non_empty(l.summary.as_deref()))
+            .or_else(|| non_empty(self.summary.as_deref()))
+    }
+
+    /// Long description for `lang`, falling back to the top-level English description (issue 6538).
+    pub fn description_for(&self, lang: &str) -> Option<&str> {
+        self.locale_entry(lang)
+            .and_then(|l| non_empty(l.description.as_deref()))
+            .or_else(|| non_empty(self.description.as_deref()))
+    }
+
+    /// Usage note for `lang`, falling back to the top-level English usage note (issue 6538).
+    pub fn usage_for(&self, lang: &str) -> Option<&str> {
+        self.locale_entry(lang)
+            .and_then(|l| non_empty(l.usage.as_deref()))
+            .or_else(|| non_empty(self.usage.as_deref()))
+    }
+
+    /// Best matching entry in `locales` for `lang`: exact tag (case-insensitive), then Chinese script (`zh-Hans`/`zh-Hant`),
+    /// then primary language subtag (e.g. `fr-FR` -> `fr`, `tr` -> `tr-TR`).
+    fn locale_entry(&self, lang: &str) -> Option<&AddonLocaleText> {
+        let tag = lang.trim();
+        if tag.is_empty() || self.locales.is_empty() {
+            return None;
+        }
+        let pick = |code: &str| self.locales.iter().find(|(k, _)| k.eq_ignore_ascii_case(code)).map(|(_, v)| v);
+        if let Some(found) = pick(tag) {
+            return Some(found);
+        }
+        let lower = tag.to_ascii_lowercase();
+        let primary = lower.split(['-', '_']).next().unwrap_or("");
+        if primary == "zh" {
+            let hant = ["-tw", "-hk", "-mo", "-hant", "_tw", "_hk", "_mo", "_hant"].iter().any(|s| lower.contains(s));
+            return pick(if hant { "zh-Hant" } else { "zh-Hans" });
+        }
+        if primary.is_empty() {
+            return None;
+        }
+        if let Some(found) = pick(primary) {
+            return Some(found);
+        }
+        self.locales
+            .iter()
+            .find(|(k, _)| k.split(['-', '_']).next().is_some_and(|p| p.eq_ignore_ascii_case(primary)))
+            .map(|(_, v)| v)
+    }
+
     /// The systems the add-on has a build for, read from the names of its files (`x64` and `arm64` are Windows', the list's first
     /// names; `macos-...` and `linux-...` the others'), in that order, each once. The store shows them on the add-on's row.
     pub fn systems(&self) -> Vec<System> {
@@ -141,6 +206,11 @@ impl AddonInfo {
         out.sort();
         out
     }
+}
+
+/// Non-empty text after trimming whitespace.
+fn non_empty(s: Option<&str>) -> Option<&str> {
+    s.filter(|t| !t.trim().is_empty())
 }
 
 /// A system an add-on runs on (`AddonInfo::systems`).
@@ -239,10 +309,11 @@ fn steady_program(id: &str) -> Option<PathBuf> {
 /// The add-ons that are programs of their own, with a window, and the name of their Start menu entry. Without one they were not
 /// found by a search in Start (Windows' or the Dock's), which reads the Start menu's shortcuts (2026-12-16). HyperDownload is not
 /// here: started on its own it has no window, its downloads show in rustyfiles.
-const IN_START: [(&str, &str); 3] = [
+const IN_START: [(&str, &str); 4] = [
     ("inalterm", "inalterm"),
     ("hypertask", "HyperTask"),
     ("rustywallpaper", "RustyWallpaper"),
+    ("atonacht", "Atonacht"),
 ];
 
 /// The user's Start menu programs folder.
@@ -328,6 +399,23 @@ pub fn sync_start_entries_with(in_start: bool) {
                     let _ = std::fs::remove_file(&link);
                 }
                 None => {}
+            }
+        }
+    }
+}
+
+/// Takes the add-ons' Start menu entries and desktop shortcuts away: the uninstall deletes the programs they start. One that leads
+/// elsewhere is the user's own and stays.
+pub fn remove_start_entries() {
+    if keeps_own_folder() {
+        return;
+    }
+    let start = start_menu_dir();
+    for (id, name) in IN_START {
+        for link in [start.as_ref().map(|d| d.join(format!("{name}.lnk"))), desktop_link(id)].into_iter().flatten().filter(|l| l.is_file()) {
+            let target = rf_win::shortcut::resolve(&link).map(|i| i.target).unwrap_or_default();
+            if start_entry_action(Some(&target), None, false, in_our_folders) == Some(false) {
+                let _ = std::fs::remove_file(&link);
             }
         }
     }
@@ -669,7 +757,7 @@ pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
     }
 }
 
-/// How many stars an add-on's repository has and how often its release files were downloaded: the Add-ons page shows the two
+/// How many stars an add-on's repository has and how often its program was downloaded from its releases: the Add-ons page shows the two
 /// beside the add-on and sorts by them.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Stats {
@@ -696,10 +784,21 @@ fn stars_in(repo: &serde_json::Value) -> Option<u64> {
     repo.get("stargazers_count")?.as_u64()
 }
 
-/// The downloads of every file of every release in one page of GitHub's list of releases.
+/// Whether a file of a release is the program itself: an archive, an installer or a package. WHY not every file: a release may also
+/// hold the icon, which every rustyfiles that shows the add-on downloads (21,099 times beside 4,767 of the program itself, 2026-12-26),
+/// and the checksums and update lists that programs read. Pure.
+fn is_package(file: &str) -> bool {
+    const KINDS: [&str; 14] =
+        [".zip", ".7z", ".tar.gz", ".tar.xz", ".exe", ".msi", ".msix", ".msixbundle", ".nupkg", ".dmg", ".pkg", ".appimage", ".deb", ".rpm"];
+    let file = file.to_ascii_lowercase();
+    KINDS.iter().any(|k| file.ends_with(k))
+}
+
+/// The downloads of the program ([`is_package`]) in every release of one page of GitHub's list of releases.
 fn downloads_in(releases: &serde_json::Value) -> Option<u64> {
     let files = releases.as_array()?.iter().flat_map(|r| r.get("assets").and_then(|a| a.as_array()).into_iter().flatten());
-    Some(files.filter_map(|a| a.get("download_count")?.as_u64()).sum())
+    let packages = files.filter(|a| a.get("name").and_then(|n| n.as_str()).is_some_and(is_package));
+    Some(packages.filter_map(|a| a.get("download_count")?.as_u64()).sum())
 }
 
 /// One answer of GitHub's API, at most 8 MB (a page of a hundred releases with their files is about 1 MB).
@@ -1133,8 +1232,15 @@ mod tests {
             {"tag_name": "v1", "assets": [{"name": "x64.zip", "download_count": 3}]},
             {"tag_name": "v0", "assets": []},
         ]);
-        assert_eq!(super::downloads_in(&releases), Some(123), "every file of every release");
+        assert_eq!(super::downloads_in(&releases), Some(123), "every package of every release");
         assert_eq!(super::downloads_in(&serde_json::json!([])), Some(0), "no release yet");
+        let beside = serde_json::json!([{"tag_name": "v1", "assets": [
+            {"name": "notchi-0.2.0-x64.zip", "download_count": 5}, {"name": "BatTray-Setup.EXE", "download_count": 4},
+            {"name": "notchi-256.png", "download_count": 1000}, {"name": "SHA256SUMS.txt", "download_count": 1000},
+            {"name": "SHA256SUMS.txt.sig", "download_count": 1000}, {"name": "hypertask-0.3.1-x64.zip.sha256", "download_count": 1000},
+            {"name": "releases.win-arm64.json", "download_count": 1000}, {"name": "RELEASES", "download_count": 1000}
+        ]}]);
+        assert_eq!(super::downloads_in(&beside), Some(9), "the program's own files, not its icon, checksums or update lists");
         assert_eq!(super::downloads_in(&serde_json::json!({"message": "Not Found"})), None, "an error is not a count of zero");
     }
 
@@ -1143,6 +1249,10 @@ mod tests {
         assert!(
             super::IN_START.contains(&("rustywallpaper", "RustyWallpaper")),
             "installing RustyWallpaper from the add-ons page leaves a Start menu shortcut"
+        );
+        assert!(
+            super::IN_START.contains(&("atonacht", "Atonacht")),
+            "installing Atonacht from the add-ons page leaves a Start menu shortcut"
         );
         for (i, (id, name)) in super::IN_START.iter().enumerate() {
             assert!(!super::IN_START[i + 1..].iter().any(|(o, _)| o == id), "duplicate id {id}");
@@ -1577,7 +1687,7 @@ mod tests {
         let zip = tmp.join("demo.zip");
         rf_archive::compress(&[src.join("demo.exe")], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let sha: String = Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
+        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, locales: Default::default(), screenshots: Vec::new(), uninstall: None };
         info.files.insert(arch().into(), FileRef { url: zip.display().to_string(), sha256: "00".into(), size: 0 });
         let err = install(&info, &|_, _| {}, &|| false).unwrap_err();
         assert!(err.contains("SHA-256"), "{err}");
@@ -1649,5 +1759,33 @@ mod tests {
         assert_eq!(a.screenshots.len(), 2);
         let old: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"X","version":"1.0.0","license":"MIT","source":""}]}"#).unwrap();
         assert!(old.addons[0].summary.is_none() && old.addons[0].screenshots.is_empty());
+    }
+
+    #[test]
+    fn localized_addon_texts_match_language_and_fall_back_to_english() {
+        let list: Manifest = serde_json::from_str(
+            r#"{"addons":[{"id":"x","name":"X","version":"1.0.0","license":"MIT","source":"",
+            "summary":"EN summary","description":"EN desc","usage":"EN usage",
+            "locales":{
+                "zh-Hans":{"summary":"简体简介","description":"简体说明","usage":"  "},
+                "fr":{"summary":"Résumé FR"},
+                "tr-TR":{"description":"TR açıklama"}
+            }}]}"#,
+        )
+        .unwrap();
+        let a = &list.addons[0];
+        // exact and script-matched Chinese; blank localized field falls back to English
+        assert_eq!(a.summary_for("zh-Hans"), Some("简体简介"));
+        assert_eq!(a.description_for("zh-CN"), Some("简体说明"));
+        assert_eq!(a.usage_for("zh-Hans"), Some("EN usage"));
+        // Traditional Chinese does not accidentally pick Simplified Chinese
+        assert_eq!(a.summary_for("zh-Hant"), Some("EN summary"));
+        assert_eq!(a.summary_for("zh-TW"), Some("EN summary"));
+        // primary language fallback both ways (`fr-FR` -> `fr`, `tr` -> `tr-TR`)
+        assert_eq!(a.summary_for("fr-FR"), Some("Résumé FR"));
+        assert_eq!(a.description_for("fr-FR"), Some("EN desc"));
+        assert_eq!(a.description_for("tr"), Some("TR açıklama"));
+        // missing locale falls back to English
+        assert_eq!(a.summary_for("de-DE"), Some("EN summary"));
     }
 }

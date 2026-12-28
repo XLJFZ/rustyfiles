@@ -63,12 +63,12 @@ pub fn right_controls_with(clock_width: f32, tray: Option<TrayShape>, tray_extra
     let mut x = plan::SIDE_PAD;
     if let Some(t) = tray {
         for j in 0..t.visible {
-            // (one or two rows: `ts::cell_box`, in a block `ts::strip_h()` high centred in the island)
-            let [bx, by, bw, bh] = ts::cell_box(j);
-            out.push([x + bx, y(ts::strip_h()) + by, bw, bh]);
+            // The hit cells include the padding around the visible icons.
+            let [bx, by, bw, bh] = ts::hit_cell_box_with_chevron(j, t.chevron);
+            out.push([x + bx, by, bw, bh]);
         }
         if t.chevron {
-            out.push([x + ts::chevron_x(t.visible), y(ts::CELL), ts::CHEVRON_W, ts::CELL]);
+            out.push([x + ts::chevron_x_for(t.visible, ts::chevron_left()), y(ts::CELL), ts::CHEVRON_W, ts::CELL]);
         }
         x += tray_extra;
     }
@@ -140,7 +140,7 @@ pub fn edge_boxes(icons: &[IconBox], edge: f32) -> Vec<Box4> {
 /// (issue 5796). The glass at the row's ends and round a separator is nobody's. In the gap between two icons the double click and the
 /// dock's menu come first ([`in_gap`]).
 pub fn cell_owner(icons: &[IconBox], point: (f32, f32), top: f32, edge: f32) -> Option<usize> {
-    let side = rf_win::dock::layout::ICON_GAP / 2.0;
+    let side = rf_win::dock::layout::icon_gap() / 2.0;
     icons
         .iter()
         .find(|b| empty_spot::contains([b.icon[0] - side, top, b.icon[2] + 2.0 * side, edge - top], point))

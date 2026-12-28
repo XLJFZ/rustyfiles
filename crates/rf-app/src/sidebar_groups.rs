@@ -110,13 +110,6 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<SidebarGroup>)) {
     crate::settings::update(cx, |s| f(&mut s.sidebar_groups));
 }
 
-/// The groups follow a folder renamed or deleted in rustyfiles (`places::pins_follow` calls it).
-pub fn follow(cx: &mut App, from: &Path, to: Option<&Path>) {
-    if let Some(next) = after_move(&cx.global::<crate::settings::Settings>().sidebar_groups, from, to) {
-        crate::settings::update(cx, move |s| s.sidebar_groups = next);
-    }
-}
-
 /// Asks for a new group's name and makes it, with `folders` in it (none from the New group button; the folder whose menu was opened).
 pub fn new_group_dialog(folders: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
     crate::prompt::show(

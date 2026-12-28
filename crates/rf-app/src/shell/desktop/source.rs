@@ -51,7 +51,7 @@ impl SharedItems {
     /// The desktop's settings changed (see `choices::update_from_settings`): the files to leave out and the system icons are taken
     /// again. Not on the interface's thread, the shell answers for the Recycle Bin.
     pub fn reread(&self) {
-        self.set_hide_names(super::choices::hide_names());
+        self.set_visibility(super::choices::visibility());
         self.refresh_virtuals();
     }
 }

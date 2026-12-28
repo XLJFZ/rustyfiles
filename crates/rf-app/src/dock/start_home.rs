@@ -63,9 +63,12 @@ pub(super) fn rec_line(when: When, date: &str, w: Words) -> String {
 
 /// Reads the recent documents and chooses the entries: the newest first, each once, only those still there. Each comes with its date
 /// written in the user's format (for an old one). Blocks (the disk, the shell thread): a worker thread.
-fn read_recs() -> Vec<(Pick, String)> {
+/// `removed`: what the user took off the recent items (here or on Home).
+fn read_recs(removed: &[(std::path::PathBuf, i64)]) -> Vec<(Pick, String)> {
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    let picks = startrecent::choose(startrecent::recent_candidates(), now_ms, startrecent::LIMIT, |ms| toasts::local_day(ms.div_euclid(1000)), startrecent::still_there);
+    let picks = startrecent::choose(startrecent::recent_candidates(|c| !startrecent::taken_off(c, removed)), now_ms, startrecent::LIMIT, |ms| toasts::local_day(ms.div_euclid(1000)), |c| {
+        !startrecent::taken_off(c, removed) && startrecent::still_there(c)
+    });
     if picks.is_empty() {
         return Vec::new();
     }
@@ -105,7 +108,13 @@ impl StartView {
             return;
         }
         self.recs_loaded = false;
-        let work = cx.background_spawn(async move { read_recs() });
+        self.read_recs_now(cx);
+    }
+
+    /// Reads the entries on a worker thread and shows them when they come; what is shown until then stays.
+    fn read_recs_now(&mut self, cx: &mut Context<Self>) {
+        let removed = cx.global::<Settings>().recent_removed.clone();
+        let work = cx.background_spawn(async move { read_recs(&removed) });
         self._recs_task = Some(cx.spawn(async move |this, cx| {
             let read = work.await;
             let _ = this.update(cx, |me, cx| {
@@ -141,6 +150,73 @@ impl StartView {
         }
     }
 
+    /// The menu of a recommended entry (right click, Menu key): a document's own rows, or the app menu for an app.
+    pub(super) fn open_rec_menu(&mut self, j: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.live() {
+            return;
+        }
+        let Some(pick) = self.recs.get(j).map(|e| e.pick.clone()) else { return };
+        match pick.source {
+            Source::App(id) => self.open_menu(AppEntry { id, name: pick.name }, at, cx),
+            Source::File(path) => {
+                self.power = PowerMenu::Closed;
+                self.app_hi = 0;
+                self.app_menu = Some(AppMenu {
+                    app: AppEntry { id: String::new(), name: pick.name },
+                    at,
+                    location: None,
+                    can_pin_dock: false,
+                    pinned_dock: false,
+                    in_folder: false,
+                    file: Some(path),
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    /// A row of a recommended document's menu was chosen.
+    pub(super) fn file_menu_do(&mut self, item: AppMenuItem, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        match item {
+            AppMenuItem::Open => {
+                Self::open_in_shell(path);
+                self.finish(cx);
+            }
+            AppMenuItem::OpenWith | AppMenuItem::Properties => {
+                Self::let_it_come_forward();
+                // (on the shell's own thread, which lives on: the properties window is closed with the thread that opened it)
+                rf_win::sta::run(move |_| {
+                    let r = if item == AppMenuItem::OpenWith { rf_win::shell::open_with(&path) } else { rf_win::shell::properties(&path) };
+                    if let Err(e) = r {
+                        log::warn!("start: {item:?} of a recommended document: {e:#}");
+                    }
+                });
+                self.finish(cx);
+            }
+            AppMenuItem::Location => self.show_app_location(path, cx),
+            AppMenuItem::CopyPath => {
+                cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+                self.say(t!("Yol kopyalandı"), cx);
+            }
+            AppMenuItem::Forget => {
+                // the same list as Home's "Remove from recent items": the file stays, and so does Windows' own list
+                let at = crate::places::now_ms_pub();
+                crate::settings::update(cx, |s| {
+                    if let Some(e) = s.recent_removed.iter_mut().find(|(q, _)| *q == path) {
+                        e.1 = at;
+                    } else {
+                        s.recent_removed.push((path.clone(), at));
+                    }
+                });
+                self.recs.retain(|e| !matches!(&e.pick.source, Source::File(p) if *p == path));
+                self.spot = None;
+                // (an older document takes the free place)
+                self.read_recs_now(cx);
+            }
+            _ => {}
+        }
+    }
+
     // ------------------------------------------------------------------ the search field
 
     /// The search field at the top of the panel: a pill, 36 px high, with the keyboard in it. (While the island's glass has grown into
@@ -160,7 +236,7 @@ impl StartView {
             // the New Year's frost (seasonal.rs)
             .children(frost.then(|| crate::seasonal::frost(page::SEARCH_RADIUS, pal.mix < 0.5)))
             .child(Icon::new(L::Search).size(icon::MD).text_color(pal.text_secondary().hsla()))
-            .child(div().flex_1().min_w_0().text_size(px(14.)).child(crate::text_menu::input(&self.input).appearance(false).font_family(rf_ui::theme::system_font(cx))));
+            .child(div().flex_1().min_w_0().text_size(px(14.)).child(crate::text_menu::input(&self.input).appearance(false).font_family(crate::dock::host::dock_input_font(cx))));
         div().flex_shrink_0().px(px(page::SIDE_PAD)).pt(px(page::TOP_PAD)).child(pill)
     }
 
@@ -402,6 +478,7 @@ impl StartView {
                                     this.activate_rec(j, if ev.modifiers().control { How::ShowInFolder } else { How::Open }, cx)
                                 }
                             }))
+                            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_rec_menu(j, ev.position, cx)))
                             // a press that moves is a real file drag (a file only: an app among the recommended has nothing to drop)
                             .on_mouse_down(
                                 MouseButton::Left,

@@ -12,7 +12,7 @@
 //! presence is 1 and the sizes follow the pointer directly.
 
 use super::hover::Slot;
-use super::layout::{DOCK_PADDING, ICON_GAP, ICON_REST, SEPARATOR_WIDTH};
+use super::layout::{DOCK_PADDING, ICON_GAP, ICON_REST, SEPARATOR_WIDTH, icon_gap};
 
 /// How far the bell reaches to each side, in icon slots (an icon and the gap after it).
 pub const REACH_SLOTS: f32 = 2.5;
@@ -63,7 +63,7 @@ pub fn natural_width(slots: &[Slot], icon_sizes: &[f32]) -> f32 {
         return 2.0 * DOCK_PADDING;
     }
     let seps = slots.iter().filter(|s| **s == Slot::Separator).count();
-    2.0 * DOCK_PADDING + icon_sizes.iter().sum::<f32>() + seps as f32 * SEPARATOR_WIDTH + (slots.len() - 1) as f32 * ICON_GAP
+    2.0 * DOCK_PADDING + icon_sizes.iter().sum::<f32>() + seps as f32 * SEPARATOR_WIDTH + (slots.len() - 1) as f32 * icon_gap()
 }
 
 /// Where each item lies (`(x, width)`, logical px from the row's left edge, the padding included) while the icons have `icon_sizes`
@@ -82,7 +82,7 @@ pub fn fit(slots: &[Slot], icon_sizes: &[f32], width: f32) -> Vec<(f32, f32)> {
     let (gap, k) = if gaps == 0 {
         (0.0, if icon_total > inner && icon_total > 0.0 { inner / icon_total } else { 1.0 })
     } else {
-        let gap = ((inner - fixed) / gaps as f32).min(ICON_GAP);
+        let gap = ((inner - fixed) / gaps as f32).min(icon_gap());
         if gap >= MIN_GAP {
             (gap, 1.0)
         } else {

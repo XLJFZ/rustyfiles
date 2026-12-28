@@ -348,36 +348,60 @@ impl FolderView {
                             .justify_end()
                             .cursor_col_resize()
                             .child(div().w(px(1.)).h_full().bg(p.divider))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if ev.click_count >= 2 {
-                                        // a double click gives the column its usual width back
-                                        this.props.drag = None;
-                                        this.update_cols(cx, move |cols| {
-                                            let mut c = ChosenColumns::from_setting(&cols.properties);
-                                            c.set_width(ix, pc::DEFAULT_WIDTH);
-                                            cols.properties = c.to_setting();
-                                        });
-                                        return;
-                                    }
-                                    // as the other columns: from the first drag the Name column keeps its width (see `render_header`)
-                                    let name = this.name_now(cx).round();
-                                    if this.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills {
-                                        this.name_live = Some(name);
-                                    }
-                                    this.drag_room = (name, this.spare_width(cx));
-                                    let cur = this.props_chosen(cx).get(ix).map_or(pc::DEFAULT_WIDTH, |c| c.width);
-                                    this.props.drag = Some((ix, f32::from(ev.position.x), cur));
-                                }),
-                            )
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.prop_edge_pressed(ix, ev, cx)))
                             .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost)),
                     )
                     .into_any_element(),
             );
         }
         out
+    }
+
+    /// The edges of the property columns just past their lines, one per header cell and as wide as it (see `render_header`, issue 5994).
+    pub(super) fn props_header_grips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let drawn = self.drawn_widths(cx).props;
+        let mut out = Vec::new();
+        for (n, (ix, col)) in self.props_visible(cx).into_iter().enumerate() {
+            let width = drawn.get(n).copied().unwrap_or(f32::from(col.width));
+            let grip = div()
+                .id(("prop-grip", ix))
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(px(super::GRIP_W))
+                .cursor_col_resize()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.prop_edge_pressed(ix, ev, cx)))
+                .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost));
+            let place = div().h_full().w(px(width)).flex_shrink_0().relative();
+            out.push(
+                place
+                    .when(width >= f32::from(col.width), |d| d.child(crate::rtl::past_trailing_edge(grip, super::GRIP_W, gpui::layout_rtl())))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// A press on the edge of a property column: a drag from here sizes it, a double click gives it its usual width back.
+    fn prop_edge_pressed(&mut self, ix: usize, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if ev.click_count >= 2 {
+            // a double click gives the column its usual width back
+            self.props.drag = None;
+            self.update_cols(cx, move |cols| {
+                let mut c = ChosenColumns::from_setting(&cols.properties);
+                c.set_width(ix, pc::DEFAULT_WIDTH);
+                cols.properties = c.to_setting();
+            });
+            return;
+        }
+        // as the other columns: from the first move the Name column keeps its width (see `render_header`), and then no room is left at
+        // the right end
+        let name = self.name_now(cx).round();
+        let held = self.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills;
+        self.drag_room = (name, if held { 0. } else { self.spare_width(cx) });
+        let cur = self.props_chosen(cx).get(ix).map_or(pc::DEFAULT_WIDTH, |c| c.width);
+        self.props.drag = Some((ix, f32::from(ev.position.x), cur));
     }
 
     /// The mouse moves while a property column's edge is dragged.
@@ -472,9 +496,9 @@ impl FolderView {
     /// The cells of one row: the text of each value that has arrived, nothing for the others.
     pub(super) fn props_cells(&self, ctx: &PropRowCtx, ei: u32, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
         let e = &self.entries[ei as usize];
-        // a folder has a value only in the Comment column from its note (issue 2038) and a
-        // folder link in the Link target column (issue 4784)
-        let folder_note = ctx.cols.iter().any(|(name, _)| &**name == wp::COMMENT);
+        // a folder has a value in the Comment column from its note (issue 2038), in Rating from
+        // its desktop.ini (issue 6058), and a folder link in the Link target column (issue 4784)
+        let folder_note = ctx.cols.iter().any(|(name, _)| &**name == wp::COMMENT || &**name == wp::RATING);
         let folder_link = e.link && ctx.cols.iter().any(|(name, _)| &**name == wp::LINK_TARGET);
         let path = ((!e.is_dir() || folder_note || folder_link) && !e.is_cloud_placeholder()).then(|| self.path_of(ei)).flatten();
         let guard = path.as_ref().map(|_| cache().lock());
@@ -482,10 +506,17 @@ impl FolderView {
             .iter()
             .map(|(name, width)| {
                 let text: Option<Arc<str>> = match (&path, &guard) {
-                    (Some(path), Some(g)) => g.get(path, e.size, e.modified_ms, name).map(|c| c.text.clone()).filter(|t| !t.is_empty()),
+                    (Some(path), Some(g)) => g.get(path, e.size, e.modified_ms, name).and_then(|c| {
+                        if &**name == wp::RATING {
+                            // Show Windows' 0-99 rating tiers as five star glyphs instead of a raw number (issue 6058).
+                            pc::rating_cell_stars(c).map(|s| Arc::from(pc::rating_stars_text(s)))
+                        } else {
+                            (!c.text.is_empty()).then(|| c.text.clone())
+                        }
+                    }),
                     _ => None,
                 };
-                let right = kind_of(name) == PropKind::Number;
+                let right = &**name != wp::RATING && kind_of(name) == PropKind::Number;
                 div()
                     .w(px(*width))
                     .flex_shrink_0()
@@ -537,13 +568,13 @@ impl FolderView {
             let now = Instant::now();
             // true: nothing to read for this row (a folder, an online-only file, its values are in, or it
             // ran out of time a moment ago)
-            let comment_wanted = names.iter().any(|n| &**n == wp::COMMENT);
+            let comment_wanted = names.iter().any(|n| &**n == wp::COMMENT || &**n == wp::RATING);
             let link_wanted = names.iter().any(|n| &**n == wp::LINK_TARGET);
             let done = |vi: usize| -> bool {
                 let Some(&ei) = self.visible.get(vi) else { return true };
                 let e = &self.entries[ei as usize];
-                // a folder is read only for its note and only when Explorer would honour it
-                // (issue 2038), and a folder link for its target (issue 4784)
+                // a folder is read only for its note or rating and only when Explorer would honour
+                // desktop.ini (issues 2038, 6058), and a folder link for its target (issue 4784)
                 let folder_read = (comment_wanted && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
                     || (link_wanted && e.link);
                 if e.is_cloud_placeholder() || (e.is_dir() && !folder_read) {
@@ -1153,7 +1184,7 @@ fn gather(
     for (ci, chunk) in entries.chunks(2048).enumerate() {
         let guard = cache.lock();
         for (k, e) in chunk.iter().enumerate() {
-            let folder_read = (&**name == wp::COMMENT && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
+            let folder_read = ((&**name == wp::COMMENT || &**name == wp::RATING) && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
                 || (&**name == wp::LINK_TARGET && e.link);
             if e.is_cloud_placeholder() || (e.is_dir() && !folder_read) {
                 cells.push(PropCell::empty());

@@ -460,6 +460,20 @@ mod size_tests {
     use super::{left_bounds, picker_size_for, placement_bounds};
     use gpui::{Bounds, point, px, size};
 
+    /// Issue 4350: everything in the bottom row fits what the sidebar leaves of the narrowest window.
+    #[test]
+    fn the_buttons_at_the_bottom_fit_a_narrow_window() {
+        use super::footer_fit;
+        assert_eq!(footer_fit(900.), (12., 104.));
+        assert_eq!(footer_fit(560.), (12., 104.));
+        // the list keeps 380 px beside the sidebar, less the panel's margin
+        for strip in [370., 410., 440., 479., 480., 520., 560., 640.] {
+            let (gap, button) = footer_fit(strip);
+            // (the strip's padding, three square buttons, six gaps, the least file type, two buttons)
+            assert!(32. + 3. * 36. + 6. * gap + 64. + 2. * button <= strip, "{strip}: {gap} {button}");
+        }
+    }
+
     #[test]
     fn the_pointer_snaps_only_in_the_save_dialog() {
         assert!(super::snap_pointer(super::Mode::Save));
@@ -1393,8 +1407,18 @@ fn tell(msg: &str, window: &mut Window, cx: &mut App) {
     crate::prompt::show(msg.to_string(), None, None, vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))], window, cx);
 }
 
-/// The strip at the bottom of the window.
-pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
+/// The gap in the bottom row and the least width of its two buttons, in a strip `strip_w` wide: the usual ones while the row has
+/// room for them (three square buttons and a file type of 140 px beside them), less in a narrow window whose sidebar is open. The
+/// strip is what the sidebar leaves of the window, and there Cancel went past the edge (issue 4350). Pure, in logical pixels.
+fn footer_fit(strip_w: f32) -> (f32, f32) {
+    let gap = if strip_w < 480. { 6. } else { 12. };
+    (gap, ((strip_w - 32. - 3. * 36. - 6. * gap - 140.) / 2.).clamp(64., FOOTER_BUTTON_W))
+}
+
+const FOOTER_BUTTON_W: f32 = 104.;
+
+/// The strip at the bottom of the window, `strip_w` wide.
+pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, strip_w: f32, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
     sync_name(ws, s, window, cx);
     // the names offered go with the keyboard, and with the folder they are in
     if !s.name.read(cx).focus_handle(cx).is_focused(window) || ws.active_view().read(cx).current_dir() != s.suggest.borrow().dir {
@@ -1416,8 +1440,8 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         let me = cx.entity().downgrade();
         let filters = s.req.filters.clone();
         let sel = s.filter_ix.get();
-        // 36 px like the name field and the buttons beside it
-        div().w(px(240.)).flex_shrink(1.).min_w(px(140.)).child(crate::select_box::select_box_h("pick-filter", p, current, 36., move |_| {
+        // 36 px like the name field and the buttons beside it; as wide as its column, not over the button beside it (issue 4350)
+        div().w(px(240.)).flex_shrink(1.).min_w(px(64.)).child(crate::select_box::select_box_fill("pick-filter", p, current, 36., move |_| {
             filters
                 .iter()
                 .enumerate()
@@ -1432,14 +1456,17 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
                 .collect()
         }))
     });
+    let (gap, button_w) = footer_fit(strip_w);
+    let tight = button_w < FOOTER_BUTTON_W;
     let button = |id: &'static str, label: SharedString, primary: bool| {
         div()
             .id(id)
             .h(px(36.))
-            .min_w(px(104.))
+            .min_w(px(button_w))
             .px_4()
+            .when(tight, |d| d.px_2())
             .flex()
-            .flex_shrink_0()
+            .flex_shrink(if tight { 1. } else { 0. })
             .items_center()
             .justify_center()
             .rounded(theme::RADIUS_SM)
@@ -1447,7 +1474,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
             .cursor_pointer()
             .when(primary, |d| d.bg(p.accent).text_color(p.accent_text).font_weight(FontWeight::SEMIBOLD).hover(|d| d.opacity(0.9)))
             .when(!primary, |d| d.border_1().border_color(p.border).bg(p.card_bg).hover(|d| d.bg(p.hover)))
-            .child(label)
+            .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
     };
     // Two rows, as Windows' own dialog has them: the name over the whole width (it had what the type box and the buttons left over,
     // less its label), then the window's switches, the file type, and the buttons at the right.
@@ -1491,7 +1518,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .on_click(cx.listener(|ws, _, window, cx| ws.toggle_quick_jump(window, cx)));
     let action_row = h_flex()
         .w_full()
-        .gap_3()
+        .gap(px(gap))
         .items_center()
         .children(start_pin(ws, s, p, cx))
         .children(windows_dialog_button(s, p, cx))

@@ -11,6 +11,10 @@ pub struct Rect {
 /// Yapışma eşiği: çalışma alanı boyutunun bu oranından yakın kenara yapışılır.
 const SNAP: f32 = 0.10;
 
+/// The smallest DirectLook window. The bar needs this width and the window itself refuses to go
+/// below it on a resize so a small picture must open at this size too (issue 6321).
+pub const MIN_SIZE: (f32, f32) = (320.0, 180.0);
+
 fn round1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
 }
@@ -19,7 +23,7 @@ fn round1(v: f32) -> f32 {
 pub fn fit(preferred: (f32, f32), work: Rect, ratio: f32) -> (f32, f32) {
     let (w, h) = (preferred.0.max(1.0), preferred.1.max(1.0));
     let s = (work.w * ratio / w).min(work.h * ratio / h).min(1.0);
-    (round1(w * s), round1(h * s))
+    (round1(w * s).max(MIN_SIZE.0.min(work.w)), round1(h * s).max(MIN_SIZE.1.min(work.h)))
 }
 
 /// İlk açılış: çalışma alanında ortalanır.
@@ -90,6 +94,12 @@ mod tests {
 
     #[test] fn fits_to_80_percent() { assert_eq!(fit((3840., 2160.), rect(0.,0.,1920.,1040.), 0.8), (1479.1, 832.0)); }
     #[test] fn small_stays_small() { assert_eq!(fit((400., 300.), rect(0.,0.,1920.,1040.), 0.8), (400., 300.)); }
+    #[test] fn a_small_picture_opens_at_the_window_minimum() {
+        let work = rect(0., 0., 1920., 1040.);
+        assert_eq!(fit((240., 160.), work, 0.8), (320., 180.));
+        assert_eq!(fit((600., 100.), work, 0.8), (600., 180.));
+        assert_eq!(fit((100., 500.), work, 0.8), (320., 500.));
+    }
     #[test] fn centered_first() { assert_eq!(first_rect((800., 600.), rect(0.,0.,1920.,1040.)), rect(560., 220., 800., 600.)); }
     #[test] fn keeps_center() { assert_eq!(relocate(rect(500.,200.,800.,600.), (400.,300.), rect(0.,0.,1920.,1040.)), rect(700.,350.,400.,300.)); }
     #[test] fn snaps_to_right_edge() { let r = relocate(rect(1100.,200.,800.,600.), (1000.,600.), rect(0.,0.,1920.,1040.)); assert_eq!(r.x + r.w, 1920.); }

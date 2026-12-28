@@ -32,6 +32,32 @@ pub enum DockEdge {
     #[default]
     Bottom,
     Right,
+    Left,
+    Top,
+}
+
+impl DockEdge {
+    /// Whether the dock stands on a side edge: its islands are columns and its band is as wide as a column.
+    pub fn is_vertical(self) -> bool {
+        matches!(self, DockEdge::Left | DockEdge::Right)
+    }
+
+    /// The edge whose axes an island's own CONTENT is laid out in. A row reads from left to right on the top edge as on the bottom one,
+    /// and a column's cells stand from left to right on the left edge as on the right one: the content is turned, never mirrored.
+    pub fn upright(self) -> DockEdge {
+        if self.is_vertical() { DockEdge::Right } else { DockEdge::Bottom }
+    }
+
+    /// The margin index (`Rect` margins are [left, top, right, bottom]) that grows when a side island's glass is lowered by a thin
+    /// dock towards the screen's interior: the edge opposite the dock's own edge.
+    pub fn inward_margin(self) -> usize {
+        match self {
+            DockEdge::Bottom => 1,
+            DockEdge::Top => 3,
+            DockEdge::Right => 0,
+            DockEdge::Left => 2,
+        }
+    }
 }
 
 /// A monitor minus the dock's reservation. Leave at least one pixel of usable space.
@@ -40,7 +66,9 @@ pub fn monitor_less_band_on(monitor: [i32; 4], thickness: i32, edge: DockEdge) -
     let thickness = thickness.max(1);
     match edge {
         DockEdge::Bottom => [left, top, right, (bottom - thickness).max(top + 1)],
+        DockEdge::Top => [left, (top + thickness).min(bottom - 1), right, bottom],
         DockEdge::Right => [left, top, (right - thickness).max(left + 1), bottom],
+        DockEdge::Left => [(left + thickness).min(right - 1), top, right, bottom],
     }
 }
 
@@ -219,7 +247,9 @@ impl EdgePlan {
         let target = band.map_or(m.rect, |thickness| monitor_less_band_on(m.rect, thickness, edge));
         Some(match edge {
             DockEdge::Bottom => [l, target[3], r, b],
+            DockEdge::Top => [l, t, r, target[1]],
             DockEdge::Right => [target[2], t, r, b],
+            DockEdge::Left => [l, t, target[0], b],
         })
     }
 }

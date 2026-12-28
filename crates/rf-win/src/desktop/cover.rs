@@ -441,6 +441,10 @@ pub fn reinsert_if_needed() -> bool {
             reinsert_all();
             return true;
         }
+        if zorder::is_under_desktop(&visible_order(), &mine, desktop_anchor()) {
+            reinsert_all();
+            return true;
+        }
         return false;
     }
     let d = desktop_anchor();

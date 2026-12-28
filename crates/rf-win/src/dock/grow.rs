@@ -875,7 +875,8 @@ mod tests {
                     assert!(inside(&p, mx, my), "{dpi} {side:?} s={}", f.s);
                     assert!(!inside(&p, mx, f.rect[1] as i32 - 4), "{dpi} {side:?} s={}: above the glass is not ours", f.s);
                     let b = hit::bounds(&p).unwrap();
-                    assert!(Rect::new(0, 0, w, h).covers(&b), "the region stays inside the window");
+                    let slack = hit::EDGE_SLACK;
+                    assert!(Rect::new(-slack, -slack, w + slack, h + slack).covers(&b), "the region stays with the window, but for its slack");
                 }
             }
         }

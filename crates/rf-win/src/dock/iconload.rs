@@ -273,6 +273,27 @@ fn from_file(p: &Path, index: i32, need: u32) -> Option<(Bgra, Used)> {
     }
 }
 
+/// Extracts an icon directly from a local `.ico`, `.exe`, `.dll`, or picture file without going through
+/// `IShellItemImageFactory` (which frames `.url` shortcut icons in a 1 px gray box above 48 px, issue 6472).
+///
+/// Above 48 px (`SHELL_OK_PX`), `.ico` (at index 0) and PE resources are decoded straight from the file's largest/best
+/// frame with straight BGRA alpha; up to 48 px, `PrivateExtractIconsW` is tried first so pixel-hinted small frames are
+/// preserved, falling back to direct decoding if needed. Returns `None` if the file yields no visible pixels.
+pub(crate) fn extract_icon_file(file: &Path, index: i32, need: u32) -> Option<Bgra> {
+    let direct = || match ext_of(file).as_str() {
+        "ico" if index == 0 => ico_file(file),
+        "exe" | "dll" | "scr" | "cpl" | "ocx" | "mui" => program_frame(file, index, need),
+        _ if index == 0 && is_picture_file(file) => ico_file(file),
+        _ => None,
+    };
+    let bgra = if need > SHELL_OK_PX {
+        direct().or_else(|| super::icons::extract_resource(file, index, need))
+    } else {
+        super::icons::extract_resource(file, index, need).or_else(direct)
+    }?;
+    (bgra.width > 0 && bgra.height > 0 && visible(&bgra)).then_some(bgra)
+}
+
 fn ico_file(p: &Path) -> Option<Bgra> {
     // (the decoder takes the biggest frame of the file)
     let img = image::ImageReader::open(p).ok()?.with_guessed_format().ok()?.decode().ok()?;

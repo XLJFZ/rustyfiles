@@ -331,10 +331,13 @@ mod tests {
         ];
         let plan = plan(&entries, true);
         let names: Vec<Vec<&str>> = plan.iter().map(paths).collect();
-        assert!(names.contains(&vec![r"icons\appimage.ico", "icons/Appimage.ico"]), "{names:?}");
-        assert!(names.contains(&vec!["rapor.", "RAPOR_"]), "{names:?}");
         assert!(names.contains(&vec!["Café/CAFÉ.TXT", "café/café.txt"]), "{names:?}");
-        assert_eq!(plan.len(), 3);
+        // (a backslash parts folders on every system: archives made on Windows are written that way)
+        assert!(names.contains(&vec![r"icons\appimage.ico", "icons/Appimage.ico"]), "{names:?}");
+        // (only Windows drops a dot at the end of a name)
+        #[cfg(windows)]
+        assert!(names.contains(&vec!["rapor.", "RAPOR_"]), "{names:?}");
+        assert_eq!(plan.len(), if cfg!(windows) { 3 } else { 2 });
     }
 
     #[test]

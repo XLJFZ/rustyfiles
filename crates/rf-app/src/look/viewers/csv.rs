@@ -25,8 +25,33 @@ struct Table {
     more: usize,
 }
 
+/// `text` without what stands in quotes: a comma in "Yılmaz, Ali" separates nothing, and a line break there ends no row.
+fn outside_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quoted = false;
+    for c in text.chars() {
+        // (as in `parse`, a quote opens only at the start of a field: 5" is five inches)
+        if c == '"' && (quoted || out.chars().next_back().is_none_or(|b| matches!(b, '\n' | '\t' | ';' | ',' | '|'))) {
+            quoted = !quoted;
+        } else if !quoted {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A first line `sep=;`, with which Excel is told the separator: it, and the text after that line.
+fn told(text: &str) -> Option<(char, &str)> {
+    let head = text.get(..4).filter(|h| h.eq_ignore_ascii_case("sep="))?;
+    let mut rest = text[head.len()..].chars();
+    let sep = rest.next().filter(|c| !matches!(c, '\r' | '\n' | '"'))?;
+    let rest = rest.as_str();
+    rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')).map(|text| (sep, text))
+}
+
 /// The separator that splits the first lines most consistently.
 pub(crate) fn detect(sample: &str) -> char {
+    let sample = &outside_quotes(sample);
     let lines: Vec<&str> = sample.lines().take(20).filter(|l| !l.trim().is_empty()).collect();
     let mut best = (',', 0usize);
     for sep in ['\t', ';', ',', '|'] {
@@ -97,7 +122,9 @@ fn load(path: &std::path::Path) -> std::io::Result<Table> {
     std::fs::File::open(path)?.take(READ_MAX).read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf).into_owned();
     let text = text.trim_start_matches('\u{feff}');
-    let sep = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tsv")) { '\t' } else {
+    let told = told(text);
+    let text = told.map_or(text, |(_, text)| text);
+    let sep = if let Some((sep, _)) = told { sep } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tsv")) { '\t' } else {
         // (64 KB, cut back to a character boundary: a multi-byte letter may straddle it)
         let mut cut = text.len().min(64 << 10);
         while !text.is_char_boundary(cut) {
@@ -211,13 +238,20 @@ impl Viewer for CsvViewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect, parse};
+    use super::{detect, parse, told};
 
     #[test]
     fn separators_and_quotes() {
         assert_eq!(detect("ad;soyad;yaş\nAli;Veli;3\n"), ';');
         assert_eq!(detect("a,b,c\n1,2,3\n"), ',');
         assert_eq!(detect("a\tb\n1\t2\n"), '\t');
+        // separators inside quotes do not count, also over a line break
+        assert_eq!(detect("ad;not\n\"a, b, c, d\";1\n\"e,\nf, g\";2\n"), ';');
+        assert_eq!(detect("boy,en\n5\",3\"\n6\",4\"\n"), ',');
+        // the line for Excel names it and is no row
+        assert_eq!(told("sep=;\r\na;b\r\n"), Some((';', "a;b\r\n")));
+        assert_eq!(told("SEP=|\na|b"), Some(('|', "a|b")));
+        assert_eq!((told("sep=\n;"), told("sep,a\n"), told("se")), (None, None, None));
         let (rows, more) = parse("ad,not\n\"Yılmaz, Ali\",\"satır\nkırık \"\"tırnak\"\"\"\nx,y\n", ',', 10);
         assert_eq!(more, 0);
         assert_eq!(rows[1], vec!["Yılmaz, Ali".to_string(), "satır\nkırık \"tırnak\"".to_string()]);

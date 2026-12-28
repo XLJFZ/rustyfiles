@@ -279,6 +279,12 @@ fn is_app_missing(hr: u32) -> bool {
     matches!(hr, 0x8004_01F5 | 0x8007_0483)
 }
 
+/// The extension Windows' association lookup uses for `path`: `.txt`, or `.gitignore` for a name that is only a dotfile (issue
+/// 6187: it has its own type, not an empty one).
+fn assoc_ext(path: &Path) -> String {
+    format!(".{}", rf_core::openrules::type_ext(path).unwrap_or_default())
+}
+
 /// Whether `path` is a file of a type Windows knows nothing about: no program name, no command line and no delegate for "open"
 /// (asked without Windows' fallback for unknown types), and no class of its own. Anything that is not a file (a folder, an
 /// address) keeps the shell's own "open".
@@ -292,7 +298,7 @@ fn no_app_opens(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_else(|| ".".to_string());
+    let ext = assoc_ext(path);
     let ext_w = wide(&ext);
     let has = |what: ASSOCSTR| {
         let mut buf = [0u16; 1024];
@@ -788,6 +794,13 @@ fn ps_single_quoted(s: &str) -> String {
     out
 }
 
+/// The window Windows is told the question comes from. With none, or with one that is not in front, the consent prompt opens
+/// minimized, as a button on the taskbar, and with rustyfiles as the shell it is easily missed. The dock's own windows never come to
+/// the front, so it is whichever window is there now (Start's own while it is open).
+pub(crate) fn asking_window() -> windows::Win32::Foundation::HWND {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+}
+
 /// Opens an elevated terminal in `dir` (Windows asks for permission: UAC): the terminal chosen in
 /// Settings, else Windows Terminal if present, else PowerShell. Declining the permission prompt is not an error.
 pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
@@ -803,6 +816,7 @@ pub fn run_elevated(program: &Path, args: &[String], dir: &Path) -> anyhow::Resu
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: asking_window(),
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(args.as_ptr()),
@@ -851,6 +865,7 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: asking_window(),
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(args.as_ptr()),
@@ -1217,6 +1232,14 @@ mod tests {
         }
     }
 
+    /// Issue 6187: a name that is only a dot and a word (`.gitignore`) asks Windows for its own type, not for an empty one.
+    #[test]
+    fn a_dotfile_is_looked_up_by_its_own_extension() {
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\notes.txt")), ".txt");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\.gitignore")), ".gitignore");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\README")), ".");
+    }
+
     /// Issue 5595: only what SmartScreen can ask about lets the shell show its own window on a plain open; a plain
     /// document keeps SEE_MASK_FLAG_NO_UI, so a missing program is not said twice (issue 1520).
     #[test]
@@ -1263,6 +1286,10 @@ mod tests {
         std::fs::write(&text, b"x").unwrap();
         assert!(super::no_app_opens(&unknown));
         assert!(!super::no_app_opens(&text), "Notepad opens .txt on every Windows");
+        // a name that is only an extension is of that type for Windows (".gitignore", issue 6187)
+        let dot = dir.join(".txt");
+        std::fs::write(&dot, b"x").unwrap();
+        assert!(!super::no_app_opens(&dot), "a file named .txt is a text file");
         // a program runs itself and a shortcut opens its target: neither is a type nothing opens (the 1.1.3 test package showed
         // "Pick an app" for an .exe)
         for name in ["a.exe", "a.bat", "a.cmd", "a.lnk", "a.cpl"] {

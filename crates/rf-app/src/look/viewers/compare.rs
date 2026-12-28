@@ -503,8 +503,7 @@ impl CompareView {
         } else if t.diff.is_same() {
             t!("Metin aynı; dosyalar yalnız satır sonlarında ya da kodlamada ayrılıyor").to_string()
         } else {
-            t!("{n} değişiklik · +{added} −{removed} satır")
-                .replace("{n}", &hunks.to_string())
+            crate::organizer::plural(hunks, t!("1 değişiklik · +{added} −{removed} satır"), t!("{n} değişiklik · +{added} −{removed} satır"))
                 .replace("{added}", &t.diff.added.to_string())
                 .replace("{removed}", &t.diff.removed.to_string())
         };

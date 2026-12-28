@@ -15,22 +15,44 @@ fn stream(p: &Path) -> std::ffi::OsString {
 }
 
 /// The mark of `archive`; `None` when it has none, or when `dest` is a WSL drive (its file server makes a file of the stream).
+/// Of a set of volumes the strictest one counts: what comes out is made of all of them, and only one may carry it.
 #[cfg(windows)]
 pub(crate) fn of(archive: &Path, dest: &Path) -> Mark {
-    use std::io::Read;
     let to = dest.to_string_lossy().to_lowercase();
     if to.contains(r"\wsl.localhost\") || to.contains(r"\wsl$\") {
         return None;
     }
+    let mut best: Option<(u32, Vec<u8>)> = None;
+    for part in crate::volume::volume_set(archive) {
+        let Some(mark) = read(&part) else { continue };
+        let zone = zone_id(&mark);
+        // (the first of two alike: its address is the one the user downloaded first)
+        if best.as_ref().is_none_or(|(z, _)| zone > *z) {
+            best = Some((zone, mark));
+        }
+    }
+    best.map(|(_, mark)| mark.into())
+}
+
+#[cfg(windows)]
+fn read(file: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
     let mut mark = Vec::new();
-    std::fs::File::open(stream(archive)).ok()?.take(64 << 10).read_to_end(&mut mark).ok()?;
-    (!mark.is_empty()).then(|| mark.into())
+    std::fs::File::open(stream(file)).ok()?.take(64 << 10).read_to_end(&mut mark).ok()?;
+    (!mark.is_empty()).then_some(mark)
+}
+
+/// The mark's zone: 0 this PC, 1 intranet, 2 trusted, 3 internet, 4 restricted. One that cannot be read counts as the internet.
+#[cfg(windows)]
+fn zone_id(mark: &[u8]) -> u32 {
+    let text = String::from_utf8_lossy(mark);
+    text.lines().find_map(|l| l.trim().strip_prefix("ZoneId=")?.trim().parse().ok()).unwrap_or(3)
 }
 
 /// (the Mac has a mark of its own)
 #[cfg(not(windows))]
 pub(crate) fn of(archive: &Path, _: &Path) -> Mark {
-    crate::quarantine::of(archive)
+    crate::volume::volume_set(archive).iter().find_map(|part| crate::quarantine::of(part))
 }
 
 /// Marks `file`. Before its times are set: writing the stream changes them. A file system without streams cannot carry it.
@@ -78,6 +100,55 @@ mod tests {
                 let time = fs::metadata(out.join("a.txt")).unwrap().modified().unwrap();
                 assert!(time.duration_since(old).unwrap_or_default().as_secs() < 3, "{name}: the mark changed the file's time");
             }
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A set's files can come with and without the mark (one volume copied from a stick, the rest downloaded): the strictest mark of
+    /// all its volumes counts, not only the first one's.
+    #[test]
+    fn one_marked_volume_marks_what_comes_out_of_the_set() {
+        let d = std::env::temp_dir().join(format!("rf-zone-set-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/volumes");
+        let vol = |n: u32| d.join(format!("vol.part{n}.rar"));
+        for n in 1..=3 {
+            fs::write(vol(n), fs::read(from.join(format!("vol.part{n}.rar"))).unwrap()).unwrap();
+        }
+        let internet = &b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.com/\r\n"[..];
+        let intranet = &b"[ZoneTransfer]\r\nZoneId=1\r\n"[..];
+        for (i, (marks, want)) in [
+            (vec![], None),
+            (vec![(3, internet)], Some(internet)),
+            (vec![(1, intranet), (2, internet)], Some(internet)),
+            (vec![(1, internet), (2, intranet)], Some(internet)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for n in 1..=3 {
+                let _ = fs::remove_file(stream(&vol(n)));
+            }
+            for (n, m) in marks {
+                fs::write(stream(&vol(n)), m).unwrap();
+            }
+            let out = d.join(format!("out{i}"));
+            crate::extract(&vol(1), &out, &mut |_| {}, &|| false).unwrap();
+            let mut files = 0;
+            let mut dirs = vec![out];
+            while let Some(dir) = dirs.pop() {
+                for e in fs::read_dir(dir).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        dirs.push(p);
+                    } else {
+                        files += 1;
+                        assert_eq!(fs::read(stream(&p)).ok().as_deref(), want, "case {i}: {}", p.display());
+                    }
+                }
+            }
+            assert!(files > 0, "case {i}: nothing came out");
         }
         let _ = fs::remove_dir_all(&d);
     }

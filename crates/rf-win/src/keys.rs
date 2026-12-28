@@ -37,8 +37,54 @@ pub fn unshifted_char(vk: u16) -> Option<String> {
     Some(c.to_ascii_lowercase().to_string())
 }
 
+/// Lets go of the modifier keys that this thread's key state takes for held while nobody holds them. `true` when there was one.
+///
+/// WHY (issue 6684: back from Paint, every click in rustyfiles selected one more file, as with Ctrl held, and only in rustyfiles). A
+/// click reads Ctrl, Shift and Alt from the key state of the window's thread, and that state only hears of a key that is let go
+/// while the thread gets the keyboard. The keys themselves (`GetAsyncKeyState`) are asked when the window comes to the front. What
+/// leaves the state wrong is not known yet, so it is written to the log.
+pub fn let_go_of_stale_modifiers() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyboardState, SetKeyboardState};
+    let mut state = [0u8; 256];
+    if unsafe { GetKeyboardState(&mut state) }.is_err() {
+        return false;
+    }
+    let stale = stale_modifiers(&state, |vk| (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0);
+    if stale.is_empty() {
+        return false;
+    }
+    for vk in &stale {
+        state[*vk as usize] &= !0x80;
+    }
+    let done = unsafe { SetKeyboardState(&state) }.is_ok();
+    log::warn!("keys: the window came to the front with keys {stale:02x?} taken for held while nobody holds them (let go: {done})");
+    done
+}
+
+/// The modifier keys (Shift, Ctrl, Alt, their left and right ones, Win) that are down in `state` and not `held`.
+fn stale_modifiers(state: &[u8; 256], held: impl Fn(u16) -> bool) -> Vec<u16> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT};
+    [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .map(|k| k.0)
+        .filter(|vk| state[*vk as usize] & 0x80 != 0 && !held(*vk))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_modifiers_nobody_holds_are_let_go() {
+        let mut state = [0u8; 256];
+        for vk in [0x10, 0x11, 0xA2, 0x41, 0x01] {
+            state[vk] = 0x80; // Shift, Ctrl, left Ctrl, A and the left mouse button
+        }
+        state[0x14] = 0x01; // Caps Lock is on, not held
+        assert_eq!(super::stale_modifiers(&state, |vk| vk == 0x10), [0x11, 0xA2], "Shift is really held; A and the button are no modifiers");
+        assert!(super::stale_modifiers(&state, |_| true).is_empty());
+        assert!(super::stale_modifiers(&[0; 256], |_| false).is_empty());
+    }
+
     #[test]
     fn digits_have_shifted_chars() {
         // every common layout puts a printable character on Shift+2: a symbol on US and Turkish Q ("@", "'"), the digit itself on

@@ -101,6 +101,13 @@ pub fn percent(volume: f32) -> u8 {
     (clamp01(volume) * 100.0).round() as u8
 }
 
+/// What a new output volume does to the mute. WHY at all: the lowest position of some sound cards is not silent, so at 0 % a program was
+/// still heard (reported on Discord, 2026-12-26). `ours`: the mute is there because of an earlier 0 %, and goes with the first volume
+/// above it, also when the slider moved on before the picture with the mute had come back.
+fn mute_with(volume: f32, ours: bool) -> Option<bool> {
+    if percent(volume) == 0 { Some(true) } else { ours.then_some(false) }
+}
+
 /// Which symbol the right island and the panel's slider show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeGlyph {
@@ -403,6 +410,8 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
     }
     let mut ep = Endpoint::attach(flow, &en, &tx);
     let mut snap = build(flow, &en, ep.as_ref());
+    // the mute is there because the volume went to 0 (`mute_with`)
+    let mut muted_at_zero = false;
     hub.publish(snap.clone());
     while let Ok(msg) = rx.recv() {
         let mut feedback = false;
@@ -446,10 +455,20 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
                     if let Err(e) = ep.volume.SetMasterVolumeLevelScalar(v, &OWN_CONTEXT) {
                         log::debug!("audio: cannot set the volume: {e}");
                     }
+                    if flow == Flow::Output
+                        && let Some(m) = mute_with(v, muted_at_zero)
+                    {
+                        if let Err(e) = ep.volume.SetMute(m, &OWN_CONTEXT) {
+                            log::debug!("audio: cannot set the mute at 0 %: {e}");
+                        }
+                        muted_at_zero = m;
+                    }
                 }
                 changed = true;
             }
             if let Some(m) = mute_q.take() {
+                // (the user's own word on the mute)
+                muted_at_zero = false;
                 unsafe {
                     if let Err(e) = ep.volume.SetMute(m, &OWN_CONTEXT) {
                         log::debug!("audio: cannot set the mute: {e}");
@@ -579,6 +598,14 @@ mod tests {
 
     fn snap(available: bool, volume: f32, muted: bool) -> AudioSnapshot {
         AudioSnapshot { available, volume, muted, ..Default::default() }
+    }
+
+    #[test]
+    fn zero_percent_is_silent_and_the_first_volume_above_it_is_heard_again() {
+        assert_eq!(mute_with(0.0, false), Some(true));
+        assert_eq!(mute_with(0.004, false), Some(true), "shown as 0 %");
+        assert_eq!(mute_with(0.02, true), Some(false));
+        assert_eq!(mute_with(0.5, false), None, "a mute the user asked for is not ours to take away");
     }
 
     #[test]

@@ -175,8 +175,14 @@ impl InputState {
     /// Whether → still does something in this field: it moves the caret or lets go of a selection. At the end of the text it does
     /// neither, and a view may use the key for something else. (In a right-to-left text that is the right edge, where the text begins.)
     pub fn right_moves(&self) -> bool {
-        let path = if self.masked { &[][..] } else { self.visual_path.get_or_init(|| visual::path(&self.value.text)).as_slice() };
-        moves_right(&self.value.text, path, self.value.range(), self.cursor())
+        moves_right(&self.value.text, self.path(), self.value.range(), self.cursor())
+    }
+
+    /// The caret's places from left to right: as drawn, or worked out from the text before it is.
+    fn path(&self) -> &[usize] {
+        if self.masked { return &[]; }
+        self.layout.as_ref().and_then(|l| l.path())
+            .unwrap_or_else(|| self.visual_path.get_or_init(|| visual::path(&self.value.text)))
     }
 
     fn moved(&self, anchor: usize, head: usize, key: &str, extend: bool, goal: Option<gpui::Pixels>) -> (usize, usize, Option<gpui::Pixels>, bool) {
@@ -187,8 +193,12 @@ impl InputState {
             "left" | "right" => {
                 let left = key == "left";
                 let dir = if left { VisualDirection::Left } else { VisualDirection::Right };
-                let path = self.visual_path.get_or_init(|| visual::path(&self.value.text));
-                if !self.masked && !path.is_empty() {
+                let path = self.path();
+                if !path.is_empty() {
+                    // Ctrl+End can leave the caret on the far side of a mark, which is the same place on the screen
+                    let near = |at: usize| path.iter().copied().min_by_key(|p| p.abs_diff(at)).unwrap_or(at);
+                    let (anchor, head) = (near(anchor), near(head));
+                    let range = anchor.min(head)..anchor.max(head);
                     let (r, reversed) = visual::move_on_path(path, range, head, head < anchor, dir, extend);
                     return if reversed { (r.end, r.start, None, false) } else { (r.start, r.end, None, false) };
                 }

@@ -85,11 +85,12 @@ fn last_change(now_ms: u64) -> Option<UserChange> {
     }
 }
 
-/// Whether HyperIsland should show this volume change. Pure.
-pub fn volume_alert(change: Option<UserChange>, shell: Shell) -> bool {
+/// Whether HyperIsland should show this volume change; `keys_ours`: rustyfiles takes the volume keys, so the shell shows nothing for
+/// them (`dock_hide_volume_popup`). Pure.
+pub fn volume_alert(change: Option<UserChange>, shell: Shell, keys_ours: bool) -> bool {
     match change {
         Some(UserChange::Dock) => true,
-        Some(UserChange::Key) => shell == Shell::Nobody,
+        Some(UserChange::Key) => keys_ours || shell == Shell::Nobody,
         None => false,
     }
 }
@@ -271,10 +272,10 @@ pub fn power_alert(before: Option<BatterySnapshot>, now: BatterySnapshot) -> Opt
         return None;
     }
     if b.on_ac != now.on_ac {
-        return Some(Activity::Power { plugged: now.on_ac, percent: now.percent, low: false });
+        return Some(Activity::Power { plugged: now.on_ac, charging: now.charging, percent: now.percent, low: false });
     }
     let (Some(was), Some(is)) = (b.percent, now.percent) else { return None };
-    (!now.on_ac && LOW_AT.iter().any(|&at| was > at && is <= at)).then_some(Activity::Power { plugged: false, percent: Some(is), low: true })
+    (!now.on_ac && LOW_AT.iter().any(|&at| was > at && is <= at)).then_some(Activity::Power { plugged: false, charging: false, percent: Some(is), low: true })
 }
 
 /// The cover of the track playing now, with the track's title: the island shows it in place of the music symbol when a music
@@ -416,7 +417,7 @@ pub fn start(cx: &mut App) -> Sources {
         let changed = prev.is_some_and(|p| p != now);
         *prev = Some(now);
         let change = last_change(clock_ms());
-        if changed && change.is_some_and(|c| volume_alert(Some(c), shell_now())) {
+        if changed && change.is_some_and(|c| volume_alert(Some(c), shell_now(), crate::shell::keylayer::volume_keys_ours())) {
             let _ = audio_tx.unbounded_send(Event::Push(Activity::Volume { level: snap.volume, muted: snap.muted }));
         }
     });
@@ -610,11 +611,13 @@ mod tests {
         // (ac_line 1 = plugged; battery_flag 0 = on battery, 8 = charging)
         let on_battery = |p: u8| from_status(0, 0, p, 0, 3600);
         let plugged = |p: u8| from_status(1, 8, p, 0, u32::MAX);
-        assert_eq!(power_alert(Some(on_battery(40)), plugged(40)), Some(Activity::Power { plugged: true, percent: Some(40), low: false }));
-        assert_eq!(power_alert(Some(plugged(40)), on_battery(40)), Some(Activity::Power { plugged: false, percent: Some(40), low: false }));
-        assert_eq!(power_alert(Some(on_battery(21)), on_battery(20)), Some(Activity::Power { plugged: false, percent: Some(20), low: true }));
+        assert_eq!(power_alert(Some(on_battery(40)), plugged(40)), Some(Activity::Power { plugged: true, charging: true, percent: Some(40), low: false }));
+        assert_eq!(power_alert(Some(plugged(40)), on_battery(40)), Some(Activity::Power { plugged: false, charging: false, percent: Some(40), low: false }));
+        let held = from_status(1, 0, 91, 0, u32::MAX);
+        assert_eq!(power_alert(Some(on_battery(91)), held), Some(Activity::Power { plugged: true, charging: false, percent: Some(91), low: false }), "not filling");
+        assert_eq!(power_alert(Some(on_battery(21)), on_battery(20)), Some(Activity::Power { plugged: false, charging: false, percent: Some(20), low: true }));
         assert_eq!(power_alert(Some(on_battery(20)), on_battery(19)), None);
-        assert_eq!(power_alert(Some(on_battery(11)), on_battery(10)), Some(Activity::Power { plugged: false, percent: Some(10), low: true }));
+        assert_eq!(power_alert(Some(on_battery(11)), on_battery(10)), Some(Activity::Power { plugged: false, charging: false, percent: Some(10), low: true }));
     }
 
     #[test]
@@ -625,11 +628,12 @@ mod tests {
 
     #[test]
     fn a_volume_key_beside_another_shell_shows_only_that_shell_bar() {
-        assert!(!volume_alert(Some(UserChange::Key), Shell::Explorer));
-        assert!(!volume_alert(Some(UserChange::Key), Shell::Foreign));
-        assert!(volume_alert(Some(UserChange::Key), Shell::Nobody));
-        assert!(volume_alert(Some(UserChange::Dock), Shell::Explorer));
-        assert!(!volume_alert(None, Shell::Nobody));
+        assert!(!volume_alert(Some(UserChange::Key), Shell::Explorer, false));
+        assert!(volume_alert(Some(UserChange::Key), Shell::Explorer, true), "Windows' pop-up is put away: ours shows it");
+        assert!(!volume_alert(Some(UserChange::Key), Shell::Foreign, false));
+        assert!(volume_alert(Some(UserChange::Key), Shell::Nobody, false));
+        assert!(volume_alert(Some(UserChange::Dock), Shell::Explorer, false));
+        assert!(!volume_alert(None, Shell::Nobody, false));
     }
 
     #[test]

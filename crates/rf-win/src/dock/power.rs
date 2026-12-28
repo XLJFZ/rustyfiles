@@ -230,15 +230,71 @@ pub fn perform(action: Action) -> anyhow::Result<()> {
 
 /// Windows' own "Shut Down Windows" box, as Alt+F4 on Explorer's desktop shows it (the shell's `IShellDispatch::ShutdownWindows`). It
 /// needs Explorer as the shell; it shows the box, and the user's choice in it is the system's, not ours. Call it from a thread of its
-/// own (COM; the call can stay in the box until it is answered). Issue 4166.
+/// own (COM; the call can stay in the box until it is answered, and this waits a moment for the box to come up). Issue 4166.
+///
+/// On one PC (reported on Discord, Windows 11 26200) the call came back without a box, while Alt+F4 on Explorer's own desktop showed
+/// it. So when no window of Explorer comes up, its desktop window is asked to close: that is what the key itself ends in there, and
+/// Explorer answers it with the box.
 pub fn windows_shutdown_box() -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
     use windows::Win32::UI::Shell::{IShellDispatch, Shell};
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let shell: IShellDispatch = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
-        shell.ShutdownWindows()
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+    let desktop = unsafe { GetShellWindow() };
+    let mut explorer = 0u32;
+    unsafe { GetWindowThreadProcessId(desktop, Some(&mut explorer)) };
+    let before = visible_windows_of(explorer);
+    if explorer != 0 {
+        // (the box is Explorer's, and the key press was ours)
+        let _ = unsafe { AllowSetForegroundWindow(explorer) };
     }
+    let asked = std::time::Instant::now();
+    let answer = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        CoCreateInstance::<_, IShellDispatch>(&Shell, None, CLSCTX_INPROC_SERVER).and_then(|shell| shell.ShutdownWindows())
+    };
+    if stayed_in_the_box(asked.elapsed()) {
+        return answer;
+    }
+    for _ in 0..10 {
+        if visible_windows_of(explorer).iter().any(|w| !before.contains(w)) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // (asked again here: the window must still be Explorer's, never our own desktop as the shell)
+    if explorer == 0 || crate::shellhost::mode::detect() != crate::shellhost::mode::ShellMode::Beside {
+        return answer;
+    }
+    log::warn!("alt+f4: Windows' shut down box did not come up ({answer:?}), asking Explorer's desktop for it");
+    unsafe { PostMessageW(Some(desktop), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+}
+
+/// Whether the call to the shell took so long that the box was up and has been answered: it must not be opened a second time then.
+fn stayed_in_the_box(took: std::time::Duration) -> bool {
+    took >= std::time::Duration::from_millis(500)
+}
+
+/// The visible top-level windows of process `pid` (none for 0).
+fn visible_windows_of(pid: u32) -> Vec<isize> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+    use windows::core::BOOL;
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        // SAFETY: `lp` is the pair below, alive for the whole of `EnumWindows`, which calls this on the same thread
+        let (pid, out) = unsafe { &mut *(lp.0 as *mut (u32, Vec<isize>)) };
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut owner)) };
+        if owner == *pid && unsafe { IsWindowVisible(h) }.as_bool() {
+            out.push(h.0 as isize);
+        }
+        true.into()
+    }
+    let mut found = (pid, Vec::new());
+    if pid != 0 {
+        let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)) };
+    }
+    found.1
 }
 
 /// The name of the signed-in user as Windows shows it ("Ad Soyad"), else the account name.
@@ -262,6 +318,13 @@ mod tests {
 
     fn run(m: Menu, a: Action) -> (Menu, Step) {
         m.choose(a, false)
+    }
+
+    #[test]
+    fn a_shut_down_box_that_was_answered_is_not_opened_again() {
+        assert!(!stayed_in_the_box(std::time::Duration::from_millis(40)), "the call came back at once: look for the box");
+        assert!(stayed_in_the_box(std::time::Duration::from_secs(3)));
+        assert!(visible_windows_of(0).is_empty(), "no Explorer");
     }
 
     #[test]

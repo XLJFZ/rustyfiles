@@ -96,7 +96,19 @@ struct Made {
     window: WindowId,
 }
 
-/// What the menu was placed from: when it changes under an open menu the menu would be left behind.
+/// The glass coordinate a pop-up hangs from on `edge`: the side facing the desktop.
+fn glass_edge_coord(glass: Rect, edge: rf_win::dock::layout::DockEdge) -> i32 {
+    use rf_win::dock::layout::DockEdge;
+    match edge {
+        DockEdge::Bottom => glass.top,
+        DockEdge::Top => glass.bottom,
+        DockEdge::Right => glass.left,
+        DockEdge::Left => glass.right,
+    }
+}
+
+/// What the menu was placed from: when it changes under an open menu the menu would be left behind. `glass_top` is the glass's
+/// edge-facing coordinate (its top on the bottom edge, its bottom on the top edge, its left on the right edge, its right on the left).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Basis {
     scale: f32,
@@ -157,7 +169,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
         return;
     };
     let dark = req.glass.borrow().dark();
-    let vertical = host::vertical(cx);
+    let edge = host::dock_edge(cx);
     let anchor_x = req.anchor_x.round() as i32;
     let serial = {
         let was_open = cx.try_global::<MenuHost>().is_some_and(|h| h.open);
@@ -173,7 +185,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
         p.opened_at = Some(Instant::now());
         p.been_front = false;
         p.mouse_was_down = geo::any_button_down();
-        p.basis = Some(Basis { scale, work, glass_top: if vertical { glass.left } else { glass.top } });
+        p.basis = Some(Basis { scale, work, glass_top: glass_edge_coord(glass, edge) });
         p.anchor_x = anchor_x;
         p.serial
     };
@@ -186,7 +198,12 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
             (model::WIDTH, v.height())
         })
         .unwrap_or((model::WIDTH, 160.0));
-    let rect = if vertical { place::beside_icon(anchor_x, glass.left, size, scale, host::size_on(host::active(cx), cx), work) } else { place::above_icon(anchor_x, glass.top, size, scale, host::size_on(host::active(cx), cx), work) };
+    let rect = match edge {
+        rf_win::dock::layout::DockEdge::Bottom => place::above_icon(anchor_x, glass.top, size, scale, host::size_on(host::active(cx), cx), work),
+        rf_win::dock::layout::DockEdge::Top => place::below_icon(anchor_x, glass.bottom, size, scale, host::size_on(host::active(cx), cx), work),
+        rf_win::dock::layout::DockEdge::Right => place::beside_icon(anchor_x, glass.left, size, scale, host::size_on(host::active(cx), cx), work),
+        rf_win::dock::layout::DockEdge::Left => place::beside_icon_right(anchor_x, glass.right, size, scale, host::size_on(host::active(cx), cx), work),
+    };
     host_g(cx).rect = rect;
     // show, bring to the front, then glass (in this order: the engine attaches to a window that is on the screen)
     cx.spawn(async move |cx| {
@@ -237,15 +254,25 @@ fn sections_arrived(serial: u64, sections: Vec<Section>, cx: &mut App) {
     let (handle, hwnd) = (made.handle, made.hwnd);
     let (basis, anchor_x) = (h.basis, h.anchor_x);
     let Some(basis) = basis else { return };
-    // (the room above the dock: a long jump list is cut to what fits, so that the fixed rows at the bottom are never cut off)
-    let room = if host::vertical(cx) { basis.work.height() as f32 / basis.scale } else { place::room_above(basis.glass_top, basis.scale, host::size_on(host::active(cx), cx), basis.work) };
+    // (the room beside the dock: a long jump list is cut to what fits, so that the fixed rows at the bottom are never cut off)
+    let edge = host::dock_edge(cx);
+    let room = match edge {
+        rf_win::dock::layout::DockEdge::Bottom => place::room_above(basis.glass_top, basis.scale, host::size_on(host::active(cx), cx), basis.work),
+        rf_win::dock::layout::DockEdge::Top => place::room_below(basis.glass_top, basis.scale, host::size_on(host::active(cx), cx), basis.work),
+        _ => basis.work.height() as f32 / basis.scale,
+    };
     let Ok(height) = handle.update(cx, |v, _, cx| {
         v.set_sections(sections, room, cx);
         v.height()
     }) else {
         return;
     };
-    let rect = if host::vertical(cx) { place::beside_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work) } else { place::above_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work) };
+    let rect = match edge {
+        rf_win::dock::layout::DockEdge::Bottom => place::above_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work),
+        rf_win::dock::layout::DockEdge::Top => place::below_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work),
+        rf_win::dock::layout::DockEdge::Right => place::beside_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work),
+        rf_win::dock::layout::DockEdge::Left => place::beside_icon_right(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work),
+    };
     if cx.global::<MenuHost>().rect == rect {
         return;
     }
@@ -283,7 +310,7 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
         close(CloseCause::FullScreen, cx);
         return false;
     }
-    let now = popup_win::anchor_basis(cx).map(|(scale, work, glass)| Basis { scale, work, glass_top: if host::vertical(cx) { glass.left } else { glass.top } });
+    let now = popup_win::anchor_basis(cx).map(|(scale, work, glass)| Basis { scale, work, glass_top: glass_edge_coord(glass, host::dock_edge(cx)) });
     if then.is_some_and(|t| basis_changed(&t, now)) {
         close(CloseCause::LayoutChanged, cx);
         return false;
@@ -423,6 +450,8 @@ impl MenuView {
         };
         // rustyfiles' Start: the app's pin there too, when Start is ours and the app is in its "All apps" (issue 174)
         let fixed = model::with_start_row(fixed, super::start::dock_pin_state(&app, cx));
+        let is_recent = !app.pinned && windows.is_empty() && super::recent_apps::contains(&app.key);
+        let fixed = model::with_recent_row(fixed, is_recent);
         // with a dock on every monitor: the pin can be this screen's only (the dock that was clicked is the active one by now)
         let mon = host::active(cx);
         let fixed = model::with_screen_row(fixed, host::middle_island_on(mon, cx).and_then(|m| m.read(cx).pin_screen(&app, cx)));
@@ -568,7 +597,7 @@ impl MenuView {
                     });
                 }
             }
-            RowId::Fixed(Fixed::Open) => super::actions::middle_click_app(&a.app),
+            RowId::Fixed(Fixed::Open) => super::actions::middle_click_app(&a.app, super::open_here::wish(a.mon, &a.app, cx)),
             RowId::Fixed(Fixed::RunAsAdmin) => {
                 if let Some(file) = a.app.launch.as_ref().and_then(|l| l.file()).map(|p| p.to_path_buf()) {
                     // Windows shows its consent prompt: the user asked for it with this row. (A shortcut brings its arguments
@@ -613,6 +642,7 @@ impl MenuView {
             RowId::Fixed(Fixed::PinEverywhere) => super::own_pins::set_pinned(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::PinStart) => super::start::pin_dock_app(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::UnpinStart) => super::start::pin_dock_app(a.app.clone(), false, cx),
+            RowId::Fixed(Fixed::RemoveRecent) => super::recent_apps::remove(&a.app.key, cx),
             RowId::Fixed(Fixed::MoveToMonitor(number)) => {
                 // (the window used last, as "close window" takes it; moving sends the program messages: never on the UI thread)
                 if let Some(w) = a.windows.first().copied() {
@@ -796,6 +826,7 @@ pub(super) fn fixed_label(f: Fixed, app_name: &str) -> (Option<L>, String) {
         Fixed::PinEverywhere => (Some(L::Pin), t!("Her ekrana sabitle").to_string()),
         Fixed::PinStart => (Some(L::Pin), t!("Başlat'a sabitle").to_string()),
         Fixed::UnpinStart => (Some(L::PinOff), t!("Başlat'tan kaldır").to_string()),
+        Fixed::RemoveRecent => (Some(L::X), t!("Son uygulamalardan kaldır").to_string()),
         Fixed::CloseWindow => (Some(L::X), t!("Pencereyi kapat").to_string()),
         Fixed::CloseAll(n) => (Some(L::X), format!("{} ({n})", t!("Tüm pencereleri kapat"))),
         Fixed::EndTask => (Some(L::CircleSlash), t!("Görevi sonlandır").to_string()),
@@ -849,10 +880,12 @@ impl Render for MenuView {
                     .into_any_element(),
             });
         }
+        let font = host::dock_font(cx);
         div()
             .id("app-menu")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .bg(fill)
             .text_color(pal.text().hsla())
             .text_size(px(13.))
