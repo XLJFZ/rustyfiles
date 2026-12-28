@@ -460,6 +460,7 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Her klasörde aynı düzen ve sıralama", "column order same columns everywhere global columns every folder same view make default for all folders column width her klasör aynı sütun sırası"),
     ("Windows'un adlarda izin vermediği karakterleri düzelt", "dot at the end trailing dot trailing space dot disappears spaces before extension sondaki nokta"),
     ("Arşivleri klasör gibi aç", "winrar 7-zip open zip in archive program zip opens inside arşiv programı"),
+    ("Disk kalıplarını çift tıklayınca bağla", "iso img vhd vhdx mount drive disc disk image bağla sürücü"),
     ("Ad çakışmasını pencerenin ortasında sor", "overwrite replace skip keep both prompt popup dialog conflict already exists same name üzerine yaz değiştir atla aynı ad"),
     ("İlerleme nerede görünsün", "status center copy progress progress popup too small progress window kopyalama ilerlemesi"),
     ("Önizleme kapanma gecikmesi", "hover preview close delay grace timeout linger disappear önizleme kapanma gecikme süre"),
@@ -517,6 +518,7 @@ const OLD_NAMES: &[(&str, &[&str])] = &[
     ("Çizim", &["Rendering mode", "Çizim yöntemi"]),
     ("DirectLook: Boşlukla önizleme", &["Use DirectLook", "DirectLook'u kullan"]),
     ("Boşluk şunu açsın", &["Space opens QuickLook", "Space opens Seer", "Boşluk QuickLook'u açsın", "Boşluk Seer'i açsın"]),
+    ("Tab ile gezinme", &["Tab moves between the tabs, the sidebar and the panes", "Tab ile sekmeler, kenar çubuğu ve paneller arasında dolaş"]),
     ("Dar kenar çubuğu (yalnızca simgeler)", &["Sidebar icon rail", "Kenar çubuğu simge şeridi"]),
     ("Resmin belirginliği", &["Visibility", "Görünürlük"]),
     // (design 2.3, M24: the names the settings had before their labels said what they do)

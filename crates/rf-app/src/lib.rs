@@ -913,7 +913,12 @@ fn open_main_window_handle(
         app_id: Some(installer::window_app_id().into()),
         ..rf_ui::title_bar::window_options()
     };
-    match rf_ui::root::open(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx))) {
+    match rf_ui::root::open(options, cx, move |window, cx| {
+        // Pickers also create a Workspace, but only a main window can answer the Dock's File Explorer button (6700).
+        #[cfg(windows)]
+        rf_win::window::mark_file_manager(look::window::hwnd_of(window));
+        cx.new(|cx| Workspace::new(start, ipc, window, cx))
+    }) {
         Ok((handle, ws)) => {
             // (the first main window after an update opens the "What's new" tab; a window of a picker or a side process never comes here)
             whats_new::offer(cx);
@@ -1424,6 +1429,36 @@ mod select_arg_tests {
     }
 }
 
+/// Whether a launch argument that no option of ours took is a mistyped one, and not a file or folder whose name starts that way.
+/// Explorer's own switches (`/select,`, `/e,`) begin with a slash or one dash and still go to Explorer.
+fn unknown_option(arg: &str, there: impl Fn(&std::path::Path) -> bool) -> bool {
+    arg.starts_with("--") && !there(std::path::Path::new(arg))
+}
+
+/// Names the option where the caller can read it, as `rustyfiles convert` does; in a message box when there is no terminal (a
+/// shortcut, Win+R).
+fn tell_unknown_option(arg: &str) {
+    if !state_api::write_out(&format!("unknown option: {arg}")) {
+        crate::i18n::set(settings::Settings::load_readonly().map_or(crate::i18n::Lang::System, |s| s.language));
+        rf_win::single_instance::notice("rustyfiles", &format!("{} {arg}", t!("Bilinmeyen seçenek:")));
+    }
+}
+
+#[cfg(test)]
+mod unknown_option_tests {
+    use super::unknown_option;
+
+    #[test]
+    fn only_a_dashed_word_that_is_no_file_or_folder_is_an_unknown_option() {
+        assert!(unknown_option("--whatever", |_| false));
+        assert!(unknown_option("--whatever=1", |_| false));
+        assert!(!unknown_option("--a folder", |p| p == std::path::Path::new("--a folder")), "a folder of that name");
+        for a in [r"/select,D:\a.txt", r"-select,D:\a.txt", r"/e,D:\", r"/root,D:\", "shell:Downloads", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"D:\--gone", "gone"] {
+            assert!(!unknown_option(a, |_| false), "{a:?}");
+        }
+    }
+}
+
 /// `Path::is_dir` with a time limit (it can block for the SMB timeout on an offline share).
 pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<bool> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1874,6 +1909,13 @@ pub fn main() {
             };
             // a browsable archive (DirectLook's "rustyfiles'ta aç") opens like a folder, here
             let archive = !cloud && !shell_namespace && archive_view::is_browsable(std::path::Path::new(&arg));
+            // Every option of ours was taken out above, and Explorer has none with two dashes: handed to it, a mistyped one opened
+            // Explorer, and the same one again within 5 s (`forwarded_recently`) a window of ours at a place that is not there (issue 5696)
+            if is_dir == Some(false) && !archive && unknown_option(&arg, |p| p.exists()) {
+                log::warn!("unknown option: {arg}");
+                tell_unknown_option(&arg);
+                std::process::exit(2);
+            }
             if is_dir == Some(false) && !archive {
                 #[cfg(windows)]
                 {

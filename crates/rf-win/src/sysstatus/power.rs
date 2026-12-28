@@ -185,6 +185,15 @@ pub fn subscribe(callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> 
         return Subscription::new(|| {});
     }
     let sub = hub().subscribe(move |b| callback(*b));
+    let watch = watch_energy_saver();
+    Subscription::new(move || {
+        drop(sub);
+        drop(watch);
+    })
+}
+
+/// Windows 11 can save energy even on a desktop with no battery. Share the dock's notifications.
+pub fn watch_energy_saver() -> Subscription {
     // The parameters are what the "recipient" handle points at; Windows may read them again later, so they live for the process (one
     // small block, made once; they only name the callback and carry no context).
     static PARAMS: OnceLock<usize> = OnceLock::new();
@@ -208,7 +217,6 @@ pub fn subscribe(callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> 
         }
     }
     Subscription::new(move || {
-        drop(sub);
         let mut reg = REG.lock();
         reg.count = reg.count.saturating_sub(1);
         if reg.count == 0 {
@@ -224,9 +232,29 @@ pub fn subscribe(callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> 
     })
 }
 
+/// Read AC directly because the battery tile discards it on desktops.
+pub fn can_prefetch() -> bool {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s) }.is_ok()
+        && prefetch_power(s.ACLineStatus, s.SystemStatusFlag, ENERGY_SAVER.load(Ordering::Relaxed))
+}
+
+fn prefetch_power(ac: u8, saver: u8, energy_saver: bool) -> bool {
+    ac == 1 && saver == 0 && !energy_saver
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_needs_known_ac_and_both_savers_off() {
+        assert!(prefetch_power(1, 0, false));
+        assert!(!prefetch_power(0, 0, false));
+        assert!(!prefetch_power(255, 0, false));
+        assert!(!prefetch_power(1, 1, false));
+        assert!(!prefetch_power(1, 0, true));
+    }
 
     #[test]
     fn the_two_other_ways_answer_and_agree_on_a_pc_without_a_battery() {

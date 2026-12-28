@@ -4,20 +4,23 @@
 //! the program; we read only that picture (one ZIP entry, one TIFF section, one XMP packet), never
 //! the drawing itself.
 //!
+//! A sliced 3D print (`.gcode`, `.bgcode`) is the same case: PrusaSlicer, OrcaSlicer, Bambu Studio and Cura's
+//! "Create Thumbnail" script write a picture of the plate near its start.
+//!
 //! Where each picture is was checked on real files (CorelDRAW 467 ZIP files: whole drawing in
 //! `previews/thumbnail.png`, short side 256 px, while `previews/page1.png` is only the page and
 //! blank in about half of them; EPS: the TIFF section of the DOS EPS header, XMP JPEG otherwise;
 //! AI: XMP JPEG within the first 11 KB) or taken from the formats' published layouts.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use image::RgbaImage;
 
 /// Design files whose embedded picture we show (lower case, no dot).
-pub const EXTENSIONS: &[&str] = &["cdr", "cdrt", "ai", "eps", "epsf", "fig", "kra", "ora", "sketch", "xd", "xmind", "pdn", "pip", "pix", "procreate"];
+pub const EXTENSIONS: &[&str] = &["cdr", "cdrt", "ai", "eps", "epsf", "fig", "kra", "ora", "sketch", "xd", "xmind", "pdn", "pip", "pix", "procreate", "gcode", "gco", "bgcode"];
 
 /// DOS EPS: a binary header in front of the PostScript that points to a TIFF or WMF preview.
 const DOS_EPS: [u8; 4] = [0xC5, 0xD0, 0xD3, 0xC6];
@@ -28,6 +31,13 @@ const PIXELS_MAX: u64 = 64 << 20;
 /// How far into an AI / EPS file the XMP thumbnail is looked for (found within 11 KB in every
 /// Illustrator file checked; plain EPS keep it near the start too).
 const XMP_SCAN: usize = 1 << 20;
+/// Most bytes read of a G-code file, which can be hundreds of MB: its pictures come before the first moves (a 313 x 173 one takes
+/// 14 KB; OrcaSlicer and Bambu Studio may put their whole configuration in front).
+const GCODE_SCAN: u64 = 4 << 20;
+/// Commands read before a G-code file is taken to have no picture: the comments that hold it stand above the printer's commands.
+const GCODE_COMMANDS: usize = 64;
+/// The longest side of a slicer's picture that is decoded (they are made for a printer's screen or a web page; 640 px seen).
+const SLICER_SIDE_MAX: u32 = 4096;
 
 pub fn is_design_ext(ext: &str) -> bool {
     EXTENSIONS.contains(&ext)
@@ -51,12 +61,16 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 /// Whether a file with extension `ext` whose first bytes are `head` carries a picture we can
 /// show, so a viewer can decide without reading more. Illustrator files that are PDFs are left
 /// to the PDF viewer (it draws the artboard itself, sharper than any thumbnail); a macOS
-/// `._name` sidecar (00 05 16 07) is never taken for the design it is named after.
+/// `._name` sidecar (00 05 16 07) is never taken for the design it is named after. A `.gcode` file is text people read, so
+/// its viewer stays the text one and only its thumbnail is the picture.
 pub fn sniff(ext: &str, head: &[u8]) -> bool {
     match ext {
         "ai" => head.starts_with(b"%!PS") && contains(head, b"xmpGImg:image"),
         "eps" | "epsf" => head.starts_with(&DOS_EPS) || (head.starts_with(b"%!PS") && contains(head, b"xmpGImg:image")),
         "pdn" => head.starts_with(b"PDN"),
+        "gcode" | "gco" => false,
+        // (its pictures come first; one without any is shown as the bytes it is, as before)
+        "bgcode" => head.starts_with(b"GCDE") && [&b"\x89PNG"[..], b"\xFF\xD8\xFF", b"qoif"].iter().any(|p| contains(head, p)),
         // up to CorelDRAW X3 a RIFF file ("RIFF", size, "CDR" + version letter)
         "cdr" if head.starts_with(b"RIFF") && head.get(8..11) == Some(b"CDR") => true,
         e if is_design_ext(e) => head.starts_with(b"PK\x03\x04"),
@@ -261,6 +275,15 @@ fn xmp_thumbnail(bytes: &[u8]) -> Option<RgbaImage> {
     decode(&base64(&text)?)
 }
 
+/// A picture in a G-code file: PNG, JPEG or QOI, which are all that slicers write, and no larger than any of them would make it. The
+/// format is told by the first bytes, not by what the file calls it.
+fn slicer_picture(bytes: &[u8]) -> Option<RgbaImage> {
+    use image::ImageFormat::{Jpeg, Png, Qoi};
+    let format = image::guess_format(bytes).ok().filter(|f| matches!(f, Png | Jpeg | Qoi))?;
+    let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format).into_dimensions().ok()?;
+    if w.max(h) > SLICER_SIDE_MAX { None } else { decode(bytes) }
+}
+
 /// Standard base64; whitespace is skipped.
 fn base64(text: &str) -> Option<Vec<u8>> {
     let val = |c: u8| -> Option<u32> {
@@ -305,6 +328,96 @@ fn pdn(mut file: File) -> Option<RgbaImage> {
     let start = find(&head, b"png=\"", t)? + 5;
     let end = find(&head, b"\"", start)?;
     decode(&base64(&String::from_utf8_lossy(&head[start..end]))?)
+}
+
+/// The largest picture in the comments at the start of a G-code file:
+/// `; thumbnail begin 220x124 6448`, base64 lines, `; thumbnail end`. The word is `thumbnail_JPG` or `thumbnail_QOI` for those
+/// formats, and `png` or a size with `*` from Cura's script. (`thumbnail_BIQU` and `thumbnail_QIDI` are a printer screen's own
+/// pixel formats and are left out.)
+fn gcode(file: File) -> Option<RgbaImage> {
+    let mut lines = BufReader::new(file.take(GCODE_SCAN));
+    let mut pictures: Vec<(u64, String)> = Vec::new();
+    let (mut open, mut commands) = (false, 0);
+    let mut line = Vec::new();
+    while commands < GCODE_COMMANDS {
+        line.clear();
+        if lines.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let Some(comment) = text.trim().strip_prefix(';') else {
+            commands += usize::from(!text.trim().is_empty());
+            continue;
+        };
+        let mut words = comment.split_whitespace();
+        let tag = words.next().unwrap_or("");
+        let ours = matches!(tag, "thumbnail" | "thumbnail_JPG" | "thumbnail_QOI" | "png");
+        match words.next() {
+            Some("begin") if ours => {
+                let size = words.next().and_then(|s| s.split_once(['x', '*'])).and_then(|(w, h)| Some(w.parse::<u32>().ok()? as u64 * h.parse::<u32>().ok()? as u64));
+                pictures.push((size.unwrap_or(0), String::new()));
+                open = true;
+            }
+            Some("end") if ours => open = false,
+            // (a base64 line is one word)
+            None if open => pictures.last_mut()?.1.push_str(tag),
+            _ => {}
+        }
+    }
+    if open {
+        pictures.pop(); // cut off
+    }
+    pictures.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+    pictures.iter().find_map(|(_, text)| slicer_picture(&base64(text)?))
+}
+
+/// Prusa's binary G-code: blocks one after another, the pictures before the moves (libbgcode's `doc/specifications.md`).
+fn bgcode(mut file: File) -> Option<RgbaImage> {
+    let mut h = [0u8; 10];
+    file.read_exact(&mut h).ok()?;
+    let checksum = if h[8] == 0 && h[9] == 0 { 0 } else { 4 };
+    // the area each one claims, and where it is
+    let mut pictures: Vec<(u64, u64, u64)> = Vec::new();
+    for _ in 0..64 {
+        let mut b = [0u8; 8];
+        if file.read_exact(&mut b).is_err() {
+            break;
+        }
+        let (kind, packed) = (u16::from_le_bytes([b[0], b[1]]), b[2] != 0 || b[3] != 0);
+        let mut size = u32_le(&b, 4) as u64;
+        if packed {
+            let mut c = [0u8; 4];
+            if file.read_exact(&mut c).is_err() {
+                break;
+            }
+            size = u32_le(&c, 0) as u64;
+        }
+        match kind {
+            // the moves: nothing but moves follows
+            1 => break,
+            // a picture: its format, width and height, then the picture itself
+            5 if !packed && size <= ENTRY_MAX => {
+                let mut p = [0u8; 6];
+                if file.read_exact(&mut p).is_err() {
+                    break;
+                }
+                let area = u16::from_le_bytes([p[2], p[3]]) as u64 * u16::from_le_bytes([p[4], p[5]]) as u64;
+                pictures.push((area, file.stream_position().ok()?, size));
+                file.seek(SeekFrom::Current(size as i64 + checksum)).ok()?;
+            }
+            _ => {
+                let parameters = if kind == 5 { 6 } else { 2 };
+                file.seek(SeekFrom::Current(parameters + size as i64 + checksum)).ok()?;
+            }
+        }
+    }
+    pictures.sort_by_key(|(area, ..)| std::cmp::Reverse(*area));
+    pictures.iter().find_map(|&(_, at, size)| {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(at)).ok()?;
+        (&mut file).take(size).read_to_end(&mut bytes).ok()?;
+        slicer_picture(&bytes)
+    })
 }
 
 /// CorelDRAW up to X3 (a RIFF file, "CDR" + version letter): a top-level `DISP` chunk holds the
@@ -365,6 +478,9 @@ fn read_preview(path: &Path) -> Option<RgbaImage> {
         return None;
     }
     let mut file = File::open(path).ok()?;
+    if matches!(ext.as_str(), "gcode" | "gco") {
+        return gcode(file);
+    }
     let mut head = [0u8; 12];
     file.read_exact(&mut head).ok()?;
     file.seek(SeekFrom::Start(0)).ok()?;
@@ -376,6 +492,9 @@ fn read_preview(path: &Path) -> Option<RgbaImage> {
     }
     if head.starts_with(&DOS_EPS) {
         return dos_eps(file);
+    }
+    if head.starts_with(b"GCDE") {
+        return bgcode(file);
     }
     if head.starts_with(b"PDN") {
         return pdn(file);
@@ -462,6 +581,112 @@ mod tests {
         assert_eq!(preview(&q).map(|i| i.dimensions()), Some((12, 16)));
     }
 
+    fn base64_of(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for c in bytes.chunks(3) {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            for k in 0..4 {
+                s.push(if k <= c.len() { T[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
+            }
+        }
+        s
+    }
+
+    fn encoded(format: image::ImageFormat, picture: image::DynamicImage) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    fn bmp(w: u32, h: u32) -> Vec<u8> {
+        encoded(image::ImageFormat::Bmp, image::DynamicImage::new_rgb8(w, h))
+    }
+
+    fn tiff(w: u32, h: u32) -> Vec<u8> {
+        encoded(image::ImageFormat::Tiff, image::DynamicImage::new_rgb8(w, h))
+    }
+
+    fn qoi_head(w: u32, h: u32) -> Vec<u8> {
+        [&b"qoif"[..], &w.to_be_bytes(), &h.to_be_bytes(), &[3, 0], &[0; 64]].concat()
+    }
+
+    /// A 2 x 1 QOI picture as base64, put together by hand from the format's description.
+    const QOI_2X1: &str = "cW9pZgAAAAIAAAABAwD+/wAAwAAAAAAAAAAB";
+
+    #[test]
+    fn gcode_shows_the_largest_picture_of_its_comments() {
+        let png = |w, h| {
+            let s = base64_of(&png(w, h, [20, 200, 40]));
+            s.as_bytes().chunks(78).map(|l| format!("; {}\n", std::str::from_utf8(l).unwrap())).collect::<String>()
+        };
+        let show = |name: &str, text: String| {
+            let p = temp(name);
+            std::fs::write(&p, text).unwrap();
+            preview(&p).map(|i| i.dimensions())
+        };
+        let (small, big) = (png(16, 16), png(40, 30));
+        // PrusaSlicer, with Windows line ends as well
+        let prusa = format!("; generated by a slicer\n\n;\n; thumbnail begin 16x16 9\n{small}; thumbnail end\n;\n;\n; thumbnail begin 40x30 9\n{big}; thumbnail end\n;\nG1 X1\n");
+        assert_eq!(show("a.gcode", prusa.clone()), Some((40, 30)));
+        assert_eq!(show("b.gcode", prusa.replace('\n', "\r\n")), Some((40, 30)));
+        // OrcaSlicer: below its header, inside a block of its own; Cura's script: another word and `*`
+        assert_eq!(show("c.gco", format!("; HEADER_BLOCK_START\n; a = b\n; HEADER_BLOCK_END\n; THUMBNAIL_BLOCK_START\n;\n; thumbnail_QOI begin 2x1 36\n; {QOI_2X1}\n; thumbnail_QOI end\n; THUMBNAIL_BLOCK_END\n")), Some((2, 1)));
+        assert_eq!(show("d.gcode", format!(";FLAVOR:Marlin\nM82\n;\n; png begin 16*16 9\n{small}; png end\n")), Some((16, 16)));
+        // a larger picture that does not read gives way to the next one; one cut off is no picture
+        assert_eq!(show("e.gcode", prusa.replace("begin 16x16", "begin 160x160").replacen("; iVBOR", "; AAAAA", 1)), Some((40, 30)));
+        assert_eq!(show("f.gcode", format!("; thumbnail begin 40x30 9\n{big}")), None);
+        assert_eq!(show("g.gcode", "G28\nG1 X10 E1\n".repeat(500)), None);
+        // no slicer writes another format or a picture this large
+        assert!(decode(&tiff(40, 30)).is_some() && decode(&bmp(40, 30)).is_some());
+        let line = |bytes: &[u8]| format!("; {}\n", base64_of(bytes));
+        for (name, bytes) in [("i.gcode", tiff(40, 30)), ("j.gcode", bmp(40, 30)), ("k.gcode", qoi_head(5000, 2))] {
+            assert!(slicer_picture(&bytes).is_none(), "{name}");
+            assert_eq!(show(name, format!("; thumbnail begin 400x300 9\n{}; thumbnail end\n; thumbnail begin 16x16 9\n{small}; thumbnail end\n", line(&bytes))), Some((16, 16)), "{name}");
+        }
+        // only the comments above the commands are read
+        assert_eq!(show("h.gcode", format!("{}{prusa}", "G1 X10 E1\n".repeat(500))), None);
+    }
+
+    #[test]
+    fn binary_gcode_shows_the_largest_picture() {
+        let block = |kind: u16, parameters: &[u8], data: &[u8]| {
+            let mut b = [kind.to_le_bytes(), 0u16.to_le_bytes()].concat();
+            b.extend((data.len() as u32).to_le_bytes());
+            b.extend([parameters, data, &[0; 4]].concat());
+            b
+        };
+        let picture = |w: u16, h: u16| {
+            let size = [0u16, w, h].map(u16::to_le_bytes).concat();
+            block(5, &size, &png(w as u32, h as u32, [1, 2, 3]))
+        };
+        let head = b"GCDE\x01\0\0\0\x01\0".to_vec();
+        let file = [head.clone(), block(0, &[0, 0], b"Producer=x"), picture(16, 16), picture(40, 30), picture(8, 8), block(1, &[0, 0], b"G1")].concat();
+        let p = temp("a.bgcode");
+        std::fs::write(&p, &file).unwrap();
+        assert_eq!(preview(&p).map(|i| i.dimensions()), Some((40, 30)));
+        assert!(sniff("bgcode", &file));
+        assert!(!sniff("bgcode", &[head.clone(), block(0, &[0, 0], b"Producer=x"), block(1, &[0, 0], b"G1")].concat()));
+        // the largest one does not read, or is of a format no slicer writes: the next one
+        for bytes in [b"\x89PNG\r\n\x1a\nx".to_vec(), bmp(400, 300)] {
+            let bad = [head.clone(), block(5, &[0u16, 400, 300].map(u16::to_le_bytes).concat(), &bytes), picture(16, 16), block(1, &[0, 0], b"G1")].concat();
+            std::fs::write(&p, bad).unwrap();
+            assert_eq!(preview(&p).map(|i| i.dimensions()), Some((16, 16)));
+        }
+        // the file ends within the last picture's block: the largest of the others
+        std::fs::write(&p, &file[..file.len() - block(1, &[0, 0], b"G1").len() - picture(8, 8).len() + 9]).unwrap();
+        assert_eq!(preview(&p).map(|i| i.dimensions()), Some((40, 30)));
+        // cut anywhere, or with a block that claims more than there is: no picture or a smaller one, never a crash
+        for end in 0..file.len() {
+            std::fs::write(&p, &file[..end]).unwrap();
+            let _ = read_preview(&p);
+        }
+        let mut lie = [head, block(5, &[0; 6], b"x")].concat();
+        lie[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&p, &lie).unwrap();
+        assert!(read_preview(&p).is_none());
+    }
+
     #[test]
     fn xmp_thumbnail_in_postscript() {
         let jpeg = {
@@ -542,6 +767,8 @@ mod tests {
         assert!(sniff("eps", &[0xC5, 0xD0, 0xD3, 0xC6, 32, 0]));
         assert!(!sniff("eps", b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox"));
         assert!(!sniff("png", b"PK\x03\x04"));
+        // G-code stays text to read
+        assert!(!sniff("gcode", b"; thumbnail begin 16x16 616"));
     }
 
     #[test]

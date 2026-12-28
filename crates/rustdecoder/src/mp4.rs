@@ -151,6 +151,10 @@ pub const BLURAY_PCM: [u8; 4] = *b"bdpc";
 /// 8-bit PCM is signed.
 pub const PCM_U8: [u8; 4] = *b"raw ";
 
+/// The fourccs of PCM tracks whose bytes are G.711 samples, as QuickTime names them: A-law and µ-law. Each byte is one sample of 16 bits.
+pub const A_LAW: [u8; 4] = *b"alaw";
+pub const MU_LAW: [u8; 4] = *b"ulaw";
+
 impl Codec {
     /// A short name for audio codecs, `"other"` for the rest.
     pub fn audio_name(&self) -> &'static str {
@@ -248,6 +252,8 @@ pub enum Storage {
     /// One byte range holding Annex B NAL units (AVI): read as is, then turned into the length
     /// prefixed form.
     AnnexB(std::sync::Arc<AnnexB>),
+    /// One byte range that lacks the bytes every sample starts with, which the file has only once (Matroska's "header stripping").
+    Prefixed(std::sync::Arc<[u8]>),
 }
 
 /// AVI chunks of H.264 / HEVC in Annex B form.
@@ -292,7 +298,7 @@ impl Track {
     pub fn read_sample<R: Read + Seek>(&self, r: &mut R, i: usize, buf: &mut Vec<u8>) -> Result<()> {
         let s = self.samples.get(i).ok_or(Error::Invalid("sample index"))?;
         match &self.storage {
-            Storage::Plain => {}
+            Storage::Plain | Storage::Prefixed(_) => {}
             Storage::Ts(l) => return l.read(r, s, i, buf),
             Storage::AnnexB(a) => {
                 let size = *a.raw.get(i).ok_or(Error::Invalid("sample index"))?;
@@ -305,11 +311,14 @@ impl Track {
                 return Ok(());
             }
         }
-        in_file(r, s.offset, s.size)?;
+        let start: &[u8] = if let Storage::Prefixed(p) = &self.storage { p } else { &[] };
+        let stored = s.size.checked_sub(start.len() as u32).ok_or(Error::Invalid("sample size"))?;
+        in_file(r, s.offset, stored)?;
         buf.clear();
+        buf.extend_from_slice(start);
         buf.resize(s.size as usize, 0);
         r.seek(SeekFrom::Start(s.offset))?;
-        r.read_exact(buf)?;
+        r.read_exact(&mut buf[start.len()..])?;
         match self.codec {
             // MXF keeps H.264 and HEVC as Annex B: the decoders read length-prefixed units
             Codec::H264 { .. } | Codec::Hevc { .. } if crate::annexb::is_annexb(buf) => {
@@ -319,6 +328,11 @@ impl Track {
             Codec::Pcm { bits, .. } if self.fourcc == AES3 => {
                 let raw = std::mem::take(buf);
                 crate::mxf::aes3_to_pcm(&raw, self.channels as usize, bits, buf);
+            }
+            // Matroska leaves out the size and the name in front of a ProRes picture, which the decoder looks for
+            Codec::Other if crate::prores::is_prores_fourcc(&self.fourcc) && buf.get(4..8) != Some(b"icpf") => {
+                let size = (buf.len() as u32).saturating_add(8);
+                buf.splice(0..0, size.to_be_bytes().into_iter().chain(*b"icpf"));
             }
             _ => {}
         }
@@ -954,6 +968,7 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                 b"twos" => Codec::Pcm { bits: if bits == 8 { 8 } else { 16 }, float: false, big_endian: true },
                 b"sowt" => Codec::Pcm { bits: if bits == 8 { 8 } else { 16 }, float: false, big_endian: false },
                 &PCM_U8 if bits == 8 => Codec::Pcm { bits: 8, float: false, big_endian: false },
+                &A_LAW | &MU_LAW => Codec::Pcm { bits: 8, float: false, big_endian: false },
                 b"in24" => Codec::Pcm { bits: 24, float: false, big_endian: !little_endian(&kids) },
                 b"in32" => Codec::Pcm { bits: 32, float: false, big_endian: !little_endian(&kids) },
                 b"fl32" => Codec::Pcm { bits: 32, float: true, big_endian: !little_endian(&kids) },

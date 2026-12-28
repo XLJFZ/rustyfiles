@@ -72,6 +72,9 @@ pub fn combined(levels: &[Level]) -> Option<Level> {
     Some(levels.iter().skip(1).fold(first, |a, l| Level { volume: a.volume.max(l.volume), muted: a.muted && l.muted }))
 }
 
+/// How far short of a whole notch the sum of its slices may be, in notches (the error of adding up a few dozen small numbers).
+const SLICES_SHORT: f32 = 0.001;
+
 /// The whole notches in what the wheel has turned so far: `turned` (in notches, a part of one for a fine wheel or a touchpad) is added
 /// to `rest`, the whole notches are taken out and returned, the part stays for the next event.
 pub fn take_notches(rest: &mut f32, turned: f32) -> i32 {
@@ -79,7 +82,9 @@ pub fn take_notches(rest: &mut f32, turned: f32) -> i32 {
         return 0;
     }
     *rest += turned;
-    let whole = rest.trunc();
+    // (smooth scrolling hands a notch over in slices, and their sum can end a hair short of it: that is a whole notch too, not one
+    // that only shows with the next turn of the wheel)
+    let whole = (*rest + SLICES_SHORT.copysign(*rest)).trunc();
     *rest -= whole;
     whole.clamp(-20.0, 20.0) as i32
 }
@@ -672,6 +677,24 @@ mod tests {
         let parent = |p: u32| world.iter().find(|w| w.0 == p).map(|w| w.1);
         let created = |p: u32| world.iter().find(|w| w.0 == p).map_or(0, |w| w.2);
         owner_of(pid, &parent, &created, &|p| windows.contains(&p), stop)
+    }
+
+    #[test]
+    fn a_notch_that_comes_in_slices_is_a_whole_notch() {
+        // as the toolkit's smooth scrolling hands it over: a part of what is left with every frame, then the rest
+        for (hz, lines) in [(60.0_f32, 3.0_f32), (120.0, 3.0), (144.0, 3.0), (165.0, 3.0), (240.0, 3.0), (144.0, 1.0), (144.0, 7.0)] {
+            let mut rest = 0.0;
+            for turn in 0..40 {
+                let dir = if turn % 5 == 4 { 1.0 } else { -1.0 };
+                let (mut left, mut got) = (lines * dir, 0);
+                while left != 0.0 {
+                    let slice = if left.abs() < 0.1 { left } else { left * (1.0 - (-1.0 / hz / 0.04).exp()) };
+                    left -= slice;
+                    got += take_notches(&mut rest, notches_of_lines(slice, lines as u32));
+                }
+                assert_eq!(got, dir as i32, "turn {turn} at {hz} Hz, {lines} lines a notch");
+            }
+        }
     }
 
     #[test]

@@ -210,7 +210,7 @@ impl PopupGlass {
     /// While the dock follows the app's theme a dock panel's window is reused across opens and may still hold the glass of a HyperGlass material the
     /// user just switched away from, so that glass is taken off first.
     fn without_glass(hwnd: isize) -> PopupGlass {
-        if hwnd != 0 && crate::dock::look::follows_app_theme() {
+        if hwnd != 0 {
             rf_win::glass::detach(hwnd);
             crate::glass::set_liquid_popup(hwnd, false);
         }

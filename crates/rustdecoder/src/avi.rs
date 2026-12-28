@@ -566,6 +566,11 @@ fn build_audio(s: &Stream, t: &mut Track) {
         0x2000 => Codec::Ac3 { config: Vec::new() },
         _ => Codec::Other,
     };
+    if let (6 | 7, 8) = (tag, bits) {
+        // the sound of telephones and security cameras: a byte a sample, on a curve
+        t.fourcc = if tag == 6 { crate::mp4::A_LAW } else { crate::mp4::MU_LAW };
+        t.codec = Codec::Pcm { bits: 8, float: false, big_endian: false };
+    }
     if tag == 0x50 {
         // MPEG layer II: no codec of its own, the sound decoder knows it by this name
         t.fourcc = *b"mp2 ";

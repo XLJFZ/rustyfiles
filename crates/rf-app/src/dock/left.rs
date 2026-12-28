@@ -354,7 +354,8 @@ impl LeftIsland {
             if let Some(to) = place
                 && let Some(mid) = super::host::middle_island_on(self.mon, cx)
             {
-                mid.update(cx, |m, cx| m.reorder_left_pin(index, to, cx));
+                // the reorder comes back into this island through pins_changed, so it waits until this update has ended (issue 7233)
+                cx.defer(move |cx| mid.update(cx, |m, cx| m.reorder_left_pin(index, to, cx)));
             }
             return false;
         }
@@ -856,7 +857,7 @@ fn pointer_probe(me: Entity<LeftIsland>, bounds: Bounds<Pixels>, window: &mut Wi
 
 /// Whether a click is a primary activation (a left mouse click, a key, or a touch that was not held): GPUI's `on_click`
 /// delivers non-left mouse clicks too, so controls that also handle a right click must ignore them (issue 3470).
-fn is_left_click(ev: &ClickEvent) -> bool {
+pub(super) fn is_left_click(ev: &ClickEvent) -> bool {
     match ev {
         ClickEvent::Mouse(click) => click.down.button == MouseButton::Left && click.up.button == MouseButton::Left,
         ClickEvent::Keyboard(_) => true,
@@ -1245,14 +1246,19 @@ impl Render for LeftIsland {
                             // had no preview)
                             .on_hover(cx.listener(move |me, on: &bool, window, cx| me.launcher_hover(*on, &for_preview, &preview_pic, window, cx)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| me.launcher_pressed(i, for_carry.clone(), carry_pic.clone(), cx)))
-                            .on_click(cx.listener(move |me, _, _, cx| {
+                            .on_click(cx.listener(move |me, ev, _, cx| {
+                                if !is_left_click(ev) { return; }
                                 // (the release that ended a drag is not a click on the launcher)
                                 if std::mem::take(&mut me.swallow_click) {
                                     return;
                                 }
                                 // (the app comes forward: its preview goes, as on the middle island)
                                 super::hover_preview::clicked(cx);
-                                super::actions::click_app_reporting(&for_click, rf_win::dock::foreground_root(), super::open_here::wish(me.mon, &for_click, cx), |_| {})
+                                let mut app = for_click.clone();
+                                if let Some(mid) = super::host::middle_island_on(me.mon, cx) {
+                                    mid.read(cx).target_for_click(&mut app, cx);
+                                }
+                                super::actions::click_app_reporting(&app, rf_win::dock::foreground_root(), super::open_here::wish(me.mon, &app, cx), |_| {})
                             }))
                             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, window, cx| {
                                 if ev.modifiers.shift {
@@ -1318,7 +1324,10 @@ impl Render for LeftIsland {
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
         // where an icon in the hand can go (`drop_hint.rs`: nothing at rest). The box is exactly the glass; the shared row has no
         // glass of its own (the middle island's does, and its hint is the middle island's).
-        let hint = if merged { None } else { super::drop_hint::overlay(super::drop_hint::left(cx), pal, None, px(rf_win::dock::layout::radius() * k), true) };
+        // The outline draws under the icons; the "+" badge draws after them so the last icon never covers it (issue 6529).
+        let left_hint = if merged { super::drop_hint::Hint::Off } else { super::drop_hint::left(cx) };
+        let hint = super::drop_hint::overlay(left_hint, pal, None, px(rf_win::dock::layout::radius() * k), false);
+        let hint_badge = super::drop_hint::plus_badge(left_hint, pal, vertical);
         let line = super::host::bar_line_side(cx);
         (if merged { div().size_full() } else { super::host::island_box(pal, fallback, k, line).children(snow) })
             .relative()
@@ -1355,6 +1364,7 @@ impl Render for LeftIsland {
                 // (the launchers stand at the right end, also when the island is wider than its content)
                 .when(launchers.is_some(), |d| d.child(div().flex_1().when(!vertical, |s| s.min_w(px(PIN_START_GAP * k))).when(vertical, |s| s.min_h(px(PIN_START_GAP * k)))))
                 .children(launchers))
+            .children(hint_badge)
             .children(resize_handle)
     }
 }
