@@ -9,8 +9,7 @@ fn params(frost: f32, tint: f32, refraction: f32, saturation: f32) -> LookParams
     LookParams { frost, tint, refraction, saturation }
 }
 
-/// The numbers the app shipped with before the settings existed (and still ships with at the default settings). The lens of the light
-/// theme is the one number that changed on purpose: its white veil, 0.35 then, is 0.82 now.
+/// The numbers shipped at the default settings.
 fn shipped(dark: bool) -> Look {
     Look {
         depth: 1.6,
@@ -19,7 +18,7 @@ fn shipped(dark: bool) -> Look {
         zoom: 1.0,
         dispersion: 0.0,
         blur: 10.351,
-        saturate: 2.252,
+        saturate: 1.15,
         lum: if dark { 0.80 } else { 1.0 },
         contrast: if dark { 1.0 } else { 0.9 },
         tint: if dark { [20.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0, 0.10] } else { [1.0, 1.0, 1.0, 0.70] },
@@ -309,14 +308,18 @@ fn the_saturation_setting_strengthens_the_colours() {
     let rect = (60, 40, 360u32, 280u32);
     let src = picture(sw, sh, |_, _| [200, 120, 90]);
     for warp in drivers() {
-        let chroma = |s: f32| {
+        let render_rgb = |s: f32| {
             let look = Look { tint: [1.0, 1.0, 1.0, 0.0], contrast: 1.0, ..Look::regular(false, &params(52.0, 50.0, 67.0, s)) };
             let p = px(&render_with(&src, sw, sh, rect, 8.0, &look, warp).expect("render"), rect.2, rect.2 / 2, rect.3 / 2);
-            p[2].max(p[1]).max(p[0]) as i32 - p[2].min(p[1]).min(p[0]) as i32
+            [p[2], p[1], p[0]]
         };
-        let (zero, normal, full) = (chroma(0.0), chroma(62.0), chroma(100.0));
+        let chroma = |[r, g, b]: [u8; 3]| i32::from(r.max(g).max(b) - r.min(g).min(b));
+        let default_rgb = render_rgb(LookParams::DEFAULT.saturation);
+        let (zero, normal, full) = (chroma(render_rgb(0.0)), chroma(default_rgb), chroma(render_rgb(100.0)));
         // factor 1.0 leaves the picture's own colours: 200 - 90 = 110
         assert!((zero - 110).abs() <= 2, "saturation 0 changed the colours: chroma {zero} (warp {warp})");
+        // The default grade should leave headroom in this warm backdrop and boost its chroma by only 15%.
+        assert!((normal - 127).abs() <= 2 && default_rgb[0] < 255, "default grade overboosted the backdrop: RGB {default_rgb:?}, chroma {normal} (warp {warp})");
         assert!(zero < normal && normal < full, "chroma {zero} / {normal} / {full} must rise (warp {warp})");
     }
 }

@@ -159,7 +159,7 @@ impl Look {
     /// The one look the app ships. No outer shadow (DWM draws the window's own), no zoom, no colour fringe. `p` is what the user set; with
     /// the defaults every number below is the shipped one.
     ///
-    /// The shape, frost and saturation are the "Regular" preset of the model. The grade and the tint are not: the preset lowers the
+    /// The shape and frost come from the model's "Regular" preset. The preset lowers the
     /// contrast to 0.81 (black becomes 24 of 255, white 229) and lays a 36 % dark or 50 % white tint over it, which is right for a
     /// small panel but laid a grey-black veil over a whole window (dark theme: 26 over a black desktop, 158 over a white page, and
     /// the app's own translucent surfaces come on top of that). The veil was cut back, so the dark glass is close to
@@ -168,7 +168,7 @@ impl Look {
     ///
     /// What each setting moves (0 / default / 100): frost = the blur, 0 / 10.351 / 20 px; tint = the tint's alpha, 0 / 0.10 / 0.20 dark
     /// and 0 / 0.70 / 0.92 light, and the dark glass's dimming (lum) 1.0 / 0.80 / 0.60; refraction = the rim's thickness factor,
-    /// 0 / 1.6 / 2.4; saturation = 1.0 / 2.252 / 3.0.
+    /// 0 / 1.6 / 2.4; saturation = 1.0 / 1.15 / 3.0.
     pub(super) fn regular(dark: bool, p: &LookParams) -> Look {
         let p = p.clamped();
         let d = LookParams::DEFAULT;
@@ -187,7 +187,8 @@ impl Look {
             zoom: 1.0,
             dispersion: 0.0,
             blur: piece(p.frost, d.frost, 0.0, 10.351, 20.0),
-            saturate: piece(p.saturation, d.saturation, 1.0, 2.252, 3.0),
+            // The preset's 2.252 gain clips channels even on moderately colourful backdrops, before dimming and tinting.
+            saturate: piece(p.saturation, d.saturation, 1.0, 1.15, 3.0),
             lum,
             contrast: if dark { 1.0 } else { 0.9 },
             tint: if dark { [20.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0, tint_alpha] } else { [1.0, 1.0, 1.0, tint_alpha] },
