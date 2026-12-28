@@ -347,9 +347,7 @@ mod tests {
             .map(|(i, l)| format!(r#"<text x="12" y="{}" font-family="Segoe UI" font-size="{size}">{l}</text>"#, size + line_h * i as f32))
             .collect();
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="100%" height="100%" fill="white"/>{texts}</svg>"#);
-        let mut opt = usvg::Options::default();
-        opt.fontdb_mut().load_system_fonts();
-        let tree = usvg::Tree::from_str(&svg, &opt).unwrap();
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &crate::look::decode::svg_resolvers()).unwrap();
         let mut pix = tiny_skia::Pixmap::new(w, h).unwrap();
         resvg::render(&tree, tiny_skia::Transform::identity(), &mut pix.as_mut());
         let mut data = pix.take();

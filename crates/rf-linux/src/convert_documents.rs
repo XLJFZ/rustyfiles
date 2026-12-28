@@ -132,10 +132,19 @@ fn dpi_for(w_pt: f64, h_pt: f64, dpi: u32) -> u32 {
     dpi.floor().max(1.0) as u32
 }
 
-/// What `pdfinfo` says of a PDF: how many pages it has and the size of each in points (1/72 inch), width then height.
-struct PdfInfo {
-    pages: u32,
-    sizes: Vec<(f64, f64)>,
+/// What `pdfinfo` says of a PDF: how many pages it has and the size of each in points (1/72 inch), width then height, as the page is
+/// drawn: `pdfinfo` gives the size of a page that is turned a quarter or three quarters (`Page    1 rot:   90`) as it was before the
+/// turn, so its width and height change places here.
+pub(crate) struct PdfInfo {
+    pub(crate) pages: u32,
+    pub(crate) sizes: Vec<(f64, f64)>,
+}
+
+/// `Page    2 rot:  90` as (2, 90). Any other line is `None`.
+fn page_rot_line(line: &str) -> Option<(usize, u32)> {
+    let (number, rest) = line.strip_prefix("Page ")?.trim_start().split_once(' ')?;
+    let degrees = rest.trim_start().strip_prefix("rot:")?.trim();
+    Some((number.parse().ok()?, degrees.parse().ok()?))
 }
 
 /// `Page    2 size: 595.276 x 841.89 pts (A4)` as (2, 595.276, 841.89). Any other line is `None`.
@@ -150,11 +159,21 @@ fn page_size_line(line: &str) -> Option<(usize, f64, f64)> {
 fn parse_pdfinfo(text: &str) -> PdfInfo {
     let mut pages = 0;
     let mut numbered: Vec<(usize, f64, f64)> = Vec::new();
+    let mut turned = std::collections::HashSet::new();
     for line in text.lines() {
         if let Some(n) = line.strip_prefix("Pages:") {
             pages = n.trim().parse().unwrap_or(0);
         } else if let Some(size) = page_size_line(line) {
             numbered.push(size);
+        } else if let Some((n, degrees)) = page_rot_line(line) {
+            if degrees % 180 == 90 {
+                turned.insert(n);
+            }
+        }
+    }
+    for (n, w, h) in &mut numbered {
+        if turned.contains(n) {
+            std::mem::swap(w, h);
         }
     }
     numbered.sort_by_key(|(n, _, _)| *n);
@@ -169,7 +188,7 @@ fn poppler_said(out: &std::process::Output) -> String {
 }
 
 /// Poppler's two programs, or why the pages cannot be drawn.
-fn need_poppler() -> anyhow::Result<()> {
+pub(crate) fn need_poppler() -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::on_path("pdftoppm") && crate::on_path("pdfinfo"),
         "drawing the pages of a PDF needs pdftoppm and pdfinfo from poppler: install the package poppler-utils (poppler on Arch Linux)"
@@ -178,7 +197,7 @@ fn need_poppler() -> anyhow::Result<()> {
 }
 
 /// How many pages `pdf` has and how big they are. A PDF with a password, or one poppler cannot read, is an error with poppler's words.
-fn pdf_info(pdf: &Path) -> anyhow::Result<PdfInfo> {
+pub(crate) fn pdf_info(pdf: &Path) -> anyhow::Result<PdfInfo> {
     let out = Command::new("pdfinfo").args(["-f", "1", "-l", "100000"]).arg(std::path::absolute(pdf)?).output()?;
     anyhow::ensure!(out.status.success(), "{}", poppler_said(&out));
     let info = parse_pdfinfo(&String::from_utf8_lossy(&out.stdout));
@@ -235,6 +254,21 @@ fn draw_page(pdf: &Path, n: u32, dpi: u32, scratch: &Scratch) -> anyhow::Result<
     let _ = std::fs::remove_file(&file);
     let (w, h) = img.dimensions();
     Ok((w, h, img.into_raw()))
+}
+
+/// Page `n` (1 is the first) of `pdf` drawn `width` pixels wide, its height as the page's shape gives it, on white: what the
+/// preview of a PDF shows (`look::pdf` in platform.rs). `pdftoppm` is asked for the width itself (`-scale-to-x`), not for a dpi.
+pub(crate) fn render_page(pdf: &Path, n: u32, width: u32) -> anyhow::Result<image::RgbaImage> {
+    let scratch = Scratch::new()?;
+    let base = scratch.0.join("page");
+    let page = n.to_string();
+    let out = Command::new("pdftoppm")
+        .args(["-png", "-singlefile", "-scale-to-x", &width.to_string(), "-scale-to-y", "-1", "-f", &page, "-l", &page])
+        .arg(std::path::absolute(pdf)?)
+        .arg(&base)
+        .output()?;
+    anyhow::ensure!(out.status.success(), "page {n}: {}", poppler_said(&out));
+    Ok(image::open(base.with_extension("png"))?.into_rgba8())
 }
 
 /// The pages of each PDF of `sources` as pictures of `format`, one file a page, next to the PDF (`name-01.png`, `name-02.png`…),
@@ -370,6 +404,9 @@ mod tests {
         assert_eq!(info.pages, 2);
         assert_eq!(info.sizes, vec![(595.276, 841.89), (612.0, 792.0)]);
         assert_eq!(parse_pdfinfo("nothing useful").pages, 0);
+        // a page turned a quarter (or three quarters) is drawn the other way up: pdfinfo gives its size from before the turn
+        let turned = parse_pdfinfo("Pages: 3\nPage    1 size: 200 x 100 pts\nPage    1 rot:  90\nPage    2 size: 200 x 100 pts\nPage    2 rot:  180\nPage    3 size: 200 x 100 pts\nPage    3 rot:  270\n");
+        assert_eq!(turned.sizes, vec![(100.0, 200.0), (200.0, 100.0), (100.0, 200.0)]);
     }
 
     fn coloured(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {
@@ -456,6 +493,102 @@ mod tests {
         let out = pdf_pages(&[d.join("x.pdf")], PictureFormat::Png, &PictureOptions::default(), 72, &AtomicBool::new(true), &|_, _, _| {});
         assert!(out.is_empty());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A PDF of one page of 200 x 100 points, turned a quarter, with the page filled red.
+    fn turned_pdf(path: &Path) {
+        let pdf = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+            3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Rotate 90/Contents 4 0 R>>endobj\n\
+            4 0 obj<</Length 30>>stream\n1 0 0 rg 0 0 200 100 re f\nendstream\nendobj\ntrailer<</Root 1 0 R/Size 5>>\n%%EOF\n";
+        std::fs::write(path, pdf).unwrap();
+    }
+
+    /// The colour in the middle of a picture `Pdf::render` gives (blue, green, red, alpha).
+    fn middle_bgra(img: &crate::thumbs::Bgra) -> [u8; 3] {
+        let at = ((img.height / 2 * img.width + img.width / 2) * 4) as usize;
+        [img.data[at + 2], img.data[at + 1], img.data[at]]
+    }
+
+    /// Needs poppler, like the feature.
+    #[test]
+    fn the_preview_reads_a_pdf_page_by_page() {
+        use crate::platform::look::pdf::{Pdf, MAX_WIDTH};
+        if need_poppler().is_err() {
+            eprintln!("poppler is not installed: skipped");
+            return;
+        }
+        let d = folder("preview");
+        coloured(&d.join("p1.png"), 80, 60, [200, 30, 30]);
+        coloured(&d.join("p2.png"), 80, 60, [30, 200, 30]);
+        coloured(&d.join("p3.png"), 60, 80, [30, 30, 200]);
+        let sources = vec![d.join("p1.png"), d.join("p2.png"), d.join("p3.png")];
+        let path = pictures_to_pdf(&sources, &PictureOptions::default(), &AtomicBool::new(false), &|_, _, _| {}).unwrap().unwrap().path;
+        let pdf = Pdf::open(&path, None).unwrap();
+        assert_eq!(pdf.page_count(), 3);
+        // sizes in DIPs (96 to the inch): the points pdfinfo says, a third bigger
+        let points = pdf_info(&path).unwrap().sizes;
+        let (w, h) = pdf.page_size(0).unwrap();
+        assert!((f64::from(w) - points[0].0 * 96.0 / 72.0).abs() < 0.01 && (f64::from(h) - points[0].1 * 96.0 / 72.0).abs() < 0.01);
+        assert!((w / h - 80.0 / 60.0).abs() < 0.02, "{w} x {h}");
+        let (w, h) = pdf.page_size(2).unwrap();
+        assert!(h > w);
+        assert!(pdf.page_size(3).is_err());
+        // a page exactly as wide as asked for, in the shape of the page, with its colour (the pixels are blue, green, red, alpha)
+        let first = pdf.render(0, 200).unwrap();
+        assert_eq!(first.width, 200);
+        assert!(first.height.abs_diff(150) <= 1, "{}", first.height);
+        assert_eq!(first.data.len(), (first.width * first.height * 4) as usize);
+        assert!(near(middle_bgra(&first), [200, 30, 30]), "{:?}", middle_bgra(&first));
+        let second = pdf.render(1, 120).unwrap();
+        assert!(near(middle_bgra(&second), [30, 200, 30]), "{:?}", middle_bgra(&second));
+        let third = pdf.render(2, 100).unwrap();
+        assert!(third.height > third.width);
+        assert!(near(middle_bgra(&third), [30, 30, 200]), "{:?}", middle_bgra(&third));
+        // too narrow and too wide a request are brought into the range, and a page that is not there is an error
+        assert_eq!(pdf.render(0, 1).unwrap().width, 16);
+        assert_eq!(pdf.render(0, MAX_WIDTH + 1000).unwrap().width, MAX_WIDTH);
+        assert!(pdf.render(3, 200).is_err());
+        // nothing is left behind in the temporary folder, and nothing next to the PDF
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3 + 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Needs poppler, like the feature.
+    #[test]
+    fn a_page_turned_a_quarter_has_the_shape_it_is_drawn_in() {
+        use crate::platform::look::pdf::Pdf;
+        if need_poppler().is_err() {
+            eprintln!("poppler is not installed: skipped");
+            return;
+        }
+        let d = folder("turned");
+        turned_pdf(&d.join("t.pdf"));
+        let pdf = Pdf::open(&d.join("t.pdf"), None).unwrap();
+        // 200 x 100 points turned a quarter: standing, 100 wide and 200 high
+        let (w, h) = pdf.page_size(0).unwrap();
+        assert!(h > w && (w / h - 0.5).abs() < 0.01, "{w} x {h}");
+        let img = pdf.render(0, 150).unwrap();
+        assert_eq!((img.width, img.height), (150, 300));
+        assert!(near(middle_bgra(&img), [255, 0, 0]), "{:?}", middle_bgra(&img));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Needs poppler, like the feature.
+    #[test]
+    fn a_pdf_that_cannot_be_opened_says_whether_it_has_a_password() {
+        use crate::platform::look::pdf::{Pdf, PdfError};
+        if need_poppler().is_err() {
+            eprintln!("poppler is not installed: skipped");
+            return;
+        }
+        let d = folder("preview-bad");
+        std::fs::write(d.join("broken.pdf"), b"this is not a PDF").unwrap();
+        let said = |r: anyhow::Result<Pdf>| r.err().and_then(|e| e.downcast::<PdfError>().ok());
+        assert_eq!(said(Pdf::open(&d.join("broken.pdf"), None)), Some(PdfError::Unreadable));
+        assert_eq!(said(Pdf::open(&d.join("missing.pdf"), None)), Some(PdfError::Unreadable));
+        // a password is never put on poppler's command line, where other users of the computer could read it
+        assert_eq!(said(Pdf::open(&d.join("broken.pdf"), Some("secret"))), Some(PdfError::Password));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -419,8 +419,9 @@ async fn list_on(sftp: &SftpSession, path: &str) -> std::io::Result<Vec<Entry>> 
 /// Whether a server's name can stand for one item of the folder. The app makes an item's location by joining its name to the
 /// folder's, and on Windows a name holding `\`, `/` or a drive (`C:\Windows`) would not stay under the `sftp://` folder: it could
 /// make a local path the read-only guards let through. A server may send any bytes, so such names are left out of the listing.
+/// Elsewhere there are no drives, and a colon is an ordinary letter ("2026-12-27 12:30.png").
 fn safe_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+    !name.is_empty() && name != "." && name != ".." && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\') || (cfg!(windows) && c == ':'))
 }
 
 /// An entry as the folder view shows it; names starting with a dot are hidden, as Unix keeps them.
@@ -434,16 +435,10 @@ pub fn local_name_ok(name: &str) -> bool {
 
 #[cfg(windows)]
 pub fn local_name_ok(name: &str) -> bool {
-    const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
-    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.len() == 4
-        && stem[3..].chars().all(|c| c.is_ascii_digit() || "¹²³".contains(c));
     safe_name(name)
         && !name.ends_with(['.', ' '])
         && !name.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
-        && !DEVICES.contains(&stem.as_str())
-        && !numbered
+        && !rf_core::rename::is_device_name(name)
 }
 
 fn entry(name: &str, dir: bool, size: u64, mtime: Option<u32>) -> Entry {
@@ -652,6 +647,8 @@ pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path, stop: &dyn Fn(
         let msg = if cfg!(windows) { "{name}: this name cannot be used on Windows" } else { "invalid name" };
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr(msg).replace("{name}", &name)));
     }
+    #[cfg(windows)]
+    crate::fileops::refuse_look_alike(dest_dir).map_err(std::io::Error::other)?;
     let local = dest_dir.join(&name);
     if local.symlink_metadata().is_ok() {
         let msg = if cfg!(windows) { "{name}: an item of this name is already copied (Windows does not tell names apart by case)" } else { "already exists" };
@@ -764,7 +761,11 @@ pub fn upload_tree_as(local: &Path, dir_url: &str, name: &str) -> std::io::Resul
     if !safe_name(name) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("SFTP upload: {name}: not a name in one folder")));
     }
-    on_server(dir_url, async |sftp, path| put_tree(sftp, local, join(&path, name), 0).await)
+    on_server(dir_url, async |sftp, path| {
+        let mut skipped = SkippedLinks::default();
+        put_tree(sftp, local, join(&path, name), 0, &mut skipped).await?;
+        skipped.finish()
+    })
 }
 
 /// A file's time as SFTP carries it, whole seconds since 1970 in 32 bits: none for a time before 1970 or past 2106.
@@ -779,7 +780,38 @@ fn local_name(local: &Path) -> std::io::Result<String> {
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::tr::tr("dosya adı yok")))
 }
 
-async fn put_tree(sftp: &SftpSession, local: &Path, remote: String, depth: u32) -> std::io::Result<()> {
+/// A link can take FTP or SFTP outside the selected folder or back into it (#6853). Send the rest
+/// of the tree, then report the incomplete upload so a move keeps the originals.
+#[derive(Default)]
+pub(crate) struct SkippedLinks {
+    first: Option<PathBuf>,
+    count: usize,
+}
+
+impl SkippedLinks {
+    pub(crate) fn include(&mut self, entry: &std::fs::DirEntry) -> std::io::Result<bool> {
+        if !entry.file_type()?.is_symlink() {
+            return Ok(true);
+        }
+        self.first.get_or_insert_with(|| entry.path());
+        self.count += 1;
+        Ok(false)
+    }
+
+    pub(crate) fn finish(self) -> std::io::Result<()> {
+        let Some(first) = self.first else { return Ok(()) };
+        let message = if self.count == 1 {
+            crate::tr::tr("Yükleme tamamlanamadı. Bir bağlantı atlandı ({path})").to_string()
+        } else {
+            crate::tr::tr("Yükleme tamamlanamadı. {count} bağlantı atlandı, ilki {path}").replace("{count}", &self.count.to_string())
+        };
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message.replace("{path}", &first.to_string_lossy())))
+    }
+}
+
+async fn put_tree(sftp: &SftpSession, local: &Path, remote: String, depth: u32, skipped: &mut SkippedLinks) -> std::io::Result<()> {
+    // (taken as written, as on FTP)
+    let local = &*crate::wide::exact(local);
     if !local.is_dir() {
         return put(sftp, local, remote).await;
     }
@@ -787,13 +819,21 @@ async fn put_tree(sftp: &SftpSession, local: &Path, remote: String, depth: u32) 
         return Err(sftp_error("SFTP upload", &remote, "folders too deep"));
     }
     if let Err(e) = sftp.create_dir(remote.as_str()).await {
-        // (already there: written into; anything else shows when its files fail)
+        // (already there: written into. Anything else is a failure at once: an empty folder has no file whose upload would fail, and a
+        // move then deleted the folder here)
+        if !sftp.metadata(remote.as_str()).await.is_ok_and(|m| m.is_dir()) {
+            return Err(sftp_error("SFTP upload", &remote, e));
+        }
         log::debug!("sftp mkdir {remote}: {e}");
     }
     for e in std::fs::read_dir(local)? {
-        let p = e?.path();
+        let e = e?;
+        if !skipped.include(&e)? {
+            continue;
+        }
+        let p = e.path();
         let name = local_name(&p)?;
-        Box::pin(put_tree(sftp, &p, join(&remote, &name), depth + 1)).await?;
+        Box::pin(put_tree(sftp, &p, join(&remote, &name), depth + 1, skipped)).await?;
     }
     Ok(())
 }
@@ -839,9 +879,43 @@ mod tests {
         for ok in ["readme.txt", ".profile", "console.log", "COM10", "nul-ish.txt", "a b"] {
             assert!(local_name_ok(ok), "{ok}");
         }
-        for bad in ["CON", "con.txt", "NUL", "aux.tar.gz", "COM1", "lpt9.log", "a.", "a ", "a?b", "a*", "x|y", "..."] {
+        for bad in ["COM¹", "lpt³.txt", "CONIN$", "conout$.log", "CON", "con.txt", "NUL", "aux.tar.gz", "COM1", "lpt9.log", "a.", "a ", "a?b", "a*", "x|y", "..."] {
             assert!(!local_name_ok(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_upload_sends_the_rest_then_reports_the_first_link_and_the_count() {
+        let root = std::env::temp_dir().join(format!("rf-upload-link-{}", std::process::id()));
+        let selected = root.join("selected");
+        let other = root.join("outside");
+        let link = selected.join("link");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let entry = |path: &Path| std::fs::read_dir(&selected).unwrap().flatten().find(|e| e.path() == path).unwrap();
+        let plain = selected.join("plain.txt");
+        std::fs::write(&plain, b"inside").unwrap();
+        let second = selected.join("second");
+        for path in [&link, &second] {
+            #[cfg(windows)]
+            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(path).arg(&other).output().unwrap().status.success());
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&other, path).unwrap();
+        }
+        let mut skipped = SkippedLinks::default();
+        assert!(skipped.include(&entry(&plain)).unwrap());
+        skipped.finish().unwrap();
+        let mut skipped = SkippedLinks::default();
+        assert!(!skipped.include(&entry(&link)).unwrap());
+        assert!(skipped.include(&entry(&plain)).unwrap());
+        assert!(!skipped.include(&entry(&second)).unwrap());
+        let error = skipped.finish().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(&*link.to_string_lossy()));
+        assert!(error.to_string().contains("2 "));
+        assert!(!error.to_string().contains(&*second.to_string_lossy()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -858,8 +932,12 @@ mod tests {
         for ok in ["readme.txt", ".profile", "a b", "ünï"] {
             assert!(safe_name(ok), "{ok}");
         }
-        for bad in ["", ".", "..", "a/b", r"a\b", "C:", r"C:\Windows", "x\0y", "x\ny"] {
+        for bad in ["", ".", "..", "a/b", r"a\b", r"C:\Windows", "x\0y", "x\ny"] {
             assert!(!safe_name(bad), "{bad:?}");
+        }
+        // a colon names a drive on Windows only
+        for colon in ["C:", "2026-12-27 12:30.png"] {
+            assert_eq!(safe_name(colon), !cfg!(windows), "{colon}");
         }
     }
 

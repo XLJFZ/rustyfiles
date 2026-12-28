@@ -31,11 +31,18 @@ use rf_win::dock::monitors::Content;
 use rf_win::dock::panel as geo;
 use rf_win::dock::status_order::{self, Status};
 use rf_win::dock::tray_strip::{self as ts, PointerButton, Press, Step};
+use rf_win::sysstatus::netspeed;
+use rf_win::sysstatus::network::NetworkSnapshot;
 
 use super::backdrop::IslandGlass;
 use super::host::{Kind, MonId};
 use super::look::Palette;
+use super::net_speed;
 use super::plan;
+
+/// How long files are held over the "Show desktop" strip before the desktop is shown: as over an app's icon before its window comes
+/// forward (`middle.rs`, `drag_over_icon`). Shorter, and a file carried across the corner would hide every window.
+const DESKTOP_HOLD: Duration = Duration::from_millis(700);
 
 pub struct RightIsland {
     glass: Rc<RefCell<IslandGlass>>,
@@ -62,12 +69,24 @@ pub struct RightIsland {
     /// monitor's island reads it). The button is there with two input methods or more, and the IME's mode while the window in front
     /// types through an IME.
     lang: rf_win::inputlang::Current,
+    /// Polls the foreground input language while the language button or HyperIsland needs it; dropped when paused.
+    lang_task: Option<Task<()>>,
     /// The own control the pointer rests on, for its tooltip (`own_hover`).
     tip_on: Option<OwnTip>,
+    /// Files are held over the "Show desktop" strip: the task that shows the desktop after a moment. It stays until they leave the
+    /// strip, so one visit shows it once (`drag_over_strip`).
+    desktop_hold: Option<Task<()>>,
     /// The icons of the IMEs the button has shown, by text service (`rf_win::inputlang::ImeTool::clsid`): read once each, on a worker.
     ime_icons: std::collections::HashMap<String, Option<std::sync::Arc<RenderImage>>>,
     /// A part of a wheel notch turned over the volume symbol and not used yet (a touchpad turns in small parts).
     vol_rest: f32,
+    /// The network's speed as last read (`dock_network_speed`): `None` with the setting off, before the second reading and while no
+    /// network card is up.
+    speed: Option<net_speed::Texts>,
+    /// The task that reads it, while the setting is on.
+    speed_task: Option<Task<()>>,
+    /// Measured clock width in dock units for the current time/date text and active dock font.
+    clock_measure: Option<(String, String, Option<String>, f32)>,
 }
 
 /// A button held on one of the island's own buttons, from the press to the release.
@@ -106,10 +125,11 @@ const DRIVES_EVERY: Duration = Duration::from_secs(3);
 /// How often the input language of the window in front is looked at while its button is shown (off the UI thread: three system
 /// calls, and two short questions to the IME with a Japanese, Chinese or Korean layout; the island hears of it only when it changed).
 const LANG_EVERY: Duration = Duration::from_millis(350);
-/// The same with one layout without an IME: only whether a second one was added.
+/// The same with one layout without an IME, or while fullscreen hides the dock.
 const LANG_IDLE: Duration = Duration::from_secs(5);
-/// The longest the worker looks without telling the island anything (the island may be gone: then the looking ends).
-const LANG_ROUND: Duration = Duration::from_secs(10);
+
+/// How often the network's speed is read while it is shown (off the UI thread).
+const SPEED_EVERY: Duration = Duration::from_secs(1);
 
 impl RightIsland {
     pub fn new(glass: Rc<RefCell<IslandGlass>>, mon: MonId, lines: ClockLines, content: Content, cx: &mut Context<Self>) -> Self {
@@ -129,39 +149,20 @@ impl RightIsland {
                 }
             })
             .detach();
-            // The input language of the window in front (issue 21: "i don't see language switcher icon"). Read on a worker, which
-            // comes back when it changed (or after a while, so that the looking ends with the island).
+        }
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), lang_task: None, vol_rest: 0.0, tip_on: None, desktop_hold: None, ime_icons: Default::default(), speed: None, speed_task: None, clock_measure: None };
+        cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
+        island.start_clock(cx);
+        island.network_speed_changed(cx);
+        island.language_setting_changed(cx);
+        if mon.is_home() && island.lang_task.is_none() {
+            // Read once at startup even when the language button is hidden so the right-click menu still knows whether 2+ layouts exist.
             cx.spawn(async move |this, cx| {
-                let mut last = rf_win::inputlang::Current::default();
-                loop {
-                    let (prev, timers) = (last.clone(), cx.background_executor().clone());
-                    let now = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let (began, mut empty) = (std::time::Instant::now(), 0);
-                            loop {
-                                let mut now = read_language();
-                                // (no window in front for a moment, as between two windows, is not a change of language; for two
-                                // readings in a row it is the desktop, and the IME's mode becomes "×", as on Windows' taskbar)
-                                empty = if now.no_window { empty + 1 } else { 0 };
-                                now.no_window = empty >= 2;
-                                let same = now.no_window == prev.no_window && now.layouts == prev.layouts && now.methods == prev.methods && now.has_ime == prev.has_ime && ((now.code == prev.code && now.ime == prev.ime && now.mode == prev.mode && now.ime_layout == prev.ime_layout && now.tool == prev.tool) || now.code.is_empty());
-                                if !same || began.elapsed() >= LANG_ROUND {
-                                    return now;
-                                }
-                                timers.timer(if now.shown() { LANG_EVERY } else { LANG_IDLE }).await;
-                            }
-                        })
-                        .await;
-                    let Ok(kept) = this.update(cx, |me, cx| me.set_language(now, cx)) else { break };
-                    last = kept;
-                }
+                let now = cx.background_executor().spawn(async { read_language() }).await;
+                let _ = this.update(cx, |me, cx| me.set_language(now, cx));
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
-        cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
-        island.start_clock(cx);
         island
     }
 
@@ -189,6 +190,125 @@ impl RightIsland {
         }
         // (the lines are read again either way: the date's switch needs no new timer, and lines that did not change draw nothing)
         self.refresh_clock(cx);
+    }
+
+    /// The settings or fullscreen visibility changed: start or stop the input-language poller.
+    pub fn language_setting_changed(&mut self, cx: &mut Context<Self>) {
+        let on = self.mon.is_home() && language_poll_needed(self.mon, cx);
+        if on == self.lang_task.is_some() {
+            return;
+        }
+        self.lang_task = on.then(|| Self::follow_language(self.lang.clone(), cx));
+    }
+
+    /// Polls the foreground input language off the UI thread while needed, stopping cleanly when dropped.
+    fn follow_language(initial: rf_win::inputlang::Current, cx: &mut Context<Self>) -> Task<()> {
+        struct AliveGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for AliveGuard {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let _guard = AliveGuard(std::sync::Arc::clone(&alive));
+            let mut last = initial;
+            loop {
+                let (prev, timers, flag) = (last.clone(), cx.background_executor().clone(), std::sync::Arc::clone(&alive));
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut empty = 0u8;
+                        loop {
+                            if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                return None;
+                            }
+                            let mut now = read_language();
+                            // (no window in front for a moment, as between two windows, is not a change of language; for two
+                            // readings in a row it is the desktop, and the IME's mode becomes "×", as on Windows' taskbar)
+                            empty = if now.no_window { empty.saturating_add(1) } else { 0 };
+                            now.no_window = empty >= 2;
+                            let same = now.no_window == prev.no_window
+                                && now.layouts == prev.layouts
+                                && now.methods == prev.methods
+                                && now.has_ime == prev.has_ime
+                                && ((now.code == prev.code
+                                    && now.ime == prev.ime
+                                    && now.mode == prev.mode
+                                    && now.ime_layout == prev.ime_layout
+                                    && now.tool == prev.tool)
+                                    || now.code.is_empty());
+                            if !same {
+                                return Some(now);
+                            }
+                            timers.timer(if now.shown() { LANG_EVERY } else { LANG_IDLE }).await;
+                        }
+                    })
+                    .await;
+                let Some(now) = changed else { break };
+                let Ok(kept) = this.update(cx, |me, cx| me.set_language(now, cx)) else { break };
+                last = kept;
+            }
+        })
+    }
+
+    /// The settings were read again: the speed beside the network symbol may have been switched on or off.
+    pub fn network_speed_changed(&mut self, cx: &mut Context<Self>) {
+        let on = self.mon.is_home() && net_speed::on(cx);
+        if on == self.speed_task.is_some() {
+            return;
+        }
+        self.speed_task = on.then(|| Self::follow_speed(cx));
+        if !on {
+            self.set_speed(None, cx);
+        }
+    }
+
+    /// Reads the network's speed every second for as long as the task is kept. Nothing is read while the dock is away or the user hid
+    /// the network button, and the first reading after that only starts the count: the time away is not averaged in.
+    fn follow_speed(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let mut last = None;
+            loop {
+                let seen = this.update(cx, |me, cx| {
+                    let hidden = cx.try_global::<crate::settings::Settings>().is_some_and(|s| status_order::is_hidden(&s.dock_status_hidden, Status::Network));
+                    !hidden && !super::host::dock_away_on(me.mon, cx)
+                });
+                let Ok(seen) = seen else { break };
+                let now = if seen { cx.background_executor().spawn(async { netspeed::read() }).await } else { None };
+                let rate = last.as_ref().zip(now.as_ref()).and_then(|(a, b)| netspeed::rate(a, b));
+                // (the last speed stays until the second reading after the dock came back, so the island does not change its width twice)
+                if (rate.is_some() || (seen && now.is_none())) && this.update(cx, |me, cx| me.set_speed(rate, cx)).is_err() {
+                    break;
+                }
+                last = now;
+                cx.background_executor().timer(SPEED_EVERY).await;
+            }
+        })
+    }
+
+    /// The speed was read: the button and an open tip follow it. The same text draws nothing.
+    fn set_speed(&mut self, rate: Option<netspeed::Rate>, cx: &mut Context<Self>) {
+        let speed = rate.map(net_speed::Texts::of);
+        if speed != self.speed {
+            self.speed = speed;
+            // (the button is wider with a speed in it: the island's width follows, as with the drives)
+            self.drives_changed(cx);
+            self.refresh_tip(Status::Network, cx);
+        }
+    }
+
+    /// The tip over one of the island's own buttons says what is new at once, while the pointer rests on it. Only the text of a tip
+    /// already shown, and only with the pointer on the button: the island is not always told the pointer left (`tip_on` may be stale),
+    /// and a tip opened from here then stood where the pointer was not. After this update, not inside it (issue 193: showing the tip
+    /// reads this island).
+    fn refresh_tip(&self, which: Status, cx: &mut Context<Self>) {
+        if self.tip_on == Some(OwnTip::Status(which))
+            && let Some(anchor) = self.own_anchor(OwnTip::Status(which), cx)
+            && geo::cursor().is_some_and(|(x, y)| anchor.rect.contains(x, y))
+        {
+            cx.defer(move |cx| super::tray_tip::update(Some(anchor), cx));
+        }
     }
 
     /// The input language was read: the button follows it. A reading without a window in front keeps the name that was shown.
@@ -242,16 +362,8 @@ impl RightIsland {
             // (the button comes and goes with the second layout: the island's width follows, as with the drives)
             self.drives_changed(cx);
             // The tip over the IME's mode says the new mode at once, as the volume's says its new level: the mode also changes while
-            // the pointer rests on it (the IME's key, or the desktop clicked), and the tip kept the old name. Only the text of a tip
-            // already shown, and only with the pointer on the button: the island is not always told the pointer left (`tip_on` may
-            // be stale), and a tip opened from here then stood where the pointer was not. After this update, not inside it (issue
-            // 193: showing the tip reads this island).
-            if self.tip_on == Some(OwnTip::Status(Status::ImeMode))
-                && let Some(anchor) = self.own_anchor(OwnTip::Status(Status::ImeMode), cx)
-                && geo::cursor().is_some_and(|(x, y)| anchor.rect.contains(x, y))
-            {
-                cx.defer(move |cx| super::tray_tip::update(Some(anchor), cx));
-            }
+            // the pointer rests on it (the IME's key, or the desktop clicked), and the tip kept the old name.
+            self.refresh_tip(Status::ImeMode, cx);
         }
         self.lang.clone()
     }
@@ -323,7 +435,7 @@ impl RightIsland {
     /// The island's own buttons on the screen (device px): the first one's left edge, the distance from one's left edge to the next
     /// one's, a button's width, and the glass they stand in as it is drawn now.
     fn status_geo(&self, cx: &App) -> Option<(i32, i32, i32, rf_win::dock::layout::Rect)> {
-        let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
+        let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx).upright());
         let unit = super::host::side_unit_on(self.mon, cx)?;
         let u = |v: f32| rf_win::dock::layout::px(v, unit);
         Some((glass.left + u(plan::SIDE_PAD + self.tray_extra), u(plan::BUTTON + plan::RIGHT_GAP), u(plan::BUTTON), glass))
@@ -335,7 +447,9 @@ impl RightIsland {
         let cursor = if super::host::vertical(cx) { (cursor.1, cursor.0) } else { cursor };
         let (first, step, button, glass) = self.status_geo(cx)?;
         let near = cursor.1 >= glass.top - glass.height() && cursor.1 < glass.bottom + glass.height() && cursor.0 >= glass.left - step && cursor.0 < glass.right + step;
-        near.then(|| status_order::drop_index(self.status_buttons(cx).len(), first, step, button, cursor.0))
+        let unit = super::host::side_unit_on(self.mon, cx)?;
+        let widths: Vec<i32> = self.status_widths(cx).iter().map(|w| rf_win::dock::layout::px(*w, unit)).collect();
+        near.then(|| status_order::drop_index(first, step - button, &widths, cursor.0))
     }
 
     /// Whether the pointer at `cursor` is on this button.
@@ -343,7 +457,7 @@ impl RightIsland {
         let cursor = if super::host::vertical(cx) { (cursor.1, cursor.0) } else { cursor };
         let Some((first, step, button, glass)) = self.status_geo(cx) else { return false };
         let Some(i) = self.status_buttons(cx).iter().position(|s| *s == which) else { return false };
-        // (a wider battery block moves the buttons after it and is wider itself: `status_widths`)
+        // (a wider button moves the buttons after it and is wider itself: `status_widths`)
         let Some(unit) = super::host::side_unit_on(self.mon, cx) else { return false };
         let widths = self.status_widths(cx);
         let extra = |w: f32| rf_win::dock::layout::px(w - plan::BUTTON, unit);
@@ -351,12 +465,20 @@ impl RightIsland {
         rf_win::dock::layout::Rect::from_xywh(left, glass.top + (glass.height() - button) / 2, button + extra(widths[i]), button).contains(cursor.0, cursor.1)
     }
 
-    /// The widths of the island's own buttons, in their order (dock units): `plan::BUTTON`, and the battery block's wider one
-    /// (`plan::BATTERY_BLOCK_BUTTON`) with `dock_battery_block` on a horizontal dock (along a side edge the column keeps its width,
-    /// and the block's button stays square).
+    /// The widths of the island's own buttons, in their order (dock units): `plan::BUTTON`, and on a horizontal dock the wider ones
+    /// of the battery block (`plan::BATTERY_BLOCK_BUTTON`, `dock_battery_block`) and of the network's speed (`net_speed::button_width`,
+    /// `dock_network_speed`). Along a side edge the column keeps its width, and both buttons stay square.
     fn status_widths(&self, cx: &App) -> Vec<f32> {
         let block = battery_block_wide(cx);
-        self.status_buttons(cx).iter().map(|s| if *s == Status::Battery && block { plan::BATTERY_BLOCK_BUTTON } else { plan::BUTTON }).collect()
+        let speed = self.speed.is_some() && !super::host::vertical(cx);
+        self.status_buttons(cx)
+            .iter()
+            .map(|s| match s {
+                Status::Battery if block => plan::BATTERY_BLOCK_BUTTON,
+                Status::Network if speed => net_speed::button_width(),
+                _ => plan::BUTTON,
+            })
+            .collect()
     }
 
     /// The left button went down on one of the island's own buttons: the pointer is looked at until it is up again.
@@ -434,6 +556,38 @@ impl RightIsland {
         cx.notify();
     }
 
+    /// Clock width in dock units: at least `plan::clock_width`, expanded when the active dock font is wider.
+    fn clock_width(&self) -> f32 {
+        let base = plan::clock_width(&self.lines);
+        self.clock_measure.as_ref().map_or(base, |(_, _, _, w)| base.max(*w))
+    }
+
+    fn sync_clock_measure(&mut self, window: &Window, cx: &App) {
+        let font = super::host::dock_font(cx);
+        if let Some((t, d, f, _)) = &self.clock_measure
+            && *t == self.lines.time
+            && *d == self.lines.date
+            && *f == font
+        {
+            return;
+        }
+        let ts = window.text_system();
+        let mut style_font = window.text_style().font();
+        style_font.features = clock_features();
+        if let Some(ref fam) = font {
+            style_font.family = fam.clone().into();
+        }
+        let measure = |s: &str, size: f32| -> f32 {
+            if s.is_empty() {
+                return 0.0;
+            }
+            let run = TextRun { len: s.len(), font: style_font.clone(), color: black(), background_color: None, underline: None, strikethrough: None };
+            f32::from(ts.layout_line(s, px(size), &[run], None).width)
+        };
+        let w = measure(&self.lines.time, plan::CLOCK_TIME_SIZE).max(measure(&self.lines.date, plan::CLOCK_DATE_SIZE)).ceil() + plan::CLOCK_PAD + 2.0;
+        self.clock_measure = Some((self.lines.time.clone(), self.lines.date.clone(), font, w));
+    }
+
     /// The width the content needs now (logical px). The primary monitor's: the symbols, the clock and the bell, and the tray strip's
     /// room; a secondary monitor's: the clock and, when there is room, the bell.
     fn wanted_width(&self, cx: &App) -> f32 {
@@ -441,21 +595,32 @@ impl RightIsland {
             let buttons = self.status_buttons(cx).len();
             let status = plan::status_block(buttons);
             // (the clock's length along the edge is its packed lines' height, never less than the horizontal block's, issue 1932)
-            let clock = plan::vertical_height(&self.lines, plan::vertical_room(super::host::side_height_on(self.mon, cx))).max(plan::CLOCK_H);
+            let clock = plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H);
             return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
+        let clock_w = self.clock_width();
         if self.mon.is_home() {
-            plan::right_width_with(&self.lines, &self.status_widths(cx)) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
-            plan::right_width_secondary(plan::clock_width(&self.lines), self.content.bell)
+            plan::right_width_secondary(clock_w, self.content.bell)
         }
     }
 
     /// The vertical clock block's length along the edge (dock units): its packed lines' height, never less than the horizontal
     /// block's (issue 1932 — the block used to be [`plan::CLOCK_H`] whatever the lines needed, so the wrapped extra lines spilled
     /// out of it).
+    /// Stable vertical clock wrapping width: pinned to `THIN_HEIGHT` in unified thin mode so thin/full transitions never reflow mid-slide.
+    fn clock_room(&self, cx: &App) -> f32 {
+        let h = if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_unified && s.dock_thin_when_maximized) {
+            rf_win::dock::thin::THIN_HEIGHT
+        } else {
+            super::host::side_height_on(self.mon, cx)
+        };
+        plan::vertical_room(h)
+    }
+
     fn vertical_clock_h(&self, cx: &App) -> f32 {
-        plan::vertical_height(&self.lines, plan::vertical_room(super::host::side_height_on(self.mon, cx))).max(plan::CLOCK_H)
+        plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H)
     }
 
     /// The host's layout may have changed what this island holds (the bell, by the monitor's width): true when it did.
@@ -610,7 +775,7 @@ impl RightIsland {
 
     /// The boxes of the island's controls, dock units from its glass's top left corner (`empty.rs`).
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
-        let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
+        let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
         if self.mon.is_home() {
             let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
             // the "Show desktop" strip after the bell (the last box), the island's full height
@@ -623,6 +788,28 @@ impl RightIsland {
         } else {
             super::empty::right_controls_secondary(clock_width, self.content.bell)
         }
+    }
+
+    /// Files are held over the "Show desktop" strip (`over`) or have left it. After [`DESKTOP_HOLD`] there the desktop is shown and the
+    /// files can be let go on it, as over the end of Windows' taskbar (issue 5493: the strip took no notice of them). It is what a
+    /// click there does.
+    fn drag_over_strip(&mut self, over: bool, cx: &mut Context<Self>) {
+        if !over {
+            self.desktop_hold = None;
+            return;
+        }
+        if self.desktop_hold.is_some() {
+            return;
+        }
+        self.desktop_hold = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DESKTOP_HOLD).await;
+            let _ = this.update(cx, |_, cx| {
+                // (the files are still in the hand; leaving the strip has ended this task)
+                if cx.has_active_drag() {
+                    crate::shell::keylayer::toggle_show_desktop();
+                }
+            });
+        }));
     }
 
     /// The pointer rests on (`on`) or left one of the island's own controls: the tray's tooltip window shows its name above it, as
@@ -648,9 +835,10 @@ impl RightIsland {
 
     /// Where one of the island's own controls is on the screen (device px), with its tip's text.
     fn own_anchor(&self, which: OwnTip, cx: &App) -> Option<super::tray_tip::Anchor> {
-        let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
+        let edge = super::host::dock_edge(cx).upright();
+        let logical = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, edge);
         let unit = super::host::side_unit_on(self.mon, cx)?;
-        let clock_w = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
+        let clock_w = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
         let (controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
             let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
@@ -666,6 +854,8 @@ impl RightIsland {
                 // (the battery says its level and what it is doing, as Windows' own does)
                 match s {
                     Status::Battery => super::sysstate::battery_tip(cx),
+                    // (the network says what the PC is connected through, as Windows' own does, and the speed while it is read)
+                    Status::Network => network_tip(super::sysstate::network(cx), self.speed.as_ref()),
                     // (the volume says its level, as Windows' own symbol does: issue 147, "the Volume % when changing the volume")
                     Status::Volume => volume_tip(rf_win::sysstatus::audio::snapshot().filter(|a| a.available).map(|a| (a.volume, a.muted))),
                     // (the IME's mode by its name, as Windows' own symbol says it; the symbol itself for an IME whose modes have no
@@ -691,8 +881,7 @@ impl RightIsland {
             _ => return None,
         };
         let d = |v: f32| rf_win::dock::layout::px(v, unit);
-        let edge = super::host::dock_edge(cx);
-        let logical = rf_win::dock::layout::edge_axes(glass, edge);
+        let glass = rf_win::dock::layout::edge_axes(logical, edge);
         let down = (super::host::side_height_on(self.mon, cx) - rf_win::dock::layout::SIDE_HEIGHT) / 2.0;
         let rect = rf_win::dock::layout::edge_axes(rf_win::dock::layout::Rect::from_xywh(logical.left + d(b[0]), logical.top + d(b[1] + if super::host::vertical(cx) { down } else { 0.0 }), d(b[2]), d(b[3])), edge);
         Some(super::tray_tip::Anchor { key: which.key(), text, rect, clear_top: glass.top.min(rect.top) })
@@ -742,18 +931,19 @@ fn icon_button(id: &'static str, icon: L, pal: Palette, k: f32) -> impl IntoElem
         .child(Icon::new(icon).size(px(STATUS_GLYPH * k)).text_color(pal.text().hsla()))
 }
 
-/// The network button. A Wi-Fi signal of fewer than full bars is drawn over the whole symbol in a faint tone, as Windows' taskbar
-/// does: the symbols of fewer bars have no top arcs, so alone they sat low in the button beside the others, and read as a weak
-/// signal even at two bars of three (#2376).
-fn network_button(icon: L, pal: Palette, k: f32) -> gpui::AnyElement {
-    if !matches!(icon, L::WifiZero | L::WifiLow | L::WifiHigh) {
-        return icon_button("dock-network", icon, pal, k).into_any_element();
-    }
+/// The network button, with the speed beside its symbol when there is one to show (`dock_network_speed`). A Wi-Fi signal of fewer than
+/// full bars is drawn over the whole symbol in a faint tone, as Windows' taskbar does: the symbols of fewer bars have no top arcs, so
+/// alone they sat low in the button beside the others, and read as a weak signal even at two bars of three (#2376).
+fn network_button(icon: L, speed: Option<&net_speed::Texts>, pal: Palette, k: f32) -> gpui::AnyElement {
     let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
     let glyph = px(STATUS_GLYPH * k);
+    let weak = matches!(icon, L::WifiZero | L::WifiLow | L::WifiHigh);
     div()
         .id("dock-network")
-        .size(px(plan::BUTTON * k))
+        .w(px(speed.map_or(plan::BUTTON, |_| net_speed::button_width()) * k))
+        .h(px(plan::BUTTON * k))
+        .px(px((plan::BUTTON - STATUS_GLYPH) / 2.0 * k))
+        .gap(px(plan::SPEED_GAP * k))
         .flex()
         .items_center()
         .justify_center()
@@ -764,10 +954,12 @@ fn network_button(icon: L, pal: Palette, k: f32) -> gpui::AnyElement {
         .child(
             div()
                 .relative()
+                .flex_shrink_0()
                 .size(glyph)
-                .child(Icon::new(L::Wifi).size(glyph).text_color(pal.text().hsla().opacity(0.3)))
+                .when(weak, |d| d.child(Icon::new(L::Wifi).size(glyph).text_color(pal.text().hsla().opacity(0.3))))
                 .child(div().absolute().top_0().left_0().child(Icon::new(icon).size(glyph).text_color(pal.text().hsla()))),
         )
+        .children(speed.map(|s| net_speed::lines(s, pal, k)))
         .into_any_element()
 }
 
@@ -943,13 +1135,28 @@ fn filled_bolt(color: Hsla, size: f32) -> gpui::AnyElement {
     .into_any_element()
 }
 
+/// Whether the right island needs continuous input-language polling: HyperIsland announces a switch, over a full-screen window
+/// too, or the button is there and no full-screen window hides it.
+fn language_poll_needed(mon: MonId, cx: &App) -> bool {
+    let hidden = super::host::is_fullscreen_on(mon, cx);
+    cx.try_global::<crate::settings::Settings>()
+        .is_none_or(|s| s.dock_hyperisland || (!hidden && !status_order::is_hidden(&s.dock_status_hidden, Status::Language)))
+}
+
 /// The input language as the island reads it. `RUSTYFILES_DOCK_LANG=ENG` stands in for a second keyboard layout on a PC that has one,
 /// so that the button can be looked at there (a developer's switch: a click still asks the window in front, which then has nothing
 /// to switch to).
 fn read_language() -> rf_win::inputlang::Current {
-    match std::env::var("RUSTYFILES_DOCK_LANG") {
-        Ok(code) if !code.trim().is_empty() => rf_win::inputlang::Current { layouts: 2, methods: 2, code: rf_win::inputlang::short_code(&code, ""), ..Default::default() },
-        _ => rf_win::inputlang::current(),
+    static OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let code = OVERRIDE.get_or_init(|| {
+        std::env::var("RUSTYFILES_DOCK_LANG")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    });
+    match code {
+        Some(code) => rf_win::inputlang::Current { layouts: 2, methods: 2, code: rf_win::inputlang::short_code(code, ""), ..Default::default() },
+        None => rf_win::inputlang::current(),
     }
 }
 
@@ -1036,6 +1243,12 @@ pub fn clock_seconds_on(cx: &App) -> bool {
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_seconds)
 }
 
+/// The clock's and the date's text is drawn without kerning. Inal Sans pulls a full stop under the 7 before it by the full stop's
+/// whole width, so "27.12" read as "2712" at the date's size.
+fn clock_features() -> FontFeatures {
+    FontFeatures::new([(FontFeatureTag::expect_valid(*b"kern"), 0)])
+}
+
 /// The clock's lines as the island shows them: the time, and the date unless the setting leaves it out (`dock_clock_hide_date`;
 /// an empty date is a clock of one line).
 pub fn clock_lines(seconds: bool, cx: &App) -> ClockLines {
@@ -1049,13 +1262,13 @@ fn without_date(lines: ClockLines, hide_date: bool) -> ClockLines {
 }
 
 /// The setting "Masaüstünü göster şeridi" (issue 127).
-fn show_desktop_on(cx: &App) -> bool {
+pub(super) fn show_desktop_on(cx: &App) -> bool {
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
 }
 
 /// The "Show desktop" strip: a thin bar with a hairline on its left, as at the end of Windows' taskbar. A click minimizes every window
 /// and shows the desktop, the next one brings them back (Win+D's own toggle, `shell::keylayer`).
-fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> impl IntoElement {
+fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> Stateful<Div> {
     div()
         .id("dock-show-desktop")
         .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k)).w(px((plan::SHOW_DESKTOP_W + plan::SIDE_PAD) * k)).mr(px(-plan::SIDE_PAD * k)).h(px(plan::BUTTON * k)))
@@ -1068,6 +1281,7 @@ fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> impl IntoElement 
         .when(vertical, |d| d.border_t_1())
         .border_color(pal.separator().hsla())
         .hover(move |s| s.bg(pal.hover_fill().hsla()))
+        .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(pal.hover_fill().hsla()))
         .on_click(|_, _, _| crate::shell::keylayer::toggle_show_desktop())
 }
 
@@ -1199,6 +1413,22 @@ fn volume_tip(level: Option<(f32, bool)>) -> String {
     }
 }
 
+/// The network symbol's tip: the connection and its state ("Ethernet: Bağlı"), and the speed under it with `dock_network_speed`. Only
+/// the symbol's name before the first reading, and when Windows does not tell.
+fn network_tip(network: Option<NetworkSnapshot>, speed: Option<&net_speed::Texts>) -> String {
+    let connection = match network.filter(|n| n.available) {
+        Some(n) => {
+            let text = super::cc_model::network_text(&n, super::cc_model::Words::current());
+            format!("{}: {}", text.title, text.subtitle)
+        }
+        None => super::status_card::name(Status::Network).to_string(),
+    };
+    match speed {
+        Some(s) => format!("{connection}\n{}", s.tip()),
+        None => connection,
+    }
+}
+
 /// Whether a wheel turn over the volume symbol lifts the mute: only upward to a level above nothing (issue 3420).
 fn wheel_unmutes(muted: bool, notches: i32, after: f32) -> bool {
     muted && notches > 0 && after > 0.0
@@ -1274,6 +1504,10 @@ impl Render for RightIsland {
         // (an island places its clicks, its magnification and its region from its left edge: it is not mirrored for a right-to-left
         // language, as a dock reads the same both ways; `i18n::set`)
         window.keep_left_to_right(true);
+        // (a file drag that ended or left the island's window tells the strip nothing)
+        if self.desktop_hold.is_some() && !cx.has_active_drag() {
+            self.desktop_hold = None;
+        }
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
         // While a panel's glass has grown out of this island (grow_host.rs) the island's own glass is put away and the whole row stays on
         // the panel's glass: the island paints no fill of its own over it (nothing of the row fades, so no frames are asked for).
@@ -1284,6 +1518,7 @@ impl Render for RightIsland {
         let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
         // every length below is a dock unit (the default size's logical px) times the side islands' size factor
         let k = super::host::side_size_on(self.mon, cx);
+        self.sync_clock_measure(window, cx);
         // what the layout says this island holds at this monitor's width: the width is reported again from a task, never from inside this render
         // (also when a setting changed what it holds: the "Show desktop" strip)
         if self.sync_content(cx) || (self.wanted_width(cx) - self.reported).abs() > 0.5 {
@@ -1311,7 +1546,7 @@ impl Render for RightIsland {
         // lines as the column holds — `plan::vertical_lines` — shrunk only when one piece alone is wider than the column; the
         // block takes their height, `vertical_clock_h`)
         let (clock_h, clock_lines): (f32, Vec<gpui::AnyElement>) = if vertical {
-            let room = plan::vertical_room(super::host::side_height_on(self.mon, cx));
+            let room = self.clock_room(cx);
             let scale = plan::vertical_scale(&self.lines, room);
             let lines = plan::vertical_lines(&self.lines, room)
                 .into_iter()
@@ -1328,10 +1563,11 @@ impl Render for RightIsland {
         } else {
             (plan::CLOCK_H, vec![])
         };
+        let clock_w = self.clock_width();
         let clock = v_flex()
             .id("dock-clock")
             // (the gap after the separator that follows the buttons; without buttons there is no separator)
-            .when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(plan::clock_width(&self.lines) * k)))
+            .when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(clock_w * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
             .h(px(clock_h * k))
             .px(px(plan::CLOCK_PAD / 2.0 * k))
@@ -1341,11 +1577,12 @@ impl Render for RightIsland {
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
+            .font_features(clock_features())
             .children(clock_lines)
             .when(!vertical, |d| {
-                d.child(div().text_size(px(plan::CLOCK_TIME_SIZE * k)).line_height(px(plan::CLOCK_TIME_LINE * k)).child(self.lines.time.clone()))
+                d.child(div().whitespace_nowrap().text_size(px(plan::CLOCK_TIME_SIZE * k)).line_height(px(plan::CLOCK_TIME_LINE * k)).child(self.lines.time.clone()))
                     .when(!self.lines.date.is_empty(), |d| {
-                        d.child(div().text_size(px(plan::CLOCK_DATE_SIZE * k)).line_height(px(plan::CLOCK_DATE_LINE * k)).text_color(pal.text_secondary().hsla()).child(self.lines.date.clone()))
+                        d.child(div().whitespace_nowrap().text_size(px(plan::CLOCK_DATE_SIZE * k)).line_height(px(plan::CLOCK_DATE_LINE * k)).text_color(pal.text_secondary().hsla()).child(self.lines.date.clone()))
                     })
             })
             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Clock, *on, cx)))
@@ -1367,7 +1604,7 @@ impl Render for RightIsland {
                     // (nothing to type in: a cross drawn as the other symbols are, as Windows' taskbar draws its own, not the letter)
                     Status::ImeMode if self.ime_off() => icon_button("dock-ime-mode", L::X, pal, k).into_any_element(),
                     Status::ImeMode => lang_button("dock-ime-mode", &self.lang.ime, pal, k),
-                    Status::Network => network_button(network_icon, pal, k),
+                    Status::Network => network_button(network_icon, self.speed.as_ref().filter(|_| !vertical), pal, k),
                     Status::Volume => icon_button("dock-volume", volume_icon, pal, k).into_any_element(),
                     Status::Battery => battery_button(cx, pal, k),
                 };
@@ -1399,7 +1636,7 @@ impl Render for RightIsland {
                 && let Some(at) = buttons.iter().position(|b| *b == which)
                 && status_order::drop_moves(at, insert)
             {
-                let x = insert as f32 * (plan::BUTTON + plan::RIGHT_GAP) - plan::RIGHT_GAP / 2.0;
+                let x = self.status_widths(cx).iter().take(insert).map(|w| w + plan::RIGHT_GAP).sum::<f32>() - plan::RIGHT_GAP / 2.0;
                 let accent: Hsla = gpui::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
                 row = row.child(div().absolute().when(!vertical, |d| d.left(px(x * k - 1.0)).top(px(4. * k)).w(px(2.)).h(px((plan::BUTTON - 8.) * k))).when(vertical, |d| d.top(px(x * k - 1.0)).left(px(4. * k)).h(px(2.)).w(px((plan::BUTTON - 8.) * k))).rounded_full().bg(accent));
             }
@@ -1414,8 +1651,24 @@ impl Render for RightIsland {
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
         let snow = (grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
-        super::host::island_box(pal, fallback, k)
+        let unified_solid = super::host::unified_solid(cx);
+        let box_el = if unified_solid {
+            let r = px(rf_win::dock::layout::radius() * k);
+            div()
+                .size_full()
+                .text_size(px(13. * k))
+                .text_color(pal.text().hsla())
+                .when(fallback, |d| {
+                    d.bg(pal.fallback_fill().hsla())
+                        .when(!vertical, |d| d.rounded_r(r))
+                        .when(vertical, |d| d.rounded_b(r))
+                })
+        } else {
+            super::host::island_box(pal, fallback, k, super::host::bar_line_side(cx))
+        };
+        box_el
             .children(snow)
+            .child(super::drop_hint::end_lost_drag())
             // a right click: the island's menu for what is under the pointer (`island_menu`; Shift+Right-click always opens the full
             // glass menu; the controls are told from the glass by their boxes, `empty.rs::right_controls`, which mirror the row below
             // in its order and distances: tray strip, the island's own buttons, separator, clock, bell; change one, change both)
@@ -1460,7 +1713,10 @@ impl Render for RightIsland {
                                 super::tray_tip::press(cx);
                                 cx.stop_propagation();
                             })
-                            .child(show_desktop_strip(pal, k, vertical)),
+                            // (on the strip, not on this box: the strip reaches past it to the island's end, where the pointer goes)
+                            .child(show_desktop_strip(pal, k, vertical).on_drag_move::<ExternalPaths>(cx.listener(|me, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                                me.drag_over_strip(ev.bounds.contains(&ev.event.position), cx)
+                            }))),
                     )
                 }),
         )
@@ -1510,6 +1766,23 @@ mod tests {
         assert_eq!(super::wheel_step(Some(&step(1)), true), 1);
         assert_eq!(super::wheel_step(Some(&step(1)), false), 1);
         assert_eq!(super::wheel_step(Some(&step(250)), true), 100, "a number written by hand above the whole is the whole");
+    }
+
+    #[test]
+    fn the_network_tip_says_the_connection_and_the_speed_under_it() {
+        use super::net_speed::Texts;
+        use super::{NetworkSnapshot, network_tip};
+        use rf_win::sysstatus::network::{Link, Reach};
+        crate::dock_page::while_turkish(|| {
+            let cable = NetworkSnapshot { available: true, link: Link::Ethernet, reach: Reach::Internet, ..Default::default() };
+            let speed = Texts { down: "1,20 MB/sn".into(), up: "0 KB/sn".into() };
+            assert_eq!(network_tip(Some(cable.clone()), None), "Ethernet: Bağlı");
+            assert_eq!(network_tip(Some(cable), Some(&speed)), "Ethernet: Bağlı\nİndirme 1,20 MB/sn, yükleme 0 KB/sn");
+            assert_eq!(network_tip(Some(NetworkSnapshot { available: true, ..Default::default() }), None), "Ağ: Bağlı değil");
+            // not read yet, or Windows does not tell: the name alone, not "not connected"
+            assert_eq!(network_tip(None, None), "Ağ");
+            assert_eq!(network_tip(Some(NetworkSnapshot::default()), None), "Ağ");
+        });
     }
 
     #[test]

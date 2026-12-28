@@ -33,6 +33,16 @@ enum State {
     Missing { tries: u8, at: Instant },
 }
 
+impl State {
+    /// Returns the owned `RenderImage` held by this cache state, if one has been uploaded.
+    fn into_image(self) -> Option<Arc<RenderImage>> {
+        match self {
+            State::Ready(img) | State::Stale(img) | State::Refreshing { img, .. } | State::RefreshFailed { img, .. } => Some(img),
+            State::Loading { .. } | State::Missing { .. } => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct IconCache {
     map: HashMap<String, State>,
@@ -106,9 +116,10 @@ impl IconCache {
         }
     }
 
-    /// Forgets everything (the Start panel's icons: nothing of them is on show while they are asked for again).
-    pub fn clear(&mut self) {
-        self.map.clear();
+    /// Forgets everything and returns every cached picture so the caller can retire them from GPUI's sprite atlas.
+    #[must_use]
+    pub fn clear_returning(&mut self) -> Vec<Arc<RenderImage>> {
+        self.map.drain().filter_map(|(_, state)| state.into_image()).collect()
     }
 
     /// The bitmaps have the wrong size (the display scale or the dock's size changed): every finished icon stays on show until its new
@@ -147,7 +158,40 @@ impl IconCache {
         self.map.retain(|k, _| keep(k));
     }
 
-    #[cfg(test)]
+    /// Keeps only the entries whose key `keep` accepts and returns every evicted picture so the caller can retire it from GPUI's
+    /// sprite atlas.
+    #[must_use]
+    pub fn retain_returning(&mut self, keep: impl Fn(&str) -> bool) -> Vec<Arc<RenderImage>> {
+        let mut evicted = Vec::new();
+        let old = std::mem::take(&mut self.map);
+        for (key, state) in old {
+            if keep(&key) {
+                self.map.insert(key, state);
+            } else if let Some(img) = state.into_image() {
+                evicted.push(img);
+            }
+        }
+        evicted
+    }
+
+    /// Evicts entries rejected by `keep`, then trims any excess above `limit`, returning every evicted picture for atlas retirement.
+    #[must_use]
+    pub fn prune_returning(&mut self, limit: usize, keep: impl Fn(&str) -> bool) -> Vec<Arc<RenderImage>> {
+        let mut evicted = self.retain_returning(keep);
+        if self.map.len() > limit {
+            let mut drop_keys: Vec<String> = self.map.keys().cloned().collect();
+            drop_keys.sort();
+            let excess = self.map.len() - limit;
+            for key in drop_keys.into_iter().take(excess) {
+                if let Some(img) = self.map.remove(&key).and_then(State::into_image) {
+                    evicted.push(img);
+                }
+            }
+        }
+        evicted
+    }
+
+    /// Number of entries currently tracked in the cache (ready, stale, loading, or missing).
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -185,8 +229,10 @@ pub type SharedLoad = OnceLock<Option<Vec<rf_win::thumbs::Bgra>>>;
 /// the same window event a few milliseconds later, and its shell call would otherwise be made again.
 pub const SHARE_LINGER: Duration = Duration::from_millis(400);
 
-/// The loads in progress or lingering: the icon's key and the sizes asked for, and the load. A load nobody holds any more is gone.
-static LOADS: Mutex<Vec<((String, Vec<u32>), Weak<SharedLoad>)>> = Mutex::new(Vec::new());
+/// The loads in progress or lingering: the icon's key, the sizes asked for and what the icon can come from (`middle::icon_shape`: two
+/// docks can hold different windows of one app, and a lone window brings its own icon), and the load. A load nobody holds any more
+/// is gone.
+static LOADS: Mutex<Vec<((String, (Vec<u32>, (Option<IconSource>, usize, isize))), Weak<SharedLoad>)>> = Mutex::new(Vec::new());
 
 /// [`load_levels`] for a dock that is not alone: the docks of monitors with the same dock unit ask for the same icon at the same sizes,
 /// and the second to ask waits for the first one's load and takes its pictures (a copy) instead of asking the shell and resampling
@@ -198,13 +244,15 @@ pub fn load_levels_shared(key: &str, srcs: &[IconSource], sizes: &[u32], shared:
         return (load_levels(srcs, sizes), None);
     }
     let load = {
+        let (first, windows, lone) = super::middle::icon_shape(srcs);
+        let shape = (first.cloned(), windows, lone);
         let mut loads = LOADS.lock().unwrap_or_else(|p| p.into_inner());
         loads.retain(|(_, w)| w.strong_count() > 0);
-        match loads.iter().find(|((k, s), _)| k == key && s == sizes).and_then(|(_, w)| w.upgrade()) {
+        match loads.iter().find(|((k, (s, from)), _)| k == key && s == sizes && *from == shape).and_then(|(_, w)| w.upgrade()) {
             Some(load) => load,
             None => {
                 let load = Arc::new(SharedLoad::new());
-                loads.push(((key.to_string(), sizes.to_vec()), Arc::downgrade(&load)));
+                loads.push(((key.to_string(), (sizes.to_vec(), shape)), Arc::downgrade(&load)));
                 load
             }
         }
@@ -290,6 +338,17 @@ mod tests {
         assert!(!c.start_loading("app:x", t), "the tries are used up");
         assert!(c.mark_stale_key("app:x"), "the source changed");
         assert!(c.start_loading("app:x", t), "the new source is asked for with fresh tries");
+    }
+
+    #[test]
+    fn docks_share_a_load_only_for_the_same_windows_of_an_app() {
+        // (made-up window handles: every load fails at once, what counts is which load a dock is handed)
+        let w = IconSource::Window;
+        let held = |srcs: &[IconSource]| load_levels_shared("test-shape-1", srcs, &[44], true).1.expect("held");
+        let (lone, group) = (held(&[w(1)]), held(&[w(1), w(2), w(3)]));
+        assert!(!Arc::ptr_eq(&lone, &held(&[w(2)])), "another dock holds another window of the app: its own icon, not this one's");
+        assert!(!Arc::ptr_eq(&lone, &group), "a lone window brings its own icon, a group does not");
+        assert!(Arc::ptr_eq(&group, &held(&[w(1), w(3), w(2)])), "the same group in another order is still one load");
     }
 
     #[test]
@@ -434,5 +493,45 @@ mod tests {
         c.mark_stale();
         assert_eq!(c.len(), 0, "a load in flight has no picture to keep");
         assert!(c.start_loading("a", t));
+    }
+
+    #[test]
+    fn clear_and_retain_returning_hand_back_only_evicted_pictures() {
+        let mut c = IconCache::default();
+        let t = Instant::now();
+        let (a, b) = (picture(), picture());
+        c.start_loading("keep", t);
+        c.finish("keep", Some(a.clone()), t);
+        c.start_loading("drop", t);
+        c.finish("drop", Some(b.clone()), t);
+        c.start_loading("loading", t);
+
+        let evicted = c.retain_returning(|k| k == "keep");
+        assert_eq!(c.len(), 1);
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &b));
+        assert!(c.get("keep").is_some());
+
+        let cleared = c.clear_returning();
+        assert_eq!(c.len(), 0);
+        assert_eq!(cleared.len(), 1);
+        assert!(Arc::ptr_eq(&cleared[0], &a));
+    }
+
+    #[test]
+    fn prune_returning_drops_unwanted_and_caps_cache_at_limit() {
+        let mut c = IconCache::default();
+        let t = Instant::now();
+        for i in 0..100 {
+            let k = if i < 20 { format!("old:{i}@22") } else { format!("cur:{i}@33") };
+            c.start_loading(&k, t);
+            c.finish(&k, Some(picture()), t);
+        }
+        let evicted = c.prune_returning(64, |k| k.ends_with("@33"));
+        assert_eq!(c.len(), 64);
+        assert_eq!(evicted.len(), 36, "20 old-DPI icons + 16 excess current-DPI icons retired");
+        for i in 0..20 {
+            assert!(c.get(&format!("old:{i}@22")).is_none());
+        }
     }
 }

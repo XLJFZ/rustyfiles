@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GlobalHotKey.apply()
         Shortcuts.installMouseMonitor()
         MountWatcher.start()
+        setLeftOutListener(listener: LeftOutLinks())
         // sizes and dates speak the interface's language ("bayt", decimal comma)
         setEnglish(on: !AppSettings.speaksTurkish)
         // with its own words where it has them: "Przed chwilą", "5 min temu", "1,50 MB"
@@ -267,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // open as tabs of one window, as the Windows app does with its command line (125);
         // ones that are gone are passed over
         var target: BrowserWindowController?
+        var picked: [String: [String]] = [:]
         for url in urls {
             if SmartFolder.isSmartFolder(url) {
                 openWindow(at: SmartFolder.url(url))
@@ -279,7 +281,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // window setting as a folder instead of always opening a new window (issue 4587).
             let shown = asFolder ? url : url.deletingLastPathComponent()
             let selecting: String? = asFolder ? nil : url.lastPathComponent
-            if let t = target {
+            if let selecting { picked[shown.path, default: []].append(selecting) }
+            // Tabs › Switch to the tab that already shows a folder: the frontmost window's first, with
+            // every file shown at once selected in it.
+            let windows = NSApp.orderedWindows.compactMap { $0.windowController as? BrowserWindowController } + controllers
+            if AppSettings.reuseExistingTab, let open = windows.first(where: { $0.showOpenTab(shown, selecting: picked[shown.path] ?? []) }) {
+                target = open
+            } else if let t = target {
                 t.openTab(shown, activate: true, selecting: selecting)
             } else if !AppSettings.externalInNewWindow, let front = frontController {
                 // General › Folders opened from other apps open in a new window; off: a tab

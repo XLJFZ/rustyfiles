@@ -48,7 +48,7 @@ impl Drive {
         format!("{label} ({}:)", self.letter)
     }
     pub fn used_fraction(&self) -> f32 {
-        if self.total == 0 { 0.0 } else { 1.0 - self.free as f32 / self.total as f32 }
+        if self.total == 0 || self.no_media { 0.0 } else { 1.0 - self.free as f32 / self.total as f32 }
     }
 }
 
@@ -398,6 +398,12 @@ mod tests {
         assert_eq!(z.label, r"media (\\nas-rf-test-2294)");
         assert_eq!(z.root, std::path::PathBuf::from(r"Z:\"));
         assert_eq!(drives[1].kind, super::DriveKind::Fixed, "a connected letter keeps what it is");
+    }
+
+    #[test]
+    fn no_media_drive_reports_zero_used_fraction() {
+        let d = super::Drive { root: r"D:\".into(), letter: 'D', label: String::new(), kind: super::DriveKind::Fixed, total: 500_000_000_000, free: 0, fs: String::new(), external: false, no_media: true };
+        assert_eq!(d.used_fraction(), 0.0);
     }
 
     #[test]

@@ -71,11 +71,6 @@ pub fn installed_in(root: &Path, id: &str) -> bool {
     valid_id(id) && root.join(id).join("theme.toml").is_file()
 }
 
-/// [`installed_in`] for the user's themes folder.
-pub fn installed(id: &str) -> bool {
-    crate::themes::dir().is_some_and(|d| installed_in(&d, id))
-}
-
 /// Brings `info`'s `theme.toml` into `<root>\<id>\`: downloaded, checked against the list's SHA-256, read as a theme (a file that
 /// holds no colour is not one) and only then written. Blocking.
 pub fn install_in(root: &Path, info: &ThemeInfo, cancelled: &dyn Fn() -> bool) -> Result<PathBuf, String> {

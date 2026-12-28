@@ -25,6 +25,18 @@ cargo run --release -p rf-app --bin rustyfiles   # run it
 cargo test -p rf-app -p rf-win -p rf-core        # the main test suites
 ```
 
+If you build several worktrees or run AI agents at the same time, use the guard:
+
+```
+scripts\cargo-guard.cmd test -p rf-app -p rf-win -p rf-core   # Windows
+scripts/cargo-guard.sh test -p rf-app -p rf-win -p rf-core     # Linux and macOS
+```
+
+It runs one cargo build at a time, at most 4 compiler jobs, without incremental cache or
+dev/test debug info, at a lower priority, so parallel builds share the machine and disk instead
+of competing for them. With a shared Cargo `build.build-dir`, use `cargo clean -p <crate>`, not
+plain `cargo clean`, which empties the cache of every project using it.
+
 Try your change in a copy that does not touch your own settings:
 
 ```

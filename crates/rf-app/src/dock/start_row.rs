@@ -157,7 +157,7 @@ impl StartView {
             .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).text_color(secondary))
             .child(
                 div().relative().flex_1().min_w_0().h_full().flex().items_center().children(word).child(
-                    rf_ui::size::dock_input(crate::text_menu::input(&self.input).appearance(false).font_family(rf_ui::theme::system_font(cx)), font).flex_1().min_w_0(),
+                    rf_ui::size::dock_input(crate::text_menu::input(&self.input).appearance(false).font_family(crate::dock::host::dock_input_font(cx)), font).flex_1().min_w_0(),
                 ),
             )
     }

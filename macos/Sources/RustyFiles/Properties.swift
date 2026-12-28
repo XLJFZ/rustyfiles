@@ -317,7 +317,7 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         let u = urls[0]
         let folder = Self.isFolder(u)
         let v = try? u.resourceValues(forKeys: [
-            .localizedTypeDescriptionKey, .contentTypeKey, .fileSizeKey, .totalFileAllocatedSizeKey, .creationDateKey,
+            .isDirectoryKey, .localizedTypeDescriptionKey, .contentTypeKey, .fileSizeKey, .totalFileAllocatedSizeKey, .creationDateKey,
             .contentModificationDateKey, .contentAccessDateKey, .isHiddenKey, .isUserImmutableKey, .hasHiddenExtensionKey, .tagNamesKey, .volumeIsRootFileSystemKey,
         ])
 
@@ -350,7 +350,8 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
             rows += [(String(localized: "Size"), sizeValue), (String(localized: "Size on disk"), diskValue)]
         }
         card(rows)
-        if folder { measure() }
+        // a package (an app) is a folder on the disk, with no size of its own
+        if folder { measure() } else if v?.isDirectory == true { measurePackage(u) }
 
         card([
             (String(localized: "Created"), value(Self.when(v?.creationDate))),
@@ -495,6 +496,23 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                 }
             }
             post(true)
+        }
+    }
+
+    /// Size and size on disk of a package, with the list's walk: measure() would download folders still in the cloud.
+    private func measurePackage(_ u: URL) {
+        [sizeValue, diskValue].forEach { $0.stringValue = String(localized: "Calculating…") }
+        let token = work
+        DispatchQueue.global(qos: .userInitiated).async {
+            let size = folderSize(path: u.path)
+            let disk = folderSizeWith(path: u.path, onDisk: true)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard token == self.work else { return }
+                    self.sizeValue.stringValue = Self.long(size)
+                    self.diskValue.stringValue = Self.long(disk)
+                }
+            }
         }
     }
 

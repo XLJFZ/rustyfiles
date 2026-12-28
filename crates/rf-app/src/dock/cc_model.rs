@@ -501,6 +501,14 @@ pub fn mixer_slot(apps: &[usize], slot: usize) -> Option<(usize, Option<usize>)>
     None
 }
 
+/// A slider of the mixer was set to `level`: it is kept beside the levels of the other sliders set since the list was last read
+/// (the list is read only every few seconds: with one place for all of them, moving the next slider drew the one before at its old
+/// level again until then).
+pub fn mixer_set<K: PartialEq>(set: &mut Vec<(K, f32)>, key: K, level: f32) {
+    set.retain(|(k, _)| *k != key);
+    set.push((key, level));
+}
+
 /// The width the open item of a row of `items` has, when the row is `room` wide: what the others, as round buttons, leave it.
 pub fn open_width(items: usize, room: f32) -> f32 {
     (room - items.saturating_sub(1) as f32 * (HEAD + ROW_GAP)).max(0.0)
@@ -935,6 +943,17 @@ pub fn sound_device_text(s: &AudioSnapshot, w: Words) -> String {
     if s.device.trim().is_empty() { (w.tr)("Ses aygıtı").to_string() } else { s.device.clone() }
 }
 
+/// How long the media card stays when its session goes away. Chrome ends its session at every change of track on some sites and
+/// starts the next one a moment later (one to four seconds in a video on Discord, 2026-12-26): the card went and came back, and the
+/// whole panel shrank and grew with it.
+pub const MEDIA_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the media card is left as it is for [`MEDIA_WAIT`] now that `new` came in: only when it showed a session (`had`) and there
+/// is none left. A machine with no media service has nothing to wait for.
+pub fn waits_for_media(had: bool, new: &rf_win::sysstatus::media::MediaSnapshot) -> bool {
+    had && new.available && new.session.is_none()
+}
+
 /// The three lines of the media card: the program, the title, the artist. A session without a title shows the program's name
 /// there and nothing under it.
 pub fn media_lines(s: &MediaSession, w: Words) -> (String, String, String) {
@@ -1003,6 +1022,11 @@ pub fn battery_icon(s: &BatterySnapshot) -> L {
     if s.charging {
         return L::BatteryCharging;
     }
+    // plugged in, and Windows says it is not filling: full, or held at a charge limit (issue 6490: the same picture as on battery, so
+    // nothing changed when the charger went in)
+    if s.on_ac {
+        return L::BatteryPlugged;
+    }
     match s.percent {
         None => L::Battery,
         Some(0..=10) => L::BatteryWarning,
@@ -1030,7 +1054,7 @@ pub struct BatteryBlock {
     pub fill: f32,
     /// The number in it ("85"), without the percent sign as on the phone; empty when Windows does not know the level.
     pub number: String,
-    /// A bolt while it charges, an exclamation mark (`L::TriangleAlert`, drawn as a bare "!") when it is all but empty, a leaf with
+    /// A bolt while it charges, a plug while it is plugged in and not filling, an exclamation mark (`L::TriangleAlert`, drawn as a bare "!") when it is all but empty, a leaf with
     /// battery saver.
     pub glyph: Option<L>,
     /// The fill's colour: the text's, green while it charges, orange and red as it runs low.
@@ -1047,6 +1071,8 @@ pub fn battery_block(s: &BatterySnapshot) -> BatteryBlock {
         // Windows turns on by itself at 20 % and so would always be there by then.)
         glyph: if s.charging {
             Some(L::Zap)
+        } else if s.on_ac {
+            Some(L::Plug)
         } else if tone == BatteryTone::Critical {
             Some(L::TriangleAlert)
         } else {
@@ -1815,7 +1841,7 @@ mod tests {
     #[test]
     fn the_battery_block_fills_to_the_level_and_says_the_state_before_the_number() {
         let full = battery_block(&bat(Some(80), false, true, false));
-        assert_eq!(full, BatteryBlock { fill: 0.8, number: "80".into(), glyph: None, tone: BatteryTone::Plain });
+        assert_eq!(full, BatteryBlock { fill: 0.8, number: "80".into(), glyph: Some(L::Plug), tone: BatteryTone::Plain });
         let charging = battery_block(&bat(Some(45), true, true, false));
         assert_eq!((charging.glyph, charging.tone), (Some(L::Zap), BatteryTone::Charging));
         let low = battery_block(&bat(Some(12), false, false, false));
@@ -1843,6 +1869,17 @@ mod tests {
         assert_eq!(battery_text(&bat(Some(18), false, false, true), EN).subtitle, "18% · Battery saver");
         assert_eq!(battery_text(&bat(None, false, true, false), TR).subtitle, "Prize takılı");
         assert_eq!(battery_text(&bat(None, false, false, false), TR).subtitle, "");
+    }
+
+    #[test]
+    fn the_media_card_waits_for_the_next_track() {
+        use rf_win::sysstatus::media::MediaSnapshot;
+        let none = MediaSnapshot { available: true, ..Default::default() };
+        let some = MediaSnapshot { available: true, session: Some(MediaSession { app: "Chrome".into(), title: "Song".into(), artist: "Artist".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, can_seek: true, artwork: None }), ..Default::default() };
+        assert!(waits_for_media(true, &none), "the session ended: the next track's comes in a moment");
+        assert!(!waits_for_media(true, &some), "the next track is there: shown at once");
+        assert!(!waits_for_media(false, &none), "nothing was shown: nothing to keep");
+        assert!(!waits_for_media(true, &MediaSnapshot::default()), "no media service");
     }
 
     #[test]
@@ -1880,6 +1917,9 @@ mod tests {
         assert_eq!(battery_icon(&bat(Some(50), false, false, false)), L::BatteryMedium);
         assert_eq!(battery_icon(&bat(Some(95), false, false, false)), L::BatteryFull);
         assert_eq!(battery_icon(&bat(Some(5), true, true, false)), L::BatteryCharging, "charging wins over low");
+        for percent in [5, 80, 100] {
+            assert_eq!(battery_icon(&bat(Some(percent), false, true, false)), L::BatteryPlugged, "in, and not filling: its own picture (issue 6490)");
+        }
         assert_eq!(battery_icon(&bat(None, false, false, false)), L::Battery);
     }
 
@@ -1981,7 +2021,7 @@ mod tests {
 
 #[cfg(test)]
 mod mixer_tests {
-    use super::{Detail, detail_rows, mixer_rows, mixer_slot};
+    use super::{Detail, detail_rows, mixer_rows, mixer_set, mixer_slot};
 
     /// The mixer opens from the sound card like the lists of devices, and its rows are the devices' sections.
     #[test]
@@ -2001,6 +2041,16 @@ mod mixer_tests {
         assert_eq!(all, [Some((0, None)), Some((0, Some(0))), Some((0, Some(1))), Some((1, None)), Some((2, None)), Some((2, Some(0))), None]);
         assert_eq!(mixer_slot(&[], 0), None);
         assert_eq!(mixer_slot(&[0], 1), None);
+    }
+
+    /// A program's level set in the mixer stays when the next program's slider is moved, and a slider moved again has its newest.
+    #[test]
+    fn a_level_set_in_the_mixer_stays_when_the_next_slider_is_moved() {
+        let mut set = Vec::new();
+        mixer_set(&mut set, "first", 0.4);
+        mixer_set(&mut set, "second", 0.7);
+        mixer_set(&mut set, "second", 0.6);
+        assert_eq!(set, [("first", 0.4), ("second", 0.6)]);
     }
 }
 

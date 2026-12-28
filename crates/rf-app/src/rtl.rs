@@ -2,6 +2,17 @@ use gpui::{App, Entity, Styled, Window};
 use rf_ui::input::InputState;
 pub use rf_ui::input::{first_strong_is_rtl, has_rtl};
 
+/// The filled part of a slider's track, held at the track's left whichever way the window reads. A slider's thumb and the pointer on
+/// it are measured from the left; an ordinary child of the track went to its right in Arabic, away from the thumb (issue 6929).
+pub fn from_the_left<E: Styled>(part: E) -> E {
+    part.absolute().top_0().left_0()
+}
+
+/// Which of `n` places, counted from the left, the `i`th child of a row stands at (a row runs from the right in a right-to-left window).
+pub fn place_from_the_left(i: usize, n: usize, rtl: bool) -> usize {
+    if rtl { n.saturating_sub(i + 1) } else { i }
+}
+
 /// Isolate each component only in the displayed copy. Adjacent Arabic folder names
 /// otherwise swap places around neutral separators in a single text run.
 pub fn display_path(path: &str) -> String {
@@ -145,6 +156,26 @@ pub fn at_trailing_edge<E: Styled>(el: E, rtl: bool) -> E {
     if rtl { el.left_0() } else { el.right_0() }
 }
 
+/// The opposite of [`at_trailing_edge`]: where a column begins.
+pub fn at_leading_edge<E: Styled>(el: E, rtl: bool) -> E {
+    if rtl { el.right_0() } else { el.left_0() }
+}
+
+/// An element `width` wide, standing just past the edge a column ends at.
+pub fn past_trailing_edge<E: Styled>(el: E, width: f32, rtl: bool) -> E {
+    if rtl { el.left(gpui::px(-width)) } else { el.right(gpui::px(-width)) }
+}
+
+/// The key a Left or Right arrow stands for in a row or a tree that runs along the text: right to left, Left goes on and Right goes
+/// back. Every other key is itself.
+pub fn key_along_reading(key: &str, rtl: bool) -> &str {
+    match key {
+        "left" if rtl => "right",
+        "right" if rtl => "left",
+        _ => key,
+    }
+}
+
 /// How much wider a drag of its handle from `from` to `to` makes a column. The pointer's place is never mirrored, and right to left
 /// a column grows to the left. (issue 5608)
 pub fn widened(from: f32, to: f32, rtl: bool) -> f32 {
@@ -246,5 +277,19 @@ mod tests {
         assert_eq!(size_after_name("3.70 غيغابايت"), "\u{202B}3.70 غيغابايت\u{202C}");
         assert_eq!(size_after_name("3.70 GB"), "3.70 GB");
         assert_eq!(size_after_name("3,70 ГБ"), "3,70 ГБ");
+    }
+
+    #[test]
+    fn a_rows_children_are_counted_from_the_left() {
+        assert_eq!((0..4).map(|i| place_from_the_left(i, 4, false)).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!((0..4).map(|i| place_from_the_left(i, 4, true)).collect::<Vec<_>>(), [3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn only_left_and_right_change_with_the_reading_direction() {
+        for (key, rtl) in [("left", "right"), ("right", "left"), ("up", "up"), ("home", "home"), ("enter", "enter")] {
+            assert_eq!(key_along_reading(key, true), rtl);
+            assert_eq!(key_along_reading(key, false), key);
+        }
     }
 }

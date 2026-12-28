@@ -57,6 +57,8 @@ impl Drives {
 
     pub(super) fn active(&self) -> bool { !self.items.is_empty() }
 
+    pub(super) fn holds(&self, name: &str) -> bool { self.items.iter().any(|d| d.name == name) }
+
     fn reserved(&self) -> u32 {
         self.items.iter().filter_map(|d| drives::letter_bit(d.letter)).fold(0, |m, b| m | b)
     }

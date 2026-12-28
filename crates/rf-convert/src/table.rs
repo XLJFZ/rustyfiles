@@ -89,8 +89,14 @@ pub enum Cell {
     Text(String),
     Int(i64),
     Number(f64),
+    /// A number of a CSV file whose text ends in zeros after the point, and that text: `19.90` is not to become `19.9` in another text.
+    Decimal(f64, String),
     Bool(bool),
+    /// A truth value of a CSV file written another way than `TRUE` and `FALSE`, and that text: `true` is not to become `TRUE`.
+    BoolAs(bool, String),
     Date(Stamp),
+    /// A date and time of a CSV file written another way than `2024-05-01 13:30:00`, and that text.
+    DateAs(Stamp, String),
 }
 
 /// A number as text: a whole one without a point, any other as the shortest text that reads back the same.
@@ -106,6 +112,7 @@ impl Cell {
             Cell::Text(s) => s.clone(),
             Cell::Int(i) => i.to_string(),
             Cell::Number(n) => number_text(*n),
+            Cell::Decimal(_, s) | Cell::BoolAs(_, s) | Cell::DateAs(_, s) => s.clone(),
             Cell::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
             Cell::Date(d) => d.iso(' '),
         }
@@ -116,7 +123,7 @@ impl Cell {
     }
 
     pub fn is_number(&self) -> bool {
-        matches!(self, Cell::Int(_) | Cell::Number(_))
+        matches!(self, Cell::Int(_) | Cell::Number(_) | Cell::Decimal(..))
     }
 
     /// What a field of a CSV file stands for: a number, a truth value or a date when it is plainly one, else its text. "Plainly" is
@@ -126,14 +133,13 @@ impl Cell {
         if field.is_empty() {
             return Cell::Empty;
         }
-        if field.eq_ignore_ascii_case("true") {
-            return Cell::Bool(true);
-        }
-        if field.eq_ignore_ascii_case("false") {
-            return Cell::Bool(false);
+        for (b, word) in [(true, "TRUE"), (false, "FALSE")] {
+            if field.eq_ignore_ascii_case(word) {
+                return if field == word { Cell::Bool(b) } else { Cell::BoolAs(b, field.to_string()) };
+            }
         }
         if let Some(d) = Stamp::parse(field) {
-            return Cell::Date(d);
+            return if field == d.iso(' ') { Cell::Date(d) } else { Cell::DateAs(d, field.to_string()) };
         }
         let dotted;
         let s = if comma_decimal && field.matches(',').count() == 1 && !field.contains('.') {
@@ -158,7 +164,7 @@ impl Cell {
         }
         match s.parse::<f64>() {
             // ("-0" and "-0.0" keep their sign as text: a number would lose it)
-            Ok(n) if n != 0.0 || !s.starts_with('-') => Cell::Number(n),
+            Ok(n) if n != 0.0 || !s.starts_with('-') => if frac.is_some_and(|f| f.ends_with('0')) { Cell::Decimal(n, s.to_string()) } else { Cell::Number(n) },
             _ => Cell::Text(field.to_string()),
         }
     }
@@ -338,7 +344,7 @@ fn read_workbook(source: &Path) -> Result<Workbook> {
                         Data::Bool(b) => Cell::Bool(*b),
                         Data::DateTime(dt) => excel_date(dt),
                         Data::DateTimeIso(s) => Stamp::parse(s.trim_end_matches('Z')).map(Cell::Date).unwrap_or_else(|| Cell::Text(s.clone())),
-                        Data::DurationIso(s) => Cell::Text(s.clone()),
+                        Data::DurationIso(s) => Cell::Text(iso_duration(s).unwrap_or_else(|| s.clone())),
                         Data::Error(e) => Cell::Text(e.to_string()),
                     })
                     .collect::<Vec<_>>()
@@ -348,6 +354,31 @@ fn read_workbook(source: &Path) -> Result<Workbook> {
     }
     anyhow::ensure!(!sheets.is_empty(), "the workbook has no sheet with cells");
     Ok(sheets)
+}
+
+/// The time of an ODS cell (`PT13H30M00S`) as `excel_date` writes one: `13:30:00`, hours past 24 counted. `None` for what is no such text.
+fn iso_duration(s: &str) -> Option<String> {
+    let (sign, s) = s.strip_prefix('-').map_or(("", s), |rest| ("-", rest));
+    let mut rest = s.strip_prefix('P').filter(|r| !r.is_empty())?;
+    let (mut secs, mut in_time) = (0.0, false);
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('T').filter(|r| !r.is_empty()) {
+            (rest, in_time) = (r, true);
+            continue;
+        }
+        let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let n: f64 = rest[..end].parse().ok()?;
+        secs += n * match (rest.as_bytes()[end], in_time) {
+            (b'D', false) => 86400.0,
+            (b'H', true) => 3600.0,
+            (b'M', true) => 60.0,
+            (b'S', true) => 1.0,
+            _ => return None,
+        };
+        rest = &rest[end + 1..];
+    }
+    let secs = secs.round() as i64;
+    Some(format!("{sign}{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60))
 }
 
 /// An Excel date or time as a cell: a date (with its time when it has one), a time of day alone or a duration as text.
@@ -397,8 +428,16 @@ fn quoted_cell(f: &str) -> Cell {
 
 /// The separator the first lines use most, evenly: the one with the highest count that is the same in the first lines.
 fn guess_separator(text: &str) -> char {
+    // (`1,5;2,5`: the commas are decimal ones when each stands between two digits and there are semicolons too)
+    let head: String = text.chars().take(64 * 1024).collect();
+    let b = head.as_bytes();
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    let decimals = head.contains(';') && head.match_indices(',').all(|(i, _)| i > 0 && digit(i - 1) && digit(i + 1));
     let mut best = (',', 0usize);
     for sep in [',', ';', '\t', '|'] {
+        if sep == ',' && decimals {
+            continue;
+        }
         let counts: Vec<usize> = split_csv(text.get(..text.len().min(64 * 1024)).unwrap_or(text), sep).into_iter().take(20).map(|r| r.len()).collect();
         let first = counts.first().copied().unwrap_or(1);
         // (a separator splits every line into the same number of fields)
@@ -626,7 +665,14 @@ fn safe_part(name: &str) -> String {
 /// `source` converted to `to`, next to it, never over a file. A workbook of several sheets becomes one workbook for XLSX and ODS and a
 /// file a sheet (`name - Sheet.csv`) for the other formats; the sheets with nothing in them are left out of those. Gives the new files.
 pub fn convert_table_file(source: &Path, to: TableFormat, options: &TableOptions) -> Result<Vec<PathBuf>> {
-    let workbook = read_table(source)?;
+    let mut workbook = read_table(source)?;
+    // (the first row is the headings of these: the blank lines above a table are not)
+    if matches!(to, TableFormat::Json | TableFormat::Html | TableFormat::Markdown) {
+        for sheet in &mut workbook {
+            let blank = sheet.rows.iter().take_while(|r| r.iter().all(Cell::is_empty)).count();
+            sheet.rows.drain(..blank);
+        }
+    }
     let dir = source.parent().ok_or_else(|| anyhow::anyhow!("{} has no folder", source.display()))?;
     let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     if to.holds_sheets() {
@@ -663,6 +709,44 @@ pub fn convert_table_file(source: &Path, to: TableFormat, options: &TableOptions
 mod tests {
     use super::*;
 
+    #[test]
+    fn blank_lines_above_a_table_do_not_hide_its_headings() {
+        let dir = tmp("topblank");
+        let src = dir.join("data.csv");
+        std::fs::write(&src, "\n,\nname,qty\ntea,3\n\nbun,4\n").unwrap();
+        let made = |to| std::fs::read_to_string(&convert_table_file(&src, to, &TableOptions { compact_json: true, ..Default::default() }).unwrap()[0]).unwrap();
+        assert_eq!(made(TableFormat::Json), r#"[{"name":"tea","qty":3},{"name":null,"qty":null},{"name":"bun","qty":4}]"#);
+        assert_eq!(made(TableFormat::Markdown), "| name | qty |\n| --- | ---: |\n| tea | 3 |\n|  |  |\n| bun | 4 |\n");
+        assert!(made(TableFormat::Html).contains("<th>name</th><th>qty</th>"));
+        assert_eq!(made(TableFormat::Tsv), "\u{feff}\t\r\n\t\r\nname\tqty\r\ntea\t3\r\n\t\r\nbun\t4\r\n", "a file of lines keeps them");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_time_in_an_ods_file_reads_as_a_time() {
+        use std::io::Write as _;
+        assert_eq!(iso_duration("PT13H30M00S").as_deref(), Some("13:30:00"));
+        assert_eq!(iso_duration("PT07H05M09.6S").as_deref(), Some("07:05:10"));
+        assert_eq!(iso_duration("P1DT2H").as_deref(), Some("26:00:00"));
+        assert_eq!(iso_duration("-PT90M").as_deref(), Some("-01:30:00"));
+        for s in ["", "P", "PT", "P1DT", "P2Y", "PT5", "13:30"] {
+            assert_eq!(iso_duration(s), None, "{s}");
+        }
+        let path = std::env::temp_dir().join(format!("rf-convert-odstime-{}.ods", std::process::id()));
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        z.start_file("mimetype", o).unwrap();
+        z.write_all(b"application/vnd.oasis.opendocument.spreadsheet").unwrap();
+        z.start_file("META-INF/manifest.xml", o).unwrap();
+        z.write_all(b"<m:manifest xmlns:m=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"/>").unwrap();
+        z.start_file("content.xml", o).unwrap();
+        z.write_all(br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell office:value-type="time" office:time-value="PT13H30M00S"><text:p>13:30</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#).unwrap();
+        z.finish().unwrap();
+        let book = read_table(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(book.unwrap()[0].rows, [[Cell::Text("13:30:00".into())]]);
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rf-table-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -694,6 +778,13 @@ mod tests {
         }
         assert_eq!(Cell::infer("2023-02-29", false), Cell::Text("2023-02-29".into()), "a day that does not exist");
         assert_eq!(Cell::infer("2024-05-01", false).text(), "2024-05-01");
+    }
+
+    #[test]
+    fn decimal_commas_do_not_make_a_semicolon_file_a_comma_file() {
+        assert_eq!(parse_csv(b"1,5;2,5\n3,5;-4,25\n", None).unwrap(), [[Cell::Number(1.5), Cell::Number(2.5)], [Cell::Number(3.5), Cell::Number(-4.25)]]);
+        assert_eq!(guess_separator("a,b\n1,x;y\n"), ',');
+        assert_eq!(guess_separator("1,2\n3,4\n"), ',');
     }
 
     #[test]
@@ -753,7 +844,7 @@ mod tests {
     fn every_pair_keeps_the_cells() {
         let dir = tmp("pairs");
         let src = dir.join("data.csv");
-        std::fs::write(&src, "name,qty,price,ok,day,note\nçay,3,2.5,true,2024-05-01,\"a, \"\"b\"\"\"\nkahve,10,0.75,false,2024-05-02 08:30:00,007\n").unwrap();
+        std::fs::write(&src, "name,qty,price,ok,day,note\nçay,3,2.5,TRUE,2024-05-01,\"a, \"\"b\"\"\"\nkahve,10,0.75,FALSE,2024-05-02 08:30:00,007\n").unwrap();
         let expect = read_table(&src).unwrap();
         for via in [TableFormat::Xlsx, TableFormat::Ods, TableFormat::Json, TableFormat::Tsv] {
             let mid = convert_table_file(&src, via, &TableOptions::default()).unwrap();

@@ -11,6 +11,16 @@
 
 /// The result list's width while the pane stands beside it, logical px (the panel is 642 wide: the pane has the rest).
 pub const LIST_W: f32 = 296.0;
+/// Under this width the pane's rows leave out the keys beside their words: "Ctrl+Shift+Enter" alone filled a row there.
+pub const KEYS_MIN_W: f32 = 280.0;
+
+/// The result list's width in a panel `panel` px wide: [`LIST_W`], and in a narrower panel (Start's size 85 or 70 %, or one made
+/// narrower for its place) the same share of it. The list kept its 296 px there, so at 70 % the pane had about 150 px left and its
+/// words were cut to nothing.
+pub fn list_w(panel: f32) -> f32 {
+    let full = super::startpage::PANEL_W;
+    if panel >= full { LIST_W } else { (LIST_W * panel / full).round() }
+}
 /// The picture at the head of the pane.
 pub const ICON: f32 = 56.0;
 /// A row of the pane: an action, or a line of the app's jump list.
@@ -33,6 +43,8 @@ pub enum Kind {
     Web,
     /// A page of Windows' Settings or a Control Panel tool.
     Setting,
+    /// The answer to a typed calculation: opening it copies it.
+    Answer,
     /// The row that starts the main app in the background (the file index lives there).
     StartMain,
 }
@@ -118,7 +130,7 @@ pub fn actions(kind: Kind, f: Facts) -> Vec<Act> {
             v
         }
         Kind::Link => vec![Act::Open, Act::CopyLink],
-        Kind::Web | Kind::Setting | Kind::StartMain => vec![Act::Open],
+        Kind::Web | Kind::Setting | Kind::Answer | Kind::StartMain => vec![Act::Open],
     }
 }
 
@@ -192,7 +204,7 @@ mod tests {
 
     #[test]
     fn opening_is_always_first_and_every_kind_has_it() {
-        for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::StartMain] {
+        for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
             for f in [Facts::default(), Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, pin_start: true }] {
                 let a = actions(kind, f);
                 assert_eq!(a[0], Act::Open, "{kind:?}");
@@ -235,7 +247,7 @@ mod tests {
         assert!(!is_program_ext("txt") && !is_program_ext("") && !is_program_ext("lnk") && !is_program_ext("msi"));
         assert_eq!(actions(Kind::Folder, Facts::default()), [Act::Open, Act::Location, Act::CopyPath]);
         assert_eq!(actions(Kind::Link, Facts::default()), [Act::Open, Act::CopyLink]);
-        for kind in [Kind::Web, Kind::Setting, Kind::StartMain] {
+        for kind in [Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
             assert_eq!(actions(kind, Facts::default()), [Act::Open]);
         }
         let file = actions(Kind::File, Facts::default());
@@ -297,5 +309,18 @@ mod tests {
         let pane = super::super::startpage::PANEL_W - LIST_W;
         assert!(pane >= 320.0, "room for an action with its keys beside it: {pane}");
         assert!(LIST_W >= 260.0, "room for a result's name");
+    }
+
+    #[test]
+    fn a_small_start_shares_its_width_too() {
+        use super::super::startpage::{SIZE_CHOICES, dims};
+        for size in SIZE_CHOICES {
+            let w = dims(size).w;
+            let (list, pane) = (list_w(w), w - list_w(w));
+            assert!(list >= 200.0 && pane >= 230.0, "{size} %: list {list}, pane {pane}");
+            assert_eq!(size >= 85, pane >= KEYS_MIN_W, "{size} %: the keys beside the actions, pane {pane}");
+        }
+        assert_eq!(list_w(dims(100).w), LIST_W);
+        assert_eq!(list_w(dims(145).w), LIST_W);
     }
 }

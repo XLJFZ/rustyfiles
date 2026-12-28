@@ -61,6 +61,12 @@ impl RowIcons {
         (!self.windows.applies(is_dir)).then(classify)
     }
 
+    /// Windows' own icon of a drive, once it has come (see `FolderView::drive_root`).
+    pub fn drive(&self, images: &Entity<ImageCache>, root: &Path, cx: &mut App) -> Option<AnyElement> {
+        let im = images.update(cx, |c, cx| c.shell_icon_ui(&root.to_string_lossy(), f32::from(self.side) as u32, cx))?;
+        Some(img(im).size(self.side).flex_shrink_0().into_any_element())
+    }
+
     pub fn render(&self, images: &Entity<ImageCache>, dir: Option<&Path>, e: &Entry, animated_row: Option<usize>, cx: &mut App) -> AnyElement {
         let Some(dir) = dir else {
             // (no folder to ask Windows about, a phone's items: nothing is on its way, so ours is drawn whatever "Windows' icons
@@ -267,7 +273,7 @@ pub fn icon_ext(e: &Entry) -> &str {
 /// Every extension [`category_for_ext`] gives a kind (the same words, in the same order): what a search by kind asks for
 /// (`search_kinds`). An extension added to the match below belongs here too; a test holds the two together one way.
 pub const KNOWN_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "ico", "heic", "heif", "avif", "svg", "psd", "psb", "pdd", "raw", "cr2", "cr3",
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "ico", "heic", "heif", "hif", "avif", "svg", "psd", "psb", "pdd", "raw", "cr2", "cr3",
     "nef", "arw", "dng", "jfif", "exr", "jxl", "jxr", "wdp", "mp4", "mov", "mkv", "avi", "wmv", "webm", "m4v", "mpg", "mpeg",
     "flv", "mxf", "braw", "r3d", "m2ts", "mts", "3gp", "prproj", "aep", "drp", "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma",
     "opus", "aiff", "aif", "mid", "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso", "img", "vhd",
@@ -281,7 +287,7 @@ pub const KNOWN_EXTS: &[&str] = &[
 pub fn category_for_ext(ext: &str) -> Category {
     use Category::*;
     match ext {
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "ico" | "heic" | "heif" | "avif"
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "ico" | "heic" | "heif" | "hif" | "avif"
         | "svg" | "psd" | "psb" | "pdd" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "jfif" | "exr"
         // (JPEG XL, JPEG XR: pictured by the shell when a codec for them is installed, as jxl-winthumb is: issue 179)
         | "jxl" | "jxr" | "wdp" => Image,
@@ -333,6 +339,13 @@ pub fn has_own_icon(e: &Entry) -> bool {
 /// The types that are pictured as a matter of course: pictures, videos, PDFs and a few more.
 pub fn has_sure_thumbnail(e: &Entry) -> bool {
     !e.is_dir() && !e.is_cloud_placeholder() && sure_thumbnail_type(e)
+}
+
+/// The picture files whose thumbnail is smaller than the size asked for only when the picture itself is (issue 2542). Not the types
+/// that can answer with a small preview kept inside a big file (a Photoshop file, a camera's RAW), and not a file kept in the cloud,
+/// whose picture is the provider's.
+pub fn thumbnail_tells_real_size(e: &Entry) -> bool {
+    !e.is_dir() && !e.is_cloud_placeholder() && matches!(&*e.ext, "jpg" | "jpeg" | "jfif" | "png" | "bmp" | "gif" | "webp" | "tif" | "tiff")
 }
 
 fn sure_thumbnail_type(e: &Entry) -> bool {

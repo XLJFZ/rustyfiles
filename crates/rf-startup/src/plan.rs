@@ -327,7 +327,7 @@ pub enum Names {
 }
 
 /// A text for a line of a log: control characters (a NUL, a line break in a value name) become `?`, so that one entry is one line.
-pub(crate) fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 

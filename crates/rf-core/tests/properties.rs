@@ -16,13 +16,13 @@ fn namey() -> impl Strategy<Value = String> {
 
 proptest! {
     // Guards issue 370: a name that tidy_name gives back must be one Windows accepts for a rename: none of `\ / : * ? " < > |`,
-    // no control character, no space or dot at the end, no space at the start, no run of two spaces.
+    // no control character, no space or dot at the end, no space at the start. A run of two spaces only where one was typed (issue 6318).
     #[test]
     fn tidy_name_gives_a_name_windows_accepts(s in namey()) {
         let t = tidy_name(&s);
         prop_assert!(!t.chars().any(|c| "\\/:*?\"<>|".contains(c) || (c as u32) < 0x20), "{t:?}");
         prop_assert!(!t.ends_with(' ') && !t.ends_with('.') && !t.starts_with(' '), "{t:?}");
-        prop_assert!(!t.contains("  "), "{t:?}");
+        prop_assert!(s.contains("  ") || !t.contains("  "), "{t:?}");
     }
 
     // Guards the live rename box: tidying a name that was already tidied must not change it again, or the text would

@@ -1,4 +1,4 @@
-//! Settings -> Masaüstü (deneysel): the settings of the desktop that rustyfiles draws itself, on a page of their own, built the way the
+//! Settings -> Masaüstü: the settings of the desktop that rustyfiles draws itself, on a page of their own, built the way the
 //! Dock page is (`dock_page.rs`): ONE list, [`entries`], that the page draws and the Settings search reads, so the two cannot drift
 //! apart, and plain data that is tested without a window.
 //!
@@ -9,7 +9,7 @@
 //! THE DESKTOP HAS NO SWITCH OF ITS OWN. It comes with the dock (the one switch on the Dock page, `dock/parts.rs`): a dock over
 //! Explorer's desktop is two desktops. The page says so in one line.
 //!
-//! WHAT IS NOT, AND WHY: the icon size, "align to grid", auto arrange and the sort. They are the desktop's layout (`desktop-layout.json`),
+//! WHAT IS NOT, AND WHY: the icon size and spacing, "align to grid", auto arrange and the sort. They are the desktop's layout (`desktop-layout.json`),
 //! which the process that draws the desktop owns and writes; this page lives in the main app, and a second writer of that file would
 //! lose what the first one wrote. They are on the desktop's own right-click menu, and the page says so.
 
@@ -35,8 +35,8 @@ impl Section {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Section::General => t!("GENEL"),
-            Section::Icons => t!("SİMGELER"),
+            Section::General => t!("Genel"),
+            Section::Icons => t!("Masaüstü simgeleri"),
         }
     }
 }
@@ -98,7 +98,7 @@ pub(crate) fn whose_line() -> &'static str {
 
 /// Where the settings that are not on this page are.
 pub(crate) fn layout_line() -> &'static str {
-    t!("Simge boyutu, ızgaraya hizalama, otomatik düzenleme ve sıralama masaüstünün yerleşimine aittir: masaüstüne sağ tıklayınca açılan menüden değiştirilir.")
+    t!("Simge boyutu, simge aralığı, ızgaraya hizalama, otomatik düzenleme ve sıralama masaüstünün yerleşimine aittir: masaüstüne sağ tıklayınca açılan menüden değiştirilir.")
 }
 
 /// The line under the icons while the desktop itself is off.
@@ -127,6 +127,16 @@ pub(crate) fn entries() -> Vec<Entry> {
             t!("Dock çalışırken rustyfiles kendi masaüstünü çizer. Kapalıyken Windows'un masaüstü, simgeleri ve masaüstünü düzenleyen başka programlar olduğu gibi kalır ve bu sayfadaki diğer seçimler bir şey yapmaz."),
             None,
             Control::Switch(|s| s.shell_desktop_cover, |s, v| s.shell_desktop_cover = v),
+        ),
+        e(
+            "desktop-only",
+            "desktop_only",
+            General,
+            L::LayoutGrid,
+            t!("Yalnızca rustyfiles masaüstünü kullan"),
+            t!("Duvar kâğıdını ve simgeleri rustyfiles çizer, Dock çalışmaz. Görev çubuğu, Başlat, Windows tuşu ve Alt+Tab Windows'un kalır."),
+            None,
+            Control::Switch(|s| s.desktop_only, |s, v| s.desktop_only = v),
         ),
         e(
             "desktop-show-icons",
@@ -336,7 +346,7 @@ mod tests {
         let g = grouped(&entries());
         assert_eq!(g.iter().map(|(s, _)| *s).collect::<Vec<_>>(), Section::ALL.to_vec());
         let fields = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
-        assert_eq!(fields(Section::General), ["shell_desktop_cover", "desktop_show_icons", "desktop_corner_radius", "desktop_live_wallpaper", "desktop_hide_arrows", "desktop_copy_windows"]);
+        assert_eq!(fields(Section::General), ["shell_desktop_cover", "desktop_only", "desktop_show_icons", "desktop_corner_radius", "desktop_live_wallpaper", "desktop_hide_arrows", "desktop_copy_windows"]);
         assert_eq!(
             fields(Section::Icons),
             ["desktop_icon_this_pc", "desktop_icon_user_files", "desktop_icon_network", "desktop_icon_recycle_bin", "desktop_icon_control_panel"]
@@ -420,9 +430,9 @@ mod tests {
 
     #[test]
     fn the_desktop_comes_with_the_dock_unless_windows_own_is_kept_and_every_other_choice_is_a_dropdown() {
-        // Four switches: desktop shortcut arrows, "rustyfiles desktop", live wallpaper support, and the one-time request to copy Windows' layout. Everything else here is the desktop's own choices, saved before the desktop runs
+        // Five switches: desktop shortcut arrows, "rustyfiles desktop", desktop only, live wallpaper support, and the one-time request to copy Windows' layout. Everything else here is the desktop's own choices, saved before the desktop runs
         let switches: Vec<Entry> = entries().into_iter().filter(|e| matches!(e.control, Control::Switch(..))).collect();
-        assert_eq!(switches.iter().map(|e| e.field).collect::<Vec<_>>(), ["shell_desktop_cover", "desktop_live_wallpaper", "desktop_hide_arrows", "desktop_copy_windows"]);
+        assert_eq!(switches.iter().map(|e| e.field).collect::<Vec<_>>(), ["shell_desktop_cover", "desktop_only", "desktop_live_wallpaper", "desktop_hide_arrows", "desktop_copy_windows"]);
         assert_eq!(entries()[0].field, "shell_desktop_cover", "first on the page: it decides whether the rest does anything");
         // the desktop runs with the dock and stops with it
         let on = Settings { dock_enabled: true, ..Default::default() };
@@ -467,7 +477,7 @@ mod tests {
     fn the_page_says_what_is_not_on_it_and_where_it_is() {
         while_turkish(|| {
             assert!(layout_line().contains("sağ tıklayınca"));
-            for word in ["Simge boyutu", "ızgaraya hizalama", "otomatik düzenleme", "sıralama"] {
+            for word in ["Simge boyutu", "simge aralığı", "ızgaraya hizalama", "otomatik düzenleme", "sıralama"] {
                 assert!(layout_line().contains(word), "{word}");
             }
             assert!(whose_line().contains("hiçbir zaman değiştirilmez"));
@@ -478,7 +488,7 @@ mod tests {
     fn the_page_says_the_desktop_comes_with_the_dock_and_where_its_switch_is() {
         while_turkish(|| {
             let line = parts::desktop_comes_with_the_dock();
-            assert!(line.contains("Dock'la birlikte gelir") && line.contains("Dock sayfasındaki Dock anahtarı"), "{line}");
+            assert!(line.contains("Dock'la birlikte gelir") && line.contains("Dock sayfasındaki Dock anahtarı") && line.contains("yalnızca masaüstü"), "{line}");
             assert!(!line.contains("sayfanın başındaki"), "the Dock switch is not at the top of THIS page: {line}");
         });
     }

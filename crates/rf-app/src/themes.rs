@@ -74,18 +74,24 @@ pub fn dir() -> Option<PathBuf> {
 
 /// The theme folders there, by name.
 pub fn list() -> Vec<String> {
-    let Some(d) = dir() else { return Vec::new() };
-    let mut v: Vec<String> = std::fs::read_dir(d)
+    dir().and_then(|d| read_list(&d).ok()).unwrap_or_default()
+}
+
+/// [`list`] for the themes folder `d`, with the reason when it cannot be read: a backup without its themes must not look whole.
+pub fn read_list(d: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(d) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r?.collect::<Result<Vec<_>, _>>()?,
+    };
+    let mut v: Vec<String> = entries
         .into_iter()
-        .flatten()
-        .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         // (a store install unpacks into `.<id>.<pid>.install` first: one left by a crash is not a theme)
         .filter(|n| !n.starts_with('.'))
         .collect();
     v.sort_by_key(|s| s.to_lowercase());
-    v
+    Ok(v)
 }
 
 /// The theme in use (`""`: none). Called when the settings change.
@@ -373,10 +379,30 @@ pub fn icon_file(is_dir: bool, ext: &str, own_picture: bool) -> Option<PathBuf> 
     pick_icon(&t.icons, is_dir, ext, own_picture)
 }
 
+/// Whether the active theme defines `icons\folder-empty.*` (issue 3583).
+pub fn has_empty_folder_icon() -> bool {
+    current().is_some_and(|t| t.icons.contains_key("folder-empty"))
+}
+
+/// The theme's picture for a folder (`icons\folder-empty.*` when `empty`, falling back to `icons\folder.*`, issue 3583).
+pub fn folder_icon_file(empty: bool) -> Option<PathBuf> {
+    let t = current()?;
+    pick_folder_icon(&t.icons, empty)
+}
+
+/// Picks the theme's folder picture for an empty or non-empty folder (issue 3583). Pure.
+fn pick_folder_icon(icons: &HashMap<String, PathBuf>, empty: bool) -> Option<PathBuf> {
+    if empty {
+        icons.get("folder-empty").or_else(|| icons.get("folder")).cloned()
+    } else {
+        icons.get("folder").cloned()
+    }
+}
+
 /// [`icon_file`] for a given set of pictures. Pure.
 fn pick_icon(icons: &HashMap<String, PathBuf>, is_dir: bool, ext: &str, own_picture: bool) -> Option<PathBuf> {
     if is_dir {
-        return icons.get("folder").cloned();
+        return pick_folder_icon(icons, false);
     }
     let ext = ext.to_lowercase();
     if let Some(p) = icons.get(&ext).filter(|_| !ext.is_empty()) {
@@ -510,6 +536,36 @@ accent = \"#4CC3FF\"
         assert_eq!(pick_icon(&icons, false, "txt", false), Some(PathBuf::from("x.svg")), "any other file");
         assert_eq!(pick_icon(&icons, false, "exe", true), None, "a program's own icon stays");
         assert_eq!(pick_icon(&icons, false, "lnk", true), Some(PathBuf::from("lnk.svg")), "unless its extension has a picture");
+    }
+
+    /// Issue 3583: a theme folder can provide a separate `folder-empty` icon for empty folders while keeping `folder` as fallback.
+    #[test]
+    fn empty_folder_theme_icon_prefers_folder_empty_and_falls_back_to_folder() {
+        let both: HashMap<String, PathBuf> =
+            [("folder", "folder.ico"), ("folder-empty", "folder-empty.ico")].into_iter().map(|(k, v)| (k.to_string(), PathBuf::from(v))).collect();
+        assert_eq!(pick_folder_icon(&both, true), Some(PathBuf::from("folder-empty.ico")));
+        assert_eq!(pick_folder_icon(&both, false), Some(PathBuf::from("folder.ico")));
+
+        let only_folder: HashMap<String, PathBuf> = [("folder", "folder.svg")].into_iter().map(|(k, v)| (k.to_string(), PathBuf::from(v))).collect();
+        assert_eq!(pick_folder_icon(&only_folder, true), Some(PathBuf::from("folder.svg")));
+        assert_eq!(pick_folder_icon(&only_folder, false), Some(PathBuf::from("folder.svg")));
+
+        let only_empty: HashMap<String, PathBuf> = [("folder-empty", "empty.png")].into_iter().map(|(k, v)| (k.to_string(), PathBuf::from(v))).collect();
+        assert_eq!(pick_folder_icon(&only_empty, true), Some(PathBuf::from("empty.png")));
+        assert_eq!(pick_folder_icon(&only_empty, false), None);
+
+        // `load` picks up `folder-empty` with the same svg > png > ico priority as other icons
+        let root = std::env::temp_dir().join(format!("rf-theme-empty-{}", std::process::id()));
+        let icons_dir = root.join("icons");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&icons_dir).unwrap();
+        std::fs::write(icons_dir.join("folder.ico"), b"ico").unwrap();
+        std::fs::write(icons_dir.join("folder-empty.ico"), b"ico").unwrap();
+        std::fs::write(icons_dir.join("folder-empty.svg"), b"<svg/>").unwrap();
+        let theme = load(&root, "empty-test");
+        assert_eq!(theme.icons.get("folder"), Some(&icons_dir.join("folder.ico")));
+        assert_eq!(theme.icons.get("folder-empty"), Some(&icons_dir.join("folder-empty.svg")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

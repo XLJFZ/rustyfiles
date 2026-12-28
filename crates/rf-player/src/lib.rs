@@ -3,6 +3,7 @@
 mod audio_out;
 mod clock;
 mod convert;
+mod peaks;
 mod player;
 #[cfg(windows)]
 mod png;
@@ -37,6 +38,7 @@ mod stream;
 pub use audio_out::{AudioSink, NullSink, wasapi_sink};
 pub use clock::Clock;
 pub use convert::to_bgra;
+pub use peaks::{Wave, wave};
 pub use player::{Player, PlayerState};
 pub use present::{Presenter, render_offscreen};
 pub use source::{Frame, Media, Planes, can_open, open, open_abortable};

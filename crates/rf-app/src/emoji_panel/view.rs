@@ -10,7 +10,7 @@ use rf_ui::scrollbar::vertical_indicator;
 use rf_ui::tokens::{BORDER, icon, input, radius, space, typography};
 use rf_ui::tooltip;
 use rf_win::dock::panel;
-use rf_win::winkey::ClipKey;
+use rf_win::winkey::{ClipKey, EmojiEdit};
 use rf_win::inputlang::search::{Layout as Keyboard, Stroke};
 use super::query::Query;
 
@@ -21,8 +21,10 @@ use super::host;
 use super::tabs::{Tab, TextGrid};
 use super::grid::Layout;
 mod clipboard;
+mod field;
 mod text;
 use clipboard::Clipboard;
+use field::{Drag, FieldState, SearchText};
 use crate::glass_watch::{self, PopupGlass};
 use crate::theme::Palette;
 use crate::t;
@@ -97,6 +99,7 @@ struct Content {
     tone: u8,
     keyboard: Keyboard,
     query: Query,
+    field: FieldState,
     generation: u64,
     hover: Option<Preview>,
     opening: bool,
@@ -111,6 +114,7 @@ impl Content {
         self.focus = if matches!(self.focus, Focus::Picker(_)) { Focus::Tone } else { Focus::Picker(self.tone) };
         self.grid.strip = false;
         self.hover = None;
+        self.field.drag = Drag::None;
         self.query.accent = None;
         self.query.waiting.clear();
     }
@@ -180,7 +184,7 @@ impl Panel {
             if grid.layout != p.layout { grid.resize(p.layout); }
             Content {
                 index, grid, tone, generation: p.generation, keyboard, browse: None, query: Query::default(),
-                focus: Focus::Field, hover: None, opening: true,
+                field: FieldState::default(), focus: Focus::Field, hover: None, opening: true,
             }
         });
         cx.notify();
@@ -192,6 +196,7 @@ impl Panel {
         if let Some(c) = &mut self.content {
             c.query.accent = None;
             c.query.waiting.clear();
+            c.field.drag = Drag::None;
             c.grid.strip = false;
             c.focus = if keyboard { Focus::Tabs } else { Focus::Field };
             c.hover = None;
@@ -223,6 +228,7 @@ impl Panel {
             if let Some(browse) = &mut c.browse {
                 browse.resize(layout);
             }
+            c.field.drag = Drag::None;
             c.hover = None;
             cx.notify();
         }
@@ -231,6 +237,7 @@ impl Panel {
     pub fn closing(&mut self, cx: &mut Context<Self>) {
         if let Some(c) = self.content.as_mut() {
             c.opening = false;
+            c.field.drag = Drag::None;
         }
         if let Some(p) = &mut self.pages {
             p.opening = false;
@@ -282,10 +289,46 @@ impl Panel {
         cx.notify();
     }
 
+    pub fn dragging(&self) -> bool {
+        self.content.as_ref().is_some_and(|c| c.field.drag != Drag::None)
+    }
+
+    pub fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.content && c.field.drag != Drag::None {
+            c.field.drag = Drag::None;
+            cx.notify();
+        }
+    }
+
+    fn press_field(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(c) = self.content.as_mut().filter(|c| c.opening) else { return };
+        c.focus = Focus::Field;
+        c.grid.strip = false;
+        c.hover = None;
+        let at = c.field.layout.as_ref().map_or(c.query.text.len(), |l| c.query.display_to_text(l.hit(ev.position)));
+        match ev.click_count {
+            1 => c.query.set_caret(at, ev.modifiers.shift),
+            2 => c.query.select_word_at(at),
+            _ => { c.query.select_all(); }
+        }
+        // Only single-click drags extend selection; multi-click holds keep the popup open without clobbering the selection (issue 5981).
+        c.field.drag = if ev.click_count == 1 { Drag::Caret } else { Drag::Hold };
+        cx.notify();
+    }
+
+    fn drag_field(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(c) = self.content.as_mut().filter(|c| c.opening && c.field.drag == Drag::Caret) else { return };
+        let Some(l) = &c.field.layout else { return };
+        let at = c.query.display_to_text(l.hit(position));
+        c.query.set_caret(at, true);
+        cx.notify();
+    }
+
     fn clear(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.content.as_mut() else { return };
-        c.query.text.clear();
-        c.query.accent = None;
+        c.query.clear();
+        c.field.drag = Drag::None;
+        c.field.scroll_x = Pixels::ZERO;
         self.edited(cx);
     }
 
@@ -389,18 +432,61 @@ impl Panel {
             Stroke::Dead(accent) => {
                 c.focus = Focus::Field;
                 c.grid.strip = false;
-                if let Some(previous) = c.query.accent.replace(accent) {
-                    c.query.text.push(previous);
+                if c.query.dead(accent) {
                     self.edited(cx);
                 }
             }
             Stroke::Text(text) => {
-                c.query.append(&text);
-                self.edited(cx);
+                c.focus = Focus::Field;
+                c.grid.strip = false;
+                if c.query.append(&text) {
+                    self.edited(cx);
+                }
             }
             Stroke::Backspace => {
                 if matches!(c.focus, Focus::Picker(_)) { c.focus = Focus::Field; }
-                if c.query.backspace() {
+                if c.query.backspace(false) {
+                    self.edited(cx);
+                }
+            }
+            Stroke::Edit(edit) => {
+                if matches!(c.focus, Focus::Picker(_)) { c.focus = Focus::Field; }
+                let rtl = rf_ui::input::first_strong_is_rtl(&c.query.text);
+                let mut mutated = false;
+                let acted = match edit {
+                    EmojiEdit::SelectAll => c.query.select_all(),
+                    EmojiEdit::Copy => {
+                        let ok = c.query.has_selection();
+                        if ok { cx.write_to_clipboard(ClipboardItem::new_string(c.query.selected().to_owned())); }
+                        ok
+                    }
+                    EmojiEdit::Cut => {
+                        if let Some(text) = c.query.cut() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            mutated = true;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    EmojiEdit::Paste => {
+                        mutated = cx.read_from_clipboard().and_then(|item| item.text()).is_some_and(|text| c.query.paste(&text));
+                        mutated
+                    }
+                    EmojiEdit::WordBackspace => { mutated = c.query.backspace(true); mutated }
+                    EmojiEdit::Delete => { mutated = c.query.delete(false); mutated }
+                    EmojiEdit::WordDelete => { mutated = c.query.delete(true); mutated }
+                    EmojiEdit::MoveLeft { word, extend } => c.query.move_horizontal(true, word, extend, rtl),
+                    EmojiEdit::MoveRight { word, extend } => c.query.move_horizontal(false, word, extend, rtl),
+                    EmojiEdit::MoveHome { extend } => c.query.move_edge(true, extend),
+                    EmojiEdit::MoveEnd { extend } => c.query.move_edge(false, extend),
+                };
+                if acted {
+                    c.focus = Focus::Field;
+                    c.grid.strip = false;
+                    c.query.waiting.clear();
+                }
+                if mutated {
                     self.edited(cx);
                 }
             }
@@ -430,6 +516,21 @@ impl Panel {
                         self.set_tone(tone, cx);
                     } else {
                         c.focus = Focus::Picker(move_tone(tone, key, rf_i18n::active().is_rtl()));
+                    }
+                } else if c.focus == Focus::Field && c.query.waiting.is_empty() && !c.query.text.is_empty()
+                    && matches!(key, ClipKey::Left | ClipKey::Right | ClipKey::Home | ClipKey::End)
+                {
+                    // Move the search caret when typing in the box; Down/Up/Enter still act on results (issue 5981).
+                    let rtl = rf_ui::input::first_strong_is_rtl(&c.query.text);
+                    let moved = match key {
+                        ClipKey::Left => c.query.move_horizontal(true, false, false, rtl),
+                        ClipKey::Right => c.query.move_horizontal(false, false, false, rtl),
+                        ClipKey::Home => c.query.move_edge(true, false),
+                        _ => c.query.move_edge(false, false),
+                    };
+                    // Past the end of the text the key goes on into the results, as it did before the box had a caret.
+                    if !moved && c.query.head == c.query.text.len() {
+                        if c.query.running && c.browse.is_some() { c.query.waiting.push(key); } else { self.navigate(key, cx); }
                     }
                 } else if c.query.running && c.browse.is_some() {
                     c.query.waiting.push(key);
@@ -572,38 +673,24 @@ impl Panel {
         let typing = c.focus == Focus::Field;
         let revision = c.query.revision;
         // The keyboard hook supplies strokes while the document keeps native focus.
+        let (shown, caret_at, sel_range, accent_range) = c.query.display();
+        let prompt = if c.keyboard.ime { t!("Doğrudan yazın veya İngilizce arayın") } else { t!("Emoji ara") };
         let mut field = h_flex().id("emoji-field").flex_1().min_w_0().h(input::FORM_HEIGHT).items_center().pl(input::FIELD_X).pr(space::XXS)
-            .gap(space::SM).bg(p.address_bg).rounded(radius::MEDIUM).border(BORDER).border_color(if typing { p.accent } else { p.border })
-            .on_mouse_down(MouseButton::Left, cx.listener(|v, _, _, cx| {
-                if let Some(c) = &mut v.content {
-                    c.focus = Focus::Field;
-                    c.grid.strip = false;
-                    c.hover = None;
-                    cx.notify();
-                }
-            }))
+            .gap(space::SM).bg(p.address_bg).rounded(radius::MEDIUM).border(BORDER).border_color(if typing { p.accent } else { p.border }).cursor_text()
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| v.press_field(ev, cx)))
             .child(Icon::new(L::Search).size(icon::MD).text_color(if typing { p.accent } else { p.text_secondary }));
-        let mut line = h_flex().flex_1().min_w_0().items_center().overflow_hidden().whitespace_nowrap();
-        let caret = div().w(BORDER).h(px(16.)).flex_none().bg(p.accent);
-        if !searching && c.query.accent.is_none() {
-            let prompt = if c.keyboard.ime { t!("Doğrudan yazın veya İngilizce arayın") } else { t!("Emoji ara") };
-            line = line.when(typing, |d| d.child(caret))
-                .child(div().truncate().text_color(p.text_secondary).child(prompt));
-        } else {
-            // A right-aligned inner row grows from the left until its text overflows the field.
-            let mut value = c.query.text.clone();
-            if let Some(accent) = c.query.accent {
-                value.push(accent);
-            }
-            line = line.child(h_flex().min_w_0().justify_end().items_center().overflow_hidden()
-                .child(div().flex_none().child(value)).when(typing, |d| d.child(caret)));
-        }
+        let line = div().flex_1().min_w_0().h_full().overflow_hidden()
+            .child(SearchText::new(
+                cx.entity(), shown.into(), prompt.into(), caret_at, sel_range, accent_range, typing,
+                p.text, p.text_secondary, p.accent,
+            ));
         field = field.child(line);
         if searching {
             field = field.child(div().id("emoji-clear").size(px(28.)).flex_none().flex().items_center().justify_center()
                 .rounded(radius::SMALL).cursor_pointer().hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
                 .when(c.focus == Focus::Action, |d| d.border_2().border_color(p.accent))
                 .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_hover(cx.listener(|v, on: &bool, _, cx| v.preview(Preview::Clear, *on, cx)))
                 .on_click(cx.listener(|v, _, _, cx| v.clear(cx))));
         }

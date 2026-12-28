@@ -94,7 +94,9 @@ pub fn register_app(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     // the name and icon "Open with" / Default apps show for this handler
     let app = base.create(format!(r"{PROGID}\Application"))?;
     app.set_string("ApplicationName", "rustyfiles")?;
-    app.set_string("ApplicationIcon", format!("\"{exe}\",0"))?;
+    // (an update registers again: the icon chosen in Settings stays, as long as its file is there)
+    let chosen = app.get_string("ApplicationIcon").ok().filter(|v| is_chosen_icon(v));
+    app.set_string("ApplicationIcon", chosen.unwrap_or_else(|| app_icon_value(exe)))?;
     app.set_string("ApplicationCompany", "rustyfiles")?;
     for e in ARCHIVE_EXTS {
         base.create(format!(r"{e}\OpenWithProgids"))?.set_string(PROGID, "")?;
@@ -112,6 +114,34 @@ pub fn register_app(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+
+/// `file`'s first icon, the way the registry names it.
+fn app_icon_value(file: &str) -> String {
+    format!("\"{file}\",0")
+}
+
+/// Whether an `ApplicationIcon` is one that was chosen in Settings (not a rustyfiles.exe, here or where it was before an update)
+/// and can still be drawn.
+fn is_chosen_icon(value: &str) -> bool {
+    crate::tasklist::icon_resource(value).is_some_and(|(file, _)| !crate::app_icon::points_at_us(&file.to_string_lossy()) && file.exists())
+}
+
+/// Writes the icon chosen in Settings > "App icon" (`None`: the program's own) into our entry under "Open with" and in Windows'
+/// Default apps, which kept the program's own icon whatever was chosen (issue 5789). True when it changed. Only an entry that is
+/// there gets it: choosing an icon registers nothing.
+pub fn set_app_icon(icon: Option<&str>, classes_root: &str) -> bool {
+    // (the program that the entry opens: not always the one that runs, a portable copy can be beside an installed one)
+    let Some(exe) = verb_command(classes_root, &format!(r"{PROGID}\shell\open")).as_deref().and_then(program_of) else { return false };
+    let Ok(app) = CURRENT_USER.options().read().write().open(format!(r"{classes_root}\{PROGID}\Application")) else { return false };
+    let wanted = match icon.map(str::trim).filter(|i| !i.is_empty()) {
+        Some(i) => app_icon_value(i),
+        None => app_icon_value(&exe.to_string_lossy()),
+    };
+    if app.get_string("ApplicationIcon").is_ok_and(|v| v.eq_ignore_ascii_case(&wanted)) {
+        return false;
+    }
+    app.set_string("ApplicationIcon", wanted).is_ok()
+}
 
 /// Whether the archives' icon as it is registered stays: one is there, ours or one that the user put in its place.
 ///
@@ -533,6 +563,36 @@ mod tests {
         assert!(!is_shell_place(r"C:\Users"));
         assert!(!is_shell_place(r"\\nas\share"));
         assert!(!should_forward_to_explorer(r"C:\Windows"));
+    }
+
+    /// Issue 5789: "Open with" and Default apps show the icon chosen in Settings, also after an update, and the program's own again
+    /// when the choice is taken back.
+    #[test]
+    fn open_with_shows_the_chosen_app_icon() {
+        let root = format!(r"Software\rustyfiles-openwith-{}\Classes", std::process::id());
+        let key = format!(r"{root}\{PROGID}\Application");
+        let icon = || CURRENT_USER.open(&key).unwrap().get_string("ApplicationIcon").unwrap();
+        // (a program with an icon that is on every PC)
+        let folder = format!(r"{}\explorer.exe", std::env::var("WINDIR").unwrap());
+        assert!(!set_app_icon(Some(&folder), &root));
+        assert!(CURRENT_USER.open(&key).is_err(), "choosing an icon registers nothing");
+        enable(r"C:\x\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), r#""C:\x\rustyfiles.exe",0"#);
+        assert!(set_app_icon(Some(&folder), &root));
+        assert_eq!(icon(), format!("\"{folder}\",0"));
+        assert!(!set_app_icon(Some(&folder), &root), "nothing to do the second time");
+        enable(r"C:\y\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), format!("\"{folder}\",0"), "an update keeps it");
+        assert!(set_app_icon(None, &root));
+        assert_eq!(icon(), r#""C:\y\rustyfiles.exe",0"#, "the program that the entry opens now");
+        enable(r"C:\z\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), r#""C:\z\rustyfiles.exe",0"#, "the program's own icon follows the program");
+        // the chosen file was deleted: the program's own rather than a blank page
+        assert!(set_app_icon(Some(r"Z:\gone\mine.ico"), &root));
+        enable(r"C:\z\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), r#""C:\z\rustyfiles.exe",0"#);
+        disable(&root).unwrap();
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
     }
 
     /// Issue 4877: an icon the user gave the archives is still there after an update, which registers again.

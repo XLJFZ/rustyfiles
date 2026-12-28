@@ -106,7 +106,8 @@ fn plain_unit(text: &str, at: usize, clicks: usize) -> Range<usize> {
     }).unwrap_or(at..at)
 }
 
-struct Block {
+#[derive(Clone)]
+pub(crate) struct Block {
     id: GlobalElementId,
     hit: Hitbox,
     content: Content,
@@ -298,6 +299,21 @@ impl Selection {
 
     pub fn register_block(&self, id: &GlobalElementId, hit: Hitbox, block: Rc<dyn TextBlock>) -> Registration {
         self.register(id, hit, Content::Custom(block))
+    }
+
+    /// How many blocks this frame has so far, and a copy of those after the first `from`.
+    pub(crate) fn len(&self) -> usize { self.state.borrow().blocks.len() }
+    pub(crate) fn since(&self, from: usize) -> Vec<Block> { self.state.borrow().blocks[from..].to_vec() }
+
+    /// Blocks of an earlier frame that are out of sight now and were not laid out again. They keep their place in the reading
+    /// order, for Select All, Copy and the jump to a footnote.
+    pub(crate) fn keep(&self, blocks: &[Block], moved: Point<Pixels>, mask: &ContentMask<Pixels>) {
+        self.state.borrow_mut().blocks.extend(blocks.iter().map(|b| {
+            let mut b = b.clone();
+            b.hit.bounds.origin += moved;
+            b.hit.content_mask = mask.clone();
+            b
+        }));
     }
 
     fn begin(&self, block: usize, p: Point<Pixels>, clicks: usize, shift: bool, window: &mut Window) {

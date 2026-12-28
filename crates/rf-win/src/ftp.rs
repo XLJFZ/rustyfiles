@@ -327,6 +327,10 @@ pub fn list_or_ask(url: &str) -> std::io::Result<Vec<Entry>> {
     match sign_in(&u, typed.clone()) {
         Ok((_s, conn)) => list_on(&conn, &u.path),
         Err(Refused::Server { answer, login, error }) => {
+            // A busy server refused the connection, not the login the next download needs (issue 6438).
+            if answer.starts_with("421") {
+                return Err(error);
+            }
             // a refused login is not tried again (unless another folder's question was answered meanwhile): a server may turn a name
             // away without asking for its password, and the next refresh has to ask for another
             let mut kept = logins().lock().unwrap();
@@ -430,39 +434,67 @@ pub fn make_dir(dir_url: &str, name: &str) -> std::io::Result<()> {
     .map_err(|e| failed(crate::tr::tr("FTP klasör oluşturma"), e))
 }
 
+/// Whether the remote directory `dir_url` holds a directory `name` that can be entered.
+fn is_dir(dir_url: &str, name: &str) -> bool {
+    let Ok(u) = parsed(dir_url) else { return false };
+    let Ok((_s, conn)) = connect(&u) else { return false };
+    let path = join(&u.path, name);
+    match conn.utf8_name(&path) {
+        Ok(Some(n)) => unsafe { FtpSetCurrentDirectoryA(conn.h.0, PCSTR(n.as_ptr())) }.is_ok(),
+        Ok(None) => {
+            let w = wide(&path);
+            unsafe { FtpSetCurrentDirectoryW(conn.h.0, PCWSTR(w.as_ptr())) }.is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
 fn safe_leaf_name(name: &str) -> std::io::Result<&str> {
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.ends_with(['.', ' '])
-        || name.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+        || name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
     {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unsafe FTP entry name: {name:?}")));
     }
-    let stem = name.split('.').next().unwrap_or(name);
-    if matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    ) {
+    if rf_core::rename::is_device_name(name) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("reserved FTP entry name: {name:?}")));
     }
     Ok(name)
 }
 
-/// Downloads `url` into the local folder `dest_dir` under its own name: a file, or a directory with all it holds. Returns what was made.
-pub fn download_into(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Result<std::path::PathBuf> {
-    let u = parsed(url)?;
-    let raw_name = u.path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("ftp");
-    let name = safe_leaf_name(raw_name)?.to_string();
-    let (_s, conn) = connect(&u)?;
-    let local = dest_dir.join(&name);
-    fetch(&conn, &u.path, is_dir, &local, 0)?;
-    Ok(local)
+// A second name on the server can mean the same file here (#1716). Check the actual
+// destination, including files from an earlier item of the same cut.
+fn download_target(dir: &Path, name: &str) -> std::io::Result<std::path::PathBuf> {
+    let local = dir.join(safe_leaf_name(name)?);
+    match local.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(local),
+        Err(e) => Err(e),
+        Ok(_) => {
+            let msg = crate::tr::tr("{name}: an item of this name is already copied (Windows does not tell names apart by case)");
+            Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, msg.replace("{name}", name)))
+        }
+    }
 }
 
-fn fetch(conn: &Conn, path: &str, is_dir: bool, local: &Path, depth: u32) -> std::io::Result<()> {
+/// Downloads `url` into the local folder `dest_dir` under its own name: a file, or a directory with all it holds. Returns what was made.
+pub fn download_into(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Result<std::path::PathBuf> {
+    download_checked(url, is_dir, dest_dir).map(|f| f.path)
+}
+
+pub(crate) fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Result<crate::sftp::Fetched> {
+    let u = parsed(url)?;
+    crate::fileops::refuse_look_alike(dest_dir).map_err(std::io::Error::other)?;
+    let raw_name = u.path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("ftp");
+    let local = download_target(dest_dir, raw_name)?;
+    let (_s, conn) = connect(&u)?;
+    let mut left_out = Vec::new();
+    fetch(&conn, &u.path, is_dir, &local, 0, &mut left_out)?;
+    Ok(crate::sftp::Fetched { path: local, left_out })
+}
+
+fn fetch(conn: &Conn, path: &str, is_dir: bool, local: &Path, depth: u32, left_out: &mut Vec<String>) -> std::io::Result<()> {
     if !is_dir {
         return get_file(conn, path, local);
     }
@@ -471,13 +503,16 @@ fn fetch(conn: &Conn, path: &str, is_dir: bool, local: &Path, depth: u32) -> std
     }
     std::fs::create_dir_all(local)?;
     for e in list_on(conn, path)? {
-        // a name that could step out of the folder or that Windows cannot make is left out, the rest is still downloaded
-        // (one odd name on a Linux server, like "notes:1" or "aux.c", used to stop the whole download)
-        let Ok(leaf) = safe_leaf_name(&e.name) else {
-            log::warn!("ftp download: left out {:?} in {path}", e.name);
-            continue;
-        };
-        fetch(conn, &join(path, leaf), e.is_dir(), &local.join(leaf), depth + 1)?;
+        let inner = join(path, &e.name);
+        match download_target(local, &e.name) {
+            Ok(to) => fetch(conn, &inner, e.is_dir(), &to, depth + 1, left_out)?,
+            // Keep copying siblings, but a cut must not delete this folder on the server (#223).
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::AlreadyExists) => {
+                log::warn!("ftp download: left out {:?} in {path}", e.name);
+                left_out.push(inner);
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(())
 }
@@ -491,20 +526,35 @@ pub fn upload_tree(local: &Path, dir_url: &str) -> std::io::Result<()> {
 
 /// [`upload_tree`] under the name `name` (a copy kept beside an item of the same name: "name (2).txt").
 pub fn upload_tree_as(local: &Path, dir_url: &str, name: &str) -> std::io::Result<()> {
+    let mut skipped = crate::sftp::SkippedLinks::default();
+    put_tree(local, dir_url, name, &mut skipped)?;
+    skipped.finish()
+}
+
+fn put_tree(local: &Path, dir_url: &str, name: &str, skipped: &mut crate::sftp::SkippedLinks) -> std::io::Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("FTP upload: {name}: not a name in one folder")));
     }
+    // (taken as written, as the delete after a move takes it: `Studio Inc` went up as `Studio Inc.`, which was then deleted here)
+    let local = &*crate::wide::exact(local);
     if !local.is_dir() {
         return upload_as(local, dir_url, name);
     }
     let name = name.to_string();
     if let Err(e) = make_dir(dir_url, &name) {
-        // (already there: written into; anything else shows when its files fail)
+        // (already there: written into. Anything else is a failure at once: an empty folder has no file whose upload would fail, and a
+        // move then deleted the folder here)
+        if !is_dir(dir_url, &name) {
+            return Err(e);
+        }
         log::debug!("ftp mkdir {name}: {e}");
     }
     let inner = child_url(dir_url, &name);
     for e in std::fs::read_dir(local)? {
-        upload_tree(&e?.path(), &inner)?;
+        let e = e?;
+        if skipped.include(&e)? {
+            put_tree(&e.path(), &inner, &e.file_name().to_string_lossy(), skipped)?;
+        }
     }
     Ok(())
 }
@@ -766,9 +816,27 @@ mod tests {
     fn safe_leaf_name_rejects_traversal_and_reserved_names() {
         assert_eq!(safe_leaf_name("report.pdf").unwrap(), "report.pdf");
         assert_eq!(safe_leaf_name("my folder").unwrap(), "my folder");
-        for bad in ["", ".", "..", "a/b", r"a\b", r"..\..\evil", "C:evil", "CON", "nul.txt", "foo.", "foo ", "a\0b"] {
+        for bad in ["", ".", "..", "a/b", r"a\b", r"..\..\evil", "C:evil", "CON", "COM²", "conin$.txt", "nul.txt", "foo.", "foo ", "a\0b"] {
             assert!(safe_leaf_name(bad).is_err(), "expected {bad:?} to be rejected");
         }
+    }
+
+    #[test]
+    fn a_second_ftp_item_cannot_replace_the_first_copy() {
+        let dir = std::env::temp_dir().join(format!("rf-ftp-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = download_target(&dir, "Readme.txt").unwrap();
+        std::fs::write(&first, b"first").unwrap();
+        assert_eq!(download_target(&dir, "Readme.txt").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        if dir.join("README.txt").exists() {
+            assert_eq!(download_target(&dir, "README.txt").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        for name in ["notes:1", "aux.c", "what?.txt"] {
+            assert_eq!(download_target(&dir, name).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(download_target(&dir, "other.txt").unwrap(), dir.join("other.txt"));
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -806,6 +874,7 @@ mod tests {
                     let mut user = String::new();
                     for line in BufReader::new(s).lines().map_while(Result::ok) {
                         let answer = match line.split_once(' ').unwrap_or((&line, "")) {
+                            ("USER", "busy") => "421 Too many connections.",
                             ("USER", "stranger") => "530 No such user.",
                             ("USER", u) => {
                                 user = u.to_string();
@@ -823,6 +892,17 @@ mod tests {
             }
         });
         port
+    }
+
+    #[test]
+    fn a_busy_server_does_not_cost_the_next_download_its_login() {
+        let url = format!("ftp://127.0.0.1:{}/d", login_server());
+        set_login(&url, "busy".into(), "right".into());
+        let error = list_or_ask(&url).unwrap_err().to_string();
+        assert!(error.contains("421 Too many connections"), "{error}");
+        let child = parsed(&child_url(&url, "a.txt")).unwrap();
+        let login = logins().lock().unwrap().remove(&child.key());
+        assert_eq!(login, Some(("busy".into(), "right".into())));
     }
 
     /// Issues 2149 and 4785: a server that wants a login said "wrong password" and nothing asked for one.
@@ -847,6 +927,68 @@ mod tests {
         }
         // an address typed with a password of its own is tried as typed
         assert!(connect(&parsed(&format!("ftp://me:bad@127.0.0.1:{port}/d")).unwrap()).is_err());
+    }
+
+    /// A server that takes every upload and keeps the text of the files.
+    fn upload_server() -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let kept = got.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let kept = kept.clone();
+                std::thread::spawn(move || {
+                    let mut out = s.try_clone().unwrap();
+                    let data = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = data.local_addr().unwrap().port();
+                    let _ = out.write_all(b"220 hi\r\n");
+                    for line in BufReader::new(s).lines().map_while(Result::ok) {
+                        let answer = match line.split(' ').next().unwrap_or_default() {
+                            "USER" => "331 password please".to_string(),
+                            "PASS" => "230 in".into(),
+                            "TYPE" => "200 ok".into(),
+                            "CWD" => "250 ok".into(),
+                            "PWD" => "257 \"/\"".into(),
+                            "MKD" => "257 made".into(),
+                            "PASV" => format!("227 Entering Passive Mode (127,0,0,1,{},{})", p >> 8, p & 255),
+                            "STOR" => {
+                                let _ = out.write_all(b"150 send\r\n");
+                                let mut text = String::new();
+                                data.accept().unwrap().0.read_to_string(&mut text).unwrap();
+                                kept.lock().unwrap().push(text);
+                                "226 done".into()
+                            }
+                            _ => "500 no".into(),
+                        };
+                        if out.write_all(format!("{answer}\r\n").as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, got)
+    }
+
+    /// A move deletes the item here once it is up: what went up has to be that item.
+    #[test]
+    fn a_name_with_a_dot_or_a_space_at_its_end_is_uploaded_and_not_the_one_beside_it() {
+        crate::wide::twins::Twins::each("ftp", |t| {
+            let (port, got) = upload_server();
+            let url = format!("ftp://127.0.0.1:{port}/up");
+            let texts = || {
+                let mut texts = std::mem::take(&mut *got.lock().unwrap());
+                texts.sort();
+                texts
+            };
+            upload_tree(&t.picked, &url).unwrap();
+            assert_eq!(texts(), ["picked"]);
+            // both of them in a folder that goes up whole
+            upload_tree(&t.dir, &url).unwrap();
+            assert_eq!(texts(), ["beside", "picked"]);
+        });
     }
 
     /// Needs a local server: `python -m pyftpdlib -p 2121 -d <dir>` and RF_FTP_TEST=ftp://127.0.0.1:2121

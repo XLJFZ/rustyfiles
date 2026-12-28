@@ -59,7 +59,7 @@ pub enum Noted {
 /// app the user chose and neither can be started from the island either.
 fn is_never_recent(text: &str) -> bool {
     let text = text.to_lowercase();
-    text.contains("lockapp") || text.contains("searchhost")
+    text.contains("lockapp") || text.contains("searchhost") || text.contains("searchapp.exe")
 }
 
 /// Whether the dock app is such a shell surface, by its key or its name or what it starts.

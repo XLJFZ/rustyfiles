@@ -101,6 +101,8 @@ struct AppMenu {
     pinned_dock: bool,
     /// The menu of an app in the open folder (it can be taken out of it).
     in_folder: bool,
+    /// The menu of a recommended document, not of an app: its path (`app` then carries only the name).
+    file: Option<PathBuf>,
 }
 
 /// The rows of the app menu, top to bottom.
@@ -130,6 +132,13 @@ enum AppMenuItem {
     /// A shortcut on the user's desktop, for a packaged app too (it has no file of its own to drag: Claude, reported on Discord on
     /// 2026-12-13).
     DesktopShortcut,
+    // the rows of a recommended document (with `Location`)
+    Open,
+    OpenWith,
+    CopyPath,
+    /// Off the recent items, as on Home.
+    Forget,
+    Properties,
 }
 
 /// Where the shortcuts made for packaged apps are kept (`startdrag::link_for`): made once, read after that, made again if gone.
@@ -148,6 +157,9 @@ fn free_link_path(dir: &std::path::Path, name: &str) -> PathBuf {
 
 impl AppMenu {
     fn items(&self) -> Vec<AppMenuItem> {
+        if self.file.is_some() {
+            return vec![AppMenuItem::Open, AppMenuItem::OpenWith, AppMenuItem::Location, AppMenuItem::CopyPath, AppMenuItem::Forget, AppMenuItem::Properties];
+        }
         let mut v = vec![AppMenuItem::Pin];
         if self.pinned_dock || self.can_pin_dock {
             v.push(AppMenuItem::PinDock);
@@ -496,7 +508,7 @@ impl StartView {
             app_hi: 0,
             power: PowerMenu::Closed,
             power_hi: 0,
-            power_items: power::items(false),
+            power_items: power::items(false, false),
             power_since: None,
             confirm_yes: false,
             _grace: None,
@@ -688,7 +700,7 @@ impl StartView {
         self.popup = None;
         self._watch = None;
         // (the pictures of the entries recommended now stay too: at most six, and the next opening shows them at once)
-        self.trim_icons_on_hide();
+        self.trim_icons_on_hide(cx);
         self._recs_task = None;
         self.reset_query(window, cx);
         cx.notify();
@@ -1144,7 +1156,7 @@ impl StartView {
                 Some(Entry::Item(Item { target: Target::App { id: sel, .. }, .. })) if sel.eq_ignore_ascii_case(&id)
             )
             && self.detail.pinned_dock;
-        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, pinned_dock, in_folder });
+        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, pinned_dock, in_folder, file: None });
         cx.spawn(async move |this, cx| {
             let (loc, (can_pin_dock, pinned_dock)) = cx
                 .background_executor()
@@ -1171,6 +1183,12 @@ impl StartView {
             return;
         }
         let Some(m) = self.app_menu.take() else { return };
+        if let Some(path) = m.file {
+            self.file_menu_do(item, path, cx);
+            self.quiet();
+            cx.notify();
+            return;
+        }
         // The quiet time starts AFTER the row's work: each of these checks `live()` itself, and with the quiet time set first that
         // check said no, so the menu's rows did nothing at all (issue 76: "when I try to pin an application in the start menu,
         // nothing happens").
@@ -1210,6 +1228,8 @@ impl StartView {
                 }
             }
             AppMenuItem::DesktopShortcut => Self::desktop_shortcut(m.app),
+            // (a document's rows: `file_menu_do`)
+            AppMenuItem::Open | AppMenuItem::OpenWith | AppMenuItem::CopyPath | AppMenuItem::Forget | AppMenuItem::Properties => {}
         }
         self.quiet();
         cx.notify();
@@ -1236,7 +1256,6 @@ impl StartView {
                 let top = RESULTS_TOP + page::HEAD_H;
                 Some((app, point(px(PAD + col as f32 * self.dims.cell + self.dims.cell / 2.0), px(top + row as f32 * page::TILE_H + page::TILE_H / 2.0))))
             }
-            // (a recommended entry is a document: it has no app menu)
             (_, _, Some(Cursor::App(j))) => {
                 let app = self.apps.get(j).cloned()?;
                 Some((app, point(px(PAD + 80.0), px(RESULTS_TOP + page::HEAD_H + PANEL_H / 4.0))))
@@ -1315,7 +1334,6 @@ impl StartView {
                         });
                         self.finish(cx);
                     }
-                    // (the quick search's alone: the Start panel's results have no calculations)
                     (Target::Calc { result }, _) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(result.clone()));
                         self.finish(cx);
@@ -1390,7 +1408,7 @@ impl StartView {
         let before = self.power;
         self.power = menu;
         if menu == PowerMenu::Open && before == PowerMenu::Closed {
-            self.power_items = power::items(power::hibernate_offered());
+            self.power_items = power::items(power::hibernate_offered(), power::switch_user_offered());
         }
         if matches!(menu, PowerMenu::Confirming(_)) {
             if before != menu {
@@ -1571,7 +1589,7 @@ impl StartView {
             cx.stop_propagation();
             return;
         }
-        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && self.overview && self.apps_ready {
+        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && page::letters_offered(self.page, self.overview) && self.apps_ready {
             self.open_alphabet(window, cx);
             cx.stop_propagation();
             return;
@@ -1607,7 +1625,12 @@ impl StartView {
             }
             "menu" | "f10" if key == "menu" || m.shift => {
                 cx.stop_propagation();
-                if let Some((app, at)) = self.keyboard_menu_target() {
+                if let (true, Page::Home, Some(Spot::Rec(j))) = (self.query.trim().is_empty(), self.page, self.spot) {
+                    let top = RESULTS_TOP + 2.0 * page::HEAD_H + self.layout.rows as f32 * page::TILE_H + page::SECTION_GAP;
+                    let (col, row) = (j % page::REC_COLS, j / page::REC_COLS);
+                    let half = (self.dims.w - 2.0 * PAD) / page::REC_COLS as f32;
+                    self.open_rec_menu(j, point(px(PAD + col as f32 * half + 60.0), px(top + (row as f32 + 0.5) * page::REC_ROW_H)), cx);
+                } else if let Some((app, at)) = self.keyboard_menu_target() {
                     self.open_menu(app, at, cx);
                 }
             }
@@ -1711,7 +1734,7 @@ impl StartView {
     }
 
     fn open_alphabet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.overview || !self.live() || !self.apps_ready {
+        if !page::letters_offered(self.page, self.overview) || !self.live() || !self.apps_ready {
             return;
         }
         let cells = startlist::jump_index(&self.rows, self.turkish);
@@ -1832,13 +1855,14 @@ impl Render for StartView {
         let scale = cx.global::<Env>().scale;
         if (scale - self.icon_scale).abs() > 0.001 {
             self.icon_scale = scale;
-            self.icons.clear();
+            let evicted = self.icons.clear_returning();
+            super::tray_strip::retire(evicted, cx);
         }
         let pal = super::panel::palette(cx);
         let dark = pal.mix < 0.5;
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is seen
         // (the glass's shape, the content's opacity, the field's place) and the panel's own 120 ms easing stays out of it.
-        let grown = super::grow_host::view_frame(PanelId::START, cx);
+        let grown = super::grow_host::view_frame(PanelId::START, window, cx);
         // (whether the plain fill is whole: while the glass grows, the engine's own report at this frame decides, not this view's watch,
         // which is up to 50 ms late and used to paint one opaque dark frame at the start of the motion, see `Run::wash`)
         let plain = grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain);
@@ -1905,10 +1929,12 @@ impl Render for StartView {
         let ghost = self.render_ghost(pal, cx);
         let drag_listeners = self.drag_listeners(cx);
 
+        let font = super::host::dock_font(cx);
         div()
             .id("start-panel")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .when(grown.is_none(), |d| d.bg(fill))
             .text_color(pal.text().hsla())
             .text_size(px(13.))
@@ -1970,7 +1996,10 @@ impl StartView {
                 Entry::Item(i) => i.section,
                 Entry::StartMain => Section::Files,
             };
-            if last != Some(section) {
+            if section == Section::Calc {
+                // (a sum's answer has no header, as in the quick search)
+                list = list.pt(px(8.));
+            } else if last != Some(section) {
                 last = Some(section);
                 list = list.child(div().px(px(10.)).pt(px(10.)).pb(px(4.)).text_xs().text_color(tertiary).child(quick_search::section_title(section)));
                 child += 1;
@@ -2086,7 +2115,7 @@ impl StartView {
                         div()
                             .id("start-results")
                             .h_full()
-                            .when(has_pane, |d| d.w(px(rf_win::dock::startpane::LIST_W)).flex_shrink_0())
+                            .when(has_pane, |d| d.w(px(rf_win::dock::startpane::list_w(self.dims.w))).flex_shrink_0())
                             .when(!has_pane, |d| d.flex_1())
                             .min_h_0()
                             .overflow_y_scroll()
@@ -2117,7 +2146,7 @@ impl StartView {
 
     /// The power menu and the app menu, drawn over the panel with a backdrop that closes them. They are placed from the panel's real
     /// size (its window is shorter than the design size on a small screen), the power menu from the bottom edge.
-    fn render_overlays(&mut self, pal: Palette, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_overlays(&mut self, pal: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let dark = pal.mix < 0.5;
         let menu_fill = glass_watch::dock_panel_fill(dark, true);
@@ -2148,9 +2177,15 @@ impl StartView {
         };
         let dismiss = dismiss_listener;
         let backdrop = backdrop_of;
+        // ---- the open folder (under the app menu, which an app in it opens)
+        out.extend(self.render_folder(pal, view_w, view_h, window, cx));
+
         // A menu as wide as its longest row, never narrower than it was and never wider than the panel: a longer translation ran
         // out of the fixed width (Discord, 2026-12-09: Russian "Run as administrator" in a pinned app's menu).
-        let (row_px, row_style) = (rems(0.875).to_pixels(window.rem_size()), window.text_style());
+        let (row_px, mut row_style) = (rems(0.875).to_pixels(window.rem_size()), window.text_style());
+        if let Some(fam) = super::host::dock_font(cx) {
+            row_style.font_family = fam.into();
+        }
         let fit_w = |labels: &[&str], at_least: f32| -> f32 {
             let widest = labels
                 .iter()
@@ -2159,9 +2194,6 @@ impl StartView {
             // the column's padding, the row's padding, the icon and the gap beside it
             (widest + 2.0 * 6.0 + 2.0 * 10.0 + 16.0 + 12.0 + 2.0).max(at_least).min((view_w - 16.0).max(at_least))
         };
-
-        // ---- the open folder (under the app menu, which an app in it opens)
-        out.extend(self.render_folder(pal, view_w, view_h, cx));
 
         // ---- the app menu
         if let Some(m) = &self.app_menu {
@@ -2177,6 +2209,11 @@ impl StartView {
                 AppMenuItem::Location => (L::FolderOpen, t!("Dosya konumunu aç")),
                 AppMenuItem::OutOfFolder => (L::LogOut, t!("Klasörden çıkar")),
                 AppMenuItem::DesktopShortcut => (L::Link, t!("Masaüstünde kısayol oluştur")),
+                AppMenuItem::Open => (L::SquareArrowOutUpRight, t!("Aç")),
+                AppMenuItem::OpenWith => (L::AppWindow, t!("Birlikte aç…")),
+                AppMenuItem::CopyPath => (L::ClipboardCopy, t!("Yolu kopyala")),
+                AppMenuItem::Forget => (L::ListX, t!("Son kullanılanlardan kaldır")),
+                AppMenuItem::Properties => (L::Info, t!("Özellikler")),
             };
             let menu_w = fit_w(&items.iter().map(|&it| label_of(it).1).collect::<Vec<_>>(), MENU_W);
             let h = items.len() as f32 * MENU_ROW + 12.0;
@@ -2310,6 +2347,7 @@ pub(super) fn power_label(a: PowerAction) -> &'static str {
         PowerAction::Lock => t!("Kilitle"),
         PowerAction::Sleep => t!("Uyku"),
         PowerAction::Hibernate => t!("Hazırda beklet"),
+        PowerAction::SwitchUser => t!("Kullanıcı değiştir"),
         PowerAction::SignOut => t!("Oturumu kapat"),
         PowerAction::Restart => t!("Yeniden başlat"),
         PowerAction::Shutdown => t!("Bilgisayarı kapat"),
@@ -2321,6 +2359,7 @@ pub(super) fn power_icon(a: PowerAction) -> L {
         PowerAction::Lock => L::Lock,
         PowerAction::Sleep => L::Moon,
         PowerAction::Hibernate => L::Snowflake,
+        PowerAction::SwitchUser => L::Users,
         PowerAction::SignOut => L::LogOut,
         PowerAction::Restart => L::RotateCw,
         PowerAction::Shutdown => L::Power,
@@ -2345,7 +2384,7 @@ mod tests {
     }
 
     fn menu(location: Option<&str>) -> AppMenu {
-        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, pinned_dock: false, in_folder: false }
+        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, pinned_dock: false, in_folder: false, file: None }
     }
 
     /// The field in the island's row shows the word the island's own field shows (a long sentence was cut mid-word in the 220 unit pill:
@@ -2370,6 +2409,13 @@ mod tests {
         let mut unpinnable = menu(None);
         unpinnable.can_pin_dock = false;
         assert_eq!(unpinnable.items(), [AppMenuItem::Pin, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app that cannot be pinned hides PinDock");
+    }
+
+    #[test]
+    fn a_recommended_document_has_its_own_rows() {
+        let mut m = menu(None);
+        m.file = Some(r"C:\Docs\a.txt".into());
+        assert_eq!(m.items(), [AppMenuItem::Open, AppMenuItem::OpenWith, AppMenuItem::Location, AppMenuItem::CopyPath, AppMenuItem::Forget, AppMenuItem::Properties]);
     }
 
     #[test]

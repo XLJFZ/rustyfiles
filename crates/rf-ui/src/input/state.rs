@@ -119,7 +119,7 @@ impl InputState {
         Self {
             focus, _listeners: [enter, leave, activation], value: Value::default(), placeholder: SharedString::default(),
             rows: None, masked: false, menu_enabled: true, composition: None,
-            undo: Vec::new(), redo: Vec::new(), typing: None, layout: None, visual_path: Default::default(), scroll: Point::default(),
+            undo: Vec::new(), redo: Vec::new(), replaced: None, typing: None, layout: None, visual_path: Default::default(), scroll: Point::default(),
             reveal: false, goal_x: None, dragging: false, thumb_grab: None, blink: None, caret_visible: true,
         }
     }
@@ -182,6 +182,9 @@ impl InputState {
     pub fn value(&self) -> SharedString { self.value.text.clone() }
     pub fn selected_range(&self) -> Range<usize> { self.value.range() }
     pub fn cursor(&self) -> usize { self.value.head }
+    /// The text the edit behind the last `Change` took out: the selection that was typed over, for one. A subscriber cannot tell it from
+    /// the two texts when the new one shares letters with it. `None` after undo and with several carets.
+    pub fn replaced(&self) -> Option<SharedString> { self.replaced.clone() }
     pub fn is_selection_reversed(&self) -> bool { self.value.head < self.value.anchor }
 
     // Subscribers use this to restore search text and repair rename isolates.
@@ -257,6 +260,11 @@ impl InputState {
     fn apply_edit(&mut self, range: Range<usize>, text: &str, typing: bool, window: &mut Window, cx: &mut Context<Self>) {
         let composition = self.composition.take();
         let join = typing && composition.is_none() && range.is_empty() && range.start == self.cursor();
+        // (an input method's text stands where the selection was when it began)
+        self.replaced = Some(match &composition {
+            Some(c) => c.before.text[c.before.range()].to_owned().into(),
+            None => self.value.text[clip(&self.value.text, range.clone())].to_owned().into(),
+        });
         let before = composition.map_or_else(|| self.value.clone(), |c| c.before);
         self.value.replace(range, text);
         self.commit(before, join, window, cx);
@@ -268,6 +276,7 @@ impl InputState {
         if let Some(value) = from.pop() {
             to.push(std::mem::replace(&mut self.value, value));
             self.typing = None;
+            self.replaced = None;
             self.changed(window, cx);
             cx.emit(InputEvent::Change);
         }
@@ -308,7 +317,10 @@ impl EntityInputHandler for InputState {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(c) = self.composition.take() { self.commit(c.before, false, window, cx); }
+        if let Some(c) = self.composition.take() {
+            self.replaced = Some(c.before.text[c.before.range()].to_owned().into());
+            self.commit(c.before, false, window, cx);
+        }
     }
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {

@@ -10,19 +10,59 @@ extension Notification.Name {
 /// in folders, which open as menus. Kept in Application Support/rustyfiles/bookmarks.json (the
 /// Windows app's format), imported from and exported to the bookmark file browsers write.
 enum Bookmark: Codable, Equatable {
-    case link(name: String, target: String)
-    case folder(name: String, children: [Bookmark])
+    case link(name: String, target: String, icon: String? = nil)
+    case folder(name: String, children: [Bookmark], icon: String? = nil)
+
+    /// Curated icon choices shown in the bookmark's "Change icon" menu (issue 4065).
+    static let iconChoices: [(name: String, title: String)] = [
+        ("folder", String(localized: "Folder")),
+        ("folder-open", String(localized: "Open folder")),
+        ("star", String(localized: "Star")),
+        ("bookmark", String(localized: "Bookmark")),
+        ("house", String(localized: "Home")),
+        ("download", String(localized: "Downloads")),
+        ("file-text", String(localized: "Document")),
+        ("image", String(localized: "Image")),
+        ("music", String(localized: "Music")),
+        ("video", String(localized: "Video")),
+        ("code", String(localized: "Code")),
+        ("square-terminal", String(localized: "Terminal")),
+        ("globe", String(localized: "Web")),
+        ("cloud", String(localized: "Cloud")),
+        ("hard-drive", String(localized: "Drive")),
+        ("archive", String(localized: "Archive")),
+        ("tag", String(localized: "Tag")),
+        ("zap", String(localized: "Lightning")),
+        ("coffee", String(localized: "Coffee")),
+        ("sparkles", String(localized: "Sparkles")),
+    ]
 
     var name: String {
         switch self {
-        case .link(let n, _), .folder(let n, _): n
+        case .link(let n, _, _), .folder(let n, _, _): n
+        }
+    }
+
+    var customIcon: String? {
+        switch self {
+        case .link(_, _, let i), .folder(_, _, let i):
+            guard let i, !i.isEmpty else { return nil }
+            return i
         }
     }
 
     func renamed(_ name: String) -> Bookmark {
         switch self {
-        case .link(_, let t): .link(name: name, target: t)
-        case .folder(_, let c): .folder(name: name, children: c)
+        case .link(_, let t, let i): .link(name: name, target: t, icon: i)
+        case .folder(_, let c, let i): .folder(name: name, children: c, icon: i)
+        }
+    }
+
+    func withIcon(_ icon: String?) -> Bookmark {
+        let normalized = icon.flatMap { $0.isEmpty ? nil : $0 }
+        switch self {
+        case .link(let n, let t, _): return .link(name: n, target: t, icon: normalized)
+        case .folder(let n, let c, _): return .folder(name: n, children: c, icon: normalized)
         }
     }
 
@@ -37,29 +77,33 @@ enum Bookmark: Codable, Equatable {
     }
 
     // the Windows app's JSON: {"kind":"link","name":…,"target":…} / {"kind":"folder","name":…,"children":[…]}
-    private enum Keys: String, CodingKey { case kind, name, target, children }
+    private enum Keys: String, CodingKey { case kind, name, target, children, icon }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         let name = try c.decode(String.self, forKey: .name)
+        // omit empty values so existing bookmarks.json files without "icon" decode cleanly (issue 4065)
+        let icon = try c.decodeIfPresent(String.self, forKey: .icon).flatMap { $0.isEmpty ? nil : $0 }
         if try c.decode(String.self, forKey: .kind) == "folder" {
-            self = .folder(name: name, children: try c.decodeIfPresent([Bookmark].self, forKey: .children) ?? [])
+            self = .folder(name: name, children: try c.decodeIfPresent([Bookmark].self, forKey: .children) ?? [], icon: icon)
         } else {
-            self = .link(name: name, target: try c.decode(String.self, forKey: .target))
+            self = .link(name: name, target: try c.decode(String.self, forKey: .target), icon: icon)
         }
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
         switch self {
-        case .link(let n, let t):
+        case .link(let n, let t, let icon):
             try c.encode("link", forKey: .kind)
             try c.encode(n, forKey: .name)
             try c.encode(t, forKey: .target)
-        case .folder(let n, let ch):
+            if let icon, !icon.isEmpty { try c.encode(icon, forKey: .icon) }
+        case .folder(let n, let ch, let icon):
             try c.encode("folder", forKey: .kind)
             try c.encode(n, forKey: .name)
             try c.encode(ch, forKey: .children)
+            if let icon, !icon.isEmpty { try c.encode(icon, forKey: .icon) }
         }
     }
 }
@@ -93,14 +137,14 @@ enum Bookmarks {
 
     static func add(_ urls: [URL]) {
         update { list in
-            for u in urls where !list.contains(where: { if case .link(_, let t) = $0 { return t == u.path } else { return false } }) {
+            for u in urls where !list.contains(where: { if case .link(_, let t, _) = $0 { return t == u.path } else { return false } }) {
                 list.append(.forPath(u))
             }
         }
     }
 
     static func contains(_ url: URL) -> Bool {
-        items.contains { if case .link(_, let t) = $0 { return t == url.path } else { return false } }
+        items.contains { if case .link(_, let t, _) = $0 { return t == url.path } else { return false } }
     }
 
     // MARK: the Netscape bookmark file ("bookmarks.html")
@@ -203,9 +247,9 @@ enum Bookmarks {
             let pad = String(repeating: "    ", count: depth)
             for b in items {
                 switch b {
-                case .link(let n, let t):
+                case .link(let n, let t, _):
                     out += "\(pad)<DT><A HREF=\"\(escape(href(of: t)))\">\(escape(n))</A>\n"
-                case .folder(let n, let c):
+                case .folder(let n, let c, _):
                     out += "\(pad)<DT><H3>\(escape(n))</H3>\n\(pad)<DL><p>\n"
                     write(&out, c, depth + 1)
                     out += "\(pad)</DL><p>\n"

@@ -56,9 +56,26 @@ fn read(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut buf = Vec::new();
     std::fs::File::open(path)?.take(READ_MAX as u64).read_to_end(&mut buf)?;
-    // UTF-8 (with or without BOM); anything else shows as best it can
-    let s = String::from_utf8_lossy(&buf).into_owned();
-    Ok(s.trim_start_matches('\u{feff}').to_string())
+    // UTF-8, UTF-16 or an old code page, as in the text viewer. The end of a long file can cut a letter in two, and that is no sign
+    // of an old code page.
+    if buf.len() == READ_MAX && let Err(e) = std::str::from_utf8(&buf) && e.error_len().is_none() {
+        buf.truncate(e.valid_up_to());
+    }
+    Ok(rf_core::textload::detect_and_decode(&buf).0)
+}
+
+/// The sign and the length of the code fence `t` opens. A longer one can hold shorter ones, as a page about Markdown does.
+fn starts_fence(t: &str) -> Option<(char, usize)> {
+    let sign = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let n = t.chars().take_while(|c| *c == sign).count();
+    // (```code``` in one line is no fence)
+    (n >= 3 && !(sign == '`' && t[n..].contains('`'))).then_some((sign, n))
+}
+
+/// Whether `t` closes the fence: the same sign, at least as many of them, and nothing after.
+fn ends_fence(t: &str, (sign, n): (char, usize)) -> bool {
+    let rest = t.trim_start_matches(sign);
+    t.len() - rest.len() >= n && rest.trim().is_empty()
 }
 
 /// GitHub's alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]` on a quote's first line) as a quote under its
@@ -67,15 +84,15 @@ fn read(path: &std::path::Path) -> std::io::Result<String> {
 pub(crate) fn github_alerts(md: &str) -> String {
     const KINDS: [(&str, &str); 5] = [("NOTE", "Note"), ("TIP", "Tip"), ("IMPORTANT", "Important"), ("WARNING", "Warning"), ("CAUTION", "Caution")];
     let mut out = String::with_capacity(md.len() + 64);
-    let mut fence: Option<&str> = None;
+    let mut fence: Option<(char, usize)> = None;
     for line in md.lines() {
         let t = line.trim_start();
         if let Some(f) = fence {
-            if t.starts_with(f) {
+            if ends_fence(t, f) {
                 fence = None;
             }
-        } else if t.starts_with("```") || t.starts_with("~~~") {
-            fence = Some(&t[..3]);
+        } else if let Some(f) = starts_fence(t) {
+            fence = Some(f);
         } else if let Some(rest) = t.strip_prefix('>')
             && let Some(inner) = rest.trim_start().strip_prefix("[!")
             && let Some((kind, after)) = inner.split_once(']')
@@ -112,16 +129,16 @@ pub(crate) fn github_alerts(md: &str) -> String {
 /// a picture leaves its alt text, every other tag and every comment goes. Leave inline HTML and fenced code blocks alone.
 pub(crate) fn html_blocks_as_text(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
-    let (mut fence, mut in_block, mut in_comment, mut prev_blank) = (None::<&str>, false, false, true);
+    let (mut fence, mut in_block, mut in_comment, mut prev_blank) = (None::<(char, usize)>, false, false, true);
     for line in md.lines() {
         let t = line.trim_start();
         let lead = line.len() - t.len();
         if let Some(f) = fence {
-            if t.starts_with(f) {
+            if ends_fence(t, f) {
                 fence = None;
             }
-        } else if !in_block && !in_comment && lead < 4 && (t.starts_with("```") || t.starts_with("~~~")) {
-            fence = Some(&t[..3]);
+        } else if !in_block && !in_comment && lead < 4 && let Some(f) = starts_fence(t) {
+            fence = Some(f);
         } else if t.is_empty() && !in_comment {
             in_block = false;
         } else if in_block || in_comment || (lead < 4 && starts_html_block(t, prev_blank)) {
@@ -171,6 +188,11 @@ pub(crate) fn html_page_as_text(html: &str) -> String {
         }
         spaced.push('<');
         rest = &rest[i + 1..];
+        // (a tag can go over several lines, one for each attribute; the lines are read one by one below)
+        if !name.is_empty() && let Some(end) = rest.find('>') {
+            spaced.extend(rest[..end].chars().map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c }));
+            rest = &rest[end..];
+        }
     }
     spaced.push_str(rest);
     let mut out = String::with_capacity(spaced.len());
@@ -306,6 +328,20 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// `text` without the codes that colour it in a terminal (`ESC [ 1 ; 31 m`).
+fn without_colours(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("\u{1b}[") {
+        out.push_str(&rest[..i]);
+        // (the numbers, then one letter that ends the code)
+        rest = rest[i + 2..].trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ';' | '?'));
+        rest = rest.strip_prefix(|c: char| c.is_ascii_alphabetic()).unwrap_or(rest);
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A Jupyter notebook as Markdown: Markdown cells as they are, code cells fenced in the
 /// notebook's language, their text outputs fenced after them. Pictures are left out.
 fn notebook(bytes: &[u8]) -> Result<String, String> {
@@ -331,7 +367,16 @@ fn notebook(bytes: &[u8]) -> Result<String, String> {
             Some("code") => {
                 fence(&mut out, lang, &src);
                 for o in cell["outputs"].as_array().into_iter().flatten() {
-                    let t = if o["output_type"] == "stream" { text(&o["text"]) } else { text(&o["data"]["text/plain"]) };
+                    let t = match o["output_type"].as_str() {
+                        Some("stream") => text(&o["text"]),
+                        // a cell that failed: Python's own report, or the name of the error and what it says
+                        Some("error") => {
+                            let lines: Vec<&str> = o["traceback"].as_array().into_iter().flatten().filter_map(|l| l.as_str()).collect();
+                            if lines.is_empty() { format!("{}: {}", text(&o["ename"]), text(&o["evalue"])) } else { lines.join("\n") }
+                        }
+                        _ => text(&o["data"]["text/plain"]),
+                    };
+                    let t = without_colours(&t);
                     if !t.trim().is_empty() {
                         fence(&mut out, "", &t);
                     }
@@ -427,6 +472,16 @@ mod tests {
     }
 
     #[test]
+    fn a_notebook_shows_the_errors_of_its_cells_without_colour_codes() {
+        let nb = r#"{"metadata":{},"cells":[{"cell_type":"code","source":"1/0","outputs":[
+            {"output_type":"stream","text":["\u001b[32mok\u001b[0m\n"]},
+            {"output_type":"error","ename":"ZeroDivisionError","evalue":"division by zero","traceback":["\u001b[1;31m----\u001b[0m","\u001b[1;31mZeroDivisionError\u001b[0m: division by zero"]},
+            {"output_type":"error","ename":"E","evalue":"why","traceback":[]}]}]}"#;
+        assert_eq!(super::notebook(nb.as_bytes()).unwrap(), "```\n1/0\n```\n\n```\nok\n```\n\n```\n----\nZeroDivisionError: division by zero\n```\n\n```\nE: why\n```\n\n");
+        assert_eq!(super::without_colours("a\u{1b}[0;1mb\u{1b}[Kc\u{1b}"), "abc\u{1b}");
+    }
+
+    #[test]
     fn a_notebook_becomes_markdown() {
         let nb = r##"{"metadata":{"kernelspec":{"language":"python"}},"nbformat":4,"cells":[
             {"cell_type":"markdown","source":["# Analiz\n","giriş"]},
@@ -450,6 +505,9 @@ mod tests {
         assert!(got.contains("Second") && got.contains("one") && got.contains("two") && got.contains("Chart"), "{got}");
         assert!(!got.contains('<') && !got.contains("SingleFile"), "no tag and no comment is left: {got}");
         assert!(!got.lines().any(|l| l.starts_with("    ")), "no line reads as a code block: {got}");
+        // tags over several lines
+        let long = "<div\n  class=\"a\"\r\n  id=\"b\"\n>One <a\n   class=\"c\"\n   href=\"https://e.com/b\">link</a> and 1 < 2</div>\n<img\n  src=\"x.png\"\n  alt=\"Cat\">";
+        assert_eq!(super::html_page_as_text(long), "One [link](https://e.com/b) and 1 < 2\n\nCat\n");
     }
 
     /// Issue 955: a README's centred header (several HTML blocks) closed the app; it reaches the view as Markdown.
@@ -465,6 +523,16 @@ mod tests {
     fn code_blocks_comments_and_plain_text_are_kept() {
         let md = "```html\n<p>kept</p>\n```\n\n<!-- a\nnote -->\nAfter\n\n    <div>indented: code</div>\n\na < b and c > d";
         assert_eq!(tame(md), "```html\n<p>kept</p>\n```\n\nAfter\n\n    <div>indented: code</div>\n\na < b and c > d");
+    }
+
+    #[test]
+    fn a_long_fence_holds_shorter_ones() {
+        let md = "````md\n```html\n<p>kept</p>\n```\n<p>kept too</p>\n> [!NOTE]\n````\n\n<p>text</p>\n\n~~~\n```\n<p>kept</p>\n~~~~\n";
+        assert_eq!(tame(md), "````md\n```html\n<p>kept</p>\n```\n<p>kept too</p>\n> [!NOTE]\n````\n\ntext\n\n~~~\n```\n<p>kept</p>\n~~~~\n");
+        assert_eq!(super::github_alerts(md), md);
+        // a line that only begins like the end does not end it, and code in one line begins none
+        assert_eq!(tame("```\n```js\n<p>kept</p>\n```\n"), "```\n```js\n<p>kept</p>\n```\n");
+        assert_eq!(tame("```a```\n\n<p>text</p>\n"), "```a```\n\ntext\n");
     }
 
     #[test]
@@ -491,6 +559,15 @@ mod tests {
         let f = dir.join("a.md");
         std::fs::write(&f, "\u{feff}# Başlık\n\n- bir").unwrap();
         assert_eq!(super::read(&f).unwrap(), "# Başlık\n\n- bir");
+        // `echo "# Başlık" > README.md` in Windows PowerShell writes UTF-16, and an old editor its own code page
+        let wide: Vec<u8> = "\u{feff}# Başlık".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&f, wide).unwrap();
+        assert_eq!(super::read(&f).unwrap(), "# Başlık");
+        std::fs::write(&f, b"# Ba\xfel\xfdk\n\nya\xf0mur ya\xf0\xfdyor").unwrap();
+        assert_eq!(super::read(&f).unwrap(), "# Başlık\n\nyağmur yağıyor");
+        // a long file that is cut inside a letter stays UTF-8
+        std::fs::write(&f, "a".repeat(super::READ_MAX - 1) + "ş").unwrap();
+        assert_eq!(super::read(&f).unwrap().len(), super::READ_MAX - 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

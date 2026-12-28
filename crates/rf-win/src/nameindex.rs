@@ -317,9 +317,15 @@ fn list(dir: &Path) -> Listing {
         if name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16] {
             return;
         }
-        let s = String::from_utf16_lossy(name);
-        out.names.extend_from_slice(s.as_bytes());
-        out.lens.push(s.len().min(u16::MAX as usize) as u16);
+        // (UTF-8 straight from UTF-16, with the same replacement for unpaired surrogates as
+        // String::from_utf16_lossy, without a String allocation per entry)
+        let start = out.names.len();
+        for c in char::decode_utf16(name.iter().copied()) {
+            let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+            let mut buf = [0u8; 4];
+            out.names.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+        out.lens.push((out.names.len() - start).min(u16::MAX as usize) as u16);
         out.flags.push(flags_of(attrs, tag));
         out.ids.push(id);
     };
@@ -471,38 +477,47 @@ fn list_with_ids(dir: &Path, push: &mut impl FnMut(&[u16], u32, u32, u64)) -> Op
     };
     let w = crate::wide::long_path(dir);
     let h = unsafe { CreateFileW(windows::core::PCWSTR(w.as_ptr()), GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None) }.ok()?;
-    // u64 elements: the records hold 8-byte fields
-    let mut buf = vec![0u64; 8 * 1024];
-    let bytes = buf.len() * 8;
-    let mut first = true;
-    let ok;
-    loop {
-        let class = if first { FileIdExtdDirectoryRestartInfo } else { FileIdExtdDirectoryInfo };
-        if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr() as *mut _, bytes as u32) }.is_err() {
-            // ERROR_NO_MORE_FILES ends a listing; anything on the first call means "not here"
-            ok = !first;
-            break;
+    // u64 elements: the records hold 8-byte fields. One buffer per worker thread instead of 64 KB
+    // zeroed and freed for every folder of a walk.
+    thread_local! {
+        static LIST_BUF: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    LIST_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < 8 * 1024 {
+            buf.resize(8 * 1024, 0);
         }
-        first = false;
-        let base = buf.as_ptr() as *const u8;
-        let mut off = 0usize;
+        let bytes = buf.len() * 8;
+        let mut first = true;
+        let ok;
         loop {
-            let info = unsafe { &*(base.add(off) as *const FILE_ID_EXTD_DIR_INFO) };
-            let name = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), info.FileNameLength as usize / 2) };
-            // on NTFS the file id is the file record number in the first 8 bytes, what the
-            // change journal names; the last 8 are the sequence, which the journal leaves out
-            let id = u64::from_le_bytes(info.FileId.Identifier[0..8].try_into().unwrap());
-            push(name, info.FileAttributes, info.ReparsePointTag, id);
-            if info.NextEntryOffset == 0 {
+            let class = if first { FileIdExtdDirectoryRestartInfo } else { FileIdExtdDirectoryInfo };
+            if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr() as *mut _, bytes as u32) }.is_err() {
+                // ERROR_NO_MORE_FILES ends a listing; anything on the first call means "not here"
+                ok = !first;
                 break;
             }
-            off += info.NextEntryOffset as usize;
+            first = false;
+            let base = buf.as_ptr() as *const u8;
+            let mut off = 0usize;
+            loop {
+                let info = unsafe { &*(base.add(off) as *const FILE_ID_EXTD_DIR_INFO) };
+                let name = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), info.FileNameLength as usize / 2) };
+                // on NTFS the file id is the file record number in the first 8 bytes, what the
+                // change journal names; the last 8 are the sequence, which the journal leaves out
+                let id = u64::from_le_bytes(info.FileId.Identifier[0..8].try_into().unwrap());
+                push(name, info.FileAttributes, info.ReparsePointTag, id);
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                off += info.NextEntryOffset as usize;
+            }
         }
-    }
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-    ok.then_some(())
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        ok.then_some(())
+    })
 }
 
 struct Build<'a> {
@@ -517,8 +532,19 @@ struct Build<'a> {
 /// Folders left out of the index: app data, caches, version-control internals and Windows
 /// itself. They hold most of a drive's entries (a developer's user folder: 7 million, most of
 /// them under AppData, node_modules and build caches) and are rarely searched; a search started
-/// inside one walks the disk as before.
-const SKIP_NAMES: &[&str] = &["appdata", "node_modules", ".git", "$recycle.bin", "system volume information", "__pycache__", ".cargo", ".rustup", ".gradle", ".nuget"];
+/// inside one walks the disk as before. Each can be let in (Settings → Search, issue 1230: a shortcut in AppData's SendTo folder).
+const SKIP_NAMES: &[&str] = &["appdata", "node_modules", ".git", "__pycache__", ".cargo", ".rustup", ".gradle", ".nuget"];
+
+/// Left out whatever the settings say: deleted files under made-up names, and a folder nobody may read.
+const SKIP_ALWAYS: &[&str] = &["$recycle.bin", "system volume information"];
+
+/// The names of [`SKIP_NAMES`] the user lets into the index.
+static LET_IN: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Sets which of [`optional_excluded_names`] are indexed after all.
+pub fn set_let_in(names: &[String]) {
+    *LET_IN.write().unwrap() = names.to_vec();
+}
 
 /// Folders the user left out (Settings → Search, or a folder's context menu), lowercase.
 static USER_SKIP: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
@@ -529,20 +555,45 @@ pub fn set_excluded(dirs: &[PathBuf]) {
     *USER_SKIP.write().unwrap() = v;
 }
 
-/// The built-in exclusions, for showing them.
+/// The built-in exclusions that always hold, for showing them.
 pub fn default_excluded_names() -> &'static [&'static str] {
+    SKIP_ALWAYS
+}
+
+/// The built-in exclusions the user can switch off one by one.
+pub fn optional_excluded_names() -> &'static [&'static str] {
     SKIP_NAMES
 }
 
 pub fn skipped(dir: &Path) -> bool {
-    // a cache folder says so (Cargo's target/, many tools' caches): https://bford.info/cachedir/
-    skipped_by_rule(dir) || dir.join("CACHEDIR.TAG").exists()
+    skipped_by_rule(dir) || dir.join(CACHE_TAG).exists()
 }
 
-/// [`skipped`] without looking into the folder (the MFT build knows the folder's contents already).
+/// A cache folder says so with this file (Cargo's target/, many tools' caches): https://bford.info/cachedir/
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+
+/// Whether a folder's own listing (its names in one pool, and their lengths) holds [`CACHE_TAG`].
+fn lists_cache_tag(names: &[u8], lens: &[u16]) -> bool {
+    let mut off = 0usize;
+    lens.iter().any(|&len| {
+        let name = &names[off..off + len as usize];
+        off += len as usize;
+        name.eq_ignore_ascii_case(CACHE_TAG.as_bytes())
+    })
+}
+
+/// [`skipped`] without looking into the folder (the MFT build knows the folder's contents already, and a walk lists it next).
 fn skipped_by_rule(dir: &Path) -> bool {
-    let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return false };
-    if SKIP_NAMES.contains(&name.as_str()) {
+    let Some(raw) = dir.file_name().map(|n| n.to_string_lossy()) else { return false };
+    let lowered;
+    let name: &str = if raw.is_ascii() {
+        raw.as_ref()
+    } else {
+        lowered = raw.to_lowercase();
+        &lowered
+    };
+    let named = |list: &[&str]| if raw.is_ascii() { list.iter().any(|s| raw.eq_ignore_ascii_case(s)) } else { list.contains(&name) };
+    if named(SKIP_ALWAYS) || (named(SKIP_NAMES) && !LET_IN.read().unwrap().iter().any(|l| l.eq_ignore_ascii_case(name))) {
         return true;
     }
     {
@@ -554,10 +605,11 @@ fn skipped_by_rule(dir: &Path) -> bool {
             }
         }
     }
-    if name == "containers" && is_sandbox_containers(dir) {
+    let is = |s: &str| if raw.is_ascii() { raw.eq_ignore_ascii_case(s) } else { name == s };
+    if is("containers") && is_sandbox_containers(dir) {
         return true;
     }
-    name == "windows" && std::env::var_os("WINDIR").is_some_and(|w| Path::new(&w).eq(dir) || w.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+    is("windows") && std::env::var_os("WINDIR").is_some_and(|w| Path::new(&w).eq(dir) || w.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
 }
 
 /// Windows Sandbox's base image, `%ProgramData%\Microsoft\Windows\Containers`: opening the
@@ -576,7 +628,9 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
         return;
     }
     let Listing { names, lens, flags, ids: file_ids } = list(&dir);
-    if lens.is_empty() {
+    // (a cache folder is told by its listing, which is read anyway: asking the disk for the tag in every folder before took a third
+    // of a build's time. Not the folder the build was asked for, entry 0: its caller has looked at it.)
+    if lens.is_empty() || (id != 0 && lists_cache_tag(&names, &lens)) {
         return;
     }
     let frns: Vec<(u32, u64)> = flags.iter().zip(&file_ids).enumerate().filter(|(_, (f, id))| **f & DIR != 0 && **id != 0).map(|(k, (_, id))| (k as u32, *id)).collect();
@@ -602,7 +656,7 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
             let sub = dir.join(String::from_utf8_lossy(name).as_ref());
             let child = base + i as u32;
             // the folder itself is listed (it can be found by name), its contents aren't
-            if !skipped(&sub) {
+            if !skipped_by_rule(&sub) {
                 sc.spawn(move |sc| walk(sc, b, sub, child));
             }
         }
@@ -777,7 +831,7 @@ impl Index {
                 if e.dir() && f & REPARSE == 0 && !std::mem::replace(&mut seen_dirs[l.record as usize], true) {
                     ix.frn.insert(t.file_id(l.record), child);
                     let path = ix.path(child);
-                    let cache = kids(l.record).iter().any(|&j| t.name(&t.links[j as usize]).eq_ignore_ascii_case("CACHEDIR.TAG"));
+                    let cache = kids(l.record).iter().any(|&j| t.name(&t.links[j as usize]).eq_ignore_ascii_case(CACHE_TAG));
                     // the folder itself is listed (it can be found by name), its contents aren't
                     if !cache && !skipped_by_rule(&path) {
                         queue.push_back((l.record, child));
@@ -1702,6 +1756,27 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Issue 1230: a name of the built-in list can be let in; the others, and a folder of the user's own list, stay out.
+    #[test]
+    fn a_built_in_exclusion_can_be_switched_off() {
+        // (a name no other test uses: the list is one for the whole process)
+        let root = tree("letin");
+        for d in [".Gradle/caches", ".rustup/toolchains", "$Recycle.Bin/S-1-5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join("derin.txt"), b"x").unwrap();
+        }
+        let found = || Index::build(&root, &AtomicBool::new(false)).search("derin", None, true, 100).unwrap();
+        assert!(found().is_empty());
+        set_let_in(&[".gradle".into(), "$recycle.bin".into()]);
+        let now = found();
+        let inside = skipped(&root.join(".Gradle"));
+        set_let_in(&[]);
+        assert_eq!(now, [root.join(".Gradle").join("caches").join("derin.txt")]);
+        assert!(!inside, "a search inside it asks the index");
+        assert!(skipped(&root.join(".Gradle")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A folder deleted and made again under the same name: its new contents are read, the old
     /// ones are gone.
     #[test]
@@ -1895,6 +1970,9 @@ mod tests {
         // a search started inside one is left to the disk walk
         assert!(ix.search("rapor", Some(&root.join("web/node_modules")), false, 10).is_none());
         assert!(ix.search("rapor", Some(&root.join("build")), false, 10).is_none());
+        // the folder a build is asked for is indexed, tag or not
+        let build = Index::build(&root.join("build"), &AtomicBool::new(false));
+        assert_eq!(names(&build.search("rapor", None, false, 10).unwrap()), ["rapor.o"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

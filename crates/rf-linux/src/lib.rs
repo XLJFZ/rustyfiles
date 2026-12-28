@@ -9,11 +9,19 @@
 mod ops;
 pub mod collate;
 pub mod convert_documents;
+pub mod dbus;
+pub mod discovery;
+pub use rf_core::elf;
+pub mod desktop_icon;
 mod devices;
+pub mod rotate_image;
+pub mod ffmpeg_audio;
+pub mod ffmpeg_video;
 mod inotify;
 pub mod indexer;
 pub mod lockers;
 pub mod gvfs;
+pub mod kio;
 // SFTP (issue 1379), camera embedded thumbnails, and the translator of the shared crates' texts (issue 1225):
 // the Windows build's own pure-Rust code, shared directly on Linux.
 #[path = "../../rf-win/src/embedded_thumb.rs"]
@@ -22,15 +30,19 @@ pub mod embedded_thumb;
 pub mod sftp;
 #[path = "../../rf-win/src/tr.rs"]
 pub mod tr;
+pub mod mpegts;
 pub mod openwith;
+pub mod pe;
 pub mod platform;
+pub mod propcols;
 pub mod recent;
 pub mod search;
 mod stubs;
-mod thumbnails;
+pub mod thumbnails;
 
 pub use platform::*;
 pub use stubs::*;
+pub use dbus::filemanager1;
 
 pub use platform::drives::{Drive, DriveKind, list_drives};
 pub use platform::known::{KnownFolder, known_folders};
@@ -127,6 +139,19 @@ mod tests {
         assert_eq!(default_fm::without_us(other), other);
         let entry = default_fm::entry_text("/usr/bin/rustyfiles");
         assert!(entry.contains("MimeType=inode/directory;") && entry.contains("Exec=\"/usr/bin/rustyfiles\" %U"));
+        assert!(!entry.contains("StartupWMClass"), "the package's entry is the one the window belongs to");
+    }
+
+    #[test]
+    fn an_older_default_fm_entry_gives_the_window_back_to_the_package_entry() {
+        let file = std::env::temp_dir().join(format!("rf-entry-test-{}.desktop", std::process::id()));
+        let now = default_fm::entry_text("/opt/rf/rustyfiles");
+        std::fs::write(&file, format!("{now}StartupWMClass=com.rustyfiles.linux\n")).unwrap();
+        assert!(default_fm::drop_window_class(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), now);
+        assert!(!default_fm::drop_window_class(&file), "nothing left to change");
+        let _ = std::fs::remove_file(&file);
+        assert!(!default_fm::drop_window_class(&file), "no entry of our own");
     }
 
     #[test]

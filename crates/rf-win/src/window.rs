@@ -96,6 +96,12 @@ pub fn is_minimized(hwnd: isize) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(hwnd as *mut _)).as_bool() }
 }
 
+/// The pointer's current screen coordinates in physical pixels (`None` when the desktop cannot be queried).
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+}
+
 pub fn maximize(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, ShowWindow};
     unsafe {
@@ -256,6 +262,15 @@ pub fn look_active(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCACTIVATE};
     unsafe {
         SendMessageW(HWND(hwnd as *mut _), WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
+    }
+}
+
+/// Draws a window as the inactive one it is, after [`look_active`] or a pop-up of the app kept its active look.
+pub fn look_inactive(hwnd: isize) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCACTIVATE};
+    unsafe {
+        SendMessageW(HWND(hwnd as *mut _), WM_NCACTIVATE, Some(WPARAM(0)), Some(LPARAM(0)));
     }
 }
 

@@ -252,7 +252,8 @@ fn icon_of(a: &Activity) -> L {
         Activity::Volume { .. } => L::Volume2,
         Activity::Brightness { .. } => L::Sun,
         Activity::Headset { .. } => L::Headphones,
-        Activity::Power { plugged: true, .. } => L::BatteryCharging,
+        Activity::Power { charging: true, .. } => L::BatteryCharging,
+        Activity::Power { plugged: true, .. } => L::BatteryPlugged,
         Activity::Power { .. } => L::BatteryLow,
         Activity::Language { .. } => L::Keyboard,
         Activity::SafeToRemove { .. } => L::Usb,
@@ -283,7 +284,8 @@ fn words_of(a: &Activity) -> (String, Option<String>, Option<f32>) {
         Activity::Volume { level, .. } => (pct(*level), None, Some(*level)),
         Activity::Brightness { level } => (pct(*level), None, Some(*level)),
         Activity::Headset { name, battery } => (name.clone(), battery.map(|b| format!("{b}%")), None),
-        Activity::Power { plugged: true, percent, .. } => (t!("Şarj oluyor").to_string(), percent.map(|p| format!("{p}%")), None),
+        Activity::Power { charging: true, percent, .. } => (t!("Şarj oluyor").to_string(), percent.map(|p| format!("{p}%")), None),
+        Activity::Power { plugged: true, percent, .. } => (t!("Prize takılı").to_string(), percent.map(|p| format!("{p}%")), None),
         Activity::Power { low: true, percent, .. } => (t!("Pil azaldı").to_string(), percent.map(|p| format!("{p}%")), None),
         Activity::Power { percent, .. } => (t!("Pilde").to_string(), percent.map(|p| format!("{p}%")), None),
         Activity::Language { code } => (code.clone(), None, None),
@@ -377,10 +379,12 @@ impl Render for HyperView {
             }
         };
         self.release_replaced(cx);
+        let font = super::super::host::dock_font(cx);
         div()
             .id("hyperisland")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(capsule_background(fill, ink.capsule, super::super::look::plain() || super::super::look::popup_no_glass())))
             .text_size(px(13.))
             .text_color(ink.text)

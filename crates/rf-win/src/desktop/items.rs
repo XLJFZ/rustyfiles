@@ -561,7 +561,7 @@ mod tests {
         assert_eq!((by(|i| i.is_virtual()), by(|i| matches!(i.origin, rf_core::desktop::items::Origin::User)), by(|i| matches!(i.origin, rf_core::desktop::items::Origin::Public))), (2, 3, 1));
 
         // show hidden + system: desktop.ini appears
-        di.set_visibility(Visibility { show_hidden: true, show_system: true, dot_hidden: false });
+        di.set_visibility(Visibility { show_hidden: true, show_system: true, ..Default::default() });
         assert!(ids(&di).contains(&"p:desktop.ini".to_string()));
         di.set_visibility(Visibility::default());
         log.lock().clear();

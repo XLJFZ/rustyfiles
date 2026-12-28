@@ -1,0 +1,66 @@
+# The "What's new" page of 1.3.5-beta.1 (src/whats_new.rs), for someone coming from 1.3.4. One file per release, betas included; a new
+# file is listed in `FILES` there. `icon` is a name from the `icon_named` table, `action` (optional) a Settings page from `action_place`.
+version = "1.3.5-beta.1"
+
+[title]
+en = "What's new in 1.3.5 beta 1"
+tr = "1.3.5 beta 1'de neler yeni"
+
+[subtitle]
+en = "Settings rebuilt from the ground up, more choices for the Dock and Start, faster big folders, and almost 250 pull requests from contributors."
+tr = "Baştan düzenlenen Ayarlar, Dock ve Başlat için daha çok seçenek, daha hızlı büyük klasörler ve katkıcılardan 250'ye yakın PR."
+
+[[card]]
+icon = "sparkles"
+[card.title]
+en = "Settings you can find your way in"
+tr = "Yolunuzu bulabildiğiniz Ayarlar"
+[card.text]
+en = "Settings opens on an Overview with what people ask for most and what you changed last. The search understands questions and forgives typos, Changed lists everything you set differently, and two risky switches undo themselves unless you keep them."
+tr = "Ayarlar, en çok sorulanları ve son değiştirdiklerinizi gösteren bir Genel bakışla açılıyor. Arama soruları anlıyor, yazım hatalarını hoş görüyor; Değiştirilenler farklı yaptığınız her şeyi listeliyor ve iki riskli anahtar, siz onaylamazsanız kendini geri alıyor."
+
+[[card]]
+icon = "panel-bottom"
+action = "dock"
+[card.title]
+en = "A Dock and Start that fit you"
+tr = "Size uyan Dock ve Başlat"
+[card.text]
+en = "The Dock can have its own size on other monitors, its own animation speed, and show windows from all desktops. A middle click can close an app, Start's letters open the alphabet, and its power menu has Switch user."
+tr = "Dock'un diğer ekranlarda ayrı bir boyutu, kendi animasyon hızı olabiliyor ve bütün masaüstlerinin pencerelerini gösterebiliyor. Orta tık uygulamayı kapatabiliyor, Başlat'taki harfler alfabeyi açıyor, güç menüsünde Kullanıcı değiştir var."
+
+[[card]]
+icon = "zap"
+[card.title]
+en = "Big folders, sooner"
+tr = "Büyük klasörler daha çabuk"
+[card.text]
+en = "Sorting a big folder is up to 4.8 times faster, and filtering one uses all of your processor's cores. Dragging files out of an archive no longer freezes the window."
+tr = "Büyük bir klasörü sıralamak 4,8 kata kadar daha hızlı, filtrelemek de işlemcinizin bütün çekirdeklerini kullanıyor. Arşivden dosya sürüklemek artık pencereyi dondurmuyor."
+
+[[card]]
+icon = "eye"
+[card.title]
+en = "Files the way you like them"
+tr = "Dosyalar sevdiğiniz gibi"
+[card.text]
+en = "File names can take a colour by their type, files can be hidden by name, and pinned folders can be kept in projects. Tags are added, renamed and deleted from the sidebar, in any colour, and collapsed groups can stay collapsed."
+tr = "Dosya adları türüne göre renk alabiliyor, dosyalar ada göre gizlenebiliyor ve sabitlenen klasörler projelerde tutulabiliyor. Etiketler kenar çubuğundan, istediğiniz renkte eklenip adlandırılıp siliniyor; daraltılan gruplar da daraltılmış kalabiliyor."
+
+[[card]]
+icon = "archive"
+[card.title]
+en = "Archives, wherever they come from"
+tr = "Nereden gelirse gelsin arşivler"
+[card.text]
+en = "Chinese, Japanese and Korean names in a zip are right in any region. Drag an archive with the right button to extract it where you drop it, and let it go to the Recycle Bin once it is extracted if you like."
+tr = "Bir zip'teki Çince, Japonca ve Korece adlar her bölgede doğru çıkıyor. Arşivi sağ tuşla sürükleyip bıraktığınız yere çıkarabilir, isterseniz çıkarıldıktan sonra Geri Dönüşüm Kutusu'na gitmesini sağlayabilirsiniz."
+
+[[card]]
+icon = "refresh"
+[card.title]
+en = "Hundreds of fixes"
+tr = "Yüzlerce düzeltme"
+[card.text]
+en = "A folder copied into Program Files asks for permission again, full-screen games keep their size while the Dock is on, a pinned C: drive is back, and downloaded pictures open in Photos without a warning. Thank you all."
+tr = "Program Files'a kopyalanan klasör yeniden izin istiyor, Dock açıkken tam ekran oyunlar boyutunu koruyor, sabitlenen C: sürücüsü geri geldi ve indirilen resimler Fotoğraflar'da uyarısız açılıyor. Hepinize teşekkürler."

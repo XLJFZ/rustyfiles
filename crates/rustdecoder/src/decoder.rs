@@ -106,7 +106,15 @@ impl HevcDecoder {
         let Codec::Hevc { config } = &track.codec else { return Err(Error::Unsupported("not an HEVC track")) };
         let cfg = nal::hvcc(config)?;
         let mut d = Self::params_from(&cfg)?;
-        let first = d.0.iter().flatten().next().ok_or(Error::Invalid("no SPS in hvcC"))?.clone();
+        if d.0.iter().flatten().next().is_none() {
+            // (some films keep the parameter sets only in the stream, ahead of each sync sample, and none in hvcC: issue 5878)
+            let mut sample = Vec::new();
+            track.read_sample(&mut file, track.samples.iter().position(|s| s.key).unwrap_or(0), &mut sample)?;
+            for u in nal::units(&sample, cfg.len_size) {
+                Self::param_set(&mut d.0, &mut d.1, u?)?;
+            }
+        }
+        let first = d.0.iter().flatten().next().ok_or(Error::Invalid("no SPS in hvcC or the first sync sample"))?.clone();
         if first.chroma_format_idc != 1 {
             return Err(Error::Unsupported("HEVC other than 4:2:0"));
         }

@@ -196,6 +196,50 @@ pub fn size(bytes: u64) -> String {
     size_with(bytes, ENGLISH.load(Ordering::Relaxed), decimal, !decimal && IEC.load(Ordering::Relaxed))
 }
 
+/// [`size`] in one unit whatever the size, so that the sizes of a list compare at a glance (issue 5810). `step`: 0 bytes, 1 KB, 2 MB,
+/// 3 GB; `None`: the unit follows the size, as [`size`] has it.
+pub fn size_in_step(bytes: u64, step: Option<usize>) -> String {
+    let Some(step) = step else { return size(bytes) };
+    let decimal = DECIMAL.load(Ordering::Relaxed);
+    let own = UNITS.read().ok().and_then(|g| g.clone());
+    fixed_in(bytes, step, ENGLISH.load(Ordering::Relaxed), decimal, !decimal && IEC.load(Ordering::Relaxed), own.as_ref())
+}
+
+/// KB are whole and rounded up, as File Explorer's Size column has them; MB and GB have two decimals, rounded up too, so that a small
+/// file does not read as an empty one.
+fn fixed_in(bytes: u64, step: usize, en: bool, decimal: bool, iec: bool, own: Option<&Units>) -> String {
+    let step = step.min(5);
+    let unit = if step == 0 && bytes == 1 && en && own.is_none() { "byte" } else { unit_names(en, iec, own)[step] };
+    let mark = own.map_or(if en { '.' } else { ',' }, |o| o.mark);
+    // (a language with a comma of its own here, Russian or Polish, sets thousands apart with a space)
+    let group = if mark == '.' { ',' } else if own.is_some() { '\u{a0}' } else { '.' };
+    let parts: u128 = if step < 2 { 1 } else { 100 };
+    let base: u128 = if decimal { 1000 } else { 1024 };
+    let n = (u128::from(bytes) * parts).div_ceil(base.pow(step as u32));
+    let digits = (n / parts).to_string();
+    let mut s = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            s.push(group);
+        }
+        s.push(c);
+    }
+    if parts > 1 {
+        s.push_str(&format!("{mark}{:02}", n % parts));
+    }
+    format!("{s} {unit}")
+}
+
+/// The names of the units, bytes first.
+fn unit_names(en: bool, iec: bool, own: Option<&Units>) -> [&'static str; 6] {
+    if let Some(o) = own {
+        let names = if iec { &o.iec } else { &o.units };
+        return [o.bytes, names[0], names[1], names[2], names[3], names[4]];
+    }
+    let bytes = if en { "bytes" } else { "bayt" };
+    if iec { [bytes, "KiB", "MiB", "GiB", "TiB", "PiB"] } else { [bytes, "KB", "MB", "GB", "TB", "PB"] }
+}
+
 fn size_with(bytes: u64, en: bool, decimal: bool, iec: bool) -> String {
     let own = UNITS.read().ok().and_then(|g| g.clone());
     size_in(bytes, en, decimal, iec, own.as_ref())
@@ -203,15 +247,7 @@ fn size_with(bytes: u64, en: bool, decimal: bool, iec: bool) -> String {
 
 fn size_in(bytes: u64, en: bool, decimal: bool, iec: bool, own: Option<&Units>) -> String {
     let base: f64 = if decimal { 1000.0 } else { 1024.0 };
-    let mut units: [&str; 6] = if iec {
-        [if en { "bytes" } else { "bayt" }, "KiB", "MiB", "GiB", "TiB", "PiB"]
-    } else {
-        [if en { "bytes" } else { "bayt" }, "KB", "MB", "GB", "TB", "PB"]
-    };
-    if let Some(o) = own {
-        let names = if iec { &o.iec } else { &o.units };
-        units = [o.bytes, names[0], names[1], names[2], names[3], names[4]];
-    }
+    let units = unit_names(en, iec, own);
     if (bytes as f64) < base {
         // ("1 byte", not "1 bytes")
         let word = if bytes == 1 && units[0] == "bytes" { "byte" } else { units[0] };
@@ -257,7 +293,21 @@ fn size_in(bytes: u64, en: bool, decimal: bool, iec: bool, own: Option<&Units>) 
 
 #[cfg(test)]
 mod units_tests {
-    use super::{size_in, units_for};
+    use super::{fixed_in, size_in, units_for};
+
+    /// Issue 5810: one unit for the whole column.
+    #[test]
+    fn a_size_in_a_fixed_unit_keeps_it_and_is_never_shown_as_nothing() {
+        let shown = |bytes: u64, step: usize| fixed_in(bytes, step, true, false, false, None);
+        assert_eq!([shown(0, 0), shown(1, 0), shown(1_234_567, 0)], ["0 bytes", "1 byte", "1,234,567 bytes"]);
+        assert_eq!([shown(0, 1), shown(1, 1), shown(1024, 1), shown(1025, 1)], ["0 KB", "1 KB", "1 KB", "2 KB"]);
+        assert_eq!([shown(1, 2), shown(1536 << 10, 2), shown(5 << 40, 2)], ["0.01 MB", "1.50 MB", "5,242,880.00 MB"]);
+        assert_eq!([shown(0, 3), shown(5 << 20, 3), shown(1536 << 20, 3)], ["0.00 GB", "0.01 GB", "1.50 GB"]);
+        assert!(shown(u64::MAX, 3).ends_with(" GB"));
+        assert_eq!(fixed_in(1_500_000, 1, true, true, false, None), "1,500 KB");
+        assert_eq!(fixed_in(1536 << 20, 2, false, false, true, None), "1.536,00 MiB");
+        assert_eq!(fixed_in(1536 << 20, 2, true, false, false, units_for("ru-RU").as_ref()), "1\u{a0}536,00 МБ");
+    }
 
     #[test]
     fn a_cyrillic_language_has_its_own_size_names_and_comma() {

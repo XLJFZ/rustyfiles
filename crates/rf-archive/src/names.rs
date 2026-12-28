@@ -6,9 +6,9 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 #[cfg(windows)]
-use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IDEFAULTCODEPAGE, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_IDEFAULTCODEPAGE, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
 #[cfg(windows)]
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCSTR, PCWSTR};
 
 /// The user locale's traditional OEM code page (857 for tr-TR, 437 for en-US). Deliberately
 /// not `GetOEMCP()`: with "Use Unicode UTF-8 for worldwide language support" enabled that is
@@ -49,7 +49,7 @@ pub fn legacy_oem_codepage() -> u32 {
             .or_else(apple_language)
             .unwrap_or_default()
             .to_ascii_lowercase();
-        oem_codepage_for_language(lang.get(..2).unwrap_or(""))
+        oem_codepage_for_locale(&lang)
     })
 }
 
@@ -59,6 +59,17 @@ fn apple_language() -> Option<String> {
     let out = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLanguages"]).output().ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
     text.split('"').nth(1).map(str::to_string)
+}
+
+/// [`oem_codepage_for_language`] of a whole locale, in lower case ("zh_tw.utf-8", "zh-hant-hk"): Chinese has two pages, and the
+/// traditional letters of Taiwan, Hong Kong and Macau are in the other one.
+#[cfg(not(windows))]
+fn oem_codepage_for_locale(locale: &str) -> u32 {
+    let traditional = |part: &str| matches!(part, "tw" | "hk" | "mo" | "hant");
+    if locale.starts_with("zh") && locale.split(['_', '-', '.', '@']).any(traditional) {
+        return 950;
+    }
+    oem_codepage_for_language(locale.get(..2).unwrap_or(""))
 }
 
 /// Windows' default OEM code page per language (LOCALE_IDEFAULTCODEPAGE).
@@ -85,33 +96,187 @@ fn oem_codepage_for_language(lang: &str) -> u32 {
 
 #[cfg(not(windows))]
 fn decode_codepage(raw: &[u8], cp: u32) -> Option<String> {
-    let table = oem_cp::code_table::DECODING_TABLE_CP_MAP.get(&(cp as u16))?;
-    Some(table.decode_string_lossy(raw))
+    match oem_cp::code_table::DECODING_TABLE_CP_MAP.get(&(cp as u16)) {
+        Some(table) => Some(table.decode_string_lossy(raw)),
+        // (the tables hold only the pages with one byte a letter)
+        None => EAST_ASIAN.get().and_then(|read| read(cp, raw)),
+    }
+}
+
+#[cfg(not(windows))]
+static EAST_ASIAN: OnceLock<fn(u32, &[u8]) -> Option<String>> = OnceLock::new();
+
+/// Sets, once, what reads a name in one of the code pages with two bytes a letter: 932, 936, 949 and 950 (rf-core's
+/// `legacynames::east_asian`, which this crate can't reach). Windows reads them itself.
+#[cfg(not(windows))]
+pub fn set_east_asian_names(f: fn(u32, &[u8]) -> Option<String>) {
+    let _ = EAST_ASIAN.set(f);
+}
+
+/// The bytes a ZIP's password may stand for, best first: UTF-8, then the code pages of the user's region. WHY (issue 6662): a ZIP does
+/// not say how its password was turned into bytes. We and many others take UTF-8, but 7-Zip on Windows takes the OEM page and other
+/// programs the ANSI one, so an archive of theirs with a password such as "şifre" or "密码" was called wrong. A password in plain
+/// English letters is the same bytes in all of them, and a page that lacks one of the letters is left out.
+pub(crate) fn password_bytes(password: &str) -> Vec<Vec<u8>> {
+    let mut out = vec![password.as_bytes().to_vec()];
+    if !password.is_ascii() {
+        for cp in password_codepages() {
+            if let Some(b) = encode_codepage(password, cp).filter(|b| !out.contains(b)) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
+/// The user's OEM page and, on Windows, the ANSI one (857 and 1254 for tr-TR; both 936 for zh-CN).
+#[cfg(windows)]
+fn password_codepages() -> Vec<u32> {
+    let mut buf = [0u16; 8];
+    let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_IDEFAULTANSICODEPAGE, Some(&mut buf)) };
+    let ansi = if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]).trim().parse().unwrap_or(0) } else { 0 };
+    let mut out = vec![legacy_oem_codepage()];
+    if ansi != 0 && ansi != 65001 && ansi != out[0] {
+        out.push(ansi);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn password_codepages() -> Vec<u32> {
+    vec![legacy_oem_codepage()]
+}
+
+/// `text` in a code page; `None` when the page lacks one of its characters.
+#[cfg(windows)]
+fn encode_codepage(text: &str, cp: u32) -> Option<Vec<u8>> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut lossy = BOOL(0);
+    let n = unsafe { WideCharToMultiByte(cp, WC_NO_BEST_FIT_CHARS, &wide, None, PCSTR::null(), Some(&mut lossy)) };
+    if n <= 0 || lossy.as_bool() {
+        return None;
+    }
+    let mut out = vec![0u8; n as usize];
+    let n = unsafe { WideCharToMultiByte(cp, WC_NO_BEST_FIT_CHARS, &wide, Some(&mut out), PCSTR::null(), None) };
+    out.truncate(n.max(0) as usize);
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(not(windows))]
+fn encode_codepage(text: &str, cp: u32) -> Option<Vec<u8>> {
+    oem_cp::encode_string_checked(text, oem_cp::code_table::ENCODING_TABLE_CP_MAP.get(&(cp as u16))?)
+}
+
+/// Reads a name in a guessed code page; `None` when its bytes don't fit it.
+pub type Decoder = Box<dyn Fn(&[u8]) -> Option<String> + Send + Sync>;
+
+static GUESS: OnceLock<fn(&[&[u8]]) -> Option<Decoder>> = OnceLock::new();
+
+/// Sets, once, what finds the code page of an archive's old names (rf-core's `legacynames::guess`, which this crate can't
+/// reach). It gets all of them together and answers only when it is sure; without it the user's own region is taken.
+pub fn set_name_guess(f: fn(&[&[u8]]) -> Option<Decoder>) {
+    let _ = GUESS.set(f);
+}
+
+/// Names of this many bytes are enough to guess from.
+const GUESS_BYTES: usize = 64 * 1024;
+
+/// How one archive's names are read. WHY per archive (issue 5201): a name alone doesn't tell its code page, and a Chinese,
+/// Japanese or Korean archive on a PC of another region was read in that region's page.
+#[derive(Default)]
+pub(crate) struct Names(Option<Decoder>);
+
+impl Names {
+    pub(crate) fn of(a: &rarchive::Archive) -> Names {
+        Names::find(a.entries().iter().filter(|e| in_codepage(&e.raw_name, &e.name)).map(|e| e.raw_name.as_slice()))
+    }
+
+    pub(crate) fn of_zip<R: std::io::Read + std::io::Seek>(za: &mut zip::ZipArchive<R>) -> Names {
+        let mut raw = Vec::new();
+        for i in 0..za.len() {
+            // an entry that can't be read is reported by the caller's own pass
+            let Ok(f) = za.by_index_raw(i) else { continue };
+            if f.name().is_ok_and(|n| in_codepage(f.name_raw(), &n)) {
+                raw.push(f.name_raw().to_vec());
+            }
+        }
+        Names::find(raw.iter().map(Vec::as_slice))
+    }
+
+    fn find<'a>(raw: impl Iterator<Item = &'a [u8]>) -> Names {
+        // a Chinese, Japanese or Korean region stays the answer: the four are too alike to overrule it
+        let Some(guess) = GUESS.get().filter(|_| !matches!(legacy_oem_codepage(), 932 | 936 | 949 | 950)) else {
+            return Names::default();
+        };
+        let mut left = GUESS_BYTES;
+        let sample: Vec<&[u8]> = raw
+            .take_while(|n| {
+                let more = left > 0;
+                left = left.saturating_sub(n.len());
+                more
+            })
+            .collect();
+        Names(if sample.is_empty() { None } else { guess(&sample) })
+    }
+
+    /// The entry's name; `fallback` is the reader's own decoding.
+    pub(crate) fn name<'a>(&self, raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
+        match &self.0 {
+            Some(d) if in_codepage(raw, &fallback) => match d(raw) {
+                Some(s) => Cow::Owned(slashes(&s)),
+                None => entry_name(raw, fallback),
+            },
+            _ => entry_name(raw, fallback),
+        }
+    }
+
+    pub(crate) fn of_entry(&self, e: &rarchive::Entry) -> String {
+        self.name(&e.raw_name, Cow::Borrowed(&e.name)).into_owned()
+    }
+
+    /// The entry's name is read in a guessed code page.
+    pub(crate) fn guessed(&self, raw: &[u8], fallback: &str) -> bool {
+        self.0.as_ref().is_some_and(|d| in_codepage(raw, fallback) && d(raw).is_some())
+    }
+}
+
+/// The name is stored in some code page the archive doesn't name: not UTF-8, and not resolved by the reader.
+fn in_codepage(raw: &[u8], fallback: &str) -> bool {
+    if std::str::from_utf8(raw).is_ok() {
+        return false;
+    }
+    // A resolved Unicode Path name is not the code page 437 reading of the header bytes and it
+    // is the archive's own word for the entry, so keep it. The plain 437 reading means no
+    // better name was stored and the header bytes still need the OEM page (#4346).
+    // The reader drops a directory's trailing slash from the fallback while the header keeps
+    // it (rarchive names a folder "Şirket", not "Şirket/"): compare without it, or every
+    // legacy coded folder looks like a resolved Unicode Path name and stays CP437 mojibake.
+    // It also turns every backslash into a slash, the second byte of a Shift JIS or Big5 letter
+    // such as 表 or 功 included (PR 5974), so both are compared with slashes only.
+    let plain = decode_codepage(raw, 437).map(|s| slashes(&s));
+    plain.as_deref().map(|s| s.trim_end_matches('/')) == Some(slashes(fallback).trim_end_matches('/'))
+}
+
+/// A backslash in a decoded name separates folders, as a slash does.
+fn slashes(name: &str) -> String {
+    name.replace('\\', "/")
 }
 
 /// Best name for an entry: valid UTF-8 bytes are UTF-8 (flagged or not); a name the reader
 /// already resolved from the Info-ZIP Unicode Path field stays as it is; anything else is the
 /// legacy OEM code page; `fallback` (the reader's own decoding) if that fails too.
-pub fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
+fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
     if raw.is_ascii() {
         return fallback;
     }
     if let Ok(s) = std::str::from_utf8(raw) {
         return Cow::Owned(s.to_string());
     }
-    // A resolved Unicode Path name is not the code page 437 reading of the header bytes and it
-    // is the archive's own word for the entry, so keep it. The plain 437 reading means no
-    // better name was stored and the header bytes still need the OEM page below (#4346).
-    // The reader drops a directory's trailing slash from the fallback while the header keeps
-    // it (rarchive names a folder "Şirket", not "Şirket/"): compare without it, or every
-    // legacy coded folder looks like a resolved Unicode Path name and stays CP437 mojibake.
-    let plain = decode_codepage(raw, 437);
-    let plain = plain.as_deref().map(|s| s.trim_end_matches(['/', '\\']));
-    if plain != Some(fallback.trim_end_matches(['/', '\\'])) {
+    if !in_codepage(raw, &fallback) {
         return fallback;
     }
     match decode_codepage(raw, legacy_oem_codepage()) {
-        Some(s) => Cow::Owned(s),
+        Some(s) => Cow::Owned(slashes(&s)),
         None => fallback,
     }
 }
@@ -119,6 +284,17 @@ pub fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 6662.
+    #[test]
+    fn a_password_is_tried_in_the_code_pages_that_have_its_letters() {
+        assert_eq!(password_bytes("gizli"), [b"gizli".to_vec()], "plain letters are the same everywhere");
+        assert_eq!(password_bytes("şifre测")[0], "şifre测".as_bytes(), "UTF-8 first");
+        assert_eq!(encode_codepage("şifre", 857), Some(vec![0x9F, b'i', b'f', b'r', b'e']));
+        assert_eq!(encode_codepage("şifre", 437), None, "a letter that the page lacks is never replaced by another");
+        #[cfg(windows)]
+        assert_eq!(encode_codepage("密码", 936), Some(vec![0xC3, 0xDC, 0xC2, 0xEB]));
+    }
 
     #[test]
     fn cp857_names() {
@@ -133,12 +309,35 @@ mod tests {
         assert_eq!(entry_name(b"plain.txt", Cow::Borrowed("plain.txt")), "plain.txt");
     }
 
+    /// The tables of `oem_cp` have none of these pages, so on Linux a Chinese ZIP was shown in code page 437.
+    #[test]
+    #[cfg(not(windows))]
+    fn a_page_with_two_bytes_a_letter_is_read_by_what_was_set() {
+        set_east_asian_names(|cp, raw| (cp == 936 && raw == b"\xD2\xC7").then(|| "仪".to_string()));
+        assert_eq!(decode_codepage(b"\xD2\xC7", 936).as_deref(), Some("仪"));
+        assert_eq!(decode_codepage(b"\xD2\xC7", 949), None);
+        for (locale, page) in [("zh_cn.utf-8", 936), ("zh_tw.utf-8", 950), ("zh-hant-hk", 950), ("zh-hans-cn", 936), ("ja_jp", 932), ("tr_tr.utf-8", 857), ("", 437)] {
+            assert_eq!(oem_codepage_for_locale(locale), page, "{locale}");
+        }
+    }
+
     #[test]
     fn unicode_path_name_is_kept() {
         // Shift JIS header bytes for a Japanese folder name. The reader resolved the Unicode
         // Path field into the fallback and that name must not be decoded again as OEM bytes.
         let raw = [0x83, 0x65, 0x83, 0x58, 0x83, 0x67];
         assert_eq!(entry_name(&raw, Cow::Borrowed("テスト")), "テスト");
+    }
+
+    #[test]
+    fn a_backslash_byte_is_a_letters_half_or_a_separator() {
+        // 表.txt in Shift JIS (the second byte is a backslash); the reader has turned it into a slash
+        assert!(in_codepage(b"\x95\x5C.txt", "ò/.txt"));
+        assert!(in_codepage(b"\x95\x5C.txt", "ò\\.txt"));
+        assert!(!in_codepage(b"\x95\x5C.txt", "表.txt"));
+        // one that is still there after decoding does separate folders (dir\ş.txt in CP857)
+        let names = Names(Some(Box::new(|n| decode_codepage(n, 857))));
+        assert_eq!(names.name(b"dir\\\x9F.txt", Cow::Borrowed("dir/ƒ.txt")), "dir/ş.txt");
     }
 
     #[test]

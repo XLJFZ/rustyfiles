@@ -90,7 +90,14 @@ fn on_change(changes: Changes) {
     if changes.list {
         // A window appeared, hid, closed, or cloaked (e.g. an unfocused window closed over a full-screen game).
         rf_win::dock::system::check_fullscreen_now();
+        // (a start that waits for its window, to move it to the clicked dock's screen; one atomic read when none waits)
+        super::open_here::task_changed();
     }
+}
+
+/// A window went to another monitor: every island lists again, so its app leaves the one dock and comes to the other at once.
+pub fn window_changed_monitor() {
+    on_change(Changes { list: false, titles: false, active: true });
 }
 
 /// Whether a listing made at `at_events` / `age` still answers a request that comes when the counter is `now_events`.
