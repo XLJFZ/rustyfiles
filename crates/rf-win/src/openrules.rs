@@ -288,6 +288,15 @@ mod tests {
         assert_eq!(default_for(Path::new(r"C:\a\Lib.dll"), &[], file), None);
     }
 
+    /// Issue 6187: a dotfile name (`.gitignore`) has its own list, as it has its own type in Windows.
+    #[test]
+    fn a_dotfile_takes_the_list_for_its_own_name() {
+        let rules = [rule(&["gitignore"], &[r"C:\t\code.exe"], true)];
+        let file = |_: &Path| false;
+        assert_eq!(default_for(Path::new(r"C:\a\.gitignore"), &rules, file), Some(r"C:\t\code.exe".into()));
+        assert_eq!(default_for(Path::new(r"C:\a\notes.txt"), &rules, file), None);
+    }
+
     /// A program that is not there cannot be started: the error comes back and nothing else happens (the fallback to Windows'
     /// default is `open`'s, which would open a real file and is not run by a test).
     #[test]

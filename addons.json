@@ -3,20 +3,20 @@
     {
       "id": "hyperdownload",
       "name": "hyperdownload",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/hyperdownload",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.3.0/hyperdownload-0.3.0-x64.zip",
-          "sha256": "297ae05b5f23676cc6ed89afd4c2e6d47047e0cef585ec1221e627556828f4d7",
-          "size": 16071728
+          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.3.1/hyperdownload-0.3.1-x64.zip",
+          "sha256": "c2b3a4db0b80420eb6eb7cc9fe139fd8b9dc6eb472857c00b04a767c1d070e67",
+          "size": 16126907
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.3.0/hyperdownload-0.3.0-arm64.zip",
-          "sha256": "7047c8eb9855d5ae64501d152a55df74beb2ca86a0aaa18ab7461e0eb298ded6",
-          "size": 15607724
+          "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.3.1/hyperdownload-0.3.1-arm64.zip",
+          "sha256": "683c1296abfbc3c3c6eabebac5cd1a0304fff9a371d8d7505867ab467720a2c1",
+          "size": 15660418
         },
         "macos-arm64": {
           "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.2.0/hyperdownload-0.2.0-macos-arm64.zip",
@@ -30,9 +30,9 @@
         }
       },
       "extension": {
-        "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.3.0/hyperdownload-0.3.0-extension.zip",
-        "sha256": "576809c05cc3acaea3ac33f259576a9e30e406bb98b6f179f6fb13cc9410aaef",
-        "size": 24728
+        "url": "https://github.com/gelenmedya/hyperdownload/releases/download/v0.3.1/hyperdownload-0.3.1-extension.zip",
+        "sha256": "b97d5aca7b6b2fe9557685735dcba08c2c3aef72139f1097e39922c5ea4fbe5a",
+        "size": 27587
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hyperdownload/main/assets/hyperdownload-256.png"
     },
@@ -58,26 +58,38 @@
           "sha256": "66b5f01604aa913284689a6b0c1111523c4d8317d47650232cf995a9fe50f805",
           "size": 28584004
         }
+      },
+      "locales": {
+        "zh-Hans": {
+          "summary": "云盘文件浏览与传输工具：基于 rclone，支持 Google Drive、OneDrive、Dropbox 等服务",
+          "description": "hyperdrive 是 rustyfiles 的云盘加载项，基于从 rclone.org 下载的 rclone（MIT 协议，由 Nick Craig-Wood 及 rclone 贡献者开发）。可在标签页中直接打开云盘文件夹，并在状态中心查看传输进度。移除 hyperdrive 时，你的账号仍会保留在独立的 rclone 配置中。",
+          "usage": "安装后在此处开启“显示 hyperdrive 账号”，添加账号即可在侧边栏中选择使用。"
+        },
+        "ko-KR": {
+          "summary": "rclone을 통해 Google Drive, OneDrive, Dropbox 등 다양한 클라우드 서비스의 폴더를 탐색하고 파일을 전송합니다.",
+          "description": "hyperdrive는 rustyfiles의 클라우드 추가 기능입니다. rclone.org에서 다운로드한 rclone(MIT, Nick Craig-Wood 및 rclone 기여자 제작)을 실행합니다. 클라우드 폴더를 탭에서 열고 상태 센터에서 전송 진행 상황을 확인할 수 있습니다. hyperdrive를 제거해도 별도의 rclone 구성에 계정 정보가 남습니다.",
+          "usage": "설치 후 여기에서 hyperdrive 계정 표시 옵션을 켜세요. 계정을 추가한 뒤 탐색 창에서 선택하세요."
+        }
       }
     },
     {
       "id": "hypertask",
       "name": "HyperTask",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "license": "MIT",
       "by": "rustyfiles",
       "uninstall": "--uninstall",
       "source": "https://github.com/gelenmedya/hypertask",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.1/hypertask-0.3.1-x64.zip",
-          "sha256": "2142bf9b6c1c6e4132f14cdd695248a179b3ea2cff2774b63d69c8c2f6ff8915",
-          "size": 14449053
+          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.2/hypertask-0.3.2-x64.zip",
+          "sha256": "dd0a5aa8319726f20029db9b216ef495dcba8e00c8647d1d68cfe4b88eca014f",
+          "size": 14630531
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.1/hypertask-0.3.1-arm64.zip",
-          "sha256": "3cc04b05ffe01e7f372df113a04672341058c52cbd7e1808f35a24b1cf02779f",
-          "size": 13671770
+          "url": "https://github.com/gelenmedya/hypertask/releases/download/v0.3.2/hypertask-0.3.2-arm64.zip",
+          "sha256": "8b709d0bf1c1c7ae0bdf0a915235794fa5e27b3a8afeec5902eb523327d1c9a7",
+          "size": 14102970
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hypertask/main/assets/hypertask-256.png"
@@ -85,27 +97,39 @@
     {
       "id": "hypersnip",
       "name": "hypersnip",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "license": "MIT",
       "by": "rustyfiles",
       "experimental": true,
       "source": "https://github.com/gelenmedya/hypersnip",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.3/hypersnip-0.2.3-x64.zip",
-          "sha256": "d8485c2e514aab87ae13655519f1b8e7dfefb47eadf6b6b1ad75aaebda71fe34",
-          "size": 13756355
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.4/hypersnip-0.2.4-x64.zip",
+          "sha256": "1e5e5e34cc08fcf9569b30af26eea1657cd989678c9ef2b99f047e983ec8b986",
+          "size": 13881769
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.3/hypersnip-0.2.3-arm64.zip",
-          "sha256": "2066953f11a96a05ed732401810acf5a592600419a8cd49053a356f85bf73320",
-          "size": 13187206
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.4/hypersnip-0.2.4-arm64.zip",
+          "sha256": "59e23d718043ca4717b3b67d79dd37b50ab33f619b0385c8fffe8f4c0f9074e9",
+          "size": 13360143
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hypersnip/main/assets/hypersnip-256.png",
       "summary": "Screen snips you can mark up before you copy them: arrows, shapes, text, numbers, blur and pixelate, spotlight, crop; short GIFs",
       "description": "A region, the window under the pointer or the whole screen, over every monitor. Before it is copied or saved, the snip stays editable: arrows, lines, rectangles, ellipses, text, pencil, marker, numbered markers, censoring (pixelate, blur or solid), spotlight, crop and a colour picker, with undo. The picture is drawn at the screen's real pixels and saved as PNG, JPEG or WebP. The toolbar's GIF button records the chosen region as a short GIF (3 to 30 seconds), saved and copied as a file. It grows from rustyfiles' built-in snip; pinning, history and text recognition come next.",
-      "usage": "Its settings (the Settings button, or Open in older rustyfiles versions) hold: where snips are saved, the format, a snip after a few seconds, a hotkey of its own, a switch that copies an area as soon as it is drawn, and what follows a snip: its notice, a Windows notification (a click on it opens the snip again) or nothing. After choosing an area, pick a tool on the bar beside it, then Copy or Save."
+      "usage": "Its settings (the Settings button, or Open in older rustyfiles versions) hold: where snips are saved, the format, a snip after a few seconds, a hotkey of its own, a switch that copies an area as soon as it is drawn, and what follows a snip: its notice, a Windows notification (a click on it opens the snip again) or nothing. After choosing an area, pick a tool on the bar beside it, then Copy or Save.",
+      "locales": {
+        "zh-Hans": {
+          "summary": "屏幕截图与标注工具：支持箭头、图形、文本、序号、模糊、马赛克、聚光灯、裁剪与短 GIF 录屏",
+          "description": "支持跨所有显示器截取任意区域、光标所在窗口或全屏。复制或保存前可直接编辑，支持箭头、直线、矩形、椭圆、文本、画笔、荧光笔、序号标注、遮挡（马赛克、模糊或纯色遮挡）、聚光灯、裁剪、取色器及撤销。画面按屏幕真实像素绘制，支持保存为 PNG、JPEG 或 WebP。\n\n工具栏的 GIF 按钮可将所选区域录制成 3 至 30 秒的短 GIF，保存并作为文件复制到剪贴板。基于 rustyfiles 内置截图演化而来，后续将加入固定到屏幕、历史记录与文本识别。",
+          "usage": "点击“设置”按钮（旧版 rustyfiles 中为“打开”）可配置保存文件夹、图片格式、延时截图、独立快捷键、框选后立即复制开关，以及截图后的行为（显示提示、Windows 通知或不提示，点击 Windows 通知可重新打开该截图）。框选区域后，在旁边的工具栏中选择工具，再点击复制或保存即可。"
+        },
+        "ko-KR": {
+          "summary": "복사하기 전에 화살표, 도형, 텍스트, 번호, 흐리게 처리 및 모자이크, 스포트라이트, 자르기로 편집할 수 있는 화면 캡처와 짧은 GIF",
+          "description": "모든 모니터에서 영역, 포인터가 가리키는 창 또는 전체 화면을 캡처합니다. 복사하거나 저장하기 전까지 캡처를 편집할 수 있습니다. 화살표, 선, 사각형, 타원, 텍스트, 연필, 형광펜, 번호 매기기, 가리기(모자이크, 흐리게 처리 또는 단색), 스포트라이트, 자르기, 색상 추출 및 실행 취소 기능을 지원합니다. 이미지는 화면의 실제 픽셀 단위로 그려 PNG, JPEG 또는 WebP로 저장합니다. 도구 모음의 GIF 버튼으로 선택한 영역을 3~30초 동안 GIF로 녹화하고 파일로 저장 및 복사할 수 있습니다. rustyfiles에 내장된 캡처 기능을 기반으로 개발되었으며, 이미지 고정, 기록 및 텍스트 인식 기능은 향후 추가될 예정입니다.",
+          "usage": "설정 버튼(이전 rustyfiles 버전에서는 열기 버튼)을 눌러 캡처 저장 위치, 파일 형식, 지연 캡처 시간, 전용 단축키, 영역 선택 즉시 복사 여부 및 캡처 후 동작(자체 알림, Windows 알림 또는 표시 안 함)을 설정하세요. Windows 알림을 클릭하면 캡처를 다시 열 수 있습니다. 영역을 선택하고 옆에 있는 도구 모음에서 편집 도구를 고른 다음 복사 또는 저장을 선택하세요."
+        }
+      }
     },
     {
       "id": "inalterm",
@@ -179,12 +203,24 @@
       "icon": "https://raw.githubusercontent.com/gelenmedya/rustyeq/v0.4.2/crates/eq-app/assets/rustyeq.ico",
       "summary": "A tone control for all of Windows: bass, treble, width and a parametric curve, with its own audio engine",
       "description": "Bass, treble, stereo width and as many bands on a fully parametric curve as you like, for everything Windows plays. Its own audio engine, written from scratch in Rust, runs inside Windows' audio path, so it adds no latency, and a change of tone crossfades without a click. Corrections for about 6,000 headphones (AutoEq) and 1,100 loudspeakers (spinorama.org) by name, by-ear tests for speakers and rooms, undo, and an MCP server for AI assistants. Works with Equalizer APO too, if you use it.",
-      "usage": "Open it with the Open button, then press \"Install rustyeq's engine\": Windows asks for administrator rights, and its sound stops for a moment while the audio service restarts. The engine menu (the dot in rustyeq's header) installs it on other outputs or removes it. The store updates this copy."
+      "usage": "Open it with the Open button, then press \"Install rustyeq's engine\": Windows asks for administrator rights, and its sound stops for a moment while the audio service restarts. The engine menu (the dot in rustyeq's header) installs it on other outputs or removes it. The store updates this copy.",
+      "locales": {
+        "zh-Hans": {
+          "summary": "Windows 全局音效调节工具：支持低音、高音、声场宽度与参数均衡曲线，自带音频引擎",
+          "description": "对 Windows 播放的全部音频生效，提供低音、高音、立体声宽度以及不限频段的全参数均衡曲线。内置用 Rust 从零编写的音频引擎，直接运行在 Windows 音频链路中，零额外延迟，切换音色平滑过渡无爆音。收录约 6,000 款耳机（AutoEq）与 1,100 款音箱（spinorama.org）的预设校准（支持按型号查找），提供音箱与房间听感校准测试、撤销功能及面向 AI 助手的 MCP 服务器，也兼容 Equalizer APO。",
+          "usage": "点击“打开”启动程序，再点击“Install rustyeq's engine”。Windows 会请求管理员权限，重启音频服务期间声音会短暂中断。点击 rustyeq 标题栏的圆点打开引擎菜单，可安装到其他输出设备或移除引擎。由加载项商店统一更新。"
+        },
+        "ko-KR": {
+          "summary": "Windows 전체의 소리를 조절하는 자체 오디오 엔진 기반의 저음, 고음, 스테레오 폭 및 파라메트릭 곡선 제어",
+          "description": "Windows에서 재생하는 모든 소리의 저음, 고음, 스테레오 폭을 조절하고 완전한 파라메트릭 곡선에 원하는 만큼 밴드를 추가할 수 있습니다. Rust로 처음부터 작성한 자체 오디오 엔진이 Windows 오디오 경로에서 작동하므로 지연 시간이 추가되지 않고, 음색을 변경할 때도 크로스페이드로 전환되어 클릭 소리가 나지 않습니다. 이름으로 약 6,000종의 헤드폰(AutoEq)과 1,100종의 스피커(spinorama.org)를 보정할 수 있고, 청음으로 스피커 및 실내 환경을 테스트하며, 실행 취소 기능과 AI 어시스턴트용 MCP 서버를 제공합니다. Equalizer APO를 사용하는 경우 함께 작동합니다.",
+          "usage": "열기 버튼을 눌러 실행한 후 \"Install rustyeq's engine\"(rustyeq 엔진 설치)을 누르세요. Windows에서 관리자 권한을 요청하며 오디오 서비스가 다시 시작될 때 잠시 소리가 중단됩니다. rustyeq 머리글의 점을 눌러 엔진 메뉴를 열면 다른 출력 장치에 설치하거나 제거할 수 있습니다. 스토어에서 이 설치본을 업데이트합니다."
+        }
+      }
     },
     {
       "id": "rustyisland",
       "name": "rustyisland",
-      "version": "0.7.3",
+      "version": "0.8.3",
       "license": "MIT",
       "by": "community",
       "author": "CHEYCKIT",
@@ -193,19 +229,31 @@
       "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
       "files": {
         "x64": {
-          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.7.3/rustyisland-0.7.3-x64.zip",
-          "sha256": "225a1f35074055903a7c33dfdb071df669d7b4bcb77fb7d3165daa14a4320a95",
-          "size": 6992855
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v0.8.3/rustyisland-0.8.3-x64.zip",
+          "sha256": "33689ae57a6ec3c9624858efc60da9a577224e1414d5da328a2059aecf5dbeb1",
+          "size": 7037133
         }
       },
       "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",
       "description": "A notch or pill at the top edge of the screen that opens when you hover it. Windows toasts appear in it, what is playing shows with play/pause, previous, next and a progress bar, and the clipboard history lives there with pins (click an entry to copy it again). It hides while a program is full screen, and optionally while a window is maximized. The clipboard history stays in memory unless you turn on keeping it, and copies that password managers mark as sensitive are never recorded. For a website's notification it looks up the site and the browser's saved icon in Windows' notification database, and only fetches the icon from the site if none was saved. Nothing you copy, play or receive is sent anywhere.",
-      "usage": "Install it, then Open it. Hover the top edge of the screen. To avoid seeing each notification twice, turn off Windows' own banners: Settings > System > Notifications; the island's own settings have a Sound switch if you still want to hear them. Windows asks once to let it read notifications. Settings are in %APPDATA%\\rustyisland\\settings.toml."
+      "usage": "Install it, then Open it. Hover the top edge of the screen. To avoid seeing each notification twice, turn off Windows' own banners: Settings > System > Notifications; the island's own settings have a Sound switch if you still want to hear them. Windows asks once to let it read notifications. Settings are in %APPDATA%\\rustyisland\\settings.toml.",
+      "locales": {
+        "zh-Hans": {
+          "summary": "屏幕顶部灵动岛：聚合 Windows 通知、音乐控制与剪贴板历史",
+          "description": "位于屏幕顶部的刘海或胶囊浮窗，鼠标悬停即可展开。支持显示 Windows 通知、当前播放的媒体（含播放/暂停、切歌与进度条），以及带置顶功能的剪贴板历史（点击条目即可再次复制）。\n\n全屏应用运行时自动隐藏，也可设置为窗口最大化时隐藏。除非手动开启保存，剪贴板历史仅暂存于内存，且密码管理器标记为敏感的内容绝不会被记录。对于网站通知，会优先从 Windows 通知数据库查找已保存的站点与浏览器图标，仅在缺失时才向网站拉取图标。你复制、播放或接收的任何内容都不会上传到任何地方。",
+          "usage": "安装后点击“打开”，将鼠标悬停在屏幕顶部边缘即可展开。为避免重复看到通知，请在“设置 > 系统 > 通知”中关闭 Windows 自带横幅；如需保留提示音，可在浮岛设置中开启声音开关。首次运行时，Windows 会请求一次读取通知权限。配置文件位于 %APPDATA%\\rustyisland\\settings.toml。"
+        },
+        "ko-KR": {
+          "summary": "화면 상단의 노치: Windows 알림, 음악 제어 및 클립보드 기록",
+          "description": "화면 상단 가장자리에 있는 노치 또는 알약 모양 영역 위로 포인터를 이동하면 펼쳐집니다. Windows 알림이 표시되고, 현재 재생 중인 항목의 재생/일시 중지, 이전, 다음 및 진행률을 제어할 수 있으며, 클립보드 기록과 고정 기능도 제공됩니다(기록을 클릭하면 다시 복사됩니다). 프로그램이 전체 화면이면 숨겨지며 창이 최대화되었을 때 숨기도록 선택할 수도 있습니다. 클립보드 기록은 저장 옵션을 켜지 않는 한 메모리에만 유지되고, 암호 관리자가 민감한 정보로 표시한 복사 내용은 기록되지 않습니다. 웹사이트의 알림은 Windows 알림 데이터베이스에서 사이트와 브라우저가 저장한 아이콘을 찾으며, 저장된 아이콘이 없을 때만 사이트에서 아이콘을 가져옵니다. 복사, 재생 또는 수신한 내용은 어디에도 전송되지 않습니다.",
+          "usage": "설치한 후 열기를 누르세요. 화면 상단 가장자리에 포인터를 올리세요. 각 알림이 두 번 표시되지 않도록 Windows 설정 > 시스템 > 알림에서 기본 알림 배너를 끄세요. 알림음을 계속 듣고 싶다면 자체 설정에서 소리 옵션을 켤 수 있습니다. Windows에서 알림을 읽을 권한을 한 번 요청합니다. 설정은 %APPDATA%\\rustyisland\\settings.toml에 저장됩니다."
+        }
+      }
     },
     {
       "id": "rfquickshare",
       "name": "Quick Share",
-      "version": "0.5.0",
+      "version": "0.6.1",
       "license": "GPL-3.0-only",
       "by": "community",
       "author": "ilryz",
@@ -213,21 +261,37 @@
       "source": "https://github.com/ilryz/rfquickshare",
       "files": {
         "x64": {
-          "url": "https://github.com/ilryz/rfquickshare/releases/download/v0.5.0/rfquickshare-0.5.0-x64-ci.zip",
-          "sha256": "a214f03770f6872503616c4e9f9134fee74f9726d1e0454d9db31d85598dec1b",
-          "size": 10310736
+          "url": "https://github.com/ilryz/rfquickshare/releases/download/v0.6.1/rfquickshare-0.6.1-x64.zip",
+          "sha256": "32ce3487f57b59de7847f985db595d26c952c66dfb91bf10e9f1125d4ce649e7",
+          "size": 10334164
         }
       },
       "summary": "Share files, folders and clipboard text with nearby Android devices on Windows 11 x64.",
-      "description": "Quick Share uses Bluetooth and mDNS to find nearby devices. Searching or receiving opens a TCP listening port, so Windows Firewall may ask you to allow access. For faster transfers, Quick Share may turn on Windows Mobile Hotspot or join your phone's Wi-Fi network. Folders become ZIP files. Receive for ten minutes or until you switch it off. Approve each incoming transfer. This experimental client is based on rquickshare. Tested locally on Windows 11 x64. Physical Android compatibility is unverified. Both programs are unsigned.",
-      "usage": "Open the panel and drop files or folders onto it, then select a nearby device. To receive, check the destination and duration in settings, switch on receiving and compare codes. Close the panel to keep receiving in the background. Stop receiving and finish transfers before updating.",
-      "icon": "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/icon.svg",
+      "description": "Quick Share uses Bluetooth and mDNS to find nearby devices. Searching or receiving opens a TCP listening port, so Windows Firewall may ask you to allow access. For faster transfers, Quick Share may turn on Windows Mobile Hotspot or join your phone's Wi-Fi network. Folders become ZIP files. Receive for ten minutes or until you switch it off. Approve each incoming transfer. This experimental client is based on rquickshare. Tested locally on Windows 11 x64. Full Android transfers remain unverified for this version. Both programs are unsigned.",
+      "usage": "Drop files or folders onto the panel or a shortcut to rfquickshare.exe, then select a nearby device. The panel follows the appearance of rustyfiles and keeps the code and progress compact. Windows can show incoming requests and transfer results. To receive, check the destination and duration in settings, switch on receiving and compare codes. Close the panel to keep receiving in the background. Stop receiving and finish transfers before updating.",
+      "icon": "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.6.1/docs/icon.svg",
       "screenshots": [
-        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/panel.png",
-        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/light.png",
-        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/options.png",
-        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.5.0/docs/send.png"
-      ]
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.6.1/docs/panel.png",
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.6.1/docs/light.png",
+        "https://raw.githubusercontent.com/ilryz/rfquickshare/v0.6.1/docs/options.png"
+      ],
+      "locales": {
+        "ru-RU": {
+          "summary": "Отправляйте файлы, папки и текст из буфера обмена на устройства Android поблизости. Для Windows 11 x64.",
+          "description": "Quick Share ищет устройства через Bluetooth и mDNS. Во время поиска или приёма открывается TCP-порт, поэтому брандмауэр Windows может запросить доступ к сети. Для ускорения передачи Quick Share может включить мобильный хот-спот Windows или подключиться к сети Wi-Fi телефона. Каждая папка упаковывается в отдельный ZIP-архив. Приём можно включить на 10 минут или до отключения вручную. Каждую входящую передачу нужно подтвердить. Это экспериментальная версия на основе rquickshare. Она протестирована на Windows 11 x64. Полный цикл отправки и приёма на физическом устройстве Android в этой версии ещё не проверяли. Оба приложения без цифровой подписи.",
+          "usage": "Перетащите файлы или папки на панель Quick Share или на ярлык rfquickshare.exe и выберите получателя. На компактной панели видны код для сверки и ход передачи. Панель следует оформлению RustyFiles. Windows может показывать уведомления о входящих запросах и результатах передачи. Для приёма выберите папку и длительность в настройках, включите приём и сверьте коды на обоих устройствах. Если закрыть панель, приём продолжится в фоне. Перед обновлением отключите приём и дождитесь завершения всех передач."
+        },
+        "zh-Hans": {
+          "summary": "与附近 Android 设备互传文件、文件夹与剪贴板文本（适用于 Windows 11 x64）",
+          "description": "Quick Share 通过蓝牙和 mDNS 发现附近设备。搜索或接收时会开启 TCP 监听端口，Windows 防火墙可能会提示允许访问。为加快传输速度，Quick Share 可能会开启 Windows 移动热点或加入手机的 Wi-Fi 网络。文件夹会打包为 ZIP 文件传输。接收模式开启后默认持续 10 分钟（也可随时手动关闭），每次接收均需手动确认。该实验性客户端基于 rquickshare，已在 Windows 11 x64 本地测试，尚未在实体 Android 设备上完成验证。两个程序均未经过数字签名。",
+          "usage": "打开面板，将文件或文件夹拖入并选择附近设备。如需接收，先在设置中确认保存位置与持续时间，开启接收并核对验证码。关闭面板后仍可在后台继续接收。更新前请先停止接收并完成当前传输。"
+        },
+        "ko-KR": {
+          "summary": "Windows 11 x64에서 가까운 Android 장치와 파일, 폴더 및 클립보드 텍스트를 공유합니다.",
+          "description": "Quick Share는 Bluetooth 및 mDNS로 가까운 장치를 찾습니다. 장치를 검색하거나 파일을 받을 때 TCP 수신 포트가 열리므로 Windows 방화벽에서 액세스 허용을 요청할 수 있습니다. 더 빠르게 전송하기 위해 Windows 모바일 핫스폿을 켜거나 휴대폰의 Wi-Fi 네트워크에 연결할 수 있습니다. 폴더는 ZIP 파일로 변환됩니다. 수신 기능을 끄거나 10분이 지날 때까지 파일을 받을 수 있습니다. 수신하는 전송 요청마다 승인해야 합니다. 이 시험용 클라이언트는 rquickshare를 기반으로 합니다. Windows 11 x64에서 로컬 테스트를 수행했으나 이 버전에서 전체 Android 전송 과정은 아직 검증되지 않았습니다. 두 프로그램 모두 디지털 서명되지 않았습니다.",
+          "usage": "파일이나 폴더를 패널 또는 rfquickshare.exe 바로 가기로 끌어 놓은 다음 가까운 장치를 선택하세요. 패널은 rustyfiles의 모양 설정을 따르며 코드와 진행률을 간결하게 표시합니다. Windows에서 수신 요청과 전송 결과를 표시할 수 있습니다. 파일을 받으려면 설정에서 저장 위치와 수신 시간을 확인하고 수신을 켠 다음 코드를 비교하세요. 패널을 닫아도 백그라운드에서 수신을 계속합니다. 업데이트하기 전에 수신을 끄고 전송을 완료하세요."
+        }
+      }
     },
     {
       "id": "notchi",
@@ -253,12 +317,24 @@
       "icon": "https://github.com/NiAlCa/notchi/releases/download/v0.2.0/notchi-256.png",
       "summary": "A living notch at the top of the screen: music and video with lyrics, clipboard history, Pomodoro, to-dos, a shelf for files and system HUDs",
       "description": "A notch at the top edge of the screen that opens when you hover it. Music shows the cover, controls, volume and synced lyrics, looked up on LRCLIB only when you open them. A video, also one in the browser, shows its thumbnail, 10 seconds back and forward and a button that brings its window to the front. The clipboard history keeps the text you copy, with pins; copies that password managers mark as private are never recorded, and it stays in memory unless you choose to keep it. There is a Pomodoro timer, a water reminder, to-dos with a month planner, a shelf where you drop files to carry them, the battery of your wireless devices, and HUDs for volume, brightness, Caps Lock and keyboard language. It hides while a program is full screen. Frost and Liquid glass styles, or one that follows rustyfiles' own backdrop and accent. It draws nothing while nothing moves: 0 % CPU at rest. Nothing else leaves the PC. In English and Spanish, with the language and light or dark look of rustyfiles (or of Windows); both can be changed in its Settings.",
-      "usage": "Install it, then Open it. The first time it asks, on the notch, whether to start with Windows; nothing is set until you answer. Hover the top edge of the screen; the wheel or the dots change pages. Open again (or run notchi.exe --settings) for Settings; notchi.exe --quit closes it. Pressing Open after an update replaces the running version. It never updates itself: rustyfiles does. Settings and data are in %APPDATA%\\Notchi."
+      "usage": "Install it, then Open it. The first time it asks, on the notch, whether to start with Windows; nothing is set until you answer. Hover the top edge of the screen; the wheel or the dots change pages. Open again (or run notchi.exe --settings) for Settings; notchi.exe --quit closes it. Pressing Open after an update replaces the running version. It never updates itself: rustyfiles does. Settings and data are in %APPDATA%\\Notchi.",
+      "locales": {
+        "zh-Hans": {
+          "summary": "屏幕顶部灵动岛：音乐歌词、视频控制、剪贴板历史、番茄钟、待办、文件中转架与系统 HUD",
+          "description": "位于屏幕顶部的刘海浮窗，鼠标悬停即可展开。音乐卡片显示封面、控制按钮、音量与同步歌词（仅在打开歌词时从 LRCLIB 查询）。视频（含浏览器内视频）显示缩略图、快退/快进 10 秒及一键置顶对应窗口的按钮。剪贴板历史保存复制的文本并支持置顶，密码管理器标记为私密的内容绝不记录，除非手动开启保存，否则仅暂存于内存。\n\n内置番茄钟、喝水提醒、带月视图规划的待办事项、可拖放暂存文件的中转架、无线设备电量显示，以及音量、亮度、Caps Lock 与键盘语言 HUD。\n\n全屏程序运行时自动隐藏。提供磨砂玻璃、液态玻璃或跟随 rustyfiles 背景与主题色的样式。静止时不进行重绘，闲置时 CPU 占用为 0%。除歌词查询外，无任何数据离开本机。界面支持英语和西班牙语，默认跟随 rustyfiles（或 Windows）的语言与深浅色外观，也可在设置中单独修改。",
+          "usage": "安装后点击“打开”。首次启动会在刘海上询问是否随 Windows 启动，在你选择前不会修改任何启动项。鼠标悬停屏幕顶部即可展开，使用鼠标滚轮或点击底部圆点可切换页面。再次点击“打开”（或运行 notchi.exe --settings）可进入设置；运行 notchi.exe --quit 可退出。更新后点击“打开”会替换正在运行的旧版本。本加载项不会自行更新，由 rustyfiles 统一管理更新。设置与数据保存在 %APPDATA%\\Notchi。"
+        },
+        "ko-KR": {
+          "summary": "화면 상단의 움직이는 노치: 가사가 표시되는 음악과 동영상, 클립보드 기록, 뽀모도로, 할 일, 파일 선반 및 시스템 HUD",
+          "description": "화면 위쪽 가장자리의 노치에 포인터를 올리면 펼쳐집니다. 음악은 앨범 표지, 재생 제어, 볼륨 및 동기화된 가사를 표시하며, 가사를 열 때만 LRCLIB에서 조회합니다. 브라우저를 포함한 동영상은 축소판, 10초 뒤로/앞으로 이동 및 해당 창을 맨 앞으로 가져오는 버튼을 표시합니다. 클립보드 기록에는 복사한 텍스트와 고정 기능이 있으며, 암호 관리자가 비공개로 표시한 내용은 기록되지 않고 저장하도록 선택하지 않는 한 메모리에만 유지됩니다. 뽀모도로 타이머, 물 마시기 알림, 월간 계획표가 포함된 할 일, 파일을 끌어 놓아 옮기는 선반, 무선 장치의 배터리 잔량, 볼륨, 밝기, Caps Lock 및 키보드 언어 HUD를 제공합니다. 프로그램이 전체 화면이면 숨겨집니다. Frost와 Liquid 유리 효과 또는 rustyfiles의 배경 효과와 강조 색을 따르는 스타일을 지원합니다. 아무것도 움직이지 않으면 그리지 않아 유휴 상태에서 CPU 사용률이 0%입니다. 그 밖의 데이터는 PC 외부로 나가지 않습니다. 영어와 스페인어를 지원하고 rustyfiles(또는 Windows)의 언어 및 밝은 모드/어두운 모드를 따르며, 두 설정 모두 자체 설정에서 변경할 수 있습니다.",
+          "usage": "설치 후 열기를 누르세요. 처음에는 노치에서 Windows와 함께 시작할지 묻습니다. 응답할 때까지 아무것도 설정되지 않습니다. 화면 상단 가장자리에 포인터를 올리고 마우스 휠이나 점을 이용해 페이지를 전환하세요. 다시 열기를 누르거나 notchi.exe --settings를 실행하면 설정이 열리고, notchi.exe --quit를 실행하면 종료됩니다. 업데이트 후 열기를 누르면 실행 중인 버전을 교체합니다. 자체적으로 업데이트하지 않고 rustyfiles에서 업데이트합니다. 설정과 데이터는 %APPDATA%\\Notchi에 저장됩니다."
+        }
+      }
     },
     {
       "id": "rustygroups",
       "name": "RustyGroups",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "license": "MIT",
       "by": "community",
       "author": "k1rkman",
@@ -266,24 +342,37 @@
       "source": "https://github.com/k1rkman/rustygroups",
       "files": {
         "x64": {
-          "url": "https://github.com/k1rkman/rustygroups/releases/download/v0.9.0/rustygroups-0.9.0-x64.zip",
-          "sha256": "20a169b2da4a8b0ffc20382639afedbe2268758d84a70069dd59c220357adfd0",
-          "size": 322008
+          "url": "https://github.com/k1rkman/rustygroups/releases/download/v0.10.0/rustygroups-0.10.0-x64.zip",
+          "sha256": "a862fc0ab6f9a0b34bbf3765df67fdcad32b7b27e6b923d368be51dad84b21e9",
+          "size": 566440
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/k1rkman/rustygroups/releases/download/v0.9.0/rustygroups-256.png",
+      "icon": "https://github.com/k1rkman/rustygroups/releases/download/v0.10.0/rustygroups-256.png",
       "summary": "Named zones that group the icons of your desktop, or show a folder",
-      "description": "Named zones on the desktop that group its shortcuts, files and system icons, or show a folder. Grouped files stay in the Desktop folder: a zone only hides them on the desktop while it shows them, and they are back when it closes. Each zone has its own name, opacity and place, sticks to the screen's edges and to other zones, can roll up to its title and can stay hidden until the pointer comes over it. Icons have the size of the desktop's and go in the order you drag them to. Zones stay just above the desktop of rustyfiles (or Explorer) and under every window, also after Win+D. It uses no network. In English and Romanian.",
+      "description": "Named zones on the desktop that group its shortcuts, files and system icons, or show a folder. Grouped files stay in the Desktop folder: a zone only hides them on the desktop while it shows them, and they are back when it closes. Each zone has its own name, opacity and place, sticks to the screen's edges and to other zones, can roll up to its title and can stay hidden until the pointer comes over it. Icons have the size of the desktop's and go in the order you drag them to. Zones stay just above the desktop of rustyfiles (or Explorer) and under every window, also after Win+D. The zones follow rustyfiles' look while they run: theme, colours, accent, font, text size, language (English or Romanian) and window material, HyperGlass included; for the glass they read the picture of the screen, which is only drawn, never kept or sent. It uses no network.",
       "usage": "Install it, then Open it: a first, empty zone shows. Drag icons from the desktop into it; This PC, the Recycle Bin and the shortcuts of all users are under right click, Add from the desktop. Drag the title to move a zone and the edges to size it; double click the title to roll it up. Right click has everything else: new zone, rename, opacity, show a folder, start with Windows (off until you turn it on) and close. Open again shows where hidden zones are. A shortcut of all users needs the administrator's consent once. Settings are in %APPDATA%\\rustygroups.",
       "screenshots": [
-        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.9.0/assets/zones.png"
-      ]
+        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.10.0/assets/zones.png",
+        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.10.0/assets/look.png"
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "桌面图标分区整理工具：支持自定义命名分组，或直接在桌面展示指定文件夹",
+          "description": "在桌面上创建自定义分区，用于分组收纳快捷方式、文件与系统图标，或直接展示某个文件夹的内容。分组后的文件仍留在“桌面”文件夹中：分区只是在显示时将它们在原桌面隐藏，关闭分区后即恢复原位。每个分区可独立设置名称、透明度与位置，支持吸附屏幕边缘及其他分区、双击标题栏卷起，以及鼠标移入前自动隐藏。图标大小与桌面一致，并按你的拖放顺序排列。\n\n分区始终位于 rustyfiles（或文件资源管理器）桌面之上、其他所有窗口之下，按下 Win+D 显示桌面后依然保持可见。运行时会实时同步 rustyfiles 的外观：主题、配色、主题色、字体、字号、语言（英语或罗马尼亚语）及窗口材质（含 HyperGlass；毛玻璃效果仅实时读取当前屏幕画面用于绘制，绝不保存或上传）。完全不联网。",
+          "usage": "安装后点击“打开”即可看到第一个空分区。将桌面图标拖入即可收纳；“此电脑”“回收站”及所有用户共享的快捷方式可通过右键“从桌面添加”加入。拖动标题栏可移动分区，拖动边缘可调整大小，双击标题栏可卷起。右键菜单包含其余全部操作：新建分区、重命名、透明度、显示文件夹、随 Windows 启动（默认关闭）与关闭。再次点击“打开”可显示已隐藏的分区。添加所有用户共享的快捷方式时，需授予一次管理员权限。配置文件位于 %APPDATA%\\rustygroups。"
+        },
+        "ko-KR": {
+          "summary": "바탕 화면 아이콘을 그룹화하거나 폴더를 표시하는 이름이 있는 영역",
+          "description": "바탕 화면의 바로 가기, 파일, 시스템 아이콘을 그룹으로 묶거나 폴더를 표시하는 영역입니다. 그룹화된 파일은 바탕 화면 폴더에 남습니다. 영역이 파일을 표시하는 동안에만 바탕 화면에서 숨겨지며 영역을 닫으면 다시 나타납니다. 영역마다 이름, 불투명도 및 위치를 설정할 수 있으며, 화면 가장자리 및 다른 영역에 자동으로 맞출 수 있습니다. 제목만 표시하도록 접거나 포인터를 올릴 때까지 숨길 수 있습니다. 아이콘 크기는 바탕 화면과 동일하며 끌어 놓은 순서로 정렬됩니다. 영역은 Win+D를 누른 후에도 rustyfiles(또는 Explorer)의 바탕 화면 바로 위, 모든 창 아래에 유지됩니다. 실행 중 rustyfiles의 테마, 색상, 강조 색, 글꼴, 텍스트 크기, 언어(영어 또는 루마니아어), HyperGlass를 포함한 창 배경 효과를 따릅니다. 유리 효과에 사용하는 화면 이미지는 화면에 그리기만 하며 저장하거나 전송하지 않습니다. 네트워크를 사용하지 않습니다.",
+          "usage": "설치 후 열기를 누르면 첫 번째 빈 영역이 나타납니다. 바탕 화면 아이콘을 영역에 끌어 놓으세요. 내 PC, 휴지통 및 모든 사용자의 바로 가기는 마우스 오른쪽 버튼을 클릭한 뒤 바탕 화면에서 추가 메뉴에서 찾을 수 있습니다. 제목을 끌어 이동하고 가장자리를 끌어 크기를 조절하세요. 제목을 두 번 클릭하면 접힙니다. 마우스 오른쪽 버튼 메뉴에서 새 영역, 이름 바꾸기, 불투명도, 폴더 표시, Windows와 함께 시작(직접 켤 때까지 꺼짐), 닫기를 사용할 수 있습니다. 다시 열기를 누르면 숨겨진 영역을 찾을 수 있습니다. 모든 사용자의 바로 가기를 추가하려면 관리자 동의가 한 번 필요합니다. 설정은 %APPDATA%\\rustygroups에 저장됩니다."
+        }
+      }
     },
     {
       "id": "rustywallpaper",
       "name": "RustyWallpaper",
-      "version": "0.5.3",
+      "version": "0.6.0",
       "license": "MIT",
       "by": "community",
       "author": "pham-noah",
@@ -291,27 +380,39 @@
       "source": "https://github.com/pham-noah/rustywallpaper",
       "files": {
         "x64": {
-          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.5.3/rustywallpaper-0.5.3-x64.zip",
-          "sha256": "018e4db654ee1e78ad84ea55bd93b8f1dd9204f6c75c88fafe4a43167a13c6d0",
-          "size": 18941317
+          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.0/rustywallpaper-0.6.0-x64.zip",
+          "sha256": "6d35557d9d7a6db46a5809d92766d8a9048738022460a30dac055f0813fe3ea6",
+          "size": 18900645
         }
       },
-      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.3/assets-logo/png/mark-256.png",
+      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.0/assets-logo/png/mark-256.png",
       "summary": "Live wallpapers behind the desktop icons: video, pictures, GIFs, web pages and Wallpaper Engine scenes, with a studio to pick and tune them",
-      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.5.3 is the current release.",
+      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.6.0 is the current release.",
       "usage": "Install it, then press Open to start the studio: the engine starts with it and picks up the wallpapers in your library. Press \"+ Add\" or drop files or folders on the window, then Apply to put the selected wallpaper on screen. The update check in Preferences only reports a newer release; nothing downloads by itself.",
       "screenshots": [
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.3/docs/screenshots/studio-installed.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.3/docs/screenshots/studio-widgets.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.3/docs/screenshots/studio-displays.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.5.3/docs/screenshots/studio-performance.png"
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.0/docs/screenshots/studio-installed.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.0/docs/screenshots/studio-widgets.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.0/docs/screenshots/studio-displays.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.0/docs/screenshots/studio-performance.png"
       ],
-      "uninstall": "--uninstall"
+      "uninstall": "--uninstall",
+      "locales": {
+        "zh-Hans": {
+          "summary": "动态桌面壁纸：支持视频、图片、GIF、网页与 Wallpaper Engine 场景，内置壁纸库与控制面板",
+          "description": "RustyWallpaper 可在桌面渲染动态壁纸：支持视频、静态图片、GIF 与幻灯片、网页，以及 Wallpaper Engine 场景（.pkg 包或 scene.json 项目文件夹）。单个文件只需一个解码器即可同步输出到所有显示器，支持淡入淡出或圆形展开切换效果，每台显示器均可独立指定壁纸或播放列表。\n\n内置控制面板提供壁纸库（含搜索、筛选、收藏与播放列表）、全局快捷键全屏选择器、31 款桌面小组件、昼夜切换、画面调节、音频响应场景，以及带画质预设和实时性能监控的性能页。同时兼容 Windows 文件资源管理器与 rustyfiles Shell 模式。当前版本为 0.6.0。",
+          "usage": "安装后点击“打开”启动控制面板，引擎会随之启动并加载壁纸库中的壁纸。点击“+ Add”或将文件/文件夹拖入窗口，再点击“Apply”即可应用所选壁纸。偏好设置中的检查更新仅提示新版本，不会自动下载。"
+        },
+        "ko-KR": {
+          "summary": "바탕 화면 아이콘 뒤에 표시되는 라이브 배경 화면: 동영상, 이미지, GIF, 웹 페이지 및 Wallpaper Engine 장면을 선택하고 조정하는 스튜디오",
+          "description": "RustyWallpaper는 동영상, 정지 이미지, GIF 및 슬라이드 쇼, 웹 페이지, Wallpaper Engine 장면(.pkg 패키지 또는 scene.json 프로젝트 폴더)을 바탕 화면 아이콘 뒤의 라이브 배경 화면으로 표시합니다. 파일당 디코더 하나로 모든 디스플레이에 표시하고, 배경 화면 간 페이드 또는 원형 전환 효과를 사용할 수 있습니다. 모니터마다 배경 화면이나 재생 목록을 따로 지정할 수 있습니다. 스튜디오에는 검색, 필터, 즐겨찾기 및 재생 목록이 있는 라이브러리, 전역 단축키로 열리는 전체 화면 선택기, 31개의 바탕 화면 위젯, 주간/야간 전환, 시각적 조정, 오디오 반응형 장면, 품질 사전 설정과 실시간 지표가 있는 성능 페이지가 있습니다. Explorer 및 rustyfiles의 셸 모드에서 작동합니다. 현재 릴리스는 버전 0.6.0입니다.",
+          "usage": "설치 후 열기를 눌러 스튜디오를 실행하세요. 엔진도 함께 시작되고 라이브러리의 배경 화면을 불러옵니다. \"+ Add\"(추가)를 누르거나 파일 또는 폴더를 창에 끌어 놓은 다음 Apply(적용)를 눌러 선택한 배경 화면을 적용하세요. 기본 설정의 업데이트 확인은 새 버전이 있으면 알려 주기만 하며 자동으로 다운로드하지 않습니다."
+        }
+      }
     },
     {
       "id": "rustycursor",
       "name": "rustycursor",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "license": "MIT",
       "by": "community",
       "author": "LQuatre",
@@ -319,16 +420,427 @@
       "source": "https://github.com/LQuatre/rustycursor",
       "files": {
         "x64": {
-          "url": "https://github.com/LQuatre/rustycursor/releases/download/v0.1.1/rustycursor-0.1.1-x64.zip",
-          "sha256": "e2298559239a5db46e62ed1980a4f1cce8ab1cbc16f5b18a4672387759cd0d4a",
-          "size": 10859919
+          "url": "https://github.com/LQuatre/rustycursor/releases/download/v0.1.2/rustycursor-0.1.2-x64.zip",
+          "sha256": "55b8562544dc2587638a234479ff2cbae11cb3aca976494b3577d78836e9c7ec",
+          "size": 11180931
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/LQuatre/rustycursor/releases/download/v0.1.1/rustycursor-256.png",
+      "icon": "https://github.com/LQuatre/rustycursor/releases/download/v0.1.2/rustycursor-256.png",
       "summary": "Cursor packs for Windows in one click, with their authors and sources",
       "description": "A gallery of cursor packs, each with its author, licence and source. Hover a pack to try its arrow before you install it. Applies a pack without administrator rights, imports your own from a zip or a folder, puts your earlier cursors back, and can follow Windows' light and dark theme. Packs are downloaded from their authors' GitHub releases and checked by SHA-256. The program is unsigned.",
-      "usage": "Install it, then Open it. Removing it restores your earlier cursors automatically (or use Restore at any time)."
+      "usage": "Install it, then Open it. Removing it restores your earlier cursors automatically (or use Restore at any time).",
+      "locales": {
+        "zh-Hans": {
+          "summary": "Windows 鼠标指针主题库：一键切换，清晰标明作者与来源",
+          "description": "汇集多款鼠标指针主题并标明作者、许可证与来源。安装前将鼠标悬停在主题上即可实时预览指针效果。无需管理员权限即可应用主题，支持从 zip 或文件夹导入自定义指针、一键还原原有指针，并可随 Windows 深浅色主题自动切换。主题包从作者的 GitHub Releases 下载并通过 SHA-256 校验。程序未经过数字签名。",
+          "usage": "安装后点击“打开”即可使用。移除加载项时会自动还原你原有的指针（也可随时点击“Restore”还原）。"
+        },
+        "ko-KR": {
+          "summary": "한 번의 클릭으로 Windows 마우스 포인터 팩을 적용하고 제작자와 출처를 확인합니다.",
+          "description": "각 제작자, 라이선스 및 출처가 표시된 마우스 포인터 팩 갤러리입니다. 팩에 포인터를 올리면 설치 전 화살표를 체험할 수 있습니다. 관리자 권한 없이 적용하고 ZIP 파일이나 폴더에서 직접 가져오며, 이전 포인터를 복원할 수 있습니다. Windows 밝은 모드 및 어두운 모드를 따를 수도 있습니다. 팩은 제작자의 GitHub 릴리스에서 다운로드하며 SHA-256으로 확인합니다. 프로그램에 디지털 서명이 없습니다.",
+          "usage": "설치 후 열기를 누르세요. 제거하면 이전 마우스 포인터를 자동으로 복원합니다(언제든 Restore 버튼으로 직접 복원할 수도 있습니다)."
+        }
+      }
+    },
+    {
+      "id": "wave",
+      "name": "Wave",
+      "version": "0.1.3",
+      "license": "AGPL-3.0-or-later",
+      "by": "community",
+      "author": "itszspikey-dotcom",
+      "experimental": true,
+      "source": "https://github.com/itszspikey-dotcom/wave",
+      "files": {
+        "x64": {
+          "url": "https://github.com/itszspikey-dotcom/wave/releases/download/v0.1.3/wave-0.1.3-x64.zip",
+          "sha256": "a6bd37c810888c0460f759e282bdea446cb9ad1c8f9f2dee88e0a917b39a86a0",
+          "size": 5760023
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://raw.githubusercontent.com/itszspikey-dotcom/wave/v0.1.3/assets/wave-256.png",
+      "summary": "RGB lighting for Windows",
+      "description": "RGB lighting for Windows with built-in effects. It writes to the hardware of motherboards, memory and graphics cards you switch on; memory lighting needs PawnIO (a kernel driver you install) and administrator rights. It uses the network only when you ask Studio to make an effect: the text you type goes to Gemini, or to Claude Code if you choose that.",
+      "usage": "Open it, then switch devices on in Devices. Settings are in %LOCALAPPDATA%\\WaveOpen.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/itszspikey-dotcom/wave/main/assets/screenshot.jpg"
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "Windows RGB 灯光控制工具",
+          "description": "自带多种灯效的 Windows RGB 灯光控制工具，可直接向已启用的主板、内存和显卡硬件写入灯效；内存灯效需要安装内核驱动 PawnIO 及管理员权限。仅在你使用“Studio”生成灯效时联网：输入的文本会发送至 Gemini，或发送至你选择的 Claude Code。",
+          "usage": "打开程序后在“Devices”中启用对应设备。配置文件位于 %LOCALAPPDATA%\\WaveOpen。"
+        },
+        "ko-KR": {
+          "summary": "Windows용 RGB 조명 제어",
+          "description": "기본 조명 효과를 제공하는 Windows용 RGB 조명 제어 프로그램입니다. 직접 켠 메인보드, 메모리 및 그래픽 카드 하드웨어에 씁니다. 메모리 조명에는 PawnIO(직접 설치하는 커널 드라이버)와 관리자 권한이 필요합니다. Studio에서 효과 생성을 요청할 때만 네트워크를 사용합니다. 입력한 텍스트는 Gemini로 보내며 Claude Code를 선택한 경우 해당 서비스로 보냅니다.",
+          "usage": "열기를 눌러 실행한 후 Devices(장치)에서 장치를 켜세요. 설정은 %LOCALAPPDATA%\\WaveOpen에 저장됩니다."
+        }
+      }
+    },
+    {
+      "id": "rustynotes",
+      "name": "RustyNotes",
+      "version": "0.1.3",
+      "license": "MIT",
+      "by": "community",
+      "author": "nilcasane",
+      "experimental": true,
+      "source": "https://github.com/nilcasane/rustynotes",
+      "icon": "https://github.com/nilcasane/rustynotes/releases/download/v0.1.3/rustynotes-256.png",
+      "files": {
+        "x64": {
+          "size": 5527931,
+          "url": "https://github.com/nilcasane/rustynotes/releases/download/v0.1.3/rustynotes-0.1.3-x64.zip",
+          "sha256": "b982e7d55bd55813217edb4833ea7dc35a44990b73f0c4ab0f275c41a5fa1ece"
+        },
+        "arm64": {
+          "sha256": "34b696d8b60dee8f08abd3162fc9e2d83b2cdbaf5c2ba7160a09d4555911498b",
+          "size": 5270402,
+          "url": "https://github.com/nilcasane/rustynotes/releases/download/v0.1.3/rustynotes-0.1.3-arm64.zip"
+        }
+      },
+      "uninstall": "--uninstall",
+      "summary": "Write plain text and Markdown notes in a floating editor with instant search.",
+      "description": "Search local notes by title or content, edit Markdown tables and links, or use the simple editor. Auto-save applies only to the notes folder. RustyNotes follows the RustyFiles appearance, including HyperGlass. Windows startup is optional. The app is unsigned and sends no telemetry or notes over the network.",
+      "usage": "Select Open, then press Win+Shift+N to hide or show RustyNotes. Use Ctrl+O to open a file, Ctrl+S to save, Ctrl+K for commands and Ctrl+, for Preferences. To exit, choose Quit from the tray menu.",
+      "locales": {
+        "zh-Hans": {
+          "summary": "悬浮式纯文本与 Markdown 笔记编辑器，支持即时搜索",
+          "description": "可按标题或正文搜索本地笔记，支持编辑 Markdown 表格与链接，也可切换为简洁编辑模式。自动保存仅对笔记文件夹生效。RustyNotes 会跟随 RustyFiles 的外观（含 HyperGlass），并可选随 Windows 启动。程序未经过数字签名，不发送任何遥测数据，也不会将笔记上传到网络。",
+          "usage": "点击“打开”启动后，按 Win+Shift+N 可隐藏或显示 RustyNotes。使用 Ctrl+O 打开文件，Ctrl+S 保存，Ctrl+K 打开命令面板，Ctrl+, 打开偏好设置。如需退出，请在托盘菜单中选择“Quit”。"
+        },
+        "ko-KR": {
+          "summary": "떠 있는 편집기에서 일반 텍스트와 Markdown 메모를 작성하고 즉시 검색합니다.",
+          "description": "제목이나 내용으로 로컬 메모를 검색하고 Markdown 표와 링크를 편집하거나 간단한 편집기를 사용합니다. 자동 저장은 메모 폴더에만 적용됩니다. RustyNotes는 HyperGlass를 포함한 RustyFiles의 모양 설정을 따릅니다. Windows와 함께 시작할지 선택할 수 있습니다. 앱에 디지털 서명이 없으며 원격 분석 정보나 메모를 네트워크로 전송하지 않습니다.",
+          "usage": "열기를 누른 다음 Win+Shift+N으로 RustyNotes를 표시하거나 숨기세요. Ctrl+O로 파일 열기, Ctrl+S로 저장, Ctrl+K로 명령, Ctrl+,로 기본 설정을 열 수 있습니다. 종료하려면 알림 영역 메뉴에서 Quit(종료)를 선택하세요."
+        }
+      }
+    },
+    {
+      "id": "atonacht",
+      "name": "Atonacht",
+      "version": "0.1.7",
+      "license": "MIT",
+      "by": "community",
+      "author": "pham-noah",
+      "experimental": true,
+      "source": "https://github.com/pham-noah/atonacht-revival",
+      "files": {
+        "x64": {
+          "url": "https://github.com/pham-noah/atonacht-revival/releases/download/v0.1.7/atonacht-0.1.7-x64.zip",
+          "sha256": "b7465ddf06b2af77af8497d7497ea54fe611200e4a210ae3d243d3cd7f01126d",
+          "size": 29030681
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/pham-noah/atonacht-revival/v0.1.7/assets/branding/app-icon-352.png",
+      "summary": "Notes in plain Markdown folders, with to-dos, whiteboards and version history, on a native Rust window",
+      "description": "Atonacht keeps every note as an ordinary .md file in folders on your disk, and adds to-dos, databases, a whiteboard inside a note (.excalidraw files too) and version history. Any folder on the computer can be added where it sits, and a Markdown file opened on its own is edited in place. The interface is English. What it sends over the network: web images shown in notes (Settings > Network & Privacy turns them off), GitHub sync to a repository you set up, and the update check (off while RustyFiles runs it, since RustyFiles updates it).",
+      "usage": "Install it and press Open: Atonacht opens on a notes folder in Documents with a Getting started guide, or on your library if you used it before. Add folders from the File menu. Settings live in Settings and in the library's .atonacht folder; notes stay as plain files where you keep them.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/pham-noah/atonacht-revival/v0.1.7/docs/screenshots/addon-home-dark.png",
+        "https://raw.githubusercontent.com/pham-noah/atonacht-revival/v0.1.7/docs/screenshots/addon-home-light.png"
+      ],
+      "uninstall": "--uninstall",
+      "locales": {
+        "zh-Hans": {
+          "summary": "原生 Rust Markdown 笔记工具：直接管理本地文件夹，支持待办、白板与版本历史",
+          "description": "Atonacht 将每篇笔记以普通 .md 文件保存在磁盘文件夹中，并提供待办事项、数据库、笔记内嵌白板（兼容 .excalidraw 文件）与版本历史。电脑上的任意文件夹都可原地添加，单独打开的 Markdown 文件也会直接原地编辑。界面语言为英语。联网行为仅包括：加载笔记中的网络图片（可在“Settings > Network & Privacy”中关闭）、向你配置的仓库进行 GitHub 同步，以及更新检查（通过 RustyFiles 启动时会自动关闭，改由 RustyFiles 统一更新）。",
+          "usage": "安装后点击“打开”，首次启动会打开“文档”中的笔记文件夹并附带入门指南；若此前使用过，则会直接打开原有笔记库。可通过“File”菜单添加文件夹。设置保存在“设置”与笔记库的 .atonacht 文件夹中，笔记始终以普通文件留在原位置。"
+        },
+        "ko-KR": {
+          "summary": "기본 Rust 창에서 할 일, 화이트보드, 버전 기록을 제공하는 일반 Markdown 폴더 기반 메모",
+          "description": "Atonacht는 모든 메모를 디스크의 폴더에 일반 .md 파일로 보관하며, 할 일, 데이터베이스, 메모 내부의 화이트보드(.excalidraw 파일 포함) 및 버전 기록을 제공합니다. 컴퓨터의 임의 폴더를 기존 위치 그대로 추가할 수 있고 개별 Markdown 파일을 열면 해당 파일을 직접 편집합니다. 인터페이스는 영어입니다. 네트워크로 전송되는 데이터는 메모에 표시되는 웹 이미지 요청(Settings > Network & Privacy에서 끌 수 있음), 직접 설정한 저장소에 대한 GitHub 동기화 및 업데이트 확인입니다(RustyFiles에서 실행 중이면 RustyFiles가 업데이트하므로 꺼집니다).",
+          "usage": "설치 후 열기를 누르세요. Atonacht는 문서 폴더 안의 메모 폴더에서 Getting started 안내와 함께 열리거나 이전에 사용한 라이브러리에서 열립니다. File(파일) 메뉴로 폴더를 추가하세요. 설정은 Settings 및 라이브러리의 .atonacht 폴더에 저장되고, 메모는 원하는 위치에 일반 파일로 유지됩니다."
+        }
+      }
+    },
+    {
+      "id": "wyspa",
+      "name": "Ripple Island",
+      "version": "0.2.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "DrQwerciaks",
+      "experimental": true,
+      "source": "https://github.com/DrQwerciaks/wyspa",
+      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/ripple-256.png",
+      "files": {
+        "x64": {
+          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.2.0/wyspa-0.2.0-x64.zip",
+          "sha256": "428e9c99b5d27daf60de2dd55b943cb60ef45202db671094c5b2ff7e746f409d",
+          "size": 2812327
+        }
+      },
+      "uninstall": "--uninstall",
+      "summary": "An island at the top of the screen in rustyfiles' own look: music with lyrics, your drives and folders, running copies and downloads, shelf, clipboard and more",
+      "description": "A small pill at the top edge of the screen that opens when you hover it. It takes rustyfiles' colours, accent, font, text size, language and HyperGlass, and follows them while it runs. Music has a large cover, volume and synced lyrics; while a music player plays, the closed island comes out a little with how far the song is, the cover and title, the lyrics flowing along as they are sung, and bars that move to that player's sound (nothing of it is kept), and it can take the cover's colour, which flows into the next song's; it can show on every screen; pushed up, the island stays away as a thin line until you pull it back; Files shows the drives, your pinned folders (they open in rustyfiles), the files opened last and how far a running copy or a HyperDownload download is; files dragged onto the island go to a folder or a drive, or stay on the shelf; then a shelf for files, clipboard history, calendar, notes, weather and timer, screenshots and conversions, notifications and quick controls. More tabs can be turned on in its Settings. It hides while a program is full screen. It goes online only for lyrics (title and artist, to LRCLIB), the weather in the Widgets tab (the place you type, to Open-Meteo), calendars you add by link and, if you turn that tab on, wallpapers (Bing, Wallhaven, Lorem Picsum). Called Wyspa up to 0.1.0. Built on PixelPerch by Rover1218 (MIT).",
+      "usage": "Install it, then Open it. Hover the top edge of the screen. Right-click the island, or Open it again, for its Settings; starting with Windows is there too and off at first. Settings and data are in %APPDATA%\\Wyspa.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/music.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/files.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/popup.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/clipboard.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.2.0/assets/shelf.png"
+      ],
+      "locales": {
+        "zh-Hans": {
+          "summary": "贴合 rustyfiles 风格的顶部灵动岛：音乐歌词、磁盘与文件夹、传输进度、文件中转架、剪贴板等",
+          "description": "位于屏幕顶部的胶囊浮窗，鼠标悬停即可展开。会实时同步 rustyfiles 的配色、主题色、字体、字号、语言与 HyperGlass 效果。音乐页带大尺寸封面、音量与同步歌词；文件页展示磁盘驱动器、置顶文件夹（点击在 rustyfiles 中打开）及进行中的复制进度；此外还提供文件中转架、剪贴板历史、日历、笔记、天气与计时器、截图与格式转换、通知以及快捷控制，更多标签页可在设置中开启。\n\n全屏程序运行时自动隐藏。联网仅用于：向 LRCLIB 查询歌词（标题与艺人）、在“Widgets”标签页向 Open-Meteo 查询你输入的地点天气、通过链接订阅的日历，以及手动开启壁纸标签页时的壁纸拉取（Bing、Wallhaven、Lorem Picsum）。基于 Rover1218 的 PixelPerch（MIT）构建。",
+          "usage": "安装后点击“打开”，将鼠标悬停在屏幕顶部边缘即可展开。右键点击浮岛或再次点击“打开”可进入设置，其中也包含随 Windows 启动选项（默认关闭）。设置与数据保存在 %APPDATA%\\Wyspa。"
+        },
+        "ko-KR": {
+          "summary": "rustyfiles의 모양을 따르는 화면 상단의 아일랜드: 가사와 음악, 드라이브와 폴더, 복사 작업, 파일 선반, 클립보드 등",
+          "description": "화면 상단 가장자리의 작은 알약 모양 영역에 포인터를 올리면 펼쳐집니다. rustyfiles의 색상, 강조 색, 글꼴, 텍스트 크기, 언어 및 HyperGlass 설정을 가져오고 실행 중 변경 사항을 따릅니다. 음악 페이지는 큰 앨범 표지, 볼륨 및 동기화된 가사를 표시합니다. 파일 페이지는 드라이브, 고정한 폴더(rustyfiles에서 열림), 복사 작업의 진행 상황을 표시합니다. 다른 기능으로는 파일 선반, 클립보드 기록, 일정, 메모, 날씨와 타이머, 화면 캡처와 변환, 알림 및 빠른 제어가 있습니다. 자체 설정에서 더 많은 탭을 켤 수 있습니다. 프로그램이 전체 화면이면 숨겨집니다. 온라인 연결은 가사(제목과 아티스트 정보를 LRCLIB에 전송), Widgets 탭의 날씨(입력 위치 정보를 Open-Meteo에 전송), 링크로 추가한 일정 및 해당 탭을 켠 경우 배경 화면(Bing, Wallhaven, Lorem Picsum)에만 사용됩니다. Rover1218의 PixelPerch(MIT)를 기반으로 제작되었습니다.",
+          "usage": "설치 후 열기를 누르세요. 화면 상단 가장자리에 포인터를 올리세요. 아일랜드를 마우스 오른쪽 버튼으로 클릭하거나 다시 열기를 누르면 설정이 열립니다. Windows와 함께 시작하는 옵션도 있으며 처음에는 꺼져 있습니다. 설정과 데이터는 %APPDATA%\\Wyspa에 저장됩니다."
+        }
+      }
+    },
+    {
+      "id": "brimsy",
+      "name": "Brimsy",
+      "version": "0.9.2",
+      "license": "MIT",
+      "by": "community",
+      "author": "LucasDelcloo",
+      "experimental": true,
+      "source": "https://github.com/LucasDelcloo/brimsy",
+      "files": {
+        "x64": {
+          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.9.2/brimsy-0.9.2-x64.zip",
+          "sha256": "2a1f5727ab15c8043b9677f8ee242d5b3df7299eb3ef02ddfba234095069b4c4",
+          "size": 2659252
+        },
+        "arm64": {
+          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.9.2/brimsy-0.9.2-arm64.zip",
+          "sha256": "9da552a21ee81e220d8417a26aefd752069b7cfadb334701a46aa54c4159d1b0",
+          "size": 2473564
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.9.2/brimsy-256.png",
+      "summary": "A living notch with mascots: music and lyrics, clipboard, timers, to-dos, a file shelf, system HUDs and what your AI helpers are doing",
+      "description": "A notch at the top edge of the screen that opens when you hover it. Music shows the cover, controls, volume and synced lyrics, looked up on LRCLIB only when you open them. A video, also one in the browser, shows its thumbnail, 10 seconds back and forward and a button that brings its window to the front. The clipboard history keeps the text and the images you copy, with pins; copies that password managers mark as private are never recorded, and it is gone when Brimsy closes unless you choose to keep it. There is a Pomodoro timer, a water reminder, to-dos with a month planner, a shelf where you drop files to carry them, the battery of your wireless devices, and HUDs for volume, brightness, Caps Lock and keyboard language. Four mascots can live on the closed notch, in the colors and with the names you give them. Connect Claude Code, Codex, Cursor, GitHub Copilot or another AI helper in its Settings, and a mascot shows what each one is doing and tells you when it is done or needs you. An Agents page, off until you turn it on, shows how full their conversations are, the limits of your plan and the tokens used. If you switch it on, the top row of the open notch is a taskbar with Start, a search field, the system icons, a clock and the notifications, and the network, sound, battery and calendar open right in the notch. App notifications can appear there too: that keeps the Do not disturb of Windows on until you switch it off, close Brimsy or remove it. It hides while a program is full screen. It follows the theme, colors, font, text size, backdrop and language of rustyfiles at once; with HyperGlass, its Settings window is drawn with it. Nothing leaves the PC but the lyrics lookups and, if you switch it on, Claude Code asking for its own limits. Brimsy runs without administrator rights; only turning the 80 % charge limit of some Acer laptops on or off asks for them, each time. In English, Spanish, Dutch, German and French.",
+      "usage": "Install it, then Open it. The first time it asks, on the notch, whether to start with Windows; nothing is set until you answer. Hover the top edge of the screen; the wheel, a two-finger swipe or the dots change pages. Open again (or run brimsy.exe --settings) for Settings; brimsy.exe --quit closes it. Pressing Open after an update replaces the running version. It never updates itself: rustyfiles does. Remove also takes away its start with Windows and its links to AI helpers. Settings and data stay in %APPDATA%\\Brimsy.",
+      "locales": {
+        "zh-Hans": {
+          "summary": "带桌面萌宠的灵动岛：音乐歌词、剪贴板、计时器、待办、文件中转架、系统 HUD 与 AI 助手状态",
+          "description": "位于屏幕顶部的刘海浮窗，鼠标悬停即可展开。音乐页显示封面、播放控制、音量与同步歌词（仅打开歌词时向 LRCLIB 查询）。视频（含浏览器视频）显示缩略图、快退/快进 10 秒及一键置顶原窗口的按钮。剪贴板历史保存复制的文本与图片并支持置顶，密码管理器标记为私密的内容绝不记录，除非手动开启保留，否则关闭 Brimsy 后即清空。内置番茄钟、喝水提醒、带月视图规划的待办事项、可拖放暂存文件的中转架、无线设备电量，以及音量、亮度、Caps Lock 与键盘语言 HUD。\n\n收起状态的刘海上可养四只自定义颜色与名字的萌宠；在设置中连接 Claude Code、Codex、Cursor、GitHub Copilot 等 AI 助手后，萌宠会实时展示各自的工作状态，并在完成或需要你介入时提醒。手动开启“Agents”页面后，还可查看各对话占用进度、套餐额度与 Token 用量。\n\n开启任务栏模式后，展开的刘海顶栏会变成任务栏，包含开始菜单、搜索框、系统图标、时钟与通知，网络、声音、电池与日历可直接在刘海内展开。应用通知也可在此显示（开启期间会保持 Windows 勿扰模式，直至关闭该选项、退出或移除 Brimsy）。\n\n全屏程序运行时自动隐藏，并即时跟随 rustyfiles 的主题、配色、字体、字号、背景与语言（在 HyperGlass 模式下设置窗口也会使用该效果）。除歌词查询外，仅在手动开启时进行新版本检查或查询 Claude Code 额度。界面支持英语、西班牙语、荷兰语、德语和法语。",
+          "usage": "安装后点击“打开”。首次启动会在刘海上询问是否随 Windows 启动，在你选择前不会修改任何启动项。鼠标悬停屏幕顶部即可展开，使用鼠标滚轮、双指滑动或点击底部圆点可切换页面。再次点击“打开”（或运行 brimsy.exe --settings）可进入设置；运行 brimsy.exe --quit 可退出。更新后点击“打开”会替换正在运行的旧版本。本加载项不会自行更新，由 rustyfiles 统一管理更新。移除时会一并清理开机自启及 AI 助手关联。设置与数据保存在 %APPDATA%\\Brimsy。"
+        },
+        "ko-KR": {
+          "summary": "마스코트가 있는 움직이는 노치: 음악과 가사, 클립보드, 타이머, 할 일, 파일 선반, 시스템 HUD 및 AI 어시스턴트 활동",
+          "description": "화면 상단 가장자리의 노치에 포인터를 올리면 펼쳐집니다. 음악은 앨범 표지, 재생 제어, 볼륨 및 동기화된 가사를 표시하며, 가사를 열 때만 LRCLIB에서 조회합니다. 브라우저를 포함한 동영상은 축소판과 10초 뒤로/앞으로 이동, 해당 창을 맨 앞으로 가져오는 버튼을 표시합니다. 클립보드 기록에는 복사한 텍스트와 이미지 및 고정 기능이 있으며, 암호 관리자가 비공개로 표시한 내용은 기록되지 않고 저장하도록 선택하지 않는 한 Brimsy가 종료될 때 사라집니다. 뽀모도로 타이머, 물 마시기 알림, 월간 계획표가 포함된 할 일, 파일을 끌어 놓아 옮기는 선반, 무선 장치의 배터리 잔량, 볼륨, 밝기, Caps Lock 및 키보드 언어 HUD를 제공합니다. 닫힌 노치에 최대 네 마스코트를 배치하고 색상과 이름을 설정할 수 있습니다. 설정에서 Claude Code, Codex, Cursor, GitHub Copilot 또는 기타 AI 어시스턴트를 연결하면 마스코트가 각각의 활동을 표시하고, 작업이 완료되었거나 사용자 입력이 필요할 때 알려 줍니다. 직접 켤 때까지 꺼져 있는 Agents 페이지에서는 대화 사용량, 요금제 한도 및 사용한 토큰을 확인합니다. 옵션을 켜면 펼쳐진 노치의 맨 윗줄이 시작 메뉴, 검색 필드, 시스템 아이콘, 시계 및 알림이 있는 작업 표시줄이 되고 네트워크, 소리, 배터리 및 일정 창도 노치에서 직접 열립니다. 앱 알림도 노치에 표시할 수 있습니다. 이 기능은 끄거나 Brimsy를 종료 또는 제거할 때까지 Windows의 방해 금지 기능을 켜 둡니다. 프로그램이 전체 화면이면 숨겨집니다. rustyfiles의 테마, 색상, 글꼴, 텍스트 크기, 배경 효과 및 언어를 바로 따릅니다. HyperGlass 사용 시 설정 창에도 이 효과가 적용됩니다. PC 외부로 전송되는 것은 가사 조회 요청과, 설정을 켠 경우 새 버전 확인 및 Claude Code의 자체 사용 한도 확인 요청뿐입니다. 영어, 스페인어, 네덜란드어, 독일어 및 프랑스어를 지원합니다.",
+          "usage": "설치 후 열기를 누르세요. 처음에는 노치에서 Windows와 함께 시작할지 묻고 응답할 때까지 아무것도 설정하지 않습니다. 화면 상단 가장자리에 포인터를 올리세요. 마우스 휠, 두 손가락 스와이프 또는 점으로 페이지를 전환할 수 있습니다. 다시 열기를 누르거나 brimsy.exe --settings를 실행하면 설정이 열리고 brimsy.exe --quit를 실행하면 종료됩니다. 업데이트 후 열기를 누르면 실행 중인 버전을 교체합니다. 자체 업데이트는 하지 않고 rustyfiles에서 업데이트합니다. 제거하면 Windows와 함께 시작하는 설정과 AI 어시스턴트 연결도 제거합니다. 설정과 데이터는 %APPDATA%\\Brimsy에 유지됩니다."
+        }
+      }
+    },
+    {
+      "id": "rustysweep",
+      "name": "RustySweep",
+      "version": "0.1.2",
+      "license": "MIT",
+      "by": "community",
+      "author": "pham-noah",
+      "experimental": true,
+      "source": "https://github.com/pham-noah/rustysweep",
+      "icon": "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.2/assets/rustysweep-256.png",
+      "files": {
+        "x64": {
+          "url": "https://github.com/pham-noah/rustysweep/releases/download/v0.1.2/rustysweep-0.1.2-x64.zip",
+          "sha256": "69008951fa0cf0e6136d99544d45b42cae36e5e6a9b8ce55f7fa81f6ec2845c0",
+          "size": 6265979
+        }
+      },
+      "uninstall": "--uninstall",
+      "summary": "Frees the space that comes back by itself: browser, Electron and WebView2 caches, shader caches, temp files and package caches",
+      "description": "Finds cache folders by the layout programs give them, not by a list of names, adds up their sizes in a few seconds and deletes only the ones you tick behind one confirmation that names the amount. One number and one Free up space button, with a Recommended list and an All items list. Programs that are running are skipped whole, links are never followed, and profile data (history, cookies, passwords, sessions) is never touched. It sends nothing over the network, does not start with Windows and asks for no administrator rights. Its look follows rustyfiles: theme, colours, accent, font, text size, language (English and Turkish in the window) and HyperGlass.",
+      "usage": "Install it, then Open it. It scans straight away; Free up space asks you to confirm the amount and then frees it. Scan again rescans; All items shows every cache found, including package caches and the Recycle Bin (off by default). Settings are in %APPDATA%\\rustysweep; the clean log and ui.log are in %LOCALAPPDATA%\\rustysweep, and Remove clears both.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.2/assets/screenshot-dark.png",
+        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.2/assets/screenshot-light.png"
+      ],
+      "locales": {
+        "ko-KR": {
+          "summary": "브라우저, Electron 및 WebView2 캐시, 셰이더 캐시, 임시 파일, 패키지 캐시 등 자동으로 다시 생성되는 데이터를 정리해 공간을 확보합니다.",
+          "description": "프로그램 이름 목록이 아닌 각 프로그램이 사용하는 폴더 구조로 캐시 폴더를 찾고, 몇 초 안에 크기를 합산합니다. 확인 대화 상자에서 삭제할 용량을 표시한 뒤 사용자가 선택한 항목만 제거합니다. 하나의 용량 표시 및 공간 확보 버튼과 권장 항목 및 모든 항목 목록이 있습니다. 실행 중인 프로그램은 통째로 건너뛰고 링크를 따라가지 않으며 프로필 데이터(기록, 쿠키, 암호, 세션)는 절대 건드리지 않습니다. 네트워크로 아무것도 전송하지 않고 Windows와 함께 시작하지 않으며 관리자 권한을 요구하지 않습니다. 테마, 색상, 강조 색, 글꼴, 텍스트 크기, 언어(창에서는 영어와 터키어 지원) 및 HyperGlass 등 rustyfiles의 모양 설정을 따릅니다.",
+          "usage": "설치 후 열기를 누르면 바로 검사합니다. Free up space(공간 확보)는 삭제할 용량을 확인한 다음 공간을 확보합니다. Scan again(다시 검사)으로 다시 검사할 수 있고 All items(모든 항목)에는 패키지 캐시와 휴지통(기본적으로 꺼짐)을 포함해 발견된 모든 캐시를 표시합니다. 설정은 %APPDATA%\\rustysweep, 정리 로그와 ui.log는 %LOCALAPPDATA%\\rustysweep에 저장되며 제거 시 두 위치 모두 정리됩니다."
+        }
+      }
+    },
+    {
+      "id": "rfglide",
+      "name": "Glide",
+      "version": "1.6.1",
+      "license": "MIT",
+      "by": "community",
+      "author": "Batyan45",
+      "experimental": true,
+      "source": "https://github.com/Batyan45/glide",
+      "files": {
+        "x64": {
+          "url": "https://github.com/Batyan45/glide/releases/download/v1.6.1/rfglide-1.6.1-x64.zip",
+          "sha256": "0fbc31ca079f81459826d689c5bdcd6ba0a63f426bf5b4b100f9fcda80a9065f",
+          "size": 723098
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/Batyan45/glide/releases/download/v1.6.1/Glide.ico",
+      "screenshots": [
+        "https://github.com/Batyan45/glide/releases/download/v1.6.1/gestures.png",
+        "https://github.com/Batyan45/glide/releases/download/v1.6.1/desktops.png",
+        "https://github.com/Batyan45/glide/releases/download/v1.6.1/sensitivity.png",
+        "https://github.com/Batyan45/glide/releases/download/v1.6.1/general.png"
+      ],
+      "summary": "Three- and four-finger gestures for Windows Precision Touchpads.",
+      "description": "Show the desktop, restore windows and switch apps when RustyFiles replaces Explorer. Glide processes touchpad input locally and sends no data over the network.",
+      "usage": "Choose Open to configure gestures or return to settings. Test mode pauses Glide actions. System gestures stay active. You can enable the tray icon in General.",
+      "locales": {
+        "ru-RU": {
+          "summary": "Жесты тремя и четырьмя пальцами на сенсорной панели Windows Precision Touchpad.",
+          "description": "Показывайте рабочий стол, возвращайте окна и переключайте приложения, когда RustyFiles заменяет Проводник. Glide обрабатывает жесты локально и не отправляет данные по сети.",
+          "usage": "Нажмите «Открыть», чтобы настроить жесты или вернуться к настройкам. В режиме проверки действуют только системные жесты и другие обработчики. Значок в трее можно включить в разделе «Общие»."
+        },
+        "tr": {
+          "summary": "Windows Precision Touchpad için üç ve dört parmak hareketleri.",
+          "description": "Dosya Gezgini yerine RustyFiles kullanırken masaüstünü gösterin, pencereleri geri getirin ve uygulamalar arasında geçiş yapın. Glide hareketleri bilgisayarınızda işler ve ağ üzerinden veri göndermez.",
+          "usage": "Hareketleri ayarlamak veya ayarlara dönmek için Aç düğmesine basın. Test modunda Windows hareketleri etkin kalır. Sistem tepsisi simgesini Genel bölümünde açabilirsiniz."
+        }
+      }
+    },
+    {
+      "id": "obriva",
+      "name": "Obriva",
+      "version": "0.1.2",
+      "license": "MIT",
+      "by": "community",
+      "author": "ItsJhonAlex",
+      "experimental": true,
+      "source": "https://github.com/ItsJhonAlex/Obriva",
+      "files": {
+        "x64": {
+          "url": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.1.2/obriva-windows-x64.zip",
+          "sha256": "88f83f4e76bbd1c579141c08f61fbc79dcacb5202448c78d2667bee4711d7358",
+          "size": 4833607
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.1.2/obriva.png",
+      "summary": "A local task workspace with spaces, projects, checklists, and Kanban boards.",
+      "description": "Obriva keeps spaces, projects, checklists, and Kanban boards in a local SQLite database. It follows the rustyfiles look while it runs: theme, colours, accent, font, text size, language, and window material. Existing TaskFlow data under %APPDATA%\\TaskFlow is copied into %APPDATA%\\Obriva on first launch. It sends nothing over the network.",
+      "usage": "Install it, then Open it. Create a space, add a project, and switch between Checklist and Kanban. Right-click the sidebar to collapse it or move it to another side. Data stays in %APPDATA%\\Obriva."
+    },
+    {
+      "id": "mrpicker",
+      "name": "mrpicker",
+      "version": "0.1.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "MrNizzy",
+      "source": "https://github.com/MrNizzy/mrpicker",
+      "icon": "https://github.com/MrNizzy/mrpicker/releases/download/v0.1.0/mrpicker.png",
+      "experimental": true,
+      "uninstall": "--uninstall",
+      "summary": "PowerToys-style screen color picker for rustyfiles.",
+      "description": "Pick any pixel on screen with a global hotkey (Ctrl+Alt+C by default) and copy its value as HEX, RGB or HSL. A dimmed full-screen overlay with a magnifier loupe follows the cursor without stealing focus from the app you came from. mrpicker stays in the tray, keeps a 20-colour history, and its settings window follows the rustyfiles look and language.",
+      "usage": "Press Ctrl+Alt+C (or left-click the tray icon, or choose Pick color in the tray menu) to open the magnifier overlay, then left-click to copy the sampled colour. Press Esc or right-click to cancel. Open Settings from the tray menu to change the hotkey, default format, history, autostart and language. CLI: --pick, --settings, --resident, --quit, --uninstall, --theme <system|light|dark|black>, --lang <code>.",
+      "files": {
+        "x64": {
+          "url": "https://github.com/MrNizzy/mrpicker/releases/download/v0.1.0/mrpicker-0.1.0-x64.zip",
+          "sha256": "f751bfe976a3f6918906175e610c35886ebbf688402c1e949dedb3e5cafead91",
+          "size": 455805
+        },
+        "arm64": {
+          "url": "https://github.com/MrNizzy/mrpicker/releases/download/v0.1.0/mrpicker-0.1.0-arm64.zip",
+          "sha256": "07d0d4a132a6170d11375d832e4a5b7f963d3151eadd573f790f444726fdbd60",
+          "size": 433998
+        }
+      }
+    },
+    {
+      "id": "rusty-rdc",
+      "name": "RUSTY-RDC",
+      "version": "0.19.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "SimplementJohn",
+      "experimental": true,
+      "source": "https://github.com/SimplementJohn/RUSTY-RDC",
+      "files": {
+        "x64": {
+          "url": "https://github.com/SimplementJohn/RUSTY-RDC/releases/download/v0.19.0/rusty-rdc-0.19.0-addon-x64.zip",
+          "sha256": "f4f3ad321b85a0e078757063643956f1f0ed81ea3db3a4c05e7b33e5118dbe27",
+          "size": 22015005
+        },
+        "arm64": {
+          "url": "https://github.com/SimplementJohn/RUSTY-RDC/releases/download/v0.19.0/rusty-rdc-0.19.0-addon-arm64.zip",
+          "sha256": "dd1d2a59a772fb57365456cc127e5c32a584fa0af7590f6a7ba00a61be171e43",
+          "size": 20828326
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://raw.githubusercontent.com/SimplementJohn/RUSTY-RDC/v0.19.0/crates/app/assets/icon/rusty-rdc-256.png",
+      "summary": "Remote Desktop Connection in Rust: your Windows computers and SSH servers, in one place",
+      "description": "RUSTY-RDC opens Windows computers with Remote Desktop, laid out like Windows' own Remote Desktop Connection, and SSH servers in a terminal with their files beside it. Saved servers have a name, a colour, a logo and tags. The open sessions are in a dock at the edge of the screen, and up to four of them can be side by side in one window. It opens .rdp files. It takes rustyfiles' theme, colours, accent, font, text size, language and window material, HyperGlass included, and follows them while it runs. It goes online only to the computers and gateways you connect to, and pings a remote desktop while its connection statistics are shown. No telemetry. rustyfiles updates it, so it looks for no update itself. It is an independent project, not affiliated with Microsoft, and still young: tell us about the servers that do not answer.",
+      "usage": "Install it and press Open, then type the name of a computer or save a server in the Servers tab. The GitHub tab has the style, if you want another one than rustyfiles' look, and the language. Settings and saved servers are in %APPDATA%\\RustyRDC, saved passwords in the Windows Credential Manager. Both stay when you remove it. A RUSTY-RDC installed on its own shares them.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/SimplementJohn/RUSTY-RDC/v0.19.0/docs/images/rusty-files.png",
+        "https://raw.githubusercontent.com/SimplementJohn/RUSTY-RDC/v0.19.0/docs/images/dock.png"
+      ]
+    },
+    {
+      "id": "rustypad",
+      "name": "rustypad",
+      "version": "0.1.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "thebefast6239",
+      "experimental": true,
+      "source": "https://github.com/thebefast6239/rustypad",
+      "files": {
+        "x64": {
+          "url": "https://github.com/thebefast6239/rustypad/releases/download/v0.1.0/rustypad-0.1.0-x64.zip",
+          "sha256": "d1d6b8dc28574082d88cecdad8d28852695efd3dbfabc86da5bcf45d143880bd",
+          "size": 6528740
+        }
+      },
+      "icon": "https://github.com/thebefast6239/rustypad/releases/download/v0.1.0/rustypad-256.png",
+      "summary": "A lightweight, native plain-text editor for Windows that follows RustyFiles' look.",
+      "description": "rustypad opens, edits and saves UTF-8 plain text with safe atomic saves, external-change detection, undo and redo, and unsaved-change prompts. It is an independent community add-on for RustyFiles: by default it follows look.json live (light, dark and Black themes, colours, accent, interface font and text size, language, and Solid, Mica, Mica Alt, Acrylic or HyperGlass window materials) and falls back to Windows' system look when started on its own. HyperGlass uses RustyFiles' rf-glass engine; when a material is unavailable it falls back to Acrylic or Solid. rustypad sends nothing over the network, has no telemetry, ads, accounts or self-updater, and makes no registry or system changes; settings and local recovery snapshots stay in %APPDATA%\\rustypad and %LOCALAPPDATA%\\rustypad. Local recovery protects unsaved text if the process is ended during an update or removal. The program is unsigned.",
+      "usage": "Install it, then press Open to start an empty document. rustypad also opens a file path passed on the command line. Settings are in %APPDATA%\\rustypad\\settings.json: Follow RustyFiles (default) or a local light/dark/Black theme; Word Wrap is in the View menu. Unsaved text is kept for local recovery if the process is ended before saving.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.0/docs/screenshots/rustypad-light.png",
+        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.0/docs/screenshots/rustypad-dark.png",
+        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.0/docs/screenshots/rustypad-black.png",
+        "https://raw.githubusercontent.com/thebefast6239/rustypad/v0.1.0/docs/screenshots/rustypad-glass.png"
+      ]
+    },
+    {
+      "id": "dockplay",
+      "name": "DockPlay",
+      "version": "0.1.1",
+      "license": "MIT",
+      "by": "community",
+      "author": "maximemchlt",
+      "experimental": true,
+      "source": "https://github.com/maximemchlt/dockplay",
+      "files": {
+        "x64": {
+          "url": "https://github.com/maximemchlt/dockplay/releases/download/v0.1.1/dockplay-0.1.1-x64.zip",
+          "sha256": "d13dda7972fe93d116226e52b4cabf9eaf274964cafc7f37589b68a5d3e0f4df",
+          "size": 429868
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/maximemchlt/dockplay/releases/download/v0.1.1/dockplay-256.png",
+      "summary": "What is playing, in a small capsule beside the Dock's clock",
+      "description": "A capsule between the Dock's icons and its clock with the cover, the title and the artist of what is playing, and previous, play / pause and next. It shows and hides with the Dock, and is there only while a program has a Windows media session (Spotify, a browser, the Media Player). It is drawn with HyperGlass, like the Dock, and follows rustyfiles' theme, accent, font, text size and language (English and French). The main monitor only, with the Dock at the bottom or the top. It sends nothing over the network.",
+      "usage": "Install it, then Open it and play something: the capsule stands beside the Dock's clock. Right click it for Start with Windows (off until you turn it on) and Quit.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/maximemchlt/dockplay/v0.1.1/assets/screenshot.png"
+      ]
     }
   ]
 }

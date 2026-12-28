@@ -414,11 +414,17 @@ pub fn open(req: MenuRequest, cx: &mut App) {
     .detach();
 }
 
-/// What the menu is placed from: the island's monitor's scale and work area and the island's glass.
+/// What the menu is placed from: the island's monitor's scale and work area and the island's glass coordinate facing the desktop.
 fn basis_of(mon: MonId, kind: host::Kind, cx: &App) -> Option<(f32, Rect, i32)> {
     let (scale, work) = host::monitor_work(cx)?;
     let glass = if kind == host::Kind::Middle { host::popup_glass_rect_on(mon, cx)? } else { host::current_glass_rect_on(mon, kind, cx)? };
-    Some((scale, work, if host::vertical(cx) { glass.left } else { glass.top }))
+    let coord = match host::dock_edge(cx) {
+        rf_win::dock::layout::DockEdge::Bottom => glass.top,
+        rf_win::dock::layout::DockEdge::Top => glass.bottom,
+        rf_win::dock::layout::DockEdge::Right => glass.left,
+        rf_win::dock::layout::DockEdge::Left => glass.right,
+    };
+    Some((scale, work, coord))
 }
 
 fn on_window_close(cx: &mut App) {
@@ -483,14 +489,22 @@ fn open_now(req: MenuRequest, cx: &mut App) {
     let k = if req.kind == host::Kind::Middle { host::size_on(req.mon, cx) } else { host::side_size_on(req.mon, cx) };
     // (a right click on the empty glass of a bottom dock opens the menu at the pointer, as a context menu: placed above the glass as from
     // an icon, it stood the room an icon grows into and the pointer's height in the glass above the click, issue 2069)
-    let at_pointer = (req.spot == Spot::Glass && !host::vertical(cx)).then(geo::cursor).flatten();
+    let at_pointer = (req.spot == Spot::Glass && host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Bottom).then(geo::cursor).flatten();
     let rect = if let Some(c) = at_pointer {
         place::at_pointer(c, (w, h), scale, work)
-    } else if host::vertical(cx) {
-        let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
-        place::beside_icon(y, glass_top, (w, h), scale, k, work)
     } else {
-        place::above_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work)
+        match host::dock_edge(cx) {
+            rf_win::dock::layout::DockEdge::Bottom => place::above_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work),
+            rf_win::dock::layout::DockEdge::Top => place::below_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work),
+            rf_win::dock::layout::DockEdge::Right => {
+                let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
+                place::beside_icon(y, glass_top, (w, h), scale, k, work)
+            }
+            rf_win::dock::layout::DockEdge::Left => {
+                let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
+                place::beside_icon_right(y, glass_top, (w, h), scale, k, work)
+            }
+        }
     };
     host_g(cx).rect = rect;
     cx.spawn(async move |cx| {
@@ -1036,10 +1050,12 @@ impl Render for MenuView {
                     .into_any_element(),
             });
         }
+        let font = host::dock_font(cx);
         div()
             .id("island-menu")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .bg(fill)
             .text_color(text)
             .text_size(px(13.))

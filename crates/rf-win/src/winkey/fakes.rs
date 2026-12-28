@@ -36,9 +36,15 @@ impl MaskSender for FakeMask {
 pub struct FakeProbe {
     down: Mutex<HashSet<u32>>,
     out_of_reach: std::sync::atomic::AtomicBool,
+    input: AtomicU32,
 }
 
 impl FakeProbe {
+    /// A key was struck or the mouse was moved somewhere in the session.
+    pub fn input(&self) {
+        self.input.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn set_out_of_reach(&self, v: bool) {
         self.out_of_reach.store(v, Ordering::Relaxed);
     }
@@ -60,6 +66,10 @@ impl KeyProbe for FakeProbe {
 
     fn front_out_of_reach(&self) -> bool {
         self.out_of_reach.load(Ordering::Relaxed)
+    }
+
+    fn last_input(&self) -> u32 {
+        self.input.load(Ordering::Relaxed)
     }
 }
 

@@ -28,6 +28,8 @@ pub use super::radio::Power;
 pub struct Device {
     pub name: String,
     pub connected: bool,
+    /// It is paired with this PC (false: only connected).
+    pub paired: bool,
     /// Its address (twelve hex digits), when Windows' id for it carries one: what its battery and its sound are found by.
     pub address: Option<String>,
     /// Its battery in percent, when it reports one.
@@ -60,6 +62,7 @@ pub fn with_details(mut devices: Vec<Device>, addresses: &[(String, String)], ba
         match out.iter_mut().find(|o| o.address.is_some() && o.address == d.address) {
             Some(first) => {
                 first.connected |= d.connected;
+                first.paired |= d.paired;
                 first.music |= d.music;
                 first.voice |= d.voice;
                 first.battery = first.battery.or(d.battery);
@@ -83,12 +86,22 @@ pub fn with_details(mut devices: Vec<Device>, addresses: &[(String, String)], ba
 /// The list of devices as it is shown: every paired device once, the connected ones first (in the order Windows gave them), the
 /// others by name. A device that is connected without being in the list of paired ones is in it all the same.
 pub fn devices_of(paired: Vec<String>, connected: &[String]) -> Vec<Device> {
-    let mut out: Vec<Device> = connected.iter().map(|n| Device { name: n.clone(), connected: true, ..Default::default() }).collect();
+    let mut out: Vec<Device> = connected.iter().map(|n| Device { name: n.clone(), connected: true, paired: paired.contains(n), ..Default::default() }).collect();
     let mut rest: Vec<String> = paired.into_iter().filter(|n| !connected.contains(n)).collect();
     rest.sort_by_key(|n| n.to_lowercase());
     rest.dedup();
-    out.extend(rest.into_iter().map(|name| Device { name, ..Default::default() }));
+    out.extend(rest.into_iter().map(|name| Device { name, paired: true, ..Default::default() }));
     out
+}
+
+/// The rows of `with_details` without the devices that are only connected: Windows can go on calling a device connected after it was
+/// removed from the PC, and its own Settings lists the paired ones alone. All of them stay when none is paired (that listing may have
+/// failed).
+pub fn paired_only(mut devices: Vec<Device>) -> Vec<Device> {
+    if devices.iter().any(|d| d.paired) {
+        devices.retain(|d| d.paired);
+    }
+    devices
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -316,7 +329,7 @@ fn read_radio(radio: &Radio) -> BluetoothSnapshot {
     addresses.extend(more);
     // (one walk over the sound endpoints, which opens nothing on their drivers: this is read again every few seconds)
     let sounds = super::btaudio::sounds();
-    let devices = with_details(devices_of(paired, &connected), &addresses, &super::btaudio::battery_levels(), &super::btaudio::audio_of(&sounds), &super::btaudio::sound_links(&sounds));
+    let devices = paired_only(with_details(devices_of(paired, &connected), &addresses, &super::btaudio::battery_levels(), &super::btaudio::audio_of(&sounds), &super::btaudio::sound_links(&sounds)));
     // (the names the tile tells are the rows' own: a device listed twice is told once, by the name its row has)
     let connected = devices.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
     BluetoothSnapshot { available: true, power, connected, devices, version }
@@ -501,6 +514,20 @@ mod tests {
         // their sound connected: connected
         let out = with_details(list, &addresses, &[], &["A".to_string()], &[("A".to_string(), true, false)]);
         assert!(out[0].connected);
+    }
+
+    /// A headset taken off the PC long ago was still shown, as connected, because Windows still called it that. The second entry of a
+    /// paired device (its low energy side, under another name) belongs to that device and stays with it.
+    #[test]
+    fn a_device_that_is_no_longer_paired_is_not_listed() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let list = devices_of(names(&["Buds", "Alex's iPhone"]), &names(&["Old headset", "4"]));
+        let phone = vec![("4".to_string(), "A".to_string()), ("Alex's iPhone".to_string(), "A".to_string()), ("Old headset".to_string(), "B".to_string())];
+        let out = paired_only(with_details(list, &phone, &[], &[], &[]));
+        let shown: Vec<(&str, bool)> = out.iter().map(|d| (d.name.as_str(), d.connected)).collect();
+        assert_eq!(shown, [("Alex's iPhone", true), ("Buds", false)]);
+        // nothing is paired, or the paired ones could not be read: what is connected is shown
+        assert_eq!(paired_only(devices_of(Vec::new(), &names(&["Mouse"]))).len(), 1);
     }
 
     #[test]

@@ -114,6 +114,22 @@ pub fn data_dir() -> Option<PathBuf> {
     .clone()
 }
 
+/// Whether the portable copy started from `exe` has no fixed place: it can be on a USB stick, or be deleted like any folder. Its path
+/// must then not be written into Windows as the program that opens folders: once the copy is gone, folders and Win+E answer
+/// "Application not found" (issue 6401). Scoop unpacks the same zip, but keeps it installed in its own place, and leaves two files
+/// of its own there, `scoop-manifest.json` and `scoop-install.json` (without `scoop-` in older versions): that copy is not one of these.
+fn can_go_away_for(exe: &Path, is_file: &dyn Fn(&Path) -> bool) -> bool {
+    let Some(data) = data_dir_for(exe, is_file) else { return false };
+    let both = |names: [&str; 2]| names.iter().all(|f| is_file(&data.with_file_name(f)));
+    !both(["scoop-manifest.json", "scoop-install.json"]) && !both(["manifest.json", "install.json"])
+}
+
+/// [`can_go_away_for`] for this program (looked up once: Settings and Home ask while they are drawn).
+pub fn can_go_away() -> bool {
+    static YES: OnceLock<bool> = OnceLock::new();
+    *YES.get_or_init(|| std::env::current_exe().is_ok_and(|exe| can_go_away_for(&exe, &|p| p.is_file())))
+}
+
 /// The portable copy's own launcher, `<root>\rustyfiles.exe`: Velopack's stub beside `current\`, which an update leaves where it is.
 /// `None` for an installed copy, or a portable folder without one.
 pub fn launcher() -> Option<PathBuf> {
@@ -167,6 +183,20 @@ mod tests {
         assert_eq!(data_dir_for(exe, &marker(r"E:\Tools\rustyfiles")), Some(PathBuf::from(r"E:\Tools\rustyfiles\data")));
         assert_eq!(data_dir_for(exe, &|_| false), None, "an installed copy has no .portable beside current");
         assert_eq!(data_dir_for(Path::new(r"E:\build\rustyfiles.exe"), &|_| true), None, "a build is not in current");
+    }
+
+    /// Issue 6401: the USB stick's copy, not the installed one, a build or Scoop's.
+    #[test]
+    fn only_a_portable_copy_that_scoop_does_not_keep_can_go_away() {
+        let root = Path::new(r"E:\Tools\rustyfiles");
+        let exe = root.join("current").join("rustyfiles.exe");
+        let has = |names: &'static [&'static str]| move |p: &Path| names.iter().any(|n| p == Path::new(r"E:\Tools\rustyfiles").join(n));
+        assert!(can_go_away_for(&exe, &has(&[".portable"])));
+        assert!(!can_go_away_for(&exe, &has(&[])), "an installed copy");
+        assert!(!can_go_away_for(&exe, &has(&[".portable", "manifest.json", "install.json"])), "an older Scoop's");
+        assert!(!can_go_away_for(&exe, &has(&[".portable", "scoop-manifest.json", "scoop-install.json"])), "Scoop's");
+        assert!(can_go_away_for(&exe, &has(&[".portable", "manifest.json"])), "one file of that name is not Scoop");
+        assert!(!can_go_away_for(Path::new(r"E:\build\rustyfiles.exe"), &|_| true), "a build");
     }
 
     #[test]

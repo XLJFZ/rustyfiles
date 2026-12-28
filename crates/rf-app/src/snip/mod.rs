@@ -156,13 +156,16 @@ pub fn run_standalone(cx: &mut App) {
     ended(cx);
 }
 
-/// Win+Shift+S as a registered hotkey too, while the keyboard layer takes the Windows-key chords (no Explorer is the shell).
+/// Win+Shift+S as a registered hotkey too, while the keyboard layer takes the Windows-key chords (no Explorer is the shell) or
+/// beside Explorer when desktop cover and hidden taskbar are both running (issue 6350).
 ///
 /// WHY: the layer's hook runs without administrator rights, and Windows does not give such a hook the keys pressed while a program
 /// running as administrator is in front (UIPI). With Explorer the shell that only meant Windows' own snipping tool answered; with no
-/// Explorer nothing did, and Win+Shift+S did nothing over an elevated window. A hotkey registered with Windows is answered whatever
-/// is in front. The two never both fire: when the hook sees the chord it swallows the S, and Windows never matches the hotkey.
-/// Registering waits for the hotkey thread's answer, so it is done off the interface thread.
+/// Explorer nothing did, and Win+Shift+S did nothing over an elevated window. Beside Explorer with desktop cover and hidden taskbar
+/// active, Explorer also leaves Win+Shift+S unregistered. A hotkey registered with Windows is answered whatever is in front; the two
+/// never both fire (when the hook sees the chord it swallows the S, and Windows never matches the hotkey), and if Explorer still owns
+/// the chord Windows refuses the duplicate registration. Registering waits for the hotkey thread's answer, so it is done off the
+/// interface thread.
 pub fn set_backup_hotkey(on: bool, cx: &mut App) {
     static WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let want = if on { 2 } else { 1 };

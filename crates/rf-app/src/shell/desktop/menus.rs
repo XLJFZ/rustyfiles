@@ -14,7 +14,7 @@ use gpui::*;
 use rf_core::desktop::grid::{IconSize, Room};
 use rf_core::desktop::items::{ItemId, Origin};
 use rf_core::desktop::store::SortName;
-use rf_win::ctxmenu::{ExtraItem, MenuOutcome, ShellItem, ShellTarget};
+use rf_win::ctxmenu::{ExtraItem, ExtraSub, MenuOutcome, ShellItem, ShellTarget, SubMark, SubRow};
 use rf_win::fileops::Transfer;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -56,6 +56,11 @@ const HIDDEN_VERBS: &[&str] = &[
     "windows.share",
     "openas",
     "newfolder",
+    // (the Recycle Bin's: "Geri Dönüşüm Kutusu'nu boşalt" is ours, and stood in the menu twice)
+    "empty",
+    // (the empty desktop's own rows of ours, "Görüntü ayarları" and "Kişiselleştir")
+    "display",
+    "personalize",
     "{9f156763-7844-4dc4-b2b1-901f640f5155}",
 ];
 
@@ -92,6 +97,7 @@ fn item_of(me: &Me, cmd: ItemCmd, paths: &[PathBuf], cx: &App) -> Item {
             }
         }
         ItemCmd::Extract => crate::ctx_menu::extract_item(paths, cx),
+        ItemCmd::SetBackground => crate::ctx_menu::background_item(paths.first().cloned().unwrap_or_default()),
         ItemCmd::Properties => Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)),
     }
 }
@@ -119,8 +125,91 @@ const DESKTOP_MENU_REFRESH: u32 = 1;
 const DESKTOP_MENU_DISPLAY: u32 = 2;
 const DESKTOP_MENU_PERSONALIZE: u32 = 3;
 const DESKTOP_MENU_OPEN_IN_RF: u32 = 4;
+const DESKTOP_MENU_PASTE: u32 = 5;
+/// The rows of the classic menu's View and Sort by: this plus the row's place in `classic_subs`' list.
+const DESKTOP_MENU_LAYOUT: u32 = 100;
+
+/// What a row of the classic menu's View or Sort by does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum LayoutCmd {
+    Size(IconSize),
+    Room(Room),
+    AutoArrange(bool),
+    Align(bool),
+    ShowIcons(bool),
+    Sort(SortName),
+}
+
+/// How the desktop is laid out now: what the marks in View and Sort by stand on.
+struct LayoutNow {
+    size: IconSize,
+    room: Room,
+    sort: SortName,
+    descending: bool,
+    align: bool,
+    auto: bool,
+    shown: bool,
+}
+
+/// "View" and "Sort by" for Windows' own menu, the same rows and marks as in ours, and what each row does (its id is
+/// `DESKTOP_MENU_LAYOUT` and its place in the list). WHY: on Windows' desktop those two are Explorer's, so with "Always the classic
+/// Windows menu" on, rustyfiles' desktop had no way to change the icon size or the order (a Discord report, 2026-12-26).
+fn classic_subs(ctx: &BgCtx, now: &LayoutNow) -> (Vec<ExtraSub>, Vec<LayoutCmd>) {
+    let mut does = Vec::new();
+    let mut row = |label: String, cmd: LayoutCmd, enabled: bool, mark: SubMark| {
+        does.push(cmd);
+        SubRow::Item { id: DESKTOP_MENU_LAYOUT + does.len() as u32 - 1, label, enabled, mark }
+    };
+    let dot = |on: bool| if on { SubMark::Dot } else { SubMark::None };
+    let check = |on: bool| if on { SubMark::Check } else { SubMark::None };
+    let mut view = Vec::new();
+    for r in view_menu(ctx) {
+        view.push(match r {
+            Row::Sep | Row::More => SubRow::Separator,
+            Row::Cmd(cmd, enabled) => match cmd {
+                ViewCmd::Size(s) => row(format!("{}\t{}", size_label(s), size_hint(s)), LayoutCmd::Size(s), enabled, dot(now.size == s)),
+                ViewCmd::Spacing => SubRow::Sub(ExtraSub {
+                    label: t!("Simge aralığı").into(),
+                    rows: Room::ALL.iter().map(|&r| row(room_label(r).into(), LayoutCmd::Room(r), enabled, dot(now.room == r))).collect(),
+                }),
+                ViewCmd::AutoArrange => row(t!("Simgeleri otomatik düzenle").into(), LayoutCmd::AutoArrange(!now.auto), enabled, check(now.auto)),
+                ViewCmd::AlignToGrid => row(t!("Simgeleri kılavuz çizgisine hizala").into(), LayoutCmd::Align(!now.align), enabled, check(now.align)),
+                ViewCmd::ShowIcons => row(t!("Masaüstü öğelerini göster").into(), LayoutCmd::ShowIcons(!now.shown), enabled, check(now.shown && enabled)),
+            },
+        });
+    }
+    let mut subs = vec![ExtraSub { label: crate::i18n::tx("Görünüm", "View").into(), rows: view }];
+    if !ctx.hide_sort {
+        let rows = SORT_ORDER
+            .iter()
+            .map(|&k| {
+                let way = sort_hint(now.sort, now.descending, k).map(|h| format!("\t{h}")).unwrap_or_default();
+                row(format!("{}{way}", sort_label(k)), LayoutCmd::Sort(k), true, dot(now.sort == k))
+            })
+            .collect();
+        subs.push(ExtraSub { label: t!("Sıralama ölçütü").into(), rows });
+    }
+    (subs, does)
+}
 
 impl DesktopView {
+    fn run_layout(&mut self, cmd: LayoutCmd, cx: &mut Context<Self>) {
+        match cmd {
+            LayoutCmd::Size(s) => self.set_icon_size(s, cx),
+            LayoutCmd::Room(r) => self.set_room(r, cx),
+            LayoutCmd::AutoArrange(on) => self.set_auto_arrange_mode(on, cx),
+            LayoutCmd::Align(on) => self.set_align(on, cx),
+            LayoutCmd::ShowIcons(on) => self.set_show_icons(on, cx),
+            LayoutCmd::Sort(k) => self.choose_sort(k, cx),
+        }
+    }
+
+    fn choose_sort(&mut self, k: SortName, cx: &mut Context<Self>) {
+        let now = self.store.get().sort;
+        let (key, descending) = sort_choice(now.key, now.descending, k);
+        self.sort_by(key, descending, cx)
+    }
+
     fn item_shell_target(&self, ids: &[ItemId], user_only: bool, single: bool) -> Option<ShellTarget> {
         let first = ids.first().and_then(|i| self.item(i)).cloned();
         // (a scratch desktop's Recycle Bin is the real one: Windows' own menu for it, with its Empty command, is not offered there)
@@ -159,6 +248,7 @@ impl DesktopView {
                         ShellTarget::One(p) => rf_win::ctxmenu::show_for_one(owner, p, pt, shift, &[]),
                         ShellTarget::Items(paths) => rf_win::ctxmenu::show_for_items(owner, paths, pt, shift, &[]),
                         ShellTarget::Background(dir) => rf_win::ctxmenu::show_for_background(owner, dir, pt, shift, &[]),
+                        ShellTarget::Desktop(dir) => rf_win::ctxmenu::show_for_desktop(owner, dir, pt, shift, &[], &[]),
                     };
                     if let Err(e) = &r {
                         log::warn!("desktop native item menu: {e:#}");
@@ -192,7 +282,8 @@ impl DesktopView {
                         .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("url"))
             });
         let archives = ids.iter().all(|i| self.item(i).is_some_and(|it| rf_archive::is_supported(std::path::Path::new(&it.name))));
-        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, dock_pin };
+        let image = single && self.item(&ids[0]).is_some_and(|it| rf_win::fileactions::is_image(std::path::Path::new(&it.name)));
+        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, image, dock_pin };
         let items: Vec<Item> = item_menu(&kinds, ctx)
             .into_iter()
             .map(|row| match row {
@@ -202,12 +293,14 @@ impl DesktopView {
             })
             .collect();
         let q = item_quick(&kinds, ctx);
-        let quick = vec![
-            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), q.cut, act(&me, |v, _, cx| v.copy_selection(Transfer::Move, cx))),
-            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), q.copy, act(&me, |v, _, cx| v.copy_selection(Transfer::Copy, cx))),
-            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), q.rename, act(&me, |v, w, cx| v.begin_rename(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), q.delete, act(&me, |v, w, cx| v.delete_selection(false, w, cx))),
-        ];
+        // (a system icon such as the Recycle Bin can do none of the four: four dimmed rows would only push its own commands down)
+        let any = q.cut || q.copy || q.rename || q.delete;
+        let quick = if !any { Vec::new() } else { vec![
+            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), q.cut, act(&me, |v, _, cx| v.copy_selection(Transfer::Move, cx))).keys("Ctrl+X"),
+            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), q.copy, act(&me, |v, _, cx| v.copy_selection(Transfer::Copy, cx))).keys("Ctrl+C"),
+            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), q.rename, act(&me, |v, w, cx| v.begin_rename(w, cx))).keys("F2"),
+            Quick::new(L::Trash, t!("Sil  (Del)"), q.delete, act(&me, |v, w, cx| v.delete_selection(false, w, cx))).keys("Del"),
+        ] };
         let view = fluent_menu::show_on_desktop(Menu { quick, items }, window.mouse_position(), window, cx);
 
         // the shell's own commands for the selection: one origin only (they must share a parent folder)
@@ -232,40 +325,6 @@ impl DesktopView {
     pub(super) fn show_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
         let read_only = self.read_only();
-        let shift = shift_held();
-        let menu_set = &cx.global::<crate::settings::Settings>().menu;
-        if should_use_classic(menu_set.always_classic, menu_set.shift_classic, shift) && !read_only {
-            if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
-                let pt = cursor();
-                let extra = vec![
-                    ExtraItem { id: DESKTOP_MENU_REFRESH, label: t!("Yenile\tCtrl+R").into(), enabled: true },
-                    ExtraItem { id: DESKTOP_MENU_DISPLAY, label: t!("Görüntü ayarları").into(), enabled: true },
-                    ExtraItem { id: DESKTOP_MENU_PERSONALIZE, label: t!("Kişiselleştir").into(), enabled: true },
-                    ExtraItem { id: DESKTOP_MENU_OPEN_IN_RF, label: t!("rustyfiles'ta aç").into(), enabled: true },
-                ];
-                let (tx, rx) = oneshot::channel();
-                rf_win::sta::run_menu(move |owner| {
-                    let r = rf_win::ctxmenu::show_for_background(owner, &dir, pt, shift, &extra);
-                    if let Err(e) = &r {
-                        log::warn!("desktop native background menu: {e:#}");
-                    }
-                    let _ = tx.send(r.ok());
-                });
-                cx.spawn(async move |_, cx| {
-                    let outcome = rx.await;
-                    let _ = me.update(cx, |v, cx| match outcome {
-                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_REFRESH))) => v.refresh(cx),
-                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_DISPLAY))) => v.open_settings_page("ms-settings:display"),
-                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_PERSONALIZE))) => v.open_settings_page("ms-settings:personalization"),
-                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_OPEN_IN_RF))) => v.open_desktop_folder(cx),
-                        Ok(Some(MenuOutcome::Invoked(_))) => v.refresh(cx),
-                        _ => {}
-                    });
-                })
-                .detach();
-                return;
-            }
-        }
         let (size, room, sort, align, auto) = {
             let st = self.store.get();
             (st.icon_size_step(), st.room, st.sort, st.align_to_grid, st.auto_arrange)
@@ -278,16 +337,60 @@ impl DesktopView {
             undo: undo.map(str::to_string),
             redo: redo.map(str::to_string),
             has_folder: self.backend.as_ref().and_then(|b| b.target_dir()).is_some(),
-            icons_forced_hidden: super::choices::hidden_by_settings(),
+            icons_forced_hidden: super::choices::hidden_without_the_menu(
+                self.backend.as_ref().filter(|b| !b.is_scratch()).map(|_| rf_core::desktop::virtuals::read(&rf_win::desktop::registry::SystemRegistry)),
+            ),
             slideshow: self.slideshow_running(),
             hide_refresh: !cx.global::<crate::settings::Settings>().menu.refresh,
             hide_sort: !cx.global::<crate::settings::Settings>().menu.sort,
             hide_terminal: !cx.global::<crate::settings::Settings>().menu.terminal,
         };
+        let shown = !super::choices::menu_hidden();
+        let shift = shift_held();
+        let menu_set = &cx.global::<crate::settings::Settings>().menu;
+        if should_use_classic(menu_set.always_classic, menu_set.shift_classic, shift) && !read_only {
+            if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
+                let pt = cursor();
+                let extra = vec![
+                    ExtraItem { id: DESKTOP_MENU_REFRESH, label: t!("Yenile\tCtrl+R").into(), enabled: true },
+                    ExtraItem { id: DESKTOP_MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: ctx.clipboard_files },
+                    ExtraItem { id: DESKTOP_MENU_DISPLAY, label: t!("Görüntü ayarları").into(), enabled: true },
+                    ExtraItem { id: DESKTOP_MENU_PERSONALIZE, label: t!("Kişiselleştir").into(), enabled: true },
+                    ExtraItem { id: DESKTOP_MENU_OPEN_IN_RF, label: t!("rustyfiles'ta aç").into(), enabled: true },
+                ];
+                let (subs, does) = classic_subs(&ctx, &LayoutNow { size, room, sort: sort.key, descending: sort.descending, align, auto, shown });
+                let (tx, rx) = oneshot::channel();
+                rf_win::sta::run_menu(move |owner| {
+                    let r = rf_win::ctxmenu::show_for_desktop(owner, &dir, pt, shift, &extra, &subs);
+                    if let Err(e) = &r {
+                        log::warn!("desktop native background menu: {e:#}");
+                    }
+                    let _ = tx.send(r.ok());
+                });
+                cx.spawn_in(window, async move |_, cx| {
+                    let outcome = rx.await;
+                    let _ = me.update_in(cx, |v, window, cx| match outcome {
+                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_REFRESH))) => v.refresh(cx),
+                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_PASTE))) => v.paste(Via::Menu, window, cx),
+                        Ok(Some(MenuOutcome::Custom(id))) if id >= DESKTOP_MENU_LAYOUT => {
+                            if let Some(&cmd) = does.get((id - DESKTOP_MENU_LAYOUT) as usize) {
+                                v.run_layout(cmd, cx);
+                            }
+                        }
+                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_DISPLAY))) => v.open_settings_page("ms-settings:display"),
+                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_PERSONALIZE))) => v.open_settings_page("ms-settings:personalization"),
+                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_OPEN_IN_RF))) => v.open_desktop_folder(cx),
+                        Ok(Some(MenuOutcome::Invoked(_))) => v.refresh(cx),
+                        _ => {}
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
         let p = crate::theme::Palette::for_window(window);
         // the chosen one of a group is marked with a dot in front (a check mark is for switches)
         let dot = |on: bool| if on { MenuIcon::Dot(p.text) } else { MenuIcon::None };
-        let shown = !super::choices::menu_hidden();
 
         let room_items: Vec<Item> = Room::ALL.iter().map(|&r| Item::action(room_label(r), dot(room == r), act(&me, move |v, _, cx| v.set_room(r, cx)))).collect();
         let view_items: Vec<Item> = view_menu(&ctx)
@@ -310,11 +413,7 @@ impl DesktopView {
                 let item = Item::action(
                     sort_label(k),
                     dot(sort.key == k),
-                    act(&me, move |v, _, cx| {
-                        let now = v.store.get().sort;
-                        let (key, descending) = sort_choice(now.key, now.descending, k);
-                        v.sort_by(key, descending, cx)
-                    }),
+                    act(&me, move |v, _, cx| v.choose_sort(k, cx)),
                 );
                 // (the chosen row says which way it runs: choosing it again turns the order round)
                 match sort_hint(sort.key, sort.descending, k) {
@@ -357,7 +456,7 @@ impl DesktopView {
         let view = fluent_menu::show_on_desktop(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
         let own = more_prefix(&ctx);
         match self.backend.as_ref().and_then(|b| b.target_dir()).filter(|_| !read_only) {
-            Some(dir) => self.load_shell(view.downgrade(), ShellTarget::Background(dir), true, own, cx),
+            Some(dir) => self.load_shell(view.downgrade(), ShellTarget::Desktop(dir), true, own, cx),
             None => {
                 let none = with_own(own.iter().map(|c| own_more_item(&me, c.clone())).collect(), self.shell_items_off());
                 view.update(cx, |m, cx| m.set_pending("more", none, cx));
@@ -367,6 +466,7 @@ impl DesktopView {
 
     /// Fills "Show more options" (and, for the background, the shell's templates under "New") when the shell has answered.
     fn load_shell(&mut self, menu: WeakEntity<MenuView>, target: ShellTarget, background: bool, own: Vec<BgCmd>, cx: &mut Context<Self>) {
+        let names = crate::ctx_menu::names_of_target(&target);
         let (tx, rx) = oneshot::channel();
         rf_win::sta::run_menu(move |owner| {
             let _ = tx.send(rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
@@ -376,7 +476,7 @@ impl DesktopView {
             let result = rx.await.unwrap_or_else(|_| Err("cancelled".into()));
             cx.update(|cx| {
                 let (more, new) = match result {
-                    Ok((session, shell)) => split_shell_items(&me, session, shell, background, cx),
+                    Ok((session, shell)) => split_shell_items(&me, session, shell, background, &names, cx),
                     Err(e) => {
                         log::warn!("desktop shell menu: {e}");
                         (Pending::Failed, Pending::Failed)
@@ -470,7 +570,7 @@ fn own_new_items(me: &Me) -> Vec<Item> {
 }
 
 /// The shell's menu as our two lazy lists: what is left after hiding our own commands, and the "New" templates.
-fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, cx: &mut App) -> (Pending, Pending) {
+fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, names: &[String], cx: &mut App) -> (Pending, Pending) {
     let hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
     let has_child_verb = |it: &ShellItem, verb: &str| it.children.iter().any(|c| c.verb.eq_ignore_ascii_case(verb));
     let mut more = Vec::new();
@@ -486,7 +586,9 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
         }
         more.push(it);
     }
-    let more = Pending::Ready(Rc::new(to_items(me, session, &tidy(more), cx)));
+    // (without the commands hidden one by one in Settings › Menu, as in the folder windows: issue 6396)
+    let more = to_items(me, session, &tidy(more), cx);
+    let more = Pending::Ready(Rc::new(crate::ctx_menu::without_hidden_commands(more, &cx.global::<crate::settings::Settings>().menu, names)));
     let new = match new.filter(|_| background) {
         Some(v) => {
             // ours for Folder and Text (their rename box opens), the shell for every other template
@@ -568,7 +670,8 @@ fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::should_use_classic;
+    // (not `super::*`: it brings gpui's own `test`)
+    use super::{BgCtx, DESKTOP_MENU_LAYOUT, IconSize, LayoutCmd, LayoutNow, Room, SortName, SubMark, SubRow, classic_subs, should_use_classic};
 
     #[test]
     fn classic_menu_setting_matrix() {
@@ -580,5 +683,32 @@ mod tests {
         assert!(should_use_classic(true, false, true));
         assert!(should_use_classic(true, true, false));
         assert!(should_use_classic(true, true, true));
+    }
+
+    /// A Discord report, 2026-12-26: Windows' own menu on our desktop has View and Sort by, with the marks where they belong.
+    #[test]
+    fn the_classic_menu_has_view_and_sort_by() {
+        let ctx = |hide_sort| BgCtx { hide_sort, ..Default::default() };
+        let now = LayoutNow { size: IconSize::Medium, room: Room::Normal, sort: SortName::Size, descending: true, align: true, auto: false, shown: true };
+        let (subs, does) = classic_subs(&ctx(false), &now);
+        assert_eq!(subs.len(), 2);
+        fn flat<'a>(rows: &'a [SubRow], out: &mut Vec<(u32, &'a str, SubMark)>) {
+            for r in rows {
+                match r {
+                    SubRow::Item { id, label, mark, .. } => out.push((*id, label, *mark)),
+                    SubRow::Sub(s) => flat(&s.rows, out),
+                    SubRow::Separator => {}
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        subs.iter().for_each(|s| flat(&s.rows, &mut rows));
+        assert_eq!(rows.len(), does.len());
+        assert!(rows.iter().enumerate().all(|(i, r)| r.0 == DESKTOP_MENU_LAYOUT + i as u32), "a row's id is its place in the list");
+        let marked: Vec<LayoutCmd> = rows.iter().zip(&does).filter(|(r, _)| r.2 != SubMark::None).map(|(_, d)| *d).collect();
+        use LayoutCmd as C;
+        assert_eq!(marked, [C::Size(IconSize::Medium), C::Room(Room::Normal), C::Align(false), C::ShowIcons(false), C::Sort(SortName::Size)]);
+        assert!(rows.last().is_some_and(|r| r.2 == SubMark::None) && rows.iter().any(|r| r.1.ends_with("\t\u{2193}")), "the way the order runs");
+        assert_eq!(classic_subs(&ctx(true), &now).0.len(), 1, "Sort by hidden in Settings");
     }
 }

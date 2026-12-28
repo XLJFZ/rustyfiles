@@ -21,6 +21,7 @@
 //!    off, virtual items the user turned off, the whole desktop switched off) keep their cell for good, and an item that did not fit
 //!    anywhere keeps its cell too.
 //! 7. Auto arrange ignores all of it and lays the items out in the order given; the store is not changed.
+//! 8. A one-time sort ([`Store::sort_in_place`]) keeps every item on the monitor it is on, orders each monitor on its own and stores that.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -586,6 +587,42 @@ impl Store {
         }
         self.auto_arrange = false;
         self.mark();
+    }
+
+    /// "Sort by" with auto arrange off: every item stays on the monitor it is shown on, and each monitor's items are laid out there from
+    /// the top left in the order of the listing's `shown`. What no longer fits goes to the first monitor with room, after the items that
+    /// belong there. The new places are stored.
+    pub fn sort_in_place<'a>(&mut self, monitors: &[MonitorSpec], listing: impl Into<Listing<'a>>, now_ms: i64) -> Resolved {
+        let listing: Listing<'a> = listing.into();
+        let before = self.resolve(monitors, listing, now_ms);
+        let n = monitors.len();
+        let grids: Vec<Grid> = monitors.iter().map(|m| Grid::new(m.work, self.metrics_at(m.scale_percent))).collect();
+        let mut out = Resolved::default();
+        let mut board = Board {
+            grids,
+            order: monitor_order(monitors),
+            taken: vec![HashSet::new(); n],
+            exact: vec![HashSet::new(); n],
+            align: self.align_to_grid,
+            placed: &mut out.placed,
+        };
+        // an item that had no room anywhere is sorted in with the primary monitor's, where new ones go first
+        let first = board.order.first().copied();
+        let mut homeless: Vec<&ItemId> = Vec::new();
+        for id in listing.shown {
+            let home = before.placed.get(id).map(|p| p.monitor).or(first);
+            match home.and_then(|m| board.grids[m].first_free(&board.taken[m]).map(|c| (m, c))) {
+                Some((m, c)) => board.put(id, m, c, 0, 0),
+                None => homeless.push(id),
+            }
+        }
+        for id in homeless {
+            if !board.put_first_free(id, None) {
+                out.unplaced.push(id.clone());
+            }
+        }
+        self.freeze(monitors, &out);
+        out
     }
 
     /// The one-time import of Explorer's positions (already converted to cells by `import::convert`): written into the exact layouts.
@@ -1171,6 +1208,54 @@ mod tests {
         assert!(!s.auto_arrange);
         let r2 = s.resolve(&m, &ids(&["c", "a", "b"]), 2);
         assert_eq!(r2.placed, r.placed);
+    }
+
+    #[test]
+    fn a_sort_keeps_every_icon_on_its_monitor() {
+        let mut s = Store::default();
+        let m = [tiny(), mon("LEFT", 225, 150, 100, false, -225)];
+        let mut r = s.resolve(&m, &ids(&["a", "b", "c", "d"]), 0);
+        for (n, left) in [("b", 80), ("d", 0)] {
+            r.placed.remove(&ItemId::user(n));
+            s.drop_item(&m, &mut r, &ItemId::user(n), 1, left, 0);
+        }
+        assert_eq!((cell(&r, "b").0, cell(&r, "d").0), (1, 1));
+        let sorted = ids(&["d", "c", "b", "a"]);
+        let r = s.sort_in_place(&m, &sorted, 1);
+        assert_eq!((cell(&r, "c"), cell(&r, "a")), ((0, 0, 0), (0, 0, 1)));
+        assert_eq!((cell(&r, "d"), cell(&r, "b")), ((1, 0, 0), (1, 0, 1)));
+        assert!(!s.auto_arrange);
+        assert_eq!(s.resolve(&m, &sorted, 2).placed, r.placed, "the new places are stored");
+    }
+
+    #[test]
+    fn a_sort_moves_only_what_no_longer_fits_and_after_the_icons_that_belong_there() {
+        let mut s = Store::default();
+        // free places: seven icons can share a monitor with six cells when two of them share a cell
+        s.set_align_to_grid(false);
+        let m = [tiny(), mon("LEFT", 225, 150, 100, false, -225)];
+        let names = ["a", "b", "c", "d", "e", "f", "g", "z"];
+        let mut slots: Vec<(ItemId, Placement)> = (0..6u32).map(|i| (ItemId::user(names[i as usize]), Placement { monitor: 0, cell: Cell::new(i / 2, i % 2), dx: 0, dy: 0 })).collect();
+        slots.push((ItemId::user("g"), Placement { monitor: 0, cell: Cell::new(0, 0), dx: 9, dy: 9 }));
+        slots.push((ItemId::user("z"), Placement { monitor: 1, cell: Cell::new(2, 1), dx: 0, dy: 0 }));
+        s.freeze(&m, &Resolved { placed: slots.into_iter().collect(), ..Default::default() });
+        let r = s.sort_in_place(&m, &ids(&names), 1);
+        assert_eq!((cell(&r, "a"), cell(&r, "f")), ((0, 0, 0), (0, 2, 1)));
+        assert_eq!((cell(&r, "z"), cell(&r, "g")), ((1, 0, 0), (1, 0, 1)), "z was there first");
+        assert!(r.unplaced.is_empty());
+    }
+
+    #[test]
+    fn a_sort_on_one_monitor_is_what_auto_arrange_would_show() {
+        let m = [tiny()];
+        let sorted = ids(&["h", "g", "f", "e", "d", "c", "b", "a"]);
+        let mut s = Store::default();
+        s.resolve(&m, &ids(&["a", "b", "c", "d", "e", "f", "g", "h"]), 0);
+        let mut arranged = s.clone();
+        arranged.set_auto_arrange(true);
+        let want = arranged.resolve(&m, &sorted, 1);
+        let got = s.sort_in_place(&m, &sorted, 1);
+        assert_eq!((got.placed, got.unplaced), (want.placed, want.unplaced));
     }
 
     #[test]

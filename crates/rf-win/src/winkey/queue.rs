@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::machine::Combo;
+use crate::shellhost::appcmd::VolumeAction;
 use crate::shellhost::input_panel::View;
 use crate::switcher::chord::{Dir, Effect, Scope};
 
@@ -28,6 +29,8 @@ pub enum Posted {
     EmojiKey { key: EmojiKey, session: u16 },
     /// Ctrl+Shift+Esc was pressed while the interface wants it (`Shared::task_manager_on`) and its Esc was taken: open the task manager.
     TaskManager,
+    /// A volume key was pressed while they are ours (`Shared::volume_on`) and was taken: change the volume. Once per auto-repeat.
+    Volume(VolumeAction),
 }
 
 /// Search-box editing commands intercepted while the Emoji tab is active (issue 5981).
@@ -221,6 +224,9 @@ const CODE_COMBO_CONTROL_CENTRE: u32 = 24;
 const CODE_COMBO_NOTIFICATIONS: u32 = 25;
 /// Ctrl+Shift+Esc: the task manager (below the chord codes, which start at 0x20).
 const CODE_TASK_MANAGER: u32 = 26;
+const CODE_VOLUME_MUTE: u32 = 27;
+const CODE_VOLUME_DOWN: u32 = 28;
+const CODE_VOLUME_UP: u32 = 29;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
@@ -288,6 +294,9 @@ impl Posted {
                 };
             }
             Posted::TaskManager => CODE_TASK_MANAGER,
+            Posted::Volume(VolumeAction::ToggleMute) => CODE_VOLUME_MUTE,
+            Posted::Volume(VolumeAction::Down) => CODE_VOLUME_DOWN,
+            Posted::Volume(VolumeAction::Up) => CODE_VOLUME_UP,
             Posted::Chord { effect, seq } => (u32::from(seq) << 16) | (CODE_CHORD + effect_code(effect)),
         };
         u64::from(code)
@@ -314,6 +323,9 @@ impl Posted {
             CODE_COMBO_CONTROL_CENTRE => Some(Posted::WinCombo(Combo::ControlCentre)),
             CODE_COMBO_NOTIFICATIONS => Some(Posted::WinCombo(Combo::Notifications)),
             CODE_TASK_MANAGER => Some(Posted::TaskManager),
+            CODE_VOLUME_MUTE => Some(Posted::Volume(VolumeAction::ToggleMute)),
+            CODE_VOLUME_DOWN => Some(Posted::Volume(VolumeAction::Down)),
+            CODE_VOLUME_UP => Some(Posted::Volume(VolumeAction::Up)),
             c @ CODE_COMBO_APP..=14 => Some(Posted::WinCombo(Combo::App((c - CODE_COMBO_APP) as u8))),
             c @ CODE_EMOJI_KEY..=0x5B => emoji(EmojiKey::Nav(ClipKey::ALL[(c - CODE_EMOJI_KEY) as usize])),
             0x60 => emoji(EmojiKey::BackTab),
@@ -443,6 +455,10 @@ mod tests {
     fn the_task_manager_post_survives_the_trip_and_stays_clear_of_the_chord_codes() {
         assert_eq!(Posted::decode(Posted::TaskManager.encode()), Some(Posted::TaskManager));
         assert!(Posted::TaskManager.encode() < u64::from(CODE_CHORD));
+        for a in [VolumeAction::ToggleMute, VolumeAction::Down, VolumeAction::Up] {
+            assert_eq!(Posted::decode(Posted::Volume(a).encode()), Some(Posted::Volume(a)));
+            assert!(Posted::Volume(a).encode() < u64::from(CODE_CHORD));
+        }
     }
 
     fn every_effect() -> Vec<Effect> {

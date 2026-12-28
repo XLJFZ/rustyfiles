@@ -12,6 +12,7 @@ use crate::localized::decode_with_codepage;
 use crate::wide::{from_wide, wide};
 
 const SECTION: &str = ".ShellClassInfo";
+const TAGS_SECTION: &str = "{F29F85E0-4FF9-1068-AB91-08002B27B3D9}";
 const ATTR_READONLY: u32 = 0x1;
 const ATTR_HIDDEN: u32 = 0x2;
 const ATTR_SYSTEM: u32 = 0x4;
@@ -156,6 +157,7 @@ pub fn folder_icon(dir: &Path) -> Option<(String, i32)> {
 /// (what makes Explorer read desktop.ini). Removing drops the icon keys, deletes desktop.ini when nothing else
 /// is left in it and then clears the folder's READONLY bit; either way the shell is told to refresh the folder.
 pub fn set_folder_icon(dir: &Path, icon: Option<(&str, i32)>) -> anyhow::Result<()> {
+    let dir = &*crate::wide::exact(dir);
     let ini = dir.join("desktop.ini");
     let mut lines = read_lines(&ini);
     let existed = ini.exists();
@@ -201,6 +203,112 @@ pub fn set_folder_icon(dir: &Path, icon: Option<(&str, i32)>) -> anyhow::Result<
                 set_raw_attrs(&ini, ATTR_HIDDEN | ATTR_SYSTEM)?;
             }
         }
+    }
+    let w = wide(dir);
+    // SAFETY: a NUL-terminated wide path, read during the call
+    unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(w.as_ptr() as *const _), None) };
+    Ok(())
+}
+
+/// Writes `bytes` to `ini` via a sibling temp file and rename so a failed write leaves the old file intact (issue 6059).
+fn write_ini_atomic(ini: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = ini.with_file_name("desktop.ini.rf-tmp");
+    let existed = ini.exists();
+    let old_attrs = if existed { attrs_of(ini) } else { None };
+    let write_res = (|| -> std::io::Result<()> {
+        // (a new file, never one that lies there already: under a link of that name the write would go elsewhere)
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::File::create_new(&tmp)?;
+        use std::io::Write;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if existed {
+        // hidden + system must come off before replacing on Windows
+        if let Err(e) = set_raw_attrs(ini, ATTR_NORMAL) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, ini) {
+        let _ = std::fs::remove_file(&tmp);
+        if let Some(a) = old_attrs {
+            let _ = set_raw_attrs(ini, a);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Normalizes folder tag entries: trims whitespace, drops empties, and deduplicates case-insensitively.
+pub fn normalize_folder_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in tags.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Reads a folder's Windows Explorer tags from its `desktop.ini` (ANSI, UTF-8, or UTF-16LE/BE; issue 6059).
+pub fn folder_tags(dir: &Path) -> Vec<String> {
+    let text = match std::fs::read(dir.join("desktop.ini")) {
+        Ok(b) => decode(&b),
+        Err(_) => return Vec::new(),
+    };
+    rf_core::wintags::folder_tags(&text)
+}
+
+/// Writes or clears a folder's Windows Explorer tags (`Prop5=31,Tag1;Tag2`) in `desktop.ini` (issue 6059).
+/// Preserves all other sections and keys (including ANSI-encoded ones decoded in the system code page),
+/// replaces the file atomically via a temp file + rename, sets hidden + system on `desktop.ini`, and
+/// ensures the folder keeps `READONLY` so Explorer reads it.
+pub fn set_folder_tags(dir: &Path, tags: &[String]) -> anyhow::Result<()> {
+    let dir = &*crate::wide::exact(dir);
+    let ini = dir.join("desktop.ini");
+    // a file that is there but cannot be read is left alone: written from nothing it would lose the folder's icon and the rest
+    let (mut lines, existed) = match std::fs::read(&ini) {
+        Ok(b) => (decode(&b).lines().map(str::to_string).collect::<Vec<_>>(), true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+        Err(e) => return Err(e.into()),
+    };
+    let clean = normalize_folder_tags(tags);
+    if !clean.is_empty() {
+        set_key(&mut lines, TAGS_SECTION, "Prop5", &format!("31,{}", clean.join(";")));
+        tidy(&mut lines);
+        let mut text = lines.join("\r\n");
+        text.push_str("\r\n");
+        write_ini_atomic(&ini, &encode(&text))?;
+        set_raw_attrs(&ini, ATTR_HIDDEN | ATTR_SYSTEM)?;
+        let cur = attrs_of(dir).unwrap_or(0);
+        if cur & ATTR_READONLY == 0 {
+            set_raw_attrs(dir, cur | ATTR_READONLY)?;
+        }
+    } else if existed {
+        remove_key(&mut lines, TAGS_SECTION, "Prop5");
+        let empty = tidy(&mut lines);
+        if empty {
+            set_raw_attrs(&ini, ATTR_NORMAL)?;
+            std::fs::remove_file(&ini)?;
+            let cur = attrs_of(dir).unwrap_or(0);
+            if cur & ATTR_READONLY != 0 {
+                let a = cur & !ATTR_READONLY;
+                set_raw_attrs(dir, if a == 0 { ATTR_NORMAL } else { a })?;
+            }
+        } else {
+            let mut text = lines.join("\r\n");
+            text.push_str("\r\n");
+            write_ini_atomic(&ini, &encode(&text))?;
+            set_raw_attrs(&ini, ATTR_HIDDEN | ATTR_SYSTEM)?;
+        }
+    } else {
+        return Ok(());
     }
     let w = wide(dir);
     // SAFETY: a NUL-terminated wide path, read during the call
@@ -419,5 +527,36 @@ mod tests {
         assert!(!icon_on_another_computer(p(r"\\?\UNC\nas\media\a.ico"), Some(p(r"\\nas\media\Films"))));
         // a device path is no icon file
         assert!(icon_on_another_computer(p(r"\\.\pipe\x"), Some(p(r"D:\Music"))));
+    }
+
+    #[test]
+    fn folder_tags_round_trip_preserves_other_keys_and_cleans_up() {
+        let d = std::env::temp_dir().join(format!("rf-wintags-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ini = d.join("desktop.ini");
+        std::fs::write(&ini, "[.ShellClassInfo]\r\nIconResource=x.ico,0\r\nInfoTip=KeepMe\r\n").unwrap();
+
+        set_folder_tags(&d, &["Games".into(), " Work ".into(), "games".into()]).unwrap();
+        assert_eq!(folder_tags(&d), ["Games", "Work"]);
+        assert!(attrs_of(&d).unwrap() & ATTR_READONLY != 0);
+        let text = decode(&std::fs::read(&ini).unwrap());
+        assert!(text.contains("IconResource=x.ico,0") && text.contains("InfoTip=KeepMe"), "{text}");
+
+        // what lies under the temporary name is not written into, and nothing is left there
+        std::fs::write(d.join("desktop.ini.rf-tmp"), "old").unwrap();
+        set_folder_tags(&d, &["Work".into()]).unwrap();
+        assert_eq!(folder_tags(&d), ["Work"]);
+        assert!(!d.join("desktop.ini.rf-tmp").exists());
+
+        // Clearing tags removes Prop5 while leaving existing icon & note intact.
+        set_folder_tags(&d, &[]).unwrap();
+        assert!(folder_tags(&d).is_empty());
+        let text = decode(&std::fs::read(&ini).unwrap());
+        assert!(text.contains("IconResource=x.ico,0") && text.contains("InfoTip=KeepMe") && !text.contains("Prop5"), "{text}");
+
+        set_raw_attrs(&ini, ATTR_NORMAL).unwrap();
+        set_raw_attrs(&d, 0x10).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -238,16 +238,19 @@ pub fn open(mon: MonId, glass: Rc<RefCell<IslandGlass>>, cx: &mut App) {
 
 fn basis_of(mon: MonId, cx: &App) -> Option<Basis> {
     let (scale, work) = host::monitor_work(cx)?;
-    let glass = host::visible_glass_rect_on(mon, Kind::Left, cx)?;
+    // (with Start and the apps on one island there is no left glass: the logo is at the start of the middle one, and without this
+    // the right click and Win+X did nothing there)
+    let glass = host::visible_glass_rect_on(mon, Kind::Left, cx).or_else(|| host::visible_glass_rect_on(mon, Kind::Middle, cx))?;
     Some(Basis { scale, work, glass, edge: host::dock_edge(cx) })
 }
 
-/// The height the menu may have (logical px): the room above the island, or beside a vertical dock the work area's height (what
-/// `place_rect` shortens a taller menu to).
+/// The height the menu may have (logical px): the room beside the island (inward from its edge), or beside a vertical dock the work
+/// area's height (what `place_rect` shortens a taller menu to).
 fn room_of(basis: Basis) -> f32 {
     match basis.edge {
         DockEdge::Bottom => room_above(basis.glass.top, basis.work.top, basis.scale, geo::GAP),
-        DockEdge::Right => basis.work.height() as f32 / basis.scale.max(0.01),
+        DockEdge::Top => room_above(basis.work.bottom, basis.glass.bottom, basis.scale, geo::GAP),
+        DockEdge::Right | DockEdge::Left => basis.work.height() as f32 / basis.scale.max(0.01),
     }
 }
 
@@ -280,7 +283,10 @@ fn open_now(mon: MonId, glass: Rc<RefCell<IslandGlass>>, cx: &mut App) {
     super::app_menu::close(CloseCause::ForegroundLost, cx);
 
     host::set_active(mon, cx);
-    let Some(basis) = basis_of(mon, cx) else { return };
+    let Some(basis) = basis_of(mon, cx) else {
+        log::warn!("dock: the Start menu's place is not known; it does not open");
+        return;
+    };
     let made = cx.try_global::<MenuHost>().and_then(|h| h.made.as_ref().map(|m| (m.handle, m.hwnd)));
     let (handle, hwnd) = match made {
         Some(m) => m,
@@ -928,10 +934,12 @@ impl Render for MenuView {
             }
         };
 
+        let font = host::dock_font(cx);
         div()
             .id("sys-menu")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .bg(fill)
             .text_color(text)
             .text_size(px(13.))

@@ -12,15 +12,16 @@
 //! not been brought forward since.
 //!
 //! THE TASKBAR THE DOCK HIDES. While Explorer's taskbar is hidden (`shell_hide_taskbar`), the place Windows would fly a minimized
-//! window to is the button's, which is not on screen. For that time [`suppress_min_rect`] makes this hook answer `HSHELL_GETMINRECT`
-//! with TRUE and an empty 16-bit rectangle (`[0; 4]`): an empty rectangle makes Windows drop the flight so the window fades instead
-//! of flying to a button nobody can see, on every monitor (including monitors at negative coordinates). It is not done while another
-//! shell owns the shell window, and it is put back when Explorer's taskbar returns.
+//! window to is the button's, which is not on screen. For that time this hook answers `HSHELL_GETMINRECT` itself ([`set_min_flight`]):
+//! with the window's own icon in the dock (issue 6635: an app that is not pinned flew to the far left of the dock), or, with the
+//! flight turned off in the settings, with TRUE and an empty 16-bit rectangle (`[0; 4]`): an empty rectangle makes Windows drop the
+//! flight so the window fades, on every monitor (including monitors at negative coordinates). It is not done while another shell owns
+//! the shell window, and it is put back when Explorer's taskbar returns.
 //!
 //! NOT HEARD: the number badge Discord sets on its taskbar button (`ITaskbarList3::SetOverlayIcon`) goes to Explorer's taskbar alone.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -49,8 +50,29 @@ pub struct Asked {
 static WANTING: Mutex<Option<HashMap<isize, Asked>>> = Mutex::new(None);
 static STARTED: OnceLock<()> = OnceLock::new();
 static NOTIFY: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-/// Turned on while the dock hides Explorer's taskbar (see [`suppress_min_rect`]).
-static SUPPRESS_MIN_RECT: AtomicBool = AtomicBool::new(false);
+/// Where a minimized window flies to beside Explorer (see [`set_min_flight`]), a [`MinFlight`] as a number.
+static MIN_FLIGHT: AtomicU8 = AtomicU8::new(MinFlight::Explorers as u8);
+
+/// Who says where a minimized window flies to, beside Explorer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MinFlight {
+    /// Explorer: its taskbar is on screen.
+    Explorers,
+    /// Nowhere: the window fades.
+    Dropped,
+    /// Its icon in the dock (`shellhook::set_min_targets`); Explorer's answer for a window the dock does not show.
+    ToIcon,
+}
+
+/// `hidden`: the dock hides Explorer's taskbar. `flight`: `Settings::dock_minimize_flight`. Pure.
+pub fn min_flight(hidden: bool, flight: bool) -> MinFlight {
+    match (hidden, flight) {
+        (false, _) => MinFlight::Explorers,
+        (true, false) => MinFlight::Dropped,
+        (true, true) => MinFlight::ToIcon,
+    }
+}
 
 /// The user wants none of this shown ([`set_ignored`]).
 static IGNORED: AtomicBool = AtomicBool::new(false);
@@ -153,10 +175,9 @@ fn raises_dock(visible: bool, cloaked: bool, asked_for: Duration) -> bool {
     visible && !cloaked && asked_for < RAISE_FOR
 }
 
-/// While Explorer's taskbar is hidden: answer `HSHELL_GETMINRECT` with TRUE so that Windows drops the minimize flight
-/// instead of flying the window to a button nobody can see. False: Explorer's own answer is used again.
-pub fn suppress_min_rect(on: bool) {
-    SUPPRESS_MIN_RECT.store(on, Ordering::Relaxed);
+/// Says how this hook answers `HSHELL_GETMINRECT` from now on.
+pub fn set_min_flight(how: MinFlight) {
+    MIN_FLIGHT.store(how as u8, Ordering::Relaxed);
 }
 
 /// Starts listening (once per process; later calls do nothing). `changed` is called on the listener's thread whenever a window starts
@@ -214,7 +235,12 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
     if msg != message_id() {
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
-    if wp.0 == HSHELL_GETMINRECT && SUPPRESS_MIN_RECT.load(Ordering::Relaxed) && shell_now() == Shell::Explorer {
+    let flight = MIN_FLIGHT.load(Ordering::Relaxed);
+    if wp.0 == HSHELL_GETMINRECT && flight == MinFlight::ToIcon as u8 && shell_now() == Shell::Explorer {
+        // SAFETY: Windows passes the buffer this message is defined with.
+        return LRESULT(isize::from(unsafe { crate::shellhost::shellhook::answer_min_rect(lp.0) }));
+    }
+    if wp.0 == HSHELL_GETMINRECT && flight == MinFlight::Dropped as u8 && shell_now() == Shell::Explorer {
         // Explorer's taskbar is hidden: the rectangle Windows would use is the hidden button's place. Writing an empty
         // 16-bit rectangle (`SMALL_RECT`, not a 32-bit `RECT` — see `shellhook::ShellHookMinRect`) and returning TRUE
         // makes Windows drop the flight cleanly on every monitor instead of flying to the hidden button or, at negative X
@@ -253,6 +279,15 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 6635: beside Explorer with its taskbar hidden, a window flies to its icon in the dock.
+    #[test]
+    fn explorer_says_where_a_window_flies_only_while_its_taskbar_is_there() {
+        assert_eq!(min_flight(false, true), MinFlight::Explorers);
+        assert_eq!(min_flight(false, false), MinFlight::Explorers);
+        assert_eq!(min_flight(true, true), MinFlight::ToIcon);
+        assert_eq!(min_flight(true, false), MinFlight::Dropped);
+    }
 
     /// Issue 4937: neither the user's own switch nor Windows' setting lets a flash through to the dock.
     #[test]

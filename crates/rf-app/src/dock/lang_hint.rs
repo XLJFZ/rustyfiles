@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::lang_hint::{self as rules, Anchor, SwitchWatch};
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;
@@ -70,7 +71,8 @@ pub fn start(cx: &mut App) {
 
 /// The settings were read again: the looking follows the switch. A sign that is up when it goes off goes at once.
 pub fn on_settings(cx: &mut App) {
-    let want = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_language_hint);
+    // (desktop only: no Dock, so no sign at the caret either, whatever this switch says)
+    let want = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_language_hint && !s.desktop_only);
     let Some(h) = cx.try_global::<HintHost>() else { return };
     if h.on == want {
         return;
@@ -302,12 +304,14 @@ impl HintView {
 }
 
 impl Render for HintView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.code.is_empty() {
             return div().size_full().into_any_element();
         }
+        let font = host::dock_font(cx);
         div()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .opacity(self.opacity)
             .flex()
             .items_center()

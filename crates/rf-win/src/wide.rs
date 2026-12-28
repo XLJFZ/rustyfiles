@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -10,8 +11,11 @@ pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
 /// [`wide`] for a name given to the shell (`SHParseDisplayName`, `SHCreateItemFromParsingName`): an FTP address with its backslashes
 /// turned into slashes. `Path::join` puts a backslash before each name it adds, and the shell refuses `ftp://host:port\DCIM` with
 /// "The parameter is incorrect" (0x80070057), so dragging, copying and the menu failed on FTP while the list worked (issue 223).
+///
+/// A path [`exact`] rewrites is given to the shell in that form, which it refuses with the same error. Meant so: given the plain
+/// path of `Studio Inc.` it answers with the item of `Studio Inc` beside it, and whatever was asked for then happened to that one.
 pub fn shell_name(s: impl AsRef<OsStr>) -> Vec<u16> {
-    let mut w: Vec<u16> = s.as_ref().encode_wide().collect();
+    let mut w: Vec<u16> = exact(Path::new(s.as_ref())).as_os_str().encode_wide().collect();
     let ftp: Vec<u16> = "ftp://".encode_utf16().collect();
     let is_ftp = w.len() > ftp.len() && w[..ftp.len()].iter().zip(&ftp).all(|(a, b)| char::from_u32(u32::from(*a)).is_some_and(|c| c.to_ascii_lowercase() as u32 == u32::from(*b)));
     if is_ftp {
@@ -86,6 +90,55 @@ pub(crate) fn trailing_dot_or_space(path: &Path) -> Option<&OsStr> {
         return None;
     }
     path.components().find_map(|c| component_offender(&c))
+}
+
+/// `path` as a file call has to get it so that it reaches the item of exactly that name: a path with a name Windows reads as another
+/// one comes back in the `\\?\` form, every other path as it is.
+///
+/// WHY: a plain path loses a dot or a space at the end of its names on the way into Windows, so `C:\a\Studio Inc.` meant the folder
+/// `Studio Inc` beside it. Shift+Delete of the first deleted the second with everything in it, and a move to another drive took it
+/// away. A device's name (`nul`) reaches the device instead of the file. Every call that changes the user's files goes through this.
+/// For file calls only: the shell does not take a `\\?\` path (see `fileops::item`).
+pub fn exact(path: &Path) -> Cow<'_, Path> {
+    // (the letters first: this is asked several times for every file of a copy or a delete, and nearly no name needs more)
+    let b = path.as_os_str().as_encoded_bytes();
+    let sep = |c: u8| matches!(c, b'\\' | b'/');
+    let ends = b.iter().enumerate().any(|(i, c)| matches!(c, b'.' | b' ') && b.get(i + 1).is_none_or(|n| sep(*n)));
+    let name = &b[b.iter().rposition(|c| sep(*c)).map_or(0, |i| i + 1)..];
+    let base = name.split(|c| *c == b'.').next().unwrap_or(name).trim_ascii_end();
+    // (the longest names of devices: `CONOUT$`)
+    let device = (3..=7).contains(&base.len()) && rf_core::rename::is_device_name(&String::from_utf8_lossy(base));
+    if !(ends || device) || !path.is_absolute() || b.starts_with(br"\\?\") {
+        return Cow::Borrowed(path);
+    }
+    if trailing_dot_or_space(path).is_none() && !crate::fileops::device_named(path) {
+        return Cow::Borrowed(path);
+    }
+    let mut w = long_path(path);
+    w.pop(); // NUL
+    Cow::Owned(PathBuf::from(OsString::from_wide(&w)))
+}
+
+/// A folder's path as a person typed it: what is there under exactly that name is meant, and a name that is still to be made loses the
+/// dots and spaces at its end, as Windows has it. The program itself never makes a new name Explorer could not open; only an undo and
+/// a copy or a move of an item that has one write it out. Asks the disk (about a path [`exact`] would rewrite).
+pub fn typed_folder(path: &Path) -> PathBuf {
+    if trailing_dot_or_space(path).is_none() {
+        return path.to_path_buf();
+    }
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(name) if ends_with_dot_or_space(name) && !exact(&out.join(name)).exists() => {
+                out.push(name.to_string_lossy().trim_end_matches(['.', ' ']));
+            }
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// First offending component in `path` and whether it is a folder (an ancestor component or UNC share, rather than the leaf item).
@@ -257,6 +310,69 @@ fn long_name(p: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_wide(&out)))
 }
 
+/// For the tests of what changes files: an item whose name ends with a dot or a space, and beside it the one a plain path of it leads
+/// to, each with a content of its own. Everything here goes through `\\?\`: a plain clean-up would do what the tests look for.
+#[cfg(test)]
+pub(crate) mod twins {
+    use super::*;
+
+    pub(crate) fn verbatim(p: &Path) -> PathBuf {
+        PathBuf::from(from_wide(&long_path(p)))
+    }
+
+    pub(crate) struct Twins {
+        pub(crate) dir: PathBuf,
+        pub(crate) picked: PathBuf,
+        pub(crate) beside: PathBuf,
+    }
+
+    impl Twins {
+        /// Runs `test` with a pair of files and with a pair of folders, for a dot and for a space at the end.
+        pub(crate) fn each(tag: &str, test: impl Fn(&Twins)) {
+            for (i, end) in [".", " "].into_iter().enumerate() {
+                for folder in [false, true] {
+                    let dir = std::env::temp_dir().join(format!("rf-twins-{tag}-{i}-{folder}-{}", std::process::id()));
+                    let _ = std::fs::remove_dir_all(verbatim(&dir));
+                    std::fs::create_dir_all(dir.join("to")).unwrap();
+                    let t = Twins { picked: dir.join(format!("Studio Inc{end}")), beside: dir.join("Studio Inc"), dir };
+                    for (p, text) in [(&t.picked, "picked"), (&t.beside, "beside")] {
+                        let p = verbatim(p);
+                        if folder {
+                            std::fs::create_dir(&p).unwrap();
+                            std::fs::write(p.join(format!("{text}.txt")), text).unwrap();
+                        } else {
+                            std::fs::write(&p, text).unwrap();
+                        }
+                    }
+                    test(&t);
+                    t.beside_is_untouched();
+                }
+            }
+        }
+
+        pub(crate) fn beside_is_untouched(&self) {
+            assert_eq!(content(&self.beside), "beside", "{} was changed instead of {}", self.beside.display(), self.picked.display());
+        }
+    }
+
+    impl Drop for Twins {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(verbatim(&self.dir));
+        }
+    }
+
+    /// The text of a file, or of the one file in a folder ("" when there is nothing of exactly that name).
+    pub(crate) fn content(p: &Path) -> String {
+        let p = verbatim(p);
+        let named = std::fs::read_dir(p.parent().unwrap()).unwrap().flatten().any(|e| Some(e.file_name().as_os_str()) == p.file_name());
+        if !named {
+            return String::new();
+        }
+        let file = if p.is_dir() { std::fs::read_dir(&p).unwrap().flatten().map(|e| e.path()).next() } else { Some(p) };
+        file.map(|f| std::fs::read_to_string(f).unwrap()).unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +420,41 @@ mod tests {
         assert_eq!(text(shell_name(r"FTP://h\x")), "FTP://h/x");
         assert_eq!(text(shell_name(r"C:\Users\x")), r"C:\Users\x");
         assert_eq!(text(shell_name(r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\x")), r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\x");
+    }
+
+    #[test]
+    fn a_path_is_rewritten_only_where_windows_would_read_another_name() {
+        for same in [r"C:\a\b.txt", r"C:\a.b\c d\.e", r"C:\a\..\b", r"C:\", r"\\nas\share\a", r"\\?\C:\a.", "a.", r"ftp://h\a.", r"::{20D04FE0}\a.", r"C:\nul\a", r"C:\nulls", r"C:\a\console"] {
+            assert!(matches!(exact(Path::new(same)), Cow::Borrowed(_)), "{same}");
+        }
+        for (path, whole) in [
+            (r"C:\a\b.", r"\\?\C:\a\b."),
+            (r"C:\a \b.txt", r"\\?\C:\a \b.txt"),
+            (r"C:/a./b", r"\\?\C:\a.\b"),
+            (r"\\nas\share\a ", r"\\?\UNC\nas\share\a "),
+            (r"C:\a\nul", r"\\?\C:\a\nul"),
+        ] {
+            assert_eq!(exact(Path::new(path)), Path::new(whole));
+        }
+    }
+
+    /// Only an undo, a copy and a move write such a name out: they give an item that has one its own name.
+    #[test]
+    fn no_new_name_ends_with_a_dot_or_a_space() {
+        use twins::{Twins, content, verbatim};
+        Twins::each("typed", |t| {
+            // a folder that is there is the one meant; one that is not is made without the dot
+            assert_eq!(typed_folder(&t.picked), t.picked);
+            assert_eq!(typed_folder(&t.picked.join("New. ").join("Sub.")), t.picked.join("New").join("Sub"));
+            assert_eq!(typed_folder(&t.dir.join("Backup.")), t.dir.join("Backup"));
+            assert_eq!(crate::fileops::new_folder(&t.dir, "Made. ").unwrap(), t.dir.join("Made"));
+            assert!(verbatim(&t.dir.join("Made")).is_dir());
+            for bad in ["Typed.", "Typed ", "nul"] {
+                assert!(crate::fileops::rename(&t.picked, bad).is_err(), "{bad:?}");
+            }
+            assert!(crate::fileops::rename(&t.beside, "Typed.").is_err());
+            assert_eq!(content(&t.picked), "picked");
+        });
     }
 
     /// Issue 5076: only components ending with a dot or a space (not `.`, `..`, drive letters or `\\?\`) need short-name lookup.

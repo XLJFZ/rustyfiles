@@ -106,14 +106,47 @@ fn h264_pcm() {
     check_clip("a_h264_pcm.avi", H264, &["-c:a", "pcm_s16le"], |c| matches!(c, Codec::Pcm { bits: 16, float: false, big_endian: false }), (48000, 1), false);
 }
 
+/// 24-bit and float sound has its format in the extended header.
+#[test]
+fn h264_pcm_24_bit_and_float() {
+    check_clip("a_h264_pcm24.avi", H264, &["-c:a", "pcm_s24le"], |c| matches!(c, Codec::Pcm { bits: 24, float: false, big_endian: false }), (48000, 1), false);
+    check_clip("a_h264_pcmf32.avi", H264, &["-c:a", "pcm_f32le"], |c| matches!(c, Codec::Pcm { bits: 32, float: true, big_endian: false }), (48000, 1), false);
+}
+
 #[test]
 fn h264_mp3_with_b_frames() {
     check_clip("a_h264_mp3_b.avi", H264_B, &["-c:a", "libmp3lame", "-b:a", "128k"], |c| matches!(c, Codec::Mp3), (48000, 1), true);
 }
 
+/// 8-bit sound is unsigned in AVI, Matroska and QuickTime's `raw `, and signed in `sowt` and `twos`: taken for the other, it is noise.
+#[test]
+fn pcm_8_bit_sounds_as_in_ffmpeg() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for (name, codec) in [("a_u8.avi", "pcm_u8"), ("a_u8.mkv", "pcm_u8"), ("a_u8.mov", "pcm_u8"), ("a_s8.mov", "pcm_s8")] {
+        let clip = make_av(name, H264, &["-c:a", codec], &[]);
+        let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap_or_else(|e| panic!("{name}: {e}")).expect("a sound track");
+        let ours = dec.decode_all().unwrap().1;
+        let theirs = av::ffmpeg_audio(&clip);
+        assert_eq!(ours.len(), theirs.len(), "{name}: length");
+        assert!(ours == theirs, "{name}: samples");
+    }
+}
+
 #[test]
 fn h264_aac() {
     check_clip("a_h264_aac.avi", H264, &["-c:a", "aac", "-b:a", "96k"], |c| matches!(c, Codec::Aac { .. }), (48000, 1), false);
+}
+
+#[test]
+fn h264_mp2() {
+    check_clip("a_h264_mp2.avi", H264, &["-c:a", "mp2", "-b:a", "128k"], |c| matches!(c, Codec::Other), (48000, 1), false);
+    if have_ffmpeg() {
+        let movie = open(&temp_dir().join("a_h264_mp2.avi"));
+        assert_eq!(&movie.audio().expect("sound with samples").fourcc, b"mp2 ");
+    }
 }
 
 #[test]
@@ -290,6 +323,25 @@ fn a_cut_file_keeps_its_whole_chunks() {
         movie.tracks[0].read_sample(&mut f, n, &mut buf).unwrap();
         assert_eq!(buf, frame(n));
     }
+}
+
+/// A recording that was never finished (the power went, the program ended): the sizes of the file and of its pictures are still 0.
+#[test]
+fn an_unfinished_recording_is_read_to_its_end() {
+    let mut movi = list(b"movi", &movi_with(0..8, false));
+    movi[4..8].fill(0);
+    let mut file = riff(b"AVI ", &[hdrl([None, None]), chunk(b"JUNK", &[0; 14]), movi]);
+    file[4..8].fill(0);
+    check_synthetic("unfinished", &file, 8, &(0..8).collect::<Vec<_>>());
+}
+
+/// Cut inside the index at its end: every frame is there all the same.
+#[test]
+fn a_cut_index_does_not_take_the_film_with_it() {
+    let movi = list(b"movi", &movi_with(0..8, false));
+    let mut file = riff(b"AVI ", &[hdrl([None, None]), movi, chunk(b"idx1", &[0; 16 * 16])]);
+    file.truncate(file.len() - 100);
+    check_synthetic("cut_index", &file, 8, &(0..8).collect::<Vec<_>>());
 }
 
 #[test]

@@ -60,6 +60,7 @@ mod names;
 mod timeconv;
 mod convert;
 mod collision;
+mod direct;
 mod edit;
 mod iso;
 mod links;
@@ -81,8 +82,10 @@ mod volume;
 mod winrar;
 mod zipwrite;
 
-pub use edit::{EditStats, add, add_clashes, add_with, create_dir, delete, is_editable, rename};
+pub use edit::{EditStats, Member, MemberChanged, add, add_clashes, add_with, create_dir, delete, is_editable, member, put_back, rename};
 pub use names::set_name_guess;
+#[cfg(not(windows))]
+pub use names::set_east_asian_names;
 pub use volume::volume_set;
 pub use winrar::{compress_rar, rar_exe};
 pub use collision::{CaseConflict, CollisionChoice, ConflictEntry, plan as plan_case_conflicts};
@@ -135,14 +138,19 @@ impl std::fmt::Display for PasswordError {
 }
 impl std::error::Error for PasswordError {}
 
+/// An operation can outlive the password cache, so its own copy must be wiped on drop too (#6264).
+pub type Password = zeroize::Zeroizing<String>;
+
 /// Options for reading ([`list_with`], [`extract_with`], [`add`], [`delete`]).
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    pub password: Option<String>,
+    pub password: Option<Password>,
     /// Extraction only: paths inside the archive to write (a folder brings everything under
     /// it); empty = everything. Zip, 7z and RAR skip the other members without decoding them
     /// where the format allows; other formats read past them.
     pub only: Vec<String>,
+    /// Match the spelling from the archive's own listing. Typed paths stay case-insensitive by default.
+    pub only_case_sensitive: bool,
     /// Extraction only: the most bytes written in all. A member whose stream turns out bigger than its header said stops the
     /// extraction with an error, whatever the header claimed (a private security report: a small crafted archive selected for the
     /// preview could fill the temp folder). `None`: no limit (an extraction the user asked for, with its progress and its Cancel).
@@ -207,11 +215,12 @@ const LIST_TAR_MAX: usize = 2_000_000;
 
 /// The `Options::only` matcher, with the answers of `Options::taken`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Only(Vec<String>, HashMap<PathBuf, Taken>);
+pub(crate) struct Only(Vec<String>, HashMap<PathBuf, Taken>, bool);
 
 impl Only {
     pub(crate) fn new(opts: &Options) -> Only {
-        Only(opts.only.iter().map(|s| only_norm(s)).filter(|s| !s.is_empty()).collect(), opts.taken.clone())
+        let selected = opts.only.iter().map(|s| only_norm(s, opts.only_case_sensitive)).filter(|s| !s.is_empty()).collect();
+        Only(selected, opts.taken.clone(), opts.only_case_sensitive)
     }
 
     /// Where the file `rel` is written when `at` is its place, and whether it replaces the one there.
@@ -222,12 +231,12 @@ impl Only {
 
     /// Whether `rel` itself is a selected item, not something in a selected folder.
     pub(crate) fn picked(&self, rel: &Path) -> bool {
-        self.0.contains(&only_norm(&rel.to_string_lossy()))
+        self.0.contains(&only_norm(&rel.to_string_lossy(), self.2))
     }
 
     /// How many folders of `rel` are above the selected item that brings it (0 when everything is extracted).
     pub(crate) fn above(&self, rel: &Path) -> usize {
-        let p = only_norm(&rel.to_string_lossy());
+        let p = only_norm(&rel.to_string_lossy(), self.2);
         self.0.iter().filter(|s| brings(s, &p)).map(|s| s.matches('/').count()).max().unwrap_or(0)
     }
 
@@ -238,7 +247,7 @@ impl Only {
         if self.0.is_empty() {
             return true;
         }
-        let p = only_norm(&rel.to_string_lossy());
+        let p = only_norm(&rel.to_string_lossy(), self.2);
         self.0.iter().any(|s| brings(s, &p))
     }
 }
@@ -248,14 +257,16 @@ fn brings(s: &str, p: &str) -> bool {
     p == s || (p.len() > s.len() && p.starts_with(s) && p.as_bytes()[s.len()] == b'/')
 }
 
-fn only_norm(s: &str) -> String {
-    s.replace('\\', "/").trim_matches('/').to_lowercase()
+fn only_norm(s: &str, case_sensitive: bool) -> String {
+    let path = s.replace('\\', "/");
+    let path = path.trim_matches('/');
+    if case_sensitive { path.to_owned() } else { path.to_lowercase() }
 }
 
 impl Options {
     /// The password, `None` when absent or empty.
     fn pw(&self) -> Option<&str> {
-        self.password.as_deref().filter(|p| !p.is_empty())
+        self.password.as_deref().map(String::as_str).filter(|p| !p.is_empty())
     }
 }
 
@@ -412,6 +423,16 @@ pub fn is_supported(path: &Path) -> bool {
     kind_of(path).is_some()
 }
 
+/// Whether `name` looks like a supported archive by filename alone, without opening the file.
+/// Bare `name.001` files need magic-byte sniffing and return `false` here (matching `is_browsable_by_name`).
+pub fn is_supported_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    if let Some((base, num)) = volume::split_number(&n) {
+        return num == 1 && kind_of_name(base).is_some();
+    }
+    kind_of_name(&n).is_some()
+}
+
 fn file_name_lower(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
@@ -502,6 +523,13 @@ fn split_name(name: &str) -> (&str, &str) {
         }
     }
     let lower = name.to_lowercase();
+    // (a browser's second copy, `x.tar (1).gz`: the folder it is extracted to is "x", not "x.tar (1)")
+    if is_numbered_tar_name(&lower)
+        && let Some(i) = name.rfind(" (")
+        && let (Some(a), Some(b)) = (name.get(..i.saturating_sub(4)), name.get(i.saturating_sub(4)..))
+    {
+        return (a, b);
+    }
     for (s, _) in SUFFIXES {
         if lower.len() > s.len() && lower.ends_with(s) {
             // lowercasing can change byte lengths (İ): only cut on a real char boundary
@@ -637,9 +665,20 @@ pub fn named_dir(archive: &Path, into: &Path) -> PathBuf {
 /// [`named_dir`] without the number, whether it is there or not.
 fn own_dir(archive: &Path, into: &Path) -> PathBuf {
     let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (stem, _) = split_name(&name);
-    let stem = if stem.is_empty() { "Arşiv" } else { stem };
-    into.join(stem)
+    into.join(own_name(split_name(&name).0).unwrap_or_else(|| "Arşiv".into()))
+}
+
+/// An archive's name without its ending as the name of what comes out of it; none when nothing but dots and spaces is left. Such a
+/// name is no name to Windows, which strips them: the result would land in the folder itself or the one above it.
+fn own_name(stem: &str) -> Option<String> {
+    if stem == "." || stem == ".." {
+        return None;
+    }
+    if !cfg!(windows) {
+        return (!stem.is_empty()).then(|| stem.to_string());
+    }
+    let kept = stem.trim_end_matches(['.', ' ']);
+    (!kept.is_empty()).then(|| windows_safe(kept))
 }
 
 // ---------------------------------------------------------------- name sanitizing
@@ -897,7 +936,9 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<(usize, ArchiveEntry)>
                 anyhow::ensure!(out.len() < LIST_TAR_MAX, crate::tr::tr("Tar arşivinde çok fazla girdi var"));
                 let h = e.header();
                 let t = h.entry_type();
-                if !(t.is_file() || t.is_dir() || t.is_contiguous()) {
+                // (symbolic links as a ZIP lists them: the extraction makes them, so the list says they are there)
+                let link = if t.is_symlink() { e.link_name_bytes().map(|to| to.len() as u64) } else { None };
+                if !(t.is_file() || t.is_dir() || t.is_contiguous() || t.is_gnu_sparse() || link.is_some()) {
                     continue;
                 }
                 // `tar -cf a.tar ./a.log` stores "./a.log" (and a bare "./" root entry): without the "./" the view
@@ -912,12 +953,12 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<(usize, ArchiveEntry)>
                     i,
                     ArchiveEntry {
                         path: name.to_string(),
-                        size: if t.is_dir() { 0 } else { h.size().unwrap_or(0) },
+                        size: if t.is_dir() { 0 } else { link.unwrap_or_else(|| e.size()) },
                         packed: 0,
                         is_dir: t.is_dir(),
                         modified_ms: h.mtime().ok().and_then(tar_mtime).map_or(0, mtime_ms),
                         encrypted: false,
-                        is_link: false,
+                        is_link: link.is_some(),
                     },
                 ));
             }
@@ -992,13 +1033,16 @@ pub fn check_password(path: &Path, opts: &Options) -> Result<()> {
             own_zip(path, opts).unwrap().verify_password().map_err(own::map_err)
         }
         Kind::Zip => {
-            let Some(pw) = opts.pw() else { return Err(PasswordError::Required.into()) };
+            if opts.pw().is_none() {
+                return Err(PasswordError::Required.into());
+            }
             let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
+            let pw = zip_password(&mut za, opts).unwrap_or_default();
             for i in 0..za.len() {
                 if !za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?.encrypted() {
                     continue;
                 }
-                let mut f = match za.by_index_decrypt(i, pw.as_bytes()) {
+                let mut f = match za.by_index_decrypt(i, &pw) {
                     Ok(f) => f,
                     Err(zip::result::ZipError::InvalidPassword) => return Err(PasswordError::Wrong.into()),
                     Err(e) => return Err(e).context(crate::tr::tr("Zip girdisi okunamadı")),
@@ -1027,8 +1071,7 @@ fn gzip_isize(path: &Path) -> Option<u64> {
 
 fn single_name(path: &Path) -> String {
     let n = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (stem, _) = split_name(&n);
-    if stem.is_empty() { "çıktı".to_string() } else { stem.to_string() }
+    own_name(split_name(&n).0).unwrap_or_else(|| "çıktı".to_string())
 }
 
 fn map_7z(e: sevenz_rust2::Error) -> anyhow::Error {
@@ -1061,6 +1104,8 @@ struct Extractor<'a> {
     links: links::Links,
     /// Members left out by the collision choice made before extraction (issue 5103).
     collision: collision::CollisionFilter,
+    /// Big files go past the file cache (see `direct`).
+    direct: bool,
 }
 
 impl<'a> Extractor<'a> {
@@ -1089,6 +1134,7 @@ impl<'a> Extractor<'a> {
             relinked: std::collections::HashMap::new(),
             links: links::Links::default(),
             collision: collision::CollisionFilter::default(),
+            direct: direct::wanted(dest),
         }
     }
 
@@ -1119,17 +1165,18 @@ impl<'a> Extractor<'a> {
         if (self.cancelled)() { Err(Cancelled.into()) } else { Ok(()) }
     }
 
-    fn dir(&mut self, rel: &Path, display: &str, order: Option<usize>, mode: Option<u32>) -> Result<()> {
+    fn dir(&mut self, rel: &Path, display: &str, order: Option<usize>, mode: Option<u32>, mtime: Option<SystemTime>) -> Result<()> {
         self.check_cancel()?;
         if !self.only.wants(rel) || !self.collision.admits(rel, true, order) {
             return Ok(());
         }
         let target = self.dest.join(self.unlinked(rel, true)?);
-        // (a folder that is there already keeps its permissions)
-        let new = mode.is_some() && fs::symlink_metadata(&target).is_err();
+        // (a folder that is there already keeps its permissions and its date; Windows sets neither, so it does not look at every folder)
+        let new = cfg!(not(windows)) && (mode.is_some() || mtime.is_some()) && fs::symlink_metadata(&target).is_err();
         quarantine::create_dir_all(&self.mark, &target).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))?;
         if new && let Ok(made) = File::open(&target) {
             links::set_mode(&made, mode);
+            self.links.folder(target, mtime);
         }
         self.stats.dirs += 1;
         self.emit(display, false);
@@ -1166,11 +1213,13 @@ impl<'a> Extractor<'a> {
         Ok(self.stats)
     }
 
+    /// `size`: the member's size as the archive states it (`u64::MAX` when unknown).
     fn file(
         &mut self,
         rel: &Path,
         display: &str,
         r: &mut dyn Read,
+        size: u64,
         mtime: Option<SystemTime>,
         order: Option<usize>,
         mode: Option<u32>,
@@ -1199,8 +1248,8 @@ impl<'a> Extractor<'a> {
         let yields_name = self.collision.file_yields_name(rel);
         let next_free = |p: &Path| if yields_name { numbered_path(p, true) } else { unique_path(p, true) };
         let mut target = next_free(&wanted);
-        let mut file = loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+        let mut out = loop {
+            match direct::Out::create_new(&target, size, self.direct, CHUNK) {
                 Ok(f) => break f,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     // (every free name taken: the same one again would loop for ever, a private security report)
@@ -1213,14 +1262,14 @@ impl<'a> Extractor<'a> {
                 Err(e) => return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string())),
             }
         };
-        let mode = quarantine::file(&self.mark, &file, mode);
+        let mode = quarantine::file(&self.mark, out.file(), mode);
         let over = over && target != wanted;
         if target != wanted && !over {
             self.stats.renamed += 1;
         }
         self.emit(display, true);
         let res = (|| -> Result<u64> {
-            let mut w = BufWriter::with_capacity(CHUNK, &mut file);
+            let w = &mut out;
             let mut n = 0u64;
             loop {
                 self.check_cancel()?;
@@ -1242,17 +1291,14 @@ impl<'a> Extractor<'a> {
                 }
                 self.emit(display, false);
             }
-            w.flush()?;
-            drop(w);
+            let file = out.finish().with_context(|| crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()))?;
             zone::put(&self.mark, &target);
             if let Some(t) = mtime {
-                timeconv::set_created(&file, t);
-                let _ = file.set_modified(t);
+                timeconv::set_times(&file, t);
             }
             links::set_mode(&file, mode);
             Ok(n)
         })();
-        drop(file);
         match res.and_then(|n| if over { put_over(&target, &wanted).map(|_| n) } else { Ok(n) }) {
             Ok(n) => {
                 self.written_all = self.written_all.saturating_add(n);
@@ -1291,7 +1337,40 @@ pub fn extract_with(
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
-    extract_with_plan(archive, dest_dir, opts, &collision::CollisionFilter::default(), progress, cancelled)
+    // Nobody is asked here: both sides stay, and a file that meets a folder of its name takes a number. Without the plan it was up
+    // to the order (and to which thread was first): the file took the name, and the folder ended it all with "File exists".
+    let filter = members_that_meet(archive, dest_dir, opts)
+        .filter(|m| !m.conflicts.is_empty())
+        .map(|m| collision::CollisionFilter::for_choice(&m.conflicts, CollisionChoice::KeepBoth, m.case_insensitive))
+        .unwrap_or_default();
+    extract_with_plan(archive, dest_dir, opts, &filter, progress, cancelled)
+}
+
+/// The members of an archive whose names are one and the same on the destination (issue 5103).
+struct Meeting {
+    /// The listing they were found in, with each member's place in the archive.
+    stored: Vec<(usize, ArchiveEntry)>,
+    conflicts: Vec<CaseConflict>,
+    /// The destination's rule the conflicts were found with; the filter needs the same.
+    case_insensitive: bool,
+}
+
+/// `None` where the archive cannot be listed without decoding it (tar and single-file streams stay single-pass), or not at all:
+/// the extraction then says why.
+fn members_that_meet(archive: &Path, into: &Path, opts: &Options) -> Option<Meeting> {
+    let kind = kind_of(archive)?;
+    if is_tar(kind) || matches!(kind, Kind::Gz | Kind::Xz | Kind::Zst | Kind::Bz2) {
+        return None;
+    }
+    let stored = list_stored(archive, opts).ok()?;
+    let only = Only::new(opts);
+    let related: Vec<(usize, &ArchiveEntry)> = stored
+        .iter()
+        .filter_map(|(order, e)| (!e.is_link && sanitize(&e.path).ok().flatten().is_some_and(|rel| only.wants(&rel))).then_some((*order, e)))
+        .collect();
+    let case_insensitive = folds_case(into);
+    let conflicts = collision::plan_ordered(&related, case_insensitive);
+    Some(Meeting { stored, conflicts, case_insensitive })
 }
 
 /// [`extract_with`] leaving out the members the caller's collision choice dropped (issue 5103).
@@ -1383,7 +1462,7 @@ fn extract_asking_inner(
     place: Place,
     opts: &Options,
     ask: Ask,
-    mut resolve: Option<&mut dyn FnMut(&[CaseConflict]) -> Option<CollisionChoice>>,
+    resolve: Option<&mut dyn FnMut(&[CaseConflict]) -> Option<CollisionChoice>>,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(ExtractStats, PathBuf)> {
@@ -1392,26 +1471,13 @@ fn extract_asking_inner(
     // reused for the existing-file question below; tar and single-file streams stay single-pass.
     let mut listed: Option<Vec<ArchiveEntry>> = None;
     let mut filter = collision::CollisionFilter::default();
-    if let Some(resolve) = resolve.as_deref_mut()
-        && !is_tar(kind)
-        && !matches!(kind, Kind::Gz | Kind::Xz | Kind::Zst | Kind::Bz2)
-        && let Ok(stored) = list_stored(archive, opts)
-    {
-        let only = Only::new(opts);
-        let related: Vec<(usize, &ArchiveEntry)> = stored
-            .iter()
-            .filter_map(|(order, e)| {
-                (!e.is_link && sanitize(&e.path).ok().flatten().is_some_and(|rel| only.wants(&rel))).then_some((*order, e))
-            })
-            .collect();
-        // The filter needs the same destination case rule `plan_ordered` used for its keys.
-        let case_insensitive = cfg!(windows);
-        let conflicts = collision::plan_ordered(&related, case_insensitive);
-        if !conflicts.is_empty() {
-            let choice = resolve(&conflicts).ok_or(Cancelled)?;
-            filter = collision::CollisionFilter::for_choice(&conflicts, choice, case_insensitive);
+    if let Some(m) = members_that_meet(archive, into, opts) {
+        if !m.conflicts.is_empty() {
+            // (without anyone to ask, both stay, as in `extract_with`)
+            let choice = resolve.map_or(Some(CollisionChoice::KeepBoth), |ask| ask(&m.conflicts)).ok_or(Cancelled)?;
+            filter = collision::CollisionFilter::for_choice(&m.conflicts, choice, m.case_insensitive);
         }
-        listed = Some(without_dot_root(stored.into_iter().map(|(_, e)| e).collect()));
+        listed = Some(without_dot_root(m.stored.into_iter().map(|(_, e)| e).collect()));
     }
     let own = own_dir(archive, into);
     let one_file = matches!(kind, Kind::Gz | Kind::Xz | Kind::Zst | Kind::Bz2);
@@ -1449,6 +1515,29 @@ fn extract_asking_inner(
     Ok((extract_with_plan(archive, &dest, &Options { taken, ..opts.clone() }, &filter, progress, cancelled)?, result))
 }
 
+/// Whether the disk `dest` is on takes names that differ only in case for one. Windows does. A Mac's disk does too unless it
+/// was formatted case-sensitive, so it is asked: taken for case-sensitive, a file met the folder of that name and the
+/// extraction ended with "File exists". `dest` may not be there yet: its nearest folder that is answers.
+fn folds_case(dest: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn pathconf(path: *const std::ffi::c_char, name: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        /// `_PC_CASE_SENSITIVE` of macOS' unistd.h: 1 case-sensitive, 0 not, -1 no answer.
+        const CASE_SENSITIVE: std::ffi::c_int = 11;
+        let here = dest.ancestors().find(|p| p.exists()).unwrap_or(Path::new("."));
+        // SAFETY: a NUL-terminated path that lives through the call; pathconf only reads it.
+        std::ffi::CString::new(here.as_os_str().as_bytes()).map_or(true, |p| unsafe { pathconf(p.as_ptr(), CASE_SENSITIVE) } != 1)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dest;
+        cfg!(windows)
+    }
+}
+
 /// A real folder, not a link to one.
 fn is_folder(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
@@ -1465,7 +1554,8 @@ fn answers(found: Vec<(PathBuf, Clash)>, ask: Ask) -> Result<HashMap<PathBuf, Ta
 }
 
 /// The files of a listing whose names `dest` has already, with their paths in it. What lies behind a link there is never written to
-/// (see [`unlinked`]), and a name the archive holds twice would replace its own file: neither is asked about.
+/// (see [`unlinked`]), and a name the archive holds twice would replace its own file: neither is asked about. (Twice as they are
+/// written: `x?.txt` and `x*.txt` are both `x_.txt` here.)
 fn clashes(dest: &Path, entries: &[ArchiveEntry], only: &Only) -> Vec<(PathBuf, Clash)> {
     fn real(dest: &Path, dir: &Path, seen: &mut HashMap<PathBuf, bool>) -> bool {
         if dir.as_os_str().is_empty() {
@@ -1480,13 +1570,20 @@ fn clashes(dest: &Path, entries: &[ArchiveEntry], only: &Only) -> Vec<(PathBuf, 
     }
     let mut seen = HashMap::new();
     let mut names: HashMap<String, usize> = HashMap::new();
-    for e in entries {
-        *names.entry(only_norm(&e.path)).or_default() += 1;
+    let entries: Vec<(&ArchiveEntry, PathBuf, String)> = entries
+        .iter()
+        .filter_map(|e| {
+            let rel = sanitize(&e.path).ok().flatten()?;
+            let key = only_norm(&rel.to_string_lossy(), false);
+            Some((e, rel, key))
+        })
+        .collect();
+    for (_, _, key) in &entries {
+        *names.entry(key.clone()).or_default() += 1;
     }
     let mut found = Vec::new();
-    for e in entries.iter().filter(|e| !e.is_dir && names[&only_norm(&e.path)] == 1) {
-        let Ok(Some(rel)) = sanitize(&e.path) else { continue };
-        if !only.wants(&rel) || !real(dest, rel.parent().unwrap_or(Path::new("")), &mut seen) {
+    for (e, rel, key) in entries {
+        if e.is_dir || names[&key] != 1 || !only.wants(&rel) || !real(dest, rel.parent().unwrap_or(Path::new("")), &mut seen) {
             continue;
         }
         let there = dest.join(&rel);
@@ -1761,7 +1858,8 @@ fn extract_zip(
         }
         total += f.size();
     }
-    let pw = opts.pw().map(|p| p.as_bytes());
+    let pw = zip_password(&mut za, opts);
+    let pw = pw.as_ref().map(|p| p.as_slice());
     if let Some(i) = first_encrypted {
         // Up-front password probe: opening the entry verifies the password check value.
         let Some(pw) = pw else { return Err(PasswordError::Required.into()) };
@@ -1778,10 +1876,11 @@ fn extract_zip(
             let size = f.size();
             ex.link(&rel, &name, size, &mut f)
         } else if f.is_dir() {
-            ex.dir(&rel, &name, Some(i), mode)
+            ex.dir(&rel, &name, Some(i), mode, zip_mtime(f.last_modified()))
         } else {
             let mt = zip_mtime(f.last_modified());
-            ex.file(&rel, &name, &mut f, mt, Some(i), mode)
+            let size = f.size();
+            ex.file(&rel, &name, &mut f, size, mt, Some(i), mode)
         };
         if let Err(e) = r {
             // ZipCrypto's check byte lets 1 in 256 wrong passwords through: the CRC then fails.
@@ -1821,7 +1920,30 @@ fn own_entries(a: &rarchive::Archive) -> Vec<ArchiveEntry> {
 /// The ZIP through our own decoder, when it can do all of it (split and spanned sets
 /// included; unsupported methods / encryption go through the zip crate).
 fn own_zip(path: &Path, opts: &Options) -> Option<rarchive::Archive> {
-    rarchive::Archive::open_with_password(path, opts.pw()).ok().filter(|a| a.can_extract())
+    rarchive::Archive::open_with_password(path, opts.pw()).ok().filter(|a| a.can_extract() && !needs_other_bytes(a, path, opts))
+}
+
+/// Whether the password opens this ZIP only in one of the user's code pages (issue 6662). rarchive takes a text and reads it as UTF-8,
+/// so such an archive is left to the `zip` crate, which takes bytes. A password that is wrong either way stays with rarchive.
+fn needs_other_bytes(a: &rarchive::Archive, path: &Path, opts: &Options) -> bool {
+    let Some(pw) = opts.pw().filter(|p| !p.is_ascii()) else { return false };
+    if !a.needs_password() || !matches!(a.verify_password(), Err(rarchive::Error::BadPassword)) {
+        return false;
+    }
+    let za = open_source(path).ok().and_then(|f| zip::ZipArchive::new(BufReader::new(f)).ok());
+    za.is_some_and(|mut za| zip_password(&mut za, opts).is_some_and(|b| b.as_slice() != pw.as_bytes()))
+}
+
+/// The bytes of the password for this ZIP: those that open its first protected file, UTF-8 when none does ([`names::password_bytes`]).
+fn zip_password<R: Read + Seek>(za: &mut zip::ZipArchive<R>, opts: &Options) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let mut all: Vec<_> = names::password_bytes(opts.pw()?).into_iter().map(zeroize::Zeroizing::new).collect();
+    if all.len() > 1
+        && let Some(i) = (0..za.len()).find(|&i| za.by_index_raw(i).is_ok_and(|f| f.encrypted() && !f.is_dir()))
+        && let Some(right) = all.iter().position(|b| za.by_index_decrypt(i, b).is_ok())
+    {
+        return Some(all.swap_remove(right));
+    }
+    Some(all.swap_remove(0))
 }
 
 /// Opens one zip entry, decrypting when needed; password problems become [`PasswordError`].
@@ -1896,9 +2018,9 @@ fn extract_7z(
             } else if cfg!(not(windows)) && links::is_link(attributes.into()) {
                 ex.link(&rel, &e.name, e.size, r)?;
             } else if e.is_directory {
-                ex.dir(&rel, &e.name, order, mode)?;
+                ex.dir(&rel, &e.name, order, mode, nt_mtime(e))?;
             } else {
-                ex.file(&rel, &e.name, r, nt_mtime(e), order, mode)?;
+                ex.file(&rel, &e.name, r, e.size, nt_mtime(e), order, mode)?;
             }
             Ok(())
         };
@@ -1929,8 +2051,11 @@ fn extract_tar(
     let counter = Rc::new(Cell::new(0u64));
     let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(opts));
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
+    // Files that are only another name for one written before (hard links: tar packs a file with two names once), and the files written.
+    let mut same: Vec<(PathBuf, String, PathBuf, Option<SystemTime>, Option<u32>)> = Vec::new();
+    let mut there: HashSet<PathBuf> = HashSet::new();
     // small files are written by a pool while the stream keeps decoding (see parwrite)
-    let pw = parwrite::ParWriter::new(parwrite::threads());
+    let pw = parwrite::ParWriter::new(parwrite::threads(), direct::wanted(dest));
     let res = (|| -> Result<()> {
         for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
             let mut e = e.context(crate::tr::tr("Tar girdisi okunamadı"))?;
@@ -1941,15 +2066,17 @@ fn extract_tar(
             let mode = e.header().mode().ok().filter(|_| cfg!(not(windows)));
             if t.is_dir() {
                 if let Some(rel) = sanitize(&name)? {
-                    ex.dir(&rel, &name, None, mode)?;
+                    ex.dir(&rel, &name, None, mode, mt)?;
                 }
-            } else if t.is_file() || t.is_contiguous() {
+            } else if t.is_file() || t.is_contiguous() || t.is_gnu_sparse() {
                 let Some(rel) = sanitize(&name)? else { continue };
-                let size = e.header().size().unwrap_or(u64::MAX);
+                // (the entry's own size: the header has none for a file over 8 GB in some tars, and only the packed one for a file with holes)
+                let size = e.size();
                 if !ex.only.wants(&rel) {
                     // not selected: the tar reader skips its data
                     continue;
                 }
+                there.insert(rel.clone());
                 // (one that replaces a file is written below: the pool only writes new ones)
                 if size <= parwrite::SMALL && !ex.only.settle(&rel, PathBuf::new()).1 {
                     ex.check_cancel()?;
@@ -1968,12 +2095,18 @@ fn extract_tar(
                     ex.emit(&name, false);
                     pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt, mode)?;
                 } else {
-                    ex.file(&rel, &name, &mut e, mt, None, mode)?;
+                    ex.file(&rel, &name, &mut e, size, mt, None, mode)?;
                 }
-            } else if t.is_symlink() || t.is_hard_link() {
+            } else if t.is_hard_link() {
                 let Some(rel) = sanitize(&name)? else { continue };
-                // (a hard link is another name for a file of the archive, not a path from where it is)
-                let to = e.link_name_bytes().filter(|_| t.is_symlink()).unwrap_or_default();
+                // (its target is the name of a file of the archive, not a path from where it is)
+                let of = e.link_name_bytes().and_then(|to| sanitize(&String::from_utf8_lossy(&to)).ok().flatten());
+                if ex.only.wants(&rel) {
+                    same.push((rel, name, of.unwrap_or_default(), mt, mode));
+                }
+            } else if t.is_symlink() {
+                let Some(rel) = sanitize(&name)? else { continue };
+                let to = e.link_name_bytes().unwrap_or_default();
                 ex.link(&rel, &name, to.len() as u64, &mut &to[..])?;
             }
             // pax / GNU metadata entries are consumed by the tar crate itself.
@@ -1989,6 +2122,19 @@ fn extract_tar(
     ex.stats.files += files;
     ex.stats.bytes += bytes;
     ex.stats.renamed += renamed;
+    // Copied, so that it works on every drive, and before any symbolic link is made. When a name was taken, the file at the target's
+    // name may be somebody else's: then these are left out and counted, as they all were before.
+    let own = ex.stats.renamed == 0;
+    for (rel, name, of, mt, mode) in same {
+        if !own || !there.contains(&of) {
+            ex.stats.skipped += 1;
+            continue;
+        }
+        let from = dest.join(ex.unlinked(&of, false)?);
+        let mut f = File::open(&from).with_context(|| crate::tr::tr("Dosya açılamadı: {path}").replace("{path}", &from.display().to_string()))?;
+        let size = f.metadata()?.len();
+        ex.file(&rel, &name, &mut f, size, mt, None, mode)?;
+    }
     ex.finish()
 }
 
@@ -2005,7 +2151,7 @@ fn extract_single(
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context(crate::tr::tr("Geçersiz dosya adı"))?;
-    ex.file(&rel, &name, &mut s, meta.modified().ok(), None, None)?;
+    ex.file(&rel, &name, &mut s, u64::MAX, meta.modified().ok(), None, None)?;
     ex.emit("", true);
     Ok(ex.stats)
 }
@@ -2184,7 +2330,7 @@ fn zstd_encoder<W: Write>(out: W, level: u32) -> io::Result<zstd::Encoder<'stati
 /// Creates `dest_archive` from files / folders. `level` is 0 (store / fastest) to 9 (smallest);
 /// 5 is a good default. Folders are added recursively under their own name; symlinks are added as
 /// links (on Windows, symlinks and junctions are skipped). If `dest_archive` already exists a free name (`x (2).zip`) is used —
-/// see [`CompressStats::path`]. The archive is written to `<name>.part` and renamed on success,
+/// see [`CompressStats::path`]. The archive is written to `<name>.rustyfiles.part` and renamed on success,
 /// so cancellation or failure never leaves a truncated archive behind.
 pub fn compress(
     sources: &[PathBuf],
@@ -2198,7 +2344,7 @@ pub fn compress(
 }
 
 /// Turns `archive` into a new archive of `format` beside it (the converter's step 1e: zip, 7z, tar.zst into one another), named after
-/// it (`photos.zip` -> `photos.7z`, `photos (2).7z` when that is taken: no file is ever replaced). Written to `<name>.part`, renamed
+/// it (`photos.zip` -> `photos.7z`, `photos (2).7z` when that is taken: no file is ever replaced). Written to `<name>.rustyfiles.part`, renamed
 /// at the end. An archive with a password fails as its extraction does ([`PasswordError`]): it is not converted.
 pub fn convert(
     archive: &Path,
@@ -2235,11 +2381,7 @@ pub fn compress_with(
         Some(_) => unique_split_path(dest_archive),
         None => unique_path(dest_archive, true),
     };
-    let part_path = {
-        let mut s = final_path.clone().into_os_string();
-        s.push(".part");
-        PathBuf::from(s)
-    };
+    let part_path = part_path(&final_path);
     if let Some(parent) = final_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -2267,8 +2409,10 @@ pub fn compress_with(
                 Part::One(file, _) => {
                     drop(file);
                     let archive_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-                    fs::rename(&part_path, &final_path).with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &final_path.display().to_string()))?;
-                    (final_path.clone(), archive_bytes)
+                    // The name chosen before packing may have been taken while the archive was being written.
+                    let path = rename_free(&part_path, dest_archive, true)
+                        .with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &final_path.display().to_string()))?;
+                    (path, archive_bytes)
                 }
                 Part::Split(parts) => {
                     let archive_bytes = parts.len();
@@ -2350,7 +2494,7 @@ fn zip_put<W: Write + Seek>(
     zw: &mut zip::ZipWriter<W>,
     item: &Item,
     level: u32,
-    password: Option<&str>,
+    password: Option<&[u8]>,
     ctx: &mut CompressCtx,
 ) -> Result<()> {
     if (ctx.cancelled)() {
@@ -2362,7 +2506,7 @@ fn zip_put<W: Write + Seek>(
         zw.add_directory(item.name.clone(), opts)?;
     } else {
         if let Some(pw) = password {
-            let opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
+            let opts = opts.with_aes_encryption_bytes(zip::AesMode::Aes256, pw);
             zw.start_file(item.name.clone(), opts)?;
         } else {
             zw.start_file(item.name.clone(), opts)?;
@@ -2506,7 +2650,16 @@ pub const DICT_MAX: u64 = 1 << 30;
 /// means decoding everything.
 const SOLID_BLOCK: u64 = 1 << 30;
 
-/// Opens the file an archive is written into before it is renamed into place (`<archive>.part`). Its name can be known in advance, so
+/// The file an archive is written into before it is renamed into place: `<archive>.rustyfiles.part`. The name says whose it is,
+/// because [`create_part`] removes what it finds there: with a plain `<archive>.part`, a browser's unfinished download of that name
+/// (or any file someone called so) was removed.
+pub(crate) fn part_path(archive: &Path) -> PathBuf {
+    let mut s = archive.as_os_str().to_os_string();
+    s.push(".rustyfiles.part");
+    PathBuf::from(s)
+}
+
+/// Opens the file an archive is written into before it is renamed into place ([`part_path`]). Its name can be known in advance, so
 /// whoever can write to the folder could put a link there between our removal of a leftover and the open, and a plain create would
 /// follow it and write over the file it points to (a private security report: a folder shared with others). A leftover (a crashed run's, or
 /// such a link: removing a link removes the link, not what it points to) is removed, then the file is made new: an open that finds
@@ -2649,7 +2802,10 @@ fn tar_put<W: Write>(tb: &mut tar::Builder<W>, item: &Item, ctx: &mut CompressCt
         h.set_entry_type(tar::EntryType::Regular);
         h.set_size(item.size);
         let src = feed(item, ctx)?;
-        tb.append_data(&mut h, &item.name, BufReader::with_capacity(CHUNK, src))
+        // Exactly the bytes the header says: a file that grew since the folder was read (a log being written) put its new end where
+        // the next header belongs, and everything after it was lost. One that got shorter is filled up with zeros, as tar does.
+        let src = BufReader::with_capacity(CHUNK, src).chain(io::repeat(0)).take(item.size);
+        tb.append_data(&mut h, &item.name, src)
             .with_context(|| format!("Eklenemedi: {}", item.path.display()))?;
     }
     Ok(())
@@ -2728,6 +2884,17 @@ mod tests {
 
     fn ent(path: &str, is_dir: bool) -> ArchiveEntry {
         ArchiveEntry { path: path.into(), size: 1, packed: 0, is_dir, modified_ms: 0, encrypted: false, is_link: false }
+    }
+
+    #[test]
+    fn a_numbered_tar_download_is_extracted_to_a_folder_with_its_plain_name() {
+        let into = std::env::temp_dir().join(format!("rf-numbered-tar-{}", std::process::id()));
+        assert_eq!(named_dir(Path::new("Photos.TAR (1).gz"), &into), into.join("Photos"));
+        assert_eq!(named_dir(Path::new("İş.tar (12).zst"), &into), into.join("İş"));
+        assert_eq!(smart_extract_dir(&into.join("photos.tar (2).xz")), into.join("photos"));
+        // no tar, so the number is part of the name
+        assert_eq!(named_dir(Path::new("notes (1).gz"), &into), into.join("notes (1)"));
+        assert_eq!(named_dir(Path::new("photos (1).tar.gz"), &into), into.join("photos (1)"));
     }
 
     #[test]
@@ -3180,7 +3347,7 @@ mod tests {
         assert_eq!(st.path, arch);
         assert_eq!(st.files, 4);
         assert!(st.dirs >= 4); // proje, sub, deep, empty
-        assert!(arch.exists() && !out.join(format!("{name}.part")).exists());
+        assert!(arch.exists() && !out.join(format!("{name}.rustyfiles.part")).exists());
         assert_eq!(last.done_bytes, last.total_bytes);
 
         let listed = list(&arch).unwrap();
@@ -3216,6 +3383,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_taken_while_packing_is_left_alone() {
+        let dir = tmp("late-name");
+        let file = dir.join("a.txt");
+        fs::write(&file, vec![7; 256 * 1024]).unwrap();
+        let zip = dir.join("a.zip");
+        fs::write(&zip, b"first").unwrap();
+        let second = dir.join("a (2).zip");
+        let claim = |path: &Path| {
+            if !path.exists() {
+                fs::write(path, b"taken").unwrap();
+            }
+        };
+        let made = compress(&[file], &zip, Format::Zip, 0, &mut |_| claim(&second), &|| false).unwrap();
+        assert_eq!(fs::read(&zip).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"taken");
+        assert_eq!(made.path, dir.join("a (3).zip"));
+
+        let tar = dir.join("a (3).tar");
+        let converted = convert(&made.path, Format::Tar, 0, &mut |_| claim(&tar), &|| false).unwrap();
+        assert_eq!(fs::read(&tar).unwrap(), b"taken");
+        assert_eq!(converted, dir.join("a (3) (2).tar"));
+        assert_eq!(list(&converted).unwrap()[0].path, "a.txt");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn zip_roundtrip() {
         roundtrip(Format::Zip, "proje.zip");
     }
@@ -3228,6 +3421,37 @@ mod tests {
     #[test]
     fn tar_zst_roundtrip() {
         roundtrip(Format::TarZst, "proje.tar.zst");
+    }
+
+    /// A log that is written to while its folder is packed: the files after it are still there.
+    #[test]
+    fn a_file_that_changes_while_a_tar_is_made_does_not_break_it() {
+        let d = tmp("targrow");
+        let root = d.join("logs");
+        // (over a block of 512 bytes more and less: within one the padding hid it)
+        let was = [b'x'; 1500];
+        let shorter = [&b"xxx"[..], &[0; 1497]].concat();
+        for (now, want) in [(&[b'x'; 4000][..], &was[..]), (b"xxx", &shorter)] {
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("a.txt"), b"first").unwrap();
+            fs::write(root.join("b.log"), was).unwrap();
+            fs::write(root.join("c.txt"), b"last").unwrap();
+            // (the first report comes after the folder was read)
+            let mut changed = false;
+            let mut progress = |_: Progress| {
+                if !std::mem::replace(&mut changed, true) {
+                    fs::write(root.join("b.log"), now).unwrap();
+                }
+            };
+            let arch = compress(&[root.clone()], &d.join("logs.tar"), Format::Tar, 5, &mut progress, &|| false).unwrap().path;
+            let out = d.join("out");
+            extract(&arch, &out, &mut |_| {}, &|| false).unwrap();
+            assert_eq!(fs::read(out.join("logs/a.txt")).unwrap(), b"first");
+            assert!(fs::read(out.join("logs/b.log")).unwrap() == want);
+            assert_eq!(fs::read(out.join("logs/c.txt")).unwrap(), b"last");
+            fs::remove_dir_all(&out).unwrap();
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -3302,7 +3526,7 @@ mod tests {
                 volume::VolumeReader::open(&volume_set(&st.path)).unwrap().read_to_end(&mut joined).unwrap();
                 assert!(joined == fs::read(&whole).unwrap(), "{name}: the parts differ from the archive written whole");
             }
-            let o = Options { password: password.map(str::to_string), ..Default::default() };
+            let o = Options { password: password.map(|p| p.to_owned().into()), ..Default::default() };
             let dest = out.join("back");
             let es = extract_with(&st.path, &dest, &o, &mut |_| {}, &|| false).unwrap();
             assert_eq!(es.files, 4, "{name}");
@@ -3330,7 +3554,7 @@ mod tests {
     #[test]
     fn a_leftover_part_is_not_packed() {
         let root = make_tree();
-        fs::write(root.join("proje.zip.001.part"), b"left behind").unwrap();
+        fs::write(root.join("proje.zip.001.rustyfiles.part"), b"left behind").unwrap();
         let opts = CompressOptions { volume_size: Some(10_000), ..Default::default() };
         let st = compress_with(&[root.clone()], &root.join("proje.zip"), Format::Zip, 0, &opts, &mut |_| {}, &|| false).unwrap();
         let entries = list(&st.path).unwrap();
@@ -3513,6 +3737,33 @@ mod tests {
         let _ = fs::remove_dir_all(&out);
     }
 
+    /// The file is created without asking first (its folder, its name): what is in the way still stays as it is.
+    #[test]
+    fn names_that_are_taken_get_a_number_and_missing_folders_are_made() {
+        let d = tmp("taken");
+        let members = [("a.txt", "new a"), ("b.txt", "new b"), ("deep/er/c.txt", "new c")];
+        let arch = d.join("t.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+        for (name, text) in members {
+            zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(text.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        // (a solid 7z's small members are written by the pool, `parwrite`)
+        let solid = solid_7z(&d, &members.map(|(n, t)| (n.to_string(), t.as_bytes().to_vec())));
+        for (arch, out) in [(arch, d.join("zip")), (solid, d.join("7z"))] {
+            fs::create_dir_all(out.join("a.txt")).unwrap(); // a folder holds the first name
+            fs::write(out.join("b.txt"), "old b").unwrap();
+            let stats = extract(&arch, &out, &mut |_| {}, &|| false).unwrap();
+            assert_eq!(stats.renamed, 2);
+            assert!(out.join("a.txt").is_dir());
+            for (name, text) in [("a (2).txt", "new a"), ("b.txt", "old b"), ("b (2).txt", "new b"), ("deep/er/c.txt", "new c")] {
+                assert_eq!(fs::read_to_string(out.join(name)).unwrap(), text, "{name}");
+            }
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// A private security report: a folder of the archive whose name a link already holds in the destination is
     /// made under a free name instead; nothing is written through the link. A junction on Windows (no Developer Mode needed), a
     /// symbolic link elsewhere.
@@ -3690,6 +3941,54 @@ mod tests {
         assert!(sanitize("a\0b").is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn an_archive_named_with_dots_stays_in_its_folder() {
+        let root = tmp("dots");
+        let into = root.join("in");
+        fs::create_dir_all(&into).unwrap();
+        for (name, folder) in [("...zip", "Arşiv"), (".. .zip", "Arşiv"), ("a. .zip", "a"), ("photos.tar.gz", "photos")] {
+            assert_eq!(own_dir(&into.join(name), &into), into.join(folder), "{name}");
+        }
+        assert_eq!(single_name(Path::new("...gz")), "çıktı");
+        // (a file of the same name above it: "skip what is there" used to send the rest up there)
+        let arch = into.join("...zip");
+        let mut z = ZipWriter::new(File::create(&arch).unwrap());
+        for name in ["existing.txt", "fresh.txt"] {
+            z.start_file(name, SimpleFileOptions::default()).unwrap();
+            z.write_all(b"new").unwrap();
+        }
+        z.finish().unwrap();
+        fs::write(root.join("existing.txt"), "old").unwrap();
+        let mut skip = |found: &[Clash]| Some(vec![Taken::Skip; found.len()]);
+        extract_asking(&arch, &into, Place::Named, &Options::default(), &mut skip, &mut |_| {}, &|| false).unwrap();
+        assert!(!root.join("fresh.txt").exists(), "nothing goes above the folder");
+        assert!(into.join("Arşiv").join("fresh.txt").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_names_that_become_one_never_replace_each_other() {
+        let out = tmp("samename");
+        let arch = out.join("x.zip");
+        let mut z = ZipWriter::new(File::create(&arch).unwrap());
+        for (name, body) in [("x?.txt", "one"), ("x*.txt", "two")] {
+            z.start_file(name, SimpleFileOptions::default()).unwrap();
+            z.write_all(body.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        let into = out.join("to");
+        fs::create_dir_all(&into).unwrap();
+        fs::write(into.join("x_.txt"), "there").unwrap();
+        let mut replace = |found: &[Clash]| Some(vec![Taken::Replace; found.len()]);
+        extract_asking(&arch, &into, Place::Folder, &Options::default(), &mut replace, &mut |_| {}, &|| false).unwrap();
+        let mut texts: Vec<String> = fs::read_dir(&into).unwrap().map(|e| fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+        texts.sort();
+        assert_eq!(texts, ["one", "there", "two"]);
+        let _ = fs::remove_dir_all(&out);
+    }
+
     #[test]
     fn sanitize_cases() {
         assert!(sanitize("../x").is_err());
@@ -3776,6 +4075,37 @@ mod tests {
         out
     }
 
+    /// Every file written into a folder changes its date: they are set at the end. A folder that was there keeps its own.
+    #[cfg(not(windows))]
+    #[test]
+    fn extracted_folders_have_the_dates_of_the_archive() {
+        let out = tmp("folder-dates");
+        let day = |n: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000 + n * 86_400);
+        let folders = ["p", "p/a", "p/a/b", "p/empty"];
+        fs::create_dir_all(out.join("p/a/b")).unwrap();
+        fs::create_dir_all(out.join("p/empty")).unwrap();
+        for f in ["p/x.txt", "p/a/y.txt", "p/a/b/z.txt"] {
+            fs::write(out.join(f), f).unwrap();
+        }
+        let date = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        for (n, f) in folders.iter().enumerate() {
+            File::open(out.join(f)).unwrap().set_modified(day(n as u64)).unwrap();
+        }
+        for (format, pw) in [(Format::Tar, None), (Format::Zip, None), (Format::Zip, Some("pw")), (Format::SevenZ, None), (Format::SevenZ, Some("pw"))] {
+            let password = pw.map(String::from);
+            let arch = out.join(format!("{}.{}", pw.unwrap_or("open"), format.extension()));
+            compress_with(&[out.join("p")], &arch, format, 5, &CompressOptions { password: password.clone(), ..Default::default() }, &mut |_| {}, &|| false).unwrap();
+            let opts = Options { password: password.map(Into::into), ..Default::default() };
+            let to = out.join(format!("to-{}-{}", format.extension(), pw.unwrap_or("open")));
+            fs::create_dir_all(to.join("p/empty")).unwrap();
+            let before = date(&to.join("p/empty"));
+            extract_with(&arch, &to, &opts, &mut |_| {}, &|| false).unwrap();
+            assert_eq!([date(&to.join("p/a")), date(&to.join("p/a/b"))], [day(1), day(2)], "{format:?} {pw:?}");
+            assert_eq!(date(&to.join("p/empty")), before, "{format:?} {pw:?}");
+        }
+        let _ = fs::remove_dir_all(&out);
+    }
+
     /// Off Windows a link is packed as a link, never as what it leads to, and a script can still be run.
     #[cfg(unix)]
     #[test]
@@ -3812,7 +4142,7 @@ mod tests {
             assert_eq!(stored(&arch, pw), want, "{format:?}, password {pw:?}");
             assert_eq!(last.done_bytes, last.total_bytes, "{format:?}, password {pw:?}");
             // and when they are added to an archive
-            let opts = Options { password, ..Default::default() };
+            let opts = Options { password: password.map(Into::into), ..Default::default() };
             add(&arch, &sources, "new", &opts, &mut |_| {}, &|| false).unwrap();
             let added = stored(&arch, pw).into_iter().filter_map(|m| Some((m.0.strip_prefix("new/")?.to_string(), m.1, m.2)));
             assert_eq!(added.collect::<Vec<_>>(), want, "added, {format:?}, password {pw:?}");
@@ -3894,6 +4224,62 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A file with holes (`tar -S`), whose header tells where its pieces belong, and one whose size is in a record beside the header,
+    /// as bsdtar and Python write files over 8 GB: both were left out or came out wrong without a word.
+    #[test]
+    fn a_tar_keeps_its_sparse_files_and_the_sizes_beside_a_header() {
+        let d = tmp("tarsizes");
+        let arch = d.join("a.tar");
+        let mut tb = tar::Builder::new(File::create(&arch).unwrap());
+        // 512 bytes at 0, a hole, 5 bytes at 4096
+        let mut h = tar::Header::new_gnu();
+        h.set_path("disk.img").unwrap();
+        h.set_entry_type(tar::EntryType::GNUSparse);
+        h.set_mode(0o644);
+        h.set_size(517);
+        let g = h.as_gnu_mut().unwrap();
+        for (s, (at, len)) in g.sparse.iter_mut().zip([(0u64, 512u64), (4096, 5)]) {
+            s.offset.copy_from_slice(format!("{at:011o}\0").as_bytes());
+            s.numbytes.copy_from_slice(format!("{len:011o}\0").as_bytes());
+        }
+        g.realsize.copy_from_slice(format!("{:011o}\0", 4101).as_bytes());
+        h.set_cksum();
+        let mut packed = vec![b'a'; 512];
+        packed.extend_from_slice(b"tail!");
+        tb.append(&h, &packed[..]).unwrap();
+        // the header says 0 bytes, the record before it 11
+        tb.append_pax_extensions([("size", &b"11"[..])]).unwrap();
+        let mut h = tar::Header::new_ustar();
+        h.set_path("big.bin").unwrap();
+        h.set_mode(0o644);
+        h.set_size(0);
+        h.set_cksum();
+        tb.append(&h, &b"hello there"[..]).unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o644);
+        h.set_size(4);
+        tb.append_data(&mut h, "last.txt", &b"last"[..]).unwrap();
+        tb.into_inner().unwrap();
+
+        let mut disk = vec![b'a'; 512];
+        disk.resize(4096, 0);
+        disk.extend_from_slice(b"tail!");
+        let check = |arch: &Path, out: &str| {
+            let sizes: Vec<(String, u64)> = list(arch).unwrap().into_iter().map(|e| (e.path, e.size)).collect();
+            assert_eq!(sizes, [("disk.img".to_string(), 4101), ("big.bin".to_string(), 11), ("last.txt".to_string(), 4)]);
+            let out = d.join(out);
+            extract(arch, &out, &mut |_| {}, &|| false).unwrap();
+            assert!(fs::read(out.join("disk.img")).unwrap() == disk);
+            assert_eq!(fs::read(out.join("big.bin")).unwrap(), b"hello there");
+            assert_eq!(fs::read(out.join("last.txt")).unwrap(), b"last");
+        };
+        check(&arch, "as made");
+        create_dir(&arch, "", "new", &Options::default(), &mut |_| {}, &|| false).unwrap();
+        delete(&arch, &["new".into()], &Options::default(), &mut |_| {}, &|| false).unwrap();
+        check(&arch, "changed");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// `tar -cf a.tar ./a.log` stores the names with a leading "./", plus a "./" root entry: the listing must not show a "." folder.
     #[test]
     fn tar_listing_drops_dot_slash() {
@@ -3921,7 +4307,7 @@ mod tests {
     }
 
     fn pw_opts(p: &str) -> Options {
-        Options { password: Some(p.to_string()), ..Default::default() }
+        Options { password: Some(p.to_owned().into()), ..Default::default() }
     }
 
     fn is_pw(e: &anyhow::Error, want: PasswordError) -> bool {
@@ -3994,6 +4380,40 @@ mod tests {
         let l = list(&arch).unwrap();
         assert!(l.iter().any(|e| e.path == "a.txt" && e.encrypted), "{l:?}");
         let _ = fs::remove_dir_all(&out);
+    }
+
+    /// Issue 6662: a ZIP whose password another program turned into bytes in the user's code page opens, and a file added to it gets
+    /// the same password.
+    #[test]
+    fn zip_password_in_the_code_page_of_the_region() {
+        use zip::unstable::write::FileOptionsExt;
+        // a letter outside plain English that this PC's code page has
+        let Some((pw, bytes)) = ["şifre", "密码", "é1", "пароль"].iter().find_map(|p| Some((*p, names::password_bytes(p).get(1)?.clone()))) else { return };
+        for aes in [true, false] {
+            let out = tmp(if aes { "pwcp-aes" } else { "pwcp-old" });
+            let arch = out.join("z.zip");
+            let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            let o = if aes { o.with_aes_encryption_bytes(zip::AesMode::Aes256, &bytes) } else { o.with_deprecated_encryption(&bytes).unwrap() };
+            zw.start_file("x.txt", o).unwrap();
+            zw.write_all(b"icerik").unwrap();
+            zw.finish().unwrap();
+            check_password(&arch, &pw_opts(pw)).unwrap();
+            // (the old encryption checks one byte: about one wrong password in 256 gets past it, four of them do not)
+            assert!(["yanlış", "başka", "hiçbiri", "öteki"].iter().any(|w| check_password(&arch, &pw_opts(w)).is_err()));
+            let new = out.join("yeni.txt");
+            fs::write(&new, b"yeni").unwrap();
+            edit::add(&arch, &[new], "", &pw_opts(pw), &mut |_| {}, &|| false).unwrap();
+            let mut za = zip::ZipArchive::new(File::open(&arch).unwrap()).unwrap();
+            for i in 0..za.len() {
+                assert!(za.by_index_decrypt(i, &bytes).is_ok(), "aes {aes}: entry {i} has the archive's password");
+            }
+            let dest = out.join("d");
+            extract_with(&arch, &dest, &pw_opts(pw), &mut |_| {}, &|| false).unwrap();
+            assert_eq!(fs::read(dest.join("x.txt")).unwrap(), b"icerik");
+            assert_eq!(fs::read(dest.join("yeni.txt")).unwrap(), b"yeni");
+            let _ = fs::remove_dir_all(&out);
+        }
     }
 
     #[test]
@@ -4073,7 +4493,7 @@ mod tests {
         assert_eq!(volume_set(&parts.join(format!("{split_stem}.002"))).len(), 3);
         assert!(is_supported(&first), "{first:?}");
         assert!(!is_supported(&parts.join(format!("{split_stem}.002"))));
-        let opts = Options { password: password.map(str::to_string), ..Default::default() };
+        let opts = Options { password: password.map(|p| p.to_owned().into()), ..Default::default() };
         let l = list_with(&first, &opts).unwrap();
         assert!(l.iter().any(|e| e.path.trim_end_matches('/') == "proje/sub/b.txt"), "{l:?}");
         let dest = out.join("d");
@@ -4233,7 +4653,7 @@ mod tests {
     fn rar4_encrypted_via_rarchive() {
         // made by the rars crate, checked with UnRAR (rarchive's tests/data/rar4/enc.rar)
         let arch = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rar4-enc.rar");
-        let pw = |p: &str| Options { password: Some(p.into()), ..Default::default() };
+        let pw = pw_opts;
         assert!(needs_password(&arch).unwrap());
         let e = check_password(&arch, &pw("yanlış")).unwrap_err();
         assert_eq!(e.downcast_ref::<PasswordError>(), Some(&PasswordError::Wrong), "{e:?}");
@@ -4251,7 +4671,7 @@ mod tests {
     #[test]
     fn rar_encrypted_via_rarchive() {
         let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/generated");
-        let pw = |p: &str| Options { password: Some(p.into()), ..Default::default() };
+        let pw = pw_opts;
         for name in ["enc-files.rar", "enc-solid-headers.rar"] {
             let arch = corpus.join(name);
             assert!(needs_password(&arch).unwrap(), "{name}");
@@ -4279,7 +4699,7 @@ mod tests {
         let vols = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/volumes");
         for (open, pw) in [("vol.part2.rar", None), ("vol-solid.r00", None), ("vol-enc.part3.rar", Some("parça şifresi"))] {
             let out = tmp("rarvol");
-            let opts = Options { password: pw.map(Into::into), ..Default::default() };
+            let opts = Options { password: pw.map(|p| p.to_owned().into()), ..Default::default() };
             let es = extract_with(&vols.join(open), &out, &opts, &mut |_| {}, &|| false).unwrap();
             assert_eq!(es.files, 3, "{open}");
             for f in ["gürültü.bin", "metin.txt", "küçük.txt"] {
@@ -4534,7 +4954,7 @@ mod tests {
             assert!(after.iter().any(|p| p == want), "{name}: {want} yok: {after:?}");
         }
         assert_eq!(after.len(), before.len() + 4, "{name}");
-        assert!(!out.join(format!("{name}.part")).exists());
+        assert!(!out.join(format!("{name}.rustyfiles.part")).exists());
 
         // 2. adding the same folder again renames the folder, not the files
         let st = add(&arch, &[src.join("ek")], "proje/sub", opts, &mut |_| {}, &|| false).unwrap();
@@ -4600,7 +5020,7 @@ mod tests {
         let e = delete(&arch, &["proje".into()], opts, &mut |_| {}, &|| true).unwrap_err();
         assert!(e.downcast_ref::<Cancelled>().is_some(), "{name}: {e:?}");
         assert_eq!(fs::read(&arch).unwrap(), same);
-        assert!(!out.join(format!("{name}.part")).exists());
+        assert!(!out.join(format!("{name}.rustyfiles.part")).exists());
         assert_eq!(fs::read_dir(&out).unwrap().filter(|e| e.as_ref().unwrap().path().is_file()).count(), 1);
 
         let _ = fs::remove_dir_all(root.parent().unwrap());
@@ -4627,6 +5047,45 @@ mod tests {
     #[test]
     fn edit_tar_zst() {
         edit_roundtrip("e.tar.zst", &make_with(Format::TarZst), &Options::default());
+    }
+
+    /// tar packs a file with two names (hard links) once, the second name only says so: that file was missing after the extraction.
+    #[test]
+    fn a_second_name_of_a_file_in_a_tar_comes_out_too() {
+        let d = tmp("tarhard");
+        let arch = d.join("a.tar");
+        let mut tb = tar::Builder::new(File::create(&arch).unwrap());
+        let mut put = |name: &str, link: Option<&str>, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o644);
+            h.set_mtime(1_600_000_000);
+            h.set_size(data.len() as u64);
+            match link {
+                Some(to) => {
+                    h.set_entry_type(tar::EntryType::Link);
+                    tb.append_link(&mut h, name, to).unwrap();
+                }
+                None => tb.append_data(&mut h, name, data).unwrap(),
+            }
+        };
+        put("p/one.txt", None, b"content");
+        put("p/sub/two.txt", Some("p/one.txt"), b"");
+        put("p/lost.txt", Some("p/not here.txt"), b"");
+        drop(put);
+        tb.into_inner().unwrap();
+        let out = d.join("out");
+        let st = extract(&arch, &out, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(out.join("p/one.txt")).unwrap(), b"content");
+        assert_eq!(fs::read(out.join("p/sub/two.txt")).unwrap(), b"content");
+        assert_eq!((st.files, st.skipped), (2, 1), "the one that leads nowhere is counted");
+        // the name is somebody else's: their words are not taken for the archive's
+        let taken = d.join("taken");
+        fs::create_dir_all(taken.join("p")).unwrap();
+        fs::write(taken.join("p/one.txt"), b"theirs").unwrap();
+        let st = extract(&arch, &taken, &mut |_| {}, &|| false).unwrap();
+        assert!(!taken.join("p/sub/two.txt").exists());
+        assert_eq!((st.files, st.skipped), (1, 2));
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// tar.bz2 (we don't create it): made here with the tar + bzip2 crates, then the same
@@ -4659,6 +5118,27 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A symbolic link in a tar was extracted but missing from the list, so a file added under its name came in as a second one.
+    #[test]
+    fn a_tar_lists_its_links_as_a_zip_does() {
+        let d = tmp("tarlinks");
+        let arch = d.join("a.tar");
+        let mut tb = tar::Builder::new(File::create(&arch).unwrap());
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_size(0);
+        tb.append_link(&mut h, "latest", "v2/app").unwrap();
+        tb.into_inner().unwrap();
+        let e = list(&arch).unwrap();
+        assert_eq!(e.iter().map(|e| (e.path.as_str(), e.size, e.is_dir, e.is_link)).collect::<Vec<_>>(), [("latest", 6, false, true)]);
+        fs::write(d.join("latest"), b"a file").unwrap();
+        let st = add(&arch, &[d.join("latest")], "", &Options::default(), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st.renamed, 1);
+        let names: Vec<String> = list(&arch).unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(names, ["latest", "latest (2)"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn edit_tar_family() {
         for (name, kind) in [("e.tar", "tar"), ("e.tar.gz", "tar.gz"), ("e.tar.xz", "tar.xz")] {
@@ -4668,7 +5148,7 @@ mod tests {
 
     #[test]
     fn edit_encrypted_archives_keep_protection() {
-        let pw = Options { password: Some("edit-pw".into()), ..Default::default() };
+        let pw = pw_opts("edit-pw");
         for (name, format) in [("p.zip", Format::Zip), ("p.7z", Format::SevenZ)] {
             let co = CompressOptions { password: Some("edit-pw".into()), ..Default::default() };
             edit_roundtrip(name, &|arch, root| {
@@ -4683,7 +5163,7 @@ mod tests {
             let src = out.join("n.txt");
             fs::write(&src, "gizli ek").unwrap();
             let orig = fs::read(&arch).unwrap();
-            let bad = Options { password: Some("yanlis".into()), ..Default::default() };
+            let bad = pw_opts("yanlis");
             if format == Format::SevenZ {
                 let e = add(&arch, &[src.clone()], "", &bad, &mut |_| {}, &|| false).unwrap_err();
                 assert!(is_pw(&e, PasswordError::Wrong), "{e:?}");
@@ -4708,7 +5188,7 @@ mod tests {
     fn edit_unprotected_archive_stays_unprotected() {
         let root = make_tree();
         let out = tmp("editnopw");
-        let pw = Options { password: Some("x".into()), ..Default::default() };
+        let pw = pw_opts("x");
         for (name, format) in [("a.zip", Format::Zip), ("a.7z", Format::SevenZ)] {
             let arch = out.join(name);
             compress(&[root.clone()], &arch, format, 3, &mut |_| {}, &|| false).unwrap();
@@ -4764,6 +5244,36 @@ mod tests {
         assert!(is_supported(Path::new("a.TAR.GZ")) && !is_supported(Path::new("a.docx")));
         for zip in ["burp.jar", "app.APK", "pkg.1.0.nupkg", "ext.vsix"] {
             assert_eq!(kind_of(Path::new(zip)), Some(Kind::Zip), "{zip}");
+        }
+    }
+
+    #[test]
+    fn is_supported_name_matches_extensions_without_disk_io() {
+        for ok in [
+            "archive.zip",
+            "a.TAR.GZ",
+            "book.cbz",
+            "comic.CBR",
+            "issue.cb7",
+            "pack.7z.001",
+            "pack.zip.001",
+            "old.r00",
+            "backup.tar (2).gz",
+        ] {
+            assert!(is_supported_name(ok), "expected supported: {ok}");
+        }
+        for no in [
+            "report.docx",
+            "pack.7z.002",
+            "split.001",
+            "photo.001",
+            "data.001",
+            "split.002",
+            ".001",
+            ".zip",
+            "README",
+        ] {
+            assert!(!is_supported_name(no), "expected unsupported: {no}");
         }
     }
 }

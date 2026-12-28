@@ -484,8 +484,8 @@ fn folder_facts(dir: &Path) -> Option<(u64, u64)> {
 /// list or pinned in the sidebar had its Last Access set to now, because its picture's key reads its entries and Windows stamps a
 /// folder whose entries are read. `SetFileTime` with 0xFFFFFFFF keeps reads through that handle from stamping it, so the entries
 /// are read through the same handle (`FileIdExtdDirectoryInfo`, as `fastcopy::listed_ids`). `None` when the folder can't be read
-/// this way (no right to hold the time, as on a read-only share; a file system without the class): `folder_facts` then reads it
-/// as before. `Some(None)` is `folder_facts`' own `None`.
+/// this way (no right to hold the time, as on a read-only share; a file system without the class) or has a look-alike name (issue
+/// 6692): `folder_facts` then reads it as before. `Some(None)` is `folder_facts`' own `None`.
 fn listed_without_access_stamp(dir: &Path, mut newest: u64) -> Option<Option<(u64, u64)>> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -496,6 +496,9 @@ fn listed_without_access_stamp(dir: &Path, mut newest: u64) -> Option<Option<(u6
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     // 100 ns ticks from 1601 to 1970
     const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+    if crate::fileinfo::has_look_alike_name(dir) {
+        return None;
+    }
     let f = fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY | FILE_WRITE_ATTRIBUTES).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).ok()?;
     let h = HANDLE(f.as_raw_handle());
     let hold = FILETIME { dwLowDateTime: u32::MAX, dwHighDateTime: u32::MAX };
@@ -877,6 +880,13 @@ mod tests {
         drop(f);
         assert_eq!(listed_without_access_stamp(&album, own), Some(Some(want)), "the same facts as read_dir");
         assert_eq!(fs::metadata(&album).unwrap().accessed().unwrap(), old, "Last Access untouched");
+        // (issue 6692: under a name that ends in a space the folder is read without asking for write access)
+        let odd = PathBuf::from(format!(r"\\?\{}\Windows \System32", dir.display()));
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("w.jpg"), vec![0u8; 300]).unwrap();
+        assert_eq!(listed_without_access_stamp(&odd, 0), None);
+        assert_eq!(folder_facts(&odd).map(|f| f.0), Some(300));
+        fs::remove_dir_all(odd.parent().unwrap()).unwrap();
         let _ = fs::remove_dir_all(dir);
     }
 }

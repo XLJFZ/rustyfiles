@@ -73,6 +73,49 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     from_bytes(&bytes, size, threads_for(len))
 }
 
+/// A short-lived picture for the pane. Never queue behind a folder of tiles,
+/// and never put the block averages in the full preview's cache.
+pub fn pane_draft(path: &Path, len: u64) -> Option<Bgra> {
+    use std::io::Read;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+
+    if !(4 << 20..=32 << 20).contains(&len) || !handles(path, len) {
+        return None;
+    }
+    let root = path.ancestors().last()?;
+    if unsafe { GetDriveTypeW(PCWSTR(crate::wide::wide(root).as_ptr())) } != 3 {
+        return None;
+    }
+    let _place = {
+        let mut n = GATE.0.try_lock().ok()?;
+        if *n >= IN_FLIGHT { return None; }
+        *n += 1;
+        Place
+    };
+    let bytes = read_limited(path, std::time::Duration::from_millis(250), move |p| {
+        if crate::thumbs::is_online_only_path(&p) { return None; }
+        let mut buf = Vec::with_capacity(len as usize);
+        std::fs::File::open(p).ok()?.take(len + 1).read_to_end(&mut buf).ok()?;
+        (buf.len() as u64 == len).then_some(buf)
+    })?;
+    draft_from_bytes(&bytes)
+}
+
+fn draft_from_bytes(bytes: &[u8]) -> Option<Bgra> {
+    use image::ImageDecoder;
+    // Use the same snapshot for both colours and pixels, even during a re-export.
+    let mut header = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let profile = header.icc_profile().ok()?;
+    let mut b = from_bytes(bytes, 384, threads_for(bytes.len() as u64).min(4))?;
+    if let Some(profile) = profile {
+        let rgb: Vec<_> = b.data.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+        b.data = crate::pane_picture::profile_to_srgb(&profile, b.width, b.height, &rgb, 8)?;
+        for p in b.data.chunks_exact_mut(4) { p.swap(0, 2); }
+    }
+    Some(b)
+}
+
 /// The file's bytes, read on a thread of its own that is given up on after `wait`. The read used to run on the worker itself while
 /// it held one of the [`IN_FLIGHT`] places: two files on a share that does not answer (or a OneDrive placeholder being downloaded)
 /// kept both places for as long as those reads blocked, and every other big JPEG, the open preview's included, waited behind them.
@@ -156,6 +199,22 @@ mod tests {
         out.extend_from_slice(&block);
         out.extend_from_slice(&jpeg[2..]);
         out
+    }
+
+    #[test]
+    fn pane_draft_turns_all_eight_orientations_and_skips_bad_data() {
+        assert!(draft_from_bytes(b"not a jpeg").is_none());
+        let jpeg = field_jpeg(3072, 2048);
+        let original = draft_from_bytes(&jpeg).unwrap();
+        for o in 1..=8 {
+            let got = draft_from_bytes(&with_orientation(&jpeg, o)).unwrap();
+            let mut expected = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(
+                original.width, original.height, original.data.clone()).unwrap());
+            expected.apply_orientation(image::metadata::Orientation::from_exif(o as u8).unwrap());
+            assert_eq!((got.width, got.height), (expected.width(), expected.height()));
+            let want = expected.into_rgba8();
+            assert!(got.data.iter().zip(want.as_raw()).all(|(a, b)| a.abs_diff(*b) <= 1));
+        }
     }
 
     /// Mean difference per channel between two BGRA pictures whose sizes differ by a pixel at most (the block grid rounds a side

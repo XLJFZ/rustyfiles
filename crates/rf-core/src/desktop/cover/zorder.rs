@@ -142,9 +142,26 @@ pub fn is_in_place(order: &[Hwnd], mine: &[Hwnd], desktop: Option<Hwnd>) -> bool
     order[end - present.len()..end].iter().all(|w| present.contains(w))
 }
 
+/// Whether the shell's desktop window stands above one of `mine` in `order` (as for [`is_in_place`]). While Show Desktop is on our
+/// windows are at the top; Explorer, told of Win+D as well, raises its own desktop over them, and it then stayed there.
+pub fn is_under_desktop(order: &[Hwnd], mine: &[Hwnd], desktop: Option<Hwnd>) -> bool {
+    let Some(at) = desktop.and_then(|d| order.iter().position(|w| *w == d)) else { return false };
+    order[at..].iter().any(|w| mine.contains(w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn during_show_desktop_a_desktop_above_ours_is_seen() {
+        let (desktop, app) = (1000, 7);
+        assert!(is_under_desktop(&[desktop, ME, OTHER, app], &[ME, OTHER], Some(desktop)));
+        assert!(is_under_desktop(&[ME, desktop, OTHER, app], &[ME, OTHER], Some(desktop)), "one monitor's window is enough");
+        assert!(!is_under_desktop(&[ME, OTHER, app, desktop], &[ME, OTHER], Some(desktop)));
+        assert!(!is_under_desktop(&[ME, OTHER], &[ME, OTHER], Some(desktop)), "the desktop window is not among the visible ones");
+        assert!(!is_under_desktop(&[ME], &[ME], None));
+    }
 
     const ME: Hwnd = 100;
     const OTHER: Hwnd = 101;

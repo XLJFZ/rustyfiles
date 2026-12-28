@@ -155,7 +155,12 @@ pub fn list(route: ComRoute, opts: Options) -> Listing {
         .map(|c| {
             let f = &facts[c.index];
             let pid = source::app_process(f.hwnd, &f.class, f.pid);
-            let (exe, app_id) = exes.entry(pid).or_insert_with(|| (source::exe_of(pid), crate::dock::identity::process_aumid(pid))).clone();
+            let (exe, mut app_id) = exes.entry(pid).or_insert_with(|| (source::exe_of(pid), crate::dock::identity::process_aumid(pid))).clone();
+            // A full-screen Store app parked in an immersive band may expose no CoreWindow child, so `app_process`
+            // falls back to ApplicationFrameHost.exe; read the frame's own AppUserModelID for its icon and group.
+            if app_id.is_none() && f.class.eq_ignore_ascii_case("ApplicationFrameWindow") {
+                app_id = crate::tasklist::window_app_id(f.hwnd);
+            }
             SwitchItem {
                 hwnd: f.hwnd,
                 title: f.title.clone(),
@@ -171,6 +176,30 @@ pub fn list(route: ComRoute, opts: Options) -> Listing {
         .collect();
     let t_items = t2.elapsed();
     Listing { items, front_listed, counts, took: Timings { facts: t_facts, desktops: t_desktops, items: t_items, total: t0.elapsed() } }
+}
+
+/// Whether the program in front keeps the pointer to itself now: it has hidden it, or shut it into a part of the screen, as games do.
+/// Such a program lets go only when it is no longer the window in front, so a switcher that stayed in the background could not be
+/// used with the mouse (reported on Discord, 2026-12-26). A pointer that cannot be read counts as free.
+pub fn pointer_is_held() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CURSOR_SHOWING, CURSORINFO, GetClipCursor, GetCursorInfo, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+    // SAFETY: plain reads into values of our own
+    unsafe {
+        let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        let hidden = GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) == 0;
+        let mut c = RECT::default();
+        let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        let screen = (x, y, x + GetSystemMetrics(SM_CXVIRTUALSCREEN), y + GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        hidden || (GetClipCursor(&mut c).is_ok() && shut_in((c.left, c.top, c.right, c.bottom), screen))
+    }
+}
+
+/// Whether the pointer's bounds leave out a part of the screens (left, top, right, bottom). Pure.
+fn shut_in(clip: (i32, i32, i32, i32), screen: (i32, i32, i32, i32)) -> bool {
+    clip.0 > screen.0 || clip.1 > screen.1 || clip.2 < screen.2 || clip.3 < screen.3
 }
 
 #[cfg(test)]
@@ -189,6 +218,14 @@ mod tests {
             suspended: false,
             other_desktop: false,
         }
+    }
+
+    #[test]
+    fn the_pointer_is_shut_in_only_when_a_part_of_the_screens_is_left_out() {
+        let screens = (0, -618, 4000, 1942);
+        assert!(!super::shut_in(screens, screens), "free");
+        assert!(super::shut_in((0, 0, 2560, 1440), screens), "kept on one monitor");
+        assert!(super::shut_in((1280, 720, 1281, 721), screens), "held in the middle");
     }
 
     #[test]

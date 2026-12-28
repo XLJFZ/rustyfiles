@@ -438,3 +438,19 @@ pub fn count_now() -> Option<(Access, usize)> {
     // The badge counts those same items and no others so the two cannot disagree (issues 4843, 5189).
     Some((access, readable_count((0..n).map(|i| list.GetAt(i).ok().filter(has_visible_text).and_then(|item| item.Id().ok())))))
 }
+
+/// Removes a single notification from Windows' list on the calling worker thread (starting COM as MTA).
+/// Used after a clicked notification's activation has run so its payload can still be read first (issues 6479, 6481).
+pub fn remove_one(id: u32) {
+    if fake_from_env().is_some() {
+        return;
+    }
+    init_mta();
+    let Ok(l) = UserNotificationListener::Current() else { return };
+    if let Err(e) = l.RemoveNotification(id) {
+        let code = e.code().0;
+        if code != HR_NOT_FOUND {
+            log::warn!("notifications: RemoveNotification({id}) failed: {code:#010x}");
+        }
+    }
+}

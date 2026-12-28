@@ -115,6 +115,9 @@ pub struct WindowFacts {
     /// The activation record knows this window (`mru::order` sets it): its place in the facts is its last-use place, so an
     /// always-on-top window among them is not demoted for its style alone (a full-screen game is topmost and was used last).
     pub last_used: bool,
+    /// A full-screen Microsoft Store (UWP) `ApplicationFrameWindow` parked in an immersive Z-order band.
+    /// When unfocused, Windows cloaks it with `CLOAKED_SHELL` while it remains active and switchable.
+    pub immersive_fullscreen: bool,
 }
 
 /// Where a cloaked window is.
@@ -276,11 +279,16 @@ pub fn needing_desktop(facts: &[WindowFacts]) -> Vec<isize> {
 /// The verdict for one window once its desktop is known (`Unknown` for a window that needed none is ignored). `minimized` is the
 /// window's own state: on this desktop only a minimized one is a suspended app.
 pub fn verdict(pre: Pre, desktop: Desktop, minimized: bool) -> Verdict {
+    verdict_for(pre, desktop, minimized, false)
+}
+
+fn verdict_for(pre: Pre, desktop: Desktop, minimized: bool, immersive_fullscreen: bool) -> Verdict {
     match pre {
         Pre::Listed => Verdict::Listed,
         Pre::Skip(w) => Verdict::Skip(w),
         Pre::NeedsDesktop => match desktop {
             Desktop::Current if minimized => Verdict::Suspended,
+            Desktop::Current if immersive_fullscreen => Verdict::Listed,
             Desktop::Current => Verdict::Skip(Why::CloakedNotMinimized),
             Desktop::Other => Verdict::OtherDesktop,
             Desktop::Unknown => Verdict::Skip(Why::DesktopUnknown),
@@ -296,7 +304,7 @@ pub fn select(facts: &[WindowFacts], desktops: &HashMap<isize, Desktop>, opts: O
     let mut counts = Counts { windows_seen: facts.len(), ..Counts::default() };
     for (i, f) in facts.iter().enumerate() {
         let p = pre(f, &index);
-        let v = verdict(p, desktops.get(&f.hwnd).copied().unwrap_or(Desktop::Unknown), f.minimized);
+        let v = verdict_for(p, desktops.get(&f.hwnd).copied().unwrap_or(Desktop::Unknown), f.minimized, f.immersive_fullscreen);
         match v {
             Verdict::Listed => out.push(Chosen { index: i, suspended: false, other_desktop: false }),
             Verdict::Suspended => {
@@ -559,6 +567,28 @@ mod tests {
         // the option for other desktops does not bring it back: it is not on another desktop
         let (chosen, _) = select(&facts, &desktops, Options { other_desktops: true });
         assert_eq!(chosen.len(), 1);
+    }
+
+    #[test]
+    fn a_fullscreen_store_app_cloaked_by_the_shell_on_this_desktop_is_listed() {
+        // Unfocused full-screen Store app (Band=8, CLOAKED_SHELL, WS_EX_TOPMOST, not minimized)
+        let mut w = win(1, "Store App");
+        w.cloak = CLOAKED_SHELL;
+        w.ex_style = WS_EX_TOPMOST;
+        w.class = "ApplicationFrameWindow".into();
+        w.immersive_fullscreen = true;
+        let facts = [w.clone(), win(2, "here")];
+        assert_eq!(needing_desktop(&facts), vec![1]);
+        let desktops = HashMap::from([(1, Desktop::Current)]);
+        let (chosen, counts) = select(&facts, &desktops, Options::default());
+        let hwnds: Vec<isize> = chosen.iter().map(|c| facts[c.index].hwnd).collect();
+        assert_eq!(hwnds, vec![2, 1]);
+        assert_eq!((counts.cloaked_not_minimized, counts.suspended, counts.listed), (0, 0, 2));
+        // Still left out by default when on another virtual desktop
+        let other = HashMap::from([(1, Desktop::Other)]);
+        let (chosen, counts) = select(&facts, &other, Options::default());
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(counts.on_other_desktop, 1);
     }
 
     #[test]

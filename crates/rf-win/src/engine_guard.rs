@@ -340,14 +340,16 @@ mod tests {
 
     #[test]
     fn a_job_that_answers_is_not_hurried() {
-        let r = supervise_with(Op::Rename, Life::new(), Duration::from_millis(50), Duration::from_millis(5), || Ok(7));
+        // (a limit of 1 s, not of milliseconds: on a busy PC the job's thread itself can take longer than that to start)
+        let limit = Duration::from_secs(1);
+        let r = supervise_with(Op::Rename, Life::new(), limit, Duration::from_millis(5), || Ok(7));
         assert_eq!(r.unwrap(), 7);
         // alive: a long job after its first sign of life is waited for
         let life = Life::new();
         let l2 = life.clone();
-        let r = supervise_with(Op::Copy, life, Duration::from_millis(50), Duration::from_millis(5), move || {
+        let r = supervise_with(Op::Copy, life, limit, Duration::from_millis(5), move || {
             l2.signal();
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(limit + Duration::from_millis(500));
             Ok("done")
         });
         assert_eq!(r.unwrap(), "done", "no limit once the engine has started");
@@ -371,9 +373,9 @@ mod tests {
         // (issue 903: a phone's thousands of items took longer than the limit to look up, before the engine had anything to start)
         let life = Life::new();
         let beating = life.clone();
-        let r = supervise_with(Op::PermanentDelete, life, Duration::from_millis(100), Duration::from_millis(5), move || {
+        let r = supervise_with(Op::PermanentDelete, life, Duration::from_secs(1), Duration::from_millis(5), move || {
             for _ in 0..10 {
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(150));
                 beating.beat();
             }
             Ok(7)

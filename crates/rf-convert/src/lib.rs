@@ -261,6 +261,25 @@ fn fitted(w: u32, h: u32, max: u32) -> (u32, u32) {
     (scale(w), scale(h))
 }
 
+/// A picture made `w` x `h`. The colour of a pixel counts by how much of it is seen: what a see-through pixel holds (black, most often)
+/// would otherwise show as a dark edge round the picture.
+fn resized(img: &image::RgbaImage, w: u32, h: u32, filter: image::imageops::FilterType) -> image::RgbaImage {
+    if opaque(img.as_raw()) {
+        return image::imageops::resize(img, w, h, filter);
+    }
+    let weighed = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(img.width(), img.height(), |x, y| {
+        let [r, g, b, a] = img.get_pixel(x, y).0.map(u16::from);
+        image::Rgba([r * a, g * a, b * a, a * 257])
+    });
+    let small = image::imageops::resize(&weighed, w, h, filter);
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let [r, g, b, a] = small.get_pixel(x, y).0.map(f32::from);
+        // (255 x 257 is a whole pixel's alpha, 255 x 255 its brightest colour)
+        let colour = |c: f32| if a > 0.0 { (c / a * 257.0).round().min(255.0) as u8 } else { 0 };
+        image::Rgba([colour(r), colour(g), colour(b), (a / 257.0).round() as u8])
+    })
+}
+
 /// Encodes `picture` as a file of `format`. The bytes are the whole file.
 pub fn encode_picture(picture: Picture<'_>, format: PictureFormat, options: &PictureOptions) -> anyhow::Result<Vec<u8>> {
     encode_picture_with(picture, format, options, None)
@@ -275,13 +294,13 @@ pub fn encode_picture_with(picture: Picture<'_>, format: PictureFormat, options:
         (a, b) => a.or(b),
     };
     let (w, h) = limit.map_or((picture.width, picture.height), |m| fitted(picture.width, picture.height, m.max(1)));
-    let resized;
+    let smaller;
     let rgba: &[u8] = if (w, h) == (picture.width, picture.height) {
         picture.rgba
     } else {
         let src = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba.to_vec()).context("the picture's data does not fit its size")?;
-        resized = image::imageops::resize(&src, w, h, image::imageops::FilterType::CatmullRom).into_raw();
-        &resized
+        smaller = resized(&src, w, h, image::imageops::FilterType::CatmullRom).into_raw();
+        &smaller
     };
     let solid = opaque(rgba);
     // three channels where the format has no transparency or the picture has none; four otherwise
@@ -509,6 +528,20 @@ mod tests {
         let small = encode_picture(Picture { width: w, height: h, rgba: &rgba }, PictureFormat::Png, &PictureOptions { max_side: Some(60), ..Default::default() }).unwrap();
         let back = image::load_from_memory(&small).unwrap();
         assert_eq!((back.width(), back.height()), (60, 30));
+    }
+
+    #[test]
+    fn a_see_through_picture_made_smaller_gets_no_dark_edge() {
+        // white, with see-through pixels that hold black
+        let rgba: Vec<u8> = (0..64 * 64).flat_map(|i| if (i % 64 + i / 64) % 5 < 2 { [0, 0, 0, 0] } else { [255; 4] }).collect();
+        let options = PictureOptions { max_side: Some(24), ..Default::default() };
+        for format in [PictureFormat::Png, PictureFormat::Ico] {
+            let bytes = encode_picture(Picture { width: 64, height: 64, rgba: &rgba }, format, &options).unwrap();
+            let small = image::load_from_memory(&bytes).unwrap().into_rgba8();
+            assert_eq!(small.width(), 24);
+            assert!(small.pixels().any(|p| (1..255).contains(&p[3])), "some pixels are half seen");
+            assert!(small.pixels().all(|p| p[3] == 0 || p[0] > 250), "{format:?}");
+        }
     }
 
     #[test]

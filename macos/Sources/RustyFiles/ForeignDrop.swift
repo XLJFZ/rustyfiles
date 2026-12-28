@@ -21,25 +21,62 @@ enum ForeignDrop {
         return u
     }
 
+    /// Collects file-promise callbacks on the main queue without `DispatchGroup` (issue 6979).
+    /// A single `NSFilePromiseReceiver` can invoke its `reader` block multiple times (legacy
+    /// `NSFilesPromisePboardType` drags such as Cyberduck < 9.8 bundle multiple files on one
+    /// pasteboard item) or zero times (if the source cancels with no names), so pairing one
+    /// `group.enter()` per receiver with `group.leave()` in `reader` traps libdispatch.
+    final class PromiseCollector: @unchecked Sendable {
+        private var remaining = 0
+        private var made: [URL] = []
+        private var firstError: Error?
+        private let done: ([URL], Error?) -> Void
+
+        init(done: @escaping ([URL], Error?) -> Void) {
+            self.done = done
+        }
+
+        /// Called synchronously on the main thread right after `receivePromisedFiles(...)`
+        /// returns, when `r.fileNames` has been populated for that receiver.
+        func expect(_ count: Int) {
+            precondition(Thread.isMainThread)
+            remaining += max(0, count)
+        }
+
+        func record(url: URL, error: Error?) {
+            DispatchQueue.main.async {
+                if self.remaining > 0 {
+                    if let error { self.firstError = self.firstError ?? error } else { self.made.append(url) }
+                    self.remaining -= 1
+                    if self.remaining == 0 {
+                        let urls = self.made
+                        let err = self.firstError
+                        self.made = []
+                        self.firstError = nil
+                        self.done(urls, err)
+                    }
+                } else if let error {
+                    self.done([], error)
+                } else {
+                    self.done([url], nil)
+                }
+            }
+        }
+    }
+
     /// Writes what was dropped into `dest`; `done` gets the new items (on the main thread).
     static func receive(_ info: NSDraggingInfo, into dest: URL, done: @escaping ([URL], Error?) -> Void) {
         let pb = info.draggingPasteboard
         if let receivers = pb.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver], !receivers.isEmpty {
             let queue = OperationQueue()
             queue.qualityOfService = .userInitiated
-            var made: [URL] = []
-            var firstError: Error?
-            let group = DispatchGroup()
+            let collector = PromiseCollector(done: done)
             for r in receivers {
-                group.enter()
                 r.receivePromisedFiles(atDestination: dest, options: [:], operationQueue: queue) { url, error in
-                    DispatchQueue.main.async {
-                        if let error { firstError = firstError ?? error } else { made.append(url) }
-                        group.leave()
-                    }
+                    collector.record(url: url, error: error)
                 }
+                collector.expect(r.fileNames.count)
             }
-            group.notify(queue: .main) { done(made, firstError) }
             return
         }
         let name = suggestedName(pb)

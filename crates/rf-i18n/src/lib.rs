@@ -360,49 +360,34 @@ fn locale_blob(i: usize) -> Option<&'static [u8]> {
     LOCALE_DATA.get(start..end)
 }
 
-/// Unpacks one deflated binary table written by build.rs; a corrupt one returns empty (and falls back to English).
+/// Unpacks one language written by build.rs: its texts in the order of the ids at the front of `LOCALE_DATA`, `\0` between them,
+/// `\u{1}` for one it does not have. A corrupt one returns empty (and falls back to English).
 fn unpack(code: &str, packed: &[u8]) -> LocaleTable {
     use std::io::Read as _;
-    let mut raw = Vec::new();
-    if let Err(e) = flate2::read::DeflateDecoder::new(packed).read_to_end(&mut raw) {
+    let mut text = String::new();
+    if let Err(e) = flate2::read::DeflateDecoder::new(packed).read_to_string(&mut text) {
         log::warn!("i18n: {code} could not be unpacked: {e}");
         return LocaleTable::empty();
     }
-    if raw.len() < 8 {
-        log::warn!("i18n: {code} truncated header");
+    let (ids, _) = LOCALE_DATA[..LOCALE_IDS * 4].as_chunks::<4>();
+    if text.split('\0').count() != ids.len() {
+        log::warn!("i18n: {code} has another number of texts than ids");
         return LocaleTable::empty();
     }
-    let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-    let text_len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
-    let index_end = match count.checked_mul(6).and_then(|n| n.checked_add(8)) {
-        Some(end) if end.checked_add(text_len) == Some(raw.len()) => end,
-        _ => {
-            log::warn!("i18n: {code} invalid table length");
-            return LocaleTable::empty();
+    let mut entries = Vec::with_capacity(ids.len());
+    let mut off = 0usize;
+    for (id, one) in ids.iter().zip(text.split('\0')) {
+        if one != "\u{1}" {
+            let Ok(len) = u16::try_from(one.len()) else {
+                log::warn!("i18n: {code} has a text that is too long");
+                return LocaleTable::empty();
+            };
+            entries.push((u32::from_le_bytes(*id), off as u32, len));
         }
-    };
-    let text = match std::str::from_utf8(&raw[index_end..]) {
-        Ok(s) => s,
-        Err(e) => {
-            log::warn!("i18n: {code} invalid UTF-8: {e}");
-            return LocaleTable::empty();
-        }
-    };
-    let mut entries = Vec::with_capacity(count);
-    let mut off = 0u32;
-    for chunk in raw[8..index_end].chunks_exact(6) {
-        let id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
-        let len = u16::from_le_bytes(chunk[4..6].try_into().unwrap());
-        let end = off as usize + len as usize;
-        if !text.is_char_boundary(off as usize) || end > text.len() || !text.is_char_boundary(end) {
-            log::warn!("i18n: {code} invalid text slice");
-            return LocaleTable::empty();
-        }
-        entries.push((id, off, len));
-        off = end as u32;
+        off += one.len() + 1;
     }
-    let leaked: &'static str = Box::leak(text.to_owned().into_boxed_str());
-    LocaleTable { text: leaked, entries: entries.into_boxed_slice() }
+    entries.sort_unstable_by_key(|e| e.0);
+    LocaleTable { text: Box::leak(text.into_boxed_str()), entries: entries.into_boxed_slice() }
 }
 
 fn table(i: u16) -> Option<&'static LocaleTable> {
@@ -682,6 +667,8 @@ mod tests {
         assert_eq!(pct(53.), "%53");
         set(Lang::En);
         assert_eq!(t("Yeni klasör"), "New folder");
+        assert_eq!(t("Pil azaldı"), "Low battery");
+        assert_eq!(t("Pilde"), "On battery");
         assert_eq!(items(1), "1 item");
         assert_eq!(items(3), "3 items");
         assert_eq!(items_selected(2), "2 items selected");

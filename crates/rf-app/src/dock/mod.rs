@@ -62,7 +62,7 @@ mod grow_host;
 mod grow_head;
 mod grow_view;
 mod host;
-// HyperIsland: the middle island grows upwards for short alerts (a setting, off by default)
+// HyperIsland: a capsule above the middle island for short alerts (a setting, off by default)
 pub(crate) mod hyperisland;
 pub(crate) use host::{dock_edge, secondary_dock_monitors};
 mod hover_preview;
@@ -80,6 +80,8 @@ mod net_speed;
 mod notif_model;
 mod notif_state;
 mod notif_view;
+// an app started from a dock opens on that dock's screen (a setting, off by default)
+mod open_here;
 pub(crate) mod own_pins;
 pub(crate) mod parts;
 pub(crate) mod parts_status;
@@ -107,7 +109,7 @@ mod task_feed;
 mod tone;
 mod tray_overflow;
 pub(crate) mod tray_feed;
-mod tray_source;
+pub(crate) mod tray_source;
 mod tray_strip;
 mod tray_tip;
 // the weather's condition in words, and Settings' card for the weather from the PC's position

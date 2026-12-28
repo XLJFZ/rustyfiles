@@ -150,6 +150,109 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Records a file opened from here in `recently-used.xbel`, so Home's "Recent" has it and so do the other programs' recent lists
+/// (nothing else wrote it: only GTK's and KDE's programs do, so a file opened from rustyfiles was never there). A folder or an
+/// address is not recorded. Best effort: a list that cannot be read or written is left alone.
+pub fn note(path: &Path) {
+    if !path.is_absolute() || !path.is_file() {
+        return;
+    }
+    let Some(dir) = dir() else { return };
+    let mime = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(crate::openwith::mime_for_ext)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    if let Err(e) = note_in(&dir, path, &mime, chrono::Utc::now()) {
+        log::warn!("recent files: {e}");
+    }
+}
+
+fn note_in(dir: &Path, path: &Path, mime: &str, now: chrono::DateTime<chrono::Utc>) -> std::io::Result<()> {
+    let mut file = dir.join("recently-used.xbel");
+    // (a list kept in a dotfiles repository is a link: the file it points to is written, the link stays)
+    if let Ok(real) = std::fs::canonicalize(&file) {
+        file = real;
+    }
+    // (one at a time: several files opened at once would each write the list they read, and all but the last be lost)
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let old = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        // (a list that cannot be read is not replaced by one with a single item)
+        Err(e) => return Err(e),
+    };
+    let stamp = now.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
+    let Some(text) = with_recorded(&old, path, mime, &stamp) else { return Ok(()) };
+    std::fs::create_dir_all(dir)?;
+    let scratch = file.with_file_name(format!("recently-used.xbel.rf-{}", std::process::id()));
+    // (readable by its owner only, as GTK writes it: the list says what was opened)
+    let written = {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = std::fs::remove_file(&scratch);
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&scratch).and_then(|mut f| f.write_all(text.as_bytes()))
+    };
+    if let Err(e) = written.and_then(|()| std::fs::rename(&scratch, &file)) {
+        let _ = std::fs::remove_file(&scratch);
+        return Err(e);
+    }
+    Ok(())
+}
+
+const XBEL_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xbel version=\"1.0\"\n      xmlns:bookmark=\"http://www.freedesktop.org/standards/desktop-bookmarks\"\n      xmlns:mime=\"http://www.freedesktop.org/standards/shared-mime-info\"\n>\n";
+
+/// `text` (a `recently-used.xbel`, empty for none yet) with `path` used at `stamp`: the times of its bookmark when it has one
+/// (however its address is written), else a new bookmark at the end. `None` for a file that is not an xbel list this can add to
+/// (it is left as it is).
+fn with_recorded(text: &str, path: &Path, mime: &str, stamp: &str) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let entry = format!(
+        "  <bookmark href=\"{uri}\" added=\"{stamp}\" modified=\"{stamp}\" visited=\"{stamp}\">\n    <info>\n      <metadata owner=\"http://freedesktop.org\">\n        <mime:mime-type type=\"{}\"/>\n        <bookmark:applications>\n          <bookmark:application name=\"rustyfiles\" exec=\"&apos;rustyfiles %u&apos;\" modified=\"{stamp}\" count=\"1\"/>\n        </bookmark:applications>\n      </metadata>\n    </info>\n  </bookmark>\n",
+        mime.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
+    );
+    if text.trim().is_empty() {
+        return Some(format!("{XBEL_HEAD}{entry}</xbel>\n"));
+    }
+    // (the new bookmark's prefixes must be declared by the file)
+    if !text.contains("xmlns:bookmark") || !text.contains("xmlns:mime") {
+        return None;
+    }
+    let close = text.rfind("</xbel>")?;
+    let mut from = 0;
+    while let Some(at) = text[from..].find("<bookmark ") {
+        let start = from + at + "<bookmark ".len();
+        let Some(len) = text[start..].find('>') else { break };
+        let tag = &text[start..start + len];
+        if attr(tag, "href").and_then(|h| file_uri_path(&unescape(h))).is_some_and(|p| p == path) {
+            let tag = set_attr(&set_attr(tag, "modified", stamp), "visited", stamp);
+            return Some(format!("{}{}{}", &text[..start], tag, &text[start + len..]));
+        }
+        from = start + len;
+    }
+    Some(format!("{}{}{}", &text[..close], entry, &text[close..]))
+}
+
+/// `tag` with `name="value"`: the attribute's value replaced, or the attribute added at the end.
+fn set_attr(tag: &str, name: &str, value: &str) -> String {
+    match attr(tag, name) {
+        Some(old) => {
+            let start = old.as_ptr() as usize - tag.as_ptr() as usize;
+            format!("{}{}{}", &tag[..start], value, &tag[start + old.len()..])
+        }
+        None => format!("{tag} {name}=\"{value}\""),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +284,60 @@ mod tests {
         assert_eq!(parse_time("2025-01-01T00:00:00+02:00"), None);
         assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
         assert!(parse(r#"<bookmark href="file:///a" />"#).is_empty(), "no time: not listed");
+    }
+
+    #[test]
+    fn an_opened_file_is_added_once_and_the_list_keeps_what_it_had() {
+        let when = "2026-12-27T01:00:00.000000Z";
+        let old = "<?xml version=\"1.0\"?>\n<xbel version=\"1.0\" xmlns:bookmark=\"b\" xmlns:mime=\"m\">\n  <bookmark href=\"file:///home/u/old.txt\" added=\"2025-01-01T00:00:00Z\" modified=\"2025-01-01T00:00:00Z\" visited=\"2025-01-01T00:00:00Z\">\n  </bookmark>\n</xbel>\n";
+        let new = with_recorded(old, Path::new("/home/u/a b&c.txt"), "text/plain", when).unwrap();
+        assert!(new.starts_with(&old[..old.len() - "</xbel>\n".len()]), "what was there is kept as it was");
+        assert!(new.contains("href=\"file:///home/u/a%20b%26c.txt\""));
+        assert!(new.contains("<mime:mime-type type=\"text/plain\"/>"));
+        let items = parse(&new);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1], (PathBuf::from("/home/u/a b&c.txt"), 1_798_333_200_000));
+        // (opened again later: its times are renewed, no second bookmark)
+        let later = with_recorded(&new, Path::new("/home/u/a b&c.txt"), "text/plain", "2026-12-27T02:00:00.000000Z").unwrap();
+        assert_eq!(parse(&later).len(), 2);
+        assert_eq!(parse(&later)[1].1, 1_798_336_800_000);
+    }
+
+    #[test]
+    fn a_bookmark_written_another_way_is_found_and_renewed() {
+        // (GTK leaves characters such as "," and "@" as they are; the file is the same one)
+        let old = "<xbel version=\"1.0\" xmlns:bookmark=\"b\" xmlns:mime=\"m\">\n  <bookmark href=\"file:///home/u/a,b@c.txt\" added=\"2025-01-01T00:00:00Z\" modified=\"2025-01-01T00:00:00Z\" visited=\"2025-01-01T00:00:00Z\">\n    <info/>\n  </bookmark>\n</xbel>\n";
+        let new = with_recorded(old, Path::new("/home/u/a,b@c.txt"), "text/plain", "2026-12-27T01:00:00.000000Z").unwrap();
+        assert_eq!(new.matches("<bookmark ").count(), 1);
+        assert!(new.contains("href=\"file:///home/u/a,b@c.txt\" added=\"2025-01-01T00:00:00Z\" modified=\"2026-12-27T01:00:00.000000Z\" visited=\"2026-12-27T01:00:00.000000Z\""));
+        assert!(new.contains("<info/>"));
+    }
+
+    #[test]
+    fn a_list_that_is_none_is_made_and_one_that_is_not_an_xbel_list_is_left_alone() {
+        let made = with_recorded("", Path::new("/tmp/x.png"), "image/png", "2026-12-27T01:00:00.000000Z").unwrap();
+        assert!(made.starts_with("<?xml") && made.ends_with("</xbel>\n"));
+        assert_eq!(parse(&made).len(), 1);
+        assert_eq!(with_recorded("not xml at all", Path::new("/tmp/x.png"), "image/png", "t"), None);
+        assert_eq!(with_recorded("<xbel version=\"1.0\"></xbel>", Path::new("/tmp/x.png"), "image/png", "t"), None, "no prefixes declared");
+    }
+
+    #[test]
+    fn noting_a_file_writes_the_list_in_the_data_folder() {
+        let dir = std::env::temp_dir().join(format!("rf-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("some file.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let data = dir.join("data");
+        let now = chrono::DateTime::from_timestamp(1_798_333_200, 0).unwrap();
+        note_in(&data, &file, "text/plain", now).unwrap();
+        note_in(&data, &file, "text/plain", now + chrono::Duration::hours(1)).unwrap();
+        let text = std::fs::read_to_string(data.join("recently-used.xbel")).unwrap();
+        assert_eq!(parse(&text), [(file.clone(), 1_798_336_800_000)]);
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(data.join("recently-used.xbel")).unwrap().permissions().mode() & 0o777, 0o600, "its owner's only");
+        assert!(std::fs::read_dir(&data).unwrap().all(|e| e.unwrap().file_name() == "recently-used.xbel"), "no scratch file is left");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

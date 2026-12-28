@@ -31,6 +31,7 @@
 
 pub mod args;
 pub mod choices;
+pub mod drag_picture;
 pub mod drop;
 pub mod geometry;
 pub mod label;

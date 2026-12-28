@@ -110,15 +110,20 @@ pub fn network_shortcuts() -> Vec<(String, PathBuf)> {
     let Some(dir) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Network Shortcuts")) else {
         return Vec::new();
     };
+    shortcuts_in(&dir)
+}
+
+fn shortcuts_in(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<(String, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let p = e.path();
             let lnk = p.join("target.lnk");
-            let target = crate::shortcut::resolve(&lnk).ok()?.target;
+            let mut target = crate::shortcut::resolve(&lnk).ok()?.target;
             if target.as_os_str().is_empty() {
-                return None;
+                // an FTP site has no path, only an address: without this it was missing from the network locations
+                target = crate::shortcut::ftp_address(&lnk)?;
             }
             Some((e.file_name().to_string_lossy().into_owned(), target))
         })
@@ -298,6 +303,33 @@ mod tests {
         assert_eq!(server_root(Path::new(r"\\nas\share")), None);
         assert_eq!(server_root(Path::new(r"\\?\C:\x")), None);
         assert_eq!(server_root(Path::new(r"C:\x")), None);
+    }
+
+    #[test]
+    fn an_ftp_site_added_in_windows_is_listed() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::{ILFree, IShellLinkW, SHParseDisplayName, ShellLink};
+        use windows::core::{Interface, PCWSTR, w};
+        crate::shell::ensure_com();
+        let dir = std::env::temp_dir().join(format!("rf-netloc-{}", std::process::id()));
+        let place = dir.join("Phone");
+        std::fs::create_dir_all(&place).unwrap();
+        unsafe {
+            let mut pidl = std::ptr::null_mut();
+            SHParseDisplayName(w!("ftp://192.0.2.1/"), None, &mut pidl, 0, None).unwrap();
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetIDList(pidl).unwrap();
+            ILFree(Some(pidl));
+            let to = crate::wide::wide(place.join("target.lnk"));
+            link.cast::<IPersistFile>().unwrap().Save(PCWSTR(to.as_ptr()), true).unwrap();
+        }
+        let plain = crate::shortcut::resolve(&place.join("target.lnk")).unwrap().target;
+        let got = shortcuts_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("GetPath gave {plain:?}, listed {got:?}");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "Phone");
+        assert!(got[0].1.to_string_lossy().trim_end_matches('/').eq_ignore_ascii_case("ftp://192.0.2.1"), "{got:?}");
     }
 
     #[test]

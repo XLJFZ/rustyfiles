@@ -179,12 +179,32 @@ pub fn has_drop_handler(p: &Path) -> bool {
     }
 }
 
+/// Puts `path` on the desktop.
+///
+/// WHY THE REGISTRY VALUE (issue 6482): with a plain colour as the background Windows keeps `BackgroundType` at 1, and only Explorer
+/// takes it back when a picture is set. With no Explorer it stayed, and the desktop went on drawing the colour over every picture chosen.
+/// Before the call, as the call is what tells the desktop to read again. Slideshow and Spotlight keep theirs: those show pictures anyway,
+/// and a theme's slideshow sets its own through here (`desktop::themewall`).
 pub fn set_wallpaper(path: &Path) -> anyhow::Result<()> {
     let mut w = wide(path);
-    unsafe {
-        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_mut_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)?;
+    let kind = windows_registry::CURRENT_USER.options().read().write().open(rf_core::desktop::wallpaper::KEY_WALLPAPERS).ok();
+    let was_colour = kind.as_ref().filter(|k| plain_colour(k.get_u32(BACKGROUND_TYPE).ok()));
+    if let Some(k) = was_colour {
+        let _ = k.set_u32(BACKGROUND_TYPE, 0);
     }
-    Ok(())
+    let set = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_mut_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
+    if set.is_err() && let Some(k) = was_colour {
+        let _ = k.set_u32(BACKGROUND_TYPE, 1);
+    }
+    Ok(set?)
+}
+
+const BACKGROUND_TYPE: &str = "BackgroundType";
+
+/// Whether this `BackgroundType` is a plain colour.
+fn plain_colour(background_type: Option<u32>) -> bool {
+    use rf_core::desktop::wallpaper::BackgroundKind;
+    BackgroundKind::from_registry(background_type) == BackgroundKind::SolidColor
 }
 
 /// Installs a font for the current user: copies it into
@@ -226,6 +246,15 @@ pub fn fonts_changed() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 6482: only a plain colour has to give way to the picture; a slideshow keeps its type (`desktop::themewall` turns it).
+    #[test]
+    fn only_a_plain_colour_background_gives_way_to_a_picture() {
+        assert!(plain_colour(Some(1)));
+        for other in [None, Some(0), Some(2), Some(3), Some(9)] {
+            assert!(!plain_colour(other), "{other:?}");
+        }
+    }
 
     #[test]
     fn only_a_type_with_a_drop_handler_takes_files_dropped_on_it() {

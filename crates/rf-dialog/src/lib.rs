@@ -26,7 +26,7 @@ pub(crate) fn log(line: &str) {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 << 10) {
         let _ = std::fs::remove_file(&path);
     }
-    let _ = std::fs::create_dir_all(&dir);
+    // (no folder is made: after an uninstall this DLL may still be asked, and must not bring rustyfiles' folder back)
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let app = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
@@ -189,8 +189,8 @@ mod com {
         folder: Option<String>,
         default_folder: Option<String>,
         file_name: String,
-        /// The app added its own controls: only the real dialog can show them.
-        customized: bool,
+        /// The controls the app added, as the log names them: only the real dialog can show them.
+        customized: Vec<String>,
         sinks: Vec<(u32, IFileDialogEvents)>,
         /// The properties the app gave with SetProperties (a save dialog hands them back).
         properties: Option<IPropertyStore>,
@@ -419,8 +419,9 @@ mod com {
             }
             let _shown = Shown(&self.st);
             let off = std::env::var_os("RUSTYFILES_DIALOG_OFF").is_some();
-            if off || self.st.borrow().customized {
-                crate::log(&format!("show: Windows' dialog (customized={})", self.st.borrow().customized));
+            let controls = self.st.borrow().customized.join(", ");
+            if off || !controls.is_empty() {
+                crate::log(&format!("show: Windows' dialog (the program's own controls: {controls})"));
                 return unsafe { self.real.Show(Some(owner)) };
             }
             let folder_label = self.folder_label();
@@ -496,7 +497,8 @@ mod com {
             crate::log(&format!("show: {:?} picked {} item(s), {} event sink(s)", req.mode, resp.paths.len(), self.st.borrow().sinks.len()));
             {
                 let mut st = self.st.borrow_mut();
-                st.type_index = resp.filter_index.max(1);
+                // (an app that set no file types gets 0, as from Windows' dialog: Flutter reads 1 as the first entry of its empty list, issue 5705)
+                st.type_index = if st.filters.is_empty() { 0 } else { resp.filter_index.max(1) };
                 st.file_name = std::path::Path::new(&resp.paths[0]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 st.result = Some(resp.paths.clone());
             }
@@ -885,11 +887,21 @@ mod com {
         }
     }
 
-    /// Every control the app adds marks the dialog as one only Windows' own can show.
+    /// One of the app's own controls for the log: the call and the text on it (never what an edit box or a line of text holds: that
+    /// can be the user's own).
+    fn control(call: &str, label: &PCWSTR) -> String {
+        // SAFETY: the app's own NUL-terminated text, valid for the call it passed it with
+        let label = if label.is_null() { String::new() } else { unsafe { label.to_string() }.unwrap_or_default() };
+        format!("{call} {label:?}")
+    }
+
+    /// Every control the app adds marks the dialog as one only Windows' own can show, and is named in the log: which control it is
+    /// decides whether the rustyfiles picker could do without it (issue 6241, Edge's upload dialog).
     macro_rules! custom {
         ($self:ident, $mark:expr, $call:expr) => {{
-            if $mark {
-                $self.st.borrow_mut().customized = true;
+            let mark: Option<String> = $mark;
+            if let Some(control) = mark {
+                $self.st.borrow_mut().customized.push(control);
             }
             let c: IFileDialogCustomize = $self.real.cast()?;
             #[allow(unused_unsafe)]
@@ -901,85 +913,85 @@ mod com {
 
     impl IFileDialogCustomize_Impl for Dialog_Impl {
         fn EnableOpenDropDown(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.EnableOpenDropDown(id))
+            custom!(self, Some("EnableOpenDropDown".into()), |c: IFileDialogCustomize| c.EnableOpenDropDown(id))
         }
         fn AddMenu(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddMenu(id, *label))
+            custom!(self, Some(control("AddMenu", label)), |c: IFileDialogCustomize| c.AddMenu(id, *label))
         }
         fn AddPushButton(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddPushButton(id, *label))
+            custom!(self, Some(control("AddPushButton", label)), |c: IFileDialogCustomize| c.AddPushButton(id, *label))
         }
         fn AddComboBox(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddComboBox(id))
+            custom!(self, Some("AddComboBox".into()), |c: IFileDialogCustomize| c.AddComboBox(id))
         }
         fn AddRadioButtonList(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddRadioButtonList(id))
+            custom!(self, Some("AddRadioButtonList".into()), |c: IFileDialogCustomize| c.AddRadioButtonList(id))
         }
         fn AddCheckButton(&self, id: u32, label: &PCWSTR, checked: WBOOL) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddCheckButton(id, *label, checked.as_bool()))
+            custom!(self, Some(control("AddCheckButton", label)), |c: IFileDialogCustomize| c.AddCheckButton(id, *label, checked.as_bool()))
         }
         fn AddEditBox(&self, id: u32, text: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddEditBox(id, *text))
+            custom!(self, Some("AddEditBox".into()), |c: IFileDialogCustomize| c.AddEditBox(id, *text))
         }
         fn AddSeparator(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddSeparator(id))
+            custom!(self, Some("AddSeparator".into()), |c: IFileDialogCustomize| c.AddSeparator(id))
         }
         fn AddText(&self, id: u32, text: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddText(id, *text))
+            custom!(self, Some("AddText".into()), |c: IFileDialogCustomize| c.AddText(id, *text))
         }
         fn SetControlLabel(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlLabel(id, *label))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlLabel(id, *label))
         }
         fn GetControlState(&self, id: u32) -> Result<CDCONTROLSTATEF> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetControlState(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetControlState(id))
         }
         fn SetControlState(&self, id: u32, state: CDCONTROLSTATEF) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlState(id, state))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlState(id, state))
         }
         fn GetEditBoxText(&self, id: u32) -> Result<*mut u16> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetEditBoxText(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetEditBoxText(id))
         }
         fn SetEditBoxText(&self, id: u32, text: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetEditBoxText(id, *text))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetEditBoxText(id, *text))
         }
         fn GetCheckButtonState(&self, id: u32) -> Result<WBOOL> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetCheckButtonState(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetCheckButtonState(id))
         }
         fn SetCheckButtonState(&self, id: u32, checked: WBOOL) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetCheckButtonState(id, checked.as_bool()))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetCheckButtonState(id, checked.as_bool()))
         }
         fn AddControlItem(&self, id: u32, item: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.AddControlItem(id, item, *label))
+            custom!(self, None, |c: IFileDialogCustomize| c.AddControlItem(id, item, *label))
         }
         fn RemoveControlItem(&self, id: u32, item: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.RemoveControlItem(id, item))
+            custom!(self, None, |c: IFileDialogCustomize| c.RemoveControlItem(id, item))
         }
         fn RemoveAllControlItems(&self, id: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.RemoveAllControlItems(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.RemoveAllControlItems(id))
         }
         fn GetControlItemState(&self, id: u32, item: u32) -> Result<CDCONTROLSTATEF> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetControlItemState(id, item))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetControlItemState(id, item))
         }
         fn SetControlItemState(&self, id: u32, item: u32, state: CDCONTROLSTATEF) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlItemState(id, item, state))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlItemState(id, item, state))
         }
         fn GetSelectedControlItem(&self, id: u32) -> Result<u32> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetSelectedControlItem(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetSelectedControlItem(id))
         }
         fn SetSelectedControlItem(&self, id: u32, item: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetSelectedControlItem(id, item))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetSelectedControlItem(id, item))
         }
         fn StartVisualGroup(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.StartVisualGroup(id, *label))
+            custom!(self, Some(control("StartVisualGroup", label)), |c: IFileDialogCustomize| c.StartVisualGroup(id, *label))
         }
         fn EndVisualGroup(&self) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.EndVisualGroup())
+            custom!(self, None, |c: IFileDialogCustomize| c.EndVisualGroup())
         }
         fn MakeProminent(&self, id: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.MakeProminent(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.MakeProminent(id))
         }
         fn SetControlItemText(&self, id: u32, item: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlItemText(id, item, *label))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlItemText(id, item, *label))
         }
     }
 
@@ -1352,6 +1364,28 @@ mod com {
             }
             fn OnOverwrite(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_OVERWRITE_RESPONSE> {
                 Ok(FDEOR_DEFAULT)
+            }
+        }
+
+        /// Issue 5705 (Reqable, a Flutter app): Windows' dialog answers type 0 after a pick when the app set no file types, and the
+        /// app takes 1 for the first entry of a list that is empty.
+        #[test]
+        fn a_pick_without_file_types_has_type_zero() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let types = [COMDLG_FILTERSPEC { pszName: w!("Text"), pszSpec: w!("*.txt") }, COMDLG_FILTERSPEC { pszName: w!("All"), pszSpec: w!("*.*") }];
+            let picked = std::env::temp_dir().join("export.har").to_string_lossy().into_owned();
+            for (types, answered, expected) in [(&types[..0], 1, 0), (&types[..], 0, 1), (&types[..], 2, 2)] {
+                let dialog: IFileSaveDialog = Dialog::new(true).unwrap().into();
+                CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![picked.clone()], filter_index: answered, windows: false }));
+                unsafe {
+                    if !types.is_empty() {
+                        dialog.SetFileTypes(types).unwrap();
+                    }
+                    dialog.Show(None).unwrap();
+                    assert_eq!(dialog.GetFileTypeIndex().unwrap(), expected, "{} types, {answered} answered", types.len());
+                }
             }
         }
 

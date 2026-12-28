@@ -325,7 +325,7 @@ fn is_guid(id: &str) -> bool {
 }
 
 /// Convert a package full name to its package family name.
-fn package_family(full_name: &str) -> Option<String> {
+pub(crate) fn package_family(full_name: &str) -> Option<String> {
     let parts: Vec<_> = full_name.split('_').collect();
     if parts.len() != 5 || parts[0].is_empty() || parts[4].is_empty() || !parts[1].bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
@@ -361,11 +361,23 @@ fn package_app_id(full_name: &str, relative: &str, xml: &str) -> Option<String> 
 pub(crate) fn manifest_app_id(full_name: &str, relative: &str, xml: &str, unique: bool) -> Option<String> {
     let family = package_family(full_name)?;
     let doc = roxmltree::Document::parse(&xml).ok()?;
-    let mut entries = doc.descendants().filter(|n| {
+    let entries: Vec<_> = doc.descendants().filter(|n| {
         n.is_element() && n.tag_name().name() == "Application" && n.attribute("Executable").is_some_and(|exe| exe.replace('/', "\\").eq_ignore_ascii_case(&relative))
-    });
-    let app_id = entries.next()?.attribute("Id")?;
-    if unique && (app_id.is_empty() || entries.next().is_some()) {
+    }).collect();
+    let entry = if unique && entries.len() > 1 {
+        // ChatGPT has a second entry for the same program that Start does not show (issue 6251): the one that it shows is the app
+        let hidden = |n: &roxmltree::Node| n.descendants().any(|v| v.attribute("AppListEntry").is_some_and(|a| a.eq_ignore_ascii_case("none")));
+        let mut shown = entries.iter().filter(|n| !hidden(n));
+        let first = shown.next()?;
+        if shown.next().is_some() {
+            return None;
+        }
+        first
+    } else {
+        entries.first()?
+    };
+    let app_id = entry.attribute("Id")?;
+    if unique && app_id.is_empty() {
         return None;
     }
     Some(format!("{family}!{app_id}"))
@@ -457,13 +469,15 @@ pub fn launch(app: &App) -> anyhow::Result<()> {
         }
         anyhow::bail!("Windows' Run dialog could not be opened");
     }
-    // A packaged app that Windows started ahead of time and kept suspended waits for Explorer to wake it; with no Explorer the shell's
-    // open hands it over and it can stay on its start (Notepad coming up 30-60 s after a click in Start in shell mode while a .txt
-    // opened at once, Discord on 1.3.3-beta.1 and again on 1.3.4-beta.3). The wake is started BEFORE the shell's open, as the
-    // activation's way does (`activate::packaged_with`): the open is synchronous (`SEE_MASK_NOASYNC`) and can wait on the very app
-    // that is still suspended, so waking it only after the open came back was too late.
-    if let Some(family) = crate::plm::family_of_aumid(&app.id) {
-        crate::plm::after_launch(family);
+    // A packaged app that Windows started ahead of time and kept suspended waits for Explorer to wake it. With no Explorer the shell's
+    // open of its entry is synchronous (`SEE_MASK_NOASYNC`) and can wait on that very app: Notepad came up 30-60 s after a click in
+    // Start in shell mode, while the Dock's icon opened it at once (Discord, 1.3.3-beta.1 to 1.3.5-beta.2; waking it before the open was
+    // not enough). So Start goes the Dock's way there: the activation, which is waited for only shortly and wakes the app itself.
+    if let Some(id) = activated_first(&app.id, crate::shell_switch::explorer_is_shell()) {
+        match crate::activate::packaged_with(id, "", crate::activate::Late::Shell) {
+            Ok(()) => return Ok(()),
+            Err(e) => log::info!("apps: {:?} was not activated ({e}); the shell is asked", app.name),
+        }
     }
     let first = match crate::shellfolder::open(&app.parsing()) {
         Ok(()) => return Ok(()),
@@ -476,6 +490,11 @@ pub fn launch(app: &App) -> anyhow::Result<()> {
         }
         Err(second) => Err(anyhow::anyhow!("{first}; directly: {second}")),
     }
+}
+
+/// The id to activate before the shell is asked: a packaged app's, when Explorer is not the shell.
+fn activated_first(id: &str, explorer_is_shell: bool) -> Option<&str> {
+    (!explorer_is_shell && crate::plm::family_of_aumid(id).is_some()).then_some(id)
 }
 
 /// What is tried for an entry: its shortcut, the program with its arguments, or the packaged app's activation.
@@ -509,7 +528,7 @@ pub fn direct_way_of(app: &App) -> Direct {
     let parsing = app.parsing();
     let target = crate::dock::startapps::target_of(&parsing);
     let args = crate::apps_direct::arguments_of(&parsing);
-    let shortcut = target.as_deref().and_then(|t| crate::apps_direct::find_shortcut(&app.name, t));
+    let shortcut = target.as_deref().and_then(|t| crate::apps_direct::find_shortcut(&app.name, t, args.as_deref().unwrap_or_default()));
     direct_way(&app.id, target, args, shortcut)
 }
 
@@ -531,6 +550,14 @@ fn launch_directly(app: &App) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_store_app_is_activated_first_only_without_explorer() {
+        let notepad = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
+        assert_eq!(activated_first(notepad, false), Some(notepad));
+        assert_eq!(activated_first(notepad, true), None, "beside Explorer the shell's open stays the way");
+        assert_eq!(activated_first("Chrome", false), None, "a desktop program");
+    }
+
     #[test]
     fn a_start_menu_shortcut_all_apps_does_not_list_is_added_once() {
         use std::path::PathBuf;

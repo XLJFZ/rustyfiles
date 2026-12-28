@@ -799,7 +799,8 @@ mod tests {
                 assert!(question_in_dialog(mode, true, asking_window), "{mode:?}, asking window: {asking_window}");
             }
         }
-        assert!(!crate::settings::Settings::default().conflict_in_dialog, "off by default");
+        assert!(crate::settings::Settings::default().conflict_in_dialog, "on by default (issue 6414)");
+        assert!(!crate::settings::Settings::parse_migrated("conflict_in_dialog = false\n").unwrap().conflict_in_dialog, "turned off stays off");
         // the strip and the card stay: where the progress shows does not depend on the setting
         assert_eq!(surface(StatusBar, true, false), Surface::Strip);
         assert_eq!(surface(FloatingCard, true, false), Surface::Card);

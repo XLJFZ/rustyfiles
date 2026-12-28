@@ -51,6 +51,28 @@ pub fn resolve(path: &Path) -> anyhow::Result<ShortcutInfo> {
     }
 }
 
+/// The address a shortcut points at when it is an FTP site (`ftp://host/dir`). Such a shortcut names no path ([`resolve`] gives an
+/// empty target): Windows' "Add a network location" keeps the site only as an item of the shell.
+pub fn ftp_address(path: &Path) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{ILFree, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
+    ensure_com();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let w = wide(path);
+        file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+        let pidl = link.GetIDList().ok().filter(|p| !p.is_null())?;
+        let name = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING).ok().map(|p| {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        });
+        ILFree(Some(pidl));
+        name.map(PathBuf::from).filter(|p| crate::ftp::is_ftp(p))
+    }
+}
+
 /// Creates (or overwrites) `link_path` (should end in `.lnk`) pointing at `target`.
 /// The working directory defaults to the target's folder (or the target itself for folders).
 pub fn create(link_path: &Path, target: &Path) -> anyhow::Result<()> {
@@ -176,6 +198,7 @@ pub fn details(path: &Path) -> anyhow::Result<Details> {
 /// The target is only replaced when it changed and is not empty, so links to non-file-system items
 /// (whose target is an ID list) keep it.
 pub fn save(path: &Path, d: &Details) -> anyhow::Result<()> {
+    crate::fileops::refuse_look_alike(path)?;
     let (link, file) = load_link(path)?;
     unsafe {
         let mut buf = vec![0u16; 32768];

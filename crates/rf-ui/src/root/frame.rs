@@ -11,6 +11,21 @@ fn margins(tiled: Tiling, width: Pixels) -> Edges<Pixels> {
     Edges { top: side(tiled.top), bottom: side(tiled.bottom), left: side(tiled.left), right: side(tiled.right) }
 }
 
+// The room inside the shadow and the border, in the surface's coordinates.
+pub(super) fn content(surface: Bounds<Pixels>, tiled: Tiling) -> Bounds<Pixels> {
+    let (gap, line) = (margins(tiled, INSET), margins(tiled, BORDER));
+    Bounds::from_corners(
+        point(surface.left() + gap.left + line.left, surface.top() + gap.top + line.top),
+        point(surface.right() - gap.right - line.right, surface.bottom() - gap.bottom - line.bottom),
+    )
+}
+
+// What takes the pointer: the visible window and the outer half of the bands
+// of `handles`. The rest of the shadow belongs to what is behind it.
+pub(super) fn input(surface: Bounds<Pixels>, tiled: Tiling) -> Bounds<Pixels> {
+    surface.extend(margins(tiled, RESIZE - INSET))
+}
+
 // A line for each free side and a point for each free corner. Expand them
 // equally in both directions so the cursor and the click use the same band.
 fn handles(bounds: Bounds<Pixels>, tiled: Tiling) -> [Option<(ResizeEdge, Bounds<Pixels>)>; 8] {
@@ -120,6 +135,28 @@ mod tests {
         assert_eq!(hit(298., 100.), Some(ResizeEdge::Right));
         assert_eq!(hit(300., 10.), None);
         assert!(handles(rect, Tiling::tiled()).into_iter().all(|zone| zone.is_none()));
+    }
+
+    #[test]
+    fn the_content_ends_inside_the_shadow_and_the_border() {
+        let surface = Bounds::new(point(px(0.), px(0.)), size(px(300.), px(200.)));
+        assert_eq!(content(surface, Tiling::default()), surface.inset(INSET + BORDER));
+        assert_eq!(content(surface, Tiling::tiled()), surface);
+        let left = content(surface, Tiling { left: true, ..Default::default() });
+        assert_eq!((left.left(), left.right()), (px(0.), px(300.) - INSET - BORDER));
+    }
+
+    #[test]
+    fn the_shadow_beyond_the_resize_bands_takes_no_input() {
+        let surface = Bounds::new(point(px(0.), px(0.)), size(px(300.), px(200.)));
+        for tiled in [Tiling::default(), Tiling::tiled(), Tiling { left: true, ..Default::default() }] {
+            let input = input(surface, tiled);
+            let visible = surface.extend(margins(tiled, -INSET));
+            let bands = handles(visible, tiled).into_iter().flatten().map(|(_, rect)| rect.intersect(&surface));
+            assert_eq!(bands.fold(visible, |all, band| all.union(&band)), input);
+        }
+        assert_eq!(input(surface, Tiling::default()), surface.inset(px(16.)));
+        assert_eq!(input(surface, Tiling::tiled()), surface);
     }
 
     #[test]

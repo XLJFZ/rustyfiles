@@ -264,16 +264,12 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
         let done = self.done
         close()
         Task.detached(priority: .userInitiated) {
-            let result = Result { try op.perform() }
+            let (undo, missed) = op.perform()
             await MainActor.run {
-                switch result {
-                case .success(let undo):
-                    FileUndo.shared.record(undo, title: String(localized: "Bulk Rename"))
-                    done(names)
-                case .failure(let e):
-                    NSAlert(error: e).runModal()
-                    done([])
-                }
+                let title = String(localized: "Bulk Rename"), none = undo.affectedFolders.isEmpty
+                if !none { FileUndo.shared.record(undo, title: title) }
+                FileUndo.tell(missed, title: none ? String(localized: "No item was renamed.") : title)
+                done(missed.isEmpty ? names : [])
             }
         }
     }

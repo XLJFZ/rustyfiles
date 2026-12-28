@@ -1022,7 +1022,8 @@ pub struct Commit {
 /// `git log -1` for `path` (or HEAD when `None`). `None` when there is no such commit.
 pub fn last_commit(root: &Path, path: Option<&Path>) -> Option<Commit> {
     let mut c = git_read(root);
-    c.args(["log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]);
+    // (a name is no pattern: git took "a[1].txt" for "a1.txt" too, and gave whichever was changed last)
+    c.args(["--literal-pathspecs", "log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]);
     if let Some(p) = path {
         c.arg("--").arg(p);
     }

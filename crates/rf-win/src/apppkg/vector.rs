@@ -501,7 +501,7 @@ pub(super) fn render(zip: &mut Zip, arsc: &[u8], xml: &[u8], size: u32) -> Optio
 
 fn rasterize(svg: &str, size: u32) -> Option<Vec<u8>> {
     use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_str(svg, &crate::look::decode::svg_options()).ok()?;
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &crate::look::decode::svg_resolvers()).ok()?;
     let mut pix = tiny_skia::Pixmap::new(size, size)?;
     resvg::render(&tree, tiny_skia::Transform::identity(), &mut pix.as_mut());
     let mut data = pix.take();

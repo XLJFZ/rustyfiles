@@ -10,6 +10,8 @@ pub fn set(lang: Lang) {
     rf_win::tr::set_translator(t);
     rf_archive::tr::set_translator(t);
     rf_archive::set_name_guess(rf_core::legacynames::guess);
+    #[cfg(not(windows))]
+    rf_archive::set_east_asian_names(rf_core::legacynames::east_asian);
     rf_i18n::set(lang);
 }
 
