@@ -85,6 +85,20 @@ pub fn known_folders() -> Vec<(KnownFolder, PathBuf)> {
         .collect()
 }
 
+/// Where Windows puts each of [`known_folders`] when nobody moved it (`C:\Users\name\Downloads`), whether or not it is there.
+pub fn default_places() -> Vec<(KnownFolder, PathBuf)> {
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT_PATH, KF_FLAG_DONT_VERIFY};
+    KnownFolder::PINNED_DEFAULTS
+        .iter()
+        .filter_map(|k| unsafe {
+            let p = SHGetKnownFolderPath(&k.id(), KF_FLAG_DEFAULT_PATH | KF_FLAG_DONT_VERIFY, None).ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s.filter(|s| !s.is_empty()).map(|s| (*k, PathBuf::from(s)))
+        })
+        .collect()
+}
+
 /// Every known folder a tile or a sidebar row can stand for: the user folders, and the ones Explorer lists beside them in a
 /// profile. Their property sheet has a Location tab that moves the folder (Windows keeps that tab on the folder's own item).
 fn all_known_ids() -> Vec<GUID> {

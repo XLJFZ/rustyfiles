@@ -257,7 +257,7 @@ pub struct Holder {
     /// Relative scroll position captured from the collapsed rail when the peek opened before its first layout (`peek_max == 0`),
     /// applied once the peek's own `max_offset` becomes known (issue #4408).
     pending_peek_frac: Option<f32>,
-    /// The rail's hover peek draws a second sidebar; the rail itself shows no tree and neither does its peek.
+    /// The sidebar being built is the rail's hover peek, the full sidebar drawn over the content. It shows the tree; the rail does not.
     in_peek: bool,
     sub: Option<gpui::Subscription>,
     /// The sideways bar's track in the window (its left edge and its width, measured at every paint), for a click on it.
@@ -767,7 +767,8 @@ impl SidebarTree {
         if m.shift {
             return;
         }
-        let k = match key {
+        // (a closed folder opens towards its text, so with Left in a right-to-left window)
+        let k = match crate::rtl::key_along_reading(key, gpui::layout_rtl()) {
             "up" => TreeKey::Up,
             "down" => TreeKey::Down,
             "left" => TreeKey::Left,
@@ -1074,8 +1075,8 @@ impl SidebarTree {
         let (drop_bg, drop_border) = (p.selection, p.accent);
         let full_name = deep.then(|| SharedString::from(crate::rtl::display_text(&info.label)));
         // a USB stick's or a disc's root: "Güvenle çıkar" at the row's end, as in Explorer's navigation pane
-        let eject_letter = (cx.global::<crate::settings::Settings>().sidebar_eject_button && matches!(root, Some(RootKind::Removable | RootKind::Optical | RootKind::External)))
-            .then(|| info.path.to_str().and_then(|s| s.chars().next()).filter(|c| c.is_ascii_alphabetic()))
+        let eject_letter = (cx.global::<crate::settings::Settings>().sidebar_eject_button && matches!(root, Some(RootKind::Fixed | RootKind::Removable | RootKind::Optical | RootKind::External)))
+            .then(|| crate::places::eject_letter(&self.places.read(cx).drives, &info.path))
             .flatten();
         let eject_hover = p.pressed;
         let row_h = row_height(ix, self.row_h, &self.taller);
@@ -1375,10 +1376,12 @@ impl Workspace {
         self.side_tree.sub = Some(sub);
     }
 
-    /// Whether the sidebar that is being built shows the tree (the setting is on; not the rail, not the rail's peek). The drives are
-    /// the tree's roots then, and the separate "Sürücüler" section would show them a second time.
+    /// Whether the sidebar that is being built shows the tree (the setting is on; not the rail, but the sidebar that comes out of it
+    /// does: an Open / Save dialog starts on the rail and never showed its folder tree, issue 6294). The drives are
+    /// the tree's roots then, and the separate "Sürücüler" section would show them a second time; the sidebar that comes out of the
+    /// rail keeps that section all the same, so that no row is another one than the icon the pointer was on.
     pub(super) fn shows_tree(&self, rail: bool) -> bool {
-        !rail && self.side_tree.view.is_some() && !self.side_tree.in_peek
+        !rail && self.side_tree.view.is_some()
     }
 
     /// Whether the "Klasörler" section is folded shut with a click on its heading (`Settings::sidebar_folded`): the heading stays,
@@ -1397,6 +1400,14 @@ impl Workspace {
     pub(super) fn tree_keyboard_entered(&mut self, cx: &mut Context<Self>) {
         if let Some(t) = self.side_tree.view.clone() {
             t.update(cx, |t, cx| t.keyboard_entered(cx));
+        }
+    }
+
+    /// The rail's peek goes in and takes the tree with it: a tree that had the keyboard gives it back to the file list, or Enter and
+    /// Escape would reach nothing.
+    pub(super) fn tree_leaves_with_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side_tree.view.as_ref().is_some_and(|t| t.read(cx).focus.is_focused(window)) {
+            cx.defer_in(window, |this, window, cx| this.focus_active(window, cx));
         }
     }
 
@@ -1445,14 +1456,21 @@ impl Workspace {
             return col;
         }
         // With the setting off the sidebar is exactly as it was: not even a handler is added.
-        let Some(view) = self.side_tree.view.clone().filter(|_| !self.side_tree.in_peek) else { return col };
+        let Some(view) = self.side_tree.view.clone() else { return col };
         let col = col.on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, _: &MouseDownEvent, window, cx| this.sidebar_own_menu(window, cx)),
         );
         let folded = self.tree_folded(cx);
+        let heading = div().px_2().font_weight(FontWeight::SEMIBOLD).text_color(p.text_tertiary).child(t!("Klasörler"));
+        // (in the sidebar that comes out of the rail every heading is as high as the rail's line, issue 5330)
+        let heading = if self.in_rail_peek() {
+            rail_peek_heading(heading, cx.global::<crate::settings::Settings>().sidebar_extra_compact)
+        } else {
+            heading.pt_3().pb_1().text_xs()
+        };
         let heading = self.sidebar_fold(
-            div().px_2().pt_3().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_tertiary).child(t!("Klasörler")),
+            heading,
             t!("Klasörler"),
             "folders",
             folded,
@@ -1475,10 +1493,15 @@ impl Workspace {
             self.sidebar_lens_claimed.set(true);
             (crate::glass::key_of(cur), self.glass_hwnd)
         });
-        view.update(cx, |t, cx| t.sync(path.as_deref(), matches!(cur, Location::Home), shown_elsewhere, lens, cx));
+        // (the rail's peek scrolls on its own handle, issue 3054: the tree measures itself against the list it is drawn in)
+        let scroll = self.side_tree.scroll_handle().clone();
+        view.update(cx, |t, cx| {
+            t.scroll = scroll.clone();
+            t.sync(path.as_deref(), matches!(cur, Location::Home), shown_elsewhere, lens, cx)
+        });
         // (room for the sideways bar under the last row, so that the bar never covers a folder)
         let bar = view.read(cx).sideways_state().is_some();
-        col.track_scroll(&self.side_tree.scroll).child(
+        col.track_scroll(&scroll).child(
             v_flex()
                 .when(bar, |d| d.pb(px(BAR_H)))
                 .child(heading)
@@ -1496,7 +1519,7 @@ impl Workspace {
         if self.tree_folded(cx) {
             return None;
         }
-        let view = self.side_tree.view.clone().filter(|_| !self.side_tree.in_peek)?;
+        let view = self.side_tree.view.clone()?;
         let (x, most, width) = view.read(cx).sideways_state()?;
         let (start, share) = bar_thumb(x, most, width);
         let (track, grab) = (self.side_tree.bar_track.clone(), self.side_tree.bar_grab.clone());

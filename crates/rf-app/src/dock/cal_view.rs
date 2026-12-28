@@ -667,10 +667,12 @@ impl Render for CalView {
             )
             .children(self.render_others(&look))
             .child(self.render_link(&look, cx));
+        let font = super::host::dock_font(cx);
         div()
             .id("calendar-panel")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))

@@ -47,7 +47,7 @@ impl Workspace {
             let labels = crate::places::pin_labels(&named);
             for (j, (path, title)) in g.folders.iter().zip(labels).enumerate() {
                 let loc = Location::Path(path.clone());
-                let active = *cur == loc;
+                let active = super::network_pin::is_at(path, cur, &self.places.read(cx).network);
                 active_shown |= active;
                 let row = self.sidebar_item(("sb-grp-row", gi * 10_000 + j).into(), L::Folder, p.accent, title.clone(), loc, active, false, None, p, cx, crate::icon_theme::FOLDER_NAMES);
                 col = col.child(self.group_row(gi * 10_000 + j, j, &g.name, path, title, row, p, cx));

@@ -395,7 +395,7 @@ mod tests {
         let dest = d.join("o.rar");
         let st = compress_rar(&[d.join("p")], &dest, 5, Some("pw"), &mut |_| {}, &|| false).unwrap();
         assert_eq!(st.files, 1);
-        let l = crate::list_with(&dest, &crate::Options { password: Some("pw".into()), ..Default::default() }).unwrap();
+        let l = crate::list_with(&dest, &crate::Options { password: Some("pw".to_owned().into()), ..Default::default() }).unwrap();
         assert!(l.iter().any(|e| e.path.ends_with("a.txt")));
         let _ = std::fs::remove_dir_all(&d);
     }

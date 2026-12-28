@@ -249,7 +249,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             // (an undo that turns the Windows key back on asks as its switch does, design 4.9)
             crate::settings_risky::ask_if_win_key_turned_on(was, window, cx);
         });
-        out.push(row(p, title.clone(), line, vec![undo, go_button(p, ("ov-recent", i), sub, Some(title))]));
+        out.push(row(p, crate::settings_keys::title_now(&title, s), line, vec![undo, go_button(p, ("ov-recent", i), sub, Some(title))]));
     }
     // (DirectLook's own file counts too, issue 6082: worked out fresh, as it has no change count of its own)
     let changed = drawn(s, |d| d.differ) + crate::settings_changed::look_changed(&crate::look::config::get(cx).clone()).len();
@@ -277,7 +277,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         out.push(heading(p, t!("Bu sürümde yeni")));
         for (i, (field, _)) in NEW_IN.iter().enumerate() {
             if let Some((sub, Some(title))) = crate::settings_view::row_of_id(field) {
-                out.push(row(p, title.clone(), path_text(sub), vec![go_button(p, ("ov-new", i), sub, Some(title))]));
+                out.push(row(p, crate::settings_keys::title_now(&title, s), path_text(sub), vec![go_button(p, ("ov-new", i), sub, Some(title))]));
             }
         }
     }

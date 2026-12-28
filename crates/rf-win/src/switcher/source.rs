@@ -16,8 +16,8 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetLastActivePopup, GetPropW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RemovePropW, SetPropW,
+    EnumChildWindows, EnumWindows, FindWindowExW, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetLastActivePopup, GetPropW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RemovePropW, SetPropW,
 };
 use windows::core::{BOOL, w};
 
@@ -124,6 +124,12 @@ fn facts_of(h: HWND) -> WindowFacts {
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     f.pid = pid;
     f.shell_window = is_shell_window(raw);
+    if f.class.eq_ignore_ascii_case("ApplicationFrameWindow")
+        && f.ex_style & super::rules::WS_EX_TOPMOST != 0
+        && f.ex_style & (super::rules::WS_EX_NOACTIVATE | super::rules::WS_EX_TOOLWINDOW) == 0
+    {
+        f.immersive_fullscreen = crate::dock::fullscreen::window_band(h).is_some_and(crate::dock::fullscreen::is_immersive_app_band);
+    }
     f
 }
 
@@ -137,6 +143,20 @@ pub fn gather() -> Vec<WindowFacts> {
     let mut out: Vec<WindowFacts> = Vec::with_capacity(512);
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut Vec<WindowFacts> as isize));
+    }
+    // Full-screen Microsoft Store (UWP) apps live in higher Z-order bands (`ZBID_IMMERSIVE_*`), which `EnumWindows`
+    // omits for a desktop-band process. `FindWindowExW` still finds their `ApplicationFrameWindow` frames.
+    let mut cur: Option<HWND> = None;
+    for _ in 0..4096 {
+        let Ok(next) = (unsafe { FindWindowExW(None, cur, w!("ApplicationFrameWindow"), None) }) else { break };
+        if next.0.is_null() {
+            break;
+        }
+        let raw = next.0 as isize;
+        if !out.iter().any(|w| w.hwnd == raw) {
+            out.push(facts_of(next));
+        }
+        cur = Some(next);
     }
     out
 }
@@ -244,18 +264,36 @@ pub fn exe_of(pid: u32) -> Option<PathBuf> {
     crate::tasklist::exe_of(pid)
 }
 
-/// Whether `h` is on the current Windows virtual desktop (`false` if unknown, so launches do not jump to another desktop).
+/// Whether `h` is on the current Windows virtual desktop (`false` if unknown).
 pub fn is_on_current_virtual_desktop(h: isize) -> bool {
+    ask_desktop(h) == Ok(true)
+}
+
+/// Whether a folder opened from outside may go into the window `h`: it is on the desktop in front, so the launch does not jump to
+/// another one (issue 2033). On Windows 10 with no Explorer running (rustyfiles as the shell) nobody answers that: the class is not
+/// registered. The window is taken then. Counted as "unknown", every folder got a new window (issue 6943). Windows 11 (build 26300)
+/// answers without Explorer too.
+pub fn launch_may_use(h: isize) -> bool {
+    may_use(ask_desktop(h))
+}
+
+/// Any other error is a window whose desktop is unknown, and that one is left alone. Pure.
+fn may_use(answer: Result<bool, windows::core::HRESULT>) -> bool {
+    answer.unwrap_or_else(|code| code == windows::Win32::Foundation::REGDB_E_CLASSNOTREG)
+}
+
+fn ask_desktop(h: isize) -> Result<bool, windows::core::HRESULT> {
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
     use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
     if h == 0 {
-        return false;
+        return Ok(false);
     }
     crate::shell::ensure_com();
-    let Ok(mgr) = (unsafe { CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL) }) else {
-        return false;
+    let ask = || unsafe {
+        let mgr: IVirtualDesktopManager = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL)?;
+        mgr.IsWindowOnCurrentVirtualDesktop(hwnd(h))
     };
-    matches!(unsafe { mgr.IsWindowOnCurrentVirtualDesktop(hwnd(h)) }, Ok(b) if b.as_bool())
+    ask().map(|b| b.as_bool()).map_err(|e| e.code())
 }
 
 #[cfg(test)]
@@ -302,5 +340,14 @@ mod tests {
     #[test]
     fn zero_handle_is_not_on_current_virtual_desktop() {
         assert!(!is_on_current_virtual_desktop(0));
+        assert!(!launch_may_use(0));
+    }
+
+    #[test]
+    fn a_launch_uses_an_open_window_when_there_is_no_explorer_to_ask() {
+        use windows::Win32::Foundation::{E_FAIL, REGDB_E_CLASSNOTREG};
+        assert!(may_use(Err(REGDB_E_CLASSNOTREG)));
+        assert!(!may_use(Err(E_FAIL)), "unknown stays unknown");
+        assert!(may_use(Ok(true)) && !may_use(Ok(false)));
     }
 }

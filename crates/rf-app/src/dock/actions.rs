@@ -164,6 +164,15 @@ fn start_other(launch: &Launch, front: isize) -> anyhow::Result<()> {
 /// HyperTask's id in `addons.json` (issue 1096).
 const HYPERTASK_ADDON: &str = "hypertask";
 
+/// The file name of the program the Dock's Task Manager place starts ([`open_task_manager`]).
+pub fn task_manager_file_name() -> String {
+    match crate::settings::task_manager_program() {
+        Some(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        None if crate::settings::dock_hypertask() => format!("{HYPERTASK_ADDON}.exe"),
+        None => rf_win::dock::taskmgr::PROGRAM.into(),
+    }
+}
+
 /// How HyperTask is started: its program, with the language rustyfiles shows and its light/dark/black choice, so the
 /// add-on's window matches from its first frame. Both are plain codes ("ru-RU", "dark"), never with a space or a quote.
 fn addon_launch(path: std::path::PathBuf, lang: &str, theme: crate::settings::ThemePref) -> Launch {
@@ -172,19 +181,31 @@ fn addon_launch(path: std::path::PathBuf, lang: &str, theme: crate::settings::Th
 
 /// A click on an app: start, bring forward or minimise, as `rf_win::dock::model::click_action` decides.
 pub fn click_app(app: &DockApp, foreground: isize) {
-    perform(rf_win::dock::model::click_action(&app.windows, foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), |_| {});
+    let action = rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground));
+    let cursor = rf_win::window::cursor_pos().unwrap_or((0, 0));
+    if action == ClickAction::Start {
+        rf_win::look::win::allow_any_foreground();
+    }
+    perform(action, app.launch.clone(), None, cursor, true, |_| {});
 }
 
 /// [`click_app`] that says how it went: `done` is called from the worker thread when the action is over, with `None` when it worked and
 /// with the sentence for the user (`shellless::start_failure_text`, the one the Start panel shows) when it failed. The dock's icon shakes
-/// on it.
-pub fn click_app_reporting(app: &DockApp, foreground: isize, done: impl FnOnce(Option<String>) + Send + 'static) {
-    perform(rf_win::dock::model::click_action(&app.windows, foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), done);
+/// on it. `here` is the clicked dock's screen when a started app's window is to open there (`open_here::wish`).
+pub fn click_app_reporting(app: &DockApp, foreground: isize, here: Option<super::open_here::Wish>, done: impl FnOnce(Option<String>) + Send + 'static) {
+    let action = rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground));
+    let cursor = rf_win::window::cursor_pos().unwrap_or((0, 0));
+    if action == ClickAction::Start {
+        rf_win::look::win::allow_any_foreground();
+    }
+    perform(action, app.launch.clone(), here, cursor, true, done);
 }
 
-/// A middle click on an app: another instance.
-pub fn middle_click_app(app: &DockApp) {
-    perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), |_| {});
+/// A middle click on an app: another instance. `here` as for [`click_app_reporting`].
+pub fn middle_click_app(app: &DockApp, here: Option<super::open_here::Wish>) {
+    let cursor = rf_win::window::cursor_pos().unwrap_or((0, 0));
+    rf_win::look::win::allow_any_foreground();
+    perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), here, cursor, false, |_| {});
 }
 
 /// A middle click on an app with `dock_middle_click_end_task` on: the app's task ends without being asked, as the app menu's "End
@@ -206,19 +227,121 @@ pub fn close_last_window(app: &DockApp) {
     }
 }
 
-fn perform(action: ClickAction, launch: Option<Launch>, done: impl FnOnce(Option<String>) + Send + 'static) {
+fn perform(action: ClickAction, launch: Option<Launch>, here: Option<super::open_here::Wish>, cursor: (i32, i32), allow_tray_restore: bool, done: impl FnOnce(Option<String>) + Send + 'static) {
     // Every action talks to another program: starting it, or sending a window of it a show / minimise request. A program that
     // hangs would hold up whichever thread asks, so none of it runs on the UI thread. Any thread of this process may bring a window
     // forward: what lets it is that the process has just received the user's click, not which thread handles it.
     std::thread::spawn(move || {
-        match rf_win::dock::launch::perform(action, launch.as_ref()) {
-            Ok(()) => done(None),
+        // (issue 5627: only a start has a new window to wait for; the windows that are there are noted before it)
+        let follow = here.filter(|_| action == ClickAction::Start && launch.is_some()).map(super::open_here::Wish::begin);
+        match perform_in_app(action, launch.as_ref(), cursor, allow_tray_restore) {
+            Ok(()) => {
+                done(None);
+                // (this thread, which has nothing else to do, waits for the window and moves it)
+                if let Some(follow) = follow {
+                    follow.run();
+                }
+            }
             Err(e) => {
                 log::warn!("dock: {action:?} failed: {e:#}");
                 done(Some(crate::shellless::start_failure_text(&e)));
             }
         }
     });
+}
+
+/// [`rf_win::dock::launch::perform`], with the Dock's own tray engine restoring already-running QQ/Weixin/WeChat instances via their
+/// native tray callback before falling back to hidden-window restoration or a fresh start.
+fn perform_in_app(action: ClickAction, launch: Option<&Launch>, cursor: (i32, i32), allow_tray_restore: bool) -> anyhow::Result<()> {
+    if action == ClickAction::Start && !allow_tray_restore {
+        return match launch {
+            Some(l) => rf_win::dock::launch::start(l),
+            None => Ok(()),
+        };
+    }
+    if action == ClickAction::Start
+        && allow_tray_restore
+        && let Some(l) = launch
+        && let Some(exe) = rf_win::dock::launch::resolve_tray_chat_program(l)
+    {
+        if restore_tray_chat_program(&exe, cursor) {
+            return Ok(());
+        }
+        return rf_win::dock::launch::start(l);
+    }
+    rf_win::dock::launch::perform(action, launch)
+}
+
+/// Brings back a running QQ/Weixin/WeChat client that closed to the system tray without starting a second copy (which opens a login screen).
+/// Returns `true` if an already-running instance was restored (or already had a live tray icon handled), `false` if the app is not running.
+fn restore_tray_chat_program(exe: &std::path::Path, cursor: (i32, i32)) -> bool {
+    use rf_win::dock::tray_strip::ClickKind;
+    use std::time::{Duration, Instant};
+
+    // Tier 1: native tray callback through the Dock's tray host (preserves Electron/Qt internal window state).
+    let mut clicked = crate::dock::tray_source::click_program(exe, ClickKind::Left, cursor);
+
+    // Tier 2: if the tray host is running and the chat app already has windows, ask ONLY that app to re-register its tray icon
+    // (recovers from sign-in startup races or missed TaskbarCreated announcements without disturbing any other app).
+    if !clicked && crate::dock::tray_source::has_host() && rf_win::tasklist::has_running_windows_for_program(exe) {
+        let told = rf_win::tasklist::request_tray_reregister_for_program(exe);
+        if told > 0 {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(30));
+                if crate::dock::tray_source::click_program(exe, ClickKind::Left, cursor) {
+                    clicked = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if clicked {
+        if let Some(hwnd) = wait_for_chat_window(exe, Duration::from_millis(450)) {
+            ensure_chat_window_front(hwnd);
+            return true;
+        }
+        // Some configurations open only on double-click of the tray icon: retry once if no visible window appeared yet.
+        if crate::dock::tray_source::click_program(exe, ClickKind::LeftDouble, cursor)
+            && let Some(hwnd) = wait_for_chat_window(exe, Duration::from_millis(450))
+        {
+            ensure_chat_window_front(hwnd);
+            return true;
+        }
+        // Final fallback if the tray callback did not unhide the window: restore the hidden main window rather than spawning a login screen.
+        if let Some(hwnd) = rf_win::tasklist::hidden_main_window_of(exe) {
+            rf_win::dock::launch::restore_hidden_main_window(hwnd);
+        }
+        return true;
+    }
+
+    // Tier 3: tray host unavailable (e.g. shell_tray_host = false) — restore hidden main window if one exists.
+    if let Some(hwnd) = rf_win::tasklist::hidden_main_window_of(exe) {
+        rf_win::dock::launch::restore_hidden_main_window(hwnd);
+        return true;
+    }
+
+    false
+}
+
+fn wait_for_chat_window(exe: &std::path::Path, limit: std::time::Duration) -> Option<isize> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(hwnd) = rf_win::tasklist::window_for_program_matching(exe) {
+            return Some(hwnd);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn ensure_chat_window_front(hwnd: isize) {
+    if rf_win::window::is_minimized(hwnd) || rf_win::dock::foreground_root() != hwnd {
+        rf_win::dock::launch::activate(hwnd);
+    }
 }
 
 #[cfg(test)]

@@ -181,6 +181,11 @@ pub fn show_form(title: impl Into<SharedString>, message: Option<String>, body: 
     show_inner(title, message, None, false, false, Vec::new(), Vec::new(), buttons, None, None, Some(body), None, window, cx)
 }
 
+/// Whether a dialog is up. Showing another one would put it away, unanswered.
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<Host>().is_some_and(|h| h.0.is_some())
+}
+
 /// A plain notice with one button.
 pub fn notice(title: impl Into<SharedString>, message: String, window: &mut Window, cx: &mut App) {
     show(title, Some(message), None, vec![Button::new(crate::t!("Tamam"), Kind::Primary, |_, _, _| Ok(()))], window, cx)
@@ -864,7 +869,7 @@ impl Render for DialogView {
                 let in_box = this.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
                     || this.textarea.as_ref().is_some_and(|t| t.read(cx).focus_handle(cx).is_focused(window))
                     || this.body.as_ref().is_some_and(|b| (b.has_keys)(window, cx));
-                match ev.keystroke.key.as_str() {
+                match crate::rtl::key_along_reading(&ev.keystroke.key, window.is_layout_rtl()) {
                     "escape" => {
                         this.put_away(window, cx);
                         cx.stop_propagation();

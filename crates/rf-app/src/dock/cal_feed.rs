@@ -8,10 +8,12 @@
 //! The addresses are secrets (Google's is called so: whoever has it reads the calendar). They are never logged, and an error is logged
 //! without them.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use chrono::{NaiveDateTime, TimeZone as _};
+use parking_lot::{Mutex, RwLock};
 use rf_core::ical::{self, Event, Occurrence};
 
 /// How often the calendars are fetched again.
@@ -78,15 +80,24 @@ pub fn colours() -> Vec<Option<u32>> {
     STATE.read().colours.clone()
 }
 
-/// The events of `from..=to` (the panel's grid, or one day), at the PC's own offset from UTC.
+/// The events of `from..=to` (the panel's grid, or one day), at the PC's own time.
 pub fn events(from: rf_win::dock::calendar::Date, to: rf_win::dock::calendar::Date) -> Vec<FeedDay> {
     let (Some(from), Some(to)) = (naive(from), naive(to)) else { return Vec::new() };
-    let offset = chrono::Local::now().offset().local_minus_utc() / 60;
     let st = STATE.read();
     if st.urls.is_empty() {
         return Vec::new();
     }
-    merge(st.feeds.iter().map(|events| ical::occurrences(events, from, to, offset)).collect())
+    merge(st.feeds.iter().map(|events| ical::occurrences(events, from, to, offset_minutes)).collect())
+}
+
+/// The PC's offset from UTC, in minutes, at a time in UTC. Windows reads the zone's rules again for every answer (tens of microseconds)
+/// and the panel asks for the same times at every frame, so the answers are kept; for a minute only, as the PC's zone can be changed.
+fn offset_minutes(utc: NaiveDateTime) -> i32 {
+    static KNOWN: Mutex<Option<(Instant, HashMap<NaiveDateTime, i32>)>> = Mutex::new(None);
+    let mut known = KNOWN.lock();
+    let _ = known.take_if(|(since, _)| since.elapsed() >= Duration::from_secs(60));
+    let (_, answers) = known.get_or_insert_with(|| (Instant::now(), HashMap::new()));
+    *answers.entry(utc).or_insert_with(|| chrono::Local.from_utc_datetime(&utc).offset().local_minus_utc() / 60)
 }
 
 /// The occurrences of several feeds as one list: in order of day and time, and one both feeds carry (a shared holiday) shown once,

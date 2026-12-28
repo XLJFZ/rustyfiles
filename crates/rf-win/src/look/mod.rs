@@ -2,6 +2,7 @@
 
 pub mod keys;
 pub mod target;
+pub mod guest;
 pub mod hook;
 pub mod win;
 pub mod decode;

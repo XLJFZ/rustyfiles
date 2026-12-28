@@ -165,8 +165,13 @@ final class BreadcrumbView: HoverView {
         guard let url else { return }
         let path = url.path
         Task.detached(priority: .userInitiated) {
-            let folder = try? Folder.open(path: path, column: .name, ascending: true, foldersFirst: true, showHidden: false)
-            let dirs: [(String, String)] = folder.map { f in
+            let result = Result { try Folder.open(path: path, column: .name, ascending: true, foldersFirst: true, showHidden: false) }
+            // (the app's own pages and archives fail here too, with other errors)
+            let noAccess = switch result {
+            case .failure(FsError.PermissionDenied), .failure(FsError.PrivacyDenied): true
+            default: false
+            }
+            let dirs: [(String, String)] = (try? result.get()).map { f in
                 (0..<f.count()).compactMap { r in
                     guard let it = f.item(row: r), it.isDir, let p = f.childPath(row: r) else { return nil }
                     return (it.name, p)
@@ -175,8 +180,9 @@ final class BreadcrumbView: HoverView {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 for (name, p) in dirs.prefix(200) { menu.addItem(self.item(name, URL(fileURLWithPath: p))) }
-                if menu.items.isEmpty {
-                    let none = NSMenuItem(title: String(localized: "No folders"), action: nil, keyEquivalent: "")
+                if noAccess || menu.items.isEmpty {
+                    let title = noAccess ? String(localized: "No Access") : String(localized: "No folders")
+                    let none = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                     none.isEnabled = false
                     menu.addItem(none)
                 }

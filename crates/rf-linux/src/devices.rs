@@ -38,14 +38,17 @@ pub struct Volume {
 }
 
 impl Volume {
-    /// Where it is (or will be, once udisks2 mounts it).
+    /// Where it is mounted, or its block device path (`/dev/<dev>`) while unmounted
+    /// (as GIO/UDisks2 identify unmounted volumes, avoiding collisions when two volumes
+    /// share the same label or UUID).
     pub fn root(&self) -> PathBuf {
         if let Some(m) = &self.mount {
             return m.clone();
         }
-        let user = std::env::var("USER").unwrap_or_default();
-        let name = if !self.label.is_empty() { self.label.clone() } else if !self.uuid.is_empty() { self.uuid.clone() } else { self.dev.clone() };
-        PathBuf::from("/run/media").join(user).join(name)
+        if !self.source.is_empty() {
+            return PathBuf::from(&self.source);
+        }
+        PathBuf::from("/dev").join(&self.dev)
     }
 }
 
@@ -302,7 +305,7 @@ pub fn drives() -> Vec<(Drive, Volume)> {
             } else {
                 DriveKind::Fixed
             };
-            let d = Drive { root, letter: letter_of(i), label, kind, total, free, fs: v.fs.clone(), external: v.usb, no_media: false };
+            let d = Drive { root, letter: letter_of(i), label, kind, total, free, fs: v.fs.clone(), external: v.usb, no_media: v.mount.is_none() };
             (d, v)
         })
         .collect()
@@ -346,13 +349,26 @@ fn udisksctl(args: &[&str]) -> anyhow::Result<String> {
     }
 }
 
-/// Mounts the volume that will be at `path` (a drive listed but not mounted yet). `Ok(None)`: `path` is no such place.
+/// Mounts the unmounted volume identified by its block device path (`/dev/<dev>`).
+/// Returns its real mount point once mounted, or `Ok(None)` if `path` is not a known block volume.
 pub fn mount_for(path: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let Some(v) = scan().into_iter().find(|v| v.mount.is_none() && !v.network && path.starts_with(v.root())) else { return Ok(None) };
+    if !path.starts_with("/dev/") {
+        return Ok(None);
+    }
+    let Some(v) = scan().into_iter().find(|v| !v.network && !v.source.is_empty() && Path::new(&v.source) == path) else {
+        return Ok(None);
+    };
+    if let Some(m) = v.mount {
+        return Ok(Some(m));
+    }
     let said = udisksctl(&["mount", "-b", &v.source])?;
     // "Mounted /dev/sdb1 at /run/media/user/LABEL"
-    let at = said.trim().rsplit_once(" at ").map(|(_, p)| PathBuf::from(p.trim_end_matches('.')));
-    Ok(Some(at.unwrap_or_else(|| v.root())))
+    let at = said
+        .trim()
+        .rsplit_once(" at ")
+        .map(|(_, p)| PathBuf::from(p.trim_end_matches('.')))
+        .or_else(|| scan().into_iter().find(|o| o.source == v.source).and_then(|o| o.mount));
+    Ok(at)
 }
 
 pub fn eject(letter: char) -> anyhow::Result<()> {
@@ -437,5 +453,42 @@ mod tests {
         assert_eq!(d[0].0.root, PathBuf::from("/"));
         assert_eq!(d[0].0.letter, 'C');
         assert!(d[0].0.total > 0);
+    }
+
+    #[test]
+    fn unmounted_drive_reports_zero_used_fraction() {
+        let d = Drive {
+            root: PathBuf::from("/run/media/user/Data"),
+            letter: 'D',
+            label: "Data".into(),
+            kind: DriveKind::Fixed,
+            total: 500_000_000_000,
+            free: 0,
+            fs: "ntfs".into(),
+            external: false,
+            no_media: true,
+        };
+        assert_eq!(d.used_fraction(), 0.0);
+    }
+
+    #[test]
+    fn unmounted_volumes_with_same_label_get_distinct_device_roots() {
+        let vol = |dev: &str, label: &str, mount: Option<&str>| Volume {
+            dev: dev.into(),
+            mount: mount.map(PathBuf::from),
+            label: label.into(),
+            source: format!("/dev/{dev}"),
+            ..Default::default()
+        };
+        let mounted_a = vol("sde1", "Ventoy", Some("/run/media/user/Ventoy"));
+        let unmounted_b = vol("sdf1", "Ventoy", None);
+        let unmounted_efi_a = vol("sde2", "VTOYEFI", None);
+        let unmounted_efi_b = vol("sdf2", "VTOYEFI", None);
+        assert_eq!(mounted_a.root(), PathBuf::from("/run/media/user/Ventoy"));
+        assert_eq!(unmounted_b.root(), PathBuf::from("/dev/sdf1"));
+        assert_eq!(unmounted_efi_a.root(), PathBuf::from("/dev/sde2"));
+        assert_eq!(unmounted_efi_b.root(), PathBuf::from("/dev/sdf2"));
+        assert_ne!(mounted_a.root(), unmounted_b.root());
+        assert_ne!(unmounted_efi_a.root(), unmounted_efi_b.root());
     }
 }

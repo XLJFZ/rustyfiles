@@ -20,7 +20,7 @@ use rf_ui::FluentBuilder as _;
 use rf_ui::size::{RenameSize, rename_frame};
 use rf_core::desktop::geom::{Rect, Rgb, Size};
 use rf_core::desktop::grid::{Cell, Grid};
-use rf_core::desktop::items::{DesktopItem, ItemChange, ItemId, Origin, Visibility, sort_items};
+use rf_core::desktop::items::{DesktopItem, ItemChange, ItemId, Origin, sort_items};
 use rf_core::desktop::layout::{Listing, Resolved};
 use rf_core::desktop::placement::Position;
 use rf_core::desktop::store::{LoadOutcome, Store};
@@ -314,6 +314,8 @@ pub struct DesktopView {
     /// The released rubber band, fading out (`None` at rest: no timer, no frames asked for).
     pub(super) band_fade: Option<BandFade>,
     pub(super) drag: Option<Drag>,
+    /// The dragged icons as last drawn: the picture, its left upper corner on the canvas and its side (see `drag_picture`).
+    pub(super) drag_icons: Vec<(Arc<RenderImage>, (i32, i32), u32)>,
     /// Where the dragged icon would land, as the one box that glides there (`None`: no such box now).
     pub(super) landing: Option<Landing>,
     pub(super) ext_hover: Option<(i32, i32)>,
@@ -326,6 +328,8 @@ pub struct DesktopView {
     pub(super) near: Option<Near>,
     /// Where the last right click on the empty desktop was (canvas pixels): what "New" and "Paste" from that menu mean by "here".
     pub(super) menu_at: super::menupoint::MenuPoint,
+    /// What the menu of a right-button drop chose, as the keys that ask for it (Ctrl, Shift, Alt); only while that drop is carried out.
+    pub(super) asked_keys: Option<(bool, bool, bool)>,
     /// The last picture of each system icon, drawn while the one for its new state (the Recycle Bin filled or emptied) is on its way.
     last_virtual: HashMap<VirtualKind, Arc<RenderImage>>,
     pub(super) wheel: f32,
@@ -417,7 +421,7 @@ impl DesktopView {
         // everything that can block (listing the folders, asking the shell where the Desktop is, reading the wallpaper, asking for the
         // localised names) happens on this thread; the shell's own questions go through `sta::call`
         let settings = cx.global::<crate::settings::Settings>();
-        let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false, hide_names: crate::settings::hide_names(settings) };
+        let visibility = super::choices::visibility_from(settings);
         // the choices for the system icons (Settings -> Masaüstü) are in place before the first read of the items
         super::choices::update_from_settings(settings);
         // (the preview lives in the main app, whose settings can change while it is open; a cover window's host does this itself)
@@ -495,6 +499,7 @@ impl DesktopView {
             band: None,
             band_fade: None,
             drag: None,
+            drag_icons: Vec::new(),
             landing: None,
             ext_hover: None,
             renaming: None,
@@ -502,6 +507,7 @@ impl DesktopView {
             reselect: None,
             near: None,
             menu_at: super::menupoint::MenuPoint::default(),
+            asked_keys: None,
             last_virtual: HashMap::new(),
             wheel: 0.0,
             wheel_ms: 0,
@@ -1202,6 +1208,9 @@ impl DesktopView {
         let icon_l = frame.icon_px as f32 / self.map.window_scale;
 
         let image = self.icon_for(it, frame, cx);
+        if let (true, Some(im)) = (ghost, &image) {
+            self.drag_icons.push((im.clone(), (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32), frame.icon_px));
+        }
         let visual: AnyElement = match image {
             Some(im) => img(im).size(px(icon_l)).object_fit(ObjectFit::Contain).into_any_element(),
             None => {
@@ -1275,6 +1284,8 @@ impl DesktopView {
         let id = it.id.clone();
         let radius = px(self.map.len(6.0 * self.scale_percent() as f32 / 100.0).max(3.0));
         let sel_bg = Hsla { a: label_shadow::SELECTION_ALPHA, ..p.accent };
+        // (an item that was cut is faded until it is pasted, as in the file list and on Explorer's desktop)
+        let dimmed = it.dimmed || (crate::cut_marks::any() && self.path_of(&it.id).is_some_and(|path| crate::cut_marks::is_cut(&path)));
         let mut el = div()
             .id(("dtile", ix + if ghost { 100_000 } else { 0 }))
             .absolute()
@@ -1285,7 +1296,7 @@ impl DesktopView {
             .rounded(radius)
             .border_1()
             .border_color(transparent_black())
-            .when(it.dimmed || look != Look::Normal, |d| d.opacity(match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }))
+            .when(dimmed || look != Look::Normal, |d| d.opacity(match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }))
             // (no accent bar at the left edge here: that is the file list's mark; on the desktop a selected icon has the quiet fill
             // and outline only, as on Explorer's desktop)
             .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))
@@ -1519,6 +1530,7 @@ impl Render for DesktopView {
             let hot: Option<ItemId> = self.drag.as_ref().and_then(|d| d.over.as_ref().filter(|o| drop::lights_up(&d.ids, o, d.files, ro)).map(|o| o.id.clone()));
             let order: Vec<(usize, DesktopItem)> = self.placed.iter().filter_map(|pl| self.by_id.get(&pl.id).map(|i| (*i, self.items[*i].clone()))).collect();
             crate::shell::timing::frame_begin();
+            self.drag_icons.clear();
             for (ix, it) in &order {
                 let Some(cell) = self.cell_rect_of(&it.id) else { continue };
                 let at_rest = !dragging.contains(&it.id);

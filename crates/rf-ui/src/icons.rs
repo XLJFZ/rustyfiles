@@ -45,6 +45,7 @@ icons! {
     BatteryFull => "battery-full",
     BatteryLow => "battery-low",
     BatteryMedium => "battery-medium",
+    BatteryPlugged => "battery-plugged",
     BatteryWarning => "battery-warning",
     Battery => "battery",
     BellOff => "bell-off",
@@ -221,6 +222,7 @@ icons! {
     Pin => "pin",
     Plane => "plane",
     Play => "play",
+    Plug => "plug",
     Plus => "plus",
     Power => "power",
     Printer => "printer",
@@ -365,6 +367,21 @@ impl Element for LoadingIcon {
     }
 }
 
+impl IconName {
+    /// The arrow for a layout that runs right to left (`rtl`): Back, Forward and the chevrons of paths, trees and rows point along
+    /// the reading direction, so they turn round with it. Every other icon stays as it is.
+    pub fn along_reading(self, rtl: bool) -> Self {
+        match self {
+            _ if !rtl => self,
+            Self::ArrowLeft => Self::ArrowRight,
+            Self::ArrowRight => Self::ArrowLeft,
+            Self::ChevronLeft => Self::ChevronRight,
+            Self::ChevronRight => Self::ChevronLeft,
+            _ => self,
+        }
+    }
+}
+
 fn paint_icon(name: IconName, bounds: Bounds<Pixels>, transform: TransformationMatrix, tint: Hsla, window: &mut Window, cx: &mut App) {
     if tint.a == 0. || bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
         return;
@@ -466,7 +483,7 @@ impl Element for Icon {
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, tint: &mut Hsla, _: &mut (), window: &mut Window, cx: &mut App) {
         let transform = self.transform(bounds, window.scale_factor());
-        paint_icon(self.name, bounds, transform, *tint, window, cx);
+        paint_icon(self.name.along_reading(window.is_layout_rtl()), bounds, transform, *tint, window, cx);
     }
 }
 
@@ -493,6 +510,19 @@ mod tests {
         assert_eq!(IconName::Grid2x2.path(), "icons/grid-2x2.svg");
         assert!(IconAssets.load("icons/missing.svg").unwrap().is_none());
         assert!(IconAssets.list("fonts/").unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_arrows_along_the_text_turn_round_right_to_left() {
+        for &name in NAMES {
+            assert_eq!(name.along_reading(false), name, "{}", name.path());
+            let turned = name.along_reading(true);
+            assert_eq!(turned.along_reading(true), name, "{}", name.path());
+            let arrow = matches!(name, IconName::ArrowLeft | IconName::ArrowRight | IconName::ChevronLeft | IconName::ChevronRight);
+            assert_eq!(turned != name, arrow, "{}", name.path());
+        }
+        assert_eq!(IconName::ArrowLeft.along_reading(true), IconName::ArrowRight);
+        assert_eq!(IconName::ChevronRight.along_reading(true), IconName::ChevronLeft);
     }
 
     #[test]

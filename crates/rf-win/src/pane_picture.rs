@@ -148,7 +148,7 @@ fn document_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode,
 pub fn source_colour(path: &Path) -> Option<String> {
     use std::io::Read;
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if matches!(ext.as_str(), "avif" | "heif" | "heic") {
+    if matches!(ext.as_str(), "avif" | "heif" | "hif" | "heic") {
         let mut header = Vec::new();
         std::fs::File::open(path).ok()?.take(256 << 10).read_to_end(&mut header).ok()?;
         return colour::primary_colour(&header);

@@ -11,7 +11,7 @@ use rf_ui::{Icon, IconName as L};
 use gpui::*;
 use rf_core::format;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
-use rf_win::duplicates::{Dup, DupScan, Outcome, Phase};
+use rf_win::duplicates::{Dup, DupScan, Group, Outcome, Phase};
 
 use crate::disk_usage::{DiskEvent, DiskUsageView};
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
@@ -20,14 +20,46 @@ use crate::theme::{self, Palette};
 
 const ROW_H: f32 = 30.;
 
+/// A copy with other names frees no space, as those names keep its content.
+fn ticked_copies<'a>(g: &'a Group, ticks: &'a [bool]) -> impl Iterator<Item = (&'a Dup, u64)> {
+    g.files.iter().zip(ticks).filter(|(_, on)| **on).map(move |(d, _)| (d, if d.links.is_empty() { g.size } else { 0 }))
+}
+
+#[derive(Clone)]
+struct RecycleGroup {
+    size: u64,
+    kept: Vec<(PathBuf, u64)>,
+    ticked: Vec<(PathBuf, u64, u64)>, // path, last write time, bytes freed
+}
+
+impl RecycleGroup {
+    fn new(g: &Group, ticks: &[bool]) -> Self {
+        let ticked = ticked_copies(g, ticks).map(|(d, frees)| (d.path.clone(), d.modified, frees)).collect();
+        // A program's cache must not stand in for the person's own copy if that one vanished (#3251).
+        let unticked = g.files.iter().zip(ticks).filter(|(_, on)| !**on).map(|(d, _)| d);
+        let own = unticked.clone().any(|d| !d.protected);
+        let kept = unticked.filter(|d| !own || !d.protected).map(|d| (d.path.clone(), d.modified)).collect();
+        Self { size: g.size, kept, ticked }
+    }
+}
+
 fn unchanged_after_confirmation(
-    ticked: Vec<(PathBuf, u64, u64, u64)>,
+    mut groups: Vec<RecycleGroup>,
     unchanged: impl Fn(&Path, u64, u64) -> bool,
-) -> (Vec<(PathBuf, u64, u64, u64)>, usize) {
-    let (same, changed): (Vec<_>, Vec<_>) = ticked
-        .into_iter()
-        .partition(|(p, size, modified, _)| unchanged(p, *size, *modified));
-    (same, changed.len())
+) -> (Vec<RecycleGroup>, usize) {
+    let mut changed = 0;
+    groups.retain_mut(|g| {
+        // The last unticked copy can change or go away while the question is open (#1378).
+        if !g.kept.iter().any(|(p, modified)| unchanged(p, g.size, *modified)) {
+            changed += g.kept.len();
+            return false;
+        }
+        let before = g.ticked.len();
+        g.ticked.retain(|(p, modified, _)| unchanged(p, g.size, *modified));
+        changed += before - g.ticked.len();
+        !g.ticked.is_empty()
+    });
+    (groups, changed)
 }
 
 enum State {
@@ -170,16 +202,13 @@ impl DupesView {
         }
     }
 
-    /// The ticked files: (path, size, when it was read as modified, what putting it away frees: nothing for a copy with other
-    /// names, as they keep its content).
-    fn ticked(&self) -> Vec<(PathBuf, u64, u64, u64)> {
+    fn ticked(&self) -> Vec<RecycleGroup> {
         let Some(out) = self.outcome() else { return Vec::new() };
         out.groups
             .iter()
             .zip(&self.ticks)
-            .flat_map(|(g, t)| {
-                g.files.iter().zip(t).filter(|(_, on)| **on).map(move |(d, _)| (d.path.clone(), g.size, d.modified, if d.links.is_empty() { g.size } else { 0 }))
-            })
+            .filter(|(_, t)| t.contains(&true))
+            .map(|(g, t)| RecycleGroup::new(g, t))
             .collect()
     }
 
@@ -198,8 +227,8 @@ impl DupesView {
             let checked = cx
                 .background_spawn(async move {
                     let (same, changed) = unchanged_after_confirmation(ticked, rf_win::duplicates::unchanged);
-                    let paths: Vec<PathBuf> = same.iter().map(|(p, ..)| p.clone()).collect();
-                    let bytes: u64 = same.iter().map(|(.., frees)| frees).sum();
+                    let paths: Vec<PathBuf> = same.iter().flat_map(|g| &g.ticked).map(|(p, ..)| p.clone()).collect();
+                    let bytes: u64 = same.iter().flat_map(|g| &g.ticked).map(|(.., frees)| frees).sum();
                     // (no Recycle Bin on a network share, or one set to delete at once, or too small for these files)
                     let no_bin = paths.iter().any(|p| rf_win::localized::is_network(p)) || rf_win::fastrecycle::bin_refuses_any(&paths);
                     (same, paths, bytes, changed, no_bin)
@@ -239,7 +268,7 @@ impl DupesView {
                                     let (same, changed) = cx.background_executor().spawn(async move {
                                         unchanged_after_confirmation(candidates, rf_win::duplicates::unchanged)
                                     }).await;
-                                    let paths: Vec<PathBuf> = same.iter().map(|(p, ..)| p.clone()).collect();
+                                    let paths: Vec<PathBuf> = same.into_iter().flat_map(|g| g.ticked).map(|(p, ..)| p).collect();
                                     cx.update(|cx| {
                                         if changed > 0 {
                                             let _ = me.update(cx, |v, cx| {
@@ -317,11 +346,14 @@ impl DupesView {
     }
 }
 
-/// The copies one of which is kept: those with other names (hard links) when there are any, as putting one of them away would
-/// free nothing (its other names keep the content); all of them otherwise.
+/// The copies one of which is kept: the person's own before the protected ones ([`Dup::protected`] ones stay anyway, and a program may
+/// clear its copy: the person's last one must not go because of it); among those the ones with other names (hard links) when there
+/// are any, as putting one of them away would free nothing (its other names keep the content); all of them otherwise.
 fn keepable(files: &[Dup]) -> impl Iterator<Item = (usize, &Dup)> {
-    let linked = files.iter().any(|d| !d.links.is_empty());
-    files.iter().enumerate().filter(move |(_, d)| !linked || !d.links.is_empty())
+    let own = files.iter().any(|d| !d.protected);
+    let counts = move |d: &Dup| !own || !d.protected;
+    let linked = files.iter().any(|d| counts(d) && !d.links.is_empty());
+    files.iter().enumerate().filter(move |(_, d)| counts(d) && (!linked || !d.links.is_empty()))
 }
 
 /// Ticks for a group that keep its newest copy (the first of them on a tie) and tick the others.
@@ -342,7 +374,7 @@ pub(crate) fn keep_in(files: &[Dup], folder: &Path) -> Option<Vec<bool>> {
     inside.iter().any(|&i| i).then(|| inside.iter().map(|&i| !i).collect())
 }
 
-/// The ticks with every protected copy left unticked ([`Dup::protected`]: under Windows, Program Files or ProgramData, in the bin,
+/// The ticks with every protected copy left unticked ([`Dup::protected`]: under Windows, Program Files, ProgramData or AppData, in the bin,
 /// or marked System): Windows and programs keep the same file in several places on purpose (System32 and WinSxS, driver store and
 /// the vendor's update cache, each program its own runtime), and a search of C: ticked them for the Recycle Bin (Discord,
 /// 2026-12-14: "i see a lot of system32 files selected"; #3251). A group whose copies are all protected has no tick at all, so it
@@ -439,8 +471,9 @@ impl DupesView {
     fn render_done(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let State::Done { out, folder } = &self.state else { unreachable!() };
         let wasted: u64 = out.groups.iter().map(|g| g.wasted()).sum();
-        let ticked = self.ticked();
-        let ticked_bytes: u64 = ticked.iter().map(|(.., frees)| frees).sum();
+        let (ticked, ticked_bytes) = out.groups.iter().zip(&self.ticks)
+            .flat_map(|(g, t)| ticked_copies(g, t))
+            .fold((0usize, 0u64), |(n, bytes), (_, frees)| (n + 1, bytes + frees));
         let mut summary = if out.groups.is_empty() && self.moved {
             t!("Kopyalar Geri Dönüşüm Kutusu'na taşındı.").to_string()
         } else if out.groups.is_empty() {
@@ -459,11 +492,11 @@ impl DupesView {
             };
             summary.push_str(&format!("  ·  {skipped}"));
         }
-        let can_recycle = !ticked.is_empty() && !self.checking;
-        let recycle_label = if ticked.is_empty() {
+        let can_recycle = ticked > 0 && !self.checking;
+        let recycle_label = if ticked == 0 {
             t!("Geri Dönüşüm Kutusu'na taşı").to_string()
         } else {
-            t!("{n} öğeyi Geri Dönüşüm Kutusu'na taşı ({size})").replace("{n}", &ticked.len().to_string()).replace("{size}", &format::size(ticked_bytes))
+            t!("{n} öğeyi Geri Dönüşüm Kutusu'na taşı ({size})").replace("{n}", &ticked.to_string()).replace("{size}", &format::size(ticked_bytes))
         };
         let has = !out.groups.is_empty();
         let bar = h_flex()
@@ -581,8 +614,8 @@ impl DupesView {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: gpui's `test` macro would take the place of `#[test]`)
-    use super::{keep_in, keep_newest, keep_oldest, may_tick, spare_system, unchanged_after_confirmation};
-    use rf_win::duplicates::Dup;
+    use super::{RecycleGroup, keep_in, keep_newest, keep_oldest, may_tick, spare_system, unchanged_after_confirmation};
+    use rf_win::duplicates::{Dup, Group};
     use std::path::{Path, PathBuf};
 
     fn dup(path: &str, modified: u64) -> Dup {
@@ -595,27 +628,46 @@ mod tests {
 
     #[test]
     fn changed_files_are_rechecked_after_confirmation_before_recycling() {
-        let ticked = vec![
-            (PathBuf::from("same"), 10, 1, 10),
-            (PathBuf::from("changed"), 20, 2, 20),
-            (PathBuf::from("replaced"), 30, 3, 30),
-        ];
+        let ticked: Vec<_> = [("same", 10, 1), ("changed", 20, 2), ("replaced", 30, 3)].into_iter().map(|(name, size, modified)| {
+            RecycleGroup::new(&Group { size, files: vec![dup("keep", 1), dup(name, modified)] }, &[false, true])
+        }).collect();
         let (same, changed) = unchanged_after_confirmation(ticked, |p, _, _| p != Path::new("changed") && p != Path::new("replaced"));
-        assert_eq!(same, vec![(PathBuf::from("same"), 10, 1, 10)]);
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].size, 10);
+        assert_eq!(same[0].ticked, vec![(PathBuf::from("same"), 1, 10)]);
         assert_eq!(changed, 2);
+    }
+
+    #[test]
+    fn a_missing_keeper_spares_its_group_without_blocking_other_groups() {
+        let first = Group { size: 10, files: vec![dup("gone", 8), guarded("cache", 6), dup("last", 4)] };
+        let other = Group { size: 10, files: vec![dup("moved", 9), dup("kept", 8), dup("copy", 4)] };
+        let groups = vec![RecycleGroup::new(&first, &[false, false, true]), RecycleGroup::new(&other, &[false, false, true])];
+        let (before, _) = unchanged_after_confirmation(groups, |_, _, _| true);
+        assert_eq!(before.len(), 2);
+        let (after, changed) = unchanged_after_confirmation(before, |p, _, _| p != Path::new("gone") && p != Path::new("moved"));
+        assert_eq!(changed, 1);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].ticked, vec![(PathBuf::from("copy"), 4, 10)]);
     }
 
     #[test]
     fn protected_copies_are_never_ticked_by_themselves() {
         let g = vec![guarded(r"C:\Windows\System32\a.dll", 1), guarded(r"C:\Windows\WinSxS\x\a.dll", 3), dup(r"C:\Users\me\a.dll", 2)];
-        assert_eq!(spare_system(&g, keep_newest(&g)), vec![false, false, true]);
+        assert_eq!(spare_system(&g, keep_newest(&g)), vec![false, false, false]);
         // every copy protected: nothing ticked, the group is only listed (#3251)
         let all = vec![guarded(r"C:\Windows\a", 1), guarded(r"C:\ProgramData\a", 2)];
         assert_eq!(spare_system(&all, keep_newest(&all)), vec![false, false]);
         assert_eq!(spare_system(&all, keep_oldest(&all)), vec![false, false]);
-        // a protected copy kept as the newest one leaves the plain copy ticked
+        // a program's copy is no stand-in for the person's own: the program can clear it (a picture kept only in a chat program's cache)
         let mixed = vec![dup(r"C:\Users\me\a", 1), guarded(r"C:\Program Files\App\a", 2)];
-        assert_eq!(spare_system(&mixed, keep_newest(&mixed)), vec![true, false]);
+        assert_eq!(spare_system(&mixed, keep_newest(&mixed)), vec![false, false]);
+        let mut three = vec![dup(r"C:\Users\me\a", 2), guarded(r"C:\Users\me\AppData\a", 1), dup(r"D:\a", 3)];
+        assert_eq!(spare_system(&three, keep_newest(&three)), vec![true, false, false]);
+        assert_eq!(spare_system(&three, keep_oldest(&three)), vec![false, false, true]);
+        // other names of the program's copy change nothing about that
+        three[1].links.push(r"C:\Users\me\AppData\b".into());
+        assert_eq!(spare_system(&three, keep_newest(&three)), vec![true, false, false]);
     }
 
     #[test]

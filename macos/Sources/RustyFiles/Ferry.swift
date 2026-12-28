@@ -73,6 +73,13 @@ enum FerrySound {
     }
 }
 
+/// Who can see this Mac: what the user chose, which is saved, or everyone while Settings › Ferry is on screen, which is not.
+struct FerryPresence {
+    var chosen: FerryVisibility { didSet { forPage = false } }
+    var forPage = false
+    var now: FerryVisibility { forPage ? .everyone : chosen }
+}
+
 /// Ferry for the whole app: started while the setting is on, its events turned into the
 /// question window, Status Center cards and the Settings page.
 @MainActor
@@ -97,6 +104,7 @@ final class FerryService {
         FerryNotifications.shared.setUp()
         // Everyone does not outlive the app, as on Windows
         if FerrySettings.visibility == .everyone { FerrySettings.visibility = .trusted }
+        presence.chosen = FerrySettings.visibility
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("rustyfiles/nearby", isDirectory: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -141,13 +149,16 @@ final class FerryService {
 
     func setVisibility(_ v: FerryVisibility) {
         // a choice made by hand stays: leaving the page does not undo it
-        restoreVisibility = nil
-        apply(v)
+        presence.chosen = v
+        apply()
     }
 
-    private func apply(_ v: FerryVisibility) {
-        FerrySettings.visibility = v
-        ferry?.setVisibility(visibility: v)
+    var visibility: FerryVisibility { presence.now }
+    private var presence = FerryPresence(chosen: FerrySettings.visibility)
+
+    private func apply() {
+        FerrySettings.visibility = presence.chosen
+        ferry?.setVisibility(visibility: presence.now)
         changed()
     }
 
@@ -155,7 +166,6 @@ final class FerryService {
     /// Mac is while Finder's AirDrop window is open; leaving puts back what was chosen before
     /// (the ten-minute limit still applies).
     private var pageViewers: Set<ObjectIdentifier> = []
-    private var restoreVisibility: FerryVisibility?
 
     func settingsPage(_ viewer: AnyObject, isShowing: Bool) {
         let id = ObjectIdentifier(viewer)
@@ -163,17 +173,17 @@ final class FerryService {
         if isShowing { pageViewers.insert(id) } else { pageViewers.remove(id) }
         if wasEmpty && !pageViewers.isEmpty {
             becomeVisibleForPage()
-        } else if !wasEmpty && pageViewers.isEmpty, let previous = restoreVisibility {
-            restoreVisibility = nil
-            // only if it is still the page's doing (not changed since, nor timed out)
-            if FerrySettings.visibility == .everyone { apply(previous) }
+        } else if !wasEmpty && pageViewers.isEmpty, presence.forPage {
+            // (still the page's doing: not changed since, nor timed out)
+            presence.forPage = false
+            apply()
         }
     }
 
     private func becomeVisibleForPage() {
-        guard isRunning, !pageViewers.isEmpty, FerrySettings.visibility != .everyone else { return }
-        restoreVisibility = FerrySettings.visibility
-        apply(.everyone)
+        guard isRunning, !pageViewers.isEmpty, presence.now != .everyone else { return }
+        presence.forPage = true
+        apply()
     }
 
     private func refreshLists() {
@@ -341,7 +351,7 @@ final class FerryService {
     }
 
     fileprivate func visibilityChanged(_ v: FerryVisibility) {
-        restoreVisibility = nil
+        presence.chosen = v
         FerrySettings.visibility = v
         changed()
     }

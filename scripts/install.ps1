@@ -72,10 +72,11 @@ if ($zip) {
     $dlExe = Join-Path $PSScriptRoot "directlook.exe"
     $dll = Join-Path $PSScriptRoot "rustyfiles_dialog.dll"
     $guard = Join-Path $PSScriptRoot "rustyfiles-shellguard.exe"
+    $elevated = Join-Path $PSScriptRoot "rustyfiles-elevated.exe"
 } else {
     if (-not $NoBuild) {
         Push-Location $root
-        cargo build --release -p rf-app -p rf-dialog -p rf-shellguard -p rf-launcher
+        cargo build --release -p rf-app -p rf-dialog -p rf-shellguard -p rf-launcher -p rf-elevate
         if ($LASTEXITCODE -ne 0) { Pop-Location; throw "The build failed." }
         Pop-Location
     }
@@ -84,8 +85,10 @@ if ($zip) {
     $dll = Join-Path $root "target\release\rustyfiles_dialog.dll"
     # (the Dock hides Windows' taskbar through it, and gives it back if the Dock stops: issue 445)
     $guard = Join-Path $root "target\release\rustyfiles-shellguard.exe"
+    # (the switch "Features that need administrator rights" sets this helper up: without it beside the app the switch stays off)
+    $elevated = Join-Path $root "target\release\rustyfiles-elevated.exe"
 }
-foreach ($e in @($exe, $dlExe, $dll)) { if (-not (Test-Path $e)) { throw "Not found: $e (build with: cargo build --release -p rf-app -p rf-dialog -p rf-shellguard -p rf-launcher)" } }
+foreach ($e in @($exe, $dlExe, $dll)) { if (-not (Test-Path $e)) { throw "Not found: $e (build with: cargo build --release -p rf-app -p rf-dialog -p rf-shellguard -p rf-launcher -p rf-elevate)" } }
 
 New-Item -ItemType Directory $dest -Force | Out-Null
 $running = @(Get-Process rustyfiles, directlook -ErrorAction SilentlyContinue)
@@ -104,6 +107,11 @@ if (Test-Path $guard) {
     try { Copy-Item $guard $dest -Force -ErrorAction Stop }
     catch { Write-Warning "rustyfiles-shellguard.exe was not replaced (in use?): $_" }
 } else { Write-Warning "rustyfiles-shellguard.exe not found: without it the Dock cannot hide Windows' taskbar" }
+# the administrator helper (a release zip of an older version may not have it)
+if (Test-Path $elevated) {
+    try { Copy-Item $elevated $dest -Force -ErrorAction Stop }
+    catch { Write-Warning "rustyfiles-elevated.exe was not replaced (in use?): $_" }
+} else { Write-Warning "rustyfiles-elevated.exe not found: without it the administrator switch in Settings cannot be turned on" }
 # The dialog DLL may be loaded in running apps (when Open/Save dialogs are on): a loaded DLL
 # can't be overwritten but can be renamed. Apps keep the old one; new dialogs load the new.
 Get-ChildItem $dest -Filter "rustyfiles_dialog.old-*.dll" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue

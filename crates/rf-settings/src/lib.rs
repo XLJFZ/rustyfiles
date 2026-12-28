@@ -173,6 +173,17 @@ pub enum HeatStyle {
     Column,
 }
 
+/// Which date the "Recent changes heatmap" (and its File age column) colors by (issue 6503).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HeatDate {
+    /// The later of the modified and created dates (the default: downloads and copies keep their source's modified date).
+    #[default]
+    Latest,
+    /// The modified date only (for backups restored with their original timestamps).
+    Modified,
+}
+
 /// Which side the windows are laid out from (Settings → General, beside the language). Issue 4866: a Persian user wanted the
 /// menus in Persian with the sidebar on the left, as in English; anyone can as well choose right to left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -501,6 +512,8 @@ pub enum DockPosition {
     #[default]
     Bottom,
     Right,
+    Left,
+    Top,
 }
 
 impl DockPosition {
@@ -508,7 +521,14 @@ impl DockPosition {
         match self {
             Self::Bottom => rf_win::dock::layout::DockEdge::Bottom,
             Self::Right => rf_win::dock::layout::DockEdge::Right,
+            Self::Left => rf_win::dock::layout::DockEdge::Left,
+            Self::Top => rf_win::dock::layout::DockEdge::Top,
         }
+    }
+
+    /// Whether the dock stands on a side edge: its islands are columns, top, middle and bottom.
+    pub fn is_vertical(self) -> bool {
+        self.edge().is_vertical()
     }
 }
 
@@ -619,7 +639,7 @@ pub enum DeletePref {
 pub enum ClickPref {
     #[default]
     Never,
-    /// Only the folder tiles on Home open on one click; folder views keep the double click (issue 3544).
+    /// Only the items on Home open on one click, its recent files too; folder views keep the double click (issue 3544).
     Home,
     Folders,
     Always,
@@ -1404,6 +1424,8 @@ pub struct Settings {
     /// The preview pane lists what is in the selected folder (issue 4163). Off.
     pub preview_folder_contents: bool,
     pub preview_autoplay_video: bool,
+    /// Audio files selected in the preview pane start playing automatically (issue 6383). Off.
+    pub preview_autoplay_audio: bool,
     pub preview_narrow_mode: NarrowPreviewMode,
     pub renderer: RendererPref,
     pub restore_session: bool,
@@ -1587,6 +1609,9 @@ pub struct Settings {
     /// (Discord, 2026-12-01: "toss the mouse up ... and hover over tabs", as browsers do). Off: that strip stays the title bar, to grab
     /// the window by.
     pub tabs_reach_top: bool,
+    /// In wide/maximized windows, turning the mouse wheel over the top tab strip switches the active tab instead of scrolling
+    /// the strip (off; in narrow dropdown mode the wheel always switches tabs).
+    pub tab_wheel_switch: bool,
     /// A variant of a menu command (as administrator, in a new tab, to the left, move instead of copy) is a small button at the side
     /// of its row (on, the user's choice of 2026-11-30); off, it is a row of its own as before.
     pub menu_side_buttons: bool,
@@ -1691,8 +1716,8 @@ pub struct Settings {
     /// With the Windows File Explorer look, File Explorer's own measures (issue 693): Segoe UI at 12 px (9 pt) in the list and the
     /// sidebar, black in the light theme, Details rows 28 px apart at the default size, the sidebar's rows 32.
     pub explorer_metrics: bool,
-    /// With the Windows File Explorer look, menus at the size of Windows' own: rows 24 px apart (Windows' classic menu: 22), 12 px
-    /// text, narrower (issue 693).
+    /// Menus at the size of Windows' own: rows 24 px apart (Windows' classic menu: 22), 12 px text, narrower (issue 693, 6489).
+    /// Works on its own, including for the desktop context menu.
     pub compact_menus: bool,
     /// With the Windows File Explorer look, the command bar stands over the list only, as without that look, instead of across the
     /// window over the sidebar too (issue 693).
@@ -1741,6 +1766,9 @@ pub struct Settings {
     /// How the heatmap shows the age: the item's whole box (the default) or a column of badges in Details. Only matters with it on.
     #[serde(default)]
     pub heatmap_style: HeatStyle,
+    /// Which date the heatmap colors by: later of modified and created (default) or modified only (issue 6503).
+    #[serde(default)]
+    pub heatmap_date: HeatDate,
     /// Lines of a name under a tile in the grid (2 to 4; issue 452: two cut long names short). The row grows by a line each.
     pub tile_name_lines: u8,
     /// A line with the size under each tile's name in the grid (off; discussion 529: Cards show it, the grid did not). A folder's
@@ -1749,6 +1777,8 @@ pub struct Settings {
     /// The tiles of the Grid and the Cards share the whole width of the row instead of leaving a strip empty at its end (off; issue
     /// 3845).
     pub grid_fill_width: bool,
+    /// Center the Grid and Cards columns when they do not fill the row (issue 6027).
+    pub grid_center: bool,
     /// A small play mark on a video's thumbnail in the grid, so that it is told from a picture (issue 452).
     pub video_badge: bool,
     /// The play mark small, in the bottom-left corner of the video's picture instead of large in its middle (off). Discussion 928:
@@ -1760,6 +1790,9 @@ pub struct Settings {
     /// A picture of at most 128 px a side is enlarged into its tile with its pixels as they are, not smoothed into each other: pixel
     /// art and game textures (issue 3539).
     pub thumb_sharp_pixels: bool,
+    /// A picture smaller than its tile in the grid is drawn at its own size in the middle of it, not enlarged (issue 2542). Off by
+    /// default.
+    pub thumb_real_size: bool,
     /// In the grid, sliding the pointer over a video's tile goes through its pictures. Off by default.
     pub tile_flip: bool,
     /// A sound file's tile in the grid shows its waveform instead of its cover or its type's icon. Off by default.
@@ -1929,6 +1962,11 @@ pub struct Settings {
     pub fix_name_characters: bool,
     /// F2 on several items edits their names in place, all at once (issue 435); off: the bulk rename window opens.
     pub rename_several_in_place: bool,
+    /// When several names are edited in place, the box opens with the whole name selected, so a typed name replaces it in every one of
+    /// them and they end up the same name, numbered as File Explorer numbers them. Off: the cursor sits at the end of the name and what
+    /// is typed is added to all of them, the box's own design (issue 435). Off by default: whoever uses `rename_several_in_place`
+    /// already types at the end of the names, and with the whole name selected the same keys would replace them.
+    pub rename_several_select_all: bool,
     /// How F2 numbers several items that were given the same name (issue 5754: a name without the space before the number). " (1)", as
     /// File Explorer writes it, by default.
     pub same_name_number: SameNameNumber,
@@ -1959,6 +1997,9 @@ pub struct Settings {
     /// A click on the empty space of an earlier column of the Columns view leaves the columns after it open (issue 3573). Off: that
     /// column's folder becomes the list's and they close, as in Finder.
     pub column_view_keep_open: bool,
+    /// In the Columns layout a folder opens with nothing selected, so no further column opens beside it until an item is picked
+    /// (issue 6385). Off: its first item is selected, as in yazi, so that the arrow keys go on from there at once (issue 51).
+    pub column_view_open_unselected: bool,
     /// How wide each item of the List (filled row by row) is: a stop of the Size slider, `folder_view::LIST_WIDTHS` and then "as wide
     /// as the longest name". 1, the width the List always had, unless the slider was moved (issue 797).
     pub list_item_width: u8,
@@ -2005,6 +2046,9 @@ pub struct Settings {
     /// Ctrl+double-click on a folder opens it in a new tab, as a middle click does (discussion 3256). Off by default: Ctrl+double-
     /// click keeps doing what it did, as in Explorer, until someone turns this on.
     pub ctrl_double_new_tab: bool,
+    /// In dual pane, Ctrl+double-click on a folder opens it in the other pane, and this one stays where it is. With one pane
+    /// `ctrl_double_new_tab` decides, as before. Off by default.
+    pub ctrl_double_other_pane: bool,
     pub double_click_up: bool,
     /// Middle-clicking empty space (or a Details row outside its name when `details_name_only` is on) goes up to the parent folder (#4349). Off by default.
     pub middle_click_up: bool,
@@ -2058,6 +2102,9 @@ pub struct Settings {
     /// and the card's Size line shows the running total. The card's own wait (`ITEM_TIP_DELAY`) is the only one, so passing over
     /// folders measures nothing; the walk stops with the card. With `item_hover_details` off the switch is not shown.
     pub folder_size_on_hover: bool,
+    /// Show direct child counts and names in a folder's hover card.
+    #[serde(default)]
+    pub folder_contents_on_hover: bool,
     /// Our own parallel engine for copies, moves to other drives and permanent deletes
     /// (off: Windows' engine for everything, like Explorer).
     pub fast_file_ops: bool,
@@ -2073,7 +2120,8 @@ pub struct Settings {
     /// The highlighted answer when a copy or move meets names that already exist (Settings > Files > Copy and move).
     pub conflict_primary: ConflictPrimary,
     /// The "name already exists" question opens as the dialog in the middle of the window, wherever the progress shows
-    /// (issues 1524 and 4288: on the status bar's strip it was missed).
+    /// (issues 1524 and 4288: on the status bar's strip it was missed). On since 1.3.5: a missed question looks like a copy that never
+    /// ends (issue 6414). A file that says `false` was turned off by its user and stays off.
     pub conflict_in_dialog: bool,
     /// The format a picture from the clipboard is saved in when pasted as a file (issue 2795).
     pub paste_image_format: PasteImageFormat,
@@ -2302,6 +2350,9 @@ pub struct Settings {
     pub dock_maximized_backdrop: DockMaximizedBackdrop,
     /// Keep the chosen backdrop bar active even without a maximised window (still hidden in full screen and while tucked; issue 984).
     pub dock_backdrop_always: bool,
+    /// The three islands are drawn as one Dock: one continuous glass pill behind them while each island keeps its own settings,
+    /// contents and behaviour (Settings › Dock › Dock style, "Tek ada"; issues 1864, 3385).
+    pub dock_unified: bool,
     /// Over the desktop only the islands show (translucent); while a window is maximised the full-width bar is there and the islands
     /// turn opaque (the taskbar behaviour of TranslucentTB's dynamic modes, on the dock's band).
     pub dock_backdrop_hide_maximized: bool,
@@ -2316,6 +2367,11 @@ pub struct Settings {
     /// when this is on and Windows gives it, else the city above, else no weather (see `rf_win::weather_location`). The position is
     /// never stored here or anywhere else.
     pub dock_weather_location: bool,
+    /// Show the dock's weather temperature in Fahrenheit instead of Celsius (off by default, issue 3632).
+    pub dock_weather_fahrenheit: bool,
+    /// Colorize the left island's weather icon (sun, moon, rain, snow) and temperature readout by condition and temperature (off by default).
+    #[serde(default)]
+    pub dock_weather_colors: bool,
     /// The dock's logo opens our own Start panel and its search field our own search (on). Off: the old behaviour, the logo sends the
     /// Windows key and the field opens the quick search window.
     pub dock_own_start: bool,
@@ -2362,6 +2418,8 @@ pub struct Settings {
     /// The left and the right island are as tall as the middle one (off: they are lower, as they always were). While the dock is thin
     /// under a maximised window all three are the thin height either way.
     pub dock_side_tall: bool,
+    /// Draw Start, search and the other leading controls in the app island (issue 1939).
+    pub dock_merge_left: bool,
     /// When on (default), the left and right islands follow `dock_size`; when off, they use `dock_side_size` independently.
     pub dock_side_same: bool,
     /// Independent scale for the left and right islands in percent (75..=150; used when `dock_side_same` is false).
@@ -2451,9 +2509,16 @@ pub struct Settings {
     /// the window titles and the clock full white: the look draws them at 70 to 94 % white, and a theme folder's colours reach the
     /// Dock only in the One bar that follows the app's theme.
     pub dock_text_color: String,
+    /// The Dock keeps Windows' own font whatever `font` says (off: it follows `font`, as since 1.3.5-beta.2).
+    pub dock_windows_font: bool,
+    /// Draw the mark under the frontmost app's icon on the Dock in Windows' accent colour (off).
+    pub dock_active_accent: bool,
     /// Pinned apps that are not running stand in the left island, as launchers; the middle one holds the running apps (off). Issue 137:
     /// "I would like to see apps pinned appearing on the left dock when they are not open".
     pub dock_pins_left: bool,
+    /// Custom width (dock units) set by dragging the left island's edge (`0.0`: automatic width).
+    #[serde(default)]
+    pub dock_left_width: f32,
     /// The bottom dock's apps beside Start and search instead of in the middle of the screen, as on Windows 10 (off). Issue 2004;
     /// the layout is vtinev's, from pull request 2021.
     pub dock_apps_left: bool,
@@ -2520,8 +2585,14 @@ pub struct Settings {
     /// The distance of the islands from the edge the dock stands at, in logical px (0 to 16; issue 4359). 4 is the dock's own;
     /// 0 stands flush with the screen edge.
     pub dock_edge_gap: u8,
+    /// The gap between two icons of the middle island in logical px (issue 3197). 10 is the dock's own, so nothing changes for
+    /// anyone who does not choose another.
+    pub dock_icon_gap: u8,
     /// The size of the window previews over the Dock's icons, in percent of the normal (issue 463): 80, 100, 130 or 160.
     pub dock_preview_size: u8,
+    /// How long the hover preview stays after the pointer leaves the icon or the preview, in ms (220 to 500; default 300; issue 6202).
+    /// Clamped above `SWAP_MS` (200) where it is applied so an open preview does not close before a swap.
+    pub dock_preview_close_ms: u16,
     /// Hover previews open closer to the Dock's glass (off by default).
     pub dock_preview_near: bool,
     /// Apps never shown in the dock: program file names or app names, separated by commas (the same request).
@@ -2540,10 +2611,15 @@ pub struct Settings {
     pub dock_win_search: bool,
     /// Win+V and in-memory clipboard history, also beside Explorer. Off independently of Win+.
     pub shell_clip_panel: bool,
+    /// The clipboard history's pinned entries are also kept in an encrypted file, so they are there after a restart (discussion 5037).
+    /// Off by default: the history is in memory only.
+    pub clip_keep_pins: bool,
     /// The tray icons of the right island stand closer together (18 px a cell instead of 24; off). Issue 34.
     pub dock_tray_compact: bool,
     /// The tray icons in two rows at their usual size (off). Issue 34: compact was too small on a wide screen.
     pub dock_tray_two_rows: bool,
+    /// The tray overflow arrow (`^`) stands to the left of the pinned tray icons instead of to the right (issue 6354). Off.
+    pub dock_tray_chevron_left: bool,
     /// Every tray icon of the right island stands in the strip at all times (off): no cap, no chevron, nothing waits in the hidden-icons
     /// panel. The strip grows to the left as far as its icons need, and the island's width follows. A dock that is off by default
     /// (a new setting) and has its own switch on the Dock page and in the island's menu.
@@ -2561,13 +2637,16 @@ pub struct Settings {
     pub dock_magnify: DockMagnify,
     /// Resting the pointer on a running app's icon in the dock shows a preview of its windows (on; the dock itself is opt-in). Off: nothing.
     pub dock_hover_previews: bool,
-    /// HyperIsland (notes/design/2026-12-13-hyperisland.md): the middle island grows upwards for a moment when the volume, the
+    /// HyperIsland (notes/design/2026-12-13-hyperisland.md): a capsule rises above the middle island for a moment when the volume, the
     /// brightness, a headset, the charger, the keyboard language or a drive changes. Off by default (a new setting), its own switch.
     pub dock_hyperisland: bool,
     /// HyperIsland also says whether Caps Lock, Num Lock or Scroll Lock is on when its key is pressed (off).
     pub dock_hyperisland_lock_keys: bool,
     /// Do not pop up HyperIsland for song changes while a full-screen program is on that monitor, borderless included (off; issue 4747).
     pub dock_hyperisland_hide_music_fullscreen: bool,
+    /// Native thumbnail actions and Windows media controls in dock previews.
+    #[serde(default)]
+    pub dock_preview_controls: bool,
     /// A middle click on a window's card in the hover preview asks that window to close, as on Windows' taskbar (off).
     pub dock_preview_middle_close: bool,
     /// A middle click on a running app's icon in the middle island ends the app's task, as the app menu's "End task" row does,
@@ -2585,6 +2664,9 @@ pub struct Settings {
     /// menu, the one of the empty glass (off). Off: the click goes to what is behind the dock, the desktop's menu on the bare desktop.
     /// On, that room takes every other click too.
     pub dock_gap_menu: bool,
+    /// A click in the gap between two of the dock's icons goes to the nearer icon at once (off). Off: it waits a moment for the second
+    /// click of a double click, which shows the desktop there. On, that double click is only on the glass round the icons.
+    pub dock_gap_click_at_once: bool,
     /// While a window is maximised on the dock's monitor the middle island drops to the side islands' height, the band it reserves
     /// shrinks with it, and it grows back when the pointer comes near (on; the dock itself is opt-in). Off: the dock of before.
     pub dock_thin_when_maximized: bool,
@@ -2633,6 +2715,9 @@ pub struct Settings {
     /// With a dock on every monitor: the Recycle Bin and Downloads on the main screen's dock only, so they are not repeated on
     /// every screen. The two hide switches above still apply to the main dock. Off by default.
     pub dock_places_main_only: bool,
+    /// With a dock on every monitor: the window of an app started from a dock is moved to that dock's screen when it opens on
+    /// another one (issue 5627). Off by default: a program that remembers its place keeps it, and issue 1644 asked for that.
+    pub dock_open_on_clicked_monitor: bool,
     /// The Dock also shows the windows of the other virtual desktops, as Windows' taskbar can (issue 5261); a click goes to the
     /// window's desktop. Off by default: only the desktop the user is on.
     pub dock_all_desktops: bool,
@@ -2663,6 +2748,9 @@ pub struct Settings {
     /// Explorer would have answered (issue 2761). Like the five parts above it is on by default and follows the one dock switch:
     /// with Explorer away these keys are dead without it, and beside Explorer it does nothing either way.
     pub shell_volume_keys: bool,
+    /// Beside Explorer: Windows' own volume pop-up does not come up for the volume keys, because the keyboard layer takes them and
+    /// rustyfiles changes the volume (off; issues 3424, 3785; Discord, 2026-12-26). HyperIsland, when it is on, shows the level.
+    pub dock_hide_volume_popup: bool,
     /// With `shell_hide_taskbar`: Windows keeps its minimize and restore flight, to where the window's button is on the hidden taskbar
     /// (off: the dock's shell hook drops that flight, as since 1.1.6; Discord, 2026-12-10: "app windows lose their transitions").
     /// See `shell/taskbar_hide.rs`.
@@ -2709,6 +2797,10 @@ pub struct Settings {
     /// A request, taken once: the next time rustyfiles' own desktop starts, it takes the icon positions of Windows' desktop again (as the
     /// first start does) and clears this. Off by itself afterwards; a copy that fails leaves it on for the start after.
     pub desktop_copy_windows: bool,
+    /// Only rustyfiles' desktop, without the Dock (Settings -> Desktop): the desktop cover runs on its own and the Dock's islands
+    /// and other parts do not, whatever `dock_enabled` says. Off by default: the desktop comes with the Dock, as before
+    /// (`dock/parts.rs` is the rule). As the Windows shell it is ignored: there is no Explorer taskbar to fall back on.
+    pub desktop_only: bool,
 
     // ---- Ferry (sending files to rustyfiles on the network's other devices; Settings -> "Ferry"; crates/rf-nearby and ferry.rs)
     /// Ferry runs in the main process (off by default: it listens on a network port, and Windows' firewall may ask about that).
@@ -2999,6 +3091,7 @@ impl Default for Settings {
             double_click_closes_tab: false,
             close_unused_tabs_hours: 0,
             tabs_reach_top: true,
+            tab_wheel_switch: false,
             menu_side_buttons: true,
             menu_show_all: false,
             new_tab_address: false,
@@ -3053,13 +3146,16 @@ impl Default for Settings {
             scroll_past_end: false,
             heatmap: false,
             heatmap_style: HeatStyle::Row,
+            heatmap_date: HeatDate::Latest,
             tile_name_lines: 2,
             tile_size_line: false,
             grid_fill_width: false,
+            grid_center: false,
             video_badge: true,
             video_badge_corner: false,
             thumb_app_badge: false,
             thumb_sharp_pixels: false,
+            thumb_real_size: false,
             tile_flip: false,
             sound_waves: false,
             sound_hover_play: false,
@@ -3137,6 +3233,7 @@ impl Default for Settings {
             warn_extension_change: true,
             fix_name_characters: true,
             rename_several_in_place: false,
+            rename_several_select_all: false,
             same_name_number: SameNameNumber::Spaced,
             rename_new_item: true,
             rename_arrows: false,
@@ -3149,6 +3246,7 @@ impl Default for Settings {
             list_columns_first: false,
             column_view_start_at_folder: false,
             column_view_keep_open: false,
+            column_view_open_unselected: false,
             list_item_width: 1,
             ctrl_wheel_layouts: false,
             ctrl_wheel_scrolls: false,
@@ -3165,12 +3263,14 @@ impl Default for Settings {
             preview_details: true,
             preview_folder_contents: false,
             preview_autoplay_video: false,
+            preview_autoplay_audio: false,
             preview_narrow_mode: NarrowPreviewMode::Hide,
             renderer: RendererPref::Auto,
             type_to_filter: false,
             filter_arrow_navigation: false,
             type_to_search: false,
             ctrl_double_new_tab: false,
+            ctrl_double_other_pane: false,
             double_click_up: true,
             middle_click_up: false,
             parent_row: false,
@@ -3193,12 +3293,13 @@ impl Default for Settings {
             duplicates_min_mb: 1,
             folder_size_on_disk: false,
             folder_size_on_hover: false,
+            folder_contents_on_hover: false,
             fast_file_ops: true,
             copy_disk_kinds: Default::default(),
             fast_recycle: true,
             copy_verify: CopyVerify::Off,
             conflict_primary: ConflictPrimary::KeepBoth,
-            conflict_in_dialog: false,
+            conflict_in_dialog: true,
             paste_image_format: PasteImageFormat::Png,
             wsl_drop_zone: false,
             copy_speed_limit: 0,
@@ -3287,11 +3388,14 @@ impl Default for Settings {
             dock_reserve: true,
             dock_maximized_backdrop: DockMaximizedBackdrop::Off,
             dock_backdrop_always: false,
+            dock_unified: false,
             dock_backdrop_hide_maximized: false,
             dock_bar_app_theme: false,
             dock_position: DockPosition::Bottom,
             dock_weather_city: String::new(),
             dock_weather_location: false,
+            dock_weather_fahrenheit: false,
+            dock_weather_colors: false,
             dock_own_start: true,
             dock_start_icon: String::new(),
             dock_own_control_centre: true,
@@ -3308,6 +3412,7 @@ impl Default for Settings {
             dock_status_hidden: Vec::new(),
             dock_language_hint: false,
             dock_side_tall: false,
+            dock_merge_left: false,
             dock_side_same: true,
             dock_side_size: 100,
             dock_other_same: true,
@@ -3338,7 +3443,10 @@ impl Default for Settings {
             dock_network_speed: false,
             dock_labels: false,
             dock_text_color: String::new(),
+            dock_windows_font: false,
+            dock_active_accent: false,
             dock_pins_left: false,
+            dock_left_width: 0.0,
             dock_apps_left: false,
             dock_left_centre: false,
             dock_left_centre_space: rf_win::dock::layout::LEFT_CENTRE_SPACE as u8,
@@ -3362,7 +3470,9 @@ impl Default for Settings {
             dock_lock_icons: false,
             dock_corner_radius: 24,
             dock_edge_gap: 4,
+            dock_icon_gap: 10,
             dock_preview_size: 100,
+            dock_preview_close_ms: 300,
             dock_preview_near: false,
             dock_ignored_apps: String::new(),
             dock_fullscreen_ignored_apps: String::new(),
@@ -3370,8 +3480,10 @@ impl Default for Settings {
             dock_search_hypersearch: false,
             dock_win_search: false,
             shell_clip_panel: false,
+            clip_keep_pins: false,
             dock_tray_compact: false,
             dock_tray_two_rows: false,
+            dock_tray_chevron_left: false,
             dock_tray_all_icons: false,
             dock_scroll_volume: true,
             dock_scroll_volume_overall: false,
@@ -3381,12 +3493,14 @@ impl Default for Settings {
             dock_hyperisland: false,
             dock_hyperisland_lock_keys: false,
             dock_hyperisland_hide_music_fullscreen: false,
+            dock_preview_controls: false,
             dock_preview_middle_close: false,
             dock_middle_click_end_task: false,
             dock_middle_click_close: false,
             dock_app_menu: true,
             dock_app_menu_hidden: Vec::new(),
             dock_gap_menu: false,
+            dock_gap_click_at_once: false,
             dock_thin_when_maximized: true,
             dock_keep_thin_on_hover: false,
             dock_thin_when_idle: false,
@@ -3405,6 +3519,7 @@ impl Default for Settings {
             dock_apps_where: DockAppsWhere::All,
             dock_pins_main_only: false,
             dock_places_main_only: false,
+            dock_open_on_clicked_monitor: false,
             dock_all_desktops: false,
             // (the parts' own values: true, so the one switch `dock_enabled` brings them all; see `dock/parts.rs`)
             shell_desktop_cover: true,
@@ -3414,6 +3529,7 @@ impl Default for Settings {
             shell_hide_taskbar: true,
             shell_taskbar_fully_hidden: false,
             shell_volume_keys: true,
+            dock_hide_volume_popup: false,
             // on by default since 1.3.2 (the user, 2026-12-19: windows should keep their minimize motion; a genie into the Dock comes as a choice)
             dock_minimize_flight: true,
             snip_autosave: false,
@@ -3432,6 +3548,7 @@ impl Default for Settings {
             live_wallpaper_offered: false,
             live_wallpaper_notice_due: false,
             desktop_copy_windows: false,
+            desktop_only: false,
             ferry_enabled: false,
             ferry_visibility: FerryVisibility::Trusted,
             ferry_name: String::new(),
@@ -3490,11 +3607,18 @@ pub static WINDOWS_PLACEHOLDER_ICONS: AtomicU8 = AtomicU8::new(0);
 pub static SOLID_CLEARTYPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static EXPLORER_METRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static COMPACT_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static DOCK_ON_RIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Which date the heatmap uses (0: latest of modified/created, 1: modified only), cheaper than the settings struct (issue 6503).
+pub static HEATMAP_DATE: AtomicU8 = AtomicU8::new(0);
 
-/// The Dock stands on the screen's right edge: its islands are top, middle and bottom (the texts that name them follow).
-pub fn dock_on_right() -> bool {
-    DOCK_ON_RIGHT.load(Ordering::Relaxed)
+/// Settings › "Heatmap date": read when coloring entries and rendering the File age column.
+pub fn heatmap_date() -> HeatDate {
+    if HEATMAP_DATE.load(Ordering::Relaxed) == 1 { HeatDate::Modified } else { HeatDate::Latest }
+}
+pub static DOCK_ON_SIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The Dock stands on a side edge of the screen: its islands are top, middle and bottom (the texts that name them follow).
+pub fn dock_on_side() -> bool {
+    DOCK_ON_SIDE.load(Ordering::Relaxed)
 }
 pub static COMMAND_BAR_HEIGHT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static TEXT_PERCENT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(100);
@@ -3580,7 +3704,7 @@ pub fn list_text_px(window: &Window) -> Pixels {
     if explorer_metrics() { px(12.) } else { px(f32::from(window.rem_size()) * 0.875) }
 }
 
-/// Settings › "Compact menus", with the Windows look on: read by the menus' measures, where there is no `App` at hand.
+/// Settings › "Compact menus": read by the menus' measures, where there is no `App` at hand.
 pub fn compact_menus() -> bool {
     COMPACT_MENUS.load(Ordering::Relaxed)
 }
@@ -3893,12 +4017,17 @@ impl Settings {
         Self::load_followed_with(false).map(|(s, _)| s)
     }
 
-    /// Only `dismissed_update`, for the first thing `main` does (`installer::startup`): it needs that one value, and reading it
-    /// through [`Settings::load_readonly`] cost a full parse of the file before the second launch even forwarded.
-    pub fn dismissed_update_only() -> Option<String> {
-        let text = rf_core::read_config(&path()?).ok()?;
-        let table: toml::Table = toml::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-        table.get("dismissed_update")?.as_str().map(str::to_string)
+    /// Only `dismissed_update` and the update channel, for the first thing `main` does (`installer::startup`): it needs those two, and
+    /// reading them through [`Settings::load_readonly`] cost a full parse of the file before the second launch even forwarded.
+    pub fn update_choices_only() -> (Option<String>, UpdateChannel) {
+        let read = || -> Option<toml::Table> { toml::from_str(rf_core::read_config(&path()?).ok()?.trim_start_matches('\u{feff}')).ok() };
+        Self::update_choices(&read().unwrap_or_default())
+    }
+
+    /// The two in the settings file's table, under either name the channel has had.
+    pub fn update_choices(table: &toml::Table) -> (Option<String>, UpdateChannel) {
+        let channel = table.get("beta_updates").or_else(|| table.get("update_channel")).and_then(|v| v.clone().try_into().ok());
+        (table.get("dismissed_update").and_then(|v| v.as_str()).map(str::to_string), channel.unwrap_or_default())
     }
 
     /// [`Settings::load_readonly`] and the file as it was read (in the table form a save produces, before the migration): for a process
@@ -4061,19 +4190,75 @@ impl Settings {
                 return Ok(s);
             }
         }
-        for (k, v) in table {
+        // Only a value that already failed is taken apart: a table that cannot be read as a whole is tried field by field against
+        // the defaults already in `base`, so one bad nested value does not take its valid neighbours down with it. Anything that
+        // is not a table (an array included) stays whole: it is kept as written or falls back as written, never padded or cut.
+        fn set_at(table: &mut toml::Table, path: &[String], value: toml::Value) {
+            let mut cur = table;
+            for key in &path[..path.len() - 1] {
+                let entry = cur.entry(key.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                if !matches!(entry, toml::Value::Table(_)) {
+                    *entry = toml::Value::Table(toml::Table::new());
+                }
+                cur = entry.as_table_mut().unwrap();
+            }
+            cur.insert(path[path.len() - 1].clone(), value);
+        }
+        fn get_at<'a>(table: &'a toml::Table, path: &[String]) -> Option<&'a toml::Value> {
+            let mut cur = table;
+            for key in &path[..path.len() - 1] {
+                cur = cur.get(key)?.as_table()?;
+            }
+            cur.get(&path[path.len() - 1])
+        }
+        fn remove_at(table: &mut toml::Table, path: &[String]) {
+            let mut cur = table;
+            for key in &path[..path.len() - 1] {
+                let Some(next) = cur.get_mut(key).and_then(toml::Value::as_table_mut) else { return };
+                cur = next;
+            }
+            cur.remove(&path[path.len() - 1]);
+        }
+        fn rescue(base: &mut toml::Table, path: Vec<String>, value: toml::Value) {
             let mut trial = base.clone();
-            trial.insert(k.clone(), v);
+            set_at(&mut trial, &path, value.clone());
             if Settings::deserialize(toml::Value::Table(trial.clone())).is_ok() {
-                base = trial;
-            } else {
-                log::warn!("settings: ignoring invalid value for '{k}'");
-                // A part's own value that cannot be read holds the part OFF, not on: the default of these is true, and a typo must not
-                // install a keyboard hook or hide the taskbar. The Dock page lists it among the parts the file holds off.
-                if crate::dock_parts::Part::from_field(&k).is_some() {
-                    base.insert(k, toml::Value::Boolean(false));
+                *base = trial;
+                return;
+            }
+            // A table is only taken apart where the defaults hold a table too (or hold nothing, because serializing the defaults
+            // omits the field): a table written where a plain value belongs is simply the invalid value it looks like. Free maps
+            // fall out of the same rule, entry by entry, with no key invented and no valid entry lost.
+            let existing = get_at(base, &path).cloned();
+            match value {
+                toml::Value::Table(user) if matches!(existing, None | Some(toml::Value::Table(_))) => {
+                    let was_missing = existing.is_none();
+                    if was_missing {
+                        set_at(base, &path, toml::Value::Table(toml::Table::new()));
+                    }
+                    for (k, v) in user {
+                        let mut sub = path.clone();
+                        sub.push(k);
+                        rescue(base, sub, v);
+                    }
+                    // Nothing in it could be read and the defaults had no such table: leave no empty table behind, or an
+                    // omitted-by-default value would come back as a present one.
+                    if was_missing && matches!(get_at(base, &path), Some(toml::Value::Table(t)) if t.is_empty()) {
+                        remove_at(base, &path);
+                    }
+                }
+                _ => {
+                    log::warn!("settings: ignoring invalid value for '{}'", path.join("."));
+                    // A part's own value that cannot be read holds the part OFF, not on: the default of these is true, and a typo must not
+                    // install a keyboard hook or hide the taskbar. The Dock page lists it among the parts the file holds off.
+                    if path.len() == 1 && crate::dock_parts::Part::from_field(&path[0]).is_some() {
+                        base.insert(path[0].clone(), toml::Value::Boolean(false));
+                    }
                 }
             }
+        }
+        for (k, v) in table {
+            rescue(&mut base, vec![k], v);
         }
         let mut s = Settings::deserialize(toml::Value::Table(base)).unwrap_or_default();
         s.parts_unnamed_in_old_file = unnamed;
@@ -4139,11 +4324,26 @@ impl Settings {
 
     /// Writes the settings file: only what THIS process changed since it read the file, on top of what the file holds now (a change
     /// another writer made meanwhile survives, a key this build does not know survives, a process that changed nothing writes nothing).
-    /// The rule and its tests are in `merge.rs`.
+    /// The rule and its tests are in `merge.rs`. To save from a thread of its own use [`Settings::save_in_background`].
     pub fn save(&self) {
-        // One writer at a time inside this process (saves come from several threads); other processes are kept apart by the file lock.
-        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let _one = LOCK.lock();
+        self.save_as(next_save());
+    }
+
+    /// [`Settings::save`] on a thread of its own, then `then` on that thread, once the file holds these settings or newer ones.
+    /// The place of this save is taken here, by the caller. Two threads started one after the other may come to the file the other way
+    /// round, and the older settings then undid the newer change in the file.
+    pub fn save_in_background(self, then: impl FnOnce(&Settings) + Send + 'static) {
+        let order = next_save();
+        std::thread::spawn(move || {
+            self.save_as(order);
+            then(&self);
+        });
+    }
+
+    fn save_as(&self, order: u64) {
+        // One writer at a time inside this process (saves come from several threads), and never an older one after a newer; other
+        // processes are kept apart by the file lock.
+        static NEWEST: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
         let Some(p) = path() else { return };
         let mine = match toml::Table::try_from(self) {
             Ok(t) => t,
@@ -4154,8 +4354,14 @@ impl Settings {
         };
         // (the baseline moves to what we hold once the save went through or needed no write; a save that did not happen keeps it, so the
         // next one carries the same changes again)
-        crate::merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
+        crate::merge::save_in_order(&NEWEST, order, &BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
     }
+}
+
+/// The next place in the order of this process's saves (see [`Settings::save_in_background`]).
+fn next_save() -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 /// When 1.2.0, the first release that runs in the background by default, came out (Unix ms).
@@ -4386,5 +4592,46 @@ mod theme_empty_folder_icon_tests {
         let s = Settings { theme_empty_folder_icon: true, ..Default::default() };
         let saved = toml::to_string_pretty(&s).unwrap();
         assert!(Settings::parse_lenient(&saved).unwrap().theme_empty_folder_icon);
+    }
+}
+
+#[cfg(test)]
+mod parse_lenient_nested_tests {
+    use super::Settings;
+
+    #[test]
+    fn an_invalid_nested_value_keeps_the_valid_fields_beside_it() {
+        // `widths` is [u16; 4], so two values cannot be read; the valid `modified = false`
+        // beside it is the user's choice and must not fall back with the whole table.
+        let s = Settings::parse_lenient("[columns]\nmodified = false\nwidths = [150, 150]\n").unwrap();
+        assert!(!s.columns.modified, "the valid field beside the invalid one is kept");
+        assert_eq!(s.columns.widths, [150, 150, 150, 100], "the invalid array falls back whole, not padded or cut");
+    }
+
+    #[test]
+    fn the_rescue_is_not_only_for_columns() {
+        // Another nested table: `open` is changed from its default, `print` has the wrong type.
+        let s = Settings::parse_lenient("[menu]\nopen = false\nprint = \"yes\"\n").unwrap();
+        assert!(!s.menu.open, "the valid menu choice is kept");
+        assert!(!s.menu.print, "the unreadable menu choice falls back to its default");
+    }
+
+    #[test]
+    fn a_free_map_keeps_its_valid_entries() {
+        let s = Settings::parse_lenient("[convert_defaults]\n\"picture:JPEG\" = [1, 2]\n\"picture:PNG\" = [\"x\"]\n").unwrap();
+        assert_eq!(s.convert_defaults.get("picture:JPEG"), Some(&vec![1, 2]), "the valid entry is kept");
+        assert!(!s.convert_defaults.contains_key("picture:PNG"), "the invalid entry is dropped, not invented");
+    }
+
+    #[test]
+    fn a_dock_part_that_cannot_be_read_stays_off() {
+        // The part's default is on, but a typo must not install a keyboard hook.
+        let s = Settings::parse_lenient("shell_win_key = \"yes\"\n").unwrap();
+        assert!(!s.shell_win_key);
+    }
+
+    #[test]
+    fn a_toml_syntax_error_is_still_an_error() {
+        assert!(Settings::parse_lenient("[columns\nmodified = false\n").is_err());
     }
 }

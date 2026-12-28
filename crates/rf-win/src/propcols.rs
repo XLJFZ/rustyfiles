@@ -313,6 +313,9 @@ pub fn precheck(attributes: u32) -> Result<(), ReadFail> {
 /// The one property a folder can answer from its own `desktop.ini` (issue 2038).
 pub const COMMENT: &str = "System.Comment";
 
+/// Explorer's star rating (0..=99 integer scale; issue 6058).
+pub const RATING: &str = "System.Rating";
+
 /// The target of a link: a shortcut answers it from the property system and an NTFS symbolic
 /// link or junction from its reparse point (issue 4784).
 pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
@@ -346,24 +349,30 @@ fn ini_text(bytes: &[u8], acp: u32) -> String {
     }
 }
 
-/// The cells of a folder. Only the Comment column from the folder note and the Link target
-/// column of a symbolic link or junction have a value.
+/// The cells of a folder. The Comment column comes from the folder note, Rating from its
+/// `desktop.ini` property set (issue 6058), and Link target from a symbolic link or junction.
 /// Explorer only honours `desktop.ini` in a folder marked read only or system so only those are read.
 fn folder_cells(path: &Path, attributes: u32, names: &[Arc<str>], target: Option<&Path>) -> Vec<PropCell> {
-    let note = if attributes & (attrs::READONLY | attrs::SYSTEM) != 0 {
-        std::fs::read(path.join("desktop.ini")).ok().and_then(|bytes| {
+    let want_ini = attributes & (attrs::READONLY | attrs::SYSTEM) != 0 && names.iter().any(|n| &**n == COMMENT || &**n == RATING);
+    let ini = want_ini.then(|| {
+        std::fs::read(path.join("desktop.ini")).ok().map(|bytes| {
             let acp = unsafe { windows::Win32::Globalization::GetACP() };
-            rf_core::wintags::folder_note(&ini_text(&bytes, acp))
+            ini_text(&bytes, acp)
         })
-    } else {
-        None
-    };
+    }).flatten();
+    let note = ini.as_deref().and_then(rf_core::wintags::folder_note);
+    let rating = ini.as_deref().and_then(rf_core::wintags::folder_rating);
     names
         .iter()
         .map(|n| {
             if &**n == COMMENT {
                 match &note {
                     Some(text) => PropCell::new(text, PropValue::text(text)),
+                    None => PropCell::empty(),
+                }
+            } else if &**n == RATING {
+                match rating {
+                    Some(r) => PropCell::new(&r.to_string(), PropValue::Int(i64::from(r))),
                     None => PropCell::empty(),
                 }
             } else if &**n == LINK_TARGET {
@@ -514,6 +523,51 @@ fn fill_missing_video_cells(path: &Path, names: &[Arc<str>], cells: &mut [PropCe
     fill_video_cells(names, cells, &probe, file_size);
 }
 
+// ------------------------------------------------------------------ picture sizes Windows left blank
+
+pub const IMAGE_DIMENSIONS: &str = "System.Image.Dimensions";
+pub const IMAGE_WIDTH: &str = "System.Image.HorizontalSize";
+pub const IMAGE_HEIGHT: &str = "System.Image.VerticalSize";
+
+/// After a read: fills the size of a WebP or JPEG XL picture that Windows left blank (issue 6403: Windows reads them only with an
+/// optional package) from the file's own header, in Windows' own words, so that it sorts and groups with the other pictures. On
+/// the caller's thread, as [`fill_missing_video_cells`]; the caller has refused online-only files.
+fn fill_missing_image_cells(path: &Path, names: &[Arc<str>], cells: &mut [PropCell], limit: Duration) {
+    let ours = |n: &str| matches!(n, IMAGE_DIMENSIONS | IMAGE_WIDTH | IMAGE_HEIGHT);
+    if !names.iter().zip(cells.iter()).any(|(n, c)| ours(n) && cell_is_empty(c)) {
+        return;
+    }
+    let Some((w, h)) = crate::look::decode::web_picture_size(path) else { return };
+    // (the property system answers only on a thread with COM: the shell's)
+    let sides = names.iter().any(|n| matches!(&**n, IMAGE_WIDTH | IMAGE_HEIGHT));
+    let words = sides.then(|| call_timed(QUEUE_WAIT, limit, move || [number_text(IMAGE_WIDTH, w), number_text(IMAGE_HEIGHT, h)])).flatten();
+    let [wide_text, high_text] = words.unwrap_or_default();
+    for (name, cell) in names.iter().zip(cells.iter_mut()).filter(|(n, c)| ours(n) && cell_is_empty(c)) {
+        *cell = match &**name {
+            // (Windows puts these two marks round it, so that it reads the same way in a right-to-left text)
+            IMAGE_DIMENSIONS => {
+                let text = format!("\u{202a}{w} x {h}\u{202c}");
+                PropCell::new(&text, PropValue::text(&text))
+            }
+            _ => {
+                let (px, text) = if &**name == IMAGE_WIDTH { (w, &wide_text) } else { (h, &high_text) };
+                int_cell(text.clone().unwrap_or_else(|| px.to_string()), u64::from(px))
+            }
+        };
+    }
+}
+
+/// How Windows writes the number `v` for the property `name` ("1920 pixels", in the language of Windows).
+fn number_text(name: &str, v: u32) -> Option<String> {
+    let w = wide(name);
+    let mut key = PROPERTYKEY::default();
+    unsafe {
+        PSGetPropertyKeyFromName(PCWSTR(w.as_ptr()), &mut key).ok()?;
+        let text = take_pwstr(PSFormatForDisplayAlloc(&key, &PROPVARIANT::from(v), PDFF_DEFAULT).ok()?);
+        Some(text.trim().to_string()).filter(|t| !t.is_empty())
+    }
+}
+
 /// Runs `f` on the shell thread. The two limits are kept apart: `queue_wait` is how long the job may
 /// wait for its turn (the thread may be busy with a context menu, an icon or another file's handler),
 /// `run_limit` how long it may take once it has started. `rf_win::sta::call` has one limit for both,
@@ -563,9 +617,9 @@ impl PropSource for SystemSource {
                     None
                 };
                 if attributes & attrs::DIRECTORY != 0 {
-                    // a folder answers only the Comment column from its note (issue 2038) and a
-                    // folder link the Link target column (issue 4784)
-                    if target.is_some() || names.iter().any(|n| &**n == COMMENT) {
+                    // a folder answers the Comment column from its note (issue 2038), Rating from
+                    // its desktop.ini (issue 6058), and a folder link the Link target column (issue 4784)
+                    if target.is_some() || names.iter().any(|n| &**n == COMMENT || &**n == RATING) {
                         return Ok(folder_cells(path, attributes, names, target.as_deref()));
                     }
                     return Err(ReadFail::Unavailable);
@@ -574,6 +628,7 @@ impl PropSource for SystemSource {
                 return match call_timed(QUEUE_WAIT, self.limit, move || read_on_sta(&p, &n, &keys, flags)) {
                     Some(Ok(mut cells)) => {
                         fill_missing_video_cells(path, names, &mut cells, file_size);
+                        fill_missing_image_cells(path, names, &mut cells, self.limit);
                         Ok(with_link_target(cells, names, target.as_deref()))
                     }
                     // a broken link's store may not open at all: its stored target is still a value
@@ -1020,6 +1075,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(!shared.state.lock().running);
+    }
+
+    /// Issue 6403: a WebP picture Windows cannot read gets its size from its own header, written as Windows writes a PNG's.
+    #[test]
+    fn a_blank_webp_size_is_filled_in_windows_own_words() {
+        let data = |n: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/look").join(n);
+        let wanted = names(&[IMAGE_DIMENSIONS, IMAGE_WIDTH, IMAGE_HEIGHT, "System.Title"]);
+        let blank = || vec![PropCell::empty(); 4];
+        let (w, h) = image::image_dimensions(data("a.webp")).unwrap();
+        let mut cells = blank();
+        fill_missing_image_cells(&data("a.webp"), &wanted, &mut cells, Duration::from_secs(5));
+        assert_eq!((&cells[1].value, &cells[2].value), (&PropValue::Int(i64::from(w)), &PropValue::Int(i64::from(h))));
+        assert_eq!(cells[3], PropCell::empty());
+        let png = SystemSource::new(Duration::from_secs(5)).read(&data("a.png"), &wanted).unwrap();
+        let (pw, ph) = image::image_dimensions(data("a.png")).unwrap();
+        let as_png = |t: &str| t.replacen(&w.to_string(), &pw.to_string(), 1).replacen(&h.to_string(), &ph.to_string(), 1);
+        assert_eq!(png[0].text.to_string(), as_png(&cells[0].text));
+        assert_eq!(png[1].text.to_string(), as_png(&cells[1].text));
+        // what Windows gave stays, and other files are left alone
+        let mut cells = vec![cell("x"), PropCell::empty(), PropCell::empty(), PropCell::empty()];
+        fill_missing_image_cells(&data("a.webp"), &wanted, &mut cells, Duration::from_secs(5));
+        assert_eq!(cells[0], cell("x"));
+        let mut cells = blank();
+        fill_missing_image_cells(&data("a.png"), &wanted, &mut cells, Duration::from_secs(5));
+        assert_eq!(cells, blank());
     }
 
     /// Issue 2852: a video whose handler is missing shows blank cells; the header fills them, in

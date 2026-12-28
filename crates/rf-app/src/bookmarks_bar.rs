@@ -367,7 +367,6 @@ impl Workspace {
             Bookmark::Link { target, .. } => target.clone().into(),
             Bookmark::Folder { children, .. } => t!("{n} yer imi").replace("{n}", &children.len().to_string()).into(),
         };
-        let (clicked, middle) = (b.clone(), b.clone());
         let accent = p.accent;
         let drag = BookmarkDrag {
             ix: i,
@@ -455,7 +454,9 @@ impl Workspace {
                 if this.bookmark_rename.as_ref().is_some_and(|(at, _, _)| *at == i) {
                     return;
                 }
-                match &clicked {
+                let items = bookmarks::items(cx);
+                let Some(clicked) = items.get(i) else { return };
+                match clicked {
                     Bookmark::Link { target, .. } if ev.modifiers().control => this.open_bookmark(target, Some(ev.modifiers().shift), window, cx),
                     Bookmark::Link { target, .. } => this.click_bookmark(target, ev.modifiers().shift, ev.click_count(), window, cx),
                     Bookmark::Folder { children, .. } => {
@@ -467,7 +468,8 @@ impl Workspace {
             }))
             // the middle button: in a new tab, as in a browser
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                if let Bookmark::Link { target, .. } = &middle {
+                let items = bookmarks::items(cx);
+                if let Some(Bookmark::Link { target, .. }) = items.get(i) {
                     this.open_bookmark(target, Some(ev.modifiers.shift), window, cx);
                 }
             }))
@@ -570,8 +572,10 @@ impl Workspace {
             v.push(Item::action(t!("Yeniden adlandır"), icon(L::PencilLine), move |w, cx| {
                 let _ = m.update(cx, |ws, cx| ws.start_bookmark_rename(i, w, cx));
             }));
+            // right to left the bar's first bookmark is its rightmost one, so the one before is to the right
+            let (before, after) = if gpui::layout_rtl() { (t!("Sağa taşı"), t!("Sola taşı")) } else { (t!("Sola taşı"), t!("Sağa taşı")) };
             if i > 0 {
-                v.push(Item::action(t!("Sola taşı"), icon(L::ArrowLeft), move |_, cx| {
+                v.push(Item::action(before, icon(L::ArrowLeft), move |_, cx| {
                     bookmarks::update(cx, move |b| {
                         if i < b.len() {
                             b.swap(i - 1, i)
@@ -580,7 +584,7 @@ impl Workspace {
                 }));
             }
             if i + 1 < now.len() {
-                v.push(Item::action(t!("Sağa taşı"), icon(L::ArrowRight), move |_, cx| {
+                v.push(Item::action(after, icon(L::ArrowRight), move |_, cx| {
                     bookmarks::update(cx, move |b| {
                         if i + 1 < b.len() {
                             b.swap(i, i + 1)

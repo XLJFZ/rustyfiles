@@ -1031,6 +1031,19 @@ fn short(p: &Path) -> String {
     rf_core::history::display_name(p)
 }
 
+/// Whether one of `paths` is a whole drive or a whole share of a server (`C:\`, `\\nas\photos`), not something in one. Neither can be
+/// deleted or moved: only everything in it would go, and the drive or share itself stays, empty.
+pub(crate) fn has_root(paths: &[std::path::PathBuf]) -> bool {
+    paths.iter().any(|p| p.parent().is_none())
+}
+
+/// Says why nothing was done to a drive or a share ([`has_root`]).
+pub(crate) fn root_notice(cx: &mut App) {
+    start(cx, t!("Sürücü veya paylaşım silinemez ya da taşınamaz").to_string(), |_| {
+        Err(anyhow::anyhow!(t!("Yalnızca içindekiler silinirdi. Açıp içinden seçin.")))
+    });
+}
+
 /// Copy/move with progress in the Status Center.
 pub fn transfer(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
     transfer_inner(cx, kind, sources, dest, None, None, None);
@@ -1248,6 +1261,9 @@ fn transfer_inner(
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
+    if kind == Transfer::Move && has_root(&sources) {
+        return root_notice(cx);
+    }
     // a move takes the folders away: nothing of ours may hold one under them first (issue 1236; see `delete_ex`)
     if kind == Transfer::Move && !sources.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) {
         cx.defer(move |cx| {
@@ -1265,6 +1281,7 @@ fn transfer_inner(
 fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
     let title = format!("{} {} → {}", t!("Arşivden kopyalanıyor:"), named(&sources), short(&dest));
     let route = route_of(&sources, &dest);
+    let ask = crate::archive_view::password_asker(cx);
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         reread(cx);
@@ -1276,7 +1293,7 @@ fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std
         move |t| {
             let cancel = t.cancel.clone();
             let mut prog = archive_progress(&t);
-            let real = match crate::archive_view::extract_items(&sources, &|| cancel.load(Ordering::Relaxed), &mut prog) {
+            let real = match crate::archive_view::extract_items_asking(&sources, &ask, &|| cancel.load(Ordering::Relaxed), &mut prog) {
                 Ok(r) => r,
                 Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
                 Err(e) => return Err(e),
@@ -1337,22 +1354,15 @@ fn transfer_now(
                 noted.note(kind, &sources, &dest);
                 // (names already on the server are asked about first, as a copy on this PC asks: an upload wrote over them, #1716)
                 let there = rf_win::remote::list(&url)?;
-                let same = |a: &str, b: &str| rf_win::remote::same_name(&url, a, b);
+                let same = |name: &str| rf_win::remote::name_key(&url, name);
                 let no_ask = |list: &[rf_win::fastcopy::Conflict]| Some(vec![rf_win::fastcopy::Resolve::KeepBoth; list.len()]);
                 let ask: &dyn Fn(&[rf_win::fastcopy::Conflict]) -> Option<Vec<rf_win::fastcopy::Resolve>> = match &t.ask {
                     Some(ask) => ask,
                     None => &no_ask,
                 };
                 let Some(plan) = plan_upload(&sources, &dest, &there, &same, ask) else { return Ok(false) };
-                for (s, name) in &plan {
-                    rf_win::remote::upload_tree_as(s, &url, name)?;
-                }
-                // (a move takes away here only what went up: what was skipped stays)
-                let sent: Vec<std::path::PathBuf> = plan.into_iter().map(|(s, _)| s).collect();
-                if kind == Transfer::Move && !sent.is_empty() {
-                    fileops::delete(&sent, false)?;
-                }
-                Ok(true)
+                let sent = upload_planned(plan, &t, |s, name| rf_win::remote::upload_tree_as(s, &url, name))?;
+                finish_upload(kind, sent, |paths| fileops::delete_tracked(paths, false, t))
             },
             Some(on_done),
             paste_window,
@@ -1378,8 +1388,13 @@ fn transfer_now(
     let tagged = if kind == Transfer::Move { crate::tags::under(cx, &sources) } else { Vec::new() };
     let tag_moves = Arc::new(std::sync::Mutex::new(Vec::<(std::path::PathBuf, std::path::PathBuf)>::new()));
     let tags_went = tag_moves.clone();
+    // the pins go along the same way
+    let pinned = if kind == Transfer::Move { crate::places::pins_to_move(cx, &sources) } else { Vec::new() };
+    let pin_moves = Arc::new(std::sync::Mutex::new(Vec::<(std::path::PathBuf, std::path::PathBuf)>::new()));
+    let pins_went = pin_moves.clone();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         crate::tags::follow(cx, &std::mem::take(&mut *tag_moves.lock().unwrap()));
+        crate::places::pins_follow_batch(cx, &std::mem::take(&mut *pin_moves.lock().unwrap()));
         if let Some(f) = after {
             f(std::mem::take(&mut *arrived.lock().unwrap()), cx);
         }
@@ -1415,6 +1430,8 @@ fn transfer_now(
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
         *t.names.lock().unwrap() = replay.unwrap_or_default();
+        // (asked before the move: afterwards a download is no longer in Downloads)
+        let recent = if kind == Transfer::Move { crate::places::arrivals_under(&touched) } else { Vec::new() };
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
         // (a phone's folder or an FTP server on either side: only Windows' engine reaches them; so does the drag of a remote
         // client that waits for Windows' engine to tell it where its empty stand-in folder was dropped)
@@ -1425,6 +1442,8 @@ fn transfer_now(
         };
         let pairs = t.results.lock().unwrap().clone();
         *tags_went.lock().unwrap() = rf_core::tags::moved_to(&tagged, &pairs);
+        // (a folder that is still there, as something in it was skipped, keeps its pin)
+        *pins_went.lock().unwrap() = crate::undo::arrived(rf_core::tags::moved_to(&pinned, &pairs));
         // what now sits directly in the destination: the new item, or the folder a merge went into
         let mut tops: Vec<std::path::PathBuf> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -1439,6 +1458,10 @@ fn transfer_now(
         // what came onto this PC from elsewhere (another drive, a phone, a share) is noted for Home's recent list (issue 421)
         if comes_from_elsewhere(&sources, &top) {
             crate::places::note_arrivals(&tops);
+        } else if !recent.is_empty() {
+            // a download put away in another folder of the same drive left the list, which looks for downloads in Downloads only
+            let paths: Vec<std::path::PathBuf> = recent.iter().map(|(p, _)| p.clone()).collect();
+            crate::places::follow_moves(&recent, &rf_core::tags::moved_to(&paths, &pairs));
         }
         *landed.lock().unwrap() = tops;
         if record && !pairs.is_empty() {
@@ -1810,11 +1833,11 @@ pub fn archive_progress_pub(t: &Tracker) -> impl FnMut(rf_archive::Progress) + '
     archive_progress(t)
 }
 
-/// Holds archive work while the card is paused. Cancel ends the hold at once so the
+/// Holds work while the card is paused. Cancel ends the hold at once so the
 /// archive engine sees it on its next check. WHY (issue 1951): archive work never read
 /// the paused flag. The card said paused while extraction ran on. Cancel pressed in
 /// that state had no visible effect until the work chose to stop by itself.
-fn wait_while_paused(paused: &AtomicBool, cancel: &AtomicBool) {
+pub(crate) fn wait_while_paused(paused: &AtomicBool, cancel: &AtomicBool) {
     while paused.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1950,12 +1973,24 @@ pub fn move_pick(cx: &mut App, sources: Vec<std::path::PathBuf>) {
 
 /// Asks for `archive`'s password in a main window; `then` runs once one was entered. False when there is no window to ask in.
 pub(crate) fn ask_password_in_front(cx: &mut App, archive: std::path::PathBuf, wrong: bool, then: impl Fn(&mut App) + 'static) -> bool {
-    // The question goes to a main window. The window in front can be the right-click menu's own, which is closing: the prompt was
-    // drawn there and went with it, so no password was asked and nothing was extracted.
+    let kept = archive.clone();
+    ask_secret_in_front(cx, archive, wrong, move |pw, cx| {
+        crate::archive_view::set_password(&kept, Some(pw));
+        then(cx);
+    })
+}
+
+/// The main window a question goes to. The window in front can be the right-click menu's own, which is closing: the prompt was
+/// drawn there and went with it, so no password was asked and nothing was extracted.
+pub(crate) fn main_window_in_front(cx: &mut App) -> Option<AnyWindowHandle> {
     let main = crate::workspace::main_windows(cx);
-    let front = cx.active_window().filter(|a| main.iter().any(|m| m.window_id() == a.window_id())).or_else(|| main.first().copied());
-    let Some(w) = front else { return false };
-    w.update(cx, |_, window, cx| crate::archive_view::ask_password(archive, wrong, window, cx, then)).is_ok()
+    cx.active_window().filter(|a| main.iter().any(|m| m.window_id() == a.window_id())).or_else(|| main.first().copied())
+}
+
+/// [`ask_password_in_front`] that hands the password to `got` and keeps nothing.
+pub(crate) fn ask_secret_in_front(cx: &mut App, archive: std::path::PathBuf, wrong: bool, got: impl Fn(zeroize::Zeroizing<String>, &mut App) + 'static) -> bool {
+    let Some(w) = main_window_in_front(cx) else { return false };
+    w.update(cx, |_, window, cx| crate::archive_view::ask_secret(archive, wrong, window, cx, got)).is_ok()
 }
 
 /// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
@@ -1975,14 +2010,25 @@ fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: Extract
     ask_then_extract(cx, rest, to);
 }
 
-/// The files to send to the Recycle Bin once `archive` was extracted (issues 3055, 3496): every part of a split set, or nothing when
-/// the archive still holds something the disk does not (`left_out`: a file skipped because its name was taken, a link), or when a
-/// drive's bin would not take them (`no_bin`): the setting never deletes an archive for good.
-fn extracted_to_recycle(archive: &std::path::Path, left_out: bool, no_bin: &dyn Fn(&[std::path::PathBuf]) -> bool) -> Vec<std::path::PathBuf> {
-    if left_out {
+/// The files of `archive` (every part of a split set) with their size and time, as they are before it is extracted. What comes out can
+/// have the name of a part (`report.rar` holding a `report.r00`), so the set is never looked for afterwards.
+fn archive_files(archive: &std::path::Path) -> Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)> {
+    rf_archive::volume_set(archive).into_iter().map(|p| (p.clone(), stamp_of(&p))).collect()
+}
+
+fn stamp_of(p: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    std::fs::symlink_metadata(p).ok().and_then(|m| Some((m.len(), m.modified().ok()?)))
+}
+
+/// The files to send to the Recycle Bin once an archive was extracted (issues 3055, 3496): `set` as [`archive_files`] found it before,
+/// or nothing when the archive still holds something the disk does not (`left_out`: a file skipped because its name was taken, a
+/// link), when one of them is another file by now, or when a drive's bin would not take them (`no_bin`): the setting never deletes an
+/// archive for good.
+fn extracted_to_recycle(set: Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)>, left_out: bool, no_bin: &dyn Fn(&[std::path::PathBuf]) -> bool) -> Vec<std::path::PathBuf> {
+    if left_out || set.iter().any(|(p, was)| was.is_none() || *was != stamp_of(p)) {
         return Vec::new();
     }
-    let set = rf_archive::volume_set(archive);
+    let set: Vec<_> = set.into_iter().map(|(p, _)| p).collect();
     if no_bin(&set) { Vec::new() } else { set }
 }
 
@@ -2057,6 +2103,8 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         };
         // (the folder the result goes into: the archive's own, or the one picked; a folder made there is under it)
         noted.note_made(std::slice::from_ref(&into));
+        // (the archive code makes plain calls: into `Studio Inc.` they would write into `Studio Inc` beside it)
+        [&archive, &into].into_iter().try_for_each(|p| fileops::refuse_look_alike(p))?;
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         let stop = || cancel.load(Ordering::Relaxed);
@@ -2083,12 +2131,13 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
                 }
             }
         };
+        let set = if recycle && own_file { archive_files(&archive) } else { Vec::new() };
         match rf_archive::extract_asking_planned(&archive, &into, place, &opts, &mut ask, &mut resolve, &mut prog, &stop) {
             Ok((stats, result)) => {
                 links_work.store(stats.skipped, Ordering::Relaxed);
                 *made2.lock() = (result != parent).then_some(result);
                 if recycle && own_file {
-                    *spent2.lock() = extracted_to_recycle(&archive, skipped.load(Ordering::Relaxed) || stats.skipped > 0, &rf_win::fastrecycle::bin_refuses_any);
+                    *spent2.lock() = extracted_to_recycle(set, skipped.load(Ordering::Relaxed) || stats.skipped > 0, &rf_win::fastrecycle::bin_refuses_any);
                 }
                 Ok(true)
             }
@@ -2123,26 +2172,40 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
 }
 
 /// What an upload of `sources` into the server folder `dest` sends, and under which name: a name the folder already has (`there`,
-/// compared by `same`) is asked about (`ask`) as a copy on this PC asks. Replace sends it as it is (a folder is written into),
+/// compared by `key`) is asked about (`ask`) as a copy on this PC asks. Replace sends it as it is (a folder is written into),
 /// Skip leaves it out, Keep both and "another name" send it under a free name. A file against a folder cannot replace: it is
 /// kept beside. `None`: the question was cancelled, nothing is sent.
 fn plan_upload(
     sources: &[std::path::PathBuf],
     dest: &std::path::Path,
     there: &[rf_core::Entry],
-    same: &dyn Fn(&str, &str) -> bool,
+    key: &dyn Fn(&str) -> String,
     ask: &dyn Fn(&[rf_win::fastcopy::Conflict]) -> Option<Vec<rf_win::fastcopy::Resolve>>,
 ) -> Option<Vec<(std::path::PathBuf, String)>> {
     use rf_win::fastcopy::{Conflict, Resolve};
     let mut plan: Vec<(std::path::PathBuf, String)> = Vec::new();
     let mut clashes: Vec<(Conflict, String)> = Vec::new();
+    let mut existing = std::collections::HashMap::new();
+    for e in there {
+        existing.entry(key(&e.name)).or_insert(e);
+    }
+    let occupied = |name: &str, used: &HashSet<String>| {
+        let k = key(name);
+        existing.contains_key(&k) || used.contains(&k)
+    };
+    let mut used = HashSet::new();
+    let mut duplicates = Vec::new();
     for s in sources {
         let name = s.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(e) = there.iter().find(|e| same(&e.name, &name)) else {
+        let k = key(&name);
+        let Some(e) = existing.get(&k) else {
+            if !used.insert(k) {
+                duplicates.push(plan.len());
+            }
             plan.push((s.clone(), name));
             continue;
         };
-        let meta = std::fs::metadata(s).ok();
+        let meta = std::fs::metadata(rf_win::wide::exact(s)).ok();
         let src_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         clashes.push((
             Conflict {
@@ -2158,6 +2221,13 @@ fn plan_upload(
             name,
         ));
     }
+    // Two folders can supply the same name. A move would delete both originals after the second upload
+    // overwrote the first (#2190). Reserve the original names before picking numbers for the others.
+    for i in duplicates {
+        let (s, name) = &mut plan[i];
+        *name = rf_win::remote::kept_name(name, rf_win::wide::exact(s).is_dir(), &|n| occupied(n, &used));
+        used.insert(key(name));
+    }
     if clashes.is_empty() {
         return Some(plan);
     }
@@ -2166,7 +2236,7 @@ fn plan_upload(
         let r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
         let wanted = match &r {
             Resolve::Skip => continue,
-            Resolve::Replace => {
+            Resolve::Replace if used.insert(key(&name)) => {
                 plan.push((c.src, name));
                 continue;
             }
@@ -2174,11 +2244,50 @@ fn plan_upload(
             _ => name,
         };
         // (a name neither on the server nor given to another item of this upload)
-        let taken = |n: &str| there.iter().any(|e| same(&e.name, n)) || plan.iter().any(|(_, p)| same(p, n));
+        let taken = |n: &str| occupied(n, &used);
         let name = if taken(&wanted) { rf_win::remote::kept_name(&wanted, c.src_dir, &taken) } else { wanted };
+        used.insert(key(&name));
         plan.push((c.src, name));
     }
     Some(plan)
+}
+
+/// Sends the items of a [`plan_upload`] one after another and gives the ones that are up. `None`: cancelled, also while the last one
+/// went up; a move then takes nothing away here.
+fn upload_planned(
+    plan: Vec<(std::path::PathBuf, String)>,
+    t: &Tracker,
+    mut upload: impl FnMut(&std::path::Path, &str) -> std::io::Result<()>,
+) -> std::io::Result<Option<Vec<std::path::PathBuf>>> {
+    // We upload one file or folder at a time. Count only what is left after Skip (#3412).
+    let total = plan.len() as u32;
+    let mut sent = Vec::new();
+    for (s, name) in plan {
+        wait_while_paused(&t.paused, &t.cancel);
+        if t.cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        (t.on_progress)(total, sent.len() as u32, Some(name.clone()));
+        upload(&s, &name)?;
+        sent.push(s);
+    }
+    // An upload already under way runs to its end. A pause during the last one must still hold the local delete.
+    wait_while_paused(&t.paused, &t.cancel);
+    Ok((!t.cancel.load(Ordering::Relaxed)).then_some(sent))
+}
+
+/// Only a move removes originals, and only those sent. Declining the delete (e.g. a file too big for the bin, #3806)
+/// cancels the move even though the server has its copy.
+fn finish_upload(
+    kind: Transfer,
+    sent: Option<Vec<std::path::PathBuf>>,
+    recycle: impl FnOnce(&[std::path::PathBuf]) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    match sent {
+        None => Ok(false),
+        Some(paths) if kind == Transfer::Move && !paths.is_empty() => recycle(&paths),
+        Some(_) => Ok(true),
+    }
 }
 
 /// What happens to the files whose names are taken where an archive is extracted: the question a copy asks, or what Settings says
@@ -2230,6 +2339,7 @@ pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::
     let (reread, noted) = reread_after();
     start_with(cx, title, move |t| {
         noted.note_made(&dest.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default());
+        sources.iter().chain([&dest]).try_for_each(|p| fileops::refuse_look_alike(p))?;
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress_with(&sources, &dest, format, level, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
@@ -2246,6 +2356,7 @@ pub fn compress_rar(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::p
     let (reread, noted) = reread_after();
     start_with(cx, title, move |t| {
         noted.note_made(&dest.parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default());
+        sources.iter().chain([&dest]).try_for_each(|p| fileops::refuse_look_alike(p))?;
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress_rar(&sources, &dest, level, password.as_deref(), &mut prog, &|| cancel.load(Ordering::Relaxed)) {
@@ -2478,19 +2589,20 @@ pub(crate) fn copy_hook_stand_ins(sources: &[std::path::PathBuf], temp: &std::pa
         })
 }
 
-/// Items of a shell folder (a phone's) deleted for good by Windows' engine (the device has no recycle bin), then `after`.
-pub fn delete_in_shell(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
+/// Items of a shell folder (a phone's) deleted for good by Windows' engine (the device has no recycle bin), then `after`. `what`: how
+/// the card names them (their paths end in the phone's own IDs, issue 6399).
+pub fn delete_in_shell(cx: &mut App, what: String, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
     cx.defer(move |cx| {
         crate::workspace::release_paths(&paths, cx);
-        delete_in_shell_now(cx, paths, after);
+        delete_in_shell_now(cx, &what, paths, after);
     });
 }
 
 /// `after` is told whether the delete went well (`true`): the phone's folder then takes the items out of its list as it stands
 /// instead of reading the phone again.
-fn delete_in_shell_now(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
-    let title = format!("{} {}", t!("Kalıcı olarak siliniyor:"), named(&paths));
-    start_with_id(cx, title, move |t| fileops::delete_tracked(&paths, true, t), Some(Box::new(move |ok, cx| after(ok, cx))));
+fn delete_in_shell_now(cx: &mut App, what: &str, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
+    let title = format!("{} {}", t!("Kalıcı olarak siliniyor:"), short_name(what, 44));
+    start_with_id(cx, title, move |t| fileops::delete_on_device(&paths, t), Some(Box::new(move |ok, cx| after(ok, cx))));
 }
 
 pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
@@ -2527,6 +2639,9 @@ pub(crate) enum DeleteHistory {
 }
 
 pub(crate) fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
+    if has_root(&paths) {
+        return root_notice(cx);
+    }
     // first nothing of ours may hold a folder under these (issue 1236): after the update that asked for the delete, as it updates
     // every window
     cx.defer(move |cx| {
@@ -2538,9 +2653,7 @@ pub(crate) fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent:
 fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
     let record = matches!(history, DeleteHistory::Record);
     // a pinned folder that is deleted leaves the sidebar (its question was answered before this)
-    for p in &paths {
-        crate::places::pins_follow(cx, p, None);
-    }
+    crate::places::pins_drop(cx, &paths);
     let title = if permanent {
         format!("{} {}", t!("Kalıcı olarak siliniyor:"), named(&paths))
     } else {
@@ -2558,7 +2671,8 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         reread(cx);
         crate::disk_usage::forget_deleted(cx, deleted.clone());
-        // what was deleted leaves the tags (only what is really gone: a part that failed keeps its tags)
+        // what was deleted leaves the tags and Home's recent list (only what is really gone: a part that failed stays)
+        crate::workspace::forget_deleted_recent(cx, deleted.clone());
         crate::tags::forget_deleted(cx, deleted);
         if !permanent {
             crate::workspace::reload_bins(cx);
@@ -2638,6 +2752,9 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
         return;
     }
     LAST.with(|l| l.set((state, windows.len())));
+    #[cfg(target_os = "linux")]
+    rf_win::taskbar_progress::set(0, state);
+    #[cfg(not(target_os = "linux"))]
     for w in windows {
         let _ = w.update(cx, |_, window, _| {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -3048,6 +3165,16 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_and_a_share_are_told_from_what_is_in_them() {
+        let root = |p: &str| super::has_root(&[r"C:\a\b.txt".into(), p.into()]);
+        assert!(root(r"\\nas\photos") && root(r"\\nas\photos\") && root(r"\\?\UNC\nas\photos") && root(r"D:\"));
+        // (the way the list of a server's shares names them)
+        assert!(super::has_root(&[std::path::Path::new(r"\\nas").join("photos")]));
+        assert!(!root(r"\\nas\photos\2026") && !root(r"D:\photos") && !root("ftp://nas/photos"));
+    }
+
     /// Issues 5064 and 4376: an empty folder of the temp folder (FileZilla's and WinSCP's drag) goes to Windows' engine; a folder
     /// with something in it, or one outside the temp folder, does not.
     #[test]
@@ -3479,6 +3606,133 @@ mod tests {
         assert_eq!(bad.view().stage, Stage::Hidden);
     }
 
+    #[test]
+    fn an_upload_reports_the_current_name_and_only_finished_items() {
+        use super::{AtomicBool, Tracker, upload_planned};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tracker = Tracker::new(Box::new(move |total, done, name| {
+            tx.send((total, done, name.unwrap())).unwrap();
+        }), AtomicBool::new(false).into());
+        let plan = vec![("a".into(), "a (2)".into()), ("b".into(), "b".into()), ("c".into(), "c".into())];
+        let result = upload_planned(plan, &tracker, |_, name| {
+            let (total, done, current) = rx.try_recv().unwrap();
+            assert_eq!(current, name);
+            assert_eq!((total, done), (3, if name == "a (2)" { 0 } else { 1 }));
+            if name == "b" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(rx.try_recv().is_err(), "no progress past the failed file");
+    }
+
+    #[test]
+    fn a_cancelled_upload_stops_and_leaves_a_move_nothing_to_delete() {
+        use super::{AtomicBool, Tracker, upload_planned};
+        let tracker = || Tracker::new(Box::new(|_, _, _| {}), AtomicBool::new(false).into());
+        let plan = || vec![("a".into(), "a".into()), ("b".into(), "b".into())];
+        for cancel_at in ["a", "b"] {
+            let (t, mut up) = (tracker(), Vec::new());
+            let sent = upload_planned(plan(), &t, |_, name| {
+                up.push(name.to_string());
+                t.cancel.store(name == cancel_at, Ordering::Relaxed);
+                Ok(())
+            });
+            assert_eq!(sent.unwrap(), None);
+            assert_eq!(up.last().map(String::as_str), Some(cancel_at), "nothing after it is sent");
+        }
+        assert_eq!(upload_planned(plan(), &tracker(), |_, _| Ok(())).unwrap().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pausing_an_upload_holds_the_next_item_and_the_move_after_the_last() {
+        use super::{AtomicBool, Tracker, upload_planned};
+        use std::sync::{Arc, mpsc};
+        let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), AtomicBool::new(false).into()));
+        let worker = t.clone();
+        let (tx, rx) = mpsc::channel();
+        let work = std::thread::spawn(move || {
+            let plan = vec![("a".into(), "a".into()), ("b".into(), "b".into())];
+            let sent = upload_planned(plan, &worker, |_, name| {
+                worker.paused.store(true, Ordering::Relaxed);
+                tx.send(name.to_owned()).unwrap();
+                Ok(())
+            }).unwrap();
+            tx.send("finished".to_owned()).unwrap();
+            sent
+        });
+        let wait = Duration::from_secs(5);
+        for name in ["a", "b"] {
+            assert_eq!(rx.recv_timeout(wait).unwrap(), name);
+            assert_eq!(rx.recv_timeout(Duration::from_millis(120)), Err(mpsc::RecvTimeoutError::Timeout));
+            if name == "a" {
+                t.paused.store(false, Ordering::Relaxed);
+            } else {
+                t.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        assert_eq!(rx.recv_timeout(wait).unwrap(), "finished");
+        assert_eq!(work.join().unwrap(), None, "cancel while paused leaves both originals here");
+    }
+
+    #[test]
+    fn a_move_to_a_server_is_not_done_if_removing_the_originals_was_declined() {
+        use super::{Transfer, finish_upload};
+        let sent = vec![std::path::PathBuf::from("a")];
+        for recycled in [false, true] {
+            let done = finish_upload(Transfer::Move, Some(sent.clone()), |paths| {
+                assert_eq!(paths, sent);
+                Ok(recycled)
+            }).unwrap();
+            assert_eq!(done, recycled);
+        }
+        assert!(finish_upload(Transfer::Move, Some(Vec::new()), |_| panic!("everything was skipped")).unwrap());
+        assert!(finish_upload(Transfer::Copy, Some(sent), |_| panic!("a copy keeps the originals")).unwrap());
+        assert!(!finish_upload(Transfer::Move, None, |_| panic!("the upload was cancelled")).unwrap());
+    }
+
+    #[test]
+    fn an_upload_keeps_same_named_files_from_different_folders() {
+        use rf_core::{Entry, EntryKind};
+        let sources = ["one/report.txt", "two/report.txt", "three/report (2).txt", "four/REPORT.TXT"].map(std::path::PathBuf::from);
+        let names = |url: &str, there: &[Entry]| {
+            let key = |n: &str| rf_win::remote::name_key(url, n);
+            let plan = plan_upload(&sources, std::path::Path::new(url), there, &key, &|list| {
+                Some(vec![Resolve::Replace; list.len()])
+            }).unwrap();
+            sources.each_ref().map(|s| plan.iter().find(|(p, _)| p == s).unwrap().1.clone())
+        };
+        assert_eq!(names("sftp://h/", &[]), ["report.txt", "report (3).txt", "report (2).txt", "REPORT.TXT"]);
+        assert_eq!(names("ftp://h/", &[]), ["report.txt", "report (3).txt", "report (2).txt", "REPORT (4).TXT"]);
+        let there = ["report.txt", "report (3).txt"].map(|n| Entry::new(n, EntryKind::File, 1, 0, 0, 0));
+        assert_eq!(names("ftp://h/", &there), ["report.txt", "report (4).txt", "report (2).txt", "REPORT (5).TXT"]);
+    }
+
+    /// Issue 5076's names: `d.` was asked about with the size of the `d` beside it, and a folder `v.` as the file `v`.
+    #[cfg(windows)]
+    #[test]
+    fn an_upload_asks_about_the_item_with_a_dot_at_its_end_and_not_the_one_beside_it() {
+        use rf_core::{Entry, EntryKind};
+        let dir = std::env::temp_dir().join(format!("rf-plan-upload-dot-{}", std::process::id()));
+        let whole = std::path::PathBuf::from(format!(r"\\?\{}", dir.display()));
+        let _ = std::fs::remove_dir_all(&whole);
+        std::fs::create_dir_all(whole.join("v.")).unwrap();
+        for (name, text) in [("v", "beside"), ("d", "beside"), ("d.", "picked one")] {
+            std::fs::write(whole.join(name), text).unwrap();
+        }
+        let there = ["d.", "v."].map(|n| Entry::new(n, EntryKind::File, 9, 0, 0, 0));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = |list: &[rf_win::fastcopy::Conflict]| {
+            asked.borrow_mut().extend(list.iter().map(|c| (c.src_size, c.src_dir)));
+            None
+        };
+        let same = |n: &str| n.to_string();
+        assert!(plan_upload(&[dir.join("d."), dir.join("v.")], std::path::Path::new("sftp://me@h/srv"), &there, &same, &ask).is_none());
+        let _ = std::fs::remove_dir_all(&whole);
+        assert_eq!(*asked.borrow(), [(10, false), (0, true)]);
+    }
+
     /// An upload onto a server asks about the names already there, as a copy on this PC does (#1716: it wrote over them).
     #[test]
     fn an_upload_asks_about_names_already_on_the_server() {
@@ -3500,7 +3754,7 @@ mod tests {
             Entry::new("docs", EntryKind::Dir, 0, 0, 0, 0),
             Entry::new("NEW.TXT", EntryKind::File, 9, 0, 0, 0),
         ];
-        let exact = |a: &str, b: &str| a == b;
+        let exact = |n: &str| n.to_string();
         let sources: Vec<_> = ["a.txt", "new.txt", "b.txt", "c.txt", "d.txt", "docs"].iter().map(|n| src(n)).collect();
         let asked = std::cell::RefCell::new(Vec::new());
         let ask = |list: &[rf_win::fastcopy::Conflict]| {
@@ -3528,7 +3782,7 @@ mod tests {
         // a cancelled question sends nothing
         assert!(plan_upload(&sources, dest, &there, &exact, &|_| None).is_none());
         // on FTP the case does not tell names apart: new.txt is asked about too
-        let any_case = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        let any_case = |n: &str| n.to_lowercase();
         let n = std::cell::Cell::new(0);
         let count = |list: &[rf_win::fastcopy::Conflict]| {
             n.set(list.len());
@@ -3570,7 +3824,10 @@ pub fn sync_popup(ops: &Entity<Ops>, cx: &mut App) {
             }
         }
         (false, Some(h)) => {
-            gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+            match owner {
+                Some(owner) => crate::fluent_menu::end_active_look(owner, cx),
+                None => gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed),
+            }
             cx.set_global(ScPopup(None));
             let _ = h.update(cx, |_, w, _| w.remove_window());
         }
@@ -3980,7 +4237,7 @@ fn transfer_queue() -> &'static TransferQueue {
 #[cfg(test)]
 mod transfer_queue_tests {
     use super::TransferQueue;
-    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}, mpsc};
     use std::time::Duration;
 
     #[test]
@@ -3997,13 +4254,13 @@ mod transfer_queue_tests {
             events_ref.lock().unwrap().push("1-start");
 
             let slot2 = q.reserve();
+            let (waits, waiting) = mpsc::channel();
             let h2 = s.spawn(move || {
-                let mut waited = false;
-                assert!(slot2.wait_turn(cancel_ref, || waited = true));
-                assert!(waited, "second job must wait behind first");
+                assert!(slot2.wait_turn(cancel_ref, || waits.send(()).unwrap()));
                 events_ref.lock().unwrap().push("2-start");
             });
 
+            waiting.recv().expect("second job must wait behind first");
             std::thread::sleep(Duration::from_millis(60));
             assert_eq!(*events_ref.lock().unwrap(), vec!["1-start"]);
             events_ref.lock().unwrap().push("1-end");
@@ -4054,13 +4311,13 @@ mod transfer_queue_tests {
 
             // A third transfer started after toggling queue_one ON must wait for both running transfers.
             let queued = q.reserve();
+            let (waits, waiting) = mpsc::channel();
             let h3 = s.spawn(move || {
-                let mut waited = false;
-                assert!(queued.wait_turn(cancel_ref, || waited = true));
-                assert!(waited, "queued job must wait for running unqueued jobs");
+                assert!(queued.wait_turn(cancel_ref, || waits.send(()).unwrap()));
                 events_ref.lock().unwrap().push("q-start");
             });
 
+            waiting.recv().expect("queued job must wait for running unqueued jobs");
             std::thread::sleep(Duration::from_millis(50));
             assert_eq!(*events_ref.lock().unwrap(), vec!["u1-start", "u2-start"]);
             events_ref.lock().unwrap().push("u1-end");
@@ -4088,13 +4345,13 @@ mod transfer_queue_tests {
             let slot2 = q.reserve();
 
             // Thread 2 reaches wait_turn before thread 1, but ticket 1 was reserved first.
+            let (waits, waiting) = mpsc::channel();
             let h2 = s.spawn(move || {
-                let mut waited = false;
-                assert!(slot2.wait_turn(cancel_ref, || waited = true));
-                assert!(waited, "ticket 2 must wait for ticket 1 even if thread 2 starts first");
+                assert!(slot2.wait_turn(cancel_ref, || waits.send(()).unwrap()));
                 events_ref.lock().unwrap().push("2-start");
             });
 
+            waiting.recv().expect("ticket 2 must wait for ticket 1 even if thread 2 starts first");
             std::thread::sleep(Duration::from_millis(50));
             assert!(events_ref.lock().unwrap().is_empty());
 
@@ -4141,7 +4398,7 @@ mod one_per_set_tests {
 
 #[cfg(test)]
 mod extracted_to_recycle_tests {
-    use super::extracted_to_recycle;
+    use super::{archive_files, extracted_to_recycle};
     use std::path::PathBuf;
 
     /// Issues 3055 and 3496: the whole set goes, and nothing goes that was not fully extracted or would be deleted for good.
@@ -4158,11 +4415,18 @@ mod extracted_to_recycle_tests {
         let parts = vec![file("film.part1.rar"), file("film.part2.rar"), file("film.part3.rar")];
         file("film.nfo");
         let bin = |_: &[PathBuf]| false;
-        assert_eq!(extracted_to_recycle(&zip, false, &bin), vec![zip.clone()]);
-        assert_eq!(extracted_to_recycle(&parts[0], false, &bin), parts);
-        assert!(extracted_to_recycle(&zip, true, &bin).is_empty(), "something in it was left out");
+        assert_eq!(extracted_to_recycle(archive_files(&zip), false, &bin), vec![zip.clone()]);
+        assert_eq!(extracted_to_recycle(archive_files(&parts[0]), false, &bin), parts);
+        assert!(extracted_to_recycle(archive_files(&zip), true, &bin).is_empty(), "something in it was left out");
+        // what came out of the archive under the name of a part stays, and so does an archive that is another file now
+        let rar = file("report.rar");
+        let before = archive_files(&rar);
+        file("report.r00");
+        assert_eq!(extracted_to_recycle(before.clone(), false, &bin), vec![rar.clone()]);
+        std::fs::write(&rar, b"what came out").unwrap();
+        assert!(extracted_to_recycle(before, false, &bin).is_empty());
         // (one part the bin does not take keeps the others too)
-        assert!(extracted_to_recycle(&parts[0], false, &|p: &[PathBuf]| p.contains(&parts[2])).is_empty());
+        assert!(extracted_to_recycle(archive_files(&parts[0]), false, &|p: &[PathBuf]| p.contains(&parts[2])).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

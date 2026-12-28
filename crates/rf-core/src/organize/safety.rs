@@ -50,8 +50,11 @@ pub fn is_inside(child: &str, parent: &str) -> bool {
     child.len() > parent.len() && child.starts_with(parent) && child.as_bytes()[parent.len()] == b'\\'
 }
 
-/// "C:\", "C:" or the root of a share (`\\server\share`).
+/// "C:\", "C:", the root of a share (`\\server\share`) or `/` of Linux and macOS (a backslash here, see [`norm`]).
 fn is_root(n: &str) -> bool {
+    if n == "\\" {
+        return true;
+    }
     let b = n.as_bytes();
     if (b.len() == 2 || (b.len() == 3 && b[2] == b'\\')) && b[1] == b':' && b[0].is_ascii_alphabetic() {
         return true;
@@ -107,7 +110,7 @@ pub struct ProtectedPaths {
 }
 
 impl ProtectedPaths {
-    /// The Windows folders from the environment variables of the process.
+    /// The Windows folders and the user's folder from the environment variables of the process.
     pub fn from_env() -> Self {
         let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from);
         let mut program_files: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"].iter().filter_map(|n| var(n)).collect();
@@ -121,7 +124,8 @@ impl ProtectedPaths {
                 app_data.push(p);
             }
         }
-        Self { windows: var("SystemRoot").or_else(|| var("windir")), program_files, user_profile: var("USERPROFILE"), app_data, app_dirs: Vec::new(), app_files: Vec::new() }
+        let user_profile = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+        Self { windows: var("SystemRoot").or_else(|| var("windir")), program_files, user_profile, app_data, app_dirs: Vec::new(), app_files: Vec::new() }
     }
 
     /// May `folder` be watched? `subfolders`: the rule also takes the folders below it, so a
@@ -259,6 +263,19 @@ mod tests {
         assert_eq!(r(r"C:\Users", true), Some(Refusal::AppData));
         assert_eq!(r(r"C:\Users", false), None);
         assert_eq!(r(r"C:\Users\Özge", true), Some(Refusal::AppData));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_root_and_the_home_folder_are_refused() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let p = ProtectedPaths::from_env();
+        assert_eq!(p.refuse(Path::new("/"), false), Some(Refusal::DriveRoot));
+        assert_eq!(p.refuse(&home, false), Some(Refusal::UserProfile));
+        assert_eq!(p.refuse(&home.join("Downloads"), true), None);
+        // the folder that holds it only when the rule takes its subfolders too
+        let p = ProtectedPaths { user_profile: Some("/home/me".into()), ..ProtectedPaths::default() };
+        assert_eq!((p.refuse(Path::new("/home"), false), p.refuse(Path::new("/home"), true)), (None, Some(Refusal::UserProfile)));
     }
 
     #[test]

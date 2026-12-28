@@ -58,6 +58,11 @@ impl DesktopView {
         paths.iter().any(|p| policy::is_under(p, &public))
     }
 
+    /// Ctrl, Shift and Alt for the drop being carried out: what its menu chose (a drop with the right button), else the keys held.
+    fn drop_keys(&self) -> (bool, bool, bool) {
+        self.asked_keys.unwrap_or_else(crate::ops::drop_keys)
+    }
+
     /// Where `sources` would go when dropped on the folder item `target`, and what the rules say about it: read-only, the Public
     /// Desktop, copy or move (`policy::into_folder`). One answer for the pointer while dragging and for the drop itself.
     pub(super) fn drop_target_folder(&self, target: &ItemId, sources: &[PathBuf], ctrl: bool, shift: bool) -> Option<(PathBuf, Result<Transfer, Refusal>)> {
@@ -320,7 +325,7 @@ impl DesktopView {
             return self.refuse(why, cx);
         }
         let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) else { return };
-        let (ctrl, shift, alt) = crate::ops::drop_keys();
+        let (ctrl, shift, alt) = self.drop_keys();
         // Alt or Ctrl+Shift, as in Explorer and the file list (issue 862): a shortcut to each item, made here, not the items themselves
         if !paths.is_empty() && crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) {
             return self.make_links(paths, dir, Style::Pasted, Some(at), cx);
@@ -330,14 +335,14 @@ impl DesktopView {
         }
         let kind = crate::ops::drop_transfer(&paths, &dir, ctrl, shift);
         let this = cx.entity().downgrade();
-        crate::status_center::transfer_then(cx, kind, paths, dir, move |arrived, cx| select_arrived(&this, arrived, Some(at), cx));
+        crate::workspace::transfer_dropped(cx, kind, paths, dir, move |arrived, cx| select_arrived(&this, arrived, Some(at), cx));
     }
 
     /// The desktop's own items let go on the desktop with Alt or Ctrl+Shift held: a shortcut to each, made in the Desktop folder and
     /// standing at `at` (canvas pixels), as Explorer does, instead of a move of the icons (issue 862). False when those keys are not
     /// held, and the icons move as before.
     pub(super) fn links_on_desktop(&mut self, paths: Vec<PathBuf>, at: (i32, i32), cx: &mut Context<Self>) -> bool {
-        let (ctrl, shift, alt) = crate::ops::drop_keys();
+        let (ctrl, shift, alt) = self.drop_keys();
         if paths.is_empty() || !crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) {
             return false;
         }
@@ -645,7 +650,10 @@ impl DesktopView {
             match rx.await.unwrap_or(Ok(false)) {
                 Ok(true) => {
                     crate::undo::push(crate::undo::UndoOp::Renamed { from: from.clone(), to: to.clone() });
-                    cx.update(|cx| crate::tags::update(cx, |t| t.moved(&from, &to)));
+                    cx.update(|cx| {
+                        crate::tags::update(cx, |t| t.moved(&from, &to));
+                        crate::places::pins_follow(cx, &from, Some(&to));
+                    });
                     // the cell goes with the item; the folder watcher shows the new name a moment later
                     let _ = this.update(cx, |v, cx| {
                         v.store.edit().rename(&old_id, &new_id);
@@ -712,7 +720,7 @@ impl DesktopView {
         }
         match accepts {
             Accepts::Folder => {
-                let (ctrl, shift, alt) = crate::ops::drop_keys();
+                let (ctrl, shift, alt) = self.drop_keys();
                 let Some((dest, verdict)) = self.drop_target_folder(target, &sources, ctrl, shift) else { return };
                 // Alt or Ctrl+Shift (issue 862): a shortcut to each item, made in the folder, where a copy would be allowed (never in
                 // the read-only preview or the Public Desktop); a shortcut beside its own item is made, one in the folder it points at
@@ -735,7 +743,7 @@ impl DesktopView {
                 }
                 // read-only: no; into the Public Desktop: no; the Public Desktop's own files are copied, never moved out
                 match verdict {
-                    Ok(kind) => crate::status_center::transfer(cx, kind, sources, dest),
+                    Ok(kind) => crate::workspace::transfer_dropped(cx, kind, sources, dest, |_, _| {}),
                     Err(why) => self.refuse(why, cx),
                 }
             }
@@ -757,7 +765,7 @@ impl DesktopView {
                 if let Some(program) = self.path_of(target) {
                     // a shortcut that turns out to point at a folder is such a folder: it follows the same rules as one (the keys and the
                     // source's allowed effects are read now, at the drop)
-                    let (ctrl, shift, alt) = crate::ops::drop_keys();
+                    let (ctrl, shift, alt) = self.drop_keys();
                     let links = crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed());
                     let rules = FolderRules { read_only: self.read_only(), public_dir: self.public_dir(), sources_public: self.under_public(&sources), ctrl, shift, links };
                     give_to_program(program, sources, rules, cx);
@@ -798,7 +806,7 @@ impl DesktopView {
         self.refresh_peers(cx);
     }
 
-    /// "Sort by": the icons are laid out once in that order from the top-left and stay where they are put from then on.
+    /// "Sort by": the icons of each monitor are laid out there once in that order from the top-left and stay where they are put from then on.
     pub(super) fn sort_by(&mut self, key: SortName, descending: bool, cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else { return };
         self.touch_layout();
@@ -814,9 +822,7 @@ impl DesktopView {
         rf_core::desktop::items::sort_items(&mut items, key.key(), pref.dir());
         let shown: Vec<ItemId> = items.iter().map(|i| i.id.clone()).collect();
         let model = b.items.listing();
-        self.store.edit().set_auto_arrange(true);
-        let resolved = self.store.edit().resolve(&b.specs, rf_core::desktop::layout::Listing { shown: &shown, kept: &model.kept, complete: model.complete }, chrono::Utc::now().timestamp_millis());
-        self.store.edit().freeze(&b.specs, &resolved);
+        self.store.edit().sort_in_place(&b.specs, rf_core::desktop::layout::Listing { shown: &shown, kept: &model.kept, complete: model.complete }, chrono::Utc::now().timestamp_millis());
         self.recompute(cx);
         self.refresh_peers(cx);
     }

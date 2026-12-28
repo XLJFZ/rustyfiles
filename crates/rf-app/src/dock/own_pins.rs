@@ -151,8 +151,9 @@ fn reload_islands(cx: &mut App) {
 
 /// Pins (`pin`) or unpins an app on the dock's own list, on a worker thread; the island reads the list again when it is written.
 pub fn set_pinned(app: DockApp, pin: bool, cx: &mut App) {
+    let keep_screen = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_pins_main_only);
     cx.spawn(async move |cx| {
-        let done = cx.background_executor().spawn(async move { apply(&app, pin) }).await;
+        let done = cx.background_executor().spawn(async move { apply(&app, pin, keep_screen) }).await;
         match done {
             Ok(Changed::Written) => {
                 log::info!("dock: {} {} the dock's own pin list", if pin { "pinned" } else { "took off" }, if pin { "to" } else { "from" });
@@ -280,6 +281,21 @@ pub fn pin_left_app(app: DockApp, cx: &mut App) {
     cx.spawn(async move |cx| {
         let done = cx.background_executor().spawn(async move { apply_with(|f| f.pin_left_app(&app)) }).await;
         left_done(done, cx);
+    })
+    .detach();
+}
+
+/// A launcher of the left island was dragged to the place of another one there. On a worker thread; the islands read the lists again
+/// when this is over, whatever came of it (the island had already shown the new order, as with [`set_order`]).
+pub fn move_left(app: DockApp, target: DockApp, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let done = cx.background_executor().spawn(async move { apply_with(|f| f.move_left(&app, &target)) }).await;
+        match done {
+            Ok(Changed::Written) => log::info!("dock: wrote the dragged order of the left island's launchers"),
+            Ok(Changed::Same) => log::info!("dock: the dragged order of the left island's launchers needed no change"),
+            Err(e) => log::warn!("dock: cannot write the order of the left island's launchers: {e:?}"),
+        }
+        cx.update(reload_islands);
     })
     .detach();
 }
@@ -561,9 +577,16 @@ fn apply_unpin_start_app(app: &rf_win::apps::App) -> Result<Changed, ownpins::Ch
     apply_with(|f| startdrag::remove_from_dock(f, &pin))
 }
 
-fn apply(app: &DockApp, pin: bool) -> Result<Changed, ownpins::ChangeError> {
-    // (pinned from the menu it is every dock's: a pin that was one screen's is every dock's again)
-    apply_with(|f| if pin { f.pin_on(app, None, |p| p.exists()) } else { f.unpin(app) })
+fn apply(app: &DockApp, pin: bool, keep_screen: bool) -> Result<Changed, ownpins::ChangeError> {
+    apply_with(|f| if pin { pin_from_menu(f, app, keep_screen, |p| p.exists()) } else { f.unpin(app) })
+}
+
+/// "Pin to the dock" and "pin to every screen" of the app's menu: pinned from there it is every dock's, and a pin that was one
+/// screen's is every dock's again. Not with the pins on the main screen only (`keep_screen`, issue 1644): the screens show nowhere
+/// then, so an app that looks unpinned on another monitor's dock may have a screen (a launcher of the left island, running there),
+/// and taking it away would be a change nobody sees. It is only pinned when it is not on the dock yet.
+fn pin_from_menu(f: &mut ownpins::PinFile, app: &DockApp, keep_screen: bool, exists: impl Fn(&std::path::Path) -> bool) -> bool {
+    if keep_screen { f.pin_with(app, exists) } else { f.pin_on(app, None, exists) }
 }
 
 fn apply_with(edit: impl FnOnce(&mut ownpins::PinFile) -> bool) -> Result<Changed, ownpins::ChangeError> {
@@ -665,7 +688,24 @@ fn copy_shortcut(from: &std::path::Path, dir: &std::path::Path) -> Option<PathBu
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_shortcut, dock_of, retry_attempts};
+    use super::{copy_shortcut, dock_of, pin_from_menu, retry_attempts};
+
+    #[test]
+    fn pin_to_the_dock_takes_no_screen_away_while_the_pins_are_on_the_main_screen_only() {
+        use rf_win::dock::ownpins::PinFile;
+        use rf_win::dock::{DockApp, IconSource, Launch};
+        // a launcher of the left island, given to a side screen: with the setting on its app, running there, looks like any running
+        // app and its menu offers "pin to the dock"
+        let tool = r"c:\apps\tool.exe";
+        let app = DockApp { key: tool.into(), name: "Tool".into(), pinned: false, launch: Some(Launch::Exe { path: tool.into(), args: String::new() }), icon: IconSource::Window(1), windows: vec![1], active: false };
+        let mut f = PinFile { seeded: true, ..PinFile::default() };
+        assert!(f.pin_left_app(&app) && f.pin_on(&app, Some("side".into()), |_| true));
+        assert!(!pin_from_menu(&mut f, &app, true, |_| true), "it is on the dock: nothing changes");
+        assert_eq!(f.left[0].screen.as_deref(), Some("side"));
+        // with the setting off the same row makes it every dock's, as "pin to every screen" does
+        assert!(pin_from_menu(&mut f, &app, false, |_| true));
+        assert_eq!(f.left[0].screen, None);
+    }
 
     #[test]
     fn a_pin_of_one_screen_is_on_that_screens_dock_or_on_the_main_one() {

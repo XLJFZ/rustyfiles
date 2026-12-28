@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use gpui::*;
 use rf_core::format;
+use rf_ui::tokens::icon;
 
 use super::FolderView;
 use crate::icons;
@@ -35,8 +36,9 @@ use crate::t;
 pub(super) const STOCK_W: [f32; 7] = [150., 150., 150., 100., 130., 120., 150.];
 /// Minimum automatic widths for the columns shown in the Explorer look's Details layout.
 const EXPLORER_MIN: [f32; 4] = [168., 168., 132., 90.];
-/// The columns measured here. The sync column (an icon and a state that few folders have) keeps its stored width.
-const MEASURED: [bool; 7] = [true, true, true, true, true, true, false];
+/// The icons the sync column has room for: the state, and OneDrive's marks for a shared item and a shortcut. Always for all three,
+/// because the marks come in after the rows are drawn and the column would grow under the pointer (issue 2198).
+const SYNC_ICONS: f32 = 3.;
 
 /// A cell's and a heading's own padding (`px_2` on both sides).
 const PAD: f32 = 16.;
@@ -58,9 +60,18 @@ pub(super) fn fit(content: f32, heading: f32, air: f32) -> f32 {
     ((content + air).max(heading + ARROW) + PAD).ceil().clamp(NARROWEST, WIDEST)
 }
 
+/// The width of the sync column: for its icons or for its heading, whichever needs more. The heading decides in most languages, so
+/// what stands around it is counted as the header draws it: the padding (`px_2`) and the gap (`gap_1`) grow with the text size, and
+/// the arrow has a `number` beside it once more than one column sorts (issue 2198). Pure.
+fn fit_sync(heading: f32, number: f32, rem: f32) -> f32 {
+    let icons = SYNC_ICONS * f32::from(icon::SM) + (SYNC_ICONS - 1.) * rem * 0.375;
+    let sorted = heading + rem * 0.25 + f32::from(icon::XS) + number;
+    ((icons + AIR).max(sorted) + rem).ceil().clamp(NARROWEST, WIDEST)
+}
+
 /// Whether the column at `ix` (of `FolderView::col_widths`) is automatic, from its stored width. Pure.
 pub(super) fn automatic(ix: usize, stored: f32) -> bool {
-    ix < STOCK_W.len() && MEASURED[ix] && stored == STOCK_W[ix]
+    ix < STOCK_W.len() && stored == STOCK_W[ix]
 }
 
 /// The width to store for a column the user dragged to `width`: never the stock width itself, which means "automatic". Pure.
@@ -243,6 +254,7 @@ impl FolderView {
             (Some(g), Some(d)) => rf_win::git::states_in(g, d).into_iter().map(|s| width(super::git_label(s), sm)).fold(0., f32::max),
             _ => 0.,
         };
+        let sort_number = ["1", "2", "3"].iter().map(|n| width(n, px(10.))).fold(0., f32::max);
         let tags_any = dir.is_none() || !tagged.is_empty();
 
         let fit_explorer = |width: f32, minimum: f32| if explorer_look { width.max(minimum) } else { width };
@@ -254,7 +266,7 @@ impl FolderView {
                 Some(fit_explorer(fit(size_w, heading(t!("Boyut")), 0.), EXPLORER_MIN[3])),
                 (!tagged.is_empty()).then(|| fit(tag_w, heading(t!("Dosya etiketi")), AIR)),
                 (key.git != 0).then(|| fit(git_w, heading(t!("Git durumu")), AIR)),
-                None,
+                Some(fit_sync(heading(t!("Eşitleme durumu")), sort_number, rem)),
             ],
             // (a place that is not a folder, and a search, keep the column as it was: its items are not "this folder's")
             tags_any,
@@ -267,7 +279,7 @@ impl FolderView {
 mod tests {
     use std::sync::Arc;
 
-    use super::{AIR, ARROW, AutoCols, KINDS, Key, Kinds, NARROWEST, PAD, PROBE_TIME_MS, STOCK_W, WIDEST, automatic, fit, folder_tagged, kept, kinds, probes};
+    use super::{AIR, ARROW, AutoCols, KINDS, Key, Kinds, NARROWEST, PAD, PROBE_TIME_MS, STOCK_W, WIDEST, automatic, fit, fit_sync, folder_tagged, kept, kinds, probes};
 
     fn sample_key(date_format: crate::settings::DatePref) -> Key {
         Key {
@@ -306,11 +318,23 @@ mod tests {
         assert_eq!(fit(100.2, 0., AIR), (100.2f32 + AIR + PAD).ceil(), "whole pixels");
     }
 
+    /// Issue 2198: at a larger text size, or with a second sort column, the heading was cut ("Sync sta…").
+    #[test]
+    fn the_sync_column_has_room_for_its_icons_and_its_sorted_heading() {
+        // a short heading: three icons of 14 px and two gaps of 6 decide
+        assert_eq!(fit_sync(20., 6., 16.), 54. + AIR + 16.);
+        // the heading, a gap of 4, the arrow of 12 and the sort number
+        assert_eq!(fit_sync(60., 6., 16.), 60. + 4. + 12. + 6. + 16.);
+        // the largest text size: the padding is 20 and the gap 5
+        assert_eq!(fit_sync(75., 6., 20.), 75. + 5. + 12. + 6. + 20.);
+        assert_eq!(fit_sync(900., 6., 16.), WIDEST);
+    }
+
     #[test]
     fn a_dragged_column_keeps_its_width_and_only_the_stock_width_is_automatic() {
         let auto = AutoCols { w: [Some(135.), Some(135.), Some(112.), Some(98.), Some(90.), Some(110.), Some(77.)], tags_any: true };
         let mut stored = [150., 150., 150., 100., 130., 120., 150., 240., 130., 140., 90., 106., 90.];
-        assert_eq!(auto.apply(stored), [135., 135., 112., 98., 90., 110., 150., 240., 130., 140., 90., 106., 90.], "sync, commit, file age and duration columns keep their stored widths");
+        assert_eq!(auto.apply(stored), [135., 135., 112., 98., 90., 110., 77., 240., 130., 140., 90., 106., 90.], "commit, file age and duration columns keep their stored widths");
         stored[2] = 220.; // the user widened the type column
         assert_eq!(auto.apply(stored)[2], 220.);
         assert_eq!(auto.apply(stored)[0], 135., "the others stay automatic");
@@ -323,9 +347,9 @@ mod tests {
         assert_eq!(kept(0, 150.), 151);
         assert_eq!(kept(3, 99.6), 101, "rounded first: 100 is the size column's stock width");
         assert_eq!(kept(0, 180.4), 180);
-        assert_eq!(kept(6, 150.), 150, "the sync column is never automatic");
-        assert_eq!(kept(7, 240.), 240, "nor are the commit columns");
-        assert!(automatic(2, 150.) && !automatic(2, 151.) && !automatic(6, 150.) && !automatic(9, 140.));
+        assert_eq!(kept(6, 150.), 151);
+        assert_eq!(kept(7, 240.), 240, "the commit columns are never automatic");
+        assert!(automatic(2, 150.) && !automatic(2, 151.) && automatic(6, 150.) && !automatic(9, 140.));
     }
 
     #[test]

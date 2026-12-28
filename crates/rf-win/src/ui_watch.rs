@@ -14,7 +14,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HWND_MESSAGE, SMTO_BLOCK, SendMessageTimeoutW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NULL,
 };
-use windows::core::w;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::{HSTRING, w};
 
 /// How often the UI thread is asked.
 const EVERY: Duration = Duration::from_secs(2);
@@ -24,6 +25,16 @@ const HELD_FOR: Duration = Duration::from_secs(1);
 /// What a hold of `held` deserves in the log: nothing for a short one.
 pub fn worth_a_line(held: Duration) -> bool {
     held >= HELD_FOR
+}
+
+/// DLLs that game overlays load into every program that draws with Direct3D, and whose they are. RivaTuner's has stopped a window
+/// that was being resized for good (issue 1002, and again with 1.3.5-beta.2): with its name in the log nobody has to guess.
+const OVERLAYS: [(&str, &str); 4] =
+    [("RTSSHooks64.dll", "RivaTuner / MSI Afterburner"), ("GameOverlayRenderer64.dll", "Steam"), ("DiscordHook64.dll", "Discord"), ("nvspcap64.dll", "NVIDIA")];
+
+/// Whose overlays are in this process, given whether a DLL is loaded.
+fn overlays_in(loaded: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    OVERLAYS.iter().filter(|(dll, _)| loaded(dll)).map(|(_, whose)| *whose).collect()
 }
 
 /// Starts the watch. Call ON THE UI THREAD, once (`what` names the process in the log: "file manager", "dock").
@@ -45,6 +56,11 @@ pub fn start(what: &'static str) {
                 return;
             }
             log::warn!("ui held: the {what} window has not answered for {} ms", asked.elapsed().as_millis());
+            // (a line of its own, after the first: the question for a DLL waits for the loader's lock, which the held thread may have)
+            let overlays = overlays_in(|dll| unsafe { GetModuleHandleW(&HSTRING::from(dll)) }.is_ok());
+            if !overlays.is_empty() {
+                log::warn!("ui held: another program's overlay is loaded in rustyfiles: {}", overlays.join(", "));
+            }
             // (asked again until it answers: then how long it was held in all)
             while !answers_within(h, Duration::from_secs(5)) {
                 if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)) }.as_bool() {
@@ -76,6 +92,12 @@ mod tests {
         assert!(!worth_a_line(Duration::from_millis(999)));
         assert!(worth_a_line(Duration::from_millis(1000)));
         assert!(worth_a_line(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn a_loaded_overlay_is_named_by_its_program() {
+        assert_eq!(overlays_in(|dll| dll == "RTSSHooks64.dll"), ["RivaTuner / MSI Afterburner"]);
+        assert!(overlays_in(|_| false).is_empty());
     }
 
     /// A window of a thread that reads its messages answers at once.

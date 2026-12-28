@@ -47,11 +47,16 @@ fn member_name(folder: &str, file: &str) -> Option<String> {
     member_limit(&name).is_some().then_some(name)
 }
 
-/// The files of the theme folder `dir` as (path, name in the zip); what a theme cannot hold goes to `left_out`.
-fn theme_files(dir: &Path, theme: &str, left_out: &mut Vec<String>) -> Vec<(PathBuf, String)> {
+/// The files of the theme folder `dir` as (path, name in the zip); what a theme cannot hold goes to `left_out`. A folder that cannot be
+/// read is an error, not a theme without its icons.
+fn theme_files(dir: &Path, theme: &str, left_out: &mut Vec<String>) -> Result<Vec<(PathBuf, String)>> {
     let mut files = Vec::new();
     for folder in ["", "icons", "fonts"] {
-        let mut entries: Vec<_> = std::fs::read_dir(dir.join(folder)).into_iter().flatten().flatten().collect();
+        let from = dir.join(folder);
+        let mut entries: Vec<_> = match std::fs::read_dir(&from).and_then(|d| d.collect::<Result<Vec<_>, _>>()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !folder.is_empty() => continue,
+            r => r.with_context(|| from.display().to_string())?,
+        };
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let file = e.file_name().to_string_lossy().into_owned();
@@ -70,7 +75,7 @@ fn theme_files(dir: &Path, theme: &str, left_out: &mut Vec<String>) -> Vec<(Path
             }
         }
     }
-    files
+    Ok(files)
 }
 
 /// Writes the settings and the themes `names` of the folder `root` to `dest`. Gives back the files that were left out because no
@@ -80,8 +85,12 @@ pub fn write(dest: &Path, settings: &str, root: &Path, names: &[String]) -> Resu
     part.push(format!(".{}.part", std::process::id()));
     let part = PathBuf::from(part);
     let mut left_out = Vec::new();
+    // (what the import would refuse is no backup)
+    ensure!(settings.len() as u64 <= MAX_SETTINGS, "{SETTINGS} is too large");
+    // (made before anything can fail below: a file of that name that is not ours stays)
+    let file = std::fs::File::create_new(&part).with_context(|| part.display().to_string())?;
     let result = (|| -> Result<()> {
-        let mut zip = rf_archive::ZipWriter::new(std::fs::File::create_new(&part)?);
+        let mut zip = rf_archive::ZipWriter::new(file);
         let options = rf_archive::SimpleFileOptions::default();
         zip.start_file(SETTINGS, options)?;
         zip.write_all(settings.as_bytes())?;
@@ -91,7 +100,7 @@ pub fn write(dest: &Path, settings: &str, root: &Path, names: &[String]) -> Resu
                 continue;
             }
             let mut left = THEME_LIMIT;
-            for (path, name) in theme_files(&root.join(theme), theme, &mut left_out) {
+            for (path, name) in theme_files(&root.join(theme), theme, &mut left_out)? {
                 let limit = member_limit(&name).unwrap_or(0).min(left);
                 let mut bytes = Vec::new();
                 std::fs::File::open(&path).and_then(|f| f.take(limit + 1).read_to_end(&mut bytes)).with_context(|| path.display().to_string())?;
@@ -227,6 +236,34 @@ mod tests {
         assert!(read(&file, Some(&to)).unwrap().new_themes.is_empty());
         assert_eq!(install_themes(&file, &to, &names[..1]), names[..1]);
         assert_eq!(fs::read_to_string(to.join("Gün batımı/theme.toml")).unwrap(), "mine");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_whole_leaves_the_one_before_it() {
+        let d = folder("whole");
+        let (from, file) = (d.join("from"), d.join("out.zip"));
+        fs::create_dir_all(from.join("A")).unwrap();
+        fs::write(from.join("A/theme.toml"), "[dark]").unwrap();
+        fs::write(&file, "the good one").unwrap();
+        // a file of someone else under the name the unfinished backup takes
+        let part = d.join(format!("out.zip.{}.part", std::process::id()));
+        fs::write(&part, "not ours").unwrap();
+        assert!(write(&file, "", &from, &["A".into()]).is_err());
+        assert_eq!(fs::read_to_string(&part).unwrap(), "not ours");
+        fs::remove_file(&part).unwrap();
+        // a theme whose icons cannot be listed (here: no folder), and one that is gone
+        fs::write(from.join("A/icons"), "x").unwrap();
+        assert!(write(&file, "", &from, &["A".into()]).is_err());
+        assert!(write(&file, "", &from, &["B".into()]).is_err());
+        assert!(crate::themes::read_list(&file).is_err());
+        assert!(crate::themes::read_list(&d.join("none")).unwrap().is_empty());
+        // more than an import takes
+        assert!(write(&file, &" ".repeat(MAX_SETTINGS as usize + 1), &from, &[]).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "the good one");
+        assert!(!part.exists());
+        write(&file, &" ".repeat(MAX_SETTINGS as usize), &from, &[]).unwrap();
+        assert_eq!(read(&file, None).unwrap().settings.len() as u64, MAX_SETTINGS);
         fs::remove_dir_all(d).unwrap();
     }
 

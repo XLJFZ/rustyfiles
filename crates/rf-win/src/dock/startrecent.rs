@@ -205,8 +205,9 @@ pub fn gather(links: &[(i64, PathBuf)], batch: usize, want: usize, mut resolve_b
 
 /// The recent documents as candidates (not yet checked for being there). Blocks (the disk, the shell thread): a worker thread.
 /// The shortcuts are read on the one shell thread (`sta::call`) a few at a time (see [`BATCH`]), within [`RESOLVE_LIMIT`] in all; a
-/// reading that does not come in time leaves what was found, or nothing, which hides the section.
-pub fn recent_candidates() -> Vec<Candidate> {
+/// reading that does not come in time leaves what was found, or nothing, which hides the section. `wanted` says no to an entry the user
+/// took off the list: it is not counted, so that an older one takes its place.
+pub fn recent_candidates(wanted: impl Fn(&Candidate) -> bool) -> Vec<Candidate> {
     let Some(dir) = recent_dir() else { return Vec::new() };
     let links = list_links(&dir, SCAN);
     if links.is_empty() {
@@ -222,8 +223,14 @@ pub fn recent_candidates() -> Vec<Candidate> {
             let chunk = chunk.to_vec();
             crate::sta::call(left, move || candidates_from(&chunk, |p| crate::shortcut::resolve(p).ok().map(|i| i.target)))
         },
-        still_there,
+        |c| wanted(c) && still_there(c),
     )
+}
+
+/// Whether the user took this entry off the recent items (`removed`: a place and when it was taken off, Unix ms) and has not opened it
+/// since: the rule of Home's "Remove from recent items", whose list this is. Windows' own list is left alone.
+pub fn taken_off(c: &Candidate, removed: &[(PathBuf, i64)]) -> bool {
+    removed.iter().any(|(p, at)| c.at_ms <= *at && same(&c.source, &Source::File(p.clone())))
 }
 
 #[cfg(test)]
@@ -231,6 +238,16 @@ mod tests {
     use super::*;
 
     const DAY: i64 = 86_400_000;
+
+    #[test]
+    fn an_entry_taken_off_the_list_stays_off_until_it_is_opened_again() {
+        let c = |at_ms| Candidate { name: "a.txt".into(), source: Source::File(r"C:\Docs\a.txt".into()), at_ms };
+        let removed = [(PathBuf::from(r"c:\docs\A.TXT"), 500)];
+        assert!(taken_off(&c(400), &removed) && taken_off(&c(500), &removed));
+        assert!(!taken_off(&c(501), &removed), "opened again since");
+        assert!(!taken_off(&c(400), &[(PathBuf::from(r"C:\Docs\b.txt"), 500)]) && !taken_off(&c(400), &[]));
+    }
+
     /// A made-up clock: the "day" of a time is its number of whole days since the epoch, as if the user lived at UTC.
     fn day_of(ms: i64) -> i64 {
         ms.div_euclid(DAY)
@@ -467,7 +484,7 @@ mod tests {
     #[test]
     fn reads_this_pcs_recent_documents_without_changing_anything() {
         let t = std::time::Instant::now();
-        let candidates = recent_candidates();
+        let candidates = recent_candidates(|_| true);
         let n = candidates.len();
         let there = choose(candidates, 1_000_000_000_000_000, LIMIT, |_| 0, still_there).len();
         eprintln!("recent documents: {n} candidates, {there} chosen, in {} ms", t.elapsed().as_millis());

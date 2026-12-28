@@ -3,7 +3,7 @@
 //! a hero with the version, then a card for each of a few highlights, drawn in the app's own look and entering calmly.
 //!
 //! THE CONTENT is written per release in `whats_new/<version>.toml` (title, subtitle, cards with an icon, a title, a text, and
-//! optionally a Settings page the card links to), in English and Turkish, and compiled into the program (`FILES`). A release with no
+//! optionally a Settings page the card links to and a picture above the words, see [`PICTURES`]), in English and Turkish, and compiled into the program (`FILES`). A release with no
 //! file shows nothing. The page speaks Turkish when the interface is Turkish and English otherwise. A beta has a page of its own
 //! (`1.3.4-beta.3.toml`): the user, 2026-12-24, after 1.3.4-beta.1 to beta.3 went out without one, every beta shows its own page.
 //!
@@ -20,7 +20,7 @@
 //! the pickers and DirectLook are other windows or other processes and never come here.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
@@ -34,7 +34,20 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 /// The bundled pages, one file per release. A new release's file is listed here (a test fails for a file in the folder that is not).
-const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml"), include_str!("../whats_new/1.3.4.toml"), include_str!("../whats_new/1.3.5-beta.1.toml")];
+const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml"), include_str!("../whats_new/1.3.4.toml"), include_str!("../whats_new/1.3.5-beta.1.toml"), include_str!("../whats_new/1.3.5-beta.2.toml"), include_str!("../whats_new/1.3.5-beta.3.toml"), include_str!("../whats_new/1.3.5.toml")];
+
+/// The pictures a card can name (`picture`), WebP and [`PICTURE_W`] x [`PICTURE_H`]. They are compiled into the program, so only a few
+/// cards of a release have one and a test holds each to [`PICTURE_MAX_BYTES`].
+const PICTURES: &[(&str, &[u8])] = &[
+    ("1.3.4-emoji-panel", include_bytes!("../whats_new/pictures/1.3.4-emoji-panel.webp")),
+    ("1.3.4-hyperisland", include_bytes!("../whats_new/pictures/1.3.4-hyperisland.webp")),
+];
+
+/// A picture's size in pixels: twice the width a card is drawn at, for a 2x screen.
+const PICTURE_W: u32 = 1424;
+const PICTURE_H: u32 = 712;
+#[cfg(test)]
+const PICTURE_MAX_BYTES: usize = 100 * 1024;
 
 const NOTES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases/tag/v";
 
@@ -59,6 +72,9 @@ pub struct Card {
     /// A Settings page the card offers to open (see [`action_place`]).
     #[serde(default)]
     pub action: Option<String>,
+    /// A picture above the words, a name from [`PICTURES`].
+    #[serde(default)]
+    pub picture: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,6 +311,15 @@ fn action_place(name: &str) -> Option<Place> {
     }))
 }
 
+/// The picture a card's `picture` names. GPUI decodes it off the interface thread the first time it is drawn; the same `Arc` is handed
+/// out every time, so it is decoded once.
+fn picture_named(name: &str) -> Option<Arc<Image>> {
+    static ALL: OnceLock<Vec<Arc<Image>>> = OnceLock::new();
+    let at = PICTURES.iter().position(|(n, _)| *n == name)?;
+    let all = ALL.get_or_init(|| PICTURES.iter().map(|(_, bytes)| Arc::new(Image::from_bytes(ImageFormat::WEBP, bytes.to_vec()))).collect());
+    all.get(at).cloned()
+}
+
 fn open_notes(version: String) {
     std::thread::spawn(move || {
         let _ = rf_win::shell::open(std::path::Path::new(&format!("{NOTES_URL}{version}")));
@@ -391,7 +416,7 @@ fn hero(p: &Palette, release: &Release, turkish: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// One highlight: its icon on an accent tile, its words, and the button to its setting where it has one.
+/// One highlight: its picture where it has one, its icon on an accent tile, its words, and the button to its setting where it has one.
 fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElement {
     let place = card.action.as_deref().and_then(action_place).filter(|pl| pl.sub.is_none_or(crate::settings_nav::on_this_system));
     let icon = icon_named(&card.icon).unwrap_or(L::Sparkles);
@@ -410,16 +435,19 @@ fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElemen
                 });
             })))
         });
-    h_flex()
+    let picture = card.picture.as_deref().and_then(picture_named).map(|picture| {
+        // (the box has the picture's shape before it is decoded, so the page does not jump when it comes)
+        div()
+            .w_full()
+            .aspect_ratio(PICTURE_W as f32 / PICTURE_H as f32)
+            .child(img(picture).size_full().object_fit(ObjectFit::Cover).rounded_t(theme::RADIUS))
+    });
+    let row = h_flex()
         .w_full()
         .gap_4()
         .px_5()
         .py_4()
         .items_start()
-        .rounded(theme::RADIUS)
-        .bg(p.tile_bg)
-        .border_1()
-        .border_color(p.border)
         .child(
             div()
                 .size(px(40.))
@@ -431,7 +459,15 @@ fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElemen
                 .justify_center()
                 .child(Icon::new(icon).size(icon::XL).text_color(p.accent)),
         )
-        .child(words)
+        .child(words);
+    v_flex()
+        .w_full()
+        .rounded(theme::RADIUS)
+        .bg(p.tile_bg)
+        .border_1()
+        .border_color(p.border)
+        .children(picture)
+        .child(row)
         .into_any_element()
 }
 
@@ -469,7 +505,7 @@ fn older_release(p: &Palette, index: usize, release: &Release, turkish: bool) ->
 #[cfg(test)]
 mod tests {
     // Explicit imports keep GPUI's test attribute from shadowing #[test].
-    use super::{FILES, ITEM_MS, NEW_INSTALL_MS, Release, TOTAL_MS, Text, Decision, action_place, core_of, decide, entrance, icon_named, is_existing_install, pages, releases};
+    use super::{FILES, ITEM_MS, NEW_INSTALL_MS, PICTURES, PICTURE_H, PICTURE_MAX_BYTES, PICTURE_W, Release, TOTAL_MS, Text, Decision, action_place, core_of, decide, entrance, icon_named, is_existing_install, pages, releases};
 
     fn page(version: &str) -> Release {
         Release {
@@ -613,8 +649,23 @@ mod tests {
                 if let Some(a) = &c.action {
                     assert!(action_place(a).is_some(), "{}: card '{name}': unknown action '{a}'", r.version);
                 }
+                if let Some(picture) = &c.picture {
+                    assert!(PICTURES.iter().any(|(n, _)| n == picture), "{}: card '{name}': unknown picture '{picture}'", r.version);
+                }
             }
         }
+    }
+
+    #[test]
+    fn every_picture_is_small_has_the_cards_shape_and_is_used() {
+        for (name, bytes) in PICTURES {
+            assert!(bytes.len() <= PICTURE_MAX_BYTES, "{name}: {} KB is too much to put into the program", bytes.len() / 1024);
+            let picture = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((picture.width(), picture.height()), (PICTURE_W, PICTURE_H), "{name}");
+            assert!(releases().iter().flat_map(|r| &r.cards).any(|c| c.picture.as_deref() == Some(*name)), "{name}: no card shows it");
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("whats_new/pictures");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), PICTURES.len(), "a file in whats_new/pictures/ is not listed in PICTURES");
     }
 
     #[test]

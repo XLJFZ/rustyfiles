@@ -11,14 +11,13 @@
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_PARENT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    EnumWindows, FindWindowExW, GA_PARENT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetDesktopWindow, GetLayeredWindowAttributes, GetWindow,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PWSTR, w};
 
 /// One taskbar button's window.
 #[derive(Clone, Debug)]
@@ -131,8 +130,27 @@ pub fn is_helper(title: &str, width: i32, height: i32, minimized: bool, seen_rea
 }
 
 pub(crate) fn cloaked(h: HWND) -> bool {
-    let mut v: u32 = 0;
-    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() && v != 0
+    crate::switcher::source::cloak_bits(h) != 0
+}
+
+fn class_of(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Whether a shell-cloaked window is an unfocused full-screen Microsoft Store (UWP) app rather than a hidden shell frame
+/// or a leftover closed frame. When a Store app is full screen and loses focus, Windows parks its `ApplicationFrameWindow`
+/// in an immersive band (`ZBID_IMMERSIVE_INACTIVEMOBODY` / `ZBID_IMMERSIVE_ACTIVEMOBODY`) with `DWM_CLOAKED_SHELL` and
+/// `WS_EX_TOPMOST`, while Explorer's hidden shell frames sit in bands 1 or 3 without a title (or with `WS_EX_NOACTIVATE`).
+pub fn is_immersive_uwp_cloak_ok(class: &str, band: Option<u32>, ex_style: u32, title: &str, minimized: bool, cloak: u32) -> bool {
+    cloak == crate::switcher::rules::CLOAKED_SHELL
+        && !minimized
+        && class.eq_ignore_ascii_case("ApplicationFrameWindow")
+        && band.is_some_and(crate::dock::fullscreen::is_immersive_app_band)
+        && ex_style & WS_EX_TOPMOST.0 != 0
+        && ex_style & (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) == 0
+        && !title.trim().is_empty()
 }
 
 /// Whether the window is top-level: its parent chain ends at the desktop. A program that embeds a browser view into its own window
@@ -205,6 +223,11 @@ fn identity_of(h: HWND) -> (Option<String>, Option<Relaunch>) {
     }
 }
 
+/// The window's `System.AppUserModel.ID` from its property store, when set.
+pub(crate) fn window_app_id(h: isize) -> Option<String> {
+    (h != 0).then(|| identity_of(HWND(h as *mut _)).0).flatten()
+}
+
 // On Windows 11 build 26300 the banner has neither TOOLWINDOW nor NOACTIVATE (issue 5025).
 // It even keeps its title when it shrinks to zero height. Check the shell identity on every
 // lookup, including windows remembered by the Dock, without relying on a translated title.
@@ -212,10 +235,36 @@ fn task_surface(has_owner: bool, ex: u32, shell_overlay: impl FnOnce() -> bool) 
     style_is_task(has_owner, ex) && (ex & WS_EX_TOPMOST.0 == 0 || !shell_overlay())
 }
 
+/// Whether the cloaked window `h` is an unfocused full-screen Store app of this desktop ([`is_immersive_uwp_cloak_ok`]).
+fn immersive_store_app(h: HWND, ex: u32) -> bool {
+    let minimized = unsafe { IsIconic(h) }.as_bool();
+    is_immersive_uwp_cloak_ok(&class_of(h), crate::dock::fullscreen::window_band(h), ex, &title(h), minimized, crate::switcher::source::cloak_bits(h))
+        && crate::switcher::source::is_on_current_virtual_desktop(h.0 as isize)
+}
+
 fn task_candidate(h: HWND, elsewhere: &[isize]) -> bool {
     let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
     let has_owner = unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|o| !o.is_invalid());
-    task_surface(has_owner, ex, || crate::dock::toastpos::is_shell_overlay(h, ex)) && (!cloaked(h) || elsewhere.contains(&(h.0 as isize))) && !fully_see_through(h, ex)
+    task_surface(has_owner, ex, || crate::dock::toastpos::is_shell_overlay(h, ex)) && (!cloaked(h) || elsewhere.contains(&(h.0 as isize)) || immersive_store_app(h, ex)) && !fully_see_through(h, ex) && !windows_start_or_search(h)
+}
+
+/// Whether a window of this class and program is Windows' own Start menu or its search. On Windows 10 the search window carries none of
+/// the styles `style_is_task` leaves out, so opening Windows' Start put a "Search" button in the Dock (a report from Windows 10).
+/// Only the bare window counts: the class is every Store app's, but an app's own stands inside its `ApplicationFrameWindow`.
+fn is_start_or_search(class: &str, exe: &str) -> bool {
+    class.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+        && ["SearchApp.exe", "SearchHost.exe", "SearchUI.exe", "StartMenuExperienceHost.exe"].iter().any(|e| exe.eq_ignore_ascii_case(e))
+}
+
+fn windows_start_or_search(h: HWND) -> bool {
+    let class = class_of(h);
+    // (the program is asked for only when the class fits: it opens the process)
+    if !class.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    exe_of(pid).and_then(|p| p.file_name().map(|n| is_start_or_search(&class, &n.to_string_lossy()))).unwrap_or(false)
 }
 
 /// The windows of the other virtual desktops among the top-level ones (issue 5261). The shell cloaks them, as it cloaks a suspended
@@ -246,12 +295,12 @@ fn task_of(h: HWND, elsewhere: &[isize]) -> Option<Task> {
         if !IsWindowVisible(h).as_bool() || !top_level(h) || !task_candidate(h, elsewhere) {
             return None;
         }
+        let title = title(h);
+        let minimized = IsIconic(h).as_bool();
         let mut r = RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        let title = title(h);
-        let minimized = IsIconic(h).as_bool();
         let seen_real = crate::switcher::rules::seen_at_real_size(h.0 as isize, r.right - r.left, r.bottom - r.top);
         if is_helper(&title, r.right - r.left, r.bottom - r.top, minimized, seen_real) {
             return None;
@@ -299,23 +348,215 @@ fn task_window_pid(h: HWND) -> Option<u32> {
     }
 }
 
+/// Normalizes a Windows executable path for case-insensitive comparison.
+pub(crate) fn normalize_exe_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.replace('/', "\\").to_lowercase()
+}
+
+/// How closely `found` matches `target`: `2` for the exact normalized path, `1` for the same executable file name, `0` for no match.
+pub(crate) fn exe_match_rank(found: &std::path::Path, target: &std::path::Path) -> u8 {
+    if normalize_exe_path(found) == normalize_exe_path(target) {
+        return 2;
+    }
+    match (found.file_name(), target.file_name()) {
+        (Some(a), Some(b)) if !a.is_empty() && a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()) => 1,
+        _ => 0,
+    }
+}
+
 /// The first task window of the given executable in Z order. Like `processes_with_task_windows`, this does not message other windows.
-pub(crate) fn window_for_program(exe: &std::path::Path) -> Option<isize> {
+pub fn window_for_program(exe: &std::path::Path) -> Option<isize> {
     struct Search {
         want: String,
         found: Option<isize>,
     }
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         let search = unsafe { &mut *(l.0 as *mut Search) };
-        if task_window_pid(h).and_then(exe_of).is_some_and(|e| e.to_string_lossy().to_lowercase() == search.want) {
+        if task_window_pid(h).and_then(exe_of).is_some_and(|e| normalize_exe_path(&e) == search.want) {
             search.found = Some(h.0 as isize);
             return BOOL(0);
         }
         BOOL(1)
     }
-    let mut search = Search { want: exe.to_string_lossy().to_lowercase(), found: None };
+    let mut search = Search { want: normalize_exe_path(exe), found: None };
     unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize)); }
     search.found
+}
+
+/// The first visible task window matching `exe` by exact normalized path, or falling back to matching executable file name.
+pub fn window_for_program_matching(exe: &std::path::Path) -> Option<isize> {
+    struct Search<'a> {
+        target: &'a std::path::Path,
+        exact: Option<isize>,
+        by_name: Option<isize>,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(l.0 as *mut Search<'_>) };
+        if let Some(found) = task_window_pid(h).and_then(exe_of) {
+            match exe_match_rank(&found, search.target) {
+                2 => {
+                    search.exact = Some(h.0 as isize);
+                    return BOOL(0);
+                }
+                1 if search.by_name.is_none() => {
+                    search.by_name = Some(h.0 as isize);
+                }
+                _ => {}
+            }
+        }
+        BOOL(1)
+    }
+    let mut search = Search { target: exe, exact: None, by_name: None };
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search<'_> as isize)); }
+    search.exact.or(search.by_name)
+}
+
+/// The largest hidden top-level main window of the given program, if it has one.
+///
+/// QQ and Weixin keep their signed-in main window hidden in the tray when the user closes it, instead of minimizing it. They are not
+/// task windows then (`task_of` skips invisible windows), so the Dock would otherwise think the app is not running and start a second
+/// copy, which shows a sign-in screen.
+pub(crate) fn hidden_main_window_for_program(exe: &std::path::Path) -> Option<isize> {
+    struct Search<'a> {
+        target: &'a std::path::Path,
+        best: Option<(u8, u64, isize)>,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(l.0 as *mut Search<'_>) };
+        let Some((found, area)) = hidden_main_window(h) else { return BOOL(1); };
+        let rank = exe_match_rank(&found, search.target);
+        if rank > 0 && search.best.is_none_or(|(best_rank, best_area, _)| (rank, area) > (best_rank, best_area)) {
+            search.best = Some((rank, area, h.0 as isize));
+        }
+        BOOL(1)
+    }
+    let mut search = Search { target: exe, best: None };
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search<'_> as isize)); }
+    search.best.map(|(_, _, hwnd)| hwnd)
+}
+
+/// The hidden main window of the process named by `exe` in this session.
+pub fn hidden_main_window_of(exe: &std::path::Path) -> Option<isize> {
+    hidden_main_window_for_program(exe)
+}
+
+fn hidden_main_window(h: HWND) -> Option<(PathBuf, u64)> {
+    unsafe {
+        if IsWindowVisible(h).as_bool() || !top_level(h) || cloaked(h) {
+            return None;
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        if has_owner || ex & WS_EX_TOOLWINDOW.0 != 0 || ex & WS_EX_NOACTIVATE.0 != 0 {
+            return None;
+        }
+        let title = title(h);
+        if title.is_empty() {
+            return None;
+        }
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(h, &mut class_buf);
+        let class = if class_len > 0 { String::from_utf16_lossy(&class_buf[..class_len as usize]) } else { String::new() };
+        // A minimized hidden window's GetWindowRect reports the off-screen minimized position (-32000,-32000); its real size is in
+        // the normal placement.
+        let mut placement = windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT::default();
+        placement.length = size_of::<windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>() as u32;
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement(h, &mut placement);
+        let width = placement.rcNormalPosition.right - placement.rcNormalPosition.left;
+        let height = placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
+        if !hidden_main_window_candidate(&class, &title, width, height) {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let program = (pid != 0).then(|| exe_of(pid)).flatten()?;
+        Some((program, (width.max(0) as u64) * (height.max(0) as u64)))
+    }
+}
+
+/// Whether a hidden top-level window can stand for a tray-resident app's signed-in main window: it has a real size and a normal
+/// window class and title, not one of the small helper or tray-icon windows these apps keep beside it. Pure.
+pub(crate) fn hidden_main_window_candidate(class: &str, title: &str, width: i32, height: i32) -> bool {
+    if width < 400 || height < 300 {
+        return false;
+    }
+    let class = class.to_ascii_lowercase();
+    let title = title.to_lowercase();
+    if title.is_empty() || title == "program manager" {
+        return false;
+    }
+    let helper = ["trayicon", "notifyicon", "messagewindow", "powermessagewindow", "systemmessagewindow", "msctfime", "ime"];
+    !helper.iter().any(|word| class.contains(word) || title.contains(word))
+}
+
+/// Collects all top-level and message-only windows owned by processes matching `exe` (exact path or executable file name).
+/// Read-only and sends no messages.
+fn program_windows(exe: &std::path::Path) -> Vec<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE};
+    use windows::core::PCWSTR;
+
+    struct Search<'a> {
+        target: &'a std::path::Path,
+        own_pid: u32,
+        found: Vec<HWND>,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(l.0 as *mut Search<'_>) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid != 0 && pid != search.own_pid && exe_of(pid).is_some_and(|e| exe_match_rank(&e, search.target) > 0) {
+            search.found.push(h);
+        }
+        BOOL(1)
+    }
+    let own_pid = std::process::id();
+    let mut search = Search { target: exe, own_pid, found: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search<'_> as isize));
+    }
+    let mut after = HWND::default();
+    for _ in 0..4096 {
+        let Ok(h) = (unsafe { FindWindowExW(Some(HWND_MESSAGE), Some(after), PCWSTR::null(), PCWSTR::null()) }) else { break };
+        if h.0.is_null() {
+            break;
+        }
+        after = h;
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid != 0 && pid != own_pid && exe_of(pid).is_some_and(|e| exe_match_rank(&e, exe) > 0) {
+            search.found.push(h);
+        }
+    }
+    search.found
+}
+
+/// Whether `exe` currently has any window (visible, hidden, or message-only) in this session.
+pub fn has_running_windows_for_program(exe: &std::path::Path) -> bool {
+    !program_windows(exe).is_empty()
+}
+
+/// Sends `TaskbarCreated` strictly to the windows of `exe` (non-blocking `SendNotifyMessageW`) so a running tray app whose initial
+/// registration was missed by the Dock's tray host re-adds its icon without disturbing any other program. Returns how many windows
+/// were notified.
+pub fn request_tray_reregister_for_program(exe: &std::path::Path) -> usize {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, SendNotifyMessageW};
+    use windows::core::w;
+
+    static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let tc = *TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    if tc == 0 {
+        return 0;
+    }
+    let mut told = 0;
+    for h in program_windows(exe) {
+        if unsafe { SendNotifyMessageW(h, tc, WPARAM(0), LPARAM(0)) }.is_ok() {
+            told += 1;
+        }
+    }
+    told
 }
 
 /// The current task windows, in Z order (the active one first).
@@ -339,6 +580,22 @@ pub fn tasks_on(all_desktops: bool) -> Vec<Task> {
     let mut walk = Walk { elsewhere: if all_desktops { on_other_desktops() } else { Vec::new() }, out: Vec::new() };
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut walk as *mut Walk as isize));
+    }
+    // Full-screen Microsoft Store (UWP) apps live in higher Z-order bands (`ZBID_IMMERSIVE_*`), which `EnumWindows`
+    // omits for a desktop-band process. `FindWindowExW` still sees their `ApplicationFrameWindow` frames.
+    let mut cur: Option<HWND> = None;
+    for _ in 0..4096 {
+        let Ok(next) = (unsafe { FindWindowExW(None, cur, w!("ApplicationFrameWindow"), None) }) else { break };
+        if next.0.is_null() {
+            break;
+        }
+        let raw = next.0 as isize;
+        if !walk.out.iter().any(|t| t.hwnd == raw) {
+            if let Some(t) = task_of(next, &walk.elsewhere) {
+                walk.out.push(t);
+            }
+        }
+        cur = Some(next);
     }
     let Walk { elsewhere, out } = walk;
     // The windows seen before, and the one in front, that the enumeration did not give: still tasks while they pass the same rules.
@@ -585,6 +842,11 @@ mod tests {
         let ex = 0x0020_0008;
         assert!(style_is_task(false, ex), "styles alone admit this banner");
         assert!(!task_surface(false, ex, || true), "the shell overlay gets no button");
+        let core = "Windows.UI.Core.CoreWindow";
+        assert!(is_start_or_search(core, "SearchApp.exe"), "Windows 10's search");
+        assert!(is_start_or_search(core, "startmenuexperiencehost.exe"));
+        assert!(!is_start_or_search(core, "Calculator.exe"), "a Store app keeps its button");
+        assert!(!is_start_or_search("Chrome_WidgetWin_1", "SearchApp.exe"));
         assert!(task_surface(false, ex, || false), "another app can have the same styles");
         assert!(task_surface(false, 0x0020_0000, || panic!("ordinary windows need no shell lookup")));
     }
@@ -783,6 +1045,49 @@ mod helper_tests {
         assert!(!is_helper("Game", 2, 2, true, false), "a minimized window's size is not its own");
         // issue 4520: League of Legends shrinks its full-screen window to 1 x 1 when it loses focus, without minimizing
         assert!(!is_helper("League of Legends (TM) Client", 1, 1, false, true), "a real window that shrank stays a task");
+    }
+
+    #[test]
+    fn a_hidden_main_window_is_real_sized_and_not_a_tray_helper() {
+        use super::hidden_main_window_candidate;
+        assert!(hidden_main_window_candidate("Chrome_WidgetWin_1", "QQ", 2582, 1622));
+        assert!(hidden_main_window_candidate("Qt51514QWindowIcon", "微信", 1342, 971));
+        assert!(!hidden_main_window_candidate("Qt51514WxTrayIconMessageWindowClass", "WxTrayIconMessageWindow", 1920, 1171));
+        assert!(!hidden_main_window_candidate("Electron_NotifyIconHostWindow", "QQ", 800, 600));
+        assert!(!hidden_main_window_candidate("Chrome_WidgetWin_1", "QQ", 48, 56));
+        assert!(!hidden_main_window_candidate("Chrome_WidgetWin_1", "", 2582, 1622));
+        assert!(!hidden_main_window_candidate("Chrome_WidgetWin_1", "Program Manager", 1920, 1080));
+    }
+
+    #[test]
+    fn exe_match_rank_prefers_exact_path_and_falls_back_to_filename() {
+        use super::exe_match_rank;
+        use std::path::Path;
+        let a = Path::new(r"\\?\C:\Program Files\Tencent\Weixin\Weixin.exe");
+        let b = Path::new(r"c:/program files/tencent/weixin/weixin.exe");
+        let c = Path::new(r"C:\Program Files\Tencent\Weixin\4.0.1\Weixin.exe");
+        let d = Path::new(r"C:\Program Files\Tencent\QQNT\QQ.exe");
+        assert_eq!(exe_match_rank(a, b), 2);
+        assert_eq!(exe_match_rank(c, b), 1);
+        assert_eq!(exe_match_rank(d, b), 0);
+    }
+
+    #[test]
+    fn unfocused_fullscreen_store_app_cloak_is_accepted_and_hidden_shell_frames_are_not() {
+        use crate::dock::fullscreen::{ZBID_DESKTOP, ZBID_IMMERSIVE_ACTIVEMOBODY, ZBID_IMMERSIVE_INACTIVEMOBODY};
+        use crate::switcher::rules::{CLOAKED_APP, CLOAKED_SHELL};
+        let topmost = super::WS_EX_TOPMOST.0;
+        let noact = super::WS_EX_NOACTIVATE.0;
+        // Unfocused full-screen Store app: Band=8, DWM_CLOAKED_SHELL, WS_EX_TOPMOST, titled
+        assert!(super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_IMMERSIVE_INACTIVEMOBODY), topmost, "Store App", false, CLOAKED_SHELL));
+        assert!(super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_IMMERSIVE_ACTIVEMOBODY), topmost, "Store App", false, CLOAKED_SHELL));
+        // Explorer's hidden Band=1 / Band=3 frames and leftover closed Band=1 frames must stay rejected
+        assert!(!super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_DESKTOP), topmost, "Leftover", false, CLOAKED_SHELL));
+        assert!(!super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(3), topmost | noact, "", false, CLOAKED_SHELL));
+        assert!(!super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_IMMERSIVE_INACTIVEMOBODY), topmost, "  ", false, CLOAKED_SHELL));
+        assert!(!super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_IMMERSIVE_INACTIVEMOBODY), topmost | noact, "Store App", false, CLOAKED_SHELL));
+        assert!(!super::is_immersive_uwp_cloak_ok("ApplicationFrameWindow", Some(ZBID_IMMERSIVE_INACTIVEMOBODY), topmost, "Store App", false, CLOAKED_APP));
+        assert!(!super::is_immersive_uwp_cloak_ok("Notepad", Some(ZBID_IMMERSIVE_INACTIVEMOBODY), topmost, "Notes", false, CLOAKED_SHELL));
     }
 }
 

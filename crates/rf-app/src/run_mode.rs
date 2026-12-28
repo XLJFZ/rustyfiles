@@ -100,9 +100,15 @@ pub fn plan(to: Mode, now: &Facts, running_as_shell: bool) -> Plan {
     p
 }
 
+/// Whether a mode can be chosen. A portable copy that can go away (`rf_win::portable::can_go_away`) does not become the program that
+/// opens folders (issue 6401), so it has no mode that would turn that on; where it is on already, every mode is as before.
+pub fn can_choose(to: Mode, now: &Facts, copy_can_go_away: bool) -> bool {
+    !copy_can_go_away || plan(to, now, false).default_fm != Some(true)
+}
+
 /// The facts of the plain settings (the rest live in Windows' registry and are read by the card).
 pub fn facts(s: &crate::settings::Settings, default_fm: bool, start_with_windows: bool, shell: Option<bool>) -> Facts {
-    Facts { default_fm, catch_explorer: s.catch_explorer_windows, background: s.run_in_background, start_with_windows, dock: s.dock_enabled, shell }
+    Facts { default_fm, catch_explorer: s.catch_explorer_windows, background: s.run_in_background, start_with_windows, dock: s.dock_enabled && !s.desktop_only, shell }
 }
 
 /// The plain settings of a plan put into `s` (the registry's part is the card's).
@@ -115,6 +121,10 @@ pub fn apply_settings(s: &mut crate::settings::Settings, plan: &Plan) {
     }
     if let Some(v) = plan.dock {
         s.dock_enabled = v;
+        if v {
+            // (a mode with the Dock was chosen: the desktop alone would keep it away)
+            s.desktop_only = false;
+        }
     }
 }
 
@@ -160,6 +170,19 @@ mod tests {
                 assert_eq!(mode_of(&after), Some(to), "from {now:?} to {to:?}");
             }
         }
+    }
+
+    /// Issue 6401: beside Explorer always stays, as it is the way back.
+    #[test]
+    fn a_portable_copy_has_no_mode_that_would_make_it_open_folders() {
+        for on in [false, true] {
+            let now = facts(on, on, on, false, false);
+            for to in Mode::ALL {
+                assert_eq!(can_choose(to, &now, true), on || to == Mode::Beside, "{to:?}, on already: {on}");
+                assert!(can_choose(to, &now, false), "{to:?}, an installed copy");
+            }
+        }
+        assert_eq!(plan(Mode::Beside, &facts(true, true, true, false, false), false).default_fm, Some(false));
     }
 
     #[test]

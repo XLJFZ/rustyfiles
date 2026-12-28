@@ -118,6 +118,98 @@ fn start(generation: u64, setup: Setup, window: &mut Window, cx: &mut App) -> Re
     Ok(())
 }
 
+/// Why the account cannot be taken out or signed in again now: another setup holds rclone's list, it stands as a drive, or files are on their way.
+fn removable(state: &super::Manager, generation: u64, name: &str) -> Result<(), &'static str> {
+    if state.generation != generation || !matches!(&state.accounts, Accounts::Ready(names) if names.iter().any(|n| n == name)) {
+        return Err(t!("hyperdrive hesapları değişti. Hesapları yenileyip tekrar deneyin."));
+    }
+    if state.configuring { return Err(busy()); }
+    if state.drives.holds(name) { return Err(t!("Önce hyperdrive sürücülerini ayırın.")); }
+    if state.transfers != 0 { return Err(t!("hyperdrive aktarımı sürüyor. Bittiğinde yeniden deneyin.")); }
+    Ok(())
+}
+
+/// "Reconnect" of an account's menu (issue 5914): the sign-in is done again and the account keeps its name, its settings and its drive
+/// letter. rclone asks what it asked when the account was added.
+pub(crate) fn reconnect(name: String, window: &mut Window, cx: &mut App) {
+    let generation = {
+        let state = MANAGER.lock();
+        if let Err(why) = removable(&state, state.generation, &name) {
+            drop(state);
+            return prompt::notice(reconnect_label(), why.into(), window, cx);
+        }
+        state.generation
+    };
+    if let Err(why) = start(generation, Setup::again(name), window, cx) {
+        prompt::notice(reconnect_label(), why, window, cx);
+    }
+}
+
+pub(crate) fn reconnect_label() -> &'static str { t!("Yeniden bağlan") }
+
+/// "Remove account" of an account's menu (issues 5914 and 6333: one added by mistake, or one that signs in and does not open, stayed
+/// in the sidebar for good). Asks first; only rustyfiles' own list of accounts changes, nothing in the cloud.
+pub(crate) fn remove(name: String, window: &mut Window, cx: &mut App) {
+    let generation = {
+        let state = MANAGER.lock();
+        if let Err(why) = removable(&state, state.generation, &name) {
+            drop(state);
+            return prompt::notice(remove_label(), why.into(), window, cx);
+        }
+        state.generation
+    };
+    let text = t!("{name} hesabı rustyfiles'tan kaldırılır. Buluttaki dosya ve klasörler olduğu gibi kalır.").replace("{name}", &name);
+    prompt::show(remove_label(), Some(text), None, vec![
+        Button::new(t!("Kaldır"), Kind::Danger, move |_, window, cx| {
+            {
+                let mut state = MANAGER.lock();
+                removable(&state, generation, &name)?;
+                state.configuring = true;
+            }
+            let reservation = Reservation;
+            let owner = window.window_handle();
+            let name = name.clone();
+            cx.spawn(async move |cx| {
+                let account = name.clone();
+                let done = cx.background_spawn(async move {
+                    let _reservation = reservation;
+                    delete(generation, &account)
+                }).await;
+                let _ = owner.update(cx, |_, window, cx| {
+                    match done {
+                        Ok(()) => crate::settings::update(cx, |s| { s.hyperdrive_letters.remove(&name); }),
+                        Err(e) => {
+                            log::warn!("hyperdrive: an account could not be removed: {e:?}");
+                            prompt::notice(remove_label(), t!("hyperdrive hesabı kaldırılamadı.").into(), window, cx);
+                        }
+                    }
+                    cx.refresh_windows();
+                });
+            }).detach();
+            Ok(())
+        }),
+        Button::cancel(),
+    ], window, cx);
+}
+
+pub(crate) fn remove_label() -> &'static str { t!("Hesabı kaldır") }
+
+fn delete(generation: u64, name: &str) -> Result<(), CloudError> {
+    let client = connect()?;
+    if client.generation != generation { return Err(CloudError::Disconnected); }
+    // (the same lock as a setup's: another window of rustyfiles may be writing the list)
+    let lock = std::fs::File::options().create(true).truncate(false).write(true)
+        .open(super::data_dir().ok_or(CloudError::Disconnected)?.join("setup.lock")).map_err(|_| CloudError::Disconnected)?;
+    lock.try_lock().map_err(|_| CloudError::Busy)?;
+    let asked = client.post(Request::Delete(name), REQUEST);
+    // rclone's own list says whether it is gone, whatever the answer was
+    let names = client.list_remotes(None);
+    let _ = client.post(Request::Forget, CONTROL);
+    let gone = names.as_ref().is_ok_and(|names| !names.iter().any(|n| n == name));
+    MANAGER.lock().publish(generation, names.map(Into::into));
+    if gone { Ok(()) } else { Err(asked.err().unwrap_or(CloudError::InvalidReply)) }
+}
+
 fn uncertain() -> anyhow::Error {
     anyhow!(t!("hyperdrive hesabının eklenip eklenmediği doğrulanamadı. Tekrar denemeden önce hesapları kontrol edin."))
 }
@@ -137,7 +229,12 @@ fn run(generation: u64, setup: Setup, tracker: &Tracker, questions: mpsc::Unboun
         .open(dir.join("setup.lock")).map_err(|_| disconnected())?;
     lock.try_lock().map_err(|_| anyhow!(busy()))?;
     let names = client.list_remotes(None).map_err(|_| disconnected())?;
-    if let Err(message) = check_name(&setup.name, &names) {
+    let fits = if setup.is_again() {
+        names.contains(&setup.name).then_some(()).ok_or(t!("hyperdrive hesapları değişti. Hesapları yenileyip tekrar deneyin."))
+    } else {
+        check_name(&setup.name, &names)
+    };
+    if let Err(message) = fits {
         MANAGER.lock().publish(generation, Ok(names.into()));
         bail!("{}", message);
     }
@@ -171,6 +268,7 @@ fn run(generation: u64, setup: Setup, tracker: &Tracker, questions: mpsc::Unboun
         Ok(reply)
     }, Instant::now, std::thread::sleep);
     drop(questions);
+    let _ = client.post(Request::Forget, CONTROL);
     if matches!(result, Ok(false)) && let Some(retitle) = &tracker.retitle {
         retitle(t!("Yeniden denemeden önce hyperdrive hesaplarını kontrol edin.").into());
     }
@@ -205,8 +303,16 @@ fn configure(
         let Some((state, question)) = next(&output)? else { return Ok(true) };
         if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         let consent = question.name == "config_is_local";
+        let password = question.password;
         (tracker.on_progress)(0, 0, Some(t!("hyperdrive yanıtınızı bekliyor…").into()));
-        let Some(value) = ask(question) else { return Ok(false) };
+        let Some(mut value) = ask(question) else { return Ok(false) };
+        // WHY: rclone hides the passwords given as parameters (`obscure`), never one that answers a question: MEASURED with 1.76.1,
+        // the answer went into its file as typed, and every connection then failed with "base64 decode failed when revealing password
+        // - is it obscured?" (an SMB share; Discord, 2026-12-26). Every kind of account that asks for a password was hit.
+        if password && !value.is_empty() {
+            let reply = call(Request::Obscure(&value), REQUEST).map_err(|_| uncertain())?;
+            value = reply["obscured"].as_str().filter(|s| !s.is_empty()).ok_or_else(uncertain)?.to_owned();
+        }
         browser = consent && value == "true";
         answer = Some((state, value));
     }
@@ -257,6 +363,8 @@ struct Question {
     required: bool,
     exclusive: bool,
     masked: bool,
+    /// rclone keeps the answer obscured (not every masked field is one of these: a token goes as it is).
+    password: bool,
     retry: bool,
 }
 
@@ -327,7 +435,7 @@ fn next(output: &Value) -> Result<Option<(String, Question)>> {
     let question = Question {
         name: name.into(), help: opt["Help"].as_str().unwrap_or_default().into(), examples, default,
         required: opt["Required"] == true, exclusive: opt["Exclusive"] == true || opt["Type"] == "bool",
-        masked, retry,
+        masked, password: opt["IsPassword"] == true, retry,
     };
     Ok(Some((state.into(), question)))
 }
@@ -339,6 +447,13 @@ pub(super) struct Setup {
 }
 
 impl Setup {
+    /// The sign-in of an account that is there. Its kind is in rclone's own list, so none is named here.
+    fn again(name: String) -> Self {
+        Self { name, backend: String::new(), parameters: json!({}) }
+    }
+
+    pub(super) fn is_again(&self) -> bool { self.backend.is_empty() }
+
     fn google(name: &str, read_only: bool, id: &str, secret: &str) -> Self {
         let scope = if read_only { "drive.readonly" } else { "drive" };
         let mut parameters = json!({"scope":scope});
@@ -352,7 +467,7 @@ impl Setup {
     pub(super) fn body(&self, answer: Option<(&str, &str)>) -> Value {
         // Presets skip the common option list, never the backend's own
         // questions. Other backends supply all fields, including passwords.
-        let all = !matches!(self.backend.as_str(), "drive" | "onedrive" | "dropbox");
+        let all = !matches!(self.backend.as_str(), "" | "drive" | "onedrive" | "dropbox");
         // Said with every answer too: without it rclone 1.76 takes the answer and returns an empty object in place of the next question,
         // so the setup ended in an error right after the first field, SFTP's host (Discord, 2026-12-25).
         let mut opt = json!({"all":all, "obscure":true, "nonInteractive":true});
@@ -362,7 +477,7 @@ impl Setup {
             opt["result"] = json!(result);
         }
         let mut body = json!({"name":self.name, "parameters":self.parameters, "opt":opt, "_async":true});
-        if answer.is_none() { body["type"] = json!(self.backend); }
+        if answer.is_none() && !self.is_again() { body["type"] = json!(self.backend); }
         body
     }
 }
@@ -446,7 +561,7 @@ fn google_access(generation: u64, name: String, id: String, secret: String, wind
 
 #[cfg(test)]
 mod tests {
-    use super::{CloudError, Request, Setup, Tracker, check_name, configure, json, next, providers};
+    use super::{Accounts, CloudError, Request, Setup, Tracker, check_name, configure, json, next, providers, removable};
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
@@ -498,6 +613,29 @@ mod tests {
         }, Instant::now, |_| panic!());
         assert!(!result.unwrap());
         assert_eq!(calls, ["config/create","job/status"]);
+    }
+
+    #[test]
+    fn a_password_is_obscured_before_it_answers_and_a_token_goes_as_it_is() {
+        let mut asked = ["bearer_token", "pass", "pass"].into_iter();
+        let mut typed = ["t0ken", "s3cret", ""].into_iter();
+        let mut sent = Vec::new();
+        let mut obscured = Vec::new();
+        let result = configure(&setup(), &tracker(), |q| { assert!(q.masked); typed.next().map(Into::into) }, |req, _| {
+            if let Request::Continue(_, _, answer) = req { sent.push(answer.to_owned()); }
+            match req {
+                Request::Create(_) | Request::Continue(..) => Ok(json!({"jobid":2})),
+                Request::Obscure(clear) => { obscured.push(clear.to_owned()); Ok(json!({"obscured":"hidden"})) }
+                Request::Status(2) => Ok(json!({"id":2, "finished":true, "success":true, "output": match asked.next() {
+                    Some(name) => json!({"State":"next","Option":{"Name":name,"IsPassword":name == "pass"}}),
+                    None => json!({"State":""}),
+                }})),
+                _ => panic!(),
+            }
+        }, Instant::now, |_| panic!());
+        assert!(result.unwrap());
+        assert_eq!(sent, ["t0ken", "hidden", ""]);
+        assert_eq!(obscured, ["s3cret"], "an empty answer leaves the password out");
     }
 
     #[test]
@@ -597,5 +735,32 @@ mod tests {
         }, Instant::now, |_| panic!());
         assert!(!result.unwrap());
         assert_eq!(calls, ["config/create","job/stop","config/oauthstop","job/status"]);
+    }
+
+    #[test]
+    fn signing_in_again_changes_the_account_that_is_there() {
+        let again = Setup::again("Work".into());
+        let (method, body, _) = Request::Create(&again).parts();
+        assert_eq!(method, "config/update", "config/create would start the account over");
+        assert!(body.get("type").is_none());
+        assert_eq!(body["parameters"], json!({}), "nothing of the account's own settings is sent");
+        assert_eq!(body["opt"]["all"], false, "the sign-in's own questions, not every field");
+        assert_eq!(Request::Create(&setup()).parts().0, "config/create");
+        assert_eq!(Request::Forget.parts().0, "fscache/clear");
+    }
+
+    #[test]
+    fn an_account_goes_only_when_nothing_uses_it() {
+        let mut state = super::super::Manager { generation: 7, accounts: Accounts::Ready(["Work".to_string()].into()), ..Default::default() };
+        assert!(removable(&state, 7, "Work").is_ok());
+        assert!(removable(&state, 6, "Work").is_err(), "the list was read again since");
+        assert!(removable(&state, 7, "Other").is_err());
+        state.transfers = 1;
+        assert!(removable(&state, 7, "Work").is_err(), "files are on their way");
+        state.transfers = 0;
+        state.configuring = true;
+        assert!(removable(&state, 7, "Work").is_err(), "another setup writes the list");
+        assert_eq!(Request::Delete("Work").parts().0, "config/delete");
+        assert_eq!(Request::Delete("Work").parts().1, json!({"name": "Work"}));
     }
 }

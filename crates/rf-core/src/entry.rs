@@ -96,12 +96,19 @@ impl Entry {
 pub struct Picks {
     /// Extensions (lower case) of the types chosen; empty = every type.
     pub exts: std::collections::BTreeSet<String>,
+    /// The files of `exts` are left out instead of being the only ones.
+    pub without_exts: bool,
     /// Changed at this time or later.
     pub since_ms: Option<i64>,
-    /// The smallest and the largest size.
-    pub sizes: Option<(u64, u64)>,
+    /// `since_ms` is about the time a file was created.
+    pub by_created: bool,
+    /// The smallest and the largest size of each step chosen; empty = every size.
+    pub sizes: Vec<(u64, u64)>,
     /// The files that have a tag chosen; `None` = tags do not matter.
     pub tagged: Option<Tagged>,
+    /// The files of `tagged` are left out instead of being the only ones.
+    pub without_tagged: bool,
+    pub without_folders: bool,
 }
 
 /// Which files have a tag chosen.
@@ -128,14 +135,17 @@ impl Picks {
     }
 
     fn keeps(&self, e: &Entry) -> bool {
-        e.is_dir()
-            || ((self.exts.is_empty() || self.exts.contains(&*e.ext))
-                && self.since_ms.is_none_or(|since| e.modified_ms >= since)
-                && self.sizes.is_none_or(|(least, most)| (least..=most).contains(&e.size))
+        if e.is_dir() {
+            return !self.without_folders;
+        }
+        let changed = if self.by_created { e.created_ms } else { e.modified_ms };
+        (self.exts.is_empty() || self.exts.contains(&*e.ext) != self.without_exts)
+                && self.since_ms.is_none_or(|since| changed >= since)
+                && (self.sizes.is_empty() || self.sizes.iter().any(|(least, most)| (*least..=*most).contains(&e.size)))
                 && match &self.tagged {
-                    Some(Tagged::Names(names)) => names.contains(&e.name.to_lowercase()),
+                    Some(Tagged::Names(names)) => names.contains(&e.name.to_lowercase()) != self.without_tagged,
                     Some(Tagged::Paths(_)) | None => true,
-                })
+                }
     }
 }
 
@@ -802,7 +812,9 @@ mod tests {
             Filter { folders_only: true, ..Default::default() },
             Filter { picks: Picks { exts: ["pdf".to_string(), "jpg".into()].into(), ..Default::default() }, ..Default::default() },
             Filter { picks: Picks { since_ms: Some(1), ..Default::default() }, ..Default::default() },
-            Filter { picks: Picks { sizes: Some((1, 10)), ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { sizes: vec![(1, 10)], ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { exts: ["pdf".to_string()].into(), without_exts: true, ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { without_folders: true, ..Default::default() }, ..Default::default() },
             Filter { picks: Picks { tagged: Some(Tagged::Names(std::sync::Arc::new(["notes-1.txt".to_string()].into()))), ..Default::default() }, ..Default::default() },
         ];
         for f in &filters {
@@ -826,9 +838,12 @@ mod tests {
         assert_eq!(kept(Picks::default()), [0, 1, 2, 3]);
         assert_eq!(kept(Picks { exts: ["wav".to_string()].into(), ..Default::default() }), [0, 1, 3]);
         assert_eq!(kept(Picks { since_ms: Some(50), ..Default::default() }), [1, 2, 3]);
-        assert_eq!(kept(Picks { sizes: Some((0, 100)), ..Default::default() }), [0, 2, 3]);
+        assert_eq!(kept(Picks { sizes: vec![(0, 100)], ..Default::default() }), [0, 2, 3]);
+        assert_eq!(kept(Picks { exts: ["wav".to_string()].into(), without_exts: true, ..Default::default() }), [2, 3]);
+        assert_eq!(kept(Picks { without_folders: true, ..Default::default() }), [0, 1, 2]);
         let tagged = Some(Tagged::Names(std::sync::Arc::new(["new.png".to_string()].into())));
-        assert_eq!(kept(Picks { tagged, ..Default::default() }), [2, 3]);
+        assert_eq!(kept(Picks { tagged: tagged.clone(), ..Default::default() }), [2, 3]);
+        assert_eq!(kept(Picks { tagged, without_tagged: true, ..Default::default() }), [0, 1, 3]);
     }
 
     /// Filtering a big list in parallel keeps the listing order and never differs from the

@@ -44,17 +44,20 @@ final class BookmarksBar: FlippedView {
 
     private static let font = Metrics.textXs
 
-    private func icon(_ b: Bookmark) -> String {
+    /// Returns the bookmark's chosen icon when set, otherwise the default for its kind (issue 4065).
+    static func resolvedIcon(for b: Bookmark) -> String {
+        if let custom = b.customIcon, !custom.isEmpty { return custom }
         switch b {
-        case .folder: "folder-open"
-        case .link(_, let t):
+        case .folder: return "folder-open"
+        case .link(_, let t, _):
             if let u = Bookmark.localPath(t) {
-                (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true ? "folder" : "file"
-            } else {
-                "globe"
+                return (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true ? "folder" : "file"
             }
+            return "globe"
         }
     }
+
+    private func icon(_ b: Bookmark) -> String { Self.resolvedIcon(for: b) }
 
     override func layout() {
         super.layout()
@@ -124,9 +127,9 @@ final class BookmarksBar: FlippedView {
         let items = Bookmarks.items
         guard items.indices.contains(i) else { return }
         switch items[i] {
-        case .link(_, let t):
+        case .link(_, let t, _):
             follow(t, newTab: newTab)
-        case .folder(_, let children):
+        case .folder(_, let children, _):
             let menu = NSMenu()
             fill(menu, children)
             menu.popUp(positioning: nil, at: NSPoint(x: rects[i].minX, y: rects[i].maxY + 2), in: self)
@@ -149,13 +152,13 @@ final class BookmarksBar: FlippedView {
     private func fill(_ menu: NSMenu, _ items: [Bookmark]) {
         for b in items {
             switch b {
-            case .link(let n, let t):
+            case .link(let n, let t, _):
                 let item = ClosureMenuItem(title: n) { [weak self] in self?.follow(t, newTab: false) }
                 item.image = Icons.menu(icon(b))
                 menu.addItem(item)
-            case .folder(let n, let c):
+            case .folder(let n, let c, _):
                 let item = NSMenuItem(title: n, action: nil, keyEquivalent: "")
-                item.image = Icons.menu("folder-open")
+                item.image = Icons.menu(icon(b))
                 let sub = NSMenu()
                 fill(sub, c)
                 item.submenu = sub
@@ -170,13 +173,25 @@ final class BookmarksBar: FlippedView {
         let items = Bookmarks.items
         if let i, items.indices.contains(i) {
             let bm = items[i]
-            if case .link(_, let t) = bm {
+            if case .link(_, let t, _) = bm {
                 b.add(String(localized: "Open"), "square-arrow-out-up-right") { [weak self] in self?.follow(t, newTab: false) }
                 if Bookmark.localPath(t) != nil {
                     b.add(String(localized: "Open in new tab"), "square-plus") { [weak self] in self?.follow(t, newTab: true) }
                 }
             }
             b.add(String(localized: "Rename…"), "text-cursor-input") { [weak self] in self?.rename(i) }
+            // custom icon picker for the bookmark button and submenu row (issue 4065)
+            b.sub(String(localized: "Change icon"), "palette") { sub in
+                sub.add(String(localized: "Default"), checked: bm.customIcon == nil) {
+                    Bookmarks.update { if $0.indices.contains(i) { $0[i] = $0[i].withIcon(nil) } }
+                }
+                sub.separator()
+                for choice in Bookmark.iconChoices {
+                    sub.add(choice.title, choice.name, checked: bm.customIcon == choice.name) {
+                        Bookmarks.update { if $0.indices.contains(i) { $0[i] = $0[i].withIcon(choice.name) } }
+                    }
+                }
+            }
             if i > 0 { b.add(String(localized: "Move left"), "arrow-left") { Bookmarks.update { $0.swapAt(i, i - 1) } } }
             if i < items.count - 1 { b.add(String(localized: "Move right"), "arrow-right") { Bookmarks.update { $0.swapAt(i, i + 1) } } }
             b.add(String(localized: "Remove"), "trash") { Bookmarks.update { $0.remove(at: i) } }
@@ -245,8 +260,8 @@ final class BookmarksBar: FlippedView {
         let urls = dropped(sender)
         guard !urls.isEmpty else { return false }
         let pt = convert(sender.draggingLocation, from: nil)
-        if let i = rects.firstIndex(where: { $0.contains(pt) }), case .folder(let n, let c) = Bookmarks.items[i] {
-            Bookmarks.update { $0[i] = .folder(name: n, children: c + urls.map(Bookmark.forPath)) }
+        if let i = rects.firstIndex(where: { $0.contains(pt) }), case .folder(let n, let c, let icon) = Bookmarks.items[i] {
+            Bookmarks.update { $0[i] = .folder(name: n, children: c + urls.map(Bookmark.forPath), icon: icon) }
         } else {
             Bookmarks.add(urls)
         }
