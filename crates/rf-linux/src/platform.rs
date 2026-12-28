@@ -1303,6 +1303,18 @@ pub mod editors {
             .collect()
     }
 
+    /// The editors found by name, then the others that a `.desktop` file describes (a text editor or an IDE that opens folders), each
+    /// program once.
+    fn with_desktop_files(mut list: Vec<Editor>, path: &std::ffi::OsStr) -> Vec<Editor> {
+        let same = |a: &Path, b: &Path| a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+        for (name, exe) in crate::editor_entries::found(path) {
+            if !list.iter().any(|e| same(&e.exe, &exe)) {
+                list.push(Editor { name, exe });
+            }
+        }
+        list
+    }
+
     /// The editors as last found, and whether that was just now. Never waits.
     pub fn peek() -> (Vec<Editor>, bool) {
         let found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
@@ -1311,7 +1323,7 @@ pub mod editors {
 
     /// Looks for them again (blocking): whether the list is another one now.
     pub fn refresh() -> bool {
-        let now = std::env::var_os("PATH").map(|p| on_path(&p)).unwrap_or_default();
+        let now = std::env::var_os("PATH").map(|p| with_desktop_files(on_path(&p), &p)).unwrap_or_default();
         let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
         let changed = found.0 != now;
         *found = (now, Some(Instant::now()));

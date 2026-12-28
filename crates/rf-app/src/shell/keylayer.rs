@@ -86,7 +86,7 @@ pub fn combos_wanted(win_key: bool, mode: Option<ShellMode>) -> bool {
 /// When the hook does see the chord it swallows the key, and Windows never matches the hotkey, so the two never both answer. Windows
 /// 11 gave E, D, R, S and N on 2026-12-27; A, I, X and Tab were held already with no Explorer running (error 1409). Those stay as
 /// they are, and are asked for all the same: another Windows may have them free.
-fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications: bool) -> Vec<(u32, Combo)> {
+fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications: bool, digits: bool) -> Vec<(u32, Combo)> {
     use rf_win::winkey::machine as m;
     if !shell {
         return Vec::new();
@@ -95,6 +95,8 @@ fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications:
     v.extend(search.then_some((m::VK_S, Combo::Search)));
     v.extend(control_centre.then_some((m::VK_A, Combo::ControlCentre)));
     v.extend(notifications.then_some((m::VK_N, Combo::Notifications)));
+    // Win+1 .. Win+9 and Win+0, the tenth (the keys '0' to '9')
+    v.extend((0..10u8).filter(|_| digits).map(|n| (0x30 + (u32::from(n) + 1) % 10, Combo::App(n))));
     v
 }
 
@@ -113,7 +115,7 @@ fn hold_backup_chords(chords: &[(u32, Combo)], cx: &mut App) {
         });
         cx.spawn(async move |cx| {
             while let Some(vk) = rx.next().await {
-                let Some((_, combo)) = backup_chords(true, true, true, true).into_iter().find(|c| c.0 == vk) else { continue };
+                let Some((_, combo)) = backup_chords(true, true, true, true, true).into_iter().find(|c| c.0 == vk) else { continue };
                 log::info!("keys: a registered hotkey answered (the keyboard hook did not see the chord)");
                 cx.update(|cx| on_posted(Posted::WinCombo(combo), cx));
             }
@@ -940,7 +942,7 @@ fn apply(cx: &mut App, role: Role) {
     let leave_digits = cx.try_global::<Settings>().is_some_and(|s| s.dock_leave_digits);
     let answers = cx.global::<KeysHost>().shared.is_some() && !cx.global::<KeysHost>().log_only;
     let dock_shell = combos && dock_enabled && answers;
-    hold_backup_chords(&backup_chords(dock_shell, win_search, own_cc, own_notes), cx);
+    hold_backup_chords(&backup_chords(dock_shell, win_search, own_cc, own_notes, digits_wanted(role, win, dock_enabled, leave_digits)), cx);
     let host = cx.global_mut::<KeysHost>();
     let Some(shared) = &host.shared else { return };
     shared.set_combos(combos);
@@ -1620,12 +1622,13 @@ mod tests {
     fn the_registered_chords_are_held_only_as_the_shell_and_only_for_what_we_answer() {
         use super::backup_chords;
         use rf_win::winkey::Combo;
-        assert!(backup_chords(false, true, true, true).is_empty(), "beside Explorer they are Explorer's");
+        assert!(backup_chords(false, true, true, true, true).is_empty(), "beside Explorer they are Explorer's");
         let has = |v: &[(u32, Combo)], c| v.iter().any(|x| x.1 == c);
-        let some = backup_chords(true, false, true, false);
+        let some = backup_chords(true, false, true, false, false);
         assert!(has(&some, Combo::ControlCentre) && has(&some, Combo::Explorer));
-        assert!(!has(&some, Combo::Notifications) && !has(&some, Combo::Search));
-        let all = backup_chords(true, true, true, true);
+        assert!(!has(&some, Combo::Notifications) && !has(&some, Combo::Search) && !has(&some, Combo::App(0)));
+        let all = backup_chords(true, true, true, true, true);
+        assert!(all.contains(&(0x31, Combo::App(0))) && all.contains(&(0x39, Combo::App(8))) && all.contains(&(0x30, Combo::App(9))), "Win+0 is the tenth app");
         let mut keys: Vec<u32> = all.iter().map(|c| c.0).collect();
         keys.sort();
         keys.dedup();

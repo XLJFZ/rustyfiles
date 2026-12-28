@@ -282,6 +282,8 @@ pub(crate) enum Format {
     Ac3,
     Eac3,
     Lpcm,
+    /// Uncompressed sound of a DVD, behind the 4 bytes AC-3 has there too: 3 bytes of header, then big-endian samples.
+    DvdLpcm,
     /// Listed, not read: the stream type's name.
     Other(&'static str),
 }
@@ -761,7 +763,7 @@ impl Es {
     }
 
     fn is_unit_based(&self) -> bool {
-        matches!(self.format, Format::H264 | Format::Hevc | Format::Mpeg2Video | Format::Lpcm)
+        matches!(self.format, Format::H264 | Format::Hevc | Format::Mpeg2Video | Format::Lpcm | Format::DvdLpcm)
     }
 
     fn is_frame_based(&self) -> bool {
@@ -916,9 +918,31 @@ impl Es {
                 let n = self.cur.len() as u32 - 4;
                 (4, n, true, (pts * rate + 45000).div_euclid(90000))
             }
+            Format::DvdLpcm => {
+                // emphasis, the format, the range
+                let &[_, format, _, _, ..] = self.cur.as_slice() else { return };
+                if format >> 6 != 0 {
+                    // 20 and 24 bits keep their low bits apart from the high ones
+                    self.lost = true;
+                    return;
+                }
+                let rate = [48000, 96000, 44100, 32000][((format >> 4) & 3) as usize];
+                let (rate, ch, _) = *self.lpcm.get_or_insert((rate, (format & 7) as u16 + 1, 16));
+                let size = self.cur.len() as u32 - 3;
+                // a packet's time is that of a frame that starts somewhere inside it, and many packets have none: the sound runs on
+                // from the packet before, and only a real gap starts it anew
+                let told = self.cur_pts.map(|p| (p * rate as i64 + 45000).div_euclid(90000));
+                let start = match (self.next_pts, told) {
+                    (Some(next), Some(told)) if (told - next).abs() > rate as i64 / 10 => told,
+                    (Some(next), _) => next,
+                    (None, told) => told.unwrap_or(0),
+                };
+                self.next_pts = Some(start + (size / (2 * ch as u32)) as i64);
+                (3, size, true, start)
+            }
             _ => return,
         };
-        let dts_out = if self.format == Format::Lpcm { pts_out } else { dts };
+        let dts_out = if matches!(self.format, Format::Lpcm | Format::DvdLpcm) { pts_out } else { dts };
         self.samples.push(Sample { offset: self.cur_off, size, dts: dts_out, pts: pts_out, key });
         self.skip.push(skip);
         self.raw.push(self.cur.len() as u32 - skip);
@@ -1129,10 +1153,11 @@ pub(crate) fn build_tracks(es: Vec<Es>, packet: usize) -> Vec<Track> {
                 t.samples = e.samples.clone();
                 t.storage = Storage::Ts(layout_for(None, &e));
             }
-            Format::Lpcm => {
+            Format::Lpcm | Format::DvdLpcm => {
                 if let Some((rate, ch, bits)) = e.lpcm {
                     t.kind = Kind::Audio;
-                    t.fourcc = crate::mp4::BLURAY_PCM;
+                    // (a DVD has its channels in the usual order and no odd one filled up)
+                    t.fourcc = if e.format == Format::Lpcm { crate::mp4::BLURAY_PCM } else { *b"twos" };
                     t.codec = Codec::Pcm { bits, float: false, big_endian: true };
                     t.timescale = rate;
                     t.sample_rate = rate;

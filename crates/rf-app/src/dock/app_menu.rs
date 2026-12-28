@@ -450,6 +450,8 @@ impl MenuView {
         };
         // rustyfiles' Start: the app's pin there too, when Start is ours and the app is in its "All apps" (issue 174)
         let fixed = model::with_start_row(fixed, super::start::dock_pin_state(&app, cx));
+        let is_recent = !app.pinned && windows.is_empty() && super::recent_apps::contains(&app.key);
+        let fixed = model::with_recent_row(fixed, is_recent);
         // with a dock on every monitor: the pin can be this screen's only (the dock that was clicked is the active one by now)
         let mon = host::active(cx);
         let fixed = model::with_screen_row(fixed, host::middle_island_on(mon, cx).and_then(|m| m.read(cx).pin_screen(&app, cx)));
@@ -640,6 +642,7 @@ impl MenuView {
             RowId::Fixed(Fixed::PinEverywhere) => super::own_pins::set_pinned(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::PinStart) => super::start::pin_dock_app(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::UnpinStart) => super::start::pin_dock_app(a.app.clone(), false, cx),
+            RowId::Fixed(Fixed::RemoveRecent) => super::recent_apps::remove(&a.app.key, cx),
             RowId::Fixed(Fixed::MoveToMonitor(number)) => {
                 // (the window used last, as "close window" takes it; moving sends the program messages: never on the UI thread)
                 if let Some(w) = a.windows.first().copied() {
@@ -823,6 +826,7 @@ pub(super) fn fixed_label(f: Fixed, app_name: &str) -> (Option<L>, String) {
         Fixed::PinEverywhere => (Some(L::Pin), t!("Her ekrana sabitle").to_string()),
         Fixed::PinStart => (Some(L::Pin), t!("Başlat'a sabitle").to_string()),
         Fixed::UnpinStart => (Some(L::PinOff), t!("Başlat'tan kaldır").to_string()),
+        Fixed::RemoveRecent => (Some(L::X), t!("Son uygulamalardan kaldır").to_string()),
         Fixed::CloseWindow => (Some(L::X), t!("Pencereyi kapat").to_string()),
         Fixed::CloseAll(n) => (Some(L::X), format!("{} ({n})", t!("Tüm pencereleri kapat"))),
         Fixed::EndTask => (Some(L::CircleSlash), t!("Görevi sonlandır").to_string()),

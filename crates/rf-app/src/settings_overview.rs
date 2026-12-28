@@ -588,6 +588,13 @@ mod tests {
             assert_eq!(l.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["dock_scroll_volume"]);
             let back = with_old_value(&system, &l[0].0, &l[0].1).unwrap();
             assert_eq!((back.dock_scroll_volume, back.dock_scroll_volume_overall), (true, false));
+            // what Tab does, from the round to the other pane: one record, and Undo gives the round back
+            let round = Settings { tab_focus_cycle: true, ..Default::default() };
+            let other = Settings { tab_switches_panes: true, ..Default::default() };
+            let l_tab = recorded(&toml::Table::try_from(&round).unwrap(), &toml::Table::try_from(&other).unwrap(), &[], 9, super::recordable).unwrap();
+            assert_eq!(l_tab.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["tab_focus_cycle"]);
+            let back = with_old_value(&other, &l_tab[0].0, &l_tab[0].1).unwrap();
+            assert_eq!((back.tab_focus_cycle, back.tab_switches_panes), (true, false));
             // a merged row's other field that has a row of its own (the style's maximized backdrop) stays a record of its own
             assert!(crate::dock_page::merged_row_of("dock_maximized_backdrop").is_none());
             // the old value in words, as the row says it (design 4.6): a labelled switch, the Dock's merged choice, the scroll's

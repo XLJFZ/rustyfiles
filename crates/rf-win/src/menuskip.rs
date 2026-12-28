@@ -43,6 +43,7 @@ const SLOW: Duration = Duration::from_secs(2);
 /// An extension asked alone that has not answered after this long is left out.
 const ANSWER: Duration = Duration::from_secs(4);
 /// The process that asks one is ended after this long (until then a late answer still counts).
+#[cfg_attr(test, allow(dead_code))]
 const GIVE_UP: Duration = Duration::from_secs(60);
 /// The extensions are not asked again sooner than this after the last time.
 const AGAIN: Duration = Duration::from_secs(60);

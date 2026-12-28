@@ -757,7 +757,7 @@ impl LookWindow {
                     .overflow_hidden()
                     .gap(space::SM)
                     .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(icon::SM)))
-                    .child(div().flex_1().min_w_0().truncate().child(self.title.clone())),
+                    .child(crate::rtl::cut_name(div().flex_1().min_w_0().truncate(), self.title.clone())),
             ))
             .child(buttons.flex_shrink_0());
         let mut bar = p.title_bar(theme::TITLEBAR_H, content);
@@ -808,7 +808,7 @@ impl LookWindow {
                 cx.notify();
             })))
             // görüntüleyicinin kendi eylemleri
-            .children(self.viewer.more_menu().into_iter().enumerate().map(|(i, m)| {
+            .children(self.viewer.more_menu(cx).into_iter().enumerate().map(|(i, m)| {
                 let action = m.action.clone();
                 div()
                     .id(("more-viewer", i))
@@ -816,13 +816,15 @@ impl LookWindow {
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
                     .text_sm()
-                    .hover(|s| s.bg(p.hover))
+                    .text_color(if m.enabled { p.text } else { p.text_tertiary })
+                    .when(m.enabled, |d| {
+                        d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |v, _, window, cx| {
+                            v.more_open = false;
+                            action(window, cx);
+                            cx.notify();
+                        }))
+                    })
                     .child(m.label.clone())
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.more_open = false;
-                        action(window, cx);
-                        cx.notify();
-                    }))
             }))
     }
 

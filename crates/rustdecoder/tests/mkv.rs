@@ -155,6 +155,30 @@ fn mpeg_video_in_mkv_and_mov() {
     }
 }
 
+/// A picture of ProRes comes out of an MKV as it does out of a MOV, with the size and the name in front of it.
+#[test]
+fn prores_in_mkv_reads_as_in_mov() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    let mov = make_mkv("prores.mov", &["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"], &["-c:a", "pcm_s16le"], &[]);
+    let mkv = temp_dir().join("prores_copy.mkv");
+    assert!(std::process::Command::new("ffmpeg").args(["-y", "-v", "error", "-i"]).arg(&mov).args(["-c", "copy"]).arg(&mkv).status().unwrap().success());
+    let pictures = |p: &std::path::Path| {
+        let mut f = File::open(p).unwrap();
+        let m = rustdecoder::container::read(&mut f).unwrap();
+        let v = m.tracks.iter().find(|t| t.kind == Kind::Video).unwrap();
+        let mut buf = Vec::new();
+        let all: Vec<Vec<u8>> = (0..v.samples.len()).step_by(10).map(|i| v.read_sample(&mut f, i, &mut buf).map(|_| buf.clone()).unwrap()).collect();
+        (v.fourcc, all)
+    };
+    let (want, got) = (pictures(&mov), pictures(&mkv));
+    assert_eq!(got.0, *b"apch");
+    assert!(got == want, "the pictures differ");
+    rustdecoder::prores::parse_header(&got.1[0]).unwrap();
+}
+
 #[test]
 fn small_clusters_and_reserved_index() {
     check_clip("mkv_h264_clusters.mkv", H264, &["-c:a", "aac"], &["-cluster_size_limit", "30000", "-cluster_time_limit", "300", "-reserve_index_space", "4000"], is_aac);
@@ -364,6 +388,52 @@ fn lacing_block_groups_and_unknown_sizes() {
         let ours: Vec<(i64, u32)> = ff.iter().map(|p| (p.pts, p.size)).collect();
         let _ = std::fs::remove_file(&p);
         assert_eq!(ours, want, "ffprobe reads the hand-built file the same way");
+    }
+}
+
+/// One track whose frames went through `encoding` (the inside of a ContentEncoding), with two frames as they are in the file.
+fn encoded_file(encoding: &[u8]) -> Vec<u8> {
+    let mut f = el(&[0x1A, 0x45, 0xDF, 0xA3], &el(&[0x42, 0x82], b"matroska"));
+    let track = [
+        uint_el(&[0xD7], 1),
+        uint_el(&[0x83], 2),
+        el(&[0x86], b"A_AC3"),
+        el(&[0xE1], &[el(&[0xB5], &48000f32.to_be_bytes()), uint_el(&[0x9F], 2)].concat()),
+        el(&[0x6D, 0x80], &el(&[0x62, 0x40], encoding)),
+    ]
+    .concat();
+    let cluster = [uint_el(&[0xE7], 0), el(&[0xA3], &block(1, 0, 0x80, &[1, 2, 3])), el(&[0xA3], &block(1, 32, 0x80, &[4, 5]))].concat();
+    f.extend(el(&[0x18, 0x53, 0x80, 0x67], &[el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &track)), el(&[0x1F, 0x43, 0xB6, 0x75], &cluster)].concat()));
+    f
+}
+
+/// MKVToolNix used to leave out the bytes every frame of a track starts with, and to write them once.
+#[test]
+fn bytes_left_out_at_the_start_of_frames_are_put_back() {
+    let bytes = encoded_file(&el(&[0x50, 0x34], &[uint_el(&[0x42, 0x54], 3), el(&[0x42, 0x55], &[0x0B, 0x77])].concat()));
+    let mut f = std::io::Cursor::new(&bytes);
+    let m = mkv::read(&mut f).unwrap();
+    let a = m.audio().expect("sound with samples");
+    assert!(matches!(a.codec, Codec::Ac3 { .. }), "{:?}", a.codec);
+    let mut buf = Vec::new();
+    let mut got = Vec::new();
+    for (i, s) in a.samples.iter().enumerate() {
+        a.read_sample(&mut f, i, &mut buf).unwrap();
+        assert_eq!(buf.len(), s.size as usize);
+        got.push(buf.clone());
+    }
+    assert_eq!(got, [vec![0x0B, 0x77, 1, 2, 3], vec![0x0B, 0x77, 4, 5]]);
+    if have_ffmpeg() {
+        let p = temp_dir().join("handbuilt_stripped.mkv");
+        std::fs::write(&p, &bytes).unwrap();
+        let sizes: Vec<u32> = ffprobe_packets(&p, "a:0").iter().map(|p| p.size).collect();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(sizes, [5, 4], "ffprobe puts them back too");
+    }
+    // packed with zlib (no algorithm given) or encrypted: listed, not read
+    for encoding in [el(&[0x50, 0x34], &[]), uint_el(&[0x50, 0x33], 1)] {
+        let m = mkv::read(&mut std::io::Cursor::new(encoded_file(&encoding))).unwrap();
+        assert!(m.tracks.iter().all(|t| t.codec == Codec::Other && t.samples.is_empty()));
     }
 }
 

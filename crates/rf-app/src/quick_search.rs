@@ -31,6 +31,8 @@ mod result_menu;
 
 /// The shortcut editor records into the quick-search hotkey under this name (keymap_editor).
 pub const CAPTURE_ACTION: &str = "@quick-search";
+/// ... and into the shortcut of its preview under this one.
+pub const PREVIEW_CAPTURE: &str = "@quick-search-preview";
 /// `rustyfiles.exe --quick-search` opens it too (in the running rustyfiles).
 pub const LAUNCH_ARG: &str = "--quick-search";
 
@@ -1086,8 +1088,32 @@ fn path_item(path: PathBuf, dir: bool) -> Item {
     }
 }
 
+/// The letter of a query that names a whole drive: "C:", and "C:\" with it.
+#[cfg(windows)]
+fn typed_drive(query: &str) -> Option<char> {
+    let mut letters = query.trim().chars();
+    let letter = letters.next().filter(char::is_ascii_alphabetic)?;
+    matches!(letters.as_str(), ":" | ":\\" | ":/").then_some(letter)
+}
+
+/// How long a typed drive may take to tell its name.
+#[cfg(windows)]
+const DRIVE_WAIT: Duration = Duration::from_millis(300);
+
+/// The drive a query names, under its name in the sidebar. WHY "C:" too: it is what a drive is called, and it found only the web
+/// search. (For Windows it is the folder the program was last in on that drive, which a search box has none of.)
+#[cfg(windows)]
+fn typed_drive_item(query: &str) -> Option<Item> {
+    let drive = rf_win::drives::drive_within(typed_drive(query)?, DRIVE_WAIT)?;
+    Some(Item { title: crate::places::drive_name(&drive), ..path_item(drive.root, true) })
+}
+
 /// Resolve a complete drive path directly, even when it has not been indexed.
 fn direct_file_path(query: &str) -> Option<Item> {
+    #[cfg(windows)]
+    if typed_drive(query).is_some() {
+        return typed_drive_item(query);
+    }
     let path = typed_drive_path(query)?;
     let metadata = std::fs::metadata(&path).ok()?;
     (metadata.is_file() || metadata.is_dir()).then(|| path_item(path, metadata.is_dir()))
@@ -1451,7 +1477,10 @@ pub fn close(cx: &mut App) {
 /// the Dock or another topmost window does not cover it while it holds the keyboard.
 pub fn preview_closed(cx: &mut App) {
     if let Some(w) = host(cx).window {
-        let _ = w.update(cx, |this, _, _| rf_win::look::win::set_topmost(this.hwnd, true));
+        let _ = w.update(cx, |this, _, _| {
+            this.previewing = false;
+            rf_win::look::win::set_topmost(this.hwnd, true);
+        });
     }
 }
 
@@ -1637,6 +1666,12 @@ pub struct QuickSearch {
     frame: Option<Point<Pixels>>,
     /// Where the pointer was last seen over the bar's rows: a row that comes to lie under a pointer at rest is not picked.
     pointer: Option<Point<Pixels>>,
+    /// DirectLook shows a row of this list (until [`preview_closed`]).
+    previewing: bool,
+    /// When the user's own keys opened the preview, while they are still down ([`Self::preview_let_go`]).
+    preview_held: Option<Instant>,
+    /// They were pressed before the rows for the last letter came: the preview opens with them.
+    preview_wanted: bool,
     _glass_watch: Option<Task<()>>,
     _search: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -1723,6 +1758,9 @@ impl QuickSearch {
             placed: asked,
             frame: None,
             pointer: None,
+            previewing: false,
+            preview_held: None,
+            preview_wanted: false,
             _glass_watch: glass_watch,
             _search: None,
             _subs: subs,
@@ -1799,7 +1837,13 @@ impl QuickSearch {
                 this.items_generation = generation;
                 this.selected = 0;
                 this.reveal = true;
+                this.follow_preview(cx);
                 cx.notify();
+                if std::mem::take(&mut this.preview_wanted) && !this.previewing {
+                    let held = this.preview_held;
+                    this.toggle_preview(cx);
+                    this.preview_held = held;
+                }
                 if let Some(how) = this.pending.take() {
                     this.activate(how, cx);
                 }
@@ -1823,6 +1867,46 @@ impl QuickSearch {
         }
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
         cx.notify();
+    }
+
+    /// The user's own keys for it (`Settings::quick_search_preview_keys`): the preview of the selected file, and the same keys close
+    /// it, as Space does in a folder. Only for files and folders: Shift+Enter starts an app, and a key that says "preview" must not.
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        if self.previewing {
+            // (not only when DirectLook says it closed: that word goes to the first rustyfiles that runs, and one that missed it would
+            // take every later Esc for the preview's)
+            self.previewing = false;
+            rf_win::look::win::set_topmost(self.hwnd, true);
+            crate::look::ipc::send(crate::look::ipc::Msg::Close, false);
+        } else if self.items_generation != self.generation {
+            // (the rows of the last letter are not there yet, and their first may be an app: looked at again when they come)
+            self.preview_wanted = !self.preview_wanted;
+            self.preview_held = self.preview_wanted.then(Instant::now);
+        } else if self.items.get(self.selected).is_some_and(|i| matches!(i.target, Target::Path { .. })) {
+            self.activate(How::Preview, cx);
+            self.preview_held = Some(Instant::now());
+        }
+    }
+
+    /// The preview's own keys were let go: held for a while, they showed it only for that long, as a held Space does in a folder.
+    fn preview_let_go(&mut self, cx: &mut Context<Self>) {
+        let Some(pressed) = self.preview_held.take() else { return };
+        if (self.previewing || self.preview_wanted) && pressed.elapsed() >= Duration::from_millis(400) && crate::look::config::LookSettings::load().look_hold_to_close {
+            self.preview_wanted = false;
+            if self.previewing {
+                self.toggle_preview(cx);
+            }
+        }
+    }
+
+    /// The open preview goes to the row that is selected now, as it follows the selection in a folder.
+    fn follow_preview(&self, cx: &App) {
+        if self.previewing
+            && !cx.global::<Settings>().quick_search_preview_keys.is_empty()
+            && let Some(Target::Path { path, .. }) = self.items.get(self.selected).map(|i| &i.target)
+        {
+            crate::look::ipc::send(crate::look::ipc::Msg::Follow(path.clone()), false);
+        }
     }
 
     fn activate(&mut self, how: How, cx: &mut Context<Self>) {
@@ -1873,6 +1957,7 @@ impl QuickSearch {
                 // closes when another window takes the foreground
                 rf_win::look::win::set_topmost(self.hwnd, false);
                 rf_win::look::win::allow_any_foreground();
+                self.previewing = true;
                 crate::look::ipc::send(crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()), true);
             }
             (Target::Path { path, dir: true }, How::Open) => {
@@ -2125,6 +2210,22 @@ fn window_owner(hwnd: isize) -> String {
 #[cfg(not(windows))]
 fn window_owner(_hwnd: isize) -> String {
     "no window".into()
+}
+
+/// The key of a shortcut, without its modifiers ("ctrl--" is Ctrl and minus).
+fn last_key(keys: &str) -> &str {
+    if keys.ends_with('-') { "-" } else { keys.rsplit('-').next().unwrap_or(keys) }
+}
+
+/// Whether the preview can have these keys: not those the search box needs for typing and editing, nor those that already do something
+/// in the list. Shift+Space is the one that would type and is let through: a space needs no Shift.
+pub(crate) fn preview_can_have(keys: &str) -> bool {
+    let key = last_key(keys);
+    let list = ["enter", "escape", "tab", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "backspace", "delete", "insert", "menu", "apps"];
+    let edits = ["ctrl-a", "ctrl-c", "ctrl-v", "ctrl-x", "ctrl-y", "ctrl-z", "ctrl-shift-z", "shift-f10"];
+    // (Ctrl+Alt with a character is AltGr, which types on many keyboards)
+    let altgr = keys.contains("ctrl-") && keys.contains("alt-") && key.chars().count() == 1;
+    keys == "shift-space" || !(altgr || crate::actions::types_text(keys) || list.contains(&key) || edits.contains(&keys))
 }
 
 fn close_later<T>(cx: &mut Context<T>) {
@@ -2445,6 +2546,13 @@ impl Render for QuickSearch {
             self.opening = None;
         }
         let keys = cx.global::<Settings>().quick_search_keys.clone();
+        let preview_keys = cx.global::<Settings>().quick_search_preview_keys.clone();
+        let held_key = last_key(&preview_keys).to_string();
+        let preview_hint: SharedString = if preview_keys.is_empty() {
+            t!("Shift+Enter: önizle").into()
+        } else {
+            t!("{keys}: önizle").replace("{keys}", &crate::keymap_editor::pretty(&preview_keys)).into()
+        };
         v_flex()
             .size_full()
             .when(!bar, |d| d.bg(fill))
@@ -2470,6 +2578,12 @@ impl Render for QuickSearch {
                     cx.notify();
                 }
             }))
+            // (whichever of them comes up first: Shift may be let go before Space)
+            .capture_key_up(cx.listener(move |this, ev: &KeyUpEvent, _, cx| {
+                if this.preview_held.is_some() && ev.keystroke.key == held_key {
+                    this.preview_let_go(cx);
+                }
+            }))
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 if this.dragging {
                     cx.stop_propagation();
@@ -2486,10 +2600,19 @@ impl Render for QuickSearch {
                     cx.notify();
                     return;
                 }
+                if !preview_keys.is_empty() && crate::keymap_editor::keys_of(&ev.keystroke).as_deref() == Some(preview_keys.as_str()) {
+                    cx.stop_propagation();
+                    // (a held key repeats: one preview per press)
+                    if !ev.is_held {
+                        this.toggle_preview(cx);
+                    }
+                    return;
+                }
                 match key {
                     "down" if n > 0 => {
                         this.selected = (this.selected + 1) % n;
                         this.reveal = true;
+                        this.follow_preview(cx);
                         // the keyboard stays in the search box while it walks the list, so typing keeps working (issue 2287)
                         this.input.update(cx, |s, cx| s.focus(window, cx));
                         cx.stop_propagation();
@@ -2498,6 +2621,7 @@ impl Render for QuickSearch {
                     "up" if n > 0 => {
                         this.selected = (this.selected + n - 1) % n;
                         this.reveal = true;
+                        this.follow_preview(cx);
                         this.input.update(cx, |s, cx| s.focus(window, cx));
                         cx.stop_propagation();
                         cx.notify();
@@ -2506,6 +2630,7 @@ impl Render for QuickSearch {
                     "tab" if n > 0 && !m.control && !m.alt && !m.platform => {
                         this.selected = (this.selected + if m.shift { n - 1 } else { 1 }) % n;
                         this.reveal = true;
+                        this.follow_preview(cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -2517,6 +2642,11 @@ impl Render for QuickSearch {
                     "enter" => {
                         cx.stop_propagation();
                         this.activate(How::from_keys(m.control, m.shift), cx);
+                    }
+                    // (the preview first, then the search)
+                    "escape" if !preview_keys.is_empty() && this.previewing => {
+                        cx.stop_propagation();
+                        this.toggle_preview(cx);
                     }
                     "escape" => {
                         cx.stop_propagation();
@@ -2594,7 +2724,7 @@ impl Render for QuickSearch {
                                 hints.push(format!("\u{21b5} {}", t!("Panoya kopyala")).into());
                             } else {
                                 hints.push(t!("Ctrl+Enter: klasörde göster").into());
-                                hints.push(t!("Shift+Enter: önizle").into());
+                                hints.push(preview_hint.clone());
                             }
                             hints.push("\u{2191}\u{2193}  \u{21b5}  Esc".into());
                             d.child(bar_look::footer(crate::keymap_editor::pretty(&keys), hints, &p))
@@ -2610,7 +2740,7 @@ impl Render for QuickSearch {
                                     .border_color(p.divider)
                                     .text_xs()
                                     .text_color(p.text_tertiary)
-                                    .when(!on_answer, |d| d.child(t!("Enter: aç")).child(t!("Ctrl+Enter: klasörde göster")).child(t!("Shift+Enter: önizle")))
+                                    .when(!on_answer, |d| d.child(t!("Enter: aç")).child(t!("Ctrl+Enter: klasörde göster")).child(preview_hint.clone()))
                                     .when(on_answer, |d| d.child(format!("Enter: {}", t!("Panoya kopyala"))))
                                     .child(t!("Esc: kapat")),
                             )
@@ -2826,6 +2956,17 @@ mod tests {
     }
 
     #[test]
+    fn the_preview_gets_no_keys_that_type_or_that_the_list_has() {
+        for keys in ["shift-space", "ctrl-space", "ctrl-p", "alt-q", "f3", "ctrl-shift-c"] {
+            assert!(super::preview_can_have(keys), "{keys}");
+        }
+        for keys in ["space", "a", "shift-a", "-", "enter", "ctrl-enter", "escape", "down", "shift-tab", "delete", "ctrl-v", "ctrl-shift-z", "ctrl-alt-l", "shift-f10"] {
+            assert!(!super::preview_can_have(keys), "{keys}");
+        }
+        assert_eq!(["shift-space", "f3", "ctrl--", "ctrl-shift-p"].map(super::last_key), ["space", "f3", "-", "p"]);
+    }
+
+    #[test]
     fn remote_desktop_is_found_by_its_short_names_in_any_language() {
         let id = "Microsoft.Windows.RemoteDesktop";
         for name in ["Remote Desktop Connection", "Uzak Masaüstü Bağlantısı"] {
@@ -2877,6 +3018,22 @@ mod tests {
         assert!(missing.is_none());
         assert!(super::direct_file_path(r"sample image.png").is_none());
         assert!(super::direct_file_path(r"C:sample image.png").is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_drive_is_found_by_its_letter_and_colon() {
+        let letter = std::env::var("SystemDrive").unwrap().to_ascii_uppercase();
+        let root = std::path::PathBuf::from(format!("{letter}\\"));
+        for query in [letter.clone(), letter.to_lowercase(), format!(" {letter} "), format!("{letter}\\"), format!("{letter}/")] {
+            let found = search(&query, WebSearch::Google, false, false, false).items;
+            assert_eq!(found[0].target, Target::Path { path: root.clone(), dir: true }, "{query:?}");
+            assert!(found[0].title.contains(&format!("({letter})")), "{:?}", found[0].title);
+        }
+        // a letter alone, and a name after the colon, are left to the search
+        for query in ["c", ":", "1:", "cc:", "C:x", "C::"] {
+            assert_eq!(super::typed_drive(query), None, "{query:?}");
+        }
     }
 
     #[test]

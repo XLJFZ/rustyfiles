@@ -326,7 +326,8 @@ impl Rpc {
         let mut p = vec![json!(format!("token:{}", self.token))];
         p.extend(params);
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": p });
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
+        // (never through a proxy: with HTTP_PROXY or ALL_PROXY set, a call to this PC went to the proxy and the add-on "did not start")
+        let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
         let resp = agent
             .post(&format!("http://127.0.0.1:{}/jsonrpc", self.port))
             .header("Content-Type", "application/json")
@@ -347,7 +348,12 @@ fn read_rpc(dir: &Path) -> Option<Rpc> {
 }
 
 fn answers(r: &Rpc) -> bool {
-    r.call("aria2.getVersion", vec![]).is_ok()
+    is_there(&r.call("aria2.getVersion", vec![]))
+}
+
+/// One too busy to answer in time is there too: taken for a dead one, its `rpc.json` was removed and nobody found it any more.
+fn is_there(answer: &Result<Value, String>) -> bool {
+    answer.as_ref().map_or_else(|e| e.starts_with("timeout"), |_| true)
 }
 
 /// The running add-on, if it is running (it is not started: a page that only looks must not start it). Blocking: off the UI thread.
@@ -405,13 +411,28 @@ pub fn connect() -> Result<Rpc, Unavailable> {
     cmd.env_remove("RUSTYFILES_CONFIG_DIR");
     cmd.spawn().map_err(|e| Unavailable::NoAnswer(format!("{}: {e}", exe.display())))?;
     let until = Instant::now() + Duration::from_secs(15);
+    let mut refused = None;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(150));
-        if let Some(r) = read_rpc(&dir).filter(answers) {
-            return Ok(r);
+        if let Some(r) = read_rpc(&dir) {
+            let answer = r.call("aria2.getVersion", vec![]);
+            if is_there(&answer) {
+                return Ok(r);
+            }
+            refused = answer.err();
         }
     }
-    Err(Unavailable::NoAnswer("hyperdownload did not start".into()))
+    Err(Unavailable::NoAnswer(not_reached(refused.as_deref())))
+}
+
+/// What is said after the wait. The add-on writes `rpc.json` once it listens, so with a `refused` answer it did start and something on
+/// this PC stands between (a program that changes connections did, Discord 2026-12-28): "did not start" alone sent people looking for
+/// the wrong thing. Pure.
+fn not_reached(refused: Option<&str>) -> String {
+    match refused {
+        Some(e) => format!("hyperdownload started, but rustyfiles cannot reach it on 127.0.0.1 ({e}). A VPN, a proxy or a DPI bypass program may be in the way."),
+        None => "hyperdownload did not start".into(),
+    }
 }
 
 /// Downloads in progress by their unfinished file (`<file>.hdpart`): the share done, for that file's icon in its folder.
@@ -864,6 +885,20 @@ mod tests {
         assert_eq!((s.status.as_str(), s.total, s.done, s.speed), ("active", 1000, 250, 50));
         assert_eq!(s.path, Some(PathBuf::from("C:\\d\\a.zip")));
         assert_eq!(seen(&json!({ "files": [{ "path": "" }] })).path, None);
+    }
+
+    #[test]
+    fn an_add_on_that_started_but_cannot_be_reached_says_so() {
+        assert_eq!(not_reached(None), "hyperdownload did not start");
+        let text = not_reached(Some("io: Connection refused"));
+        assert!(text.contains("started, but") && text.contains("io: Connection refused"), "{text}");
+    }
+
+    #[test]
+    fn a_busy_add_on_is_not_taken_for_a_dead_one() {
+        assert!(super::is_there(&Ok(serde_json::json!({ "version": "1.37.0" }))));
+        assert!(super::is_there(&Err(ureq::Error::Timeout(ureq::Timeout::Global).to_string())));
+        assert!(!super::is_there(&Err(ureq::Error::ConnectionFailed.to_string())));
     }
 
     #[test]

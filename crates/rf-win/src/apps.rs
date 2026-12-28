@@ -67,6 +67,11 @@ fn start_menu_shortcuts(roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// The files of the Start menu's shortcuts, the user's and everybody's. Reads folders.
+pub(crate) fn start_menu_links() -> Vec<PathBuf> {
+    start_menu_shortcuts(&crate::apps_direct::start_menu_roots()).into_iter().map(|s| s.1).collect()
+}
+
 /// The shortcuts that "All apps" does not list, by name. Pure.
 fn not_listed(apps: &[App], shortcuts: Vec<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
     let names: std::collections::HashSet<String> = apps.iter().map(|a| a.name.trim().to_lowercase()).collect();

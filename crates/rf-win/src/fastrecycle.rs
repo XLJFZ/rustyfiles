@@ -166,18 +166,19 @@ fn record_size(path: &Path) -> Option<u64> {
 /// Bytes in the bin folder `bin` (this user's on one drive): each `$R` item's size. A `$R` file is the item itself, so its size
 /// comes from the directory listing; only a `$R` folder's record is read (`$I`, at byte 8). On a bin of 90,000 files that was
 /// 9,000 reads instead of all 90,000 (the old way opened every `$I` record: 54 s on a slow D: here). A `$R` folder without a
-/// record is walked, and a record whose `$R` item is gone still counts, as before. `None` when the folder can't be read.
+/// record is walked. A loose `$I` describes an item that is gone (issue 3183). Its old size could fill an empty bin.
 fn held_in(bin: &Path) -> Option<u64> {
     let rd = std::fs::read_dir(bin).ok()?;
     let mut records: HashMap<String, PathBuf> = HashMap::new();
     let mut items: Vec<(String, PathBuf, bool, u64)> = Vec::new();
-    for e in rd.flatten() {
+    for e in rd {
+        let e = e.ok()?;
         let name = e.file_name();
         let name = name.to_string_lossy();
         if let Some(key) = name.strip_prefix("$I") {
             records.insert(key.to_string(), e.path());
         } else if let Some(key) = name.strip_prefix("$R") {
-            let Ok(m) = e.metadata() else { continue };
+            let m = e.metadata().ok()?;
             items.push((key.to_string(), e.path(), m.is_dir(), m.len()));
         }
     }
@@ -199,9 +200,6 @@ fn held_in(bin: &Path) -> Option<u64> {
     for dir in walked {
         total += size_of(&dir).0;
     }
-    for record in records.into_values() {
-        total += record_size(&record).unwrap_or(0);
-    }
     Some(total)
 }
 
@@ -215,10 +213,17 @@ pub fn set_cache_file(path: PathBuf) {
     let _ = CACHE_FILE.set(Some(path));
 }
 
+// Old totals include loose records and can outlive an update without the bin's time changing.
+const CACHE_HEADER: &str = "v2";
+
 fn load_cache(path: &Path) -> HashMap<String, (u128, u64)> {
     let mut map = HashMap::new();
     let Ok(text) = std::fs::read_to_string(path) else { return map };
-    for line in text.lines() {
+    let mut lines = text.lines();
+    if lines.next() != Some(CACHE_HEADER) {
+        return map;
+    }
+    for line in lines {
         let mut fields = line.split('\t');
         let (Some(key), Some(stamp), Some(bytes), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else { continue };
         if let (Ok(stamp), Ok(bytes)) = (stamp.parse::<u128>(), bytes.parse::<u64>()) {
@@ -229,7 +234,7 @@ fn load_cache(path: &Path) -> HashMap<String, (u128, u64)> {
 }
 
 fn save_cache(path: &Path, map: &HashMap<String, (u128, u64)>) {
-    let mut text = String::new();
+    let mut text = format!("{CACHE_HEADER}\n");
     for (key, (stamp, bytes)) in map {
         text.push_str(&format!("{key}\t{stamp}\t{bytes}\n"));
     }
@@ -509,7 +514,11 @@ mod tests {
         std::fs::write(dir.join("$RDEF456").join("inside.bin"), [0u8; 3]).unwrap();
         std::fs::write(dir.join("$IDEF456"), super::info_bytes(2500, 0, r"C:\b")).unwrap();
         std::fs::write(dir.join("$IGHI789"), super::info_bytes(300, 0, r"C:\c")).unwrap();
-        assert_eq!(super::held_in(&dir), Some(3800), "files from their $R listing, folders and loose records from their $I record");
+        assert_eq!(super::held_in(&dir), Some(3500), "only the two items still there count");
+        std::fs::create_dir(dir.join("$RJKL012")).unwrap();
+        std::fs::write(dir.join("$RJKL012").join("inside.bin"), [0u8; 17]).unwrap();
+        assert_eq!(super::held_in(&dir), Some(3517), "a folder without a record still takes space");
+        assert!(dir.join("$IGHI789").exists(), "measuring leaves loose records alone");
         let tree = dir.join("tree");
         for f in 0..5 {
             let d = tree.join(format!("part {f}"));
@@ -534,7 +543,9 @@ mod tests {
         super::save_cache(&path, &map);
         assert!(!path.with_extension("tmp").exists(), "no temporary file left behind");
         assert_eq!(super::load_cache(&path), map);
-        std::fs::write(&path, "bad line without fields\nd:\\$recycle.bin\\sid\tnotanumber\t5\n").unwrap();
+        std::fs::write(&path, "d:\\$recycle.bin\\sid\t123456789\t42\n").unwrap();
+        assert!(super::load_cache(&path).is_empty(), "recalculate totals from before the update");
+        std::fs::write(&path, format!("{}\nbad line without fields\nd:\\$recycle.bin\\sid\tnotanumber\t5\n", super::CACHE_HEADER)).unwrap();
         assert!(super::load_cache(&path).is_empty(), "bad lines are skipped");
         let _ = std::fs::remove_file(&path);
     }

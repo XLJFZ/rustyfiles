@@ -291,7 +291,7 @@ impl StartView {
             .when(!selected, |d| d.hover(move |s| s.bg(hover)))
             .child(icon)
             // the name under the icon: up to two centred lines
-            .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).child(app.name.clone()))
+            .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_ellipsis().child(app.name.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.click_allowed() {
                     this.launch_app(a1.clone(), cx)

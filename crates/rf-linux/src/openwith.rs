@@ -153,7 +153,8 @@ fn edit_list(text: &str, section: &str, mime: &str, change: impl Fn(Vec<String>)
 /// desktop's toolkit to sit on), so the menu lists them.
 pub fn other_apps(ext: &str) -> Vec<App> {
     let dirs = Dirs::from_env();
-    let offered: Vec<String> = apps_for(ext, &dirs).into_iter().map(|e| e.name).collect();
+    // (by identity, not by name: two versions of one program share a display name, issue 3725)
+    let offered: Vec<String> = apps_for(ext, &dirs).into_iter().map(|e| e.id).collect();
     others(&offered, all_apps(&dirs))
         .into_iter()
         .map(|e| {
@@ -165,9 +166,10 @@ pub fn other_apps(ext: &str) -> Vec<App> {
 
 /// The programs of `all` that open files and are not in `offered`, by name.
 fn others(offered: &[String], all: Vec<Entry>) -> Vec<Entry> {
-    let mut out: Vec<Entry> = all.into_iter().filter(|e| !e.no_display && takes_files(&e.exec) && !offered.contains(&e.name)).collect();
+    // (`offered` holds desktop ids: two programs can share one display name, issue 3725)
+    let mut out: Vec<Entry> = all.into_iter().filter(|e| !e.no_display && takes_files(&e.exec) && !offered.contains(&e.id)).collect();
     out.sort_by_key(|e| e.name.to_lowercase());
-    out.dedup_by(|a, b| a.name == b.name);
+    out.dedup_by(|a, b| a.id == b.id);
     out
 }
 
@@ -373,7 +375,7 @@ fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
             continue;
         }
         if let Some(e) = find_entry(&id, &dirs.data, &lang)
-            && !out.iter().any(|o| o.name == e.name)
+            && !out.iter().any(|o| o.id == e.id)
         {
             out.push(e);
         }
@@ -1035,8 +1037,32 @@ mod tests {
         let dirs = Dirs { config: vec![], data: vec![root.clone()] };
         let all = all_apps(&dirs);
         assert!(all.iter().any(|e| e.id == "sub-viewer.desktop"), "a program in a subfolder has the folder in its id");
-        let names: Vec<String> = others(&["Editor".to_string()], all).into_iter().map(|e| e.name).collect();
+        let names: Vec<String> = others(&["ed.desktop".to_string()], all).into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["paint", "Viewer"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue 3725: two versions of a program share one display name and differ by their desktop
+    /// id, so both stay in "Open with" and in "Choose another app".
+    #[test]
+    fn two_programs_with_one_name_are_told_apart_by_their_id() {
+        let root = scratch("same-name");
+        let apps = root.join("applications");
+        std::fs::create_dir_all(root.join("mime")).unwrap();
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(root.join("mime/globs2"), "50:application/x-touchdesigner:*.toe\n").unwrap();
+        for (id, exec) in [("touch-2023.desktop", "touch2023"), ("touch-2024.desktop", "touch2024")] {
+            let body = format!("[Desktop Entry]\nType=Application\nName=TouchDesigner\nExec={exec} %f\n");
+            std::fs::write(apps.join(id), body).unwrap();
+        }
+        std::fs::write(apps.join("mimeinfo.cache"), "[MIME Cache]\napplication/x-touchdesigner=touch-2023.desktop;touch-2024.desktop;\n").unwrap();
+        let dirs = Dirs { config: vec![], data: vec![root.clone()] };
+        let offered: Vec<String> = apps_for(".toe", &dirs).into_iter().map(|e| e.id).collect();
+        assert_eq!(offered, ["touch-2023.desktop", "touch-2024.desktop"]);
+        // the offered one is left out of "Choose another app" by its id, and the other stays even
+        // though its name is the same
+        let rest: Vec<String> = others(&["touch-2023.desktop".to_string()], all_apps(&dirs)).into_iter().map(|e| e.id).collect();
+        assert_eq!(rest, ["touch-2024.desktop"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

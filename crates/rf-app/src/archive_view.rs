@@ -42,6 +42,17 @@ pub fn runs_as_program(p: &Path) -> bool {
     n.ends_with(".jar") || n.ends_with(".vsix")
 }
 
+/// Whether a double click (or the address bar) on `p` hands it to Windows to mount as a drive instead of browsing it like a
+/// folder (issue 6693): only when the setting is on, `p` is a disk image (`.iso`, etc.), and Windows currently registers a
+/// `"mount"` verb for it. When another program took over `.iso`, `has_verb` is false and it falls back to browsing as a folder.
+pub fn mounts_as_disk_image(p: &Path, enabled: bool) -> bool {
+    mounts_as_disk_image_with(p, enabled, |p| rf_win::fileactions::has_verb(p, "mount"))
+}
+
+pub(crate) fn mounts_as_disk_image_with(p: &Path, enabled: bool, has_mount: impl FnOnce(&Path) -> bool) -> bool {
+    enabled && rf_win::fileactions::is_disk_image(p) && has_mount(p)
+}
+
 /// [`is_browsable`] from the name alone, for the UI thread: it never opens the file. A bare `name.001` (a split set whose format only
 /// the first bytes tell) counts as not browsable here; `name.7z.001` is told by its name.
 pub fn is_browsable_by_name(p: &Path) -> bool {
@@ -609,6 +620,14 @@ pub fn split(path: &Path) -> Option<(PathBuf, PathBuf)> {
 /// splits as its own root, with an empty inner path).
 pub fn split_inside(path: &Path) -> Option<(PathBuf, PathBuf)> {
     split(path).filter(|(_, inner)| !inner.as_os_str().is_empty())
+}
+
+/// The archive file on the disk that every one of `items` is inside. `None` when there are none, when one is not in an archive, or
+/// when they are in different archives (a tag's view can list such): "beside the archive" is one place only then.
+pub(crate) fn archive_of_all(items: &[PathBuf]) -> Option<PathBuf> {
+    let (first, rest) = items.split_first()?;
+    let (archive, _) = split_inside(first)?;
+    rest.iter().all(|p| split_inside(p).is_some_and(|(a, _)| a == archive)).then_some(archive)
 }
 
 /// Whether `place` is `archive` itself or a folder inside it, told by the text of the paths (no disk access): the panes showing the
@@ -1463,6 +1482,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_disk_image_mounts_only_when_the_setting_is_on_and_windows_has_the_mount_verb() {
+        let iso = Path::new(r"C:\Games\setup.ISO");
+        // setting off: never mounts and never queries the registry
+        assert!(!mounts_as_disk_image_with(iso, false, |_| panic!("must not query verb when off")));
+        // setting on + Windows has the mount verb: mounts instead of browsing
+        assert!(mounts_as_disk_image_with(iso, true, |_| true));
+        // setting on + another app took over .iso (no mount verb): falls back to browsing as a folder
+        assert!(!mounts_as_disk_image_with(iso, true, |_| false));
+        // non-disk-image archives and split .iso.001 parts are never treated as mountable disk images
+        for p in ["a.zip", "a.7z", "a.rar", "game.iso.001"] {
+            assert!(!mounts_as_disk_image_with(Path::new(p), true, |_| true), "{p}");
+        }
+    }
+
     /// A zip whose names are these bytes, without the UTF-8 flag; a name that ends in a slash is a folder.
     fn coded_zip(names: &[&[u8]]) -> Vec<u8> {
         use std::io::Write as _;
@@ -1704,6 +1738,27 @@ mod tests {
         assert_eq!(open_archive_by_name(Path::new(r"C:\x\parts")), None);
         // (B.zip exists only inside A.zip)
         assert_eq!(open_archive_by_name(&zip.join("B.zip").join("a")), None);
+    }
+
+    /// The right-click menu offers to extract the selected items of one open archive, beside that archive.
+    #[test]
+    fn items_of_one_archive_can_be_extracted_from_the_menu() {
+        let dir = std::env::temp_dir().join(format!("rf-av-members-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two, real) = (dir.join("one.zip"), dir.join("two.zip"), dir.join("a.txt"));
+        let mut eocd = b"PK\x05\x06".to_vec();
+        eocd.resize(22, 0);
+        std::fs::write(&one, &eocd).unwrap();
+        std::fs::write(&two, &eocd).unwrap();
+        std::fs::write(&real, b"a").unwrap();
+        assert_eq!(archive_of_all(&[one.join("a.txt"), one.join("sub").join("b.txt")]), Some(one.clone()));
+        assert_eq!(archive_of_all(&[one.join("a.txt"), two.join("a.txt")]), None);
+        assert_eq!(archive_of_all(&[one.join("a.txt"), real]), None);
+        // (the archive itself is extracted whole, by the row it always had)
+        assert_eq!(archive_of_all(&[one]), None);
+        assert_eq!(archive_of_all(&[]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Open with must extract an item inside an archive first (issue 2995). The archive itself
