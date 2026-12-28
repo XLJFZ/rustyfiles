@@ -545,6 +545,13 @@ impl Preview {
         if self.pair == pair {
             return;
         }
+        // Sorting can reverse the selected paths. Keep an open photo comparison
+        // pinned to its original side while its candidate pane stays the same.
+        if self.diff.is_some() && let (Some(old), Some(new)) = (&self.pair, &pair)
+            && old.candidates.is_some() && old.candidates == new.candidates
+            && old.files.0 == new.files.1 && old.files.1 == new.files.0 {
+            return;
+        }
         self.diff = None;
         self.pair = pair;
         cx.notify();
