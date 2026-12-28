@@ -11,6 +11,7 @@
 //! Windows' built-in `winsqlite3.dll`, then dispatches:
 //! 1. `activationType="protocol"` with a safe protocol URI -> opens the URI through `ShellExecuteExW` on the STA shell thread.
 //! 2. Sender's registered `CustomActivator` (`INotificationActivationCallback::Activate`) for non-protocol toasts.
+//!    It is looked up in the registry and, for programs that name it there only, on their Start menu shortcut.
 //! 3. Packaged app with non-empty foreground `launch` arguments -> `IApplicationActivationManager::ActivateApplication`.
 //!
 //! PRIVACY: A toast's XML and `launch` string belong to the user and are never logged.
@@ -300,6 +301,41 @@ pub fn custom_activator_clsid(app_id: &str) -> Option<GUID> {
         .or_else(|| read_custom_activator_from(windows_registry::LOCAL_MACHINE, r"SOFTWARE\Classes\AppUserModelId", app_id))
 }
 
+/// The handler a desktop program names on its Start menu shortcut and nowhere else (`System.AppUserModel.ToastActivatorCLSID`), as
+/// Chrome, Edge and Discord do. The first of `links` that is `app_id`'s and has one. Reads files: only on a click.
+fn shortcut_activator(app_id: &str, links: impl IntoIterator<Item = std::path::PathBuf>) -> Option<GUID> {
+    crate::shell::ensure_com();
+    links.into_iter().find_map(|link| activator_of_link(&link, app_id))
+}
+
+/// The notification handler the shortcut `link` names, when it is one of `app_id`.
+fn activator_of_link(link: &Path, app_id: &str) -> Option<GUID> {
+    use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_ToastActivatorCLSID};
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoTaskMemFree, IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::Interface;
+    let path = wide(link);
+    // SAFETY: COM is ready on this thread (`shortcut_activator`); `path` is NUL-terminated and outlives `Load`; each string is freed once.
+    unsafe {
+        let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        shell_link.cast::<IPersistFile>().ok()?.Load(PCWSTR(path.as_ptr()), STGM_READ).ok()?;
+        let store: IPropertyStore = shell_link.cast().ok()?;
+        let text = |key| {
+            let v = store.GetValue(key).ok()?;
+            let p = PropVariantToStringAlloc(&v).ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        };
+        if !text(&PKEY_AppUserModel_ID)?.eq_ignore_ascii_case(app_id) {
+            return None;
+        }
+        parse_guid(&text(&PKEY_AppUserModel_ToastActivatorCLSID)?)
+    }
+}
+
 #[repr(C)]
 struct NotificationUserInputData {
     key: PCWSTR,
@@ -423,6 +459,18 @@ pub fn activate_toast(id: u32, app_id: &str) -> bool {
         }
     }
 
+    // ... or named on the program's shortcut only: Chrome's news, Discord's messages. Only with the text it wrote into the notification:
+    // without it the handler has nothing to open, and the program's window is the better answer.
+    if let Some(info) = &info
+        && allow_custom
+        && !info.launch.is_empty()
+        && crate::plm::family_of_aumid(app_id).is_none()
+        && let Some(clsid) = shortcut_activator(app_id, crate::apps::start_menu_links())
+        && invoke_custom_activator(&clsid, app_id, &info.launch)
+    {
+        return true;
+    }
+
     // 3. Packaged app with non-empty foreground `launch` arguments.
     if let Some(info) = &info
         && info.activation_type == ActivationType::Foreground
@@ -462,6 +510,42 @@ mod tests {
         let dbg = format!("{parsed:?}");
         assert!(!dbg.contains("sharedAccessToken"), "{dbg}");
         assert!(!dbg.contains("ms-screensketch"), "{dbg}");
+    }
+
+    /// Chrome, Edge and Discord name their handler on the shortcut only: one is written here and read back.
+    #[test]
+    fn a_handler_named_on_the_shortcut_is_found() {
+        use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_ToastActivatorCLSID};
+        use windows::Win32::System::Com::StructuredStorage::{InitPropVariantFromCLSID, PROPVARIANT};
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows::core::{Interface, PCWSTR};
+        crate::shell::ensure_com();
+        let dir = std::env::temp_dir().join(format!("rf-toast-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handler = GUID::from_u128(0xa2c6cb58_c076_425c_acb7_6d19d64428cd);
+        let write = |name: &str, id: &str, with: bool| {
+            let path = dir.join(name);
+            let w = crate::wide::wide(&path);
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                link.SetPath(w!("C:\\Windows\\notepad.exe")).unwrap();
+                let store: IPropertyStore = link.cast().unwrap();
+                store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(id)).unwrap();
+                if with {
+                    store.SetValue(&PKEY_AppUserModel_ToastActivatorCLSID, &InitPropVariantFromCLSID(&handler).unwrap()).unwrap();
+                }
+                store.Commit().unwrap();
+                link.cast::<IPersistFile>().unwrap().Save(PCWSTR(w.as_ptr()), true).unwrap();
+            }
+            path
+        };
+        let links = [write("other.lnk", "Other", true), write("plain.lnk", "Browser", false), write("browser.lnk", "Browser", true)];
+        assert_eq!(super::shortcut_activator("browser", links.clone()), Some(handler));
+        assert_eq!(super::shortcut_activator("Nobody", links.clone()), None);
+        assert_eq!(super::shortcut_activator("Browser", links[..2].to_vec()), None, "a shortcut that names none");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

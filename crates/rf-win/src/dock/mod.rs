@@ -119,6 +119,7 @@ pub mod preview;
 pub mod recents;
 pub mod searchmark;
 pub mod power;
+pub mod remote_session;
 pub mod resample;
 pub mod startapps;
 pub mod startdrag;

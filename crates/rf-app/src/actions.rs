@@ -142,6 +142,9 @@ gpui::actions!(
         CloseActivePane,
         /// The folder of the pane in use in the other pane too (issue 2881).
         ShowInOtherPane,
+        /// The selected folder (or browsable archive) in the other pane; a tab with one pane is split for it. It has no key until
+        /// one is given to it in Settings › Shortcuts.
+        OpenSelectedInOtherPane,
         OpenInNewWindow,
         /// The selected folder (or browsable archive) in a new tab, as the context menu's row does (issue 5113).
         OpenSelectedInNewTab,
@@ -411,6 +414,12 @@ fn nav_bindings() -> [KeyBinding; 4] {
 fn bind(cx: &mut App) {
     let f = Some(FOLDER_CTX);
     bind_defaults(cx, [KeyBinding::new("tab", LeaveTree, Some(TREE_CTX))]);
+    // Paste in the folder tree too: a click there takes the keyboard and opens the folder, and the file
+    // list binding below never reaches the tree, so the paste keys did nothing until F6 (issue 7149).
+    bind_defaults(cx, [
+        KeyBinding::new("ctrl-v", PasteItems, Some(TREE_CTX)),
+        KeyBinding::new("shift-insert", PasteItems, Some(TREE_CTX)),
+    ]);
     // Tab and Shift+Tab walk the window's panes: the address bar, the folder tree, the file list (issue 38: "TAB does not work
     // anywhere"), and in the Open / Save dialog the name box after the list, as in Windows' own dialog. In the list's own
     // context, nearer than the root's Tab; the tree's Shift+Tab goes up to the window's handler.

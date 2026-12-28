@@ -15,7 +15,7 @@ impl Global for KeyCapture {}
 const MODIFIER_KEYS: [&str; 6] = ["control", "shift", "alt", "platform", "function", ""];
 
 /// GPUI keystroke string (`ctrl-shift-k`) from a keystroke, or `None` for a modifier-only press.
-fn keys_of(k: &Keystroke) -> Option<String> {
+pub(crate) fn keys_of(k: &Keystroke) -> Option<String> {
     if MODIFIER_KEYS.contains(&k.key.as_str()) {
         return None;
     }
@@ -99,6 +99,15 @@ pub fn init(cx: &mut App) {
         if ev.keystroke.key == "delete" && !ev.keystroke.modifiers.modified() && del_comes_back(&action, own) {
             cx.global_mut::<KeyCapture>().0 = None;
             reset(&action, cx);
+            window.refresh();
+            return;
+        }
+        if action == crate::quick_search::PREVIEW_CAPTURE {
+            // the keys of the preview in HyperSearch: a setting, used in that window only; Delete or Backspace alone takes them away
+            let clear = matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
+            let Some(keys) = (if clear { Some(String::new()) } else { keys_of(&ev.keystroke).filter(|k| crate::quick_search::preview_can_have(k)) }) else { return };
+            cx.global_mut::<KeyCapture>().0 = None;
+            crate::settings::update(cx, |s| s.quick_search_preview_keys = keys);
             window.refresh();
             return;
         }

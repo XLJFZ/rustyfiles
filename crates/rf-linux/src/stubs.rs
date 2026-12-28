@@ -944,6 +944,7 @@ pub mod overlays {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     pub fn indexes(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, i32)> { Vec::new() }
+    pub fn is_shortcut_arrow(_index: i32) -> bool { false }
     pub fn picture(_index: i32, _size: u32) -> Option<crate::thumbs::Bgra> { None }
 }
 

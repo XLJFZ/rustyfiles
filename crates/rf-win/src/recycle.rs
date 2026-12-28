@@ -431,7 +431,7 @@ fn run_delete_passes(
     if !needs_elevation {
         if let Some(err) = first.perform_err {
             notify();
-            return Err(err.into());
+            return Err(delete_error(err));
         }
         return finish_delete_items(first.aborted, notify);
     }
@@ -439,7 +439,7 @@ fn run_delete_passes(
         Some(second) => {
             if let Some(err) = second.perform_err {
                 notify();
-                return Err(err.into());
+                return Err(delete_error(err));
             }
             finish_delete_items(second.aborted, notify)
         }
@@ -447,10 +447,20 @@ fn run_delete_passes(
     }
 }
 
+fn delete_error(err: windows::core::Error) -> anyhow::Error {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED;
+    if err.code() == COPYENGINE_E_USER_CANCELLED || err.code() == ERROR_CANCELLED.to_hresult() {
+        rf_core::recycle_bin::DeleteCancelled.into()
+    } else {
+        err.into()
+    }
+}
+
 fn finish_delete_items(aborted: bool, notify: impl FnOnce()) -> anyhow::Result<()> {
     // Deleting bin items through IFileOperation does not update the shell's Recycle Bin icon state on its own (issue 1844).
     notify();
-    anyhow::ensure!(!aborted, "the deletion was cancelled");
+    anyhow::ensure!(!aborted, rf_core::recycle_bin::DeleteCancelled);
     Ok(())
 }
 
@@ -544,8 +554,7 @@ pub fn empty(confirm: bool) -> anyhow::Result<()> {
 fn empty_locked(confirm: bool) -> anyhow::Result<()> {
     ensure_com();
     let flags = if confirm { 0 } else { SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND };
-    unsafe { SHEmptyRecycleBinW(crate::fileops::dialog_owner(), PCWSTR::null(), flags)? };
-    Ok(())
+    unsafe { SHEmptyRecycleBinW(crate::fileops::dialog_owner(), PCWSTR::null(), flags) }.map_err(delete_error)
 }
 
 /// Empties the bin on all drives and verifies the remaining item count before and after (issue 5160).
@@ -1097,6 +1106,16 @@ mod tests {
         let err = super::finish_delete_items(true, || aborted_notified = true).expect_err("aborted returns error");
         assert!(err.to_string().contains("cancelled"));
         assert!(aborted_notified);
+        assert!(err.is::<rf_core::recycle_bin::DeleteCancelled>());
+
+        let hr = windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED;
+        let err = run_delete_passes(
+            |_| Ok(Some(crate::fileops::DeleteArrayPass {
+                aborted: false, failures: vec![hr], perform_err: Some(windows::core::Error::from_hresult(hr)),
+            })),
+            || {},
+        ).unwrap_err();
+        assert!(err.is::<rf_core::recycle_bin::DeleteCancelled>());
     }
 
     /// Issue #4819: normal Recycle Bin deletes stay strictly on the single quiet pass (keeping issue #870's silent flags),

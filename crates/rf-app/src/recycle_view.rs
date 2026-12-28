@@ -1465,7 +1465,7 @@ impl Render for RecycleView {
                                         }
                                     }),
                                 )
-                                .child(name_cell(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::rtl::display_text(&it.name)), this.name_width))
+                                .child(name_cell(crate::rtl::cut_name(div().overflow_hidden().whitespace_nowrap(), crate::rtl::display_text(&it.name)), this.name_width))
                                 .child(
                                     div()
                                         .w(px(this.location_width))

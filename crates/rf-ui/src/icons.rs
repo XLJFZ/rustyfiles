@@ -277,6 +277,7 @@ icons! {
     TextAlignJustify => "text-align-justify",
     TextCursorInput => "text-cursor-input",
     Timer => "timer",
+    TrashFull => "trash-full",
     TrashOff => "trash-off",
     Trash => "trash",
     TriangleAlert => "triangle-alert",

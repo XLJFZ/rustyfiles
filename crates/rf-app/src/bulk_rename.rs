@@ -24,12 +24,29 @@ pub enum BulkRenameEvent {
     Close,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Find,
     Pattern,
     Case,
     Affix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabFocus {
+    Find,
+    Pattern,
+    Dialog,
+    Prefix,
+}
+
+fn tab_focus_target(tab: Tab) -> TabFocus {
+    match tab {
+        Tab::Find => TabFocus::Find,
+        Tab::Pattern => TabFocus::Pattern,
+        Tab::Case => TabFocus::Dialog,
+        Tab::Affix => TabFocus::Prefix,
+    }
 }
 
 /// The page's size, as a card and as a window.
@@ -63,6 +80,10 @@ pub struct BulkRename {
     surface: Option<rf_ui::look::Popup>,
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
+    /// Keeps Escape working when a tab has no text input (e.g. Letter case) — issue 6790.
+    focus: FocusHandle,
+    /// First focusable control on the Letter case tab so Tab from the dialog reaches it (issue 6790).
+    case_focus: FocusHandle,
 }
 
 impl EventEmitter<BulkRenameEvent> for BulkRename {}
@@ -225,9 +246,20 @@ impl BulkRename {
             surface: None,
             glass: None,
             _glass_watch: None,
+            focus: cx.focus_handle(),
+            case_focus: cx.focus_handle().tab_stop(true),
         };
         this.recompute(cx);
         this
+    }
+
+    fn focus_tab(&self, tab: Tab, window: &mut Window, cx: &mut App) {
+        match tab_focus_target(tab) {
+            TabFocus::Find => self.find.update(cx, |s, cx| s.focus(window, cx)),
+            TabFocus::Pattern => self.pattern.update(cx, |s, cx| s.focus(window, cx)),
+            TabFocus::Prefix => self.prefix.update(cx, |s, cx| s.focus(window, cx)),
+            TabFocus::Dialog => self.focus.focus(window, cx),
+        }
     }
 
     fn spec(&self, cx: &App) -> RenameSpec {
@@ -464,8 +496,9 @@ impl Render for BulkRename {
         let tabs = [(Tab::Find, t!("Bul ve değiştir")), (Tab::Pattern, t!("Desen")), (Tab::Case, t!("Büyük/küçük harf")), (Tab::Affix, t!("Önek/sonek"))];
         let mut seg = h_flex().p_0p5().gap_0p5().rounded(theme::RADIUS).bg(p.hover);
         for (i, (t, label)) in tabs.into_iter().enumerate() {
-            seg = seg.child(chip(("br-tab", i), label, self.tab == t, &p).on_click(cx.listener(move |this, _, _, cx| {
+            seg = seg.child(chip(("br-tab", i), label, self.tab == t, &p).on_click(cx.listener(move |this, _, window, cx| {
                 this.tab = t;
+                this.focus_tab(t, window, cx);
                 this.recompute(cx);
             })));
         }
@@ -539,10 +572,14 @@ impl Render for BulkRename {
                     .into_iter()
                     .enumerate()
                 {
-                    row = row.child(chip(("br-case", i), label, self.case_kind == k, &p).on_click(cx.listener(move |this, _, _, cx| {
-                        this.case_kind = k;
-                        this.recompute(cx);
-                    })));
+                    row = row.child(
+                        chip(("br-case", i), label, self.case_kind == k, &p)
+                            .when(i == 0, |d| d.track_focus(&self.case_focus))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.case_kind = k;
+                                this.recompute(cx);
+                            })),
+                    );
                 }
                 h_flex().child(row).into_any_element()
             }
@@ -690,12 +727,23 @@ impl Render for BulkRename {
                 None => d.w(px(CARD_W)).h(px(CARD_H)).rounded(px(12.)).bg(p.card_bg).border_1().border_color(p.border).shadow_lg(),
             })
             .text_color(p.text)
+            .track_focus(&self.focus)
             // Escape leaves, as in every other dialog (the inputs keep their other keys; a text
-            // menu open over an input takes the first Escape for itself)
-            .capture_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
+            // menu open over an input takes the first Escape for itself). When focus sits on the
+            // dialog itself (Letter case tab), Tab advances to the first control (issue 6790).
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() && !crate::fluent_menu::is_open(cx) {
                     cx.stop_propagation();
                     cx.emit(BulkRenameEvent::Close);
+                } else if ev.keystroke.key == "tab" && !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt && !ev.keystroke.modifiers.platform && !crate::fluent_menu::is_open(cx) {
+                    if this.focus.is_focused(window) {
+                        cx.stop_propagation();
+                        if ev.keystroke.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                    }
                 }
             }))
             .child(header)
@@ -711,7 +759,15 @@ impl Render for BulkRename {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{can_bulk_rename, rename_all};
+    use super::{Tab, TabFocus, can_bulk_rename, rename_all, tab_focus_target};
+
+    #[test]
+    fn switching_tabs_targets_the_first_input_or_the_dialog() {
+        assert_eq!(tab_focus_target(Tab::Find), TabFocus::Find);
+        assert_eq!(tab_focus_target(Tab::Pattern), TabFocus::Pattern);
+        assert_eq!(tab_focus_target(Tab::Case), TabFocus::Dialog);
+        assert_eq!(tab_focus_target(Tab::Affix), TabFocus::Prefix);
+    }
 
     #[test]
     fn can_bulk_rename_requires_at_least_two_same_plain_parent_items() {

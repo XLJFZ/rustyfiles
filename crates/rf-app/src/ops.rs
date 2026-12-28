@@ -966,7 +966,9 @@ impl FolderView {
         });
         cx.spawn(async move |this, cx| {
             let Ok(Some((paths, _))) = rx.await else { return };
-            cx.background_spawn(async move { make_shortcuts(&paths, &dir) }).await;
+            if let Err(e) = cx.background_spawn(async move { make_shortcuts(&paths, &dir) }).await {
+                tell_new_item_failed(e, cx);
+            }
             let _ = this.update(cx, |v, cx| v.refresh(cx));
         })
         .detach();
@@ -1507,9 +1509,9 @@ impl FolderView {
     }
 }
 
-/// A new folder or text file could not be made: logged, and told in the active window with Windows' reason (issue 1858: "New Folder
-/// is not working", nothing happened at all).
-fn tell_new_item_failed(e: anyhow::Error, cx: &mut AsyncApp) {
+/// A new folder, text file, shortcut or pasted file could not be made: logged, and told in the active window with Windows' reason
+/// (issue 1858: "New Folder is not working", nothing happened at all).
+pub(crate) fn tell_new_item_failed(e: anyhow::Error, cx: &mut AsyncApp) {
     let text = format!("{}: {}", t!("Yeni öğe oluşturulamadı"), crate::shellless::op_failure_text(&e));
     log::warn!("new item: {e:#}");
     let _ = cx.update(|cx| {
@@ -2264,7 +2266,7 @@ fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
             let _ = view.update(cx, |v, cx| v.expect_new_item(name, true, cx));
         }
-        Err(e) => log::warn!("paste as a file: {e:#}"),
+        Err(e) => tell_new_item_failed(e, cx),
     })
     .detach();
 }
@@ -2294,6 +2296,11 @@ pub(crate) fn write_pasted(what: Pasted, dir: PathBuf, cx: &App) -> Task<anyhow:
 }
 
 pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
+    drag_archive_items_out_then(items, || {});
+}
+
+/// [`drag_archive_items_out`], then `ended` on the drag's thread once the drag is over.
+pub(crate) fn drag_archive_items_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
     #[cfg(windows)]
     let ui_thread = unsafe {
         let tid = windows::Win32::System::Threading::GetCurrentThreadId();
@@ -2317,6 +2324,7 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
         if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, members, handle, cancel) {
             log::warn!("drag: {e:#}");
         }
+        ended();
     });
 }
 
@@ -2340,6 +2348,12 @@ fn drag_large_archive_items_out(items: Vec<PathBuf>) {
 
 /// An OLE drag of `items` out of the window (the selection, or a recent item of the Home page).
 pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
+    drag_paths_out_then(items, || {});
+}
+
+/// [`drag_paths_out`], then `ended` on the drag's thread once the drag is over, dropped or not (the Shelf looks then which of its
+/// items were moved away).
+pub(crate) fn drag_paths_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
     {
         if items.is_empty() {
             return;
@@ -2357,6 +2371,7 @@ pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
             if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("drag: {e:#}");
             }
+            ended();
         });
     }
 }
@@ -2579,6 +2594,20 @@ mod delete_ask_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The windows tell the user from this error (it was only in the log, and Create shortcut looked dead in a read-only folder).
+    #[test]
+    fn a_shortcut_that_cannot_be_made_is_an_error() {
+        let base = std::env::temp_dir().join(format!("rf-no-shortcut-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("a.txt");
+        std::fs::write(&file, b"a").unwrap();
+        let made = super::make_shortcuts(std::slice::from_ref(&file), &base.join("missing"));
+        let nothing = super::make_shortcuts(&[], &base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.is_err());
+        assert!(nothing.is_ok());
+    }
+
     /// A junction inside is moved up as the item it is; what it leads to stays where it is.
     #[cfg(windows)]
     #[test]
@@ -3035,9 +3064,11 @@ fn short_name(target: &std::path::Path, is_dir: bool) -> Option<String> {
 pub(crate) const SHORTCUT_END: &str = if cfg!(target_os = "linux") { "" } else { ".lnk" };
 
 /// Makes a shortcut (.lnk) in `dir` to each of `paths`, never over an existing file ("x.lnk", "x (2).lnk", …), and records them for
-/// Ctrl+Z. Blocks (the shell, the disk): worker thread only.
-pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path) {
+/// Ctrl+Z. The error is that of the first one that could not be made; the others are made all the same. Blocks (the shell, the disk):
+/// worker thread only.
+pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path) -> anyhow::Result<()> {
     let mut made = Vec::new();
+    let mut failed = None;
     for p in paths {
         let stem = short_shortcut_name(p).or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| t!("Kısayol").into());
         let mut link = dir.join(format!("{stem}{SHORTCUT_END}"));
@@ -3048,7 +3079,10 @@ pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path
         }
         match rf_win::shortcut::create(&link, p) {
             Ok(()) => made.push(link),
-            Err(e) => log::warn!("shortcut {link:?}: {e:#}"),
+            Err(e) => {
+                log::warn!("shortcut {link:?}: {e:#}");
+                failed.get_or_insert(e);
+            }
         }
     }
     // Ctrl+Z takes these shortcuts away. Without a record it undid the operation BEFORE them: after a copy of two
@@ -3057,6 +3091,7 @@ pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path
     if !made.is_empty() {
         crate::undo::push(crate::undo::UndoOp::CreatedAll { paths: made });
     }
+    failed.map_or(Ok(()), Err)
 }
 
 /// Whether a drop makes shortcuts instead of moving or copying (issue 862): Alt, or Ctrl+Shift, held at the drop, as in Explorer and as
@@ -3123,7 +3158,9 @@ pub(crate) fn drop_on_program(program: PathBuf, files: Vec<PathBuf>, window: &mu
         let Ok((files, result)) = rx.await else { return };
         match result {
             Ok(Some(dest)) if links && !rf_win::ftp::is_ftp(&dest) => {
-                cx.background_spawn(async move { make_shortcuts(&files, &dest) }).await;
+                if let Err(e) = cx.background_spawn(async move { make_shortcuts(&files, &dest) }).await {
+                    tell_new_item_failed(e, cx);
+                }
             }
             Ok(Some(dest)) if !rf_win::dnd::is_invalid_drop(&files, &dest) => {
                 let kind = rf_win::dnd::default_transfer(&files, &dest, ctrl, shift);

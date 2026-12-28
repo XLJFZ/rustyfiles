@@ -196,6 +196,31 @@ fn list_drives_except(skip: u32) -> Vec<Drive> {
     drives
 }
 
+/// The drive `letter` with its name, for a list that must not wait: one that has not answered by `limit` (a server that is away, a
+/// disk that wakes up) comes without its name and size. None when there is no such drive, or an empty slot of a card reader.
+pub fn drive_within(letter: char, limit: std::time::Duration) -> Option<Drive> {
+    let letter = letter.to_ascii_uppercase();
+    if !letter_present(letter) {
+        // (a mapping that is not connected now has no letter in the system; opening it connects it)
+        let mut waiting = Vec::new();
+        add_remembered(&mut waiting, 0, &remembered_mappings());
+        return waiting.into_iter().find(|d| d.letter == letter);
+    }
+    let kind = kind_of(letter);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("drive info".into()).spawn(move || {
+        let mut drive = volume_of(letter, kind);
+        if kind == DriveKind::Network
+            && let Some(name) = share_of(letter).and_then(|share| mapped_label(&share).or_else(|| share_label(&share)))
+        {
+            drive.label = name;
+        }
+        let _ = tx.send(drive);
+    });
+    let nameless = || Drive { root: PathBuf::from(format!("{letter}:\\")), letter, label: String::new(), kind, total: 0, free: 0, fs: String::new(), external: false, no_media: false };
+    Some(rx.recv_timeout(limit).unwrap_or_else(|_| nameless())).filter(|d| !d.no_media)
+}
+
 /// The network drives Windows remembers for the user (`HKCU\Network\<letter>`, value `RemotePath`), connected now or not: each
 /// letter with its share (`Z`, `\\nas\media`). Only the registry is read.
 pub fn remembered_mappings() -> Vec<(char, String)> {
@@ -381,6 +406,19 @@ pub fn external_bus(letter: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{letter_bit, letters_of_mask, list_drives_except, mask_of_letters, policy_hidden};
+
+    #[test]
+    fn one_drive_is_asked_for_without_waiting_for_it() {
+        let system = std::env::var("SystemDrive").unwrap().chars().next().unwrap();
+        let limit = std::time::Duration::from_secs(5);
+        let drive = super::drive_within(system.to_ascii_lowercase(), limit).unwrap();
+        assert_eq!((drive.letter, drive.kind, drive.total > 0), (system, super::DriveKind::Fixed, true));
+        // (it has had no time to answer: the drive is there all the same)
+        assert_eq!(super::drive_within(system, std::time::Duration::ZERO).unwrap().root, drive.root);
+        let known = super::remembered_mappings();
+        let free = ('A'..='Z').find(|&l| !super::letter_present(l) && !known.iter().any(|(k, _)| *k == l)).unwrap();
+        assert!(super::drive_within(free, limit).is_none() && super::drive_within('1', limit).is_none());
+    }
 
     /// Issues 2294 and 5215: a remembered mapping without a letter in the system is listed as a network drive named by its share; one
     /// that is connected, or hidden by the user, is not listed twice or at all.

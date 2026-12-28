@@ -3,11 +3,12 @@
 //! [`read`] walks the pack headers and PES packets once. What it makes of the streams:
 //! - MPEG audio (stream ids `0xC0..0xDF`): frames, like in a transport stream ([`crate::ts`]);
 //! - AC-3 in private stream 1 (substream `0x80..0x87`, the 4-byte private header cut): frames;
+//! - uncompressed sound in private stream 1 (LPCM, substream `0xA0..0xA7`), when its samples have 16 bits;
 //! - MPEG-1 / MPEG-2 video (`0xE0..0xEF`): the track is listed with its picture size from the
 //!   first sequence header, **without samples**: nothing here decodes MPEG-2 video yet, and its
 //!   pictures do not line up with PES packets, so a sample table would need a picture splitter
 //!   first;
-//! - everything else (DVD subpictures, LPCM, DTS, navigation packets) is ignored.
+//! - everything else (DVD subpictures, LPCM of 20 and 24 bits, DTS, navigation packets) is ignored.
 //!
 //! A sample is read by walking the PES packets from the one it starts in
 //! ([`crate::ts::Layout`] with a packet size of 0). H.264 / HEVC in a program stream (from a
@@ -184,7 +185,7 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                 // which stream: the id, plus the substream for private stream 1
                 let (key, strip) = if id == 0xBD {
                     match body.first() {
-                        Some(&sub) if (0x80..=0x87).contains(&sub) => (id as u16 | (sub as u16) << 8, 4),
+                        Some(&sub) if matches!(sub, 0x80..=0x87 | 0xA0..=0xA7) => (id as u16 | (sub as u16) << 8, 4),
                         _ => continue,
                     }
                 } else {
@@ -195,7 +196,11 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                         video_order.push(key);
                         Stream::Video(Box::new(VideoState { w: 0, h: 0, mpeg2: false, rate_code: 0, split: crate::mpeg2::Splitter::new(), es_pos: 0, map: Vec::new() }))
                     } else {
-                        let format = if id == 0xBD { Format::Ac3 } else { Format::Mpa };
+                        let format = match (id, key >> 8) {
+                            (0xBD, 0xA0..=0xA7) => Format::DvdLpcm,
+                            (0xBD, _) => Format::Ac3,
+                            _ => Format::Mpa,
+                        };
                         es.push(Es::new(&PmtEntry { pid: key, stype: 0, format }));
                         Stream::Audio(es.len() - 1)
                     };
