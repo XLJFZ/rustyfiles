@@ -132,6 +132,19 @@ fn a_hung_host_is_killed_and_restarted() {
 }
 
 #[test]
+fn only_a_host_that_does_not_answer_and_its_first_answer_after_that_are_in_the_log() {
+    let mut w = world();
+    w.procs.waits.extend([ready(101)]);
+    w.procs.waits.extend(std::iter::repeat_n((10_000, Wait::Timeout), 6));
+    w.procs.waits.push_back((1_000, Wait::Extra));
+    w.procs.hung.extend([false, false, true, false, false, false]);
+    w.hotkey.pressed.push_back(true);
+    let (_, lines) = go(&mut w, false);
+    let ticks: Vec<&str> = lines.iter().map(String::as_str).filter(|l| l.contains("Tick")).collect();
+    assert_eq!(ticks, ["event: Tick { host_hung: true }", "event: Tick { host_hung: false }"]);
+}
+
+#[test]
 fn the_host_asking_to_leave_returns_to_explorer() {
     let mut w = world();
     w.procs.waits.extend([ready(101), (3_600_000, Wait::HostExited { pid: 101, code: crate::machine::EXIT_LEAVE })]);

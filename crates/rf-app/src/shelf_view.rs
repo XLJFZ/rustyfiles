@@ -232,6 +232,14 @@ impl Render for ShelfView {
             .border_color(gpui::transparent_black())
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).border_color(drop_line))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                // (the shelf keeps files that exist; items still inside an archive are extracted first, issue 5819)
+                if crate::archive_view::dropped_from_inside(paths.paths()) {
+                    let shelf = cx.entity().downgrade();
+                    crate::archive_view::extract_dropped(cx, paths.paths().to_vec(), move |real, cx| {
+                        let _ = shelf.update(cx, |this, cx| this.add(real, cx));
+                    });
+                    return;
+                }
                 let added = this.add(paths.paths().to_vec(), cx);
                 log::info!("shelf: {added} dropped item(s) added");
             }))

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sort::{SortDir, SortKey};
 
-use super::grid::{GridMetrics, IconSize, Spacing, metrics_spaced};
+use super::grid::{GridMetrics, IconSize, Room, Spacing, metrics_spaced};
 
 pub const STORE_VERSION: u32 = 1;
 
@@ -173,6 +173,9 @@ pub struct Store {
     /// The spacing Explorer's desktop view reported at that import; `None`: the default grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spacing: Option<Spacing>,
+    /// More or less room between the icons than that spacing has (issue 4108).
+    #[serde(default, skip_serializing_if = "Room::is_normal")]
+    pub room: Room,
     /// monitor device path -> "WxH@pct" -> that layout
     #[serde(default)]
     pub layouts: BTreeMap<String, BTreeMap<String, MonitorLayout>>,
@@ -194,6 +197,7 @@ impl Default for Store {
             clock: 0,
             imported_from_explorer: false,
             spacing: None,
+            room: Room::default(),
             layouts: BTreeMap::new(),
             dirty: false,
             blocked: None,
@@ -205,9 +209,10 @@ impl Store {
     pub fn icon_size_step(&self) -> IconSize {
         IconSize::from_px(self.icon_size)
     }
-    /// The grid's metrics for this store's icon size on a display at `scale_percent`: on the imported spacing when there is one.
+    /// The grid's metrics for this store's icon size on a display at `scale_percent`: on the imported spacing when there is one,
+    /// with the room the user chose.
     pub fn metrics_at(&self, scale_percent: u32) -> GridMetrics {
-        metrics_spaced(self.icon_size_step(), scale_percent, self.spacing)
+        metrics_spaced(self.icon_size_step(), scale_percent, self.room.of(self.spacing))
     }
     /// Takes over the spacing Explorer's view reported. Called by the import BEFORE the positions are turned into cells; the cells
     /// stored afterwards are cells of this grid.
@@ -480,6 +485,17 @@ mod tests {
         assert!(matches!(s.save(&path), Err(SaveError::Blocked(_))));
         assert!(path.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue 4108.
+    #[test]
+    fn the_chosen_room_is_written_and_read_back_and_left_out_while_it_is_the_usual_one() {
+        let text = |s: &Store| serde_json::to_string(s).unwrap();
+        assert!(!text(&Store::default()).contains("room"));
+        let s = Store { room: Room::ExtraWide, ..Store::default() };
+        assert!(text(&s).contains("\"room\":\"extra_wide\""));
+        assert_eq!(serde_json::from_str::<Store>(&text(&s)).unwrap().room, Room::ExtraWide);
+        assert_eq!(serde_json::from_str::<Store>("{\"version\":1}").unwrap().room, Room::Normal, "a file from before it");
     }
 
     #[test]

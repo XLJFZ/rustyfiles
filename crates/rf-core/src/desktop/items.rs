@@ -100,17 +100,18 @@ impl DesktopFile {
 
 /// The app's "show hidden" settings, used exactly as the file lists use them (`rf_core::Filter`): hidden items are shown dimmed when
 /// `show_hidden` is on; hidden items that are also system files (desktop.ini) need `show_system` as well; names starting with a dot
-/// count as hidden when `dot_hidden` is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// count as hidden when `dot_hidden` is on; files whose name matches `hide_names` are left out.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Visibility {
     pub show_hidden: bool,
     pub show_system: bool,
     pub dot_hidden: bool,
+    pub hide_names: Vec<String>,
 }
 
 impl Visibility {
     fn accepts(&self, f: &DesktopFile) -> bool {
-        Filter { show_hidden: self.show_hidden, show_system: self.show_system, dot_hidden: self.dot_hidden, ..Default::default() }.accepts(&f.to_entry())
+        Filter { show_hidden: self.show_hidden, show_system: self.show_system, dot_hidden: self.dot_hidden, hide_names: self.hide_names.clone(), ..Default::default() }.accepts(&f.to_entry())
     }
 }
 
@@ -314,6 +315,11 @@ impl DesktopModel {
         self.changed_by(|m| m.vis = vis)
     }
 
+    /// The names to leave out changed; what is shown of hidden items stays as it was.
+    pub fn set_hide_names(&mut self, names: Vec<String>) -> Vec<ItemChange> {
+        self.changed_by(|m| m.vis.hide_names = names)
+    }
+
     /// The names the model knows in a folder (for the watcher to re-check against the disk).
     pub fn known_names(&self, origin: FolderOrigin) -> Vec<String> {
         match origin {
@@ -438,11 +444,24 @@ mod tests {
         assert!(m.items().iter().find(|i| i.name == "secret.txt").unwrap().dimmed);
         assert!(!m.items().iter().find(|i| i.name == "a.txt").unwrap().dimmed);
         // show system as well: desktop.ini appears
-        m.set_visibility(Visibility { show_hidden: true, show_system: true, dot_hidden: false });
+        m.set_visibility(Visibility { show_hidden: true, show_system: true, ..Default::default() });
         assert_eq!(names(&m), ["u:.gitignore", "u:a.txt", "u:desktop.ini", "u:secret.txt"]);
         // dot files count as hidden when asked to
-        m.set_visibility(Visibility { show_hidden: false, show_system: false, dot_hidden: true });
+        m.set_visibility(Visibility { dot_hidden: true, ..Default::default() });
         assert_eq!(names(&m), ["u:a.txt"]);
+    }
+
+    /// Issue 3794: decoy files of a security program on the Desktop, one hidden and one with no attribute at all.
+    #[test]
+    fn files_named_in_the_list_leave_the_desktop_and_come_back() {
+        let mut m = DesktopModel::new(Visibility { show_hidden: true, ..Default::default() });
+        m.set_files(FolderOrigin::User, vec![f("plan.doc"), f("ZZZZZ1757762254.doc"), hidden("!!!!!776999041.doc", 0)]);
+        let names = |m: &DesktopModel| m.items().iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&m).len(), 3);
+        assert_eq!(m.set_hide_names(crate::entry::name_patterns("zzzzz*.doc; !!!!!*")).len(), 2);
+        assert_eq!(names(&m), ["plan.doc"]);
+        assert_eq!(m.set_hide_names(Vec::new()).len(), 2);
+        assert_eq!(names(&m).len(), 3);
     }
 
     #[test]
@@ -451,7 +470,7 @@ mod tests {
         for sh in [false, true] {
             for ss in [false, true] {
                 for dot in [false, true] {
-                    let v = Visibility { show_hidden: sh, show_system: ss, dot_hidden: dot };
+                    let v = Visibility { show_hidden: sh, show_system: ss, dot_hidden: dot, ..Default::default() };
                     let flt = Filter { show_hidden: sh, show_system: ss, dot_hidden: dot, ..Default::default() };
                     for s in &samples {
                         assert_eq!(v.accepts(s), flt.accepts(&s.to_entry()), "{sh} {ss} {dot} {}", s.name);

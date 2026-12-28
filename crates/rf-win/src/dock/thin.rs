@@ -26,7 +26,7 @@ use super::layout::{ICON_REST, MIDDLE_HEIGHT, MIDDLE_RESERVE, Rect, SIDE_HEIGHT,
 /// The thin dock's glass height: the side islands', so the three stand on one line and are one height.
 pub const THIN_HEIGHT: f32 = SIDE_HEIGHT;
 /// An icon of the thin dock, dock units. With the running mark below it (the same 7 and 4 as at full size) it fills the 48 units the
-/// glass has: 12 under the icon's foot, 26 of icon, 10 over its head (`the_icon_and_its_mark_fit_the_thin_glass`). It was 30, which
+/// glass has: 11 under the icon's foot, 26 of icon, 11 over its head (`Squeeze::foot`). It was 30, which
 /// left 6 over the head against 12 under the foot (issue 185: "when the taskbar shrinks the space is less compared to the space
 /// under the icons").
 pub const THIN_ICON: f32 = 26.0;
@@ -126,6 +126,13 @@ impl Squeeze {
 
     pub fn is_full(&self) -> bool {
         self.grow >= 1.0
+    }
+
+    /// How far the icons stand above the glass's bottom edge: half of what the glass leaves around a resting icon, so an icon is in the
+    /// middle of the thin glass as it is in the middle of the full one. (The full dock's 14 was used at every height, which left 8 over
+    /// the icons of the thin dock.)
+    pub fn foot(&self) -> f32 {
+        (self.glass_h - ICON_REST * self.icon) / 2.0
     }
 
     /// The height of the magnification's bell: it is nothing while the dock is thin ("no magnification bell at rest") and comes in with
@@ -449,10 +456,11 @@ impl Model {
         self.band.thin()
     }
 
-    /// Whether the cursor and the open panels must be looked at on a timer: while a window stands on the band, and only then (with
-    /// none the dock is full and nothing follows the pointer). The band is no reason to look: it does not change with what is seen.
+    /// Whether the cursor and the open panels must be looked at on a timer: while a window stands on the band and the dock can grow
+    /// back under the pointer, and only then (with none the dock is full and nothing follows the pointer; with `keep_thin_on_hover`
+    /// neither the pointer nor popups grow it). The band is no reason to look: it does not change with what is seen.
     pub fn needs_polling(&self) -> bool {
-        self.inputs.enabled && self.inputs.stands()
+        self.inputs.enabled && self.inputs.stands() && !self.inputs.keep_thin_on_hover
     }
 
     /// One look of the poller at the cursor and at what is open. `inside`: the cursor is in the [`Zone`] (`None`: the zone is not
@@ -960,6 +968,24 @@ mod tests {
     }
 
     #[test]
+    fn keeping_the_dock_thin_on_hover_stops_polling() {
+        let mut m = Model::new();
+        m.inputs = on(true, false, false);
+        assert!(m.needs_polling());
+        // keep_thin_on_hover disables both hover and popup growth, so the cursor poller is not needed
+        m.inputs.keep_thin_on_hover = true;
+        assert!(!m.needs_polling());
+        // same for an idle-thin dock
+        m.inputs.maximized = false;
+        m.inputs.thin_when_idle = true;
+        m.inputs.idle = true;
+        assert!(!m.needs_polling());
+        // turning keep_thin_on_hover back off resumes polling while a window or idle state stands on the band
+        m.inputs.keep_thin_on_hover = false;
+        assert!(m.needs_polling());
+    }
+
+    #[test]
     fn switching_the_setting_off_while_thin_gives_everything_back_at_once() {
         let mut w = Wiring::new();
         w.m.inputs.maximized = true;
@@ -1097,12 +1123,19 @@ mod tests {
 
     #[test]
     fn the_icon_and_its_mark_fit_the_thin_glass() {
-        // the foot is 12 above the glass's bottom (BASELINE), the mark's lower edge 7 under it and 4 high (dock/look.rs, middle.rs)
-        const BASELINE: f32 = 12.0;
+        // the mark's lower edge is 7 under the icon's foot and the mark 4 high (dock/look.rs, middle.rs)
+        const BASELINE: f32 = (THIN_HEIGHT - THIN_ICON) / 2.0;
         const DOT_DROP: f32 = 7.0;
         const DOT_HEIGHT: f32 = 4.0;
+        assert!((Squeeze::at(0.0).foot() - BASELINE).abs() < 1e-4);
+        assert_eq!(Squeeze::FULL.foot(), (MIDDLE_HEIGHT - ICON_REST) / 2.0);
+        // (as much room over the icon as under it at every height)
+        for k in 0..=20 {
+            let s = Squeeze::at(k as f32 / 20.0);
+            assert!((s.glass_h - s.foot() - ICON_REST * s.icon - s.foot()).abs() < 1e-3, "{s:?}");
+        }
         // (the mark stays inside the glass; the icon too, with at least 4 units over its head)
-        const { assert!(BASELINE - DOT_DROP - DOT_HEIGHT >= 0.0) };
+        const { assert!(BASELINE - DOT_DROP >= 0.0) };
         const { assert!(BASELINE + THIN_ICON < THIN_HEIGHT) };
         const { assert!(THIN_HEIGHT - (BASELINE + THIN_ICON) >= 4.0) };
         // (and about as much room over the head as under the foot, where the mark is: issue 185)
@@ -1112,7 +1145,7 @@ mod tests {
             let glass = px(THIN_HEIGHT, unit);
             let top = px(BASELINE, unit) + px(THIN_ICON, unit);
             assert!(top < glass, "unit {unit}: the icon's top is {top}, the glass {glass}");
-            assert!(px(BASELINE, unit) - px(DOT_DROP, unit) - px(DOT_HEIGHT, unit) >= -1, "unit {unit}: the mark is inside the glass");
+            assert!(px(BASELINE, unit) - px(DOT_DROP, unit) >= 0 && DOT_HEIGHT < DOT_DROP, "unit {unit}: the mark is inside the glass");
         }
     }
 

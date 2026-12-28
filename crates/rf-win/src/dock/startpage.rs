@@ -191,6 +191,12 @@ pub fn page_button_shown(searching: bool, apps_ready: bool) -> bool {
     !searching && apps_ready
 }
 
+/// Whether the page has the list of all apps, so that a click on one of its letters (or F4) opens the letters to jump to: the
+/// all-apps page always (issue 5070: its letters did nothing), the home page when it shows all apps under the pinned ones (`overview`).
+pub fn letters_offered(page: Page, overview: bool) -> bool {
+    page == Page::All || overview
+}
+
 // ---------------------------------------------------------------- the home page's rows
 
 /// What the home page spends its height on.
@@ -455,6 +461,15 @@ mod tests {
         assert!(!backspace_goes_back(Page::All, false), "with text typed it deletes");
         assert!(!backspace_goes_back(Page::Home, true), "the home page has no page behind it");
         assert_eq!(Page::default(), Page::Home, "the panel opens on the home page");
+    }
+
+    /// Issue 5070: the letters of the all-apps page did nothing unless the home page showed all apps too.
+    #[test]
+    fn the_letters_to_jump_to_are_offered_wherever_all_apps_are_listed() {
+        assert!(letters_offered(Page::All, false));
+        assert!(letters_offered(Page::All, true));
+        assert!(letters_offered(Page::Home, true), "the home page lists all apps");
+        assert!(!letters_offered(Page::Home, false), "only the pinned and the recommended ones are there");
     }
 
     #[test]

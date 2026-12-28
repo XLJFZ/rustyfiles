@@ -23,7 +23,7 @@ pub mod search;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LCIDToLocaleName, LOCALE_SISO639LANGNAME2, LOCALE_SLOCALIZEDDISPLAYNAME};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList, HKL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, HKL, ToUnicodeEx, VK_LMENU, VK_RMENU};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_INPUTLANGCHANGEREQUEST};
 
 /// `WM_IME_CONTROL` and its requests (imm.h).
@@ -661,6 +661,28 @@ pub fn of_foreground() -> Option<(isize, isize)> {
     }
 }
 
+/// Whether the Ctrl+Alt of the key being handled is AltGr: the right Alt alone, on a layout that has AltGr. Windows sends that key as
+/// left Ctrl + right Alt, so a really held left Ctrl with the right Alt looks the same and counts too. For the thread that got the key.
+pub fn altgr_held() -> bool {
+    let down = |vk: u16| unsafe { GetKeyState(vk.into()) } < 0;
+    down(VK_RMENU.0) && !down(VK_LMENU.0) && has_altgr(unsafe { GetKeyboardLayout(0) })
+}
+
+/// Whether the right Alt of a layout is AltGr: some key types a character with Ctrl+Alt. Windows has no call that tells it.
+fn has_altgr(layout: HKL) -> bool {
+    let mut state = [0u8; 256];
+    for vk in [0x11, 0xA2, 0x12, 0xA5] {
+        state[vk] = 0x80;
+    }
+    let mut units = [0u16; 8];
+    // (the keys that type: digits, letters and the OEM ones; flag 4 leaves a dead key the user has typed alone)
+    (0x30..=0xE2u32).any(|vk| {
+        let n = unsafe { ToUnicodeEx(vk, 0, &state, &mut units, 4, Some(layout)) };
+        // (below 0 is a dead key; a control character is no text)
+        n < 0 || (n > 0 && units[0] >= 0x20 && units[0] != 0x7F)
+    })
+}
+
 /// The short name Windows' own indicator writes for a layout's language: the three letters of ISO 639-2 in capitals ("ENG", "TUR",
 /// "DEU"). When Windows has no such name for the language, the first letters of its locale name ("EN"); never empty for a layout
 /// that names a language.
@@ -757,6 +779,21 @@ mod tests {
         assert_eq!(lang_id(0x041F_041F), 0x041F);
         assert_eq!(lang_id(0xFFFF_FFFF_F014_0409_u64 as isize), 0x0409);
         assert_eq!(lang_id(0), 0);
+    }
+
+    /// Only the layouts this computer has are asked: loading one would put it in the user's list.
+    #[test]
+    fn a_layout_that_types_with_ctrl_and_alt_has_altgr() {
+        for layout in layouts() {
+            let has = has_altgr(HKL(layout as *mut _));
+            match layout as u32 {
+                // US English and Persian
+                0x0409_0409 | 0x0429_0429 => assert!(!has),
+                // German, Polish (programmers), Turkish Q
+                0x0407_0407 | 0x0415_0415 | 0x041F_041F => assert!(has),
+                _ => {}
+            }
+        }
     }
 
     #[test]

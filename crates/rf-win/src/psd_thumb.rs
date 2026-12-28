@@ -76,10 +76,8 @@ fn read_u64(r: &mut impl Read) -> Option<u64> {
     Some(u64::from_be_bytes(b))
 }
 
-fn read(file: File, size: u32) -> Option<RgbaImage> {
-    let mut r = BufReader::with_capacity(64 << 10, file);
-    let mut h = [0u8; 26];
-    r.read_exact(&mut h).ok()?;
+/// The file's first 26 bytes; `None` when they are not a Photoshop file's, or ask for more than the format allows.
+fn header(h: &[u8; 26]) -> Option<Header> {
     if &h[0..4] != b"8BPS" {
         return None;
     }
@@ -88,9 +86,96 @@ fn read(file: File, size: u32) -> Option<RgbaImage> {
         return None;
     }
     let hd = Header { psb: version == 2, channels: be16(&h[12..14]), height: be32(&h[14..18]), width: be32(&h[18..22]), depth: be16(&h[22..24]), mode: be16(&h[24..26]) };
-    if hd.width == 0 || hd.height == 0 || hd.width > SIDE_MAX || hd.height > SIDE_MAX || hd.channels > CHANNELS_MAX || hd.width as u64 * hd.height as u64 > PIXELS_MAX {
+    let fits = hd.width != 0 && hd.height != 0 && hd.width <= SIDE_MAX && hd.height <= SIDE_MAX && hd.channels <= CHANNELS_MAX && hd.width as u64 * hd.height as u64 <= PIXELS_MAX;
+    fits.then_some(hd)
+}
+
+/// Most bytes a whole picture may take as RGBA (what the image crate allows one picture).
+const WHOLE_MAX: u64 = 512 << 20;
+
+/// The merged image at its full size, its transparency with it, out of the whole file's bytes (DirectLook, the converter).
+///
+/// The `psd` crate did this before. It cut the file up by the lengths it found there without asking whether they fit, so a damaged
+/// file of 34 bytes ended the program (reported privately). Here every length is checked, and the layers are not read at all.
+pub fn whole(b: &[u8]) -> Option<RgbaImage> {
+    let hd = header(b.first_chunk()?)?;
+    let bytes = match hd.depth {
+        8 => 1usize,
+        16 => 2,
+        _ => return None,
+    };
+    // the planes read, and whether the last of them is the transparency (a fourth one in an RGB file)
+    let (planes, alpha) = match (hd.mode, hd.channels) {
+        (1, c) if c >= 1 => (1usize, false),
+        (3, 4) => (4, true),
+        (3, c) if c >= 3 => (3, false),
+        (4, c) if c >= 4 => (4, false),
+        _ => return None,
+    };
+    if hd.width as u64 * hd.height as u64 * 4 > WHOLE_MAX {
         return None;
     }
+    let (w, h) = (hd.width as usize, hd.height as usize);
+    // past the colour mode data, the image resources, and the layers and masks
+    let mut rest = &b[26..];
+    for wide in [false, false, hd.psb] {
+        let len = if wide { u64::from_be_bytes(*rest.first_chunk()?) } else { u32::from_be_bytes(*rest.first_chunk()?) as u64 };
+        let from = if wide { 8 } else { 4 };
+        rest = rest.get(from..)?.get(usize::try_from(len).ok()?..)?;
+    }
+    let compression = be16(rest.first_chunk::<2>()?);
+    let data = &rest[2..];
+    let row_bytes = w * bytes;
+    let mut lens = Vec::new();
+    let mut at = 0usize;
+    if compression == 1 {
+        let entry = if hd.psb { 4 } else { 2 };
+        // (every channel's rows are listed, the ones not read too)
+        at = (hd.channels as usize).checked_mul(h)?.checked_mul(entry)?;
+        let table = data.get(..at)?;
+        lens = table.chunks_exact(entry).take(planes * h).map(|e| if entry == 4 { be32(e) as usize } else { be16(e) as usize }).collect();
+    } else if compression != 0 || data.len() < planes * h * row_bytes {
+        return None;
+    }
+    let mut out = vec![255u8; w * h * 4];
+    let mut row = vec![0u8; row_bytes];
+    for p in 0..planes {
+        for y in 0..h {
+            let len = if compression == 1 { lens[p * h + y] } else { row_bytes };
+            let packed = data.get(at..at.checked_add(len)?)?;
+            at += len;
+            if compression == 1 {
+                unpack_bits(packed, &mut row)?;
+            } else {
+                row.copy_from_slice(packed);
+            }
+            // (the high byte of a 16-bit sample comes first)
+            for (px, v) in out[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4).zip(row.chunks_exact(bytes)) {
+                px[p] = v[0];
+            }
+        }
+    }
+    for px in out.chunks_exact_mut(4) {
+        if planes == 1 {
+            px[1] = px[0];
+            px[2] = px[0];
+        } else if planes == 4 && !alpha {
+            // CMYK is stored inverted (255 = no ink)
+            let k = px[3] as u32;
+            for c in &mut px[..3] {
+                *c = (*c as u32 * k / 255) as u8;
+            }
+            px[3] = 255;
+        }
+    }
+    RgbaImage::from_raw(hd.width, hd.height, out)
+}
+
+fn read(file: File, size: u32) -> Option<RgbaImage> {
+    let mut r = BufReader::with_capacity(64 << 10, file);
+    let mut h = [0u8; 26];
+    r.read_exact(&mut h).ok()?;
+    let hd = header(&h)?;
     // colour mode data
     let len = read_u32(&mut r)? as i64;
     r.seek_relative(len).ok()?;
@@ -172,6 +257,11 @@ fn thumbnail_resource(d: &[u8], bgr: bool) -> Option<RgbaImage> {
         }
     }
     Some(img)
+}
+
+// An 8-bit step spans 257 values. Taking only the high byte biases shadows and highlights (#2171).
+fn to_byte(value: u16) -> u8 {
+    ((u32::from(value) + 128) / 257) as u8
 }
 
 /// The merged image, sampled down to about twice `size` (then resized smoothly to `size` by the caller).
@@ -275,7 +365,7 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8
                 if wide {
                     out[i * 2..i * 2 + 2].copy_from_slice(&value.to_le_bytes());
                 } else {
-                    out[i] = (value >> (8 * (bytes - 1))) as u8;
+                    out[i] = if bytes == 2 { to_byte(value) } else { value as u8 };
                 }
             }
         }
@@ -292,10 +382,10 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8
         if let Some(rgba) = crate::pane_picture::profile_to_srgb(icc, ow as u32, oh as u32, &out, hd.depth) {
             return RgbaImage::from_raw(ow as u32, oh as u32, rgba);
         }
-        // A damaged profile should still show the original high-byte preview.
+        // A damaged profile should give the same preview as an untagged image.
         if wide {
             for i in 0..out.len() / 2 {
-                out[i] = out[2 * i + 1];
+                out[i] = to_byte(u16::from_le_bytes([out[2 * i], out[2 * i + 1]]));
             }
             out.truncate(out.len() / 2);
         }
@@ -321,6 +411,17 @@ fn row_sample(row: &[u8], bytes: usize, x: usize, width: usize) -> u16 {
     let source = row.len() / bytes;
     if source == width {
         return if bytes == 1 { row[x] as u16 } else { be16(&row[2 * x..]) };
+    }
+    // A 16-bit column can straddle two output pixels. Split its weight
+    // instead of rounding both boundaries before the profile transform.
+    if bytes == 2 && source % width != 0 {
+        let (a, b) = (x * source, (x + 1) * source);
+        let (lo, hi) = (a / width, (b - 1) / width);
+        let middle: u64 = row[(lo + 1) * 2..hi * 2].chunks_exact(2).map(|v| u64::from(be16(v))).sum();
+        let sum = u64::from(be16(&row[2 * lo..])) * ((lo + 1) * width - a) as u64
+            + middle * width as u64
+            + u64::from(be16(&row[2 * hi..])) * (b - hi * width) as u64;
+        return ((sum + source as u64 / 2) / source as u64) as u16;
     }
     let edge = |i| (i * source + width / 2) / width;
     let (start, end) = (edge(x), edge(x + 1));
@@ -363,6 +464,51 @@ fn unpack_bits(src: &[u8], dst: &mut [u8]) -> Option<()> {
 mod tests {
     use super::*;
 
+    /// A 2 x 1 file: the header, three empty sections, then `data`.
+    fn small(mode: u16, channels: u16, depth: u16, data: &[u8]) -> Vec<u8> {
+        let mut v = b"8BPS\0\x01\0\0\0\0\0\0".to_vec();
+        v.extend(channels.to_be_bytes());
+        v.extend(1u32.to_be_bytes());
+        v.extend(2u32.to_be_bytes());
+        v.extend(depth.to_be_bytes());
+        v.extend(mode.to_be_bytes());
+        v.extend([0; 12]);
+        v.extend(data);
+        v
+    }
+
+    #[test]
+    fn a_whole_picture_is_read_plain_and_packed() {
+        let px = |b: &[u8]| whole(b).map(|i| i.into_raw());
+        assert_eq!(px(&small(3, 3, 8, &[0, 0, 1, 2, 3, 4, 5, 6])), Some(vec![1, 3, 5, 255, 2, 4, 6, 255]));
+        assert_eq!(px(&small(3, 4, 8, &[0, 0, 1, 2, 3, 4, 5, 6, 7, 8])), Some(vec![1, 3, 5, 7, 2, 4, 6, 8]), "with transparency");
+        assert_eq!(px(&small(1, 1, 16, &[0, 0, 9, 1, 8, 2])), Some(vec![9, 9, 9, 255, 8, 8, 8, 255]));
+        assert_eq!(px(&small(4, 4, 8, &[0, 0, 255, 0, 255, 0, 255, 0, 255, 255])), Some(vec![255, 255, 255, 255, 0, 0, 0, 255]));
+        // rows of 3 bytes (two as they are) and 2 bytes (one repeated)
+        assert_eq!(px(&small(3, 3, 8, &[0, 1, 0, 3, 0, 2, 0, 2, 1, 7, 8, 255, 4, 255, 5])), Some(vec![7, 4, 5, 255, 8, 4, 5, 255]));
+    }
+
+    #[test]
+    fn a_damaged_file_is_no_picture_and_no_panic() {
+        // 34 bytes whose second section says it is 4 GB long
+        let mut huge = small(3, 3, 8, &[])[..30].to_vec();
+        huge.extend(u32::MAX.to_be_bytes());
+        assert_eq!(huge.len(), 34);
+        assert!(whole(&huge).is_none());
+        for good in [small(3, 3, 8, &[0, 0, 1, 2, 3, 4, 5, 6]), small(3, 3, 8, &[0, 1, 0, 3, 0, 2, 0, 2, 1, 7, 8, 255, 4, 255, 5])] {
+            for end in 0..good.len() {
+                assert!(whole(&good[..end]).is_none(), "cut at {end}");
+            }
+            for at in 0..good.len() {
+                for v in [0, 1, 127, 128, 255] {
+                    let mut bad = good.clone();
+                    bad[at] = v;
+                    let _ = whole(&bad);
+                }
+            }
+        }
+    }
+
     #[test]
     fn sampled_rows_keep_low_bytes_and_cover_the_last_column() {
         let row = [0, 30, 60, 100, 255];
@@ -370,6 +516,16 @@ mod tests {
         assert_eq!(row_sample(&row, 1, 1, 2), 178);
         assert_eq!(row_sample(&[0, 255, 1, 1], 2, 0, 1), 256);
         assert_eq!(row_sample(&vec![255; 600_000], 2, 0, 1), 65535);
+    }
+
+    #[test]
+    fn a_shared_16_bit_column_contributes_to_both_pixels() {
+        let row = [0, 0, 255, 255, 0, 0];
+        assert_eq!(row_sample(&row, 2, 0, 2), 21845);
+        assert_eq!(row_sample(&row, 2, 1, 2), 21845);
+        let white = vec![255; 600_000];
+        assert_eq!(row_sample(&white, 2, 0, 7), 65535);
+        assert_eq!(row_sample(&white, 2, 6, 7), 65535);
     }
 
     #[test]
@@ -485,9 +641,14 @@ mod tests {
                     // Same high byte, distinct low bytes. Truncating before a linear-to-sRGB
                     // transform would incorrectly produce black for both samples.
                     let first = v.len() - 36;
-                    v[first..first + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    v[first..first + 6].copy_from_slice(&[0, 0, 0, 255, 255, 0]);
                 }
                 let img = decode(&v).unwrap();
+                if depth == 16 && untagged {
+                    assert_eq!(img.get_pixel(0, 0)[0], 0);
+                    assert_eq!(img.get_pixel(1, 0)[0], 1);
+                    assert_eq!(img.get_pixel(2, 0)[0], 254);
+                }
                 if depth == 16 && !untagged {
                     assert!(img.get_pixel(0, 0)[0] <= 2);
                     assert!(img.get_pixel(1, 0)[0].abs_diff(13) <= 2);

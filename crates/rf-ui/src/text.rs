@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use markdown::mdast as md;
 use gpui::*;
-use crate::selection::{Registration, Selection, TextBlock};
+use crate::selection::{self, Registration, Selection, TextBlock};
 use crate::FluentBuilder as _;
 use crate::tokens::{self, document, radius, space, typography};
 
@@ -133,9 +133,116 @@ struct Page {
 
 impl RenderOnce for Page {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // (a screen reader gets the whole document)
+        if self.doc.blocks.len() > LONG && !window.is_a11y_active() {
+            return LongPage(self).into_any_element();
+        }
         let colors = Colors::of(window, cx);
         div().id(DOCUMENT).w_full().min_w_0().flex().flex_col().gap(space::MD)
             .children(self.doc.blocks.iter().map(|b| render_block(b, colors, None, &self, window, cx)))
+            .into_any_element()
+    }
+}
+
+/// A document of more blocks than this is a [`LongPage`].
+const LONG: usize = 100;
+
+/// A long document builds and lays out only the blocks in sight (issue 3548: 48 KB of short paragraphs, list items and table rows
+/// are thousands of elements, and every frame of a scroll built them all again). Every block is laid out once for its height, and
+/// again when the width or the text style changes; from then on a block out of sight is only its height and its text's place in
+/// the selection.
+struct LongPage(Page);
+
+#[derive(Default)]
+struct Kept {
+    /// What the heights hold for.
+    made_for: Option<(Arc<[Block]>, Pixels, TextStyle, Pixels)>,
+    blocks: Vec<KeptBlock>,
+    height: Option<Pixels>,
+}
+
+struct KeptBlock {
+    height: Pixels,
+    origin: Point<Pixels>,
+    texts: Vec<selection::Block>,
+    /// A picture gets its height when it is loaded, so its block is always laid out: the page would jump when it came into sight.
+    pictures: bool,
+}
+
+impl Kept {
+    fn holds_for(&self, blocks: &Arc<[Block]>, width: Pixels, style: &TextStyle, rem: Pixels) -> bool {
+        self.made_for.as_ref().is_some_and(|(b, w, s, r)| Arc::ptr_eq(b, blocks) && *w == width && s == style && *r == rem)
+    }
+}
+
+/// Whether something from `top`, `height` high, shows between the edges of `clip`.
+fn in_sight(top: Pixels, height: Pixels, clip: &Bounds<Pixels>) -> bool {
+    top < clip.bottom() && top + height > clip.top()
+}
+
+impl Element for LongPage {
+    type RequestLayoutState = Rc<RefCell<Kept>>;
+    type PrepaintState = Vec<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> { Some(DOCUMENT.into()) }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(&mut self, id: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, Rc<RefCell<Kept>>) {
+        let kept = window.with_element_state_mut(id.unwrap(), |slot: &mut Option<Rc<RefCell<Kept>>>, _| slot.get_or_insert_default().clone());
+        // (the first frame has only a guess, one row for each block; `prepaint` measures and asks for the next one)
+        let height = kept.borrow().height.unwrap_or_else(|| window.line_height() * self.0.doc.blocks.len() as f32);
+        let mut style = Style::default();
+        style.size = size(relative(1.).into(), height.into());
+        style.flex_shrink = 0.;
+        (window.request_layout(style, None, cx), kept)
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, kept: &mut Rc<RefCell<Kept>>, window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+        let page = &self.0;
+        let kept = &mut *kept.borrow_mut();
+        let (style, rem, width) = (window.text_style(), window.rem_size(), bounds.size.width);
+        if !kept.holds_for(&page.doc.blocks, width, &style, rem) {
+            kept.blocks.clear();
+            kept.made_for = Some((page.doc.blocks.clone(), width, style, rem));
+        }
+        let colors = Colors::of(window, cx);
+        let gap = space::MD.to_pixels(rem);
+        let mask = window.content_mask();
+        let selection = Selection::for_window(window, cx);
+        let mut shown = Vec::new();
+        let mut origin = bounds.origin;
+        for (i, block) in page.doc.blocks.iter().enumerate() {
+            let height = match kept.blocks.get(i) {
+                Some(k) if !k.pictures && !in_sight(origin.y, k.height, &mask.bounds) => {
+                    selection.keep(&k.texts, origin - k.origin, &mask);
+                    k.height
+                }
+                _ => {
+                    let mut element = render_block(block, colors, None, page, window, cx);
+                    let height = element.layout_as_root(size(AvailableSpace::Definite(width), AvailableSpace::MinContent), window, cx).height;
+                    let before = selection.len();
+                    element.prepaint_at(origin, window, cx);
+                    let block = KeptBlock { height, origin, texts: selection.since(before), pictures: block.has_picture() };
+                    match kept.blocks.get_mut(i) {
+                        Some(k) => *k = block,
+                        None => kept.blocks.push(block),
+                    }
+                    if in_sight(origin.y, height, &mask.bounds) { shown.push(element); }
+                    height
+                }
+            };
+            origin.y += height + gap;
+        }
+        let height = (origin.y - gap - bounds.top()).max(px(0.));
+        if kept.height.replace(height) != Some(height) {
+            // the pane's scroll range follows
+            window.on_next_frame(|window, _| window.refresh());
+        }
+        shown
+    }
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut Rc<RefCell<Kept>>, shown: &mut Vec<AnyElement>, window: &mut Window, cx: &mut App) {
+        for element in shown { element.paint(window, cx); }
     }
 }
 
@@ -147,6 +254,19 @@ enum Block {
     Table(Table),
     Code { text: Arc<Rich>, lang: Option<SharedString> },
     Rule,
+}
+
+impl Block {
+    fn has_picture(&self) -> bool {
+        let flow = |f: &Flow| matches!(f, Flow::Mixed(parts) if parts.iter().any(|p| matches!(p, Piece::Image(_))));
+        match self {
+            Self::Para(f) | Self::Heading { text: f, .. } => flow(f),
+            Self::List { items, .. } => items.iter().any(|i| i.blocks.iter().any(Self::has_picture)),
+            Self::Quote(blocks) => blocks.iter().any(Self::has_picture),
+            Self::Table(t) => t.rows.iter().flatten().any(flow),
+            Self::Code { .. } | Self::Rule => false,
+        }
+    }
 }
 
 struct Item {
@@ -1294,13 +1414,19 @@ impl Element for RichText {
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, paragraph: &mut Rc<Paragraph>, registration: &mut Registration, window: &mut Window, cx: &mut App) {
+        let clip = window.content_mask().bounds;
+        // Skip drawing and per-frame mouse-event registration for paragraphs scrolled out of view (#3548).
+        // Selection bounds and footnote jump targets are registered in `prepaint`, so keeping this cull
+        // in `paint` leaves Ctrl+A, drag-scroll selection, and footnote jumps working.
+        if !bounds.intersects(&clip) {
+            return;
+        }
         let selected = registration.range();
         let selection = cx.global::<crate::Theme>().selection();
         let laid = paragraph.laid.borrow();
         let lh = laid.line_height;
-        let clip = window.content_mask().bounds;
         if lh <= px(0.) { return; }
-        let first = ((clip.top() - bounds.top()) / lh).floor() as usize;
+        let first = ((clip.top() - bounds.top()).max(px(0.)) / lh).floor() as usize;
         for (i, row) in laid.rows.iter().enumerate().skip(first) {
             let origin = point(bounds.left(), bounds.top() + lh * i as f32);
             if origin.y >= clip.bottom() { break; }
@@ -1491,6 +1617,22 @@ mod tests {
         assert_eq!(column_alignment(table.align.get(1), table.rtl), TextAlign::Center);
         assert_eq!(lang.as_ref().unwrap().as_str(), "text");
         assert_eq!(text.literal(), "a    b\nשלום");
+    }
+
+    /// Issue 3548: a block out of sight is not built again, except one with a picture, whose height is known only once it is loaded.
+    #[test]
+    fn a_long_page_builds_what_is_in_sight_and_every_picture() {
+        use gpui::{Bounds, point, px, size};
+        let clip = Bounds::new(point(px(0.), px(100.)), size(px(300.), px(200.)));
+        for (top, height, shows) in [(0., 100., false), (0., 101., true), (150., 10., true), (0., 900., true), (299., 5., true), (300., 5., false)] {
+            assert_eq!(super::in_sight(px(top), px(height), &clip), shows, "{top} {height}");
+        }
+        for (source, picture) in [
+            ("text", false), ("# title", false), ("- a\n- b", false), ("|a|\n|-|\n|b|", false), ("~~~\n![a](b.png)\n~~~", false),
+            ("a ![a](b.png)", true), ("# ![a](b.png)", true), ("- a\n  - ![a](b.png)", true), ("> ![a](b.png)", true), ("|a|\n|-|\n|![a](b.png)|", true),
+        ] {
+            assert_eq!(parse(source).blocks[0].has_picture(), picture, "{source:?}");
+        }
     }
 
     #[test]

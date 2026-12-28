@@ -3,7 +3,7 @@
 //! * JPEG (and other formats whose property handler accepts it): only the EXIF orientation
 //!   tag changes — lossless, instant, honored by Explorer, Photos, browsers and our own
 //!   thumbnails (they come from the shell).
-//! * PNG, BMP, TIFF, GIF (single frame), ICO…: the pixels are rotated through WIC and written
+//! * PNG, BMP, TIFF, GIF (single frame): the pixels are rotated through WIC and written
 //!   back in the same container format (lossless for those formats), via a temp file that
 //!   replaces the original only once it is complete.
 //!
@@ -27,10 +27,10 @@ use windows::core::PCWSTR;
 use crate::shell::ensure_com;
 use crate::wide::wide;
 
-/// Formats we can rotate.
+/// Formats we can rotate. Windows reads WebP and icons but has no encoder for either, so a turned one could not be written back.
 pub fn can_rotate(p: &Path) -> bool {
     let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    matches!(e.as_str(), "jpg" | "jpeg" | "jfif" | "jpe" | "png" | "bmp" | "tif" | "tiff" | "gif" | "ico" | "heic" | "webp")
+    matches!(e.as_str(), "jpg" | "jpeg" | "jfif" | "jpe" | "png" | "bmp" | "tif" | "tiff" | "gif" | "heic")
 }
 
 fn uses_orientation_tag(p: &Path) -> bool {
@@ -53,6 +53,7 @@ pub fn next_orientation(cur: u16, clockwise: bool) -> u16 {
 /// Rotates one image by 90° (clockwise or counter-clockwise).
 pub fn rotate(path: &Path, clockwise: bool) -> anyhow::Result<()> {
     anyhow::ensure!(can_rotate(path), crate::tr::tr("Bu dosya türü döndürülemez"));
+    crate::fileops::refuse_look_alike(path)?;
     ensure_com();
     if uses_orientation_tag(path) {
         match rotate_by_tag(path, clockwise) {
@@ -148,6 +149,16 @@ fn rotate_pixels(path: &Path, clockwise: bool) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_formats_that_can_be_written_are_offered() {
+        for yes in ["a.jpg", "a.JPEG", "a.png", "a.bmp", "a.tif", "a.gif", "a.heic"] {
+            assert!(can_rotate(Path::new(yes)), "{yes}");
+        }
+        for no in ["a.webp", "a.ico", "a.txt", "a"] {
+            assert!(!can_rotate(Path::new(no)), "{no}");
+        }
+    }
 
     #[test]
     fn orientation_cycle() {

@@ -86,7 +86,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
     let frac = cur as f32 / max_stop as f32;
     let track_color = if enabled { p.accent } else { p.text_tertiary };
     let mut stop_row = h_flex().absolute().inset_0();
-    for i in 0..stops_count {
+    for i in (0..stops_count).map(|i| crate::rtl::place_from_the_left(i, stops_count, gpui::layout_rtl())) {
         let w = weak.clone();
         stop_row = stop_row.child(
             div()
@@ -114,7 +114,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(track_color).w(relative(frac))),
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(track_color).w(relative(frac))),
         )
         .child(
             div()

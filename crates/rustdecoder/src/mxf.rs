@@ -402,7 +402,8 @@ impl Set {
         if sz != 16 {
             return Vec::new();
         }
-        (0..n as usize).filter_map(|i| b.get(8 + i * 16..8 + i * 16 + 16)?.try_into().ok()).collect()
+        // (`map_while`: the count is the file's word, up to four thousand million, and ends where its bytes do)
+        (0..n as usize).map_while(|i| b.get(8 + i * 16..8 + i * 16 + 16)?.try_into().ok()).collect()
     }
 }
 
@@ -435,7 +436,7 @@ fn parse_primer(v: &[u8]) -> Vec<(u16, [u8; 16])> {
     if sz != 18 {
         return Vec::new();
     }
-    (0..n as usize).filter_map(|i| Some((u16be(v, 8 + i * 18)?, v.get(10 + i * 18..26 + i * 18)?.try_into().ok()?))).collect()
+    (0..n as usize).map_while(|i| Some((u16be(v, 8 + i * 18)?, v.get(10 + i * 18..26 + i * 18)?.try_into().ok()?))).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -855,19 +856,17 @@ pub fn parse<R: Read + Seek>(r: &mut R) -> Result<Mxf> {
     segs.sort_by_key(|s| s.start);
     let index_rate = segs.first().map(|s| s.rate).unwrap_or((0, 0));
     let ebc = segs.iter().map(|s| s.edit_unit_byte_count).find(|&e| e > 0).unwrap_or(0);
-    let mut entries: Vec<Option<IdxEntry>> = Vec::new();
+    // (by position: a segment says itself where it starts, and one entry far out made a table of over a gigabyte)
+    let mut entries: std::collections::BTreeMap<usize, IdxEntry> = Default::default();
     for s in &segs {
         for (i, e) in s.entries.iter().enumerate() {
-            let at = s.start + i as i64;
+            let at = s.start.saturating_add(i as i64);
             if (0..SAMPLES_MAX as i64).contains(&at) {
-                if entries.len() <= at as usize {
-                    entries.resize(at as usize + 1, None);
-                }
-                entries[at as usize] = Some(*e);
+                entries.insert(at as usize, *e);
             }
         }
     }
-    let have_entries = entries.iter().filter(|e| e.is_some()).count();
+    let have_entries = entries.len();
     // key frame: it points at itself and no prediction flags (0x30 forward / backward, 0x03) are set
     let entry_key = |e: &IdxEntry| e.key_frame_offset == 0 && e.flags & 0x33 == 0;
 
@@ -924,7 +923,7 @@ pub fn parse<R: Read + Seek>(r: &mut R) -> Result<Mxf> {
                         frames.push((off, ebc, true));
                     }
                 } else {
-                    let list: Vec<&IdxEntry> = entries.iter().flatten().collect();
+                    let list: Vec<&IdxEntry> = entries.values().collect();
                     for (i, e) in list.iter().enumerate() {
                         let o = e.stream_offset;
                         let end = list.get(i + 1).map_or(st.total, |n| n.stream_offset);
@@ -940,7 +939,7 @@ pub fn parse<R: Read + Seek>(r: &mut R) -> Result<Mxf> {
                     if e.len > u32::MAX as u64 {
                         break;
                     }
-                    let entry = if index_matches { entries.get(n).copied().flatten() } else { None };
+                    let entry = if index_matches { entries.get(&n).copied() } else { None };
                     let key = match entry {
                         Some(x) => intra || entry_key(&x),
                         None => match pc {
@@ -965,8 +964,7 @@ pub fn parse<R: Read + Seek>(r: &mut R) -> Result<Mxf> {
             let mut delay = 0i64;
             if (index_matches || clip) && have_entries > 0 && !intra {
                 let mut inv: Vec<Option<i64>> = vec![None; total];
-                for (x, e) in entries.iter().enumerate() {
-                    let Some(e) = e else { continue };
+                for (&x, e) in &entries {
                     delay = delay.max(e.temporal_offset as i64);
                     let s = x as i64 + e.temporal_offset as i64;
                     if (0..total as i64).contains(&s) {
@@ -1086,7 +1084,7 @@ pub fn parse<R: Read + Seek>(r: &mut R) -> Result<Mxf> {
             None => (0, 0, None),
         };
         let (channels, sample_rate) = match &t.sound {
-            Some(s) => (s.channels as u16, timescale),
+            Some(s) => (s.channels.min(u16::MAX as u32) as u16, timescale),
             None => (0, 0),
         };
         out_tracks.push(Track {
@@ -1127,7 +1125,7 @@ pub fn parse<R: Read + Seek>(r: &mut R) -> Result<Mxf> {
         primer,
         tracks: kept,
         index_segments: index.len(),
-        index_entries: (have_entries, entries.iter().flatten().filter(|e| e.temporal_offset != 0).count(), entries.iter().flatten().filter(|e| e.flags & 0x80 != 0).count()),
+        index_entries: (have_entries, entries.values().filter(|e| e.temporal_offset != 0).count(), entries.values().filter(|e| e.flags & 0x80 != 0).count()),
         edit_unit_byte_count: ebc,
         file_package: res.file_package,
         material_package: res.material_package,

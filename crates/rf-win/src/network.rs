@@ -110,15 +110,20 @@ pub fn network_shortcuts() -> Vec<(String, PathBuf)> {
     let Some(dir) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Network Shortcuts")) else {
         return Vec::new();
     };
+    shortcuts_in(&dir)
+}
+
+fn shortcuts_in(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<(String, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let p = e.path();
             let lnk = p.join("target.lnk");
-            let target = crate::shortcut::resolve(&lnk).ok()?.target;
+            let mut target = crate::shortcut::resolve(&lnk).ok()?.target;
             if target.as_os_str().is_empty() {
-                return None;
+                // an FTP site has no path, only an address: without this it was missing from the network locations
+                target = crate::shortcut::ftp_address(&lnk)?;
             }
             Some((e.file_name().to_string_lossy().into_owned(), target))
         })
@@ -138,7 +143,7 @@ pub fn restore_remembered_drives() -> Vec<(char, u32)> {
     // (in mpr.dll but not in the SDK's import library: looked up at run time)
     type Restore = unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, i32) -> u32;
     let restore: Option<Restore> = unsafe {
-        windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("mpr.dll"))
+        crate::load_system_dll(windows::core::w!("mpr.dll"))
             .ok()
             .and_then(|m| windows::Win32::System::LibraryLoader::GetProcAddress(m, windows::core::s!("WNetRestoreSingleConnectionW")))
             .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Restore>(f))
@@ -234,7 +239,7 @@ pub fn sign_in(place: &SignInPlace) -> bool {
             // (in mpr.dll but not in the SDK's import library: looked up at run time, as in `restore_remembered_drives`)
             type Restore = unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, i32) -> u32;
             let restore: Option<Restore> = unsafe {
-                windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("mpr.dll"))
+                crate::load_system_dll(windows::core::w!("mpr.dll"))
                     .ok()
                     .and_then(|m| windows::Win32::System::LibraryLoader::GetProcAddress(m, windows::core::s!("WNetRestoreSingleConnectionW")))
                     .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Restore>(f))
@@ -298,6 +303,33 @@ mod tests {
         assert_eq!(server_root(Path::new(r"\\nas\share")), None);
         assert_eq!(server_root(Path::new(r"\\?\C:\x")), None);
         assert_eq!(server_root(Path::new(r"C:\x")), None);
+    }
+
+    #[test]
+    fn an_ftp_site_added_in_windows_is_listed() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::{ILFree, IShellLinkW, SHParseDisplayName, ShellLink};
+        use windows::core::{Interface, PCWSTR, w};
+        crate::shell::ensure_com();
+        let dir = std::env::temp_dir().join(format!("rf-netloc-{}", std::process::id()));
+        let place = dir.join("Phone");
+        std::fs::create_dir_all(&place).unwrap();
+        unsafe {
+            let mut pidl = std::ptr::null_mut();
+            SHParseDisplayName(w!("ftp://192.0.2.1/"), None, &mut pidl, 0, None).unwrap();
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetIDList(pidl).unwrap();
+            ILFree(Some(pidl));
+            let to = crate::wide::wide(place.join("target.lnk"));
+            link.cast::<IPersistFile>().unwrap().Save(PCWSTR(to.as_ptr()), true).unwrap();
+        }
+        let plain = crate::shortcut::resolve(&place.join("target.lnk")).unwrap().target;
+        let got = shortcuts_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("GetPath gave {plain:?}, listed {got:?}");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "Phone");
+        assert!(got[0].1.to_string_lossy().trim_end_matches('/').eq_ignore_ascii_case("ftp://192.0.2.1"), "{got:?}");
     }
 
     #[test]
@@ -425,7 +457,10 @@ pub fn net_command_line(c: NetCmd) -> (&'static str, &'static [&'static str]) {
 /// Starts `c` and returns at once: the program runs on its own, a thread only waits for it to end (so it is not left a zombie).
 pub fn run_net_command(c: NetCmd) {
     let (program, args) = net_command_line(c);
-    std::thread::spawn(move || match std::process::Command::new(program).args(args).spawn() {
+    // (by its full path: by the name alone a program of that name beside ours would be started. Explorer is not in System32)
+    let system = crate::dock::taskmgr::system_dir();
+    let path = if program == "explorer.exe" { system.parent().unwrap_or(&system).join(program) } else { system.join(program) };
+    std::thread::spawn(move || match std::process::Command::new(path).args(args).spawn() {
         Ok(mut child) => {
             let _ = child.wait();
         }

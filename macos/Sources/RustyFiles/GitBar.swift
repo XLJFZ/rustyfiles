@@ -34,7 +34,14 @@ enum GitRepo {
             case .failure(let why): return (-1, Data(), why.text)
             }
         }
-        return exec(pre + args, in: dir, quiet: reads || args.first == "status")
+        return exec(pre + Self.withSubmodulesClosed(args), in: dir, quiet: reads || args.first == "status")
+    }
+
+    /// `status` compares a submodule by its checked-out commit only and never reads its work tree,
+    /// whatever .gitmodules or the caller says (as rf-win/src/git.rs does).
+    static func withSubmodulesClosed(_ args: [String]) -> [String] {
+        guard args.first == "status" else { return args }
+        return ["status", "--ignore-submodules=dirty"] + args.dropFirst().filter { !$0.hasPrefix("--ignore-submodules") }
     }
 
     /// For every git: the file monitor and the untracked cache are programs or files the repository

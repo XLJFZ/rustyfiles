@@ -97,7 +97,9 @@ pub fn run(args: &[String]) -> i32 {
     let mut last = (Instant::now() - Duration::from_secs(1), -1i32);
     let mut progress = |p: f32| {
         let permille = (p.clamp(0.0, 1.0) * 1000.0) as i32;
-        if permille != last.1 && (last.0.elapsed() >= Duration::from_millis(100) || permille == 1000) {
+        // (also when the number has not moved for two seconds: the file manager ends a helper that is silent for `SILENCE`, and a long
+        // file, or one of no known length, can stay at the same thousandth for that long)
+        if (permille != last.1 && (last.0.elapsed() >= Duration::from_millis(100) || permille == 1000)) || last.0.elapsed() >= Duration::from_secs(2) {
             last = (Instant::now(), permille);
             say(&format!("P {permille}"));
         }

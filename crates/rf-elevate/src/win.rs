@@ -23,7 +23,7 @@ use windows::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetVolumeInformationW, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     WriteFile,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PeekNamedPipe,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
@@ -49,7 +49,8 @@ pub fn user_sid() -> Option<String> {
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
+        // (whole u64s: the TOKEN_USER read from it holds a pointer, which a buffer of bytes need not be aligned for)
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
         let ok = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as *mut _), len, &mut len);
         let _ = CloseHandle(token);
         ok.ok()?;
@@ -78,9 +79,17 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// `C:\Program Files` (the native one: ProgramW6432 is set for every process on a 64-bit Windows, ProgramFiles otherwise).
+/// `C:\Program Files`, asked of Windows. Not of the environment: a user can set its variables, and the task that runs with
+/// administrator rights must never start a program from a folder the user can write to (reported privately).
 fn program_files() -> PathBuf {
-    std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: the string is Windows' own and is freed once copied.
+    unsafe {
+        let Ok(p) = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) else { return PathBuf::from(r"C:\Program Files") };
+        let path = p.to_string().ok().filter(|s| !s.is_empty());
+        CoTaskMemFree(Some(p.0 as *const _));
+        path.map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from)
+    }
 }
 
 /// Where the task's copy of the helper lies.
@@ -246,7 +255,8 @@ fn read_line(h: HANDLE) -> Option<String> {
             break;
         }
     }
-    let end = out.iter().position(|&c| c == b'\n').unwrap_or(out.len());
+    // (a line that did not end is a request cut in two, and half a request is not answered)
+    let end = out.iter().position(|&c| c == b'\n')?;
     String::from_utf8(out[..end].to_vec()).ok()
 }
 
@@ -408,8 +418,9 @@ fn may_list(sd: &[u8], token: &ClientToken) -> bool {
         return false;
     }
     let mapping = GENERIC_MAPPING { GenericRead: FILE_GENERIC_READ.0, GenericWrite: FILE_GENERIC_WRITE.0, GenericExecute: FILE_GENERIC_EXECUTE.0, GenericAll: FILE_ALL_ACCESS.0 };
-    let mut privileges = [0u8; 256];
-    let mut privileges_len = privileges.len() as u32;
+    // (u64s, so that it is aligned for the PRIVILEGE_SET written into it)
+    let mut privileges = [0u64; 32];
+    let mut privileges_len = size_of_val(&privileges) as u32;
     let (mut granted, mut status) = (0u32, windows::core::BOOL(0));
     let checked = unsafe {
         AccessCheck(psd, token.0, FILE_LIST_DIRECTORY.0, &mapping, Some(privileges.as_mut_ptr() as *mut PRIVILEGE_SET), &mut privileges_len, &mut granted, &mut status)
@@ -540,7 +551,18 @@ fn save_shortcut_com(path: &Path, d: &crate::ShortcutDetails) -> windows::core::
         // Startup folder at every sign-in). The pipe takes requests from any program of this user, so a change of what it starts is
         // never made silently: this helper asks in its own window, which runs with administrator rights, so that no program of the
         // user can press its buttons (Windows keeps a lower program's input away from it). Reported privately.
-        if new_target != old_target || d.args != old_args || d.working_dir != old_dir {
+        let mut icon_buf = vec![0u16; 32768];
+        let mut old_index = 0i32;
+        let _ = link.GetIconLocation(&mut icon_buf, &mut old_index);
+        let old_icon = from_wide(&icon_buf);
+        // An icon on another computer makes every user who sees the shortcut sign in there: not through this helper (reported
+        // privately). One that is there already may stay.
+        if d.icon != old_icon && crate::is_remote_path(&d.icon) {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, "an icon on another computer is not set through the helper"));
+        }
+        // (a hotkey starts the shortcut, for every user, without it being clicked: asked about too)
+        let old_hotkey = link.GetHotkey().unwrap_or(0);
+        if new_target != old_target || d.args != old_args || d.working_dir != old_dir || (d.hotkey != old_hotkey && d.hotkey != 0) {
             if !confirm_shortcut_change(path, &old_target, &old_args, &new_target, &d.args, &d.working_dir) {
                 return Err(windows::core::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, "the change was not confirmed"));
             }
@@ -572,45 +594,80 @@ fn save_shortcut_com(path: &Path, d: &crate::ShortcutDetails) -> windows::core::
     Ok(())
 }
 
-/// Asks, in the helper's own window, whether a shortcut shared by all users may start something else from now on. Turkish or Russian
-/// when Windows' display language is one of them, else English (the helper carries no translations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogLang {
+    English,
+    Turkish,
+    Russian,
+    ChineseSimplified,
+    ChineseTraditional,
+}
+
+/// Picks the built-in dialog language from Windows' UI language id (`GetUserDefaultUILanguage`), falling back to English.
+/// The helper keeps its few confirmation strings inline rather than loading the main application's translation files.
+fn dialog_lang(lang_id: u16) -> DialogLang {
+    match lang_id & 0x3FF {
+        0x1F => DialogLang::Turkish,
+        0x19 => DialogLang::Russian,
+        0x04 => match lang_id {
+            // 0x0004 (zh-Hans), 0x0804 (zh-CN), 0x1004 (zh-SG)
+            0x0004 | 0x0804 | 0x1004 => DialogLang::ChineseSimplified,
+            // 0x0404 (zh-TW), 0x0C04 (zh-HK), 0x1404 (zh-MO), 0x7C04 (zh-Hant)
+            _ => DialogLang::ChineseTraditional,
+        },
+        _ => DialogLang::English,
+    }
+}
+
+/// Asks, in the helper's own window, whether a shortcut shared by all users may start something else from now on.
 fn confirm_shortcut_change(path: &Path, old_target: &str, old_args: &str, target: &str, args: &str, dir: &str) -> bool {
     use windows::Win32::Globalization::GetUserDefaultUILanguage;
     use windows::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let lang = unsafe { GetUserDefaultUILanguage() } & 0x3FF;
-    let turkish = lang == 0x1F;
-    let russian = lang == 0x19;
     let line = |t: &str, a: &str| if a.is_empty() { t.to_string() } else { format!("{t} {a}") };
-    let (title, text) = if russian {
-        (
+    let (title, text) = match dialog_lang(unsafe { GetUserDefaultUILanguage() }) {
+        DialogLang::Russian => (
             "rustyfiles — помощник администратора",
             format!(
                 "Программа хочет изменить общий для всех пользователей ярлык \"{name}\".\n\nСейчас он запускает:\n{}\n\nТеперь будет запускать:\n{}\nРабочая папка: {dir}\n\nЭто изменение сделали вы? Если не уверены, нажмите «Нет».",
                 line(old_target, old_args),
                 line(target, args)
             ),
-        )
-    } else if turkish {
-        (
+        ),
+        DialogLang::Turkish => (
             "rustyfiles yönetici yardımcısı",
             format!(
                 "Tüm kullanıcıların kısayolu \"{name}\" değiştirilmek isteniyor.\n\nŞimdi başlattığı:\n{}\n\nBundan sonra başlatacağı:\n{}\nÇalışma klasörü: {dir}\n\nBu değişikliği siz mi yaptınız? Emin değilseniz Hayır'a basın.",
                 line(old_target, old_args),
                 line(target, args)
             ),
-        )
-    } else {
-        (
+        ),
+        DialogLang::ChineseSimplified => (
+            "rustyfiles 管理员辅助程序",
+            format!(
+                "某个程序正尝试更改所有用户共享的快捷方式“{name}”。\n\n当前目标：\n{}\n\n更改后的目标：\n{}\n起始位置：{dir}\n\n此操作是您发起的吗？如果不确定，请选择“否”。",
+                line(old_target, old_args),
+                line(target, args)
+            ),
+        ),
+        DialogLang::ChineseTraditional => (
+            "rustyfiles 系統管理員輔助程式",
+            format!(
+                "某個程式正嘗試變更所有使用者共用的捷徑「{name}」。\n\n目前的目標：\n{}\n\n變更後的目標：\n{}\n開始位置：{dir}\n\n這是您發起的操作嗎？如果不確定，請選擇「否」。",
+                line(old_target, old_args),
+                line(target, args)
+            ),
+        ),
+        DialogLang::English => (
             "rustyfiles administrator helper",
             format!(
                 "A program wants to change the shortcut \"{name}\", which all users share.\n\nIt starts now:\n{}\n\nIt would start from now on:\n{}\nStart in: {dir}\n\nDid you make this change? If you are not sure, choose No.",
                 line(old_target, old_args),
                 line(target, args)
             ),
-        )
+        ),
     };
     let answer = unsafe {
         MessageBoxW(
@@ -634,35 +691,34 @@ fn public_desktop() -> Option<PathBuf> {
     Some(std::fs::canonicalize(&raw).unwrap_or(raw))
 }
 
-/// Asks, in the helper's own window, whether these items of the desktop every account shares may be deleted for good. Turkish or Russian
-/// when Windows' display language is one of them, else English (the helper carries no translations).
+/// Asks, in the helper's own window, whether these items of the desktop every account shares may be deleted for good.
 fn confirm_shared_delete(names: &[String]) -> bool {
     use windows::Win32::Globalization::GetUserDefaultUILanguage;
     use windows::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
     };
-    let lang = unsafe { GetUserDefaultUILanguage() } & 0x3FF;
-    let turkish = lang == 0x1F;
-    let russian = lang == 0x19;
-    let mut list: String = names.iter().take(12).map(|n| format!("\n  {n}")).collect();
-    if names.len() > 12 {
-        list.push_str(&format!("\n  … (+{})", names.len() - 12));
-    }
-    let (title, text) = if russian {
-        (
+    let list: String = names.iter().map(|n| format!("\n  {n}")).collect();
+    let (title, text) = match dialog_lang(unsafe { GetUserDefaultUILanguage() }) {
+        DialogLang::Russian => (
             "rustyfiles — помощник администратора",
             format!("Эти объекты с общего рабочего стола всех учётных записей будут удалены у всех и навсегда:\n{list}\n\nВы это запрашивали? Если не уверены, нажмите «Нет»."),
-        )
-    } else if turkish {
-        (
+        ),
+        DialogLang::Turkish => (
             "rustyfiles yönetici yardımcısı",
             format!("Bütün hesapların masaüstündeki şu öğeler herkes için kalıcı olarak silinecek:\n{list}\n\nBunu siz mi istediniz? Emin değilseniz Hayır'a basın."),
-        )
-    } else {
-        (
+        ),
+        DialogLang::ChineseSimplified => (
+            "rustyfiles 管理员辅助程序",
+            format!("将永久删除公共桌面上的以下项目，所有用户都将受到影响：\n{list}\n\n此操作是您发起的吗？如果不确定，请选择“否”。"),
+        ),
+        DialogLang::ChineseTraditional => (
+            "rustyfiles 系統管理員輔助程式",
+            format!("將永久刪除公用桌面上的下列項目，所有使用者都會受到影響：\n{list}\n\n這是您發起的操作嗎？如果不確定，請選擇「否」。"),
+        ),
+        DialogLang::English => (
             "rustyfiles administrator helper",
             format!("These items of the desktop every account shares will be deleted for everyone, for good:\n{list}\n\nDid you ask for this? If you are not sure, choose No."),
-        )
+        ),
     };
     let answer = unsafe {
         MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL)
@@ -689,7 +745,8 @@ fn serve_delete_shared(pipe: HANDLE, paths: &[String]) {
         items.push(p);
     }
     let names: Vec<String> = items.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-    if !confirm_shared_delete(&names) {
+    // (every name is shown: what the question does not name is not deleted. Many are asked about in turns, all before the first goes)
+    if !names.chunks(25).all(confirm_shared_delete) {
         write_line(pipe, "declined");
         return;
     }
@@ -822,14 +879,17 @@ fn confirm_usb(stop: Option<char>, what: &str) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
     };
-    let lang = unsafe { GetUserDefaultUILanguage() } & 0x3FF;
-    let (title, text) = match (lang, stop) {
-        (0x19, Some(l)) => ("rustyfiles — помощник администратора", format!("Принудительно остановить USB-диск {l}:?\n\nФайлы, которые сейчас записываются на него, могут быть потеряны. Если вы этого не просили, нажмите «Нет».")),
-        (0x19, None) => ("rustyfiles — помощник администратора", format!("Снова включить это USB-устройство?\n\n  {what}\n\nЕсли вы этого не просили, нажмите «Нет».")),
-        (0x1F, Some(l)) => ("rustyfiles yönetici yardımcısı", format!("{l}: USB sürücüsü zorla durdurulsun mu?\n\nŞu anda ona yazılan dosyalar kaybolabilir. Bunu siz istemediyseniz Hayır'ı seçin.")),
-        (0x1F, None) => ("rustyfiles yönetici yardımcısı", format!("Bu USB aygıtı yeniden açılsın mı?\n\n  {what}\n\nBunu siz istemediyseniz Hayır'ı seçin.")),
-        (_, Some(l)) => ("rustyfiles administrator helper", format!("Force-stop the USB drive {l}:?\n\nFiles being written to it now can be lost. If you did not ask for this, choose No.")),
-        (_, None) => ("rustyfiles administrator helper", format!("Turn this USB device back on?\n\n  {what}\n\nIf you did not ask for this, choose No.")),
+    let (title, text) = match (dialog_lang(unsafe { GetUserDefaultUILanguage() }), stop) {
+        (DialogLang::Russian, Some(l)) => ("rustyfiles — помощник администратора", format!("Принудительно остановить USB-диск {l}:?\n\nФайлы, которые сейчас записываются на него, могут быть потеряны. Если вы этого не просили, нажмите «Нет».")),
+        (DialogLang::Russian, None) => ("rustyfiles — помощник администратора", format!("Снова включить это USB-устройство?\n\n  {what}\n\nЕсли вы этого не просили, нажмите «Нет».")),
+        (DialogLang::Turkish, Some(l)) => ("rustyfiles yönetici yardımcısı", format!("{l}: USB sürücüsü zorla durdurulsun mu?\n\nŞu anda ona yazılan dosyalar kaybolabilir. Bunu siz istemediyseniz Hayır'ı seçin.")),
+        (DialogLang::Turkish, None) => ("rustyfiles yönetici yardımcısı", format!("Bu USB aygıtı yeniden açılsın mı?\n\n  {what}\n\nBunu siz istemediyseniz Hayır'ı seçin.")),
+        (DialogLang::ChineseSimplified, Some(l)) => ("rustyfiles 管理员辅助程序", format!("是否强制停止 USB 驱动器（{l}:）？\n\n正在写入该驱动器的文件可能会丢失。如果此操作不是您发起的，请选择“否”。")),
+        (DialogLang::ChineseSimplified, None) => ("rustyfiles 管理员辅助程序", format!("是否重新启用此 USB 设备？\n\n  {what}\n\n如果此操作不是您发起的，请选择“否”。")),
+        (DialogLang::ChineseTraditional, Some(l)) => ("rustyfiles 系統管理員輔助程式", format!("是否強制停止 USB 磁碟機（{l}:）？\n\n目前正在寫入該磁碟機的檔案可能會遺失。如果這不是您發起的操作，請選擇「否」。")),
+        (DialogLang::ChineseTraditional, None) => ("rustyfiles 系統管理員輔助程式", format!("是否重新啟用此 USB 裝置？\n\n  {what}\n\n如果這不是您發起的操作，請選擇「否」。")),
+        (DialogLang::English, Some(l)) => ("rustyfiles administrator helper", format!("Force-stop the USB drive {l}:?\n\nFiles being written to it now can be lost. If you did not ask for this, choose No.")),
+        (DialogLang::English, None) => ("rustyfiles administrator helper", format!("Turn this USB device back on?\n\n  {what}\n\nIf you did not ask for this, choose No.")),
     };
     let answer = unsafe {
         MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL)
@@ -923,7 +983,7 @@ pub fn serve() -> u32 {
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
-                let idle = started.elapsed().as_millis() as u64 - last.load(Ordering::Relaxed);
+                let idle = (started.elapsed().as_millis() as u64).saturating_sub(last.load(Ordering::Relaxed));
                 if idle > crate::IDLE_EXIT_MS && !busy.load(Ordering::Relaxed) {
                     std::process::exit(exit::OK as i32);
                 }
@@ -1162,4 +1222,37 @@ pub fn run_elevated(helper: &Path, args: &str) -> PromptResult {
         let _ = CloseHandle(info.hProcess);
     }
     PromptResult::Ran(code)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dialog_language_follows_the_windows_ui_language() {
+        use super::{DialogLang, dialog_lang};
+        for id in [0x0004, 0x0804, 0x1004] {
+            assert_eq!(dialog_lang(id), DialogLang::ChineseSimplified, "{id:#06x}");
+        }
+        for id in [0x0404, 0x0C04, 0x1404, 0x7C04] {
+            assert_eq!(dialog_lang(id), DialogLang::ChineseTraditional, "{id:#06x}");
+        }
+        assert_eq!(dialog_lang(0x041F), DialogLang::Turkish);
+        assert_eq!(dialog_lang(0x0419), DialogLang::Russian);
+        assert_eq!(dialog_lang(0x0409), DialogLang::English);
+        // Unsupported UI languages fall back to English.
+        assert_eq!(dialog_lang(0x0411), DialogLang::English);
+        assert_eq!(dialog_lang(0x0407), DialogLang::English);
+    }
+
+    /// The helper's place is Windows' own Program Files, in a process where the variables were changed too.
+    #[test]
+    fn the_helpers_place_does_not_come_from_the_environment() {
+        let before = super::installed_exe();
+        assert!(before.is_absolute() && before.ends_with(std::path::Path::new(super::INSTALL_DIR_NAME).join(super::EXE_NAME)), "{before:?}");
+        // SAFETY: the other tests of this crate read no environment.
+        unsafe {
+            std::env::set_var("ProgramW6432", r"C:\Users\Public");
+            std::env::set_var("ProgramFiles", r"C:\Users\Public");
+        }
+        assert_eq!(super::installed_exe(), before);
+    }
 }

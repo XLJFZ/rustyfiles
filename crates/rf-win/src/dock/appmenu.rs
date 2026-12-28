@@ -23,6 +23,10 @@ pub enum Fixed {
     Pin,
     /// Take the app off the dock.
     Unpin,
+    /// Give the app's pin to the dock of the screen the menu is on, and to no other; an app that is not pinned is pinned there.
+    PinHere,
+    /// Give a pin that is one screen's back to every dock.
+    PinEverywhere,
     /// Pin the app in rustyfiles' Start (issue 174: an app pinned from the dock did not show in Start).
     PinStart,
     /// Take the app off rustyfiles' Start.
@@ -89,6 +93,19 @@ pub fn with_start_row(mut rows: Vec<Fixed>, start: Option<bool>) -> Vec<Fixed> {
     let row = if pinned { Fixed::UnpinStart } else { Fixed::PinStart };
     let at = rows.iter().position(|r| matches!(r, Fixed::Pin | Fixed::Unpin)).or_else(|| rows.iter().position(|r| matches!(r, Fixed::Open)));
     rows.insert(at.map_or(0, |i| i + 1), row);
+    rows
+}
+
+/// The fixed rows with the row for this dock's screen put in, with the dock's own pin row: under "pin to the dock", above "remove
+/// from the dock". `here`: whether the app's pin is this screen's only ("pin to every screen" is offered) or not ("pin to this
+/// screen only"); `None` when there is nothing to choose (one dock). No row for an app that cannot be pinned.
+pub fn with_screen_row(mut rows: Vec<Fixed>, here: Option<bool>) -> Vec<Fixed> {
+    let Some(here) = here else { return rows };
+    let row = if here { Fixed::PinEverywhere } else { Fixed::PinHere };
+    if let Some(at) = rows.iter().position(|r| matches!(r, Fixed::Pin | Fixed::Unpin)) {
+        let at = if rows[at] == Fixed::Pin { at + 1 } else { at };
+        rows.insert(at, row);
+    }
     rows
 }
 
@@ -159,7 +176,7 @@ impl Hideable {
             Fixed::Open => None,
             Fixed::RunAsAdmin => Some(Hideable::RunAsAdmin),
             Fixed::OpenLocation => Some(Hideable::OpenLocation),
-            Fixed::Pin | Fixed::Unpin => Some(Hideable::DockPin),
+            Fixed::Pin | Fixed::Unpin | Fixed::PinHere | Fixed::PinEverywhere => Some(Hideable::DockPin),
             Fixed::PinStart | Fixed::UnpinStart => Some(Hideable::StartPin),
             Fixed::Properties => Some(Hideable::Properties),
             Fixed::MoveToMonitor(_) => Some(Hideable::Monitor),
@@ -695,5 +712,21 @@ mod tests {
         assert_eq!(with_start_row(vec![Fixed::Open, Fixed::Unpin], Some(true)), vec![Fixed::Open, Fixed::Unpin, Fixed::UnpinStart]);
         assert_eq!(with_start_row(vec![Fixed::Open, Fixed::CloseWindow], Some(false)), vec![Fixed::Open, Fixed::PinStart, Fixed::CloseWindow]);
         assert_eq!(with_start_row(vec![Fixed::Open, Fixed::Pin], None), vec![Fixed::Open, Fixed::Pin], "not offered");
+    }
+
+    #[test]
+    fn the_screen_row_stands_with_the_docks_own_pin_row() {
+        // not pinned: every dock, or this screen only
+        assert_eq!(with_screen_row(vec![Fixed::Open, Fixed::Pin, Fixed::PinStart, Fixed::CloseWindow], Some(false)), vec![Fixed::Open, Fixed::Pin, Fixed::PinHere, Fixed::PinStart, Fixed::CloseWindow]);
+        // pinned on every dock: it can be made this screen's; pinned on this screen only: it can go back to every dock
+        assert_eq!(with_screen_row(vec![Fixed::Open, Fixed::Unpin, Fixed::UnpinStart], Some(false)), vec![Fixed::Open, Fixed::PinHere, Fixed::Unpin, Fixed::UnpinStart]);
+        assert_eq!(with_screen_row(vec![Fixed::Open, Fixed::Unpin], Some(true)), vec![Fixed::Open, Fixed::PinEverywhere, Fixed::Unpin]);
+        // one dock, or an app that cannot be pinned: no row
+        assert_eq!(with_screen_row(vec![Fixed::Open, Fixed::Pin], None), vec![Fixed::Open, Fixed::Pin]);
+        assert_eq!(with_screen_row(vec![Fixed::CloseAll(2)], Some(false)), vec![Fixed::CloseAll(2)]);
+        // they are the dock's pin rows: hidden with them, by the same choice
+        let hidden = ["dock_pin".to_string()];
+        assert_eq!(without_hidden(with_screen_row(vec![Fixed::Open, Fixed::Pin], Some(false)), &hidden), vec![Fixed::Open]);
+        assert_eq!(without_hidden(with_screen_row(vec![Fixed::Open, Fixed::Unpin], Some(true)), &hidden), vec![Fixed::Open]);
     }
 }

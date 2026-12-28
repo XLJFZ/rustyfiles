@@ -23,6 +23,7 @@ pub(crate) struct Mail {
     pub subject: SharedString,
     pub from: SharedString,
     pub to: SharedString,
+    pub cc: SharedString,
     pub date: SharedString,
     pub body: SharedString,
     /// (name, size in bytes)
@@ -53,6 +54,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Mail> {
         subject: m.subject().unwrap_or_default().into(),
         from: addresses(m.from()).into(),
         to: addresses(m.to()).into(),
+        cc: addresses(m.cc()).into(),
         date: date.unwrap_or_default().into(),
         body: m.body_text(0).map(|b| SharedString::new(b.trim())).unwrap_or_default(),
         attachments: m.attachments().map(|a| (a.attachment_name().unwrap_or("?").to_string(), a.decoded_len())).collect(),
@@ -113,6 +115,9 @@ impl Viewer for EmailViewer {
             .child(div().h(px(4.)))
             .child(field("dl-email-from", t!("Kimden"), &m.from))
             .child(field("dl-email-to", t!("Kime"), &m.to));
+        if !m.cc.is_empty() {
+            head = head.child(field("dl-email-cc", t!("Bilgi (Cc)"), &m.cc));
+        }
         if !m.date.is_empty() {
             head = head.child(field("dl-email-date", t!("Tarih"), &m.date));
         }
@@ -178,6 +183,7 @@ mod tests {
     fn parses_a_multipart_mail_with_an_attachment() {
         let raw = "From: =?UTF-8?Q?=C3=96zer_G=C3=BCzel?= <ozer@example.com>\r\n\
 To: Ali <ali@example.com>, veli@example.com\r\n\
+Cc: =?UTF-8?Q?Ay=C5=9Fe?= <ayse@example.com>, can@example.com\r\n\
 Subject: =?UTF-8?B?VGVzdCDDp8O2emfDvA==?=\r\n\
 Date: Sun, 08 Nov 2026 10:30:00 +0300\r\n\
 MIME-Version: 1.0\r\n\
@@ -198,6 +204,7 @@ JVBERi0xLjQK\r\n\
         assert_eq!(m.subject, "Test çözgü");
         assert_eq!(m.from, "Özer Güzel <ozer@example.com>");
         assert_eq!(m.to, "Ali <ali@example.com>, veli@example.com");
+        assert_eq!(m.cc, "Ayşe <ayse@example.com>, can@example.com");
         assert!(m.body.starts_with("Merhaba, ekte rapor var."));
         assert_eq!(m.attachments, vec![("rapor.pdf".to_string(), 9)]);
         assert!(!m.date.is_empty());

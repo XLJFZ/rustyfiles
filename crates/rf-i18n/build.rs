@@ -5,10 +5,15 @@ fn main() {
 }
 
 /// `locales/<code>.json` (UI translations, `{"<id>": "text"}`) embedded in one contiguous
-/// deflated blob (`LOCALE_DATA` + `LOCALE_OFFSETS`), kept separate from `LOCALE_CODES` so
+/// blob (`LOCALE_DATA` + `LOCALE_OFFSETS`), kept separate from `LOCALE_CODES` so
 /// scanning language codes at start-up never faults unused compressed locales into RAM.
+///
+/// The ids stand once, in front (`LOCALE_IDS` of them, 4 bytes each): they are hashes, which do not compress, and every language
+/// carried its own copy of them (1.2 MB of the 3.8 MB of translations). Behind them each language is one deflated run of texts in
+/// the order of the ids, `\0` between them and `\u{1}` for a text it does not have. The order is that of the files, where related
+/// texts stand together: it packs better than the sorted one.
 fn locales() {
-    use std::collections::BTreeMap;
+    use std::collections::HashMap;
     use std::io::Write as _;
 
     // (read when the script runs, not baked in when it is built: in a build folder shared by several checkouts of the repository,
@@ -33,27 +38,34 @@ fn locales() {
     for (_, path) in &found {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-    // Store each locale as a deflated binary table inside one contiguous `locales.bin`, separate from `LOCALE_CODES`.
+    // Store each locale deflated inside one contiguous `locales.bin`, separate from `LOCALE_CODES`.
     // Interleaving `("code", include_bytes!(...))` placed 5-byte codes between 80 KiB locale blobs, causing language lookup
-    // to page in >1 MiB of unused locales on Linux; packing binary tables also removes startup JSON parsing and per-string leaks.
+    // to page in >1 MiB of unused locales on Linux; packed texts also remove startup JSON parsing and per-string leaks.
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let mut codes = String::from("const LOCALE_CODES: &[&str] = &[\n");
-    let mut offsets = vec![0u32];
-    let mut blob = Vec::new();
+    let mut ids: Vec<u32> = Vec::new();
+    let mut known = std::collections::HashSet::new();
+    let mut tables: Vec<HashMap<u32, String>> = Vec::new();
     for (code, path) in &found {
         let json = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let map: BTreeMap<u32, String> = parse_locale_json(&json, path);
-        let text_len: usize = map.values().map(String::len).sum();
-        let mut raw = Vec::with_capacity(8 + map.len() * 6 + text_len);
-        raw.extend_from_slice(&(u32::try_from(map.len()).expect("locale entry count fits u32")).to_le_bytes());
-        raw.extend_from_slice(&(u32::try_from(text_len).expect("locale text length fits u32")).to_le_bytes());
-        for (&id, val) in &map {
-            let len = u16::try_from(val.len()).unwrap_or_else(|_| panic!("{code}: text too long ({} bytes)", val.len()));
-            raw.extend_from_slice(&id.to_le_bytes());
-            raw.extend_from_slice(&len.to_le_bytes());
+        let texts = parse_locale_json(&json, path);
+        for (id, val) in &texts {
+            assert!(!val.contains(['\0', '\u{1}']), "{code}: {id:08x} holds a character the packing uses");
+            if known.insert(*id) {
+                ids.push(*id);
+            }
         }
-        for val in map.values() {
-            raw.extend_from_slice(val.as_bytes());
+        tables.push(texts.into_iter().collect());
+    }
+    let mut blob: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+    let mut offsets = vec![u32::try_from(blob.len()).expect("locales.bin fits u32")];
+    for ((code, _), table) in found.iter().zip(&tables) {
+        let mut raw = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            if i > 0 {
+                raw.push(0);
+            }
+            raw.extend_from_slice(table.get(id).map_or("\u{1}", String::as_str).as_bytes());
         }
         let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
         enc.write_all(&raw).expect("deflate a locale file");
@@ -76,13 +88,14 @@ fn locales() {
         out += &off.to_string();
     }
     out += "];\n";
+    out += &format!("const LOCALE_IDS: usize = {};\n", ids.len());
     out += &format!("static LOCALE_DATA: &[u8] = include_bytes!({:?});\n", data_path.display().to_string());
     let dest = out_dir.join("locales.rs");
     std::fs::write(dest, out).expect("write locales.rs");
 }
 
-/// Parses a flat `{"<hex-id>": "<text>", ...}` locale JSON file without pulling serde_json into build-dependencies.
-fn parse_locale_json(text: &str, path: &std::path::Path) -> std::collections::BTreeMap<u32, String> {
+/// Parses a flat `{"<hex-id>": "<text>", ...}` locale JSON file, in its order, without pulling serde_json into build-dependencies.
+fn parse_locale_json(text: &str, path: &std::path::Path) -> Vec<(u32, String)> {
     let bytes = text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes();
     let mut i = 0usize;
     let skip_ws = |i: &mut usize| {
@@ -95,7 +108,7 @@ fn parse_locale_json(text: &str, path: &std::path::Path) -> std::collections::BT
         assert!(*i < bytes.len() && bytes[*i] == ch, "{}: expected '{}' at byte {}", path.display(), ch as char, *i);
         *i += 1;
     };
-    let mut map = std::collections::BTreeMap::new();
+    let mut map = Vec::new();
     expect(&mut i, b'{');
     skip_ws(&mut i);
     if i < bytes.len() && bytes[i] == b'}' {
@@ -108,7 +121,7 @@ fn parse_locale_json(text: &str, path: &std::path::Path) -> std::collections::BT
         skip_ws(&mut i);
         let val = parse_json_string(bytes, &mut i, path);
         if let Ok(id) = u32::from_str_radix(&key, 16) {
-            map.insert(id, val);
+            map.push((id, val));
         }
         skip_ws(&mut i);
         assert!(i < bytes.len(), "{}: unexpected end of file", path.display());

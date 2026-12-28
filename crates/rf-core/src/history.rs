@@ -123,10 +123,24 @@ impl Location {
         match self {
             Location::Path(p) | Location::Search { root: p, .. } if cfg!(windows) && is_cloud(p) => None,
             Location::Path(p) => Some(p),
-            // (a search with no folder, started on Home, has no folder for commands: issue 377)
-            Location::Search { root, .. } if !root.as_os_str().is_empty() => Some(root),
+            // (a search with no folder, started on Home, has no folder for commands: issue 377; one in a library neither, as the
+            // library itself)
+            Location::Search { root, .. } if !root.as_os_str().is_empty() && !is_library_file(root) => Some(root),
             _ => None,
         }
+    }
+
+    /// The place a search with this `root` was started from: Home for a search with no folder (issue 377), the library for one in a
+    /// library (its root is the `.library-ms` file), else the folder.
+    pub fn searched(root: PathBuf) -> Location {
+        if root.as_os_str().is_empty() {
+            return Location::Home;
+        }
+        if is_library_file(&root) {
+            let name = root.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            return Location::Library { file: root, name };
+        }
+        Location::Path(root)
     }
 
     /// Parent for the "Up" button.
@@ -144,7 +158,7 @@ impl Location {
                 _ if p.has_root() && matches!(p.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) => Some(Self::this_pc()),
                 _ => Some(Location::Home),
             },
-            Location::Search { root, .. } => Some(Location::Path(root.clone())),
+            Location::Search { root, .. } => Some(Self::searched(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
             Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew => {
                 Some(Location::Home)
@@ -176,6 +190,11 @@ impl Location {
             Location::Path(p) => display_name(p),
         }
     }
+}
+
+/// Whether `path` names a Windows library (`.library-ms`), by its name only.
+pub fn is_library_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("library-ms"))
 }
 
 /// Last part of a shell parsing name (`::{GUID}\Foo` → `Foo`).
@@ -252,7 +271,18 @@ pub fn pin_name(p: &Path) -> String {
         let (server, share) = rest.split_once('\\')?;
         (!server.is_empty() && !share.is_empty() && !share.contains('\\')).then(|| share.to_string())
     });
-    share.unwrap_or_else(|| display_name(p))
+    share.or_else(|| address_name(p)).unwrap_or_else(|| display_name(p))
+}
+
+/// The name in a network address kept as a path (`smb://nas/docs/Relat%C3%B3rios` → "Relatórios", issue 6358); the server's without
+/// the user, and so without a password written there. `None` for anything else.
+pub fn address_name(p: &Path) -> Option<String> {
+    let rest = p.to_str()?.strip_prefix("smb://")?.trim_end_matches('/');
+    match rest.rsplit_once('/') {
+        // (a + in a name is a +, not the space it is in a search)
+        Some((_, name)) => Some(percent_decode(&name.replace('+', "%2B"))),
+        None => rest.rsplit('@').next().filter(|s| !s.is_empty()).map(str::to_string),
+    }
 }
 
 /// "C:\" → "C:", "C:\Users\x" → "x"; on Unix "/" stays "/".
@@ -481,6 +511,12 @@ mod tests {
         assert_eq!(Location::from_shell_name(r"C:\Users\x\Pictures.search-ms\"), None);
         assert_eq!(Location::from_shell_name(r#""C:\Users\x\Saved Searches\Pictures.SEARCH-MS""#), Some(loc.clone()));
         assert_eq!(Location::from_shell_name(r"C:\Users\x\Pictures.library-ms"), None);
+        // a search in a library has no folder of its own, and Up goes back to the library
+        let file = Path::new("libs").join("Pictures.library-ms");
+        let search = Location::Search { root: file.clone(), query: "cat".into() };
+        assert_eq!(search.path(), None);
+        assert_eq!(search.parent(), Some(Location::Library { file, name: "Pictures".into() }));
+        assert_eq!(Location::searched(PathBuf::new()), Location::Home);
     }
 
     #[test]
@@ -522,6 +558,13 @@ mod tests {
         assert_eq!(history.current(), &Location::Path("rclone:Work:Photos/İzmir".into()));
         assert!(history.current().path().is_none());
         assert!(Location::Path("rclone:C:foo".into()).path().is_none());
+    }
+
+    #[test]
+    fn a_search_goes_up_to_where_it_was_started() {
+        let search = |root: &str| Location::Search { root: root.into(), query: "a".into() };
+        assert_eq!(search("").parent(), Some(Location::Home));
+        assert_eq!(search("/docs").parent(), Some(Location::Path("/docs".into())));
     }
 
     #[test]
@@ -857,5 +900,14 @@ mod unix_tests {
         assert_eq!(display_name(Path::new("/")), "/");
         assert_eq!(display_name(Path::new("/Users/ali/Öğrenci")), "Öğrenci");
         assert_eq!(display_name(Path::new("/Volumes/Yedek/")), "Yedek");
+    }
+
+    #[test]
+    fn a_pinned_network_address_reads_as_a_name() {
+        assert_eq!(pin_name(Path::new("smb://ana@nas:4450/docs/Relat%C3%B3rios%20%231")), "Relatórios #1");
+        assert_eq!(pin_name(Path::new("smb://nas/docs/a+b%2525")), "a+b%25");
+        assert_eq!(pin_name(Path::new("smb://nas/docs/")), "docs");
+        assert_eq!(pin_name(Path::new("smb://ana:secret@nas/")), "nas");
+        assert_eq!(pin_name(Path::new("/home/ana/50%25")), "50%25");
     }
 }

@@ -145,9 +145,16 @@ fn start_transfer(kind: Transfer, paths: Vec<PathBuf>, dest: PathBuf, cx: &mut A
         return;
     }
     cx.spawn(async move |cx| {
-        let made = dest.clone();
         // (the disk is asked on a worker: a network folder can take its time)
-        let ready = cx.background_executor().spawn(async move { made.is_dir() || std::fs::create_dir_all(&made).is_ok() }).await;
+        let (ready, dest) = cx
+            .background_executor()
+            .spawn(async move {
+                let dest = rf_win::wide::typed_folder(&dest);
+                let made = rf_win::wide::exact(&dest);
+                let ready = made.is_dir() || !rf_win::fileops::device_named(&dest) && std::fs::create_dir_all(&made).is_ok();
+                (ready, dest)
+            })
+            .await;
         cx.update(|cx| {
             if ready {
                 crate::status_center::transfer(cx, kind, paths, dest);

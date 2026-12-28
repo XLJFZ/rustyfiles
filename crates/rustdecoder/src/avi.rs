@@ -98,6 +98,10 @@ fn walk<R: Read + Seek>(r: &mut R, mut pos: u64, end: u64, f: &mut dyn FnMut(&mu
         } else {
             f(r, id, pos, size)?;
         }
+        // (a list of size 0 is one still being written: what follows is in it)
+        if &id == b"LIST" && size == 0 {
+            break;
+        }
         if body_end & 1 == 1 {
             body_end += 1;
         }
@@ -164,7 +168,8 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
     if &ty != b"AVI " {
         return Err(Error::Invalid("not an AVI file"));
     }
-    let first_end = (8 + riff_size as u64).min(len);
+    // (a recording that was never finished, the power cut or the program ended: its sizes are still 0, and it runs to the end)
+    let first_end = if riff_size == 0 { len } else { (8 + riff_size as u64).min(len) };
 
     let mut streams: Vec<Stream> = Vec::new();
     let mut movis: Vec<Movi> = Vec::new();
@@ -184,8 +189,9 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                     Ok(())
                 })?;
             }
-            b"movi" => movis.push(Movi { fourcc_pos: pos + 8, end: (pos + 8 + size as u64).min(len) }),
-            b"idx1" => idx1 = Some((pos + 8, size)),
+            b"movi" => movis.push(Movi { fourcc_pos: pos + 8, end: if size == 0 { first_end } else { (pos + 8 + size as u64).min(len) } }),
+            // (an index that is cut names the first frames only: the walk finds them all)
+            b"idx1" if pos + 8 + size as u64 <= len => idx1 = Some((pos + 8, size)),
             _ => {}
         }
         Ok(())
@@ -547,10 +553,11 @@ fn build_audio(s: &Stream, t: &mut Track) {
     let block = u16le(f, 12).max(1) as u32;
     let bits = u16le(f, 14);
     let extra = f.get(18..).map(|e| &e[..(u16le(f, 16) as usize).min(e.len())]).unwrap_or(&[]);
+    // (WAVEFORMATEXTENSIBLE: valid bits (2), speakers (4), then the real format, whose first two bytes are the tag)
     if tag == 0xFFFE && extra.len() >= 22 {
-        tag = u16le(extra, 8);
+        tag = u16le(extra, 6);
     }
-    t.fourcc = [b'[', (tag & 0xff) as u8, (tag >> 8) as u8, b']'];
+    t.fourcc = if tag == 1 && bits == 8 { crate::mp4::PCM_U8 } else { [b'[', (tag & 0xff) as u8, (tag >> 8) as u8, b']'] };
     t.codec = match tag {
         1 if matches!(bits, 8 | 16 | 24 | 32) => Codec::Pcm { bits, float: false, big_endian: false },
         3 if matches!(bits, 32 | 64) => Codec::Pcm { bits, float: true, big_endian: false },
@@ -559,7 +566,10 @@ fn build_audio(s: &Stream, t: &mut Track) {
         0x2000 => Codec::Ac3 { config: Vec::new() },
         _ => Codec::Other,
     };
-    if matches!(t.codec, Codec::Other) {
+    if tag == 0x50 {
+        // MPEG layer II: no codec of its own, the sound decoder knows it by this name
+        t.fourcc = *b"mp2 ";
+    } else if matches!(t.codec, Codec::Other) {
         // listed, not read
         return;
     }

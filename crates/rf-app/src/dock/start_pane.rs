@@ -117,8 +117,8 @@ pub(super) fn kind_of(entry: &Entry) -> Kind {
             Target::Url { .. } => Kind::Link,
             Target::Web { .. } => Kind::Web,
             Target::RecycleBin => Kind::Folder,
-            // (a calculation's answer is the quick search's alone: it never comes here)
-            Target::Setting { .. } | Target::Calc { .. } => Kind::Setting,
+            Target::Setting { .. } => Kind::Setting,
+            Target::Calc { .. } => Kind::Answer,
         },
     }
 }
@@ -129,6 +129,7 @@ fn face(act: Act, kind: Kind) -> (L, &'static str) {
         Act::Open => match kind {
             Kind::Web => (L::Search, t!("Webde ara")),
             Kind::StartMain => (L::Play, t!("Başlat")),
+            Kind::Answer => (L::Copy, t!("Panoya kopyala")),
             _ => (L::SquareArrowOutUpRight, t!("Aç")),
         },
         Act::Admin => (L::ShieldCheck, t!("Yönetici olarak çalıştır")),
@@ -427,7 +428,9 @@ impl StartView {
                     Some(web_engine_name(cx.global::<Settings>().web_search).to_string()),
                 ),
                 Target::RecycleBin => (item.title.clone().into(), glyph(L::Trash), (!item.detail.is_empty()).then(|| item.detail.clone())),
-                Target::Setting { .. } | Target::Calc { .. } => (item.title.clone().into(), glyph(L::Settings), (!item.detail.is_empty()).then(|| item.detail.clone())),
+                // (the sum under its answer: "Copy to clipboard" is the action below)
+                Target::Calc { .. } => (item.title.clone().into(), glyph(L::Copy), Some(self.query.trim().to_string())),
+                Target::Setting { .. } => (item.title.clone().into(), glyph(L::Settings), (!item.detail.is_empty()).then(|| item.detail.clone())),
             },
         }
     }
@@ -453,6 +456,7 @@ impl StartView {
         let (title, picture, sub) = self.pane_head(&entry, pal, cx);
         let acts = pane::actions(kind, self.pane_facts(&entry));
         let cursor = self.pane_cursor;
+        let keys_fit = self.dims.w - pane::list_w(self.dims.w) >= pane::KEYS_MIN_W;
 
         let mut col = v_flex().w_full().px(px(14.)).pt(px(20.)).pb(px(12.));
         col = col.child(
@@ -501,7 +505,7 @@ impl StartView {
                     .when(!on, |d| d.hover(move |s| s.bg(sel_fill)))
                     .child(Icon::new(icon).size(icon::MD).text_color(if i == 0 { pal.text().hsla() } else { secondary }))
                     .child(div().flex_1().min_w_0().text_sm().truncate().when(i == 0, |d| d.font_weight(FontWeight::MEDIUM)).child(label))
-                    .when_some(pane::shortcut(act), |d, keys| d.child(div().flex_shrink_0().text_xs().text_color(secondary).child(keys)))
+                    .when_some(pane::shortcut(act).filter(|_| keys_fit), |d, keys| d.child(div().flex_shrink_0().text_xs().text_color(secondary).child(keys)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pane_do(act, cx))),
             );
         }
@@ -564,7 +568,7 @@ mod tests {
     #[test]
     fn the_actions_of_a_kind_can_be_told_apart() {
         crate::dock_page::while_turkish(|| {
-            for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::StartMain] {
+            for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
                 for f in [pane::Facts::default(), pane::Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, pin_start: true }] {
                     let acts = pane::actions(kind, f);
                     let labels: std::collections::HashSet<&str> = acts.iter().map(|a| face(*a, kind).1).collect();

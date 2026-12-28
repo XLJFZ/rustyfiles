@@ -156,9 +156,15 @@ pub fn parse_deletion_date(text: &str) -> Option<chrono::NaiveDateTime> {
 pub fn deletion_date_to_unix_ms(text: &str) -> i64 {
     use chrono::TimeZone;
     parse_deletion_date(text)
-        .and_then(|d| chrono::Local.from_local_datetime(&d).single())
+        .and_then(|d| on_the_clock(chrono::Local.from_local_datetime(&d)))
         .map(|d| d.timestamp_millis())
         .unwrap_or(0)
+}
+
+/// The moment a local time stands for. WHY not only the clear ones: in autumn the clock shows one hour twice, and a file deleted then
+/// had no date at all. The first of the two is at most an hour off.
+fn on_the_clock<T>(found: chrono::LocalResult<T>) -> Option<T> {
+    found.earliest()
 }
 
 /// The name an item gets in the trash's `files/` directory when its own name
@@ -196,6 +202,33 @@ fn numbered_name(name: &std::ffi::OsStr, n: u32) -> std::ffi::OsString {
         out.push(ext);
     }
     out
+}
+
+/// [`numbered_name`] with room left for the `.trashinfo` its record is called by: a name takes 255 bytes at most, and one near that is
+/// made shorter in the trash (the record holds the whole path, so it comes back under its own name).
+#[cfg(target_os = "linux")]
+fn trash_name(name: &std::ffi::OsStr, n: u32) -> std::ffi::OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    const ROOM: usize = 255 - ".trashinfo".len();
+    let full = numbered_name(name, n);
+    if full.len() <= ROOM {
+        return full;
+    }
+    let path = Path::new(name);
+    let mut end = if n == 0 { Vec::new() } else { format!(" {n}").into_bytes() };
+    // (an "extension" that is most of the name is none)
+    let ext = path.extension().filter(|e| e.len() < 32);
+    if let Some(ext) = ext {
+        end.push(b'.');
+        end.extend_from_slice(ext.as_bytes());
+    }
+    let stem = if ext.is_some() { path.file_stem().unwrap_or(name) } else { name }.as_bytes();
+    let mut cut = stem.len().min(ROOM - end.len());
+    // (never inside a letter of more than one byte)
+    while cut > 0 && cut < stem.len() && stem[cut] & 0xC0 == 0x80 {
+        cut -= 1;
+    }
+    std::ffi::OsString::from_vec([&stem[..cut], &end[..]].concat())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -293,7 +326,7 @@ impl Trash {
         let text = format_trashinfo(&original, &deletion_date_now());
         let mut n = 0u32;
         let (unique, info_path) = loop {
-            let candidate = numbered_name(&name, n);
+            let candidate = trash_name(&name, n);
             n += 1;
             if std::fs::symlink_metadata(files.join(&candidate)).is_ok() {
                 continue;
@@ -444,7 +477,7 @@ impl Trash {
             // `symlink_metadata`, not `is_dir`: a link to a folder is removed
             // as a link, never as the folder it points at.
             let is_dir = std::fs::symlink_metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
-            let gone = if is_dir { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            let gone = if is_dir { remove_folder(&path) } else { std::fs::remove_file(&path) };
             match gone {
                 Ok(()) => {
                     let mut record = name.clone();
@@ -483,7 +516,7 @@ impl Trash {
         let mut first_err: Option<std::io::Error> = None;
         for item in items {
             let gone = if item.trashed_path.is_dir() {
-                std::fs::remove_dir_all(&item.trashed_path)
+                remove_folder(&item.trashed_path)
             } else {
                 std::fs::remove_file(&item.trashed_path)
             };
@@ -508,6 +541,36 @@ impl Trash {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+/// Deletes a folder of the trash for good. Nothing can be taken out of a read-only folder (Go keeps its downloads in such ones), so
+/// where that stops it, the folders in it are made writable and it is tried once more.
+#[cfg(target_os = "linux")]
+fn remove_folder(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            make_writable(path);
+            std::fs::remove_dir_all(path)
+        }
+        done => done,
+    }
+}
+
+/// Lets the owner write to `dir` and the folders in it, never through a link. What cannot be changed is left; the delete says so.
+#[cfg(target_os = "linux")]
+fn make_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if !meta.is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        make_writable(&entry.path());
     }
 }
 
@@ -633,6 +696,15 @@ fn dir_size(path: &Path, meta: &std::fs::Metadata) -> u64 {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_time_the_clock_shows_twice_is_still_a_date() {
+        use chrono::LocalResult::{Ambiguous, None as Never, Single};
+        assert_eq!(on_the_clock(Single(5)), Some(5));
+        assert_eq!(on_the_clock(Ambiguous(5, 8)), Some(5));
+        // an hour that was left out in spring is no time at all
+        assert_eq!(on_the_clock(Never::<i32>), None);
+    }
 
     #[test]
     fn a_path_with_spaces_and_non_ascii_round_trips_through_the_trashinfo() {
@@ -801,6 +873,25 @@ mod linux_tests {
     }
 
     #[test]
+    fn a_file_with_a_very_long_name_goes_to_the_trash_and_back() {
+        let (trash, root) = test_trash("long");
+        for (dir, name) in [("a", "n".repeat(255)), ("b", "n".repeat(255)), ("a", "ğ".repeat(125) + ".txt")] {
+            let file = root.join(dir).join(&name);
+            write_file(&file, dir);
+            trash.trash(&[file]).pop().unwrap().1.unwrap();
+        }
+        let items = trash.list().unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().any(|i| i.name.starts_with("ğğ") && i.name.ends_with("ğ.txt")), "the kind of file still shows");
+        assert!(trash.restore(&items).iter().all(|(_, r)| r.is_ok()));
+        for dir in ["a", "b"] {
+            assert_eq!(fs::read_to_string(root.join(dir).join("n".repeat(255))).unwrap(), dir);
+        }
+        assert!(root.join("a").join("ğ".repeat(125) + ".txt").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn restoring_over_an_existing_file_is_refused_and_the_item_stays_trashed() {
         let (trash, root) = test_trash("restore-conflict");
         let file = root.join("keep.txt");
@@ -906,6 +997,35 @@ mod linux_tests {
         assert!(trash.files_dir().read_dir().unwrap().next().is_none());
         assert!(trash.info_dir().read_dir().unwrap().next().is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_only_folders_are_deleted_for_good_and_a_link_out_of_them_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return;
+        }
+        let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        for all in [true, false] {
+            let (trash, root) = test_trash(if all { "read-only-empty" } else { "read-only-delete" });
+            let outside = root.join("outside");
+            write_file(&outside.join("keep.txt"), "keep");
+            mode(&outside, 0o555);
+            let module = root.join("pkg/mod/lib@v1");
+            write_file(&module.join("sub/a.go"), "package a");
+            std::os::unix::fs::symlink(&outside, module.join("link")).unwrap();
+            mode(&module.join("sub"), 0o555);
+            mode(&module, 0o555);
+            assert!(trash.trash(&[root.join("pkg")])[0].1.is_ok());
+            let done = if all { trash.empty() } else { trash.delete(&trash.list().unwrap()) };
+            done.unwrap();
+            assert!(trash.list().unwrap().is_empty());
+            assert!(trash.files_dir().read_dir().unwrap().next().is_none());
+            assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o555);
+            assert!(outside.join("keep.txt").exists());
+            mode(&outside, 0o755);
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

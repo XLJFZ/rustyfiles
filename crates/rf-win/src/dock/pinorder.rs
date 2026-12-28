@@ -50,6 +50,10 @@ impl PinFile {
                     Some(&i) => i,
                     None => return false,
                 },
+                // (an app whose pin another screen's dock holds is a running app on this one: dropped among the pinned apps here it
+                // is not pinned a second time. Only a pin that has a screen and surely is this app's refuses the drop: an app that
+                // shares its program with a pin, a browser's site beside the browser, is pinned as it always was)
+                Placed::New(app) if self.has_screen(app) => return false,
                 Placed::New(app) => match pin_from_app(app) {
                     Some(pin) => {
                         work.pins.push(pin);
@@ -174,6 +178,32 @@ mod tests {
         let before = shown_names(&f, every);
         assert!(!f.apply_order(&[Placed::New(Box::new(stuck)), Placed::Existing(0), Placed::Existing(1)], &before, every));
         assert_eq!(names(&f), ["A", "B"]);
+    }
+
+    #[test]
+    fn an_app_whose_pin_is_another_screens_is_not_pinned_a_second_time_by_a_drop() {
+        // "B" is another screen's pin: the dock it was dropped on shows it as a running app, not among its pinned ones
+        let mut f = file(&["A", "B"]);
+        f.pins[1].screen = Some("left".into());
+        let before = shown_names(&f, every);
+        let drop = |a: DockApp| [Placed::New(Box::new(a)), Placed::Existing(0), Placed::Existing(1)];
+        assert!(!f.apply_order(&drop(app("B", false)), &before, every));
+        assert_eq!(names(&f), ["A", "B"]);
+        // an app that only shares its program with that pin (a browser's site beside the browser) is pinned as it always was
+        let mut site = app("B", false);
+        (site.key, site.name) = ("b._crx_abc".into(), "Site".into());
+        site.launch = Some(Launch::Exe { path: PathBuf::from(r"C:\apps\b.exe"), args: "--app-id=abc".into() });
+        assert!(f.apply_order(&drop(site), &before, every));
+        assert_eq!(names(&f), ["Site", "A", "B"]);
+    }
+
+    #[test]
+    fn a_reorder_keeps_every_pins_screen() {
+        // "B" is the left monitor's, "C" a monitor's that is not connected now (it stands on the main dock meanwhile)
+        let mut f = file(&["A", "B", "C"]);
+        (f.pins[1].screen, f.pins[2].screen) = (Some("left".into()), Some("gone".into()));
+        assert!(reorder(&mut f, &[2, 0, 1]));
+        assert_eq!(f.pins.iter().map(|p| (p.name.as_str(), p.screen.as_deref())).collect::<Vec<_>>(), [("C", Some("gone")), ("A", None), ("B", Some("left"))]);
     }
 
     #[test]

@@ -44,6 +44,9 @@ pub struct LookSettings {
     /// Hide the dark border padding around PDF pages in DirectLook (issue 1838).
     pub look_pdf_borderless: bool,
     pub look_svg_web: bool,
+    /// 3D models of the types rustyfiles does not draw itself are shown by F3D, where it is installed (`crate::f3d`). Off by default:
+    /// it is another program, and keeps a processor core busy while it is open.
+    pub look_f3d: bool,
     pub look_loop: bool,
     /// Start video previews without audio.
     pub look_muted: bool,
@@ -80,6 +83,7 @@ impl Default for LookSettings {
             look_image_theme: LookImageTheme::Dark,
             look_pdf_borderless: false,
             look_svg_web: true,
+            look_f3d: false,
             look_loop: false,
             look_muted: false,
             look_volume: 1.0,

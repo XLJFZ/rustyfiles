@@ -4,11 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{HWND, PROPERTYKEY, S_OK};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, PROPERTYKEY, S_OK, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::System::Variant::{PSTF_UTC, VARIANT, VariantToFileTime, VariantToStringAlloc, VariantToUInt64};
 use windows::Win32::UI::Shell::{
     CMF_NORMAL, CMINVOKECOMMANDINFO, FOLDERID_RecycleBinFolder, IContextMenu, IEnumIDList, IShellFolder, IShellFolder2,
@@ -17,7 +18,7 @@ use windows::Win32::UI::Shell::{
     FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_SHOWELEVATIONPROMPT, SHCreateShellItemArray, SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW, StrRetToBufW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
-use windows::core::{GUID, Interface, PCSTR, PCWSTR, s};
+use windows::core::{GUID, Interface, PCSTR, PCWSTR, s, w};
 
 use crate::shell::ensure_com;
 
@@ -218,22 +219,23 @@ pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel:
         if cancel() {
             break;
         }
-        if std::fs::symlink_metadata(bin).is_err() {
+        let (to, from) = (crate::wide::exact(orig), crate::wide::exact(bin));
+        if std::fs::symlink_metadata(&from).is_err() {
             out.gone += 1;
             continue;
         }
-        if std::fs::symlink_metadata(orig).is_ok() {
+        if std::fs::symlink_metadata(&to).is_ok() {
             out.taken.push((orig.clone(), bin.clone()));
             continue;
         }
-        if let Some(dir) = orig.parent() {
+        if let Some(dir) = to.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match std::fs::rename(bin, orig) {
+        match std::fs::rename(&from, &to) {
             Ok(()) => {
                 out.done.push((orig.clone(), bin.clone()));
                 if let Some(info) = info_record_of(bin) {
-                    let _ = std::fs::remove_file(info);
+                    let _ = std::fs::remove_file(crate::wide::exact(&info));
                 }
             }
             // (another volume, a lock: the shell's restore may still manage it)
@@ -480,9 +482,66 @@ impl rf_core::recycle_bin::BinBackend for ShellBin {
     }
 }
 
+/// One piece of work on the whole bin at a time, in every process of the session.
+///
+/// WHY (issue 5976): the busy flag lived on one Recycle Bin page, so Empty Recycle Bin from another place ran while a delete of the
+/// picked items was still going. Both worked on the same tens of thousands of items and the delete then ran on paths the emptying had
+/// already removed. The Dock and the desktop have menus of their own and can be another process than the file window, so this is a named
+/// mutex. Callers keep this work off the interface thread (see the module note). After ten minutes the work goes on without the lock:
+/// another process that hangs must not lock the bin for good.
+struct BinWork(HANDLE);
+
+impl BinWork {
+    fn wait() -> Option<BinWork> {
+        let work = Self::try_for(600_000);
+        if work.is_none() {
+            log::warn!("recycle bin: other work on it did not end in ten minutes; going on beside it");
+        }
+        work
+    }
+
+    fn try_for(ms: u32) -> Option<BinWork> {
+        let handle = unsafe { CreateMutexW(None, false, w!("Local\\rustyfiles-recycle-bin")) }.ok()?;
+        let got = unsafe { WaitForSingleObject(handle, ms) };
+        // (abandoned: whoever held it ended in the middle, and its work with it)
+        if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
+            return Some(BinWork(handle));
+        }
+        let _ = unsafe { CloseHandle(handle) };
+        None
+    }
+}
+
+impl Drop for BinWork {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Deletes the picked items for good and checks the result against the bin listing before and after, holding the
+/// bin work lock for the whole of it so an emptying cannot slip in between the listing and the delete (issue 5976).
+pub fn delete_verified(keys: &[String]) -> rf_core::recycle_bin::DeleteReport {
+    let _work = BinWork::wait();
+    rf_core::recycle_bin::delete_through(&ShellBin::new(keys), keys)
+}
+
 /// Empties the bin on all drives. With `confirm == false` no confirmation dialog, progress UI or
-/// sound is shown (the caller is expected to have asked already).
+/// sound is shown (the caller is expected to have asked already). Waits while picked items are being
+/// deleted, and a delete waits while this runs (issue 5976); not while Windows' own question is open, which can stand for hours.
 pub fn empty(confirm: bool) -> anyhow::Result<()> {
+    let work = BinWork::wait();
+    if confirm {
+        drop(work);
+        return empty_locked(true);
+    }
+    empty_locked(false)
+}
+
+/// [`empty`] itself; the caller has waited for the other work on the bin.
+fn empty_locked(confirm: bool) -> anyhow::Result<()> {
     ensure_com();
     let flags = if confirm { 0 } else { SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND };
     unsafe { SHEmptyRecycleBinW(crate::fileops::dialog_owner(), PCWSTR::null(), flags)? };
@@ -491,6 +550,7 @@ pub fn empty(confirm: bool) -> anyhow::Result<()> {
 
 /// Empties the bin on all drives and verifies the remaining item count before and after (issue 5160).
 pub fn empty_verified(confirm: bool) -> rf_core::recycle_bin::EmptyReport {
+    let _work = BinWork::wait();
     struct SystemEmpty {
         confirm: bool,
     }
@@ -499,7 +559,7 @@ pub fn empty_verified(confirm: bool) -> rf_core::recycle_bin::EmptyReport {
             info().map(|(n, _)| n)
         }
         fn empty(&self) -> anyhow::Result<()> {
-            empty(self.confirm)
+            empty_locked(self.confirm)
         }
     }
     rf_core::recycle_bin::empty_through(&SystemEmpty { confirm })
@@ -566,9 +626,22 @@ fn read_record(input: impl std::io::Read) -> std::io::Result<Option<InfoRecord>>
     Ok(if bytes.len() as u64 > RECORD_MAX { None } else { parse_info_record(&bytes) })
 }
 
+/// Where the last read of the bin stands, for the log: a page that said "Loading..." for good left nothing to go by (issue 4962).
+static READING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn reading(what: String) {
+    *READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = what;
+}
+
+/// What the last read of the bin is, or was, looking at; empty when none has started.
+pub fn reading_now() -> String {
+    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
 /// One-shot reads include removable disks (issue 622). Network drives may be offline. The second
 /// result says whether all local folders could be checked, so a failed check cannot mean "empty".
 fn user_dirs() -> anyhow::Result<(Vec<PathBuf>, bool)> {
+    reading("the drives".into());
     let sid = crate::dock::startuser::current_sid().ok_or_else(|| anyhow::anyhow!("missing user SID"))?;
     let mask = unsafe { GetLogicalDrives() };
     anyhow::ensure!(mask != 0, std::io::Error::last_os_error());
@@ -587,11 +660,12 @@ fn user_dirs() -> anyhow::Result<(Vec<PathBuf>, bool)> {
     let dirs: Vec<PathBuf> = letters
         .iter()
         .map(|&l| {
+            reading(format!("the volume {l}:"));
             let fs = crate::drives::label_and_fs_of(Path::new(&format!("{l}:\\"))).map(|(_, fs)| fs).unwrap_or_default();
             bin_dir_for(l, &sid, &fs)
         })
         .collect();
-    let dirs = dirs.into_iter().filter(|d| match d.try_exists() {
+    let dirs = dirs.into_iter().inspect(|d| reading(d.display().to_string())).filter(|d| match d.try_exists() {
         Ok(exists) => exists,
         // Empty card readers can have a drive letter but no mounted medium.
         Err(e) if e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_NOT_READY.0 as i32) => false,
@@ -702,6 +776,7 @@ pub fn load_records(batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn 
     let (dirs, complete) = user_dirs()?;
     if dirs.is_empty() && !complete {
         // If storage is unavailable, try the shell on the caller's background thread (issue 2113).
+        reading("Windows' own listing".into());
         let items = list()?;
         for chunk in items.chunks(batch.max(1)) {
             if cancel() { break; }
@@ -709,6 +784,7 @@ pub fn load_records(batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn 
         }
         return Ok(Listing::default());
     }
+    reading(format!("the records of {}", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")));
     let mut result = list_records(&dirs, batch, cancel, on_batch);
     result.errors += usize::from(!complete);
     Ok(result)
@@ -1103,6 +1179,20 @@ mod tests {
         assert_eq!(seen, vec![BIN_DELETE_QUIET_FLAGS]);
         assert!(notified);
         let _ = err;
+    }
+
+    #[test]
+    fn bin_work_is_one_at_a_time() {
+        // Issue 5976: while one piece of bin work holds the lock, the next one cannot start. It can once the
+        // first is done, so emptying and deleting picked items wait for each other instead of overlapping.
+        // (asked from another thread: a mutex of Windows lets the thread that holds it in again)
+        let free = || std::thread::spawn(|| super::BinWork::try_for(0).is_some()).join().unwrap();
+        let first = super::BinWork::wait();
+        assert!(first.is_some());
+        assert!(!free());
+        drop(first);
+        // (another test may have it for a moment)
+        assert!((0..100).any(|_| free() || { std::thread::sleep(std::time::Duration::from_millis(20)); false }));
     }
 
     #[test]

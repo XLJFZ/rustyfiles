@@ -49,6 +49,12 @@ fn card_width(viewport: Pixels, panel: Option<Pixels>, rem: Pixels) -> Pixels {
 
 impl<E: IntoElement, F: FnMut(&App) -> E + 'static> Render for Tooltip<F> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI goes by the last place the pointer had in the window. Once it has left, over the tabs at the top edge say, that place is
+        // still on the item: a hint that was waiting came all the same, and one that was up stayed (issue 5149). Leaving and coming
+        // back redraw the window, so asking here is enough. Windows only: elsewhere a long touch shows a hint with no pointer at all.
+        if cfg!(windows) && !window.is_window_hovered() {
+            return div();
+        }
         let width = card_width(window.viewport_size().width, self.menu.map(|m| m.0), window.rem_size());
         let style = if matches!(self.menu, Some((_, true))) { typography::CAPTION } else { typography::BODY };
         let card = style.apply(card(cx)).max_w(width).child((self.content)(cx));

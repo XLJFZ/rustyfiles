@@ -20,6 +20,16 @@
 //! opening), and a banner whose bottom is below the work area's while its top is above it is moved UP to stand on it.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether banners are moved at all. Off while the desktop runs without the Dock (`desktop_only`): there is no dock for a banner
+/// to stand above, and Windows' own placement over its taskbar is left alone.
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Takes the gate over (the host, at its start and whenever the settings change).
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
@@ -102,6 +112,9 @@ pub(crate) fn is_shell_overlay(hwnd: HWND, ex_style: u32) -> bool {
 }
 
 fn place(hwnd: HWND) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
     if !is_shell_overlay(hwnd, ex_style) {
         return;

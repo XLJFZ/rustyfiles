@@ -168,7 +168,10 @@ fn write_default_fm(job: Fm) {
             Ok(e) => {
                 let exe = rf_win::package::launch_path(&e).display().to_string();
                 // (the other program's values are kept and put back when the default file manager is turned off)
-                rf_win::default_fm::enable(&exe, classes).and_then(|_| if job == Fm::TakeOver { rf_win::default_fm::take_over_folders(&exe, classes) } else { Ok(()) })
+                rf_win::default_fm::enable(&exe, classes).and_then(|_| if job == Fm::TakeOver { rf_win::default_fm::take_over_folders(&exe, classes) } else { Ok(()) }).map(|_| {
+                    // (a new entry under "Open with" starts with the program's own icon: the chosen one goes on it, issue 5789)
+                    rf_win::default_fm::set_app_icon(crate::settings::Settings::load_readonly().and_then(|s| s.app_icon).as_deref(), classes);
+                })
             }
             Err(e) => Err(e.into()),
         },

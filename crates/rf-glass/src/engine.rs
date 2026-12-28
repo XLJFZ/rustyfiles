@@ -448,15 +448,30 @@ unsafe fn measure(hwnd: isize, dwm: &mut BTreeMap<isize, DwmFacts>, now: Instant
     };
     let hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let covers = GetMonitorInfoW(hmon, &mut mi).as_bool()
+    let known = GetMonitorInfoW(hmon, &mut mi).as_bool();
+    let covers = known
         && origin.x <= mi.rcMonitor.left
         && origin.y <= mi.rcMonitor.top
         && origin.x + w as i32 >= mi.rcMonitor.right
         && origin.y + ht as i32 >= mi.rcMonitor.bottom;
-    let also = monitors_also(RECT { left: origin.x, top: origin.y, right: origin.x + w as i32, bottom: origin.y + ht as i32 }, hmon.0 as isize);
+    let rc = RECT { left: origin.x, top: origin.y, right: origin.x + w as i32, bottom: origin.y + ht as i32 };
+    let also = monitors_also(rc, hmon.0 as isize);
+    // Off every monitor (an island parked past the virtual screen's edge for a full-screen program, issue 3200): nobody sees this
+    // glass, so it is not drawn and does not keep a capture session open. MonitorFromWindow's nearest monitor must not count it.
+    let on_main = known && origin.x < mi.rcMonitor.right && rc.right > mi.rcMonitor.left && origin.y < mi.rcMonitor.bottom && rc.bottom > mi.rcMonitor.top;
+    if !on_main && also == [0, 0] {
+        // (a window just past the edge is about to slide in, and its glass has to be there with its first row)
+        let near = RECT { left: rc.left - EDGE_ROOM, top: rc.top - EDGE_ROOM, right: rc.right + EDGE_ROOM, bottom: rc.bottom + EDGE_ROOM };
+        if monitors_also(near, 0) == [0, 0] {
+            return Seen::Hidden;
+        }
+    }
     let maximized = IsZoomed(h).as_bool();
     Seen::Shown(WinGeo { x: origin.x, y: origin.y, w, h: ht, dpi, square: covers || maximized, maximized, round: facts.round, hmon: hmon.0 as isize, also })
 }
+
+/// How near to a monitor a window off the screen still has its glass drawn, in px. (The Dock parks its islands 64 px away.)
+const EDGE_ROOM: i32 = 32;
 
 /// The monitors other than `main` that `r` (screen px) lies on, two at most.
 unsafe fn monitors_also(r: RECT, main: isize) -> [isize; 2] {
@@ -776,6 +791,16 @@ impl Win {
     /// (`geometry_changed`).
     fn draw_due(&self, now: Instant, gap: Duration) -> bool {
         self.shape_moving(now) || rest::draw_due(self.care, self.stale, self.last_draw.map(|t| now.saturating_duration_since(t)), gap)
+    }
+
+    /// Whether a lens is on its way while the window has to wait for its new backdrop (`held`: by its own rate, or because the capture
+    /// has no picture at the moment). Then the lens is drawn on the backdrop of the last draw, and the new one stays owed.
+    ///
+    /// WHY: the Alt+Tab panel is opened by the keyboard hook and is never in front, so with anything changing behind it its draws were
+    /// held to `BEHIND_FPS`, the lens with them: it slid at the display's rate and stood still for up to 50 ms several times a slide
+    /// (the owner, 2026-12-27; `examples/lens_pace.rs` in rf-win measures it).
+    fn lens_on_old_backdrop(&self, held: bool) -> bool {
+        held && self.lenses.animating() && self.presented.is_some()
     }
 
     /// Something behind the glass or about the glass itself changed: draw again, from a new backdrop.
@@ -1232,6 +1257,7 @@ impl Engine {
                     w.restale();
                     w.presented = None;
                     self.cover_due = true;
+                    self.exclude_again(hwnd);
                 }
             }
             Cmd::LookChanged => {
@@ -1562,6 +1588,7 @@ impl Engine {
     /// Looks at every window: gone ones are dropped, the others get their geometry and are marked dirty when it changed.
     fn measure_all(&mut self) {
         let mut moved = false;
+        let mut back: Vec<isize> = Vec::new();
         let keys: Vec<isize> = self.wins.keys().copied().collect();
         for k in keys {
             match unsafe { measure(k, &mut self.dwm, Instant::now()) } {
@@ -1588,6 +1615,7 @@ impl Engine {
                             w.restale();
                             w.presented = None; // it may have been off screen a long while
                             self.cover_due = true;
+                            back.push(k);
                             moved = true;
                         }
                         if w.geo != Some(g) {
@@ -1600,6 +1628,9 @@ impl Engine {
         }
         if moved {
             self.last_activity = Instant::now();
+        }
+        for hwnd in back {
+            self.exclude_again(hwnd);
         }
     }
 
@@ -1810,10 +1841,11 @@ impl Engine {
     /// Desktop Duplication with the display-affinity exclusion from now on: the flag goes on every window of ours that must stay out of the
     /// picture BEFORE any capture is made, and the sessions (if there are any) are closed. `fell_back`: a session was in use and failed.
     fn use_affinity(&mut self, why: &str, fell_back: bool, failure: bool) {
+        // at warn: it is the only trace in a normal rustyfiles.log of why the windows are missing from screenshots (#5901)
         if fell_back {
-            log::info!("glass: the capture session failed ({why}); falling back to Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings");
+            log::warn!("glass: the capture session failed ({why}); falling back to Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings");
         } else {
-            log::info!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
+            log::warn!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
         }
         self.mode = CaptureMode::Affinity;
         set_mode(CaptureMode::Affinity);
@@ -1833,6 +1865,25 @@ impl Engine {
         }
         if self.reveal.is_none() {
             self.reveal = AffinityReveal::start();
+        }
+    }
+
+    /// A window that was hidden shows again while Desktop Duplication captures: its `WDA_EXCLUDEFROMCAPTURE` is set anew and the
+    /// duplications it stands on are made anew. The capture session gets its list again at the same moment (`measure_all`); without the
+    /// same here, a Dock that had hidden itself could come back on Windows 10 with its own black shape as its backdrop (#6002).
+    fn exclude_again(&mut self, hwnd: isize) {
+        if self.mode != CaptureMode::Affinity || self.reveal_until.is_some() {
+            return;
+        }
+        let _ = super::reapply_affinity(hwnd);
+        unsafe {
+            let _ = DwmFlush();
+        }
+        let on: Vec<isize> = self.wins.get(&hwnd).and_then(|w| w.geo).map(|g| g.monitors().collect()).unwrap_or_default();
+        for hmon in on {
+            if let Some(m) = self.mons.get_mut(&hmon) {
+                m.resume();
+            }
         }
     }
 
@@ -2040,7 +2091,7 @@ impl Engine {
         let now = Instant::now();
         let gap = rest::gap_for(rest::behind_fps());
         let todo: Vec<isize> =
-            self.wins.values().filter(|w| w.active() && w.dirty && w.draw_due(now, gap)).map(|w| w.hwnd).collect();
+            self.wins.values().filter(|w| w.active() && w.dirty && (w.draw_due(now, gap) || w.lens_on_old_backdrop(true))).map(|w| w.hwnd).collect();
         for k in todo {
             // A short-lived popup or backdrop can be destroyed on the UI thread between `measure_all` and `draw_dirty`
             // (e.g. while `sync_monitors` runs): drop it before allocating a swap chain and composition target for a dead handle.
@@ -2059,7 +2110,13 @@ impl Engine {
             let Some(mon) = self.mons.get(&hmon) else { continue };
             // Pure reuse draws (shape/effects/lens changes on an already-prepared backdrop) do not read a fresh screen capture,
             // so allow them while a WGC exclusion-list update briefly clears `has_image` (e.g. detaching a backdrop while unclipping an island).
-            let reuse_ok = !w.stale && w.presented.is_some() && mon.mirror().is_some();
+            // (the last backdrop has to be there and of this size, or the draw would make a new one from a picture that is missing)
+            let kept = w.region.is_some() && w.geo.zip(w.presented).is_some_and(|(g, p)| (g.w, g.h) == (p.geo.w, p.geo.h));
+            let owed = w.stale && kept && w.lens_on_old_backdrop(!w.draw_due(now, gap) || !mon.has_image());
+            if !owed && !w.draw_due(now, gap) {
+                continue; // it waits for its turn after all
+            }
+            let reuse_ok = (!w.stale || owed) && w.presented.is_some() && mon.mirror().is_some();
             if !mon.has_image() && !reuse_ok {
                 continue; // dirty stays; drawn as soon as the first picture of the screen is in
             }
@@ -2073,10 +2130,17 @@ impl Engine {
                 .filter_map(|m| self.mons.get(m))
                 .filter(|m| m.has_image())
                 .collect();
-            match unsafe { draw(gfx, mon, &others, w) } {
+            if owed {
+                w.stale = false;
+            }
+            let drawn = unsafe { draw(gfx, mon, &others, w) };
+            if owed {
+                w.stale = true;
+            }
+            match drawn {
                 Ok(_) => {
-                    w.dirty = false;
-                    if looked {
+                    w.dirty = owed;
+                    if looked && !owed {
                         w.last_draw = Some(Instant::now());
                     }
                 }
@@ -2576,6 +2640,19 @@ mod tests {
         assert_eq!(e.excl.version(), version + 1);
     }
 
+    /// The same with Desktop Duplication: showing asks for a new picture there too, and never while a snip has the windows revealed.
+    #[test]
+    fn showing_an_island_with_desktop_duplication_draws_it_anew() {
+        for revealed in [false, true] {
+            let mut e = idle_engine(CaptureMode::Affinity);
+            e.reveal_until = revealed.then(|| Instant::now() + Duration::from_secs(1));
+            e.wins.insert(1, settled_window(1, geo_at(0, 0, 400, 80, 1)));
+            e.command(Cmd::Shown { hwnd: 1 });
+            let w = &e.wins[&1];
+            assert!(w.dirty && w.stale && w.presented.is_none());
+        }
+    }
+
     /// A window that comes into view again is drawn at once from a fresh backdrop and presented whatever the loop guard remembers: the
     /// picture on its screen is from before it was covered. Going under other windows marks nothing.
     #[test]
@@ -3010,6 +3087,24 @@ mod tests {
         w.last_draw = Some(Instant::now());
         assert!(!e.wins[&1].draw_due(Instant::now(), gap));
         assert!(e.draw_wait().is_some());
+    }
+
+    /// The Alt+Tab panel is never in front: its new backdrop waits its turn, the lens that slides on it does not.
+    #[test]
+    fn a_sliding_lens_does_not_wait_for_the_backdrop_of_a_window_that_is_held_back() {
+        let lens = |key, x| Some(super::super::LensSpec { key, rect: [x, 10.0, 80.0, 30.0], clip: [0.0, 0.0, 400.0, 300.0], radius: 15.0 });
+        let mut w = settled_window(1, geo_at(0, 0, 400, 300, 1));
+        w.lenses.set(0, lens(1, 10.0), false);
+        (w.care, w.dirty, w.stale, w.last_draw) = (Care::Behind, true, true, Some(Instant::now()));
+        let gap = rest::gap_for(rest::BEHIND_FPS);
+        assert!(!w.draw_due(Instant::now(), gap) && !w.lens_on_old_backdrop(true), "a lens at rest waits with the window");
+        w.lenses.set(0, lens(2, 100.0), true);
+        let before = w.presented.take();
+        assert!(!w.lens_on_old_backdrop(true), "nothing was drawn yet: there is no backdrop to slide on");
+        w.presented = before;
+        assert!(w.lens_on_old_backdrop(true));
+        assert!(!w.lens_on_old_backdrop(false), "with its turn there it draws from the new backdrop");
+        assert!(!w.draw_due(Instant::now(), gap), "and the window itself is still held to its rate");
     }
 
     /// A window that moves or is resized is followed at the full rate whoever has the focus, and a frozen one thaws. This is what keeps

@@ -145,7 +145,7 @@ pub fn on_settings(cx: &mut App) {
             follow_fully_hidden(cx);
             // (the flight setting changed while the hide runs: the shell hook follows it at once)
             if cx.has_global::<Hiding>() {
-                rf_win::dock::attention::suppress_min_rect(!keeps_flight(cx));
+                rf_win::dock::attention::set_min_flight(rf_win::dock::attention::min_flight(true, keeps_flight(cx)));
             }
         }
     }
@@ -228,9 +228,9 @@ fn start(cx: &mut App) {
             }
             cx.set_global(Hiding { hider, fully_hidden });
             crate::dock::parts_status::note(Part::Taskbar, None);
-            // while the taskbar is hidden, Explorer's answer points at a button nobody can see: the dock's shell
-            // hook drops the native flight instead, unless Settings › Dock keeps it (`dock_minimize_flight`)
-            rf_win::dock::attention::suppress_min_rect(!keeps_flight(cx));
+            // while the taskbar is hidden, Explorer's answer points at a button nobody can see: the dock's shell hook
+            // answers with the window's icon in the dock, or drops the flight (`dock_minimize_flight` off)
+            rf_win::dock::attention::set_min_flight(rf_win::dock::attention::min_flight(true, keeps_flight(cx)));
         }
         Err(e) => {
             log::warn!("taskbar hiding could not start: {e}");
@@ -261,7 +261,7 @@ pub fn fault(cx: &App) -> Option<taskbar_hide::Fault> {
 fn turn_off(cx: &mut App) {
     crate::dock::parts_status::note(Part::Taskbar, None);
     // the taskbar is coming back: Explorer's answer is the right one again
-    rf_win::dock::attention::suppress_min_rect(false);
+    rf_win::dock::attention::set_min_flight(rf_win::dock::attention::MinFlight::Explorers);
     let Hiding { hider, .. } = cx.remove_global::<Hiding>();
     hider.set_wanted(false);
     let dir = state_dir();
@@ -294,7 +294,7 @@ pub fn release_autohide_now() {
 /// at most; what it did not finish is the guard's to finish.
 pub fn stop(cx: &mut App) {
     // (also when the hide was already turned off, so that a hook left answering TRUE does not outlive the hide)
-    rf_win::dock::attention::suppress_min_rect(false);
+    rf_win::dock::attention::set_min_flight(rf_win::dock::attention::MinFlight::Explorers);
     if !cx.has_global::<Hiding>() {
         return;
     }

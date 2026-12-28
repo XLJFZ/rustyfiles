@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use gpui::*;
 use rf_win::dock::band_backdrop::{
-    self, Spec, Style, blur_under_weights, merge_bar_frame, morph_rect, pill_wipe_effects, to_local_shape,
+    self, Spec, Style, blur_under_weights, merge_bar_frame, morph_rect, pill_wipe_effects, to_local_shape, unified_frame,
 };
 use rf_win::dock::layout::{DockEdge, Rect};
 use rf_win::glass::GlassEffects;
@@ -42,8 +42,11 @@ pub(super) struct MonInput {
     pub wanted: bool,
     /// A full-screen app is currently in front on this monitor (islands hide immediately, so the backdrop hides in lockstep).
     pub fullscreen: bool,
-    /// Auto hide has tucked this dock away. The bar hides with it at once and stands again when the dock comes up.
+    /// Auto hide has tucked this dock away: the bar is hidden, and stands again whole when the dock comes up. (A bar that always stands
+    /// slides with its islands, `host::slide_tuck`: for it this is set when the slide is over.)
     pub tucked: bool,
+    /// The dock is under way, going or coming.
+    pub sliding: bool,
     /// Full monitor rectangle (device px) used for a one-shot full-screen check when starting a retract.
     pub monitor_rect: Rect,
     pub read_pending: bool,
@@ -63,6 +66,12 @@ pub(super) struct MonInput {
     pub solid_theme: Option<(u32, u32)>,
     pub behind_hwnd: isize,
     pub middle_hwnd: isize,
+    /// The style "Tek ada": the three islands are drawn as one Dock. The glass is one pill over `pill`, the islands hand their own
+    /// glass over, and nothing else about them changes.
+    pub unified: bool,
+    /// The bounding rectangle of the three islands' glasses (screen device px): where the unified Dock's glass ends up. `None`
+    /// while the islands are not placed.
+    pub pill: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -88,7 +97,7 @@ struct MonAnim {
     /// Symmetric retract-end handoff for `MergeBar`: keeps the backdrop alive behind `middle_hwnd` after unclipping/unmerging it until
     /// the middle island presents its restored frame, preventing a split-second Dock disappearance (issue 1065).
     disarming: Option<DisarmState>,
-    /// The bar was put away at once for a fullscreen program. When that program leaves and the bar is wanted it stands
+    /// The bar was put away at once for a fullscreen program or by auto hide. When the dock is back and the bar is wanted it stands
     /// whole again at once instead of merging back while the islands already show (issue 2916).
     fullscreen_hidden: bool,
     last: MonInput,
@@ -170,7 +179,7 @@ fn resolve_style_change(current: Style, incoming: Style, active: bool, animation
 fn inset_start_rect(start_raw: Rect, win_rect: Rect, radius_px: f32, edge: DockEdge) -> Rect {
     let inset = (radius_px * 0.5).round() as i32;
     match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let l = (start_raw.left + inset).min((start_raw.left + start_raw.right) / 2);
             let r = (start_raw.right - inset).max(l + 1);
             Rect::new(
@@ -180,7 +189,7 @@ fn inset_start_rect(start_raw: Rect, win_rect: Rect, radius_px: f32, edge: DockE
                 start_raw.bottom.clamp(win_rect.top, win_rect.bottom),
             )
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let t = (start_raw.top + inset).min((start_raw.top + start_raw.bottom) / 2);
             let b = (start_raw.bottom - inset).max(t + 1);
             Rect::new(
@@ -219,7 +228,7 @@ fn hide_immediately(entry: &mut MonAnim, inp: MonInput) {
     entry.dur_ms = 0;
     entry.arming_since = None;
     entry.disarming = None;
-    entry.fullscreen_hidden = inp.fullscreen;
+    entry.fullscreen_hidden = inp.fullscreen || inp.tucked;
     entry.last = MonInput { style: next_style, ..inp };
 }
 
@@ -301,9 +310,15 @@ pub(super) fn start(cx: &mut App) {
     on_settings(cx);
 }
 
-/// Starts, refreshes, or tears down the backdrop tasks when `dock_maximized_backdrop` or related dock settings change (issue 1065).
+/// Starts, refreshes, or tears down the backdrop tasks when `dock_maximized_backdrop`, `dock_unified` or related dock settings change (issue 1065).
 pub(super) fn on_settings(cx: &mut App) {
-    let want_on = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_maximized_backdrop.is_on());
+    let want_on = cx
+        .try_global::<crate::settings::Settings>()
+        .is_some_and(|s| {
+            !s.desktop_only
+                && ((!s.dock_unified && s.dock_maximized_backdrop.is_on())
+                    || (s.dock_unified && !s.dock_opaque && !s.dock_performance && crate::settings::glass_available()))
+        });
     match lifecycle_action(want_on, cx.has_global::<BackdropHost>()) {
         LifecycleAction::Start => start_running(cx),
         LifecycleAction::Refresh => {
@@ -314,7 +329,7 @@ pub(super) fn on_settings(cx: &mut App) {
         }
         LifecycleAction::Stop => {
             let animate_out = crate::settings::animations()
-                && cx.try_global::<BackdropHost>().is_some_and(|h| h.mons.iter().any(MonAnim::is_active));
+                && cx.try_global::<BackdropHost>().is_some_and(|h| h.mons.iter().any(|m| m.is_active() && !m.last.unified));
             if animate_out {
                 if let Some(h) = me(cx) {
                     h.stopping = true;
@@ -414,6 +429,23 @@ pub(super) fn refresh(cx: &mut App) {
                         }
                     };
 
+                    if inp.unified {
+                        if inp.fullscreen || !inp.wanted {
+                            hide_immediately(entry, inp);
+                            continue;
+                        }
+                        entry.style = inp.style;
+                        entry.pending_style = None;
+                        entry.progress = 1.0;
+                        entry.from = 1.0;
+                        entry.target = 1.0;
+                        entry.dur_ms = 0;
+                        entry.arming_since = None;
+                        entry.disarming = None;
+                        entry.fullscreen_hidden = false;
+                        entry.last = inp;
+                        continue;
+                    }
                     if inp.fullscreen || inp.tucked {
                         hide_immediately(entry, inp);
                         continue;
@@ -479,8 +511,9 @@ pub(super) fn refresh(cx: &mut App) {
         for m in &h.mons {
             need_anim |= m.is_animating();
             let inp = m.last;
-            let visible = m.is_active() && inp.behind_hwnd != 0;
-            if visible && m.progress >= 0.999 && !m.is_animating() {
+            // (the one Dock needs its islands' rectangle: without one there is nowhere to put the pill, so nothing is drawn)
+            let visible = m.is_active() && inp.behind_hwnd != 0 && (!inp.unified || inp.pill.is_some());
+            if visible && m.progress >= 0.999 && !m.is_animating() && !inp.unified && !inp.sliding {
                 snow.push(super::snow_strip::Want { mon: m.mon, band: inp.band, dark: inp.dark, behind: inp.behind_hwnd });
             }
             if !visible {
@@ -497,7 +530,9 @@ pub(super) fn refresh(cx: &mut App) {
 
             match m.style {
                 Style::MergeBar => {
-                    let win_rect = inp.band;
+                    // "Tek ada": the same hand-off and wipe as the one bar, but the glass ends as one pill over the three islands
+                    // instead of a bar across the whole edge. Its window is the pill itself, so no strip of the screen is taken.
+                    let win_rect = if inp.unified { inp.pill.unwrap_or(inp.band) } else { inp.band };
                     let start_raw = inp.middle_glass.unwrap_or(win_rect);
                     let start_rect = Rect::new(
                         start_raw.left.clamp(win_rect.left, win_rect.right),
@@ -505,26 +540,39 @@ pub(super) fn refresh(cx: &mut App) {
                         start_raw.right.clamp(win_rect.left, win_rect.right),
                         start_raw.bottom.clamp(win_rect.top, win_rect.bottom),
                     );
-                    let (bar_ltrb, radius_px, rim_edges) =
-                        merge_bar_frame(start_rect, win_rect, inp.radius_px, inp.edge, m.progress);
+                    let (bar_ltrb, radius_px, rim_edges) = if inp.unified {
+                        unified_frame(start_rect, win_rect, inp.radius_px, m.progress)
+                    } else {
+                        merge_bar_frame(start_rect, win_rect, inp.radius_px, inp.edge, m.progress)
+                    };
                     let shape = to_local_shape(bar_ltrb, win_rect);
                     let active_wipe = m.arming_since.is_none() && m.disarming.is_none() && m.progress > 0.001;
 
-                    let (pl, pm, pr) = pill_wipe_effects(
-                        active_wipe,
-                        bar_ltrb,
-                        inp.radius_px,
-                        inp.left_glass.zip(inp.left_win),
-                        inp.middle_win,
-                        inp.right_glass.zip(inp.right_win),
-                        inp.edge,
-                    );
-                    if inp.use_glass {
-                        l_fx = pl;
-                        m_fx = pm;
-                        r_fx = pr;
+                    if inp.unified {
+                        if inp.use_glass {
+                            l_fx.clip_rect = inp.left_win.map(|_| [0.0; 4]);
+                            m_fx.clip_rect = inp.middle_win.map(|_| [0.0; 4]);
+                            r_fx.clip_rect = inp.right_win.map(|_| [0.0; 4]);
+                        } else {
+                            handover = (true, true, true);
+                        }
                     } else {
-                        handover = (pl.clip_rect == Some([0.0; 4]), pm.clip_rect == Some([0.0; 4]), pr.clip_rect == Some([0.0; 4]));
+                        let (pl, pm, pr) = pill_wipe_effects(
+                            active_wipe,
+                            bar_ltrb,
+                            inp.radius_px,
+                            inp.left_glass.zip(inp.left_win),
+                            inp.middle_win,
+                            inp.right_glass.zip(inp.right_win),
+                            inp.edge,
+                        );
+                        if inp.use_glass {
+                            l_fx = pl;
+                            m_fx = pm;
+                            r_fx = pr;
+                        } else {
+                            handover = (pl.clip_rect == Some([0.0; 4]), pm.clip_rect == Some([0.0; 4]), pr.clip_rect == Some([0.0; 4]));
+                        }
                     }
 
                     specs.push(Spec {
@@ -537,7 +585,8 @@ pub(super) fn refresh(cx: &mut App) {
                         shape,
                         radius_px,
                         rim_edges,
-                        alpha: 1.0,
+                        // (the Dock's opacity slider is the islands' own; the one Dock's glass is an island's glass too)
+                        alpha: if inp.unified { super::look::opacity().map_or(1.0, |v| f32::from(v.min(100)) / 100.0) } else { 1.0 },
                         solid_theme: inp.solid_theme,
                         behind_hwnd: inp.behind_hwnd,
                     });
@@ -808,6 +857,7 @@ mod tests {
             wanted,
             fullscreen,
             tucked: false,
+            sliding: false,
             monitor_rect: Rect::new(0, 0, 2560, 1440),
             read_pending: false,
             style,
@@ -825,6 +875,8 @@ mod tests {
             solid_theme: None,
             behind_hwnd: 100,
             middle_hwnd: 200,
+            unified: false,
+            pill: None,
         }
     }
 

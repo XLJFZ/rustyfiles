@@ -547,10 +547,11 @@ impl Run {
     /// The island's own glass has none, so the wash comes in WITH the growth (`u`, the glass's progress) and is gone again at the end of
     /// a closing: at the first and the last frame the grown glass is the island's glass and nothing else, and there is no step in its
     /// tone where one glass takes over from the other. While the glass is only starting (`Arming`) or the island is home, nothing is
-    /// drawn. A glass that never came (`glass_fallback`) shows the plain fill whole, since it is all there is.
+    /// drawn. A glass that never came (`glass_fallback`) shows the plain fill whole, since it is all there is; also when it is home, until
+    /// the window goes: the island paints its own fill in a frame of its own, and with this one gone first its row stood on nothing.
     pub fn wash_alpha(&self, u: f32, glass_fallback: bool) -> f32 {
         match self.phase {
-            Phase::Running if glass_fallback => 1.0,
+            Phase::Running | Phase::Closed if glass_fallback => 1.0,
             Phase::Running => u.clamp(0.0, 1.0),
             Phase::Arming | Phase::Closed => 0.0,
         }
@@ -874,7 +875,8 @@ mod tests {
                     assert!(inside(&p, mx, my), "{dpi} {side:?} s={}", f.s);
                     assert!(!inside(&p, mx, f.rect[1] as i32 - 4), "{dpi} {side:?} s={}: above the glass is not ours", f.s);
                     let b = hit::bounds(&p).unwrap();
-                    assert!(Rect::new(0, 0, w, h).covers(&b), "the region stays inside the window");
+                    let slack = hit::EDGE_SLACK;
+                    assert!(Rect::new(-slack, -slack, w + slack, h + slack).covers(&b), "the region stays with the window, but for its slack");
                 }
             }
         }
@@ -1029,6 +1031,7 @@ mod tests {
         r.settle(160);
         assert_eq!(r.phase, Phase::Closed);
         assert_eq!(r.wash_alpha(u(0.0), false), 0.0, "home: the island's glass is back, the wash is gone");
+        assert_eq!(r.wash_alpha(u(0.0), true), 1.0, "without glass the fill stays until the window goes, the island may not have drawn its own yet");
     }
 
     /// What the wash is at each moment of the motion for a running glass (thin, coming in with the growth) and for none (plain, whole).

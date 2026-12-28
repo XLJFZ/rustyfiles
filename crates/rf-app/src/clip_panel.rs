@@ -1,6 +1,7 @@
 //! Clipboard operations for the shared input panel. Each listener gets a fresh store
 //! so a delayed read from an old window cannot repopulate a cleared history.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use gpui::{App, Global};
@@ -8,6 +9,8 @@ use parking_lot::Mutex;
 use rf_core::cliphist::{Kept, Limits, Store};
 use rf_win::cliphist::listener::{self, Listener};
 use rf_win::cliphist::paste::{self, PasteResult};
+use rf_win::cliphist::pins::{self, PinFile};
+use rf_win::thumbs::Kind;
 use rf_win::winkey::ClipKey;
 use crate::settings::Settings;
 
@@ -40,12 +43,13 @@ pub fn visible_rows(selected: usize, len: usize, page: usize, top: usize) -> std
 pub enum Preview {
     Text(String),
     File(String),
-    Files(usize),
+    /// How many files, and the first one's name.
+    Files(usize, String),
     Image(Option<(u32, u32)>),
 }
 
 /// The row's content for an entry: the first non-empty line of a text with its blanks folded (at most 120 characters), a file's name
-/// or how many files, a picture's size.
+/// or how many files and the first one's name, a picture's size.
 pub fn preview(kept: &Kept) -> Preview {
     match kept {
         Kept::Text(s) => {
@@ -54,10 +58,10 @@ pub fn preview(kept: &Kept) -> Preview {
             let folded = line.split_whitespace().flat_map(|word| std::iter::once(' ').chain(word.chars()));
             Preview::Text(folded.skip(1).take(120).collect())
         }
-        Kept::Files { paths, .. } if paths.len() == 1 => {
-            Preview::File(paths[0].file_name().map_or_else(|| paths[0].display().to_string(), |n| n.to_string_lossy().into_owned()))
+        Kept::Files { paths, .. } => {
+            let first = paths.first().map_or_else(String::new, |p| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()));
+            if paths.len() == 1 { Preview::File(first) } else { Preview::Files(paths.len(), first) }
         }
-        Kept::Files { paths, .. } => Preview::Files(paths.len()),
         Kept::Image { png_or_dib, is_png } => Preview::Image(image_size(png_or_dib, *is_png)),
     }
 }
@@ -106,11 +110,12 @@ pub struct Row {
     pub id: u64,
     pub pinned: bool,
     pub shown: Preview,
-    /// A picture's small copy for its row (the user, 2026-12-23: the list said only "Image 1920 x 1080").
+    /// A picture's small copy for its row (the user, 2026-12-23: the list said only "Image 1920 x 1080"), or the picture of the
+    /// first copied file, which comes after the rows (see [`file_pictures`]).
     pub thumb: Option<Arc<gpui::RenderImage>>,
 }
 
-/// The picture rows' small copies, by entry id: made once, off the interface thread, and dropped with their entry.
+/// The rows' small pictures, by entry id: made once, off the interface thread, and dropped with their entry.
 static THUMBS: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, Arc<gpui::RenderImage>>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
@@ -126,6 +131,66 @@ pub fn thumbnail(bytes: &[u8], is_png: bool) -> Option<Arc<gpui::RenderImage>> {
     let mut buf = img.thumbnail(THUMB_SIDE, THUMB_SIDE).to_rgba8();
     crate::icon_theme::to_bgra(buf.as_mut());
     Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+/// Where the picture of a copied file comes from. A file on the network gets its type's icon from a local stand-in: a server that does
+/// not answer would hold up the pictures of all rows after it.
+fn picture_source(path: &Path, network: bool, is_dir: bool) -> (PathBuf, Kind) {
+    if network {
+        (type_stand_in(path), Kind::Icon)
+    } else if is_dir {
+        (path.to_path_buf(), Kind::Icon)
+    } else {
+        // (its type's icon when it has no thumbnail; an online-only file is not downloaded for it: see `get_image`)
+        (path.to_path_buf(), Kind::Thumbnail)
+    }
+}
+
+fn type_stand_in(path: &Path) -> PathBuf {
+    rf_win::thumbs::stand_in(false, &path.extension().map_or_else(String::new, |e| e.to_string_lossy().to_lowercase()))
+}
+
+/// A copied file's picture for its row: blocking, so never on the interface thread.
+fn file_picture(path: &Path) -> Option<Arc<gpui::RenderImage>> {
+    let network = rf_win::drives::is_network_path(path);
+    let (source, kind) = picture_source(path, network, !network && path.is_dir());
+    let b = rf_win::thumbs::get_image(&source, THUMB_SIDE, kind)
+        // (deleted or moved since it was copied: its type's icon)
+        .or_else(|_| rf_win::thumbs::get_image(&type_stand_in(path), THUMB_SIDE, Kind::Icon))
+        .ok()?;
+    let mut buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
+    // (Windows may hand over more pixels than asked)
+    if buf.width().max(buf.height()) > THUMB_SIDE {
+        buf = image::DynamicImage::ImageRgba8(buf).thumbnail(THUMB_SIDE, THUMB_SIDE).to_rgba8();
+    }
+    Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+/// The pictures of the copied files that have none yet, by entry id, the newest entry first (issue 6367: a photo copied as a file showed
+/// only its name). WHY apart from [`snapshot`]: a video's picture can take seconds, and the list must not wait for it. Dropping the
+/// receiver stops the work after the picture being made.
+pub fn file_pictures(cx: &App) -> Option<futures::channel::mpsc::UnboundedReceiver<(u64, Arc<gpui::RenderImage>)>> {
+    let store = cx.try_global::<Recording>()?.store.clone();
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    cx.background_executor().spawn(async move {
+        let missing: Vec<(u64, PathBuf)> = {
+            let store = store.lock();
+            let known = THUMBS.lock();
+            store.entries().filter(|e| !known.contains_key(&e.id)).filter_map(|e| match &e.kept {
+                Kept::Files { paths, .. } => paths.first().map(|p| (e.id, p.clone())),
+                _ => None,
+            }).collect()
+        };
+        for (id, path) in missing {
+            if tx.is_closed() {
+                return;
+            }
+            let Some(picture) = file_picture(&path) else { continue };
+            THUMBS.lock().insert(id, picture.clone());
+            let _ = tx.unbounded_send((id, picture));
+        }
+    }).detach();
+    Some(rx)
 }
 
 /// A clipboard bitmap (BITMAPINFOHEADER or a later one, then its masks and colours, then the pixels) as a BMP file.
@@ -161,6 +226,8 @@ pub enum Edit { Pin(u64), Delete(u64), Clear }
 struct Recording {
     listener: Arc<Listener>,
     store: Arc<Mutex<Store>>,
+    /// The pinned entries on disk; `None` when there is no folder to keep data in.
+    pins: Option<Arc<PinFile>>,
     changes: Arc<AtomicU64>,
     active: Arc<AtomicBool>,
 }
@@ -186,36 +253,81 @@ pub fn status(cx: &App) -> Status {
     else { Status::Failed }
 }
 
+/// Whether the last [`sync`] saw the pins kept on disk: switching that or the history off removes the file, a start with it off does
+/// not touch it.
+static WAS_KEPT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the user wants the pinned entries on disk (Settings → `clip_keep_pins`, a part of the history).
+fn keeps_pins(cx: &App) -> bool {
+    cx.try_global::<Settings>().is_some_and(|s| s.shell_clip_panel && s.clip_keep_pins)
+}
+
+fn pins_path() -> Option<std::path::PathBuf> {
+    crate::settings::local_data_dir().map(|dir| dir.join("clipboard-pins.dat"))
+}
+
 pub fn sync(cx: &mut App) {
+    let keep = keeps_pins(cx);
+    let forget = WAS_KEPT.swap(keep, Ordering::AcqRel) && !keep;
     if !wanted(cx) {
         if cx.has_global::<Recording>() {
             crate::emoji_panel::cancel(cx);
             let recording = cx.remove_global::<Recording>();
             recording.active.store(false, Ordering::Release);
             recording.listener.stop();
-            cx.background_executor().spawn(async move { recording.store.lock().clear(false); }).detach();
+            // When the history only cannot run now (another choice for the Windows key), the pins stay for the next time.
+            cx.background_executor().spawn_blocking(move || {
+                if let Some(pins) = &recording.pins {
+                    pins.close(&recording.store, forget);
+                }
+                recording.store.lock().clear(false);
+                // A new store counts its ids from one again: the old pictures must not show on its rows.
+                THUMBS.lock().clear();
+            }).detach();
+        } else if forget && let Some(path) = pins_path() {
+            cx.background_executor().spawn_blocking(move || pins::forget_file(&path)).detach();
         }
         return;
     }
-    if cx.has_global::<Recording>() || cx.has_global::<Starting>() {
+    if let Some(r) = cx.try_global::<Recording>() {
+        // The switch while the history runs: what is pinned now goes to the disk, or the file goes.
+        if let Some(pins) = r.pins.clone() && pins.want(keep) {
+            let (store, changes) = (r.store.clone(), r.changes.clone());
+            cx.background_executor().spawn_blocking(move || {
+                pins.save(&store);
+                changes.fetch_add(1, Ordering::Release);
+            }).detach();
+        }
+        return;
+    }
+    if cx.has_global::<Starting>() {
         return;
     }
     cx.set_global(Starting);
     cx.spawn(async move |cx| {
-        let started = cx.background_executor().spawn(async {
-            let store = Arc::new(Mutex::new(Store::new(Limits::default())));
+        let pool = cx.background_executor().clone();
+        let started = cx.background_executor().spawn_blocking(move || {
+            let mut store = Store::new(Limits::default());
+            let pins = pins_path().map(|path| Arc::new(PinFile::open(path, keep, &mut store)));
+            let store = Arc::new(Mutex::new(store));
             let changes = Arc::new(AtomicU64::new(1));
             // Startup can time out and a stopped listener can finish a late read.
             // Only a listener accepted by the host may keep a copy.
             let active = Arc::new(AtomicBool::new(false));
-            let (items, rev, live) = (Arc::downgrade(&store), changes.clone(), active.clone());
+            let (items, rev, live, file) = (Arc::downgrade(&store), changes.clone(), active.clone(), pins.clone());
             listener::start(move |kept| {
                 let Some(items) = items.upgrade() else { return };
                 let mut store = items.lock();
+                let pinned = store.pins_revision();
                 if live.load(Ordering::Acquire) && store.add(kept, now_ms()).is_some() {
                     rev.fetch_add(1, Ordering::Release);
                 }
-            }).map(|listener| Recording { listener: Arc::new(listener), store, changes, active })
+                // (a pinned entry copied again: the listener's thread does not wait for the disk)
+                if store.pins_revision() != pinned && let Some(file) = file.clone() {
+                    let items = items.clone();
+                    pool.spawn_blocking(move || file.save(&items)).detach();
+                }
+            }).map(|listener| Recording { listener: Arc::new(listener), store, pins, changes, active })
         }).await;
         cx.update(|cx| {
             cx.remove_global::<Starting>();
@@ -223,6 +335,8 @@ pub fn sync(cx: &mut App) {
                 Ok(recording) if wanted(cx) => {
                     recording.active.store(true, Ordering::Release);
                     cx.set_global(recording);
+                    // (the pins' switch can have changed while it started)
+                    sync(cx);
                 }
                 Ok(recording) => recording.listener.stop(),
                 Err(e) => log::warn!("clipboard history: the listener could not start: {e:#}"),
@@ -265,15 +379,20 @@ pub fn snapshot(cx: &App) -> Option<gpui::Task<Vec<Row>>> {
 
 pub fn edit(edit: Edit, cx: &App) {
     let Some(r) = cx.try_global::<Recording>() else { return };
-    let (store, changes) = (r.store.clone(), r.changes.clone());
-    cx.background_executor().spawn(async move {
-        let mut store = store.lock();
-        match edit {
-            Edit::Pin(id) => { store.toggle_pin(id); }
-            Edit::Delete(id) => { store.remove(id); }
-            Edit::Clear => store.clear(true),
+    let (store, pins, changes) = (r.store.clone(), r.pins.clone(), r.changes.clone());
+    cx.background_executor().spawn_blocking(move || {
+        {
+            let mut store = store.lock();
+            match edit {
+                Edit::Pin(id) => { store.toggle_pin(id); }
+                Edit::Delete(id) => { store.remove(id); }
+                Edit::Clear => store.clear(true),
+            }
         }
         changes.fetch_add(1, Ordering::Release);
+        if let Some(pins) = pins {
+            pins.save(&store);
+        }
     }).detach();
 }
 
@@ -289,7 +408,7 @@ pub fn paste_entry(id: u64, target: isize, cx: &App) -> Option<gpui::Task<PasteR
 #[cfg(test)]
 mod tests {
     // (explicit names: `super::*` would bring the toolkit's own `test` attribute along and shadow the standard one)
-    use super::{ClipKey, Kept, Preview, page_size, image_size, dib_as_bmp, thumbnail, move_selection, note_for, preview, selected_index, visible_rows};
+    use super::{ClipKey, Kept, Preview, page_size, image_size, dib_as_bmp, thumbnail, move_selection, note_for, picture_source, preview, selected_index, visible_rows};
 
     #[test]
     fn a_copied_picture_gets_a_small_copy_for_its_row() {
@@ -374,7 +493,18 @@ mod tests {
         let one = Kept::Files { paths: vec![PathBuf::from(r"C:\a\report.pdf")], move_: false };
         assert_eq!(preview(&one), Preview::File("report.pdf".into()));
         let many = Kept::Files { paths: vec![PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")], move_: true };
-        assert_eq!(preview(&many), Preview::Files(3));
+        assert_eq!(preview(&many), Preview::Files(3, "a".into()));
+    }
+
+    #[test]
+    fn a_file_on_the_network_is_not_asked_for_its_picture() {
+        use rf_win::thumbs::Kind;
+        let photo = std::path::Path::new(r"C:\a\photo.JPG");
+        assert_eq!(picture_source(photo, false, false), (photo.to_path_buf(), Kind::Thumbnail));
+        assert_eq!(picture_source(photo, false, true), (photo.to_path_buf(), Kind::Icon), "a folder shows its icon");
+        let (stand_in, kind) = picture_source(std::path::Path::new(r"\\server\share\photo.JPG"), true, false);
+        assert_eq!((stand_in.extension().and_then(|e| e.to_str()), kind), (Some("jpg"), Kind::Icon));
+        assert!(!stand_in.starts_with(r"\\server"));
     }
 
     #[test]

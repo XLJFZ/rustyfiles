@@ -225,7 +225,7 @@ impl IslandGlass {
     }
 
     pub fn settled(&self) -> bool {
-        self.opacity_zero || self.machine.settled()
+        self.plain || self.opacity_zero || self.machine.settled()
     }
 
     /// The colours the island paints with at `now_ms`: the system's while the glass is not running, otherwise those that suit what
@@ -360,6 +360,9 @@ impl IslandGlass {
 
     /// One look at the engine. True when the island's picture has to change (its fill appeared or went).
     pub fn tick(&mut self, now_ms: u64) -> bool {
+        if self.plain {
+            return false;
+        }
         let before = self.machine.fallback();
         let engine = if self.attached { rf_win::glass::state(self.hwnd) } else { GlassState::Off };
         // a window we never managed to attach is "off" for the machine, but that is a failure it already knows
@@ -603,5 +606,29 @@ mod tests {
         g.machine = Machine { phase: Phase::Running, retries: 0 };
         assert!(!g.recover_after_wake(10_000));
         assert_eq!(g.machine.phase, Phase::Running);
+    }
+
+    #[test]
+    fn plain_island_is_settled_and_skips_engine_ticks_until_glass_is_re_enabled() {
+        let mut g = IslandGlass::new();
+        g.set_opacity_zero(false);
+        g.set_plain(true);
+        g.start(0, true, 1.0, 0);
+        // Plain mode skips attach(), leaving Machine in Phase::Starting; settled() must still be true so host poll loops idle.
+        assert!(g.settled());
+        assert!(!g.tick(10));
+
+        // Switching back to glass mode becomes unsettled until the glass engine reports Running.
+        g.set_plain(false);
+        assert!(!g.settled());
+
+        // Switching back to plain mode settles again and prevents failed-phase retries from firing while plain.
+        g.machine.attach_failed(0);
+        assert!(!g.settled());
+        g.set_plain(true);
+        assert!(g.settled());
+        assert!(!g.tick(10_000));
+        assert_eq!(g.machine.retries, 0);
+        assert!(matches!(g.machine.phase, Phase::Failed { .. }));
     }
 }

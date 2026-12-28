@@ -21,7 +21,8 @@ use crate::theme::Palette;
 pub type Body = Rc<dyn Fn(&Palette, &mut Window, &mut App) -> AnyElement>;
 
 struct Host {
-    window: Option<AnyWindowHandle>,
+    /// The open flyout and the window it belongs to.
+    window: Option<(AnyWindowHandle, AnyWindowHandle)>,
     key: &'static str,
     /// When a flyout closed itself (focus left): a click on its button right after is the
     /// click that closed it, not a request to reopen.
@@ -43,8 +44,8 @@ pub fn is_open(cx: &App) -> bool {
 
 /// Closes the open flyout, if any.
 pub fn close(cx: &mut App) {
-    if let Some(w) = host(cx).window.take() {
-        gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Some((w, owner)) = host(cx).window.take() {
+        crate::fluent_menu::end_active_look(owner, cx);
         let _ = w.update(cx, |_, window, _| window.remove_window());
     }
 }
@@ -71,11 +72,13 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
         origin.x = origin.x.min(right).max(area.origin.x + px(8.));
     }
     let palette = Palette::for_window(owner);
+    let display = crate::theme::popup_display(owner, cx);
     let dark = palette.dark;
+    let owner = owner.window_handle();
     let surface = crate::theme::popup(cx, palette.liquid, explorer_style);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(width), px(80.))))),
-        display_id: crate::theme::popup_display(owner, cx),
+        display_id: display,
         titlebar: None,
         focus: true,
         show: true,
@@ -96,7 +99,7 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
     match r {
         Ok(w) => {
             let h = host(cx);
-            h.window = Some(w.into());
+            h.window = Some((w.into(), owner));
             h.key = key;
         }
         Err(e) => {

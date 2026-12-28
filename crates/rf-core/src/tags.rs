@@ -92,10 +92,22 @@ impl TagStore {
     /// Deletes a tag and takes it off every item.
     pub fn remove(&mut self, id: u32) {
         self.defs.retain(|d| d.id != id);
+        self.clear_tag(id);
+    }
+
+    /// Removes tag `id` from every item that carries it while keeping the tag definition itself.
+    /// Returns how many items had `id` removed.
+    pub fn clear_tag(&mut self, id: u32) -> usize {
+        let mut removed = 0;
         for v in self.items.values_mut() {
+            let before = v.tags.len();
             v.tags.retain(|t| *t != id);
+            if v.tags.len() != before {
+                removed += 1;
+            }
         }
         self.items.retain(|_, v| !v.tags.is_empty());
+        removed
     }
 
     pub fn tags_of(&self, p: &Path) -> &[u32] {
@@ -229,7 +241,7 @@ impl TagStore {
             v.path = if inside.is_empty() {
                 to.to_path_buf()
             } else {
-                PathBuf::from(format!("{}\\{}", to.to_string_lossy().trim_end_matches(['\\', '/']), inside.join("\\")))
+                to.join(inside.iter().collect::<PathBuf>())
             };
             // a stale item already at the new place keeps its tags too, as in `rekey`
             let e = self.items.entry(key(&v.path)).or_insert_with(|| Tagged { path: v.path.clone(), tags: Vec::new() });
@@ -239,6 +251,19 @@ impl TagStore {
                     e.tags.push(t);
                 }
             }
+        }
+    }
+
+    /// [`TagStore::moved`] for the items of one batch, which may take each other's names (two that swap, numbers that shift by one):
+    /// each goes to a name no item can have first, so that no two of them ever share a place and mix their tags.
+    pub fn moved_together(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+        let pairs: Vec<&(PathBuf, PathBuf)> = pairs.iter().filter(|(from, _)| self.holds(from)).collect();
+        let aside = |i: usize| pairs[i].0.with_file_name(format!("\0{i}"));
+        for (i, (from, _)) in pairs.iter().enumerate() {
+            self.moved(from, &aside(i));
+        }
+        for (i, (_, to)) in pairs.iter().enumerate() {
+            self.moved(&aside(i), to);
         }
     }
 
@@ -274,6 +299,12 @@ impl TagStore {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        self.save_if(path, || true)
+    }
+
+    /// A background writer can get its turn after a newer edit (#1633). Check again with the
+    /// save lock held, just before replacing the file.
+    pub fn save_if(&self, path: &Path, current: impl FnOnce() -> bool) -> std::io::Result<()> {
         if self.unreadable {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -290,7 +321,11 @@ impl TagStore {
         // never replace the real file with an empty one if serialization fails
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, bytes)?;
-        std::fs::rename(tmp, path)
+        if current() {
+            std::fs::rename(tmp, path)
+        } else {
+            std::fs::remove_file(tmp)
+        }
     }
 }
 
@@ -424,7 +459,19 @@ mod tests {
         assert!(names(r"C:\Nothing").is_empty() && names(r"E:\").is_empty());
     }
 
+    /// On Linux the item's new path was written with backslashes, so its tag's list opened nothing.
     #[test]
+    fn an_item_in_a_renamed_folder_keeps_a_path_that_opens() {
+        let top = std::env::temp_dir();
+        let inside = |folder: &str| top.join(folder).join("Sub").join("deep.txt");
+        let mut s = TagStore::default();
+        s.toggle(&[inside("Work")], 5);
+        s.moved(&top.join("Work"), &top.join("Jobs"));
+        assert_eq!(s.paths_with(5)[0].as_os_str(), inside("Jobs").as_os_str());
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths")]
     fn renaming_a_folder_keeps_the_tags_of_what_is_inside_it() {
         let p = |x: &str| PathBuf::from(x);
         let mut s = TagStore::default();
@@ -434,6 +481,24 @@ mod tests {
         now.sort();
         assert_eq!(now, [r"C:\Jobs", r"C:\Jobs\Sub\deep.txt", r"C:\Jobs\a.txt", r"C:\Jobs\long.txt", r"C:\Workshop\b.txt"]);
         assert!(s.has(Path::new(r"C:\Jobs\a.txt"), 5) && !s.has(Path::new(r"C:\Work\a.txt"), 5));
+    }
+
+    #[test]
+    fn items_renamed_together_keep_their_own_tags() {
+        let dir = Path::new(if cfg!(windows) { r"C:\Work" } else { "/work" });
+        let pairs = |list: &[(&str, &str)]| -> Vec<(PathBuf, PathBuf)> { list.iter().map(|(from, to)| (dir.join(from), dir.join(to))).collect() };
+        let mut s = TagStore::default();
+        s.toggle(&[dir.join("1"), dir.join("a")], 1);
+        s.toggle(&[dir.join("2"), dir.join("a").join("in.txt")], 2);
+        // shifted by one, onto each other; "3" has no tag, and a folder and a file swap
+        s.moved_together(&pairs(&[("1", "2"), ("2", "3"), ("3", "4"), ("a", "b"), ("b", "a")]));
+        let tags = |s: &TagStore, name: &str| s.tags_of(&dir.join(name)).to_vec();
+        assert_eq!(["1", "2", "3", "4", "a", "b"].map(|n| tags(&s, n)), [vec![], vec![1], vec![2], vec![], vec![], vec![1]]);
+        assert_eq!(s.tags_of(&dir.join("b").join("in.txt")), [2]);
+        assert_eq!(s.items.len(), 4);
+        // and back
+        s.moved_together(&pairs(&[("2", "1"), ("3", "2"), ("4", "3"), ("b", "a"), ("a", "b")]));
+        assert_eq!(["1", "2", "3", "a"].map(|n| tags(&s, n)), [vec![1], vec![2], vec![], vec![1]]);
     }
 
     #[test]
@@ -524,6 +589,28 @@ mod tests {
     }
 
     #[test]
+    fn a_late_save_does_not_bring_back_an_older_tag() {
+        let dir = std::env::temp_dir().join(format!("rf-tags-1633-{}", std::process::id()));
+        let file = dir.join("tags.json");
+        let item = dir.join("item.txt");
+        let mut first = TagStore::default();
+        let id = first.add("Draft", 0x123456);
+        first.toggle(std::slice::from_ref(&item), id);
+        let mut last = first.clone();
+        last.rename(id, "Published");
+        last.clear(std::slice::from_ref(&item));
+
+        // Both workers passed their initial check. The newer one reached the save lock first.
+        last.save_if(&file, || true).unwrap();
+        first.save_if(&file, || false).unwrap();
+        let saved = TagStore::load(&file);
+        assert_eq!(saved.def(id).unwrap().name, "Published");
+        assert!(!saved.has(&item, id));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[cfg(windows)]
     fn an_unreadable_store_is_not_overwritten_on_save() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -598,5 +685,24 @@ mod tests {
         // a tagged child inside the cleared folder and an unselected sibling keep their tags
         assert_eq!(s.tags_of(&inside), &[4]);
         assert_eq!(s.tags_of(&other), &[5]);
+    }
+
+    #[test]
+    fn clear_tag_removes_only_that_tag_from_all_items_and_keeps_definition() {
+        let p = |x: &str| PathBuf::from(x);
+        let mut s = TagStore::default();
+        let a = p(r"C:\Work\a.txt");
+        let b = p(r"C:\Work\b.txt");
+        let c = p(r"C:\Work\c.txt");
+        s.toggle(&[a.clone(), b.clone()], 1);
+        s.toggle(&[b.clone(), c.clone()], 2);
+
+        assert_eq!(s.clear_tag(1), 2);
+        assert!(s.def(1).is_some(), "the tag definition stays");
+        assert!(s.paths_with(1).is_empty());
+        assert!(!s.items.contains_key(&key(&a)), "entry with no tags left is pruned");
+        assert_eq!(s.tags_of(&b), &[2], "other tags on the same file stay");
+        assert_eq!(s.tags_of(&c), &[2]);
+        assert_eq!(s.clear_tag(1), 0);
     }
 }

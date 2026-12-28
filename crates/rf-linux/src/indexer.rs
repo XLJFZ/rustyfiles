@@ -17,6 +17,8 @@ pub fn start(_roots: Vec<PathBuf>, _dir: PathBuf) {
     STATUS.store(if ready { 1 } else { 2 }, Ordering::Release);
 }
 pub fn stop() { STATUS.store(0, Ordering::Release); }
+/// (the index is KDE's: no saved one of ours goes out of date)
+pub fn forget_made_otherwise(_dir: &Path, _left_out: &[String]) {}
 pub fn running() -> bool { STATUS.load(Ordering::Acquire) == 1 }
 
 pub fn status() -> Vec<(PathBuf, State, usize, usize)> {
