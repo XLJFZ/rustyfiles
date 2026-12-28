@@ -1,0 +1,66 @@
+# The "What's new" page of 1.3.5-beta.2 (src/whats_new.rs), for someone coming from 1.3.5-beta.1. One file per release, betas included; a
+# new file is listed in `FILES` there. `icon` is a name from the `icon_named` table, `action` (optional) a Settings page from `action_place`.
+version = "1.3.5-beta.2"
+
+[title]
+en = "What's new in 1.3.5 beta 2"
+tr = "1.3.5 beta 2'de neler yeni"
+
+[subtitle]
+en = "A Dock on any edge of the screen, faster copying and unpacking, and more than 170 pull requests from contributors since beta 1."
+tr = "Ekranın her kenarında durabilen bir Dock, daha hızlı kopyalama ve arşiv açma, beta 1'den bu yana katkıcılardan 170'ten fazla PR."
+
+[[card]]
+icon = "panel-bottom"
+action = "dock"
+[card.title]
+en = "A Dock on any edge"
+tr = "Her kenarda bir Dock"
+[card.text]
+en = "The Dock can stand on the left and the top edge too. It can be one island, or share one between Start and the apps. The space between its icons can be chosen, and a pin can belong to one screen."
+tr = "Dock artık sol ve üst kenarda da durabiliyor. Tek ada olabiliyor ya da Başlat ile uygulamaları bir adada toplayabiliyor. Simgelerin arası seçilebiliyor, bir sabitleme tek bir ekrana ait olabiliyor."
+
+[[card]]
+icon = "zap"
+[card.title]
+en = "Copying and unpacking take less time"
+tr = "Kopyalama ve arşiv açma daha kısa sürüyor"
+[card.text]
+en = "Big files copy faster between two NVMe drives. Unpacking thousands of small files takes a quarter less time, and building the search index a third less."
+tr = "Büyük dosyalar iki NVMe disk arasında daha hızlı kopyalanıyor. Binlerce küçük dosyayı arşivden çıkarmak dörtte bir, arama dizinini kurmak üçte bir daha kısa sürüyor."
+
+[[card]]
+icon = "refresh"
+[card.title]
+en = "Cloud marks in every layout"
+tr = "Her düzende bulut işaretleri"
+[card.text]
+en = "The sync state of OneDrive, Google Drive and others shows in tiles, cards, List, Columns and Photos, with a mark while a file is uploading."
+tr = "OneDrive, Google Drive ve diğerlerinin eşitleme durumu döşemelerde, kartlarda, Liste'de, Sütunlar'da ve Fotoğraflar'da görünüyor; dosya yüklenirken ayrı bir işareti var."
+
+[[card]]
+icon = "pointer"
+[card.title]
+en = "Drag a tab to the side"
+tr = "Sekmeyi kenara sürükleyin"
+[card.text]
+en = "Drag a tab to the edge of the folder and the view splits in two. Going through tabs in last-used order shows a list, and tabs you don't use can close by themselves."
+tr = "Bir sekmeyi klasörün kenarına sürükleyin, görünüm ikiye bölünsün. Sekmeler son kullanım sırasıyla gezilirken bir liste görünüyor, kullanılmayan sekmeler de kendiliğinden kapanabiliyor."
+
+[[card]]
+icon = "sparkles"
+[card.title]
+en = "Start does more"
+tr = "Başlat daha çok iş görüyor"
+[card.text]
+en = "A right click on a recommended file opens a menu, and a sum you type gets its answer. Apps in a folder can be put in order or dragged out."
+tr = "Önerilen bir dosyaya sağ tıklayınca menü açılıyor, yazdığınız işlemin sonucu görünüyor. Klasördeki uygulamalar sıralanabiliyor ya da dışarı sürüklenebiliyor."
+
+[[card]]
+icon = "eye"
+[card.title]
+en = "See and hear more before you open"
+tr = "Açmadan önce daha çoğunu görün ve duyun"
+[card.text]
+en = "Sound files can show their waveform and play under the pointer, the preview pane can list what is in a folder, and Kindle books can be read. Files can be picked by type, date, size and tag."
+tr = "Ses dosyaları dalga biçimini gösterip işaretçinin altında çalabiliyor, önizleme bölmesi klasörün içindekileri listeleyebiliyor ve Kindle kitapları okunabiliyor. Dosyalar türe, tarihe, boyuta ve etikete göre seçilebiliyor."

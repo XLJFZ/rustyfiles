@@ -67,10 +67,15 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
 pub fn startup() {
     let first = std::env::args().nth(1);
     // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
-    let dismissed = crate::settings::Settings::dismissed_update_only();
-    let pending = dismissed.as_ref().and_then(|_| manager()).and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
+    let (dismissed, channel) = crate::settings::Settings::update_choices_only();
+    set_update_channel(channel);
+    // (a beta also asks: a nightly build from before it, downloaded earlier, must not be put over it, issue 6384; and so does any copy
+    // with a test build waiting: it may be one from a channel the user has left since)
+    let asks = dismissed.is_some() || (is_beta(env!("CARGO_PKG_VERSION")) && !is_nightly(env!("CARGO_PKG_VERSION"))) || test_build_waits();
+    let pending = asks.then(manager).flatten().and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
+    let refused = pending.as_deref().is_some_and(|v| !takes(v));
     VelopackApp::build()
-        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
+        .set_auto_apply_on_startup(!refused && applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
         // (an install registers nothing new by itself: what a new install may take over is asked in its first window, `ask_first_start`)
         .on_after_install_fast_callback(|_| after_install_or_update())
         .on_after_update_fast_callback(|_| {
@@ -124,6 +129,8 @@ fn before_uninstall() {
     if rf_win::default_fm::is_enabled(classes) {
         let _ = rf_win::default_fm::disable(classes);
     }
+    // (its DLL stays, outside the install folder: a packaged app can keep the registration in a hive of its own, and without the DLL
+    // that app opens no file dialog any more; see `dialog_registration`)
     let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
     // "rustyfiles as the Windows shell": the next sign-in starts Explorer again, and so does this session when we were its shell
     // (issue 1086: the value stayed and named a file the uninstall had deleted)
@@ -146,6 +153,8 @@ fn before_uninstall() {
     // and "Open with" entries go first, while its program is there, then the folder (what a running add-on holds stays).
     crate::hyperdownload::unregister_host();
     if let Some(root) = crate::addons::root().filter(|r| !r.starts_with(crate::settings::local_data_dir().unwrap_or_default())) {
+        rf_win::shell::ensure_com();
+        crate::addons::remove_start_entries();
         let _ = std::fs::remove_dir_all(root);
     }
 }
@@ -330,6 +339,49 @@ fn is_nightly(version: &str) -> bool {
     version.split_once('-').is_some_and(|(_, pre)| pre.starts_with("nightly"))
 }
 
+/// Whether `offered` is a nightly build from before this copy was built (or of the same day, which cannot be told apart by the
+/// version), for a copy that is not a nightly itself. Pure.
+///
+/// WHY (issue 6384): "1.3.5-nightly…" stands above "1.3.5-beta.2" in the order of versions whatever their dates are. A copy on the
+/// Nightly channel that had taken beta.2 was given the nightly build of the day before, again after every start.
+fn older_nightly(offered: &str, own: &str, built: i64) -> bool {
+    if !is_nightly(offered) || is_nightly(own) {
+        return false;
+    }
+    let Some(day) = offered.split_once("-nightly.").and_then(|(_, rest)| rest.split('.').next()?.parse::<u32>().ok()) else { return false };
+    let Some(own_day) = chrono::DateTime::from_timestamp(built, 0).and_then(|t| t.format("%Y%m%d").to_string().parse::<u32>().ok()) else { return false };
+    day <= own_day
+}
+
+/// [`older_nightly`] for this copy.
+fn older_than_this(offered: &str) -> bool {
+    env!("RUSTYFILES_BUILT").parse().is_ok_and(|built| older_nightly(offered, env!("CARGO_PKG_VERSION"), built))
+}
+
+/// Whether the channel of the settings takes `version` in a copy of version `own` built at `built`. Pure.
+fn channel_takes(channel: crate::settings::UpdateChannel, version: &str, own: &str, built: i64) -> bool {
+    channel.effective(own).accepts(version) && !older_nightly(version, own, built)
+}
+
+/// [`channel_takes`] for this copy and the channel as it is now. Asked for a downloaded update too, not only for what the feed offers:
+/// one that was downloaded on Nightly still waited after the user went back to Stable, and the next restart installed it.
+fn takes(version: &str) -> bool {
+    channel_takes(update_channel(), version, env!("CARGO_PKG_VERSION"), env!("RUSTYFILES_BUILT").parse().unwrap_or(0))
+}
+
+/// Whether the folder of downloaded updates holds a test build, by its file names (a start waits for this: no package is opened).
+fn test_build_waits() -> bool {
+    let packages = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("packages")));
+    packages.and_then(|dir| std::fs::read_dir(dir).ok()).is_some_and(|files| {
+        files.flatten().any(|f| f.file_name().to_string_lossy().strip_suffix("-full.nupkg").is_some_and(|n| n.contains("-beta") || n.contains("-nightly")))
+    })
+}
+
+/// The downloaded update that waits for the restart, unless this copy does not take it (any more, see [`takes`]).
+fn waiting_update(um: &UpdateManager) -> Option<VelopackAsset> {
+    um.get_update_pending_restart().filter(|a| takes(&a.Version))
+}
+
 /// The two feeds of the Nightly channel as one. One that cannot be read leaves the other's releases, and only both failing is a
 /// failed check. The difference packages are left out: each is made from the release before it in its OWN repository, so a chain
 /// across the two never fits, and Velopack would download it before it turned to the full package. Pure.
@@ -356,7 +408,7 @@ impl UpdateSource for ChannelSource {
             Some(nightly) => nightly_feed(releases, nightly.get_release_feed(channel, app, staged_user_id))?,
             None => releases?,
         };
-        feed.Assets.retain(|a| self.channel.accepts(&a.Version));
+        feed.Assets.retain(|a| self.channel.accepts(&a.Version) && !older_than_this(&a.Version));
         Ok(feed)
     }
     fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
@@ -566,7 +618,7 @@ fn check_with(download: bool, quiet: bool) {
     // taking it now makes the one restart land on the newest version (the user, 2026-12-08: a copy found an update and could not look
     // again, and one several releases behind should come up to the newest in one update). Without anything newer, or when the feed
     // cannot be reached, the waiting update stays as it was.
-    let waiting = um.get_update_pending_restart();
+    let waiting = waiting_update(&um);
     let keep_waiting = |why: &str| match &waiting {
         Some(ready) => {
             log::info!("update: {why}; {} still waits for the restart", ready.Version);
@@ -736,6 +788,7 @@ pub async fn redraw_while_busy(cx: &mut gpui::AsyncApp) {
 /// the window came back without the folders that were open (issue 3684). Deferred, so that the window whose button was pressed is
 /// not asked for its session while it handles the click.
 pub fn restart_to_update_saving(cx: &mut gpui::App) {
+    set_update_channel(cx.global::<crate::settings::Settings>().beta_updates);
     cx.defer(|cx| {
         crate::workspace::save_all_sessions(cx);
         // (the session is one window's tabs; this is all of them, issue 5132)
@@ -757,18 +810,17 @@ pub fn restart_to_update() {
         return;
     }
     let Some(um) = manager() else { return };
-    let pending = PENDING.lock().unwrap().clone();
+    // (the channel may have been changed since the download)
+    let pending = PENDING.lock().unwrap().clone().filter(|info| takes(&info.TargetFullRelease.Version));
+    let Some(asset) = pending.map(|info| info.TargetFullRelease).or_else(|| waiting_update(&um)) else {
+        log::info!("update: nothing that waits is for this channel");
+        set(State::Idle);
+        return;
+    };
     rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
     std::thread::sleep(Duration::from_millis(300));
     // the dock is its own process and holds the exe open too; the new version's start brings it back
     crate::dock::control::stop_for_update();
-    let asset = match pending {
-        Some(info) => info.TargetFullRelease.clone(),
-        None => match um.get_update_pending_restart() {
-            Some(asset) => asset,
-            None => return,
-        },
-    };
     // our window with the installer's logo while Velopack applies the update silently (its own
     // box is a plain progress dialog); Velopack's box when that window couldn't start
     let splash = crate::update_splash::launch();
@@ -1275,7 +1327,7 @@ mod important_tests {
 
 #[cfg(test)]
 mod waiting_tests {
-    use super::newer_than_waiting;
+    use super::{channel_takes, newer_than_waiting};
 
     /// A release that came out after an update was downloaded replaces it; the same or an older one does not (the user, 2026-12-08).
     #[test]
@@ -1323,7 +1375,7 @@ mod waiting_tests {
 
     #[test]
     fn the_nightly_channel_reads_both_feeds_and_takes_full_packages_only() {
-        use super::{VelopackAsset, VelopackAssetFeed, is_nightly, nightly_feed};
+        use super::{VelopackAsset, VelopackAssetFeed, is_nightly, nightly_feed, older_nightly};
         let feed = |v: &[(&str, &str)]| {
             let assets = v.iter().map(|(version, kind)| VelopackAsset { Version: version.to_string(), Type: kind.to_string(), ..Default::default() }).collect();
             Ok::<_, String>(VelopackAssetFeed { Assets: assets })
@@ -1338,6 +1390,19 @@ mod waiting_tests {
         // a nightly is newer than the betas of its version and older than the version itself
         assert!(newer_than_waiting("1.3.5-nightly.20261227.gabc1234", "1.3.5-beta.2"));
         assert!(newer_than_waiting("1.3.5", "1.3.5-nightly.20261227.gabc1234"));
+        // issue 6384: a nightly from before a beta was built is not an update of it, although its version stands higher
+        let built = 1_798_292_700; // 2026-12-26 13:45 UTC
+        assert!(older_nightly("1.3.5-nightly.20261225.g71619f2", "1.3.5-beta.2", built));
+        assert!(older_nightly("1.3.5-nightly.20261226.gabc1234", "1.3.5-beta.2", built), "the same day: the next one is surely newer");
+        assert!(!older_nightly("1.3.5-nightly.20261227.gabc1234", "1.3.5-beta.2", built));
+        assert!(!older_nightly("1.3.5-nightly.20261225.g71619f2", "1.3.5-nightly.20261224.gabc1234", built), "among nightlies the version's own day counts");
+        // a downloaded build waits for its own channel only
+        use crate::settings::UpdateChannel::{Canary, Nightly, Stable};
+        let later = "1.3.5-nightly.20261227.gabc1234";
+        assert!(channel_takes(Nightly, later, "1.3.4", built) && !channel_takes(Stable, later, "1.3.4", built) && !channel_takes(Canary, later, "1.3.4", built));
+        assert!(channel_takes(Canary, "1.3.5-beta.3", "1.3.4", built) && !channel_takes(Stable, "1.3.5-beta.3", "1.3.4", built));
+        assert!(channel_takes(Stable, "1.3.5", "1.3.4", built));
+        assert!(!older_nightly("1.3.5-beta.3", "1.3.5-beta.2", built) && !older_nightly("1.3.5", "1.3.5-beta.2", built));
         assert!(is_nightly("1.3.5-nightly.20261227.gabc1234") && !is_nightly("1.3.5-beta.2") && !is_nightly("1.3.5"));
     }
 

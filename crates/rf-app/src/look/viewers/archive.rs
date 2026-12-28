@@ -350,7 +350,7 @@ impl Render for ArchiveView {
                                         .when(is_dir, |d| d.child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(icon::XS))),
                                 )
                                 .child(Icon::new(icon).size(icon::MD).text_color(if is_dir { rgb(0xE8B931).into() } else { p.text_secondary }))
-                                .child(div().flex_1().min_w_0().truncate().text_color(p.text).child(crate::rtl::display_text(&name)))
+                                .child(crate::rtl::cut_name(div().flex_1().min_w_0().truncate().text_color(p.text), crate::rtl::display_text(&name)))
                                 .child(div().w(px(90.)).flex_shrink_0().text_right().text_color(p.text_secondary).child(if is_dir {
                                     String::new()
                                 } else {

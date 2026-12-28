@@ -222,7 +222,9 @@ impl Condition {
             }
             Condition::Extension { list } => {
                 let ext = fold_case(ext_of(&f.name));
-                !ext.is_empty() && list.iter().any(|e| clean_ext(e) == ext)
+                // (one with a dot of its own, "tar.gz", is the end of the name; the name has to have more than that)
+                let double = |e: &str| e.contains('.') && fold_case(&f.name).strip_suffix(e).and_then(|n| n.strip_suffix('.')).is_some_and(|n| !n.is_empty());
+                !ext.is_empty() && list.iter().map(|e| clean_ext(e)).any(|e| e == ext || double(&e))
             }
             Condition::Kind { kinds } => kinds.contains(&f.kind),
             Condition::Size { cmp, bytes } => match cmp {
@@ -452,6 +454,9 @@ mod tests {
 
     #[test]
     fn extension_condition() {
+        let tar = Condition::Extension { list: vec!["tar.gz".into(), "*.TAR.xz".into()] };
+        assert!(tar.matches(&fact("yedek.tar.gz"), 0) && tar.matches(&fact("Yedek.2.Tar.XZ"), 0));
+        assert!(!tar.matches(&fact("yedek.gz"), 0) && !tar.matches(&fact("tar.gz"), 0) && !tar.matches(&fact("avatar.gz"), 0) && !tar.matches(&fact(".tar.gz"), 0));
         let c = Condition::Extension { list: vec!["jpg".into(), ".PNG".into()] };
         assert!(c.matches(&fact("a.JPG"), 0));
         assert!(c.matches(&fact("a.png"), 0));

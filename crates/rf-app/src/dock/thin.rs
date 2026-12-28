@@ -85,7 +85,7 @@ pub fn window_titles() -> bool {
 
 /// What `TITLES` is for these settings: the switch, the One bar style, a dock at the bottom.
 pub fn titles_wanted(s: &Settings) -> bool {
-    s.dock_window_titles && s.dock_backdrop_always && s.dock_maximized_backdrop.is_on() && s.dock_position == crate::settings::DockPosition::Bottom
+    s.dock_window_titles && !s.dock_unified && s.dock_backdrop_always && s.dock_maximized_backdrop.is_on() && s.dock_position == crate::settings::DockPosition::Bottom
 }
 
 /// Called with the settings before the islands lay themselves out (the dock's start and each reading of the file).
@@ -240,14 +240,20 @@ pub fn band_is_thin(cx: &App) -> bool {
     band_is_thin_on(MonId::HOME, cx)
 }
 
-/// The band the dock on this monitor reserves is the thin one right now: the setting is on (every dock's band follows it alone). Asked
-/// before the thin dock has started (the host sets its first band earlier), the answer is the setting's too, so that the first band is
-/// the one that stays and no window is moved twice at the dock's start.
+/// The band the dock on this monitor reserves is the thin one right now: the settings want the thin dock (`thin_wanted`; every dock's
+/// band follows them alone). Asked before the thin dock has started (the host sets its first band earlier), the answer is the settings'
+/// too, so that the first band is the one that stays and no window is moved twice at the dock's start.
 pub fn band_is_thin_on(_mon: MonId, cx: &App) -> bool {
     match cx.try_global::<ThinHost>() {
         Some(h) => h.enabled,
-        None => cx.try_global::<Settings>().is_some_and(|s| s.dock_thin_when_maximized),
+        None => cx.try_global::<Settings>().is_some_and(thin_wanted),
     }
+}
+
+/// These settings make the dock thin: its own switch, window titles in the One bar, or the middle island kept low. One rule for
+/// `on_settings` and for the band asked before the thin dock has started: asked the switch alone there, the first band was the full one.
+fn thin_wanted(s: &Settings) -> bool {
+    s.dock_thin_when_maximized || titles_wanted(s) || s.dock_middle_low
 }
 
 /// The picture of a frame of the middle island at this squeeze: the glass lowers its top edge and keeps its bottom edge, the icons
@@ -298,8 +304,9 @@ pub fn set_entry_width(mon: MonId, width_px: Option<f32>, cx: &mut App) {
     }
     let Some(full) = host::visible_glass_rect_on(mon, Kind::Middle, cx) else { return };
     let full = rf_win::dock::layout::edge_axes(full, host::dock_edge(cx));
+    let width = width_px.map_or(full.width(), |width| width.round() as i32);
     if let Some(zone) = me(cx).and_then(|h| h.mon_mut(mon)).and_then(|m| m.zone.as_mut()) {
-        zone.set_entry_width(full, width_px.map_or(full.width(), |width| width.round() as i32));
+        zone.set_entry_width(full, width);
     }
 }
 
@@ -394,10 +401,10 @@ pub fn on_settings(cx: &mut App) {
         // ("Orta ada yan adalar kadar alçak": the thin dock with a window always on the band, as in the one bar, and no growing under
         // the pointer)
         (
-            s.dock_thin_when_maximized || titles_wanted(s) || s.dock_middle_low,
+            thin_wanted(s),
             (s.dock_thin_when_maximized && s.dock_keep_thin_on_hover) || s.dock_middle_low,
-            s.dock_maximized_backdrop.needs_maximized_watch(s.dock_backdrop_always, s.dock_backdrop_hide_maximized),
-            ((s.dock_backdrop_always || s.dock_backdrop_hide_maximized) && s.dock_maximized_backdrop.is_on()) || s.dock_middle_low,
+            !s.dock_unified && s.dock_maximized_backdrop.needs_maximized_watch(s.dock_backdrop_always, s.dock_backdrop_hide_maximized),
+            (!s.dock_unified && (s.dock_backdrop_always || s.dock_backdrop_hide_maximized) && s.dock_maximized_backdrop.is_on()) || s.dock_middle_low,
         )
     });
     let want_watch = want_thin || want_backdrop;
@@ -498,7 +505,8 @@ pub fn layout_applied(cx: &mut App) {
 
 fn zone_now(mon: MonId, cx: &App) -> Option<Zone> {
     let full = host::visible_glass_rect_on(mon, Kind::Middle, cx)?;
-    let (left, right) = (host::visible_glass_rect_on(mon, Kind::Left, cx)?, host::visible_glass_rect_on(mon, Kind::Right, cx)?);
+    let left = host::visible_glass_rect_on(mon, Kind::Left, cx).unwrap_or_default();
+    let right = host::visible_glass_rect_on(mon, Kind::Right, cx)?;
     let unit = host::dock_unit_on(mon, cx)?;
     let monitor = host::dock_monitors(cx).into_iter().find(|(id, _)| *id == mon)?.1.rect;
     let edge = host::dock_edge(cx);
@@ -672,7 +680,7 @@ pub(super) fn sync_poller(cx: &mut App) {
 
 /// One look at the cursor and at what is open. Gives the time to the next look (ms); `None`: nothing more to look at.
 fn poll(cx: &mut App) -> Option<u64> {
-    let pointer = zoomwatch::pointer().map(|(x,y,down)| if host::vertical(cx) { (y,x,down) } else { (x,y,down) });
+    let pointer = zoomwatch::pointer().map(|(x, y, down)| { let (lx, ly) = host::logical_point((x, y), host::dock_edge(cx)); (lx, ly, down) });
     let open = open_anything(cx);
     let active = host::active(cx);
     let h = me(cx)?;
@@ -733,7 +741,7 @@ fn open_anything(cx: &App) -> bool {
         super::app_menu::is_open(cx),
         super::island_menu::is_open_on(host::Kind::Middle, cx),
         super::hover_preview::is_shown(cx),
-    )
+    ) || super::panel::shared_start_open(cx)
 }
 
 fn reevaluate_all(cx: &mut App) {
@@ -806,7 +814,7 @@ fn reevaluate(mon: MonId, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (explicit names: `super::*` would bring the toolkit's own `test` attribute along and shadow the standard one)
-    use super::{ENABLED, MAXIMIZED_TRANSITION_MS, MonId, MonThin, Model, Ordering, Slot, Squeeze, compact_picture, fit_glass, picture, plan, popup_grows_thin, should_poll, task_changed, titles_wanted, transition_duration};
+    use super::{ENABLED, MAXIMIZED_TRANSITION_MS, MonId, MonThin, Model, Ordering, Slot, Squeeze, compact_picture, fit_glass, picture, plan, popup_grows_thin, should_poll, task_changed, thin_wanted, titles_wanted, transition_duration};
 
     #[test]
     fn a_dock_kept_thin_without_a_window_does_not_show_the_bar_one() {
@@ -841,6 +849,18 @@ mod tests {
         assert!(titles_wanted(&one_bar));
         assert!(!titles_wanted(&Settings { dock_position: DockPosition::Right, ..one_bar.clone() }), "a dock on the right has no room for titles");
         assert!(!titles_wanted(&Settings { dock_window_titles: false, ..one_bar }));
+    }
+
+    #[test]
+    fn the_first_band_is_thin_for_each_setting_that_makes_the_dock_thin() {
+        use crate::settings::Settings;
+        let none = Settings { dock_thin_when_maximized: false, ..Default::default() };
+        assert!(!thin_wanted(&none), "the full dock keeps the full band");
+        assert!(thin_wanted(&Settings::default()), "the thin-dock switch, on by default");
+        let mut titles = Settings { dock_window_titles: true, ..none.clone() };
+        titles.set_dock_backdrop_always(true);
+        assert!(thin_wanted(&titles), "window titles in the One bar, with the thin-dock switch off");
+        assert!(thin_wanted(&Settings { dock_middle_low: true, ..none }), "the low middle island, with the thin-dock switch off");
     }
 
     const BASELINE: f32 = 12.0;

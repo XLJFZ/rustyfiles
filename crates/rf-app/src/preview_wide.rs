@@ -158,10 +158,9 @@ impl Preview {
                     .flex_shrink_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_ellipsis()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(full_name.clone())
+                    .map(|d| crate::rtl::cut_name(d, full_name.clone()))
                     .when(cut, |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(&full_name, cx))),
             )
             .child(h_flex().gap(px(pp::PROP_COL_GAP)).items_start().children(columns))

@@ -57,6 +57,14 @@ pub(crate) fn find(kind: Kind) -> Option<Radio> {
         let all = Radio::GetRadiosAsync().ok()?.join().ok()?;
         all.into_iter().find(|r| r.Kind().ok() == Some(want))
     })
+    .or_else(|| if kind == Kind::Bluetooth { radio_of_adapter() } else { None })
+}
+
+/// The Bluetooth radio as the Bluetooth adapter names it. The listing above can miss it for longer than its tries: on a user's PC the
+/// switch failed with "the machine has no such radio" while an earphone was connected (issue 6580).
+fn radio_of_adapter() -> Option<Radio> {
+    use windows::Devices::Bluetooth::BluetoothAdapter;
+    BluetoothAdapter::GetDefaultAsync().ok()?.join().ok()?.GetRadioAsync().ok()?.join().ok()
 }
 
 /// `ask` up to `tries` times, `wait` apart, until it finds something: a failed or empty listing is asked again before its

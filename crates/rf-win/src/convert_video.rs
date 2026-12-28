@@ -467,6 +467,28 @@ fn writer_attributes(container: &GUID, hardware: bool) -> Result<IMFAttributes> 
 // video to MP4
 // ---------------------------------------------------------------------------------------------------------------------------------
 
+/// Names a video codec whose Windows decoder is often missing (HEVC/AV1/VP9) from `MF_MT_SUBTYPE` (issue 7133).
+fn optional_decoder_name(subtype: &GUID) -> Option<&'static str> {
+    if *subtype == MFVideoFormat_HEVC || *subtype == MFVideoFormat_HEVC_ES {
+        return Some("HEVC");
+    }
+    if *subtype == MFVideoFormat_AV1 {
+        return Some("AV1");
+    }
+    if *subtype == MFVideoFormat_VP90 {
+        return Some("VP9");
+    }
+    None
+}
+
+/// Gives a clearer message when `SetCurrentMediaType` rejects a codec that has no working Windows decoder (issue 7133).
+fn decode_error_context(subtype: Option<&GUID>, fallback: &'static str) -> String {
+    match subtype.and_then(optional_decoder_name) {
+        Some(name) => format!("Windows cannot decode this {name} video (the {name} Video Extensions may be missing)"),
+        None => fallback.to_string(),
+    }
+}
+
 fn transcode(job: &VideoJob, rep: &mut dyn Reporter) -> Result<()> {
     let hevc = job.target == VideoTarget::Mp4Hevc;
     let av1 = job.target == VideoTarget::Mp4Av1;
@@ -490,8 +512,9 @@ fn transcode(job: &VideoJob, rep: &mut dyn Reporter) -> Result<()> {
     if audio.is_none() {
         select_only(&reader, &[vidx])?;
     }
+    let subtype = unsafe { native.GetGUID(&MF_MT_SUBTYPE) }.ok();
     unsafe { reader.SetCurrentMediaType(vidx, None, &video_type(&MFVideoFormat_NV12, w, h, &info)?) }
-        .context("Windows cannot change this video's size and colours for the encoder")?;
+        .with_context(|| decode_error_context(subtype.as_ref(), "Windows cannot change this video's size and colours for the encoder"))?;
     // (10-bit video turned or resized by the processor comes without its colour: issue 3479)
     let mut reshape = None;
     if colour_is_lost(&job.source, w, h, &info) {
@@ -716,15 +739,17 @@ struct Frames {
 fn open_frames(source: &Path, size: impl Fn(u32, u32) -> (u32, u32)) -> Result<Frames> {
     let (reader, streams) = open(source)?;
     let vidx = streams.video.ok_or_else(|| anyhow!("this file has no picture"))?;
-    let info = real_rate(source, video_info(&unsafe { reader.GetNativeMediaType(vidx, 0)? })?);
+    let native = unsafe { reader.GetNativeMediaType(vidx, 0)? };
+    let info = real_rate(source, video_info(&native)?);
     let duration = duration_100ns(&reader);
     select_only(&reader, &[vidx])?;
     let (sw, sh) = info.upright();
     // (Measured on Windows 11 with a clip carrying a 90 degree "turn it upright" note: the Source Reader's video processor turns the
     // pictures upright by itself, so the size asked for is the upright one and nothing is turned here or noted again in an MP4.)
     let (w, h) = size(sw, sh);
+    let subtype = unsafe { native.GetGUID(&MF_MT_SUBTYPE) }.ok();
     unsafe { reader.SetCurrentMediaType(vidx, None, &video_type(&MFVideoFormat_RGB32, w, h, &info)?) }
-        .context("Windows cannot give this video's pictures as colours")?;
+        .with_context(|| decode_error_context(subtype.as_ref(), "Windows cannot give this video's pictures as colours"))?;
     let cur = unsafe { reader.GetCurrentMediaType(vidx)? };
     let (width, height) = unpack(unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(pack(w, h)));
     // (measured on Windows 11 with a picture that has a clock in its top corner: the reader's RGB32 comes top-down and says no stride;
@@ -1001,5 +1026,18 @@ mod tests {
         let job = VideoJob { source: src, dest: dst, target: VideoTarget::Mp4H264, options: VideoOptions::default() };
         assert!(run(&job, &mut Quiet).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_optional_decoder_gives_codec_error_instead_of_size_and_colours() {
+        let hevc = decode_error_context(Some(&MFVideoFormat_HEVC), "fallback");
+        assert!(hevc.contains("HEVC"), "{hevc}");
+        assert!(hevc.contains("Video Extensions"), "{hevc}");
+        let av1 = decode_error_context(Some(&MFVideoFormat_AV1), "fallback");
+        assert!(av1.contains("AV1"), "{av1}");
+        let vp9 = decode_error_context(Some(&MFVideoFormat_VP90), "fallback");
+        assert!(vp9.contains("VP9"), "{vp9}");
+        assert_eq!(decode_error_context(Some(&MFVideoFormat_H264), "fallback"), "fallback");
+        assert_eq!(decode_error_context(None, "fallback"), "fallback");
     }
 }

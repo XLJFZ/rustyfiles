@@ -272,10 +272,12 @@ impl Render for OverflowView {
             edge.a = 0.8;
             body = body.child(div().absolute().inset_0().rounded(px(8.)).border_2().border_color(edge));
         }
+        let font = super::host::dock_font(cx);
         div()
             .id("tray-overflow-panel")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))

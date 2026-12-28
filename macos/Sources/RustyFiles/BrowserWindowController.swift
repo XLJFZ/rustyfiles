@@ -11,6 +11,7 @@ final class BrowserTab {
             folder = nil
             archive = nil
             error = nil
+            performance = ""
         }
     }
 
@@ -51,6 +52,8 @@ final class BrowserTab {
     /// A list of the hits so far is being made: the next one waits for it (a search with
     /// thousands of hits would otherwise pile them up and show nothing until it ended).
     var searchGathering = false
+    /// What the status bar says at the right: how far this tab's search is, or how long its folder took to list.
+    var performance = ""
 
     init(url: URL) { self.url = url.standardizedFileURL }
 
@@ -713,6 +716,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     /// Shows `t` in its list `l`.
     private func show(_ t: BrowserTab, in l: FileListController) {
+        // the list still has the text and the turning arc of the tab it showed before
+        l.status.performance = t.performance
+        l.status.searching = false
         if t.isSettings {
             l.showSettings()
         } else if t.isHome {
@@ -724,6 +730,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         } else if let folder = t.folder {
             if t.archive == nil, t.searchSpec == nil { l.prepareLayout(for: t.url) }
             l.show(folder, at: t.url, selecting: t.selection, scrollTo: t.scrollY, archive: t.archive)
+            if t.searchSpec != nil { l.showSearching(!t.searchDone) }
         } else if let error = t.error {
             l.show(error: error.text, at: t.url, needsAccess: error.needsAccess)
         } else if t.loadID == 0 {
@@ -757,8 +764,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         // General › A new tab opens: Home, or the folder of the tab it opens from
         let here = tab.isPage ? BrowserTab.homeURL : tab.url
         let t = Self.freshTab(AppSettings.newTabOpens == "current" ? here : BrowserTab.homeURL)
-        tabs.insert(t, at: active + 1)
-        active += 1
+        let place = newTabPlace
+        tabs.insert(t, at: place)
+        active = place
         navBar.omnibar.end()
         leaveDualLayout()
         loadPanes(of: t)
@@ -773,22 +781,41 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// Tabs closed in this window, newest last ("Reopen closed tab", ⇧⌘T).
     private var closedTabs: [URL] = []
 
-    /// A new tab right after the active one, showing `url`.
+    /// Where a new tab goes: right after the active one, or last (Settings › Tabs › New tabs open beside
+    /// the current one, issue 6078).
+    private var newTabPlace: Int { AppSettings.newTabsBeside ? active + 1 : tabs.count }
+
+    /// A new tab showing `url`, beside the active one or last.
     func openTab(_ url: URL, activate: Bool? = nil, selecting name: String? = nil) {
         saveTabState()
         let t = Self.freshTab(url)
         if let name { t.selection = [name] }
-        tabs.insert(t, at: active + 1)
+        let place = newTabPlace
+        tabs.insert(t, at: place)
         // General › Always switch to a newly opened tab; off: it waits behind the current one
         guard activate ?? AppSettings.switchToNewTab else {
             refreshTabs()
             return
         }
-        active += 1
+        active = place
         navBar.omnibar.end()
         leaveDualLayout()
         loadPanes(of: t)
         refreshTabs()
+    }
+
+    /// Goes to the tab that already shows `url` (the active one first, either pane of a split one)
+    /// and selects `names` in it; false when no tab here shows it.
+    func showOpenTab(_ url: URL, selecting names: [String]) -> Bool {
+        let path = url.standardizedFileURL.path
+        guard let i = ([active] + tabs.indices).first(where: { tabs[$0].url.path == path || tabs[$0].right?.url.path == path }) else { return false }
+        activate(i)
+        // (a filter being typed could hide what is to be selected)
+        navBar.omnibar.end()
+        if tab.url.path != path { focusPane(right: !rightActive) }
+        if !names.isEmpty { reload(selecting: names) }
+        window?.makeKeyAndOrderFront(nil)
+        return true
     }
 
     /// A tab for `url`, split at once with Settings › General › Open new tabs in dual pane (issue
@@ -1195,8 +1222,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                 }
                 // Advanced › Performance in the status bar
                 let ms = Date().timeIntervalSince(began) * 1000
-                l.status.performance = AppSettings.performanceInfo
+                t.performance = AppSettings.performanceInfo
                     ? String(localized: "Listed in \(String(format: "%.0f", ms)) ms") : ""
+                l.status.performance = t.performance
                 // (done either way, so a listing that failed leaves no rename waiting to block the watch)
                 if self.pendingRename, t === self.tab {
                     self.pendingRename = false
@@ -1289,11 +1317,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         let done = job.isDone()
         t.searchHits += fresh
         let count = t.searchHits.count
+        t.performance = done
+            ? String(localized: "Search finished · \(count.formatted()) found")
+            : String(localized: "Searching… \(count.formatted()) found in \(Int(job.foldersSeen()).formatted()) folders")
         if let l = listFor(t) {
             l.showSearching(!done)
-            l.status.performance = done
-                ? String(localized: "Search finished · \(count.formatted()) found")
-                : String(localized: "Searching… \(count.formatted()) found in \(Int(job.foldersSeen()).formatted()) folders")
+            l.status.performance = t.performance
         }
         // while the walk goes on the list is the first hits (made at once, however many more come),
         // when it is done it is all of them
@@ -1520,12 +1549,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
     }
 
-    private static func describe(_ error: Error, at url: URL) -> (text: String, needsAccess: Bool) {
+    nonisolated static func describe(_ error: Error, at url: URL) -> (text: String, needsAccess: Bool) {
         let name = FileManager.default.displayName(atPath: url.path)
         switch error as? FsError {
         case .NotFound:
             return (String(localized: "“\(name)” can’t be found."), false)
         case .PermissionDenied:
+            return (String(localized: "Your account doesn’t have permission to open “\(name)”."), false)
+        case .PrivacyDenied:
             return (String(localized: "rustyfiles can’t open “\(name)” because it doesn’t have permission. You can give it access in System Settings › Privacy & Security › Full Disk Access."), true)
         default:
             return (String(localized: "“\(name)” can’t be opened: \(error.localizedDescription)"), false)
@@ -1561,6 +1592,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         sidebar.selectedURL = tab.url
     }
 
+    /// Whether a folder on the way to `url` can't be searched: `url` may exist, and going there says what is wrong.
+    static func isOutOfReach(_ url: URL) -> Bool {
+        access(url.path, F_OK) != 0 && (errno == EACCES || errno == EPERM)
+    }
+
     private func submitPath(_ text: String) {
         // "home" is the Home page, as on Windows
         if text.trimmingCharacters(in: .whitespaces).lowercased() == "home" { return goHome(nil) }
@@ -1578,6 +1614,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
             // Files › Run programs from the address bar
             if AppSettings.addressCommands, !tab.isPage, AddressCommand.run(text, in: tab.url) { return }
+            if Self.isOutOfReach(url) { return navigate(to: url) }
             showError(String(localized: "“\(text)” can’t be found."))
             return
         }

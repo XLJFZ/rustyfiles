@@ -189,6 +189,28 @@ impl Layout {
     }
 }
 
+/// Breaks in a recording that are gone over at most: every one costs a read of a whole block.
+const BREAKS_MAX: usize = 256;
+
+/// Where the packets go on after the broken one at `from`: the first place with a sync byte at the start of each of the next few.
+fn resync<R: Read + Seek>(r: &mut R, from: u64, packet: usize) -> Result<Option<u64>> {
+    const NEED: usize = 5;
+    let mut at = from + 1;
+    let mut b = vec![0u8; 1 << 18];
+    loop {
+        r.seek(SeekFrom::Start(at))?;
+        let n = read_full(r, &mut b)?;
+        let span = packet * NEED;
+        if n < span {
+            return Ok(None);
+        }
+        if let Some(o) = (0..=n - span).find(|&o| (0..NEED).all(|k| b[o + k * packet + packet - 188] == SYNC)) {
+            return Ok(Some(at + o as u64));
+        }
+        at += (n - span + 1) as u64;
+    }
+}
+
 fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
@@ -260,6 +282,8 @@ pub(crate) enum Format {
     Ac3,
     Eac3,
     Lpcm,
+    /// Uncompressed sound of a DVD, behind the 4 bytes AC-3 has there too: 3 bytes of header, then big-endian samples.
+    DvdLpcm,
     /// Listed, not read: the stream type's name.
     Other(&'static str),
 }
@@ -739,7 +763,7 @@ impl Es {
     }
 
     fn is_unit_based(&self) -> bool {
-        matches!(self.format, Format::H264 | Format::Hevc | Format::Mpeg2Video | Format::Lpcm)
+        matches!(self.format, Format::H264 | Format::Hevc | Format::Mpeg2Video | Format::Lpcm | Format::DvdLpcm)
     }
 
     fn is_frame_based(&self) -> bool {
@@ -824,6 +848,14 @@ impl Es {
         }
     }
 
+    /// Packets are missing here: what was being collected is dropped, and the stream goes on with its next PES.
+    fn broken(&mut self) {
+        self.open = false;
+        self.cur.clear();
+        self.hdr_skip = 0;
+        self.fb = FrameBuf { base: self.fb.total(), ..Default::default() };
+    }
+
     pub(crate) fn finish_unit(&mut self) {
         if !self.is_unit_based() || !self.open {
             return;
@@ -886,9 +918,31 @@ impl Es {
                 let n = self.cur.len() as u32 - 4;
                 (4, n, true, (pts * rate + 45000).div_euclid(90000))
             }
+            Format::DvdLpcm => {
+                // emphasis, the format, the range
+                let &[_, format, _, _, ..] = self.cur.as_slice() else { return };
+                if format >> 6 != 0 {
+                    // 20 and 24 bits keep their low bits apart from the high ones
+                    self.lost = true;
+                    return;
+                }
+                let rate = [48000, 96000, 44100, 32000][((format >> 4) & 3) as usize];
+                let (rate, ch, _) = *self.lpcm.get_or_insert((rate, (format & 7) as u16 + 1, 16));
+                let size = self.cur.len() as u32 - 3;
+                // a packet's time is that of a frame that starts somewhere inside it, and many packets have none: the sound runs on
+                // from the packet before, and only a real gap starts it anew
+                let told = self.cur_pts.map(|p| (p * rate as i64 + 45000).div_euclid(90000));
+                let start = match (self.next_pts, told) {
+                    (Some(next), Some(told)) if (told - next).abs() > rate as i64 / 10 => told,
+                    (Some(next), _) => next,
+                    (None, told) => told.unwrap_or(0),
+                };
+                self.next_pts = Some(start + (size / (2 * ch as u32)) as i64);
+                (3, size, true, start)
+            }
             _ => return,
         };
-        let dts_out = if self.format == Format::Lpcm { pts_out } else { dts };
+        let dts_out = if matches!(self.format, Format::Lpcm | Format::DvdLpcm) { pts_out } else { dts };
         self.samples.push(Sample { offset: self.cur_off, size, dts: dts_out, pts: pts_out, key });
         self.skip.push(skip);
         self.raw.push(self.cur.len() as u32 - skip);
@@ -980,14 +1034,27 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
 
     let mut block = vec![0u8; packet * BLOCK_PACKETS];
     let mut offset = 0u64;
+    let mut breaks = 0usize;
     'file: loop {
         let n = read_full(r, &mut block)?;
         let whole = n / packet * packet;
         for (k, p) in block[..whole].chunks_exact(packet).enumerate() {
             let ts = &p[packet - 188..];
             if ts[0] != SYNC {
-                log::warn!("transport stream: sync lost at byte {}, the rest is ignored", offset + (k * packet) as u64);
-                break 'file;
+                // (bad reception, or a cut recording joined to another: the film goes on after it)
+                let at = offset + (k * packet) as u64;
+                breaks += 1;
+                let Some(next) = (if breaks > BREAKS_MAX { None } else { resync(r, at, packet)? }) else {
+                    log::warn!("transport stream: sync lost at byte {at}, the rest is ignored");
+                    break 'file;
+                };
+                log::warn!("transport stream: sync lost at byte {at}, goes on at {next}");
+                es.iter_mut().for_each(Es::broken);
+                pat = Section::default();
+                pmt_secs.clear();
+                offset = next;
+                r.seek(SeekFrom::Start(next))?;
+                continue 'file;
             }
             let pid = pid_of(ts);
             if pid == 0x1FFF {
@@ -1086,10 +1153,11 @@ pub(crate) fn build_tracks(es: Vec<Es>, packet: usize) -> Vec<Track> {
                 t.samples = e.samples.clone();
                 t.storage = Storage::Ts(layout_for(None, &e));
             }
-            Format::Lpcm => {
+            Format::Lpcm | Format::DvdLpcm => {
                 if let Some((rate, ch, bits)) = e.lpcm {
                     t.kind = Kind::Audio;
-                    t.fourcc = *b"lpcm";
+                    // (a DVD has its channels in the usual order and no odd one filled up)
+                    t.fourcc = if e.format == Format::Lpcm { crate::mp4::BLURAY_PCM } else { *b"twos" };
                     t.codec = Codec::Pcm { bits, float: false, big_endian: true };
                     t.timescale = rate;
                     t.sample_rate = rate;

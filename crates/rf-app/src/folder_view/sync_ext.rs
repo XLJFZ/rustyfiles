@@ -108,6 +108,15 @@ impl SyncExt {
         *n
     }
 
+    /// What is shown for `name`: Windows' answer, and until it is in what the attributes say.
+    fn shown(&self, name: &Arc<str>, by_attributes: SyncState) -> SyncStatus {
+        let known = self.known.get(name);
+        SyncStatus {
+            state: known.and_then(|s| s.state).or(Some(by_attributes)),
+            marks: known.map(|s| s.marks.clone()).unwrap_or_default(),
+        }
+    }
+
     /// The items of `retry` are asked again when they are drawn.
     fn retry_due(&mut self) {
         for name in self.retry.drain() {
@@ -116,8 +125,9 @@ impl SyncExt {
     }
 }
 
-/// Whether Windows is asked for an item in folder `parent` while the view shows `shown`. The columns view and a search also show other
-/// folders' items, and a tag, a library or a search from Home has no folder of its own: those keep the state their attributes give.
+/// Whether Windows is asked for an item in folder `parent` while the view shows `shown`. A search also shows other folders' items, and
+/// a tag, a library or a search from Home has no folder of its own: those keep the state their attributes give. (The columns beside the
+/// current one are asked folder by folder: see `side_sync_icon`.)
 fn asks_windows(parent: Option<&Path>, shown: Option<&Path>) -> bool {
     shown.is_some() && parent == shown
 }
@@ -128,20 +138,41 @@ fn icon_id(name: &str, what: &str) -> SharedString {
     format!("sync-{what}-{name}").into()
 }
 
+/// The icon of a state, its colour and its text. `tick`: an item that is simply up to date has its grey tick too.
+fn state_look(status: &SyncStatus, tick: bool, p: &Palette) -> Option<(L, Hsla, &'static str)> {
+    // (Explorer's own colours: with a red accent colour, an accent coloured "Syncing" reads as an error)
+    let (green, blue): (Hsla, Hsla) = (gpui::rgb(0x2EA043).into(), gpui::rgb(0x0A84FF).into());
+    match status.state? {
+        SyncState::OnlineOnly => Some((L::Cloud, blue, t!("Yalnızca çevrimiçi"))),
+        SyncState::AlwaysHere => Some((L::CircleCheck, green, t!("Her zaman bu cihazda"))),
+        SyncState::Available => tick.then(|| (L::CircleCheck, p.text_tertiary, t!("Bu cihazda kullanılabilir"))),
+        SyncState::Pending => Some((L::RefreshCw, blue, t!("Eşitleme bekliyor"))),
+        SyncState::Syncing => Some((L::RefreshCw, blue, t!("Eşitleniyor"))),
+        SyncState::Error => Some((L::CircleX, p.danger, t!("Eşitleme hatası"))),
+        SyncState::Warning => Some((L::TriangleAlert, gpui::rgb(0xFF9F0A).into(), t!("Eşitleme uyarısı"))),
+        // (OneDrive marks these with an icon of its own)
+        SyncState::Excluded => status.marks.is_empty().then(|| (L::CircleSlash, p.text_tertiary, t!("Eşitlenmiyor"))),
+    }
+}
+
 impl FolderView {
     /// Another folder is being opened: nothing of the last one's stays.
     pub(super) fn sync_forget(&mut self) {
         self.sync_ext = SyncExt::default();
     }
 
-    /// Every item is asked again when it is drawn; what is shown stays until its new answer is in.
+    /// Every item is asked again when it is drawn; what is shown stays until its new answer is in. The other columns' too: a file that
+    /// is uploaded in this folder makes the folders it is in pending as well.
     pub(super) fn sync_refresh(&mut self, cx: &mut Context<Self>) {
         self.sync_ext.ask_all_anew();
+        for ext in self.side_sync.values_mut() {
+            ext.ask_all_anew();
+        }
         cx.notify();
     }
 
     pub(super) fn sync_refresh_soon(&mut self, cx: &mut Context<Self>) {
-        if self.sync_ext.changed.is_some() || self.sync_ext.asked.is_empty() {
+        if self.sync_ext.changed.is_some() || (self.sync_ext.asked.is_empty() && self.side_sync.is_empty()) {
             return;
         }
         self.sync_ext.changed = Some(cx.spawn(async move |this, cx| {
@@ -161,25 +192,64 @@ impl FolderView {
             return Some(SyncStatus { state: Some(by_attributes), marks: Vec::new() });
         }
         if self.sync_ext.ask(&name) {
-            self.ask_sync(cx);
+            self.ask_sync(None, cx);
         }
-        let known = self.sync_ext.known.get(&name);
-        Some(SyncStatus {
-            state: known.and_then(|s| s.state).or(Some(by_attributes)),
-            marks: known.map(|s| s.marks.clone()).unwrap_or_default(),
-        })
+        Some(self.sync_ext.shown(&name, by_attributes))
     }
 
-    fn ask_sync(&mut self, cx: &mut Context<Self>) {
-        if self.sync_ext._task.is_some() {
-            return;
+    /// The icon beside the name of item `e` in a column next to the current one, whose folder is `dir` (issue 2198).
+    pub(super) fn side_sync_icon(&mut self, dir: &Path, e: &Entry, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let by_attributes = SyncState::of_entry(e)?;
+        if !self.side_sync.contains_key(dir) {
+            self.side_sync.insert(dir.to_path_buf(), SyncExt::default());
         }
-        self.sync_ext._task = Some(cx.spawn(async move |this, cx| {
+        let ext = self.side_sync.get_mut(dir)?;
+        let new = ext.ask(&e.name);
+        let status = ext.shown(&e.name, by_attributes);
+        if new {
+            self.ask_sync(Some(dir), cx);
+        }
+        let (ic, color, tip) = state_look(&status, true, p)?;
+        Some(
+            div()
+                .id(icon_id(&e.name, tip))
+                .flex_shrink_0()
+                .child(Icon::new(ic).size(icon::SM).text_color(color))
+                .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
+                .into_any_element(),
+        )
+    }
+
+    /// The columns beside the current one show these folders now: what is known of the others goes, and their questions stop.
+    pub(super) fn keep_side_sync(&mut self, shown: impl Fn(&Path) -> bool) {
+        self.side_sync.retain(|dir, _| shown(dir));
+    }
+
+    /// The column of `dir` was listed anew: its items are asked again when they are drawn.
+    pub(super) fn side_sync_refresh(&mut self, dir: &Path) {
+        if let Some(ext) = self.side_sync.get_mut(dir) {
+            ext.ask_all_anew();
+        }
+    }
+
+    /// What is known of the current folder's items, or of those in the column of `side`.
+    fn sync_in(&mut self, side: Option<&Path>) -> Option<&mut SyncExt> {
+        match side {
+            Some(dir) => self.side_sync.get_mut(dir),
+            None => Some(&mut self.sync_ext),
+        }
+    }
+
+    fn ask_sync(&mut self, side: Option<&Path>, cx: &mut Context<Self>) {
+        let side = side.map(Path::to_path_buf);
+        let Some(ext) = self.sync_in(side.as_deref()).filter(|ext| ext._task.is_none()) else { return };
+        ext._task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let Ok(Some((dir, names, cancel))) = this.update(cx, |v, _| {
-                    let dir = v.location().path()?.to_path_buf();
-                    let names = v.sync_ext.next_batch();
-                    (!names.is_empty()).then(|| (dir, names, v.sync_ext.cancel.clone()))
+                    let dir = side.as_deref().or(v.location().path())?.to_path_buf();
+                    let ext = v.sync_in(side.as_deref())?;
+                    let names = ext.next_batch();
+                    (!names.is_empty()).then(|| (dir, names, ext.cancel.clone()))
                 }) else {
                     break;
                 };
@@ -190,29 +260,36 @@ impl FolderView {
                     return;
                 }
                 let _ = this.update(cx, |v, cx| {
-                    if v.sync_ext.take_in(&names, got) {
+                    let Some(ext) = v.sync_in(side.as_deref()) else { return };
+                    let changed = ext.take_in(&names, got);
+                    let again = !ext.retry.is_empty();
+                    if changed {
                         cx.notify();
                     }
-                    if !v.sync_ext.retry.is_empty() {
-                        v.ask_passing_again(cx);
+                    if again {
+                        v.ask_passing_again(side.as_deref(), cx);
                     }
                 });
             }
-            let _ = this.update(cx, |v, _| v.sync_ext._task = None);
+            let _ = this.update(cx, |v, _| {
+                if let Some(ext) = v.sync_in(side.as_deref()) {
+                    ext._task = None;
+                }
+            });
         }));
     }
 
     /// The items whose state ends by itself are asked again in a while. Only a drawn row asks, so nothing goes on for a folder that
     /// is scrolled away or in a tab behind.
-    fn ask_passing_again(&mut self, cx: &mut Context<Self>) {
-        if self.sync_ext.again.is_some() {
-            return;
-        }
-        self.sync_ext.again = Some(cx.spawn(async move |this, cx| {
+    fn ask_passing_again(&mut self, side: Option<&Path>, cx: &mut Context<Self>) {
+        let side = side.map(Path::to_path_buf);
+        let Some(ext) = self.sync_in(side.as_deref()).filter(|ext| ext.again.is_none()) else { return };
+        ext.again = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(ASK_AGAIN).await;
             let _ = this.update(cx, |v, cx| {
-                v.sync_ext.again = None;
-                v.sync_ext.retry_due();
+                let Some(ext) = v.sync_in(side.as_deref()) else { return };
+                ext.again = None;
+                ext.retry_due();
                 cx.notify();
             });
         }));
@@ -247,30 +324,17 @@ impl FolderView {
     }
 
     /// The icons of item `ei`'s sync status, each with its text in a tooltip. `column`: for the Status column, else for the place
-    /// beside the name, where an item that is simply up to date has no mark.
-    pub(super) fn sync_icons(&mut self, ei: u32, vi: usize, column: bool, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// beside the name. `tick`: an item that is simply up to date has its grey tick beside the name too, as Explorer's views do; the
+    /// column always has it, and the Details name and the photos leave it out (issue 2198).
+    pub(super) fn sync_icons(&mut self, ei: u32, vi: usize, column: bool, tick: bool, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(status) = self.sync_status_of(ei, cx) else { return Vec::new() };
         let name = self.entries[ei as usize].name.clone();
         // (in the column an icon takes the item for a drag, as the text of the other cells does: see `text_hit`)
         let held = |d: Stateful<Div>, cx: &Context<Self>| {
             d.when(column, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.text_hit = true)))
         };
-        // (Explorer's own colours: with a red accent colour, an accent coloured "Syncing" reads as an error)
-        let (green, blue): (Hsla, Hsla) = (gpui::rgb(0x2EA043).into(), gpui::rgb(0x0A84FF).into());
-        let state = match status.state {
-            Some(SyncState::OnlineOnly) => Some((L::Cloud, blue, t!("Yalnızca çevrimiçi"))),
-            Some(SyncState::AlwaysHere) => Some((L::CircleCheck, green, t!("Her zaman bu cihazda"))),
-            Some(SyncState::Available) if column => Some((L::CircleCheck, p.text_tertiary, t!("Bu cihazda kullanılabilir"))),
-            Some(SyncState::Pending) => Some((L::RefreshCw, blue, t!("Eşitleme bekliyor"))),
-            Some(SyncState::Syncing) => Some((L::RefreshCw, blue, t!("Eşitleniyor"))),
-            Some(SyncState::Error) => Some((L::CircleX, p.danger, t!("Eşitleme hatası"))),
-            Some(SyncState::Warning) => Some((L::TriangleAlert, gpui::rgb(0xFF9F0A).into(), t!("Eşitleme uyarısı"))),
-            // (OneDrive marks these with an icon of its own)
-            Some(SyncState::Excluded) if status.marks.is_empty() => Some((L::CircleSlash, p.text_tertiary, t!("Eşitlenmiyor"))),
-            _ => None,
-        };
         let mut out: Vec<AnyElement> = Vec::new();
-        if let Some((ic, color, tip)) = state {
+        if let Some((ic, color, tip)) = state_look(&status, column || tick, p) {
             out.push(
                 held(div().id(icon_id(&name, tip)), cx)
                     .flex_shrink_0()

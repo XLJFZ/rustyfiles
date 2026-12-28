@@ -378,6 +378,14 @@ impl Palette {
         self
     }
 
+    /// The palette of a window other than the main one, which asked Windows for `material`: where that comes out opaque, its ground is
+    /// opaque too. Windows 10 has Acrylic and HyperGlass in the main window only, so with one of them chosen the palette's thin wash was
+    /// painted over nothing: DirectLook was a light grey with white text on it (issue 6397). A colour of the user's theme stays.
+    pub fn on_material(self, material: WindowBackgroundAppearance, window: &Window) -> Self {
+        let glass = crate::glass::shown(crate::look::window::hwnd_of(window));
+        if needs_own_ground(material, glass, self.window_bg.a) { self.matte() } else { self }
+    }
+
     /// Address bar background: `address_bar_bg` from `theme.toml` when set, else `content_bg` (issue 4162).
     pub fn address_bar_fill(&self) -> Hsla {
         self.address_bar_bg.unwrap_or(self.content_bg)
@@ -392,6 +400,11 @@ impl Palette {
     pub fn menu_hover_ink(&self) -> Hsla {
         self.menu_hover_text.unwrap_or(self.text)
     }
+}
+
+/// Whether a window has to paint its whole ground itself: nothing of Windows' or ours is behind a wash that is not opaque.
+fn needs_own_ground(material: WindowBackgroundAppearance, glass: bool, wash: f32) -> bool {
+    material == WindowBackgroundAppearance::Opaque && !glass && wash < 1.0
 }
 
 /// The plain window ground of the "Solid" material: Windows 11's own colour, or pure black on the Black theme.
@@ -775,7 +788,7 @@ pub fn command_bar_h(explorer: bool) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes, hex, properties_acrylic_for, selected_item_at, solid_window_bg, window_glass_for};
+    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes, hex, needs_own_ground, properties_acrylic_for, selected_item_at, solid_window_bg, window_glass_for};
 
     #[test]
     fn caption_names_follow_language_changes_in_an_open_window() {
@@ -958,6 +971,17 @@ mod tests {
         assert_ne!(solid_active.titlebar_bg, solid_inactive.titlebar_bg);
         assert_ne!(solid_active.tab_active, solid_inactive.tab_active);
         assert_eq!(solid_active.address_bg.a, 1.0);
+    }
+
+    #[test]
+    fn a_window_without_a_material_paints_its_whole_ground() {
+        use gpui::WindowBackgroundAppearance::{Blurred, MicaBackdrop, Opaque};
+        let wash = Palette::dark().window_bg.a;
+        assert!(wash < 1.0 && Palette::dark().matte().window_bg.a == 1.0);
+        assert!(needs_own_ground(Opaque, false, wash), "DirectLook on Windows 10 beside an Acrylic main window (issue 6397)");
+        assert!(!needs_own_ground(MicaBackdrop, false, wash) && !needs_own_ground(Blurred, false, wash));
+        assert!(!needs_own_ground(Opaque, true, wash), "HyperGlass is the ground");
+        assert!(!needs_own_ground(Opaque, false, 1.0), "Solid, or a colour of the user's theme");
     }
 
     #[test]

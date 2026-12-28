@@ -64,15 +64,28 @@ enum TrashBin {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
+    /// One item at a time across every delete: two that remove the same folder pull its contents
+    /// from under each other, and both fail. Held for an item, not for the whole run: a run that
+    /// waited for another's end could then delete a newer item that got an old one's name.
+    private nonisolated static let deleting = NSLock()
+
+    /// An item that is already gone (Finder or another delete took it) is what was asked for: it
+    /// is passed over, not an error that leaves the rest behind.
     nonisolated static func delete(_ urls: [URL]) throws {
         let fm = FileManager.default
         for u in urls {
-            // a locked item first loses its lock
-            var v = URLResourceValues()
-            v.isUserImmutable = false
-            var w = u
-            try? w.setResourceValues(v)
-            try fm.removeItem(at: u)
+            try deleting.withLock {
+                // a locked item first loses its lock
+                var v = URLResourceValues()
+                v.isUserImmutable = false
+                var w = u
+                try? w.setResourceValues(v)
+                do {
+                    try fm.removeItem(at: u)
+                } catch let e as CocoaError where e.code == .fileNoSuchFile && (try? fm.attributesOfItem(atPath: u.path)) == nil {
+                    // (attributesOfItem looks at a link itself: a link to nothing is still there)
+                }
+            }
         }
     }
 

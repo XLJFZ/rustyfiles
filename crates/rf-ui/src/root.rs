@@ -2,8 +2,8 @@
 //! window without either pays only for the surface and keyboard navigation.
 
 use gpui::{
-    AnyView, AnyWindowHandle, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
-    KeyBinding, KeyContext, Keystroke, ParentElement, Render, Styled, Window, WindowOptions, div,
+    AnyView, AnyWindowHandle, App, AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement,
+    KeyBinding, KeyContext, Keystroke, ParentElement, Pixels, Point, Render, Styled, Window, WindowOptions, div,
 };
 use crate::Theme;
 
@@ -37,7 +37,12 @@ fn is_tab(key: &Keystroke) -> bool {
     key.key == "tab" && !m.control && !m.alt && !m.platform && !m.function
 }
 
-struct Root(AnyView);
+struct Root {
+    view: AnyView,
+    /// The part of the surface that takes the pointer, as last given to the compositor (`None`: all of it).
+    #[cfg(any(target_os = "linux", test))]
+    input: Option<Bounds<Pixels>>,
+}
 
 /// Callers use the window and view before returning to the event loop.
 /// The synchronous builder can hand the view back on the stack.
@@ -50,9 +55,36 @@ pub fn open<V: Render>(
     let handle = cx.open_window_sync(options, |window, cx| {
         let view = build(window, cx);
         content = Some(view.clone());
-        cx.new(|_| Root(view.into()))
+        cx.new(|_| Root {
+            view: view.into(),
+            #[cfg(any(target_os = "linux", test))]
+            input: None,
+        })
     })?;
     Ok((handle.into(), content.expect("a successfully opened window has content")))
+}
+
+/// Where the content of `window` stands, in the window's coordinates (those of the pointer). With a frame of our own on Linux
+/// that is less than `viewport_size`, which counts the shadow around the window too.
+pub fn content_bounds(window: &Window) -> Bounds<Pixels> {
+    let whole = Bounds::new(Point::default(), window.viewport_size());
+    // (only a window of `open` has the frame, and only the frame sets the inset)
+    #[cfg(any(target_os = "linux", test))]
+    if let gpui::Decorations::Client { tiling } = window.window_decorations() && window.client_inset().is_some() {
+        return frame::content(whole, tiling);
+    }
+    whole
+}
+
+/// The part of `window` that takes the pointer: the window as it is seen and the band its edges are resized with, without the rest of
+/// the shadow around it.
+#[cfg(any(target_os = "linux", test))]
+fn input_bounds(window: &Window) -> Bounds<Pixels> {
+    let whole = Bounds::new(Point::default(), window.viewport_size());
+    if let gpui::Decorations::Client { tiling } = window.window_decorations() && window.client_inset().is_some() {
+        return frame::input(whole, tiling);
+    }
+    whole
 }
 
 fn surface(theme: &Theme) -> Div {
@@ -66,15 +98,32 @@ fn surface(theme: &Theme) -> Div {
         .font_family(theme.font_family.clone()).text_color(theme.text)
 }
 
+#[cfg(any(target_os = "linux", test))]
+impl Root {
+    /// Leaves clicks and drops on the shadow to the window that is seen there.
+    fn take_input_in(&mut self, input: Option<Bounds<Pixels>>, window: &Window) {
+        if self.input == input {
+            return;
+        }
+        self.input = input;
+        // (the region is committed at once, and in the middle of a resize that would show the old picture at the new size)
+        window.on_next_frame(move |window, _| window.set_input_region(input.as_ref().map(std::slice::from_ref)));
+    }
+}
+
 impl Render for Root {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>();
-        let surface = surface(theme).child(self.0.clone());
+        let surface = surface(theme).child(self.view.clone());
         #[cfg(any(target_os = "linux", test))]
         if let gpui::Decorations::Client { tiling } = _window.window_decorations() {
             // The outer edge has no window fill under its translucent stroke.
-            return frame::client(surface, tiling, theme.card.blend(theme.border), _window);
+            let root = frame::client(surface, tiling, theme.card.blend(theme.border), _window);
+            self.take_input_in(Some(input_bounds(_window)), _window);
+            return root;
         }
+        #[cfg(any(target_os = "linux", test))]
+        self.take_input_in(None, _window);
         surface.relative().size_full()
     }
 }

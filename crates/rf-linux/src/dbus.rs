@@ -1,7 +1,8 @@
 //! Minimal D-Bus session bus wire client for Linux desktop integrations (zero extra dependencies).
 //!
-//! Used for freedesktop `org.freedesktop.FileManager1` ("Show in folder", #5412). All I/O runs on
-//! dedicated background threads so nothing blocks the UI thread.
+//! Used for freedesktop `org.freedesktop.FileManager1` ("Show in folder", #5412) and
+//! `com.canonical.Unity.LauncherEntry` (taskbar progress, #1362). All I/O runs on dedicated
+//! background threads so nothing blocks the UI thread.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -9,7 +10,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 const MSG_METHOD_CALL: u8 = 1;
@@ -134,6 +136,11 @@ impl Writer {
 
     pub(crate) fn u32(&mut self, v: u32) {
         self.pad(4);
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub(crate) fn f64(&mut self, v: f64) {
+        self.pad(8);
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -321,6 +328,8 @@ pub(crate) struct Message {
     pub member: Option<String>,
     pub sender: Option<String>,
     pub reply_serial: Option<u32>,
+    #[cfg(test)]
+    pub signature: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -356,6 +365,8 @@ pub(crate) fn read_message(r: &mut impl Read) -> io::Result<Message> {
     let mut member = None;
     let mut sender = None;
     let mut reply_serial = None;
+    #[cfg(test)]
+    let mut signature = None;
 
     // Header field positions start at offset 16 (already 8-byte aligned), so relative offsets align identically.
     let mut hr = Reader::new(&fields_and_pad[..fields_len], le);
@@ -372,6 +383,8 @@ pub(crate) fn read_message(r: &mut impl Read) -> io::Result<Message> {
             (HDR_MEMBER, "s") => member = hr.string().map(str::to_string),
             (HDR_SENDER, "s") => sender = hr.string().map(str::to_string),
             (HDR_REPLY_SERIAL, "u") => reply_serial = hr.u32(),
+            #[cfg(test)]
+            (HDR_SIGNATURE, "g") => signature = hr.signature().map(str::to_string),
             // Skip any other standard header field (`ERROR_NAME`, `DESTINATION`, `UNIX_FDS`, ...).
             (_, "s" | "o") => {
                 if hr.string().is_none() {
@@ -407,6 +420,8 @@ pub(crate) fn read_message(r: &mut impl Read) -> io::Result<Message> {
         member,
         sender,
         reply_serial,
+        #[cfg(test)]
+        signature,
         body,
     })
 }
@@ -479,6 +494,19 @@ impl SessionBus {
         self.stream.write_all(&msg)?;
         self.stream.flush()?;
         Ok(serial)
+    }
+
+    pub(crate) fn send_signal(&mut self, path: &str, iface: &str, member: &str, sig: &str, body: &[u8]) -> io::Result<()> {
+        let serial = self.next_serial();
+        let fields = [
+            HeaderField::Path(path),
+            HeaderField::Interface(iface),
+            HeaderField::Member(member),
+            HeaderField::Signature(sig),
+        ];
+        let msg = encode_message(MSG_SIGNAL, FLAG_NO_REPLY_EXPECTED, serial, &fields, body);
+        self.stream.write_all(&msg)?;
+        self.stream.flush()
     }
 
     pub(crate) fn send_reply(&mut self, reply_serial: u32, dest: Option<&str>, sig: Option<&str>, body: &[u8]) -> io::Result<()> {
@@ -670,13 +698,21 @@ pub mod filemanager1 {
     }
 
     fn is_current_default() -> bool {
-        default_dir_handler_in_config().as_deref() == Some(crate::default_fm::DESKTOP_ID)
+        default_dir_handler_in_config().as_deref().is_some_and(is_our_entry)
+    }
+
+    /// The desktop ids rustyfiles may be the default file manager under: the per-user entry it
+    /// writes itself, and the one the `.deb`, `.rpm` and AppImage packages install. A desktop's
+    /// own "Default applications" page and `xdg-mime default rustyfiles.desktop inode/directory`
+    /// write the packaged id, which must count as ours too (issue 5412).
+    pub(crate) fn is_our_entry(id: &str) -> bool {
+        id == crate::default_fm::DESKTOP_ID || id == super::taskbar_progress::PACKAGE_DESKTOP_ID
     }
 
     fn default_dir_handler_in_config() -> Option<String> {
         let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-        let sys_cfg = std::env::var("XDG_CONFIG_DIRS").unwrap_or_else(|_| "/etc/xdg".into());
-        let sys_data = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        let sys_cfg = crate::openwith::xdg_list("XDG_CONFIG_DIRS", "/etc/xdg");
+        let sys_data = crate::openwith::xdg_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
         default_dir_handler_in(
             dirs::config_dir().as_deref(),
             dirs::data_dir().as_deref(),
@@ -993,6 +1029,171 @@ pub mod filemanager1 {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Taskbar progress over com.canonical.Unity.LauncherEntry.Update (KDE Plasma, GNOME Dock, Plank)
+// ---------------------------------------------------------------------------------------------------------------------
+
+pub mod taskbar_progress {
+    use super::*;
+
+    const OBJECT_PATH: &str = "/com/rustyfiles/linux";
+    const INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
+    const MEMBER: &str = "Update";
+    /// Desktop entry installed by the `.deb`, `.rpm`, and AppImage packages (`packaging/linux/rustyfiles.desktop`).
+    pub(crate) const PACKAGE_DESKTOP_ID: &str = "rustyfiles.desktop";
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum State {
+        None,
+        Busy,
+        Normal(f32),
+        Paused(f32),
+        Error(f32),
+    }
+
+    struct Pending {
+        state: Option<State>,
+    }
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static QUEUE: OnceLock<(Mutex<Pending>, Condvar)> = OnceLock::new();
+
+    /// Reports the running file operations' progress to the Linux desktop taskbar/dock (#1362).
+    ///
+    /// Lazily connects on a background thread only after the first active operation so startup
+    /// pays zero threads, sockets or D-Bus round-trips while idle.
+    pub fn set(_hwnd: isize, state: State) {
+        if state == State::None && !STARTED.load(Ordering::Acquire) {
+            return;
+        }
+        let q = QUEUE.get_or_init(|| (Mutex::new(Pending { state: None }), Condvar::new()));
+        {
+            let mut lock = q.0.lock().unwrap_or_else(|e| e.into_inner());
+            lock.state = Some(state);
+        }
+        if !STARTED.swap(true, Ordering::AcqRel) {
+            let _ = std::thread::Builder::new().name("rf-taskbar-dbus".into()).spawn(worker_loop);
+        }
+        q.1.notify_one();
+    }
+
+    fn worker_loop() {
+        let Some(q) = QUEUE.get() else { return };
+        let app_uri = format!("application://{}", desktop_id());
+        let mut bus: Option<SessionBus> = None;
+        loop {
+            let state = {
+                let mut lock = q.0.lock().unwrap_or_else(|e| e.into_inner());
+                while lock.state.is_none() {
+                    lock = q.1.wait(lock).unwrap_or_else(|e| e.into_inner());
+                }
+                lock.state.take().unwrap()
+            };
+            if bus.is_none() {
+                match SessionBus::connect() {
+                    Ok(conn) => bus = Some(conn),
+                    Err(e) => {
+                        log::debug!("taskbar_progress: session bus unavailable ({e})");
+                        continue;
+                    }
+                }
+            }
+            let body = encode_unity_update(&app_uri, state);
+            if let Some(conn) = bus.as_mut()
+                && conn.send_signal(OBJECT_PATH, INTERFACE, MEMBER, "sa{sv}", &body).is_err()
+            {
+                // Drop broken connection so the next update retries once cleanly.
+                bus = None;
+            }
+        }
+    }
+
+    fn desktop_filename(raw: &str) -> Option<String> {
+        let name = Path::new(raw).file_name()?.to_str()?;
+        (name.len() > ".desktop".len() && name.ends_with(".desktop") && !name.contains('\0')).then(|| name.to_string())
+    }
+
+    /// Picks the `.desktop` entry ID matching this installation so Plasma, GNOME Dock and Plank
+    /// attach progress to the running window's launcher item:
+    /// 1. The entry that launched this exact process (`GIO_LAUNCHED_DESKTOP_FILE` with matching PID,
+    ///    or `BAMF_DESKTOP_FILE_HINT` naming rustyfiles), which also covers AppImage integrations.
+    /// 2. The packaged `.deb`/`.rpm`/AppImage entry (`rustyfiles.desktop`) when installed.
+    /// 3. The per-user entry (`com.rustyfiles.linux.desktop`) written for local/source builds.
+    /// 4. Fallback to `rustyfiles.desktop`.
+    pub(crate) fn desktop_id_in(
+        launched_desktop_file: Option<&str>,
+        launched_pid: Option<u32>,
+        current_pid: u32,
+        bamf_hint: Option<&str>,
+        xdg_data_dirs: &[PathBuf],
+    ) -> String {
+        if launched_pid == Some(current_pid)
+            && let Some(id) = launched_desktop_file.and_then(desktop_filename)
+        {
+            return id;
+        }
+        if let Some(id) = bamf_hint
+            .and_then(desktop_filename)
+            .filter(|id| id.to_ascii_lowercase().contains("rustyfiles"))
+        {
+            return id;
+        }
+        if xdg_data_dirs.iter().any(|d| d.join("applications").join(PACKAGE_DESKTOP_ID).is_file()) {
+            return PACKAGE_DESKTOP_ID.to_string();
+        }
+        if xdg_data_dirs.iter().any(|d| d.join("applications").join(crate::default_fm::DESKTOP_ID).is_file()) {
+            return crate::default_fm::DESKTOP_ID.to_string();
+        }
+        PACKAGE_DESKTOP_ID.to_string()
+    }
+
+    fn desktop_id() -> String {
+        let launched = std::env::var("GIO_LAUNCHED_DESKTOP_FILE").ok();
+        let launched_pid = std::env::var("GIO_LAUNCHED_DESKTOP_FILE_PID").ok().and_then(|s| s.parse().ok());
+        let bamf = std::env::var("BAMF_DESKTOP_FILE_HINT").ok();
+        let mut data_dirs = Vec::new();
+        if let Some(home) = dirs::data_dir() {
+            data_dirs.push(home);
+        }
+        let sys = crate::openwith::xdg_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
+        data_dirs.extend(sys.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
+        desktop_id_in(launched.as_deref(), launched_pid, std::process::id(), bamf.as_deref(), &data_dirs)
+    }
+
+    pub(crate) fn encode_unity_update(app_uri: &str, state: State) -> Vec<u8> {
+        let (visible, progress, urgent) = match state {
+            State::None => (false, None, false),
+            State::Busy => (true, Some(0.0), false),
+            State::Normal(v) | State::Paused(v) => (true, Some(f64::from(v.clamp(0.0, 1.0))), false),
+            State::Error(v) => (true, Some(f64::from(v.clamp(0.0, 1.0))), true),
+        };
+        let mut w = Writer::new();
+        w.string(app_uri);
+        w.array(8, |w| {
+            write_dict_bool(w, "progress-visible", visible);
+            if let Some(p) = progress {
+                write_dict_f64(w, "progress", p);
+            }
+            write_dict_bool(w, "urgent", urgent);
+        });
+        w.into_bytes()
+    }
+
+    fn write_dict_bool(w: &mut Writer, key: &str, val: bool) {
+        w.pad(8);
+        w.string(key);
+        w.signature("b");
+        w.u32(u32::from(val));
+    }
+
+    fn write_dict_f64(w: &mut Writer, key: &str, val: f64) {
+        w.pad(8);
+        w.string(key);
+        w.signature("d");
+        w.f64(val);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1131,6 +1332,17 @@ mod tests {
         assert_eq!(filemanager1::parse_default_dir_handler("[Added Associations]\ninode/directory=com.rustyfiles.linux.desktop;\n"), None);
     }
 
+    /// Issue 5412: a packaged rustyfiles is the default under `rustyfiles.desktop`, a build from
+    /// the source tree under `com.rustyfiles.linux.desktop`; both must count, or the running app
+    /// leaves "Show in folder" unanswered in the first case.
+    #[test]
+    fn filemanager1_counts_the_packaged_and_the_per_user_entry_as_ours() {
+        assert!(filemanager1::is_our_entry("rustyfiles.desktop"));
+        assert!(filemanager1::is_our_entry(crate::default_fm::DESKTOP_ID));
+        assert!(!filemanager1::is_our_entry("org.kde.dolphin.desktop"));
+        assert!(!filemanager1::is_our_entry(""));
+    }
+
     #[test]
     fn filemanager1_drops_stale_service_file_when_another_fm_is_default() {
         let dir = std::env::temp_dir().join(format!("rf-fm1-test-{}", std::process::id()));
@@ -1157,6 +1369,189 @@ mod tests {
         assert!(!is_default);
         assert!(!filemanager1::reconcile_service(false, is_default, Some(&service)));
         assert!(!service.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unity_update_encoding_matches_dbus_wire_layout() {
+        let body = taskbar_progress::encode_unity_update(
+            "application://rustyfiles.desktop",
+            taskbar_progress::State::Normal(0.5),
+        );
+        let raw = encode_message(
+            MSG_SIGNAL,
+            FLAG_NO_REPLY_EXPECTED,
+            7,
+            &[
+                HeaderField::Path("/com/rustyfiles/linux"),
+                HeaderField::Interface("com.canonical.Unity.LauncherEntry"),
+                HeaderField::Member("Update"),
+                HeaderField::Signature("sa{sv}"),
+            ],
+            &body,
+        );
+        let msg = read_message(&mut raw.as_slice()).unwrap();
+        assert_eq!(msg.msg_type, MSG_SIGNAL);
+        assert_eq!(msg.serial, 7);
+        assert_eq!(msg.interface.as_deref(), Some("com.canonical.Unity.LauncherEntry"));
+        assert_eq!(msg.member.as_deref(), Some("Update"));
+        assert_eq!(msg.signature.as_deref(), Some("sa{sv}"));
+
+        // Verify the body's sa{sv} encoding byte-by-byte: app_uri, dict array length, 3 entries.
+        let mut r = Reader::new(&msg.body, true);
+        assert_eq!(r.string(), Some("application://rustyfiles.desktop"));
+        let dict_len = r.u32().unwrap() as usize;
+        r.pad(8).unwrap();
+        let dict_end = r.pos + dict_len;
+        assert_eq!(dict_end, msg.body.len());
+
+        r.pad(8).unwrap();
+        assert_eq!(r.string(), Some("progress-visible"));
+        assert_eq!(r.signature(), Some("b"));
+        assert_eq!(r.u32(), Some(1));
+
+        r.pad(8).unwrap();
+        assert_eq!(r.string(), Some("progress"));
+        assert_eq!(r.signature(), Some("d"));
+        r.pad(8).unwrap();
+        let prog = f64::from_le_bytes(msg.body[r.pos..r.pos + 8].try_into().unwrap());
+        assert!((prog - 0.5).abs() < 1e-12);
+        r.pos += 8;
+
+        r.pad(8).unwrap();
+        assert_eq!(r.string(), Some("urgent"));
+        assert_eq!(r.signature(), Some("b"));
+        assert_eq!(r.u32(), Some(0));
+        assert_eq!(r.pos, dict_end);
+    }
+
+    #[test]
+    fn unity_none_hides_progress_and_error_sets_urgent() {
+        let none_body = taskbar_progress::encode_unity_update("application://x.desktop", taskbar_progress::State::None);
+        let mut r = Reader::new(&none_body, true);
+        assert_eq!(r.string(), Some("application://x.desktop"));
+        let len = r.u32().unwrap() as usize;
+        r.pad(8).unwrap();
+        let end = r.pos + len;
+        r.pad(8).unwrap();
+        assert_eq!(r.string(), Some("progress-visible"));
+        assert_eq!(r.signature(), Some("b"));
+        assert_eq!(r.u32(), Some(0));
+        r.pad(8).unwrap();
+        assert_eq!(r.string(), Some("urgent"));
+        assert_eq!(r.signature(), Some("b"));
+        assert_eq!(r.u32(), Some(0));
+        assert_eq!(r.pos, end);
+
+        let err_body = taskbar_progress::encode_unity_update("application://x.desktop", taskbar_progress::State::Error(1.5));
+        let mut r = Reader::new(&err_body, true);
+        assert_eq!(r.string(), Some("application://x.desktop"));
+        let _ = r.u32().unwrap();
+        r.pad(8).unwrap();
+        r.pad(8).unwrap();
+        assert_eq!(r.string(), Some("progress-visible"));
+        assert_eq!(r.signature(), Some("b"));
+        assert_eq!(r.u32(), Some(1));
+        r.pad(8).unwrap();
+        assert_eq!(r.string(), Some("progress"));
+        assert_eq!(r.signature(), Some("d"));
+        r.pad(8).unwrap();
+        let prog = f64::from_le_bytes(err_body[r.pos..r.pos + 8].try_into().unwrap());
+        assert!((prog - 1.0).abs() < 1e-12, "clamped to 1.0");
+        r.pos += 8;
+        r.pad(8).unwrap();
+        assert_eq!(r.string(), Some("urgent"));
+        assert_eq!(r.signature(), Some("b"));
+        assert_eq!(r.u32(), Some(1));
+    }
+
+    #[test]
+    fn handshake_and_signal_round_trip_over_unix_socket() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let mut nul = [0u8; 1];
+            server.read_exact(&mut nul).unwrap();
+            assert_eq!(nul[0], 0);
+            let auth = read_crlf_line(&mut server).unwrap();
+            assert!(auth.starts_with("AUTH EXTERNAL "));
+            server.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n").unwrap();
+            let begin = read_crlf_line(&mut server).unwrap();
+            assert_eq!(begin, "BEGIN");
+            let hello = read_message(&mut server).unwrap();
+            assert_eq!(hello.member.as_deref(), Some("Hello"));
+            let mut bw = Writer::new();
+            bw.string(":1.99");
+            let reply = encode_message(
+                MSG_METHOD_RETURN,
+                0,
+                1,
+                &[HeaderField::ReplySerial(hello.serial), HeaderField::Signature("s")],
+                &bw.into_bytes(),
+            );
+            server.write_all(&reply).unwrap();
+            let sig = read_message(&mut server).unwrap();
+            assert_eq!(sig.msg_type, MSG_SIGNAL);
+            assert_eq!(sig.interface.as_deref(), Some("com.canonical.Unity.LauncherEntry"));
+            assert_eq!(sig.member.as_deref(), Some("Update"));
+        });
+        let mut bus = SessionBus::handshake(client).unwrap();
+        let body = taskbar_progress::encode_unity_update(
+            "application://rustyfiles.desktop",
+            taskbar_progress::State::Normal(0.25),
+        );
+        bus.send_signal("/com/rustyfiles/linux", "com.canonical.Unity.LauncherEntry", "Update", "sa{sv}", &body).unwrap();
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn taskbar_desktop_id_matches_packaged_and_local_entries() {
+        let dir = std::env::temp_dir().join(format!("rf-taskbar-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let user_data = dir.join("user");
+        let sys_data = dir.join("sys");
+        std::fs::create_dir_all(user_data.join("applications")).unwrap();
+        std::fs::create_dir_all(sys_data.join("applications")).unwrap();
+        let dirs = [user_data.clone(), sys_data.clone()];
+
+        // Neither installed: fall back to the packaged name.
+        assert_eq!(taskbar_progress::desktop_id_in(None, None, 42, None, &dirs), "rustyfiles.desktop");
+
+        // Local/source install with only com.rustyfiles.linux.desktop.
+        std::fs::write(user_data.join("applications/com.rustyfiles.linux.desktop"), "[Desktop Entry]\n").unwrap();
+        assert_eq!(taskbar_progress::desktop_id_in(None, None, 42, None, &dirs), "com.rustyfiles.linux.desktop");
+
+        // Packaged .deb/.rpm install alongside a per-user default-fm entry prefers rustyfiles.desktop.
+        std::fs::write(sys_data.join("applications/rustyfiles.desktop"), "[Desktop Entry]\n").unwrap();
+        assert_eq!(taskbar_progress::desktop_id_in(None, None, 42, None, &dirs), "rustyfiles.desktop");
+
+        // Inherited GIO_LAUNCHED_DESKTOP_FILE from a parent terminal (different PID) is ignored.
+        assert_eq!(
+            taskbar_progress::desktop_id_in(Some("/usr/share/applications/org.kde.konsole.desktop"), Some(99), 42, None, &dirs),
+            "rustyfiles.desktop"
+        );
+
+        // Matching PID launcher entry (e.g. AppImageLauncher) wins.
+        assert_eq!(
+            taskbar_progress::desktop_id_in(
+                Some("/home/u/.local/share/applications/appimagekit_1234-rustyfiles.desktop"),
+                Some(42),
+                42,
+                None,
+                &dirs,
+            ),
+            "appimagekit_1234-rustyfiles.desktop"
+        );
+
+        // BAMF hint only counts when it names rustyfiles.
+        assert_eq!(
+            taskbar_progress::desktop_id_in(None, None, 42, Some("/usr/share/applications/other.desktop"), &dirs),
+            "rustyfiles.desktop"
+        );
+        assert_eq!(
+            taskbar_progress::desktop_id_in(None, None, 42, Some("/var/lib/snapd/desktop/applications/rustyfiles_rustyfiles.desktop"), &dirs),
+            "rustyfiles_rustyfiles.desktop"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

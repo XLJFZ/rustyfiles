@@ -120,6 +120,7 @@ pub fn helper_main(args: &[String]) -> i32 {
 /// One item: a file (its read-only mark taken off first), a link (the link itself, never what it points at) or a folder with what is in it.
 #[cfg(windows)]
 fn delete_one(p: &Path) -> std::io::Result<()> {
+    let p = &*crate::wide::exact(p);
     let meta = std::fs::symlink_metadata(p)?;
     let ft = meta.file_type();
     if ft.is_symlink() {

@@ -44,6 +44,14 @@ fn rar_old_base(name: &str) -> Option<&str> {
     (d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())).then(|| &name[..dot])
 }
 
+/// The parts there are from number 1 on, `part` naming one by its number and digit width. `width` is the one the asked part has: a set
+/// that outgrew its digits goes on with more of them (part9, part10), so from such a part the first is looked for with fewer, down to
+/// `least`.
+fn numbered(width: usize, least: usize, part: impl Fn(u32, usize) -> PathBuf) -> Vec<PathBuf> {
+    let Some(width) = (least.min(width)..=width).rev().find(|w| part(1, *w).is_file()) else { return Vec::new() };
+    (1..100_000u32).map(|i| part(i, width)).take_while(|p| p.is_file()).collect()
+}
+
 /// All existing parts of the numbered set the given path belongs to, in order (`.001`, `.002`,
 /// ... up to the first gap). Works from any part's path. A path that is not a numbered part
 /// yields just itself.
@@ -52,20 +60,15 @@ pub fn volume_set(first: &Path) -> Vec<PathBuf> {
     let dir = first.parent().unwrap_or(Path::new(""));
     // RAR sets: x.part1.rar, x.part2.rar ... / x.rar, x.r00, x.r01 ...
     if let Some((base, _, width)) = rar_part_name(name) {
-        let mut out = Vec::new();
-        for i in 1..100_000u32 {
-            let p = dir.join(format!("{base}.part{i:0width$}.rar"));
-            if !p.is_file() {
-                break;
-            }
-            out.push(p);
-        }
+        let out = numbered(width, 1, |i, width| dir.join(format!("{base}.part{i:0width$}.rar")));
         return if out.is_empty() { vec![first.to_path_buf()] } else { out };
     }
     let old_base = rar_old_base(name).or_else(|| name.to_ascii_lowercase().ends_with(".rar").then(|| &name[..name.len() - 4]));
     if let Some(base) = old_base {
-        let mut out = vec![dir.join(format!("{base}.rar"))];
-        'outer: for letter in ['r', 's'] {
+        // (in capitals as the file asked for has them: where letter case counts, there is no "A.rar" beside an "A.RAR")
+        let capital = name[base.len()..].starts_with(".R");
+        let mut out = vec![dir.join(format!("{base}{}", if capital { ".RAR" } else { ".rar" }))];
+        'outer: for letter in if capital { ['R', 'S'] } else { ['r', 's'] } {
             for i in 0..100u32 {
                 let p = dir.join(format!("{base}.{letter}{i:02}"));
                 if !p.is_file() {
@@ -80,15 +83,7 @@ pub fn volume_set(first: &Path) -> Vec<PathBuf> {
         return vec![first.to_path_buf()];
     };
     let width = name.len() - base.len() - 1;
-    let mut out = Vec::new();
-    for i in 1..100_000u32 {
-        let p = dir.join(format!("{base}.{i:0width$}"));
-        if p.is_file() {
-            out.push(p);
-        } else {
-            break;
-        }
-    }
+    let mut out = numbered(width, 3, |i, width| dir.join(format!("{base}.{i:0width$}")));
     if out.is_empty() {
         // e.g. only ".002" exists; fall back to what was asked for
         let _ = num;
@@ -178,7 +173,7 @@ pub fn source_len(path: &Path) -> io::Result<u64> {
     Ok(std::fs::metadata(path)?.len())
 }
 
-/// Writes an archive straight into its parts (`x.zip.001.part`, ..., named `x.zip.001`, ... by [`VolumeWriter::finish`]), as one
+/// Writes an archive straight into its parts (`x.zip.001.rustyfiles.part`, ..., named `x.zip.001`, ... by [`VolumeWriter::finish`]), as one
 /// `Write + Seek` file: zip goes back to fill in each entry's header, 7z its first 32 bytes.
 pub(crate) struct VolumeWriter {
     /// The archive's name (`x.zip`), which the parts are named after.
@@ -283,14 +278,14 @@ impl VolumeWriter {
         };
         let mut renamed = 0;
         let mut rename_all = || -> io::Result<()> {
-            // a single part takes the archive's own name, found free at the start
+            // Check the whole set before moving any part. Even a single part can find its name taken since the start (#2241).
             if names.len() > 1 {
                 if let Some((_, taken)) = names.iter().find(|(_, to)| fs::symlink_metadata(to).is_ok()) {
                     return Err(io::Error::new(io::ErrorKind::AlreadyExists, cannot_save(taken)));
                 }
             }
             for (from, to) in &names {
-                fs::rename(from, to).map_err(|e| at_path(e, to))?;
+                crate::rename_new(from, to).map_err(|e| at_path(e, to))?;
                 renamed += 1;
             }
             Ok(())
@@ -355,14 +350,12 @@ impl Seek for VolumeWriter {
     }
 }
 
-/// Part `i` (from 0) of the archive `path`: `x.zip.001`, or `x.zip.001.part` while it is written.
+/// Part `i` (from 0) of the archive `path`: `x.zip.001`, or `x.zip.001.rustyfiles.part` while it is written.
 fn part_name(path: &Path, i: usize, writing: bool) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(format!(".{:03}", i + 1));
-    if writing {
-        s.push(".part");
-    }
-    PathBuf::from(s)
+    let named = PathBuf::from(s);
+    if writing { crate::part_path(&named) } else { named }
 }
 
 /// Removes the parts a stopped run left at the archive's names, which would otherwise be packed into the new archive.
@@ -419,6 +412,18 @@ mod tests {
         v
     }
 
+    #[test]
+    fn a_rar_named_in_capitals_is_found_as_it_is_written() {
+        let d = tmp("capitals");
+        let files = ["OLD.RAR", "OLD.R00", "OLD.R01", "ONE.RAR", "low.rar", "low.r00"].map(|n| d.join(n));
+        files.iter().for_each(|p| fs::write(p, b"x").unwrap());
+        assert_eq!(volume_set(&files[0]), files[..3]);
+        assert_eq!(volume_set(&files[2]), files[..3]);
+        assert_eq!(volume_set(&files[3]), files[3..4]);
+        assert_eq!(volume_set(&files[5]), files[4..]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// Written in order, back into closed parts (two open at most), begun past the start as 7z begins: the parts hold one file.
     #[test]
     fn the_parts_hold_what_one_file_would() {
@@ -443,7 +448,7 @@ mod tests {
         w.write_all(b"!").unwrap();
         want.push(b'!');
         assert_eq!(w.len(), 38);
-        assert_eq!(names_in(&dir), ["a.zip.001.part", "a.zip.002.part", "a.zip.003.part", "a.zip.004.part"]);
+        assert_eq!(names_in(&dir), ["a.zip.001.rustyfiles.part", "a.zip.002.rustyfiles.part", "a.zip.003.rustyfiles.part", "a.zip.004.rustyfiles.part"]);
         let first = w.finish().unwrap();
         assert_eq!(first, dir.join("a.zip.001"));
         assert_eq!(names_in(&dir), ["a.zip.001", "a.zip.002", "a.zip.003", "a.zip.004"]);
@@ -452,6 +457,20 @@ mod tests {
         VolumeReader::open(&volume_set(&first)).unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got, want);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_set_is_whole_from_a_part_with_more_digits() {
+        let d = std::env::temp_dir().join(format!("rf-volume-digits-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let rar: Vec<PathBuf> = (1..=11).map(|i| d.join(format!("a.part{i}.rar"))).collect();
+        let padded: Vec<PathBuf> = (1..=11).map(|i| d.join(format!("b.part{i:02}.rar"))).collect();
+        let split: Vec<PathBuf> = (1..=1001).map(|i| d.join(format!("c.7z.{i:03}"))).collect();
+        rar.iter().chain(&padded).chain(&split).for_each(|p| fs::write(p, b"x").unwrap());
+        let found = [volume_set(&rar[10]), volume_set(&rar[2]), volume_set(&padded[10]), volume_set(&split[1000])];
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!(found, [rar.clone(), rar, padded, split]);
     }
 
     /// An archive that fills one part exactly is that part, under the archive's own name.
@@ -474,12 +493,12 @@ mod tests {
         let path = dir.join("a.zip");
         let mut w = VolumeWriter::with_open_max(&path, 10, 1).unwrap();
         w.write_all(&[1; 25]).unwrap();
-        let first = dir.join("a.zip.001.part");
+        let first = dir.join("a.zip.001.rustyfiles.part");
         fs::write(dir.join("other"), b"not the archive's").unwrap();
         fs::rename(dir.join("other"), &first).unwrap();
         w.seek(SeekFrom::Start(0)).unwrap();
         let e = w.write_all(b"PK").unwrap_err();
-        assert!(e.to_string().contains("a.zip.001.part"), "{e}");
+        assert!(e.to_string().contains("a.zip.001.rustyfiles.part"), "{e}");
         assert_eq!(fs::read(&first).unwrap(), b"not the archive's");
         w.discard();
         assert!(names_in(&dir).is_empty());
@@ -497,6 +516,12 @@ mod tests {
         assert!(w.finish().is_err());
         assert_eq!(names_in(&dir), ["a.zip.002"]);
         assert_eq!(fs::read(dir.join("a.zip.002")).unwrap(), b"older set");
+        let mut single = VolumeWriter::new(&path, 100).unwrap();
+        single.write_all(b"fits").unwrap();
+        fs::write(&path, b"taken").unwrap();
+        assert!(single.finish().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"taken");
+        assert_eq!(names_in(&dir), ["a.zip", "a.zip.002"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -510,11 +535,11 @@ mod tests {
         assert_eq!(names_in(&dir).len(), 3);
         w.discard();
         assert!(names_in(&dir).is_empty());
-        for n in ["a.tar.001.part", "a.tar.002.part", "a.tar.001", "a.tar.004.part", "b.tar.001.part"] {
+        for n in ["a.tar.001.rustyfiles.part", "a.tar.002.rustyfiles.part", "a.tar.001", "a.tar.004.rustyfiles.part", "b.tar.001.rustyfiles.part"] {
             fs::write(dir.join(n), b"x").unwrap();
         }
         remove_leftover_parts(&path);
-        assert_eq!(names_in(&dir), ["a.tar.001", "a.tar.004.part", "b.tar.001.part"]);
+        assert_eq!(names_in(&dir), ["a.tar.001", "a.tar.004.rustyfiles.part", "b.tar.001.rustyfiles.part"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

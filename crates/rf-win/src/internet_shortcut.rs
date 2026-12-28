@@ -242,6 +242,7 @@ pub fn save(
     url: &str,
     icon: Option<(&str, i32)>,
 ) -> Result<InternetShortcut, String> {
+    crate::fileops::refuse_look_alike(path).map_err(|e| e.to_string())?;
     let icon_owned = icon.map(|(f, i)| (f.to_owned(), i));
     let bytes = if icon_owned == shortcut.icon {
         // Leave existing IconFile/IconIndex lines untouched when only the URL changed.

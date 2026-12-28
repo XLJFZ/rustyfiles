@@ -212,7 +212,7 @@ fn shell_id_list(paths: &[PathBuf]) -> Option<Vec<u8>> {
     }
     unsafe {
         let mut folder: *mut ITEMIDLIST = std::ptr::null_mut();
-        let first = wide(&paths[0]);
+        let first = crate::wide::shell_name(&paths[0]);
         SHParseDisplayName(PCWSTR(first.as_ptr()), None, &mut folder, 0, None).ok()?;
         if folder.is_null() {
             return None;
@@ -231,7 +231,7 @@ fn shell_id_list(paths: &[PathBuf]) -> Option<Vec<u8>> {
             return None;
         }
         for p in paths {
-            let w = wide(p);
+            let w = crate::wide::shell_name(p);
             let mut item: *mut ITEMIDLIST = std::ptr::null_mut();
             if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut item, 0, None).is_err() || item.is_null() {
                 ok = false;
@@ -260,14 +260,60 @@ fn shell_id_list(paths: &[PathBuf]) -> Option<Vec<u8>> {
     }
 }
 
+/// Caches `has_files()` and `can_paste()` keyed by `GetClipboardSequenceNumber()` (bypassed when `seq == 0`).
+/// Layout: high 32 bits = clipboard sequence number, low 4 bits = known/value flags.
+static PASTE_CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const CACHE_HAS_FILES_KNOWN: u64 = 1 << 0;
+const CACHE_HAS_FILES_VAL: u64 = 1 << 1;
+const CACHE_CAN_PASTE_KNOWN: u64 = 1 << 2;
+const CACHE_CAN_PASTE_VAL: u64 = 1 << 3;
+
+fn paste_cache_get(seq: u32, known_bit: u64, val_bit: u64) -> Option<bool> {
+    if seq == 0 {
+        return None;
+    }
+    let packed = PASTE_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    if (packed >> 32) as u32 == seq && (packed & known_bit) != 0 {
+        Some((packed & val_bit) != 0)
+    } else {
+        None
+    }
+}
+
+fn paste_cache_set(seq: u32, known_bit: u64, val_bit: u64, value: bool) {
+    if seq == 0 {
+        return;
+    }
+    let prev = PASTE_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    let base = if (prev >> 32) as u32 == seq { prev & 0xFFFF_FFFF } else { 0 };
+    let next = (u64::from(seq) << 32) | ((base & !val_bit) | known_bit | if value { val_bit } else { 0 });
+    PASTE_CACHE.store(next, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn has_files() -> bool {
-    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+    let seq = sequence();
+    if let Some(cached) = paste_cache_get(seq, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL) {
+        return cached;
+    }
+    let val = unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() };
+    if seq != 0 && sequence() == seq {
+        paste_cache_set(seq, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL, val);
+    }
+    val
 }
 
 /// Is there something Paste can bring into a folder: files with paths, or files that live only in another program (a remote
 /// desktop session, a tool that carries the clipboard between PCs: `crate::vfiles`)?
 pub fn can_paste() -> bool {
-    has_files() || crate::vfiles::clipboard_has() || has_picture_or_text()
+    let seq = sequence();
+    if let Some(cached) = paste_cache_get(seq, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL) {
+        return cached;
+    }
+    let val = has_files() || crate::vfiles::clipboard_has() || has_picture_or_text();
+    if seq != 0 && sequence() == seq {
+        paste_cache_set(seq, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL, val);
+    }
+    val
 }
 
 /// What a clipboard without files can still give a folder: a picture or text, which Paste writes as a new file.
@@ -280,7 +326,16 @@ pub enum Content {
 }
 
 pub(crate) fn png_format() -> u32 {
-    unsafe { RegisterClipboardFormatW(w!("PNG")) }
+    static FMT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let cached = FMT.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    if fmt != 0 {
+        FMT.store(fmt, std::sync::atomic::Ordering::Relaxed);
+    }
+    fmt
 }
 
 pub fn has_picture_or_text() -> bool {
@@ -519,5 +574,36 @@ mod cida_tests {
         // files of different folders cannot share a list
         assert!(shell_id_list(&[a.clone(), dir.parent().unwrap().join("x.txt")]).is_none());
         let _ = (std::fs::remove_file(a), std::fs::remove_file(b));
+    }
+}
+
+#[cfg(test)]
+mod paste_cache_tests {
+    use super::*;
+
+    #[test]
+    fn paste_cache_hits_same_seq_invalidates_on_change_and_bypasses_zero() {
+        PASTE_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
+        // seq == 0 is never cached or returned as a hit
+        paste_cache_set(0, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL, true);
+        assert_eq!(paste_cache_get(0, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), None);
+
+        // Caching has_files and can_paste independently under the same sequence number
+        paste_cache_set(42, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL, false);
+        assert_eq!(paste_cache_get(42, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), Some(false));
+        assert_eq!(paste_cache_get(42, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL), None);
+
+        paste_cache_set(42, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL, true);
+        assert_eq!(paste_cache_get(42, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), Some(false));
+        assert_eq!(paste_cache_get(42, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL), Some(true));
+
+        // New sequence number misses until populated
+        assert_eq!(paste_cache_get(43, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), None);
+        assert_eq!(paste_cache_get(43, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL), None);
+
+        paste_cache_set(43, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL, true);
+        assert_eq!(paste_cache_get(43, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), Some(true));
+        assert_eq!(paste_cache_get(43, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL), None);
+        PASTE_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }

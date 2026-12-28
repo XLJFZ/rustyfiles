@@ -30,12 +30,14 @@ pub enum NavTransition {
 }
 
 impl NavTransition {
-    /// Total animation duration in milliseconds.
-    pub const fn duration_ms(self) -> u64 {
-        match self {
+    /// Total animation duration in milliseconds at `speed` percent of the usual speed (`settings::folder_animation_speed`). A value
+    /// the menu does not have, written into the file by hand, is kept within what still reads as a motion, as for the Dock.
+    pub fn duration_ms(self, speed: u8) -> u64 {
+        let usual = match self {
             Self::BottomToTop | Self::TopToBottom => 220,
             Self::RightToLeft | Self::LeftToRight => 200,
-        }
+        };
+        usual * 100 / u64::from(speed.clamp(25, 200))
     }
 
     /// Whether this transition moves horizontally (skipped inside Columns view where columns pan horizontally).
@@ -186,6 +188,16 @@ mod tests {
             let end = frame(kind, 1.0);
             assert_eq!((end.dx, end.dy, end.opacity), (0.0, 0.0, 1.0));
         }
+    }
+
+    #[test]
+    fn the_speed_stretches_the_duration_and_100_keeps_it() {
+        assert_eq!(NavTransition::BottomToTop.duration_ms(100), 220);
+        assert_eq!(NavTransition::RightToLeft.duration_ms(100), 200);
+        assert_eq!(NavTransition::RightToLeft.duration_ms(50), 400, "half as fast takes twice as long");
+        assert_eq!(NavTransition::RightToLeft.duration_ms(200), 100);
+        // a speed written by hand stays within what reads as a motion
+        assert_eq!([0, 35, 255].map(|v| NavTransition::RightToLeft.duration_ms(v)), [800, 571, 100]);
     }
 
     #[test]

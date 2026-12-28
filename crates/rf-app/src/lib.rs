@@ -59,6 +59,7 @@ mod hyperdrive;
 mod hd_history;
 mod downloads_view;
 mod archive_dialog;
+mod archive_edits;
 mod archive_collision;
 mod new_folders;
 mod tc_confirm;
@@ -117,6 +118,8 @@ mod sound_helper;
 mod sound_tiles;
 mod sound_waves;
 #[cfg(windows)]
+mod f3d;
+#[cfg(windows)]
 pub mod video_thumb;
 #[cfg(windows)]
 mod video_thumb_helper;
@@ -152,6 +155,7 @@ mod seasonal;
 mod settings_nav;
 mod settings_cards;
 mod settings_changed;
+mod settings_keys;
 mod settings_overview;
 mod settings_related;
 mod settings_reset;
@@ -185,6 +189,7 @@ mod quick_jump;
 mod quick_search;
 mod quicklook;
 mod recent_tab_list;
+mod retry;
 mod glass_preset;
 mod run_mode;
 #[cfg(windows)]
@@ -398,8 +403,11 @@ pub(crate) fn file_dialogs_turned_off_by_hand() -> bool {
 }
 
 /// Brings the Open/Save dialog registration in line with this build. The registered DLL is a copy of the one next to this exe,
-/// kept at a stable path outside the install folder (`%LocalAppData%\rustyfiles\dialog\rustyfiles_dialog.dll`) so MSIX apps that
+/// kept at a stable path outside the install folder (`%LocalAppData%\rustyfiles-dialog\rustyfiles_dialog.dll`) so MSIX apps that
 /// cache COM registrations in private registry hives don't break when an update deletes the previous version's folder (issue 5600).
+/// The folder is not under `%LocalAppData%\rustyfiles`: that is the installed program's own, and an uninstall, or a user who deletes
+/// it, took the DLL away while a registration still named it. No app could open a file any more (Ctrl+O in Notepad did nothing). A
+/// DLL that finds no rustyfiles shows Windows' own dialog, so it stays when rustyfiles goes.
 /// On update, a previous DLL is renamed aside into a retired subfolder before the new one takes its place, so apps that still have
 /// it loaded don't block the update and still find `rustyfiles-exe.txt` beside it. Next to the copy, `rustyfiles-exe.txt` tells
 /// the DLL which rustyfiles to start.
@@ -410,13 +418,18 @@ pub(crate) fn file_dialogs_turned_off_by_hand() -> bool {
 /// instead, is removed. Returns whether the registration changed.
 pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
     use rf_win::dialog_reg as reg;
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow::anyhow!("no LOCALAPPDATA"))?).join("rustyfiles").join("dialog");
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow::anyhow!("no LOCALAPPDATA"))?);
+    let root = local.join("rustyfiles-dialog");
+    // (where it was until 1.3.5-beta.2)
+    let former = local.join("rustyfiles").join("dialog");
     // nothing of ours registered and no copies kept: nothing to follow, and no folder is made (issue 657: the portable copy made
     // %LocalAppData%\rustyfiles at every start)
-    if mode == DialogReg::Follow && !root.exists() && !reg::any_ours(reg::CLASSES) {
+    if mode == DialogReg::Follow && !root.exists() && !former.exists() && !reg::any_ours(reg::CLASSES) {
         return Ok(false);
     }
     let _ = std::fs::create_dir_all(&root);
+    // (the DLL writes its log here, and makes no folder of its own in the user's profile)
+    let _ = std::fs::create_dir_all(local.join("rustyfiles"));
     let _lock = FileLock::take(&root.join(".lock"));
     let dll = if mode == DialogReg::Enable || reg::any_ours(reg::CLASSES) { dialog_copy(&root) } else { None };
     let mut changed = match (mode, &dll) {
@@ -435,6 +448,13 @@ pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
     let mut keep: Vec<PathBuf> = reg::registered_paths(reg::CLASSES).iter().filter_map(|p| std::path::Path::new(p).parent().map(PathBuf::from)).collect();
     keep.extend(dll.as_deref().and_then(|d| std::path::Path::new(d).parent().map(PathBuf::from)));
     delete_old_copies(&root, &keep);
+    if former.exists() {
+        // (a packaged app may still name the DLL at the former stable path from its own hive: that one is kept, as new as ours)
+        if former.join(reg::DLL_NAME).exists() {
+            let _ = dialog_copy(&former);
+        }
+        delete_old_copies(&former, &keep);
+    }
     Ok(changed)
 }
 
@@ -797,6 +817,16 @@ fn open_main_window_in_front_with_start(
     cx: &mut App,
 ) -> Option<rf_win::switcher::activate::Outcome> {
     let (handle, ws) = open_main_window_handle(start, None, bounds, cx)?;
+    if cfg!(target_os = "linux") {
+        // Linux has no Win32 HWND (hwnd_of is 0): returning None here made the second launch's hand-over
+        // answer "no" even though this window had just opened. The sender then retried and started its
+        // own instance, opening several windows. Raise this window with GPUI instead and report success.
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+            window.on_next_frame(move |window, cx| ws.update(cx, |ws, cx| ws.focus_active(window, cx)));
+        });
+        return Some(rf_win::switcher::activate::Outcome::Gone);
+    }
     let hwnd = handle.update(cx, |_, window, _| look::window::hwnd_of(window)).ok().filter(|h| *h != 0)?;
     let outcome = rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd);
     let _ = handle.update(cx, |_, window, _| {
@@ -883,7 +913,12 @@ fn open_main_window_handle(
         app_id: Some(installer::window_app_id().into()),
         ..rf_ui::title_bar::window_options()
     };
-    match rf_ui::root::open(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx))) {
+    match rf_ui::root::open(options, cx, move |window, cx| {
+        // Pickers also create a Workspace, but only a main window can answer the Dock's File Explorer button (6700).
+        #[cfg(windows)]
+        rf_win::window::mark_file_manager(look::window::hwnd_of(window));
+        cx.new(|cx| Workspace::new(start, ipc, window, cx))
+    }) {
         Ok((handle, ws)) => {
             // (the first main window after an update opens the "What's new" tab; a window of a picker or a side process never comes here)
             whats_new::offer(cx);
@@ -1101,9 +1136,57 @@ fn launch_arg_path(arg: &str, cwd: Option<&std::path::Path>) -> String {
     full.to_string_lossy().into_owned()
 }
 
-/// `launch_arg_path` read from this launch's own folder.
+/// `launch_arg_path` read from this launch's own folder, with the folders' own names.
 fn full_launch_path(arg: &str) -> String {
-    launch_arg_path(arg, std::env::current_dir().ok().as_deref())
+    in_own_names(launch_arg_path(arg, std::env::current_dir().ok().as_deref()))
+}
+
+/// A path another program hands over in its short form (`C:\WORK\AAAAAA~1`), written with the items' own names: programs that cannot
+/// go past 260 characters pass a deep folder that way, and the address bar then showed the short names (issue 6224). Asks the disk,
+/// only about a path with a `~`, and with a limit: a share that does not answer keeps the path as it came.
+fn in_own_names(path: String) -> String {
+    let b = path.as_bytes();
+    let full = path.starts_with(r"\\") || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    if !full || !path.contains('~') {
+        return path;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let short = PathBuf::from(&path);
+    std::thread::spawn(move || {
+        let _ = tx.send(rf_win::wide::long_names(&[short]).remove(0));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(long) => long.to_string_lossy().into_owned(),
+        Err(_) => path,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod own_names_tests {
+    use super::in_own_names;
+
+    /// Issue 6224: a program that handed over `AAAAAA~1` got a window whose address bar said just that.
+    #[test]
+    fn a_short_path_opens_under_the_folders_own_names() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let dir = std::env::temp_dir().join(format!("rf-own-names-{}", std::process::id()));
+        let deep = dir.join("a folder with a long name").join("another one inside it");
+        std::fs::create_dir_all(&deep).unwrap();
+        let wide: Vec<u16> = deep.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated and the buffer is as long as it is said to be.
+        let n = unsafe { windows::Win32::Storage::FileSystem::GetShortPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+        let short = std::ffi::OsString::from_wide(&buf[..n]).to_string_lossy().into_owned();
+        // (a volume can be set not to make short names: nothing to test there)
+        if short.contains('~') {
+            let long = in_own_names(short);
+            assert!(long.ends_with(r"\a folder with a long name\another one inside it"), "{long}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for as_it_is in [r"C:\no such folder here\AAAAAA~1", "~", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"D:\Photos"] {
+            assert_eq!(in_own_names(as_it_is.to_string()), as_it_is);
+        }
+    }
 }
 
 /// Whether a plain folder launch is handed to the running instance before the rest of the start-up: the settings, logging, the
@@ -1120,7 +1203,7 @@ fn hands_over_early(multi_instance: bool, default_file_manager: bool, is_dir: Op
 /// there, with its guard).
 fn early_handover() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(message) = plain_folder_launch(&args) else { return false };
+    let Some(message) = plain_folder_launch(&args).map(in_own_names) else { return false };
     let multi = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some();
     let default_file_manager = !multi && rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES);
     let is_dir = if multi || default_file_manager { None } else { is_dir_bounded(PathBuf::from(&message), std::time::Duration::from_secs(2)) };
@@ -1232,7 +1315,7 @@ mod elevated_handoff_tests {
 
 /// The file a command line asks to be shown selected: Explorer's `/select,<file>` (or `-select,`, and `/select, <file>` with the path as
 /// the next argument), or `--select <file>` / `--select=<file>` (issue 848). Quotes and spaces around the path are dropped.
-/// Decodes a `file://` URI (as passed by desktop `%U` launchers, `xdg-open`, and browsers on Linux)
+/// Decodes a `file://` URI (as passed by desktop launchers and browsers)
 /// into a local filesystem path; non-`file://` arguments are returned unchanged.
 fn decode_file_uri_arg(s: &str) -> String {
     let Some(rest) = s.get(..7).filter(|p| p.eq_ignore_ascii_case("file://")).map(|_| &s[7..]) else {
@@ -1258,6 +1341,11 @@ fn decode_file_uri_arg(s: &str) -> String {
         }
         out.push(bytes[i]);
         i += 1;
+    }
+    // In file:///C:/... the slash before the drive belongs to the URI. Keeping it makes the path relative on Windows.
+    #[cfg(windows)]
+    if matches!(out.as_slice(), [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
+        out.remove(0);
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -1311,6 +1399,20 @@ mod select_arg_tests {
         super::select_arg(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn local_file_uris_name_an_absolute_windows_path() {
+        use std::path::Path;
+        let selected = sel(&["--select", "file:///C:/My%20Files/a.txt"]).unwrap();
+        assert!(Path::new(&selected).is_absolute(), "{selected}");
+        assert_eq!(Path::new(&selected), Path::new(r"C:\My Files\a.txt"));
+        assert_eq!(sel(&["--select=FILE://localhost/C%3A/My%20Files/a.txt"]), Some(selected));
+        assert_eq!(super::decode_file_uri_arg("file:///d:/"), "d:/");
+        assert_eq!(super::decode_file_uri_arg("file:///data/a%20b"), "/data/a b");
+        assert_eq!(super::decode_file_uri_arg("file://server/share"), "file://server/share");
+        assert_eq!(super::decode_file_uri_arg("file:///C:relative"), "/C:relative");
+    }
+
     #[test]
     fn explorers_select_and_the_dashed_form_name_the_same_file() {
         let want = Some(r"C:\work\a b.txt".to_string());
@@ -1327,6 +1429,36 @@ mod select_arg_tests {
     }
 }
 
+/// Whether a launch argument that no option of ours took is a mistyped one, and not a file or folder whose name starts that way.
+/// Explorer's own switches (`/select,`, `/e,`) begin with a slash or one dash and still go to Explorer.
+fn unknown_option(arg: &str, there: impl Fn(&std::path::Path) -> bool) -> bool {
+    arg.starts_with("--") && !there(std::path::Path::new(arg))
+}
+
+/// Names the option where the caller can read it, as `rustyfiles convert` does; in a message box when there is no terminal (a
+/// shortcut, Win+R).
+fn tell_unknown_option(arg: &str) {
+    if !state_api::write_out(&format!("unknown option: {arg}")) {
+        crate::i18n::set(settings::Settings::load_readonly().map_or(crate::i18n::Lang::System, |s| s.language));
+        rf_win::single_instance::notice("rustyfiles", &format!("{} {arg}", t!("Bilinmeyen seçenek:")));
+    }
+}
+
+#[cfg(test)]
+mod unknown_option_tests {
+    use super::unknown_option;
+
+    #[test]
+    fn only_a_dashed_word_that_is_no_file_or_folder_is_an_unknown_option() {
+        assert!(unknown_option("--whatever", |_| false));
+        assert!(unknown_option("--whatever=1", |_| false));
+        assert!(!unknown_option("--a folder", |p| p == std::path::Path::new("--a folder")), "a folder of that name");
+        for a in [r"/select,D:\a.txt", r"-select,D:\a.txt", r"/e,D:\", r"/root,D:\", "shell:Downloads", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"D:\--gone", "gone"] {
+            assert!(!unknown_option(a, |_| false), "{a:?}");
+        }
+    }
+}
+
 /// `Path::is_dir` with a time limit (it can block for the SMB timeout on an offline share).
 pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<bool> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1334,6 +1466,11 @@ pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<b
         let _ = tx.send(p.is_dir());
     });
     rx.recv_timeout(limit).ok()
+}
+
+/// A launcher can pass a file URI for every folder (issue 125). Decode the later ones just like the first, before checking the disk.
+fn folder_launch_arg(arg: &str) -> String {
+    full_launch_path(&decode_file_uri_arg(arg.trim().trim_matches('"')))
 }
 
 /// Paths checked for being folders side by side, against one deadline: shares that do not answer cost the limit once, not each.
@@ -1377,6 +1514,13 @@ impl FolderChecks {
 mod folder_checks_tests {
     use super::FolderChecks;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn extra_folder_arguments_decode_file_uris_once_and_keep_plain_paths() {
+        let paths = [r#""file:///tmp/Second%20folder""#, "/tmp/literal%20name", "file://localhost/tmp/Third%2520folder"];
+        let paths = paths.map(super::folder_launch_arg);
+        assert_eq!(paths, ["/tmp/Second folder", "/tmp/literal%20name", "/tmp/Third%20folder"]);
+    }
 
     /// "slow…" paths answer after 10 s, as a share whose server is gone does; "…dir" ones are folders.
     fn fake_is_dir(p: &std::path::Path) -> bool {
@@ -1437,11 +1581,16 @@ fn run_ui(interface: rf_ui::Interface, launch: impl FnOnce(&mut App) + 'static) 
         start_mark("app running");
         settings::follow_system_motion(cx);
         rf_ui::init(cx, interface);
+        // The pointer hides while text is typed into a field and at no other key: Space, a letter or a shortcut pressed over a file
+        // list took it away until the mouse moved, with nothing typed anywhere (issue 6179).
+        cx.set_cursor_hide_mode(gpui::CursorHideMode::OnTextInput);
         launch(cx);
     });
 }
 
 pub fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    rf_win::memory::configure_heap();
     // (a Dock started in a process group of its own passed "Ctrl+C off" on to every cmd it opened, issue 3318)
     #[cfg(windows)]
     rf_win::shell_switch::allow_ctrl_c();
@@ -1484,6 +1633,11 @@ pub fn main() {
     // Not in the installation folder: the updater renames it, and Windows refuses while it is a working directory of this process
     // or of anything this process starts (`rf_win::ownfolder`). Before everything else, so that every child inherits the way out.
     rf_win::ownfolder::leave();
+    // `--menu-ask <class id> <kind> <path>…`: one right-click menu extension asked in a process of its own (see rf_win::menuskip)
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == rf_win::menuskip::ARG) {
+        rf_win::menuskip::helper_main();
+    }
     // `--open-with-folder <file> <property> <1|0>`: a file opened in a packaged app with its folder, from a process that ends at once
     // (see rf_win::neighbours::launch)
     if std::env::args().nth(1).as_deref() == Some(rf_win::neighbours::ARG) {
@@ -1664,7 +1818,10 @@ pub fn main() {
     // Win+E starting a fresh process opens where File Explorer is set to open (This PC or Home).
     let arg = if win_e { Some(workspace::win_e_place().to_string()) } else { arg };
     // a relative folder is read from here, not from the running window it may be handed to (issue 5696)
+    // (the folder exactly as it was given, when that was a short form: the shell asks for a selection under that name, see `shell_select`)
+    let short_dir = arg.clone().filter(|a| a.contains('~'));
     let arg = arg.map(|a| full_launch_path(&a));
+    let short_dir = short_dir.filter(|a| arg.as_ref().is_some_and(|own| own != a));
     // several folders on the command line (issue 125): a first one that is gone (moved, renamed) is passed over, not handed to Explorer
     // with its error, and the first one that is there opens instead; `first_taken` is how many arguments that used up
     let mut first_taken = 1;
@@ -1673,7 +1830,7 @@ pub fn main() {
             let later = std::env::args()
                 .enumerate()
                 .skip(2)
-                .map(|(i, x)| (i, full_launch_path(&decode_file_uri_arg(x.trim().trim_matches('"')))))
+                .map(|(i, x)| (i, folder_launch_arg(&x)))
                 .find(|(_, x)| !x.is_empty() && !x.starts_with("--") && is_dir_bounded(PathBuf::from(x), std::time::Duration::from_secs(2)) == Some(true));
             match later {
                 Some((i, x)) => {
@@ -1752,6 +1909,13 @@ pub fn main() {
             };
             // a browsable archive (DirectLook's "rustyfiles'ta aç") opens like a folder, here
             let archive = !cloud && !shell_namespace && archive_view::is_browsable(std::path::Path::new(&arg));
+            // Every option of ours was taken out above, and Explorer has none with two dashes: handed to it, a mistyped one opened
+            // Explorer, and the same one again within 5 s (`forwarded_recently`) a window of ours at a place that is not there (issue 5696)
+            if is_dir == Some(false) && !archive && unknown_option(&arg, |p| p.exists()) {
+                log::warn!("unknown option: {arg}");
+                tell_unknown_option(&arg);
+                std::process::exit(2);
+            }
             if is_dir == Some(false) && !archive {
                 #[cfg(windows)]
                 {
@@ -1855,7 +2019,7 @@ pub fn main() {
     let more_folders: Vec<String> = if matches!(start, Some(Location::Path(_))) && select.is_none() {
         std::env::args()
             .skip(first_taken + 1)
-            .map(|a| full_launch_path(a.trim().trim_matches('"')))
+            .map(|a| folder_launch_arg(&a))
             .filter(|a| !a.is_empty() && !a.starts_with("--"))
             .collect()
     } else {
@@ -1871,7 +2035,8 @@ pub fn main() {
     let shell_select = match &start {
         Some(Location::Path(dir)) if !rf_core::hyperdrive::is_cloud(dir) && select.is_none() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && std::env::var_os("RUSTYFILES_INSTANCE").is_none() && rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES) => {
             let (tx, rx) = std::sync::mpsc::channel();
-            let dir = dir.clone();
+            // (the shell finds the window only by the ID list of the name it gave: a short form stays one here, issue 6224)
+            let dir = short_dir.map_or_else(|| dir.clone(), PathBuf::from);
             std::thread::spawn(move || {
                 let _ = tx.send(rf_win::shell_window::wait_for_select(&dir, SHELL_SELECT_WAIT));
             });
@@ -1880,7 +2045,7 @@ pub fn main() {
         _ => None,
     };
     let shell_selected = move |rx: std::sync::mpsc::Receiver<Option<PathBuf>>| {
-        rx.recv_timeout(SHELL_SELECT_WAIT + std::time::Duration::from_secs(1)).ok().flatten().map(|f| format!("{}{}", workspace::SELECT_HERE_PREFIX, f.display()))
+        rx.recv_timeout(SHELL_SELECT_WAIT + std::time::Duration::from_secs(1)).ok().flatten().map(|f| format!("{}{}", workspace::SELECT_HERE_PREFIX, in_own_names(f.to_string_lossy().into_owned())))
     };
 
     // Single instance: a second launch opens its folder as a tab in the running window.
@@ -2003,7 +2168,7 @@ pub fn main() {
     if let Some(gid) = &hd_follow {
         let _ = ipc_tx.unbounded_send(format!("{}{gid}", hyperdownload::FOLLOW_PREFIX));
     }
-    {
+    if !more_folders.checks.is_empty() {
         let tx = ipc_tx.clone();
         let _ = std::thread::Builder::new().name("rf-more-folders".into()).spawn(move || {
             more_folders.each_folder(|folder| {
@@ -2069,6 +2234,9 @@ pub fn main() {
     // (issue 590: files another program makes in %TEMP% for a drag and takes away after it are kept at the drop)
     gpui_platform_windows::dnd_hint::set_drop_keeper(rf_win::vfiles::keep_dropped);
     // (what draws the first window, the card or the CPU: asked before the window layer makes its devices)
+    // the app's window keeps its active look under Windows' own menus, as under ours
+    #[cfg(windows)]
+    rf_win::ctxmenu::on_active_look(|on| gpui_platform_windows::KEEP_ACTIVE_LOOK.store(on, std::sync::atomic::Ordering::Relaxed));
     gpui_platform_windows::hybrid::set_mode(settings::start_renderer_mode(dock));
     // (the first window on the CPU renderer or on the card: what this machine was like the last time, see `fast_start`)
     fast_start::before_app(!dock && !bar_preview && pick.is_none() && !quick_search && !snip_only && !no_window && !open_look_settings);
@@ -2117,8 +2285,12 @@ pub fn main() {
         actions::rebind(cx);
         // (the layout forms of Ctrl+Shift+digit follow the keyboard layout in use)
         cx.on_keyboard_layout_change(actions::rebind).detach();
+        #[cfg(windows)]
+        actions::altgr_enter(cx);
         keymap_editor::init(cx);
         theme::follow_system_accent(cx);
+        #[cfg(windows)]
+        image_cache::follow_default_apps(cx);
         if let Some(page) = &settings_arg {
             settings_view::open_link(page, cx);
         }
@@ -2327,6 +2499,7 @@ pub fn main() {
         cx.activate(true);
     });
     rf_win::handover::trace("main: event loop ended");
+    rf_win::tray::leave();
     rf_win::clipboard::flush_on_exit();
     // (the host's process says why it ended when no earlier line did)
     shell::exits::after_run();

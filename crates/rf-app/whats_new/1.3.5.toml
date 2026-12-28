@@ -1,0 +1,85 @@
+# The "What's new" page of 1.3.5 (src/whats_new.rs), for someone coming from 1.3.4: the three betas in one page. One file per release,
+# betas included; a new file is listed in `FILES` there. `icon` is a name from the `icon_named` table, `action` (optional) a Settings
+# page from `action_place`.
+version = "1.3.5"
+
+[title]
+en = "What's new in 1.3.5"
+tr = "1.3.5'te neler yeni"
+
+[subtitle]
+en = "Settings rebuilt from the ground up, a Dock on any edge of the screen, faster copying and sorting, and more than 500 pull requests from contributors."
+tr = "Baştan düzenlenen Ayarlar, ekranın her kenarında durabilen bir Dock, daha hızlı kopyalama ve sıralama, katkıcılardan 500'den fazla PR."
+
+[[card]]
+icon = "sparkles"
+[card.title]
+en = "Settings you can find your way in"
+tr = "Yolunuzu bulabildiğiniz Ayarlar"
+[card.text]
+en = "Settings opens on an Overview with what people ask for most and what you changed last. The search understands questions and forgives typos, and Changed lists everything you set differently."
+tr = "Ayarlar, en çok sorulanları ve son değiştirdiklerinizi gösteren bir Genel bakışla açılıyor. Arama soruları anlıyor, yazım hatalarını hoş görüyor; Değiştirilenler de farklı yaptığınız her şeyi listeliyor."
+
+[[card]]
+icon = "panel-bottom"
+action = "dock"
+[card.title]
+en = "A Dock on any edge"
+tr = "Her kenarda bir Dock"
+[card.text]
+en = "The Dock can stand on every edge of the screen, be one island, and have its own size on other monitors. The previews of a program's windows can show its own buttons, such as play and pause."
+tr = "Dock ekranın her kenarında durabiliyor, tek ada olabiliyor ve diğer ekranlarda ayrı bir boyut alabiliyor. Bir programın pencere önizlemeleri, oynat ve duraklat gibi kendi düğmelerini gösterebiliyor."
+
+[[card]]
+icon = "zap"
+[card.title]
+en = "Copying, unpacking and sorting take less time"
+tr = "Kopyalama, arşiv açma ve sıralama daha kısa sürüyor"
+[card.text]
+en = "Big files copy faster between two NVMe drives, and archives with thousands of small files unpack sooner. Sorting a big folder is up to 4.8 times faster."
+tr = "Büyük dosyalar iki NVMe disk arasında daha hızlı kopyalanıyor, binlerce küçük dosyalı arşivler daha çabuk açılıyor. Büyük bir klasörü sıralamak 4,8 kata kadar daha hızlı."
+
+[[card]]
+icon = "eye"
+[card.title]
+en = "Every filter in one panel"
+tr = "Her filtre tek panelde"
+[card.text]
+en = "Pick files by type, date, size and tag in a panel that stays open while you choose. Sound files can show their waveform, and the preview pane can list what is in a folder."
+tr = "Dosyaları, siz seçerken açık kalan bir panelde türe, tarihe, boyuta ve etikete göre seçin. Ses dosyaları dalga biçimini gösterebiliyor, önizleme bölmesi de klasörün içindekileri listeleyebiliyor."
+
+[[card]]
+icon = "pointer"
+[card.title]
+en = "Split the view with a tab"
+tr = "Görünümü bir sekmeyle bölün"
+[card.text]
+en = "Drag a tab to the edge of a folder, in this window or another one, and the view splits in two. While you drag, you see where it will go."
+tr = "Bir sekmeyi bu pencerede ya da başka bir pencerede klasörün kenarına sürükleyin, görünüm ikiye bölünsün. Sürüklerken nereye gideceğini görüyorsunuz."
+
+[[card]]
+icon = "archive"
+[card.title]
+en = "Edit a file inside an archive"
+tr = "Arşivdeki dosyayı düzenleyin"
+[card.text]
+en = "Open a file from an archive, change it and save it: rustyfiles offers to put it back. Chinese, Japanese and Korean names in a zip are right in any region."
+tr = "Arşivden bir dosya açın, değiştirip kaydedin; rustyfiles onu arşive geri koymayı öneriyor. Bir zip'teki Çince, Japonca ve Korece adlar her bölgede doğru çıkıyor."
+
+[[card]]
+icon = "keyboard"
+[card.title]
+en = "Start and Alt+Tab do more"
+tr = "Başlat ve Alt+Tab daha çok iş görüyor"
+[card.text]
+en = "A right click on a recommended file in Start opens a menu, and a sum you type gets its answer. In Alt+Tab a piece of glass slides to the selected window."
+tr = "Başlat'ta önerilen bir dosyaya sağ tıklayınca menü açılıyor, yazdığınız işlemin sonucu görünüyor. Alt+Tab'da bir cam parçası seçili pencereye kayıyor."
+
+[[card]]
+icon = "refresh"
+[card.title]
+en = "Hundreds of fixes"
+tr = "Yüzlerce düzeltme"
+[card.text]
+en = "Cloud marks show in every layout, full-screen games keep their size while the Dock is on, and large files dragged out of an archive arrive. Thank you all."
+tr = "Bulut işaretleri her düzende görünüyor, Dock açıkken tam ekran oyunlar boyutunu koruyor ve arşivden sürüklenen büyük dosyalar yerine ulaşıyor. Hepinize teşekkürler."

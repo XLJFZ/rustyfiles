@@ -2,6 +2,7 @@
 name = "rf-app"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
@@ -44,7 +45,7 @@ serde.workspace = true
 serde_json.workspace = true
 # font previews and freedesktop SVG icon packs (resvg is already in the tree through rf-win)
 ttf-parser = "0.25"
-resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 # DirectLook: e-mail (.eml) previews
 mail-parser = "1.0"
 toml.workspace = true
@@ -55,6 +56,8 @@ raw-window-handle.workspace = true
 chrono.workspace = true
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
+# overwrites archive passwords when they are dropped (already in the tree through the archive crates, issue 6264)
+zeroize = "1.9.2"
 
 [target.'cfg(windows)'.dependencies]
 crossbeam-channel.workspace = true

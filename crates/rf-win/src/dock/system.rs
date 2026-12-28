@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::band::{AppBarCalls, Applied, Band, MAX_REGISTER_TRIES, TrayId, announcement_is_restart};
-use super::layout::{DockEdge, Rect, placement_area_on_edge};
+use super::layout::{DockEdge, Rect, edge_axes, edge_axes_back, placement_area_on_edge};
 use crate::shellhost::ShellMode;
 use crate::shellhost::watch::{Cause, ModeWatch, Seen, SystemLook};
 
@@ -511,8 +511,18 @@ impl DockSystem {
         let m = primary_monitor()?;
         let shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         let band = edge_band().or(shared.band).or(own_band());
-        // The active band may still belong to the previous edge during a change.
-        let edge = band.map_or(shared.edge, |b| if b.width() < b.height() { DockEdge::Right } else { DockEdge::Bottom });
+        // The active band may still belong to the previous edge during a change: its SHAPE tells the orientation (tall or wide),
+        // and within that orientation the edge the dock now stands at (`shared.edge`) tells which side — the shape alone cannot
+        // tell left from right or top from bottom. Before `shared.edge` was ever set on this orientation it keeps the old default.
+        let edge = band.map_or(shared.edge, |b| {
+            let vertical = b.width() < b.height();
+            match (vertical, shared.edge) {
+                (true, e @ (DockEdge::Left | DockEdge::Right)) => e,
+                (true, _) => DockEdge::Right,
+                (false, e @ (DockEdge::Bottom | DockEdge::Top)) => e,
+                (false, _) => DockEdge::Bottom,
+            }
+        });
         Some((m, placement_area_on_edge(m.work, band, m.rect, edge)))
     }
 
@@ -861,21 +871,14 @@ fn secondary_taskbars() -> Vec<Rect> {
 /// stands across that monitor (its rectangle, shown or slid away, overlaps it along the edge). Any other cut (another program's
 /// toolbar) is kept. Pure.
 fn untrim_autohidden(asked: Rect, got: Rect, bars: &[Rect], edge: DockEdge) -> Rect {
-    let across = |b: &Rect| match edge {
-        DockEdge::Bottom => b.left < asked.right && b.right > asked.left && b.right - b.left >= (asked.right - asked.left) / 2,
-        DockEdge::Right => b.top < asked.bottom && b.bottom > asked.top && b.bottom - b.top >= (asked.bottom - asked.top) / 2,
-    };
-    let (cut, thick): (i32, fn(&Rect) -> i32) = match edge {
-        DockEdge::Bottom => (asked.bottom - got.bottom, |b| b.bottom - b.top),
-        DockEdge::Right => (asked.right - got.right, |b| b.right - b.left),
-    };
-    if cut <= 0 || !bars.iter().any(|b| across(b) && (thick(b) - cut).abs() <= 1) {
+    // (in the dock's own axes its edge is always the bottom: one rule for the four edges)
+    let (a, g) = (edge_axes(asked, edge), edge_axes(got, edge));
+    let cut = a.bottom - g.bottom;
+    let across = |b: &Rect| b.left < a.right && b.right > a.left && b.width() >= a.width() / 2;
+    if cut <= 0 || !bars.iter().map(|b| edge_axes(*b, edge)).any(|b| across(&b) && (b.height() - cut).abs() <= 1) {
         return got;
     }
-    match edge {
-        DockEdge::Bottom => Rect::new(got.left, got.top, got.right, asked.bottom),
-        DockEdge::Right => Rect::new(got.left, got.top, asked.right, got.bottom),
-    }
+    edge_axes_back(Rect { bottom: a.bottom, ..g }, edge)
 }
 
 struct RealBar {
@@ -918,7 +921,9 @@ impl AppBarCalls for RealBar {
         let mut d = bar_data(self.hwnd);
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: edge.left, top: edge.top, right: edge.right, bottom: edge.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_QUERYPOS, &mut d) };
@@ -937,7 +942,9 @@ impl AppBarCalls for RealBar {
         let mut d = bar_data(self.hwnd);
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_SETPOS, &mut d) };
@@ -1401,6 +1408,8 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
         match msg {
             WM_CHECK_FULLSCREEN => {
                 FS_CHECK_QUEUED.store(false, Ordering::Release);
+                // (another window came to the front: the islands are looked at too)
+                super::island::put_back_on_top();
                 if !check_fullscreen(ctx) && WATCH_ALL.load(Ordering::Relaxed) {
                     ctx.emit(SystemEvent::FullscreenHint);
                 }
@@ -1678,6 +1687,15 @@ mod tests {
         assert_eq!(untrim_autohidden(mon, offered, &[Rect::new(0, 1392, 2560, 1440)], DockEdge::Bottom), offered);
         // nothing cut: as offered
         assert_eq!(untrim_autohidden(mon, mon, &[Rect::new(-2560, 1392, 0, 1440)], DockEdge::Bottom), mon);
+        // the same on the other edges, each with a taskbar 48 px thick along it
+        for (edge, offered, bar) in [
+            (DockEdge::Top, Rect::new(-2560, 48, 0, 1440), Rect::new(-2560, 0, 0, 48)),
+            (DockEdge::Left, Rect::new(-2512, 0, 0, 1440), Rect::new(-2560, 0, -2512, 1440)),
+            (DockEdge::Right, Rect::new(-2560, 0, -48, 1440), Rect::new(-48, 0, 0, 1440)),
+        ] {
+            assert_eq!(untrim_autohidden(mon, offered, &[bar], edge), mon, "{edge:?}");
+            assert_eq!(untrim_autohidden(mon, offered, &[], edge), offered, "{edge:?}: another program's cut is kept");
+        }
     }
 
     #[test]

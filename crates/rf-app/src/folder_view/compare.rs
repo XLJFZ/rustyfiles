@@ -128,7 +128,9 @@ struct DiskTree {
 impl TreeSource for DiskTree {
     fn list(&mut self, side: Side, rel: &str) -> std::io::Result<Vec<TreeItem>> {
         let root = if side == Side::Left { &self.roots.0 } else { &self.roots.1 };
-        let dir = if rel.is_empty() { root.clone() } else { root.join(rel) };
+        // (`rel` has a backslash between its folders on every system)
+        let mut dir = root.clone();
+        dir.extend(rel.split('\\').filter(|name| !name.is_empty()));
         let mut items = Vec::new();
         let cancel = &self.cancel;
         rf_win::listing::list_dir(&dir, 4096, &|| cancel.load(Ordering::Relaxed), &mut |batch| {
@@ -750,10 +752,16 @@ mod disk_tree_tests {
             std::fs::write(root.join("same.txt"), "same").unwrap();
         }
         // (mklink /J needs no administrator rights)
-        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(l.join("loop")).arg(&l).output().unwrap();
-        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(l.join("loop")).arg(&l).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&l, l.join("loop")).unwrap();
         std::fs::create_dir(r.join("loop")).unwrap();
         let found = walk_disk((l.clone(), r.clone()), Arc::default()).expect("not cancelled");
+        #[cfg(windows)]
         let _ = std::fs::remove_dir(l.join("loop"));
         let _ = std::fs::remove_dir_all(&base);
         let mut differs: Vec<&str> = found.differs.iter().map(String::as_str).collect();

@@ -135,7 +135,7 @@ pub enum LensShape {
 }
 
 /// A tab's corner is at most this round (logical px); the glass never gets rounder than the tab it sits in.
-const TAB_MAX_RADIUS: f32 = 12.0;
+const TAB_MAX_RADIUS: f32 = LENS_MAX_RADIUS;
 
 /// The lens for a row, in the engine's units (`shape_spec` with the row shape; the probes call that one). `rect` and `clip` are x, y, w, h in the window's logical px, the scale factor turns them
 /// into device px. The corner radius is a capsule for a low row and `LENS_MAX_RADIUS` for a tall one. `None` when the numbers cannot
@@ -708,8 +708,8 @@ mod tests {
         // device px
         let l = shape_spec(LensShape::Tab { radius: 8.0 }, 5, [50.0, 10.0, 140.0, 28.0], strip, 1.5).unwrap();
         assert_eq!((l.rect, l.clip[3], l.radius), ([75.0, 15.0, 210.0, 42.0], 60.0, 12.0));
-        // the tab's own radius, at most 12
-        assert_eq!(shape_spec(LensShape::Tab { radius: 20.0 }, 5, [0.0, 0.0, 100.0, 32.0], strip, 1.0).unwrap().radius, 12.0);
+        // the tab's own radius, at most a row's
+        assert_eq!(shape_spec(LensShape::Tab { radius: 20.0 }, 5, [0.0, 0.0, 100.0, 32.0], strip, 1.0).unwrap().radius, 14.0);
         assert_eq!(shape_spec(LensShape::Tab { radius: 0.0 }, 5, [0.0, 0.0, 100.0, 32.0], strip, 1.0).unwrap().rect[3], 32.0);
         // and never rounder than half the height
         assert_eq!(shape_spec(LensShape::Tab { radius: 12.0 }, 5, [0.0, 0.0, 100.0, 20.0], strip, 1.0).unwrap().radius, 10.0);

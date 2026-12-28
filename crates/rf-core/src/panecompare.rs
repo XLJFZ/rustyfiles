@@ -60,8 +60,12 @@ impl<'a> Item<'a> {
 
 /// The key two names meet on: the name in lower case, as Windows does not tell "Photo.JPG" from "photo.jpg" in one folder.
 /// Nothing else is folded, unlike `entry::fold_case`: "kır.txt" and "kir.txt" are two files for Windows, and so are a composed
-/// and a decomposed "é" (NTFS keeps names as they were written, without normalizing them), so they are two here.
+/// and a decomposed "é" (NTFS keeps names as they were written, without normalizing them), so they are two here. Linux tells
+/// "Readme" from "readme" and can have both in one folder, so there a name meets only itself.
 pub fn name_key(name: &str) -> String {
+    if cfg!(target_os = "linux") {
+        return name.to_string();
+    }
     if name.is_ascii() {
         return name.to_ascii_lowercase();
     }
@@ -341,10 +345,10 @@ mod tests {
 
     #[test]
     fn a_folder_known_to_differ_inside_is_marked_on_both_sides() {
-        let left = [dir("same"), dir("Changed"), file("x", 1, T)];
+        let left = [dir("same"), dir("changed"), file("x", 1, T)];
         let right = [dir("same"), dir("changed"), dir("x")];
         let c = compare_with_inside(&left, &right, &ContentChecks::new(), &|k| k == "changed" || k == "x");
-        assert_eq!(c.left.get("Changed"), Some(Mark::DiffersInside));
+        assert_eq!(c.left.get("changed"), Some(Mark::DiffersInside));
         assert_eq!(c.right.get("changed"), Some(Mark::DiffersInside));
         assert_eq!(c.left.get("same"), None);
         // a file against a folder stays what it was
@@ -361,7 +365,18 @@ mod tests {
         assert_eq!(c.left.get("a.txt"), Some(Mark::Differs));
     }
 
+    /// With both in one folder, one of them was compared with the other side's and the other was never mentioned.
     #[test]
+    #[cfg(target_os = "linux")]
+    fn names_that_differ_in_case_are_two_files_on_linux() {
+        let (left, right) = ([file("Readme", 5, T), file("readme", 9, T)], [file("readme", 9, T)]);
+        let c = compare(&left, &right, &ContentChecks::new());
+        assert_eq!((c.left.get("Readme"), c.left.get("readme")), (Some(Mark::Unique), None));
+        assert_eq!((c.left.summary.total(), c.right.summary.total()), (1, 0));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
     fn names_meet_whatever_their_case() {
         let c = compare(&[file("Résumé.PDF", 5, T)], &[file("rÉsumÉ.pdf", 5, T)], &ContentChecks::new());
         assert_eq!(c.left.summary.total(), 0, "{:?}", c.left);

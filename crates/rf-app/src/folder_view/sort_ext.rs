@@ -91,7 +91,8 @@ pub(super) fn tag_table(store: &rf_core::tags::TagStore) -> HashMap<String, u32>
 /// (a seek and the folder's own tagged items), not a pass over every tagged file on the machine;
 /// this runs on the UI thread, before the work goes to a worker.
 pub(super) fn tag_table_in(store: &rf_core::tags::TagStore, folder: &Path) -> HashMap<String, u32> {
-    let mut prefix = folder.to_string_lossy().to_lowercase();
+    // (the store writes its keys with backslashes on every system)
+    let mut prefix = rf_core::navtree::norm(folder);
     if !prefix.ends_with('\\') {
         prefix.push('\\');
     }
@@ -145,8 +146,8 @@ pub(super) fn make_ranks(key: SortKey, entries: &[Entry], folders: &Folders, tag
                 .iter()
                 .enumerate()
                 .map(|(i, e)| {
-                    // the store's keys are the lower-cased path text: the same text is made here
-                    let k = folders.of(i).join(&*e.name).to_string_lossy().to_lowercase();
+                    // the key the store has the item under
+                    let k = rf_core::navtree::norm(&folders.of(i).join(&*e.name));
                     tags.get(&k).copied().unwrap_or(NO_RANK)
                 })
                 .collect()
@@ -504,6 +505,22 @@ mod tests {
         // search hits: each entry has its own folder
         let each = Folders::Each(vec![Path::new(r"C:\Docs").into(), Path::new(r"D:\Elsewhere").into(), Path::new(r"C:\Docs").into(), Path::new(r"C:\Docs").into()]);
         assert_eq!(make_ranks(SortKey::Tag, &es, &each, &t), vec![1, NO_RANK, 0, NO_RANK]);
+    }
+
+    #[test]
+    fn tags_are_found_in_a_folder_of_linux() {
+        let mut s = store();
+        s.items.clear();
+        for (p, tag) in [("/home/me/Docs/Report.txt", 3), ("/home/me/Docs/sub/deep.txt", 3), ("/top.txt", 7)] {
+            s.items.insert(rf_core::navtree::norm(Path::new(p)), Tagged { path: p.into(), tags: vec![tag] });
+        }
+        let docs = PathBuf::from("/home/me/Docs");
+        let t = tag_table_in(&s, &docs);
+        assert_eq!(t.len(), 1, "not the item of the subfolder");
+        let ranks = make_ranks(SortKey::Tag, &[file("other.txt"), file("Report.txt")], &Folders::Same(docs), &t);
+        assert_eq!(ranks[0], NO_RANK);
+        assert_ne!(ranks[1], NO_RANK);
+        assert_eq!(tag_table_in(&s, Path::new("/")).len(), 1);
     }
 
     #[test]

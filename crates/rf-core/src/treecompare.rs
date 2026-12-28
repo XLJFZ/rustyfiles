@@ -469,7 +469,19 @@ mod tests {
         assert!(!src.listed.iter().any(|(_, p)| p == "x"));
     }
 
+    /// Two folders of one side that differ in case are each walked against their own.
     #[test]
+    #[cfg(target_os = "linux")]
+    fn folders_that_differ_in_case_are_two_on_linux() {
+        let left = [("Docs\\x.txt", 1, T), ("docs\\x.txt", 2, T)];
+        let mut src = Mem::new(&left, &[("Docs\\x.txt", 1, T), ("docs\\x.txt", 3, T)]);
+        let (rows, _) = run(&mut src, &Options::default(), NEVER);
+        assert_eq!(marks(&rows, "docs\\x.txt"), (Some(Mark::Differs), Some(Mark::Differs)));
+        assert!(find(&rows, "Docs").is_none(), "{rows:?}");
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
     fn names_meet_whatever_their_case_and_each_side_is_listed_by_its_own_names() {
         let left = [("Photos\\A.JPG", 5, T), ("Docs\\x.txt", 1, T)];
         let right = [("photos\\a.jpg", 5, T), ("docs\\X.TXT", 2, T)];
@@ -583,10 +595,12 @@ mod tests {
     fn keys_of_folders_under_a_root() {
         let root = std::path::Path::new("base");
         assert_eq!(key_under(root, root).as_deref(), Some(""));
-        assert_eq!(key_under(root, &root.join("Photos").join("İz")).as_deref(), Some("photos\\i\u{307}z"));
         assert_eq!(key_under(root, std::path::Path::new("elsewhere")), None);
-        assert_eq!(child_key("photos", "A.JPG"), "photos\\a.jpg");
-        assert_eq!(child_key("", "A.JPG"), "a.jpg");
+        // (Linux tells names apart by case)
+        let [folder, photo] = if cfg!(target_os = "linux") { ["Photos\\İz", "A.JPG"] } else { ["photos\\i\u{307}z", "a.jpg"] };
+        assert_eq!(key_under(root, &root.join("Photos").join("İz")).as_deref(), Some(folder));
+        assert_eq!(child_key("photos", "A.JPG"), format!("photos\\{photo}"));
+        assert_eq!(child_key("", "A.JPG"), photo);
     }
 
     /// 100 folders of 10 folders of 100 files on each side, made up as they are listed (nothing is held), with one file of

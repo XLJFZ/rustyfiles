@@ -71,10 +71,10 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
     }
     // our own engine did its part first: the sentence says how much is left and that the rest was done (never "nothing was changed")
     if let Some(p) = err.downcast_ref::<PartlyDone>() {
-        let n = p.left.unwrap_or(0).to_string();
+        let n = p.left.unwrap_or(0);
         return match p.op {
-            Op::Copy => crate::t!("{n} öğe kopyalanamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.").replace("{n}", &n),
-            Op::Move => crate::t!("{n} öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.").replace("{n}", &n),
+            Op::Copy => crate::organizer::plural(n, crate::t!("1 öğe kopyalanamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı."), crate::t!("{n} öğe kopyalanamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.")),
+            Op::Move => crate::organizer::plural(n, crate::t!("1 öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı."), crate::t!("{n} öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.")),
             _ => crate::t!("Bazı öğeler silinemedi (kilitli, salt okunur ya da izin yok); geri kalanı silindi. Ayrıntıyı gösterecek Windows kabuğu (Explorer) çalışmıyor.").to_string(),
         };
     }
@@ -169,6 +169,8 @@ mod tests {
         let text = op_failure_text(&p);
         assert!(text.contains('3') && !text.contains("{n}") && text.contains("Geri kalan"), "{text}");
         assert!(!text.contains("Hiçbir şey değiştirilmedi"), "{text}");
+        let one: anyhow::Error = PartlyDone { op: Op::Move, left: Some(1) }.into();
+        assert_eq!(op_failure_text(&one), crate::t!("1 öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı."));
         let d: anyhow::Error = PartlyDone { op: Op::PermanentDelete, left: None }.into();
         assert!(op_failure_text(&d).contains("geri kalanı silindi"));
         // issue 5494: Windows' own words for it were "cannot find the file specified"

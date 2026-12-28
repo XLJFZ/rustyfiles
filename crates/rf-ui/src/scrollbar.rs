@@ -113,7 +113,7 @@ impl Scrollbar {
         Self::on(id.into(), Handle::List(rows.clone()), mode)
     }
 
-    /// The sidebar's track can span pinned rows above the scrolling tree.
+    /// The track is the element the bar is placed in: the Explorer look's sidebar draws a strip of its own under the thumb.
     pub fn in_layout(mut self) -> Self {
         self.viewport = Viewport::Layout;
         self

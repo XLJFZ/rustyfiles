@@ -74,18 +74,24 @@ pub fn dir() -> Option<PathBuf> {
 
 /// The theme folders there, by name.
 pub fn list() -> Vec<String> {
-    let Some(d) = dir() else { return Vec::new() };
-    let mut v: Vec<String> = std::fs::read_dir(d)
+    dir().and_then(|d| read_list(&d).ok()).unwrap_or_default()
+}
+
+/// [`list`] for the themes folder `d`, with the reason when it cannot be read: a backup without its themes must not look whole.
+pub fn read_list(d: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(d) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r?.collect::<Result<Vec<_>, _>>()?,
+    };
+    let mut v: Vec<String> = entries
         .into_iter()
-        .flatten()
-        .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         // (a store install unpacks into `.<id>.<pid>.install` first: one left by a crash is not a theme)
         .filter(|n| !n.starts_with('.'))
         .collect();
     v.sort_by_key(|s| s.to_lowercase());
-    v
+    Ok(v)
 }
 
 /// The theme in use (`""`: none). Called when the settings change.
