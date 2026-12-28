@@ -42,6 +42,9 @@ pub const EXIT_LEAVE: i32 = 78;
 pub const EXIT_CLEAN: i32 = 0;
 /// Host exit code meaning "restart me" (settings applied, update installed): restarted without counting as a crash.
 pub const EXIT_RESTART: i32 = 77;
+/// Host exit code meaning "another host of the same group already runs, so this one leaves to it":
+/// not a crash and not a request to leave the shell (issue #4861).
+pub const EXIT_ANOTHER_HOST: i32 = 79;
 
 const MAX_CRASHES: usize = 32;
 
@@ -108,6 +111,8 @@ pub struct Facts {
     pub panic: bool,
     /// `--panic` found a running guard and handed the job to it: this process starts nothing.
     pub panic_delegated: bool,
+    /// Another shell guard already owns the session's single-instance lock: this process starts nothing (issue #4861).
+    pub another_guard: bool,
     /// The state file says a change to work areas or the taskbar was not undone, or it was corrupt (then we cannot know).
     pub pending_restore: bool,
     /// The Windows build differs from the last one a host ran on.
@@ -261,6 +266,10 @@ pub enum Outcome {
     /// Explorer already is the shell of this session (the guard was started by hand, or after a Shift skip):
     /// the host is not started over it.
     ExplorerHasShell,
+    /// Another shell guard already runs in this session: this one leaves without starting a second host (issue #4861).
+    AnotherGuard,
+    /// The host exited because another host of the same group already runs: not counted as a crash (issue #4861).
+    AnotherHost,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -565,6 +574,12 @@ fn boot(mut st: State, facts: Facts, now: Millis) -> (State, Vec<Action>) {
         }
         return enter_fallback(st, Reason::Panic);
     }
+    // Another shell guard already owns this session: leave the running guard, state file, and Shell value untouched
+    // so parallel sign-in launches never start competing hosts (issue #4861).
+    if facts.another_guard {
+        st.phase = Phase::Done(Outcome::AnotherGuard);
+        return (st, vec![Action::Exit { code: 0 }]);
+    }
     // A fall-back that wrote its reason but could not clear the value is finished first.
     if let Some(r) = facts.unresolved.filter(|r| r.deletes_value()) {
         return enter_fallback(st, r);
@@ -646,7 +661,14 @@ pub fn step(mut st: State, ev: Event, now: Millis) -> (State, Vec<Action>) {
             let ready = Persist::Ready { build: st.build.clone(), crashes: st.crashes.clone() };
             (st, vec![Action::SignalShellReady, Action::WriteState(ready)])
         }
-        (Phase::Starting { pid, since }, Event::HostExited { pid: p, .. }) if p == pid => crashed(st, now, now.saturating_sub(since)),
+        (Phase::Starting { pid, since }, Event::HostExited { pid: p, code }) if p == pid => {
+            if code == EXIT_ANOTHER_HOST {
+                st.phase = Phase::Done(Outcome::AnotherHost);
+                (st, vec![Action::ReleaseIdentity, Action::Exit { code: 0 }])
+            } else {
+                crashed(st, now, now.saturating_sub(since))
+            }
+        }
         (Phase::Starting { since, .. }, Event::Tick { .. }) => {
             if now.saturating_sub(since) >= READY_DEADLINE_MS {
                 let up = now.saturating_sub(since);
@@ -662,6 +684,10 @@ pub fn step(mut st: State, ev: Event, now: Millis) -> (State, Vec<Action>) {
             let up = now.saturating_sub(since);
             match code {
                 EXIT_LEAVE => enter_fallback(st, Reason::UserExit),
+                EXIT_ANOTHER_HOST => {
+                    st.phase = Phase::Done(Outcome::AnotherHost);
+                    (st, vec![Action::ReleaseIdentity, Action::Exit { code: 0 }])
+                }
                 // A restart request, or a clean exit nobody asked for, is free, unless the host does it
                 // again and again right after starting.
                 EXIT_RESTART | EXIT_CLEAN if up > FAST_CRASH_MS => launch(st),

@@ -8,10 +8,9 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::SystemTime;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::fastcopy::{Conflict, Resolve};
 
 use crate::select_box::{Choice, select_box};
@@ -23,6 +22,14 @@ const SHOWN: usize = 200;
 
 pub type Reply = Sender<Option<Vec<Resolve>>>;
 
+pub(crate) fn cloud_folder(c: &Conflict) -> bool {
+    (c.src_dir || c.dst_dir) && (rf_core::hyperdrive::is_cloud(&c.src) || rf_core::hyperdrive::is_cloud(&c.dst))
+}
+
+pub(crate) fn folder_note() -> &'static str {
+    t!("Klasör değiştirilirse içindeki dosyaların üzerine tek tek sorulmadan yazılır.")
+}
+
 pub struct ConflictView {
     list: Vec<Conflict>,
     choice: Vec<Resolve>,
@@ -33,10 +40,19 @@ pub struct ConflictView {
     /// Taken by the first answer (the copy thread waits for exactly one).
     reply: Rc<RefCell<Option<Reply>>>,
     focus: FocusHandle,
+    /// The dialog is a window of its own (see [`show_windowed`]).
+    windowed: bool,
 }
 
-struct Host(Option<(AnyWindowHandle, Entity<ConflictView>, Option<FocusHandle>)>);
+/// The window the question belongs to, the dialog, what had the keyboard before it, and the dialog's own window when it has one.
+struct Host(Option<(AnyWindowHandle, Entity<ConflictView>, Option<FocusHandle>, Option<AnyWindowHandle>)>);
 impl Global for Host {}
+
+/// The dialog's width with the big answers and with the list.
+const BIG_W: f32 = 480.;
+const LIST_W: f32 = 640.;
+/// How much of the height it has room in the dialog may take.
+const MOST_H: f32 = 0.85;
 
 /// Shows the dialog in `window` (or the active window, or any). No window: both are kept. The
 /// reply can be answered by something else too (the strip or card of the Status Center):
@@ -64,20 +80,29 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
     let shown = target.update(cx, move |_, window, cx| {
         crate::hover_tip::dismiss(cx);
         // one at a time: an older question still open is answered "cancel"
-        if let Some(Some((_, old, _))) = cx.try_global::<Host>().map(|h| h.0.clone()) {
+        if let Some(Some((_, old, _, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) {
             old.update(cx, |v, _| v.send(None));
+            if let Some(popup) = popup {
+                let _ = popup.update(cx, |_, w, _| w.remove_window());
+            }
         }
         let restore = window.focused(cx);
         let n = list.len();
-        let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl: 0, reply: r2, focus: cx.focus_handle() });
+        let chosen = cx.global::<crate::settings::Settings>().conflict_in_dialog.then(|| crate::transfer_view::primary_answer(cx));
+        let hl = first_highlight(chosen, list.iter().any(cloud_folder));
+        let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl, reply: r2, focus: cx.focus_handle(), windowed: false });
         window.focus(&view.read(cx).focus.clone(), cx);
         let hwnd = crate::look::window::hwnd_of(window);
-        if rf_win::desktop::cover::is_cover(hwnd) {
+        let cover = rf_win::desktop::cover::is_cover(hwnd);
+        if cover {
             rf_win::desktop::cover::activate(hwnd);
         } else {
             window.activate_window();
         }
-        cx.set_global(Host(Some((window.window_handle(), view, restore))));
+        // (the desktop's cover window is as large as its screen: its middle is always in sight)
+        let width = view.read(cx).own_width();
+        let popup = if !cover && crate::prompt::card_out_of_sight(width, window, cx) { show_windowed(&view, hwnd, window, cx) } else { None };
+        cx.set_global(Host(Some((window.window_handle(), view, restore, popup))));
         window.refresh();
     });
     // the window is gone: the copy takes "no reply" as "cancel"
@@ -86,11 +111,61 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
     }
 }
 
+/// The dialog as a window of its own, for a window whose middle is past the screen's edge or behind the taskbar: drawn inside it the
+/// answers were out of sight, and the layer under them took every click, the title bar's too, so only Esc helped (as #5575 for the
+/// other dialogs). `None`: it could not be opened, and the dialog stays inside `window`.
+fn show_windowed(view: &Entity<ConflictView>, owner_hwnd: isize, window: &mut Window, cx: &mut App) -> Option<AnyWindowHandle> {
+    let (width, height) = (view.read(cx).own_width(), 400.);
+    let dark = Palette::for_window(window).dark;
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(crate::prompt::origin_in_sight(width, height, window, cx), size(px(width), px(height))))),
+        display_id: window.display(cx).map(|d| d.id()),
+        titlebar: None,
+        focus: true,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Opaque,
+        ..Default::default()
+    };
+    let root = view.clone();
+    let opened = cx.open_window_sync(opts, move |w, cx| {
+        let hwnd = theme::style_popup(w, cx, dark, false);
+        rf_win::window::set_owner(hwnd, owner_hwnd);
+        crate::glass::keep_out_of_capture(hwnd);
+        // (Alt+F4 is "cancel": the copy waits for an answer. Not now: Windows is still asking this window whether it may close)
+        let me = root.downgrade();
+        w.on_window_should_close(cx, move |w, cx| {
+            let (me, popup) = (me.clone(), w.window_handle());
+            cx.defer(move |cx| {
+                let _ = popup.update(cx, |_, w, cx| me.update(cx, |v, cx| v.answer(None, w, cx)));
+            });
+            false
+        });
+        w.focus(&root.read(cx).focus.clone(), cx);
+        rf_win::window::bring_to_front(hwnd);
+        if rf_win::window::is_topmost(owner_hwnd) {
+            let _ = rf_win::window::set_topmost(hwnd, true);
+        }
+        root.update(cx, |v, _| v.windowed = true);
+        root
+    });
+    match opened {
+        Ok(h) => Some(h.into()),
+        Err(e) => {
+            log::warn!("conflict window: {e:#}");
+            None
+        }
+    }
+}
+
 /// Takes the dialog away without answering, when it is the one showing `reply`'s question
 /// (somebody else answered from the strip or a card). A dialog showing another operation's
 /// question stays: closing it would answer that one "cancel".
 pub fn dismiss_if(reply: &Rc<RefCell<Option<Reply>>>, cx: &mut App) {
-    let Some(Some((handle, view, _))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    let Some(Some((handle, view, _, _))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
     if !Rc::ptr_eq(&view.read(cx).reply, reply) {
         return;
     }
@@ -99,18 +174,63 @@ pub fn dismiss_if(reply: &Rc<RefCell<Option<Reply>>>, cx: &mut App) {
     }
 }
 
-pub fn current(window: &Window, cx: &App) -> Option<Entity<ConflictView>> {
-    let (handle, view, _) = cx.try_global::<Host>()?.0.as_ref()?;
-    (*handle == window.window_handle()).then(|| view.clone())
+/// Whether a question's dialog is open in a window that is still there.
+pub fn is_open(cx: &App) -> bool {
+    let Some(Some((owner, _, _, _))) = cx.try_global::<Host>().map(|h| &h.0) else { return false };
+    cx.windows().iter().any(|w| w.window_id() == owner.window_id())
+}
+
+/// Brings the open dialog's window forward. `false`: no dialog is open.
+pub fn bring_forward(cx: &mut App) -> bool {
+    if !is_open(cx) {
+        return false;
+    }
+    let Some((owner, view, _, popup)) = cx.global::<Host>().0.clone() else { return false };
+    popup
+        .unwrap_or(owner)
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            window.focus(&view.read(cx).focus.clone(), cx);
+        })
+        .is_ok()
+}
+
+/// What `window` paints over itself for the dialog on show: the dialog, or a veil when the dialog is a window of its own.
+pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
+    let (handle, view, _, popup) = cx.try_global::<Host>()?.0.as_ref()?;
+    (*handle == window.window_handle()).then(|| match popup {
+        Some(popup) => crate::prompt::veil(*popup),
+        None => view.clone().into_any_element(),
+    })
 }
 
 fn close(window: &mut Window, cx: &mut App) {
-    let Some(Some((_, _, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    let Some(Some((owner, _, restore, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
     cx.set_global(Host(None));
-    if let Some(f) = restore {
-        window.focus(&f, cx);
+    let here = window.window_handle();
+    if let Some(popup) = popup {
+        if popup == here {
+            window.remove_window();
+        } else {
+            let _ = popup.update(cx, |_, w, _| w.remove_window());
+        }
     }
-    window.refresh();
+    let give_back = move |w: &mut Window, cx: &mut App| {
+        if let Some(f) = &restore {
+            w.focus(f, cx);
+        }
+        w.refresh();
+    };
+    if owner == here {
+        give_back(window, cx);
+    } else {
+        let _ = owner.update(cx, |_, w, cx| {
+            w.activate_window();
+            give_back(w, cx)
+        });
+    }
+    // (not now: this window is being updated, and the next question may open in it)
+    cx.defer(crate::status_center::ask_waiting);
 }
 
 fn ms(t: Option<SystemTime>) -> Option<i64> {
@@ -125,7 +245,21 @@ const BIG: [(Option<Resolve>, L); 4] = [
     (None, L::ListChecks),
 ];
 
+/// The big answer highlighted when the dialog opens, the one Enter gives. With every question asked here (`conflict_in_dialog`) it is
+/// the answer `chosen` in Settings, as on the strip and the card; else (`None`) the first one there is, as it always was.
+fn first_highlight(chosen: Option<crate::settings::ConflictPrimary>, folder_conflict: bool) -> usize {
+    let first = usize::from(folder_conflict);
+    let Some(chosen) = chosen else { return first };
+    let chosen = crate::transfer_view::offered_primary(chosen, folder_conflict);
+    BIG.iter().position(|(r, _)| r.as_ref().is_some_and(|r| crate::transfer_view::is_primary(r, chosen))).unwrap_or(first)
+}
+
 impl ConflictView {
+    /// The widest this dialog gets, and the width of its own window: only several items have the list.
+    fn own_width(&self) -> f32 {
+        if self.list.len() == 1 { BIG_W } else { LIST_W }
+    }
+
     fn send(&mut self, answer: Option<Vec<Resolve>>) {
         if let Some(r) = self.reply.borrow_mut().take() {
             let _ = r.send(answer);
@@ -148,7 +282,7 @@ impl ConflictView {
             .list
             .iter()
             .map(|c| match (c.src_time, c.dst_time) {
-                (Some(a), Some(b)) if a > b && !c.mismatched() => Resolve::Replace,
+                (Some(a), Some(b)) if a > b && !c.mismatched() && !cloud_folder(c) => Resolve::Replace,
                 _ => Resolve::Skip,
             })
             .collect();
@@ -166,6 +300,8 @@ impl ConflictView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let first = usize::from(self.list.iter().any(cloud_folder));
+        let end = BIG.len() - usize::from(self.list.len() == 1);
         match ev.keystroke.key.as_str() {
             "escape" if self.each => {
                 self.each = false;
@@ -178,11 +314,11 @@ impl ConflictView {
             }
             "enter" => self.pick_big(self.hl, window, cx),
             "down" if !self.each => {
-                self.hl = (self.hl + 1) % BIG.len();
+                self.hl = if self.hl + 1 == end { first } else { self.hl + 1 };
                 cx.notify();
             }
             "up" if !self.each => {
-                self.hl = (self.hl + BIG.len() - 1) % BIG.len();
+                self.hl = if self.hl == first { end - 1 } else { self.hl - 1 };
                 cx.notify();
             }
             _ => return,
@@ -251,7 +387,7 @@ impl ConflictView {
         let mut col = v_flex().px_4().gap_1();
         for (ix, (r, icon)) in BIG.iter().enumerate() {
             // "choose for each" only makes sense for several
-            if r.is_none() && one {
+            if r.is_none() && one || ix == 0 && self.list.iter().any(cloud_folder) {
                 continue;
             }
             let (title, desc) = text(r.clone());
@@ -265,13 +401,13 @@ impl ConflictView {
                     .items_center()
                     .rounded(theme::RADIUS_SM)
                     .border_1()
-                    .border_color(if on { p.border } else { gpui_kit::transparent_black() })
+                    .border_color(if on { p.border } else { gpui::transparent_black() })
                     .when(on, |d| d.bg(p.hover))
                     .hover(|s| s.bg(p.hover))
                     .active(|s| s.bg(p.pressed))
                     .cursor_pointer()
                     .child(div().w(px(3.)).h(px(28.)).rounded_full().when(on, |d| d.bg(p.accent)))
-                    .child(Icon::new(*icon).size(px(20.)).text_color(if on { p.accent } else { p.text_secondary }))
+                    .child(Icon::new(*icon).size(icon::XL).text_color(if on { p.accent } else { p.text_secondary }))
                     .child(
                         v_flex()
                             .flex_1()
@@ -279,7 +415,7 @@ impl ConflictView {
                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                             .child(div().text_xs().text_color(p.text_secondary).child(desc)),
                     )
-                    .when(r.is_none(), |d| d.child(Icon::new(L::ChevronRight).size(px(14.)).text_color(p.text_secondary)))
+                    .when(r.is_none(), |d| d.child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)))
                     .on_hover(cx.listener(move |v, on: &bool, _, cx| {
                         if *on && v.hl != ix {
                             v.hl = ix;
@@ -297,9 +433,9 @@ impl ConflictView {
         let me = cx.entity();
         let mut rows = v_flex().id("conflict-list").flex_1().min_h_0().overflow_y_scroll().gap_1().px_4();
         for (i, c) in self.list.iter().take(SHOWN).enumerate() {
-            let name = c.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = rf_core::history::display_name(&c.src);
             let (src_newer, dst_newer) = newer_flags(c);
-            let options: Vec<Resolve> = if c.mismatched() { vec![Resolve::KeepBoth, Resolve::Skip] } else { vec![Resolve::KeepBoth, Resolve::Replace, Resolve::Skip] };
+            let options: Vec<Resolve> = if c.mismatched() || cloud_folder(c) { vec![Resolve::KeepBoth, Resolve::Skip] } else { vec![Resolve::KeepBoth, Resolve::Replace, Resolve::Skip] };
             let current = self.choice[i].clone();
             let me2 = me.clone();
             rows = rows.child(
@@ -310,7 +446,7 @@ impl ConflictView {
                     .items_center()
                     .rounded(theme::RADIUS_SM)
                     .bg(p.content_bg)
-                    .child(Icon::new(if c.src_dir { L::Folder } else { L::File }).size(px(18.)).text_color(p.text_secondary))
+                    .child(Icon::new(if c.src_dir { L::Folder } else { L::File }).size(icon::LG).text_color(p.text_secondary))
                     .child(
                         v_flex()
                             .flex_1()
@@ -369,7 +505,11 @@ impl Render for ConflictView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
         let n = self.list.len();
+        let folders = self.list.iter().any(cloud_folder);
         let place = |c: Option<&Conflict>, dst: bool| {
+            if let Some(p) = c.and_then(|c| rf_core::hyperdrive::CloudPath::parse(if dst { &c.dst } else { &c.src })).and_then(|p| p.parent()) {
+                return p.name().to_owned();
+            }
             c.and_then(|c| if dst { c.dst.parent() } else { c.src.parent() }).map(rf_core::history::display_name).unwrap_or_default()
         };
         let route = format!("{} → {}", place(self.list.first(), false), place(self.list.first(), true));
@@ -379,7 +519,7 @@ impl Render for ConflictView {
         let single = (n == 1).then(|| {
             let c = &self.list[0];
             let (src_newer, dst_newer) = newer_flags(c);
-            let name = c.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = rf_core::history::display_name(&c.src);
             h_flex()
                 .mx_6()
                 .mb_3()
@@ -401,7 +541,16 @@ impl Render for ConflictView {
                 )
         });
 
-        let body: AnyElement = if self.each { self.render_each(&p, cx).into_any_element() } else { self.render_big(&p, cx).into_any_element() };
+        let windowed = self.windowed;
+        let body: AnyElement = if self.each {
+            self.render_each(&p, cx).into_any_element()
+        } else if windowed {
+            // (on a low screen the answers scroll and the buttons stay in sight)
+            v_flex().id("conflict-big").min_h_0().overflow_y_scroll().child(self.render_big(&p, cx)).into_any_element()
+        } else {
+            self.render_big(&p, cx).into_any_element()
+        };
+        let room = if windowed { window.display(cx).map(|d| d.visible_bounds().size.height) } else { None };
 
         let footer = if self.each {
             h_flex()
@@ -422,7 +571,7 @@ impl Render for ConflictView {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(
+                .when(!folders, |d| d.child(
                     div()
                         .id("cf-newer")
                         .text_sm()
@@ -431,7 +580,7 @@ impl Render for ConflictView {
                         .hover(|s| s.underline())
                         .child(t!("Yalnızca daha yenileri değiştir"))
                         .on_click(cx.listener(|v, _, window, cx| v.newer(window, cx))),
-                )
+                ))
                 .child(div().flex_1())
                 .child(button(&p, "cf-cancel", t!("İptal"), false).on_click(cx.listener(|v, _, window, cx| v.answer(None, window, cx))))
         };
@@ -443,20 +592,25 @@ impl Render for ConflictView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
+            .when(!windowed, |d| d.bg(hsla(0., 0., 0., 0.35)))
+            .when(windowed, |d| d.items_start())
             .occlude()
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.on_key(ev, window, cx)))
             .child(
                 v_flex()
-                    .w(px(if self.each { 640. } else { 480. }))
-                    .max_h(relative(0.85))
-                    .rounded(theme::RADIUS)
                     .bg(p.card_bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow_lg()
+                    .when(!windowed, |d| {
+                        d.w(px(if self.each { LIST_W } else { BIG_W })).max_h(relative(MOST_H)).rounded(theme::RADIUS).border_1().border_color(p.border).shadow_lg()
+                    })
+                    // a window of its own is as tall as this card
+                    .when(windowed, |d| {
+                        let fit = |b: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+                            crate::prompt::fit_window(b, false, window, cx);
+                        };
+                        d.relative().w(px(self.own_width())).when_some(room, |d, h| d.max_h(h * MOST_H)).child(canvas(fit, |_, _, _, _| {}).absolute().size_full())
+                    })
                     .overflow_hidden()
                     .text_color(p.text)
                     .child(
@@ -468,12 +622,30 @@ impl Render for ConflictView {
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
                             .child(div().text_sm().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(route)),
                     )
+                    .when(folders, |d| d.child(div().px_6().pb_2().text_xs().text_color(p.text_secondary).child(folder_note())))
                     .children(single)
                     .child(v_flex().min_h_0().flex_1().child(body))
                     .child(div().px_6().py_4().mt_3().bg(p.hover).border_t_1().border_color(p.divider).child(footer))
-                    .with_animation("conflict-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| {
-                        el.opacity(t).mt(px(10. * (1. - t)))
+                    .with_animation("conflict-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), move |el, t| {
+                        if windowed { el.opacity(t) } else { el.opacity(t).mt(px(10. * (1. - t))) }
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BIG, first_highlight};
+    use crate::settings::ConflictPrimary as C;
+    use rf_win::fastcopy::Resolve as R;
+
+    #[test]
+    fn enter_gives_the_answer_chosen_in_settings_when_every_question_is_asked_here() {
+        let lit = |chosen, folders| BIG[first_highlight(chosen, folders)].0.clone();
+        assert_eq!([C::KeepBoth, C::Replace, C::Skip].map(|c| lit(Some(c), false)), [Some(R::KeepBoth), Some(R::Replace), Some(R::Skip)]);
+        // cloud folders offer no Replace
+        assert_eq!([C::KeepBoth, C::Replace, C::Skip].map(|c| lit(Some(c), true)), [Some(R::KeepBoth), Some(R::KeepBoth), Some(R::Skip)]);
+        // the setting is off: the first answer, as before
+        assert_eq!([lit(None, false), lit(None, true)], [Some(R::Replace), Some(R::Skip)]);
     }
 }

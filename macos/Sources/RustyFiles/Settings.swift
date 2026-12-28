@@ -189,6 +189,12 @@ enum AppSettings {
         set { set(newValue, "showSystemFiles") }
     }
 
+    /// Pictures and videos show themselves in the Details list too (needs Show thumbnails).
+    static var detailsThumbnails: Bool {
+        get { bool("detailsThumbnails", false) }
+        set { set(newValue, "detailsThumbnails") }
+    }
+
     static var showThumbnails: Bool {
         get { bool("showThumbnails", true) }
         set { set(newValue, "showThumbnails") }

@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use futures::StreamExt;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, tokens::icon};
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
 use rf_core::Location;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rustyfiles_dialog::proto::{Mode, Request, Response, first_ext, read_msg, write_msg};
 
 use crate::folder_view::FolderView;
@@ -126,7 +126,14 @@ pub fn begin(pipe: String, cx: &mut App) {
     });
     cx.spawn(async move |cx| match task.await {
         Ok((f, req)) => {
-            cx.update(|cx| open_window(f, req, cx));
+            let candidates = cx.update(|cx| start_folder_candidates(&req, cx));
+            // Resolve directory existence off the UI thread so slow/offline shares never stall the app.
+            let start = cx
+                .background_spawn(async move {
+                    resolve_start_folder(candidates, |p, limit| crate::is_dir_bounded(p.to_path_buf(), limit))
+                })
+                .await;
+            cx.update(|cx| open_window(f, req, start, cx));
         }
         Err(e) => log::warn!("picker request: {e}"),
     })
@@ -152,10 +159,19 @@ pub(crate) fn folder_choice(takes: bool, sel: &[(PathBuf, bool)], typed: &str, d
     }
 }
 
-/// Writes `Settings::dialog_windows_apps` to the file the dialog DLL reads (issue 371). Off the interface's thread.
-pub(crate) fn mirror_windows_apps(apps: Vec<String>) {
+/// The lines of the file the dialog DLL reads (issue 371): the user's own programs, and "!name" for a built-in one that was switched
+/// off (issue 3325). A switch-off wins over an own entry for the same program. The built-ins themselves stay in the DLL: a program that
+/// cannot work with our window is safe before rustyfiles has written anything. Pure.
+pub(crate) fn windows_app_lines(apps: &[String], off: &[String]) -> Vec<String> {
+    let is_off = |a: &str| off.iter().any(|o| o.eq_ignore_ascii_case(a));
+    apps.iter().filter(|a| !is_off(a)).cloned().chain(off.iter().map(|o| format!("!{o}"))).collect()
+}
+
+/// Writes [`windows_app_lines`] to the file the dialog DLL reads (issue 371). Off the interface's thread.
+pub(crate) fn mirror_windows_apps(apps: Vec<String>, off: Vec<String>) {
     std::thread::spawn(move || {
         let Some(path) = rustyfiles_dialog::proto::windows_apps_path() else { return };
+        let apps = windows_app_lines(&apps, &off);
         if apps.is_empty() && !path.exists() {
             return;
         }
@@ -175,6 +191,8 @@ fn use_windows_dialog(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
     let key = app_key(&s.req);
     if !key.is_empty() {
         crate::settings::update(cx, move |st| {
+            // (a built-in program that was switched off goes back to Windows' dialog, issue 3325)
+            st.dialog_windows_off.retain(|o| !o.eq_ignore_ascii_case(&key));
             if !st.dialog_windows_apps.contains(&key) {
                 st.dialog_windows_apps.push(key);
                 st.dialog_windows_apps.sort();
@@ -189,7 +207,7 @@ fn use_windows_dialog(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
 
 /// The button for it, beside the pin; only when the dialog named its app.
 fn windows_dialog_button(s: &PickSession, p: &Palette, cx: &mut Context<Workspace>) -> Option<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     if app_key(&s.req).is_empty() {
         return None;
     }
@@ -209,8 +227,8 @@ fn windows_dialog_button(s: &PickSession, p: &Palette, cx: &mut Context<Workspac
             .border_color(p.border)
             .bg(p.card_bg)
             .hover(|d| d.bg(p.hover))
-            .child(Icon::new(L::AppWindow).size(px(16.)).text_color(p.text_secondary))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(Icon::new(L::AppWindow).size(icon::MD).text_color(p.text_secondary))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
             .on_click(cx.listener(|ws, _, window, cx| use_windows_dialog(ws, window, cx)))
             .into_any_element(),
     )
@@ -224,7 +242,7 @@ fn app_key(req: &Request) -> String {
 /// The pin button of the dialog's strip: the app's Open / Save window always starts in the folder shown now, or (pressed again
 /// there) starts where the app asks again. Only when the dialog named its app.
 fn start_pin(ws: &Workspace, s: &PickSession, p: &Palette, cx: &mut Context<Workspace>) -> Option<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     let key = app_key(&s.req);
     if key.is_empty() {
         return None;
@@ -253,8 +271,8 @@ fn start_pin(ws: &Workspace, s: &PickSession, p: &Palette, cx: &mut Context<Work
             .border_color(p.border)
             .bg(p.card_bg)
             .hover(|d| d.bg(p.hover))
-            .child(Icon::new(L::Pin).size(px(16.)).text_color(if here { accent } else { icon_color }))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(Icon::new(L::Pin).size(icon::MD).text_color(if here { accent } else { icon_color }))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
             .on_click(move |_, _, cx| {
                 let (key, dir) = (key.clone(), dir.clone());
                 crate::settings::update(cx, move |st| {
@@ -282,7 +300,8 @@ fn ok_label(req: &Request) -> SharedString {
         return req.ok_label.replace('&', "").into();
     }
     match req.mode {
-        Mode::Open => t!("Aç"),
+        // (not "Open": the button picks the file for the app, and Open in the right-click menu opens it in its program, issue 1267)
+        Mode::Open => t!("Seç"),
         Mode::Save => t!("Kaydet"),
         Mode::Folder => t!("Klasörü seç"),
     }
@@ -331,9 +350,27 @@ fn display_area(display: Option<DisplayId>, cx: &App) -> Bounds<Pixels> {
 fn placement_bounds(placement: DialogPlacement, area: Bounds<Pixels>, want: Size<Pixels>) -> Bounds<Pixels> {
     let sz = size(want.width.min(area.size.width), want.height.min(area.size.height));
     match placement {
-        DialogPlacement::Center => Bounds::centered_at(area.center(), sz),
+        // (`Last` comes here only while there is no place to go back to, see `left_at`)
+        DialogPlacement::Center | DialogPlacement::Last => Bounds::centered_at(area.center(), sz),
         DialogPlacement::TopLeft => Bounds::new(area.origin, sz),
     }
+}
+
+/// The display the user left the dialog on and its place there, when it is to open where it was left (issue 5924). None when that
+/// display is not connected now: the dialog then opens with the app that asked, not at a place nobody sees.
+fn left_at(cx: &App) -> Option<(DisplayId, Point<Pixels>)> {
+    let s = cx.try_global::<crate::settings::Settings>().filter(|s| s.dialog_placement == DialogPlacement::Last)?;
+    let (key, [x, y]) = s.picker_place.as_ref().filter(|(_, at)| at.iter().all(|v| v.is_finite()))?;
+    let d = cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|id| id.to_string() == *key))?;
+    Some((d.id(), d.bounds().origin + point(px(*x), px(*y))))
+}
+
+/// The dialog back at `at`, moved in from the edges of the monitor's work area where it would lie beyond them (the monitor got
+/// smaller, or the dialog was left half outside): its buttons are at its bottom right. Pure, in logical pixels.
+fn left_bounds(at: Point<Pixels>, area: Bounds<Pixels>, want: Size<Pixels>) -> Bounds<Pixels> {
+    let sz = size(want.width.min(area.size.width), want.height.min(area.size.height));
+    let last = area.bottom_right() - point(sz.width, sz.height);
+    Bounds::new(point(at.x.min(last.x).max(area.origin.x), at.y.min(last.y).max(area.origin.y)), sz)
 }
 
 /// An empty layer over a part of the picker that tells the UI Automation provider where the part was drawn, in the window's client
@@ -370,10 +407,15 @@ pub(crate) fn pasted_text(ws: &mut Workspace, text: &str, window: &mut Window, c
     if name.is_empty() {
         return;
     }
+    if let Some(u) = &s.uia {
+        u.set_name(&name);
+    }
     s.name.update(cx, |st, cx| {
         st.set_value(name, window, cx);
         st.focus(window, cx);
     });
+    // (a value set from here sends the box no Change, so the names that begin with it were never offered as when typed, issue 4350)
+    suggest(ws, cx);
 }
 
 #[cfg(test)]
@@ -390,6 +432,21 @@ mod pasted_text_tests {
 
 #[cfg(test)]
 mod size_tests {
+    /// Issue 3325: what is written, read back as the DLL reads it.
+    #[test]
+    fn a_built_in_program_can_be_switched_off_and_an_own_one_added() {
+        use rustyfiles_dialog::proto::{keeps_windows_dialog, windows_apps_text};
+        let file = |apps: &[&str], off: &[&str]| {
+            let own = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            windows_apps_text(&super::windows_app_lines(&own(apps), &own(off)))
+        };
+        assert!(keeps_windows_dialog(&file(&[], &[]), "firefox.exe"));
+        let off = file(&["myapp.exe"], &["firefox.exe"]);
+        assert!(!keeps_windows_dialog(&off, "Firefox.exe") && keeps_windows_dialog(&off, "dia.exe") && keeps_windows_dialog(&off, "MyApp.exe"));
+        // added by hand while it is switched off: the switch wins
+        assert!(!keeps_windows_dialog(&file(&["FIREFOX.EXE"], &["firefox.exe"]), "firefox.exe"));
+    }
+
     #[test]
     fn only_a_dialogs_pipe_is_opened() {
         assert!(super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-1234-0-0123456789abcdef0123456789abcdef"));
@@ -400,8 +457,22 @@ mod size_tests {
     }
 
     // (not `super::*`: GPUI's own `test` attribute would come with it)
-    use super::{picker_size_for, placement_bounds};
-    use gpui_kit::{Bounds, point, px, size};
+    use super::{left_bounds, picker_size_for, placement_bounds};
+    use gpui::{Bounds, point, px, size};
+
+    /// Issue 4350: everything in the bottom row fits what the sidebar leaves of the narrowest window.
+    #[test]
+    fn the_buttons_at_the_bottom_fit_a_narrow_window() {
+        use super::footer_fit;
+        assert_eq!(footer_fit(900.), (12., 104.));
+        assert_eq!(footer_fit(560.), (12., 104.));
+        // the list keeps 380 px beside the sidebar, less the panel's margin
+        for strip in [370., 410., 440., 479., 480., 520., 560., 640.] {
+            let (gap, button) = footer_fit(strip);
+            // (the strip's padding, three square buttons, six gaps, the least file type, two buttons)
+            assert!(32. + 3. * 36. + 6. * gap + 64. + 2. * button <= strip, "{strip}: {gap} {button}");
+        }
+    }
 
     #[test]
     fn the_pointer_snaps_only_in_the_save_dialog() {
@@ -438,23 +509,99 @@ mod size_tests {
         let clamped = placement_bounds(super::DialogPlacement::Center, secondary, size(px(3000.), px(1200.)));
         assert_eq!(clamped.center(), secondary.center());
         assert_eq!(clamped.size, secondary.size);
+        // to open where it was left, but not moved yet: centered
+        assert_eq!(placement_bounds(super::DialogPlacement::Last, secondary, want), centered);
+    }
+
+    /// Issue 5924: the dialog opens where it was left, and moves in where that lies past the monitor's edges by now.
+    #[test]
+    fn the_dialog_opens_where_it_was_left() {
+        let secondary = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1040.)));
+        let want = size(px(1100.), px(700.));
+        let there = point(px(-1500.), px(120.));
+        assert_eq!(left_bounds(there, secondary, want), Bounds::new(there, want));
+        assert_eq!(left_bounds(point(px(-300.), px(900.)), secondary, want).origin, point(px(-1100.), px(340.)));
+        assert_eq!(left_bounds(point(px(-2500.), px(-80.)), secondary, want).origin, secondary.origin);
+        assert_eq!(left_bounds(there, secondary, size(px(3000.), px(1200.))), secondary);
     }
 }
 
-/// The folders the window may start in, the first one that exists wins: the one pinned for the app, then the app's own choice; when
-/// the app named no folder itself (only a default), the folder it was last finished in comes before that default. Pure.
+/// One candidate starting folder for an Open / Save dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartCandidate {
+    path: String,
+    /// True for an auto-jumped active rustyfiles folder (issue 5544): only chosen when confirmed as an existing directory
+    /// within a short timeout so an inaccessible or offline folder falls back cleanly instead of stalling the dialog.
+    require_confirmed: bool,
+}
+
+/// Whether a path from rustyfiles' active tab is a candidate filesystem folder an Open / Save dialog can start in (issue 5544).
+/// Virtual locations (Home, Recycle Bin, cloud) already return `None` from `Location::path()`; this also excludes
+/// remote FTP/SFTP URLs without touching the disk on the UI thread (archive paths and deleted folders are rejected off-thread
+/// by `resolve_start_folder` via `require_confirmed`). Pure.
+fn is_usable_active_folder(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && !rf_win::ftp::is_remote(path)
+}
+
+/// The folders the window may start in, in priority order (the first valid one wins):
+/// 1. The folder pinned for this app (`dialog_folders`).
+/// 2. When `dialog_auto_jump` is on (`active` is `Some`), the active rustyfiles folder (ahead of any folder set by the calling app).
+/// 3. When the app named no folder itself (`folder_from_app == Some(false)`), the folder it last finished in (`dialog_last_folders`).
+/// 4. The folder sent by the calling app (`req.folder`). Pure.
 ///
 /// WHY (HANO on Discord, 2026-12-05: "possible to have the file save the previous folder for open and save dialogs?"). Windows' own
 /// dialog keeps, per program, the folder it was last used in, and starts there when the program asks for no folder. rustyfiles'
 /// window read that memory (the DLL's `GetFolder` fallback) but a pick made in it never updated it, so an app kept opening where
 /// Windows' dialog had last been, days ago.
-fn start_folders(pinned: Option<String>, last: Option<String>, req: &Request) -> Vec<String> {
-    let mut out: Vec<String> = pinned.into_iter().collect();
-    if req.folder_from_app == Some(false) {
-        out.extend(last);
+fn start_folders(pinned: Option<String>, active: Option<String>, last: Option<String>, req: &Request) -> Vec<StartCandidate> {
+    let mut out: Vec<StartCandidate> = Vec::new();
+    if let Some(p) = pinned {
+        out.push(StartCandidate { path: p, require_confirmed: false });
     }
-    out.extend(req.folder.clone());
+    if let Some(a) = active {
+        out.push(StartCandidate { path: a, require_confirmed: true });
+    }
+    if req.folder_from_app == Some(false) {
+        if let Some(l) = last {
+            out.push(StartCandidate { path: l, require_confirmed: false });
+        }
+    }
+    if let Some(f) = req.folder.clone() {
+        out.push(StartCandidate { path: f, require_confirmed: false });
+    }
     out
+}
+
+/// Picks the first usable starting folder from `candidates`, falling back to `Location::Home`. Pure.
+fn resolve_start_folder(candidates: Vec<StartCandidate>, mut check: impl FnMut(&Path, std::time::Duration) -> Option<bool>) -> Location {
+    for c in candidates {
+        let p = PathBuf::from(&c.path);
+        let ok = if c.require_confirmed {
+            check(&p, std::time::Duration::from_millis(500)) == Some(true)
+        } else {
+            // (bounded: a folder on a place that has to wake up first, a WSL distribution, must not hold the dialog's window back)
+            check(&p, std::time::Duration::from_secs(2)) != Some(false)
+        };
+        if ok {
+            return Location::Path(p);
+        }
+    }
+    Location::Home
+}
+
+fn start_folder_candidates(req: &Request, cx: &App) -> Vec<StartCandidate> {
+    let (pinned, last, auto_jump) = cx.try_global::<crate::settings::Settings>().map_or((None, None, false), |s| {
+        let key = app_key(req);
+        (s.dialog_folders.get(&key).cloned(), s.dialog_last_folders.get(&key).cloned(), s.dialog_auto_jump)
+    });
+    let active = if auto_jump {
+        crate::workspace::active_folder(cx)
+            .filter(|p| is_usable_active_folder(p))
+            .map(|p| p.display().to_string())
+    } else {
+        None
+    };
+    start_folders(pinned, active, last, req)
 }
 
 /// Whether the pointer moves to the OK button when the dialog opens. Only Save: in an Open dialog the first file is
@@ -469,19 +616,8 @@ fn finished_folder(mode: Mode, paths: &[PathBuf]) -> Option<PathBuf> {
     if mode == Mode::Folder || first.is_dir() { Some(first.clone()) } else { first.parent().map(Path::to_path_buf) }
 }
 
-fn open_window(pipe: File, req: Request, cx: &mut App) {
+fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
     crate::preview_trace::process_facts("picker: window requested");
-    // (bounded: a folder on a place that has to wake up first, a WSL distribution, must not hold the dialog's window back)
-    let (pinned, last) = cx.try_global::<crate::settings::Settings>().map_or((None, None), |s| {
-        let key = app_key(&req);
-        (s.dialog_folders.get(&key).cloned(), s.dialog_last_folders.get(&key).cloned())
-    });
-    let start = start_folders(pinned, last, &req)
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|p| crate::is_dir_bounded(p.clone(), std::time::Duration::from_secs(2)) != Some(false))
-        .map(Location::Path)
-        .unwrap_or(Location::Home);
     let title = {
         let base = if req.title.trim().is_empty() { mode_title(req.mode).to_string() } else { req.title.clone() };
         if req.app.is_empty() { base } else { format!("{base} — {}", req.app.trim_end_matches(".exe")) }
@@ -489,16 +625,22 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
     let owner = req.owner;
     // On the monitor of the window that asked, as Windows' own dialog is (issue 1022: an app on the second monitor got its Open
     // dialog in the middle of the primary one). Without an owner, or with one whose monitor the toolkit does not list: the primary.
-    let display = owner_display(owner, cx);
+    // Left on another monitor and to open where it was left (issue 5924): there.
+    let left = left_at(cx);
+    let display = left.map(|(d, _)| d).or_else(|| owner_display(owner, cx));
     // The user's placement preference decides where on that monitor's work area the dialog sits (issue 1022).
     let placement = cx.try_global::<crate::settings::Settings>().map(|s| s.dialog_placement).unwrap_or_default();
-    let bounds = placement_bounds(placement, display_area(display, cx), picker_size(display, cx));
-    let options = WindowOptions {
+    let (area, want) = (display_area(display, cx), picker_size(display, cx));
+    let bounds = match left {
+        Some((_, at)) => left_bounds(at, area, want),
+        None => placement_bounds(placement, area, want),
+    };
+    let options = gpui::WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display,
         window_min_size: Some(size(px(640.), px(400.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
-        ..gpui_kit::component::TitleBar::window_options()
+        ..rf_ui::title_bar::window_options()
     };
     // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in
     let start_path = start.path().map(Path::to_path_buf);
@@ -510,7 +652,7 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
     let pipe = RefCell::new(Some(pipe));
     let shown_hwnd = Rc::new(Cell::new(0isize));
     let sh = shown_hwnd.clone();
-    let opened = crate::look::window::open_root_window_now(options, cx, move |window, cx| {
+    let opened = rf_ui::root::open(options, cx, move |window, cx| {
         window.set_window_title(&title);
         let hwnd = crate::look::window::hwnd_of(window);
         sh.set(hwnd);
@@ -769,7 +911,7 @@ fn raise_off_thread(hwnd: isize) {
 
 /// The selected entries of the current folder, with whether each is a folder.
 fn selection(ws: &Workspace, cx: &App) -> Vec<(PathBuf, bool)> {
-    ws.active_view().read(cx).selection_with_kind()
+    ws.active_view().read(cx).picker_selection_with_kind(cx)
 }
 
 fn names_text(paths: &[PathBuf]) -> String {
@@ -821,6 +963,15 @@ pub(crate) fn save_ext(spec: &str, default_ext: &str) -> Option<String> {
     // "meow..prproj", issue 2775)
     let default_ext = default_ext.trim().trim_start_matches('.');
     first_ext(spec).or_else(|| (!default_ext.is_empty()).then(|| default_ext.to_string()))
+}
+
+/// Whether a name being saved gets the file type's extension: it has none, or what follows its last dot is neither one of the chosen
+/// type's extensions nor a type Windows knows (`known`). Outlook's "…_v2.0.xlsx" came to the box as "…_v2.0", whose ".0" counted as
+/// an extension, and the attachment was saved with none (issue 2567).
+pub(crate) fn adds_type_ext(typed: Option<&str>, spec: &str, known: impl Fn(&str) -> bool) -> bool {
+    let Some(ext) = typed.filter(|e| !e.is_empty()) else { return true };
+    let of_type = spec.split(';').map(str::trim).filter_map(|p| p.strip_prefix("*.")).any(|e| e.eq_ignore_ascii_case(ext));
+    !of_type && !known(ext)
 }
 
 /// The name box's text after the file type changed from `old` to `new`, as Windows' own dialog does it: a name ending in one of the
@@ -909,7 +1060,7 @@ pub(crate) fn suggest_key(s: &PickSession, ev: &KeyDownEvent, window: &mut Windo
 
 /// The list of suggestions, over the name box (the box is at the window's bottom).
 fn suggestions(s: &Rc<PickSession>, p: &Palette) -> Option<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     let shown = s.suggest.borrow();
     if shown.names.is_empty() {
         return None;
@@ -928,7 +1079,7 @@ fn suggestions(s: &Rc<PickSession>, p: &Palette) -> Option<AnyElement> {
             .when(shown.at == Some(i), |d| d.bg(p.selection))
             .hover(|d| d.bg(p.hover))
             .cursor_pointer()
-            .child(Icon::new(if *dir { L::Folder } else { L::File }).size(px(14.)).text_color(if *dir { p.accent } else { p.text_secondary }))
+            .child(Icon::new(if *dir { L::Folder } else { L::File }).size(icon::SM).text_color(if *dir { p.accent } else { p.text_secondary }))
             .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name.clone()))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
@@ -1159,11 +1310,14 @@ fn accept_as_typed(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wor
             if !valid_save_target(&target) {
                 return tell(t!("Dosya adı şu karakterleri içeremez: \\ / : * ? \" < > | ve nokta ile bitemez."), window, cx);
             }
-            if target.extension().is_none() {
-                let ext = save_ext(&s.patterns(), &s.req.default_ext);
-                if let Some(ext) = ext {
-                    target.set_extension(ext);
-                }
+            let typed_ext = target.extension().map(|e| e.to_string_lossy().into_owned());
+            if adds_type_ext(typed_ext.as_deref(), &s.patterns(), rf_win::shell::is_known_ext)
+                && let Some(ext) = save_ext(&s.patterns(), &s.req.default_ext)
+            {
+                // (added after the whole name: "report_v2.0" becomes "report_v2.0.xlsx", not "report_v2.xlsx")
+                let mut name = target.file_name().unwrap_or_default().to_os_string();
+                name.push(format!(".{ext}"));
+                target.set_file_name(name);
             }
             if target.exists() && s.req.overwrite_prompt {
                 confirm_overwrite(target, window, cx);
@@ -1253,8 +1407,18 @@ fn tell(msg: &str, window: &mut Window, cx: &mut App) {
     crate::prompt::show(msg.to_string(), None, None, vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))], window, cx);
 }
 
-/// The strip at the bottom of the window.
-pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
+/// The gap in the bottom row and the least width of its two buttons, in a strip `strip_w` wide: the usual ones while the row has
+/// room for them (three square buttons and a file type of 140 px beside them), less in a narrow window whose sidebar is open. The
+/// strip is what the sidebar leaves of the window, and there Cancel went past the edge (issue 4350). Pure, in logical pixels.
+fn footer_fit(strip_w: f32) -> (f32, f32) {
+    let gap = if strip_w < 480. { 6. } else { 12. };
+    (gap, ((strip_w - 32. - 3. * 36. - 6. * gap - 140.) / 2.).clamp(64., FOOTER_BUTTON_W))
+}
+
+const FOOTER_BUTTON_W: f32 = 104.;
+
+/// The strip at the bottom of the window, `strip_w` wide.
+pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, strip_w: f32, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
     sync_name(ws, s, window, cx);
     // the names offered go with the keyboard, and with the folder they are in
     if !s.name.read(cx).focus_handle(cx).is_focused(window) || ws.active_view().read(cx).current_dir() != s.suggest.borrow().dir {
@@ -1276,8 +1440,8 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         let me = cx.entity().downgrade();
         let filters = s.req.filters.clone();
         let sel = s.filter_ix.get();
-        // 36 px like the name field and the buttons beside it
-        div().w(px(240.)).flex_shrink(1.).min_w(px(140.)).child(crate::select_box::select_box_h("pick-filter", p, current, 36., move |_| {
+        // 36 px like the name field and the buttons beside it; as wide as its column, not over the button beside it (issue 4350)
+        div().w(px(240.)).flex_shrink(1.).min_w(px(64.)).child(crate::select_box::select_box_fill("pick-filter", p, current, 36., move |_| {
             filters
                 .iter()
                 .enumerate()
@@ -1292,14 +1456,17 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
                 .collect()
         }))
     });
+    let (gap, button_w) = footer_fit(strip_w);
+    let tight = button_w < FOOTER_BUTTON_W;
     let button = |id: &'static str, label: SharedString, primary: bool| {
         div()
             .id(id)
             .h(px(36.))
-            .min_w(px(104.))
+            .min_w(px(button_w))
             .px_4()
+            .when(tight, |d| d.px_2())
             .flex()
-            .flex_shrink_0()
+            .flex_shrink(if tight { 1. } else { 0. })
             .items_center()
             .justify_center()
             .rounded(theme::RADIUS_SM)
@@ -1307,13 +1474,13 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
             .cursor_pointer()
             .when(primary, |d| d.bg(p.accent).text_color(p.accent_text).font_weight(FontWeight::SEMIBOLD).hover(|d| d.opacity(0.9)))
             .when(!primary, |d| d.border_1().border_color(p.border).bg(p.card_bg).hover(|d| d.bg(p.hover)))
-            .child(label)
+            .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
     };
     // Two rows, as Windows' own dialog has them: the name over the whole width (it had what the type box and the buttons left over,
     // less its label), then the window's switches, the file type, and the buttons at the right.
     //   [ 🗎 name ……………………………………………………… ]
     //   [pin][Windows]  [ file type ▾ ]        [ Save ] [ Cancel ]
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     let icon = if s.req.mode == Mode::Folder { L::Folder } else { L::File };
     let prefix = div().pl_1().pr_1().text_color(p.text_secondary).child(Icon::new(icon).size(px(15.)));
     let name_row = h_flex()
@@ -1327,7 +1494,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .border_color(p.border)
         .child(div().flex_1().min_w_0().child(
             // (right-to-left names: the selection lit where the letters are, as in the other boxes, #2015)
-            crate::rtl::selection(&s.name, rems(0.875), crate::text_menu::input(&s.name).appearance(false).prefix(prefix)),
+            crate::text_menu::input(&s.name).appearance(false).prefix(prefix),
         ))
         .relative()
         .key_context(crate::actions::PICK_NAME_CTX)
@@ -1346,12 +1513,12 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .border_color(p.border)
         .bg(p.card_bg)
         .hover(|d| d.bg(p.hover))
-        .child(Icon::new(L::FolderOpen).size(px(16.)).text_color(p.text_secondary))
-        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Quick jump (Ctrl+G)")).build(w, cx))
+        .child(Icon::new(L::FolderOpen).size(icon::MD).text_color(p.text_secondary))
+        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Quick jump (Ctrl+G)"), cx))
         .on_click(cx.listener(|ws, _, window, cx| ws.toggle_quick_jump(window, cx)));
     let action_row = h_flex()
         .w_full()
-        .gap_3()
+        .gap(px(gap))
         .items_center()
         .children(start_pin(ws, s, p, cx))
         .children(windows_dialog_button(s, p, cx))
@@ -1391,7 +1558,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{SUGGESTED, folder_choice, name_after_folder, names_text, parse_names, renamed_for_type, resolve, save_ext, suggested, typed_shortcut, valid_save_target};
+    use super::{SUGGESTED, adds_type_ext, folder_choice, name_after_folder, names_text, parse_names, renamed_for_type, resolve, save_ext, suggested, typed_shortcut, valid_save_target};
 
     /// A name typed into the file name box may be a shortcut's (a folder of shortcuts to get around with, as in Windows' own
     /// dialog): "Projects" names "Projects.lnk" when there is one, and "Projects.lnk" itself; a path too.
@@ -1433,6 +1600,17 @@ mod tests {
         assert!(valid_save_target(Path::new(r"\\server\share\a b.pdf")));
     }
 
+    /// Issue 2567: a last part that is no file type is part of the name, and the type's extension goes after it.
+    #[test]
+    fn a_version_number_at_the_end_of_a_name_is_not_its_extension() {
+        let known = |e: &str| ["xlsx", "txt", "png"].contains(&e);
+        assert!(adds_type_ext(Some("0"), "*.xlsx", known), "report_v2.0");
+        assert!(adds_type_ext(None, "*.xlsx", known));
+        assert!(!adds_type_ext(Some("XLSX"), "*.xlsx", known), "the type's own extension stays");
+        assert!(!adds_type_ext(Some("txt"), "*.xlsx", known), "a known type typed on purpose stays");
+        assert!(!adds_type_ext(Some("prproj"), "*.prproj", |_| false), "the chosen type's own, even unregistered");
+    }
+
     /// Issue 424: the chosen file type decides the extension, as in Windows' own dialog.
     #[test]
     fn the_chosen_file_type_gives_the_extension() {
@@ -1449,6 +1627,14 @@ mod tests {
         assert_eq!(renamed_for_type("my.photo.png", "*.png", "*.webp").as_deref(), Some("my.photo.webp"));
     }
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_button_of_an_open_dialog_selects_unless_the_app_names_it() {
+        use rustyfiles_dialog::proto::{Mode, Request};
+        let open = Request { mode: Mode::Open, ..Default::default() };
+        assert_eq!(super::ok_label(&open), crate::t!("Seç"));
+        assert_eq!(super::ok_label(&Request { ok_label: "&Open".into(), ..open }), "Open", "the app's own words stay");
+    }
 
     #[test]
     fn a_folder_typed_as_the_name_gives_the_save_name_back() {
@@ -1539,22 +1725,103 @@ fn dialog_log(line: &str) {
 
 #[cfg(test)]
 mod start_folder_tests {
-    use super::{finished_folder, start_folders};
+    use super::{StartCandidate, finished_folder, is_usable_active_folder, resolve_start_folder, start_folders};
+    use rf_core::history::Location;
     use rustyfiles_dialog::proto::{Mode, Request};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn req(folder: Option<&str>, from_app: Option<bool>) -> Request {
         Request { folder: folder.map(Into::into), folder_from_app: from_app, ..Default::default() }
+    }
+
+    fn paths(candidates: Vec<StartCandidate>) -> Vec<String> {
+        candidates.into_iter().map(|c| c.path).collect()
     }
 
     /// HANO on Discord: an app that names no folder of its own starts where the last pick for it ended.
     #[test]
     fn the_last_folder_comes_before_a_default_but_not_before_the_apps_choice_or_a_pin() {
         let last = || Some(r"D:\Projects".to_string());
-        assert_eq!(start_folders(None, last(), &req(Some(r"C:\Users\me\Documents"), Some(false))), [r"D:\Projects", r"C:\Users\me\Documents"]);
-        assert_eq!(start_folders(None, last(), &req(Some(r"C:\Work"), Some(true))), [r"C:\Work"], "the app's own folder wins");
-        assert_eq!(start_folders(Some(r"E:\Pinned".into()), last(), &req(None, Some(false))), [r"E:\Pinned", r"D:\Projects"]);
-        assert_eq!(start_folders(None, last(), &req(Some(r"C:\Old"), None)), [r"C:\Old"], "an older DLL: as before");
+        assert_eq!(paths(start_folders(None, None, last(), &req(Some(r"C:\Users\me\Documents"), Some(false)))), [r"D:\Projects", r"C:\Users\me\Documents"]);
+        assert_eq!(paths(start_folders(None, None, last(), &req(Some(r"C:\Work"), Some(true)))), [r"C:\Work"], "the app's own folder wins");
+        assert_eq!(paths(start_folders(Some(r"E:\Pinned".into()), None, last(), &req(None, Some(false)))), [r"E:\Pinned", r"D:\Projects"]);
+        assert_eq!(paths(start_folders(None, None, last(), &req(Some(r"C:\Old"), None))), [r"C:\Old"], "an older DLL: as before");
+    }
+
+    /// Issue 5544: auto-jump puts the active rustyfiles folder ahead of the app's own folder and last/default folders,
+    /// while still keeping per-app pinned folders first.
+    #[test]
+    fn auto_jump_precedence_overrides_app_folder_but_respects_pins() {
+        let active = || Some(r"F:\ActiveTab".to_string());
+        let last = || Some(r"D:\LastUsed".to_string());
+        // Common case: app gave only a default folder -> active rustyfiles folder comes first
+        let c = start_folders(None, active(), last(), &req(Some(r"C:\Users\me\Documents"), Some(false)));
+        assert_eq!(paths(c.clone()), [r"F:\ActiveTab", r"D:\LastUsed", r"C:\Users\me\Documents"]);
+        assert!(c[0].require_confirmed && !c[1].require_confirmed && !c[2].require_confirmed);
+        // No folder from app at all -> active rustyfiles folder comes first
+        assert_eq!(paths(start_folders(None, active(), last(), &req(None, Some(false)))), [r"F:\ActiveTab", r"D:\LastUsed"]);
+        // Explicit initial folder from calling app (e.g. Chromium SetFolder) -> active folder wins, with app's folder as fallback
+        assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Work"), Some(true)))), [r"F:\ActiveTab", r"C:\Work"]);
+        // Per-app pinned folder -> pin still wins over auto-jump, with active folder as fallback
+        assert_eq!(
+            paths(start_folders(Some(r"E:\Pinned".into()), active(), last(), &req(Some(r"C:\Docs"), Some(false)))),
+            [r"E:\Pinned", r"F:\ActiveTab", r"D:\LastUsed", r"C:\Docs"]
+        );
+        assert_eq!(
+            paths(start_folders(Some(r"E:\Pinned".into()), active(), last(), &req(Some(r"C:\Work"), Some(true)))),
+            [r"E:\Pinned", r"F:\ActiveTab", r"C:\Work"]
+        );
+        // Older DLL without folder_from_app -> active folder wins with old folder as fallback
+        assert_eq!(paths(start_folders(None, active(), last(), &req(None, None))), [r"F:\ActiveTab"]);
+        assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Old"), None))), [r"F:\ActiveTab", r"C:\Old"]);
+    }
+
+    /// Issue 5544: an inaccessible or timed-out active folder falls back cleanly instead of sticking on a dead path,
+    /// while non-auto-jump entries keep the WSL timeout tolerance (`!= Some(false)`).
+    #[test]
+    fn resolve_start_folder_falls_back_on_missing_or_timed_out_active_folder() {
+        let cands = start_folders(None, Some(r"\\offline\share".into()), Some(r"D:\Last".into()), &req(Some(r"C:\Default"), Some(false)));
+        // Active folder times out (None) -> skipped, falls back to D:\Last
+        let chosen = resolve_start_folder(cands.clone(), |p, _| {
+            if p == Path::new(r"\\offline\share") { None } else { Some(true) }
+        });
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"D:\Last")));
+        // Active folder does not exist (Some(false)) -> skipped, falls back to D:\Last
+        let chosen = resolve_start_folder(cands, |p, _| {
+            if p == Path::new(r"\\offline\share") { Some(false) } else { Some(true) }
+        });
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"D:\Last")));
+        // Active folder confirmed -> selected
+        let ok_cands = start_folders(None, Some(r"F:\Active".into()), Some(r"D:\Last".into()), &req(None, Some(false)));
+        let chosen = resolve_start_folder(ok_cands, |_, _| Some(true));
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"F:\Active")));
+        // Non-auto-jump WSL folder timing out (None) is still allowed through
+        let wsl = start_folders(None, None, None, &req(Some(r"\\wsl$\Ubuntu\home"), Some(true)));
+        assert_eq!(resolve_start_folder(wsl, |_, _| None), Location::Path(PathBuf::from(r"\\wsl$\Ubuntu\home")));
+        // All candidates invalid -> falls back to Home
+        let bad = start_folders(None, Some(r"Z:\Gone".into()), Some(r"Y:\Gone".into()), &req(None, Some(false)));
+        assert_eq!(resolve_start_folder(bad, |_, _| Some(false)), Location::Home);
+    }
+
+    #[test]
+    fn active_folder_filter_rejects_empty_remote_and_archive_paths() {
+        assert!(is_usable_active_folder(Path::new(r"C:\Users\me\Documents")));
+        assert!(is_usable_active_folder(Path::new(r"\\server\share\docs")));
+        assert!(!is_usable_active_folder(Path::new("")));
+        assert!(!is_usable_active_folder(Path::new("ftp://example.com/pub")));
+        assert!(!is_usable_active_folder(Path::new("sftp://host/home/user")));
+        // Archive roots and paths inside archives are not real directories, so off-thread confirmation rejects them
+        let root = std::env::temp_dir().join(format!("rf-picker-autojump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = root.join("pack.zip");
+        std::fs::write(&archive, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+        for inside in [archive.clone(), archive.join("sub")] {
+            let cands = start_folders(None, Some(inside.display().to_string()), Some(root.display().to_string()), &req(None, Some(false)));
+            let chosen = resolve_start_folder(cands, |p, limit| crate::is_dir_bounded(p.to_path_buf(), limit));
+            assert_eq!(chosen, Location::Path(root.clone()), "archive path {inside:?} falls back to real folder");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Minimal header-only duration reader for ISO BMFF (MP4/MOV/M4V/M4A/3GP) and Matroska/WebM (MKV/WebM/MKA).
+//! Minimal header-only media probe for ISO BMFF (MP4/MOV/M4V/M4A/3GP) and Matroska/WebM (MKV/WebM/MKA):
+//! duration, and for the video track its frame size and frame rate.
 //!
 //! Those two containers account for the vast majority of large video clip folders (camera/phone/export MP4 & MOV,
 //! OBS/web MKV & WebM). Reading their duration headers directly avoids queueing hundreds of sequential COM calls on
@@ -7,6 +8,10 @@
 //! `None` so callers fall back to Windows' `System.Media.Duration` (`rf_win::propcols::SystemSource`).
 //!
 //! Never scans multi-GB payloads: seeks straight past `mdat` boxes and stops immediately at Matroska `Cluster`.
+//!
+//! The frame size and rate exist for the video property columns (issue 2852): those columns read
+//! Windows' property handlers, and a file whose handler is missing (MKV without the optional Web
+//! Media Extensions, ProRes in MOV) shows blank cells although its own header carries the values.
 
 #![forbid(unsafe_code)]
 
@@ -17,29 +22,81 @@ use std::path::Path;
 /// Windows 100-nanosecond ticks per second (`System.Media.Duration` unit).
 const TICKS_PER_SEC: u128 = 10_000_000;
 
+/// What a file's own header says about it, in the units Windows' video properties use, so a value
+/// from here can stand in for one the property handler did not give (issue 2852). A field is `None`
+/// when the header does not carry it or the file is not a container read here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaProbe {
+    /// `System.Media.Duration`: 100-nanosecond ticks.
+    pub duration_100ns: Option<u64>,
+    /// `System.Video.FrameWidth`: pixels.
+    pub width: Option<u32>,
+    /// `System.Video.FrameHeight`: pixels.
+    pub height: Option<u32>,
+    /// `System.Video.FrameRate`: frames per second times 1000 (29.97 fps is 29970).
+    pub frame_rate_milli: Option<u32>,
+}
+
+impl MediaProbe {
+    pub fn is_empty(&self) -> bool {
+        *self == MediaProbe::default()
+    }
+}
+
 /// Exact duration in 100-nanosecond ticks from MP4/MOV or MKV/WebM headers, or `None` to fall back to the OS.
 pub fn duration_100ns(path: &Path) -> Option<u64> {
-    let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    duration_100ns_reader(&mut f, len)
+    probe(path).duration_100ns
 }
 
 /// Exact duration in 100-nanosecond ticks from any seekable reader of known byte length `file_len`.
 pub fn duration_100ns_reader<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<u64> {
-    if file_len < 16 {
-        return None;
-    }
-    r.seek(SeekFrom::Start(0)).ok()?;
-    let mut head = [0u8; 16];
-    r.read_exact(&mut head).ok()?;
+    probe_reader(r, file_len).duration_100ns
+}
 
+/// The header probe of a file; every field `None` for a container not read here.
+pub fn probe(path: &Path) -> MediaProbe {
+    let Ok(mut f) = File::open(path) else { return MediaProbe::default() };
+    let Ok(md) = f.metadata() else { return MediaProbe::default() };
+    probe_reader(&mut f, md.len())
+}
+
+/// The header probe from any seekable reader of known byte length `file_len`.
+pub fn probe_reader<R: Read + Seek>(r: &mut R, file_len: u64) -> MediaProbe {
+    if file_len < 16 {
+        return MediaProbe::default();
+    }
+    let mut head = [0u8; 16];
+    if r.seek(SeekFrom::Start(0)).is_err() || r.read_exact(&mut head).is_err() {
+        return MediaProbe::default();
+    }
     if head[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return parse_matroska(r, file_len);
     }
     if matches!(&head[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot" | b"uuid") {
         return parse_isobmff(r, file_len);
     }
-    None
+    MediaProbe::default()
+}
+
+/// Frames per second times 1000 from a ratio, rounded; nothing for a rate no video has, which a
+/// broken or placeholder header field would otherwise invent.
+fn frame_rate_milli(num: u128, den: u128) -> Option<u32> {
+    if num == 0 || den == 0 {
+        return None;
+    }
+    let milli = (num + den / 2) / den;
+    (1..=1_000_000u128).contains(&milli).then(|| milli as u32)
+}
+
+fn read_at<R: Read + Seek>(r: &mut R, pos: u64, buf: &mut [u8]) -> Option<()> {
+    r.seek(SeekFrom::Start(pos)).ok()?;
+    r.read_exact(buf).ok()
+}
+
+fn u32_at<R: Read + Seek>(r: &mut R, pos: u64) -> Option<u32> {
+    let mut b = [0u8; 4];
+    read_at(r, pos, &mut b)?;
+    Some(u32::from_be_bytes(b))
 }
 
 #[inline]
@@ -86,22 +143,39 @@ fn read_iso_box<R: Read + Seek>(r: &mut R, pos: u64, limit: u64) -> Option<([u8;
     (end <= limit && end > pos && payload <= end).then_some((kind, payload, end))
 }
 
-fn parse_isobmff<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<u64> {
+fn parse_isobmff<R: Read + Seek>(r: &mut R, file_len: u64) -> MediaProbe {
     let mut pos = 0u64;
     for _ in 0..128 {
         if pos >= file_len {
             break;
         }
-        let (kind, payload, end) = read_iso_box(r, pos, file_len)?;
+        let Some((kind, payload, end)) = read_iso_box(r, pos, file_len) else { break };
         if &kind == b"moov" {
             return parse_moov(r, payload, end);
         }
         pos = end;
     }
+    MediaProbe::default()
+}
+
+/// The payload range of the first child box of `want` between `start` and `end`.
+fn find_iso_box<R: Read + Seek>(r: &mut R, start: u64, end: u64, want: &[u8; 4]) -> Option<(u64, u64)> {
+    let mut pos = start;
+    for _ in 0..64 {
+        if pos >= end {
+            break;
+        }
+        let (kind, payload, box_end) = read_iso_box(r, pos, end)?;
+        if &kind == want {
+            return Some((payload, box_end));
+        }
+        pos = box_end;
+    }
     None
 }
 
-fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Option<u64> {
+fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> MediaProbe {
+    let mut probe = MediaProbe::default();
     let mut timescale: Option<u32> = None;
     let mut zero_mvhd = false;
     let mut mehd_dur: Option<u64> = None;
@@ -111,62 +185,165 @@ fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Option<u64> {
         if pos >= end {
             break;
         }
-        let (kind, payload, box_end) = read_iso_box(r, pos, end)?;
+        let Some((kind, payload, box_end)) = read_iso_box(r, pos, end) else { break };
         match &kind {
             b"mvhd" => {
-                let len = box_end - payload;
-                if len < 20 {
-                    return None;
-                }
-                r.seek(SeekFrom::Start(payload)).ok()?;
-                let mut v = [0u8; 1];
-                r.read_exact(&mut v).ok()?;
-                let (ts, dur) = match v[0] {
-                    0 => {
-                        let mut b = [0u8; 19];
-                        r.read_exact(&mut b).ok()?;
-                        let ts = u32::from_be_bytes([b[11], b[12], b[13], b[14]]);
-                        let d = u32::from_be_bytes([b[15], b[16], b[17], b[18]]);
-                        if d == u32::MAX {
-                            return None;
-                        }
-                        (ts, u64::from(d))
+                if let Some((ts, dur)) = parse_mvhd(r, payload, box_end) {
+                    if dur > 0 {
+                        probe.duration_100ns = ratio_to_ticks(u128::from(dur) * TICKS_PER_SEC, u128::from(ts));
+                    } else {
+                        // a fragmented file leaves the duration to mvex/mehd, in this timescale
+                        timescale = Some(ts);
+                        zero_mvhd = true;
                     }
-                    1 => {
-                        if len < 32 {
-                            return None;
-                        }
-                        let mut b = [0u8; 31];
-                        r.read_exact(&mut b).ok()?;
-                        let ts = u32::from_be_bytes([b[19], b[20], b[21], b[22]]);
-                        let d = u64::from_be_bytes([b[23], b[24], b[25], b[26], b[27], b[28], b[29], b[30]]);
-                        if d == u64::MAX {
-                            return None;
-                        }
-                        (ts, d)
-                    }
-                    _ => return None,
-                };
-                if ts == 0 {
-                    return None;
                 }
-                if dur > 0 {
-                    return ratio_to_ticks(u128::from(dur) * TICKS_PER_SEC, u128::from(ts));
-                }
-                timescale = Some(ts);
-                zero_mvhd = true;
             }
             b"mvex" if mehd_dur.is_none() => {
                 mehd_dur = parse_mvex_mehd(r, payload, box_end);
             }
+            b"trak" => {
+                // the first video track that says anything wins; an audio track's empty tkhd
+                // size must not stand in for the picture (issue 2852)
+                let t = parse_trak(r, payload, box_end);
+                if t.is_video {
+                    if probe.width.is_none() {
+                        probe.width = t.width;
+                    }
+                    if probe.height.is_none() {
+                        probe.height = t.height;
+                    }
+                    if probe.frame_rate_milli.is_none() {
+                        probe.frame_rate_milli = t.frame_rate_milli;
+                    }
+                }
+            }
             _ => {}
-        }
-        if zero_mvhd && let (Some(ts), Some(dur)) = (timescale, mehd_dur) {
-            return ratio_to_ticks(u128::from(dur) * TICKS_PER_SEC, u128::from(ts));
         }
         pos = box_end;
     }
-    None
+    if probe.duration_100ns.is_none() && zero_mvhd && let (Some(ts), Some(dur)) = (timescale, mehd_dur) {
+        probe.duration_100ns = ratio_to_ticks(u128::from(dur) * TICKS_PER_SEC, u128::from(ts));
+    }
+    probe
+}
+
+/// `mvhd`'s (timescale, duration); the all-ones duration is the format's "unknown", not a length.
+fn parse_mvhd<R: Read + Seek>(r: &mut R, payload: u64, end: u64) -> Option<(u32, u64)> {
+    let len = end - payload;
+    if len < 20 {
+        return None;
+    }
+    let mut v = [0u8; 1];
+    read_at(r, payload, &mut v)?;
+    let (ts, dur) = match v[0] {
+        0 => {
+            let ts = u32_at(r, payload + 12)?;
+            let d = u32_at(r, payload + 16)?;
+            if d == u32::MAX {
+                return None;
+            }
+            (ts, u64::from(d))
+        }
+        1 => {
+            if len < 32 {
+                return None;
+            }
+            let ts = u32_at(r, payload + 20)?;
+            let mut b = [0u8; 8];
+            read_at(r, payload + 24, &mut b)?;
+            let d = u64::from_be_bytes(b);
+            if d == u64::MAX {
+                return None;
+            }
+            (ts, d)
+        }
+        _ => return None,
+    };
+    (ts > 0).then_some((ts, dur))
+}
+
+#[derive(Default)]
+struct TrackInfo {
+    is_video: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    frame_rate_milli: Option<u32>,
+}
+
+fn parse_trak<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> TrackInfo {
+    let mut t = TrackInfo::default();
+    let mut pos = start;
+    for _ in 0..64 {
+        if pos >= end {
+            break;
+        }
+        let Some((kind, payload, box_end)) = read_iso_box(r, pos, end) else { break };
+        match &kind {
+            // width and height are tkhd's last two fields, 16.16 fixed-point display size
+            b"tkhd" if box_end - payload >= 8 => {
+                t.width = u32_at(r, box_end - 8).map(|v| v >> 16).filter(|&v| v > 0);
+                t.height = u32_at(r, box_end - 4).map(|v| v >> 16).filter(|&v| v > 0);
+            }
+            b"mdia" => parse_mdia(r, payload, box_end, &mut t),
+            _ => {}
+        }
+        pos = box_end;
+    }
+    t
+}
+
+fn parse_mdia<R: Read + Seek>(r: &mut R, start: u64, end: u64, t: &mut TrackInfo) {
+    let mut timescale: Option<u32> = None;
+    let mut first_delta: Option<u32> = None;
+    let mut pos = start;
+    for _ in 0..64 {
+        if pos >= end {
+            break;
+        }
+        let Some((kind, payload, box_end)) = read_iso_box(r, pos, end) else { break };
+        match &kind {
+            // hdlr: version/flags, a reserved word, then the handler type ('vide', 'soun', ...)
+            b"hdlr" if box_end - payload >= 12 => {
+                let mut h = [0u8; 4];
+                if read_at(r, payload + 8, &mut h).is_some() {
+                    t.is_video = &h == b"vide";
+                }
+            }
+            b"mdhd" => timescale = parse_mdhd_timescale(r, payload, box_end),
+            b"minf" => first_delta = parse_minf_first_delta(r, payload, box_end),
+            _ => {}
+        }
+        pos = box_end;
+    }
+    // the first stts entry is one frame's length in mdhd timescale units for the constant-rate
+    // files cameras and editors write; a variable-rate file gets its opening rate (issue 2852)
+    if let (Some(ts), Some(delta)) = (timescale, first_delta) {
+        t.frame_rate_milli = frame_rate_milli(u128::from(ts) * 1000, u128::from(delta));
+    }
+}
+
+fn parse_mdhd_timescale<R: Read + Seek>(r: &mut R, payload: u64, end: u64) -> Option<u32> {
+    let len = end - payload;
+    let mut v = [0u8; 1];
+    read_at(r, payload, &mut v)?;
+    let ts = match v[0] {
+        0 if len >= 16 => u32_at(r, payload + 12)?,
+        1 if len >= 24 => u32_at(r, payload + 20)?,
+        _ => return None,
+    };
+    (ts > 0).then_some(ts)
+}
+
+/// `minf/stbl/stts`'s first entry delta: how long the first run of frames lasts, in timescale units.
+fn parse_minf_first_delta<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Option<u32> {
+    let (stbl, stbl_end) = find_iso_box(r, start, end, b"stbl")?;
+    let (stts, stts_end) = find_iso_box(r, stbl, stbl_end, b"stts")?;
+    // version/flags, entry count, then (sample count, delta) pairs
+    if stts_end - stts < 16 || u32_at(r, stts + 4)? == 0 {
+        return None;
+    }
+    let delta = u32_at(r, stts + 12)?;
+    (delta > 0).then_some(delta)
 }
 
 fn parse_mvex_mehd<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Option<u64> {
@@ -215,6 +392,13 @@ const EBML_ID_INFO: u32 = 0x1549_A966;
 const EBML_ID_TIMESTAMP_SCALE: u32 = 0x2AD7_B1;
 const EBML_ID_DURATION: u32 = 0x4489;
 const EBML_ID_CLUSTER: u32 = 0x1F43_B675;
+const EBML_ID_TRACKS: u32 = 0x1654_AE6B;
+const EBML_ID_TRACK_ENTRY: u32 = 0xAE;
+const EBML_ID_TRACK_TYPE: u32 = 0x83;
+const EBML_ID_DEFAULT_DURATION: u32 = 0x23E3_83;
+const EBML_ID_VIDEO: u32 = 0xE0;
+const EBML_ID_PIXEL_WIDTH: u32 = 0xB0;
+const EBML_ID_PIXEL_HEIGHT: u32 = 0xBA;
 
 fn read_ebml_id<R: Read>(r: &mut R) -> Option<(u32, u64)> {
     let mut b0 = [0u8; 1];
@@ -282,14 +466,36 @@ fn read_ebml_float<R: Read>(r: &mut R, size: u64) -> Option<f64> {
     }
 }
 
-fn parse_matroska<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<u64> {
-    r.seek(SeekFrom::Start(0)).ok()?;
-    let (id, il) = read_ebml_id(r)?;
-    if id != EBML_ID_HEADER {
+/// One EBML element at `pos`: (id, data start, element end). An unknown size is no element here:
+/// what follows it cannot be found without reading the payload, which this reader never does.
+fn ebml_elem_at<R: Read + Seek>(r: &mut R, pos: u64, limit: u64) -> Option<(u32, u64, u64)> {
+    if pos >= limit {
         return None;
     }
-    let (sz, sl) = read_ebml_size(r)?;
-    let mut pos = il.checked_add(sl)?.checked_add(sz?)?;
+    r.seek(SeekFrom::Start(pos)).ok()?;
+    let (id, il) = read_ebml_id(r)?;
+    let (sz_opt, sl) = read_ebml_size(r)?;
+    let data = pos.checked_add(il)?.checked_add(sl)?;
+    let elem_end = data.checked_add(sz_opt?)?;
+    (data <= limit && elem_end <= limit && elem_end > pos).then_some((id, data, elem_end))
+}
+
+fn ebml_uint_at<R: Read + Seek>(r: &mut R, data: u64, elem_end: u64) -> Option<u64> {
+    r.seek(SeekFrom::Start(data)).ok()?;
+    read_ebml_uint(r, elem_end - data)
+}
+
+fn parse_matroska<R: Read + Seek>(r: &mut R, file_len: u64) -> MediaProbe {
+    let mut probe = MediaProbe::default();
+    if r.seek(SeekFrom::Start(0)).is_err() {
+        return probe;
+    }
+    let Some((id, il)) = read_ebml_id(r) else { return probe };
+    if id != EBML_ID_HEADER {
+        return probe;
+    }
+    let Some((sz, sl)) = read_ebml_size(r) else { return probe };
+    let Some(mut pos) = il.checked_add(sl).and_then(|p| sz.and_then(|sz| p.checked_add(sz))) else { return probe };
 
     // Find Segment (normally immediately after the EBML header).
     let mut seg_start = None;
@@ -298,12 +504,14 @@ fn parse_matroska<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<u64> {
         if pos >= file_len {
             break;
         }
-        r.seek(SeekFrom::Start(pos)).ok()?;
-        let (id, il) = read_ebml_id(r)?;
-        let (sz_opt, sl) = read_ebml_size(r)?;
-        let data = pos.checked_add(il)?.checked_add(sl)?;
+        if r.seek(SeekFrom::Start(pos)).is_err() {
+            return probe;
+        }
+        let Some((id, il)) = read_ebml_id(r) else { return probe };
+        let Some((sz_opt, sl)) = read_ebml_size(r) else { return probe };
+        let Some(data) = pos.checked_add(il).and_then(|p| p.checked_add(sl)) else { return probe };
         if data > file_len {
-            return None;
+            return probe;
         }
         if id == EBML_ID_SEGMENT {
             seg_start = Some(data);
@@ -312,40 +520,98 @@ fn parse_matroska<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<u64> {
             }
             break;
         }
-        pos = data.checked_add(sz_opt?)?;
+        let Some(next) = sz_opt.and_then(|sz| data.checked_add(sz)) else { return probe };
+        pos = next;
     }
 
-    // Walk direct children of Segment until Info; stop immediately at Cluster so we never scan payloads.
-    let mut pos = seg_start?;
+    // Walk direct children of Segment for Info (duration) and Tracks (frame size and rate);
+    // stop immediately at Cluster so we never scan payloads. Either may come first.
+    let Some(mut pos) = seg_start else { return probe };
     for _ in 0..64 {
         if pos >= seg_end {
             break;
         }
-        r.seek(SeekFrom::Start(pos)).ok()?;
-        let (id, il) = read_ebml_id(r)?;
-        let (sz_opt, sl) = read_ebml_size(r)?;
-        let data = pos.checked_add(il)?.checked_add(sl)?;
-        if data > seg_end || id == EBML_ID_CLUSTER {
+        let Some((id, data, elem_end)) = ebml_elem_at(r, pos, seg_end) else { break };
+        if id == EBML_ID_CLUSTER {
             break;
         }
-        let sz = sz_opt?;
-        let elem_end = data.checked_add(sz)?;
-        if elem_end > seg_end || elem_end <= pos {
-            break;
+        match id {
+            EBML_ID_INFO if probe.duration_100ns.is_none() => {
+                let sz = elem_end - data;
+                probe.duration_100ns = if sz <= 256 * 1024 {
+                    let mut buf = vec![0u8; sz as usize];
+                    read_at(r, data, &mut buf).and_then(|()| parse_mkv_info(&mut Cursor::new(buf.as_slice()), 0, sz))
+                } else {
+                    parse_mkv_info(r, data, elem_end)
+                };
+            }
+            EBML_ID_TRACKS if probe.width.is_none() && probe.height.is_none() && probe.frame_rate_milli.is_none() => {
+                let (w, h, fps) = parse_mkv_tracks(r, data, elem_end);
+                probe.width = w;
+                probe.height = h;
+                probe.frame_rate_milli = fps;
+            }
+            _ => {}
         }
-        if id == EBML_ID_INFO {
-            return if sz <= 256 * 1024 {
-                r.seek(SeekFrom::Start(data)).ok()?;
-                let mut buf = vec![0u8; sz as usize];
-                r.read_exact(&mut buf).ok()?;
-                parse_mkv_info(&mut Cursor::new(buf.as_slice()), 0, sz)
-            } else {
-                parse_mkv_info(r, data, elem_end)
-            };
+        if probe.duration_100ns.is_some() && probe.width.is_some() && probe.height.is_some() && probe.frame_rate_milli.is_some() {
+            break;
         }
         pos = elem_end;
     }
-    None
+    probe
+}
+
+/// The first video track's (width, height, frame rate), from `Tracks`.
+fn parse_mkv_tracks<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let mut pos = start;
+    for _ in 0..64 {
+        let Some((id, data, elem_end)) = ebml_elem_at(r, pos, end) else { break };
+        if id == EBML_ID_TRACK_ENTRY && let Some(found) = parse_mkv_track(r, data, elem_end) {
+            return found;
+        }
+        pos = elem_end;
+    }
+    (None, None, None)
+}
+
+/// One `TrackEntry`, when it is the video track. A track with a `Video` element but no
+/// `TrackType` (the type is mandatory, some writers still leave it out) counts as video.
+fn parse_mkv_track<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Option<(Option<u32>, Option<u32>, Option<u32>)> {
+    let mut track_type: Option<u64> = None;
+    let mut default_duration: Option<u64> = None;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut has_video = false;
+    let mut pos = start;
+    for _ in 0..128 {
+        let Some((id, data, elem_end)) = ebml_elem_at(r, pos, end) else { break };
+        match id {
+            EBML_ID_TRACK_TYPE => track_type = ebml_uint_at(r, data, elem_end),
+            // nanoseconds one frame lasts, for a constant-rate track
+            EBML_ID_DEFAULT_DURATION => default_duration = ebml_uint_at(r, data, elem_end),
+            EBML_ID_VIDEO => {
+                has_video = true;
+                let mut vpos = data;
+                for _ in 0..64 {
+                    let Some((vid, vdata, vend)) = ebml_elem_at(r, vpos, elem_end) else { break };
+                    let px = ebml_uint_at(r, vdata, vend).and_then(|v| u32::try_from(v).ok()).filter(|&v| v > 0);
+                    match vid {
+                        EBML_ID_PIXEL_WIDTH => width = px,
+                        EBML_ID_PIXEL_HEIGHT => height = px,
+                        _ => {}
+                    }
+                    vpos = vend;
+                }
+            }
+            _ => {}
+        }
+        pos = elem_end;
+    }
+    if track_type != Some(1) && !(track_type.is_none() && has_video) {
+        return None;
+    }
+    let fps = default_duration.and_then(|ns| frame_rate_milli(1_000_000_000_000, u128::from(ns)));
+    Some((width, height, fps))
 }
 
 fn parse_mkv_info<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Option<u64> {
@@ -386,13 +652,19 @@ mod tests {
     use std::io::Cursor;
 
     use super::{
-        EBML_ID_CLUSTER, EBML_ID_DURATION, EBML_ID_HEADER, EBML_ID_INFO, EBML_ID_SEGMENT, EBML_ID_TIMESTAMP_SCALE,
-        duration_100ns_reader,
+        EBML_ID_CLUSTER, EBML_ID_DEFAULT_DURATION, EBML_ID_DURATION, EBML_ID_HEADER, EBML_ID_INFO, EBML_ID_PIXEL_HEIGHT,
+        EBML_ID_PIXEL_WIDTH, EBML_ID_SEGMENT, EBML_ID_TIMESTAMP_SCALE, EBML_ID_TRACKS, EBML_ID_TRACK_ENTRY, EBML_ID_TRACK_TYPE,
+        EBML_ID_VIDEO, MediaProbe, duration_100ns_reader, probe_reader,
     };
 
     fn parse(bytes: &[u8]) -> Option<u64> {
         let mut cur = Cursor::new(bytes);
         duration_100ns_reader(&mut cur, bytes.len() as u64)
+    }
+
+    fn probe_of(bytes: &[u8]) -> MediaProbe {
+        let mut cur = Cursor::new(bytes);
+        probe_reader(&mut cur, bytes.len() as u64)
     }
 
     fn iso_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -518,5 +790,88 @@ mod tests {
         let mut bad = iso_box(b"ftyp", b"isom\0\0\0\0");
         bad.extend_from_slice(&[0, 0, 0, 4, b'm', b'o', b'o', b'v']);
         assert_eq!(parse(&bad), None);
+    }
+
+    fn tkhd(width: u32, height: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 84];
+        p[76..80].copy_from_slice(&(width << 16).to_be_bytes());
+        p[80..84].copy_from_slice(&(height << 16).to_be_bytes());
+        iso_box(b"tkhd", &p)
+    }
+
+    fn trak(handler: &[u8; 4], width: u32, height: u32, timescale: u32, delta: u32) -> Vec<u8> {
+        let mut hdlr_p = vec![0u8; 24];
+        hdlr_p[8..12].copy_from_slice(handler);
+        let mut mdhd_p = vec![0u8; 24];
+        mdhd_p[12..16].copy_from_slice(&timescale.to_be_bytes());
+        let mut stts_p = vec![0u8; 16];
+        stts_p[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stts_p[8..12].copy_from_slice(&100u32.to_be_bytes());
+        stts_p[12..16].copy_from_slice(&delta.to_be_bytes());
+        let stbl = iso_box(b"stbl", &iso_box(b"stts", &stts_p));
+        let mut mdia_p = iso_box(b"hdlr", &hdlr_p);
+        mdia_p.extend_from_slice(&iso_box(b"mdhd", &mdhd_p));
+        mdia_p.extend_from_slice(&iso_box(b"minf", &stbl));
+        let mut trak_p = tkhd(width, height);
+        trak_p.extend_from_slice(&iso_box(b"mdia", &mdia_p));
+        iso_box(b"trak", &trak_p)
+    }
+
+    fn ebml_uint_elem(id: u32, value: u64) -> Vec<u8> {
+        let bytes = value.to_be_bytes();
+        let start = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        ebml_elem(id, &bytes[start..])
+    }
+
+    /// The video columns' fallback values (issue 2852) from an MP4 header: the audio track in
+    /// front must not give its empty size or its sample rate as the picture's.
+    #[test]
+    fn isobmff_probe_reads_the_video_tracks_size_and_rate() {
+        let mut moov_p = mvhd_v0(1_000, 90_000);
+        moov_p.extend_from_slice(&trak(b"soun", 0, 0, 48_000, 1_024));
+        moov_p.extend_from_slice(&trak(b"vide", 1_920, 1_080, 30_000, 1_001));
+        let mut mp4 = iso_box(b"ftyp", b"isom\0\0\0\0");
+        mp4.extend_from_slice(&iso_box(b"moov", &moov_p));
+        assert_eq!(
+            probe_of(&mp4),
+            MediaProbe { duration_100ns: Some(900_000_000), width: Some(1_920), height: Some(1_080), frame_rate_milli: Some(29_970) }
+        );
+
+        // a zero stts delta and a zero tkhd size are no value, not a rate or a size of nothing
+        let mut moov_p = mvhd_v0(1_000, 5_000);
+        moov_p.extend_from_slice(&trak(b"vide", 0, 0, 25, 0));
+        let mut bad = iso_box(b"ftyp", b"isom\0\0\0\0");
+        bad.extend_from_slice(&iso_box(b"moov", &moov_p));
+        assert_eq!(probe_of(&bad), MediaProbe { duration_100ns: Some(50_000_000), ..MediaProbe::default() });
+
+        // cut short inside moov: nothing is invented from half a header
+        assert_eq!(probe_of(&mp4[..mp4.len() / 2]), MediaProbe::default());
+        assert_eq!(probe_of(&[0u8; 64]), MediaProbe::default());
+    }
+
+    #[test]
+    fn matroska_probe_reads_the_video_tracks_size_and_rate() {
+        let audio = ebml_elem(EBML_ID_TRACK_ENTRY, &ebml_uint_elem(EBML_ID_TRACK_TYPE, 2));
+        let mut video_p = ebml_uint_elem(EBML_ID_TRACK_TYPE, 1);
+        video_p.extend_from_slice(&ebml_uint_elem(EBML_ID_DEFAULT_DURATION, 33_333_333));
+        let mut video_elem_p = ebml_uint_elem(EBML_ID_PIXEL_WIDTH, 1_280);
+        video_elem_p.extend_from_slice(&ebml_uint_elem(EBML_ID_PIXEL_HEIGHT, 720));
+        video_p.extend_from_slice(&ebml_elem(EBML_ID_VIDEO, &video_elem_p));
+        let mut tracks_p = audio;
+        tracks_p.extend_from_slice(&ebml_elem(EBML_ID_TRACK_ENTRY, &video_p));
+        let info = ebml_elem(EBML_ID_INFO, &ebml_elem(EBML_ID_DURATION, &5_000.0f64.to_be_bytes()));
+        let mkv = mkv_file(&[info.clone(), ebml_elem(EBML_ID_TRACKS, &tracks_p)]);
+        assert_eq!(
+            probe_of(&mkv),
+            MediaProbe { duration_100ns: Some(50_000_000), width: Some(1_280), height: Some(720), frame_rate_milli: Some(30_000) }
+        );
+
+        // Tracks behind the first Cluster are payload territory: the duration still reads, the
+        // size and rate stay unknown rather than scanning the file for them
+        let behind = mkv_file(&[info, ebml_elem(EBML_ID_CLUSTER, &[0u8; 16]), ebml_elem(EBML_ID_TRACKS, &tracks_p)]);
+        assert_eq!(probe_of(&behind), MediaProbe { duration_100ns: Some(50_000_000), ..MediaProbe::default() });
+
+        // cut short: no panic, no invented size
+        assert_eq!(probe_of(&mkv[..mkv.len() / 2]).width, None);
     }
 }

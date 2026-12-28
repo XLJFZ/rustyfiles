@@ -31,14 +31,19 @@ pub use ferry::{
 };
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi::export(Display)]
 pub enum FsError {
     /// The folder is gone, or the path names something else.
     #[error("not found: {path}")]
     NotFound { path: String },
-    /// No permission (on macOS also: the app was not given access to this place in Privacy & Security).
+    /// The app was not given access to this place in Privacy & Security.
+    #[error("operation not permitted: {path}")]
+    PrivacyDenied { path: String },
+    /// The folder's mode or an access list keeps this account out.
     #[error("permission denied: {path}")]
     PermissionDenied { path: String },
-    #[error("{path}: {message}")]
+    /// The app names the folder itself.
+    #[error("{message}")]
     Other { path: String, message: String },
 }
 
@@ -47,6 +52,8 @@ impl FsError {
         let path = path.display().to_string();
         match e.kind() {
             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => FsError::NotFound { path },
+            // EPERM and EACCES have the same kind, but only the first is Privacy & Security's answer
+            std::io::ErrorKind::PermissionDenied if e.raw_os_error() == Some(EPERM) => FsError::PrivacyDenied { path },
             std::io::ErrorKind::PermissionDenied => FsError::PermissionDenied { path },
             _ => FsError::Other { path, message: e.to_string() },
         }
@@ -351,6 +358,9 @@ pub fn set_core_texts(texts: std::collections::HashMap<String, String>) {
         rf_core::tr::set_translator(core_text);
         rf_archive::tr::set_translator(core_text);
     }
+    rf_archive::set_name_guess(rf_core::legacynames::guess);
+    #[cfg(not(windows))]
+    rf_archive::set_east_asian_names(rf_core::legacynames::east_asian);
 }
 
 static CORE_TEXTS: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
@@ -378,7 +388,8 @@ pub fn set_format_words(language: String, now: String, minute: String, hour: Str
     if WORDS.set([now, minute, hour, day]).is_err() {
         return;
     }
-    rf_core::format::set_relative_words(|kind| {
+    // (one template for each unit is all the app hands over, so the number changes nothing here)
+    rf_core::format::set_relative_words(|kind, _n| {
         let w = WORDS.get().expect("set above");
         match kind {
             Relative::Now => &w[0],
@@ -637,17 +648,32 @@ mod typeahead_tests {
     }
 }
 
+/// `EPERM` from `<sys/errno.h>`.
+const EPERM: i32 = 1;
+
 /// `UF_HIDDEN` from `<sys/stat.h>`: hidden in Finder without a leading dot (`chflags hidden`).
 const UF_HIDDEN: u32 = 0x8000;
 
 fn list(dir: &Path) -> Result<Vec<Entry>, FsError> {
-    let names: Vec<_> = fs::read_dir(dir)
+    let found: Vec<_> = fs::read_dir(dir)
         .map_err(|e| FsError::from_io(dir, e))?
-        .filter_map(|d| d.ok().map(|d| d.file_name()))
+        .filter_map(|d| d.ok())
         .collect();
     // Each stat is its own system call; on a slow volume running them side by side is what
-    // makes a big folder come up quickly.
-    Ok(names.par_iter().filter_map(|n| entry(dir, n)).collect())
+    // makes a big folder come up quickly. The entry itself carries the open folder, so its
+    // metadata is read by name inside that folder. Reading it by the full path instead drops
+    // a file whose path is too long for the share it sits on (issue 5477).
+    Ok(found.par_iter().filter_map(listed_entry).collect())
+}
+
+fn listed_entry(found: &fs::DirEntry) -> Option<Entry> {
+    let name = found.file_name();
+    let name_str = name.to_str()?;
+    let lmeta = found.metadata().ok()?;
+    let link = lmeta.file_type().is_symlink();
+    // A link to a folder opens like a folder, as in Finder; a broken link stays a file.
+    let meta = if link { fs::metadata(found.path()).unwrap_or_else(|_| lmeta.clone()) } else { lmeta.clone() };
+    Some(make_entry(name_str, &lmeta, meta))
 }
 
 fn entry(dir: &Path, name: &std::ffi::OsStr) -> Option<Entry> {
@@ -656,13 +682,18 @@ fn entry(dir: &Path, name: &std::ffi::OsStr) -> Option<Entry> {
     let lmeta = fs::symlink_metadata(&full).ok()?;
     let link = lmeta.file_type().is_symlink();
     // A link to a folder opens like a folder, as in Finder; a broken link stays a file.
-    let meta = if link { fs::metadata(&full).unwrap_or(lmeta.clone()) } else { lmeta.clone() };
+    let meta = if link { fs::metadata(&full).unwrap_or_else(|_| lmeta.clone()) } else { lmeta.clone() };
+    Some(make_entry(name_str, &lmeta, meta))
+}
+
+fn make_entry(name_str: &str, lmeta: &fs::Metadata, meta: fs::Metadata) -> Entry {
+    let link = lmeta.file_type().is_symlink();
     let kind = if meta.is_dir() { EntryKind::Dir } else { EntryKind::File };
     let ms = |t: std::io::Result<std::time::SystemTime>| {
         t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
     };
     let mut a = 0;
-    if name_str.starts_with('.') || flags(&lmeta) & UF_HIDDEN != 0 {
+    if name_str.starts_with('.') || flags(lmeta) & UF_HIDDEN != 0 {
         a |= attrs::HIDDEN;
     }
     if meta.permissions().readonly() {
@@ -677,7 +708,7 @@ fn entry(dir: &Path, name: &std::ffi::OsStr) -> Option<Entry> {
     let size = if kind == EntryKind::Dir { 0 } else { meta.len() };
     let mut e = Entry::new(name_str, kind, size, ms(meta.modified()), ms(meta.created()), a);
     e.link = link;
-    Some(e)
+    e
 }
 
 #[cfg(target_os = "macos")]
@@ -737,6 +768,35 @@ mod tests {
     }
 
     #[test]
+    fn a_link_in_a_listing_keeps_the_kind_of_its_target() {
+        let d = tempfile_dir("linkkind");
+        fs::create_dir_all(d.join("realfolder")).unwrap();
+        fs::write(d.join("realfile.txt"), b"1234567").unwrap();
+        std::os::unix::fs::symlink(d.join("realfolder"), d.join("folderlink")).unwrap();
+        std::os::unix::fs::symlink(d.join("realfile.txt"), d.join("filelink")).unwrap();
+        std::os::unix::fs::symlink(d.join("gone"), d.join("brokenlink")).unwrap();
+        let f = Folder::open(d.display().to_string(), SortColumn::Name, true, false, false).unwrap();
+        let item = |name: &str| (0..f.count()).filter_map(|r| f.item(r)).find(|i| i.name == name).unwrap();
+        assert!(item("folderlink").is_dir && item("folderlink").link);
+        assert!(!item("filelink").is_dir && item("filelink").link && item("filelink").size == 7);
+        assert!(!item("brokenlink").is_dir && item("brokenlink").link);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_shut_by_its_mode_is_not_one_macos_keeps_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile_dir("shut");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o000)).unwrap();
+        let shut = Folder::open(d.display().to_string(), SortColumn::Name, true, false, false).err();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        assert!(matches!(shut, Some(FsError::PermissionDenied { .. })), "{shut:?}");
+        let private = FsError::from_io(&d, std::io::Error::from_raw_os_error(EPERM));
+        assert!(matches!(private, FsError::PrivacyDenied { .. }), "{private:?}");
+    }
+
+    #[test]
     fn a_grouped_list_sorts_each_group_by_the_column_picked() {
         let d = tempfile_dir("grouped");
         let at = |n: &str, secs: u64| {
@@ -793,6 +853,13 @@ mod tests {
         f.arrange(SortColumn::Size, false, true, false, String::new(), None, true);
         assert_eq!(f.rows_of_items(both), [0, 1]);
         let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&b));
+    }
+
+    #[test]
+    fn errors_are_worded_without_the_path_or_the_types_name() {
+        let e = FsError::from_io(Path::new("/some/folder"), std::io::Error::other("the disk is gone"));
+        assert_eq!(e.to_string(), "the disk is gone");
+        assert_eq!(ArchiveError::PasswordNeeded.to_string(), rf_archive::PasswordError::Required.to_string());
     }
 
     fn tempfile_dir(name: &str) -> PathBuf {

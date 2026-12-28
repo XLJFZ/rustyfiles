@@ -6,9 +6,29 @@
 //! The drags switch it on and off ([`show`], [`clear`]); the islands draw it ([`overlay`], one call in each one's render). It is
 //! two small values and nothing else: at rest nothing is drawn and no frame is asked for.
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::look::Palette;
+
+/// Ends a file drag from another program that never told us it was over, at the next press of a mouse button on an island. While Windows
+/// runs such a drag it keeps the mouse to itself, so a press that arrives here means the drag is long gone; left standing, it turned the
+/// release of that press into a drop of the old files on the icon, and the click did nothing (Discord, 2026-12-28: the Dock's icons stop
+/// answering after files were dragged over them, with a pale square on the icon). In the capture phase: before the controls see the press.
+/// A drag of our own is not touched: it starts after its press.
+pub fn end_lost_drag() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_, _, window, _| {
+            window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && cx.stop_active_drag(window) {
+                    log::info!("dock: a file drag that never ended was still open at a press: ended");
+                }
+            })
+        },
+    )
+    .absolute()
+    .size_0()
+}
 
 /// What an island shows while something is in the hand.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,6 +103,33 @@ pub fn clear(cx: &mut App) {
     show(Hint::Off, Hint::Off, cx);
 }
 
+/// The "+" badge for an island that appends dropped items at its end (issue 6529).
+/// Drawn after the row of icons so the last icon never covers it, and placed at the bottom end on vertical docks.
+pub fn plus_badge(hint: Hint, pal: Palette, vertical: bool) -> Option<Div> {
+    let alpha = match hint {
+        Hint::Off => return None,
+        Hint::Can => CAN_ALPHA,
+        Hint::Over => OVER_ALPHA,
+    };
+    let box_ = if vertical {
+        div().absolute().left_0().right_0().bottom(px(6.)).flex().justify_center()
+    } else {
+        div().absolute().right(px(6.)).top_0().bottom_0().flex().items_center()
+    };
+    Some(
+        box_.child(
+            div()
+                .size(px(18.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(outline(pal, alpha))
+                .child(rf_ui::Icon::new(rf_ui::IconName::Plus).size(px(13.)).text_color(pal.fallback_fill().hsla())),
+        ),
+    )
+}
+
 /// The outline (and under the pointer the highlight) over an island's glass (`glass`: left, top, width, height in the island's
 /// window; `None` when the glass is the whole box), `None` when the island has nothing to say. Drawn under the icons.
 ///
@@ -116,7 +163,7 @@ pub fn overlay(hint: Hint, pal: Palette, glass: Option<[Pixels; 4]>, radius: Pix
                         .items_center()
                         .justify_center()
                         .bg(outline(pal, alpha))
-                        .child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Plus).size(px(13.)).text_color(pal.fallback_fill().hsla())),
+                        .child(rf_ui::Icon::new(rf_ui::IconName::Plus).size(px(13.)).text_color(pal.fallback_fill().hsla())),
                 )
         })
     };

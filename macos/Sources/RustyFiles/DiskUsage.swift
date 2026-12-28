@@ -23,6 +23,9 @@ final class DiskUsageView: FlippedView {
     private let listScroll = NSScrollView()
     private let list = DiskList()
     private let map = DiskMap()
+    private let bar = NSProgressIndicator()
+    /// Files and folders the walk has to meet, when that is known.
+    private var expected: UInt64?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -43,7 +46,11 @@ final class DiskUsageView: FlippedView {
         listScroll.drawsBackground = false
         listScroll.hasVerticalScroller = true
         listScroll.scrollerStyle = .overlay
-        [up, rescan, listScroll, map].forEach(addSubview)
+        bar.style = .bar
+        bar.minValue = 0
+        bar.maxValue = 1
+        bar.isHidden = true
+        [up, rescan, listScroll, map, bar].forEach(addSubview)
     }
 
     @available(*, unavailable)
@@ -58,6 +65,7 @@ final class DiskUsageView: FlippedView {
             stopped = existing?.isCancelled() == true
             cur = []
             scan = existing ?? DiskScan.start(root: root.path)
+            countItems(of: root)
         }
         refresh()
         return scan!
@@ -67,6 +75,7 @@ final class DiskUsageView: FlippedView {
         guard let root else { return }
         scan?.cancel()
         scan = DiskScan.start(root: root.path)
+        countItems(of: root)
         stopped = false
         cur = []
         onRescan?(scan!)
@@ -84,21 +93,82 @@ final class DiskUsageView: FlippedView {
         guard let scan else { return }
         let scanning = !stopped && !scan.isDone()
         rescan.title = scanning ? String(localized: "Stop scan") : String(localized: "Scan again")
-        if stopped || scanning {
-            items = []
-            current = nil
-            if scanning {
-                timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
-            }
-        } else {
-            current = scan.item(id: cur)
-            items = scan.children(id: cur)
+        // shown while the walk runs too (and what it had counted when it was stopped)
+        current = scan.item(id: cur)
+        items = scan.children(id: cur)
+        if scanning {
+            timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
         }
         up.isEnabled = !cur.isEmpty
+        showProgress(scan, scanning: scanning)
         list.needsDisplay = true
         needsLayout = true
         needsDisplay = true
         map.needsDisplay = true
+    }
+
+    private static let percentW: CGFloat = 44
+
+    private nonisolated static let countsKey = "diskUsageCounts"
+
+    /// Which `countItems` call is the newest: an answer to an earlier one is about another walk.
+    private var countRequest = 0
+
+    /// Sets `expected` once the count is known. It asks the volume, and a hung network volume
+    /// can take very long to answer, so not on the main thread.
+    private func countItems(of root: URL) {
+        expected = nil
+        countRequest += 1
+        let request = countRequest
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let count = Self.itemCount(of: root)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.countRequest == request else { return }
+                    self.expected = count
+                }
+            }
+        }
+    }
+
+    /// How many files and folders a walk of `root` will meet: a whole disk says it itself,
+    /// for a folder it is what the last finished scan of it met. A folder scanned for the
+    /// first time has no such number, and the bar only shows that the walk is running.
+    private nonisolated static func itemCount(of root: URL) -> UInt64? {
+        let values = try? root.resourceValues(forKeys: [.isVolumeKey, .volumeTypeNameKey])
+        if values?.isVolume == true, ["apfs", "hfs"].contains(values?.volumeTypeName ?? "") {
+            // the startup disk is two volumes, the system's and the one with the rest
+            let paths = root.path == "/" ? ["/", "/System/Volumes/Data"] : [root.path]
+            let used = paths.reduce(UInt64(0)) { sum, path in
+                guard let a = try? FileManager.default.attributesOfFileSystem(forPath: path),
+                    let all = (a[.systemNodes] as? NSNumber)?.uint64Value,
+                    let free = (a[.systemFreeNodes] as? NSNumber)?.uint64Value, all > free
+                else { return sum }
+                return sum + (all - free)
+            }
+            if used > 0 { return used }
+        }
+        return (UserDefaults.standard.dictionary(forKey: countsKey)?[root.path] as? NSNumber)?.uint64Value
+    }
+
+    private func showProgress(_ scan: DiskScan, scanning: Bool) {
+        bar.isHidden = !scanning
+        if !scanning {
+            bar.stopAnimation(nil)
+            if !stopped, let root {
+                var counts = UserDefaults.standard.dictionary(forKey: Self.countsKey) ?? [:]
+                counts[root.path] = NSNumber(value: scan.counted())
+                UserDefaults.standard.set(counts, forKey: Self.countsKey)
+            }
+        } else if let expected, expected > 0 {
+            bar.stopAnimation(nil) // it was moving while the count was on its way
+            bar.isIndeterminate = false
+            // the number is from before the walk, so 100 % is only said by its end
+            bar.doubleValue = min(Double(scan.counted()) / Double(expected), 0.99)
+        } else {
+            bar.isIndeterminate = true
+            bar.startAnimation(nil)
+        }
     }
 
     override func viewDidHide() {
@@ -169,6 +239,11 @@ final class DiskUsageView: FlippedView {
         up.frame = NSRect(x: 16, y: 18, width: 28, height: 28)
         let rs = rescan.intrinsicContentSize
         rescan.frame = NSRect(x: bounds.width - 16 - rs.width, y: (top - rs.height) / 2, width: rs.width, height: rs.height)
+        // beside the button, so that the lines of text do not move when it comes and goes;
+        // the percent is written between the two
+        let barEnd = rescan.frame.minX - Self.percentW - 8
+        let barW = min(max(barEnd - 360, 80), 240)
+        bar.frame = NSRect(x: barEnd - barW, y: (top - 12) / 2, width: barW, height: 12)
         let listW = min(max(bounds.width * 0.42, 300), 460)
         listScroll.frame = NSRect(x: 8, y: top, width: listW, height: bounds.height - top - 8)
         list.frame = NSRect(x: 0, y: 0, width: listScroll.contentSize.width, height: max(CGFloat(items.count) * DiskList.rowH + 8, listScroll.contentSize.height))
@@ -178,30 +253,31 @@ final class DiskUsageView: FlippedView {
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
         let x: CGFloat = 52
-        let title: String
-        var detail: String
-        if stopped {
-            title = String(localized: "Disk usage — \(root?.lastPathComponent ?? "")")
-            detail = String(localized: "Scan stopped")
-        } else if let scan, !scan.isDone() {
-            title = String(localized: "Disk usage — \(root?.lastPathComponent ?? "")")
-            detail = String(localized: "Looking through… \(Int(scan.entries()).formatted()) items, \(formatSize(bytes: scan.bytes()))")
-        } else if let current {
+        var title = String(localized: "Disk usage")
+        var detail = ""
+        if let current {
             let path = cur.isEmpty ? (root?.path ?? "") : current.path
             title = String(localized: "Disk usage — \(URL(fileURLWithPath: path).lastPathComponent)")
-            detail = String(localized: "\(formatSize(bytes: current.size)) in \(Int(current.files).formatted()) files · \((path as NSString).abbreviatingWithTildeInPath)")
+            let counted = String(localized: "\(formatSize(bytes: current.size)) in \(Int(current.files).formatted()) files · \((path as NSString).abbreviatingWithTildeInPath)")
+            if stopped {
+                detail = String(localized: "Scan stopped") + "  ·  " + counted
+            } else if let scan, !scan.isDone() {
+                detail = String(localized: "Looking through… \(Int(scan.entries()).formatted()) items, \(formatSize(bytes: scan.bytes()))")
+            } else {
+                detail = counted
+            }
             // what the walk could not see, as on Windows: without Full Disk Access some folders stay shut
-            if let scan, scan.unreadable() > 0 {
+            if let scan, !stopped, scan.isDone(), scan.unreadable() > 0 {
                 let n = Int(scan.unreadable())
                 detail += "  ·  " + String(localized: "\(n) folders could not be read")
             }
-        } else {
-            title = String(localized: "Disk usage")
-            detail = ""
         }
-        let w = bounds.width - x - 160
+        let w = bar.isHidden ? bounds.width - x - 160 : bar.frame.minX - x - 16
         Draw.text(title, in: NSRect(x: x, y: 12, width: w, height: 22), font: Metrics.textSmMedium, color: p.text)
         Draw.text(detail, in: NSRect(x: x, y: 34, width: w, height: 18), font: Metrics.textXs, color: p.textSecondary, truncation: .byTruncatingMiddle)
+        if !bar.isHidden && !bar.isIndeterminate {
+            Draw.text("\(Int(bar.doubleValue * 100)) %", in: NSRect(x: bar.frame.maxX + 8, y: (64 - 16) / 2, width: Self.percentW - 8, height: 16), font: Metrics.textXs, color: p.textSecondary, align: .right)
+        }
         p.divider.setFill()
         NSRect(x: 0, y: 63, width: bounds.width, height: 1).fill()
     }
@@ -230,6 +306,30 @@ final class DiskUsageView: FlippedView {
             }
         }
         return out
+    }
+}
+
+extension HoverView {
+    /// Name and size beside the pointer: most cells of the map are too small to
+    /// say them, and a long name is cut in the list.
+    func drawTip(_ item: DiskItem, at pt: NSPoint, _ p: Palette) {
+        let name = DiskUsageView.name(item)
+        let size = formatSize(bytes: item.size)
+        let widest = max((name as NSString).size(withAttributes: [.font: Metrics.textSm]).width,
+                         (size as NSString).size(withAttributes: [.font: Metrics.textXs]).width)
+        // the list is a scroll view's document view: bounds is the whole list, only this is on screen
+        let shown = visibleRect.intersection(bounds)
+        guard shown.contains(pt) else { return } // the pointer's row was scrolled away
+        let w = min(ceil(widest) + 20, shown.width)
+        let h: CGFloat = 44
+        // right and below the pointer, the other side where that would leave the view
+        let x = pt.x + 14 + w <= shown.maxX ? pt.x + 14 : max(pt.x - 8 - w, shown.minX)
+        let y = pt.y + 18 + h <= shown.maxY ? pt.y + 18 : max(pt.y - 8 - h, shown.minY)
+        let r = NSRect(x: x, y: y, width: w, height: h)
+        Draw.roundedRect(r.insetBy(dx: -1, dy: -1), radius: 7, fill: p.divider)
+        Draw.roundedRect(r, radius: 6, fill: p.dark ? NSColor(white: 0.16, alpha: 1) : NSColor(white: 0.98, alpha: 1))
+        Draw.text(name, in: NSRect(x: r.minX + 10, y: r.minY + 5, width: w - 20, height: 18), font: Metrics.textSm, color: p.text, truncation: .byTruncatingMiddle)
+        Draw.text(size, in: NSRect(x: r.minX + 10, y: r.minY + 23, width: w - 20, height: 16), font: Metrics.textXs, color: p.textSecondary)
     }
 }
 
@@ -265,11 +365,25 @@ final class DiskList: HoverView {
             Draw.roundedRect(bar, radius: 1.5, fill: p.divider)
             Draw.roundedRect(NSRect(x: bar.minX, y: bar.minY, width: max(bar.width * share, 2), height: 3), radius: 1.5, fill: p.accent)
         }
+        // only for a name the row had to cut
+        if let i = hot, let pt = hoverPoint,
+           (DiskUsageView.name(owner.rows[i]) as NSString).size(withAttributes: [.font: Metrics.textSm]).width > bounds.width - 8 - 32 - 76 - 8 {
+            drawTip(owner.rows[i], at: pt, p)
+        }
+    }
+
+    /// The row pressed: rows move while the walk runs.
+    private var pressed: DiskItem?
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = index(at: convert(event.locationInWindow, from: nil)).flatMap { owner?.rows[$0] }
+        super.mouseDown(with: event)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let i = index(at: convert(event.locationInWindow, from: nil)), let owner else { return }
-        owner.open(owner.rows[i])
+        guard let item = pressed, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        pressed = nil
+        owner?.open(item)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -296,10 +410,10 @@ final class DiskMap: HoverView {
         }
         let hotItem = hoverPoint.flatMap { pt in cells.last { $0.rect.contains(pt) } }?.item.id
         let colours: [NSColor] = [.systemBlue, .systemTeal, .systemIndigo, .systemPurple, .systemGreen, .systemOrange, .systemPink, .systemYellow]
-        var topIndex = -1
+        let depth = cells.first?.item.id.count ?? 0
         for c in cells {
-            if c.item.id.count == (cells.first?.item.id.count ?? 0) { topIndex += 1 }
-            let base = colours[max(topIndex, 0) % colours.count]
+            // by the item's place in its folder, not its rank: ranks change during the walk
+            let base = colours[Int(c.item.id[depth - 1]) % colours.count]
             let r = c.rect.insetBy(dx: 1, dy: 1)
             let fill: NSColor
             if c.head {
@@ -318,6 +432,9 @@ final class DiskMap: HoverView {
                 }
             }
         }
+        if let pt = hoverPoint, let hit = cells.last(where: { $0.rect.contains(pt) }) {
+            drawTip(hit.item, at: pt, p)
+        }
     }
 
     private func cell(at event: NSEvent) -> DiskItem? {
@@ -325,9 +442,18 @@ final class DiskMap: HoverView {
         return cells.last { $0.rect.contains(pt) }?.item
     }
 
+    /// The cell pressed: cells move while the walk runs.
+    private var pressed: DiskItem?
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = cell(at: event)
+        super.mouseDown(with: event)
+    }
+
     override func mouseUp(with event: NSEvent) {
-        guard let item = cell(at: event), let owner else { return }
-        owner.open(item)
+        guard let item = pressed, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        pressed = nil
+        owner?.open(item)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

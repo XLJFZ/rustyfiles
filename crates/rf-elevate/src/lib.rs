@@ -35,7 +35,26 @@ pub mod mft;
 /// 6: the `deleteshared` request (items of the Public Desktop, after the helper's own question).
 /// 7: the `usbstop` and `usbresume` requests (force-stopping an in-use USB drive and bringing it back, #3065).
 /// 8: `usbstop` and `usbresume` are confirmed by the helper itself, as `deleteshared` and shortcut changes are.
-pub const HELPER_VERSION: u32 = 8;
+/// 9: the `mft` answer says each file's size on disk (wire version 2, #1155).
+/// 10: a shared shortcut's new hotkey is confirmed, and an icon on another computer is refused.
+pub const HELPER_VERSION: u32 = 10;
+
+/// Whether `path` names a place on another computer (`\\server\share`, with either slash, also behind `\\?\UNC\`). Any other `\\?\`
+/// or `\\.\` form counts as one too: no icon needs it. Variables are expanded by Windows later, so one at the start is taken for one
+/// as well, unless it is one of Windows' own folders.
+pub fn is_remote_path(path: &str) -> bool {
+    let p = path.trim_start_matches([' ', '"', '@']);
+    let slash = |c: Option<char>| matches!(c, Some('\\' | '/'));
+    let mut c = p.chars();
+    if slash(c.next()) && slash(c.next()) {
+        return true;
+    }
+    if !p.starts_with('%') {
+        return false;
+    }
+    let name = p[1..].split('%').next().unwrap_or_default().to_ascii_lowercase();
+    !matches!(name.as_str(), "systemroot" | "windir" | "systemdrive" | "programfiles" | "programfiles(x86)" | "programw6432" | "programdata" | "public" | "allusersprofile" | "commonprogramfiles" | "commonprogramfiles(x86)")
+}
 
 /// The helper's file name, beside `rustyfiles.exe` in the app's folder and in Program Files.
 pub const EXE_NAME: &str = "rustyfiles-elevated.exe";
@@ -443,7 +462,8 @@ pub fn send_table<W: std::io::Write>(t: &mft::Table, letter: char, shown: &[bool
         if !e.used() || l.record < FIRST_USER_RECORD || e.attrs & REPARSE != 0 || !shown.get(l.parent as usize).copied().unwrap_or(false) {
             continue;
         }
-        w.link(&wire::WireLink { record: l.record, parent: l.parent, dir: e.dir(), size: if e.dir() { 0 } else { e.size }, name: t.name(l) })?;
+        let (size, alloc) = if e.dir() { (0, 0) } else { (e.size, e.alloc) };
+        w.link(&wire::WireLink { record: l.record, parent: l.parent, dir: e.dir(), size, alloc, name: t.name(l) })?;
     }
     w.end()
 }
@@ -473,6 +493,24 @@ pub fn parse_args(args: &[String]) -> Option<Command> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_way_up_is_refused_in_a_verbatim_path_too() {
+        let (public, menu) = (std::path::Path::new(r"C:\Users\Public\Desktop"), [std::path::PathBuf::from(r"C:\ProgramData\Menu")]);
+        assert!(super::is_direct_child_of(std::path::Path::new(r"\\?\C:\Users\Public\Desktop\a.lnk"), public));
+        assert!(!super::is_direct_child_of(std::path::Path::new(r"\\?\C:\Users\Public\Desktop\.."), public));
+        assert!(!super::is_allowed_shortcut_path(std::path::Path::new(r"\\?\C:\ProgramData\Menu\..\a.lnk"), &menu));
+    }
+    #[test]
+    fn an_icon_on_another_computer_is_told_apart() {
+        for p in [r"\\server\share\a.ico", "//server/share/a.ico", r"\\?\UNC\server\share\a.ico", r"%TEMP%\a.ico", r"@\\server\a.dll"] {
+            assert!(is_remote_path(p), "{p}");
+        }
+        for p in ["", r"C:\Windows\a.ico", r"%SystemRoot%\System32\shell32.dll", r"%ProgramFiles(x86)%\App\a.exe", "a.ico"] {
+            assert!(!is_remote_path(p), "{p}");
+        }
+    }
+
     use super::*;
 
     const SID: &str = "S-1-5-21-3623811015-3361044348-30300820-1013";
@@ -520,8 +558,9 @@ mod tests {
 
     #[test]
     fn the_helper_version_was_raised_for_the_usb_requests() {
-        // 7 brought the USB requests, 8 the helper's own question before them: an installed copy older than that is replaced
-        assert_eq!(HELPER_VERSION, 8);
+        // 7 brought the USB requests, 8 the helper's own question before them, 9 the size on disk in the file table answer: an
+        // installed copy older than that is replaced
+        assert_eq!(HELPER_VERSION, 10);
     }
 
     #[test]

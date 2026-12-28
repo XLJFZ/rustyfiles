@@ -9,7 +9,7 @@
 //! that runs here. The shell host, later, calls [`open`] when its chord fires and feeds the chord's effects to [`apply_effect`]
 //! (the chord and the hook are `rf_win::switcher::{chord, hook}`).
 //!
-//! WHAT EXISTS WHEN. Nothing while the switcher is closed: no window, no thumbnails, no timer, no thread of its own. [`open`] makes
+//! WHAT EXISTS WHEN. Nothing while the switcher is closed: no window, no thumbnails, no timer (one idle thread stays: `sta::call_desktops`). [`open`] makes
 //! the window (a transparent pop-up, created when needed, not kept hidden: creating it is the cost, measured live and logged at
 //! info level as "switcher: opened in ..."), lists the windows once, and registers one DWM picture per live card; [`close`] removes
 //! all of it. Only a few dozen small icon bitmaps are kept in memory between two openings (`view::forget_icons` lets go of them).
@@ -20,12 +20,13 @@
 //! the window that was in front before its place back.
 
 pub mod keys;
+mod plate;
 mod view;
 
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::panel as geo;
 use rf_win::switcher::activate::{self, Outcome, Win32Ops};
 use rf_win::switcher::chord::{Effect, Scope};
@@ -111,7 +112,7 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         log::warn!("switcher: no monitor under the pointer");
         return false;
     };
-    let listing = rf_win::switcher::list(ComRoute::ShellThread, Options::default());
+    let listing = rf_win::switcher::list(ComRoute::OwnThread, Options::default());
     let listed_at = started.elapsed();
     let previous = rf_win::dock::foreground_root();
     let mut session = Session::open_from(listing.items, req.scope, req.backwards, listing.front_listed);
@@ -133,9 +134,13 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
+        // (opened by the hook it is never the active window, and GPUI would draw it at 30 frames a second: the selection slides)
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let hooked = req.hooked;
+    // (read before the switcher's own window is there)
+    let take_front = !hooked || rf_win::switcher::pointer_is_held();
     let opened = cx.open_window_sync(opts, move |window, cx| cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, window, cx)));
     let handle = match opened {
         Ok(h) => h,
@@ -146,6 +151,11 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     };
     let created_at = started.elapsed();
     let Ok(hwnd) = handle.update(cx, |v, _, _| v.hwnd()) else { return false };
+    if hooked {
+        // a hooked switcher stands over a full-screen program: a click on a card must still choose, never activate
+        // the switcher and take the foreground at the press (choosing activates the target itself)
+        rf_win::window::answer_no_activate(hwnd);
+    }
     cx.set_global(Active { handle, on_closed: req.on_closed });
     let counts = listing.counts;
     let took = listing.took;
@@ -158,7 +168,9 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         // size Windows suggests for the new DPI (which GPUI takes) is the old one scaled, so the cards were cut off (issue 282:
         // 125 % and 100 % monitors). The second time the DPI is the monitor's and the size stays as planned.
         geo::show_at(hwnd, plan.window);
-        if !hooked {
+        // A switcher the keyboard hook opened leaves the window in front where it is, so a full-screen program is not disturbed. A game
+        // that holds the pointer is the exception: it has to go to the back to let go of it, as with Windows' own Alt+Tab.
+        if take_front {
             // (the quiet kind: no tap of the Alt key into the program that is in front)
             rf_win::window::bring_to_front_quietly(hwnd);
         }
@@ -196,6 +208,17 @@ pub fn apply_effect(effect: Effect, cx: &mut App) {
     let _ = active.update(cx, |v, _, cx| v.apply(effect, cx));
 }
 
+/// How long the switcher waits for the chosen window to come forward. The ordinary waits of `activate` end within about half a second.
+const ACTIVATE_LIMIT: Duration = Duration::from_millis(1500);
+
+/// What `answer` brings before `limit` is over, or nothing.
+async fn within<T>(answer: impl Future<Output = T>, limit: impl Future<Output = ()>) -> Option<T> {
+    match futures::future::select(std::pin::pin!(answer), std::pin::pin!(limit)).await {
+        futures::future::Either::Left((t, _)) => Some(t),
+        futures::future::Either::Right(_) => None,
+    }
+}
+
 /// Closes the switcher: a chosen window is brought to the front (while the switcher still holds the foreground), the pictures are
 /// unregistered, the glass is let go and the window removed; then the request's `on_closed` is called. Does nothing when it is
 /// closed.
@@ -207,8 +230,21 @@ pub fn close(how: Closing, cx: &mut App) {
         // The activation can wait for a minimised window to restore and for a cloaked window to show itself. That wait
         // runs off the interface thread. The switcher window is removed only after it ends so the switcher still holds
         // the foreground while the chosen window is brought forward.
+        // (never without an end: from here on nothing else can close the switcher's window, and a chosen program that hung kept it on
+        // the screen until the Dock was ended, issue 5515. On a thread of its own, as such a call may stay for as long as the program)
         let outcome = match how {
-            Closing::Chosen(hwnd) => Some(cx.background_spawn(async move { activate::activate(&mut Win32Ops, hwnd) }).await),
+            Closing::Chosen(hwnd) => {
+                let (tx, rx) = futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(activate::activate(&mut Win32Ops, hwnd));
+                });
+                let limit = cx.background_executor().timer(ACTIVATE_LIMIT);
+                let came = within(rx, limit).await;
+                if came.is_none() {
+                    log::warn!("switcher: the chosen window's program does not answer; the switcher goes without waiting for it");
+                }
+                came.and_then(Result::ok)
+            }
             _ => None,
         };
         let gone = cx.update(|cx| {
@@ -241,4 +277,17 @@ pub fn close(how: Closing, cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    /// Issue 5515: a chosen program that never answers does not keep the switcher on the screen.
+    #[test]
+    fn the_switcher_does_not_wait_for_ever_for_the_chosen_window() {
+        use super::within;
+        use futures::executor::block_on;
+        use std::future::{pending, ready};
+        assert_eq!(block_on(within(pending::<u8>(), ready(()))), None);
+        assert_eq!(block_on(within(ready(7u8), pending())), Some(7));
+    }
 }

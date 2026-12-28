@@ -115,8 +115,6 @@ pub struct Encoders {
     pub hevc: bool,
     /// An AV1 video encoder (a recent graphics card's: NVIDIA RTX 40, AMD RX 7000, Intel Arc; or an add-on).
     pub av1: bool,
-    /// An MP3 encoder (Windows 11 no longer ships one; some PCs have one from an older Windows or an add-on).
-    pub mp3: bool,
 }
 
 /// The targets to offer for a selection of files with these extensions (lower case, no dot): nothing unless every file is a video
@@ -132,7 +130,7 @@ pub fn video_targets<'a>(exts: impl IntoIterator<Item = &'a str>, have: Encoders
     if !any {
         return Vec::new();
     }
-    VideoTarget::ALL.into_iter().filter(|t| (have.hevc || *t != VideoTarget::Mp4Hevc) && (have.av1 || *t != VideoTarget::Mp4Av1) && (have.mp3 || *t != VideoTarget::Mp3)).collect()
+    VideoTarget::ALL.into_iter().filter(|t| (have.hevc || *t != VideoTarget::Mp4Hevc) && (have.av1 || *t != VideoTarget::Mp4Av1)).collect()
 }
 
 /// How good a video or a sound is made: the bits it may use.
@@ -306,12 +304,73 @@ pub fn aac_bytes_per_sec(quality: VideoQuality) -> u32 {
     }
 }
 
-/// The MP3 encoder of Windows: 128, 192 and 256 kbit/s (in bytes a second).
-pub fn mp3_bytes_per_sec(quality: VideoQuality) -> u32 {
+/// What our own MP3 encoder is asked for, in kbit/s.
+pub fn mp3_kbps(quality: VideoQuality) -> u32 {
     match quality {
-        VideoQuality::Low => 16_000,
-        VideoQuality::Medium => 24_000,
-        VideoQuality::High => 32_000,
+        VideoQuality::Low => 128,
+        VideoQuality::Medium => 192,
+        VideoQuality::High => 256,
+    }
+}
+
+/// An NV12 picture as a decoder gives it: rows of `stride` bytes, the colour plane after `coded_height` rows, of which `width` x
+/// `height` are the picture.
+pub struct Nv12<'a> {
+    pub data: &'a [u8],
+    pub stride: usize,
+    pub coded_height: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// `src` turned `rotation` degrees clockwise (0, 90, 180 or 270) and resized to `dw` x `dh` (both even), packed without padding.
+/// For the pictures Windows' video processor cannot turn or resize itself (issue 3479: 10-bit video came out green).
+pub fn reshape_nv12(src: &Nv12, rotation: u32, dw: usize, dh: usize) -> Option<Vec<u8>> {
+    let need = src.stride.checked_mul(src.coded_height + src.height / 2)?;
+    if src.width < 2 || src.height < 2 || dw < 2 || dh < 2 || src.stride < src.width || src.coded_height < src.height || src.data.len() < need {
+        return None;
+    }
+    let mut out = vec![0u8; dw * dh * 3 / 2];
+    let (luma, colour) = out.split_at_mut(dw * dh);
+    reshape_plane(&src.data[..], src.stride, (src.width, src.height), 1, rotation, luma, (dw, dh));
+    reshape_plane(&src.data[src.stride * src.coded_height..], src.stride, (src.width / 2, src.height / 2), 2, rotation, colour, (dw / 2, dh / 2));
+    Some(out)
+}
+
+/// One plane of `channels` bytes a pixel, sampled bilinearly.
+fn reshape_plane(src: &[u8], stride: usize, (w, h): (usize, usize), channels: usize, rotation: u32, out: &mut [u8], (dw, dh): (usize, usize)) {
+    let turned = rotation == 90 || rotation == 270;
+    let (uw, uh) = if turned { (h, w) } else { (w, h) };
+    // the two source pixels round a place along an upright axis, and the second one's share in 256ths
+    let spots = |n: usize, from: usize| -> Vec<(usize, usize, u32)> {
+        (0..n)
+            .map(|i| {
+                let at = ((i as f64 + 0.5) * from as f64 / n as f64 - 0.5).clamp(0.0, (from - 1) as f64);
+                let a = at as usize;
+                (a, (a + 1).min(from - 1), ((at - a as f64) * 256.0) as u32)
+            })
+            .collect()
+    };
+    let (xs, ys) = (spots(dw, uw), spots(dh, uh));
+    // where the upright pixel (x, y) lies in the source
+    let index = |x: usize, y: usize| {
+        let (sx, sy) = match rotation {
+            90 => (y, h - 1 - x),
+            180 => (w - 1 - x, h - 1 - y),
+            270 => (w - 1 - y, x),
+            _ => (x, y),
+        };
+        sy * stride + sx * channels
+    };
+    for (row, &(y0, y1, fy)) in out.chunks_exact_mut(dw * channels).zip(&ys) {
+        for (px, &(x0, x1, fx)) in row.chunks_exact_mut(channels).zip(&xs) {
+            let (a, b, c, d) = (index(x0, y0), index(x1, y0), index(x0, y1), index(x1, y1));
+            for (k, v) in px.iter_mut().enumerate() {
+                let top = src[a + k] as u32 * (256 - fx) + src[b + k] as u32 * fx;
+                let bottom = src[c + k] as u32 * (256 - fx) + src[d + k] as u32 * fx;
+                *v = ((top * (256 - fy) + bottom * fy + 32_768) >> 16) as u8;
+            }
+        }
     }
 }
 
@@ -476,14 +535,14 @@ mod tests {
 
     #[test]
     fn a_selection_of_videos_is_offered_the_video_targets_and_nothing_else_is() {
-        let every = Encoders { hevc: true, av1: true, mp3: true };
+        let every = Encoders { hevc: true, av1: true };
         let all = video_targets(["mp4", "mkv"], every);
         assert_eq!(all, VideoTarget::ALL.to_vec());
-        let no_hevc = video_targets(["mov"], Encoders { hevc: false, av1: false, mp3: true });
+        let no_hevc = video_targets(["mov"], Encoders { hevc: false, av1: false });
         assert!(!no_hevc.contains(&VideoTarget::Mp4Hevc), "HEVC only where the PC has the encoder");
         assert!(!no_hevc.contains(&VideoTarget::Mp4Av1), "AV1 only where the PC has the encoder");
-        assert!(video_targets(["mov"], Encoders { hevc: false, av1: true, mp3: false }).contains(&VideoTarget::Mp4Av1));
-        assert!(!video_targets(["mov"], Encoders::default()).contains(&VideoTarget::Mp3), "MP3 only where the PC has the encoder");
+        assert!(video_targets(["mov"], Encoders { hevc: false, av1: true }).contains(&VideoTarget::Mp4Av1));
+        assert!(no_hevc.contains(&VideoTarget::Mp3), "MP3 everywhere: the encoder is ours");
         assert!(no_hevc.contains(&VideoTarget::Mp4H264) && no_hevc.contains(&VideoTarget::Gif));
         assert!(video_targets(["mp4", "txt"], every).is_empty(), "not all videos");
         assert!(video_targets([], every).is_empty());
@@ -634,5 +693,38 @@ mod tests {
         assert_eq!(out, [b, a].concat());
         assert_eq!(rotate_rgba(&src, 2, 1, 0).2, src);
         assert_eq!(rotate_rgba(&src, 2, 1, 360).2, src);
+    }
+}
+
+#[cfg(test)]
+mod reshape_tests {
+    use super::{Nv12, reshape_nv12};
+
+    /// 4x2 picture with a stride of 6 and two rows of padding under it.
+    fn source() -> Vec<u8> {
+        let mut d = vec![0u8; 6 * 4 + 6];
+        d[..4].copy_from_slice(&[1, 2, 3, 4]);
+        d[6..10].copy_from_slice(&[5, 6, 7, 8]);
+        d[24..28].copy_from_slice(&[10, 20, 30, 40]);
+        d
+    }
+
+    fn run(rotation: u32, dw: usize, dh: usize) -> Vec<u8> {
+        let d = source();
+        reshape_nv12(&Nv12 { data: &d, stride: 6, coded_height: 4, width: 4, height: 2 }, rotation, dw, dh).unwrap()
+    }
+
+    #[test]
+    fn padding_is_dropped_and_pictures_turn_clockwise() {
+        assert_eq!(run(0, 4, 2), [1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40]);
+        assert_eq!(run(180, 4, 2), [8, 7, 6, 5, 4, 3, 2, 1, 30, 40, 10, 20]);
+        assert_eq!(run(90, 2, 4), [5, 1, 6, 2, 7, 3, 8, 4, 10, 20, 30, 40]);
+        assert_eq!(run(270, 2, 4), [4, 8, 3, 7, 2, 6, 1, 5, 30, 40, 10, 20]);
+    }
+
+    #[test]
+    fn a_short_buffer_is_refused() {
+        let d = [0u8; 10];
+        assert!(reshape_nv12(&Nv12 { data: &d, stride: 4, coded_height: 4, width: 4, height: 4 }, 0, 4, 4).is_none());
     }
 }

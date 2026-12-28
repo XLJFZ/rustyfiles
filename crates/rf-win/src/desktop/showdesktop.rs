@@ -14,6 +14,8 @@ pub trait WindowOps {
     fn z_order(&self) -> Vec<Win>;
     /// What is true of these windows now.
     fn now(&self, windows: &[Hwnd]) -> Vec<Now>;
+    /// Waits for the asynchronous window requests to settle before the next desktop toggle.
+    fn wait_for(&self, windows: &[Hwnd], minimized: bool);
     /// Minimizes without activating anything.
     fn minimize(&self, hwnd: Hwnd);
     /// Brings a minimized window back, without activating it.
@@ -44,9 +46,10 @@ impl<O: WindowOps> Driver<O> {
     fn run(&self, action: Action) {
         match action {
             Action::Minimize { windows, raise_desktop } => {
-                for h in windows {
+                for &h in &windows {
                     self.ops.minimize(h);
                 }
+                self.ops.wait_for(&windows, true);
                 if raise_desktop {
                     self.ops.raise_desktop(true);
                 }
@@ -59,6 +62,7 @@ impl<O: WindowOps> Driver<O> {
                 for &h in &windows {
                     self.ops.restore(h);
                 }
+                self.ops.wait_for(&windows, false);
                 // (restored from the bottom up: the order they had is that list read backwards)
                 let top_to_bottom: Vec<Hwnd> = windows.iter().rev().copied().collect();
                 if !top_to_bottom.is_empty() {
@@ -92,11 +96,14 @@ impl<O: WindowOps> Driver<O> {
     }
 }
 
-/// Whether Explorer's taskbar window is there (Explorer runs as the shell, its taskbar maybe hidden by the dock).
+/// Whether Explorer runs as the shell (its taskbar maybe hidden by the dock).
+///
+/// WHY not "is there a `Shell_TrayWnd`": in shell mode that window is OURS (the tray host makes one, so that programs find a taskbar
+/// for their icons). It was taken for Explorer's, and Alt+F4 on the desktop asked for Windows' box, which only Explorer can show:
+/// nothing came up. An explorer.exe that only shows folders does not count either: it is not the shell.
 pub fn explorer_running() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-    use windows::core::w;
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.is_ok_and(|h| !h.0.is_null())
+    use crate::shellhost::mode;
+    mode::detect() == mode::ShellMode::Beside
 }
 
 /// Explorer's own Show Desktop (what Win+D does there): every program goes, including those with no minimize box, whose window the
@@ -166,6 +173,25 @@ impl WindowOps for SystemOps {
             .collect()
     }
 
+    fn wait_for(&self, windows: &[Hwnd], minimized: bool) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+        loop {
+            let settled = windows.iter().all(|&h| {
+                let w = HWND(h as *mut _);
+                !unsafe { IsWindow(Some(w)) }.as_bool() || unsafe { IsIconic(w) }.as_bool() == minimized
+            });
+            if settled || std::time::Instant::now() >= deadline {
+                if !settled {
+                    log::warn!("show desktop: some windows did not settle after the state change");
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn minimize(&self, hwnd: Hwnd) {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindowAsync};
@@ -182,12 +208,7 @@ impl WindowOps for SystemOps {
     }
 
     fn order(&self, top_to_bottom: &[Hwnd]) {
-        let list = top_to_bottom.to_vec();
-        // after the restores have been carried out (they are asynchronous), on a thread of its own so nothing waits
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            order_now(&list);
-        });
+        order_now(top_to_bottom);
     }
 
     fn raise_desktop(&self, raised: bool) {
@@ -220,16 +241,27 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    /// To be run where rustyfiles is the shell: its own taskbar window is there, and it is not Explorer's.
+    #[test]
+    #[ignore = "needs a session with rustyfiles as the shell"]
+    fn our_own_taskbar_window_is_not_explorer() {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        let tray = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) };
+        assert!(tray.is_ok_and(|h| !h.0.is_null()), "the tray host's window is there");
+        assert!(!explorer_running());
+    }
+
     /// A fake desktop: windows with a state, and a log of what was done to them.
     struct Fake {
         z: RefCell<Vec<Win>>,
         log: RefCell<Vec<String>>,
+        settles: RefCell<Vec<(Vec<Hwnd>, bool)>>,
     }
 
     impl Fake {
         fn new(handles: &[Hwnd]) -> Fake {
             let z = handles.iter().map(|&h| Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false, speck: false }).collect();
-            Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()) }
+            Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()), settles: RefCell::new(Vec::new()) }
         }
         fn set(&self, h: Hwnd, f: impl FnOnce(&mut Win)) {
             if let Some(w) = self.z.borrow_mut().iter_mut().find(|w| w.hwnd == h) {
@@ -249,6 +281,9 @@ mod tests {
             let z = self.z.borrow();
             windows.iter().map(|&h| z.iter().find(|w| w.hwnd == h).map_or(Now { hwnd: h, exists: false, minimized: false }, |w| Now { hwnd: h, exists: true, minimized: w.minimized })).collect()
         }
+        fn wait_for(&self, windows: &[Hwnd], minimized: bool) {
+            self.settles.borrow_mut().push((windows.to_vec(), minimized));
+        }
         fn minimize(&self, hwnd: Hwnd) {
             self.log.borrow_mut().push(format!("min {hwnd}"));
             self.set(hwnd, |w| w.minimized = true);
@@ -263,6 +298,14 @@ mod tests {
         fn raise_desktop(&self, raised: bool) {
             self.log.borrow_mut().push(format!("desktop {}", if raised { "up" } else { "down" }));
         }
+    }
+
+    #[test]
+    fn asynchronous_window_changes_settle_before_the_next_toggle() {
+        let mut d = Driver::new(Fake::new(&[10, 20]));
+        d.toggle_show_desktop();
+        d.toggle_show_desktop();
+        assert_eq!(*d.ops.settles.borrow(), [(vec![10, 20], true), (vec![20, 10], false)]);
     }
 
     #[test]

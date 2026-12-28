@@ -236,8 +236,10 @@ pub fn protected_roots() -> Vec<PathBuf> {
         .map(PathBuf::from)
         .collect();
     if let Some(home) = dirs::home_dir() {
-        out.push(home.join(".local/share/flatpak"));
-        out.push(home.join(".local/share/Trash"));
+        // (and what programs keep in the home folder: their settings, profiles, runtimes and games)
+        for d in [".local", ".config", ".var", ".steam", ".wine", ".mozilla", ".thunderbird", ".cargo", ".rustup", ".npm", "snap"] {
+            out.push(home.join(d));
+        }
     }
     out
 }

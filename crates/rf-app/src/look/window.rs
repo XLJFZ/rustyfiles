@@ -4,13 +4,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use rf_ui::tokens::{space, typography};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use super::geometry::{self, Rect};
-use super::viewer::{Prepared, Probe, Viewer, pick};
+use super::viewer::{Prepared, Probe, Viewer, pick_for};
 use crate::look::config::LookSettings;
 use crate::t;
 use crate::theme::{self, Palette};
@@ -61,6 +61,8 @@ pub struct LookWindow {
     /// The bar over the content is on the screen (only for `overlay_titlebar`; the other bar is always there).
     chrome_shown: bool,
     more_open: bool,
+    /// The lower edge of the "More" menu as last laid out.
+    more_bottom: std::rc::Rc<std::cell::Cell<Pixels>>,
     pub(crate) busy: bool,
     /// Gövdeden sürükleme dosyayı dışarı sürükler (kendi sürüklemesi olmayan içerikte).
     pub(crate) drag_by_body: bool,
@@ -161,7 +163,7 @@ impl Drop for LoadAbort {
 /// PDF), the viewer picked here and prepared by the caller.
 pub(crate) async fn load_viewer(path: PathBuf, cx: &mut AsyncApp) -> (Box<dyn Viewer>, Probe) {
     let probe = cx.background_executor().spawn(async move { Probe::read(&path) }).await;
-    let mut viewer = pick(&probe);
+    let mut viewer = cx.update(|cx| pick_for(&probe, cx));
     log::debug!("look: {} → {} (opened off the UI thread)", probe.path.display(), viewer.name());
     if let Some(load) = viewer.loader() {
         let p = probe.clone();
@@ -202,7 +204,7 @@ impl Viewer for Opening {
             .items_center()
             .justify_center()
             .gap_2()
-            .child(Icon::new(L::LoaderCircle).size(px(20.)).text_color(p.text_secondary))
+            .child(Icon::new(L::LoaderCircle).size(icon::XL).text_color(p.text_secondary))
             .child(div().text_sm().text_color(p.text_secondary).child(t!("Açılıyor…")))
             .into_any_element()
     }
@@ -211,7 +213,7 @@ impl Viewer for Opening {
 /// Dosyaya bakar, görüntüleyiciyi seçer ve hazırlar.
 pub(crate) fn prepare_viewer(path: &std::path::Path, cx: &mut App) -> (Box<dyn Viewer>, Prepared) {
     let probe = Probe::read(path);
-    let mut viewer = pick(&probe);
+    let mut viewer = pick_for(&probe, cx);
     log::debug!("look: {} → {}", path.display(), viewer.name());
     let prepared = viewer.prepare(&probe, cx);
     (viewer, prepared)
@@ -312,6 +314,7 @@ impl LookWindow {
             overlay_titlebar: false,
             chrome_shown: false,
             more_open: false,
+            more_bottom: Default::default(),
             busy: false,
             drag_by_body: true,
             drag_from: None,
@@ -499,7 +502,10 @@ impl LookWindow {
         self.other = None;
         // Another picture in the same window keeps the window as it is: stepping through a folder resized (and re-centred) it on every
         // file, so the full screen the user had shrank to the size of the next picture.
-        self.reload_viewer(false, window, cx);
+        // WHY A SETTING (issue 4759): a PDF then leaves its narrow window to the workbook after it. With it on the window takes each
+        // file's size; a maximized window and a size the user dragged to are kept all the same (`apply`).
+        let fit = cx.global::<LookSettings>().look_fit_each_file;
+        self.reload_viewer(fit, window, cx);
     }
 
     /// Shows two files side by side; the next `set_path` goes back to one.
@@ -558,6 +564,15 @@ impl LookWindow {
                 }
             }
         }));
+    }
+
+    /// Delete in the preview: one file shown, opened from rustyfiles' list (not two compared, nor a file of Explorer's: the
+    /// system-wide preview has no list of ours to delete from).
+    fn delete_shown(&self, permanently: bool, cx: &mut App) {
+        if self.other.is_some() || !super::system::from_app(cx) {
+            return;
+        }
+        crate::look::app::delete(self.path.clone(), permanently);
     }
 
     fn open_file(&self) {
@@ -623,15 +638,13 @@ impl LookWindow {
             // came (the always-on-top button could not be switched off). Stopped here, the press is the button's alone and the release
             // arrives; the rest of the bar still drags the window.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(Icon::new(icon).size(px(16.)).when(active, |i| i.text_color(p.accent_text)))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(Icon::new(icon).size(icon::MD).when(active, |i| i.text_color(p.accent_text)))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
     }
 
-    /// `width`: the window's width (logical px), which the bar's own content must stay within.
-    fn render_bar(&mut self, p: &Palette, width: f32, maximized: bool, controls: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_bar(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let show_reload = cx.global::<LookSettings>().look_show_reload;
         let run_tip: SharedString = if self.is_executable() { t!("Çalıştır").into() } else { t!("Aç").into() };
-        let overlay = self.overlay_titlebar;
         let buttons = h_flex()
             .gap_0p5()
             .items_center()
@@ -663,8 +676,9 @@ impl LookWindow {
             .children((!cfg!(target_os = "linux")).then(|| {
                 self.button("look-share", L::Share, t!("Paylaş").into(), false, p).on_click(cx.listener(|v, _, window, cx| v.share(window, cx)))
             }))
+            // (the menu's "Open with" picture: the arrow out of a square looked the same as Open's, Discord thread 1578286199330836593)
             .child(
-                self.button("look-openwith", L::SquareArrowOutUpRight, t!("Birlikte aç").into(), false, p)
+                self.button("look-openwith", L::LayoutGrid, t!("Birlikte aç").into(), false, p)
                     .on_click(cx.listener(|v, _, _, _| v.open_with())),
             )
             .child(self.button("look-open", L::ExternalLink, run_tip, false, p).on_click(cx.listener(|v, _, window, _| {
@@ -680,69 +694,31 @@ impl LookWindow {
                 v.more_open = !v.more_open;
                 cx.notify();
             })));
-        let content =
+        // The name gives way to both sets of buttons, including a Linux layout
+        // with controls at either end of the bar.
+        let content = h_flex()
+            .id("look-bar")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap(space::SM)
+            .pr(space::XS)
+            .overflow_hidden()
+            .child(typography::CAPTION.apply(
                 h_flex()
-                    .id("look-bar")
                     .flex_1()
                     .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    // a long name gives way: it is cut with "…", and the buttons and the window's own controls keep their place. The
-                    // toolkit's bar row does not shrink below what is in it, so this row is held to the room left of the controls (the
-                    // bar's 12 px of padding and three 34 px controls)
-                    .max_w(px((width - 12.0 - 3.0 * 34.0 - 4.0).max(120.0)))
                     .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .gap_2()
-                            .items_center()
-                            .text_xs()
-                            .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(px(14.)).flex_shrink_0()))
-                            .child(div().flex_1().min_w_0().truncate().child(self.title.clone())),
-                    )
-                    .child(buttons.flex_shrink_0());
-        if overlay {
-            // The toolkit bar draws its window controls in the theme foreground. On this dark overlay that colour is
-            // near black in a light theme and the controls vanish (issue 2535). The overlay bar is drawn here instead
-            // with white controls. The content row stays the drag area and each control keeps its caption area.
-            return div()
-                .id("look-overlay-bar")
-                .flex()
-                .flex_row()
-                .items_center()
-                .h(theme::TITLEBAR_H)
-                .pl(px(12.))
-                .bg(hsla(0., 0., 0., 0.55))
-                .text_color(white())
-                .child(
-                    content
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag)
-                        .when(cfg!(target_os = "linux"), |d| d.on_click(|ev, window, _| if ev.click_count() >= 2 { window.zoom_window() }))
-                        .when(cfg!(target_os = "macos"), |d| d.on_click(|ev, window, _| if ev.click_count() >= 2 { window.titlebar_double_click() })),
-                )
-                .when(controls, |d| {
-                    d.child(overlay_control("look-minimize", L::WindowMinimize, WindowControlArea::Min, false))
-                        .child(overlay_control(
-                            "look-maximize",
-                            if maximized { L::WindowRestore } else { L::WindowMaximize },
-                            WindowControlArea::Max,
-                            false,
-                        ))
-                        .child(overlay_control("look-close", L::WindowClose, WindowControlArea::Close, true))
-                })
-                .into_any_element();
+                    .gap(space::SM)
+                    .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(icon::SM)))
+                    .child(crate::rtl::cut_name(div().flex_1().min_w_0().truncate(), self.title.clone())),
+            ))
+            .child(buttons.flex_shrink_0());
+        let mut bar = p.title_bar(theme::TITLEBAR_H, content);
+        if self.overlay_titlebar {
+            bar.surface = rf_ui::title_bar::Surface::Overlay;
         }
-        TitleBar::new()
-            .h(theme::TITLEBAR_H)
-            .bg(p.titlebar_bg)
-            .border_color(gpui_kit::transparent_black())
-            .child(content)
-            .into_any_element()
+        bar.into_any_element()
     }
 
     fn render_more(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -750,7 +726,17 @@ impl LookWindow {
         let item = |id: &'static str, label: &'static str| {
             div().id(id).px_3().py_1p5().rounded(theme::RADIUS_SM).text_sm().hover(|s| s.bg(p.hover)).child(label)
         };
+        let bottom = self.more_bottom.clone();
+        let measure = canvas(
+            move |b, window, _| {
+                if bottom.replace(b.bottom()) != b.bottom() {
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        );
         v_flex()
+            .child(measure.absolute().inset_0())
             .absolute()
             .top(theme::TITLEBAR_H)
             .right(px(150.))
@@ -795,15 +781,16 @@ impl LookWindow {
     }
 
     /// Görüntüleyicinin içeriği; gövdeden sürükleme dosyayı dışarı sürükler.
-    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_content(&mut self, selection: rf_ui::selection::Selection, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.viewer.menu_reaches(if self.more_open { self.more_bottom.get() } else { px(0.) }, cx);
         let inner = self.viewer.render(window, cx);
         v_flex()
             .id("look-content")
             .size_full()
             // dosyayı pencereden sürükleyip bırakma (Explorer'a, masaüstüne…)
-            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, window, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, _| {
                 // a press on text that can be selected (Markdown, an e-mail) selects it: the drag is not the file's
-                let on_text = gpui_kit::base::TextSelection::is_selectable_at(ev.position, window, cx);
+                let on_text = selection.is_selectable_at(ev.position, window);
                 v.drag_from = (v.drag_by_body && ev.click_count == 1 && !on_text).then_some(ev.position);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, _| v.drag_from = None))
@@ -820,38 +807,6 @@ impl LookWindow {
     }
 }
 
-/// One window control on the dark overlay bar: white like the title beside it (issue 2535). Windows acts on the
-/// caption area itself. Elsewhere the click does the same work the toolkit bar does.
-fn overlay_control(id: &'static str, icon: L, area: WindowControlArea, close: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .w(px(34.))
-        .h_full()
-        .flex_shrink_0()
-        .justify_center()
-        .items_center()
-        .text_color(white())
-        .hover(move |s| if close { s.bg(rgb(0xc42b1c)) } else { s.bg(hsla(0., 0., 1., 0.14)) })
-        .window_control_area(area)
-        .when(cfg!(target_os = "linux"), |d| {
-            d.on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                match area {
-                    WindowControlArea::Min => window.minimize_window(),
-                    WindowControlArea::Max => window.zoom_window(),
-                    WindowControlArea::Close => window.remove_window(),
-                    WindowControlArea::Drag => {}
-                }
-            })
-        })
-        .child(Icon::new(icon).size(px(15.)))
-}
-
 /// Files shown closer together than this are a walk through the folder: the fade is not started again for each (see `fade_gen`).
 const STEPPING: Duration = Duration::from_millis(600);
 
@@ -863,10 +818,11 @@ fn file_title(p: &std::path::Path) -> SharedString {
 impl Render for LookWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::trace::mark("pencere çizildi");
-        let p = Palette::for_window(window);
+        let p = Palette::for_window(window).on_material(super::backdrop(cx.global::<LookSettings>()), window);
         let overlay = self.overlay_titlebar;
         let show_bar = !overlay || self.chrome_shown || self.more_open;
-        let content = self.render_content(window, cx);
+        let selection = rf_ui::selection::Selection::for_window(window, cx).viewer();
+        let content = self.render_content(selection.clone(), window, cx);
         // geçiş: yeni içerik kısa bir solmayla gelir
         let content = if cx.global::<LookSettings>().look_transition {
             div()
@@ -877,13 +833,7 @@ impl Render for LookWindow {
         } else {
             content
         };
-        let width = f32::from(window.viewport_size().width);
-        let maximized = window.is_maximized();
-        // the same windows the toolkit bar draws controls for: not macOS with its traffic lights and not a Linux
-        // window whose frame the window manager already draws
-        let controls = !cfg!(target_os = "macos")
-            && (!cfg!(target_os = "linux") || matches!(window.window_decorations(), Decorations::Client { .. }));
-        let bar = show_bar.then(|| self.render_bar(&p, width, maximized, controls, cx));
+        let bar = show_bar.then(|| self.render_bar(&p, cx));
         let more = self.more_open.then(|| self.render_more(&p, cx).into_any_element());
         div()
             .id("look-root")
@@ -895,30 +845,27 @@ impl Render for LookWindow {
             .text_color(p.text)
             .when(!overlay, |d| d.bg(p.window_bg))
             .when_some(cx.global::<LookSettings>().look_backdrop_color, |d, c| d.bg(rgb(c)))
-            // where the window's text selection lives: without it, text the toolkit draws as selectable cannot be selected (the
-            // file manager's windows have it from the toolkit's Root, which this window does not use)
-            .child(gpui_kit::base::TextSelectionLayer)
+            .child(selection.clone())
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, window, cx| v.pointer_moved(ev.position, window, cx)))
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(move |v, ev: &KeyDownEvent, window, cx| {
                 let k = ev.keystroke.key.as_str();
                 let m = &ev.keystroke.modifiers;
                 if m.control || m.alt || m.shift || m.platform {
-                    if v.viewer.on_key(k, m, window, cx) {
+                    let ctrl = m.control && !m.alt && !m.shift && !m.platform;
+                    if ctrl && k == "a" && v.viewer.name() == "email" {
+                        selection.select_document("dl-email-body".into(), window);
+                    } else if ctrl && k == "a" && matches!(v.viewer.name(), "markdown" | "document") {
+                        selection.select_document(rf_ui::text::DOCUMENT.into(), window);
+                    } else if v.viewer.on_key(k, m, window, cx) {
+                        if ctrl && k == "a" { selection.clear(window); }
                         cx.notify();
+                    } else if k == "delete" && m.shift && !m.control && !m.alt && !m.platform {
+                        v.delete_shown(true, cx);
                     } else if k == "w" && m.control && !m.alt && !m.shift && !m.platform {
                         // Ctrl+W closes what is being looked at, as in a browser or an image viewer (issue 2292)
                         window.remove_window();
-                    } else if k == "c" && m.control && !m.alt && !m.shift && !m.platform {
-                        // Ctrl+C copies what is selected in the text the toolkit draws (Markdown, an e-mail); the toolkit's own Ctrl+C
-                        // works only while that text has the keyboard focus, which this window's own focus can take back (when it comes to the
-                        // front, for one)
-                        use gpui_kit::base::TextSelection;
-                        if TextSelection::has_selection(window, cx) {
-                            let text = TextSelection::selected_text(window, cx);
-                            if !text.is_empty() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            }
-                        }
+                    } else if ctrl && matches!(k, "c" | "insert") {
+                        selection.copy(cx);
                     }
                     return;
                 }
@@ -927,6 +874,15 @@ impl Render for LookWindow {
                     "enter" => {
                         v.open_file();
                         window.remove_window();
+                    }
+                    // Delete: the shown file is deleted from the list it was opened from (the list asks, as its own Delete does), and
+                    // the next one is shown. A viewer that uses the key itself has it first.
+                    "delete" => {
+                        if v.viewer.on_key(k, m, window, cx) {
+                            cx.notify();
+                        } else {
+                            v.delete_shown(false, cx);
+                        }
                     }
                     "f11" => window.toggle_fullscreen(),
                     "f5" => v.reload(window, cx),
@@ -1029,26 +985,4 @@ mod tests {
         assert_eq!(opener_watch_step(20, 20, 10, false, false, true), OpenerWatch::HandOff);
         assert_eq!(opener_watch_step(30, 20, 10, true, false, true), OpenerWatch::HandOff);
     }
-}
-
-/// `gpui_kit::open_window` the way it was before kit 1.0, for the windows the program needs at once (the window exists when this
-/// returns). Kit 1.0 opens windows through a task that resolves a tick later; callers that use the handle in the same breath (they
-/// set the window up, or return it) are not written for that yet. They go through `App::open_window_sync`, which rf-gpui makes public.
-pub(crate) fn open_root_window_now<V: gpui_kit::Render>(
-    options: gpui_kit::WindowOptions,
-    cx: &mut gpui_kit::App,
-    build: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> gpui_kit::Entity<V> + 'static,
-) -> anyhow::Result<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<V>)> {
-    use gpui_kit::AppContext as _;
-    let built = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let window = cx.open_window_sync(options, {
-        let built = built.clone();
-        move |window, cx| {
-            let view = build(window, cx);
-            *built.borrow_mut() = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        }
-    })?;
-    let view = built.borrow_mut().take().expect("open_window ran its build closure");
-    Ok((window.into(), view))
 }

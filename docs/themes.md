@@ -71,13 +71,49 @@ accent = "#5E81AC"
 
 The keys: `window_bg`, `titlebar_bg`, `sidebar_bg`, `content_bg`, `address_bar_bg`, `card_bg`, `bar_bg`, `tile_bg`,
 `tile_hover`, `border`, `divider`, `text`, `text_secondary`, `text_tertiary`, `accent`, `accent_text`,
-`hover`, `pressed`, `selection`, `selection_border`, `tab_active`, `danger`.
+`hover`, `menu_hover_bg`, `menu_hover_text`, `pressed`, `selection`, `selection_border`, `tab_active`, `danger`.
+
+`menu_hover_bg` is the fill of the highlighted row in menus, with the mouse and with the keyboard. Without it
+the row has `hover`, or the glass look's own highlight. `menu_hover_text` is the colour of that row's text; without it
+the text stays as it is. A command that cannot be chosen keeps its dimmed text.
 
 With Mica or HyperGlass as the background material, the backgrounds stay partly see-through;
 choose Settings › Appearance › Background material › Solid to see a theme's backgrounds as they are.
 
+### File names by type: `[[file_colors]]`
+
+A theme can colour the names of files by their extension, so that types stand out in a folder of
+mixed files. Each `[[file_colors]]` entry lists `extensions` and gives their colour: `dark` and
+`light` for each theme, or `color` for both (`dark` and `light` win over it). The first entry that
+names an extension gives its colour; folders keep the usual text colour.
+
+```toml
+[[file_colors]]
+extensions = ["png", "jpg", "jpeg", "gif", "webp", "svg"]
+dark = "#C792EA"
+light = "#8E44AD"
+
+[[file_colors]]
+extensions = ["mp4", "mkv", "avi", "mov"]
+color = "#FF6B81"
+
+[[file_colors]]
+extensions = ["rs", "py", "js", "ts", "json"]
+dark = "#30B0C7"
+light = "#1B7A8C"
+```
+
+The names are coloured only while Settings › Appearance › "Colour file names by type" is on.
+
 A ready example: [`docs/themes/Solarized`](themes/Solarized/theme.toml) holds Solarized Dark and Light. Copy the
 `Solarized` folder into the themes folder and pick it.
+
+## Taking your themes to another PC
+
+Settings › General › Back up settings › Export settings offers "Settings and themes" when there are theme folders: one `.zip` with the
+settings and every theme folder. Import settings on the other PC takes that file as it takes a plain settings file. A
+theme that is already there is left as it is. Files a theme cannot use (a readme, a folder of drafts) are left out,
+and the export names them; the limits are the store's, below.
 
 ## Complete themes in the Add-ons store
 
@@ -124,6 +160,7 @@ strip. Keep the entire catalogue below 8 MiB. Test with a local
 Pictures in `.svg`, `.png` or `.ico`, named for what they stand for:
 
 - `folder`: every folder;
+- `folder-empty`: empty local folders (used when Settings › Appearance › "Use a separate theme icon for empty folders" is on);
 - an extension (`pdf`, `zip`, `mp4` ...): files of that type;
 - `file`: every other file.
 

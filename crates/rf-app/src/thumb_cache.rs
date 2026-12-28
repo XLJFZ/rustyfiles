@@ -26,8 +26,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_core::thumbcache;
 
 use crate::image_cache::ImageCache;
@@ -86,8 +86,8 @@ pub fn totals(cx: &App) -> (usize, usize, usize) {
     })
 }
 
-/// Empties every cache. Only memory: see the module comment.
-pub fn clear_all(cx: &mut App) -> Cleared {
+/// Empties every already-open in-memory cache without touching the disk cache or constructing new caches.
+pub fn clear_memory(cx: &mut App) -> Cleared {
     let live: Vec<Entity<ImageCache>> = match cx.try_global::<Registry>() {
         Some(r) => r.caches.iter().filter_map(|(w, _)| w.upgrade()).collect(),
         None => Vec::new(),
@@ -98,6 +98,12 @@ pub fn clear_all(cx: &mut App) -> Cleared {
         total.images += images;
         total.bytes += bytes;
     }
+    total
+}
+
+/// Empties every cache. Only memory: see the module comment.
+pub fn clear_all(cx: &mut App) -> Cleared {
+    let total = clear_memory(cx);
     cx.default_global::<Registry>().last_clear = Some(total);
     // our own thumbnail files too (on a thread of its own: there can be tens of thousands)
     rf_win::thumb_disk::clear_async(crate::settings::local_data_dir().map(|d| d.join("thumbcache")));

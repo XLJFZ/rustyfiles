@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use gpui_kit::{HighlightStyle, Hsla};
+use gpui::{HighlightStyle, Hsla};
 
 /// A place in the text: a line, and a byte offset in that line as it is drawn (tabs opened to four spaces). [`END`] is the end of
 /// the line, however long the line is in the file.
@@ -118,14 +118,26 @@ pub fn with_selection(highlights: Vec<(Range<usize>, HighlightStyle)>, sel: Rang
     out
 }
 
-/// The selected text, read from the file a line at a time (`line` gives a line without its line break, `None` past the last).
-/// Lines are joined with CRLF. `None` when it would be longer than `limit` bytes.
-pub fn copy_text(line: impl Fn(usize) -> Option<String>, sel: &Selection, limit: usize) -> Option<String> {
+/// A drawn endpoint needs only the displayed prefix. A whole line must go past that prefix even if the view cached it.
+pub fn copy_file(file: &rf_core::textload::TextFile, sel: &Selection, limit: usize) -> Option<String> {
+    let (start, end) = sel.ordered();
+    copy_text(|i, remaining| {
+        if (i == end.line && end.off != END) || (i == start.line && start.off == END) {
+            return file.line(i).map(Some).ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into());
+        }
+        // An unselected prefix takes at most as many bytes as its drawn offset (tabs are expanded).
+        let prefix = if i == start.line { start.off } else { 0 };
+        file.line_for_copy(i, remaining.saturating_add(prefix))
+    }, sel, limit)
+}
+
+/// Lines are joined with CRLF. A failed read or an oversized selection must never copy just the first part.
+fn copy_text(line: impl Fn(usize, usize) -> std::io::Result<Option<String>>, sel: &Selection, limit: usize) -> Option<String> {
     let (start, end) = sel.ordered();
     let mut out = String::new();
     let mut i = start.line;
     while i <= end.line {
-        let Some(raw) = line(i) else { break };
+        let Some(raw) = line(i, limit - out.len()).ok()? else { break };
         if i > start.line {
             out.push_str("\r\n");
         }
@@ -199,9 +211,9 @@ mod tests {
 
     #[test]
     fn the_selection_splits_the_colours_under_it() {
-        let red = HighlightStyle { color: Some(gpui_kit::rgb(0xff0000).into()), ..Default::default() };
-        let blue = HighlightStyle { color: Some(gpui_kit::rgb(0x0000ff).into()), ..Default::default() };
-        let bg: Hsla = gpui_kit::rgb(0x00ff00).into();
+        let red = HighlightStyle { color: Some(gpui::rgb(0xff0000).into()), ..Default::default() };
+        let blue = HighlightStyle { color: Some(gpui::rgb(0x0000ff).into()), ..Default::default() };
+        let bg: Hsla = gpui::rgb(0x00ff00).into();
         let sel = |s: HighlightStyle| HighlightStyle { background_color: Some(bg), ..s };
         let out = with_selection(vec![(0..4, red), (6..10, blue)], 2..8, bg);
         assert_eq!(out, vec![(0..2, red), (2..4, sel(red)), (4..6, sel(HighlightStyle::default())), (6..8, sel(blue)), (8..10, blue)]);
@@ -214,12 +226,31 @@ mod tests {
     #[test]
     fn a_copy_reads_the_files_lines() {
         let lines = ["first\tline", "second", "", "fourth"];
-        let line = |i: usize| lines.get(i).map(|s| s.to_string());
+        let line = |i: usize, _| Ok(lines.get(i).map(|s| s.to_string()));
         // from inside the tab ("first" + 4 spaces: drawn offset 8 is after the tab) to the middle of the last line
         let s = Selection { anchor: pos(3, 3), cursor: pos(0, 8) };
         assert_eq!(copy_text(line, &s, 1000).as_deref(), Some("line\r\nsecond\r\n\r\nfou"));
         assert_eq!(copy_text(line, &Selection::all(), 1000).as_deref(), Some("first\tline\r\nsecond\r\n\r\nfourth"));
         assert_eq!(copy_text(line, &Selection { anchor: pos(1, 1), cursor: pos(1, 4) }, 1000).as_deref(), Some("eco"));
         assert_eq!(copy_text(line, &Selection::all(), 10), None, "over the limit: nothing");
+    }
+
+    #[test]
+    fn copying_a_long_line_uses_the_file_beyond_its_cached_display_prefix() {
+        let path = std::env::temp_dir().join(format!("rf-copy-line-{}.txt", std::process::id()));
+        let long = "x".repeat((1 << 20) - 1) + "é\tend";
+        let body = format!("head\r\n{long}\r\n");
+        std::fs::write(&path, &body).unwrap();
+        let file = rf_core::textload::TextFile::open(&path).unwrap();
+        file.index_all();
+        let shown = file.line(1).unwrap();
+        assert!(shown.len() < long.len());
+        assert!(copy_file(&file, &Selection::all(), body.len()).as_deref() == Some(body.as_str()));
+        assert!(copy_file(&file, &Selection::all(), body.len() - 1).is_none());
+        let first = Selection { anchor: pos(1, 0), cursor: pos(1, 3) };
+        assert_eq!(copy_file(&file, &first, 3).as_deref(), Some("xxx"));
+        assert_eq!(file.line(1).unwrap().len(), shown.len());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 }

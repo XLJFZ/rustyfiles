@@ -42,6 +42,8 @@ const WEATHER_CHAR: f32 = 8.5;
 /// What one character of the condition line under the temperature takes (11 px text). Words are wider than digits, and this is an
 /// estimate that errs on the wide side: the text is drawn on one line and cut with an ellipsis rather than ever run into the field.
 const WEATHER_SUB_CHAR: f32 = 6.4;
+/// What a full-width character takes in that line: an em of its 11 px.
+const WEATHER_SUB_WIDE_CHAR: f32 = 11.0;
 /// The least room the middle island is given (dock units) before the condition line may take any of the display, however few icons it
 /// holds at rest: below it the line goes first. With more icons the middle island's own width counts instead.
 pub const MIN_MIDDLE_ROOM: f32 = 320.0;
@@ -60,7 +62,11 @@ pub fn weather_width_lines(temp: &str, condition: Option<&str>) -> f32 {
 /// a condition line wider than the estimate is cut with an ellipsis inside it and never pushes into the search field.
 pub fn weather_text_width(temp: &str, condition: Option<&str>) -> f32 {
     let top = temp.chars().count() as f32 * WEATHER_CHAR;
-    let sub = condition.map_or(0.0, |c| c.chars().count() as f32 * WEATHER_SUB_CHAR);
+    // a Chinese or Japanese condition is drawn an em per character, wider than the Latin estimate (issue 3556)
+    let sub = condition.map_or(0.0, |c| {
+        let full = c.chars().filter(|&c| wide(c)).count();
+        full as f32 * WEATHER_SUB_WIDE_CHAR + (c.chars().count() - full) as f32 * WEATHER_SUB_CHAR
+    });
     top.max(sub)
 }
 
@@ -69,7 +75,7 @@ pub fn left_width(weather_text: Option<&str>) -> f32 {
     left_width_lines(weather_text, None)
 }
 
-/// [`left_width`] with the condition line under the temperature.
+/// The left island's width including the condition line under the temperature.
 pub fn left_width_lines(temp: Option<&str>, condition: Option<&str>) -> f32 {
     left_width_with(shown_search(rf_win::dock::monitors::Search::Field), temp, condition)
 }
@@ -84,6 +90,52 @@ pub fn left_width_with(search: Option<rf_win::dock::monitors::Search>, temp: Opt
         None => 0.0,
     };
     SIDE_PAD + LOGO + search_part + temp.map_or(0.0, |t| WEATHER_GAP + weather_width_lines(t, condition)) + SIDE_PAD
+}
+
+/// The space at the far end of the leading controls. In a shared island the app row already has its own inset (issue 1939).
+pub(super) fn left_trailing_pad(merged: bool) -> f32 {
+    if merged { 0.0 } else { SIDE_PAD }
+}
+
+/// Size, leading padding, and gap for Start / Search icon when merged into the app island (matching app icons).
+pub const MERGED_ICON: f32 = ICON_REST;
+pub const MERGED_PAD: f32 = rf_win::dock::layout::DOCK_PADDING;
+/// (the gap follows the "Space between icons" setting, as the apps' own does)
+pub fn merged_gap() -> f32 {
+    rf_win::dock::layout::icon_gap()
+}
+
+/// The leading row's length in dock units, both at startup and after its content changes (issue 1939).
+pub(super) fn left_length(home: bool, search: rf_win::dock::monitors::Search, vertical: bool, merged: bool, temp: Option<&str>, condition: Option<&str>) -> f32 {
+    if merged {
+        let shown = shown_search(search);
+        let show_logo = vertical || home || secondary_logo(shown);
+        let button = vertical || shown == Some(rf_win::dock::monitors::Search::Button);
+        let logo_part = if show_logo { MERGED_ICON } else { 0.0 };
+        let search_part = match shown {
+            Some(_) if button => (if show_logo { merged_gap() } else { 0.0 }) + MERGED_ICON,
+            Some(_) => (if show_logo { merged_gap() } else { 0.0 }) + SEARCH_W,
+            None => 0.0,
+        };
+        let weather_part = if vertical {
+            if temp.is_some() { WEATHER_GAP + 36.0 } else { 0.0 }
+        } else if home {
+            temp.map_or(0.0, |t| WEATHER_GAP + weather_width_lines(t, condition))
+        } else {
+            0.0
+        };
+        return MERGED_PAD + logo_part + search_part + weather_part;
+    }
+    let full = if vertical {
+        2.0 * SIDE_PAD + LOGO
+            + if shown_search(search).is_some() { LOGO_GAP + SEARCH_BUTTON } else { 0.0 }
+            + if temp.is_some() { WEATHER_GAP + 36.0 } else { 0.0 }
+    } else if home {
+        left_width_with(shown_search(search), temp, condition)
+    } else {
+        left_width_secondary(search)
+    };
+    full - SIDE_PAD + left_trailing_pad(merged)
 }
 
 /// The search setting as the dock process runs it (0 field, 1 icon, 2 hidden; set from the settings by the host).
@@ -354,17 +406,44 @@ pub fn right_width(lines: &ClockLines) -> f32 {
 /// a gap between two of them and the separator between its gaps after them; with none there is no separator either, and the clock
 /// starts at the padding (or right after the tray strip, which ends with a separator of its own).
 pub fn right_width_for(lines: &ClockLines, buttons: usize) -> f32 {
-    SIDE_PAD + status_block(buttons) + clock_width(lines) + RIGHT_GAP + BUTTON + SIDE_PAD
+    right_width_with(lines, &vec![BUTTON; buttons])
+}
+
+/// As [`right_width_for`], with each of the island's own buttons as wide as `widths` says (the battery block's is wider).
+pub fn right_width_with(lines: &ClockLines, widths: &[f32]) -> f32 {
+    SIDE_PAD + status_block_of(widths) + clock_width(lines) + RIGHT_GAP + BUTTON + SIDE_PAD
+}
+
+/// The battery button's width with `dock_battery_block` (a horizontal dock): the block, 32 wide, with the same room at its sides as
+/// the other symbols have in their 32-wide buttons (7), so its hover plate does not end at the block's edges.
+pub const BATTERY_BLOCK_BUTTON: f32 = 46.0;
+
+/// The speed beside the network symbol (`dock_network_speed`): its two lines' text, their height and their arrows (dock units).
+pub const SPEED_SIZE: f32 = 10.0;
+pub const SPEED_LINE: f32 = 12.0;
+pub const SPEED_ARROW: f32 = 10.0;
+/// Between the network symbol and the speed.
+pub const SPEED_GAP: f32 = 6.0;
+
+/// The network button's width with a speed as wide as `widest` in it (a horizontal dock): the usual button, which has the symbol and
+/// the room at both sides, then the gap, the arrow, 2 units and the text.
+pub fn network_speed_button(widest: &str) -> f32 {
+    BUTTON + SPEED_GAP + SPEED_ARROW + 2.0 + (clock_chars(widest) * CLOCK_CHAR * SPEED_SIZE / CLOCK_DATE_SIZE).ceil()
 }
 
 /// The "Show desktop" strip at the right end of the primary monitor's right island (issue 127): its width, and what it adds to the
 /// island with the gap before it.
-pub const SHOW_DESKTOP_W: f32 = 10.0;
+pub const SHOW_DESKTOP_W: f32 = 2.0;
 pub const SHOW_DESKTOP_EXTRA: f32 = RIGHT_GAP + SHOW_DESKTOP_W;
 
 /// What `buttons` of the island's own buttons take, with the separator and its gaps after them. Nothing for none.
 pub fn status_block(buttons: usize) -> f32 {
-    if buttons == 0 { 0.0 } else { buttons as f32 * BUTTON + (buttons - 1) as f32 * RIGHT_GAP + RIGHT_SEP_GAP + SEPARATOR_WIDTH + RIGHT_SEP_GAP }
+    status_block_of(&vec![BUTTON; buttons])
+}
+
+/// As [`status_block`], with each button as wide as `widths` says.
+pub fn status_block_of(widths: &[f32]) -> f32 {
+    if widths.is_empty() { 0.0 } else { widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * RIGHT_GAP + RIGHT_SEP_GAP + SEPARATOR_WIDTH + RIGHT_SEP_GAP }
 }
 
 /// A secondary monitor's right island: the clock and, when there is room, the bell. The tray strip, the network and the volume buttons
@@ -389,6 +468,36 @@ pub fn secondary_lengths(vertical: bool, search: rf_win::dock::monitors::Search,
 /// The middle island's width at rest for this many icons and separators (`rf_win` has the formula; icons at rest are 44 px).
 pub fn middle_width_at_rest(icons: usize, separators: usize) -> f32 {
     rf_win::dock::layout::middle_width(&vec![ICON_REST; icons], separators)
+}
+
+/// Fit the leading controls without starving the apps of all their room on a narrow monitor (issue 1939).
+/// A long row of idle pins can use at most two thirds of a constrained island; it is drawn smaller rather than overlapping apps.
+pub(super) fn leading_width(wanted: f32, apps: f32, room: f32) -> f32 {
+    let room = room.max(0.0);
+    wanted.max(0.0).min(room - apps.min(room / 3.0))
+}
+
+/// The leading row in screen coordinates, using the same length as drawing and hit testing.
+pub(super) fn leading_rect(glass: Rect, edge: rf_win::dock::layout::DockEdge, width: f32, unit: f32) -> Rect {
+    use rf_win::dock::layout::{edge_axes, edge_axes_back, px};
+    let r = edge_axes(glass, edge);
+    edge_axes_back(Rect::new(r.left, r.top, r.left + px(width, unit).clamp(0, r.width()), r.bottom), edge)
+}
+
+/// `glass` (screen coordinates) with its beginning along the edge `by` device px later, and never past its end.
+pub(super) fn begun_later(glass: Rect, edge: rf_win::dock::layout::DockEdge, by: i32) -> Rect {
+    use rf_win::dock::layout::{edge_axes, edge_axes_back};
+    let r = edge_axes(glass, edge);
+    edge_axes_back(Rect { left: (r.left + by).min(r.right), ..r }, edge)
+}
+
+/// Keep the leading row fixed while the app icons magnify or compact (issue 1939).
+pub(super) fn align_leading(mut frame: Frame) -> Frame {
+    for (x, _) in &mut frame.spans {
+        *x -= frame.left;
+    }
+    frame.left = 0.0;
+    frame
 }
 
 /// Where each slot lies at rest (`(x, width)` in logical px from the island's left edge, padding included) in an island that is
@@ -436,7 +545,8 @@ pub struct DockPicture {
     pub glass: [f32; 4],
     /// Every slot: x, width (the icons stand on one baseline, the viewer places them from the bottom).
     pub items: Vec<(f32, f32)>,
-    /// The boxes (x, y, w, h) of the icons that stand out over the glass's top edge; they are the island's too, for the pointer.
+    /// The boxes (x, y, w, h) of the icons that stand out over the glass's top edge, and of the space between two such neighbours; they
+    /// are the island's too, for the pointer.
     pub out_of_glass: Vec<[f32; 4]>,
 }
 
@@ -446,13 +556,15 @@ pub fn picture(frame: &Frame, slots: &[Slot], margins: [f32; 4], baseline: f32) 
     let glass = [ml + frame.left, mt, frame.width, MIDDLE_HEIGHT];
     let items: Vec<(f32, f32)> = frame.spans.iter().map(|&(x, w)| (ml + x, w)).collect();
     let bottom = mt + MIDDLE_HEIGHT - baseline;
-    let out_of_glass = slots
-        .iter()
-        .zip(&items)
-        .filter(|(s, _)| **s == Slot::Icon)
-        .map(|(_, &(x, w))| [x, bottom - w, w, w])
-        .filter(|b| b[1] < mt)
-        .collect();
+    let icons = slots.iter().zip(&items).filter(|(s, _)| **s == Slot::Icon).map(|(_, &(x, w))| [x, bottom - w, w, w]);
+    // The space between two neighbours, up to the lower one's top. Without it a pointer going from one icon to the next above the glass
+    // left the window in the gap: the icons shrank, and grew again on the next icon. Nothing is added outside the outermost icons.
+    let between = icons.clone().zip(icons.clone().skip(1)).map(|(a, b)| {
+        let x = a[0] + a[2];
+        let h = a[3].min(b[3]);
+        [x, bottom - h, b[0] - x, h]
+    });
+    let out_of_glass = icons.chain(between).filter(|b| b[1] < mt).collect();
     DockPicture { glass, items, out_of_glass }
 }
 
@@ -481,8 +593,19 @@ pub fn logical(r: Rect, scale: f32) -> (f32, f32, f32, f32) {
 }
 
 /// How long the animation setting allows the magnification to come in and go out.
-pub fn hover_duration(animations: bool) -> u32 {
-    if animations { magnify::FADE_MS } else { 0 }
+pub fn hover_duration(animations: bool, speed: u8) -> u32 {
+    if animations { paced(magnify::FADE_MS, speed) } else { 0 }
+}
+
+/// How fast the dock's motions run, in percent (`Settings::dock_animation_speed`). A value the menu does not have, written into the
+/// file by hand, is kept within what still reads as a motion.
+pub fn animation_speed(settings: Option<&crate::settings::Settings>) -> u8 {
+    settings.map_or(100, |s| s.dock_animation_speed.clamp(25, 200))
+}
+
+/// How long a motion that usually takes `ms` takes at `speed` percent.
+pub fn paced(ms: u32, speed: u8) -> u32 {
+    ms * 100 / u32::from(speed.max(1))
 }
 
 /// How far the dock's springs swing past their target with "Canlı animasyonlar" on (`spring::Spring::new`'s bounce: about 14 % of
@@ -600,6 +723,21 @@ mod tests {
     use super::*;
     use rf_win::dock::hover::slot_spans;
 
+    #[test]
+    fn a_glass_that_begins_later_keeps_its_end_and_its_height() {
+        use rf_win::dock::layout::DockEdge;
+        let glass = Rect::new(800, 1980, 3480, 2088);
+        for edge in [DockEdge::Bottom, DockEdge::Top] {
+            assert_eq!(super::begun_later(glass, edge, 458), Rect::new(1258, 1980, 3480, 2088));
+            assert_eq!(super::begun_later(glass, edge, 0), glass);
+            assert_eq!(super::begun_later(glass, edge, 9000).width(), 0);
+        }
+        let side = Rect::new(5000, 300, 5108, 1900);
+        for edge in [DockEdge::Right, DockEdge::Left] {
+            assert_eq!(super::begun_later(side, edge, 100), Rect::new(5000, 400, 5108, 1900));
+        }
+    }
+
     /// The islands are made before the host holds their dock, so the first width an island asks for is dropped. It must not be
     /// remembered as sent: the next frame has to ask again with the width the vertical edge really needs (issue 2192).
     #[test]
@@ -663,6 +801,13 @@ mod tests {
         assert_eq!(right_width_secondary(c, true) - right_width_secondary(c, false), RIGHT_GAP + BUTTON);
     }
 
+    #[test]
+    fn the_show_desktop_strip_is_a_thin_sliver() {
+        // issue 3861: two units beside the bell and the gap before it is all the island grows by
+        assert_eq!(SHOW_DESKTOP_W, 2.0);
+        assert_eq!(SHOW_DESKTOP_EXTRA, RIGHT_GAP + 2.0);
+    }
+
     /// The most device px an icon is drawn at with the strongest magnification, at this dock unit.
     fn icon_request_px(scale: f32) -> u32 {
         rf_win::dock::iconpick::peak_px(scale, magnify::MAX_PEAK)
@@ -674,6 +819,50 @@ mod tests {
             v.insert(i, Slot::Separator);
         }
         v
+    }
+
+    #[test]
+    fn shared_start_and_apps_have_only_the_app_inset_between_them_on_both_edges() {
+        use rf_win::dock::{layout::DOCK_PADDING, monitors::Search};
+        let first_app = rest_layout(&[Slot::Icon], middle_width_at_rest(1, 0))[0].0;
+        for (vertical, search_width) in [(false, SEARCH_W), (true, MERGED_ICON)] {
+            let search_end = MERGED_PAD + MERGED_ICON + merged_gap() + search_width;
+            let shared = left_length(true, Search::Field, vertical, true, None, None);
+            assert_eq!(shared, search_end, "no space reserved beyond the rendered controls");
+            assert_eq!(shared + first_app - search_end, DOCK_PADDING);
+        }
+    }
+
+    #[test]
+    fn the_shared_vertical_row_reserves_room_for_weather_but_not_a_search_field() {
+        use rf_win::dock::monitors::Search;
+        let plain = left_length(true, Search::Field, true, true, None, None);
+        let with_weather = left_length(true, Search::Field, true, true, Some("18"), Some("Clear"));
+        assert_eq!(plain, left_length(false, Search::Button, true, true, None, None));
+        assert_eq!(with_weather - plain, WEATHER_GAP + 36.0);
+    }
+
+    #[test]
+    fn a_narrow_shared_island_leaves_room_for_apps_after_the_leading_row() {
+        assert_eq!(super::leading_width(280.0, 420.0, 700.0), 280.0);
+        assert_eq!(super::leading_width(680.0, 110.0, 450.0), 340.0);
+        assert_eq!(super::leading_width(680.0, 490.0, 450.0), 300.0);
+        assert_eq!(super::leading_width(280.0, 420.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn magnification_keeps_start_stationary_and_the_apps_after_it() {
+        let slots = [Slot::Icon, Slot::Icon, Slot::Separator, Slot::Icon];
+        let prefix = 170.0;
+        let rest_width = 195.0;
+        let rest = super::rest_layout(&slots, rest_width);
+        let grown = magnify::frame(&slots, &rest, rest_width, 54.0, 1.0, magnify::Strength::Full, rest_width + 30.0);
+        assert!(grown.left < 0.0);
+        let frame = super::align_leading(grown);
+        let pic = super::picture(&frame, &slots, [4.0 + prefix, 12.0, 4.0, 4.0], 12.0);
+        assert_eq!(pic.glass[0] - prefix, 4.0);
+        assert!(pic.items.iter().all(|&(x, w)| x >= 4.0 + prefix && x + w <= 4.0 + prefix + frame.width));
+        assert!(frame.width <= rest_width + 30.0);
     }
 
     #[test]
@@ -776,6 +965,12 @@ mod tests {
         for (t, c) in [("6°", None), ("-12°", Some("Açık")), ("6°", Some("Parçalı bulutlu")), ("21°", Some("Gök gürültülü"))] {
             assert_eq!(WEATHER_ICON + WEATHER_TEXT_GAP + weather_text_width(t, c), weather_width_lines(t, c), "{t} {c:?}");
         }
+    }
+
+    #[test]
+    fn a_full_width_condition_gets_a_full_width_column() {
+        // issue 3556: the line was cut with an ellipsis, a Chinese character being about 11 px wide
+        assert_eq!(weather_text_width("6°", Some("局部多云")), 4.0 * 11.0);
     }
 
     #[test]
@@ -993,6 +1188,38 @@ mod tests {
         assert_eq!(to_device([10.0, 20.0, 30.0, 40.0], 1.5), [15.0, 30.0, 45.0, 60.0]);
     }
 
+    /// A pointer that goes from icon to icon above the glass stays on the dock all the way: in a gap it would leave the window, and the
+    /// icons would shrink and grow again at every step. Beyond the outermost icons that stand out nothing is taken.
+    #[test]
+    fn the_pointer_stays_on_the_dock_between_two_grown_icons() {
+        // (icons only, and with a separator among the icons the pointer passes)
+        for s in [slots(7, None), slots(7, Some(3))] {
+            let w = middle_width_at_rest(7, s.len() - 7);
+            let rest = rest_layout(&s, w);
+            let margins = [68.0, 28.0, 68.0, 28.0];
+            let (first, last) = (rest[2].0 + rest[2].1 / 2.0, rest[5].0 + rest[5].1 / 2.0);
+            // 5 px over the glass: under the tops of both icons when the pointer is half way between them
+            let y = margins[1] - 5.0;
+            for step in 0..=(last - first) as i32 {
+                let x = first + step as f32;
+                let f = magnify::frame(&s, &rest, w, x, 1.0, magnify::Strength::Full, w + 80.0);
+                let pic = picture(&f, &s, margins, 14.0);
+                let at = margins[0] + x;
+                assert!(
+                    pic.out_of_glass.iter().any(|b| b[0] <= at && at <= b[0] + b[2] && b[1] <= y && y <= b[1] + b[3]),
+                    "the pointer left the dock at {at}: {:?}",
+                    pic.out_of_glass
+                );
+                // the icons over the glass's top edge are the ones bigger than 72 - 14
+                let out: Vec<(f32, f32)> = pic.items.iter().copied().filter(|&(_, w)| w > 58.0).collect();
+                let left = pic.out_of_glass.iter().map(|b| b[0]).fold(f32::INFINITY, f32::min);
+                let right = pic.out_of_glass.iter().map(|b| b[0] + b[2]).fold(0.0, f32::max);
+                assert!((left - out[0].0).abs() < 0.01, "nothing left of the first icon that stands out");
+                assert!((right - out[out.len() - 1].0 - out[out.len() - 1].1).abs() < 0.01, "nothing right of the last one");
+            }
+        }
+    }
+
     #[test]
     fn device_pixels_become_logical_ones() {
         let r = Rect::from_xywh(300, 900, 150, 108);
@@ -1003,8 +1230,17 @@ mod tests {
 
     #[test]
     fn the_animation_setting_turns_the_grow_into_a_jump() {
-        assert_eq!(hover_duration(true), 160);
-        assert_eq!(hover_duration(false), 0);
+        assert_eq!(hover_duration(true, 100), 160);
+        assert_eq!(hover_duration(false, 100), 0);
+        // the animation speed: half as fast takes twice as long, and with the animations off there is still no motion
+        assert_eq!(hover_duration(true, 50), 320);
+        assert_eq!(hover_duration(true, 200), 80);
+        assert_eq!(hover_duration(false, 50), 0);
+        // the usual speed unless the user chose another, and a value written by hand stays a motion
+        let at = |v: u8| crate::settings::Settings { dock_animation_speed: v, ..Default::default() };
+        assert_eq!(animation_speed(None), 100);
+        assert_eq!(animation_speed(Some(&Default::default())), 100);
+        assert_eq!([0, 35, 255].map(|v| animation_speed(Some(&at(v)))), [25, 35, 200]);
     }
 
     #[test]

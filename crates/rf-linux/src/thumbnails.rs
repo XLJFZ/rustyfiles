@@ -5,7 +5,8 @@
 //!    every Linux file manager shares: a folder another program has shown already is there at once, and ours are there for them;
 //! 2. our own decoders (`image`: PNG, JPEG, GIF, WebP, BMP, ICO, TIFF, QOI, with the EXIF orientation applied), written back to
 //!    that cache;
-//! 3. the system's thumbnailers (`<data dir>/thumbnailers/*.thumbnailer`: videos, PDF, office files, fonts, HEIF, whatever is
+//! 3. the picture a design program saves inside its file (`design`: CorelDRAW, Krita, Sketch...);
+//! 4. the system's thumbnailers (`<data dir>/thumbnailers/*.thumbnailer`: videos, PDF, office files, fonts, HEIF, whatever is
 //!    installed), also written back.
 
 use std::path::{Path, PathBuf};
@@ -33,6 +34,9 @@ pub fn open_oriented(path: &Path) -> anyhow::Result<image::RgbaImage> {
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    // (`from_decoder` sets the whole picture's memory aside from the header's numbers and asks no limit: a tiny file could ask for
+    // terabytes, and the program ended; reported privately)
+    image::Limits::default().reserve(decoder.total_bytes())?;
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
     Ok(img.into_rgba8())
@@ -192,7 +196,7 @@ fn data_dirs() -> Vec<PathBuf> {
     if let Some(d) = dirs::data_dir() {
         v.push(d);
     }
-    let sys = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    let sys = crate::openwith::xdg_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
     v.extend(sys.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
     v
 }
@@ -246,13 +250,45 @@ pub fn mime_of(path: &Path) -> Option<&'static str> {
     map.get(&ext_of(path)?).map(String::as_str)
 }
 
+/// The type a thumbnailer is picked by. A `.ts` or `.mts` file is a video only when it starts like a transport stream,
+/// whatever the glob list names first for its extension (#5961). Reads the file's head, so only from a worker.
+fn thumbnail_mime(path: &Path) -> Option<&'static str> {
+    if crate::mpegts::has_shared_extension(path) {
+        return crate::mpegts::is_transport_stream_file(path).then_some("video/mp2t");
+    }
+    mime_of(path)
+}
+
+fn thumbnailer_for(mime: &str) -> Option<&'static Thumbnailer> {
+    thumbnailers().iter().find(|t| t.mimes.iter().any(|x| x == mime))
+}
+
 pub fn has_system_thumbnailer(path: &Path) -> bool {
-    mime_of(path).is_some_and(|m| thumbnailers().iter().any(|t| t.mimes.iter().any(|x| x == m)))
+    thumbnail_mime(path).is_some_and(|m| thumbnailer_for(m).is_some())
+}
+
+/// One word of an `Exec=` line with its codes filled in, each in its place: a file called "50%off.mp4" holds a "%o" of its own.
+fn fill_codes(word: &str, path: &str, uri: &str, out: &str, px: &str) -> String {
+    let mut filled = String::new();
+    let mut rest = word;
+    while let Some(at) = rest.find('%') {
+        filled.push_str(&rest[..at]);
+        let (value, len) = match rest[at + 1..].chars().next() {
+            Some('i') => (path, 2),
+            Some('u') => (uri, 2),
+            Some('o') => (out, 2),
+            Some('s') => (px, 2),
+            Some('%') => ("%", 2),
+            _ => ("%", 1),
+        };
+        filled.push_str(value);
+        rest = &rest[at + len..];
+    }
+    filled + rest
 }
 
 fn run_thumbnailer(path: &Path, px: u32) -> Option<image::RgbaImage> {
-    let mime = mime_of(path)?;
-    let t = thumbnailers().iter().find(|t| t.mimes.iter().any(|x| x == mime))?;
+    let t = thumbnailer_for(thumbnail_mime(path)?)?;
     let out = private_dir()?.join(format!("{}-{:x}.png", std::process::id(), {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -262,9 +298,7 @@ fn run_thumbnailer(path: &Path, px: u32) -> Option<image::RgbaImage> {
     let uri = uri_of(path);
     let args: Vec<String> = split_args(&t.exec)
         .into_iter()
-        .map(|a| {
-            a.replace("%i", &path.to_string_lossy()).replace("%u", &uri).replace("%o", &out.to_string_lossy()).replace("%s", &px.to_string()).replace("%%", "%")
-        })
+        .map(|a| fill_codes(&a, &path.to_string_lossy(), &uri, &out.to_string_lossy(), &px.to_string()))
         .collect();
     let (prog, rest) = args.split_first()?;
     let mut child = Command::new(prog).args(rest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
@@ -350,8 +384,15 @@ fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
         return Some(to_bgra(&fit(img, size)));
     }
     let (_, px) = bucket(size);
-    let made = if decodable(path) {
+    // Camera JPEGs and RAWs carry an embedded preview: decoding that is tens of times faster than a full JPEG and works on RAWs without an external thumbnailer.
+    let made = if crate::embedded_thumb::handles(path)
+        && let Some(img) = crate::embedded_thumb::preview_rgba(path, px)
+    {
+        Some(img)
+    } else if decodable(path) {
         open_oriented(path).ok().map(|i| fit(i, px))
+    } else if let Some(img) = crate::design::preview(path) {
+        Some(fit(img, px))
     } else if has_system_thumbnailer(path) {
         run_thumbnailer(path, px).map(|i| fit(i, px)).filter(|i| i.width() > 0)
     } else {
@@ -364,7 +405,11 @@ fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
 /// Whether a file with this extension can get a thumbnail.
 pub fn has_provider(ext: &str) -> bool {
     let p = Path::new("x").with_extension(ext);
-    decodable(&p) || has_system_thumbnailer(&p)
+    // (asked on the interface thread, with no file behind the name: the file itself is read when its picture is made)
+    if crate::mpegts::has_shared_extension(&p) {
+        return thumbnailer_for("video/mp2t").is_some();
+    }
+    decodable(&p) || crate::design::is_design_ext(&ext.to_ascii_lowercase()) || has_system_thumbnailer(&p)
 }
 
 #[cfg(test)]
@@ -400,6 +445,25 @@ mod tests {
     }
 
     #[test]
+    fn a_design_file_shows_the_picture_saved_in_it() {
+        use std::io::Write;
+        let d = scratch("design");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(300, 150, image::Rgba([200, 30, 30, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let p = d.join("drawing.kra");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        zip.start_file("mergedimage.png", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(png.get_ref()).unwrap();
+        zip.finish().unwrap();
+        assert!(has_provider("kra") && has_provider("CDR"));
+        let t = thumbnail_in(&d.join("cache"), &p, 96).unwrap();
+        assert_eq!((t.width, t.height), (96, 48));
+        let whole = crate::look::decode::decode_full(&p, 4096).unwrap();
+        assert_eq!((whole.width, whole.height), (300, 150));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn cache_names_follow_the_spec() {
         assert_eq!(bucket(96), ("normal", 128));
         assert_eq!(bucket(200), ("large", 256));
@@ -407,6 +471,14 @@ mod tests {
         // the example of the thumbnail managing standard
         assert_eq!(md5_hex("file:///home/jens/photos/me.png"), "c6ee772d9e49320e97ec29a7eb5b1697");
         assert_eq!(uri_of(Path::new("/tmp/a b/ç (1).txt")), "file:///tmp/a%20b/%C3%A7%20(1).txt");
+    }
+
+    #[test]
+    fn a_percent_in_a_file_name_is_no_code() {
+        let fill = |word| fill_codes(word, "/v/50%off 100%.mp4", "file:///v/50%25off", "/t/1.png", "256");
+        assert_eq!(fill("%i"), "/v/50%off 100%.mp4");
+        assert_eq!(fill("--in=%u"), "--in=file:///v/50%25off");
+        assert_eq!((fill("%o").as_str(), fill("%sx%s").as_str(), fill("a%%b %q%").as_str()), ("/t/1.png", "256x256", "a%b %q%"));
     }
 
     #[test]

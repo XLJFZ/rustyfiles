@@ -1,9 +1,10 @@
 //! Quick search (Alt+Space by default): a small window over whatever app is in front that finds
 //! installed apps, files and folders (rustyfiles' name index), Chrome / Edge bookmarks, and
 //! offers a web search. A web address opens directly in the browser.
+//! Right-click or Right Arrow opens the selected result’s actions (#2066).
 //! A typed calculation is answered first (`calc.rs`; Enter copies). Enter
-//! opens, Ctrl+Enter shows the item in its folder, Shift+Enter previews it with DirectLook, Esc
-//! closes. What is opened often comes first, and what was chosen
+//! opens, Ctrl+Enter shows the item in its folder, Shift+Enter previews it with DirectLook, Ctrl+Shift+Enter
+//! runs a program as administrator, Esc closes. What is opened often comes first, and what was chosen
 //! for the same typed letters before comes first of all ("En iyi eşleşme": see `Picks`).
 //!
 //! The hotkey is registered by the running rustyfiles (`rf_win::hotkey`); with "keep running in
@@ -14,11 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use serde::{Deserialize, Serialize};
 
 use crate::image_cache::ImageCache;
@@ -26,8 +26,13 @@ use crate::settings::{BackdropPref, Settings, WebSearch};
 use crate::t;
 use crate::theme::{self, Palette};
 
+mod bar_look;
+mod result_menu;
+
 /// The shortcut editor records into the quick-search hotkey under this name (keymap_editor).
 pub const CAPTURE_ACTION: &str = "@quick-search";
+/// ... and into the shortcut of its preview under this one.
+pub const PREVIEW_CAPTURE: &str = "@quick-search-preview";
 /// `rustyfiles.exe --quick-search` opens it too (in the running rustyfiles).
 pub const LAUNCH_ARG: &str = "--quick-search";
 
@@ -39,6 +44,8 @@ const ROW_H: f32 = 46.;
 const LIST_ROWS: f32 = 17.;
 /// The height of a section title over its rows (`render`: text_xs, 8 above and 4 below).
 const TITLE_H: f32 = 28.;
+/// How long the window waits for the recent list before it opens without it.
+const FIRST_LIST_WAIT: Duration = Duration::from_millis(30);
 /// What a match on an app's program file name is worth less than the same match on its display name.
 const FILE_NAME_MATCH: i32 = 60;
 /// A run command's rank: under an app whose own name is exactly the query (1000), above every other app.
@@ -84,12 +91,27 @@ pub fn launching() -> usize {
     LAUNCHING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Runs `f` on a thread of its own, counted in `launching`.
-fn launch(f: impl FnOnce() + Send + 'static) {
-    LAUNCHING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    std::thread::spawn(move || {
-        f();
+/// A shell action may outlive the search window, including in a one-shot launch.
+struct LaunchGuard;
+
+impl LaunchGuard {
+    fn new() -> Self {
+        LAUNCHING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
         LAUNCHING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn launch(f: impl FnOnce() + Send + 'static) {
+    let guard = LaunchGuard::new();
+    std::thread::spawn(move || {
+        let _guard = guard;
+        f();
     });
 }
 
@@ -234,19 +256,78 @@ fn read_apps_once_more() {
     if l.is_empty() {
         return;
     }
-    let mut cached = APPS.lock().unwrap();
-    if cached.as_ref().is_some_and(|(_, old)| **old == l) {
+    if apps_if_read().is_some_and(|old| *old == l) {
         return;
     }
-    *cached = Some((Instant::now(), Arc::new(l)));
-    drop(cached);
+    keep_apps(l);
     tell_apps_changed();
+}
+
+/// Holds `l` as "All apps" and, when it is not the list held before, writes it down for the next start ([`saved_apps`]).
+fn keep_apps(l: Vec<rf_win::apps::App>) -> Arc<Vec<rf_win::apps::App>> {
+    let list = Arc::new(l);
+    let before = APPS.lock().unwrap().replace((Instant::now(), list.clone()));
+    if !list.is_empty() && before.is_none_or(|(_, b)| *b != *list) {
+        save_apps(&list);
+    }
+    list
+}
+
+/// The list of "All apps" as it was last read (`apps.json` next to settings.toml).
+///
+/// WHY: the shell's listing is the slow part of Start's first opening ("Loading apps…"). The dock's process has no hotkey, so
+/// `init` warms nothing there, and the listing waits on the one shell thread behind the dock's own icons, up to the 20 s of
+/// [`read_apps`]. The list of the last run is shown at once instead, while the shell is asked behind it.
+fn apps_path() -> Option<PathBuf> {
+    crate::settings::app_dir().map(|d| d.join("apps.json"))
+}
+
+fn save_apps(list: &[rf_win::apps::App]) {
+    let Some(path) = apps_path() else { return };
+    // (one writer at a time in this process; the dock and the main app write under names of their own)
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _g = WRITE.lock().unwrap();
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, apps_to_json(list)).and_then(|()| std::fs::rename(&tmp, &path)) {
+        log::warn!("quick search: the list of apps was not saved: {e}");
+    }
+}
+
+fn saved_apps() -> Option<Vec<rf_win::apps::App>> {
+    apps_from_json(&std::fs::read(apps_path()?).ok()?)
+}
+
+fn apps_to_json(list: &[rf_win::apps::App]) -> Vec<u8> {
+    let pairs: Vec<(&str, &str)> = list.iter().map(|a| (a.name.as_str(), a.id.as_str())).collect();
+    serde_json::to_vec(&pairs).unwrap_or_default()
+}
+
+/// `None` for a file that cannot be read or holds no app: the shell is asked then, as without a file.
+fn apps_from_json(json: &[u8]) -> Option<Vec<rf_win::apps::App>> {
+    let pairs: Vec<(String, String)> = serde_json::from_slice(json).ok()?;
+    let list: Vec<_> = pairs.into_iter().map(|(name, id)| rf_win::apps::App { name, id }).collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// The first ask of this process: the list of the last run, with a fresh one read behind it. `None` when none was saved.
+fn apps_from_last_run() -> Option<Arc<Vec<rf_win::apps::App>>> {
+    let saved = Arc::new(saved_apps()?);
+    let mut held = APPS.lock().unwrap();
+    // (the shell's own answer came in between: that one is newer)
+    if let Some((_, list)) = held.as_ref() {
+        return Some(list.clone());
+    }
+    *held = Some((Instant::now(), saved.clone()));
+    drop(held);
+    std::thread::spawn(read_apps_once_more);
+    Some(saved)
 }
 
 /// Who wants to hear that "All apps" changed after a change in the Start menu's folders (an open Start panel).
 static APPS_LISTENERS: Mutex<Vec<futures::channel::mpsc::UnboundedSender<()>>> = Mutex::new(Vec::new());
 
 /// Told each time "All apps" was read again and differs, because a program's shortcut came or went.
+#[cfg(windows)]
 pub(crate) fn apps_changed() -> futures::channel::mpsc::UnboundedReceiver<()> {
     let (tx, rx) = futures::channel::mpsc::unbounded();
     APPS_LISTENERS.lock().unwrap().push(tx);
@@ -268,8 +349,7 @@ fn refresh_apps_now() -> Option<Arc<Vec<rf_win::apps::App>>> {
     }
     match read_apps() {
         Ok(l) if !l.is_empty() => {
-            let list = Arc::new(l);
-            *APPS.lock().unwrap() = Some((Instant::now(), list.clone()));
+            let list = keep_apps(l);
             APPS_DIRTY.store(false, std::sync::atomic::Ordering::Release);
             Some(list)
         }
@@ -281,6 +361,17 @@ fn refresh_apps_now() -> Option<Arc<Vec<rf_win::apps::App>>> {
 /// asks the shell becomes an apartment that never pumps, and several of those asking at once hang the shell (see `rf_win::sta::call`).
 /// The main app has always asked from its own worker threads and keeps doing so.
 fn read_apps() -> anyhow::Result<Vec<rf_win::apps::App>> {
+    let asked = Instant::now();
+    let read = ask_shell_for_apps();
+    // (said with its time: a slow "Loading apps…" can then be told from the log)
+    match &read {
+        Ok(l) => log::info!("quick search: All apps read in {} ms ({} apps)", asked.elapsed().as_millis(), l.len()),
+        Err(e) => log::warn!("quick search: All apps not read after {} ms: {e}", asked.elapsed().as_millis()),
+    }
+    read
+}
+
+fn ask_shell_for_apps() -> anyhow::Result<Vec<rf_win::apps::App>> {
     if crate::background::DOCK_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
         let limit = Duration::from_secs(20);
         return rf_win::sta::call(limit, rf_win::apps::list).unwrap_or_else(|| anyhow::bail!("the shell did not list the apps in {limit:?}"));
@@ -293,8 +384,8 @@ pub(crate) fn apps_if_read() -> Option<Arc<Vec<rf_win::apps::App>>> {
     APPS.lock().ok()?.as_ref().map(|(_, l)| l.clone())
 }
 
-/// "All apps": cached; a stale list is served while a fresh one is read. Blocks while the very first list is read (a second to
-/// start with): not on the UI thread.
+/// "All apps": cached; a stale list, or the one of the last run, is served while a fresh one is read. Blocks while the very first
+/// list on this PC is read (a second or more): not on the UI thread.
 pub(crate) fn apps() -> Arc<Vec<rf_win::apps::App>> {
     ensure_apps_watches();
     let dirty = APPS_DIRTY.load(std::sync::atomic::Ordering::Acquire);
@@ -305,14 +396,14 @@ pub(crate) fn apps() -> Arc<Vec<rf_win::apps::App>> {
                 *APPS.lock().unwrap() = Some((Instant::now(), list.clone()));
                 std::thread::spawn(|| {
                     if let Ok(l) = read_apps() {
-                        *APPS.lock().unwrap() = Some((Instant::now(), Arc::new(l)));
+                        keep_apps(l);
                     }
                 });
             }
             list
         }
         Some((_, fallback)) => refresh_apps_now().unwrap_or(fallback),
-        None => refresh_apps_now().unwrap_or_else(|| Arc::new(Vec::new())),
+        None => apps_from_last_run().or_else(refresh_apps_now).unwrap_or_else(|| Arc::new(Vec::new())),
     }
 }
 
@@ -449,6 +540,7 @@ fn now_secs() -> u64 {
 
 /// Reads the use counts from the file again at the next search. The dock calls it when its panel opens: the main app writes the same
 /// file, and a process that loaded it once would otherwise rank by what it saw at its own start.
+#[cfg(windows)]
 pub(crate) fn reload_usage() {
     USAGE.lock().unwrap().loaded = false;
 }
@@ -643,6 +735,7 @@ pub(crate) fn pick_points(weight: f64) -> i32 {
 }
 
 /// The key of the item that would be the best match for these weights, if any is: the heaviest from [`BEST_MIN`] on.
+#[cfg(any(windows, test))]
 fn best_key(weights: &HashMap<String, f64>) -> Option<&String> {
     weights.iter().filter(|(_, w)| **w >= BEST_MIN).max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.0.cmp(a.0))).map(|(k, _)| k)
 }
@@ -655,6 +748,7 @@ fn weights_for(query: &str) -> HashMap<String, f64> {
 
 /// Whether the item the picks speak for most, for this query, is a file or a folder: the dock's search gets its files a moment after
 /// the rest, and Enter in that moment must wait for them (the first row is about to change).
+#[cfg(windows)]
 pub(crate) fn best_is_a_file(query: &str) -> bool {
     best_key(&weights_for(query)).is_some_and(|k| k.starts_with("path:"))
 }
@@ -791,6 +885,27 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
         }
     }
     None
+}
+
+/// [`score`] for a file's name: a query of several words that is nowhere in the name as it was typed also finds the names that hold
+/// every one of its words, in any order. "26h2 .iso" found nothing beside "Windows11 26H2.iso", as the space was looked for too.
+/// Such a name stays below every other match.
+pub(crate) fn file_score(name: &str, q: &str) -> Option<i32> {
+    score(name, q).or_else(|| {
+        let n = fold(name);
+        let mut words = q.split_whitespace();
+        (q.contains(char::is_whitespace) && words.all(|w| n.contains(w))).then(|| 100 + (40 - n.chars().count() as i32).max(0) / 2)
+    })
+}
+
+/// What the file index is asked for: it looks for one text, so of several words it gets the longest and [`file_score`] picks from
+/// what comes back. A pattern goes to it as it is, and so do `ext:` words.
+fn index_query(query: &str) -> &str {
+    let query = query.trim();
+    if query.contains(['*', '?']) || rf_core::namefilter::has_ext_word(query) {
+        return query;
+    }
+    query.split_whitespace().rev().max_by_key(|w| w.chars().count()).unwrap_or(query)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -945,8 +1060,8 @@ fn expand_percent_vars(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Resolve a complete drive path directly, even when it has not been indexed.
-fn direct_file_path(query: &str) -> Option<Item> {
+/// The drive path a query spells out, whether it exists or not.
+fn typed_drive_path(query: &str) -> Option<PathBuf> {
     let query = query.trim();
     // Explorer copies paths in double quotes, and PowerShell can quote them either way.
     let query = query.strip_prefix('"').and_then(|path| path.strip_suffix('"'))
@@ -960,17 +1075,75 @@ fn direct_file_path(query: &str) -> Option<Item> {
     if !path.is_absolute() || !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))) {
         return None;
     }
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() && !metadata.is_dir() {
-        return None;
-    }
-    Some(Item {
-        title: file_name(path),
+    Some(path.to_path_buf())
+}
+
+fn path_item(path: PathBuf, dir: bool) -> Item {
+    Item {
+        title: file_name(&path),
         detail: path.parent().map(|parent| parent.display().to_string()).unwrap_or_default(),
-        target: Target::Path { path: path.to_path_buf(), dir: metadata.is_dir() },
+        target: Target::Path { path, dir },
         section: Section::Files,
         score: 0,
-    })
+    }
+}
+
+/// The letter of a query that names a whole drive: "C:", and "C:\" with it.
+#[cfg(windows)]
+fn typed_drive(query: &str) -> Option<char> {
+    let mut letters = query.trim().chars();
+    let letter = letters.next().filter(char::is_ascii_alphabetic)?;
+    matches!(letters.as_str(), ":" | ":\\" | ":/").then_some(letter)
+}
+
+/// How long a typed drive may take to tell its name.
+#[cfg(windows)]
+const DRIVE_WAIT: Duration = Duration::from_millis(300);
+
+/// The drive a query names, under its name in the sidebar. WHY "C:" too: it is what a drive is called, and it found only the web
+/// search. (For Windows it is the folder the program was last in on that drive, which a search box has none of.)
+#[cfg(windows)]
+fn typed_drive_item(query: &str) -> Option<Item> {
+    let drive = rf_win::drives::drive_within(typed_drive(query)?, DRIVE_WAIT)?;
+    Some(Item { title: crate::places::drive_name(&drive), ..path_item(drive.root, true) })
+}
+
+/// Resolve a complete drive path directly, even when it has not been indexed.
+fn direct_file_path(query: &str) -> Option<Item> {
+    #[cfg(windows)]
+    if typed_drive(query).is_some() {
+        return typed_drive_item(query);
+    }
+    let path = typed_drive_path(query)?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    (metadata.is_file() || metadata.is_dir()).then(|| path_item(path, metadata.is_dir()))
+}
+
+/// The most rows shown for a typed path that does not exist (yet).
+const MAX_NEAR_PATHS: usize = 8;
+
+/// What a typed drive path that does not exist comes closest to: the entries of its folder that start with its last part (it is still
+/// being typed), else the nearest folder above it that is there. Such a path had nothing but the web search (Discord, 2026-12-26).
+fn near_paths(query: &str) -> Vec<Item> {
+    let Some(path) = typed_drive_path(query) else { return Vec::new() };
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return Vec::new() };
+    let start = name.to_string_lossy().to_lowercase();
+    let mut near: Vec<(bool, String, PathBuf)> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            name.starts_with(&start).then(|| (!e.path().is_dir(), name, e.path()))
+        })
+        .collect();
+    if near.is_empty() {
+        return folder.ancestors().find(|a| a.is_dir()).map(|a| path_item(a.to_path_buf(), true)).into_iter().collect();
+    }
+    // folders first, then by name
+    near.sort();
+    near.truncate(MAX_NEAR_PATHS);
+    near.into_iter().map(|(file, _, path)| path_item(path, !file)).collect()
 }
 
 /// Searches every source for `query` (blocks: run off the UI thread).
@@ -981,6 +1154,11 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     }
     if let Some(item) = direct_file_path(query) {
         return Found { items: vec![item], index_building: false, index_off: false };
+    }
+    let near = near_paths(query);
+    if !near.is_empty() {
+        let items = near.into_iter().chain(search_local(query, engine, false)).collect();
+        return Found { items, index_building: false, index_off: false };
     }
     if fold(query.trim()).is_empty() {
         // nothing typed: what was opened most lately, unless the setting says to show nothing (`quick_search_recent`)
@@ -995,9 +1173,14 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     }
     let mut items = merge(query, local, files.items);
     if let Some(result) = answer {
-        items.insert(0, Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0 });
+        items.insert(0, calc_item(result));
     }
     Found { items, index_building: files.index_building, index_off: files.index_off }
+}
+
+/// The row of a typed calculation's answer.
+pub(crate) fn calc_item(result: String) -> Item {
+    Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0 }
 }
 
 /// Whether the app `id` is among the installed apps. An empty list (not read yet, or the read failed) keeps everything: nothing is
@@ -1024,6 +1207,16 @@ pub(crate) fn recent() -> Vec<Item> {
         .collect()
 }
 
+/// The list for the window's first frame, or `None` when it is not there within `limit`: a file on a sleeping or network drive, or the
+/// very first list of the apps, must not hold the window back. `read` runs on a thread of its own, as [`recent`] may block.
+fn list_within(limit: Duration, read: impl FnOnce() -> Vec<Item> + Send + 'static) -> Option<Vec<Item>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    rx.recv_timeout(limit).ok()
+}
+
 /// The Recycle Bin as a search result when the query matches its name: the interface language's
 /// name, and the English and Turkish names beside it, so "recycle" finds it in any language.
 /// `q` is folded, as in [`search_local`].
@@ -1032,6 +1225,14 @@ fn recycle_bin_item(q: &str, lift: &impl Fn(&Target) -> i32) -> Option<Item> {
     let s = [title, "Recycle Bin", "Geri dönüşüm kutusu"].iter().filter_map(|name| score_with(name, q, true)).max()?;
     let target = Target::RecycleBin;
     Some(Item { score: s + lift(&target), title: title.to_string(), detail: t!("Klasör").to_string(), section: Section::Apps, target })
+}
+
+/// How well an app matches the folded query: by its display name, or a little lower by the file name of its program or a short
+/// name it is known by (`run_names.rs`).
+fn app_score(id: &str, name: &str, q: &str) -> Option<i32> {
+    let by_file = crate::run_names::app_file_stem(id).and_then(|stem| score(&stem, q));
+    let by_known = crate::run_names::known_names(id).iter().filter_map(|known| score(known, q)).max();
+    score_with(name, q, true).max(by_file.max(by_known).map(|s| s - FILE_NAME_MATCH))
 }
 
 /// The sources that need no file index and answer at once: installed apps, bookmarks (when asked for) and the web search, in that
@@ -1047,9 +1248,7 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
         .iter()
         .filter_map(|app| {
             let t = Target::App { id: app.id.clone(), name: app.name.clone() };
-            let by_name = score_with(&app.name, &q, true);
-            let by_file = crate::run_names::app_file_stem(&app.id).and_then(|stem| score(&stem, &q)).map(|s| s - FILE_NAME_MATCH);
-            let s = by_name.max(by_file)?;
+            let s = app_score(&app.id, &app.name, &q)?;
             Some(Item { score: s + lift(&t), title: app.name.clone(), detail: String::new(), section: Section::Apps, target: t })
         })
         .collect();
@@ -1057,7 +1256,7 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
     // `services.msc`). Not offered when an app in the list is that very program (the app's own row stands for it).
     if let Some(exe) = crate::run_names::resolve(query.trim()) {
         let wanted = crate::run_names::stem_of(query.trim());
-        let an_app_is_it = listed.iter().any(|app| crate::run_names::app_file_stem(&app.id).is_some_and(|s| s == wanted));
+        let an_app_is_it = listed.iter().any(|app| crate::run_names::app_file_stem(&app.id).is_some_and(|s| s == wanted) || crate::run_names::known_names(&app.id).contains(&wanted.as_str()));
         if !an_app_is_it {
             let folder = exe.parent().map(|d| d.display().to_string()).unwrap_or_default();
             let t = Target::Path { path: exe.clone(), dir: false };
@@ -1141,7 +1340,7 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         if !seen.insert(p.clone()) {
             return;
         }
-        let s = if glob { Some(500) } else { score(&file_name(&p), &q) };
+        let s = if glob { Some(500) } else { file_score(&file_name(&p), &q) };
         if let Some(s) = s {
             // a shallower path is likelier what is meant
             let depth = p.components().count() as i32;
@@ -1159,9 +1358,9 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         }
         // the best names first, whatever their place in the index (a common fragment matches
         // tens of thousands of files)
-        let rank = |name: &str| if glob { Some(500) } else { score(name, &q) };
+        let rank = |name: &str| if glob { Some(500) } else { file_score(name, &q) };
         let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(found) = rf_win::indexer::search_ranked(query.trim(), &root, hidden, MAX_FILE_RESULT_LIMIT, &rank) {
+        if let Some(found) = rf_win::indexer::search_ranked(index_query(query), &root, hidden, MAX_FILE_RESULT_LIMIT, &rank) {
             for (_, p) in found {
                 add(p, &mut hits);
             }
@@ -1197,7 +1396,7 @@ fn matching_history<'a>(used: &'a HashMap<String, Use>, query: &str) -> impl Ite
     used.values().filter_map(move |u| match &u.target {
         Target::Path { path, .. } => {
             let name = file_name(path);
-            glob.as_ref().map_or_else(|| score(&name, &q).is_some(), |matches| matches(&name)).then_some(path)
+            glob.as_ref().map_or_else(|| file_score(&name, &q).is_some(), |matches| matches(&name)).then_some(path)
         }
         _ => None,
     })
@@ -1257,9 +1456,31 @@ fn host(cx: &mut App) -> &mut Host {
     cx.global_mut::<Host>()
 }
 
+pub(crate) fn window_open(cx: &App) -> bool {
+    cx.try_global::<Host>().and_then(|h| h.window).is_some_and(|h| cx.windows().iter().any(|w| w.window_id() == h.window_id()))
+}
+
 pub fn close(cx: &mut App) {
     if let Some(w) = host(cx).window.take() {
-        let _ = w.update(cx, |_, window, _| window.remove_window());
+        let moved = w.update(cx, |this, window, cx| {
+            let moved = this.moved_to(window, cx);
+            window.remove_window();
+            moved
+        });
+        if let Ok(Some(to)) = moved {
+            crate::settings::update(cx, |s| s.quick_search_bar_moved = Some(to));
+        }
+    }
+}
+
+/// DirectLook closed its last preview: a search still open goes back to the topmost band it left for the preview (issue 4399), so
+/// the Dock or another topmost window does not cover it while it holds the keyboard.
+pub fn preview_closed(cx: &mut App) {
+    if let Some(w) = host(cx).window {
+        let _ = w.update(cx, |this, _, _| {
+            this.previewing = false;
+            rf_win::look::win::set_topmost(this.hwnd, true);
+        });
     }
 }
 
@@ -1276,6 +1497,10 @@ fn search_background(backdrop: BackdropPref, glassy: bool, opaque: bool) -> Wind
     }
 }
 
+fn blocked_by_fullscreen(allow_over_fullscreen: bool, foreground_is_fullscreen: bool) -> bool {
+    !allow_over_fullscreen && foreground_is_fullscreen
+}
+
 /// The hotkey: opens the window, or closes it when it is open.
 pub fn toggle(cx: &mut App) {
     if let Some(w) = host(cx).window {
@@ -1286,9 +1511,10 @@ pub fn toggle(cx: &mut App) {
         }
         host(cx).window = None;
     }
-    // A full screen game or video keeps the screen: the hotkey stays closed over it (issue 4248). Closing an open
+    // A full screen game or video keeps the screen unless the user opts in (issues 4248, 5667). Closing an open
     // window above still works. A maximised window is not full screen and still opens the search.
-    if rf_win::dock::fullscreen::foreground_is_fullscreen() {
+    let allow_over_fullscreen = cx.try_global::<Settings>().is_some_and(|s| s.quick_search_allow_fullscreen);
+    if blocked_by_fullscreen(allow_over_fullscreen, rf_win::dock::fullscreen::foreground_is_fullscreen()) {
         log::info!("quick search: a full screen program is in front and the window stays closed");
         return;
     }
@@ -1302,8 +1528,23 @@ pub fn toggle(cx: &mut App) {
     };
     // centered on the screen under the pointer, in its upper part (where the eyes are)
     let work = rf_win::look::win::work_area_at_cursor();
-    let origin = point(px(work[0] + (work[2] - WIDTH) / 2.), px(work[1] + work[3] * 0.22));
-    let max_h = (work[3] * 0.78 - 24.).max(200.);
+    let bar = cx.try_global::<Settings>().is_some_and(|s| s.quick_search_bar);
+    let (origin, max_h) = if bar {
+        let moved = cx.global::<Settings>().quick_search_bar_moved.unwrap_or_default();
+        let (x, y, max_h) = bar_look::place(work, moved);
+        (point(px(x - bar_look::MARGIN), px(y - bar_look::MARGIN)), max_h)
+    } else {
+        (point(px(work[0] + (work[2] - WIDTH) / 2.), px(work[1] + work[3] * 0.22)), (work[3] * 0.78 - 24.).max(200.))
+    };
+    // The recent list is read before the window is made, and the window opens as tall as it: opened with the search box alone, it
+    // showed an empty box of the full height for a frame or two while it grew. The bar opens with an animation of its own.
+    let show_recent = cx.try_global::<Settings>().is_some_and(|s| s.quick_search_recent);
+    let ready = if bar || !show_recent { None } else { list_within(FIRST_LIST_WAIT, recent) };
+    let first = if bar {
+        size(px(bar_look::WIDTH + 2. * bar_look::MARGIN), px(bar_look::FIELD_H + 2. * bar_look::MARGIN))
+    } else {
+        size(px(WIDTH), px(first_height(max_h, ready.as_ref().map_or(0, Vec::len))))
+    };
     let display_id = cx
         .displays()
         .into_iter()
@@ -1317,25 +1558,35 @@ pub fn toggle(cx: &mut App) {
     // Match the file manager's material and tint (issue 1796).
     let backdrop = cx.try_global::<Settings>().map_or(BackdropPref::Mica, Settings::backdrop_in_use);
     let black = theme::black_popups();
-    let glassy = backdrop == BackdropPref::Glass && crate::settings::glass_available() && !black;
-    let opaque = black || theme::cleartype_solid();
+    // (the bar look is a card of its own in a transparent window: no material, no glass)
+    let glassy = backdrop == BackdropPref::Glass && crate::settings::glass_available() && !black && !bar;
+    let opaque = (black || theme::cleartype_solid()) && !bar;
+    // (the glass needs a window on the screen to start behind, and the bar is transparent until its card is drawn)
+    let drawn_first = cfg!(windows) && !bar && !glassy && !test;
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(WIDTH), px(64.))))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, first))),
         display_id,
         titlebar: None,
         focus: !test,
-        show: true,
+        show: !drawn_first,
         kind: WindowKind::PopUp,
-        is_movable: false,
+        is_movable: bar,
         is_resizable: false,
         is_minimizable: false,
         // (opaque with "ClearType text" while the material is Solid; Windows rounds its corners)
-        window_background: theme::window_material(search_background(backdrop, glassy, opaque)),
+        window_background: if bar { WindowBackgroundAppearance::Transparent } else { theme::window_material(search_background(backdrop, glassy, opaque)) },
         ..Default::default()
     };
     match cx.open_window_sync(opts, move |window, cx| {
-        let hwnd = crate::look::window::hwnd_of(window);
-        rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
+        let hwnd = if bar {
+            // the card draws its own corners and edge: the system's would be around the transparent margin
+            let hwnd = crate::look::window::hwnd_of(window);
+            #[cfg(windows)]
+            rf_win::window::set_no_system_frame(hwnd);
+            hwnd
+        } else {
+            theme::style_popup(window, cx, Palette::for_window(window).dark, false)
+        };
         if opaque {
             rf_win::window::set_rounded_no_border(hwnd);
             if black {
@@ -1344,11 +1595,27 @@ pub fn toggle(cx: &mut App) {
             }
         }
         crate::glass::keep_out_of_capture(hwnd);
+        // (the dock is another process: it finds the open search by this, issue 5321)
+        #[cfg(windows)]
+        rf_win::dock::searchmark::mark(hwnd);
         // summoned from another app: take the keyboard (the hotkey press allows it)
-        if !test {
+        if drawn_first {
+            // A hidden window draws its first frame as it is shown, before it is on the screen, but only while the app is free. From
+            // here it is not, and the window stood there as an outline or an empty box for a few frames. Cloaked meanwhile, not even
+            // one empty frame gets through.
+            let handle = window.window_handle();
+            cx.spawn(async move |cx| {
+                if handle.update(cx, |_, _, _| ()).is_ok() {
+                    rf_win::window::set_cloaked(hwnd, true);
+                    rf_win::window::bring_to_front(hwnd);
+                    rf_win::window::set_cloaked(hwnd, false);
+                }
+            })
+            .detach();
+        } else if !test {
             rf_win::window::bring_to_front(hwnd);
         }
-        cx.new(|cx| QuickSearch::new(images, max_h, glassy, window, cx))
+        cx.new(|cx| QuickSearch::new(images, ready, max_h, glassy, bar, origin, window, cx))
     }) {
         Ok(w) => host(cx).window = Some(w),
         Err(e) => log::warn!("quick search window: {e:#}"),
@@ -1356,7 +1623,8 @@ pub fn toggle(cx: &mut App) {
 }
 
 struct DragPress {
-    path: PathBuf,
+    ix: usize,
+    child: usize,
     item: Item,
     origin: Point<Pixels>,
     button: MouseButton,
@@ -1374,6 +1642,7 @@ pub struct QuickSearch {
     /// for them (it would open the previous query's result).
     items_generation: u64,
     pending: Option<How>,
+    menu_requested: bool,
     /// The window's tallest size (from its top to the screen's bottom): the list scrolls past it.
     max_h: f32,
     scroll: ScrollHandle,
@@ -1384,16 +1653,38 @@ pub struct QuickSearch {
     suppress_click: bool,
     /// The glass behind the window, when HyperGlass is the app's backdrop (`None`: Windows' acrylic).
     glass: Option<crate::glass_watch::PopupGlass>,
+    /// The search window: a preview asked from it is let above it (issue 4399).
+    hwnd: isize,
+    /// The "bar" look (`bar_look`), as the setting was when the window opened.
+    bar: bool,
+    /// When the bar began to open; `None` at rest (or with the animations off).
+    opening: Option<Instant>,
+    /// Where the bar's window was put: it is elsewhere when the user has moved it.
+    placed: Point<Pixels>,
+    /// From the window's own corner ([`Self::corner`]) to `placed`, which leaves out Windows' invisible resize frame. Measured when the
+    /// bar is first taken by its icon: the window does not have its place yet when this view is made.
+    frame: Option<Point<Pixels>>,
+    /// Where the pointer was last seen over the bar's rows: a row that comes to lie under a pointer at rest is not picked.
+    pointer: Option<Point<Pixels>>,
+    /// DirectLook shows a row of this list (until [`preview_closed`]).
+    previewing: bool,
+    /// When the user's own keys opened the preview, while they are still down ([`Self::preview_let_go`]).
+    preview_held: Option<Instant>,
+    /// They were pressed before the rows for the last letter came: the preview opens with them.
+    preview_wanted: bool,
     _glass_watch: Option<Task<()>>,
     _search: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl QuickSearch {
-    fn new(images: Entity<ImageCache>, max_h: f32, glassy: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(images: Entity<ImageCache>, ready: Option<Vec<Item>>, max_h: f32, glassy: bool, bar: bool, asked: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Uygulama, dosya ya da web'de ara")));
         let mut subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
+                // typed into while it still opens: the card is there at once, so that the letters are seen
+                this.opening = None;
                 this.run_search(cx);
             }
         })];
@@ -1453,6 +1744,7 @@ impl QuickSearch {
             generation: 0,
             items_generation: 0,
             pending: None,
+            menu_requested: false,
             max_h,
             scroll: ScrollHandle::new(),
             reveal: false,
@@ -1460,16 +1752,74 @@ impl QuickSearch {
             dragging: false,
             suppress_click: false,
             glass,
+            hwnd: crate::look::window::hwnd_of(window),
+            bar,
+            opening: (bar && crate::settings::animations()).then(Instant::now),
+            placed: asked,
+            frame: None,
+            pointer: None,
+            previewing: false,
+            preview_held: None,
+            preview_wanted: false,
             _glass_watch: glass_watch,
             _search: None,
             _subs: subs,
         };
-        this.run_search(cx);
+        match ready {
+            Some(items) => this.items = items,
+            None => this.run_search(cx),
+        }
         this
+    }
+
+    /// The window's top left corner, logical px.
+    fn corner(&self, window: &Window) -> Point<Pixels> {
+        #[cfg(windows)]
+        if let Some(([l, t, ..], _)) = rf_win::window::rect(self.hwnd) {
+            return point(px(l as f32 / window.scale_factor()), px(t as f32 / window.scale_factor()));
+        }
+        window.bounds().origin
+    }
+
+    /// How far the user has moved the bar from its own place on the screen it is on now; `None` when it was not moved.
+    fn moved_to(&self, window: &Window, cx: &App) -> Option<[f32; 2]> {
+        let at = self.corner(window) + self.frame?;
+        let still = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() < 2.;
+        if still(at.x, self.placed.x) && still(at.y, self.placed.y) {
+            return None;
+        }
+        let b = window.display(cx)?.visible_bounds();
+        let work = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
+        let (x, y, _) = bar_look::place(work, [0., 0.]);
+        Some([f32::from(at.x) + bar_look::MARGIN - x, f32::from(at.y) + bar_look::MARGIN - y].map(f32::round))
+    }
+
+    /// A double click on the bar's icon: back to its own place, now and from now on.
+    fn move_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(display) = window.display(cx) else { return };
+        let b = display.visible_bounds();
+        let (x, y, _) = bar_look::place([b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from), [0., 0.]);
+        let home = point(px(x - bar_look::MARGIN), px(y - bar_look::MARGIN));
+        #[cfg(windows)]
+        if let Some(([l, t, r, b], _)) = rf_win::window::rect(self.hwnd) {
+            let by = (home - self.corner(window) - self.frame.unwrap_or_default()).map(|d| (f32::from(d) * window.scale_factor()).round() as i32);
+            let hwnd = self.hwnd;
+            // (outside the update: moving the window calls back into GPUI)
+            cx.spawn(async move |_, _| rf_win::window::place_quietly(hwnd, [l + by.x, t + by.y, r + by.x, b + by.y])).detach();
+        }
+        self.placed = home;
+        // (elsewhere an open window cannot be moved from here: it stays until it closes, and opens in its own place the next time)
+        #[cfg(not(windows))]
+        {
+            self.placed = self.corner(window) + self.frame.unwrap_or_default();
+        }
+        cx.defer(|cx| crate::settings::update(cx, |s| s.quick_search_bar_moved = None));
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.menu_requested = false;
+        self.drag_press = None;
         let generation = self.generation;
         let query = self.input.read(cx).value().to_string();
         let s = cx.global::<Settings>();
@@ -1487,7 +1837,13 @@ impl QuickSearch {
                 this.items_generation = generation;
                 this.selected = 0;
                 this.reveal = true;
+                this.follow_preview(cx);
                 cx.notify();
+                if std::mem::take(&mut this.preview_wanted) && !this.previewing {
+                    let held = this.preview_held;
+                    this.toggle_preview(cx);
+                    this.preview_held = held;
+                }
                 if let Some(how) = this.pending.take() {
                     this.activate(how, cx);
                 }
@@ -1513,6 +1869,46 @@ impl QuickSearch {
         cx.notify();
     }
 
+    /// The user's own keys for it (`Settings::quick_search_preview_keys`): the preview of the selected file, and the same keys close
+    /// it, as Space does in a folder. Only for files and folders: Shift+Enter starts an app, and a key that says "preview" must not.
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        if self.previewing {
+            // (not only when DirectLook says it closed: that word goes to the first rustyfiles that runs, and one that missed it would
+            // take every later Esc for the preview's)
+            self.previewing = false;
+            rf_win::look::win::set_topmost(self.hwnd, true);
+            crate::look::ipc::send(crate::look::ipc::Msg::Close, false);
+        } else if self.items_generation != self.generation {
+            // (the rows of the last letter are not there yet, and their first may be an app: looked at again when they come)
+            self.preview_wanted = !self.preview_wanted;
+            self.preview_held = self.preview_wanted.then(Instant::now);
+        } else if self.items.get(self.selected).is_some_and(|i| matches!(i.target, Target::Path { .. })) {
+            self.activate(How::Preview, cx);
+            self.preview_held = Some(Instant::now());
+        }
+    }
+
+    /// The preview's own keys were let go: held for a while, they showed it only for that long, as a held Space does in a folder.
+    fn preview_let_go(&mut self, cx: &mut Context<Self>) {
+        let Some(pressed) = self.preview_held.take() else { return };
+        if (self.previewing || self.preview_wanted) && pressed.elapsed() >= Duration::from_millis(400) && crate::look::config::LookSettings::load().look_hold_to_close {
+            self.preview_wanted = false;
+            if self.previewing {
+                self.toggle_preview(cx);
+            }
+        }
+    }
+
+    /// The open preview goes to the row that is selected now, as it follows the selection in a folder.
+    fn follow_preview(&self, cx: &App) {
+        if self.previewing
+            && !cx.global::<Settings>().quick_search_preview_keys.is_empty()
+            && let Some(Target::Path { path, .. }) = self.items.get(self.selected).map(|i| &i.target)
+        {
+            crate::look::ipc::send(crate::look::ipc::Msg::Follow(path.clone()), false);
+        }
+    }
+
     fn activate(&mut self, how: How, cx: &mut Context<Self>) {
         if self.items_generation != self.generation {
             self.pending = Some(how);
@@ -1520,7 +1916,9 @@ impl QuickSearch {
         }
         let Some(item) = self.items.get(self.selected).cloned() else { return };
         let engine = cx.global::<Settings>().web_search;
+        let how = how.for_target(&item.target);
         match (&item.target, how) {
+            (target, How::Admin) => run_as_admin(target.clone()),
             (Target::App { id, name }, How::ShowInFolder) => {
                 // Ctrl+Enter on an app shows its program in its folder, as Start does (issue 4096: it started the app). The program
                 // is found on the shell thread; a Store app has none to show, and is not started instead
@@ -1553,7 +1951,13 @@ impl QuickSearch {
                 cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
             }
             (Target::Path { path, .. }, How::Preview) => {
+                // The search window is topmost (a GPUI pop-up) and the preview opens without focus at the top of the ordinary
+                // windows, so it sat under the search (issue 4399). The search leaves the topmost band until the preview closes
+                // (`preview_closed`); it keeps the keyboard, so the arrows and Shift+Enter still pick the next file, and it still
+                // closes when another window takes the foreground
+                rf_win::look::win::set_topmost(self.hwnd, false);
                 rf_win::look::win::allow_any_foreground();
+                self.previewing = true;
                 crate::look::ipc::send(crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()), true);
             }
             (Target::Path { path, dir: true }, How::Open) => {
@@ -1603,9 +2007,15 @@ impl QuickSearch {
         self.drag_press = None;
     }
 
-    fn drag_up(&mut self, ev: &MouseUpEvent) {
+    fn drag_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.drag_press.as_ref().is_some_and(|p| p.button == ev.button) {
-            self.drag_press = None;
+            let press = self.drag_press.take().unwrap();
+            // Right-drag still starts a shell drag. Only a click opens the menu.
+            if press.button == MouseButton::Right && !self.dragging && !moved_past_drag_threshold(press.origin, ev.position)
+                && self.items.get(press.ix) == Some(&press.item)
+            {
+                self.show_result_menu(press.ix, press.child, window, cx);
+            }
         }
     }
 
@@ -1622,10 +2032,12 @@ impl QuickSearch {
             return;
         }
         let press = self.drag_press.take().unwrap();
-        self.start_drag(press, window, cx);
+        if let Some(path) = drag_path(&press.item.target) {
+            self.start_drag(press, path, window, cx);
+        }
     }
 
-    fn start_drag(&mut self, press: DragPress, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_drag(&mut self, press: DragPress, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.dragging = true;
         self.suppress_click = true;
         let wid = window.window_handle().window_id();
@@ -1642,7 +2054,6 @@ impl QuickSearch {
         let ui_thread = 0u32;
         rf_win::dnd::drag_asked();
         let (tx, rx) = futures::channel::oneshot::channel::<Result<u32, String>>();
-        let path = press.path;
         rf_win::sta::run_drag(move |owner| {
             let done = rf_win::dnd::drag_out(owner, ui_thread, &[path]).map(|effect| effect.0).map_err(|e| format!("{e:#}"));
             let _ = tx.send(done);
@@ -1681,7 +2092,61 @@ enum How {
     Open,
     ShowInFolder,
     Preview,
+    Admin,
 }
+
+impl How {
+    /// What Enter or a click does with these keys held, as in Windows' Start.
+    fn from_keys(ctrl: bool, shift: bool) -> How {
+        match (ctrl, shift) {
+            (true, true) => How::Admin,
+            (true, false) => How::ShowInFolder,
+            (false, true) => How::Preview,
+            (false, false) => How::Open,
+        }
+    }
+
+    /// Ctrl+Shift+Enter runs apps and programs as administrator (issue 5525); on anything else it does what Ctrl+Enter does, as
+    /// it did for every result before.
+    fn for_target(self, target: &Target) -> How {
+        if self == How::Admin && !runs_as_admin(target) { How::ShowInFolder } else { self }
+    }
+}
+
+#[cfg(windows)]
+fn runs_as_admin(target: &Target) -> bool {
+    match target {
+        Target::App { .. } => true,
+        Target::Path { path, dir: false } => path.extension().and_then(|e| e.to_str()).is_some_and(|e| rf_win::dock::startpane::is_program_ext(&e.to_ascii_lowercase())),
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn runs_as_admin(_target: &Target) -> bool {
+    false
+}
+
+/// Windows shows its own consent prompt: the user asked for it with the keys. "No" there is not an error.
+#[cfg(windows)]
+fn run_as_admin(target: Target) {
+    use rf_win::dock::startapps;
+    launch(move || {
+        let started = match target {
+            Target::App { id, name } => startapps::launch_as_admin(&rf_win::apps::App { id, name }),
+            Target::Path { path, .. } => startapps::launch_file_as_admin(&path),
+            _ => return,
+        };
+        if let Err(e) = started
+            && !startapps::is_cancelled(&e)
+        {
+            log::warn!("quick search: run as administrator: {e:#}");
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn run_as_admin(_target: Target) {}
 
 fn open_url(url: String) {
     launch(move || {
@@ -1703,6 +2168,17 @@ fn drag_path(target: &Target) -> Option<PathBuf> {
         Target::Path { path, .. } if path.parent().is_some() => Some(path.clone()),
         _ => None,
     }
+}
+
+// Linux has no OLE drag loop (#3920). Give GPUI the result that was pressed,
+// even if new search results arrive before the pointer leaves the window.
+#[cfg(target_os = "linux")]
+fn result_drag_files(target: &Target) -> Option<FileDragPaths> {
+    let Target::Path { path, dir } = target else { return None };
+    if !path.is_absolute() || path.parent().is_none() {
+        return None;
+    }
+    Some(FileDragPaths::new([(path.clone(), *dir)]))
 }
 
 fn moved_past_drag_threshold(origin: Point<Pixels>, pos: Point<Pixels>) -> bool {
@@ -1736,6 +2212,22 @@ fn window_owner(_hwnd: isize) -> String {
     "no window".into()
 }
 
+/// The key of a shortcut, without its modifiers ("ctrl--" is Ctrl and minus).
+fn last_key(keys: &str) -> &str {
+    if keys.ends_with('-') { "-" } else { keys.rsplit('-').next().unwrap_or(keys) }
+}
+
+/// Whether the preview can have these keys: not those the search box needs for typing and editing, nor those that already do something
+/// in the list. Shift+Space is the one that would type and is let through: a space needs no Shift.
+pub(crate) fn preview_can_have(keys: &str) -> bool {
+    let key = last_key(keys);
+    let list = ["enter", "escape", "tab", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "backspace", "delete", "insert", "menu", "apps"];
+    let edits = ["ctrl-a", "ctrl-c", "ctrl-v", "ctrl-x", "ctrl-y", "ctrl-z", "ctrl-shift-z", "shift-f10"];
+    // (Ctrl+Alt with a character is AltGr, which types on many keyboards)
+    let altgr = keys.contains("ctrl-") && keys.contains("alt-") && key.chars().count() == 1;
+    keys == "shift-space" || !(altgr || crate::actions::types_text(keys) || list.contains(&key) || edits.contains(&keys))
+}
+
 fn close_later<T>(cx: &mut Context<T>) {
     cx.defer(close);
 }
@@ -1765,7 +2257,11 @@ impl QuickSearch {
                 let name = file_name(path);
                 let e = rf_core::Entry::new(&name, if *dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, 0, 0, 0, 0);
                 let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-                self.images.update(cx, |c, cx| c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx))
+                self.images.update(cx, |c, cx| match dir {
+                    // (no attributes here: the folder itself is asked, so Downloads keeps its own icon, issue 5893)
+                    true => c.found_folder_icon(&parent, &e, crate::image_cache::ICON_PX, cx),
+                    false => c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx),
+                })
             }
             _ => None,
         };
@@ -1779,28 +2275,53 @@ impl QuickSearch {
             Target::Calc { .. } => L::Copy,
             Target::RecycleBin => L::Trash,
         };
+        let bar = self.bar;
         div()
-            .size(px(28.))
+            .size(px(if bar { 30. } else { 28. }))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
+            .when(bar && img.is_none(), |d| d.rounded(px(8.)).bg(bar_look::tile(p)))
             .map(|d| match img {
                 Some(i) => d.child(img_el(i)).into_any_element(),
-                None => d.child(Icon::new(fallback).size(px(20.)).text_color(p.text_secondary)).into_any_element(),
+                None => d.child(Icon::new(fallback).size(if bar { icon::MD } else { icon::XL }).text_color(p.text_secondary)).into_any_element(),
             })
     }
 }
 
 fn img_el(i: Arc<RenderImage>) -> impl IntoElement {
-    gpui_kit::img(i).size(px(28.)).object_fit(ObjectFit::Contain)
+    gpui::img(i).size(px(28.)).object_fit(ObjectFit::Contain)
+}
+
+/// Whether the result list has room under it: with results, and under the note that the index is being built (the bar's note has
+/// none). With neither, the room was an empty strip under the search box, and the field stood above the middle of the window.
+fn list_has_foot(bar: bool, n: usize, index_building: bool) -> bool {
+    n > 0 || (index_building && !bar)
 }
 
 /// How tall the result list may grow: the screen sets one limit and [`LIST_ROWS`] the other, and the
 /// section titles get room on top of the rows, so a raised entry count still shows [`LIST_ROWS`]
 /// results instead of fewer (issue 2287).
 fn list_height(max_h: f32, notes: f32, titles: usize) -> f32 {
-    (max_h - 61. - 31. - notes).min(ROW_H * LIST_ROWS + TITLE_H * titles as f32).max(ROW_H * 2.)
+    list_height_under(max_h - 61. - 31., notes, titles)
+}
+
+/// [`list_height`] with `room` left under the search box and over the key hints.
+fn list_height_under(room: f32, notes: f32, titles: usize) -> f32 {
+    (room - notes).min(ROW_H * LIST_ROWS + TITLE_H * titles as f32).max(ROW_H * 2.)
+}
+
+/// How tall the window opens with `rows` recent items: the search box, the line under it, the list with its title and foot, and the
+/// key hints, as `render` lays them out. Its first layout corrects a difference.
+fn first_height(max_h: f32, rows: usize) -> f32 {
+    if rows == 0 {
+        return 60.;
+    }
+    // (the title is a 12 px line, 1.618 high, with 8 px over it and 4 under it; `TITLE_H` is only what the list's limit gives it)
+    let title = 12. * 1.618 + 12.;
+    let list = (title + ROW_H * rows as f32 + 8.).min(list_height(max_h, 0., 1));
+    (61. + list + 30.).ceil().min(max_h)
 }
 
 /// Small rustyfiles mark shown in the HyperSearch box so users know which app owns the Alt+Space overlay (issue 2295).
@@ -1812,8 +2333,8 @@ fn hypersearch_logo() -> Option<AnyElement> {
             .id("qs-brand")
             .flex_shrink_0()
             .opacity(0.85)
-            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("rustyfiles HyperSearch").build(w, cx))
-            .child(gpui_kit::img(img).size(px(20.)).object_fit(ObjectFit::Contain))
+            .tooltip(|_, cx| rf_ui::tooltip::label("rustyfiles HyperSearch", cx))
+            .child(gpui::img(img).size(px(20.)).object_fit(ObjectFit::Contain))
             .into_any_element(),
     )
 }
@@ -1821,8 +2342,11 @@ fn hypersearch_logo() -> Option<AnyElement> {
 impl Render for QuickSearch {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        let bar = self.bar;
+        let query = self.input.read(cx).value().to_string();
         let n = self.items.len();
-        let mut list = v_flex().px_2().pb_2();
+        // (the bar: room above an answer, which has no title over it)
+        let mut list = v_flex().px_2().when(list_has_foot(bar, n, self.index_building), |d| d.pb_2()).when(bar && self.items.first().is_some_and(|i| i.section == Section::Calc), |d| d.pt_2());
         let mut last: Option<Section> = None;
         let items = self.items.clone();
         // the selected row's place among the list's children (section headers in between)
@@ -1858,8 +2382,9 @@ impl Render for QuickSearch {
                     child += 1;
                 }
             }
+            let row = child;
             if ix == self.selected {
-                selected_child = child;
+                selected_child = row;
             }
             child += 1;
             let sel = ix == self.selected;
@@ -1867,7 +2392,9 @@ impl Render for QuickSearch {
                 Target::Web { query } => format!("\u{201c}{query}\u{201d} {}", t!("için webde ara")).into(),
                 _ => item.title.clone().into(),
             };
-            let hint = if sel {
+            let hint = if sel && bar {
+                "\u{21b5}"
+            } else if sel {
                 match &item.target {
                     Target::Path { .. } => t!("Ctrl+Enter: klasörde göster"),
                     _ => "Enter",
@@ -1889,18 +2416,31 @@ impl Render for QuickSearch {
                     .px_2()
                     .gap_3()
                     .items_center()
-                    .rounded(theme::RADIUS_SM)
-                    .when(sel, |d| d.bg(p.selection).child(theme::selection_pill(&p)))
+                    .rounded(if bar { px(bar_look::ROW_RADIUS) } else { theme::RADIUS_SM })
+                    .when(sel && !bar, |d| d.bg(p.selection).child(theme::selection_pill(&p)))
+                    .when(bar, |d| d.border_1().border_color(if sel { p.accent.opacity(0.45) } else { transparent_black() }))
+                    .when(sel && bar, |d| d.bg(p.accent.opacity(0.14)))
+                    // the bar has one marked row: the pointer moves the selection
+                    .when(bar, |d| {
+                        d.on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                            let moved = this.pointer.replace(ev.position).is_some_and(|at| at != ev.position);
+                            if moved && this.selected != ix {
+                                this.selected = ix;
+                                cx.notify();
+                            }
+                        }))
+                    })
                     .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
                     .child(icon)
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(title))
+                            .when(bar, |d| d.child(bar_look::title(title.clone(), &query, &p)))
+                            .when(!bar, |d| d.child(div().text_sm().truncate().child(title)))
                             .when(!item.detail.is_empty(), |d| d.child(div().text_xs().text_color(p.text_tertiary).truncate().child(item.detail.clone()))),
                     )
-                    .when(!hint.is_empty(), |d| d.child(div().flex_shrink_0().text_xs().text_color(p.text_tertiary).child(hint)))
+                    .when(!hint.is_empty(), |d| d.child(div().flex_shrink_0().map(|d| if bar { d.text_base() } else { d.text_xs() }).text_color(p.text_tertiary).child(hint)))
                     // a recent item can be taken off the list: its × under the pointer, Shift+Delete on the selected row (issue 1230)
                     .when(recent, |d| {
                         d.child(
@@ -1911,8 +2451,8 @@ impl Render for QuickSearch {
                                 .rounded(theme::RADIUS_SM)
                                 .when(!sel, |d| d.opacity(0.).group_hover("qs-row", |s| s.opacity(1.)))
                                 .hover(|s| s.bg(p.hover))
-                                .child(Icon::new(L::X).size(px(12.)).text_color(p.text_secondary))
-                                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Listeden kaldır (Shift+Delete)")).build(w, cx))
+                                .child(Icon::new(L::X).size(icon::XS).text_color(p.text_secondary))
+                                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Listeden kaldır (Shift+Delete)"), cx))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -1920,48 +2460,74 @@ impl Render for QuickSearch {
                                 })),
                         )
                     })
-                    .when_some(drag_path(&item.target), |d, path| {
-                        let item_l = item.clone();
-                        let path_r = path.clone();
-                        let item_r = item.clone();
-                        d.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, _| {
-                                if !this.dragging {
-                                    this.drag_press = Some(DragPress { path: path.clone(), item: item_l.clone(), origin: ev.position, button: MouseButton::Left });
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, _| {
-                                if !this.dragging {
-                                    this.drag_press = Some(DragPress { path: path_r.clone(), item: item_r.clone(), origin: ev.position, button: MouseButton::Right });
-                                }
-                            }),
-                        )
+                    .child(
+                        div()
+                            .id(("qs-actions", ix))
+                            .flex_shrink_0()
+                            .p_1()
+                            .rounded(theme::RADIUS_SM)
+                            .cursor_pointer()
+                            .when(!sel, |d| d.opacity(0.).group_hover("qs-row", |s| s.opacity(1.)))
+                            .hover(|s| s.bg(p.hover))
+                            .child(Icon::new(L::ChevronRight).size(px(14.)).text_color(p.text_secondary))
+                            .tooltip(|_, cx| rf_ui::tooltip::text(format!("{}  →", t!("Eylemler")), cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.show_result_menu(ix, row, window, cx);
+                            })),
+                    )
+                    .when(drag_path(&item.target).is_some(), |d| {
+                        // (Linux: GPUI drags the pressed result itself, see `result_drag_files`)
+                        #[cfg(target_os = "linux")]
+                        let d = d.when_some(result_drag_files(&item.target), |row, files| {
+                            row.on_drag(files, |_, _, _, cx| cx.new(|_| Empty))
+                                .external_drag_payload(|files: &FileDragPaths, _, _| Some(ExternalDragPayload::Files(files.clone())))
+                        });
+                        #[cfg(not(target_os = "linux"))]
+                        let d = d.on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, _| {
+                            this.press_result(ix, row, ev);
+                        }));
+                        d
                     })
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.press_result(ix, row, ev);
+                        cx.notify();
+                    }))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         if this.dragging || std::mem::take(&mut this.suppress_click) {
                             return;
                         }
                         this.selected = ix;
                         let m = ev.modifiers();
-                        this.activate(if m.control { How::ShowInFolder } else if m.shift { How::Preview } else { How::Open }, cx);
+                        this.activate(How::from_keys(m.control, m.shift), cx);
                     })),
             );
+        }
+        // Let the list lay out the current results and scroll to the selection before anchoring the popup.
+        if self.menu_requested && self.generation == self.items_generation {
+            self.menu_requested = false;
+            let (me, ix, generation) = (cx.entity().downgrade(), self.selected, self.generation);
+            window.on_next_frame(move |window, cx| {
+                let _ = me.update(cx, |this, cx| {
+                    if this.generation == generation && this.selected == ix {
+                        this.show_result_menu(ix, selected_child, window, cx);
+                    }
+                });
+            });
         }
         // the section titles are list children too: the height they take is not a result row's
         let titles = child - n;
         let on_answer = matches!(self.items.get(self.selected), Some(Item { target: Target::Calc { .. }, .. }));
-        let width = WIDTH;
+        let margin = if bar { bar_look::MARGIN } else { 0. };
+        let width = if bar { bar_look::WIDTH + 2. * margin } else { WIDTH };
         let vh = window.viewport_size().height;
         let max_h = self.max_h;
         // what is left for the list under the search box, the notes and the key hints
         let notes = if self.index_building || self.index_off { 26. } else { 0. };
         // (at most LIST_ROWS rows tall, then it scrolls: with the number of files raised to 60 the window grew to most of the
         // screen's height, issue 2287)
-        let list_max = list_height(max_h, notes, titles);
+        let list_max = if bar { list_height_under(max_h - bar_look::FIELD_H - bar_look::FOOTER_H - 3., notes, titles).min(bar_look::LIST_MAX) } else { list_height(max_h, notes, titles) };
         if std::mem::take(&mut self.reveal) {
             self.scroll.scroll_to_item(selected_child);
         }
@@ -1970,21 +2536,83 @@ impl Render for QuickSearch {
         if !crate::settings::materials_available() || theme::cleartype_solid() || theme::black_popups() {
             tint.a = 1.;
         }
-        let fill = self.glass.as_ref().map_or(tint, |g| crate::glass_watch::panel_fill(p.dark, g.fallback()));
+        let fill = self.glass.as_ref().map_or(tint, |g| p.popup_fill(rf_ui::look::Popup::Glass, Some(g)));
+        // the opening bar: the shape of this frame, for the height the window has by now
+        let card_h = f32::from(vh) - 2. * margin;
+        let shape = self.opening.and_then(|t| bar_look::opening(t.elapsed().as_secs_f32() * 1000., card_h));
+        if shape.is_some() {
+            window.request_animation_frame();
+        } else {
+            self.opening = None;
+        }
+        let keys = cx.global::<Settings>().quick_search_keys.clone();
+        let preview_keys = cx.global::<Settings>().quick_search_preview_keys.clone();
+        let held_key = last_key(&preview_keys).to_string();
+        let preview_hint: SharedString = if preview_keys.is_empty() {
+            t!("Shift+Enter: önizle").into()
+        } else {
+            t!("{keys}: önizle").replace("{keys}", &crate::keymap_editor::pretty(&preview_keys)).into()
+        };
         v_flex()
             .size_full()
-            .bg(fill)
+            .when(!bar, |d| d.bg(fill))
+            // the transparent margin around the card is not the search: a click there closes it, as a click beside it does
+            .when(bar, |d| {
+                d.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    let all = window.viewport_size();
+                    let m = px(margin);
+                    if ev.position.x < m || ev.position.y < m || ev.position.x > all.width - m || ev.position.y > all.height - m {
+                        cx.defer(close);
+                    }
+                })
+            })
             .text_color(p.text)
+            // The search box binds Right to its own cursor, and a key that a binding took never reaches `capture_key_down`, so Right
+            // opens the menu from here (the Menu key and Shift+F10 are not bound there). Only when it has nowhere to go in the text: after
+            // Left or Home to fix a typo it moves the caret, as in any other field.
+            .capture_action(cx.listener(move |this, edit: &rf_ui::input::Edit, window, cx| {
+                let right = *edit == rf_ui::input::Edit::Move { key: "right", extend: false };
+                if right && !this.input.read(cx).right_moves() && !this.dragging && crate::fluent_menu::current(window, cx).is_none() && (n > 0 || this.items_generation != this.generation) {
+                    cx.stop_propagation();
+                    this.menu_requested = true;
+                    cx.notify();
+                }
+            }))
+            // (whichever of them comes up first: Shift may be let go before Space)
+            .capture_key_up(cx.listener(move |this, ev: &KeyUpEvent, _, cx| {
+                if this.preview_held.is_some() && ev.keystroke.key == held_key {
+                    this.preview_let_go(cx);
+                }
+            }))
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 if this.dragging {
                     cx.stop_propagation();
                     return;
                 }
+                if crate::fluent_menu::current(window, cx).is_some() {
+                    return;
+                }
                 let m = &ev.keystroke.modifiers;
-                match ev.keystroke.key.as_str() {
+                let key = ev.keystroke.key.as_str();
+                if result_menu::menu_key(key, m) && (n > 0 || this.items_generation != this.generation) {
+                    cx.stop_propagation();
+                    this.menu_requested = true;
+                    cx.notify();
+                    return;
+                }
+                if !preview_keys.is_empty() && crate::keymap_editor::keys_of(&ev.keystroke).as_deref() == Some(preview_keys.as_str()) {
+                    cx.stop_propagation();
+                    // (a held key repeats: one preview per press)
+                    if !ev.is_held {
+                        this.toggle_preview(cx);
+                    }
+                    return;
+                }
+                match key {
                     "down" if n > 0 => {
                         this.selected = (this.selected + 1) % n;
                         this.reveal = true;
+                        this.follow_preview(cx);
                         // the keyboard stays in the search box while it walks the list, so typing keeps working (issue 2287)
                         this.input.update(cx, |s, cx| s.focus(window, cx));
                         cx.stop_propagation();
@@ -1993,6 +2621,7 @@ impl Render for QuickSearch {
                     "up" if n > 0 => {
                         this.selected = (this.selected + n - 1) % n;
                         this.reveal = true;
+                        this.follow_preview(cx);
                         this.input.update(cx, |s, cx| s.focus(window, cx));
                         cx.stop_propagation();
                         cx.notify();
@@ -2001,6 +2630,7 @@ impl Render for QuickSearch {
                     "tab" if n > 0 && !m.control && !m.alt && !m.platform => {
                         this.selected = (this.selected + if m.shift { n - 1 } else { 1 }) % n;
                         this.reveal = true;
+                        this.follow_preview(cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -2011,7 +2641,12 @@ impl Render for QuickSearch {
                     }
                     "enter" => {
                         cx.stop_propagation();
-                        this.activate(if m.control { How::ShowInFolder } else if m.shift { How::Preview } else { How::Open }, cx);
+                        this.activate(How::from_keys(m.control, m.shift), cx);
+                    }
+                    // (the preview first, then the search)
+                    "escape" if !preview_keys.is_empty() && this.previewing => {
+                        cx.stop_propagation();
+                        this.toggle_preview(cx);
                     }
                     "escape" => {
                         cx.stop_propagation();
@@ -2020,25 +2655,58 @@ impl Render for QuickSearch {
                     _ => {}
                 }
             }))
-            .child(
-                div().relative().w_full().child(
+            .child({
+                let content = div().relative().w_full().child(
                     v_flex()
                         .w_full()
                         .child(
                             h_flex()
-                                .h(px(60.))
+                                .h(px(if bar { bar_look::FIELD_H } else { 60. }))
                                 .px_4()
                                 .gap_3()
                                 .items_center()
                                 .relative()
                                 // the New Year's frost (seasonal.rs), rounded like the window's top (8 px on Windows 11, none on 10)
                                 .when(crate::seasonal::on(cx), |d| {
-                                    let corner = if rf_win::osver::build() >= 22000 { f32::from(theme::RADIUS) } else { 0. };
+                                    let corner = if bar {
+                                        bar_look::RADIUS
+                                    } else if rf_win::osver::build() >= 22000 { f32::from(theme::RADIUS) } else { 0. };
                                     d.child(crate::seasonal::frost_corners(corner, 0., p.dark))
                                 })
-                                .child(Icon::new(L::Search).size(px(20.)).text_color(p.text_secondary))
-                                .child(div().flex_1().text_lg().child(crate::text_menu::input(&self.input).appearance(false)))
-                                .children(hypersearch_logo()),
+                                .when(!bar, |d| d.child(Icon::new(L::Search).size(icon::XL).text_color(p.text_secondary)))
+                                .when(bar, |d| {
+                                    // the icon is the bar's handle: a drag moves the bar, a double click puts it back
+                                    d.child(div().id("qs-handle").flex_shrink_0().cursor_grab().children(hypersearch_logo()).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            if this.frame.is_none() {
+                                                this.frame = Some(this.placed - this.corner(window));
+                                            }
+                                            if ev.click_count >= 2 { this.move_home(window, cx) } else { window.start_window_move() }
+                                        }),
+                                    ))
+                                })
+                                .child(div().flex_1().map(|d| if bar { d.ml(px(-10.)).text_size(px(16.)) } else { d.text_lg() }).child(crate::text_menu::input(&self.input).appearance(false)))
+                                .when(!bar, |d| d.children(hypersearch_logo()))
+                                .when(bar && !query.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .id("qs-clear")
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .opacity(0.7)
+                                            .hover(|s| s.opacity(1.))
+                                            .child(Icon::new(L::CircleX).size(px(15.)).text_color(p.text_tertiary))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx);
+                                                    s.focus(window, cx);
+                                                });
+                                                this.run_search(cx);
+                                            })),
+                                    )
+                                }),
                         )
                         .when(n > 0 || self.index_building, |d| d.child(div().h(px(1.)).w_full().bg(p.divider)))
                         .when(self.index_building, |d| {
@@ -2050,7 +2718,18 @@ impl Render for QuickSearch {
                         // (the list itself is the scrolled element: the scroll handle indexes its children, the section
                         // titles and the rows, so bringing the selected row into view works past the first one, issue 2287)
                         .child(list.id("qs-list").max_h(px(list_max)).overflow_y_scroll().track_scroll(&self.scroll))
-                        .when(n > 0, |d| {
+                        .when(n > 0 && bar, |d| {
+                            let mut hints: Vec<SharedString> = Vec::new();
+                            if on_answer {
+                                hints.push(format!("\u{21b5} {}", t!("Panoya kopyala")).into());
+                            } else {
+                                hints.push(t!("Ctrl+Enter: klasörde göster").into());
+                                hints.push(preview_hint.clone());
+                            }
+                            hints.push("\u{2191}\u{2193}  \u{21b5}  Esc".into());
+                            d.child(bar_look::footer(crate::keymap_editor::pretty(&keys), hints, &p))
+                        })
+                        .when(n > 0 && !bar, |d| {
                             d.child(
                                 h_flex()
                                     .h(px(30.))
@@ -2061,7 +2740,7 @@ impl Render for QuickSearch {
                                     .border_color(p.divider)
                                     .text_xs()
                                     .text_color(p.text_tertiary)
-                                    .when(!on_answer, |d| d.child(t!("Enter: aç")).child(t!("Ctrl+Enter: klasörde göster")).child(t!("Shift+Enter: önizle")))
+                                    .when(!on_answer, |d| d.child(t!("Enter: aç")).child(t!("Ctrl+Enter: klasörde göster")).child(preview_hint.clone()))
                                     .when(on_answer, |d| d.child(format!("Enter: {}", t!("Panoya kopyala"))))
                                     .child(t!("Esc: kapat")),
                             )
@@ -2072,7 +2751,9 @@ impl Render for QuickSearch {
                     let me = cx.entity().downgrade();
                     canvas(
                         move |b, window, _| {
-                            let h = b.size.height.ceil().min(px(max_h));
+                            // (the bar's card has an edge of 1 px above and below its content)
+                            let edge = if bar { 2. } else { 0. };
+                            let h = (b.size.height + px(edge)).ceil().min(px(max_h)) + px(2. * margin);
                             if (f32::from(h) - f32::from(vh)).abs() > 1. {
                                 window.on_next_frame(move |w, _| w.resize(size(px(width), h)));
                             }
@@ -2091,22 +2772,39 @@ impl Render for QuickSearch {
                                 }
                             });
                             let v = me.clone();
-                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                                 if phase == DispatchPhase::Capture {
-                                    let _ = v.update(cx, |this, _| this.drag_up(ev));
+                                    let _ = v.update(cx, |this, cx| this.drag_up(ev, window, cx));
                                 }
                             });
                         },
                     )
                     .absolute()
                     .inset_0()
-                }),
-            )
+                });
+                if bar { bar_look::card(shape, &p, content.into_any_element()) } else { content }
+            })
+            .children(crate::fluent_menu::current(window, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn ctrl_shift_enter_runs_only_programs_as_administrator() {
+        use super::{How, Target};
+        assert!(How::from_keys(true, true) == How::Admin && How::from_keys(true, false) == How::ShowInFolder);
+        assert!(How::from_keys(false, true) == How::Preview && How::from_keys(false, false) == How::Open);
+        let path = |p: &str, dir| Target::Path { path: p.into(), dir };
+        let app = Target::App { id: "id".into(), name: "Notepad".into() };
+        assert!([app, path(r"C:\t\tool.EXE", false), path(r"C:\t\run.cmd", false)].iter().all(|t| How::Admin.for_target(t) == How::Admin));
+        // a document, a folder and a page do what Ctrl+Enter does
+        let others = [path(r"C:\t\a.exe.pdf", false), path(r"C:\t\folder.exe", true), Target::Url { url: "https://example.com".into() }];
+        assert!(others.iter().all(|t| How::Admin.for_target(t) == How::ShowInFolder));
+        assert!(How::Preview.for_target(&others[0]) == How::Preview, "the other keys are not touched");
+    }
+
     #[test]
     fn the_section_titles_do_not_take_result_rows_away() {
         use super::{LIST_ROWS, ROW_H, TITLE_H, list_height};
@@ -2117,6 +2815,41 @@ mod tests {
         // a short screen still sets the height, and two rows stay
         assert!(list_height(400., 0., titles) <= 400. - 61. - 31.);
         assert_eq!(list_height(150., 26., titles), ROW_H * 2.);
+    }
+
+    #[test]
+    fn the_window_opens_as_tall_as_its_recent_list() {
+        use super::first_height;
+        // nothing to show: the search box alone
+        assert_eq!(first_height(800., 0), 60.);
+        // measured on the screen with eight items: 60 for the search box, 1 for the line, 407 for the list, 30 for the hints. A
+        // difference of more than 1 px makes the window change its size after it is shown.
+        assert!((first_height(800., 8) - 498.).abs() <= 1., "{}", first_height(800., 8));
+        // a low screen: the list scrolls and the window stays on it
+        let low = first_height(300., 8);
+        assert!(low > 60. && low <= 300., "{low}");
+    }
+
+    #[test]
+    fn a_slow_recent_list_does_not_hold_the_window_back() {
+        use std::time::{Duration, Instant};
+        assert_eq!(super::list_within(Duration::from_secs(20), Vec::new).map(|l| l.len()), Some(0));
+        let asked = Instant::now();
+        let slow = super::list_within(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Vec::new()
+        });
+        assert!(slow.is_none() && asked.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn an_empty_list_takes_no_room_under_the_search_box() {
+        use super::list_has_foot;
+        for bar in [false, true] {
+            assert!(!list_has_foot(bar, 0, false), "nothing under the box: the field stands in the middle of the window, bar {bar}");
+            assert!(list_has_foot(bar, 1, false), "room under the last result, bar {bar}");
+        }
+        assert!(list_has_foot(false, 0, true), "the note that the index is being built does not touch the window's edge");
     }
 
     #[test]
@@ -2134,7 +2867,21 @@ mod tests {
     }
 
     // (not `super::*`: gpui's own `test` attribute would come with it)
-    use super::{Bookmark, Section, Target, WebSearch, direct_web_url, drag_path, fold, parse_bookmarks, recycle_bin_item, score, score_with, search, web_url};
+    use super::{Bookmark, Section, Target, WebSearch, app_score, direct_web_url, drag_path, file_score, fold, index_query, parse_bookmarks, recycle_bin_item, score, score_with, search, web_url};
+
+    #[test]
+    fn the_saved_list_of_apps_comes_back_as_it_was_and_a_broken_or_empty_one_is_no_list() {
+        use super::{apps_from_json, apps_to_json};
+        use rf_win::apps::App;
+        let list = vec![
+            App { name: "Hesap Makinesi".into(), id: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into() },
+            App { name: "Say \"hi\"".into(), id: r"C:\ProgramData\Start Menu\Programs\hi.lnk".into() },
+        ];
+        assert_eq!(apps_from_json(&apps_to_json(&list)), Some(list));
+        for broken in ["", "[]", "{}", r#"[["Paint","#] {
+            assert_eq!(apps_from_json(broken.as_bytes()), None, "{broken}");
+        }
+    }
 
     #[test]
     fn punctuation_in_a_web_query_does_not_bring_back_unrelated_files() {
@@ -2182,6 +2929,7 @@ mod tests {
         assert!(whole > start && start > word && word > inside && inside > initials, "{whole} {start} {word} {inside} {initials}");
         assert_eq!(score("Notepad", "xyz"), None);
         assert!(score("Şarkı listesi", "sarki").is_some());
+        assert!(score("أحمد", &fold("احمد")).is_some());
         // spaces in the query still find a name written as one word
         let spaced = score_with("OneNote", "one note", true).unwrap();
         assert!(spaced < initials);
@@ -2190,6 +2938,45 @@ mod tests {
         assert!(score("Notepad", "note pad").is_some());
         // the match must start at a word of the name
         assert_eq!(score("PhoneNotes", "one note"), None);
+        // a file is found by its words too, wherever they are in the name, below what holds the text as it was typed
+        assert_eq!(score("Windows11 26H2.iso", "26h2 .iso"), None);
+        let words = file_score("Windows11 26H2.iso", "26h2 .iso").unwrap();
+        assert!(file_score("Windows11 26H2.iso", "iso windows").is_some());
+        assert!(file_score("Şarkı listesi 2026.txt", &fold("2026 şarkı")).is_some());
+        assert_eq!(file_score("Windows11 26H2.iso", "26h2 .zip"), None);
+        assert_eq!(file_score("Windows11 26H2.iso", "zip"), None);
+        assert!(words < file_score("one note.txt", "one note").unwrap());
+        assert!(words < score("OneNote", "one note").unwrap());
+        // the index is asked for the longest word; one word, a pattern and `ext:` go to it as they were typed
+        assert_eq!(index_query(" 26h2 .iso "), "26h2");
+        assert_eq!(index_query("a windows b"), "windows");
+        assert_eq!(index_query("report"), "report");
+        assert_eq!(index_query("26h2 *.iso"), "26h2 *.iso");
+        assert_eq!(index_query("ext:pdf my report"), "ext:pdf my report");
+    }
+
+    #[test]
+    fn the_preview_gets_no_keys_that_type_or_that_the_list_has() {
+        for keys in ["shift-space", "ctrl-space", "ctrl-p", "alt-q", "f3", "ctrl-shift-c"] {
+            assert!(super::preview_can_have(keys), "{keys}");
+        }
+        for keys in ["space", "a", "shift-a", "-", "enter", "ctrl-enter", "escape", "down", "shift-tab", "delete", "ctrl-v", "ctrl-shift-z", "ctrl-alt-l", "shift-f10"] {
+            assert!(!super::preview_can_have(keys), "{keys}");
+        }
+        assert_eq!(["shift-space", "f3", "ctrl--", "ctrl-shift-p"].map(super::last_key), ["space", "f3", "-", "p"]);
+    }
+
+    #[test]
+    fn remote_desktop_is_found_by_its_short_names_in_any_language() {
+        let id = "Microsoft.Windows.RemoteDesktop";
+        for name in ["Remote Desktop Connection", "Uzak Masaüstü Bağlantısı"] {
+            for q in ["rdp", "mstsc", "mst"] {
+                assert!(app_score(id, name, q).is_some(), "{name}: {q}");
+            }
+        }
+        assert_eq!(app_score("Microsoft.Windows.Explorer", "File Explorer", "rdp"), None);
+        // the display name still ranks above the program's name
+        assert!(app_score(r"{GUID}\cmd.exe", "cmd", "cmd") > app_score(r"{GUID}\cmd.exe", "Command Prompt", "cmd"));
     }
 
     #[test]
@@ -2234,6 +3021,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn a_drive_is_found_by_its_letter_and_colon() {
+        let letter = std::env::var("SystemDrive").unwrap().to_ascii_uppercase();
+        let root = std::path::PathBuf::from(format!("{letter}\\"));
+        for query in [letter.clone(), letter.to_lowercase(), format!(" {letter} "), format!("{letter}\\"), format!("{letter}/")] {
+            let found = search(&query, WebSearch::Google, false, false, false).items;
+            assert_eq!(found[0].target, Target::Path { path: root.clone(), dir: true }, "{query:?}");
+            assert!(found[0].title.contains(&format!("({letter})")), "{:?}", found[0].title);
+        }
+        // a letter alone, and a name after the colon, are left to the search
+        for query in ["c", ":", "1:", "cc:", "C:x", "C::"] {
+            assert_eq!(super::typed_drive(query), None, "{query:?}");
+        }
+    }
+
+    #[test]
     fn a_path_written_with_an_environment_variable_is_found() {
         let root = std::env::var("SystemRoot").unwrap();
         let found = super::direct_file_path("%systemroot%").unwrap();
@@ -2246,6 +3049,32 @@ mod tests {
         assert_eq!(super::expand_percent_vars("%%"), "%%");
         assert!(super::direct_file_path(r"%no such name here%\a").is_none());
         assert!(super::direct_file_path("50% off").is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_path_that_is_not_there_offers_what_is_nearest() {
+        let root = std::env::temp_dir().join(format!("rf-near-path-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Reports")).unwrap();
+        std::fs::write(root.join("report.txt"), "a").unwrap();
+        std::fs::write(root.join("other.txt"), "a").unwrap();
+        let paths = |q: &str| super::near_paths(q).into_iter().map(|i| i.target).collect::<Vec<_>>();
+        // half a name: what starts with it, folders first
+        assert_eq!(
+            paths(&root.join("REP").display().to_string()),
+            [Target::Path { path: root.join("Reports"), dir: true }, Target::Path { path: root.join("report.txt"), dir: false }]
+        );
+        // nothing like it: the nearest folder that is there, however far up
+        let above = [Target::Path { path: root.clone(), dir: true }];
+        assert_eq!(paths(&root.join("shell-startup.log").display().to_string()), above);
+        assert_eq!(paths(&root.join(r"no\such\folder").display().to_string()), above);
+        // the web search stays, below them
+        let found = search(&root.join("nope").display().to_string(), WebSearch::Google, false, false, false);
+        assert_eq!(found.items[0].target, above[0]);
+        assert_eq!(found.items.last().unwrap().section, Section::Web);
+        // and what is no drive path is left to the search
+        assert!(paths("report").is_empty() && paths("50% off").is_empty() && paths(r"\\server\share\x").is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -2465,6 +3294,22 @@ mod pick_tests {
         assert!(parse_picks(b"not json").is_empty());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_result_drag_preserves_paths_and_folder_flags() {
+        use super::{FileDragPaths, Target, result_drag_files};
+        use std::path::PathBuf;
+        for (name, dir) in [("/tmp/звіт 1.txt", false), ("/tmp/photos", true)] {
+            let path = PathBuf::from(name);
+            let target = Target::Path { path: path.clone(), dir };
+            assert_eq!(result_drag_files(&target), Some(FileDragPaths::new([(path, dir)])));
+        }
+        for name in ["/", "relative.txt"] {
+            assert_eq!(result_drag_files(&Target::Path { path: name.into(), dir: false }), None);
+        }
+        assert_eq!(result_drag_files(&Target::RecycleBin), None);
+    }
+
     #[test]
     fn only_file_and_folder_targets_can_be_dragged_out() {
         use super::{Target, drag_path};
@@ -2484,7 +3329,7 @@ mod pick_tests {
     #[test]
     fn drag_starts_only_past_the_threshold() {
         use super::moved_past_drag_threshold;
-        use gpui_kit::{point, px};
+        use gpui::{point, px};
         let origin = point(px(100.), px(200.));
         assert!(!moved_past_drag_threshold(origin, origin));
         assert!(!moved_past_drag_threshold(origin, point(px(108.), px(200.))));
@@ -2522,5 +3367,13 @@ mod installed_tests {
         assert!(!still_installed(r"{6D809377-6AF0-444B-8957-A3773F02200E}\Image-Line\FL Studio 2025\FL64.exe", &list));
         assert!(still_installed(r"{6d809377-6af0-444b-8957-a3773f02200e}\Image-Line\FL Studio 2026\FL64.exe", &list), "letters' case does not matter");
         assert!(still_installed("anything", &[]), "no list yet: nothing is taken away");
+    }
+
+    #[test]
+    fn fullscreen_only_blocks_when_the_setting_is_off() {
+        assert!(super::blocked_by_fullscreen(false, true));
+        assert!(!super::blocked_by_fullscreen(false, false));
+        assert!(!super::blocked_by_fullscreen(true, true));
+        assert!(!super::blocked_by_fullscreen(true, false));
     }
 }

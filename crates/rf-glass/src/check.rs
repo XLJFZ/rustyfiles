@@ -267,7 +267,7 @@ pub fn probe(opts: &ProbeOpts) -> Result<ProbeReport, String> {
             let pad = region_pad(1.0);
             let region = Region::new(&r.g, w, h, pad).map_err(|e| format!("region: {e}"))?;
             let rtv = offscreen_target(&r.g, w, h).map_err(|e| format!("target: {e}"))?;
-            let geo = Geometry { w, h, origin: (x, y), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None };
+            let geo = Geometry { w, h, origin: (x, y), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None, notch_ear: None };
             emu = Some((region, rtv, geo, (x, y, w, h)));
         }
         let look = super::gpu::Look::regular(true, &super::look());

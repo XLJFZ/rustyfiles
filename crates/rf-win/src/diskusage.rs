@@ -1,35 +1,55 @@
 //! Disk usage: where the space under a folder goes (the "Show disk usage" view).
 //!
 //! The folder is walked in parallel by a few below-normal-priority rayon threads (the same
-//! recipe as the name index and the folder sizes: `FindFirstFileExW`, reparse points neither
-//! counted nor followed, unreadable folders skipped) and kept as a compact struct-of-arrays
-//! tree: about 60 bytes and one name per entry, so a million files cost well under 100 MB.
+//! recipe as the name index and the folder sizes: reparse points neither counted nor followed,
+//! unreadable folders skipped) and kept as a compact struct-of-arrays tree: 85 bytes per entry
+//! with its name (measured on C:\Windows, `examples/diskusage_mem.rs`), so a million files cost
+//! under 100 MB.
 //!
 //! Every directory's entries get a contiguous run of ids, reserved when the directory is
 //! listed. A parent is therefore always listed before its children, its id is smaller than
 //! theirs, and one backwards pass over the ids adds every entry to its parent: folder totals
 //! need no recursion. A directory's children are a plain id range.
 //!
-//! Hard links are counted once per link (like the folder sizes); both the logical size and the
-//! size on disk (rounded up to the volume's clusters) are kept.
+//! A directory is listed with `GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)` ([`list`]):
+//! besides what `FindFirstFileExW` gives, it says each file's size on disk as the file system
+//! counts it and its file id, at the same speed. The size on disk is therefore the real one: a
+//! file kept inside its MFT record (100 bytes) takes 104 bytes, not a whole 4 KB cluster, and a
+//! compressed or sparse file takes what it takes (a file compressed by Windows' CompactOS lists 0
+//! and is asked for on its own, see [`walk`]). Hard links share their file id, so on a local NTFS
+//! or ReFS volume a file with several names is counted once, at the name with the smallest path
+//! (issue 1155); its other names stay in the list with nothing counted for them.
 //!
 //! On a hard disk the same tree can instead be built from the volume's NTFS file table
 //! ([`DiskTree::from_mft`], #1155): the table is one sequential read where the walk is millions of seeks. It needs administrator
 //! rights, so the table comes from the helper behind the administrator switch (`rf_elevate`); [`DiskScan::start_with`] takes
-//! that as a first try and falls back to the walk whenever it gives nothing.
+//! that as a first try and falls back to the walk whenever it gives nothing. It follows the walk's two rules: a file with several names
+//! is counted once (its record is its file id), and its size on disk is the one the table gives.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use rf_core::attrs;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, GetLastError,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumeInformationW,
+    GetVolumePathNameW, OPEN_EXISTING,
+};
+use windows::core::PCWSTR;
 
 use crate::mft::Table;
 use crate::search::for_each_raw;
-use crate::wide::from_wide;
+use crate::wide::{from_wide, long_path};
 
 const DIR: u8 = 1;
+/// A further name (hard link) of a file already counted at another place in the tree.
+const LINK: u8 = 2;
 /// No parent: the root.
 const NONE: u32 = u32::MAX;
 
@@ -58,16 +78,15 @@ pub struct DiskTree {
     name_off: Vec<u32>,
     name_len: Vec<u16>,
     size: Vec<u64>,
+    /// Size on disk: a file's own, a folder's total.
+    alloc: Vec<u64>,
     /// A folder's place in the folder-only arrays below; `NONE` for files. Most entries are
-    /// files, which need neither totals nor a child range: 20 bytes less for each of them.
+    /// files, which need neither a file count nor a child range: 12 bytes less for each of them.
     slot: Vec<u32>,
-    /// Per folder (by slot): size on disk, files below, children `first..first + count`.
-    dir_alloc: Vec<u64>,
+    /// Per folder (by slot): files below, children `first..first + count`.
     dir_files: Vec<u32>,
     dir_first: Vec<u32>,
     dir_count: Vec<u32>,
-    /// A file's size on disk is its size rounded up to whole clusters, worked out when asked.
-    cluster: Option<u64>,
     flags: Vec<u8>,
     names: Vec<u8>,
     /// Folders that could not be listed (access denied and the like).
@@ -82,6 +101,9 @@ struct Chunk {
     names: Vec<u8>,
     lens: Vec<u16>,
     sizes: Vec<u64>,
+    allocs: Vec<u64>,
+    /// File ids of the files that have one (0: not known), by their place in this listing.
+    ids: Vec<(u32, u128)>,
     flags: Vec<u8>,
 }
 
@@ -91,32 +113,174 @@ struct Build<'a> {
     cancel: &'a AtomicBool,
     progress: &'a Progress,
     skipped: &'a AtomicU32,
+    /// For a listing that does not say the size on disk: the size rounded up to whole clusters.
+    cluster: Option<u64>,
+}
+
+/// One entry of a directory listing.
+struct Found {
+    name: String,
+    attrs: u32,
+    size: u64,
+    /// Size on disk; `None` when the listing does not say it.
+    alloc: Option<u64>,
+    /// File id (hard links share it); 0 when not known.
+    id: u128,
+}
+
+/// Bytes of the listing buffer of each walking thread. With FileFullDirectoryInfo, whose entries
+/// are a little smaller, 4 KB and 256 KB measured the same on a 1.6 million entry C: drive
+/// (`examples/diskusage_bench.rs`, warm cache); 64 KB keeps a big folder to a few calls.
+const LIST_BUF: usize = 64 * 1024;
+
+thread_local! {
+    static LIST: RefCell<Vec<u64>> = RefCell::new(vec![0u64; LIST_BUF / 8]);
+}
+
+// Byte offsets in a FILE_ID_EXTD_DIR_INFO entry.
+const EOF_AT: usize = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile);
+const ALLOC_AT: usize = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, AllocationSize);
+const ATTRS_AT: usize = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes);
+const NAME_LEN_AT: usize = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength);
+const ID_AT: usize = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileId);
+const NAME_AT: usize = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+
+/// Lists `dir` (`.` and `..` included) with `GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)`.
+/// A file system that does not answer that class on the first call is listed with
+/// `FindFirstFileExW` instead, with no size on disk and no file id. `Err` holds the Win32 error
+/// of a folder that could not be read.
+fn list(dir: &Path, f: &mut dyn FnMut(Found)) -> Result<(), u32> {
+    let path = long_path(dir);
+    let Ok(h) = (unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            // a folder can only be opened with this flag; it grants nothing unless the backup
+            // privilege is enabled, which nothing here does
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }) else {
+        return Err(unsafe { GetLastError() }.0);
+    };
+    let r = LIST.with_borrow_mut(|buf| {
+        let bytes = std::mem::size_of_val(buf.as_slice());
+        let base = buf.as_mut_ptr() as *mut u8;
+        let mut first = true;
+        loop {
+            if unsafe { GetFileInformationByHandleEx(h, FileIdExtdDirectoryInfo, base.cast(), bytes as u32) }.is_err() {
+                let e = unsafe { GetLastError() };
+                break if e == ERROR_NO_MORE_FILES {
+                    Ok(true)
+                } else if first && [ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_INVALID_LEVEL].contains(&e) {
+                    Ok(false)
+                } else {
+                    Err(e.0)
+                };
+            }
+            first = false;
+            // every field is read on its own, unaligned and inside the buffer: the struct's
+            // declared size (with its one-character FileName) may run past the last entry
+            let mut at = 0usize;
+            while at + NAME_AT <= bytes {
+                let field = |off: usize, len: usize| -> &[u8] { unsafe { std::slice::from_raw_parts(base.add(at + off), len) } };
+                let u32_at = |off: usize| u32::from_le_bytes(field(off, 4).try_into().unwrap());
+                let u64_at = |off: usize| u64::from_le_bytes(field(off, 8).try_into().unwrap());
+                let name_len = (u32_at(NAME_LEN_AT) as usize).min(bytes - (at + NAME_AT)) / 2;
+                let units = field(NAME_AT, name_len * 2).as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c));
+                let name: String = char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+                f(Found {
+                    name,
+                    attrs: u32_at(ATTRS_AT),
+                    size: u64_at(EOF_AT),
+                    alloc: Some(u64_at(ALLOC_AT)),
+                    id: u128::from_le_bytes(field(ID_AT, 16).try_into().unwrap()),
+                });
+                let next = u32_at(0) as usize;
+                if next == 0 {
+                    break;
+                }
+                at += next;
+            }
+        }
+    });
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    match r {
+        Ok(true) => Ok(()),
+        Ok(false) => for_each_raw(dir, |d| {
+            f(Found {
+                name: from_wide(&d.cFileName),
+                attrs: d.dwFileAttributes,
+                size: ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64,
+                alloc: None,
+                id: 0,
+            })
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the file ids under `root` name one file each: a local NTFS or ReFS volume. On a network
+/// share the server may join several file systems whose ids collide, and two different files
+/// would then be taken for one.
+fn ids_name_one_file(root: &Path) -> bool {
+    // GetDriveTypeW's answer for a network drive
+    const DRIVE_REMOTE: u32 = 4;
+    let src = crate::wide::wide(root);
+    let mut vol = [0u16; 261];
+    let mut fs = [0u16; 32];
+    unsafe {
+        GetVolumePathNameW(PCWSTR(src.as_ptr()), &mut vol).is_ok()
+            && GetDriveTypeW(PCWSTR(vol.as_ptr())) != DRIVE_REMOTE
+            && GetVolumeInformationW(PCWSTR(vol.as_ptr()), None, None, None, None, Some(&mut fs)).is_ok()
+            && matches!(from_wide(&fs).to_ascii_uppercase().as_str(), "NTFS" | "REFS")
+    }
 }
 
 fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
     if b.cancel.load(Ordering::Relaxed) {
         return;
     }
-    let (mut names, mut lens, mut sizes, mut flags, mut subs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut names, mut lens, mut sizes, mut allocs, mut ids, mut flags, mut subs) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut bytes, mut entries) = (0u64, 0u64);
-    let r = for_each_raw(&dir, |d| {
-        let n = &d.cFileName;
-        if n[0] == b'.' as u16 && (n[1] == 0 || (n[1] == b'.' as u16 && n[2] == 0)) {
+    let r = list(&dir, &mut |d| {
+        if d.name == "." || d.name == ".." {
             return;
         }
-        let a = d.dwFileAttributes;
+        let a = d.attrs;
         if a & attrs::REPARSE_POINT != 0 {
             return;
         }
-        let name = from_wide(n);
+        let name = d.name;
         let is_dir = a & attrs::DIRECTORY != 0;
-        let size = if is_dir { 0 } else { ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64 };
+        let size = if is_dir { 0 } else { d.size };
+        let alloc = match d.alloc {
+            _ if is_dir => 0,
+            // A file compressed by Windows (CompactOS, `compact /exe`) lists 0 bytes on disk: its data
+            // lives in a stream of its own (measured: a 1.36 MB text file listed 0, GetCompressedFileSizeW
+            // said 98304). Ask for that one file as Properties does; not for cloud placeholders, which
+            // also take 0 and must not be opened.
+            Some(0) if size > 0 && a & (attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS) == 0 => {
+                crate::fileinfo::size_on_disk(&dir.join(&name), size).unwrap_or(0)
+            }
+            Some(n) => n,
+            None => b.cluster.map_or(size, |cl| size.div_ceil(cl) * cl),
+        };
         if is_dir {
             subs.push((flags.len() as u32, name.clone()));
+        } else if d.id != 0 {
+            ids.push((flags.len() as u32, d.id));
         }
         lens.push(name.len().min(u16::MAX as usize) as u16);
         names.extend_from_slice(&name.as_bytes()[..name.len().min(u16::MAX as usize)]);
         sizes.push(size);
+        allocs.push(alloc);
         flags.push(if is_dir { DIR } else { 0 });
         bytes += size;
         entries += 1;
@@ -135,7 +299,7 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
         let child = base + k;
         sc.spawn(move |sc| walk(sc, b, sub, child));
     }
-    b.chunks.lock().push(Chunk { base, parent: id, names, lens, sizes, flags });
+    b.chunks.lock().push(Chunk { base, parent: id, names, lens, sizes, allocs, ids, flags });
 }
 
 fn pool() -> rayon::ThreadPool {
@@ -157,30 +321,31 @@ impl DiskTree {
         let next = AtomicU32::new(1);
         let chunks = Mutex::new(Vec::new());
         let skipped = AtomicU32::new(0);
-        let b = Build { next: &next, chunks: &chunks, cancel, progress, skipped: &skipped };
+        let cluster = crate::foldersize::cluster_size(root);
+        let b = Build { next: &next, chunks: &chunks, cancel, progress, skipped: &skipped, cluster };
         pool().scope(|sc| walk(sc, &b, root.to_path_buf(), 0));
         let total = next.load(Ordering::Relaxed) as usize;
-        DiskTree::assemble(root, total, chunks.into_inner(), skipped.load(Ordering::Relaxed), cancel.load(Ordering::Relaxed))
+        let (skipped, cancelled) = (skipped.load(Ordering::Relaxed), cancel.load(Ordering::Relaxed));
+        DiskTree::assemble(root, total, chunks.into_inner(), skipped, cancelled, ids_name_one_file(root))
     }
 
     /// Lays the listed directories out as the arrays, whichever way they were found (the walk, the file table). `total` is the
     /// number of ids reserved, the root's included.
-    fn assemble(root: &Path, total: usize, mut chunks: Vec<Chunk>, skipped: u32, cancelled: bool) -> DiskTree {
+    fn assemble(root: &Path, total: usize, mut chunks: Vec<Chunk>, skipped: u32, cancelled: bool, ids_trusted: bool) -> DiskTree {
         chunks.sort_unstable_by_key(|c| c.base);
-        let cluster = crate::foldersize::cluster_size(root);
         let dirs = 1 + chunks.iter().map(|c| c.flags.iter().filter(|&&f| f & DIR != 0).count()).sum::<usize>();
+        let mut ids: Vec<(u128, u32)> = Vec::with_capacity(chunks.iter().map(|c| c.ids.len()).sum());
         let mut t = DiskTree {
             root: root.to_path_buf(),
             parent: vec![NONE; total],
             name_off: vec![0; total],
             name_len: vec![0; total],
             size: vec![0; total],
+            alloc: vec![0; total],
             slot: vec![NONE; total],
-            dir_alloc: Vec::with_capacity(dirs),
             dir_files: Vec::with_capacity(dirs),
             dir_first: Vec::with_capacity(dirs),
             dir_count: Vec::with_capacity(dirs),
-            cluster,
             flags: vec![0; total],
             names: Vec::with_capacity(chunks.iter().map(|c| c.names.len()).sum()),
             skipped,
@@ -205,20 +370,33 @@ impl DiskTree {
                 off += len as usize;
                 if f & DIR == 0 {
                     t.size[i] = c.sizes[k];
+                    t.alloc[i] = c.allocs[k];
                 } else {
                     t.new_slot(i as u32);
                 }
             }
+            ids.extend(c.ids.iter().map(|&(k, id)| (id, c.base + k)));
         }
+        // one file under several names (hard links): one name keeps the sizes, the others count
+        // nothing. All names lie on one volume (reparse points are not followed); only a local
+        // NTFS or ReFS volume is trusted to give every file an id of its own (a network share can
+        // join several file systems whose ids collide).
+        if ids_trusted {
+            ids.sort_unstable();
+            for group in ids.chunk_by(|a, b| a.0 == b.0).filter(|g| g.len() > 1) {
+                t.merge_links(group);
+            }
+        }
+        drop(ids);
         // ids reserved by a cancelled walk but never filled keep parent NONE and size 0; a
         // child's id is always greater than its parent's, so one pass backwards totals everything
         for i in (1..total).rev() {
             let p = t.parent[i];
             if p != NONE {
                 let ps = t.slot[p as usize] as usize;
-                let (size, alloc, files) = (t.size[i], t.allocated(i as u32), t.files(i as u32));
+                let (size, alloc, files) = (t.size[i], t.alloc[i], t.files(i as u32));
                 t.size[p as usize] += size;
-                t.dir_alloc[ps] += alloc;
+                t.alloc[p as usize] += alloc;
                 t.dir_files[ps] = t.dir_files[ps].saturating_add(files);
             }
         }
@@ -229,8 +407,9 @@ impl DiskTree {
     /// of (`D:\\data` for the table of `D:`); a folder that is not in the table gives `None` and the caller walks.
     ///
     /// What the walk leaves out stays out: reparse points (neither counted nor followed), NTFS's own files, entries not in use.
-    /// An entry with hard links appears under each of its names, like the walk lists it. Ids are given breadth first, so a
-    /// folder's children are one run of ids and a parent's id is below its children's, as `assemble` needs.
+    /// An entry with hard links appears under each of its names, like the walk lists it, and counts at one of them only. Ids are
+    /// given breadth first, so a folder's children are one run of ids and a parent's id is below its children's, as `assemble`
+    /// needs.
     ///
     /// The same table would give the folder sizes column too: every folder's total is this tree's `size(id)` for that folder.
     pub fn from_mft(root: &Path, table: &Table, cancel: &AtomicBool, progress: &Progress) -> Option<DiskTree> {
@@ -276,7 +455,7 @@ impl DiskTree {
             }
             let (rec, id) = queue[at];
             at += 1;
-            let (mut names, mut lens, mut sizes, mut flags) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut names, mut lens, mut sizes, mut allocs, mut ids, mut flags) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for &k in kids(rec) {
                 let l = &table.links[k as usize];
                 let Some(e) = counts(l) else { continue };
@@ -292,9 +471,14 @@ impl DiskTree {
                 if e.dir() {
                     queue.push((l.record, next + flags.len() as u32));
                 }
+                if !e.dir() {
+                    // (the record is the file: its names are hard links, counted once as the walk counts them)
+                    ids.push((lens.len() as u32, u128::from(l.record) + 1));
+                }
                 lens.push(cut as u16);
                 names.extend_from_slice(&name.as_bytes()[..cut]);
                 sizes.push(if e.dir() { 0 } else { e.size });
+                allocs.push(if e.dir() { 0 } else { e.alloc });
                 flags.push(if e.dir() { DIR } else { 0 });
             }
             if lens.is_empty() {
@@ -304,14 +488,47 @@ impl DiskTree {
             next = next.checked_add(lens.len() as u32)?;
             progress.entries.fetch_add(lens.len() as u64, Ordering::Relaxed);
             progress.bytes.fetch_add(sizes.iter().sum::<u64>(), Ordering::Relaxed);
-            chunks.push(Chunk { base, parent: id, names, lens, sizes, flags });
+            chunks.push(Chunk { base, parent: id, names, lens, sizes, allocs, ids, flags });
         }
-        Some(DiskTree::assemble(root, next as usize, chunks, 0, false))
+        // (a file table is a local NTFS volume's: its record numbers name one file each)
+        Some(DiskTree::assemble(root, next as usize, chunks, 0, false, true))
+    }
+
+    /// The names of one file (`group`: its file id and their tree ids): the one with the smallest
+    /// path keeps the sizes, so two scans of the same tree agree whatever order the threads
+    /// listed it in; the others are marked as further names and count nothing.
+    fn merge_links(&mut self, group: &[(u128, u32)]) {
+        let Some(keep) = group.iter().map(|&(_, i)| i).min_by_key(|&i| self.path(i)) else { return };
+        let (mut size, mut alloc) = (self.size[keep as usize], self.alloc[keep as usize]);
+        // NTFS updates the sizes in a name's directory entry when the file is changed through that
+        // name: a link in another folder keeps its old sizes (measured: a 1 MB append through one
+        // name left the other at 1 byte). Names that disagree: ask the file itself.
+        if group.iter().any(|&(_, i)| self.size[i as usize] != size) {
+            let p = self.path(keep);
+            match std::fs::metadata(&p) {
+                Ok(m) => {
+                    size = m.len();
+                    alloc = crate::fileinfo::size_on_disk(&p, size).unwrap_or(alloc);
+                }
+                Err(_) => {
+                    size = group.iter().map(|&(_, i)| self.size[i as usize]).max().unwrap_or(size);
+                    alloc = group.iter().map(|&(_, i)| self.alloc[i as usize]).max().unwrap_or(alloc);
+                }
+            }
+        }
+        for &(_, i) in group {
+            let i = i as usize;
+            if i == keep as usize {
+                (self.size[i], self.alloc[i]) = (size, alloc);
+            } else {
+                self.flags[i] |= LINK;
+                (self.size[i], self.alloc[i]) = (0, 0);
+            }
+        }
     }
 
     fn new_slot(&mut self, i: u32) {
-        self.slot[i as usize] = self.dir_alloc.len() as u32;
-        self.dir_alloc.push(0);
+        self.slot[i as usize] = self.dir_files.len() as u32;
         self.dir_files.push(0);
         self.dir_first.push(0);
         self.dir_count.push(0);
@@ -343,7 +560,7 @@ impl DiskTree {
     /// Bytes held (arrays and names).
     pub fn memory(&self) -> usize {
         let n = self.parent.capacity();
-        n * (4 + 4 + 2 + 8 + 4 + 1) + self.dir_alloc.capacity() * (8 + 4 + 4 + 4) + self.names.capacity()
+        n * (4 + 4 + 2 + 8 + 8 + 4 + 1) + self.dir_files.capacity() * (4 + 4 + 4) + self.names.capacity()
     }
 
     pub fn name(&self, i: u32) -> &str {
@@ -366,13 +583,13 @@ impl DiskTree {
     }
 
     pub fn allocated(&self, i: u32) -> u64 {
-        match self.slot[i as usize] {
-            NONE => {
-                let s = self.size[i as usize];
-                self.cluster.map_or(s, |cl| s.div_ceil(cl) * cl)
-            }
-            d => self.dir_alloc[d as usize],
-        }
+        self.alloc[i as usize]
+    }
+
+    /// A further name (hard link) of a file counted at another place in the tree: its sizes
+    /// read 0 here.
+    pub fn is_extra_link(&self, i: u32) -> bool {
+        self.flags[i as usize] & LINK != 0
     }
 
     pub fn weight(&self, i: u32, m: Metric) -> u64 {
@@ -385,8 +602,9 @@ impl DiskTree {
     /// Files below `i` (1 for a file).
     pub fn files(&self, i: u32) -> u32 {
         match self.slot[i as usize] {
-            // a file counts itself; a reserved id a cancelled walk never filled counts nothing
-            NONE => (self.parent[i as usize] != NONE) as u32,
+            // a file counts itself; a reserved id a cancelled walk never filled counts nothing, nor
+            // does a further name of a file counted elsewhere
+            NONE => (self.parent[i as usize] != NONE && self.flags[i as usize] & LINK == 0) as u32,
             d => self.dir_files[d as usize],
         }
     }
@@ -413,7 +631,7 @@ impl DiskTree {
         while let Some(p) = above {
             let d = self.slot[p as usize] as usize;
             self.size[p as usize] -= size;
-            self.dir_alloc[d] -= alloc;
+            self.alloc[p as usize] -= alloc;
             self.dir_files[d] = self.dir_files[d].saturating_sub(files);
             above = self.parent(p);
         }
@@ -594,17 +812,62 @@ mod tests {
         assert_eq!(t.path(deep), root.join("a").join("deep"));
         let empty = t.find(&root.join("empty")).unwrap();
         assert!(t.is_dir(empty) && t.size(empty) == 0 && t.children(empty).next().is_none());
-        // children sum to the parent, on disk never below the logical size
+        // children sum to the parent (on disk may be below the logical size: a small file kept in
+        // its MFT record, a compressed one)
         for i in 0..t.len() as u32 {
             if t.is_dir(i) {
                 assert_eq!(t.children(i).map(|c| t.size(c)).sum::<u64>(), t.size(i));
                 assert_eq!(t.children(i).map(|c| t.allocated(c)).sum::<u64>(), t.allocated(i));
             }
-            assert!(t.allocated(i) >= t.size(i));
         }
+        // a 5000-byte file does not fit in an MFT record: whole clusters on disk
+        let two = t.find(&root.join("a").join("deep").join("two.mp4")).unwrap();
+        assert!(t.allocated(two) >= 5000);
         let order: Vec<&str> = t.sorted_children(0, Metric::Logical).into_iter().map(|c| t.name(c)).collect();
         assert_eq!(order, ["a", "b", "top.txt", "empty"]);
         assert!(t.memory() > 0 && !t.cancelled());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_hard_linked_file_counts_once() {
+        let root = temp_tree("links");
+        // b/four.zip (300 bytes) gets a second name in a/
+        fs::hard_link(root.join("b/four.zip"), root.join("a/four-link.zip")).unwrap();
+        let t = build(&root);
+        // the same totals as without the link: 6420 bytes in 5 files
+        assert_eq!(t.size(0), 6420);
+        assert_eq!(t.files(0), 5);
+        let (a, b) = (t.find(&root.join("a")).unwrap(), t.find(&root.join("b")).unwrap());
+        let (link, four) = (t.find(&root.join("a/four-link.zip")).unwrap(), t.find(&root.join("b/four.zip")).unwrap());
+        // the name with the smallest path keeps the size, whatever order the walk took
+        let (kept, extra) = (link, four);
+        assert_eq!((t.size(kept), t.is_extra_link(kept)), (300, false));
+        assert_eq!((t.size(extra), t.allocated(extra), t.files(extra), t.is_extra_link(extra)), (0, 0, 0, true));
+        assert_eq!(t.size(a) + t.size(b), 6320);
+        assert_eq!(t.allocated(0), t.children(0).map(|c| t.allocated(c)).sum::<u64>());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_with_an_old_size_in_its_folder_counts_the_file_as_it_is() {
+        let root = temp_tree("stale");
+        // x/a.log gets a second name in y/; growing the file through y/ leaves x/'s entry at 1 byte
+        fs::create_dir_all(root.join("x")).unwrap();
+        fs::create_dir_all(root.join("y")).unwrap();
+        fs::write(root.join("x/a.log"), b"x").unwrap();
+        fs::hard_link(root.join("x/a.log"), root.join("y/b.log")).unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(root.join("y/b.log")).unwrap();
+            f.write_all(&vec![0u8; 100_000]).unwrap();
+        }
+        let t = build(&root);
+        let kept = t.find(&root.join("x/a.log")).unwrap();
+        assert_eq!(t.size(kept), 100_001);
+        assert!(t.is_extra_link(t.find(&root.join("y/b.log")).unwrap()));
+        // 6420 bytes of the fixture and the one file
+        assert_eq!(t.size(0), 6420 + 100_001);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -678,7 +941,11 @@ mod tests {
         }
         match size {
             Some(s) if s < 400 => a.push((0x80, resident(&vec![1u8; s as usize], 0))),
-            Some(s) => a.push((0x80, non_resident_data(s, 0, &[]))),
+            Some(s) => {
+                let mut d = non_resident_data(s, 0, &[]);
+                d[0x28..0x30].copy_from_slice(&s.next_multiple_of(4096).to_le_bytes());
+                a.push((0x80, d))
+            }
             None => {}
         }
         let mut r = make_record(if dir { 3 } else { 1 }, 0, &a);
@@ -720,12 +987,12 @@ mod tests {
         // Docs, a.txt, b.bin, b-link.bin, Deep, c.dat, Empty, top.txt (the junction, its contents, $MFT and the unused record are out)
         assert_eq!(t.len(), 9);
         assert_eq!(progress.entries.load(Ordering::Relaxed), 8);
-        // (a hard linked file is counted once per name, as the walk lists it)
-        assert_eq!(t.size(0), 300 + 5000 + 5000 + 20 + 100);
-        assert_eq!(t.files(0), 5);
+        // (a hard linked file is listed under both names and counted at one, as the walk counts it: #1155)
+        assert_eq!(t.size(0), 300 + 5000 + 20 + 100);
+        assert_eq!(t.files(0), 4);
         let docs = t.find(Path::new(r"D:\Docs")).unwrap();
-        assert_eq!(t.size(docs), 10_320);
-        assert_eq!(t.files(docs), 4);
+        assert_eq!(t.size(docs), 5_320);
+        assert_eq!(t.files(docs), 3);
         let deep = t.find(Path::new(r"D:\docs\DEEP")).expect("names match without regard to case");
         assert_eq!((t.size(deep), t.parent(deep), t.path(deep)), (20, Some(docs), PathBuf::from(r"D:\").join("Docs").join("Deep")));
         let empty = t.find(Path::new(r"D:\Empty")).unwrap();
@@ -739,15 +1006,40 @@ mod tests {
             assert!(t.allocated(i) >= t.size(i));
         }
         let order: Vec<&str> = t.sorted_children(docs, Metric::Logical).into_iter().map(|c| t.name(c)).collect();
-        assert_eq!(order, ["b-link.bin", "b.bin", "a.txt", "Deep"]);
+        // (the name with the smaller path keeps the size: "b-link.bin" sorts before "b.bin"; the other name counts nothing)
+        assert_eq!(order, ["b-link.bin", "a.txt", "Deep", "b.bin"]);
         assert!(!t.cancelled() && t.skipped() == 0);
+    }
+
+    #[test]
+    fn the_walk_and_the_file_table_give_the_same_totals_for_the_same_folder() {
+        // Docs of `table()` made for real: the walk of it and the tree from the table must agree (#1155), the hard link once
+        let root = std::env::temp_dir().join(format!("rf-diskusage-test-same-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Deep")).unwrap();
+        fs::write(root.join("a.txt"), vec![1u8; 300]).unwrap();
+        fs::write(root.join("b.bin"), vec![1u8; 5000]).unwrap();
+        fs::hard_link(root.join("b.bin"), root.join("b-link.bin")).unwrap();
+        fs::write(root.join("Deep").join("c.dat"), vec![1u8; 20]).unwrap();
+        let walked = build(&root);
+        let table = from_table(r"D:\Docs").unwrap();
+        if ids_name_one_file(&root) {
+            assert_eq!((walked.size(0), walked.files(0)), (table.size(0), table.files(0)));
+        }
+        // the sizes on disk agree file by file where the volume rounds as the table says (whole 4 KB clusters, small files inside
+        // their record); the table's own numbers are the record's
+        let b = table.find(Path::new(r"D:\Docs\b.bin")).unwrap();
+        let link = table.find(Path::new(r"D:\Docs\b-link.bin")).unwrap();
+        assert_eq!(table.allocated(b) + table.allocated(link), 8192);
+        assert_eq!(table.allocated(table.find(Path::new(r"D:\Docs\a.txt")).unwrap()), 304);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_subfolder_is_its_own_tree() {
         let t = from_table(r"D:\Docs").unwrap();
         assert_eq!(t.len(), 6);
-        assert_eq!(t.size(0), 10_320);
+        assert_eq!(t.size(0), 5_320);
         assert_eq!(t.root_path(), Path::new(r"D:\Docs"));
         assert_eq!(t.path(t.find(Path::new(r"D:\Docs\Deep\c.dat")).unwrap()), PathBuf::from(r"D:\Docs\Deep\c.dat"));
         // the form Windows paths come in from the address bar
@@ -807,7 +1099,7 @@ mod tests {
             from_table(r"D:\Docs")
         });
         let t = wait(&scan);
-        assert_eq!(t.size(0), 10_320);
+        assert_eq!(t.size(0), 5_320);
         assert_eq!(scan.progress().0, 7);
         // gives nothing (no switch, no helper, an old helper, an error): the walk, with fresh counters
         let scan = DiskScan::start_with(root.clone(), |_, _, p| {

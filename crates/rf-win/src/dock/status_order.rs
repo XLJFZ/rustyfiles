@@ -118,12 +118,20 @@ pub fn placed(saved: &[String], which: Status, to: usize) -> Vec<String> {
     all.into_iter().map(|s| s.key().to_string()).collect()
 }
 
-/// Where a dragged button would be put among the `n` buttons the island shows: before the button of this index, `n` for the end.
-/// `first_left` is the first button's left edge, `step` the distance from one button's left edge to the next one's and `button` a
-/// button's width (device px, screen coordinates); the pointer is at `x`. It is the number of buttons whose middle is left of the
-/// pointer, so the place changes when the pointer crosses the middle of a button.
-pub fn drop_index(n: usize, first_left: i32, step: i32, button: i32, x: i32) -> usize {
-    (0..n).filter(|&i| x > first_left + i as i32 * step + button / 2).count()
+/// Where a dragged button would be put among the buttons the island shows: before the button of this index, their number for the
+/// end. `first_left` is the first button's left edge, `gap` the room between two buttons and `widths` each button's width (device px,
+/// screen coordinates); the pointer is at `x`. It is the number of buttons whose middle is left of the pointer, so the place changes
+/// when the pointer crosses the middle of a button.
+pub fn drop_index(first_left: i32, gap: i32, widths: &[i32], x: i32) -> usize {
+    let mut left = first_left;
+    widths
+        .iter()
+        .filter(|&&w| {
+            let middle = left + w / 2;
+            left += w + gap;
+            x > middle
+        })
+        .count()
 }
 
 /// Whether a drop before index `insert` moves the button that stands at index `at` (both count in the buttons that are shown): a drop
@@ -258,13 +266,16 @@ mod tests {
     #[test]
     fn the_pointer_puts_a_dragged_button_before_the_first_button_whose_middle_it_has_not_passed() {
         // four buttons 32 px wide, 36 px from one to the next, the first at x = 100: middles at 116, 152, 188, 224
-        let at = |x: i32| drop_index(4, 100, 36, 32, x);
+        let at = |x: i32| drop_index(100, 4, &[32; 4], x);
         assert_eq!((at(0), at(100), at(116)), (0, 0, 0), "left of the first middle (and far left of the island): the first place");
         assert_eq!((at(117), at(152)), (1, 1));
         assert_eq!((at(153), at(188)), (2, 2));
         assert_eq!((at(189), at(224)), (3, 3));
         assert_eq!((at(225), at(5000)), (4, 4), "past the last middle: the end");
-        assert_eq!(drop_index(0, 100, 36, 32, 150), 0, "no buttons: one place");
+        assert_eq!(drop_index(100, 4, &[], 150), 0, "no buttons: one place");
+        // a wider second button (the network's with the speed): middles at 116, 186, 256
+        let wide = |x: i32| drop_index(100, 4, &[32, 100, 32], x);
+        assert_eq!((wide(117), wide(186), wide(187), wide(256), wide(257)), (1, 1, 2, 2, 3));
         // a drop before itself or before its right neighbour moves nothing
         assert!(!drop_moves(1, 1) && !drop_moves(1, 2));
         assert!(drop_moves(1, 0) && drop_moves(1, 3) && drop_moves(0, 2) && drop_moves(3, 0));

@@ -252,10 +252,10 @@ enum SettingsContent {
         case .startup:
             return pick(generalPool(), ["When rustyfiles starts", "Specific pages"])
                 + pick(advancedRows(), ["Open rustyfiles when you log in", "Keep running when the last window closes",
-                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch",
+                                        "Shortcut that opens rustyfiles from any app", "HyperSearch", "Shortcut that opens HyperSearch", "Bar look", "Bar position",
                                         "Open disks when they're connected"])
         case .integration:
-            return pick(advancedRows(), ["Default file manager", "Open archives with rustyfiles"])
+            return pick(advancedRows(), ["Default file manager", "Open archives with rustyfiles", "Terminal command"])
         case .operations:
             return pick(advancedRows(), ["Show progress", "Clear finished operations", "Notify when long operations finish"])
         case .theme:
@@ -263,7 +263,7 @@ enum SettingsContent {
             return pick(a, ["Theme", "Window material", "Surface wash", "Accent colour", "Icons", "App icon", "Font", "Text size", "Interface scale"])
                 + [.section(String(localized: "File list background"))] + pick(a, ["Background colour", "Background picture", "Picture visibility"])
         case .window:
-            return pick(appearancePool(), ["Animations", "Show scroll bars", "Compact window", "Compact items", "Alternating row colors", "Show the status bar"])
+            return pick(appearancePool(), ["Animations", "Show scroll bars", "Compact window", "Compact items", "Alternating row colors", "Extend stripes to empty space", "Show the status bar"])
         case .bars:
             let a = appearancePool()
             return pick(a, ["Show the command bar", "Bookmarks bar"]) + [.section(String(localized: "Command bar buttons"))]
@@ -276,16 +276,17 @@ enum SettingsContent {
             return pick(after(appearancePool(), String(localized: "Home sections")), titles: AppSettings.HomeSection.allCases.map(\.title))
         case .tabs:
             return pick(generalPool(), [
-                "A new tab opens", "Closing the last tab", "Always switch to a newly opened tab", "Open saved sessions in this window",
+                "A new tab opens", "Closing the last tab", "New tabs open beside the current one", "Always switch to a newly opened tab", "Open saved sessions in this window",
                 "Type in the address bar of a new tab", "The folder's path on tabs", "Close buttons on tabs", "Terminal button on tabs",
                 "Tabs as wide as their names", "Folders opened from other apps open in a new window",
+                "Switch to the tab that already shows a folder instead of opening another",
             ])
         case .twinPane:
-            return pick(generalPool(), ["Dual pane orientation", "Dual pane: each pane shows its path"])
+            return pick(generalPool(), ["Dual pane orientation", "Open new tabs in dual pane", "Dual pane: each pane shows its path", "Dual pane: both panes' folders on the tab"])
         case .view:
             return pick(filesPool(), [
                 "Show hidden items", "Show macOS system files", "Show file extensions", "Show thumbnails", "Mark videos",
-                "Name lines in the grid", "Show selection check boxes", "Show details on hover",
+                "Name lines in the grid", "Show selection check boxes", "Show details on hover", "Thumbnails in the Details list",
             ])
         case .layout:
             return layoutRows()
@@ -293,7 +294,7 @@ enum SettingsContent {
             return pick(filesPool(), [
                 "Open items with a single click", "Open folders in a new tab", "Double-click empty space to go up", "Typing in a folder",
                 "Select the folder you came from when going up", "Select on hover", "Run programs from the address bar",
-                "Folders in the command palette", "Folder history",
+                "Folders in the command palette", "Folder history", "Search subfolders while typing", "Search external disks too",
             ])
         case .delete:
             return pick(filesPool(), ["Ask before deleting", "Rename with a slow second click", "Warn when an extension changes"])
@@ -418,6 +419,9 @@ enum SettingsContent {
                 .card(
                     title: String(localized: "Show thumbnails"), detail: String(localized: "Pictures of the files themselves in the Tiles layout."), icon: "image",
                     control: .toggle(get: { AppSettings.showThumbnails }, set: { AppSettings.showThumbnails = $0 })),
+                .card(
+                    title: String(localized: "Thumbnails in the Details list"), detail: String(localized: "A picture or video shows itself in the name column of the Details list too (needs Show thumbnails)."), icon: "image",
+                    control: .toggle(get: { AppSettings.detailsThumbnails }, set: { AppSettings.detailsThumbnails = $0 })),
                 .card(
                     title: String(localized: "Mark videos"), detail: String(localized: "A small play mark on a video's picture in the grid, so it is told from a photo."), icon: "circle-play",
                     control: .toggle(get: { AppSettings.videoBadge }, set: { AppSettings.videoBadge = $0 })),
@@ -549,13 +553,24 @@ extension SettingsContent {
                     options: [("side", String(localized: "Side by side")), ("stacked", String(localized: "One above the other"))],
                     get: { AppSettings.dualStacked ? "stacked" : "side" }, set: { AppSettings.dualStacked = $0 == "stacked" })),
             .card(
+                title: String(localized: "Open new tabs in dual pane"), detail: nil, icon: "columns-2",
+                control: .toggle(get: { AppSettings.dualPaneNewTabs }, set: { AppSettings.dualPaneNewTabs = $0 })),
+            .card(
                 title: String(localized: "Dual pane: each pane shows its path"), detail: nil, icon: "columns-2",
                 control: .toggle(get: { AppSettings.dualPanePaths }, set: { AppSettings.dualPanePaths = $0 })),
+            .card(
+                title: String(localized: "Dual pane: both panes' folders on the tab"),
+                detail: String(localized: "A dual-pane tab shows both panes' folders in its title, left pane first; the focused pane's part is highlighted"),
+                icon: "columns-2",
+                control: .toggle(get: { AppSettings.dualPaneTabTitles }, set: { AppSettings.dualPaneTabTitles = $0 })),
             .card(
                 title: String(localized: "Closing the last tab"), detail: nil, icon: "square-x",
                 control: .choice(
                     options: [("window", String(localized: "Closes the window")), ("home", String(localized: "Keeps the window and shows Home"))],
                     get: { AppSettings.lastTabClose }, set: { AppSettings.lastTabClose = $0 })),
+            .card(
+                title: String(localized: "New tabs open beside the current one"), detail: String(localized: "Off: at the end of the tab bar"), icon: "square-plus",
+                control: .toggle(get: { AppSettings.newTabsBeside }, set: { AppSettings.newTabsBeside = $0 })),
             .card(
                 title: String(localized: "Always switch to a newly opened tab"), detail: nil, icon: "arrow-right-left",
                 control: .toggle(get: { AppSettings.switchToNewTab }, set: { AppSettings.switchToNewTab = $0 })),
@@ -583,6 +598,10 @@ extension SettingsContent {
                 title: String(localized: "Folders opened from other apps open in a new window"),
                 detail: String(localized: "Off: they open as a tab in the front window."), icon: "app-window",
                 control: .toggle(get: { AppSettings.externalInNewWindow }, set: { AppSettings.externalInNewWindow = $0 })),
+            .card(
+                title: String(localized: "Switch to the tab that already shows a folder instead of opening another"),
+                detail: String(localized: "For files and folders from other apps, such as Show in Finder. The file is selected there."), icon: "panel-top",
+                control: .toggle(get: { AppSettings.reuseExistingTab }, set: { AppSettings.reuseExistingTab = $0 })),
         ]
     }
 
@@ -622,6 +641,9 @@ extension SettingsContent {
                 title: String(localized: "Double-click empty space to go up"), detail: nil, icon: "arrow-up",
                 control: .toggle(get: { AppSettings.doubleClickEmptyGoesUp }, set: { AppSettings.doubleClickEmptyGoesUp = $0 })),
             .card(
+                title: String(localized: "Search external disks too"), detail: String(localized: "A search from the Home folder also looks through the disks connected to this Mac (not network shares)."), icon: "hard-drive",
+                control: .toggle(get: { AppSettings.searchOtherDisks }, set: { AppSettings.searchOtherDisks = $0 })),
+            .card(
                 title: String(localized: "Rename with a slow second click"), detail: String(localized: "A click on the name of the item already selected starts renaming it, as in Finder."), icon: "text-cursor-input",
                 control: .toggle(get: { AppSettings.slowClickRename }, set: { AppSettings.slowClickRename = $0 })),
             .card(
@@ -629,6 +651,9 @@ extension SettingsContent {
                 control: .choice(
                     options: [("select", String(localized: "Selects the item whose name starts with those letters")), ("filter", String(localized: "Filters this folder"))],
                     get: { AppSettings.typeToFilter ? "filter" : "select" }, set: { AppSettings.typeToFilter = $0 == "filter" })),
+            .card(
+                title: String(localized: "Search subfolders while typing"), detail: String(localized: "Typing in the search box also searches the subfolders after a moment, and a click elsewhere closes the box. Off, it filters this folder and Enter searches the subfolders."), icon: "search",
+                control: .toggle(get: { AppSettings.searchWhileTyping }, set: { AppSettings.searchWhileTyping = $0 })),
             .card(
                 title: String(localized: "Select the folder you came from when going up"), detail: nil, icon: "corner-left-up",
                 control: .toggle(get: { AppSettings.upSelectsPrevious }, set: { AppSettings.upSelectsPrevious = $0 })),
@@ -1675,7 +1700,7 @@ enum FerryPage {
                 icon: "eye",
                 control: .choice(
                     options: [("off", String(localized: "No one")), ("trusted", String(localized: "Trusted devices only")), ("everyone", String(localized: "Everyone (10 minutes)"))],
-                    get: { switch FerrySettings.visibility { case .off: "off"; case .everyone: "everyone"; case .trusted: "trusted" } },
+                    get: { switch svc.visibility { case .off: "off"; case .everyone: "everyone"; case .trusted: "trusted" } },
                     set: { svc.setVisibility($0 == "off" ? .off : $0 == "everyone" ? .everyone : .trusted) })),
             .card(
                 title: String(localized: "Device name"), detail: FerrySettings.effectiveName, icon: "pencil",

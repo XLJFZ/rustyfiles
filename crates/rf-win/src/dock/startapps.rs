@@ -68,6 +68,7 @@ fn run_file_as_admin(path: &std::path::Path) -> anyhow::Result<()> {
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,
+        hwnd: crate::shell::asking_window(),
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
         lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
@@ -98,6 +99,7 @@ fn run_as_admin(app: &App) -> anyhow::Result<()> {
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,
+        hwnd: crate::shell::asking_window(),
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
         lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),

@@ -78,8 +78,25 @@ pub fn open(path: &Path) -> anyhow::Result<Opened> {
 /// files in this order, so its Previous and Next walk the folder as the list does (`neighbours`, issue 70), unless the settings ask
 /// for the file alone.
 pub fn open_in_order(path: &Path, key: rf_core::sort::SortKey, ascending: bool) -> anyhow::Result<Opened> {
+    // Issue 5076: resolve trailing-dot/space paths once before checking rules, packaged-app neighbours, or the shell default.
+    let path = crate::wide::openable_path(path)?;
+    let path = path.as_path();
     let Some(program) = default_for(path, &rules(), |p| p.is_dir()) else {
         if opens_with_its_folder(path) {
+            // Issue 2098: the helper query loses a descending order. Photos cannot read the query from the helper and lists the folder in its own order once the helper ends. The shell verb with the list order as its folder view site is the route Explorer takes. Ascending keeps the helper route that already walks the right way.
+            // Issue 5975: a downloaded picture goes the site's way in both directions, because the helper has ended by the time Photos looks and Photos then asks "Is this file from a trusted source?"; through the site it does not ask, as from Explorer.
+            if crate::neighbours::opens_in_photos(path) && takes_the_site(ascending, || crate::fileinfo::zone_blocked(path)) {
+                let item = path.to_path_buf();
+                let property = crate::neighbours::sort_property(key);
+                let done = crate::sta::call(std::time::Duration::from_secs(30), move || {
+                    crate::ctxmenu::invoke_default_sorted(windows::Win32::Foundation::HWND::default(), &item, property, ascending)
+                });
+                match done {
+                    Some(Ok(())) => return Ok(Opened::Default),
+                    Some(Err(e)) => log::warn!("open {path:?} with its sort site: {e:#}. The helper query was tried next"),
+                    None => log::warn!("open {path:?} with its sort site: the shell did not answer. The helper query was tried next"),
+                }
+            }
             match crate::neighbours::launch(path, crate::neighbours::sort_property(key), ascending) {
                 Ok(()) => return Ok(Opened::Default),
                 Err(e) => log::warn!("open {path:?} with its folder: {e:#}; opened alone"),
@@ -98,6 +115,13 @@ pub fn open_in_order(path: &Path, key: rf_core::sort::SortKey, ascending: bool) 
     }
 }
 
+/// Whether a picture for Photos is opened through the shell with the list as its folder view site, not by the helper: a list sorted
+/// descending (issue 2098), or a file with a download mark (issue 5975). `downloaded` reads the file, so it is asked only when the
+/// order does not already decide. Pure.
+fn takes_the_site(ascending: bool, downloaded: impl FnOnce() -> bool) -> bool {
+    !ascending || downloaded()
+}
+
 /// Splits files opened at once into those that go to Windows' default together (as File Explorer hands a selection to one program:
 /// issue 1363) and those opened one by one: a file `own` says has its own way (the user's program for its type, a picture Photos
 /// opens with its folder). Fewer than two for Windows: all one by one, as before. Pure.
@@ -109,44 +133,62 @@ pub fn together_or_alone(files: Vec<std::path::PathBuf>, own: impl Fn(&Path) -> 
     (together, alone)
 }
 
+/// Takes the files Media Player opens (`plays`) out of a selection: it gets them together, apart from the files of other programs,
+/// and plays them as a list (issues 5142 and 5250). One alone stays with the rest, to open with its folder. Pure.
+fn for_the_player(files: Vec<std::path::PathBuf>, plays: impl Fn(&Path) -> bool) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    if files.iter().filter(|f| plays(f)).count() < 2 {
+        return (Vec::new(), files);
+    }
+    files.into_iter().partition(|f| plays(f))
+}
+
 /// Opens files of one folder at once: those with Windows' default together, by the default command of their shared shell menu (a
 /// player that keeps one copy running gets them all, not the first one or two: issue 1363), the others one by one. Blocks: call off
 /// the UI thread.
 pub fn open_many(files: Vec<std::path::PathBuf>, sort: SortSpec) {
-    let rules = rules();
-    let own = |f: &Path| default_for(f, &rules, |p| p.is_dir()).is_some() || opens_with_its_folder(f);
-    let (together, alone) = together_or_alone(files, own);
-    let together = if together.is_empty() {
-        together
-    } else {
-        let items = together.clone();
-        let done = crate::sta::call(std::time::Duration::from_secs(30), move || {
-            crate::ctxmenu::invoke_default(windows::Win32::Foundation::HWND::default(), &crate::ctxmenu::ShellTarget::Items(items))
-        });
-        match done {
-            Some(Ok(())) => {
-                // (the user's own files: recent files now, as one opened alone)
-                together.iter().filter(|f| f.is_file()).for_each(|f| crate::shell::note_recent(f));
-                Vec::new()
-            }
-            Some(Err(e)) => {
-                log::warn!("open {} files together: {e:#}; opened one by one", together.len());
-                together
-            }
-            None => {
-                log::warn!("open {} files together: the shell did not answer; opened one by one", together.len());
-                together
-            }
+    // Issue 5076: resolve trailing-dot/space paths before the shell menu or individual launches see them.
+    let mut resolved = Vec::with_capacity(files.len());
+    for f in files {
+        match crate::wide::openable_path(&f) {
+            Ok(p) => resolved.push(p),
+            Err(e) => log::warn!("open {f:?}: {e:#}"),
         }
-    };
+    }
+    let rules = rules();
+    let ruled = |f: &Path| default_for(f, &rules, |p| p.is_dir()).is_some();
+    let (played, files) = for_the_player(resolved, |f| !ruled(f) && crate::neighbours::opens_in_media_player(f));
+    let (together, alone) = together_or_alone(files, |f| ruled(f) || opens_with_its_folder(f));
+    let left = open_together(played).into_iter().chain(open_together(together));
     // Photos gets a separate folder query for each picture. Each needs the order of the list it came from (issue 2098).
-    open_each(alone.into_iter().chain(together), sort, |f, key, ascending| {
+    open_each(alone.into_iter().chain(left), sort, |f, key, ascending| {
         match open_in_order(f, key, ascending) {
             Ok(_) if f.is_file() => crate::shell::note_recent(f),
             Ok(_) => {}
             Err(e) => log::warn!("open {f:?}: {e:#}"),
         }
     });
+}
+
+/// Hands `files` to Windows' default program at once, by the default command of their shared shell menu; gives back those that are
+/// still to be opened (all of them when the shell did not do it).
+fn open_together(files: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    if files.is_empty() {
+        return files;
+    }
+    let items = files.clone();
+    let done = crate::sta::call(std::time::Duration::from_secs(30), move || {
+        crate::ctxmenu::invoke_default(windows::Win32::Foundation::HWND::default(), &crate::ctxmenu::ShellTarget::Items(items))
+    });
+    match done {
+        Some(Ok(())) => {
+            // (the user's own files: recent files now, as one opened alone)
+            files.iter().filter(|f| f.is_file()).for_each(|f| crate::shell::note_recent(f));
+            return Vec::new();
+        }
+        Some(Err(e)) => log::warn!("open {} files together: {e:#}; opened one by one", files.len()),
+        None => log::warn!("open {} files together: the shell did not answer; opened one by one", files.len()),
+    }
+    files
 }
 
 fn open_each(files: impl Iterator<Item = std::path::PathBuf>, sort: SortSpec, mut open: impl FnMut(&Path, SortKey, bool)) {
@@ -157,11 +199,21 @@ fn open_each(files: impl Iterator<Item = std::path::PathBuf>, sort: SortSpec, mu
 
 /// Starts `program` with the file as its argument, in the file's folder (what "Open with" does for a program the user chose).
 pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
-    crate::shell::run_program(Path::new(program), &openrules::file_argument(file), file.parent())
+    // Issue 5076: direct "Open with" calls bypass `open_in_order`, so resolve trailing-dot/space paths here too.
+    let file = crate::wide::openable_path(file)?;
+    crate::shell::run_program(Path::new(program), &openrules::file_argument(&file), file.parent())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_downloaded_or_descending_picture_takes_the_site() {
+        use super::takes_the_site;
+        assert!(takes_the_site(false, || false));
+        assert!(takes_the_site(true, || true));
+        assert!(!takes_the_site(true, || false));
+    }
+
     use super::*;
 
     #[test]
@@ -194,6 +246,19 @@ mod tests {
         assert_eq!(alone, [p("a.mp3"), p("c.txt")]);
     }
 
+    /// Issues 5142 and 5250: Media Player was given each song of a selection on its own and played one of them.
+    #[test]
+    fn songs_go_to_the_player_together_and_apart_from_the_rest() {
+        use std::path::PathBuf;
+        let list = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let plays = |f: &Path| f.extension().is_some_and(|e| e == "mp3");
+        let (played, rest) = for_the_player(list(&["a.mp3", "b.jpg", "c.mp3", "d.txt"]), plays);
+        assert_eq!((played, rest), (list(&["a.mp3", "c.mp3"]), list(&["b.jpg", "d.txt"])));
+        // one song: opened with its folder, as before
+        let (played, rest) = for_the_player(list(&["a.mp3", "b.jpg"]), plays);
+        assert_eq!((played, rest), (list(&[]), list(&["a.mp3", "b.jpg"])));
+    }
+
     /// Issues 936 and 1449: with "Windows' own apps open the one file, not its folder" on, no file is opened with its folder — the
     /// app is given the file alone, as "Open with" gives it — and with it off the folder comes back.
     #[test]
@@ -207,7 +272,7 @@ mod tests {
     }
 
     fn rule(exts: &[&str], programs: &[&str], double_click: bool) -> OpenRule {
-        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click }
+        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click, ..Default::default() }
     }
 
     #[test]
@@ -221,6 +286,15 @@ mod tests {
         // a folder whose name ends like a listed type is still a folder
         assert_eq!(default_for(Path::new(r"C:\a\backup.dll"), &rules, |_| true), None);
         assert_eq!(default_for(Path::new(r"C:\a\Lib.dll"), &[], file), None);
+    }
+
+    /// Issue 6187: a dotfile name (`.gitignore`) has its own list, as it has its own type in Windows.
+    #[test]
+    fn a_dotfile_takes_the_list_for_its_own_name() {
+        let rules = [rule(&["gitignore"], &[r"C:\t\code.exe"], true)];
+        let file = |_: &Path| false;
+        assert_eq!(default_for(Path::new(r"C:\a\.gitignore"), &rules, file), Some(r"C:\t\code.exe".into()));
+        assert_eq!(default_for(Path::new(r"C:\a\notes.txt"), &rules, file), None);
     }
 
     /// A program that is not there cannot be started: the error comes back and nothing else happens (the fallback to Windows'

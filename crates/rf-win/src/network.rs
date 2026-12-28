@@ -110,15 +110,20 @@ pub fn network_shortcuts() -> Vec<(String, PathBuf)> {
     let Some(dir) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Network Shortcuts")) else {
         return Vec::new();
     };
+    shortcuts_in(&dir)
+}
+
+fn shortcuts_in(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<(String, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let p = e.path();
             let lnk = p.join("target.lnk");
-            let target = crate::shortcut::resolve(&lnk).ok()?.target;
+            let mut target = crate::shortcut::resolve(&lnk).ok()?.target;
             if target.as_os_str().is_empty() {
-                return None;
+                // an FTP site has no path, only an address: without this it was missing from the network locations
+                target = crate::shortcut::ftp_address(&lnk)?;
             }
             Some((e.file_name().to_string_lossy().into_owned(), target))
         })
@@ -138,7 +143,7 @@ pub fn restore_remembered_drives() -> Vec<(char, u32)> {
     // (in mpr.dll but not in the SDK's import library: looked up at run time)
     type Restore = unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, i32) -> u32;
     let restore: Option<Restore> = unsafe {
-        windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("mpr.dll"))
+        crate::load_system_dll(windows::core::w!("mpr.dll"))
             .ok()
             .and_then(|m| windows::Win32::System::LibraryLoader::GetProcAddress(m, windows::core::s!("WNetRestoreSingleConnectionW")))
             .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Restore>(f))
@@ -206,6 +211,13 @@ pub fn sign_in_wanted(path: &Path, text: &str) -> bool {
     if sign_in_error(text) {
         return true;
     }
+    // A remembered mapping that is not connected (its letter is not in the system yet) is connected on open, as Explorer does for
+    // a drive with a red cross (issues 2294 and 5215): whatever the listing answered, the sign in below restores it.
+    if let Some(SignInPlace::Drive(letter)) = sign_in_place(path) {
+        if crate::drives::waiting_mapping(letter) {
+            return true;
+        }
+    }
     if text != crate::listing::ListError::AccessDenied.to_string() {
         return false;
     }
@@ -227,7 +239,7 @@ pub fn sign_in(place: &SignInPlace) -> bool {
             // (in mpr.dll but not in the SDK's import library: looked up at run time, as in `restore_remembered_drives`)
             type Restore = unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, i32) -> u32;
             let restore: Option<Restore> = unsafe {
-                windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("mpr.dll"))
+                crate::load_system_dll(windows::core::w!("mpr.dll"))
                     .ok()
                     .and_then(|m| windows::Win32::System::LibraryLoader::GetProcAddress(m, windows::core::s!("WNetRestoreSingleConnectionW")))
                     .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Restore>(f))
@@ -291,6 +303,33 @@ mod tests {
         assert_eq!(server_root(Path::new(r"\\nas\share")), None);
         assert_eq!(server_root(Path::new(r"\\?\C:\x")), None);
         assert_eq!(server_root(Path::new(r"C:\x")), None);
+    }
+
+    #[test]
+    fn an_ftp_site_added_in_windows_is_listed() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::{ILFree, IShellLinkW, SHParseDisplayName, ShellLink};
+        use windows::core::{Interface, PCWSTR, w};
+        crate::shell::ensure_com();
+        let dir = std::env::temp_dir().join(format!("rf-netloc-{}", std::process::id()));
+        let place = dir.join("Phone");
+        std::fs::create_dir_all(&place).unwrap();
+        unsafe {
+            let mut pidl = std::ptr::null_mut();
+            SHParseDisplayName(w!("ftp://192.0.2.1/"), None, &mut pidl, 0, None).unwrap();
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetIDList(pidl).unwrap();
+            ILFree(Some(pidl));
+            let to = crate::wide::wide(place.join("target.lnk"));
+            link.cast::<IPersistFile>().unwrap().Save(PCWSTR(to.as_ptr()), true).unwrap();
+        }
+        let plain = crate::shortcut::resolve(&place.join("target.lnk")).unwrap().target;
+        let got = shortcuts_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("GetPath gave {plain:?}, listed {got:?}");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "Phone");
+        assert!(got[0].1.to_string_lossy().trim_end_matches('/').eq_ignore_ascii_case("ftp://192.0.2.1"), "{got:?}");
     }
 
     #[test]
@@ -386,5 +425,65 @@ mod share_tests {
         assert_eq!(share_kind(0x8000_0001), None);
         assert_eq!(share_kind(2), None); // device
         assert_eq!(share_kind(3), None); // IPC
+    }
+}
+
+/// The Windows windows the Network menu starts (a right click on Network in the sidebar).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetCmd {
+    /// What File Explorer's Network > Properties opens.
+    SharingCenter,
+    /// The adapters list (Network Connections).
+    Adapters,
+    /// Settings > Network & internet.
+    Settings,
+    /// Settings > Advanced sharing settings (the `control.exe ... /page` form opens nothing on Windows 11).
+    AdvancedSharing,
+    /// The "Add a network location" wizard: where an FTP site is added.
+    AddLocation,
+}
+
+/// The program and arguments that start `c`. Pure, so a test can hold the table.
+pub fn net_command_line(c: NetCmd) -> (&'static str, &'static [&'static str]) {
+    match c {
+        NetCmd::SharingCenter => ("control.exe", &["/name", "Microsoft.NetworkAndSharingCenter"]),
+        NetCmd::Adapters => ("control.exe", &["ncpa.cpl"]),
+        NetCmd::Settings => ("explorer.exe", &["ms-settings:network"]),
+        NetCmd::AdvancedSharing => ("explorer.exe", &["ms-settings:network-advancedsharing"]),
+        NetCmd::AddLocation => ("rundll32.exe", &["shwebsvc.dll,AddNetPlaceRunDll"]),
+    }
+}
+
+/// Starts `c` and returns at once: the program runs on its own, a thread only waits for it to end (so it is not left a zombie).
+pub fn run_net_command(c: NetCmd) {
+    let (program, args) = net_command_line(c);
+    // (by its full path: by the name alone a program of that name beside ours would be started. Explorer is not in System32)
+    let system = crate::dock::taskmgr::system_dir();
+    let path = if program == "explorer.exe" { system.parent().unwrap_or(&system).join(program) } else { system.join(program) };
+    std::thread::spawn(move || match std::process::Command::new(path).args(args).spawn() {
+        Ok(mut child) => {
+            let _ = child.wait();
+        }
+        Err(e) => log::warn!("network menu: {program} {args:?}: {e}"),
+    });
+}
+
+#[cfg(test)]
+mod net_command_tests {
+    use super::*;
+
+    #[test]
+    fn every_network_command_has_its_own_line() {
+        let all = [NetCmd::SharingCenter, NetCmd::Adapters, NetCmd::Settings, NetCmd::AdvancedSharing, NetCmd::AddLocation];
+        let lines: Vec<_> = all.iter().map(|c| net_command_line(*c)).collect();
+        for (i, a) in lines.iter().enumerate() {
+            assert!(!a.0.is_empty());
+            for b in &lines[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(net_command_line(NetCmd::SharingCenter), ("control.exe", &["/name", "Microsoft.NetworkAndSharingCenter"][..]));
+        assert_eq!(net_command_line(NetCmd::AdvancedSharing).1, &["ms-settings:network-advancedsharing"]);
+        assert_eq!(net_command_line(NetCmd::AddLocation).1, &["shwebsvc.dll,AddNetPlaceRunDll"]);
     }
 }

@@ -218,14 +218,17 @@ pub(crate) fn refused<'a>(args: impl Iterator<Item = &'a OsStr>) -> Option<Strin
     // wslgit puts what these commands print through a shell too, and takes the word for one wherever it stands among the arguments
     // (a folder or a branch named "remote")
     const PRINT_THROUGH_SHELL: [&str; 3] = ["rev-parse", "remote", "init"];
-    let (mut command_seen, mut config_next) = (false, false);
+    let (mut command_seen, mut config_next, mut names_only) = (false, false, false);
     for arg in args {
         let Some(arg) = arg.to_str() else { return Some(arg.to_string_lossy().into_owned()) };
         let fine = if config_next {
             config_next = false;
             is_plain_config(arg)
         } else if command_seen {
-            is_plain(arg) && !PRINT_THROUGH_SHELL.contains(&arg)
+            // (after `--` come file names: one that begins like our own `--format=` texts is not one of them)
+            let ours = names_only && arg.starts_with("--format=");
+            names_only |= arg == "--";
+            !ours && is_plain(arg) && !PRINT_THROUGH_SHELL.contains(&arg)
         } else {
             config_next = arg == "-c";
             command_seen = !arg.starts_with('-');
@@ -309,6 +312,13 @@ mod tests {
             let all: Vec<&str> = C.iter().chain(args.iter()).copied().collect();
             assert_eq!(refuses(&all), None, "{args:?}");
         }
+    }
+
+    #[test]
+    fn a_file_named_like_our_format_texts_is_refused() {
+        let args = |a: &[&str]| refused(a.iter().map(OsStr::new));
+        assert_eq!(args(&["log", "--format=%h", "--", "a.txt"]), None);
+        assert_eq!(args(&["log", "--format=%h", "--", "--format=%PATH%"]).as_deref(), Some("--format=%PATH%"));
     }
 
     #[test]

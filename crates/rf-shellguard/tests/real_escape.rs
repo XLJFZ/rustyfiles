@@ -21,7 +21,7 @@ fn name(tag: &str) -> String {
 }
 
 fn session_for(escape: &str, ack_ms: u64) -> RealSession {
-    RealSession::new(Names { shell_ready: format!("{escape}-unused-ready"), escape: escape.to_string() }).with_panic_ack_ms(ack_ms)
+    RealSession::new(Names { shell_ready: format!("{escape}-unused-ready"), escape: escape.to_string(), guard_mutex: format!("{escape}-unused-guard") }).with_panic_ack_ms(ack_ms)
 }
 
 /// What the hook thread does on a press: signal the named event.

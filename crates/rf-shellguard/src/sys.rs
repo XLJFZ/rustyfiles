@@ -106,6 +106,11 @@ pub trait Session {
     /// `--panic`: tell a guard that is already running to do the fall-back. True only if one took the request up (it
     /// resets the event when it does); a guard that is hung does not, and then the caller does the fall-back itself.
     fn signal_running_guard_panic(&mut self) -> bool;
+    /// Claims the per-session single-instance lock for the shell guard (issue #4861). Returns `true` when this guard
+    /// owns the lock (idempotent on repeat calls by the same guard), and `false` when another live guard already holds it.
+    fn claim_guard_instance(&mut self) -> bool {
+        true
+    }
     fn session_ending(&mut self) -> bool;
 }
 

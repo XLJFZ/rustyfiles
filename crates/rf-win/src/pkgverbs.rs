@@ -228,6 +228,13 @@ pub struct Shown {
     pub enabled: bool,
     /// The commands under it (a submenu).
     pub sub: Vec<Shown>,
+    /// The package family it came from (`Name_publisherid`), empty when unknown.
+    pub family: String,
+}
+
+/// Windows Terminal's packages (stable, Preview, Canary): their "Open in Terminal" is left out where inalterm is the terminal.
+pub fn is_windows_terminal_family(family: &str) -> bool {
+    family.to_ascii_lowercase().starts_with("microsoft.windowsterminal")
 }
 
 thread_local! {
@@ -236,7 +243,7 @@ thread_local! {
 }
 
 /// The items as the shell's array (real item ids, so the command sees what Explorer would give it).
-fn item_array(items: &[PathBuf]) -> windows::core::Result<IShellItemArray> {
+pub(crate) fn item_array(items: &[PathBuf]) -> windows::core::Result<IShellItemArray> {
     let mut ids: Vec<*mut ITEMIDLIST> = Vec::new();
     for p in items {
         let w = crate::wide::wide(p);
@@ -358,18 +365,7 @@ fn decode_svg(path: &Path, size: u32) -> Option<crate::thumbs::Bgra> {
     use resvg::{tiny_skia, usvg};
     let bytes = std::fs::read(path).ok()?;
     // (a package's own file: its `<image href>` must not open other files)
-    let mut opt = crate::look::decode::svg_options();
-    if bytes.windows(5).any(|w| w == b"<text") {
-        static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-        opt.fontdb = FONTS
-            .get_or_init(|| {
-                let mut db = usvg::fontdb::Database::new();
-                db.load_system_fonts();
-                std::sync::Arc::new(db)
-            })
-            .clone();
-    }
-    let tree = usvg::Tree::from_data(&bytes, &opt).ok()?;
+    let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default(), &crate::look::decode::svg_resolvers()).ok()?;
     let tsize = tree.size();
     let (w, h) = (tsize.width().max(1.0), tsize.height().max(1.0));
     let scale = (size as f32 / w.max(h)).max(0.01);
@@ -470,7 +466,8 @@ fn shown(
         }
     }
     keep.push(cmd.clone());
-    Some(Shown { id: keep.len() - 1, title, icon, enabled: state & ECS_DISABLED == 0, sub })
+    let family = family_and_version(package_full).map(|(f, _)| f).unwrap_or_default();
+    Some(Shown { id: keep.len() - 1, title, icon, enabled: state & ECS_DISABLED == 0, sub, family })
 }
 
 /// Windows Terminal's "Open in Terminal" (its release, Preview and Canary builds): the menu has its own, which opens the terminal
@@ -508,11 +505,14 @@ pub fn for_items(items: &[PathBuf], background: bool) -> Vec<Shown> {
     let wanted: Vec<Declared> = declared()
         .into_iter()
         .filter(|d| applies(&d.types, items, background) && !is_terminal_here(&d.clsid) && !blocked.contains(&d.clsid))
+        // (one that did not answer the last time: issue 6238)
+        .filter(|d| !crate::menuskip::is_left_out(&d.clsid))
         .collect();
     let mut keep = Vec::new();
     let mut out = Vec::new();
     if !wanted.is_empty() && let Ok(array) = item_array(items) {
         for d in wanted {
+            let _watch = crate::menuskip::watch_command(&d.clsid, &d.package_full);
             let made: windows::core::Result<IExplorerCommand> = unsafe { CoCreateInstance(&d.clsid, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER) };
             match made {
                 Ok(cmd) => out.extend(shown(&cmd, &array, &d.package_full, &d.package_root, &mut keep, 0)),
@@ -723,5 +723,13 @@ mod manual {
             println!("{what}: {line:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn windows_terminal_s_packages_are_known_by_family() {
+        assert!(super::is_windows_terminal_family("Microsoft.WindowsTerminal_8wekyb3d8bbwe"));
+        assert!(super::is_windows_terminal_family("Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe"));
+        assert!(!super::is_windows_terminal_family("Microsoft.WindowsNotepad_8wekyb3d8bbwe"));
+        assert!(!super::is_windows_terminal_family(""));
     }
 }

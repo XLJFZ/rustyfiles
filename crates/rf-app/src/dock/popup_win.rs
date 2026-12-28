@@ -3,7 +3,7 @@
 //! right click, a pointer that has rested on an icon), never at the dock's start: a hidden window costs memory and a swap chain for
 //! nothing until someone asks for it.
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::layout::Rect;
 
 /// Makes a hidden pop-up window of `initial` logical px near `near` (device px; the real place is set by `show_at`). `on_close` is
@@ -57,6 +57,6 @@ pub fn open_hidden<V: Render + 'static>(
 /// `None` before the dock has a layout.
 pub fn anchor_basis(cx: &App) -> Option<(f32, Rect, Rect)> {
     let (scale, work) = super::host::monitor_work(cx)?;
-    let glass = super::host::visible_glass_rect(super::host::Kind::Middle, cx)?;
+    let glass = super::host::popup_glass_rect_on(super::host::active(cx), cx)?;
     Some((scale, work, glass))
 }

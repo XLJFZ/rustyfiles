@@ -78,7 +78,7 @@ pub mod dock {
         pub fn hold_on_as_shell(_s: &mut Settings) {}
     }
     pub mod parts_status {
-        pub fn poll(_cx: &mut gpui_kit::App) {}
+        pub fn poll(_cx: &mut gpui::App) {}
     }
     pub mod actions {
         use std::path::Path;
@@ -86,7 +86,7 @@ pub mod dock {
         pub(crate) fn run_rustyfiles(_args: Vec<String>) {}
     }
     pub mod side_card {
-        use gpui_kit::*;
+        use gpui::*;
         pub(crate) fn card(_p: &crate::theme::Palette, _s: &crate::settings::Settings, _cx: &mut App) -> AnyElement {
             div().into_any_element()
         }
@@ -95,7 +95,7 @@ pub mod dock {
         pub use rf_settings::size_pref::*;
     }
     pub mod size_slider {
-        use gpui_kit::*;
+        use gpui::*;
         pub fn control(_p: &crate::theme::Palette, _s: &crate::settings::Settings, _cx: &mut App) -> AnyElement {
             div().into_any_element()
         }
@@ -122,7 +122,7 @@ pub mod dock {
     pub fn acquire() -> Option<(rf_win::single_instance::InstanceGuard, futures::channel::mpsc::UnboundedReceiver<String>)> {
         None
     }
-    pub fn run(_rx: Option<futures::channel::mpsc::UnboundedReceiver<String>>, cx: &mut gpui_kit::App) {
+    pub fn run(_rx: Option<futures::channel::mpsc::UnboundedReceiver<String>>, cx: &mut gpui::App) {
         cx.quit();
     }
     pub fn restart_requested() -> bool { false }
@@ -147,19 +147,19 @@ pub mod shell {
             pub fn mark(_msg: &str) {}
         }
         pub use crate::desktop_typeahead as typeahead;
-        pub fn open_preview(_args: args::PreviewArgs, cx: &mut gpui_kit::App) { cx.quit(); }
-        pub fn window_open(_cx: &gpui_kit::App) -> bool { false }
+        pub fn open_preview(_args: args::PreviewArgs, cx: &mut gpui::App) { cx.quit(); }
+        pub fn window_open(_cx: &gpui::App) -> bool { false }
     }
     pub mod switcher {
         pub const ARG: &str = "--switcher-preview";
-        pub fn open_preview(_cx: &mut gpui_kit::App) -> bool { false }
+        pub fn open_preview(_cx: &mut gpui::App) -> bool { false }
     }
     pub mod probe {
         pub const ARG: &str = "--shell-probe";
         pub fn run() -> i32 { 0 }
     }
     pub mod keylayer {
-        pub fn watch_main(_cx: &mut gpui_kit::App) {}
+        pub fn watch_main(_cx: &mut gpui::App) {}
     }
     pub mod exits {
         #[derive(Debug, Clone, Copy)]
@@ -169,7 +169,7 @@ pub mod shell {
         pub fn after_run() {}
     }
     pub mod cover {
-        pub fn window_ids(_cx: &gpui_kit::App) -> Vec<gpui_kit::WindowId> { Vec::new() }
+        pub fn window_ids(_cx: &gpui::App) -> Vec<gpui::WindowId> { Vec::new() }
         pub fn recover_explorer_icons() {}
     }
     pub mod timing {
@@ -177,30 +177,77 @@ pub mod shell {
     }
     pub mod lost_guard {
         pub fn restart_if_lost() {}
+        // (no shell guard on Linux: no start looks for one)
+        pub fn looks_at_start(_first_arg: Option<&str>) -> bool { false }
     }
     pub fn is_host_arg(_arg: Option<&str>) -> bool { false }
     pub fn note_host_start(_args: &[String]) {}
 }
 
 pub mod snip {
-    use gpui_kit::*;
+    use gpui::*;
     pub fn active(_cx: &App) -> bool { false }
+    pub fn going_on(_cx: &App) -> bool { false }
+    pub fn start(_cx: &mut App) {}
     pub fn is_arg(_arg: Option<&str>) -> bool { false }
+    pub fn hand_over() -> bool { false }
     pub fn run_standalone(cx: &mut App) { cx.quit(); }
     pub fn settings_cards(_p: &crate::theme::Palette, _s: &crate::settings::Settings) -> Vec<AnyElement> { Vec::new() }
 }
 
+// (the Settings window reads the desktop's and the Dock's rows through these: on Linux there are none)
 pub mod desktop_page {
-    use gpui_kit::*;
-    pub fn entries() -> Vec<()> { Vec::new() }
+    use gpui::*;
+    #[allow(dead_code)]
+    pub(crate) enum Control {
+        Switch(()),
+    }
+    #[allow(dead_code)]
+    pub(crate) struct Entry {
+        pub field: &'static str,
+        pub title: &'static str,
+        pub desc: &'static str,
+        pub control: Control,
+    }
+    pub(crate) fn entries() -> Vec<Entry> { Vec::new() }
+    pub(crate) fn switch_of(_s: &crate::settings::Settings, _field: &str) -> Option<(bool, fn(&mut crate::settings::Settings, bool))> { None }
     pub fn page(_p: &crate::theme::Palette, _s: &crate::settings::Settings) -> Vec<AnyElement> { Vec::new() }
 }
 
 pub mod dock_page {
-    use gpui_kit::*;
-    pub fn entries() -> Vec<()> { Vec::new() }
+    use gpui::*;
+    use crate::settings::Settings;
+    #[allow(dead_code)]
+    pub(crate) enum Section {
+        Dock,
+    }
+    impl Section {
+        pub(crate) fn sub(&self) -> crate::settings_nav::Sub { crate::settings_nav::Sub::DockGeneral }
+    }
+    #[allow(dead_code)]
+    pub(crate) enum Control {
+        Switch(()),
+        Magnify(()),
+    }
+    #[allow(dead_code)]
+    pub(crate) struct Entry {
+        pub field: &'static str,
+        pub section: Section,
+        pub title: &'static str,
+        pub desc: Option<&'static str>,
+        pub control: Control,
+    }
+    pub(crate) fn entries() -> Vec<Entry> { Vec::new() }
+    pub(crate) fn changed_rows(_s: &Settings) -> Vec<(&'static str, Option<String>, Option<String>, Vec<&'static str>)> { Vec::new() }
+    pub(crate) fn reset_field(_s: &Settings, _field: &str) -> Option<Settings> { None }
+    pub(crate) fn words_of(_field: &str, _s: &Settings) -> Option<Option<String>> { None }
+    pub(crate) fn merged_row_of(_field: &str) -> Option<(&'static str, Vec<&'static str>)> { None }
+    pub(crate) fn mirror(_p: &crate::theme::Palette, _s: &Settings, _field: &str) -> Option<(AnyElement, Option<String>)> { None }
+    pub(crate) fn switch_of(_s: &Settings, _field: &str) -> Option<(bool, bool, fn(&mut Settings, bool))> { None }
     pub fn while_turkish(_body: impl Fn()) {}
     pub fn switch_on_for_shell(_cx: &mut App) {}
+    pub(crate) fn as_the_dock_is(s: &Settings) -> std::borrow::Cow<'_, Settings> { std::borrow::Cow::Borrowed(s) }
+    pub(crate) fn draws_glass(_s: &crate::settings::Settings) -> bool { false }
     pub(crate) fn opacity_slider(_p: &crate::theme::Palette, _s: &crate::settings::Settings, _cx: &mut App) -> AnyElement {
         div().into_any_element()
     }
@@ -216,12 +263,12 @@ pub mod dock_page {
 }
 
 pub mod taskbar_preview {
-    pub fn open(cx: &mut gpui_kit::App) { cx.quit(); }
+    pub fn open(cx: &mut gpui::App) { cx.quit(); }
 }
 
 pub mod glass {
     use std::hash::Hash;
-    use gpui_kit::*;
+    use gpui::*;
     pub use rf_win::glass::{CaptureMode, GlassState, LookParams};
 
     pub const SLOT_SIDEBAR: u8 = 0;
@@ -253,6 +300,7 @@ pub mod glass {
     pub fn forced() -> bool { false }
     pub fn failure() -> Option<String> { None }
     pub fn set_failure(_msg: Option<String>) {}
+    pub fn note_failure(_why: &str) {}
     pub fn set_shown(_hwnd: isize, _on: bool) {}
     pub fn shown(_hwnd: isize) -> bool { false }
     pub fn set_liquid_popup(_hwnd: isize, _on: bool) {}
@@ -272,7 +320,7 @@ pub mod glass {
 }
 
 pub mod glass_watch {
-    use gpui_kit::*;
+    use gpui::*;
     pub struct PopupGlass;
     impl PopupGlass {
         pub fn start(_hwnd: isize, _dark: bool) -> Self { Self }
@@ -292,10 +340,8 @@ pub mod glass_watch {
     pub fn watch<T: 'static>(_cx: &mut Context<T>, _glass: fn(&mut T) -> Option<&mut PopupGlass>) -> Task<()> {
         Task::ready(())
     }
-    pub fn panel_fill(dark: bool, _fallback: bool) -> Hsla {
-        let mut c: Hsla = rgb(if dark { 0x1C1C1E } else { 0xF5F5F7 }).into();
-        c.a = 1.0;
-        c
+    pub fn panel_fill(dark: bool, fallback: bool) -> Hsla {
+        rf_ui::glass::panel_fill(dark, fallback, false, None)
     }
 }
 
@@ -303,8 +349,8 @@ pub mod picker {
     use std::cell::Cell;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use gpui_kit::component::input::InputState;
-    use gpui_kit::*;
+    use rf_ui::input::InputState;
+    use gpui::*;
     use rustyfiles_dialog::proto::{Mode, Request};
     use crate::folder_view::FolderView;
     use crate::theme::Palette;
@@ -324,8 +370,13 @@ pub mod picker {
         pub fn folders_only(&self) -> bool { self.req.mode == Mode::Folder }
     }
 
-    pub fn begin(_pipe: String, cx: &mut App) { cx.quit(); }
-    pub(crate) fn mirror_windows_apps(_apps: Vec<String>) {}
+    // The picker does not run on Linux yet, so the request is only logged: a forwarded `--pick` must
+    // never quit the instance that is already running (issue 5411). A lone `--pick` process ends at
+    // its start-up site instead, where there is no window to keep.
+    pub fn begin(pipe: String, _cx: &mut App) {
+        log::warn!("picker request: the picker does not run on Linux yet, ignored: {pipe:?}");
+    }
+    pub(crate) fn mirror_windows_apps(_apps: Vec<String>, _off: Vec<String>) {}
     pub(crate) fn renamed_for_type(_name: &str, _old: &str, _new: &str) -> Option<String> { None }
     pub(crate) fn cancel(_ws: &mut Workspace, _window: &mut Window) {}
     pub(crate) fn answer_cancel(_ws: &mut Workspace) {}
@@ -335,7 +386,7 @@ pub mod picker {
     pub(crate) fn pick_address_file(_ws: &mut Workspace, _tab: Entity<FolderView>, _path: PathBuf, _window: &mut Window, _cx: &mut Context<Workspace>) {}
     pub(crate) fn suggest_tab(_s: &PickSession, _window: &mut Window, _cx: &mut App) -> bool { false }
     pub(crate) fn suggest_key(_s: &PickSession, _ev: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Workspace>) -> bool { false }
-    pub(crate) fn footer(_ws: &mut Workspace, _s: &Rc<PickSession>, _p: &Palette, _window: &mut Window, _cx: &mut Context<Workspace>) -> AnyElement {
+    pub(crate) fn footer(_ws: &mut Workspace, _s: &Rc<PickSession>, _p: &Palette, _strip_w: f32, _window: &mut Window, _cx: &mut Context<Workspace>) -> AnyElement {
         div().into_any_element()
     }
 }
@@ -346,7 +397,7 @@ pub mod update_splash {
 }
 
 pub mod installer {
-    use gpui_kit::*;
+    use gpui::*;
     pub const APP_ID: &str = "com.rustyfiles.linux";
     pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
     pub const DONATE: &str = "https://www.buymeacoffee.com/ozerguzel";
@@ -394,22 +445,21 @@ pub mod installer {
 
 pub mod fast_start {
     pub fn before_app(_main_window: bool) {}
-    pub fn remember(_cx: &gpui_kit::App) {}
+    pub fn remember(_cx: &gpui::App) {}
 }
 
 pub mod shell_view {
     use std::path::PathBuf;
-    pub fn copy_ftp(_cx: &mut gpui_kit::App, _items: Vec<(String, bool)>, _cut: bool) {}
-    pub fn copy_items(_cx: &mut gpui_kit::App, _items: Vec<rf_win::shellfolder::ShellChild>, _cut: bool) {}
-    pub fn device_copy_pending() -> bool { false }
+    pub fn copy_ftp(_cx: &mut gpui::App, _items: Vec<(String, bool)>, _cut: bool) {}
+    pub fn copy_items(_cx: &mut gpui::App, _items: Vec<rf_win::shellfolder::ShellChild>, _cut: bool) {}
     // (cutting from a server and pasting there moves on the server; Linux keeps no pending server cut)
     pub fn take_pending_server_cut(_dir_url: &str) -> Option<Vec<String>> { None }
-    pub fn read_only_notice(_cx: &mut gpui_kit::App) {}
-    pub fn sftp_read_only_notice(_cx: &mut gpui_kit::App) {}
+    pub fn read_only_notice(_cx: &mut gpui::App) {}
+    pub fn sftp_read_only_notice(_cx: &mut gpui::App) {}
     pub fn take_server_cut(_pasted: &[PathBuf], _dir_url: &str) -> Option<Vec<String>> { None }
 
     impl crate::folder_view::FolderView {
-        pub fn show_shell_folder_menu(&mut self, _background: bool, _cx: &mut gpui_kit::Context<Self>) {}
+        pub fn show_shell_folder_menu(&mut self, _background: bool, _cx: &mut gpui::Context<Self>) {}
     }
 }
 
@@ -420,7 +470,7 @@ pub mod shellless {
 pub mod admin_helper {
     use std::path::Path;
     use std::sync::atomic::AtomicBool;
-    use gpui_kit::{App, SharedString};
+    use gpui::{App, SharedString};
 
     pub const OFFERED: bool = false;
     pub static ON: AtomicBool = AtomicBool::new(false);
@@ -446,7 +496,10 @@ pub mod admin_helper {
 pub mod video_thumb {
     use std::path::Path;
     pub fn register() {}
-    pub fn is_video_file(_path: &Path) -> bool { false }
+    // (asked about `.ts` files only, from a worker: a transport stream is a video, not TypeScript, #5961)
+    pub fn is_video_file(path: &Path) -> bool { rf_win::thumbs::is_transport_stream_file(path) }
+    pub fn handles(_path: &Path) -> bool { false }
+    pub fn frame(_path: &Path, _size: u32, _place: f32) -> Option<rf_win::thumbs::Bgra> { None }
 }
 
 pub mod video_thumb_helper {
@@ -455,10 +508,81 @@ pub mod video_thumb_helper {
     pub fn run() -> i32 { 0 }
 }
 
+/// The helper process of the video conversions on Linux: the same command line and the same lines on stdout as the Windows one
+/// (`convert_video.rs` starts it and reads them); the work is ffmpeg's (`rf_linux::ffmpeg_video`).
 pub mod convert_video_helper {
+    use std::io::Write;
+    use std::path::Path;
+    use rf_convert::VideoJob;
+
     pub const ARG: &str = "--convert-video-helper";
-    pub fn is_arg(_first: Option<&str>) -> bool { false }
-    pub fn run(_args: &[String]) -> i32 { 0 }
+
+    pub fn is_arg(first: Option<&str>) -> bool {
+        first == Some(ARG)
+    }
+
+    /// Writes the protocol's lines. Progress is told when its thousandth changes, and at least every two seconds while the work goes
+    /// on: the file manager ends a helper that says nothing for a few minutes (`SILENCE` in `convert_video.rs`), and a long GIF or a
+    /// video of no known length can stay at the same thousandth for that long.
+    struct Lines {
+        last: i32,
+        said: std::time::Instant,
+    }
+
+    impl Lines {
+        /// Whether the line could be written (a parent that is gone closes the pipe).
+        fn say(&self, line: &str) -> bool {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{}", line.replace(['\r', '\n'], " ")).and_then(|_| out.flush()).is_ok()
+        }
+    }
+
+    impl rf_win::convert_video::Reporter for Lines {
+        fn progress(&mut self, done: f64) -> bool {
+            let permille = (done * 1000.0) as i32;
+            if permille != self.last || self.said.elapsed() >= std::time::Duration::from_secs(2) {
+                self.last = permille;
+                self.said = std::time::Instant::now();
+                // (no one to hear it: stop the work)
+                return self.say(&format!("P {permille}"));
+            }
+            true
+        }
+
+        fn note(&mut self, what: &str) {
+            self.say(&format!("N {what}"));
+        }
+    }
+
+    /// What the helper agrees to do: a file of a container the converter takes to a full path of the target's extension.
+    fn allowed(job: &VideoJob) -> bool {
+        job.source != job.dest
+            && job.source.is_absolute()
+            && job.dest.is_absolute()
+            && std::fs::metadata(&job.source).is_ok_and(|m| m.is_file())
+            && rf_convert::is_video(&rf_convert::ext_of(&job.source))
+            && rf_convert::ext_of(&job.dest) == job.target.ext()
+            && std::fs::metadata(&job.dest).is_ok_and(|m| m.is_file())
+    }
+
+    /// Runs the helper on the arguments after its flag; the exit code of the process.
+    pub fn run(args: &[String]) -> i32 {
+        let mut lines = Lines { last: -1, said: std::time::Instant::now() };
+        let Some(job) = VideoJob::from_args(args).filter(allowed) else {
+            lines.say("E the converter was not asked for a video it takes");
+            return 2;
+        };
+        match rf_win::convert_video::run(&job, &mut lines) {
+            Ok(()) => {
+                lines.say("OK");
+                0
+            }
+            Err(e) => {
+                lines.say(&format!("E {e:#}"));
+                1
+            }
+        }
+    }
 }
 
 pub mod cursor_blur {

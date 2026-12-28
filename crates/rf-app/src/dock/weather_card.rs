@@ -6,8 +6,8 @@
 //! Nothing here asks Windows for the position (that would be a consent prompt on the user's screen): the line is from the privacy
 //! switches in the registry, read-only (`rf_win::weather_location::windows_permission_cached`).
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_win::weather_location::{Permission, SETTINGS_PAGE};
 
 use crate::settings::{self, Settings};
@@ -43,6 +43,14 @@ pub fn cards(p: &Palette, s: &Settings) -> Vec<AnyElement> {
             }),
         ));
     }
+    let fahrenheit = s.dock_weather_fahrenheit;
+    out.push(card(
+        p,
+        L::Sun,
+        t!("Fahrenheit kullan"),
+        None,
+        switch("dock-weather-fahrenheit", p, fahrenheit, move |_, cx| settings::update(cx, |s| s.dock_weather_fahrenheit = !fahrenheit)),
+    ));
     out
 }
 

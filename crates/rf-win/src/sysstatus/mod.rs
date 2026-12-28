@@ -5,12 +5,14 @@
 //! * a way to READ it once (blocking: a worker thread, never the UI thread);
 //! * a way to FOLLOW it: the callback is called from the source's own thread when the system says something changed. These are
 //!   events from the system (COM and WinRT callbacks), never a polling loop. Where Windows offers no event it is said in that
-//!   module and the poll is the caller's, no faster than once in 5 s and only while the panel is open.
+//!   module and the poll is the caller's, no faster than once in 5 s and only while the panel is open (`netspeed`: once a second,
+//!   only while the island shows the speed).
 //!
 //! | module | source | events | runs |
 //! |---|---|---|---|
 //! | `audio` | Core Audio: the default output's volume, mute, name and the list of outputs | `IAudioEndpointVolumeCallback`, `IMMNotificationClient` | a thread of its own (COM MTA), from the first `subscribe`, until the process ends: the island shows it all the time |
 //! | `network` | WinRT `NetworkInformation`: Ethernet / Wi-Fi (name, bars) / not connected | `NetworkStatusChanged` (no event for a Wi-Fi signal that only gets stronger or weaker: the panel asks again every 5 s while open) | a thread of its own (MTA), for the life of the process: the island shows it all the time |
+//! | `netspeed` | IP Helper `GetIfTable2`: the bytes received and sent by the network cards | none: read every second while the island shows the speed | nothing of its own |
 //! | `media` | WinRT `GlobalSystemMediaTransportControlsSessionManager` | sessions, current session, playback info, media properties | a thread of its own while the panel is open |
 //! | `bluetooth` | WinRT `Radio` (on / off), the paired and the connected devices | `Radio.StateChanged`, a `DeviceWatcher` | a thread of its own while the panel is open |
 //! | `wifi` | WinRT `Radio` (on / off) and the Native Wifi API: the networks in range, which is connected, which are saved | WLAN notifications (scan ended, connected, disconnected), `Radio.StateChanged` | a thread of its own while the panel is open |
@@ -36,6 +38,7 @@ pub mod brightness;
 pub mod btaudio;
 pub mod hyperwatch;
 pub mod media;
+pub mod netspeed;
 pub mod network;
 pub mod inuse;
 pub mod power;

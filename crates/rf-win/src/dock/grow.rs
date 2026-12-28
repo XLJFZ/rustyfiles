@@ -547,10 +547,11 @@ impl Run {
     /// The island's own glass has none, so the wash comes in WITH the growth (`u`, the glass's progress) and is gone again at the end of
     /// a closing: at the first and the last frame the grown glass is the island's glass and nothing else, and there is no step in its
     /// tone where one glass takes over from the other. While the glass is only starting (`Arming`) or the island is home, nothing is
-    /// drawn. A glass that never came (`glass_fallback`) shows the plain fill whole, since it is all there is.
+    /// drawn. A glass that never came (`glass_fallback`) shows the plain fill whole, since it is all there is; also when it is home, until
+    /// the window goes: the island paints its own fill in a frame of its own, and with this one gone first its row stood on nothing.
     pub fn wash_alpha(&self, u: f32, glass_fallback: bool) -> f32 {
         match self.phase {
-            Phase::Running if glass_fallback => 1.0,
+            Phase::Running | Phase::Closed if glass_fallback => 1.0,
             Phase::Running => u.clamp(0.0, 1.0),
             Phase::Arming | Phase::Closed => 0.0,
         }
@@ -874,7 +875,8 @@ mod tests {
                     assert!(inside(&p, mx, my), "{dpi} {side:?} s={}", f.s);
                     assert!(!inside(&p, mx, f.rect[1] as i32 - 4), "{dpi} {side:?} s={}: above the glass is not ours", f.s);
                     let b = hit::bounds(&p).unwrap();
-                    assert!(Rect::new(0, 0, w, h).covers(&b), "the region stays inside the window");
+                    let slack = hit::EDGE_SLACK;
+                    assert!(Rect::new(-slack, -slack, w + slack, h + slack).covers(&b), "the region stays with the window, but for its slack");
                 }
             }
         }
@@ -909,6 +911,22 @@ mod tests {
         assert!(!reaches_other_island(grown, Rect::new(700, 1330, 1300, 1380), 8));
         assert!(reaches_other_island(grown, Rect::new(655, 1330, 1300, 1380), 8));
         assert!(!reaches_other_island(grown, Rect::new(655, 1330, 1300, 1380), 0));
+    }
+
+    /// Issue 5446: with the same dock and Start at 85 %, the glass kept clear of the middle island on a 3840 px wide screen and reached
+    /// it by a few px on a 3200 px wide one at 200 % (the reporter's two monitors), where Start did not grow.
+    #[test]
+    fn start_narrowed_to_the_room_grows_on_the_narrower_screen_too() {
+        let work = Rect::new(0, 0, 3200, 1904);
+        let (dpi, margin) = (2.0, layout::px(GAP, 2.0));
+        let isl = layout::islands(work, size::unit(dpi, 1.0), Widths { left: 200.0, middle: 510.0, right: 270.0 });
+        let grown = |w: f32| grown_rect(isl.left, panel::place(isl.left, (w, startpage::PANEL_MAX_H), dpi, Side::Left, work));
+        let d = startpage::dims(85);
+        assert!(reaches_other_island(grown(d.w), isl.middle, margin), "as it was: {:?} {:?}", grown(d.w), isl.middle);
+        let room = (isl.middle.left - margin - isl.left.left) as f32 / dpi;
+        let n = startpage::narrowed(d, room);
+        assert!(n.cell < d.cell && n.cols == d.cols);
+        assert!(!reaches_other_island(grown(n.w), isl.middle, margin), "{:?} {:?}", grown(n.w), isl.middle);
     }
 
     #[test]
@@ -1013,6 +1031,7 @@ mod tests {
         r.settle(160);
         assert_eq!(r.phase, Phase::Closed);
         assert_eq!(r.wash_alpha(u(0.0), false), 0.0, "home: the island's glass is back, the wash is gone");
+        assert_eq!(r.wash_alpha(u(0.0), true), 1.0, "without glass the fill stays until the window goes, the island may not have drawn its own yet");
     }
 
     /// What the wash is at each moment of the motion for a running glass (thin, coming in with the growth) and for none (plain, whole).

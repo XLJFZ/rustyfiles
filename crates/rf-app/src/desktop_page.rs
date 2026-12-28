@@ -1,4 +1,4 @@
-//! Settings -> Masaüstü (deneysel): the settings of the desktop that rustyfiles draws itself, on a page of their own, built the way the
+//! Settings -> Masaüstü: the settings of the desktop that rustyfiles draws itself, on a page of their own, built the way the
 //! Dock page is (`dock_page.rs`): ONE list, [`entries`], that the page draws and the Settings search reads, so the two cannot drift
 //! apart, and plain data that is tested without a window.
 //!
@@ -9,12 +9,12 @@
 //! THE DESKTOP HAS NO SWITCH OF ITS OWN. It comes with the dock (the one switch on the Dock page, `dock/parts.rs`): a dock over
 //! Explorer's desktop is two desktops. The page says so in one line.
 //!
-//! WHAT IS NOT, AND WHY: the icon size, "align to grid", auto arrange and the sort. They are the desktop's layout (`desktop-layout.json`),
+//! WHAT IS NOT, AND WHY: the icon size and spacing, "align to grid", auto arrange and the sort. They are the desktop's layout (`desktop-layout.json`),
 //! which the process that draws the desktop owns and writes; this page lives in the main app, and a second writer of that file would
 //! lose what the first one wrote. They are on the desktop's own right-click menu, and the page says so.
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_core::desktop::virtuals::{IconChoice, VirtualKind};
 
 use crate::dock::parts::{self, Part};
@@ -35,8 +35,8 @@ impl Section {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Section::General => t!("GENEL"),
-            Section::Icons => t!("SİMGELER"),
+            Section::General => t!("Genel"),
+            Section::Icons => t!("Masaüstü simgeleri"),
         }
     }
 }
@@ -98,7 +98,7 @@ pub(crate) fn whose_line() -> &'static str {
 
 /// Where the settings that are not on this page are.
 pub(crate) fn layout_line() -> &'static str {
-    t!("Simge boyutu, ızgaraya hizalama, otomatik düzenleme ve sıralama masaüstünün yerleşimine aittir: masaüstüne sağ tıklayınca açılan menüden değiştirilir.")
+    t!("Simge boyutu, simge aralığı, ızgaraya hizalama, otomatik düzenleme ve sıralama masaüstünün yerleşimine aittir: masaüstüne sağ tıklayınca açılan menüden değiştirilir.")
 }
 
 /// The line under the icons while the desktop itself is off.
@@ -115,16 +115,28 @@ pub(crate) fn entries() -> Vec<Entry> {
     }
     vec![
         // The one part of the Dock that has a switch of its own (issue 26: a third-party desktop organizer on Windows 10 conflicts with
-        // our desktop replacement). It writes the part's own value (`dock/parts.rs`): on here means our desktop is NOT drawn.
+        // our desktop replacement). It writes the part's own value (`dock/parts.rs`) as it is: on draws our desktop. (It was "Use
+        // Windows' own desktop", on for ours off, the only switch that read backwards; with "Live wallpaper apps" beside it people
+        // read both the wrong way round, D1709, design 2.3.)
         e(
             "desktop-keep-windows",
             "shell_desktop_cover",
             General,
             L::Monitor,
-            t!("Windows'un kendi masaüstünü kullan"),
-            t!("Dock çalışırken rustyfiles kendi masaüstünü çizmez: Windows'un masaüstü, simgeleri ve masaüstünü düzenleyen başka programlar olduğu gibi kalır. Açıkken bu sayfadaki diğer seçimler bir şey yapmaz."),
+            t!("rustyfiles masaüstü (duvar kâğıdı ve simgeler)"),
+            t!("Dock çalışırken rustyfiles kendi masaüstünü çizer. Kapalıyken Windows'un masaüstü, simgeleri ve masaüstünü düzenleyen başka programlar olduğu gibi kalır ve bu sayfadaki diğer seçimler bir şey yapmaz."),
             None,
-            Control::Switch(|s| !s.shell_desktop_cover, |s, v| s.shell_desktop_cover = !v),
+            Control::Switch(|s| s.shell_desktop_cover, |s, v| s.shell_desktop_cover = v),
+        ),
+        e(
+            "desktop-only",
+            "desktop_only",
+            General,
+            L::LayoutGrid,
+            t!("Yalnızca rustyfiles masaüstünü kullan"),
+            t!("Duvar kâğıdını ve simgeleri rustyfiles çizer, Dock çalışmaz. Görev çubuğu, Başlat, Windows tuşu ve Alt+Tab Windows'un kalır."),
+            None,
+            Control::Switch(|s| s.desktop_only, |s, v| s.desktop_only = v),
         ),
         e(
             "desktop-show-icons",
@@ -153,10 +165,16 @@ pub(crate) fn entries() -> Vec<Entry> {
             "desktop_live_wallpaper",
             General,
             L::Layers,
-            t!("Canlı duvar kâğıdı uygulamaları"),
-            t!("Masaüstünün arka planını saydam bırakır ve kabuk modunda duvar kâğıdı katmanı sağlar; Wallpaper Engine, Lively ve Rainmeter gibi uygulamalar simgelerinizin arkasında çalışabilir."),
+            t!("Hareketli duvar kâğıtlarıyla çalış (Wallpaper Engine, Lively)"),
+            t!("Wallpaper Engine, Lively ve Rainmeter için: masaüstü saydam kalır, böylece simgelerin arkasına çizebilirler."),
             None,
             Control::Switch(|s| s.desktop_live_wallpaper, |s, v| s.desktop_live_wallpaper = v),
+        ),
+        e(
+            "desktop-hide-arrows", "desktop_hide_arrows", General, L::Link,
+            t!("Masaüstünde kısayol oklarını gizle"),
+            t!("Klasörlerdeki okları değiştirmez. Dosyalar sayfasında gizlenen oklar burada da gizli kalır."), None,
+            Control::Switch(|s| s.desktop_hide_arrows, |s, v| s.desktop_hide_arrows = v),
         ),
         // A request that is taken once: see `Settings::desktop_copy_windows` (the desktop process clears it when it has copied).
         e(
@@ -165,7 +183,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             General,
             L::Copy,
             t!("Windows masaüstünün yerleşimini kopyala"),
-            t!("rustyfiles masaüstü bir sonraki açılışında, simgelerin Windows masaüstündeki yerlerini yeniden alır; böylece simgeleriniz karışmaz. Windows'un masaüstü kullanılırken bu anahtarı açıp \"Windows'un kendi masaüstünü kullan\"ı kapatın. Kopyalanınca kendiliğinden kapanır; rustyfiles masaüstündeki mevcut yerleşimin yerini alır."),
+            t!("rustyfiles masaüstü bir sonraki açılışında, simgelerin Windows masaüstündeki yerlerini yeniden alır; böylece simgeleriniz karışmaz. Windows'un masaüstü kullanılırken bu anahtarı ve \"rustyfiles masaüstü\"nü açın. Kopyalanınca kendiliğinden kapanır; rustyfiles masaüstündeki mevcut yerleşimin yerini alır."),
             None,
             Control::Switch(|s| s.desktop_copy_windows, |s, v| s.desktop_copy_windows = v),
         ),
@@ -245,6 +263,14 @@ pub(crate) fn page(p: &Palette, s: &Settings) -> Vec<AnyElement> {
     out
 }
 
+/// A switch entry's value and setter, for the Overview's mirrors of the desktop's switches (design 1.0, 4.10, M26): the same
+/// setter the row's switch writes through.
+pub(crate) fn switch_of(s: &Settings, field: &str) -> Option<(bool, fn(&mut Settings, bool))> {
+    let e = entries().into_iter().find(|e| e.field == field)?;
+    let Control::Switch(get, set) = e.control else { return None };
+    Some((get(s), set))
+}
+
 fn row(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
     // (the choices are only settings: they are saved before the desktop runs, so the row is usable with the dock off)
     let control = match e.control {
@@ -320,7 +346,7 @@ mod tests {
         let g = grouped(&entries());
         assert_eq!(g.iter().map(|(s, _)| *s).collect::<Vec<_>>(), Section::ALL.to_vec());
         let fields = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
-        assert_eq!(fields(Section::General), ["shell_desktop_cover", "desktop_show_icons", "desktop_corner_radius", "desktop_live_wallpaper", "desktop_copy_windows"]);
+        assert_eq!(fields(Section::General), ["shell_desktop_cover", "desktop_only", "desktop_show_icons", "desktop_corner_radius", "desktop_live_wallpaper", "desktop_hide_arrows", "desktop_copy_windows"]);
         assert_eq!(
             fields(Section::Icons),
             ["desktop_icon_this_pc", "desktop_icon_user_files", "desktop_icon_network", "desktop_icon_recycle_bin", "desktop_icon_control_panel"]
@@ -379,7 +405,9 @@ mod tests {
             match e.control {
                 Control::Choice(get, _) => assert_eq!(get(&d), IconChoice::Follow, "{}", e.field),
                 Control::Radius(get, _) => assert_eq!(get(&d), 0, "{}: square corners until asked", e.field),
-                Control::Switch(get, _) => assert!(!get(&d), "{}: our desktop comes with the dock until somebody says otherwise", e.field),
+                // (the desktop's own switch reads its value as it is since M24: on, our desktop comes with the dock)
+                Control::Switch(get, _) if e.field == "shell_desktop_cover" => assert!(get(&d), "{}: our desktop comes with the dock until somebody says otherwise", e.field),
+                Control::Switch(get, _) => assert!(!get(&d), "{}: off until asked for", e.field),
             }
         }
         assert!(crate::shell::desktop::choices::from_settings(&d).is_default());
@@ -402,27 +430,26 @@ mod tests {
 
     #[test]
     fn the_desktop_comes_with_the_dock_unless_windows_own_is_kept_and_every_other_choice_is_a_dropdown() {
-        // three switches: "use Windows' own desktop", live wallpaper support, and the one-time request to copy Windows' layout. Everything else here is the desktop's own choices, saved before the desktop runs
+        // Five switches: desktop shortcut arrows, "rustyfiles desktop", desktop only, live wallpaper support, and the one-time request to copy Windows' layout. Everything else here is the desktop's own choices, saved before the desktop runs
         let switches: Vec<Entry> = entries().into_iter().filter(|e| matches!(e.control, Control::Switch(..))).collect();
-        assert_eq!(switches.iter().map(|e| e.field).collect::<Vec<_>>(), ["shell_desktop_cover", "desktop_live_wallpaper", "desktop_copy_windows"]);
+        assert_eq!(switches.iter().map(|e| e.field).collect::<Vec<_>>(), ["shell_desktop_cover", "desktop_only", "desktop_live_wallpaper", "desktop_hide_arrows", "desktop_copy_windows"]);
         assert_eq!(entries()[0].field, "shell_desktop_cover", "first on the page: it decides whether the rest does anything");
         // the desktop runs with the dock and stops with it
         let on = Settings { dock_enabled: true, ..Default::default() };
         assert!(parts::runs(&on, parts::Part::Desktop));
         assert!(!parts::runs(&Settings { dock_enabled: false, ..on.clone() }, parts::Part::Desktop));
-        // the switch ON keeps Windows' desktop: our desktop does not run though the dock does, and the other parts are untouched
+        // the switch OFF keeps Windows' desktop: our desktop does not run though the dock does, and the other parts are untouched
         let Control::Switch(get, set) = switches[0].control else { unreachable!() };
+        assert!(get(&on), "on with the Dock by default");
         let mut kept = on.clone();
-        set(&mut kept, true);
-        assert!(get(&kept) && !kept.shell_desktop_cover);
+        set(&mut kept, false);
+        assert!(!get(&kept) && !kept.shell_desktop_cover);
         assert!(!parts::runs(&kept, parts::Part::Desktop));
         for p in [parts::Part::Taskbar, parts::Part::WinKey, parts::Part::Switcher, parts::Part::TrayHost] {
             assert!(parts::runs(&kept, p), "{p:?}");
         }
-        // it is a choice, not a fault: with nothing else held off the Dock page reports nothing (and so shows no "Hepsini aç")
-        assert_eq!(parts::held_off_line(&kept), None);
-        set(&mut kept, false);
-        assert!(parts::runs(&kept, parts::Part::Desktop), "and off again brings our desktop back");
+        set(&mut kept, true);
+        assert!(parts::runs(&kept, parts::Part::Desktop), "and on again brings our desktop back");
     }
 
     #[test]
@@ -450,7 +477,7 @@ mod tests {
     fn the_page_says_what_is_not_on_it_and_where_it_is() {
         while_turkish(|| {
             assert!(layout_line().contains("sağ tıklayınca"));
-            for word in ["Simge boyutu", "ızgaraya hizalama", "otomatik düzenleme", "sıralama"] {
+            for word in ["Simge boyutu", "simge aralığı", "ızgaraya hizalama", "otomatik düzenleme", "sıralama"] {
                 assert!(layout_line().contains(word), "{word}");
             }
             assert!(whose_line().contains("hiçbir zaman değiştirilmez"));
@@ -461,7 +488,7 @@ mod tests {
     fn the_page_says_the_desktop_comes_with_the_dock_and_where_its_switch_is() {
         while_turkish(|| {
             let line = parts::desktop_comes_with_the_dock();
-            assert!(line.contains("Dock'la birlikte gelir") && line.contains("Dock sayfasındaki Dock anahtarı"), "{line}");
+            assert!(line.contains("Dock'la birlikte gelir") && line.contains("Dock sayfasındaki Dock anahtarı") && line.contains("yalnızca masaüstü"), "{line}");
             assert!(!line.contains("sayfanın başındaki"), "the Dock switch is not at the top of THIS page: {line}");
         });
     }

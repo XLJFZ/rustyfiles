@@ -85,11 +85,31 @@ pub struct Store {
     next_id: u64,
     limits: Limits,
     total: usize,
+    pins_revision: u64,
 }
 
 impl Store {
     pub fn new(limits: Limits) -> Store {
-        Store { list: VecDeque::new(), next_id: 1, limits, total: 0 }
+        Store { list: VecDeque::new(), next_id: 1, limits, total: 0, pins_revision: 0 }
+    }
+
+    /// Changes whenever the pinned entries do (which they are, their order, how they paste): the file that holds them is behind then.
+    pub fn pins_revision(&self) -> u64 {
+        self.pins_revision
+    }
+
+    /// Puts saved pinned entries (newest first) into a new store, under the same limits as a copy.
+    pub fn restore_pinned(&mut self, saved: Vec<(Kept, u64)>) {
+        for (kept, at_ms) in saved {
+            let size = kept.size();
+            if kept.is_empty() || size > self.item_cap(&kept) || self.list.len() >= self.limits.max_entries
+                || self.total + size > self.limits.max_total_bytes || self.list.iter().any(|e| e.kept.same_content(&kept)) {
+                continue;
+            }
+            self.list.push_back(Entry { id: self.next_id, kept, pinned: true, at_ms });
+            self.next_id += 1;
+            self.total += size;
+        }
     }
 
     fn item_cap(&self, kept: &Kept) -> usize {
@@ -116,6 +136,7 @@ impl Store {
             let mut old = std::mem::replace(&mut e.kept, kept);
             old.wipe();
             let id = e.id;
+            self.pins_revision += e.pinned as u64;
             self.list.push_front(e);
             return Some(id);
         }
@@ -150,6 +171,7 @@ impl Store {
             Some(i) => {
                 let mut gone = self.list.remove(i).unwrap();
                 self.total -= gone.kept.size();
+                self.pins_revision += gone.pinned as u64;
                 gone.kept.wipe();
                 true
             }
@@ -162,6 +184,7 @@ impl Store {
         match self.list.iter_mut().find(|e| e.id == id) {
             Some(e) => {
                 e.pinned = !e.pinned;
+                self.pins_revision += 1;
                 e.pinned
             }
             None => false,
@@ -174,6 +197,7 @@ impl Store {
             if keep_pinned && e.pinned {
                 rest.push_back(e);
             } else {
+                self.pins_revision += e.pinned as u64;
                 e.kept.wipe();
             }
         }
@@ -278,6 +302,38 @@ mod tests {
         s2.clear(true);
         assert_eq!(texts(&s2), ["x"]);
         assert_eq!(s2.bytes(), 1);
+    }
+
+    #[test]
+    fn only_a_change_of_the_pinned_entries_asks_for_a_save() {
+        let mut s = small(3, 1000);
+        let a = s.add(t("a"), 1).unwrap();
+        let b = s.add(t("b"), 2).unwrap();
+        s.remove(b);
+        s.clear(true);
+        assert_eq!(s.pins_revision(), 0, "nothing was pinned yet");
+        let a = s.add(t("a"), 3).unwrap_or(a);
+        let mut last = s.pins_revision();
+        let mut changed = |s: &Store| std::mem::replace(&mut last, s.pins_revision()) != s.pins_revision();
+        s.toggle_pin(a);
+        assert!(changed(&s));
+        for i in 0..5 { s.add(t(&format!("copy {i}")), 4); }
+        s.clear(true);
+        assert!(!changed(&s), "ordinary copies come and go");
+        s.add(t("a"), 5);
+        assert!(changed(&s), "copied again: its place and how it pastes are new");
+        s.remove(a);
+        assert!(changed(&s));
+    }
+
+    #[test]
+    fn restored_pins_keep_to_the_limits() {
+        let mut s = small(2, 10);
+        s.restore_pinned(vec![(t("aaaa"), 3), (t("too long for it"), 2), (t("aaaa"), 2), (t("bb"), 1), (t("c"), 0)]);
+        assert_eq!(texts(&s), ["aaaa", "bb"]);
+        assert_eq!(s.bytes(), 6);
+        assert!(s.entries().all(|e| e.pinned));
+        assert_eq!(s.pins_revision(), 0, "what was just read needs no save");
     }
 
     #[test]

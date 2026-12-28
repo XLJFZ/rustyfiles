@@ -30,6 +30,8 @@ pub enum Command {
     /// Stop and start again (`rustyfiles --shell-restart`).
     Restart,
     Reload,
+    /// `rustyfiles --snip` was started while this dock runs: the snip is taken here (issue 2810).
+    Snip,
     /// The size slider moved or was let go.
     Size(rf_win::dock::size_live::Msg),
     /// A test run only (a dock started with `RUSTYFILES_TOASTS_FAKE`, whose notifications are made up): open or close the bell's
@@ -37,6 +39,8 @@ pub enum Command {
     ToggleNotifications,
     /// A test run only (as `ToggleNotifications`): open or close the clock's panel, which follows the real pointer too.
     ToggleCalendar,
+    /// A test run only (as `ToggleNotifications`): open or close Start, whose button follows the real pointer too.
+    ToggleStart,
     /// "ping", the hello of a second `--dock` launch, or anything unknown: nothing to do.
     Nothing,
 }
@@ -46,8 +50,10 @@ pub fn parse_command(line: &str) -> Command {
         "stop" => Command::Stop,
         "restart" => Command::Restart,
         "reload" => Command::Reload,
+        crate::snip::ARG => Command::Snip,
         "notifications" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleNotifications,
         "calendar" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleCalendar,
+        "start" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleStart,
         other => rf_win::dock::size_live::parse_message(other).map_or(Command::Nothing, Command::Size),
     }
 }
@@ -131,6 +137,8 @@ pub struct Keys {
     pub city: String,
     /// The weather from the PC's position: the running dock must start (or stop) asking Windows for it.
     pub weather_location: bool,
+    /// Show the dock's weather temperature in Fahrenheit instead of Celsius (issue 3632).
+    pub weather_fahrenheit: bool,
     /// Frost, tint, refraction, saturation.
     pub look: [u8; 4],
     pub magnify: crate::settings::DockMagnify,
@@ -138,11 +146,17 @@ pub struct Keys {
     /// Whether the logo and the search field open our own Start panel, and the right island's symbols our own control centre: the dock
     /// reads both from the file when it opens a panel, so a switch in Settings must reach it.
     pub own_start: bool,
+    pub emoji_panel: bool,
+    pub emoji_panel_stay_open: bool,
+    pub emoji_look: Option<(crate::settings::Lang, Option<String>, u16, crate::settings::MenuMaterial)>,
+    pub shell_clip_panel: bool,
+    pub clip_keep_pins: bool,
     pub own_control_centre: bool,
     /// A click on the volume symbol opens the control centre with its mixer open: read from the settings at the click.
     pub volume_mixer: bool,
     /// The clock opens our own calendar and the bell our own notification panel (else Win+N): read from the file when they open.
     pub own_calendar: bool,
+    pub calendar_weeks: bool,
     pub own_notifications: bool,
     /// The right island's own buttons: their order and which are hidden. The island draws them from the settings it holds.
     pub status: [Vec<String>; 2],
@@ -153,37 +167,58 @@ pub struct Keys {
     pub seasonal: bool,
     pub side_same: bool,
     pub side_size: u8,
+    /// The docks on the other monitors have the main one's size, or their own.
+    pub other_same: bool,
+    pub other_size: u8,
     /// The compact tray: the running dock lays its tray strip out again.
     pub tray_compact: bool,
     /// The tray in two rows: the same.
     pub tray_two_rows: bool,
+    pub tray_chevron_left: bool,
     /// Every tray icon in the strip: the running dock lays its tray strip out again (no cap, no hidden-icons panel).
     pub tray_all_icons: bool,
     /// The "Show desktop" strip and the names under the icons: the islands are drawn again.
     pub show_desktop: bool,
     /// The clock's seconds: the right island's clock changes its text and its pace.
     pub clock_seconds: bool,
+    /// The Start logo's rounder corners: the left island is drawn again.
+    pub start_logo_round: bool,
     /// The clock without its date line: the island's width and the clock's lines follow it.
     pub clock_hide_date: bool,
     /// The battery's percentage and colour: the right island is drawn again.
     pub battery_level: bool,
+    pub battery_block: bool,
+    /// The speed beside the network symbol: the right island starts or stops reading it.
+    pub network_speed: bool,
     pub labels: bool,
     pub pins_left: bool,
     /// The bottom dock's apps beside Start and search (issue 2004): the islands are laid out again.
     pub apps_left: bool,
-    /// The bottom dock's left island right before the apps, and the space between them (issue 971): the islands are laid out again.
+    /// The space between the bottom dock's left island and the apps, when they are centred together (issue 971) or the apps are on
+    /// the left (issue 3158): the islands are laid out again.
     pub left_centre: Option<u8>,
+    pub merge_left: bool,
     /// The previews and the menu of the middle island's icons: read from the file when they are asked for.
     pub hover_previews: bool,
     /// HyperIsland: the running dock starts or stops it when it reads the file.
     pub hyperisland: bool,
     pub app_menu: bool,
+    /// The rows hidden from that menu.
+    pub app_menu_hidden: Vec<String>,
+    /// A middle click on a running app's icon closes it instead of starting another instance: read from the file when the click
+    /// comes.
+    pub middle_click_close: bool,
     /// The room between the islands opens the dock's menu on a right click: the running dock makes or removes the windows for it.
     pub gap_menu: bool,
+    /// A click between two icons does not wait for a second one: the running dock reads it when the click comes.
+    pub gap_click_at_once: bool,
+    pub hide_volume_popup: bool,
+    pub preview_controls: bool,
     /// The middle island is thin while a window is maximised: the running dock starts or stops following the windows when it reads the file.
     pub thin_when_maximized: bool,
     /// Keep a maximised dock thin while the pointer is over it: the running dock changes its thin-state rule on reload.
     pub keep_thin_on_hover: bool,
+    pub thin_when_idle: bool,
     /// The middle island always as low as the side islands: the running dock changes its thin-state rule on reload.
     pub middle_low: bool,
     /// The thin middle island is also narrower (issue 998): the running dock lays itself out again when it reads the file.
@@ -194,8 +229,8 @@ pub struct Keys {
     pub maximized_backdrop: crate::settings::DockMaximizedBackdrop,
     /// Keep the backdrop bar active even without a maximised window (issue 984).
     pub backdrop_always: bool,
-    /// The app's theme, theme folder, accent and material, only while the One bar follows the app's theme: the bar and the dock's
-    /// panels take their colours from them, and a dock that does not follow it need not read the file again for a theme change.
+    pub unified: bool,
+    /// The emoji panel follows the app theme even when the One bar uses its own colours.
     pub app_theme: Option<(crate::settings::ThemePref, String, String, crate::settings::BackdropPref)>,
     /// The Start panel's "Önerilenler" section: read from the settings when the panel opens.
     pub start_recommended: bool,
@@ -213,19 +248,31 @@ pub struct Keys {
     pub all_monitors: bool,
     pub apps_where: crate::settings::DockAppsWhere,
     pub pins_main_only: bool,
+    /// The other virtual desktops' windows too: the running dock lists its apps again.
+    pub all_desktops: bool,
     /// The middle island's places, ignored apps and line between pinned and running apps: the island is built again when they change.
-    pub middle_shape: (bool, bool, bool, String, bool, bool),
+    pub middle_shape: (bool, bool, bool, String, bool, bool, bool),
+    /// What the Task Manager place starts, and so its icon (issue 6649).
+    pub task_manager: (bool, String),
     /// Which of the dock's six parts run (`parts::run_flags`), in this order: desktop cover, hiding Windows' taskbar, the Windows key,
     /// Alt+Tab, the tray host, the volume keys. The dock starts or stops each of them when it reads the file, so the reload must not wait for its 5 s
     /// look at the file's date. These are the RESULT of the one switch and each part's own value, so the one switch moves all five.
     pub shell: [bool; 6],
+    /// Desktop only (`desktop_only`): the islands go away or come back when it changes, so the reload must not wait.
+    pub desktop_only: bool,
     /// The islands' corner radius: the running dock lays its islands out again.
     pub corner_radius: u8,
     pub edge_gap: u8,
+    /// The gap between the middle island's icons (issue 3197): the running dock lays its islands out again.
+    pub icon_gap: u8,
     /// The previews' size: read when a preview opens.
     pub preview_size: u8,
+    /// How long a hover preview stays after the pointer leaves the icon or preview (issue 6202): applied to the running dock immediately.
+    pub preview_close_ms: u16,
     /// Transparent desktop cover + shell-mode wallpaper host (issues #1310, #961, #332): must reach the running cover immediately.
     pub desktop_live_wallpaper: bool,
+    /// Whether the band stays reserved while the dock hides itself: the running dock reserves it or gives it back at once.
+    pub keep_room: bool,
     /// Pointer motion blur: its switch and three sliders. While the Dock is on, its process owns the helper (`cursor_blur::owner`), so
     /// a change made in the file manager's Settings reaches the helper only through this reload, not 5 s later at the dock's look at
     /// the file's date.
@@ -236,6 +283,12 @@ pub struct Keys {
     pub window_title_size: u8,
     /// The Dock's text colour: the islands are drawn again with it.
     pub text_color: String,
+    /// The mark of the app in front is drawn in Windows' accent colour (`dock_active_accent`).
+    pub active_accent: bool,
+    /// The font the Dock is written in: the file manager's, or Windows' own (`dock_windows_font`).
+    pub font: Option<String>,
+    /// rustyfiles' chosen app icon (Settings › Appearance › App icon): the Dock reloads its icon immediately (issue #4891).
+    pub app_icon: Option<String>,
 }
 
 impl Keys {
@@ -245,43 +298,66 @@ impl Keys {
             position: s.dock_position,
             city: s.dock_weather_city.trim().to_string(),
             weather_location: s.dock_weather_location,
+            weather_fahrenheit: s.dock_weather_fahrenheit,
             look: [s.hg_frost, s.hg_tint, s.hg_refraction, s.hg_saturation],
             magnify: s.dock_magnify,
             animations: s.animations,
             own_start: s.dock_own_start,
+            emoji_panel: s.emoji_panel,
+            emoji_panel_stay_open: s.emoji_panel_stay_open,
+            emoji_look: (s.emoji_panel || s.shell_clip_panel).then(|| (s.language, s.font.clone(), s.text_percent, s.menu_material)),
+            shell_clip_panel: s.shell_clip_panel,
+            clip_keep_pins: s.clip_keep_pins,
             own_control_centre: s.dock_own_control_centre,
             volume_mixer: s.dock_volume_mixer,
             own_calendar: s.dock_own_calendar,
+            calendar_weeks: s.dock_calendar_weeks,
             own_notifications: s.dock_own_notifications,
             status: [s.dock_status_order.clone(), s.dock_status_hidden.clone()],
             side_tall: s.dock_side_tall,
             seasonal: crate::seasonal::dock_decorated(s),
             side_same: s.dock_side_same,
             side_size: s.dock_side_size,
+            other_same: s.dock_other_same,
+            other_size: s.dock_other_size,
             tray_compact: s.dock_tray_compact,
             tray_two_rows: s.dock_tray_two_rows,
+            tray_chevron_left: s.dock_tray_chevron_left,
             tray_all_icons: s.dock_tray_all_icons,
             show_desktop: s.dock_show_desktop,
             clock_seconds: s.dock_clock_seconds,
+            start_logo_round: s.dock_start_logo_round,
             clock_hide_date: s.dock_clock_hide_date,
             battery_level: s.dock_battery_level,
+            battery_block: s.dock_battery_block,
+            network_speed: s.dock_network_speed,
             labels: s.dock_labels,
             text_color: s.dock_text_color.clone(),
+            active_accent: s.dock_active_accent,
+            font: crate::settings::effective_dock_font(s),
             pins_left: s.dock_pins_left,
             apps_left: s.dock_apps_left,
-            left_centre: s.dock_left_centre.then_some(s.dock_left_centre_space),
+            left_centre: (s.dock_left_centre || s.dock_apps_left).then_some(s.dock_left_centre_space),
+            merge_left: s.dock_merge_left,
             hover_previews: s.dock_hover_previews,
             hyperisland: s.dock_hyperisland,
             app_menu: s.dock_app_menu,
+            app_menu_hidden: s.dock_app_menu_hidden.clone(),
+            middle_click_close: s.dock_middle_click_close,
             gap_menu: s.dock_gap_menu,
+            gap_click_at_once: s.dock_gap_click_at_once,
+            hide_volume_popup: s.dock_hide_volume_popup,
+            preview_controls: s.dock_preview_controls,
             thin_when_maximized: s.dock_thin_when_maximized,
             keep_thin_on_hover: s.dock_keep_thin_on_hover,
+            thin_when_idle: s.dock_thin_when_idle,
             middle_low: s.dock_middle_low,
             compact_when_thin: s.dock_compact_when_thin,
             window_titles: s.dock_window_titles,
             maximized_backdrop: s.dock_maximized_backdrop,
             backdrop_always: s.dock_backdrop_always,
-            app_theme: crate::dock::host::follows_app_theme(s).then(|| (s.theme, s.theme_folder.clone(), s.accent_color.clone(), s.backdrop)),
+            unified: s.dock_unified,
+            app_theme: (s.emoji_panel || s.shell_clip_panel || crate::dock::host::follows_app_theme(s)).then(|| (s.theme, s.theme_folder.clone(), s.accent_color.clone(), s.backdrop)),
             start_recommended: s.dock_start_recommended,
             power_skip_confirmation: s.dock_power_skip_confirmation,
             start_app_overview: s.dock_start_app_overview,
@@ -290,16 +366,23 @@ impl Keys {
             size: s.dock_size,
             all_monitors: s.dock_all_monitors,
             apps_where: s.dock_apps_where,
-            middle_shape: (s.dock_hide_recycle_bin, s.dock_hide_downloads, s.dock_running_divider, s.dock_ignored_apps.clone(), s.dock_show_task_manager, s.dock_recent_apps),
+            middle_shape: (s.dock_hide_recycle_bin, s.dock_hide_downloads, s.dock_running_divider, s.dock_ignored_apps.clone(), s.dock_show_task_manager, s.dock_recent_apps, s.dock_places_main_only),
+            task_manager: (s.dock_hypertask, s.dock_task_manager_program.clone()),
             pins_main_only: s.dock_pins_main_only,
+            all_desktops: s.dock_all_desktops,
             shell: super::parts::run_flags(s),
+            desktop_only: s.desktop_only,
             corner_radius: s.dock_corner_radius,
             edge_gap: s.dock_edge_gap,
+            icon_gap: s.dock_icon_gap,
             preview_size: s.dock_preview_size,
+            preview_close_ms: s.dock_preview_close_ms,
             desktop_live_wallpaper: s.desktop_live_wallpaper,
+            keep_room: s.dock_autohide_keep_room,
             cursor_blur: (s.cursor_blur, s.cursor_blur_opacity, s.cursor_blur_length, s.cursor_blur_speed, s.cursor_blur_hide, s.cursor_shake),
             icon_shadow: s.dock_icon_shadow,
             window_title_size: s.dock_window_title_size,
+            app_icon: s.app_icon.clone(),
         }
     }
 }
@@ -351,7 +434,7 @@ pub fn sync_process(s: &Settings) {
             running = wait_until_running(started);
         }
     }
-    match plan(s.dock_enabled, running) {
+    match plan(super::parts::host_wanted(s), running) {
         // rustyfiles is this session's shell: its guard's host runs the dock. A dock started here would be met by that host, which
         // leaves to it, and the guard would count that as a crash (2026-12-11, after an update had ended the guard).
         Step::Start if shell_session_owns_the_dock() => {
@@ -449,7 +532,7 @@ pub fn stop_now() -> bool {
 /// with Explorer up since 16:23:38 and the bottom of the screen empty all that time. Costs the read of the settings file, one look
 /// for the dock's pipe and one process start; blocks for none of them longer than a moment. Returns whether a dock was started here.
 pub fn start_early(s: &Settings) -> bool {
-    if !s.dock_enabled || crate::background::side_process() || disabled_by_environment() {
+    if !super::parts::host_wanted(s) || crate::background::side_process() || disabled_by_environment() {
         return false;
     }
     if shell_session_owns_the_dock() {
@@ -524,6 +607,7 @@ pub struct MenuSettings {
     show_desktop: bool,
     tray_compact: bool,
     tray_two_rows: bool,
+    tray_chevron_left: bool,
     tray_all_icons: bool,
     autohide: bool,
     lock_icons: bool,
@@ -541,6 +625,7 @@ impl MenuSettings {
             show_desktop: s.dock_show_desktop,
             tray_compact: s.dock_tray_compact,
             tray_two_rows: s.dock_tray_two_rows,
+            tray_chevron_left: s.dock_tray_chevron_left,
             tray_all_icons: s.dock_tray_all_icons,
             autohide: s.dock_autohide,
             lock_icons: s.dock_lock_icons,
@@ -557,6 +642,7 @@ impl MenuSettings {
         s.dock_show_desktop = self.show_desktop;
         s.dock_tray_compact = self.tray_compact;
         s.dock_tray_two_rows = self.tray_two_rows;
+        s.dock_tray_chevron_left = self.tray_chevron_left;
         s.dock_tray_all_icons = self.tray_all_icons;
         s.dock_autohide = self.autohide;
         s.dock_lock_icons = self.lock_icons;
@@ -591,7 +677,7 @@ pub fn tell_main_app(s: &Settings) {
 
 /// At the start of the main rustyfiles: starts the dock when the setting is on (off the UI thread).
 pub fn start_if_wanted(s: &Settings) {
-    if !s.dock_enabled || crate::background::side_process() || disabled_by_environment() {
+    if !super::parts::host_wanted(s) || crate::background::side_process() || disabled_by_environment() {
         return;
     }
     let s = s.clone();
@@ -637,6 +723,7 @@ mod tests {
         assert_eq!(parse_command("stop"), Command::Stop);
         assert_eq!(parse_command("stop\r"), Command::Stop);
         assert_eq!(parse_command("  reload "), Command::Reload);
+        assert_eq!(parse_command("--snip"), Command::Snip);
         assert_eq!(parse_command("ping"), Command::Nothing);
         assert_eq!(parse_command("hello"), Command::Nothing);
         assert_eq!(parse_command(""), Command::Nothing);
@@ -670,7 +757,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false), shell: [false; 6], corner_radius: 24, edge_gap: 4, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), pins_main_only: false }
+        Keys { reserve, keep_room: false, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, weather_fahrenheit: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, emoji_panel: false, emoji_panel_stay_open: false, emoji_look: None, shell_clip_panel: false, clip_keep_pins: false, own_control_centre: true, volume_mixer: false, own_calendar: true, calendar_weeks: false, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, tray_compact: false, tray_two_rows: false, tray_chevron_left: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, start_logo_round: false, battery_level: false, battery_block: false, network_speed: false, labels: false, pins_left: false, apps_left: false, left_centre: None, merge_left: false, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, app_menu_hidden: Vec::new(), middle_click_close: false, gap_menu: false, gap_click_at_once: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, unified: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false, false), task_manager: (false, String::new()), shell: [false; 6], desktop_only: false, corner_radius: 24, edge_gap: 4, icon_gap: 10, preview_size: 100, preview_close_ms: 300, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, thin_when_idle: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), active_accent: false, hide_volume_popup: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, preview_controls: false }
     }
 
     #[test]
@@ -691,68 +778,97 @@ mod tests {
         let k = Keys::of(&base);
         let mut told = Some(k.clone());
         assert!(!needs_reload(&mut told, Keys::of(&base)), "nothing changed");
-        for change in [
-            Settings { hg_frost: 80, ..base.clone() },
-            Settings { hg_tint: 10, ..base.clone() },
-            Settings { hg_refraction: 100, ..base.clone() },
-            Settings { hg_saturation: 0, ..base.clone() },
-            Settings { dock_magnify: crate::settings::DockMagnify::Off, ..base.clone() },
-            Settings { animations: crate::settings::AnimPref::Off, ..base.clone() },
-            Settings { dock_own_start: false, ..base.clone() },
-            Settings { dock_own_control_centre: false, ..base.clone() },
-            Settings { dock_volume_mixer: true, ..base.clone() },
-            Settings { dock_own_calendar: false, ..base.clone() },
-            Settings { dock_own_notifications: false, ..base.clone() },
-            Settings { dock_hover_previews: false, ..base.clone() },
-            Settings { dock_app_menu: false, ..base.clone() },
-            Settings { dock_gap_menu: true, ..base.clone() },
-            Settings { dock_thin_when_maximized: false, ..base.clone() },
-            Settings { dock_keep_thin_on_hover: true, ..base.clone() },
-            Settings { dock_middle_low: true, ..base.clone() },
-            Settings { dock_compact_when_thin: true, ..base.clone() },
-            Settings { dock_window_titles: true, ..base.clone() },
-            Settings { dock_window_title_size: 14, ..base.clone() },
-            Settings { dock_clock_hide_date: true, ..base.clone() },
-            Settings { dock_text_color: "#FFFFFF".into(), ..base.clone() },
-            Settings { dock_maximized_backdrop: crate::settings::DockMaximizedBackdrop::Blur, ..base.clone() },
-            Settings { dock_backdrop_always: true, ..base.clone() },
-            Settings { dock_start_recommended: false, ..base.clone() },
-            Settings { dock_power_skip_confirmation: true, ..base.clone() },
-            Settings { dock_start_app_overview: true, ..base.clone() },
-            Settings { dock_start_grow: false, ..base.clone() },
-            Settings { dock_start_size: 130, ..base.clone() },
-            Settings { dock_size: crate::dock::size_pref::DockSizePref::from_permille(1400), ..base.clone() },
-            Settings { dock_size: crate::dock::size_pref::DockSizePref::from_permille(1050), ..base.clone() },
-            Settings { dock_weather_location: true, ..base.clone() },
+        // (each change is a function, not a whole `Settings`: in a debug build seventy of them side by side overflowed the test's stack)
+        let changes: &[fn(&mut Settings)] = &[
+            |s| s.hg_frost = 80,
+            |s| s.hg_tint = 10,
+            |s| s.hg_refraction = 100,
+            |s| s.hg_saturation = 0,
+            |s| s.dock_magnify = crate::settings::DockMagnify::Off,
+            |s| s.animations = crate::settings::AnimPref::Off,
+            |s| s.dock_own_start = false,
+            |s| s.emoji_panel = true,
+            |s| s.emoji_panel_stay_open = true,
+            |s| s.shell_clip_panel = true,
+            |s| s.dock_own_control_centre = false,
+            |s| s.dock_volume_mixer = true,
+            |s| s.dock_own_calendar = false,
+            |s| s.dock_calendar_weeks = true,
+            |s| s.dock_own_notifications = false,
+            |s| s.dock_hover_previews = false,
+            |s| s.dock_preview_close_ms = 220,
+            |s| s.dock_app_menu = false,
+            |s| s.dock_app_menu_hidden = vec!["admin".into()],
+            |s| s.dock_middle_click_close = true,
+            |s| s.dock_gap_menu = true,
+            |s| s.dock_gap_click_at_once = true,
+            |s| s.dock_hide_volume_popup = true,
+            |s| s.dock_preview_controls = true,
+            |s| s.dock_thin_when_maximized = false,
+            |s| s.dock_keep_thin_on_hover = true,
+            |s| s.dock_thin_when_idle = true,
+            |s| s.dock_middle_low = true,
+            |s| s.dock_compact_when_thin = true,
+            |s| s.dock_window_titles = true,
+            |s| s.dock_window_title_size = 14,
+            |s| s.dock_clock_hide_date = true,
+            |s| s.dock_text_color = "#FFFFFF".into(),
+            |s| s.dock_active_accent = true,
+            |s| s.font = Some("Inter".into()),
+            |s| s.dock_maximized_backdrop = crate::settings::DockMaximizedBackdrop::Blur,
+            |s| s.dock_backdrop_always = true,
+            |s| s.dock_unified = true,
+            |s| s.dock_start_recommended = false,
+            |s| s.dock_power_skip_confirmation = true,
+            |s| s.dock_start_app_overview = true,
+            |s| s.dock_start_grow = false,
+            |s| s.dock_start_size = 130,
+            |s| s.dock_size = crate::dock::size_pref::DockSizePref::from_permille(1400),
+            |s| s.dock_size = crate::dock::size_pref::DockSizePref::from_permille(1050),
+            |s| s.dock_weather_location = true,
+            |s| s.dock_weather_fahrenheit = true,
             // a dock on every monitor, and which dock shows which app
-            Settings { dock_all_monitors: false, ..base.clone() },
-            Settings { dock_apps_where: crate::settings::DockAppsWhere::Window, ..base.clone() },
-            Settings { dock_pins_main_only: true, ..base.clone() },
+            |s| s.dock_all_monitors = false,
+            |s| s.dock_apps_where = crate::settings::DockAppsWhere::Window,
+            |s| s.dock_pins_main_only = true,
+            |s| s.dock_all_desktops = true,
             // the right island's own buttons (their order, a hidden one) and the side islands' height
-            Settings { dock_status_order: vec!["volume".into(), "network".into()], ..base.clone() },
-            Settings { dock_status_hidden: vec!["security".into()], ..base.clone() },
-            Settings { dock_side_tall: true, ..base.clone() },
-            Settings { dock_side_same: false, ..base.clone() },
-            Settings { dock_side_size: 125, ..base.clone() },
-            Settings { dock_position: crate::settings::DockPosition::Right, ..base.clone() },
-            Settings { dock_hide_recycle_bin: true, ..base.clone() },
-            Settings { dock_hide_downloads: true, ..base.clone() },
-            Settings { desktop_live_wallpaper: true, ..base.clone() },
+            |s| s.dock_status_order = vec!["volume".into(), "network".into()],
+            |s| s.dock_status_hidden = vec!["security".into()],
+            |s| s.dock_network_speed = true,
+            |s| s.dock_side_tall = true,
+            |s| s.dock_merge_left = true,
+            |s| s.dock_side_same = false,
+            |s| s.dock_side_size = 125,
+            |s| s.dock_other_same = false,
+            |s| s.dock_other_size = 125,
+            |s| s.dock_position = crate::settings::DockPosition::Right,
+            |s| s.dock_hide_recycle_bin = true,
+            |s| s.dock_hide_downloads = true,
+            |s| s.dock_places_main_only = true,
+            |s| s.desktop_live_wallpaper = true,
+            |s| s.dock_autohide_keep_room = true,
             // the pointer motion blur's helper runs in the dock's process while the Dock is on
-            Settings { cursor_blur: true, ..base.clone() },
-            Settings { cursor_blur_opacity: 80, ..base.clone() },
-            Settings { cursor_blur_length: 20, ..base.clone() },
-            Settings { cursor_blur_speed: 60, ..base.clone() },
-            Settings { cursor_blur_hide: false, ..base.clone() },
-            Settings { cursor_shake: true, ..base.clone() },
-        ] {
+            |s| s.cursor_blur = true,
+            |s| s.cursor_blur_opacity = 80,
+            |s| s.cursor_blur_length = 20,
+            |s| s.cursor_blur_speed = 60,
+            |s| s.cursor_blur_hide = false,
+            |s| s.cursor_shake = true,
+            |s| s.app_icon = Some(r"C:\icons\rf.ico".into()),
+            |s| s.dock_hypertask = !s.dock_hypertask,
+            |s| s.dock_task_manager_program = r"C:\Argus\argus.exe".into(),
+        ];
+        for change in changes {
+            let mut changed = base.clone();
+            change(&mut changed);
             let mut told = Some(k.clone());
-            assert!(needs_reload(&mut told, Keys::of(&change)), "{:?}", Keys::of(&change));
+            assert!(needs_reload(&mut told, Keys::of(&changed)), "{:?}", Keys::of(&changed));
         }
         // the surface wash is the app's own business: the dock has none
         let mut told = Some(k.clone());
         assert!(!needs_reload(&mut told, Keys::of(&Settings { hg_surface: 99, ..base.clone() })));
-        // the app's theme reaches the dock only while the One bar follows it
+        // The One bar and the input panel can each need the app theme.
         let themed = |s: Settings| [
             Settings { theme: crate::settings::ThemePref::Dark, ..s.clone() },
             Settings { theme_folder: "custom".into(), ..s.clone() },
@@ -763,6 +879,12 @@ mod tests {
             let mut told = Some(k.clone());
             assert!(!needs_reload(&mut told, Keys::of(&change)), "{:?}", Keys::of(&change));
         }
+        for panel in [Settings { emoji_panel: true, ..base.clone() }, Settings { shell_clip_panel: true, ..base.clone() }] {
+            for change in themed(panel.clone()) {
+                let mut told = Some(Keys::of(&panel));
+                assert!(needs_reload(&mut told, Keys::of(&change)));
+            }
+        }
         let mut bar = base;
         bar.set_dock_backdrop_always(true);
         bar.dock_bar_app_theme = true;
@@ -772,6 +894,14 @@ mod tests {
             let mut told = Some(Keys::of(&bar));
             assert!(needs_reload(&mut told, Keys::of(&change)), "{:?}", Keys::of(&change));
         }
+    }
+
+    /// On its own: the list of the test above is as long as the stack of a test thread allows.
+    #[test]
+    fn keeping_the_pinned_clipboard_entries_is_the_docks_to_follow() {
+        let base = Settings::default();
+        let mut told = Some(Keys::of(&base));
+        assert!(needs_reload(&mut told, Keys::of(&Settings { clip_keep_pins: true, ..base })));
     }
 
     /// The five parts follow the ONE switch and their own values: a change in what runs must reach the running dock at once, and a

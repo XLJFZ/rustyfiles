@@ -48,12 +48,14 @@ pub const RESTORE_RETRY_LIMIT: u32 = 12;
 /// A taskbar window that was hidden by us and is visible again is hidden again at the next tick: nothing in
 /// Windows announces that Explorer re-showed it. When Explorer re-shows it FASTER than the tick can hold it
 /// down, the hide and the show fight for ever: a flickering taskbar and an Explorer busy at idle (issue 2842,
-/// on a Windows 10 22H2 machine). Like the dock windows' minimize budget (`rf_win::stayup`), the fight is
+/// issue 4634, on Windows 10 22H2). Like the dock windows' minimize budget (`rf_win::stayup`), the fight is
 /// bounded: after [`FIGHT_MOST`] re-hides of one window within [`FIGHT_WINDOW_MS`] the window is left visible
-/// for good. The budget starts fresh when the screens change or Explorer restarts: those re-shows are the
-/// ordinary ones, and a taskbar made again is not the old one's fight.
+/// for good. The window must be wide enough for [`FIGHT_MOST`] + 1 passes of the 1-second timer (plus up to
+/// 500 ms spent inside `wait_hidden` when Explorer keeps the window visible), otherwise the counter resets
+/// before the budget can ever be reached. The budget starts fresh when the screens change or Explorer restarts:
+/// those re-shows are the ordinary ones, and a taskbar made again is not the old one's fight.
 pub const FIGHT_MOST: u32 = 12;
-pub const FIGHT_WINDOW_MS: u64 = 10_000;
+pub const FIGHT_WINDOW_MS: u64 = 30_000;
 
 /// The re-hides of one window within the stretch that began at `since`.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -65,7 +67,7 @@ struct Fight {
 impl Fight {
     /// May the window be hidden again at `now` (ms on any clock that only goes forward)? Counts the re-hide when it may.
     fn may(&mut self, now: u64) -> bool {
-        if now.saturating_sub(self.since) >= FIGHT_WINDOW_MS {
+        if self.count == 0 || now.saturating_sub(self.since) >= FIGHT_WINDOW_MS {
             *self = Fight { since: now, count: 0 };
         }
         if self.count >= FIGHT_MOST {
@@ -236,6 +238,9 @@ pub struct Controller {
     fights: Vec<(isize, Fight)>,
     /// Handles whose fight is over: the window is left visible and is not asked again, until it is gone.
     given_up: Vec<isize>,
+    /// Those of them whose hide landed after all and that were taken on as ours again: once each, so that a fight cannot go on
+    /// for ever by hides that land late.
+    taken_back: Vec<isize>,
 }
 
 impl Controller {
@@ -274,6 +279,7 @@ impl Controller {
             next_restore_ms: 0,
             fights: Vec::new(),
             given_up: Vec::new(),
+            taken_back: Vec::new(),
         }
     }
 
@@ -365,6 +371,7 @@ impl Controller {
             self.refusal = None;
             self.fights.clear();
             self.given_up.clear();
+            self.taken_back.clear();
             self.reconcile(w);
         } else {
             self.leave(w);
@@ -387,6 +394,7 @@ impl Controller {
         // A taskbar made again has handles of its own: the old windows' fights say nothing about it.
         self.fights.clear();
         self.given_up.clear();
+        self.taken_back.clear();
         if self.want
             && !self.hidden.is_empty()
             && let Ok(live) = w.list_taskbars()
@@ -434,6 +442,7 @@ impl Controller {
     pub fn screens_changed(&mut self, w: &mut dyn HideWorld) {
         self.fights.clear();
         self.given_up.clear();
+        self.taken_back.clear();
         self.throttle.reset();
         self.displays_changed(w);
     }
@@ -665,6 +674,10 @@ impl Controller {
                     if !self.bars.contains(&rect) {
                         self.bars.push(rect);
                     }
+                    if self.given_up.contains(&t.handle) {
+                        self.given_up.retain(|h| *h != t.handle);
+                        self.taken_back.push(t.handle);
+                    }
                     adopted += 1;
                 }
                 Some(_) => self.late.push((t, rect)),
@@ -705,11 +718,17 @@ impl Controller {
                 continue;
             }
             w.warn("taskbar: a taskbar window keeps coming back although it is hidden; it is left visible");
-            self.hidden.retain(|h| h.handle != t.handle);
-            self.late.retain(|(x, _)| x.handle != t.handle);
             self.fights.retain(|(h, _)| *h != t.handle);
             self.given_up.push(t.handle);
+            self.hidden.retain(|h| h.handle != t.handle);
             self.refresh_bars(live);
+            // Asked and still visible: that is also what an Explorer looks like that takes no messages for a while (25 s at a
+            // slow sign-in), and then the hides it was asked for land all at once. The window stays noted, here and on disk: hidden
+            // later, it is ours after all. Forgotten, it was hidden by nobody, with its strip still reserved under the dock.
+            if self.late.iter().any(|(x, _)| x.handle == t.handle) && !self.taken_back.contains(&t.handle) {
+                continue;
+            }
+            self.late.retain(|(x, _)| x.handle != t.handle);
             // and out of the record on disk: the window is visible, and a later restore must not count it as ours
             let mut st = w.load_state();
             if let Some(mut rec) = st.hidden_taskbar() {

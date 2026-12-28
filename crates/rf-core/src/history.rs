@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
+use crate::hyperdrive::{CloudPath, is_cloud};
 
 /// Where a tab is pointing.
+/// The Home page is named "This PC" (the app sets it from its settings).
+pub static HOME_AS_THIS_PC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Location {
     Home,
@@ -39,10 +43,21 @@ impl Location {
         if let Some(search) = Location::from_search_ms(s) {
             return Some(search);
         }
+        // A saved Windows search is a shell folder, even though its parsing name is the path of a file.
+        #[cfg(windows)]
+        if !s.trim().trim_matches('"').ends_with(['\\', '/'])
+            && let Some(place) = Self::from_saved_search_file(Path::new(s.trim().trim_matches('"')))
+        {
+            return Some(place);
+        }
         let s = s.trim().trim_matches('"').trim_end_matches('\\').to_ascii_lowercase();
         match s.as_str() {
             THIS_PC_PARSING | "shell:mycomputerfolder" | "shell:::{20d04fe0-3aea-1069-a2d8-08002b30309d}" => Some(Self::this_pc()),
-            HOME_SHELL_PARSING | "::{679f85cb-0220-4080-b29b-5540cc05aab6}" => Some(Self::Home),
+            HOME_SHELL_PARSING
+            | "::{679f85cb-0220-4080-b29b-5540cc05aab6}"
+            | "shell:home"
+            | "shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"
+            | "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}" => Some(Self::Home),
             "::{645ff040-5081-101b-9f08-00aa002f954e}" | "shell:recyclebinfolder" | "shell:::{645ff040-5081-101b-9f08-00aa002f954e}" => {
                 Some(Location::RecycleBin)
             }
@@ -52,6 +67,16 @@ impl Location {
             "rustyfiles:settings" => Some(Location::Settings),
             _ => None,
         }
+    }
+
+    /// A saved search is opened through its file's parsing name: the shell keeps its query and scope.
+    /// No disk look here; the shell folder's worker opens it and reports a missing or invalid file.
+    pub fn from_saved_search_file(path: &Path) -> Option<Location> {
+        if !cfg!(windows) || !path.is_absolute() || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("search-ms")) {
+            return None;
+        }
+        let name = path.file_stem()?.to_string_lossy().into_owned();
+        Some(Self::Shell { parsing: path.to_string_lossy().into_owned(), name })
     }
 
     /// A Windows search link, as Explorer, the Start menu and other apps hand one to the file
@@ -89,17 +114,44 @@ impl Location {
         }
     }
 
-    pub fn path(&self) -> Option<&Path> {
+    pub fn cloud_address(&self) -> Option<&Path> {
         match self {
-            Location::Path(p) => Some(p),
-            // (a search with no folder, started on Home, has no folder for commands: issue 377)
-            Location::Search { root, .. } if !root.as_os_str().is_empty() => Some(root),
+            Location::Path(p) if cfg!(windows) && is_cloud(p) => Some(p),
             _ => None,
         }
     }
 
+    /// Cloud entries have no filesystem or FTP path. Only navigation and the
+    /// add-on may consume their address, even when it is invalid or disabled.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Location::Path(p) | Location::Search { root: p, .. } if cfg!(windows) && is_cloud(p) => None,
+            Location::Path(p) => Some(p),
+            // (a search with no folder, started on Home, has no folder for commands: issue 377; one in a library neither, as the
+            // library itself)
+            Location::Search { root, .. } if !root.as_os_str().is_empty() && !is_library_file(root) => Some(root),
+            _ => None,
+        }
+    }
+
+    /// The place a search with this `root` was started from: Home for a search with no folder (issue 377), the library for one in a
+    /// library (its root is the `.library-ms` file), else the folder.
+    pub fn searched(root: PathBuf) -> Location {
+        if root.as_os_str().is_empty() {
+            return Location::Home;
+        }
+        if is_library_file(&root) {
+            let name = root.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            return Location::Library { file: root, name };
+        }
+        Location::Path(root)
+    }
+
     /// Parent for the "Up" button.
     pub fn parent(&self) -> Option<Location> {
+        if let Some(p) = self.cloud_address() {
+            return Some(CloudPath::parse(p).and_then(|c| c.parent()).map_or(Self::Home, |c| Self::Path(c.address())));
+        }
         match self {
             // `\\server\share` → `\\server` (lists the server's shares)
             Location::Path(p) if unc_share_root(p).is_some() => unc_share_root(p).map(Location::Path),
@@ -110,10 +162,13 @@ impl Location {
                 _ if p.has_root() && matches!(p.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) => Some(Self::this_pc()),
                 _ => Some(Location::Home),
             },
-            Location::Search { root, .. } => Some(Location::Path(root.clone())),
+            Location::Search { root, .. } => Some(Self::searched(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
             Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew => {
                 Some(Location::Home)
+            }
+            Location::Shell { parsing, .. } if Self::from_saved_search_file(Path::new(parsing)).is_some() => {
+                Path::new(parsing).parent().map(|p| Location::Path(p.to_path_buf()))
             }
             Location::Shell { parsing, .. } => Some(shell_parent(parsing)),
             Location::Home => None,
@@ -122,6 +177,8 @@ impl Location {
 
     pub fn title(&self) -> String {
         match self {
+            // (Settings > Appearance > Home: the page can be named "This PC"; the interface translates either)
+            Location::Home if HOME_AS_THIS_PC.load(std::sync::atomic::Ordering::Relaxed) => "Bu bilgisayar".into(),
             Location::Home => "Ana Sayfa".into(),
             Location::RecycleBin => "Geri Dönüşüm Kutusu".into(),
             Location::Settings => "Ayarlar".into(),
@@ -137,6 +194,11 @@ impl Location {
             Location::Path(p) => display_name(p),
         }
     }
+}
+
+/// Whether `path` names a Windows library (`.library-ms`), by its name only.
+pub fn is_library_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("library-ms"))
 }
 
 /// Last part of a shell parsing name (`::{GUID}\Foo` → `Foo`).
@@ -213,11 +275,25 @@ pub fn pin_name(p: &Path) -> String {
         let (server, share) = rest.split_once('\\')?;
         (!server.is_empty() && !share.is_empty() && !share.contains('\\')).then(|| share.to_string())
     });
-    share.unwrap_or_else(|| display_name(p))
+    share.or_else(|| address_name(p)).unwrap_or_else(|| display_name(p))
+}
+
+/// The name in a network address kept as a path (`smb://nas/docs/Relat%C3%B3rios` → "Relatórios", issue 6358); the server's without
+/// the user, and so without a password written there. `None` for anything else.
+pub fn address_name(p: &Path) -> Option<String> {
+    let rest = p.to_str()?.strip_prefix("smb://")?.trim_end_matches('/');
+    match rest.rsplit_once('/') {
+        // (a + in a name is a +, not the space it is in a search)
+        Some((_, name)) => Some(percent_decode(&name.replace('+', "%2B"))),
+        None => rest.rsplit('@').next().filter(|s| !s.is_empty()).map(str::to_string),
+    }
 }
 
 /// "C:\" → "C:", "C:\Users\x" → "x"; on Unix "/" stays "/".
 pub fn display_name(p: &Path) -> String {
+    if cfg!(windows) && let Some(folder) = CloudPath::parse(p) {
+        return folder.name().to_string();
+    }
     match p.file_name() {
         Some(n) => redact_credentials(&n.to_string_lossy()),
         None => {
@@ -259,6 +335,9 @@ pub fn redact_credentials(s: &str) -> String {
 /// up, and going BACK to the folder one came down from (issue 40: "Back navigation does not restore selection of the previously
 /// opened subfolder"). `None` when `to` is another place, or `from` has no name in it (a drive's root, a place that is no path).
 pub fn came_from(from: &Location, to: &Location) -> Option<String> {
+    if from.cloud_address().is_some() && from.parent().as_ref() == Some(to) {
+        return child_toward(from, to);
+    }
     let (child, parent) = (from.path()?, to.path()?);
     let spelled = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
     if spelled(child.parent()?) != spelled(parent) {
@@ -271,6 +350,15 @@ pub fn came_from(from: &Location, to: &Location) -> Option<String> {
 /// one to select after going up to `to` in one step, as a click on a folder of the address bar does (issue 1003). `None` when `to`
 /// is not above `from`.
 pub fn child_toward(from: &Location, to: &Location) -> Option<String> {
+    if let Some(address) = from.cloud_address() {
+        let from = CloudPath::parse(address)?;
+        let to = CloudPath::parse(to.cloud_address()?)?;
+        if from.remote() != to.remote() {
+            return None;
+        }
+        let rest = if to.path().is_empty() { from.path() } else { from.path().strip_prefix(to.path())?.strip_prefix('/')? };
+        return rest.split('/').next().filter(|s| !s.is_empty()).map(str::to_owned);
+    }
     let (from, to) = (from.path()?, to.path()?);
     let spelled = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
     let target = spelled(to);
@@ -415,6 +503,26 @@ mod tests {
         assert_eq!(sh(r"::{A}\Docs").parent(), Some(sh("::{A}")));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn saved_search_files_are_shell_locations() {
+        let path = r"C:\Users\x\Saved Searches\Pictures.SEARCH-MS";
+        let loc = Location::Shell { parsing: path.into(), name: "Pictures".into() };
+        assert_eq!(Location::from_shell_name(path), Some(loc.clone()));
+        assert_eq!(loc.parent(), Some(Location::Path(PathBuf::from(r"C:\Users\x\Saved Searches"))));
+        assert_eq!(Location::from_shell_name(r"C:\Users\x\Pictures.search-ms.txt"), None);
+        assert_eq!(Location::from_shell_name("Pictures.search-ms"), None);
+        assert_eq!(Location::from_shell_name(r"C:\Users\x\Pictures.search-ms\"), None);
+        assert_eq!(Location::from_shell_name(r#""C:\Users\x\Saved Searches\Pictures.SEARCH-MS""#), Some(loc.clone()));
+        assert_eq!(Location::from_shell_name(r"C:\Users\x\Pictures.library-ms"), None);
+        // a search in a library has no folder of its own, and Up goes back to the library
+        let file = Path::new("libs").join("Pictures.library-ms");
+        let search = Location::Search { root: file.clone(), query: "cat".into() };
+        assert_eq!(search.path(), None);
+        assert_eq!(search.parent(), Some(Location::Library { file, name: "Pictures".into() }));
+        assert_eq!(Location::searched(PathBuf::new()), Location::Home);
+    }
+
     #[test]
     fn shell_titles() {
         let l = |name: &str| Location::Shell { parsing: r"::{A}\Foo".into(), name: name.into() };
@@ -433,6 +541,34 @@ mod tests {
         assert_eq!(up(r"C:\aaç"), Some(Location::Path(PathBuf::from(r"C:\"))));
         assert_eq!(up(r"\\wsl.localhost\Ubuntu"), Some(Location::Home));
         assert_eq!(up("ftp://host"), Some(Location::Home));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cloud_history_keeps_the_root_out_of_file_operations() {
+        let root = Location::Path("rclone:Work:".into());
+        let photos = Location::Path("rclone:Work:Photos".into());
+        let mut history = History::new(root.clone());
+        history.navigate(Location::Path(r"RCLONE:Work:\Photos\İzmir".into()));
+        assert_eq!(history.current().parent(), Some(photos.clone()));
+        assert_eq!(photos.parent(), Some(root.clone()));
+        assert_eq!(root.parent(), Some(Location::Home));
+        assert_eq!(child_toward(history.current(), &root).as_deref(), Some("Photos"));
+        assert_eq!(came_from(history.current(), &photos).as_deref(), Some("İzmir"));
+        assert_eq!(photos.title(), "Photos");
+        history.back();
+        assert_eq!(history.current(), &root);
+        history.forward();
+        assert_eq!(history.current(), &Location::Path("rclone:Work:Photos/İzmir".into()));
+        assert!(history.current().path().is_none());
+        assert!(Location::Path("rclone:C:foo".into()).path().is_none());
+    }
+
+    #[test]
+    fn a_search_goes_up_to_where_it_was_started() {
+        let search = |root: &str| Location::Search { root: root.into(), query: "a".into() };
+        assert_eq!(search("").parent(), Some(Location::Home));
+        assert_eq!(search("/docs").parent(), Some(Location::Path("/docs".into())));
     }
 
     #[test]
@@ -511,6 +647,9 @@ mod tests {
 pub fn clean_path(p: &Path) -> PathBuf {
     const B: char = '\\';
     let Some(s) = p.to_str() else { return p.to_path_buf() };
+    if cfg!(windows) && is_cloud(p) {
+        return CloudPath::parse(p).map_or_else(|| p.to_path_buf(), |c| c.address());
+    }
     let lower = s.to_ascii_lowercase();
     let verbatim = s.starts_with("\\\\?\\") || s.starts_with("\\\\.\\");
     if s.contains("://") || lower.starts_with("shell:") || s.starts_with("::") || verbatim {
@@ -765,5 +904,14 @@ mod unix_tests {
         assert_eq!(display_name(Path::new("/")), "/");
         assert_eq!(display_name(Path::new("/Users/ali/Öğrenci")), "Öğrenci");
         assert_eq!(display_name(Path::new("/Volumes/Yedek/")), "Yedek");
+    }
+
+    #[test]
+    fn a_pinned_network_address_reads_as_a_name() {
+        assert_eq!(pin_name(Path::new("smb://ana@nas:4450/docs/Relat%C3%B3rios%20%231")), "Relatórios #1");
+        assert_eq!(pin_name(Path::new("smb://nas/docs/a+b%2525")), "a+b%25");
+        assert_eq!(pin_name(Path::new("smb://nas/docs/")), "docs");
+        assert_eq!(pin_name(Path::new("smb://ana:secret@nas/")), "nas");
+        assert_eq!(pin_name(Path::new("/home/ana/50%25")), "50%25");
     }
 }

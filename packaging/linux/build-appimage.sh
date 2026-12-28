@@ -69,7 +69,7 @@ cp "$APPDIR/rustyfiles.png" "$APPDIR/.DirIcon"
 
 # The root desktop entry is what AppImage integration installs: Exec is the bare program
 # name, which AppRun resolves from the bundled usr/bin.
-sed 's|^Exec=.*|Exec=rustyfiles|' packaging/linux/rustyfiles.desktop > "$APPDIR/rustyfiles.desktop"
+sed 's|^Exec=.*|Exec=rustyfiles %U|' packaging/linux/rustyfiles.desktop > "$APPDIR/rustyfiles.desktop"
 cp "$APPDIR/rustyfiles.desktop" "$APPDIR/usr/share/applications/rustyfiles.desktop"
 
 cat > "$APPDIR/AppRun" <<'EOF'

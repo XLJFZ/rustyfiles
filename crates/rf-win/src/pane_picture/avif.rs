@@ -12,7 +12,7 @@ impl Drop for Decoder {
     }
 }
 
-pub(super) fn preview(factory: &IWICImagingFactory, path: &Path, size: u32) -> Option<Bgra> {
+pub(super) fn preview(factory: &IWICImagingFactory, path: &Path, size: u32) -> Option<(Bgra, (u32, u32))> {
     const LIMIT: u64 = 64 << 20;
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > LIMIT {
@@ -26,7 +26,7 @@ pub(super) fn preview(factory: &IWICImagingFactory, path: &Path, size: u32) -> O
     decode(factory, &bytes, size)
 }
 
-fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra> {
+fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<(Bgra, (u32, u32))> {
     // The decoder owns the image and ICC data. Its memory IO borrows bytes for this call.
     unsafe {
         let ptr = avifDecoderCreate();
@@ -51,6 +51,12 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra>
         if src.transformFlags & (AVIF_TRANSFORM_CLAP | AVIF_TRANSFORM_PASP) != 0 {
             return None;
         }
+        // avifImageScale changes the dimensions in place. The pane needs the original, upright size.
+        let original = if src.transformFlags & AVIF_TRANSFORM_IROT != 0 && matches!(src.irot.angle, 1 | 3) {
+            (src.height, src.width)
+        } else {
+            (src.width, src.height)
+        };
         let side = size.clamp(1, 4096);
         let target = fitted(src.width, src.height, side);
         // A tiled P3 export loses highlights if we shrink the YUV planes first.
@@ -58,7 +64,7 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra>
             && src.colorPrimaries == 12 && src.transferCharacteristics == 13
             && src.transformFlags == 0 && side <= 2048 && target != (src.width, src.height)
         {
-            return fit_p3(src, target, (*ptr).maxThreads);
+            return Some((fit_p3(src, target, (*ptr).maxThreads)?, original));
         }
         // Reducing YUV all the way to a small preview loses colour detail before
         // the P3 transform (#4855). Finish the fit in RGB, bounded to 1024 px.
@@ -137,9 +143,9 @@ fn decode(factory: &IWICImagingFactory, bytes: &[u8], size: u32) -> Option<Bgra>
             }
             let (width, height) = buf.dimensions();
             data = buf.into_raw();
-            return Some(Bgra { width, height, data });
+            return Some((Bgra { width, height, data }, original));
         }
-        Some(Bgra { width: w, height: h, data })
+        Some((Bgra { width: w, height: h, data }, original))
     }
 }
 
@@ -326,7 +332,8 @@ mod tests {
         ensure_com();
         let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
         let file = include_bytes!("../../tests/data/grid.avif");
-        let b = decode(&factory, file, 120).unwrap();
+        let (b, original) = decode(&factory, file, 120).unwrap();
+        assert_eq!(original, (240, 200));
         assert_eq!((b.width, b.height), (120, 100));
         assert!(b.data[2] > 200 && b.data[1] < 25 && b.data[0] < 25);
         assert!(decode(&factory, &file[..16], 120).is_none());

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Console::{CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler};
-use windows::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
 use windows::core::{BOOL, PCWSTR};
 
@@ -23,15 +23,24 @@ use crate::winro;
 pub struct Names {
     pub shell_ready: String,
     pub escape: String,
+    pub guard_mutex: String,
 }
 
 impl Names {
     pub fn real() -> Names {
-        Names { shell_ready: "ShellReadyEvent".into(), escape: "Local\\rustyfiles-shellguard-escape".into() }
+        Names {
+            shell_ready: "ShellReadyEvent".into(),
+            escape: "Local\\rustyfiles-shellguard-escape".into(),
+            guard_mutex: "Local\\rustyfiles-shellguard-instance".into(),
+        }
     }
 
     pub fn test() -> Names {
-        Names { shell_ready: "Local\\rustyfiles-test-ShellReadyEvent".into(), escape: "Local\\rustyfiles-test-shellguard-escape".into() }
+        Names {
+            shell_ready: "Local\\rustyfiles-test-ShellReadyEvent".into(),
+            escape: "Local\\rustyfiles-test-shellguard-escape".into(),
+            guard_mutex: "Local\\rustyfiles-test-shellguard-instance".into(),
+        }
     }
 }
 
@@ -41,18 +50,31 @@ pub const PANIC_ACK_MS: u64 = 3_000;
 pub struct RealSession {
     names: Names,
     ready: Option<isize>,
+    guard_mutex: Option<isize>,
     panic_ack_ms: u64,
 }
 
 impl RealSession {
     pub fn new(names: Names) -> RealSession {
-        RealSession { names, ready: None, panic_ack_ms: PANIC_ACK_MS }
+        RealSession { names, ready: None, guard_mutex: None, panic_ack_ms: PANIC_ACK_MS }
     }
 
     /// For tests: how long to wait for a guard's answer to `--panic`.
     pub fn with_panic_ack_ms(mut self, ms: u64) -> RealSession {
         self.panic_ack_ms = ms;
         self
+    }
+}
+
+impl Drop for RealSession {
+    fn drop(&mut self) {
+        self.release_identity();
+        if let Some(h) = self.guard_mutex.take() {
+            // SAFETY: `h` was returned by `CreateMutexW` and is closed once.
+            unsafe {
+                let _ = CloseHandle(HANDLE(h as *mut _));
+            }
+        }
     }
 }
 
@@ -75,6 +97,8 @@ unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> BOOL {
 pub fn install_end_session_handler() {
     // SAFETY: `on_ctrl` is a plain function that only sets an atomic and an event.
     unsafe {
+        // (started again in a process group of its own, the guard had Ctrl+C off, and so had every program of its session: issue 3318)
+        let _ = SetConsoleCtrlHandler(None, false);
         let _ = SetConsoleCtrlHandler(Some(on_ctrl), true);
     }
 }
@@ -153,10 +177,54 @@ impl Session for RealSession {
         }
     }
 
+    fn claim_guard_instance(&mut self) -> bool {
+        if self.guard_mutex.is_some() {
+            return true;
+        }
+        let name = wide(&self.names.guard_mutex);
+        // SAFETY: `name` is NUL-terminated.
+        let Ok(h) = (unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }) else {
+            // Fail open if the kernel refuses to create the mutex so the user is not left without a shell.
+            return true;
+        };
+        // SAFETY: reads the thread's last error right after `CreateMutexW`.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // Another live guard holds the mutex in this session: release our handle and let it own the session.
+            // SAFETY: `h` was returned by `CreateMutexW` above.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return false;
+        }
+        self.guard_mutex = Some(h.0 as isize);
+        true
+    }
+
     fn session_ending(&mut self) -> bool {
         // The console control handler is not called in a process that has loaded user32 (this one has), so the
         // session's own "shutting down" flag is the reliable sign.
         // SAFETY: a plain metric query.
         signals::ending() || unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_instance_mutex_allows_one_owner_and_releases_on_drop() {
+        let names = Names {
+            shell_ready: format!("Local\\rustyfiles-test-ready-{}", std::process::id()),
+            escape: format!("Local\\rustyfiles-test-escape-{}", std::process::id()),
+            guard_mutex: format!("Local\\rustyfiles-test-guard-mutex-{}", std::process::id()),
+        };
+        let mut first = RealSession::new(names.clone());
+        let mut second = RealSession::new(names.clone());
+        assert!(first.claim_guard_instance(), "first guard claims the session mutex");
+        assert!(first.claim_guard_instance(), "repeat call by the same guard stays idempotent");
+        assert!(!second.claim_guard_instance(), "second guard sees the first guard already running");
+        drop(first);
+        assert!(second.claim_guard_instance(), "after the first guard drops, the next guard can claim it");
     }
 }

@@ -22,10 +22,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel::{self as geo, CloseCause};
 use rf_win::dock::preview as place;
@@ -415,11 +414,17 @@ pub fn open(req: MenuRequest, cx: &mut App) {
     .detach();
 }
 
-/// What the menu is placed from: the island's monitor's scale and work area and the island's glass.
+/// What the menu is placed from: the island's monitor's scale and work area and the island's glass coordinate facing the desktop.
 fn basis_of(mon: MonId, kind: host::Kind, cx: &App) -> Option<(f32, Rect, i32)> {
     let (scale, work) = host::monitor_work(cx)?;
-    let glass = host::current_glass_rect_on(mon, kind, cx)?;
-    Some((scale, work, if host::vertical(cx) { glass.left } else { glass.top }))
+    let glass = if kind == host::Kind::Middle { host::popup_glass_rect_on(mon, cx)? } else { host::current_glass_rect_on(mon, kind, cx)? };
+    let coord = match host::dock_edge(cx) {
+        rf_win::dock::layout::DockEdge::Bottom => glass.top,
+        rf_win::dock::layout::DockEdge::Top => glass.bottom,
+        rf_win::dock::layout::DockEdge::Right => glass.left,
+        rf_win::dock::layout::DockEdge::Left => glass.right,
+    };
+    Some((scale, work, coord))
 }
 
 fn on_window_close(cx: &mut App) {
@@ -484,14 +489,22 @@ fn open_now(req: MenuRequest, cx: &mut App) {
     let k = if req.kind == host::Kind::Middle { host::size_on(req.mon, cx) } else { host::side_size_on(req.mon, cx) };
     // (a right click on the empty glass of a bottom dock opens the menu at the pointer, as a context menu: placed above the glass as from
     // an icon, it stood the room an icon grows into and the pointer's height in the glass above the click, issue 2069)
-    let at_pointer = (req.spot == Spot::Glass && !host::vertical(cx)).then(geo::cursor).flatten();
+    let at_pointer = (req.spot == Spot::Glass && host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Bottom).then(geo::cursor).flatten();
     let rect = if let Some(c) = at_pointer {
         place::at_pointer(c, (w, h), scale, work)
-    } else if host::vertical(cx) {
-        let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
-        place::beside_icon(y, glass_top, (w, h), scale, k, work)
     } else {
-        place::above_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work)
+        match host::dock_edge(cx) {
+            rf_win::dock::layout::DockEdge::Bottom => place::above_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work),
+            rf_win::dock::layout::DockEdge::Top => place::below_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work),
+            rf_win::dock::layout::DockEdge::Right => {
+                let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
+                place::beside_icon(y, glass_top, (w, h), scale, k, work)
+            }
+            rf_win::dock::layout::DockEdge::Left => {
+                let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
+                place::beside_icon_right(y, glass_top, (w, h), scale, k, work)
+            }
+        }
     };
     host_g(cx).rect = rect;
     cx.spawn(async move |cx| {
@@ -622,6 +635,7 @@ impl MenuView {
     }
 
     fn on_open(&mut self, items: Vec<Item>, ime: Option<ImeMenu>, island: Rc<RefCell<IslandGlass>>, cx: &mut Context<Self>) {
+        self.retire_ime(cx);
         self.items = items;
         self.ime = ime;
         self.island = island;
@@ -654,8 +668,17 @@ impl MenuView {
         self.popup = None;
         self._watch = None;
         self.items.clear();
+        self.retire_ime(cx);
         self.hot = None;
         cx.notify();
+    }
+
+    /// Drops any decoded IME menu icons and retires them from GPUI's sprite atlas.
+    fn retire_ime(&mut self, cx: &mut Context<Self>) {
+        if let Some(ime) = self.ime.take() {
+            let images: Vec<std::sync::Arc<RenderImage>> = ime.icons.into_iter().flatten().collect();
+            super::tray_strip::retire(images, cx);
+        }
     }
 
     fn live(&self) -> bool {
@@ -680,7 +703,17 @@ impl MenuView {
         }
         let before = super::control::MenuSettings::of(cx.global::<crate::settings::Settings>());
         match row {
-            Row::TaskManager => super::actions::open_task_manager(),
+            Row::TaskManager => {
+                if crate::settings::other_task_manager() {
+                    // Wait for the menu to give up the foreground before opening another program than Windows' own.
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;
+                        super::actions::open_task_manager();
+                    }).detach();
+                } else {
+                    super::actions::open_task_manager();
+                }
+            }
             Row::ShowDesktop => {
                 // (after the menu is away: it is in front now, and the windows are counted as they are when it is gone)
                 cx.spawn(async move |_, cx| {
@@ -704,7 +737,7 @@ impl MenuView {
             Row::Magnify(m) => crate::settings::update(cx, move |st| st.dock_magnify = m),
             Row::DockSettings => {
                 rf_win::look::win::allow_any_foreground();
-                super::actions::run_rustyfiles(vec!["--settings=dock".to_string()]);
+                super::actions::run_rustyfiles(vec!["--settings=dock/dock".to_string()]);
             }
             Row::Page(p) => super::panel_parts::open_uri(p.uri()),
             Row::MoreKeyboard => super::panel_parts::open_uri(Page::Language.uri()),
@@ -848,14 +881,14 @@ fn label(row: Row) -> (Option<L>, String, Option<&'static str>) {
         Row::ShowDesktop => (Some(L::Monitor), t!("Masaüstünü göster").to_string(), Some(t!("Çift tık"))),
         Row::Shown(s) => (None, super::status_card::name(s).to_string(), None),
         Row::DesktopStrip => (None, t!("Masaüstünü göster şeridi").to_string(), None),
-        Row::TrayCompact => (None, t!("Sıkışık tepsi").to_string(), None),
+        Row::TrayCompact => (None, t!("Tepsi simgeleri sık dursun").to_string(), None),
         Row::TrayTwoRows => (None, t!("Tepsi iki satırda").to_string(), None),
-        Row::TrayAllIcons => (None, t!("Tepsi simgelerinin tümü adada").to_string(), None),
+        Row::TrayAllIcons => (None, t!("Tüm tepsi simgeleri adada (^ paneli olmadan)").to_string(), None),
         Row::AutoHide => (None, t!("Dock'u otomatik gizle").to_string(), None),
         Row::LockIcons => (None, t!("Simgeleri kilitle").to_string(), None),
         Row::Labels => (None, t!("İkonların altında adlar").to_string(), None),
         Row::Magnify(DockMagnify::Off) => (None, t!("Kapalı").to_string(), None),
-        Row::Magnify(DockMagnify::Highlight) => (None, t!("Highlight").to_string(), None),
+        Row::Magnify(DockMagnify::Highlight) => (None, t!("Yalnızca vurgu").to_string(), None),
         Row::Magnify(DockMagnify::Subtle) => (None, t!("Hafif").to_string(), None),
         Row::Magnify(DockMagnify::Full) => (None, t!("Tam").to_string(), None),
         Row::DockSettings => (Some(L::Settings), t!("Dock ayarları").to_string(), None),
@@ -899,7 +932,7 @@ impl Render for MenuView {
             window.request_animation_frame();
         }
         let (hover, text, secondary, line) = (pal.hover_fill().hsla(), pal.text().hsla(), pal.text_secondary().hsla(), pal.separator().hsla());
-        let accent: Hsla = gpui_kit::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
+        let accent: Hsla = gpui::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
         let mut column = v_flex().size_full().p(px(PAD)).opacity(frame.opacity).mt(px(frame.drop_px));
         for item in self.items.clone() {
             column = column.child(match item {
@@ -912,9 +945,9 @@ impl Render for MenuView {
                     let lang = ime.and_then(|m| m.langs.get(ix)).cloned().unwrap_or_default();
                     let code = ime.and_then(|m| m.codes.get(ix)).cloned().unwrap_or_default();
                     let lead: AnyElement = match ime.and_then(|m| m.icons.get(ix).cloned().flatten()) {
-                        Some(icon) => gpui_kit::img(icon).size(px(20.)).into_any_element(),
+                        Some(icon) => gpui::img(icon).size(px(20.)).into_any_element(),
                         None if !code.is_empty() => div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(code).into_any_element(),
-                        None => Icon::new(L::Keyboard).size(px(18.)).text_color(text).into_any_element(),
+                        None => Icon::new(L::Keyboard).size(icon::LG).text_color(text).into_any_element(),
                     };
                     h_flex()
                         .id(SharedString::from(format!("island-menu-{row:?}")))
@@ -970,9 +1003,9 @@ impl Render for MenuView {
                         text_of = text_of.replace("{ime}", name);
                     }
                     let lead: AnyElement = match (tick, glyph) {
-                        (Some(true), _) => Icon::new(L::Check).size(px(16.)).text_color(text).into_any_element(),
+                        (Some(true), _) => Icon::new(L::Check).size(icon::MD).text_color(text).into_any_element(),
                         (Some(false), _) | (None, None) => div().size(px(16.)).into_any_element(),
-                        (None, Some(g)) => Icon::new(g).size(px(16.)).text_color(text).into_any_element(),
+                        (None, Some(g)) => Icon::new(g).size(icon::MD).text_color(text).into_any_element(),
                     };
                     h_flex()
                         .id(SharedString::from(format!("island-menu-{row:?}")))
@@ -1017,10 +1050,12 @@ impl Render for MenuView {
                     .into_any_element(),
             });
         }
+        let font = host::dock_font(cx);
         div()
             .id("island-menu")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .bg(fill)
             .text_color(text)
             .text_size(px(13.))

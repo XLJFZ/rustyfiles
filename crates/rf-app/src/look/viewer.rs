@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui_kit::{AnyElement, App, Modifiers, SharedString, Window};
+use gpui::{AnyElement, App, Modifiers, Pixels, SharedString, Window};
 
 /// Dosyanın başından okunan bayt sayısı (tür tanıma için).
 pub const HEAD_LEN: usize = 16 * 1024;
@@ -128,6 +128,9 @@ pub trait Viewer: 'static {
     fn more_menu(&self) -> Vec<MoreItem> {
         vec![]
     }
+    /// How far down the window its open "More" menu reaches (0 when closed), told before each `render`. For a viewer that shows its
+    /// content in a window of its own, which would cover the menu.
+    fn menu_reaches(&mut self, _bottom: Pixels, _cx: &mut App) {}
     /// Pencerenin işlemediği (değiştiricili) tuşlar; işlendiyse true.
     fn on_key(&mut self, _key: &str, _mods: &Modifiers, _window: &mut Window, _cx: &mut App) -> bool {
         false
@@ -137,7 +140,25 @@ pub trait Viewer: 'static {
 
 /// Öncelik sırasıyla ilk işleyebilen görüntüleyici (eşit öncelikte kayıt sırası); hiçbiri yoksa Bilgi kartı.
 pub fn pick(probe: &Probe) -> Box<dyn Viewer> {
+    pick_from(super::viewers::all(), probe)
+}
+
+/// [`pick`] with the viewers that the user turned on in Settings.
+pub fn pick_for(probe: &Probe, cx: &mut App) -> Box<dyn Viewer> {
+    pick_from(viewers_for(super::config::get(cx)), probe)
+}
+
+#[cfg_attr(not(windows), allow(unused_variables, unused_mut))]
+fn viewers_for(settings: &super::config::LookSettings) -> Vec<Box<dyn Viewer>> {
     let mut all = super::viewers::all();
+    #[cfg(windows)]
+    if settings.look_f3d {
+        all.push(Box::new(super::viewers::f3d::F3dViewer::default()));
+    }
+    all
+}
+
+fn pick_from(mut all: Vec<Box<dyn Viewer>>, probe: &Probe) -> Box<dyn Viewer> {
     all.sort_by_key(|v| std::cmp::Reverse(v.priority()));
     all.into_iter().find(|v| v.can_handle(probe)).unwrap_or_else(|| Box::new(super::viewers::info::InfoCard::default()))
 }
@@ -164,11 +185,27 @@ mod tests {
         assert!(looks_like_text(b"col1\tcol2\r\nx\ty\r\n\x1b[31mred\x1b[0m"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn f3d_is_asked_only_when_it_is_turned_on() {
+        use crate::look::config::LookSettings;
+        let has_f3d = |s: &LookSettings| viewers_for(s).iter().any(|v| v.name() == "f3d");
+        assert!(!has_f3d(&LookSettings::default()), "off by default");
+        assert!(has_f3d(&LookSettings { look_f3d: true, ..Default::default() }));
+    }
+
     #[test]
     fn picks_by_priority() {
         assert_eq!(pick(&probe("a.svg", b"<svg")).name(), "image");
         assert_eq!(pick(&probe("a.zip", b"PK\x03\x04")).name(), "archive");
         // office files are zips, a database is known by its first bytes; HTML is drawn, not listed
+        assert_eq!(pick(&probe("book.EPUB", b"PK\x03\x04\x14\0\0\0")).name(), "document");
+        let mut mobi_header = [0; 78];
+        mobi_header[60..68].copy_from_slice(b"BOOKMOBI");
+        for name in ["book.MOBI", "book.azw", "book.azw3", "book.prc"] {
+            assert_eq!(pick(&probe(name, &mobi_header)).name(), "document");
+        }
+        assert_eq!(pick(&probe("other.azw3", &[0; 78])).name(), "hex");
         assert_eq!(pick(&probe("rapor.docx", b"PK\x03\x04")).name(), "document");
         // (a UYAP document is a zip too: it is read as a document, not listed as an archive)
         assert_eq!(pick(&probe("dilekce.udf", b"PK\x03\x04")).name(), "document");

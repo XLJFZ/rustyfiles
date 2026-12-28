@@ -132,6 +132,12 @@ impl State {
     pub fn toggle_show_desktop(&mut self, z: &[Win], now: &[Now]) -> Action {
         match &self.current {
             Some(r) if r.kind == Kind::ShowDesktop => {
+                let restored = r.windows.iter().any(|h| now.iter().any(|n| n.hwnd == *h && n.exists && !n.minimized));
+                if restored {
+                    // A taskbar click ends the old Show Desktop cycle; the next Win+D starts a fresh one like Explorer.
+                    self.current = None;
+                    return self.minimize(Kind::ShowDesktop, z);
+                }
                 let any_minimized = r.windows.iter().any(|h| now.iter().any(|n| n.hwnd == *h && n.exists && n.minimized));
                 if any_minimized || r.windows.is_empty() {
                     return self.undo(now);
@@ -252,6 +258,16 @@ mod tests {
         let n = now(&[(10, true, false), (20, true, false)]);
         assert_eq!(s.toggle_show_desktop(&[win(10), win(20)], &n), Action::Minimize { windows: vec![10, 20], raise_desktop: true });
         assert!(s.showing());
+    }
+
+    #[test]
+    fn a_taskbar_restored_window_starts_a_fresh_show_desktop_cycle() {
+        let mut s = State::default();
+        s.toggle_show_desktop(&[win(10), win(20)], &[]);
+        let n = now(&[(10, true, true), (20, true, false)]);
+        assert_eq!(s.toggle_show_desktop(&[win(20)], &n), Action::Minimize { windows: vec![20], raise_desktop: true });
+        assert_eq!(s.remembered(), [20]);
+        assert_eq!(s.toggle_show_desktop(&[], &now(&[(20, true, true)])), Action::Restore { windows: vec![20], lower_desktop: true });
     }
 
     #[test]

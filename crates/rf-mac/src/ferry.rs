@@ -204,6 +204,7 @@ impl From<NetStatus> for FerryStatus {
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi::export(Display)]
 pub enum FerryError {
     #[error("{message}")]
     Network { message: String },

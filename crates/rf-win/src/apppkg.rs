@@ -7,7 +7,15 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
+#[cfg(windows)]
 mod vector;
+/// Vector icons are drawn with resvg, which only the Windows build has here: elsewhere an icon that is no bitmap is left out.
+#[cfg(not(windows))]
+mod vector {
+    pub(super) fn render(_zip: &mut super::Zip, _arsc: &[u8], _xml: &[u8], _size: u32) -> Option<Vec<u8>> {
+        None
+    }
+}
 
 /// The kind of package (the card names it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

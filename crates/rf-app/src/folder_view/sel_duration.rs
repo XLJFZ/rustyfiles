@@ -119,6 +119,7 @@ fn selection_key(generation: u64, entries_gen: u64, selected: &HashSet<u32>, mar
 
 #[derive(Default)]
 pub(super) struct SelDurationState {
+    fast_key: Option<(u64, u64, u64, bool)>,
     key: Option<SelectionKey>,
     result: Option<SelectionDuration>,
     job_gen: u64,
@@ -374,6 +375,7 @@ impl FolderView {
             c.store(true, Ordering::Relaxed);
         }
         self.sel_dur._task = None;
+        self.sel_dur.fast_key = None;
         self.sel_dur.key = None;
         self.sel_dur.result = None;
         self.sel_dur.job_gen = self.sel_dur.job_gen.wrapping_add(1);
@@ -385,7 +387,8 @@ impl FolderView {
 
     pub(crate) fn sync_selection_duration(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if !enabled || self.loading || self.selected.is_empty() {
-            if self.sel_dur.key.is_some()
+            if self.sel_dur.fast_key.is_some()
+                || self.sel_dur.key.is_some()
                 || self.sel_dur.result.is_some()
                 || self.sel_dur.cancel.is_some()
                 || self.sel_dur._task.is_some()
@@ -395,8 +398,14 @@ impl FolderView {
             return;
         }
 
+        let fast = (self.generation, self.entries_gen, self.selection_gen, self.marquee.is_some());
+        if self.sel_dur.fast_key == Some(fast) {
+            return;
+        }
+
         let key = selection_key(self.generation, self.entries_gen, &self.selected, self.marquee.is_some());
         if self.sel_dur.key == Some(key) {
+            self.sel_dur.fast_key = Some(fast);
             return;
         }
 
@@ -408,6 +417,7 @@ impl FolderView {
         };
         let Some(check_network) = check_network else {
             self.sel_duration_reset();
+            self.sel_dur.fast_key = Some(fast);
             self.sel_dur.key = Some(key);
             return;
         };
@@ -427,6 +437,7 @@ impl FolderView {
 
         if candidates.is_empty() {
             self.sel_duration_reset();
+            self.sel_dur.fast_key = Some(fast);
             self.sel_dur.key = Some(key);
             return;
         }
@@ -473,6 +484,7 @@ impl FolderView {
         self.sel_dur._task = None;
         self.sel_dur.job_gen = self.sel_dur.job_gen.wrapping_add(1);
         let my_gen = self.sel_dur.job_gen;
+        self.sel_dur.fast_key = Some(fast);
         self.sel_dur.key = Some(key);
 
         if todo.is_empty() || self.marquee.is_some() || todo.len() > MAX_FAST_PROBE {
@@ -564,31 +576,38 @@ impl FolderView {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use parking_lot::Mutex;
-    use rf_core::propcols::{PropCache, PropCell, PropValue};
-    use rf_win::propcols::{BatchEnd, FakeSource, ReadFail};
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
-    use super::{
-        DURATION_PROP, MAX_FAST_WORKERS, MAX_SHELL_FALLBACK, MediaCandidate, fast_worker_count, gather_durations, hms_text, is_media_ext,
-        read_fast_local_100ns, selection_key, ticks_of,
+    use super::{MAX_FAST_WORKERS, fast_worker_count, is_media_ext, selection_key};
+    // Only the Windows batch reader uses FakeSource and its test fixtures (#5071).
+    #[cfg(windows)]
+    use {
+        std::path::{Path, PathBuf},
+        std::sync::Arc,
+        std::sync::atomic::{AtomicBool, Ordering},
+        parking_lot::Mutex,
+        rf_core::propcols::{PropCache, PropCell, PropValue},
+        rf_win::propcols::{BatchEnd, FakeSource, ReadFail},
+        super::{DURATION_PROP, MAX_SHELL_FALLBACK, MediaCandidate, gather_durations, hms_text, read_fast_local_100ns, ticks_of},
     };
 
+    // Only the Windows duration tests need temporary clips (#5071).
+    #[cfg(windows)]
     fn candidates(base: &Path, count: usize) -> Vec<MediaCandidate> {
         (0..count)
             .map(|i| MediaCandidate { path: base.join(format!("clip{i}.mp4")), size: 1024 + i as u64, modified_ms: 5_000 + i as i64 })
             .collect()
     }
 
+    // Only the Windows duration tests need temporary clips (#5071).
+    #[cfg(windows)]
     fn clip_index(path: &Path) -> usize {
         path.file_stem().unwrap().to_string_lossy().strip_prefix("clip").unwrap().parse().unwrap()
     }
 
     /// Builds a minimal valid MP4 (`ftyp` + `moov/mvhd` v0) lasting `ms` milliseconds.
+    // Only the Windows duration tests need temporary clips (#5071).
+    #[cfg(windows)]
     fn make_mp4(ms: u32) -> Vec<u8> {
         let mut ftyp = Vec::with_capacity(16);
         ftyp.extend_from_slice(&16u32.to_be_bytes());
@@ -607,8 +626,12 @@ mod tests {
         out
     }
 
+    // Only the Windows duration tests need temporary clips (#5071).
+    #[cfg(windows)]
     struct TempCleanup(Vec<PathBuf>);
 
+    // Only the Windows duration tests need temporary clips (#5071).
+    #[cfg(windows)]
     impl Drop for TempCleanup {
         fn drop(&mut self) {
             for p in &self.0 {
@@ -649,6 +672,8 @@ mod tests {
         assert_ne!(selection_key(1, 2, &a, false), selection_key(1, 2, &b, false));
     }
 
+    // The Linux batch reader never calls FakeSource (#5071).
+    #[cfg(windows)]
     #[test]
     fn gather_durations_sums_50_clips_without_truncation_and_warms_cache() {
         let cache = Mutex::new(PropCache::with_cap(100));
@@ -677,6 +702,8 @@ mod tests {
         assert_eq!(cached_counted, 50);
     }
 
+    // The Linux batch reader never calls FakeSource (#5071).
+    #[cfg(windows)]
     #[test]
     fn gather_durations_handles_timeout_backoff_errors_and_cancellation() {
         // Part 1: timeout invokes on_timeout without caching empty; unavailable & empty cache empty; valid clips sum.
@@ -753,6 +780,8 @@ mod tests {
         assert_eq!(net_counted, 0);
     }
 
+    // The Linux batch reader never calls FakeSource (#5071).
+    #[cfg(windows)]
     #[test]
     fn gather_durations_fast_path_reads_real_file_without_touching_shell_fallback() {
         let mp4 = make_mp4(1_600); // exact 1.6s = 16_000_000 100-ns ticks (rounds to 00:00:02 per file)
@@ -788,6 +817,8 @@ mod tests {
         assert_eq!(&*hms_text(3_765 * 10_000_000), "01:02:45");
     }
 
+    // The Linux batch reader never calls FakeSource (#5071).
+    #[cfg(windows)]
     #[test]
     fn gather_durations_mixed_phase1_and_fallback_reports_progress_and_caps_shell() {
         // Part 1: Phase 1 hits warm cache and emit immediate progress before Phase 2 resolves misses.
@@ -840,6 +871,8 @@ mod tests {
         assert_eq!(fast_worker_count(4, false, 16), 4);
     }
 
+    // The Linux batch reader never calls FakeSource (#5071).
+    #[cfg(windows)]
     #[test]
     fn gather_durations_phase1_emits_live_progress_on_large_hdd_batch() {
         let cache = Mutex::new(PropCache::with_cap(64));

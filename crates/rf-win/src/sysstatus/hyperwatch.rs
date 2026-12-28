@@ -26,6 +26,8 @@ pub enum Signal {
     UserKey,
     /// The laptop panel's brightness is now this percentage.
     PanelBrightness(u32),
+    /// Caps Lock, Num Lock or Scroll Lock went down (its virtual-key code). Not a volume or media key.
+    LockKey(u16),
 }
 
 /// Whether a virtual-key code is one of the volume and media keys. Pure.
@@ -33,6 +35,22 @@ pub fn is_user_key(vk: u16) -> bool {
     // VK_VOLUME_MUTE 0xAD, VK_VOLUME_DOWN 0xAE, VK_VOLUME_UP 0xAF, VK_MEDIA_NEXT_TRACK 0xB0, VK_MEDIA_PREV_TRACK 0xB1,
     // VK_MEDIA_STOP 0xB2, VK_MEDIA_PLAY_PAUSE 0xB3
     (0xAD..=0xB3).contains(&vk)
+}
+
+/// Whether a virtual-key code is Caps Lock (0x14), Num Lock (0x90) or Scroll Lock (0x91). Pure.
+pub fn is_lock_key(vk: u16) -> bool {
+    matches!(vk, 0x14 | 0x90 | 0x91)
+}
+
+/// Whether the lock of `vk` is on, asked from a thread of the caller's that has no keyboard focus.
+#[cfg(windows)]
+pub fn lock_on(vk: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+    unsafe {
+        // (a thread without the focus keeps the state from its own last look; asking for any key first brings it up to date)
+        let _ = GetKeyState(0);
+        GetKeyState(i32::from(vk)) & 1 != 0
+    }
 }
 
 /// How many of our low-level keyboard hooks are up ([`HookUp`]).
@@ -52,13 +70,17 @@ const WM_HOOKS_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 
 #[cfg(windows)]
 const WM_HOOK_KEY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
+/// To the watch's window: the hook saw a lock key go down (the key in the `WPARAM`).
+#[cfg(windows)]
+const WM_HOOK_LOCK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
+
 /// Posts to the watch's window, if a watch runs. Does not wait.
 #[cfg(windows)]
-fn post(msg: u32) {
+fn post(msg: u32, value: usize) {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     let w = WINDOW.load(Ordering::SeqCst);
     if w != 0 {
-        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(HWND(w as *mut _)), msg, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(HWND(w as *mut _)), msg, WPARAM(value), LPARAM(0)) };
     }
 }
 
@@ -71,7 +93,7 @@ impl HookUp {
     #[allow(clippy::new_without_default)]
     pub fn new() -> HookUp {
         HOOKS.fetch_add(1, Ordering::SeqCst);
-        post(WM_HOOKS_CHANGED);
+        post(WM_HOOKS_CHANGED, 0);
         HookUp(())
     }
 }
@@ -80,15 +102,18 @@ impl HookUp {
 impl Drop for HookUp {
     fn drop(&mut self) {
         HOOKS.fetch_sub(1, Ordering::SeqCst);
-        post(WM_HOOKS_CHANGED);
+        post(WM_HOOKS_CHANGED, 0);
     }
 }
 
 /// A key event the hook was called for. Called from the hook's callback: one comparison, and a post for the few keys that count.
 #[cfg(windows)]
 pub fn key_from_hook(vk: u32, down: bool) {
-    if down && u16::try_from(vk).is_ok_and(is_user_key) {
-        post(WM_HOOK_KEY);
+    let Ok(vk) = u16::try_from(vk) else { return };
+    if down && is_user_key(vk) {
+        post(WM_HOOK_KEY, 0);
+    } else if down && is_lock_key(vk) {
+        post(WM_HOOK_LOCK, usize::from(vk));
     }
 }
 
@@ -200,8 +225,12 @@ unsafe extern "system" fn proc(hwnd: windows::Win32::Foundation::HWND, msg: u32,
             if got != u32::MAX && raw.header.dwType == RIM_TYPEKEYBOARD.0 {
                 let kb = unsafe { raw.data.keyboard };
                 // (a key going down, not its release)
-                if kb.Flags as u32 & RI_KEY_BREAK == 0 && is_user_key(kb.VKey) {
-                    tell(Signal::UserKey);
+                if kb.Flags as u32 & RI_KEY_BREAK == 0 {
+                    if is_user_key(kb.VKey) {
+                        tell(Signal::UserKey);
+                    } else if is_lock_key(kb.VKey) {
+                        tell(Signal::LockKey(kb.VKey));
+                    }
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -212,6 +241,10 @@ unsafe extern "system" fn proc(hwnd: windows::Win32::Foundation::HWND, msg: u32,
         }
         WM_HOOK_KEY => {
             tell(Signal::UserKey);
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_HOOK_LOCK => {
+            tell(Signal::LockKey(wp.0 as u16));
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
@@ -246,6 +279,14 @@ mod tests {
         for vk in [0x41, 0x20, 0x5B, 0xAC, 0xB4] {
             assert!(!is_user_key(vk), "{vk:#x}");
         }
+    }
+
+    #[test]
+    fn the_lock_keys_are_not_volume_keys() {
+        for vk in [0x14, 0x90, 0x91] {
+            assert!(is_lock_key(vk) && !is_user_key(vk), "{vk:#x}");
+        }
+        assert!(!is_lock_key(0x2D) && !is_lock_key(0xAF));
     }
 
     #[test]

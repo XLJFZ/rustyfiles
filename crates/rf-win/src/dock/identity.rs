@@ -256,17 +256,28 @@ pub fn with_process_ids(tasks: Vec<Task>, mut lookup: impl FnMut(u32) -> Option<
 /// another window - see [`with_implicit_ids`]), else the program. Blocks (it opens a handle to every program that has a window): a
 /// worker thread.
 pub fn running_groups() -> Vec<(String, Vec<Task>)> {
-    let tasks = with_process_ids(tasklist::tasks(), process_aumid);
+    running_groups_on(false)
+}
+
+/// [`running_groups`], with `all_desktops` also the windows of the other virtual desktops.
+pub fn running_groups_on(all_desktops: bool) -> Vec<(String, Vec<Task>)> {
+    let tasks = with_process_ids(tasklist::tasks_on(all_desktops), process_aumid);
     tasklist::grouped(with_implicit_ids(tasks, shortcut_ids_of, id_in_use))
+}
+
+fn windows_apps_exe(exe: &std::path::Path) -> Option<(&std::path::Path, &str, String)> {
+    let root = exe.ancestors().find(|p| p.parent().and_then(|d| d.file_name()).is_some_and(|s| s.eq_ignore_ascii_case("WindowsApps")))?;
+    let full = root.file_name()?.to_str()?;
+    if !full.contains('_') { return None; }
+    let relative = exe.strip_prefix(root).ok()?.to_str()?.replace('/', "\\");
+    Some((root, full, relative))
 }
 
 /// A Store desktop app can use a runtime id or no id at all (#3961, #2524). Start uses the manifest entry instead.
 /// Check the installed package and the exact executable, never just a publisher or a file name. Cache by versioned
 /// path so window events do not keep reading the manifest. Called only on the task and pin workers.
 pub(super) fn store_id(exe: &std::path::Path) -> Option<String> {
-    let root = exe.ancestors().find(|p| p.parent().and_then(|d| d.file_name()).is_some_and(|s| s.eq_ignore_ascii_case("WindowsApps")))?;
-    let full = root.file_name()?.to_str()?;
-    if !full.contains('_') { return None; }
+    let (root, full, relative) = windows_apps_exe(exe)?;
     static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<std::path::PathBuf, Option<String>>>> = std::sync::LazyLock::new(Default::default);
     if let Some(id) = CACHE.lock().ok()?.get(exe) {
         return id.clone();
@@ -274,13 +285,44 @@ pub(super) fn store_id(exe: &std::path::Path) -> Option<String> {
     let resolve = || {
         let installed = super::iconload::package_path(full)?;
         if !installed.as_os_str().eq_ignore_ascii_case(root.as_os_str()) { return None; }
-        let relative = exe.strip_prefix(root).ok()?.to_str()?.replace('/', "\\");
         let xml = std::fs::read_to_string(installed.join("AppxManifest.xml")).ok()?;
         crate::apps::manifest_app_id(full, &relative, &xml, true)
     };
     let id = resolve();
     CACHE.lock().ok()?.insert(exe.to_owned(), id.clone());
     id
+}
+
+/// Resolves a saved Store pin's executable, falling back to the newest installed version of the same package family
+/// when an update replaced the old versioned folder (#6251). Keeps `store_id` strict for live window matching.
+pub(super) fn repair_store_id(exe: &std::path::Path) -> Option<String> {
+    resolve_store_pin_id(
+        exe,
+        store_id,
+        |family| {
+            let installed = super::iconload::package_full_names(family);
+            let current = installed.get(super::iconpick::newest_package(&installed)?)?.clone();
+            let dir = super::iconload::package_path(&current)?;
+            Some((current, dir))
+        },
+        |dir| std::fs::read_to_string(dir.join("AppxManifest.xml")).ok(),
+    )
+}
+
+fn resolve_store_pin_id(
+    exe: &std::path::Path,
+    exact: impl FnOnce(&std::path::Path) -> Option<String>,
+    newest: impl FnOnce(&str) -> Option<(String, std::path::PathBuf)>,
+    read_manifest: impl FnOnce(&std::path::Path) -> Option<String>,
+) -> Option<String> {
+    if let Some(id) = exact(exe) {
+        return Some(id);
+    }
+    let (_, full, relative) = windows_apps_exe(exe)?;
+    let family = crate::apps::package_family(full)?;
+    let (current, dir) = newest(&family)?;
+    let xml = read_manifest(&dir)?;
+    crate::apps::manifest_app_id(&current, &relative, &xml, true)
 }
 
 /// Keep explicit package entries, browser sites and commands with their own relaunch target separate.
@@ -299,6 +341,24 @@ fn use_store_id(t: &mut Task, resolve: impl FnOnce(&std::path::Path) -> Option<S
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Asks this PC's own packages: the first Store app with a program of its own is found again through a version that is not installed.
+    #[test]
+    #[ignore = "reads this PC's installed Store apps"]
+    fn live_a_pin_of_an_older_version_finds_the_app() {
+        let family = std::env::var("RF_STORE_FAMILY").unwrap_or_else(|_| "OpenAI.Codex_2p2nqsd0c76g0".into());
+        let dir = crate::dock::iconload::package_dir(&family).expect("the app is installed");
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let parts: Vec<&str> = name.split('_').collect();
+        let old = dir.with_file_name(format!("{}_0.0.0.1_{}_{}_{}", parts[0], parts[2], parts[3], parts[4]));
+        let xml = std::fs::read_to_string(dir.join("AppxManifest.xml")).unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let exe = doc.descendants().find_map(|n| (n.tag_name().name() == "Application").then(|| n.attribute("Executable")).flatten()).unwrap();
+        let (now, then) = (store_id(&dir.join(exe)), repair_store_id(&old.join(exe)));
+        eprintln!("{exe}: {now:?}");
+        assert!(now.is_some());
+        assert_eq!(now, then);
+    }
 
     fn task(hwnd: isize, pid: u32, exe: &str, id: Option<&str>) -> Task {
         Task { hwnd, title: String::new(), pid, exe: Some(PathBuf::from(exe)), app_id: id.map(String::from), minimized: false, relaunch: None }
@@ -337,6 +397,46 @@ mod tests {
     }
 
     #[test]
+    fn stale_store_pin_repairs_through_the_newest_installed_package_of_its_family() {
+        let stale = PathBuf::from(r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.0.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe");
+        let current = "OpenAI.Codex_26.1225.0.0_x64__2p2nqsd0c76g0";
+        let current_dir = PathBuf::from(format!(r"C:\Program Files\WindowsApps\{current}"));
+        let manifest = r#"<Package><Applications><Application Id="App" Executable="app\ChatGPT.exe" /></Applications></Package>"#;
+        let id = resolve_store_pin_id(
+            &stale,
+            |_| None,
+            |family| {
+                assert_eq!(family, "OpenAI.Codex_2p2nqsd0c76g0");
+                Some((current.into(), current_dir.clone()))
+            },
+            |dir| {
+                assert_eq!(dir, current_dir);
+                Some(manifest.into())
+            },
+        );
+        assert_eq!(id.as_deref(), Some("OpenAI.Codex_2p2nqsd0c76g0!App"));
+        // Exact match returns immediately without looking up the family.
+        let exact = resolve_store_pin_id(
+            &stale,
+            |_| Some("OpenAI.Codex_2p2nqsd0c76g0!App".into()),
+            |_| panic!("family lookup not needed"),
+            |_| panic!("manifest read not needed"),
+        );
+        assert_eq!(exact.as_deref(), Some("OpenAI.Codex_2p2nqsd0c76g0!App"));
+        // Uninstalled package, changed executable, or ambiguous manifest entries stay unrepaired.
+        assert_eq!(resolve_store_pin_id(&stale, |_| None, |_| None, |_| panic!("no dir")), None);
+        let other = r#"<Package><Applications><Application Id="App" Executable="app\Other.exe" /></Applications></Package>"#;
+        assert_eq!(resolve_store_pin_id(&stale, |_| None, |_| Some((current.into(), current_dir.clone())), |_| Some(other.into())), None);
+        let dup = r#"<Package><Applications><Application Id="A" Executable="app\ChatGPT.exe" /><Application Id="B" Executable="app\ChatGPT.exe" /></Applications></Package>"#;
+        assert_eq!(resolve_store_pin_id(&stale, |_| None, |_| Some((current.into(), current_dir.clone())), |_| Some(dup.into())), None);
+        // Non-package folders under WindowsApps and paths outside WindowsApps are ignored.
+        let bad = PathBuf::from(r"C:\Program Files\WindowsApps\not_a_package\app\ChatGPT.exe");
+        assert_eq!(resolve_store_pin_id(&bad, |_| None, |_| panic!("invalid package"), |_| panic!("invalid package")), None);
+        let outside = PathBuf::from(r"C:\Apps\ChatGPT.exe");
+        assert_eq!(resolve_store_pin_id(&outside, |_| None, |_| panic!("outside WindowsApps"), |_| panic!("outside WindowsApps")), None);
+    }
+
+    #[test]
     fn store_lookup_respects_sites_other_entries_and_shared_executables() {
         for id in ["MSEdge._crx_123", "Other_family!App", "Firefox:taskbartab"] {
             let mut t = task(1, 10, "host.exe", Some(id));
@@ -346,6 +446,11 @@ mod tests {
         let full = "Sample.App_1.2.3.4_x64__publisherid";
         assert_eq!(crate::apps::manifest_app_id(full, r"app\host.exe", xml, true), None);
         assert_eq!(crate::apps::manifest_app_id(full, r"other\host.exe", xml, true), None);
+        // the second entry is not in Start (ChatGPT, issue 6251): the first is the app, whichever comes first
+        let hidden = r#"<Package xmlns:uap="u"><Applications><Application Id="Two" Executable="app/host.exe"><uap:VisualElements AppListEntry="none"/></Application><Application Id="App" Executable="app/host.exe"><uap:VisualElements/></Application></Applications></Package>"#;
+        assert_eq!(crate::apps::manifest_app_id(full, r"app\host.exe", hidden, true).as_deref(), Some("Sample.App_publisherid!App"));
+        let both = hidden.replace("<uap:VisualElements/>", r#"<uap:VisualElements AppListEntry="none"/>"#);
+        assert_eq!(crate::apps::manifest_app_id(full, r"app\host.exe", &both, true), None);
     }
 
     #[test]

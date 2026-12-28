@@ -42,6 +42,9 @@ static HANDLER: Mutex<Option<Box<dyn Fn(Caught) + Send>>> = Mutex::new(None);
 const SETTLE: Duration = Duration::from_millis(600);
 /// How long a window that is not ready yet is tried again.
 const GIVE_UP: Duration = Duration::from_secs(4);
+/// How many consecutive `look_at_waiting` checks (every 200 ms after [`SETTLE`]) a window must stay on Home before it is taken over,
+/// so an Explorer window that briefly passes through Home on its way to a target folder is not closed before reaching that folder.
+const HOME_CONFIRM_LOOKS: u8 = 4;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -93,9 +96,9 @@ pub fn set(on: bool, found: impl Fn(Caught) + Send + 'static) {
 }
 
 thread_local! {
-    /// Windows seen (shown at least once), and those waiting to be read: (window, first seen).
+    /// Windows seen (shown at least once), and those waiting to be read: (window, first seen, consecutive Home looks).
     static SEEN: std::cell::RefCell<HashSet<isize>> = std::cell::RefCell::new(HashSet::new());
-    static WAITING: std::cell::RefCell<Vec<(isize, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WAITING: std::cell::RefCell<Vec<(isize, Instant, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// How each waiting window was put out of sight: its extended style before it was made see-through, or `None` when it had to
     /// be hidden.
     static VEILED: std::cell::RefCell<Vec<(isize, Option<isize>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -121,7 +124,7 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_objec
     // behind the window in front, after a flash (issues 4556 and 2864). Hidden only when it cannot be made see-through.
     let veil = veil(hwnd);
     VEILED.with(|v| v.borrow_mut().push((key, veil)));
-    WAITING.with(|w| w.borrow_mut().push((key, Instant::now())));
+    WAITING.with(|w| w.borrow_mut().push((key, Instant::now(), 0)));
 }
 
 /// Makes an Explorer window fully see-through (it stays shown, active and in its place); its extended style before, or `None`
@@ -189,12 +192,18 @@ fn run() {
     let _ = unsafe { KillTimer(None, timer) };
 }
 
+/// Advances the consecutive-Home confirmation count. Returns `(new_count, confirmed)`.
+fn confirm_home(hits: u8) -> (u8, bool) {
+    let next = hits.saturating_add(1);
+    (next, next >= HOME_CONFIRM_LOOKS)
+}
+
 fn look_at_waiting() {
-    let due: Vec<(isize, Instant)> = WAITING.with(|w| w.borrow().iter().copied().filter(|(_, t)| t.elapsed() >= SETTLE).collect());
-    for (key, first) in due {
+    let due: Vec<(isize, Instant, u8)> = WAITING.with(|w| w.borrow().iter().copied().filter(|(_, t, _)| t.elapsed() >= SETTLE).collect());
+    for (key, first, home_hits) in due {
         if !ON.load(Ordering::Relaxed) {
             // switched off meanwhile: every window still waiting is shown again
-            for (k, _) in WAITING.with(|w| std::mem::take(&mut *w.borrow_mut())) {
+            for (k, _, _) in WAITING.with(|w| std::mem::take(&mut *w.borrow_mut())) {
                 give_back(k);
             }
             return;
@@ -213,6 +222,28 @@ fn look_at_waiting() {
                 }
                 true
             }
+            // wait until the window stays on Home for several consecutive looks so windows passing through Home to a folder are not stolen
+            ExplorerPlace::Home => {
+                let (next, confirmed) = confirm_home(home_hits);
+                if confirmed {
+                    VEILED.with(|v| v.borrow_mut().retain(|(k, _)| *k != key));
+                    let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                    log::info!("explorer catch: took over Home");
+                    if let Ok(h) = HANDLER.lock()
+                        && let Some(f) = h.as_ref()
+                    {
+                        f(Caught { folder: PathBuf::from("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"), selected: None });
+                    }
+                    true
+                } else {
+                    WAITING.with(|w| {
+                        if let Some(entry) = w.borrow_mut().iter_mut().find(|(k, _, _)| *k == key) {
+                            entry.2 = next;
+                        }
+                    });
+                    false
+                }
+            }
             // no file-system folder (This PC, Control Panel): left alone, and seen again at once
             ExplorerPlace::Elsewhere => {
                 give_back(key);
@@ -220,6 +251,13 @@ fn look_at_waiting() {
             }
             // not ready yet: tried again for a while, then left alone (and shown)
             ExplorerPlace::NotReady => {
+                if home_hits != 0 {
+                    WAITING.with(|w| {
+                        if let Some(entry) = w.borrow_mut().iter_mut().find(|(k, _, _)| *k == key) {
+                            entry.2 = 0;
+                        }
+                    });
+                }
                 let over = first.elapsed() >= GIVE_UP;
                 if over {
                     give_back(key);
@@ -228,7 +266,7 @@ fn look_at_waiting() {
             }
         };
         if done {
-            WAITING.with(|w| w.borrow_mut().retain(|(k, _)| *k != key));
+            WAITING.with(|w| w.borrow_mut().retain(|(k, _, _)| *k != key));
         }
     }
 }
@@ -265,5 +303,19 @@ mod tests {
         assert_eq!(args_for(&c(r"C:\Downloads", None)), vec![std::ffi::OsString::from(r"C:\Downloads")]);
         // (a selection outside the folder, as a search's would be: the folder)
         assert_eq!(args_for(&c(r"C:\Downloads", Some(r"D:\x\a.zip"))), vec![std::ffi::OsString::from(r"C:\Downloads")]);
+    }
+
+    #[test]
+    fn home_requires_consecutive_looks_before_takeover() {
+        let mut hits = 0;
+        for step in 1..HOME_CONFIRM_LOOKS {
+            let (next, confirmed) = confirm_home(hits);
+            assert_eq!(next, step);
+            assert!(!confirmed);
+            hits = next;
+        }
+        let (next, confirmed) = confirm_home(hits);
+        assert_eq!(next, HOME_CONFIRM_LOOKS);
+        assert!(confirmed);
     }
 }

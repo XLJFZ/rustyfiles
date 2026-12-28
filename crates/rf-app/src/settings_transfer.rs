@@ -20,8 +20,11 @@ pub const PROGRAM_KEYS: &[&str] = &[
     "git_path",
     "ide_path",
     "terminal_path",
+    // (the profile names what the terminal starts)
+    "terminal_profile",
     "terminal_arguments",
     "text_editor_path",
+    "docx_template",
     "quicklook_path",
     "open_rules",
     "toolbar_commands",
@@ -29,10 +32,33 @@ pub const PROGRAM_KEYS: &[&str] = &[
     "theme_folder",
     "background_image",
     "dock_start_icon",
+    "dock_task_manager_program",
     "ferry_enabled",
     "ferry_visibility",
     "ferry_auto_accept_trusted",
+    // (any program may then ask which folders are open)
+    "state_api",
 ];
+
+/// Settings that hold folders. One on another computer makes Windows sign in there as soon as the folder is looked at, so the import
+/// asks first when the file brings an address this PC's settings do not have (reported privately). The folders of projects, of sidebar
+/// groups and of the Drives section are folders of the sidebar like the pinned ones.
+pub const FOLDER_KEYS: &[&str] = &[
+    "pinned",
+    "startup_pages",
+    "new_tab_folder",
+    "folder_aliases",
+    "drive_places",
+    "sidebar_groups",
+    "projects",
+    "projects_outside_pinned",
+    "projects_outside_groups",
+    "index_let_in",
+    "index_drives",
+];
+
+/// Which releases the updater takes: a file from someone who follows the test builds must not move this PC to them without a word.
+const CHANNEL_KEY: &str = "beta_updates";
 
 /// What this PC keeps to itself: the history of searches and of the folders open, the sessions, the folders apps' dialogs start in,
 /// the weather city, and Ferry's name and inbox. Left out of an export (a private security report: an exported file shared with others
@@ -43,10 +69,14 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "session_tabs",
     "session_panes",
     "session_tab_marks",
+    "session_tab_used",
     "session_active",
     "saved_sessions",
     "dialog_folders",
+    "dialog_last_folders",
     "dock_weather_city",
+    // (whether this PC's location may be read is a yes given on this PC)
+    "dock_weather_location",
     // (a calendar feed's address often carries the account's private token: it must not travel in a file meant to be shared)
     "dock_calendar_url",
     "ferry_name",
@@ -57,30 +87,58 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "recent_hidden",
     "recent_removed",
     "window",
+    // (an update put off on this PC)
+    "dismissed_update",
+    // (Settings' own memory: what was changed on this PC and where Settings stood, design 6.8)
+    "settings_recent",
+    "settings_page",
 ];
 
-/// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty).
+/// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty), and those of
+/// [`FOLDER_KEYS`] that bring an address on another computer, and the update channel when the file's takes more test builds.
 pub fn changed_programs(imported: &toml::Table, current: &toml::Table) -> Vec<&'static str> {
-    PROGRAM_KEYS.iter().copied().filter(|k| imported.get(*k).is_some_and(|v| Some(v) != current.get(*k))).collect()
+    let programs = PROGRAM_KEYS.iter().copied().filter(|k| imported.get(*k).is_some_and(|v| Some(v) != current.get(*k)));
+    let folders = FOLDER_KEYS.iter().copied().filter(|k| {
+        let of = |t: &toml::Table| t.get(*k).map(network_addresses).unwrap_or_default();
+        let ours = of(current);
+        of(imported).iter().any(|a| !ours.contains(a))
+    });
+    let channel = |t: &toml::Table| crate::settings::Settings::update_choices(t).1;
+    let tests = (channel(imported) as u8 > channel(current) as u8).then_some(CHANNEL_KEY);
+    programs.chain(folders).chain(tests).collect()
+}
+
+/// The texts in `v` that name a place on another computer (`\\server\share`, with either slash).
+fn network_addresses(v: &toml::Value) -> Vec<String> {
+    match v {
+        toml::Value::String(s) => {
+            let slash = |c: Option<char>| matches!(c, Some('\\' | '/'));
+            let mut c = s.trim_start().chars();
+            if slash(c.next()) && slash(c.next()) { vec![s.to_lowercase()] } else { Vec::new() }
+        }
+        toml::Value::Array(a) => a.iter().flat_map(network_addresses).collect(),
+        toml::Value::Table(t) => t.values().flat_map(network_addresses).collect(),
+        _ => Vec::new(),
+    }
 }
 const PROFILE_VAR: &str = "%USERPROFILE%";
 
-/// `value` with a leading `profile` (any letter case, followed by the end or a `\`) written as `%USERPROFILE%`.
+/// `value` with a leading `profile` (any letter case, followed by the end or a separator) written as `%USERPROFILE%`.
 fn to_portable(value: &str, profile: &str) -> String {
-    let p = profile.trim_end_matches('\\');
+    let p = profile.trim_end_matches(['\\', '/']);
     if p.is_empty() || value.len() < p.len() || !value.is_char_boundary(p.len()) {
         return value.to_string();
     }
     let (head, rest) = value.split_at(p.len());
-    if head.eq_ignore_ascii_case(p) && (rest.is_empty() || rest.starts_with('\\')) { format!("{PROFILE_VAR}{rest}") } else { value.to_string() }
+    if head.eq_ignore_ascii_case(p) && (rest.is_empty() || rest.starts_with(['\\', '/'])) { format!("{PROFILE_VAR}{rest}") } else { value.to_string() }
 }
 
 /// `value` with a leading `%USERPROFILE%` (any letter case) replaced by `profile`.
 fn from_portable(value: &str, profile: &str) -> String {
     let n = PROFILE_VAR.len();
     // (the variable as a whole path part: "%USERPROFILE%x" is no profile path)
-    if value.len() >= n && value.is_char_boundary(n) && value[..n].eq_ignore_ascii_case(PROFILE_VAR) && (value.len() == n || value[n..].starts_with('\\')) {
-        format!("{}{}", profile.trim_end_matches('\\'), &value[n..])
+    if value.len() >= n && value.is_char_boundary(n) && value[..n].eq_ignore_ascii_case(PROFILE_VAR) && (value.len() == n || value[n..].starts_with(['\\', '/'])) {
+        format!("{}{}", profile.trim_end_matches(['\\', '/']), &value[n..])
     } else {
         value.to_string()
     }
@@ -123,9 +181,9 @@ pub fn import_text(text: &str, profile: &str) -> Result<(String, Option<bool>), 
     Ok((toml::to_string(&v).map_err(|e| e.to_string())?, dialogs))
 }
 
-/// This PC's profile folder (`%USERPROFILE%`), or nothing to replace when it is not set.
+/// This PC's profile folder (`%USERPROFILE%`, `$HOME` on Linux and macOS), or nothing to replace when it is not set.
 pub fn profile() -> String {
-    std::env::var("USERPROFILE").unwrap_or_default()
+    std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default()
 }
 
 /// Puts an imported settings text in place. `take_programs` false keeps this PC's programs ([`PROGRAM_KEYS`]) and leaves the Open /
@@ -134,7 +192,7 @@ pub fn profile() -> String {
 /// [`PROGRAM_KEYS`]: crate::settings_transfer::PROGRAM_KEYS
 /// False when the text could not be read as settings at all so the caller can say so instead of leaving the old settings in
 /// place without a word (issue 2635).
-pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx: &mut gpui_kit::App) -> bool {
+pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx: &mut gpui::App) -> bool {
     let classes = rf_win::dialog_reg::CLASSES;
     // the file's Open / Save dialog choice, when it has one (issue 432); switching them on only when the programs were taken
     if let Some(want) = dialogs
@@ -161,17 +219,23 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.session_tabs = old.session_tabs.clone();
                 s.session_panes = old.session_panes.clone();
                 s.session_tab_marks = old.session_tab_marks.clone();
+                s.session_tab_used = old.session_tab_used.clone();
                 s.session_active = old.session_active;
                 s.saved_sessions = old.saved_sessions.clone();
                 s.search_history = old.search_history.clone();
                 s.dialog_folders = old.dialog_folders.clone();
+                s.dialog_last_folders = old.dialog_last_folders.clone();
                 s.dock_weather_city = old.dock_weather_city.clone();
+                s.dock_weather_location = old.dock_weather_location;
                 s.dock_calendar_url = old.dock_calendar_url.clone();
                 s.ferry_name = old.ferry_name.clone();
                 s.ferry_inbox = old.ferry_inbox.clone();
                 s.hd_downloads = old.hd_downloads.clone();
                 s.recent_cleared_ms = old.recent_cleared_ms;
                 s.recent_removed = old.recent_removed.clone();
+                s.dismissed_update = old.dismissed_update.clone();
+                s.settings_recent = old.settings_recent.clone();
+                s.settings_page = old.settings_page.clone();
 s.recent_hidden = old.recent_hidden.clone();
                 if !take_programs {
                     s.git_path = old.git_path.clone();
@@ -181,6 +245,7 @@ s.recent_hidden = old.recent_hidden.clone();
                     s.terminal_profile = old.terminal_profile.clone();
                     s.terminal_arguments = old.terminal_arguments.clone();
                     s.text_editor_path = old.text_editor_path.clone();
+                    s.docx_template = old.docx_template.clone();
                     s.quicklook_path = old.quicklook_path.clone();
                     s.open_rules = old.open_rules.clone();
                     s.toolbar_commands = old.toolbar_commands.clone();
@@ -189,9 +254,25 @@ s.recent_hidden = old.recent_hidden.clone();
                     s.before_bundle = old.before_bundle.clone();
                     s.background_image = old.background_image.clone();
                     s.dock_start_icon = old.dock_start_icon.clone();
+                    s.dock_task_manager_program = old.dock_task_manager_program.clone();
                     s.ferry_enabled = old.ferry_enabled;
                     s.ferry_visibility = old.ferry_visibility;
                     s.ferry_auto_accept_trusted = old.ferry_auto_accept_trusted;
+                    s.state_api = old.state_api;
+                    s.pinned = old.pinned.clone();
+                    s.startup_pages = old.startup_pages.clone();
+                    s.new_tab_folder = old.new_tab_folder.clone();
+                    s.folder_aliases = old.folder_aliases.clone();
+                    s.drive_places = old.drive_places.clone();
+                    s.sidebar_groups = old.sidebar_groups.clone();
+                    s.projects = old.projects.clone();
+                    s.projects_outside_pinned = old.projects_outside_pinned.clone();
+                    s.projects_outside_groups = old.projects_outside_groups.clone();
+                    // (which of these projects the pinned folders belong to)
+                    s.project_open = old.project_open.clone();
+                    s.index_let_in = old.index_let_in.clone();
+                    s.index_drives = old.index_drives.clone();
+                    s.beta_updates = old.beta_updates;
                 }
             });
             true
@@ -235,11 +316,11 @@ mod tests {
     #[test]
     fn every_program_setting_is_kept_from_this_pc_when_the_programs_are_not_taken() {
         let src = include_str!("settings_transfer.rs");
-        for k in PROGRAM_KEYS {
+        for k in PROGRAM_KEYS.iter().chain(FOLDER_KEYS).chain(&[CHANNEL_KEY, "project_open"]) {
             let kept = [format!("s.{k} = old.{k}.clone();"), format!("s.{k} = old.{k};")];
             assert!(kept.iter().any(|l| src.contains(l.as_str())), "{k} is not kept from this PC when the programs are not taken");
         }
-        for k in ["background_image", "dock_start_icon", "ferry_enabled", "ferry_visibility", "ferry_auto_accept_trusted"] {
+        for k in ["background_image", "dock_start_icon", "dock_task_manager_program", "ferry_enabled", "ferry_visibility", "ferry_auto_accept_trusted"] {
             assert!(PROGRAM_KEYS.contains(&k), "{k}");
         }
         assert!(PRIVATE_KEYS.contains(&"hd_downloads"));
@@ -260,6 +341,37 @@ show_hidden = true",
         )
         .unwrap();
         assert!(!back.contains("Startup"));
+    }
+
+    #[test]
+    fn a_folder_on_another_computer_is_asked_about_unless_this_pc_has_it() {
+        let current: toml::Table = toml::from_str(r"pinned = ['\\nas\films', 'C:\Work']").unwrap();
+        let asks = |text: &str| changed_programs(&toml::from_str(text).unwrap(), &current);
+        assert!(asks(r"pinned = ['D:\Other', '\\NAS\films']").is_empty(), "nothing new on another computer");
+        assert_eq!(asks(r"pinned = ['\\elsewhere\x']"), ["pinned"]);
+        assert_eq!(asks(r"new_tab_folder = '//elsewhere/x'"), ["new_tab_folder"]);
+        assert_eq!(asks("[folder_aliases]\nx = '\\\\elsewhere\\x'"), ["folder_aliases"]);
+        // (folders below a project or a sidebar group, and beside the drives, are opened and looked at just as the pinned ones)
+        assert_eq!(asks("[[projects]]\nname = 'a'\npinned = ['\\\\elsewhere\\x']"), ["projects"]);
+        assert_eq!(asks("[[projects]]\nname = 'a'\n[[projects.groups]]\nname = 'g'\nfolders = ['\\\\elsewhere\\x']"), ["projects"]);
+        assert_eq!(asks("[[sidebar_groups]]\nname = 'g'\nfolders = ['\\\\elsewhere\\x']"), ["sidebar_groups"]);
+        assert_eq!(asks("drive_places = ['//elsewhere/x']"), ["drive_places"]);
+        assert!(asks("[[projects]]\nname = 'a'\npinned = ['D:\\Work']").is_empty());
+    }
+
+    #[test]
+    fn a_file_never_moves_this_pc_to_test_builds_without_asking() {
+        let t = |s: &str| toml::from_str::<toml::Table>(s).unwrap();
+        for (file, here, asks) in [
+            ("beta_updates = 'nightly'", "", true),
+            ("update_channel = 'nightly'", "beta_updates = true", true),
+            ("beta_updates = true", "beta_updates = false", true),
+            ("beta_updates = 'canary'", "beta_updates = true", false),
+            ("beta_updates = false", "beta_updates = 'nightly'", false),
+            ("theme = 'dark'", "beta_updates = true", false),
+        ] {
+            assert_eq!(changed_programs(&t(file), &t(here)) == [CHANNEL_KEY], asks, "{file} over {here:?}");
+        }
     }
 
     #[test]
@@ -287,6 +399,15 @@ show_hidden = true",
         let current = toml::Table::new();
         let imported: toml::Table = toml::from_str(r"quicklook_path = 'C:\Portable\QuickLook\QuickLook.exe'").unwrap();
         assert_eq!(changed_programs(&imported, &current), ["quicklook_path"]);
+    }
+
+    #[test]
+    fn a_home_folder_of_linux_travels_too() {
+        for (here, there) in [("/home/me/Downloads", "/home/you/Downloads"), ("/home/me", "/home/you"), ("/home/me2/x", "/home/me2/x"), ("/srv", "/srv")] {
+            assert_eq!(from_portable(&to_portable(here, "/home/me"), "/home/you/"), there);
+        }
+        #[cfg(unix)]
+        assert_eq!(profile(), std::env::var("HOME").unwrap());
     }
 
     #[test]

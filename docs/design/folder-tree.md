@@ -39,6 +39,9 @@ Code: the model is `crates/rf-core/src/navtree.rs` (pure, tested without a windo
 * The rows are virtualised: the tree is a box as tall as all its rows inside the sidebar's scroll area, and only the rows in
   view (plus six above and below) are built, from the scroll position. The model keeps a flat list of rows (node and depth), so a
   tree with thousands of visible rows costs a few dozen elements per frame.
+* A drive's root has its capacity bar and its numbers under the name, as the settings for the Drives section say (issue 2954;
+  `DriveSpace` in `workspace.rs` draws both). Such a row is taller: `row_top` and `row_height` are where a row is and how tall, for the
+  drawing, the scroll to a row and the keyboard's menu.
 * The sidebar, folder tree, and scrollbar share one scroll handle, so wheel scrolling, track clicks, and thumb dragging update the
   same position. The Windows File Explorer look adds the themed sidebar scrollbar; with that look off, the sidebar keeps its original
   scrolling appearance. The themed thumb is centered in its track; on hover, the arrows at either end remain clear of it.

@@ -10,7 +10,7 @@ use rf_win::shellfolder::ShellChild;
 use crate::t;
 
 /// A short message in the Status Center: what was asked for cannot be done in a shell folder.
-pub fn read_only_notice(cx: &mut gpui_kit::App) {
+pub fn read_only_notice(cx: &mut gpui::App) {
     crate::status_center::start(cx, t!("Bu klasör salt okunur").to_string(), |_| {
         Err(anyhow::anyhow!(t!("Telefon gibi cihazlardaki öğeler burada değiştirilemez; kopyalayıp başka bir klasöre yapıştırabilirsiniz.")))
     });
@@ -23,31 +23,7 @@ pub fn read_only_notice(cx: &mut gpui_kit::App) {
 ///
 /// `cut`: the copies go on the clipboard to be moved, and once a paste has moved them all away (within an hour, while nothing else
 /// was copied) the items are deleted from the device: a move off a phone (issue 221: a cut was a copy and the files stayed there).
-/// Copies from a device that have not put their files on the clipboard yet (see [`device_copy_pending`]).
-static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Holds one copy in [`PENDING`] for as long as it runs.
-struct Pending;
-impl Pending {
-    fn begin() -> Pending {
-        PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Pending
-    }
-}
-impl Drop for Pending {
-    fn drop(&mut self) {
-        PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// Whether a copy from a phone (or another device) is still pulling its files: the clipboard is empty until it has, so a paste must
-/// wait for it. Issue 475: a paste made while the pull ran found an empty clipboard and did nothing, without a word; the phone was
-/// then unplugged, which stopped the pull too, and nothing had arrived anywhere.
-pub fn device_copy_pending() -> bool {
-    PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0
-}
-
-pub fn copy_items(cx: &mut gpui_kit::App, items: Vec<ShellChild>, cut: bool) {
+pub fn copy_items(cx: &mut gpui::App, items: Vec<ShellChild>, cut: bool) {
     if items.is_empty() {
         return;
     }
@@ -60,7 +36,7 @@ pub fn copy_items(cx: &mut gpui_kit::App, items: Vec<ShellChild>, cut: bool) {
     });
     let names = items.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
     let title = format!("{} {}", t!("Cihazdan kopyalanıyor:"), names);
-    let pending = Pending::begin();
+    let pending = crate::archive_view::Pending::begin();
     crate::status_center::start(cx, title, move |_| {
         // (held until the files are on the clipboard, or the copy gave up)
         let _pending = pending;
@@ -75,8 +51,13 @@ pub fn copy_items(cx: &mut gpui_kit::App, items: Vec<ShellChild>, cut: bool) {
         let kind = if cut { rf_win::fileops::Transfer::Move } else { rf_win::fileops::Transfer::Copy };
         let (tx, rx) = std::sync::mpsc::channel();
         let on_clip = real.clone();
-        rf_win::sta::run(move |owner| {
-            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| rf_win::clipboard::sequence()));
+        rf_win::sta::run_clipboard(move |owner| {
+            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| {
+                if kind == rf_win::fileops::Transfer::Copy {
+                    crate::archive_view::mark_on_clipboard(&on_clip);
+                }
+                rf_win::clipboard::sequence()
+            }));
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;
         if cut {
@@ -101,7 +82,7 @@ impl crate::folder_view::FolderView {
     /// items, found by their parsing names (they have no path), or for the folder's background.
     /// The shell carries out what is chosen (copy, delete on the device, properties…); the
     /// listing is read again afterwards.
-    pub fn show_shell_folder_menu(&mut self, background: bool, cx: &mut gpui_kit::Context<Self>) {
+    pub fn show_shell_folder_menu(&mut self, background: bool, cx: &mut gpui::Context<Self>) {
         let rf_core::history::Location::Shell { parsing, .. } = self.location().clone() else { return };
         let mut sel: Vec<u32> = self.selected.iter().copied().collect();
         sel.sort_unstable();
@@ -137,7 +118,7 @@ impl crate::folder_view::FolderView {
 /// (by the server's own transfer, Windows' FTP folder cannot be asked for that through its engine) and those copies go on the
 /// clipboard; a cut deletes them from the server once a paste has moved the copies away (issue 223: the clipboard got the `ftp://`
 /// addresses, which no paste can use).
-pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
+pub fn copy_ftp(cx: &mut gpui::App, items: Vec<(String, bool)>, cut: bool) {
     if items.is_empty() {
         return;
     }
@@ -150,7 +131,7 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
     });
     let names = items.iter().map(|(u, _)| u.rsplit('/').next().unwrap_or_default()).collect::<Vec<_>>().join(", ");
     let title = format!("{} {}", t!("Cihazdan kopyalanıyor:"), names);
-    let pending = Pending::begin();
+    let pending = crate::archive_view::Pending::begin();
     crate::status_center::start(cx, title, move |_| {
         // (held until the files are on the clipboard, or the copy gave up)
         let _pending = pending;
@@ -212,8 +193,13 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
         let kind = if cut { rf_win::fileops::Transfer::Move } else { rf_win::fileops::Transfer::Copy };
         let (tx, rx) = std::sync::mpsc::channel();
         let on_clip = real.clone();
-        rf_win::sta::run(move |owner| {
-            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| rf_win::clipboard::sequence()));
+        rf_win::sta::run_clipboard(move |owner| {
+            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| {
+                if kind == rf_win::fileops::Transfer::Copy {
+                    crate::archive_view::mark_on_clipboard(&on_clip);
+                }
+                rf_win::clipboard::sequence()
+            }));
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;
         if cut {
@@ -296,14 +282,31 @@ pub fn take_server_cut(pasted: &[PathBuf], dir_url: &str) -> Option<Vec<String>>
 
 /// Waits (up to an hour) for a paste to move the temp `copies` of a cut away, then deletes the originals (`delete_originals`). Gives up
 /// when something that is no files was copied while the copies are still there.
+///
+/// Copies that are gone were not always pasted: a clean of the temp folder takes them too, and the originals were then deleted with
+/// no copy left (issue 5263). So a mark is put beside them: a paste takes the copies and leaves the mark, a clean takes both.
+/// Without the mark the originals stay.
 fn delete_once_moved(copies: Vec<PathBuf>, ours: u32, delete_originals: impl FnOnce() -> anyhow::Result<()>) {
-    if copies.is_empty() {
+    let Some(mark) = copies.first().and_then(|p| p.parent()).map(|d| d.join(crate::archive_view::CUT_WAITS)) else { return };
+    if let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).open(&mark) {
+        log::warn!("move: the originals stay, the copies could not be marked: {e}");
         return;
     }
+    wait_for_paste(&copies, ours, &mark, delete_originals);
+    let _ = std::fs::remove_file(&mark);
+}
+
+fn wait_for_paste(copies: &[PathBuf], ours: u32, mark: &Path, delete_originals: impl FnOnce() -> anyhow::Result<()>) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(3600);
     while std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_secs(2));
         if copies.iter().all(|p| !p.exists()) {
+            // (a clean still under way may not have come to the mark yet)
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if !mark.exists() {
+                log::warn!("move: the originals stay, the copies were cleaned up and not pasted");
+                return;
+            }
             if let Err(e) = delete_originals() {
                 log::warn!("move: deleting the originals: {e:#}");
             }
@@ -359,6 +362,51 @@ mod tests {
         assert_eq!(take_pending_server_cut("sftp://me@pending-test/b"), None, "taken once");
         pending_cuts().lock().unwrap().retain(|c| !Arc::ptr_eq(&c.moved, &stale));
         assert!(!stale.load(Ordering::SeqCst));
+    }
+
+    /// Issue 5263: the originals of a cut go when its copies were pasted, not when the temp folder was cleaned.
+    #[test]
+    fn only_a_paste_deletes_the_originals_of_a_cut() {
+        let base = std::env::temp_dir().join(format!("rf-shellview-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // the copies are gone before the first look at them, so what other tests put on the clipboard does not matter
+        let originals_deleted = |name: &str, take: &dyn Fn(&Path)| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let copies = vec![dir.join("one.bin"), dir.join("two.bin")];
+            for c in &copies {
+                std::fs::write(c, b"x").unwrap();
+            }
+            let deleted = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    delete_once_moved(copies.clone(), 0, || {
+                        deleted.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                });
+                while !dir.join(crate::archive_view::CUT_WAITS).exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                take(&dir);
+            });
+            assert!(!dir.join(crate::archive_view::CUT_WAITS).exists(), "{name}: the mark goes with the wait");
+            deleted.load(Ordering::SeqCst)
+        };
+        let paste = |dir: &Path| {
+            for n in ["one.bin", "two.bin"] {
+                std::fs::rename(dir.join(n), base.join(n)).unwrap();
+            }
+        };
+        assert!(originals_deleted("pasted", &paste));
+        assert!(!originals_deleted("folder cleaned", &|dir| std::fs::remove_dir_all(dir).unwrap()));
+        // (some cleaners take the files and leave the folders)
+        assert!(!originals_deleted("files cleaned", &|dir| {
+            for e in std::fs::read_dir(dir).unwrap() {
+                std::fs::remove_file(e.unwrap().path()).unwrap();
+            }
+        }));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Items inside a `.zip` have no file-system path, like a phone's: `copy_to_temp` pulls them

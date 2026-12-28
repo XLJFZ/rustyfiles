@@ -17,7 +17,7 @@
 //!    "the foreground window" without anything to be seen (the shell cloaks a suspended Store app and the leftover frame of a
 //!    closed one); the call is given a moment (UNCLOAK_WAIT_MS) to uncloak it, as it does a restored suspended app, and if the
 //!    window stays cloaked it is not in front, whatever `GetForegroundWindow` says;
-//! 4. once more through the thread-input route (`AttachThreadInput` to the window in front, `BringWindowToTop`, then
+//! 4. once more through the thread-input route (`AttachThreadInput` to the window in front, the window raised to the top, then
 //!    `SetForegroundWindow`), which succeeds in cases the plain call does not;
 //! 5. still not in front: flash its taskbar button (the program refuses to come forward; the user is told, nothing is forced).
 //!
@@ -114,22 +114,30 @@ fn h(hwnd: isize) -> windows::Win32::Foundation::HWND {
     windows::Win32::Foundation::HWND(hwnd as *mut _)
 }
 
+/// `BringWindowToTop` without waiting for the window's program. The plain call returns only once the window's thread has answered, so
+/// a program that hangs held its caller for as long as it hung: the Alt+Tab panel, which goes after this call, stayed on the
+/// screen (issue 5515).
+fn raise(target: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+    let _ = unsafe { SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS) };
+}
+
 impl ActivateOps for Win32Ops {
     fn exists(&mut self, hwnd: isize) -> bool {
         crate::window::exists(hwnd)
     }
 
     fn is_minimized(&mut self, hwnd: isize) -> bool {
-        unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(h(hwnd)).as_bool() }
+        crate::dock::launch::is_minimized_target(h(hwnd))
     }
 
     fn restore(&mut self, hwnd: isize) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
-        unsafe { ShowWindowAsync(h(hwnd), SW_RESTORE).as_bool() }
+        crate::dock::launch::restore_target_async(h(hwnd)).2
     }
 
     fn switch_to(&mut self, hwnd: isize) {
-        unsafe { windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(h(hwnd), true) }
+        let target = crate::dock::launch::restore_target(h(hwnd));
+        unsafe { windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(target, true) }
     }
 
     fn is_cloaked(&mut self, hwnd: isize) -> bool {
@@ -143,7 +151,16 @@ impl ActivateOps for Win32Ops {
     }
 
     fn set_foreground(&mut self, hwnd: isize) -> bool {
-        unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h(hwnd)).as_bool() }
+        let target = crate::dock::launch::focus_target(h(hwnd));
+        use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+        unsafe {
+            let ok = SetForegroundWindow(target).as_bool();
+            if ok {
+                // Windows can give a restored window the foreground and leave it under the other windows (issue 3446)
+                raise(target);
+            }
+            ok
+        }
     }
 
     fn foreground_root(&mut self) -> isize {
@@ -158,14 +175,15 @@ impl ActivateOps for Win32Ops {
 
     fn raise_attached(&mut self, hwnd: isize) {
         use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-        use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
         unsafe {
             let front = GetForegroundWindow();
             let theirs = GetWindowThreadProcessId(front, None);
             let mine = GetCurrentThreadId();
             let attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, true).as_bool();
-            let _ = BringWindowToTop(h(hwnd));
-            let _ = SetForegroundWindow(h(hwnd));
+            let target = crate::dock::launch::focus_target(h(hwnd));
+            raise(target);
+            let _ = SetForegroundWindow(target);
             if attached {
                 let _ = AttachThreadInput(mine, theirs, false);
             }
@@ -385,6 +403,27 @@ mod tests {
     fn nothing_in_front_is_not_success() {
         let mut f = Fake { exists: true, plain_works: false, attached_works: false, front: 0, ..Default::default() };
         assert_eq!(activate(&mut f, 7), Outcome::Flashed);
+    }
+
+    /// Issue 5515: a window whose program does not answer is not waited for (a hidden window of our own, on a thread that sleeps).
+    #[test]
+    fn raising_a_window_does_not_wait_for_a_program_that_hangs() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+        let (made, window) = std::sync::mpsc::channel();
+        let (wake, woken) = std::sync::mpsc::channel::<()>();
+        let program = std::thread::spawn(move || unsafe {
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, windows::core::w!("STATIC"), windows::core::w!("rustyfiles test"), WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            made.send(w.0 as isize).unwrap();
+            let _ = woken.recv_timeout(Duration::from_secs(10));
+            let _ = DestroyWindow(w);
+        });
+        let w = window.recv().unwrap();
+        let started = Instant::now();
+        raise(h(w));
+        assert!(started.elapsed() < Duration::from_secs(5), "it waited for the program: {:?}", started.elapsed());
+        wake.send(()).unwrap();
+        program.join().unwrap();
     }
 
     #[test]

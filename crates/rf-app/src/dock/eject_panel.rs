@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::{Hooks, PanelId, Side, Slot, host, host_global, open_hidden, panel};
 use crate::dock::eject_view::EjectView;
@@ -58,9 +58,8 @@ pub(super) fn create(cx: &mut App) -> bool {
     let Some(near) = host::visible_glass_rect(Kind::Right, cx) else { return false };
     let Some(island) = panel(cx).and_then(|p| p.right_island.clone()) else { return false };
     let display = cx.primary_display().map(|d| d.id());
-    let isl = island.clone();
     let size = crate::dock::eject_view::size_for(crate::dock::eject_view::drives(cx).len());
-    let Some(handle) = open_hidden(size, display, near, scale, move |window, cx| EjectView::new(isl, window, cx), cx) else { return false };
+    let Some(handle) = open_hidden(size, display, near, scale, EjectView::new, cx) else { return false };
     let Ok(view) = handle.entity(cx) else { return false };
     let hwnd = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0);
     if hwnd == 0 {

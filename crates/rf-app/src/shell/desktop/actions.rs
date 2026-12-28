@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use futures::channel::oneshot;
-use gpui_kit::*;
+use gpui::*;
 use rf_core::Location;
 use rf_core::desktop::items::{ItemId, Origin};
 use rf_core::desktop::virtuals::VirtualKind;
@@ -230,28 +230,36 @@ impl DesktopView {
         .detach();
     }
 
-    fn make_links(&mut self, targets: Vec<PathBuf>, dir: PathBuf, style: Style, at: Option<(i32, i32)>, cx: &mut Context<Self>) {
-        let (tx, rx) = oneshot::channel::<Vec<PathBuf>>();
+    pub(super) fn make_links(&mut self, targets: Vec<PathBuf>, dir: PathBuf, style: Style, at: Option<(i32, i32)>, cx: &mut Context<Self>) {
+        let (tx, rx) = oneshot::channel::<(Vec<PathBuf>, Option<anyhow::Error>)>();
         let word = t!("Kısayol").to_string();
         let spawned = std::thread::Builder::new().name("rf-op-shortcuts".into()).spawn(move || {
             rf_win::shell::ensure_com();
             let mut made = Vec::new();
+            let mut failed = None;
             for target in targets {
                 let Some(name) = target.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-                let file = links::unique(&links::base_name(&name, style, &word), |n| dir.join(n).exists());
+                let base = crate::ops::short_shortcut_name(&target).unwrap_or_else(|| links::base_name(&name, style, &word));
+                let file = links::unique(&base, |n| dir.join(n).exists());
                 let link = dir.join(file);
                 match rf_win::shortcut::create(&link, &target) {
                     Ok(()) => made.push(link),
-                    Err(e) => log::warn!("desktop shortcut {link:?}: {e:#}"),
+                    Err(e) => {
+                        log::warn!("desktop shortcut {link:?}: {e:#}");
+                        failed.get_or_insert(e);
+                    }
                 }
             }
-            let _ = tx.send(made);
+            let _ = tx.send((made, failed));
         });
         if spawned.is_err() {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let made = rx.await.unwrap_or_default();
+            let (made, failed) = rx.await.unwrap_or_default();
+            if let Some(e) = failed {
+                let _ = this.update(cx, |v, cx| v.say_not_made(&e, cx));
+            }
             // (one Ctrl+Z takes all of them away)
             if !made.is_empty() {
                 crate::undo::push(crate::undo::UndoOp::CreatedAll { paths: made.clone() });
@@ -320,11 +328,26 @@ impl DesktopView {
         }
     }
 
+    /// "Open in terminal as administrator" on the desktop's empty space.
+    pub(super) fn open_terminal_admin_here(&mut self) {
+        if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
+            crate::ctx_menu::open_terminal_admin(dir);
+        }
+    }
+
     /// A page of Windows' Settings app (`ms-settings:...`).
     /// "Next desktop background" (issue 206): the slideshow's next picture. The new picture reaches the desktop the way any change of
     /// the wallpaper does.
     pub(super) fn next_background(&mut self) {
         std::thread::spawn(|| {
+            match crate::shell::theme::advance_slideshow() {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => {
+                    log::warn!("desktop: next background: {e:#}");
+                    return;
+                }
+            }
             if let Err(e) = rf_win::desktop::wallpaper::next_slideshow_picture() {
                 log::warn!("desktop: next background: {e:#}");
             }

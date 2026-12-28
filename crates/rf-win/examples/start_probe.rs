@@ -16,7 +16,7 @@ fn main() {
     // the app list, on the shell thread like the dock does it
     let t = Instant::now();
     let listed = rf_win::sta::call(Duration::from_secs(20), rf_win::apps::list);
-    let mut apps: Vec<App> = match listed {
+    let apps: Vec<App> = match listed {
         Some(Ok(a)) => a,
         Some(Err(e)) => {
             println!("apps::list failed: {e:#}");
@@ -34,15 +34,12 @@ fn main() {
 
     // the order and the headers
     let t = Instant::now();
-    startlist::sort_apps(&mut apps, turkish);
-    let sort_us = t.elapsed().as_micros();
-    let t = Instant::now();
-    let rows = startlist::rows(&apps, turkish);
+    let (apps, rows) = startlist::sort_and_rows(apps, turkish);
     let rows_us = t.elapsed().as_micros();
     let headers: Vec<String> = rows.iter().filter_map(|r| if let startlist::Row::Header(h) = r { Some(h.clone()) } else { None }).collect();
-    println!("sort: {sort_us} us, rows: {} ({} headers: {}) in {rows_us} us", rows.len(), headers.len(), headers.join(" "));
-    let sorted = apps.windows(2).all(|w| startlist::compare(&w[0].name, &w[1].name, turkish) != std::cmp::Ordering::Greater);
-    println!("list is in order: {sorted}");
+    println!("sort and rows: {} ({} headers: {}) in {rows_us} us", rows.len(), headers.len(), headers.join(" "));
+    let unique_headers = headers.iter().collect::<std::collections::HashSet<_>>().len() == headers.len();
+    println!("each heading appears once: {unique_headers}");
 
     // the taskbar's pins and what seeding the Start panel from them gives
     let t = Instant::now();

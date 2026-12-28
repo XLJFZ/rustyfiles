@@ -84,6 +84,13 @@ pub fn into_folder(read_only: bool, sources_public: bool, dest_public: bool, def
     Ok(if sources_public { Transfer::Copy } else { default })
 }
 
+/// Shortcuts to files are made in a folder (Alt or Ctrl+Shift held at the drop, issue 862): wherever a copy would be allowed, since
+/// nothing of the items themselves changes, so also for items of the Public Desktop; never in the read-only preview or in a folder of
+/// the Public Desktop.
+pub fn links_into_folder(read_only: bool, dest_public: bool) -> Result<(), Refusal> {
+    into_folder(read_only, false, dest_public, Transfer::Copy).map(|_| ())
+}
+
 /// `path` is `dir` or lies below it. Compared by components and without regard to case: `C:\Users\Public\Desktop2` is not below
 /// `C:\Users\Public\Desktop`.
 pub fn is_under(path: &Path, dir: &Path) -> bool {
@@ -182,6 +189,15 @@ mod tests {
         for default in [Transfer::Copy, Transfer::Move] {
             assert_eq!(into_folder(true, false, false, default), Err(Refusal::ReadOnly));
         }
+    }
+
+    /// Issue 862: an Alt drop on a folder makes shortcuts there, by the rule a copy follows.
+    #[test]
+    fn shortcuts_go_into_a_folder_wherever_a_copy_could() {
+        assert_eq!(links_into_folder(false, false), Ok(()));
+        assert_eq!(links_into_folder(true, false), Err(Refusal::ReadOnly));
+        assert_eq!(links_into_folder(false, true), Err(Refusal::NotYours), "nothing is written into the Public Desktop");
+        assert_eq!(links_into_folder(true, true), Err(Refusal::ReadOnly), "read-only is what the status line says first");
     }
 
     #[test]

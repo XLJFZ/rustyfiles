@@ -32,7 +32,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 use super::layout::Rect;
-use super::thin::{WinFacts, counts_as_maximized};
+use super::thin::{WinFacts, counts_as_maximized, counts_as_open};
 
 const WS_MAXIMIZE: u32 = 0x0100_0000;
 const WS_CHILD: u32 = 0x4000_0000;
@@ -319,18 +319,30 @@ pub fn stands_on_edge(monitor: isize, glass: Option<Rect>, position: super::layo
 /// band's edge (snapped to a half or a quarter, or pushed against it), which the backdrop's "hide when maximized" switch must not
 /// count (an invisible Explorer frame docked to the work area hid the bar for good).
 pub fn band_on_edge(monitor: isize, glass: Option<Rect>, position: super::layout::DockEdge) -> (bool, bool) {
+    let (found, zoomed, _) = band_on_edge_open(monitor, glass, position, false);
+    (found, zoomed)
+}
+
+/// [`band_on_edge`], and with `want_open` also whether any window the user can see is open on the monitor (`thin::counts_as_open`),
+/// for "keep the dock thin while no window is open" (issue 3834). Without `want_open` the walk is the one [`band_on_edge`] always
+/// made, and the third answer is `false`.
+pub fn band_on_edge_open(monitor: isize, glass: Option<Rect>, position: super::layout::DockEdge, want_open: bool) -> (bool, bool, bool) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
     use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
     use windows::core::BOOL;
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         let walk = unsafe { &mut *(l.0 as *mut Walk) };
-        if let Some(facts) = facts_of(h, walk)
-            && counts_as_maximized(&facts)
-        {
-            walk.found = true;
-            walk.zoomed |= facts.zoomed;
-            // (a docked window may come before the maximised one: stop only when both answers are in)
-            if walk.zoomed {
+        if let Some(facts) = facts_of(h, walk) {
+            walk.open |= walk.want_open && counts_as_open(&facts);
+            if counts_as_maximized(&facts) {
+                walk.found = true;
+                if walk.holder.is_none() || (facts.zoomed && !walk.zoomed) {
+                    walk.holder = Some((h.0 as isize, facts.zoomed));
+                }
+                walk.zoomed |= facts.zoomed;
+            }
+            // (a docked window may come before the maximised one: stop only when every answer asked for is in)
+            if walk.zoomed && (walk.open || !walk.want_open) {
                 return BOOL(0);
             }
         }
@@ -339,13 +351,40 @@ pub fn band_on_edge(monitor: isize, glass: Option<Rect>, position: super::layout
     // the edge a docked window stands on: the monitor's work area as it is now
     let edge = glass.and_then(|glass| {
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        unsafe { GetMonitorInfoW(HMONITOR(monitor as *mut _), &mut mi) }.as_bool().then_some(Edge { work_bottom: if position == super::layout::DockEdge::Right { mi.rcWork.right } else { mi.rcWork.bottom }, glass: super::layout::edge_axes(glass, position), position })
+        unsafe { GetMonitorInfoW(HMONITOR(monitor as *mut _), &mut mi) }.as_bool().then_some(Edge { work_bottom: super::layout::edge_axes(Rect::new(mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom), position).bottom, glass: super::layout::edge_axes(glass, position), position })
     });
-    let mut walk = Walk { monitor, pid: std::process::id(), edge, found: false, zoomed: false };
+    let mut walk = Walk { monitor, pid: std::process::id(), edge, found: false, zoomed: false, holder: None, want_open, open: false };
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut walk as *mut Walk as isize));
     }
-    (walk.found, walk.zoomed)
+    if let Some((h, zoomed)) = walk.holder {
+        note_holder(h, zoomed);
+    }
+    (walk.found, walk.zoomed, walk.open)
+}
+
+/// Says once in the log, for each program and window class, that a window of it keeps the dock thin. A tester's dock stayed thin
+/// over an empty desktop, through restarts (1.3.3-beta.1), and nothing in the log said which window counted: the next log names
+/// it. Only the class and the program's file name are written, never a title (it can be a document's name).
+fn note_holder(hwnd: isize, zoomed: bool) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowRect, GetWindowThreadProcessId};
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let h = HWND(hwnd as *mut _);
+    let mut class = [0u16; 128];
+    let mut pid = 0u32;
+    let mut r = windows::Win32::Foundation::RECT::default();
+    // SAFETY: plain reads of a window that may already be gone (then the reads give nothing)
+    let (n, _, _) = unsafe { (GetClassNameW(h, &mut class), GetWindowThreadProcessId(h, Some(&mut pid)), GetWindowRect(h, &mut r)) };
+    let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+    let exe = crate::switcher::source::exe_of(pid).and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned())).unwrap_or_default();
+    let key = format!("{exe}|{class}|{zoomed}");
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(HashSet::new).insert(key) {
+        let how = if zoomed { "a maximized" } else { "a docked" };
+        log::warn!("thin dock: {how} window keeps the dock thin: class {class:?} of {exe:?} at [{}, {}, {}, {}]", r.left, r.top, r.right, r.bottom);
+    }
 }
 
 /// The bottom of the monitor's work area and the middle island's full glass: what a docked window is measured against.
@@ -363,6 +402,12 @@ struct Walk {
     found: bool,
     /// A found window was maximised, not merely docked.
     zoomed: bool,
+    /// The window that made `found` true (a maximised one if there was one), for the log ([`note_holder`]).
+    holder: Option<(isize, bool)>,
+    /// Every window is looked at for `open`, not only the maximised and the docked ones.
+    want_open: bool,
+    /// A window the user can see is open on the monitor (looked for only with `want_open`).
+    open: bool,
 }
 
 /// Whether a window that is not maximised is docked to the edge under the dock (`thin::docked_under`). The cheap rejections first: no
@@ -406,6 +451,23 @@ pub fn pointer() -> Option<(i32, i32, bool)> {
     }
 }
 
+/// Whether a window cannot be seen or clicked although it is "visible": a layered window that lets the mouse through
+/// (`WS_EX_TRANSPARENT`: the overlays of games, recorders and chat apps) or one drawn fully transparent (alpha 0). Such a window
+/// spread over the screen is no window the user maximised ([`super::thin::counts_as_maximized`]).
+fn see_through(h: HWND, ex_style: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetLayeredWindowAttributes, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    if ex_style & WS_EX_LAYERED.0 == 0 {
+        return false;
+    }
+    if ex_style & WS_EX_TRANSPARENT.0 != 0 {
+        return true;
+    }
+    let (mut alpha, mut flags) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    // SAFETY: a read of the window's layered attributes; a window drawn with UpdateLayeredWindow has none (the call fails, it counts)
+    let ok = unsafe { GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)) }.is_ok();
+    ok && flags.0 & LWA_ALPHA.0 != 0 && alpha == 0
+}
+
 /// What the rules need to know about a window; `None` when it is neither maximised nor docked to the edge (the cheap rejection that
 /// most windows get).
 fn facts_of(h: HWND, walk: &Walk) -> Option<WinFacts> {
@@ -417,7 +479,11 @@ fn facts_of(h: HWND, walk: &Walk) -> Option<WinFacts> {
         let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
         let zoomed = style & WS_MAXIMIZE != 0;
         let docked = !zoomed && is_docked(h, style, walk.edge);
-        if !zoomed && !docked {
+        // (the cheap rejection: a window that stands nowhere on the band, and, while open windows are looked for too, one that is not
+        // shown or is minimised, as most of the system's own top-level windows are)
+        const WS_VISIBLE: u32 = 0x1000_0000;
+        const WS_MINIMIZE: u32 = 0x2000_0000;
+        if !zoomed && !docked && (!walk.want_open || style & WS_VISIBLE == 0 || style & WS_MINIMIZE != 0) {
             return None;
         }
         let mut cloaked: u32 = 0;
@@ -427,14 +493,16 @@ fn facts_of(h: HWND, walk: &Walk) -> Option<WinFacts> {
         let mut class = [0u16; 128];
         let n = GetClassNameW(h, &mut class);
         let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+        let ex_style = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
         Some(WinFacts {
+            see_through: see_through(h, ex_style),
             visible: IsWindowVisible(h).as_bool(),
             minimized: IsIconic(h).as_bool(),
             cloaked: is_cloaked,
             zoomed,
             docked,
             has_owner: GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()),
-            ex_style: GetWindowLongPtrW(h, GWL_EXSTYLE) as u32,
+            ex_style,
             own: pid == own_pid,
             shell: super::fullscreen::is_shell_class(&class),
             on_dock_monitor: MonitorFromWindow(h, MONITOR_DEFAULTTONULL).0 as isize == monitor,
@@ -452,6 +520,18 @@ mod tests {
     fn the_read_finishes_and_a_monitor_that_is_not_there_has_none() {
         let _ = maximized_on(super::super::primary_monitor().map_or(0, |m| m.handle));
         assert!(!maximized_on(0x7fff_fff0));
+    }
+
+    /// Read-only, issue 3834: the walk that also looks for open windows finishes, gives the same two answers as the walk without it,
+    /// and finds no open window on a monitor that does not exist (an empty desktop there).
+    #[test]
+    fn the_read_for_open_windows_finishes_and_keeps_the_other_answers() {
+        let mon = super::super::primary_monitor().map_or(0, |m| m.handle);
+        let edge = super::super::layout::DockEdge::Bottom;
+        let (found, zoomed, _open) = band_on_edge_open(mon, None, edge, true);
+        assert_eq!((found, zoomed), band_on_edge(mon, None, edge));
+        assert_eq!(band_on_edge_open(mon, None, edge, false).2, false, "not asked: no answer");
+        assert_eq!(band_on_edge_open(0x7fff_fff0, None, edge, true), (false, false, false));
     }
 
     /// The watch starts, hears nothing it should not, and stops quickly. No window is made or moved.

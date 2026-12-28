@@ -22,6 +22,18 @@ pub fn used(hwnd: isize) {
     record(&mut r, hwnd);
 }
 
+/// An app's windows with the one used last first; those not in the record keep their z-order after them. A window goes to the bottom
+/// of the z-order as it is minimized, so a click on its icon, or Win+number, brought up the app's other window (Discord, 2026-12-26).
+pub fn last_used_first(windows: &[isize]) -> Vec<isize> {
+    by_use(windows, &RECENT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn by_use(windows: &[isize], recent: &[isize]) -> Vec<isize> {
+    let mut out = windows.to_vec();
+    out.sort_by_key(|w| recent.iter().position(|r| r == w).unwrap_or(usize::MAX));
+    out
+}
+
 fn record(r: &mut Vec<isize>, hwnd: isize) {
     r.retain(|&h| h != hwnd);
     r.insert(0, hwnd);
@@ -47,13 +59,24 @@ fn sorted(mut facts: Vec<WindowFacts>, recent: &[isize]) -> Vec<WindowFacts> {
             (a, b) => a.or(b).unwrap_or(usize::MAX),
         }
     };
+    for f in &mut facts {
+        f.last_used = rank(f) != usize::MAX;
+    }
     facts.sort_by_key(|f| rank(f));
     facts
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{WindowFacts, record, sorted};
+    use super::{WindowFacts, by_use, record, sorted};
+
+    #[test]
+    fn an_app_s_windows_come_by_last_use() {
+        // 7 was used last and then minimized: the z-order has it at the bottom
+        assert_eq!(by_use(&[3, 5, 7], &[9, 7, 3]), [7, 3, 5]);
+        assert_eq!(by_use(&[3, 5], &[]), [3, 5], "nothing recorded yet: the z-order");
+        assert!(by_use(&[], &[9]).is_empty());
+    }
 
     fn w(hwnd: isize, minimized: bool) -> WindowFacts {
         WindowFacts { hwnd, root_owner: hwnd, minimized, visible: true, ..Default::default() }

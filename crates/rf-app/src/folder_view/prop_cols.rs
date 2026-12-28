@@ -20,10 +20,14 @@ use rf_core::propcols::{self as pc, ChosenColumn, ChosenColumns, PropCache, Prop
 use rf_win::propcols as wp;
 
 use super::*;
+use rf_ui::tokens::icon;
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 
 /// The longest one file may take to answer.
 const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Windows' media duration property: the built-in Duration column (discussion 3039) reads it through
+/// the same queue and cache as a chosen property column, so the two never ask the system twice.
+const DURATION_PROP: &str = "System.Media.Duration";
 /// Rows read ahead of and behind the visible ones.
 const MARGIN: usize = 30;
 /// Most rows planned at once.
@@ -127,14 +131,9 @@ fn label_of(name: &str) -> String {
 
 // ------------------------------------------------------------------ the view's state
 
-/// Drag payload of a property column's edge.
+/// Drag payload of a property column's edge: the view it belongs to, as `ColumnResize`.
 #[derive(Clone)]
-pub(super) struct PropResize;
-
-/// A property column's header in the hand, to be put in another property column's place (issue 1261: "additional columns added by
-/// the user in the details view can't be moved around", as the other columns can, `ColumnMove`). The index into the chosen columns.
-#[derive(Clone, Copy)]
-pub(super) struct PropMove(usize);
+pub(super) struct PropResize(EntityId);
 
 enum Ev {
     /// A value arrived (repaint).
@@ -255,6 +254,7 @@ impl FolderView {
     /// Whether the properties of this folder's files are read at all (a local folder): what a sort by a property needs, in any layout.
     pub(super) fn props_local(&self) -> bool {
         let Location::Path(p) = self.location() else { return false };
+        if rf_core::hyperdrive::is_cloud(p) { return false }
         // (network shares are left out: a handler opening files over the network is slow, and the
         // reader's attribute check has no time limit of its own. Asked once per folder, not per frame.)
         let mut memo = self.props.local.borrow_mut();
@@ -331,27 +331,16 @@ impl FolderView {
                     .when(right, |d| d.justify_end())
                     .overflow_hidden()
                     .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label_of(&col.name)))
-                    .when(sorted.is_some(), |d| d.child(Icon::new(arrow).size(px(12.)).flex_shrink_0().text_color(p.text_secondary)))
+                    .when(sorted.is_some(), |d| d.child(Icon::new(arrow).size(icon::XS).text_color(p.text_secondary)))
                     .on_click(cx.listener(move |this, _, _, cx| this.props_header_click(&n2, cx)))
-                    // picked up and dropped on another property column's header: it takes that one's place
-                    .on_drag(PropMove(ix), |_, _, _, cx| cx.new(|_| ColumnGhost))
-                    .drag_over::<PropMove>(move |s, _, _, _| s.border_l_2().border_color(accent))
-                    .on_drop(cx.listener(move |this, m: &PropMove, _, cx| {
-                        let from = m.0;
-                        if from != ix {
-                            this.update_cols(cx, move |cols| {
-                                let mut c = ChosenColumns::from_setting(&cols.properties);
-                                c.move_to(from, ix);
-                                cols.properties = c.to_setting();
-                            });
-                        }
-                    }))
+                    // picked up and dropped on another column's header, added (issue 1261) or built in (issue 3781): it takes that one's place
+                    .on_drag(ColumnMove(ColPlace::Prop(ix)), |_, _, _, cx| cx.new(|_| ColumnGhost))
+                    .drag_over::<ColumnMove>(move |s, _, _, _| s.border_l_2().border_color(accent))
+                    .on_drop(cx.listener(move |this, m: &ColumnMove, _, cx| this.move_column(m.0, ColPlace::Prop(ix), cx)))
                     .child(
-                        div()
-                            .id(("prop-resize", ix))
+                        crate::rtl::at_trailing_edge(div().id(("prop-resize", ix)), gpui::layout_rtl())
                             .when(drawn.get(n).is_some_and(|&d| d < f32::from(col.width)), |d| d.invisible())
                             .absolute()
-                            .right_0()
                             .top_0()
                             .h_full()
                             .w(px(8.))
@@ -359,31 +348,8 @@ impl FolderView {
                             .justify_end()
                             .cursor_col_resize()
                             .child(div().w(px(1.)).h_full().bg(p.divider))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if ev.click_count >= 2 {
-                                        // a double click gives the column its usual width back
-                                        this.props.drag = None;
-                                        this.update_cols(cx, move |cols| {
-                                            let mut c = ChosenColumns::from_setting(&cols.properties);
-                                            c.set_width(ix, pc::DEFAULT_WIDTH);
-                                            cols.properties = c.to_setting();
-                                        });
-                                        return;
-                                    }
-                                    // as the other columns: from the first drag the Name column keeps its width (see `render_header`)
-                                    let name = this.name_now(cx).round();
-                                    if this.name_fixed(cx).is_none() {
-                                        this.name_live = Some(name);
-                                    }
-                                    this.drag_room = (name, this.spare_width(cx));
-                                    let cur = this.props_chosen(cx).get(ix).map_or(pc::DEFAULT_WIDTH, |c| c.width);
-                                    this.props.drag = Some((ix, f32::from(ev.position.x), cur));
-                                }),
-                            )
-                            .on_drag(PropResize, |_, _, _, cx| cx.new(|_| ColumnGhost)),
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.prop_edge_pressed(ix, ev, cx)))
+                            .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost)),
                     )
                     .into_any_element(),
             );
@@ -391,9 +357,59 @@ impl FolderView {
         out
     }
 
+    /// The edges of the property columns just past their lines, one per header cell and as wide as it (see `render_header`, issue 5994).
+    pub(super) fn props_header_grips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let drawn = self.drawn_widths(cx).props;
+        let mut out = Vec::new();
+        for (n, (ix, col)) in self.props_visible(cx).into_iter().enumerate() {
+            let width = drawn.get(n).copied().unwrap_or(f32::from(col.width));
+            let grip = div()
+                .id(("prop-grip", ix))
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(px(super::GRIP_W))
+                .cursor_col_resize()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.prop_edge_pressed(ix, ev, cx)))
+                .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost));
+            let place = div().h_full().w(px(width)).flex_shrink_0().relative();
+            out.push(
+                place
+                    .when(width >= f32::from(col.width), |d| d.child(crate::rtl::past_trailing_edge(grip, super::GRIP_W, gpui::layout_rtl())))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// A press on the edge of a property column: a drag from here sizes it, a double click gives it its usual width back.
+    fn prop_edge_pressed(&mut self, ix: usize, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if ev.click_count >= 2 {
+            // a double click gives the column its usual width back
+            self.props.drag = None;
+            self.update_cols(cx, move |cols| {
+                let mut c = ChosenColumns::from_setting(&cols.properties);
+                c.set_width(ix, pc::DEFAULT_WIDTH);
+                cols.properties = c.to_setting();
+            });
+            return;
+        }
+        // as the other columns: from the first move the Name column keeps its width (see `render_header`), and then no room is left at
+        // the right end
+        let name = self.name_now(cx).round();
+        let held = self.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills;
+        self.drag_room = (name, if held { 0. } else { self.spare_width(cx) });
+        let cur = self.props_chosen(cx).get(ix).map_or(pc::DEFAULT_WIDTH, |c| c.width);
+        self.props.drag = Some((ix, f32::from(ev.position.x), cur));
+    }
+
     /// The mouse moves while a property column's edge is dragged.
     pub(super) fn props_drag_move(&mut self, e: &DragMoveEvent<PropResize>, cx: &mut Context<Self>) {
         let Some((ix, sx, sw)) = self.props.drag else { return };
+        if e.drag(cx).0 != cx.entity_id() {
+            return;
+        }
         let mut widths: Vec<u16> = self.props_chosen(cx).iter().map(|c| c.width).collect();
         if widths.get(ix).is_none() {
             return;
@@ -402,7 +418,7 @@ impl FolderView {
         let (name0, spare0) = self.drag_room;
         let sw = f32::from(sw);
         let most = (sw + spare0 + (name0 - 180.).max(0.)).clamp(sw.min(600.), 600.);
-        let w = (sw + (f32::from(e.event.position.x) - sx)).clamp(70., most.max(70.)).round();
+        let w = (sw + crate::rtl::widened(sx, f32::from(e.event.position.x), gpui::layout_rtl())).clamp(70., most.max(70.)).round();
         widths[ix] = w as u16;
         let past = (w - sw - spare0).max(0.);
         self.name_live = Some((name0 - past).max(180.).min(name0).round());
@@ -415,8 +431,11 @@ impl FolderView {
                 if v.props.save_gen != generation {
                     return;
                 }
-                v.props.drag = None;
-                if let Some(n) = v.name_live.take() {
+                // (the drag stays: the button may still be held after a pause, issue 5994)
+                if cx.global::<crate::settings::Settings>().name_column_fills {
+                    // (the Name column takes the spare room again once the button is up)
+                    v.schedule_col_save(cx);
+                } else if let Some(n) = v.name_live.take() {
                     v.update_cols(cx, |c| c.name_width = n.round().clamp(120., 4000.) as u16);
                 }
                 if let Some(widths) = v.props.live.take() {
@@ -448,12 +467,38 @@ impl FolderView {
         })
     }
 
+    /// The Duration column's cell for entry `ei`, from the shared property cache. The rows on screen
+    /// are planned by `props_after_rows` under `System.Media.Duration`, keyed by path, size and
+    /// modified time, so scrolling never waits on a file and a changed file is read again.
+    pub(super) fn duration_cell(&self, ei: u32, width: f32, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let e = &self.entries[ei as usize];
+        let text: Option<Arc<str>> = if e.is_dir() || e.is_cloud_placeholder() {
+            None
+        } else {
+            self.path_of(ei).and_then(|path| {
+                let guard = cache().lock();
+                duration_clock(guard.get(&path, e.size, e.modified_ms, DURATION_PROP)?).map(Arc::from)
+            })
+        };
+        div()
+            .w(px(width))
+            .flex_shrink_0()
+            .px_2()
+            .flex()
+            .text_color(p.text_secondary)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_ellipsis()
+            .children(text.map(|t| Self::held_text(t.to_string(), cx)))
+            .into_any_element()
+    }
+
     /// The cells of one row: the text of each value that has arrived, nothing for the others.
     pub(super) fn props_cells(&self, ctx: &PropRowCtx, ei: u32, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
         let e = &self.entries[ei as usize];
-        // a folder has a value only in the Comment column from its note (issue 2038) and a
-        // folder link in the Link target column (issue 4784)
-        let folder_note = ctx.cols.iter().any(|(name, _)| &**name == wp::COMMENT);
+        // a folder has a value in the Comment column from its note (issue 2038), in Rating from
+        // its desktop.ini (issue 6058), and a folder link in the Link target column (issue 4784)
+        let folder_note = ctx.cols.iter().any(|(name, _)| &**name == wp::COMMENT || &**name == wp::RATING);
         let folder_link = e.link && ctx.cols.iter().any(|(name, _)| &**name == wp::LINK_TARGET);
         let path = ((!e.is_dir() || folder_note || folder_link) && !e.is_cloud_placeholder()).then(|| self.path_of(ei)).flatten();
         let guard = path.as_ref().map(|_| cache().lock());
@@ -461,10 +506,17 @@ impl FolderView {
             .iter()
             .map(|(name, width)| {
                 let text: Option<Arc<str>> = match (&path, &guard) {
-                    (Some(path), Some(g)) => g.get(path, e.size, e.modified_ms, name).map(|c| c.text.clone()).filter(|t| !t.is_empty()),
+                    (Some(path), Some(g)) => g.get(path, e.size, e.modified_ms, name).and_then(|c| {
+                        if &**name == wp::RATING {
+                            // Show Windows' 0-99 rating tiers as five star glyphs instead of a raw number (issue 6058).
+                            pc::rating_cell_stars(c).map(|s| Arc::from(pc::rating_stars_text(s)))
+                        } else {
+                            (!c.text.is_empty()).then(|| c.text.clone())
+                        }
+                    }),
                     _ => None,
                 };
-                let right = kind_of(name) == PropKind::Number;
+                let right = &**name != wp::RATING && kind_of(name) == PropKind::Number;
                 div()
                     .w(px(*width))
                     .flex_shrink_0()
@@ -495,7 +547,11 @@ impl FolderView {
             return;
         }
         let Some((first, last)) = shown else { return };
-        let names = self.props_chosen(cx).names();
+        let mut names = self.props_chosen(cx).names();
+        // (the built-in Duration column asks for the same property as "Diğer sütunlar…" would)
+        if self.visible_cols(cx).duration && !names.iter().any(|n| &**n == DURATION_PROP) {
+            names.push(Arc::from(DURATION_PROP));
+        }
         // (the order of the rows is part of the key: a sort, filter or fold puts other files on the same rows)
         let key = (first, last, self.entries_gen, CACHE_VERSION.load(Ordering::Relaxed), visible_hash(&self.visible, first, last));
         if self.props.plan_key == Some(key) && self.props.plan_names == names {
@@ -512,13 +568,13 @@ impl FolderView {
             let now = Instant::now();
             // true: nothing to read for this row (a folder, an online-only file, its values are in, or it
             // ran out of time a moment ago)
-            let comment_wanted = names.iter().any(|n| &**n == wp::COMMENT);
+            let comment_wanted = names.iter().any(|n| &**n == wp::COMMENT || &**n == wp::RATING);
             let link_wanted = names.iter().any(|n| &**n == wp::LINK_TARGET);
             let done = |vi: usize| -> bool {
                 let Some(&ei) = self.visible.get(vi) else { return true };
                 let e = &self.entries[ei as usize];
-                // a folder is read only for its note and only when Explorer would honour it
-                // (issue 2038), and a folder link for its target (issue 4784)
+                // a folder is read only for its note or rating and only when Explorer would honour
+                // desktop.ini (issues 2038, 6058), and a folder link for its target (issue 4784)
                 let folder_read = (comment_wanted && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
                     || (link_wanted && e.link);
                 if e.is_cloud_placeholder() || (e.is_dir() && !folder_read) {
@@ -633,6 +689,9 @@ impl FolderView {
             _ => SortDir::Asc,
         };
         self.props.sort = Some(PropSort { name: name.clone(), dir, by_column: true });
+        // (only the folders' end: the direction itself comes with the finished sort)
+        let SortSpec { dirs_first, files_first, .. } = super::folders_follow(SortSpec { dir, ..self.sort }, cx.global());
+        self.sort = SortSpec { dirs_first, files_first, ..self.sort };
         self.props_start_job(Purpose::Sort, cx);
         // the choice is the folder's layout from the click: reading every file's value can take
         // a while, and leaving the folder or closing the app before the job ends used to lose
@@ -939,6 +998,15 @@ impl FolderView {
         true
     }
 
+    /// Sorts by the property column again when the list is sorted by one. `false`: it is not.
+    pub(super) fn props_sort_again(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.props.sort.is_none() {
+            return false;
+        }
+        self.props_start_job(Purpose::Sort, cx);
+        true
+    }
+
     /// The fixed sort a click on a fixed column's header starts, as `SortSpec::toggled` does for a new key.
     pub(super) fn props_fixed_sort(&self, key: SortKey) -> SortSpec {
         let dir = match key {
@@ -1007,6 +1075,7 @@ impl FolderView {
             fixed(t!("Oluşturma tarihi"), c.created, |c| c.created = !c.created),
             fixed(t!("Tür"), c.kind, |c| c.kind = !c.kind),
             fixed(t!("Boyut"), c.size, |c| c.size = !c.size),
+            fixed(t!("Süre"), c.duration, |c| c.duration = !c.duration),
         ];
         let chosen = self.props_chosen(cx);
         if !chosen.is_empty() {
@@ -1079,7 +1148,7 @@ struct JobInput {
     id: u64,
     purpose: Purpose,
     base: PathBuf,
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
     name: Arc<str>,
     kind: PropKind,
     spec: SortSpec,
@@ -1115,7 +1184,7 @@ fn gather(
     for (ci, chunk) in entries.chunks(2048).enumerate() {
         let guard = cache.lock();
         for (k, e) in chunk.iter().enumerate() {
-            let folder_read = (&**name == wp::COMMENT && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
+            let folder_read = ((&**name == wp::COMMENT || &**name == wp::RATING) && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
                 || (&**name == wp::LINK_TARGET && e.link);
             if e.is_cloud_placeholder() || (e.is_dir() && !folder_read) {
                 cells.push(PropCell::empty());
@@ -1197,6 +1266,19 @@ fn visible_hash(visible: &[u32], first: usize, last: usize) -> u64 {
     h.finish()
 }
 
+/// Clock text for the built-in Duration column from a cached `System.Media.Duration` cell:
+/// `3:05` under an hour, `1:02:03` from an hour on. Zero, negative or non-numeric values (unknown
+/// durations, or a property that is not a tick count) stay blank instead of showing a wrong length.
+fn duration_clock(cell: &PropCell) -> Option<String> {
+    match &cell.value {
+        PropValue::Int(ticks) if *ticks > 0 => {
+            let secs = rf_core::format::duration_secs_from_100ns(*ticks as u64)?;
+            Some(rf_core::format::duration(secs))
+        }
+        _ => None,
+    }
+}
+
 /// The folder's sort once a sort by a property is in force: the same sort, in the property's direction.
 fn spec_of_property_sort(sort: SortSpec, dir: SortDir) -> SortSpec {
     SortSpec { dir, ..sort }
@@ -1218,32 +1300,48 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    use parking_lot::Mutex;
-    use rf_core::propcols::{PropCache, PropCell, PropValue};
-    use rf_core::{Entry, EntryKind, SortDir, SortKey, SortSpec};
-    use rf_win::propcols::{FakeSource, ReadFail};
+    use rf_core::propcols::{PropCell, PropValue};
+    use rf_core::{SortDir, SortKey, SortSpec};
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::{
-        BACKOFF_CAP, Backoff, JobHandle, PropState, Progress, RETRY_AFTER, backoff, follows_property_sort, gather, plain_local_path, pc, prune_needed,
-        spec_of_property_sort, visible_hash, wp,
+        BACKOFF_CAP, Backoff, JobHandle, PropState, duration_clock, follows_property_sort, plain_local_path,
+        prune_needed, spec_of_property_sort, visible_hash,
+    };
+    // Only the Windows batch reader uses FakeSource and its test fixtures (#5071).
+    #[cfg(windows)]
+    use {
+        std::time::Duration,
+        parking_lot::Mutex,
+        rf_core::propcols::PropCache,
+        rf_core::{Entry, EntryKind},
+        rf_win::propcols::{FakeSource, ReadFail},
+        super::{Progress, RETRY_AFTER, backoff, gather, pc, wp},
     };
     use crate::folder_view::GroupBy;
 
+    // Only the Windows property reader tests need this helper (#5071).
+    #[cfg(windows)]
     fn files(n: usize) -> Vec<Entry> {
         (0..n).map(|i| Entry::new(&format!("f{i}"), EntryKind::File, 10, 5, 5, 0)).collect()
     }
 
+    // Only the Windows property reader tests need this helper (#5071).
+    #[cfg(windows)]
     fn progress() -> Progress {
         Progress { cancel: Arc::new(AtomicBool::new(false)), done: Arc::new(AtomicUsize::new(0)), total: Arc::new(AtomicUsize::new(usize::MAX)) }
     }
 
+    // Only the Windows property reader tests need this helper (#5071).
+    #[cfg(windows)]
     fn index_of(p: &Path) -> i64 {
         p.file_name().unwrap().to_string_lossy()[1..].parse().unwrap()
     }
 
+    // The Linux batch reader never calls FakeSource (#5071).
+    #[cfg(windows)]
     #[test]
     fn a_job_keeps_every_value_it_read_although_the_shared_cache_drops_entries() {
         // a cache that holds 8 files, a folder of 40: most of what is read is evicted again while the job runs
@@ -1262,6 +1360,8 @@ mod tests {
         assert_eq!(order.last(), Some(&0));
     }
 
+    // The Linux batch reader never calls FakeSource (#5071).
+    #[cfg(windows)]
     #[test]
     fn a_value_already_in_the_cache_is_used_and_not_read_again() {
         let cache = Mutex::new(PropCache::with_cap(100));
@@ -1278,6 +1378,8 @@ mod tests {
         assert_eq!(cells[3].value, PropValue::Int(3));
     }
 
+    // The Linux batch reader never calls FakeSource (#5071).
+    #[cfg(windows)]
     #[test]
     fn a_file_that_ran_out_of_time_has_no_value_but_is_not_stored_as_having_none() {
         let cache = Mutex::new(PropCache::with_cap(100));
@@ -1297,6 +1399,8 @@ mod tests {
         assert!(!backoff().lock().is_waiting(&base.join("f3"), 10, 5, now));
     }
 
+    // The Linux batch reader never calls FakeSource (#5071).
+    #[cfg(windows)]
     #[test]
     fn a_job_stops_when_it_is_cancelled() {
         let cache = Mutex::new(PropCache::with_cap(100));
@@ -1413,6 +1517,22 @@ mod tests {
         // a file written before the setting existed has no key and reads as none chosen
         let old = crate::settings::Settings::parse_lenient_pub("[columns]\nsize = false\n").unwrap();
         assert!(old.columns.properties.is_empty() && !old.columns.size);
+    }
+
+    #[test]
+    fn duration_column_formats_a_player_clock_and_blanks_unknown_values() {
+        let cell = |value: PropValue| PropCell { text: Arc::from(""), value };
+        // seconds, minutes, hours (100-ns ticks: 1 s = 10_000_000)
+        assert_eq!(duration_clock(&cell(PropValue::Int(3 * 10_000_000))).as_deref(), Some("0:03"));
+        assert_eq!(duration_clock(&cell(PropValue::Int(65 * 10_000_000))).as_deref(), Some("1:05"));
+        assert_eq!(duration_clock(&cell(PropValue::Int(3_723 * 10_000_000))).as_deref(), Some("1:02:03"));
+        // a positive sub-second clip clamps to one second, never "0:00"
+        assert_eq!(duration_clock(&cell(PropValue::Int(1))).as_deref(), Some("0:01"));
+        // zero, negative, text or empty: no duration yet or no duration at all
+        assert_eq!(duration_clock(&cell(PropValue::Int(0))), None);
+        assert_eq!(duration_clock(&cell(PropValue::Int(-5))), None);
+        assert_eq!(duration_clock(&cell(PropValue::Text("not a duration".into()))), None);
+        assert_eq!(duration_clock(&cell(PropValue::Empty)), None);
     }
 
     #[test]

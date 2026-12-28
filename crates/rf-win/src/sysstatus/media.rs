@@ -17,9 +17,11 @@
 //! Only the session Windows calls current is shown (the one the user would most likely want to control). Choosing between several
 //! sessions is not offered.
 //!
-//! WRITES: [`Media::transport`] is the user's click on previous, play / pause or next, sent to the session that is shown.
+//! WRITES: [`Media::transport`] is the user's click on previous, play / pause or next, and [`Media::seek`] a jump within the track,
+//! both sent to the session that is shown.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
@@ -53,6 +55,8 @@ pub struct MediaSession {
     pub can_previous: bool,
     pub can_next: bool,
     pub can_toggle: bool,
+    /// The program lets the position be set ([`Media::seek`]).
+    pub can_seek: bool,
     pub artwork: Option<Arc<Artwork>>,
 }
 
@@ -65,6 +69,7 @@ impl PartialEq for MediaSession {
             && self.can_previous == o.can_previous
             && self.can_next == o.can_next
             && self.can_toggle == o.can_toggle
+            && self.can_seek == o.can_seek
             && self.artwork.as_ref().map(|a| a.id) == o.artwork.as_ref().map(|a| a.id)
     }
 }
@@ -80,6 +85,8 @@ pub struct MediaSnapshot {
     /// How many programs have a media session now, and which of them (from 0) the card shows.
     pub sources: usize,
     pub source: usize,
+    /// The shown session's AppUserModelID, to bring its program forward ([`open_player`]); empty with no session.
+    pub aumid: String,
 }
 
 /// Where a track is: how long it is, and where it stood at `at`. It moves on from there while it plays.
@@ -110,6 +117,11 @@ pub fn timeline_of(start: i64, end: i64, position: i64, age: i64, now: std::time
     let length = end.checked_sub(start).filter(|l| *l > 0)?;
     let at = now.checked_sub(Duration::from_nanos(age.max(0) as u64 * 100)).unwrap_or(now);
     Some(Timeline { duration_ms: (length / 10_000) as u64, position_ms: ((position - start).clamp(0, length) / 10_000) as u64, at })
+}
+
+/// The place `ms` into a track that starts at `start`, in a session's own units (100 ns).
+pub fn position_ticks(start: i64, ms: u64) -> i64 {
+    start.saturating_add((ms as i64).saturating_mul(10_000))
 }
 
 /// A time as a player writes it: "0:07", "3:25", "1:02:45".
@@ -149,12 +161,16 @@ pub struct ArtState {
     fresh: bool,
     /// Looks at `key` that found no picture.
     misses: u8,
-    next_id: u64,
 }
+
+/// Picture numbers are handed out for the whole process, never per subscription: the panel keeps the picture it drew
+/// while it is hidden, and a fresh subscription numbering from 1 again made a new song's cover look like the kept one,
+/// so the old cover stayed on the new title (#5343).
+static NEXT_ART_ID: AtomicU64 = AtomicU64::new(1);
 
 impl ArtState {
     pub fn new() -> Self {
-        ArtState { next_id: 1, ..Default::default() }
+        ArtState::default()
     }
 
     /// The picture to show now.
@@ -185,8 +201,7 @@ impl ArtState {
         self.key = Some(key);
         match decoded {
             Some((bgra, size)) => {
-                let id = self.next_id;
-                self.next_id += 1;
+                let id = NEXT_ART_ID.fetch_add(1, Ordering::Relaxed);
                 self.art = Some(Arc::new(Artwork { size, bgra, id }));
                 self.fresh = true;
                 self.misses = 0;
@@ -228,6 +243,12 @@ pub fn app_name(aumid: &str) -> String {
     }
 }
 
+/// Whether a session's id is a number that says nothing: desktop Firefox and the browsers made from it name theirs after a hash of
+/// the folder they are installed in ("308046B0AF4A39CB"), so only the shell knows what they are called (issue 5999).
+pub fn is_install_hash(aumid: &str) -> bool {
+    (12..=16).contains(&aumid.len()) && aumid.bytes().all(|b| b.is_ascii_hexdigit()) && aumid.bytes().any(|b| b.is_ascii_digit())
+}
+
 /// BGRA (straight alpha) from RGBA, in place.
 pub fn rgba_to_bgra(px: &mut [u8]) {
     for p in px.as_chunks_mut::<4>().0 {
@@ -250,6 +271,8 @@ pub fn decode_artwork(bytes: &[u8], size: u32, id: u64) -> Option<Artwork> {
 enum Msg {
     Read,
     Transport(Transport),
+    /// The user clicked or dragged the track's bar: this many ms from the track's start.
+    Seek(u64),
     /// The user turned the card to the next program that plays.
     NextSource,
     Quit,
@@ -267,6 +290,11 @@ impl Media {
     /// The user clicked previous, play / pause or next.
     pub fn transport(&self, t: Transport) {
         let _ = self.tx.send(Msg::Transport(t));
+    }
+
+    /// The user asked for another place in the track, `ms` from its start.
+    pub fn seek(&self, ms: u64) {
+        let _ = self.tx.send(Msg::Seek(ms));
     }
 
     /// The user clicked the source's name: the card turns to the next program that has a media session (and round again).
@@ -305,7 +333,7 @@ pub fn subscribe(callback: impl Fn(&MediaSnapshot) + Send + Sync + 'static) -> M
                 Ok(())
             }))
             .ok();
-        let mut state = Reader { wake: wake.clone(), current: None, art: ArtState::new(), pick: None };
+        let mut state = Reader { wake: wake.clone(), current: None, art: ArtState::new(), pick: None, hashed: None };
         let mut last: Option<MediaSnapshot> = None;
         let tell = |s: MediaSnapshot, last: &mut Option<MediaSnapshot>| {
             if last.as_ref() != Some(&s) {
@@ -321,6 +349,10 @@ pub fn subscribe(callback: impl Fn(&MediaSnapshot) + Send + Sync + 'static) -> M
                     state.send(t);
                     continue;
                 }
+                Msg::Seek(ms) => {
+                    state.seek(ms);
+                    continue;
+                }
                 Msg::NextSource => state.turn(&mgr),
                 Msg::Read => {}
             }
@@ -328,6 +360,7 @@ pub fn subscribe(callback: impl Fn(&MediaSnapshot) + Send + Sync + 'static) -> M
                 match rx.recv_timeout(BURST) {
                     Ok(Msg::Quit) => break 'run,
                     Ok(Msg::Transport(t)) => state.send(t),
+                    Ok(Msg::Seek(ms)) => state.seek(ms),
                     Ok(Msg::NextSource) => state.turn(&mgr),
                     Ok(Msg::Read) => continue,
                     Err(_) => break,
@@ -354,8 +387,99 @@ fn take_off(mgr: &GlobalSystemMediaTransportControlsSessionManager, sessions: Op
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewMedia {
+    pub source: String,
+    pub playing: bool,
+    pub actions: Vec<Transport>,
+}
+
+// Never send a global media key. A browser can have several media sessions under
+// one ID, so only expose actions when there is exactly one matching session.
+pub fn preview_media(win: crate::dock::winops::WinRef, key: &str, action: Option<(&PreviewMedia, Transport)>) -> Option<PreviewMedia> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    struct Apartment;
+    impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize() } } }
+    let _guard = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok().then(|| Apartment);
+    if !win.is_still() { return None; }
+    let manager = manager()?;
+    let exe = crate::tasklist::process_exe_path(win.pid);
+    let id = crate::dock::identity::process_aumid(win.pid);
+    // (a browser's installed site runs in the browser's own process, so only its own id tells it: its window never gets the browser's player)
+    let site = key.contains("_crx_");
+    let mut matched = Reader::sessions(&manager).into_iter().filter(|s| {
+        let src = id_of(s);
+        !src.is_empty() && (src.eq_ignore_ascii_case(key)
+            || !site && (id.as_ref().is_some_and(|id| src.eq_ignore_ascii_case(id))
+                || exe.as_ref().is_some_and(|p| is_program_of(&src, p))))
+    });
+    let session = matched.next()?;
+    if matched.next().is_some() { return None; }
+    let info = session.GetPlaybackInfo().ok()?;
+    let playing = info.PlaybackStatus().ok()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let c = info.Controls().ok()?;
+    let toggle = c.IsPlayPauseToggleEnabled().unwrap_or(false);
+    let mut actions = Vec::new();
+    if c.IsPreviousEnabled().unwrap_or(false) { actions.push(Transport::Previous); }
+    if toggle || (if playing { c.IsPauseEnabled() } else { c.IsPlayEnabled() }).unwrap_or(false) { actions.push(Transport::PlayPause); }
+    if c.IsNextEnabled().unwrap_or(false) { actions.push(Transport::Next); }
+    if actions.is_empty() { return None; }
+    let state = PreviewMedia { source: id_of(&session), playing, actions };
+    if let Some((expected, command)) = action {
+        if &state != expected || !state.actions.contains(&command) || !win.is_still() { return None; }
+        let op = match command {
+            Transport::Previous => session.TrySkipPreviousAsync(),
+            Transport::Next => session.TrySkipNextAsync(),
+            Transport::PlayPause if toggle => session.TryTogglePlayPauseAsync(),
+            Transport::PlayPause if playing => session.TryPauseAsync(),
+            Transport::PlayPause => session.TryPlayAsync(),
+        };
+        let _ = op.ok()?.join();
+    }
+    Some(state)
+}
+
 fn manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
     GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()
+}
+
+/// Whether a window of the program at `exe` is the player of a session called `aumid`: programs that are no packaged apps name
+/// their session after their file ("Spotify.exe"), its name without ".exe" ("chrome") or its full path.
+pub fn is_program_of(aumid: &str, exe: &std::path::Path) -> bool {
+    let want = aumid.to_lowercase();
+    let full = exe.to_string_lossy().to_lowercase();
+    let file = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    !want.is_empty() && (want == full || want == file || Some(want.as_str()) == file.strip_suffix(".exe"))
+}
+
+/// Brings the playing program forward: its front window when it has one (matched as the Dock matches a pin to its windows), else
+/// it is started by its AppUserModelID, which wakes one that sits in the tray. Blocks: a thread of the caller's own.
+pub fn open_player(aumid: &str) {
+    use crate::dock::model::{IconSource, Launch, PinnedApp, pin_matches};
+    use crate::switcher::activate::{Win32Ops, activate};
+    init_mta();
+    let pin = PinnedApp {
+        name: String::new(),
+        aumid: Some(aumid.to_lowercase()),
+        exe: None,
+        launch: Launch::Packaged(aumid.to_string()),
+        icon: IconSource::Packaged(aumid.to_string()),
+    };
+    let groups = crate::dock::identity::running_groups();
+    let window = groups
+        .iter()
+        .find(|(group, tasks)| pin_matches(&pin, group, tasks) || tasks.iter().any(|t| t.exe.as_deref().is_some_and(|e| is_program_of(aumid, e))))
+        .and_then(|(_, tasks)| tasks.first());
+    match window {
+        Some(t) => {
+            activate(&mut Win32Ops, t.hwnd);
+        }
+        None => {
+            if let Err(e) = crate::dock::launch::start_packaged_with(aumid, "") {
+                log::warn!("media: the player {aumid} could not be opened: {e:#}");
+            }
+        }
+    }
 }
 
 /// Reads once on the calling thread (a probe). Blocks.
@@ -363,7 +487,7 @@ pub fn read_once() -> MediaSnapshot {
     init_mta();
     let Some(mgr) = manager() else { return MediaSnapshot::default() };
     let (tx, _rx) = channel::<Msg>();
-    Reader { wake: tx, current: None, art: ArtState::new(), pick: None }.read(&mgr)
+    Reader { wake: tx, current: None, art: ArtState::new(), pick: None, hashed: None }.read(&mgr)
 }
 
 /// What the thread keeps between two readings: the session its handlers are on, and the artwork it has decoded.
@@ -373,6 +497,8 @@ struct Reader {
     art: ArtState,
     /// The program (its AppUserModelID) the user turned the card to; `None`: the one the system calls current.
     pick: Option<String>,
+    /// The last install-hash id and the name the shell gave for it, so the shell is asked once and not at every reading.
+    hashed: Option<(String, String)>,
 }
 
 fn id_of(s: &GlobalSystemMediaTransportControlsSession) -> String {
@@ -405,6 +531,21 @@ impl Reader {
         let all = Self::sessions(mgr);
         let shown = self.current.as_ref().and_then(|(_, id, ..)| all.iter().position(|s| id_of(s) == *id));
         self.pick = next_source(all.len(), shown).and_then(|i| all.get(i)).map(id_of);
+    }
+
+    /// What the card calls the program of this session. Empty when nothing is known: the card then says "Now playing".
+    fn label(&mut self, id: &str) -> String {
+        if !is_install_hash(id) {
+            return app_name(id);
+        }
+        if let Some((known, name)) = &self.hashed
+            && known == id
+        {
+            return name.clone();
+        }
+        let Some(name) = crate::dock::pins::packaged_name(id) else { return String::new() };
+        self.hashed = Some((id.to_string(), name.clone()));
+        name
     }
 
     fn read(&mut self, mgr: &GlobalSystemMediaTransportControlsSessionManager) -> MediaSnapshot {
@@ -445,8 +586,8 @@ impl Reader {
                 .unwrap_or(0);
             self.current = Some((session.clone(), id.clone(), t1, t2, t3));
         }
-        let app = app_name(&id);
-        let (playing, can_previous, can_next, can_toggle) = match session.GetPlaybackInfo() {
+        let app = self.label(&id);
+        let (playing, can_previous, can_next, can_toggle, can_seek) = match session.GetPlaybackInfo() {
             Ok(info) => {
                 let c = info.Controls().ok();
                 let flag = |f: fn(&windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackControls) -> windows::core::Result<bool>| c.as_ref().and_then(|c| f(c).ok()).unwrap_or(false);
@@ -455,9 +596,10 @@ impl Reader {
                     flag(|c| c.IsPreviousEnabled()),
                     flag(|c| c.IsNextEnabled()),
                     flag(|c| c.IsPlayPauseToggleEnabled()) || flag(|c| c.IsPlayEnabled()) || flag(|c| c.IsPauseEnabled()),
+                    flag(|c| c.IsPlaybackPositionEnabled()),
                 )
             }
-            Err(_) => (false, false, false, false),
+            Err(_) => (false, false, false, false, false),
         };
         let (mut title, mut artist) = (String::new(), String::new());
         if let Some(props) = session.TryGetMediaPropertiesAsync().ok().and_then(|op| op.join().ok()) {
@@ -484,10 +626,11 @@ impl Reader {
         });
         MediaSnapshot {
             available: true,
-            session: Some(MediaSession { app, title, artist, playing, can_previous, can_next, can_toggle, artwork: self.art.picture() }),
+            session: Some(MediaSession { app, title, artist, playing, can_previous, can_next, can_toggle, can_seek, artwork: self.art.picture() }),
             timeline,
             sources,
             source,
+            aumid: id,
         }
     }
 
@@ -499,6 +642,13 @@ impl Reader {
             Transport::PlayPause => s.TryTogglePlayPauseAsync(),
             Transport::Next => s.TrySkipNextAsync(),
         };
+    }
+
+    fn seek(&self, ms: u64) {
+        let Some((s, ..)) = self.current.as_ref() else { return };
+        // (the session counts in its own timeline, which need not start at zero)
+        let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map(|d| d.Duration).unwrap_or(0);
+        let _ = s.TryChangePlaybackPositionAsync(position_ticks(start, ms));
     }
 
     /// Takes the handlers off the session they are on.
@@ -545,6 +695,7 @@ mod tests {
         assert_eq!(timeline_of(5 * s, 65 * s, 20 * s, 0, now).map(|t| (t.duration_ms, t.position_ms)), Some((60_000, 15_000)));
         assert_eq!(timeline_of(0, 60 * s, 90 * s, 0, now).map(|t| t.position_ms), Some(60_000));
         assert_eq!(timeline_of(0, 60 * s, -3 * s, -9, now).map(|t| (t.position_ms, t.at)), Some((0, now)));
+        assert_eq!(position_ticks(5 * s, 15_000), 20 * s, "a jump is counted from the track's start");
         // no length told: no timeline
         assert_eq!(timeline_of(0, 0, 0, 0, now), None);
         assert_eq!(timeline_of(9 * s, 3 * s, 0, 0, now), None);
@@ -563,6 +714,16 @@ mod tests {
     }
 
     #[test]
+    fn a_players_window_is_found_by_its_programs_name() {
+        let exe = std::path::Path::new(r"C:\Users\a\AppData\Roaming\Spotify\Spotify.exe");
+        assert!(is_program_of("Spotify.exe", exe));
+        assert!(is_program_of("spotify", exe));
+        assert!(is_program_of(r"C:\Users\a\AppData\Roaming\Spotify\Spotify.exe", exe));
+        assert!(!is_program_of("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", exe), "a packaged app is matched by its id");
+        assert!(!is_program_of("", exe));
+    }
+
+    #[test]
     fn a_program_name_from_an_app_user_model_id() {
         assert_eq!(app_name("Spotify.exe"), "Spotify");
         assert_eq!(app_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "Spotify");
@@ -573,6 +734,17 @@ mod tests {
         assert_eq!(app_name(""), "");
         // a family name with no app id: no hash
         assert_eq!(app_name("Microsoft.WindowsMediaPlayer_8wekyb3d8bbwe"), "WindowsMediaPlayer");
+    }
+
+    #[test]
+    fn a_browsers_install_hash_is_told_from_a_programs_name() {
+        assert!(is_install_hash("308046B0AF4A39CB")); // Firefox
+        assert!(is_install_hash("F0DC299D809B9700")); // Zen
+        assert!(!is_install_hash("Spotify.exe"));
+        assert!(!is_install_hash("MSEdge"));
+        assert!(!is_install_hash("Chrome"));
+        assert!(!is_install_hash("DeadBeefCafe"));
+        assert!(!is_install_hash(""));
     }
 
     #[test]
@@ -658,9 +830,21 @@ mod tests {
     }
 
     #[test]
+    fn a_reopened_panel_never_gets_the_picture_number_it_kept_from_before() {
+        // the panel hides with a cover drawn, the song changes, the panel opens on a fresh subscription (#5343):
+        // the new cover must not carry the number of the kept one, or the panel sees no change and keeps drawing it
+        let mut before = ArtState::new();
+        before.offer(key("Spotify", "Bir"), pic(1));
+        let kept = before.picture().unwrap().id;
+        let mut after = ArtState::new();
+        after.offer(key("Spotify", "Iki"), pic(2));
+        assert_ne!(after.picture().unwrap().id, kept);
+    }
+
+    #[test]
     fn two_sessions_are_the_same_when_what_is_shown_is_the_same() {
         let art = |id| Some(Arc::new(Artwork { size: 1, bgra: vec![0; 4], id }));
-        let base = MediaSession { app: "A".into(), title: "T".into(), artist: "R".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, artwork: art(1) };
+        let base = MediaSession { app: "A".into(), title: "T".into(), artist: "R".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, can_seek: true, artwork: art(1) };
         assert_eq!(base, MediaSession { artwork: art(1), ..base.clone() }, "the same picture number is the same picture");
         assert_ne!(base, MediaSession { artwork: art(2), ..base.clone() });
         assert_ne!(base, MediaSession { artwork: None, ..base.clone() });

@@ -14,7 +14,7 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 
@@ -23,8 +23,8 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTa
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    IShellFolder, IShellIconOverlay, OI_DEFAULT, SHBindToObject, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL,
-    SHParseDisplayName,
+    IDO_SHGIOI_LINK, IShellFolder, IShellIconOverlay, OI_DEFAULT, SHBindToObject, SHGetIconOverlayIndexW, SHGetImageList, SHIL_EXTRALARGE,
+    SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 use windows::core::{Interface, PCWSTR};
@@ -67,7 +67,7 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 /// A shell item id list from the shell's allocator, freed on drop.
-struct Pidl(*mut ITEMIDLIST);
+pub(crate) struct Pidl(pub(crate) *mut ITEMIDLIST);
 
 impl Drop for Pidl {
     fn drop(&mut self) {
@@ -91,12 +91,39 @@ fn overlay_folder(dir: &Path) -> Option<(IShellFolder, IShellIconOverlay)> {
     Some((folder, overlay))
 }
 
+/// The picture index of Windows' shortcut arrow among the overlays (-1: not read yet, or Windows has none).
+static SHORTCUT_ARROW: AtomicI32 = AtomicI32::new(-1);
+
+/// Whether `index` (from [`indexes`]) is Windows' shortcut arrow. A `.lnk` file is no link to the listing, so it is asked like any
+/// item and Windows answers its arrow as an overlay: "Hide shortcut arrows" has to leave that one out too (issue 4507).
+pub fn is_shortcut_arrow(index: i32) -> bool {
+    index == SHORTCUT_ARROW.load(Ordering::Relaxed)
+}
+
+/// Reads [`SHORTCUT_ARROW`] once; on the overlay thread.
+fn read_shortcut_arrow() {
+    if SHORTCUT_ARROW.load(Ordering::Relaxed) >= 0 {
+        return;
+    }
+    // SAFETY: a null path with `IDO_SHGIOI_LINK` asks for the link overlay; the image list is the process's system one.
+    unsafe {
+        let overlay = SHGetIconOverlayIndexW(PCWSTR::null(), IDO_SHGIOI_LINK as i32);
+        if overlay > 0
+            && let Ok(list) = SHGetImageList::<IImageList>(SHIL_LARGE as i32)
+            && let Ok(index) = list.GetOverlayImage(overlay)
+        {
+            SHORTCUT_ARROW.store(index, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The overlays of the items `names` of `dir`: (name, picture index) for each item that has one. Stops early when `cancel` is set.
 /// Blocking: call off the UI thread.
 pub fn indexes(dir: &Path, names: Vec<String>, cancel: Arc<AtomicBool>) -> Vec<(String, i32)> {
     let dir = dir.to_path_buf();
     on_worker(move || {
         let Some((folder, overlay)) = overlay_folder(&dir) else { return Vec::new() };
+        read_shortcut_arrow();
         let mut out = Vec::new();
         for name in names {
             if cancel.load(Ordering::Relaxed) {

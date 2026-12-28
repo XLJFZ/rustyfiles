@@ -11,30 +11,83 @@ enum FileOp: Sendable {
     case trash([URL])
     indirect case group([FileOp])
 
-    /// Does it, and returns what undoes it.
-    func perform() throws -> FileOp {
+    /// An item left as it was, where it was to go (nil: the Trash, or a place that another item could go back to), and why.
+    typealias Missed = (url: URL, to: URL?, why: String)
+
+    /// Does what it can (nothing is overwritten), and returns what undoes that and the items it had to leave.
+    func perform() -> (inverse: FileOp, missed: [Missed]) {
+        var missed: [Missed] = []
+        let inverse = perform(&missed)
+        return (inverse, missed)
+    }
+
+    private func perform(_ missed: inout [Missed]) -> FileOp {
         let fm = FileManager.default
+        // (not fileExists, which looks where a link points: a link to nothing is moved back too)
+        func number(_ url: URL) -> String? {
+            var st = stat()
+            return lstat(url.path, &st) == 0 ? "\(st.st_dev)/\(st.st_ino)" : nil
+        }
+        func isThere(_ url: URL) -> Bool { number(url) != nil }
+        // An earlier step could not put its item there: what is there is another one (by its number too: "a.txt" can be "A.txt").
+        let unfilled = missed.compactMap(\.to)
+        func isOther(_ u: URL) -> Bool { unfilled.contains { $0.path == u.path || isThere(u) && number($0) == number(u) } }
+        // A folder that still holds an item that could not go back stays with it ("New Folder with Selection").
+        let left = missed.map(\.url).filter(isThere)
+        func holdsLeft(_ url: URL) -> Bool { left.contains { $0.path.hasPrefix(url.path + "/") } }
+        @discardableResult func attempt(_ url: URL, to: URL?, _ work: () throws -> Void) -> Bool {
+            let name = url.lastPathComponent
+            do {
+                guard isThere(url) else { throw FileOps.Failure(message: String(localized: "“\(name)” can’t be found.")) }
+                try work()
+                return true
+            } catch {
+                let why = error.localizedDescription
+                missed.append((url, to, why.contains(name) ? why : name + ": " + why))
+                return false
+            }
+        }
         switch self {
         case .moves(let pairs):
-            var done: [(from: URL, to: URL)] = []
-            for p in pairs where fm.fileExists(atPath: p.from.path) {
-                try fm.createDirectory(at: p.to.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.moveItem(at: p.from, to: p.to)
-                done.append((from: p.to, to: p.from))
+            var done: [(from: URL, to: URL)] = [], stuck = false
+            let taken = unfilled.filter(isThere)
+            for p in pairs where !isOther(p.from) && !holdsLeft(p.from) {
+                // its folder could not come back because another one has the name: it does not go into that one
+                if taken.contains(where: { p.to.path.hasPrefix($0.path + "/") }) { continue }
+                // (the step that was to bring it here failed, and has been told)
+                if missed.contains(where: { $0.to?.path == p.from.path }) && !isThere(p.from) { continue }
+                if attempt(p.from, to: p.to, {
+                    try fm.createDirectory(at: p.to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try fm.moveItem(at: p.from, to: p.to)
+                }) {
+                    done.append((from: p.to, to: p.from))
+                    // (a later step may start there again)
+                    for i in missed.indices { if let to = missed[i].to, number(to) == number(p.to) { missed[i].to = nil } }
+                } else if let old = done.last(where: { $0.from.path == p.from.path })?.to {
+                    // Stuck under a temporary name of a bulk rename: it is told by the name the user knows, and all of them
+                    // get their old names back.
+                    stuck = true
+                    let why = missed.removeLast().why
+                    let known = why.replacingOccurrences(of: p.from.lastPathComponent, with: old.lastPathComponent)
+                    missed.append((old, p.to, known))
+                }
             }
-            return .moves(done.reversed())
+            guard stuck else { return .moves(done.reversed()) }
+            return .moves(done.reversed().filter { p in !attempt(p.from, to: p.to) { try fm.moveItem(at: p.from, to: p.to) } })
         case .trash(let urls):
             var back: [(from: URL, to: URL)] = []
-            for u in urls where fm.fileExists(atPath: u.path) {
-                var out: NSURL?
-                try fm.trashItem(at: u, resultingItemURL: &out)
-                if let t = out as URL? { back.append((from: t, to: u)) }
+            for u in urls where !isOther(u) && !holdsLeft(u) {
+                attempt(u, to: nil) {
+                    var out: NSURL?
+                    try fm.trashItem(at: u, resultingItemURL: &out)
+                    if let t = out as URL? { back.append((from: t, to: u)) }
+                }
             }
             TrashBin.remember(back)
             return .moves(back)
         case .group(let ops):
             var inverses: [FileOp] = []
-            for op in ops { inverses.append(try op.perform()) }
+            for op in ops { inverses.append(op.perform(&missed)) }
             return .group(inverses.reversed())
         }
     }
@@ -65,23 +118,43 @@ final class FileUndo: NSObject {
     }()
 
     /// Records an operation that `undo` takes back; `title` names it ("Rename", "Copy"…).
-    func record(_ undo: FileOp, title: String) {
+    func record(_ undo: FileOp, title: String) { record(title: title) { undo } }
+
+    /// The same, with the undo worked out when the user asks for it.
+    func record(title: String, undo: @escaping () -> FileOp) {
         manager.beginUndoGrouping()
-        manager.registerUndo(withTarget: self) { me in me.run(undo, title: title) }
+        manager.registerUndo(withTarget: self) { me in me.run(undo(), title: title) }
         manager.setActionName(title)
         manager.endUndoGrouping()
     }
 
     private func run(_ op: FileOp, title: String) {
-        do {
-            let inverse = try op.perform()
+        let (inverse, missed) = op.perform()
+        if !inverse.affectedFolders.isEmpty {
             // registered while undoing, this becomes the redo (and the other way round)
             manager.registerUndo(withTarget: self) { me in me.run(inverse, title: title) }
             manager.setActionName(title)
-            FileOps.notifyChanged(op.affectedFolders + inverse.affectedFolders)
-        } catch {
-            NSAlert(error: error).runModal()
         }
+        FileOps.notifyChanged(op.affectedFolders + inverse.affectedFolders)
+        let what = manager.isUndoing
+            ? String(localized: "Not everything could be undone.") : String(localized: "Not everything could be redone.")
+        // (after the undo manager is done with this one; a block of the main queue would keep the
+        // lists from refreshing while the message is open)
+        RunLoop.main.perform { MainActor.assumeIsolated { Self.tell(missed, title: what) } }
+    }
+
+    /// Says which items an operation left as they were, and why.
+    static func tell(_ missed: [FileOp.Missed], title: String) {
+        guard !missed.isEmpty else { return }
+        missed.forEach { Log.write(title + " " + $0.why) }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        var lines = missed.prefix(10).map(\.why)
+        let n = missed.count - lines.count
+        if n > 0 { lines.append(String(localized: "…and \(n) more")) }
+        alert.informativeText = lines.joined(separator: "\n")
+        alert.runModal()
     }
 }
 
@@ -93,26 +166,50 @@ enum Resolve: Sendable {
 
 /// "These items already exist" (conflict_dialog.rs): one answer for all of them, replace,
 /// skip or keep both, or cancel. Asked from the copy thread, which waits for it.
+/// A sheet on the window, never a modal run inside a main-queue block: that holds the
+/// main queue until the answer, and the alert could be left ignoring clicks.
 @MainActor
 enum ConflictDialog {
-    static func ask(_ names: [String], from source: URL, to dest: URL, window: NSWindow?) -> Resolve? {
+    static func ask(_ names: [String], from source: URL, to dest: URL, window: NSWindow?, localDrive: Bool, reply: @escaping @MainActor @Sendable (Resolve?) -> Void) {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = names.count == 1
             ? String(localized: "“\(names[0])” already exists in “\(dest.lastPathComponent)”")
             : String(localized: "\(names.count) items already exist in “\(dest.lastPathComponent)”")
-        alert.informativeText = String(localized: "\(source.lastPathComponent) → \(dest.lastPathComponent). What is there now goes to the Trash if you replace it.")
+        // a network share may have no Trash, and macOS can't be relied on to say so
+        // before trying: word both outcomes there
+        alert.informativeText = localDrive
+            ? String(localized: "\(source.lastPathComponent) → \(dest.lastPathComponent). What is there now goes to the Trash if you replace it.")
+            : String(localized: "\(source.lastPathComponent) → \(dest.lastPathComponent). If you replace it, what is there now goes to the Trash, or is kept under a new name if this drive has none.")
         alert.addButton(withTitle: names.count == 1 ? String(localized: "Replace the file") : String(localized: "Replace the files"))
         alert.addButton(withTitle: String(localized: "Keep both"))
         alert.addButton(withTitle: names.count == 1 ? String(localized: "Skip this file") : String(localized: "Skip these files"))
         alert.addButton(withTitle: String(localized: "Cancel"))
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return .replace
-        case .alertSecondButtonReturn: return .keepBoth
-        case .alertThirdButtonReturn: return .skip
-        default: return nil
+        let answered: @MainActor @Sendable (NSApplication.ModalResponse) -> Void = { response in
+            switch response {
+            case .alertFirstButtonReturn: reply(.replace)
+            case .alertSecondButtonReturn: reply(.keepBoth)
+            case .alertThirdButtonReturn: reply(.skip)
+            default: reply(nil)
+            }
+        }
+        NSApp.activate()
+        if let window, window.isVisible, window.attachedSheet == nil {
+            window.makeKeyAndOrderFront(nil)
+            alert.beginSheetModal(for: window, completionHandler: answered)
+        } else {
+            // no window to hang it on: still app-modal, but started from the run loop
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated { answered(alert.runModal()) }
+            }
         }
     }
+}
+
+/// Carries the dialog's answer back to the waiting copy thread.
+private final class ConflictAnswer: @unchecked Sendable {
+    var value: Resolve?
+    let ready = DispatchSemaphore(value: 0)
 }
 
 // MARK: - copy and move
@@ -160,6 +257,10 @@ final class Transfer: @unchecked Sendable {
     private var total: UInt64 = 0
     private var lastReport = Date.distantPast
     private var touched: [URL] = []
+    /// What takes back what was done, in the order it was done (also after a failure).
+    private var undo: [FileOp] = []
+    /// The item a failure left incomplete, and its number on the disk.
+    private var incomplete: (url: URL, id: String)?
 
     private func recordTouched(_ url: URL) {
         lock.withLock { touched.append(url) }
@@ -207,18 +308,17 @@ final class Transfer: @unchecked Sendable {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     switch result {
-                    case .success(let outcome):
+                    case .success(let made):
                         if self.cancelled { card.cancelled() } else { card.succeed() }
                         LongWork.finished(title, seconds: Date().timeIntervalSince(card.started))
-                        if let undo = outcome.undo {
-                            FileUndo.shared.record(undo, title: self.kind == .copy ? String(localized: "Copy") : String(localized: "Move"))
-                        }
+                        self.recordUndo()
                         FileOps.notifyChanged(self.takeTouched())
-                        finished(outcome.made)
+                        finished(made)
                     case .failure(let e):
                         card.fail(e.localizedDescription)
                         Log.write(title + ": " + e.localizedDescription)
                         LongWork.finished(title, seconds: Date().timeIntervalSince(card.started), failed: e.localizedDescription)
+                        self.recordUndo()
                         FileOps.notifyChanged(self.takeTouched())
                     }
                 }
@@ -226,9 +326,16 @@ final class Transfer: @unchecked Sendable {
         }
     }
 
-    private struct Outcome {
-        let made: [URL]
-        let undo: FileOp?
+    @MainActor private func recordUndo() {
+        guard !undo.isEmpty else { return }
+        let title = kind == .copy ? String(localized: "Copy") : String(localized: "Move")
+        FileUndo.shared.record(title: title) { [undo, incomplete] in
+            var steps = undo
+            // another item has the name of the incomplete copy by now: it stays
+            if let incomplete, let id = Self.identity(incomplete.url.path), id != incomplete.id { steps.removeLast() }
+            // undone last-first: the copies go, then what they replaced comes back
+            return .group(steps.reversed())
+        }
     }
 
     private struct Step {
@@ -237,7 +344,7 @@ final class Transfer: @unchecked Sendable {
         var replace: Bool
     }
 
-    private func run(card: StatusCenter.Card, window: NSWindow?) throws -> Outcome {
+    private func run(card: StatusCenter.Card, window: NSWindow?) throws -> [URL] {
         let fm = FileManager.default
         var steps: [Step] = []
         for src in sources {
@@ -261,10 +368,20 @@ final class Transfer: @unchecked Sendable {
         if !clashing.isEmpty {
             let names = clashing.map { steps[$0].target.lastPathComponent }
             let source = sources[0].deletingLastPathComponent()
-            let answer = DispatchQueue.main.sync { MainActor.assumeIsolated { ConflictDialog.ask(names, from: source, to: self.dest, window: window) } }
-            guard let answer else {
+            let localDrive = (try? dest.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) ?? true
+            let box = ConflictAnswer()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    ConflictDialog.ask(names, from: source, to: self.dest, window: window, localDrive: localDrive) {
+                        box.value = $0
+                        box.ready.signal()
+                    }
+                }
+            }
+            box.ready.wait()
+            guard let answer = box.value else {
                 cancelled = true
-                return Outcome(made: [], undo: nil)
+                return []
             }
             for i in clashing.reversed() {
                 switch answer {
@@ -277,21 +394,31 @@ final class Transfer: @unchecked Sendable {
             }
         }
 
+        // out of an archive: their links were made elsewhere, and are looked at again here (also after an error or Stop)
+        let extracted = steps.filter { ArchiveStore.isScratch($0.source) }.map(\.target.path)
+        defer { if !extracted.isEmpty { _ = recheckLinks(dest: dest.standardizedFileURL.path, items: extracted) } }
+
         // how much there is to do, for the progress
         let sameVolume = kind == .move && Self.defaultKind(steps.map(\.source), into: dest) == .move
         total = sameVolume ? UInt64(steps.count) : steps.reduce(0) { $0 + Self.size(of: $1.source) }
         report(card)
 
         var made: [URL] = []
-        var undo: [FileOp] = []
         var replaced: [URL] = []
         for step in steps {
             waitWhilePaused()
             if cancelled { break }
             if step.replace {
-                // what is replaced goes to the Trash, so the undo can bring it back
+                // what is replaced goes to the Trash, so the undo can bring it back; on a
+                // drive without one it is renamed, never deleted
                 var out: NSURL?
-                try fm.trashItem(at: step.target, resultingItemURL: &out)
+                do {
+                    try fm.trashItem(at: step.target, resultingItemURL: &out)
+                } catch let e as CocoaError where e.code == .featureUnsupported {
+                    let aside = Self.asideName(for: step.target)
+                    try fm.moveItem(at: step.target, to: aside)
+                    out = aside as NSURL
+                }
                 if let t = out as URL? {
                     undo.append(.moves([(from: t, to: step.target)]))
                     replaced.append(t)
@@ -306,19 +433,35 @@ final class Transfer: @unchecked Sendable {
                 done += 1
                 report(card)
             } else {
+                // a name taken since the question: the copy must not go into that item, and Undo must not take it away
+                guard Self.identity(step.target.path) == nil else {
+                    throw FileOps.Failure(message: String(localized: "There is already an item named “\(step.target.lastPathComponent)”."))
+                }
                 Self.arrive(step.target, true)
                 defer { Self.arrive(step.target, false) }
-                try copy(step.source, to: step.target, card: card)
+                do {
+                    try copy(step.source, to: step.target, card: card)
+                    // (whatever "Check copies" says: the source goes only when every file of it is at the destination, its size the same)
+                    if kind == .move, !cancelled, !Self.same(step.source, step.target, full: false) {
+                        throw FileOps.Failure(message: String(localized: "The copy of “\(step.source.lastPathComponent)” does not match the original."))
+                    }
+                } catch {
+                    // nothing is deleted, because the user may have put something into it by now: Undo moves it to the Trash
+                    if let ours, ours == Self.identity(step.target.path) {
+                        incomplete = (step.target, ours)
+                        undo.append(.trash([step.target]))
+                        recordTouched(step.target.deletingLastPathComponent())
+                    }
+                    throw error
+                }
                 if cancelled {
-                    try? fm.removeItem(at: step.target)
+                    // Only what this copy wrote is deleted: by now the user may have put something into the new folder, or
+                    // another item may have its name (looked at last, because the walk can take a while).
+                    if !holdsOthers(step.target.path), wrote(step.target.path) { try? fm.removeItem(at: step.target) }
                     break
                 }
                 recordTouched(step.target.deletingLastPathComponent())
                 if kind == .move {
-                    // (whatever "Check copies" says: the source goes only when every file of it is at the destination, its size the same)
-                    guard Self.same(step.source, step.target, full: false) else {
-                        throw FileOps.Failure(message: String(localized: "The copy of “\(step.source.lastPathComponent)” does not match the original."))
-                    }
                     try fm.removeItem(at: step.source)
                     recordTouched(step.source.deletingLastPathComponent())
                     undo.append(.moves([(from: step.target, to: step.source)]))
@@ -328,11 +471,31 @@ final class Transfer: @unchecked Sendable {
             }
             made.append(step.target)
         }
-        // undone last-first: the copies go, then what they replaced comes back
-        return Outcome(made: made, undo: undo.isEmpty ? nil : .group(undo.reversed()))
+        return made
+    }
+
+    // MARK: replacing
+
+    /// "name (old 2026-12-23).ext" beside the item, numbered if that is taken too.
+    private static func asideName(for url: URL) -> URL {
+        let day = Date().formatted(.iso8601.year().month().day())
+        let stem = url.deletingPathExtension().lastPathComponent
+        return FileOps.unique("\(stem) (old \(day))", ext: url.pathExtension, in: url.deletingLastPathComponent())
     }
 
     // MARK: copying with progress
+
+    /// The numbers of the disk and of the item that has that name (of a link itself); nil: nothing has it.
+    private static func identity(_ path: String) -> String? {
+        var st = stat()
+        return lstat(path, &st) == 0 ? "\(st.st_dev)/\(st.st_ino)" : nil
+    }
+
+    /// Whether the file open as `fd` still has that name.
+    fileprivate static func isOpen(_ path: String, as fd: Int32) -> Bool {
+        var st = stat()
+        return fstat(fd, &st) == 0 && identity(path) == "\(st.st_dev)/\(st.st_ino)"
+    }
 
     private static func size(of url: URL) -> UInt64 {
         let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey]
@@ -389,18 +552,46 @@ final class Transfer: @unchecked Sendable {
         if failure == nil { failure = (path, code) }
     }
 
+    /// The item the running copy made at its target: the first one copyfile finished (a folder before its items).
+    private var ours: String?
+
+    fileprivate func made(_ path: String) {
+        if ours == nil { ours = Self.identity(path) }
+    }
+
+    /// What the running copy wrote (see `mark`): Stop deletes nothing else.
+    private var written: Set<String> = []
+
+    fileprivate func finished(_ path: String) {
+        if let mark = Self.mark(path) { written.insert(mark) }
+    }
+
+    private func wrote(_ path: String) -> Bool { Self.mark(path).map(written.contains) ?? false }
+
+    /// An item as it is now: its number on the disk, and for a file its size and date too, so that a changed one is another one.
+    /// (An empty file goes without the number, because exFAT and FAT32 give it another one later.)
+    private static func mark(_ path: String) -> String? {
+        var st = stat()
+        guard let id = identity(path), lstat(path, &st) == 0 else { return nil }
+        if st.st_mode & S_IFMT == S_IFDIR { return id }
+        return "\(st.st_size > 0 ? id : "")/\(st.st_size)/\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+    }
+
     private func copy(_ src: URL, to dst: URL, card: StatusCenter.Card) throws {
         currentCard = card
+        written = []
         nextFile()
         failure = nil
+        ours = nil
         let state = copyfile_state_alloc()
         defer { copyfile_state_free(state) }
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(transferCallback, to: UnsafeRawPointer.self))
         copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), ctx)
         let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE | COPYFILE_NOFOLLOW_SRC)
-        // a limit means bytes are really written: no clone
-        let rc = copyfile(src.path, dst.path, state, limit > 0 ? flags & ~copyfile_flags_t(COPYFILE_CLONE) : flags)
+        // a limit means bytes are really written: no clone (which includes COPYFILE_EXCL: overwrite nothing)
+        let limited = flags & ~copyfile_flags_t(COPYFILE_CLONE) | copyfile_flags_t(COPYFILE_EXCL)
+        let rc = copyfile(src.path, dst.path, state, limit > 0 ? limited : flags)
         let code = errno
         // An item copyfile could not copy stops the whole copy (the callback says COPYFILE_QUIT): a move must never go on to remove a
         // source that has no whole copy (issue 712: a file it could not read was skipped, the move was "Done" and the file was gone).
@@ -460,6 +651,15 @@ final class Transfer: @unchecked Sendable {
         return true
     }
 
+    /// Whether something in a stopped copy was put there or changed by now (or can't be read).
+    private func holdsOthers(_ path: String) -> Bool {
+        var st = stat()
+        guard wrote(path), lstat(path, &st) == 0 else { return true }
+        guard st.st_mode & S_IFMT == S_IFDIR else { return false }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return true }
+        return names.contains { holdsOthers(path + "/" + $0) }
+    }
+
     /// At most ten updates a second reach the card.
     private func report(_ card: StatusCenter.Card) {
         let now = Date()
@@ -472,20 +672,44 @@ final class Transfer: @unchecked Sendable {
 
 /// copyfile's status callback: progress inside a file, and the start of the next one.
 private let transferCallback: @convention(c) (Int32, Int32, copyfile_state_t?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32 = {
-    what, stage, state, src, _, ctx in
+    what, stage, state, src, dst, ctx in
     guard let ctx else { return COPYFILE_CONTINUE }
     let transfer = Unmanaged<Transfer>.fromOpaque(ctx).takeUnretainedValue()
+    // When a file fails in the middle (a full disk), copyfile deletes what has its name. If that is another item by now, an empty
+    // name makes it delete nothing (nil is refused).
+    if stage == COPYFILE_ERR && what == COPYFILE_COPY_DATA, let state, let dst {
+        let code = errno
+        var fd: Int32 = -1
+        copyfile_state_get(state, UInt32(COPYFILE_STATE_DST_FD), &fd)
+        if !Transfer.isOpen(String(cString: dst), as: fd) { copyfile_state_set(state, UInt32(COPYFILE_STATE_DST_FILENAME), "") }
+        errno = code
+    }
     // an item that could not be copied stops the copy: COPYFILE_CONTINUE here meant "skip it" to copytree, which then returned success.
     // (Not for extended attributes: a disk that keeps none, such as exFAT, must still take the file itself.)
     if stage == COPYFILE_ERR && what != COPYFILE_COPY_XATTR {
         transfer.failed(src.map { String(cString: $0) } ?? "", errno)
         return COPYFILE_QUIT
     }
+    if let dst, stage == COPYFILE_FINISH, what == COPYFILE_RECURSE_FILE || what == COPYFILE_RECURSE_DIR {
+        transfer.made(String(cString: dst))
+        transfer.finished(String(cString: dst))
+    }
     if what == COPYFILE_RECURSE_FILE && stage == COPYFILE_START { transfer.nextFile() }
     if what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS, let state {
         var copied: off_t = 0
         copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied)
-        return transfer.progressed(UInt64(max(copied, 0))) ? COPYFILE_CONTINUE : COPYFILE_QUIT
+        if transfer.progressed(UInt64(max(copied, 0))) { return COPYFILE_CONTINUE }
+        guard let dst else { return COPYFILE_QUIT }
+        // copyfile now deletes what has this file's name. If that is another item by now, an empty name makes it delete nothing
+        // (nil is refused).
+        var fd: Int32 = -1
+        copyfile_state_get(state, UInt32(COPYFILE_STATE_DST_FD), &fd)
+        if Transfer.isOpen(String(cString: dst), as: fd) {
+            transfer.finished(String(cString: dst))
+        } else {
+            copyfile_state_set(state, UInt32(COPYFILE_STATE_DST_FILENAME), "")
+        }
+        return COPYFILE_QUIT
     }
     return COPYFILE_CONTINUE
 }

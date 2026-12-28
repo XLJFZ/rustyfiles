@@ -1,6 +1,6 @@
 //! Settings > Appearance > "App icon": the user's icon on rustyfiles' own shortcuts (the work is `rf_win::app_icon`).
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::t;
 
@@ -32,6 +32,21 @@ pub fn reapply(icon: Option<String>) {
     if icon.is_some() {
         write(icon);
     }
+}
+
+/// A file manager's window has opened: the chosen icon goes on it, and with it on the window class, once in the process. The look at
+/// start waits only ten seconds for a window; started with Windows in the background, none came in time, the class kept the
+/// program's icon and every window opened later showed it on its taskbar button until the icon was picked again (issue 1721).
+pub fn on_window_opened(cx: &App) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(icon) = cx.global::<crate::settings::Settings>().app_icon.clone() else { return };
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let w = rf_win::app_icon::apply_to_windows(Some(&icon));
+        log::info!("app icon: {w} window(s) got it as one opened");
+    });
 }
 
 fn write(icon: Option<String>) {

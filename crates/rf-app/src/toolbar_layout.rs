@@ -19,16 +19,19 @@ pub const SEP: &str = "sep";
 pub const GAP: &str = "gap";
 
 /// The left group in the ordinary look, as it always stood.
-/// (the three selection commands, issue 406, and the View menu's switches, issue 405, are off unless asked for, as Undo and Redo)
-pub const DEFAULT: [&str; 28] = [
-    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "ferry", "delete", "props", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh",
-    "undo", "redo", "selectall", "selectnone", "invertsel", "selectsame", "compress", "extract", "more",
+/// (the three selection commands, issue 406, and the View menu's switches, issue 405, are off unless asked for, as Undo and Redo; so
+/// is a button for each layout, issue 3562, and the folder organizer, issue 1887)
+pub const DEFAULT: [&str; 37] = [
+    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "ferry", "rotateleft", "rotateright", "delete", "props", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh",
+    "undo", "redo", "selectall", "selectnone", "invertsel", "selectsame", "compress", "extract", "organize",
+    "viewdetails", "viewlist", "viewcards", "viewgrid", "viewphotos", "viewcolumns", "more",
 ];
 
 /// The left group in the Windows File Explorer look (Sort and View stand in it there, Properties at its end).
-pub const DEFAULT_EXPLORER: [&str; 31] = [
-    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "ferry", "delete", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh", "undo",
-    "redo", "selectall", "selectnone", "invertsel", "selectsame", "compress", "extract", SEP, "sort", "view", "more", "props",
+pub const DEFAULT_EXPLORER: [&str; 40] = [
+    "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "ferry", "rotateleft", "rotateright", "delete", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh", "undo",
+    "redo", "selectall", "selectnone", "invertsel", "selectsame", "compress", "extract", "organize",
+    "viewdetails", "viewlist", "viewcards", "viewgrid", "viewphotos", "viewcolumns", SEP, "sort", "view", "more", "props",
 ];
 
 fn default_of(explorer: bool) -> &'static [&'static str] {
@@ -258,6 +261,18 @@ mod tests {
         let gap = o.iter().position(|x| x == GAP).unwrap();
         assert_eq!(&o[gap + 1..], &s(&["dual", "shelf"])[..], "what was after it stays after it");
         assert!(o[..gap].iter().any(|x| x == "copy"), "a button not named goes to the left");
+    }
+
+    /// Issue 1887: an order saved before the organizer's button was there stays as it was; the button joins it at the end of the left side.
+    #[test]
+    fn the_organize_button_does_not_move_a_saved_order() {
+        for explorer in [false, true] {
+            let saved: Vec<String> = order(&[], explorer).into_iter().filter(|n| n != "organize").rev().collect();
+            let now = order(&saved, explorer);
+            assert_eq!(now.iter().filter(|n| *n != "organize").cloned().collect::<Vec<_>>(), saved);
+            let at = now.iter().position(|n| n == "organize").unwrap();
+            assert_eq!(now[at + 1], GAP);
+        }
     }
 
     #[test]

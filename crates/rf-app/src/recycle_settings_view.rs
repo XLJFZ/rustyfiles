@@ -1,18 +1,17 @@
 //! The Recycle Bin's own settings, as Explorer's Recycle Bin Properties has them: per drive a custom
 //! maximum size (MB) or "remove files immediately", and "display delete confirmation". A small dialog drawn over the
-//! bin view. It READS the current values when it opens and writes only when Save is pressed, and then only what
+//! window. It READS the current values when it opens and writes only when Save is pressed, and then only what
 //! differs (`rf_core::recycle_bin::save`). The store behind it is a trait: the real one (`rf_win::recycle_settings`)
 //! reads the registry; nothing here writes without the Save button.
 
 use std::sync::Arc;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::format;
 use rf_core::recycle_bin::{self, BinSettings, BinSettingsEdit, BinSettingsStore, SaveError, SaveOutcome};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::t;
 use crate::theme::{self, Palette};
@@ -25,6 +24,12 @@ pub enum BinDialogEvent {
 }
 
 impl EventEmitter<BinDialogEvent> for BinSettingsDialog {}
+
+impl Focusable for BinSettingsDialog {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
 
 pub struct BinSettingsDialog {
     store: Store,
@@ -97,6 +102,14 @@ impl BinSettingsDialog {
         self.now = Some(s);
     }
 
+    fn step(&self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.edit else { return };
+        let current = self.inputs.iter().position(|i| i.read(cx).focus_handle(cx).is_focused(window));
+        if let Some(i) = next_box(edit, current, back) {
+            self.inputs[i].read(cx).focus_handle(cx).focus(window, cx);
+        }
+    }
+
     fn close(&mut self, saved: Option<SaveOutcome>, cx: &mut Context<Self>) {
         cx.emit(BinDialogEvent::Closed(saved));
     }
@@ -152,6 +165,16 @@ impl BinSettingsDialog {
             }
         })
         .detach();
+    }
+}
+
+// The root's Tab order includes the search box behind the dialog (issue 6650). Wrap at the last editable drive.
+fn next_box(edit: &BinSettingsEdit, current: Option<usize>, back: bool) -> Option<usize> {
+    let mut boxes = (0..edit.volumes.len()).filter(|&i| !edit.volumes[i].remove_immediately);
+    if back {
+        boxes.clone().rfind(|&i| current.is_none_or(|at| i < at)).or_else(|| boxes.next_back())
+    } else {
+        boxes.clone().find(|&i| current.is_none_or(|at| i > at)).or_else(|| boxes.next())
     }
 }
 
@@ -231,9 +254,13 @@ impl Render for BinSettingsDialog {
                                 .cursor_pointer()
                                 .child(radio(&p, nuke))
                                 .child(div().flex_1().min_w_0().child(t!("Dosyaları Geri Dönüşüm Kutusu'na taşıma; silinir silinmez kaldır")))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(e) = this.edit.as_mut().and_then(|e| e.volumes.get_mut(i)) {
                                         e.remove_immediately = true;
+                                    }
+                                    // The size box goes away with this choice.
+                                    if this.inputs[i].read(cx).focus_handle(cx).is_focused(window) {
+                                        window.focus(&this.focus, cx);
                                     }
                                     this.problems.retain(|(j, _)| *j != i);
                                     cx.notify();
@@ -262,7 +289,7 @@ impl Render for BinSettingsDialog {
                             .rounded(px(4.))
                             .when(confirm, |d| d.bg(p.accent))
                             .when(!confirm, |d| d.border_1().border_color(p.text_secondary))
-                            .when(confirm, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))),
+                            .when(confirm, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text))),
                     )
                     .child(div().flex_1().min_w_0().child(if locked { t!("Silme onayını göster (bir ilke tarafından belirlenmiş)") } else { t!("Silme onayını göster") }))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -303,8 +330,16 @@ impl Render for BinSettingsDialog {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.35))
+            // Keep wheel and hover hit-testing from bleeding through to the Recycle Bin list behind (issue 5157).
+            .occlude()
             .track_focus(&self.focus)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .key_context(crate::actions::DIALOG_CTX)
+            .on_action(cx.listener(|this, _: &crate::actions::DialogNext, window, cx| this.step(false, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::DialogPrev, window, cx| this.step(true, window, cx)))
+            .on_any_mouse_down(|_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
                     this.close(None, cx);
@@ -351,5 +386,28 @@ impl Render for BinSettingsDialog {
                             .child(button("bin-cancel", t!("İptal"), false, true).on_click(cx.listener(|this, _, _, cx| this.close(None, cx)))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BinSettingsEdit, next_box};
+    use rf_core::recycle_bin::VolumeEdit;
+
+    #[test]
+    fn tab_stays_in_bin_settings_and_skips_drives_without_a_size_box() {
+        let mut edit = BinSettingsEdit { volumes: vec![], confirm_delete: false };
+        assert_eq!(next_box(&edit, None, false), None);
+        let drive = |remove_immediately| VolumeEdit { remove_immediately, size_text: String::new() };
+        edit.volumes = vec![drive(true), drive(false), drive(true), drive(false)];
+        assert_eq!(next_box(&edit, None, false), Some(1));
+        assert_eq!(next_box(&edit, Some(1), false), Some(3));
+        assert_eq!(next_box(&edit, Some(3), false), Some(1));
+        assert_eq!(next_box(&edit, None, true), Some(3));
+        assert_eq!(next_box(&edit, Some(1), true), Some(3));
+        edit.volumes[3].remove_immediately = true;
+        assert_eq!(next_box(&edit, Some(1), true), Some(1));
+        edit.volumes[1].remove_immediately = true;
+        assert_eq!(next_box(&edit, None, true), None);
     }
 }

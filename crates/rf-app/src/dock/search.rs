@@ -45,14 +45,21 @@ impl Entry {
     pub fn is_app(&self) -> bool {
         matches!(self, Entry::Item(Item { target: Target::App { .. }, .. }))
     }
+
+    fn is_answer(&self) -> bool {
+        matches!(self, Entry::Item(Item { target: Target::Calc { .. }, .. }))
+    }
 }
 
 /// The rows for the answers so far to the typed `query`: the best match if the user's earlier choices know one, then the quick
 /// search's sections in its order (apps, settings, files, bookmarks, web); where there is no main app a row that offers to start it
-/// stands where the files would be.
+/// stands where the files would be. The answer to a typed calculation is above them all, as in the quick search.
 pub fn entries(query: &str, local: &[Item], files: &[Item], state: Files) -> Vec<Entry> {
+    let answer = crate::calc::answer(query);
+    // (the "*" of a multiplication is not a wildcard: what the index matched with it is noise)
+    let files = if answer.is_some() && query.contains('*') { &[] } else { files };
     let merged = merge(query, local.to_vec(), files.to_vec());
-    let mut out: Vec<Entry> = merged.into_iter().map(Entry::Item).collect();
+    let mut out: Vec<Entry> = answer.map(crate::quick_search::calc_item).into_iter().chain(merged).map(Entry::Item).collect();
     if state == Files::NoMain {
         let at = out.iter().position(|e| matches!(e, Entry::Item(i) if i.section > Section::Files)).unwrap_or(out.len());
         out.insert(at, Entry::StartMain);
@@ -88,12 +95,13 @@ impl Selection {
 }
 
 /// Whether Enter has to wait for the files before it opens anything: the user has not moved the selection, files are still on their
-/// way, and the first row is not an app (an app is a sure thing that does not need the files to be known) OR the best match for
+/// way, and the first row is not an app or a sum's answer (a sure thing that does not need the files to be known) OR the best match for
 /// this query is a file (`best_is_file`: what the user opened for these letters before is about to become the first row). Without
 /// this, Enter in the few milliseconds before the file answer arrives would open the web search for "rapor.docx", or the app that
 /// stands first until the file the user always opens arrives.
 pub fn enter_must_wait(sel: &Selection, rows: &[Entry], files: Files, best_is_file: bool) -> bool {
-    *sel == Selection::First && files == Files::Pending && (best_is_file || !rows.get(sel.index(rows)).is_some_and(Entry::is_app))
+    let first = rows.get(sel.index(rows));
+    *sel == Selection::First && files == Files::Pending && !first.is_some_and(Entry::is_answer) && (best_is_file || !first.is_some_and(Entry::is_app))
 }
 
 /// A file the main app found, as a row: the name, and the folder it is in under it.
@@ -168,6 +176,15 @@ mod tests {
         // the files arrive: after the apps, before the bookmarks and the web
         let got = entries("", &local, &[file("C:\\notes.txt"), file("C:\\notebook.md")], Files::Done(Index::Ready));
         assert_eq!(titles(&got), ["Notepad", "C:\\notes.txt", "C:\\notebook.md", "https://a.example/", "not"]);
+    }
+
+    #[test]
+    fn a_typed_sum_is_answered_above_everything_and_enter_does_not_wait() {
+        let rows = entries("12*8", &[app("Notepad"), web("12*8")], &[file("C:\\12x8.txt")], Files::Pending);
+        assert_eq!(titles(&rows), ["96", "Notepad", "12*8"], "the files a \"*\" matched are noise");
+        assert_eq!(Selection::First.index(&rows), 0);
+        assert!(!enter_must_wait(&Selection::First, &rows, Files::Pending, true));
+        assert_eq!(titles(&entries("2026", &[web("2026")], &[], Files::NoMain)), ["<start main>", "2026"], "a number is not a sum");
     }
 
     #[test]
@@ -301,7 +318,7 @@ mod tests {
         crate::background::DOCK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
         let t = std::time::Instant::now();
         let n = crate::quick_search::apps().len();
-        eprintln!("apps list (cold): {n} apps, {} ms", t.elapsed().as_millis());
+        eprintln!("apps list (first ask): {n} apps, {} ms", t.elapsed().as_millis());
         let t = std::time::Instant::now();
         let _ = crate::quick_search::apps();
         eprintln!("apps list (cached): {} us", t.elapsed().as_micros());

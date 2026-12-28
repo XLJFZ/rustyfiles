@@ -144,6 +144,16 @@ pub enum Kind {
 
 /// The fourcc of an MXF track whose PCM is in AES3 element form (see [`Codec::Pcm`]).
 pub const AES3: [u8; 4] = *b"aes3";
+/// The fourcc of a Blu-ray's PCM: its channels are in the disc's own order, and an odd number of them is filled up to an even one.
+pub const BLURAY_PCM: [u8; 4] = *b"bdpc";
+
+/// The fourcc of a track of 8-bit PCM that counts from 0 to 255 with silence at 128, as WAV, AVI and Matroska have it; any other
+/// 8-bit PCM is signed.
+pub const PCM_U8: [u8; 4] = *b"raw ";
+
+/// The fourccs of PCM tracks whose bytes are G.711 samples, as QuickTime names them: A-law and µ-law. Each byte is one sample of 16 bits.
+pub const A_LAW: [u8; 4] = *b"alaw";
+pub const MU_LAW: [u8; 4] = *b"ulaw";
 
 impl Codec {
     /// A short name for audio codecs, `"other"` for the rest.
@@ -170,7 +180,7 @@ pub enum Codec {
     Hevc { config: Vec<u8> },
     /// AAC; the AudioSpecificConfig from `esds`.
     Aac { config: Vec<u8> },
-    /// VP9 (Matroska / WebM); the optional `CodecPrivate` (usually empty).
+    /// VP9; the optional `CodecPrivate` of Matroska / WebM (usually empty), nothing in MP4.
     Vp9 { config: Vec<u8> },
     /// AV1 (Matroska / WebM); the `av1C` payload.
     Av1 { config: Vec<u8> },
@@ -242,6 +252,8 @@ pub enum Storage {
     /// One byte range holding Annex B NAL units (AVI): read as is, then turned into the length
     /// prefixed form.
     AnnexB(std::sync::Arc<AnnexB>),
+    /// One byte range that lacks the bytes every sample starts with, which the file has only once (Matroska's "header stripping").
+    Prefixed(std::sync::Arc<[u8]>),
 }
 
 /// AVI chunks of H.264 / HEVC in Annex B form.
@@ -286,10 +298,12 @@ impl Track {
     pub fn read_sample<R: Read + Seek>(&self, r: &mut R, i: usize, buf: &mut Vec<u8>) -> Result<()> {
         let s = self.samples.get(i).ok_or(Error::Invalid("sample index"))?;
         match &self.storage {
-            Storage::Plain => {}
+            Storage::Plain | Storage::Prefixed(_) => {}
             Storage::Ts(l) => return l.read(r, s, i, buf),
             Storage::AnnexB(a) => {
-                let mut raw = vec![0u8; *a.raw.get(i).ok_or(Error::Invalid("sample index"))? as usize];
+                let size = *a.raw.get(i).ok_or(Error::Invalid("sample index"))?;
+                in_file(r, s.offset, size)?;
+                let mut raw = vec![0u8; size as usize];
                 r.seek(SeekFrom::Start(s.offset))?;
                 r.read_exact(&mut raw)?;
                 buf.clear();
@@ -297,10 +311,14 @@ impl Track {
                 return Ok(());
             }
         }
+        let start: &[u8] = if let Storage::Prefixed(p) = &self.storage { p } else { &[] };
+        let stored = s.size.checked_sub(start.len() as u32).ok_or(Error::Invalid("sample size"))?;
+        in_file(r, s.offset, stored)?;
         buf.clear();
+        buf.extend_from_slice(start);
         buf.resize(s.size as usize, 0);
         r.seek(SeekFrom::Start(s.offset))?;
-        r.read_exact(buf)?;
+        r.read_exact(&mut buf[start.len()..])?;
         match self.codec {
             // MXF keeps H.264 and HEVC as Annex B: the decoders read length-prefixed units
             Codec::H264 { .. } | Codec::Hevc { .. } if crate::annexb::is_annexb(buf) => {
@@ -310,6 +328,11 @@ impl Track {
             Codec::Pcm { bits, .. } if self.fourcc == AES3 => {
                 let raw = std::mem::take(buf);
                 crate::mxf::aes3_to_pcm(&raw, self.channels as usize, bits, buf);
+            }
+            // Matroska leaves out the size and the name in front of a ProRes picture, which the decoder looks for
+            Codec::Other if crate::prores::is_prores_fourcc(&self.fourcc) && buf.get(4..8) != Some(b"icpf") => {
+                let size = (buf.len() as u32).saturating_add(8);
+                buf.splice(0..0, size.to_be_bytes().into_iter().chain(*b"icpf"));
             }
             _ => {}
         }
@@ -332,11 +355,33 @@ impl Track {
 }
 
 /// Reads the structure of an ISO base media file.
+/// Refuses a sample that says it is large and is not in the file: its size is only a number in a table, up to 4 GB, and the memory
+/// for it was taken before anything was read (reported privately). A small one is left to the reading itself.
+fn in_file<R: Seek>(r: &mut R, offset: u64, size: u32) -> Result<()> {
+    if size > 4 << 20 && offset.checked_add(size as u64).is_none_or(|e| r.seek(SeekFrom::End(0)).map_or(true, |end| e > end)) {
+        return Err(Error::Invalid("a sample runs past the end of the file"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    fn a_large_sample_that_is_not_in_the_file_is_refused_before_its_memory_is_taken() {
+        let mut f = std::io::Cursor::new(vec![0u8; 5 << 20]);
+        assert!(super::in_file(&mut f, 0, 5 << 20).is_ok());
+        assert!(super::in_file(&mut f, 1, 5 << 20).is_err());
+        assert!(super::in_file(&mut f, 0, u32::MAX).is_err());
+        assert!(super::in_file(&mut f, u64::MAX, 5 << 20).is_err());
+    }
+}
+
 pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
     let end = r.seek(SeekFrom::End(0))?;
     let mut pos = 0u64;
     let mut moov = None;
     let mut moofs: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut moofs_len = 0u64;
     while pos + 8 <= end {
         r.seek(SeekFrom::Start(pos))?;
         let mut h = [0u8; 16];
@@ -371,8 +416,10 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
             }
             b"moof" if moov.is_some() => {
                 let len = size - header;
-                if len > MOOV_MAX {
-                    return Err(Error::Unsupported("fragment header over 256 MB"));
+                // (all of them are held at once)
+                moofs_len += len;
+                if moofs_len > MOOV_MAX {
+                    return Err(Error::Unsupported("fragment headers over 256 MB"));
                 }
                 let mut b = vec![0u8; len as usize];
                 r.read_exact(&mut b)?;
@@ -397,7 +444,7 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
         // a cut last `mdat`: only whole samples count
         for (t, e) in movie.tracks.iter_mut().zip(&extra) {
             let from = e.moov_samples.min(t.samples.len());
-            let whole = t.samples[from..].iter().take_while(|s| s.offset + s.size as u64 <= end).count();
+            let whole = t.samples[from..].iter().take_while(|s| s.offset.saturating_add(s.size as u64) <= end).count();
             t.samples.truncate(from + whole);
         }
         // `empty_moov` leaves the movie duration 0: the longest track's end
@@ -416,7 +463,21 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                 .unwrap_or(0);
         }
     }
+    // MP4 has one name for all MPEG audio: only the first frame tells an MP3 from the MP2 of a TV recording, which has a decoder of its own
+    for t in movie.tracks.iter_mut().filter(|t| t.codec == Codec::Mp3) {
+        let mut head = [0u8; 2];
+        let Some(s) = t.samples.first() else { continue };
+        if r.seek(SeekFrom::Start(s.offset)).and_then(|_| r.read_exact(&mut head)).is_ok() && is_layer_2(head) {
+            t.fourcc = *b"mp2 ";
+            t.codec = Codec::Other;
+        }
+    }
     Ok(movie)
+}
+
+/// An MPEG audio frame of layer II, by the first two bytes: 11 set bits, the version, then the layer (`10` is II, `01` is III).
+fn is_layer_2(head: [u8; 2]) -> bool {
+    head[0] == 0xFF && head[1] & 0xE0 == 0xE0 && (head[1] >> 1) & 3 == 2
 }
 
 /// What fragments need from `moov` per track, kept beside [`Track`].
@@ -489,7 +550,7 @@ fn add_fragment(tracks: &mut [Track], extra: &mut [Extra], moof_pos: u64, moof: 
             let mut c = Cur::new(trun);
             let (v, f) = c.full()?;
             let n = c.u32()? as usize;
-            let mut off = if f & 0x01 != 0 { (base as i64 + c.i32()? as i64) as u64 } else if first_run { base } else { data_end };
+            let mut off = if f & 0x01 != 0 { (base as i64).wrapping_add(c.i32()? as i64) as u64 } else if first_run { base } else { data_end };
             let first_flags = if f & 0x04 != 0 { Some(c.u32()?) } else { None };
             first_run = false;
             let per = 4 * ((f & 0x100 != 0) as usize + (f & 0x200 != 0) as usize + (f & 0x400 != 0) as usize + (f & 0x800 != 0) as usize);
@@ -513,14 +574,14 @@ fn add_fragment(tracks: &mut [Track], extra: &mut [Extra], moof_pos: u64, moof: 
                 let dts = match extra[ti].next_dts {
                     Some(x) => x,
                     None => match t.samples.as_slice() {
-                        [.., a, b] => b.dts + (b.dts - a.dts),
+                        [.., a, b] => b.dts.saturating_add(b.dts.saturating_sub(a.dts)),
                         [b] => b.dts,
                         [] => extra[ti].shift,
                     },
                 };
-                t.samples.push(Sample { offset: off, size, dts, pts: dts + cts, key: flags & (NON_SYNC | DEPENDS_YES) == 0 });
-                extra[ti].next_dts = Some(dts + dur as i64);
-                off += size as u64;
+                t.samples.push(Sample { offset: off, size, dts, pts: dts.saturating_add(cts), key: flags & (NON_SYNC | DEPENDS_YES) == 0 });
+                extra[ti].next_dts = Some(dts.saturating_add(dur as i64));
+                off = off.saturating_add(size as u64);
             }
             data_end = data_end.max(off);
         }
@@ -842,10 +903,19 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                     t.par = Some((h, v));
                 }
             }
+            // (QuickTime's names for MPEG video: the decoder knows it by these)
+            match &fourcc {
+                b"m2v1" => t.fourcc = *b"mpg2",
+                b"m1v " => t.fourcc = *b"mpg1",
+                _ => {}
+            }
             t.codec = match &fourcc {
-                b"avc1" | b"avc3" => child(&kids, b"avcC").map_or(Codec::Other, |x| Codec::H264 { config: x.to_vec() }),
-                b"hvc1" | b"hev1" => child(&kids, b"hvcC").map_or(Codec::Other, |x| Codec::Hevc { config: x.to_vec() }),
+                // (dva1, dvav, dvh1, dvhe: the same with Dolby Vision's extra data, which a decoder that does not know it leaves out)
+                b"avc1" | b"avc3" | b"dva1" | b"dvav" => child(&kids, b"avcC").map_or(Codec::Other, |x| Codec::H264 { config: x.to_vec() }),
+                b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => child(&kids, b"hvcC").map_or(Codec::Other, |x| Codec::Hevc { config: x.to_vec() }),
                 b"av01" => child(&kids, b"av1C").map_or(Codec::Other, |x| Codec::Av1 { config: x.to_vec() }),
+                // (the stream says all its decoder needs; what `vpcC` repeats is not what WebM keeps here)
+                b"vp09" => Codec::Vp9 { config: Vec::new() },
                 _ => Codec::Other,
             };
         }
@@ -874,6 +944,10 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
             }
             t.channels = channels;
             t.sample_rate = rate;
+            // (QuickTime LPCM: flag 4 = signed)
+            if &fourcc == b"lpcm" && bits == 8 && lpcm_flags & 4 == 0 {
+                t.fourcc = PCM_U8;
+            }
             let kids = children(c.rest()).unwrap_or_default();
             t.codec = match &fourcc {
                 b"mp4a" => match esds(&kids) {
@@ -892,7 +966,9 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                 b"ac-3" => Codec::Ac3 { config: child(&kids, b"dac3").unwrap_or_default().to_vec() },
                 b"ec-3" => Codec::Eac3 { config: child(&kids, b"dec3").unwrap_or_default().to_vec() },
                 b"twos" => Codec::Pcm { bits: if bits == 8 { 8 } else { 16 }, float: false, big_endian: true },
-                b"sowt" => Codec::Pcm { bits: 16, float: false, big_endian: false },
+                b"sowt" => Codec::Pcm { bits: if bits == 8 { 8 } else { 16 }, float: false, big_endian: false },
+                &PCM_U8 if bits == 8 => Codec::Pcm { bits: 8, float: false, big_endian: false },
+                &A_LAW | &MU_LAW => Codec::Pcm { bits: 8, float: false, big_endian: false },
                 b"in24" => Codec::Pcm { bits: 24, float: false, big_endian: !little_endian(&kids) },
                 b"in32" => Codec::Pcm { bits: 32, float: false, big_endian: !little_endian(&kids) },
                 b"fl32" => Codec::Pcm { bits: 32, float: true, big_endian: !little_endian(&kids) },

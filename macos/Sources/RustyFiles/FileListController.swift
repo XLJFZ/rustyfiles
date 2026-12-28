@@ -6,9 +6,9 @@ import UniformTypeIdentifiers
 /// Cards (wide, with type, size and date beside the picture) and List (a small icon and the
 /// name, many to a row).
 enum ViewMode: String, CaseIterable {
-    case details, tiles, cards, list, columns
+    case details, tiles, cards, list, columns, gallery
 
-    var isGrid: Bool { self == .tiles || self == .cards || self == .list }
+    var isGrid: Bool { self == .tiles || self == .cards || self == .list || self == .gallery }
 
     var title: String {
         switch self {
@@ -17,6 +17,7 @@ enum ViewMode: String, CaseIterable {
         case .cards: String(localized: "Cards")
         case .list: String(localized: "List")
         case .columns: String(localized: "Columns")
+        case .gallery: String(localized: "Gallery")
         }
     }
 
@@ -27,6 +28,7 @@ enum ViewMode: String, CaseIterable {
         case .cards: "layout-list"
         case .list: "rows-3"
         case .columns: "columns-3"
+        case .gallery: "image"
         }
     }
 
@@ -79,14 +81,17 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         return p
     }()
     private let display = ItemDisplay()
-    private var geometry = ListGeometry()
+    private(set) var geometry = ListGeometry()
     /// The glass lens under the selected row when exactly one row is selected; it slides from
     /// row to row. A 30 px row gets a capsule (glass.rs `LensShape::Row`).
-    private let listLens = LensView(cornerRadius: Metrics.rowHeight / 2)
+    private let listLens = LensView(cornerRadius: Metrics.rowHeight / 2, tinted: true)
 
-    private var displayedFolder: Folder?
+    private(set) var displayedFolder: Folder?
     var folder: Folder? { card.blocksFileInteraction ? nil : displayedFolder }
     private(set) var url: URL?
+     private let galleryStage = GalleryStageView()
+     private var springTarget: URL?
+     private var springTimer: Timer?
     /// The archive and the folder in it, while one is shown.
     private(set) var archive: ArchiveView?
     var sortKey: ListColumn = AppSettings.sortKey
@@ -212,6 +217,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         listLens.isHidden = true
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
         scroll.automaticallyAdjustsContentInsets = false
         scroll.contentInsets = NSEdgeInsets(top: 4, left: 0, bottom: 4 + Self.tailRoom, right: 0)
@@ -219,6 +225,26 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             guard let self else { return nil }
             self.table.deselectAll(nil)
             return self.contextMenu()
+        }
+        scroll.drawBelowDocument = { [weak self] dirty in
+            // Paint trailing alternating stripes inside the bottom content inset owned by the scroll view (issue 3600).
+            guard let self, AppSettings.alternatingRows && AppSettings.extendAlternatingRows else { return }
+            let docBottom = self.scroll.convert(NSPoint(x: 0, y: self.table.bounds.maxY), from: self.table).y
+            let clipY = max(docBottom, 0)
+            guard dirty.maxY > clipY else { return }
+            let tableMaxY = self.table.convert(NSPoint(x: 0, y: self.scroll.bounds.maxY), from: self.scroll).y
+            let rects = self.table.trailingStripeRects(maxY: tableMaxY)
+            guard !rects.isEmpty else { return }
+            let p = Palette.of(self.scroll)
+            NSGraphicsContext.saveGraphicsState()
+            NSRect(x: 0, y: clipY, width: self.scroll.bounds.width, height: max(self.scroll.bounds.maxY - clipY, 0)).clip()
+            for r in rects {
+                let sr = self.scroll.convert(r, from: self.table)
+                if sr.intersects(dirty) {
+                    Draw.roundedRect(sr, radius: Metrics.radiusSmall, fill: p.stripe)
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
         }
 
         tileLayout.itemSize = NSSize(width: TileMetrics.width, height: TileMetrics.rowHeight - TileMetrics.gap)
@@ -228,6 +254,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         tiles.collectionViewLayout = tileLayout
         tiles.register(TileItem.self, forItemWithIdentifier: TileItem.id)
         tiles.register(GridGroupHeader.self, forSupplementaryViewOfKind: NSCollectionView.elementKindSectionHeader, withIdentifier: GridGroupHeader.id)
+        // the mark AppKit puts where a drag is between two tiles (issue 3800)
+        tiles.register(NSView.self, forSupplementaryViewOfKind: NSCollectionView.elementKindInterItemGapIndicator, withIdentifier: Self.gapID)
         tiles.isSelectable = true
         tiles.allowsMultipleSelection = true
         tiles.allowsEmptySelection = true
@@ -242,12 +270,13 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         tileScroll.drawsBackground = false
         tileScroll.hasVerticalScroller = true
         tileScroll.hasHorizontalScroller = true
+        tileScroll.autohidesScrollers = true
         tileScroll.scrollerStyle = .overlay
 
         header.table = table
         header.onSort = { [weak self] col in if col.sortable { self?.sort(by: col) } }
-        header.onResize = { [weak self] col, w in
-            ColumnWidths.set(col, w)
+        header.onResize = { [weak self] updates in
+            for (col, w) in updates { ColumnWidths.set(col, w) }
             self?.applyColumnWidths()
         }
         header.onResetWidth = { [weak self] col in
@@ -325,12 +354,14 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         // Rebuilt from the path: a root URL that came from mountedVolumeURLs is `file:///` in a form
         // whose deletingLastPathComponent() gives "/..", "/../.." and never equals itself, so the
         // loop below never stopped at "/" and the Columns view listed "/" in two side columns.
-        var child = URL(fileURLWithPath: url.path, isDirectory: true)
-        for _ in 0..<2 {
-            let parent = child.deletingLastPathComponent()
-            guard parent.path != child.path else { break }
-            chain.insert((parent, child.lastPathComponent), at: 0)
-            child = parent
+        if !AppSettings.columnViewStartAtFolder {
+            var child = URL(fileURLWithPath: url.path, isDirectory: true)
+            for _ in 0..<2 {
+                let parent = child.deletingLastPathComponent()
+                guard parent.path != child.path else { break }
+                chain.insert((parent, child.lastPathComponent), at: 0)
+                child = parent
+            }
         }
         for (i, col) in millerLeft.enumerated() {
             let k = i - (millerLeft.count - chain.count)
@@ -391,6 +422,15 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     @objc func togglePreviewPane(_ sender: Any?) { previewShown.toggle() }
+
+    func makeAliasSelected() {
+        guard archive == nil else { return }
+        let urls = selectedURLs
+        guard !urls.isEmpty else { return }
+        run { try urls.map { try FileOps.makeAlias($0) } } done: { made in
+            self.reloadSelecting(made.map(\.lastPathComponent))
+        }
+    }
 
     func showProperties() {
         guard archive == nil else { return }
@@ -466,8 +506,19 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             millerNext.isHidden = !next
             millerNext.frame = NSRect(x: x, y: barH, width: max(w, b.width - x), height: h)
         }
-        tileScroll.frame = NSRect(x: 0, y: barH, width: b.width, height: b.height - statusH - barH)
-        if listByColumns {
+        let isGallery = viewMode == .gallery && !pageShown
+        if galleryStage.superview == nil { card.addSubview(galleryStage) }
+        galleryStage.isHidden = !isGallery
+        if isGallery {
+            let availH = max(0, b.height - statusH - barH)
+            let stripH = min(132, max(96, availH * 0.28))
+            let stageH = max(0, availH - stripH)
+            galleryStage.frame = NSRect(x: 0, y: barH, width: b.width, height: stageH)
+            tileScroll.frame = NSRect(x: 0, y: barH + stageH, width: b.width, height: stripH)
+        } else {
+            tileScroll.frame = NSRect(x: 0, y: barH, width: b.width, height: b.height - statusH - barH)
+        }
+        if listByColumns || isGallery {
             // List: filled column by column, each column as wide as its longest name
             if tileLayout.scrollDirection != .horizontal || tileLayout.sectionInset.right != TileMetrics.padX + Self.tailRoom {
                 tileLayout.scrollDirection = .horizontal
@@ -626,6 +677,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         for c in table.tableColumns where c.identifier.rawValue != ListColumn.name.rawValue { c.isHidden = columns }
         (millerLeft + [millerNext]).forEach { $0.isHidden = !columns }
         if columns { updateMillerColumns() }
+        if viewMode == .gallery { updateGalleryStage() }
         card.needsLayout = true
         // the grid's cells take the style's size
         let size = viewMode.cellSize
@@ -641,7 +693,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         guard !card.blocksFileInteraction else { return [] }
         switch viewMode {
         case .details, .columns: return table.selectedRowIndexes
-        case .tiles, .cards, .list: return IndexSet(tiles.selectionIndexPaths.map(gridRow))
+        case .tiles, .cards, .list, .gallery: return IndexSet(tiles.selectionIndexPaths.map(gridRow))
         }
     }
 
@@ -651,7 +703,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             let rows = rows.subtracting(IndexSet(foldedRows))
             table.selectRowIndexes(rows, byExtendingSelection: false)
             if scrollToFirst, let first = rows.first { table.scrollRowToVisible(first) }
-        case .tiles, .cards, .list:
+        case .tiles, .cards, .list, .gallery:
             let rows = rows.subtracting(IndexSet(foldedRows))
             let paths = Set(rows.map(gridPath))
             tiles.selectionIndexPaths = paths
@@ -685,7 +737,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         listWidths = nil
         switch viewMode {
         case .details, .columns: table.reloadData()
-        case .tiles, .cards, .list: tiles.reloadData()
+        case .tiles, .cards, .list, .gallery: tiles.reloadData()
         }
     }
 
@@ -695,7 +747,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         case .details, .columns:
             scroll.contentView.scroll(to: NSPoint(x: 0, y: -scroll.contentInsets.top))
             scroll.reflectScrolledClipView(scroll.contentView)
-        case .tiles, .cards, .list:
+        case .tiles, .cards, .list, .gallery:
             tiles.layoutSubtreeIfNeeded()
             tileScroll.contentView.scroll(to: .zero)
             tileScroll.reflectScrolledClipView(tileScroll.contentView)
@@ -720,7 +772,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     /// Everything the file browser shows, hidden while a full-card page (Settings, Home, Disk usage) is up.
     private func hideBrowserViews() {
-        ([commandBar, header, scroll, tileScroll, status, message, privacyButton] as [NSView]
+        ([commandBar, header, scroll, tileScroll, status, message, searchSpinner, privacyButton] as [NSView]
             + millerLeft + [millerNext, millerDivider]).forEach { $0.isHidden = true }
     }
 
@@ -760,6 +812,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         if homeView == nil {
             homeView = v
             v.onOpenFolder = { [weak self] url in self?.onOpenFolder?(url) }
+            v.onOpenInNewTab = { [weak self] url in self?.onOpenInNewTab?(url) }
+            v.onDiskUsage = { [weak self] url in self?.onDiskUsage?(url) }
             v.scroll.onSwipe = onSwipe
             v.scroll.canSwipe = canSwipe
             card.addSubview(v)
@@ -850,9 +904,21 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         case "packageExtensions":
             if folder != nil { reloadItems() }
             for column in millerLeft + [millerNext] { column.documentView?.needsDisplay = true }
-        case "hoverDetails", "alternatingRows", "autoFolderSizes", "folderSizesAtDriveTop", "folderSizesOnNetwork":
+        case "hoverDetails", "detailsThumbnails", "autoFolderSizes", "folderSizesAtDriveTop", "folderSizesOnNetwork":
             if folder != nil { reloadItems() }
             placeListLens(animated: false)
+        case "alternatingRows":
+            if folder != nil { reloadItems() }
+            placeListLens(animated: false)
+            table.needsDisplay = true
+            scroll.needsDisplay = true
+            for column in millerLeft + [millerNext] { column.documentView?.needsDisplay = true }
+            tiles.needsDisplay = true
+        case "extendAlternatingRows":
+            table.needsDisplay = true
+            scroll.needsDisplay = true
+            for column in millerLeft + [millerNext] { column.documentView?.needsDisplay = true }
+            tiles.needsDisplay = true
         case "tileNameLines", "videoBadge":
             tileSizeChanged()
         case "toolbarCommands":
@@ -871,6 +937,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             if let url { loadColumnData(url) }
             applyColumnWidths()
             reloadItems()
+        case "columnViewStartAtFolder":
+            updateMillerColumns()
         case "groupBy":
             groupBy = AppSettings.groupBy
             rearrange()
@@ -886,11 +954,19 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             card.applyBackground()
         case "compactItems":
             table.rowHeight = Metrics.rowHeight
+            listLens.cornerRadius = Metrics.rowHeight / 2
             tileSizeChanged()
             reloadItems()
+            placeListLens(animated: false)
+        case "accent", "theme", "material", "surfaceWash":
+            listLens.applyAppearance()
+            if folder != nil { reloadItems() }
+            placeListLens(animated: false)
+            scroll.needsDisplay = true
         case "fontFamily", "textPercent":
             table.rowHeight = Metrics.rowHeight
             reloadItems()
+            scroll.needsDisplay = true
             card.needsLayout = true
         case "dateStyle", "decimalSizes":
             applyColumnWidths()
@@ -1076,6 +1152,19 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         header.ascending = ascending
         rearrange()
         rememberLayout()
+        rememberSortOrder()
+    }
+
+    /// Layout > Remember the sort order: written for the folder, or for every folder. (Written to the
+    /// preferences directly: the settings' own setters would sort again.)
+    private func rememberSortOrder() {
+        guard AppSettings.syncLayout, AppSettings.rememberSort, archive == nil, !(url.map { $0.scheme == "rustyfiles" } ?? true) else { return }
+        if AppSettings.sortScope == "folder" {
+            if let url { FolderSorts.set(url, sort: sortKey, ascending: ascending) }
+        } else {
+            UserDefaults.standard.set(sortKey.rawValue, forKey: "sortKey")
+            UserDefaults.standard.set(!ascending, forKey: "descending")
+        }
     }
 
     /// Group by, from the Sort button or the folder's menu (ctx_menu.rs `group_items`): this
@@ -1117,10 +1206,21 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             r.size.height -= GroupMetrics.header
         }
         let box = NSRect(x: 6, y: r.minY, width: table.bounds.width - 6 - (6 + geometry.gutter), height: r.height)
+        listLens.applyAppearance()
         listLens.move(to: box, animated: animated && !table.inLiveResize)
     }
 
+    private func updateGalleryStage() {
+        guard viewMode == .gallery else { return }
+        guard let folder else { galleryStage.show(nil); return }
+        guard let u: URL = selectedURLs.first else { galleryStage.show(nil); return }
+        let vals = try? u.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+        let sz = vals?.isDirectory == true ? String(localized: "Folder") : ByteCountFormatter.string(fromByteCount: Int64(vals?.fileSize ?? 0), countStyle: .file)
+        galleryStage.show(u, sizeText: sz)
+    }
+
     private func selectionChanged() {
+        if viewMode == .gallery { updateGalleryStage() }
         cancelClickRename()
         // Details and the active column share the same table and name cells.
         if AppSettings.selectionBoxes, !viewMode.isGrid {
@@ -1372,16 +1472,20 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     /// Pastes here, or into `target` (a folder that was right-clicked).
-    func pasteItems(into target: URL? = nil) {
+    func pasteItems(into target: URL? = nil, forceMove: Bool = false) {
         guard let dest = target ?? url else { return }
         if archive != nil {
+            guard !forceMove else { return }
             // into the archive: a copy of the files on the clipboard (a cut stays where it is)
             let pb = NSPasteboard.general
             if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] { addToArchive(urls) }
             return
         }
-        guard let (urls, move) = Clipboard.take() else { return pasteAsFile(into: dest) }
-        transfer(urls, into: dest, kind: move ? .move : .copy, selectHere: target == nil)
+        guard let (urls, move) = Clipboard.take() else {
+            if !forceMove { pasteAsFile(into: dest) }
+            return
+        }
+        transfer(urls, into: dest, kind: (move || forceMove) ? .move : .copy, selectHere: target == nil)
     }
 
     /// Text or a picture on the clipboard (no files): a new file with it, "Pasted text.txt"
@@ -1548,7 +1652,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// The next (or previous) layout, in the order Windows steps through them.
     func stepLayout(_ delta: Int) {
         guard !pageShown else { return }
-        let order: [ViewMode] = [.details, .list, .cards, .tiles, .columns]
+        let order: [ViewMode] = [.details, .list, .cards, .tiles, .columns, .gallery]
         let i = order.firstIndex(of: viewMode) ?? 0
         let n = min(max(i + delta, 0), order.count - 1)
         if n != i { setViewMode(order[n]) }
@@ -1600,7 +1704,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         switch viewMode {
         case .details, .columns:
             return (table.view(atColumn: 0, row: row, makeIfNecessary: make) as? NameCellView)?.textField
-        case .tiles, .cards, .list:
+        case .tiles, .cards, .list, .gallery:
             let path = gridPath(row)
             if make { tiles.scrollToItems(at: [path], scrollPosition: .nearestHorizontalEdge) }
             return (tiles.item(at: path) as? TileItem)?.tile.label
@@ -1649,6 +1753,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         field.drawsBackground = true
         field.backgroundColor = Palette.of(table).cardBg
         field.delegate = self
+        // the name cell gives an editable field its height before the editor takes it
+        field.superview?.needsLayout = true
+        field.superview?.layoutSubtreeIfNeeded()
         table.window?.makeFirstResponder(field)
         // the name without its extension is selected, as on Windows
         let stem = item.isDir ? item.name.count : ((item.name as NSString).deletingPathExtension as NSString).length
@@ -1667,6 +1774,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         field.isBordered = false
         field.drawsBackground = false
         field.delegate = nil
+        field.superview?.needsLayout = true
     }
 
     private func endRename(commit: Bool) {
@@ -1911,14 +2019,19 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     var onOpenInBackgroundTab: ((URL) -> Void)?
 
     /// A middle click on an item: a folder (or an archive or smart folder shown as one) opens in
-    /// a new tab, as Cmd-click's "Open in new tab" does (issue 325).
-    func middleClicked(row: Int) {
-        guard let folder, row >= 0, let item = folder.item(row: UInt32(row)), let p = folder.childPath(row: UInt32(row)) else { return }
+    /// a new tab, as Cmd-click's "Open in new tab" does (issue 325). Ctrl+double-click on a folder
+    /// takes the same path (issue 3256), so this reports whether a tab was opened: a caller that
+    /// only acts on folders lets a file fall through to its normal double-click open.
+    @discardableResult
+    func middleClicked(row: Int) -> Bool {
+        guard let folder, row >= 0, let item = folder.item(row: UInt32(row)), let p = folder.childPath(row: UInt32(row)) else { return false }
         let u = URL(fileURLWithPath: p)
-        if SmartFolder.isSmartFolder(u) { onOpenInNewTab?(SmartFolder.url(u)); return }
+        if SmartFolder.isSmartFolder(u) { onOpenInNewTab?(SmartFolder.url(u)); return true }
         if (item.isDir && !display.isPackage(item)) || (archive == nil && AppSettings.archivesAsFolders && isArchive(path: p)) {
             onOpenInNewTab?(u)
+            return true
         }
+        return false
     }
     var onOpenInNewWindow: ((URL) -> Void)?
     var onRefresh: (() -> Void)?
@@ -2112,6 +2225,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             b.add(String(localized: "Bulk rename…"), "pencil-line", key: String(Character(UnicodeScalar(NSF2FunctionKey)!)), mods: []) { [weak self] in self?.bulkRename() }
         }
         b.add(String(localized: "Copy item path"), "clipboard-copy", key: "c", mods: [.command, .option]) { MenuActions.copyPaths(urls) }
+        if archive == nil, items.count == 1, urls.count == 1, let item = urls.first { MenuActions.googleDriveLink(item, b) }
         // the commands seldom needed come with ⌥ or ⇧ held, as Windows' extended ones with Shift
         if archive == nil, !NSEvent.modifierFlags.intersection([.option, .shift]).isEmpty {
             b.add(String(localized: "Programs using it"), "lock") { [weak self] in Lockers.show(urls, window: self?.card.window) }
@@ -2187,7 +2301,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         b.menu.addItem(FerryMenu.make(for: urls))
         if singleDir, let u = urls.first {
             b.separator()
-            b.add(String(localized: "Open in Terminal"), "square-terminal") { MenuActions.openInTerminal(u) }
+            MenuActions.addTerminalRows(b, u)
             b.add(String(localized: "Disk usage"), "chart-pie") { [weak self] in self?.onDiskUsage?(u) }
             if Editors.offered(for: u) { b.add(String(localized: "Open in \(Editors.name)"), "code") { Editors.open([u]) } }
             // Advanced › Show “Flatten folder”
@@ -2335,6 +2449,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                 MenuActions.setPinned(dir, !pinned)
             }
             b.add(String(localized: "Copy path"), "clipboard-copy") { MenuActions.copyPaths([dir]) }
+            if archive == nil { MenuActions.googleDriveLink(dir, b) }
             b.add(String(localized: "Disk usage"), "chart-pie") { [weak self] in self?.onDiskUsage?(dir) }
             // HyperDownload, once installed (Settings › Add-ons)
             if archive == nil, HyperDownload.isInstalled {
@@ -2343,7 +2458,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
         if let dir = url, dir.isFileURL {
             b.separator()
-            b.add(String(localized: "Open in Terminal"), "square-terminal") { MenuActions.openInTerminal(dir) }
+            MenuActions.addTerminalRows(b, dir)
             // Developer tools › “Open in editor”
             if Editors.offered(for: dir) { b.add(String(localized: "Open in \(Editors.name)"), "code") { Editors.open([dir]) } }
             if archive == nil, !isGathered { gitBackgroundMenu(b, dir: dir) }
@@ -2404,6 +2519,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         v.groupTitle = groupTitles[row]
         v.groupCount = groupTitles[row].flatMap { groupCounts[$0] }
         v.groupFolded = foldedRows.contains(row)
+        v.inColumn = viewMode == .columns
+        v.chevron = v.inColumn && displayedFolder?.item(row: UInt32(row)).map { $0.isDir && !display.isPackage($0) } == true
         v.striped = AppSettings.alternatingRows && row % 2 == 1
         v.detailTip = AppSettings.hoverDetails && !foldedRows.contains(row) ? { [weak self] in self?.hoverDetails(row: row) } : nil
         // the glass lens is a Details-view look; in Columns it hid the selected row of a column just opened
@@ -2423,14 +2540,35 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                 c.identifier = .init("name")
                 return c
             }()
-            cell.lead = ListGeometry.lead + 8
+            // Columns: icon and name where MillerRows draws them, the name ending before its arrow
+            let inColumn = viewMode == .columns
+            cell.lead = inColumn ? 12 : ListGeometry.lead + 8
+            // (the row box ends 5 short of the column; the field starts and pads its text by 2)
+            cell.trailPad = !inColumn ? 8 : item.isDir && !display.isPackage(item) ? 5 + 24 - 4 : 5 + 8 - 4
+            cell.textHeight = inColumn ? ceil(Metrics.textSm.ascender - Metrics.textSm.descender) : nil
             cell.topInset = groupTitles[row] == nil ? 0 : GroupMetrics.header
             cell.showsBox = AppSettings.selectionBoxes
             cell.checked = tableView.selectedRowIndexes.contains(row)
             cell.textField?.stringValue = display.name(item)
             cell.textField?.textColor = Palette.of(tableView).text
             if renaming?.row != row, let f = cell.textField { Self.plainLabel(f) }
-            cell.imageView?.image = display.icon(item, path: folder.childPath(row: UInt32(row)) ?? "")
+            let path = folder.childPath(row: UInt32(row)) ?? ""
+            let thumbKey = ThumbnailCache.key(path, size: item.size, modifiedMs: item.modifiedMs)
+            cell.thumbPath = thumbKey
+            cell.imageView?.image = display.icon(item, path: path)
+            // Settings › Show thumbnails: a picture or video shows itself in the row, as in the tiles
+            if AppSettings.showThumbnails, AppSettings.detailsThumbnails, !item.isDir, archive == nil, !path.isEmpty {
+                let isLink = item.link
+                if let thumb = ThumbnailCache.shared.cached(thumbKey) {
+                    cell.imageView?.image = isLink ? display.withLinkBadge(thumb) : thumb
+                } else {
+                    let scale = tableView.window?.backingScaleFactor ?? 2
+                    ThumbnailCache.shared.request(path, key: thumbKey, scale: scale) { [weak cell, weak self] image in
+                        guard let self, let cell, cell.thumbPath == thumbKey else { return }
+                        cell.imageView?.image = isLink ? self.display.withLinkBadge(image) : image
+                    }
+                }
+            }
             cell.alphaValue = faded(item, row: row) ? 0.5 : 1
             return cell
         }
@@ -2755,8 +2893,15 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         return max(end - gridStarts[section], 0)
     }
 
+    private static let gapID = NSUserInterfaceItemIdentifier("gap")
+
     /// A group's header in the grid (736ae68): its title in the accent, a line after it.
     func collectionView(_ collectionView: NSCollectionView, viewForSupplementaryElementOfKind kind: NSCollectionView.SupplementaryElementKind, at indexPath: IndexPath) -> NSView {
+        // a drag between two tiles asks here too: an empty view for AppKit's gap mark, a group's
+        // header given for it raised an exception in AppKit (issue 3800)
+        if kind == NSCollectionView.elementKindInterItemGapIndicator {
+            return collectionView.makeSupplementaryView(ofKind: kind, withIdentifier: Self.gapID, for: indexPath)
+        }
         let v = collectionView.makeSupplementaryView(ofKind: kind, withIdentifier: GridGroupHeader.id, for: indexPath) as! GridGroupHeader
         let title = gridTitles.indices.contains(indexPath.section) ? gridTitles[indexPath.section] : ""
         v.title = title
@@ -2891,17 +3036,28 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         tile.onStripedLine = { [weak self, weak item] in item.map { self?.onStripedLine($0) ?? false } ?? false }
         let thumbKey = ThumbnailCache.key(path, size: entry.size, modifiedMs: entry.modifiedMs)
         item.thumbKey = thumbKey
+        let isLink = entry.link
         if AppSettings.showThumbnails, let thumb = ThumbnailCache.shared.cached(thumbKey) {
-            tile.picture.image = thumb
+            tile.picture.image = isLink ? display.withLinkBadge(thumb) : thumb
             tile.isThumbnail = true
         } else {
             tile.picture.image = display.icon(entry, path: path)
             tile.isThumbnail = false
             if !entry.isDir && AppSettings.showThumbnails && archive == nil {
                 let scale = collectionView.window?.backingScaleFactor ?? 2
-                ThumbnailCache.shared.request(path, key: thumbKey, scale: scale) { [weak item] image in
-                    guard let item, item.thumbKey == thumbKey else { return }
-                    item.tile.picture.image = image
+                ThumbnailCache.shared.request(path, key: thumbKey, scale: scale) { [weak item, weak self] image in
+                    guard let self, let item, item.thumbKey == thumbKey else { return }
+                    item.tile.picture.image = isLink ? self.display.withLinkBadge(image) : image
+                    item.tile.isThumbnail = true
+                }
+            } else if entry.isDir && AppSettings.showThumbnails && archive == nil && !display.isPackage(entry)
+                && !ItemDisplay.hasOwnIcon(path) {
+                // a plain folder previews its contents (issue 3249); a package or a folder with an
+                // icon of its own keeps that icon, already set above
+                let scale = collectionView.window?.backingScaleFactor ?? 2
+                ThumbnailCache.shared.requestFolderPreview(path, key: thumbKey, scale: scale) { [weak item, weak self] image in
+                    guard let self, let item, item.thumbKey == thumbKey else { return }
+                    item.tile.picture.image = isLink ? self.display.withLinkBadge(image) : image
                     item.tile.isThumbnail = true
                 }
             }
@@ -3078,25 +3234,63 @@ extension FileListController {
         return true
     }
 
+    /// Spring-loaded folders: hovering a dragged item over a folder opens it after Finder's springing delay.
+    private func updateSpringLoad(for dest: URL?, valid: Bool) {
+        guard valid, let dest, dest != url else {
+            cancelSpringLoad()
+            return
+        }
+        if springTarget == dest { return }
+        cancelSpringLoad()
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "com.apple.springing.enabled") != nil && !defaults.bool(forKey: "com.apple.springing.enabled") {
+            return
+        }
+        let configured = defaults.double(forKey: "com.apple.springing.delay")
+        let delay = configured > 0 ? min(max(configured, 0.2), 2.0) : 0.65
+        springTarget = dest
+        springTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.springTarget == dest else { return }
+                self.cancelSpringLoad()
+                self.onOpenFolder?(dest)
+            }
+        }
+    }
+
+    private func cancelSpringLoad() {
+        springTimer?.invalidate()
+        springTimer = nil
+        springTarget = nil
+    }
+
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation op: NSTableView.DropOperation) -> NSDragOperation {
         let onFolder = op == .on && dropTarget(row: row) != url
         if !onFolder { tableView.setDropRow(-1, dropOperation: .on) }
-        return validate(info, into: dropTarget(row: onFolder ? row : nil))
+        let dest = dropTarget(row: onFolder ? row : nil)
+        let res = validate(info, into: dest)
+        updateSpringLoad(for: onFolder ? dest : nil, valid: !res.isEmpty)
+        return res
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation op: NSTableView.DropOperation) -> Bool {
-        accept(info, into: dropTarget(row: row >= 0 && op == .on ? row : nil))
+        cancelSpringLoad()
+        return accept(info, into: dropTarget(row: row >= 0 && op == .on ? row : nil))
     }
 
     func collectionView(_ collectionView: NSCollectionView, validateDrop info: NSDraggingInfo, proposedIndexPath path: AutoreleasingUnsafeMutablePointer<NSIndexPath>, dropOperation op: UnsafeMutablePointer<NSCollectionView.DropOperation>) -> NSDragOperation {
         let row = gridRow(path.pointee as IndexPath)
         let onFolder = op.pointee == .on && dropTarget(row: row) != url
         if !onFolder { op.pointee = .before }
-        return validate(info, into: dropTarget(row: onFolder ? row : nil))
+        let dest = dropTarget(row: onFolder ? row : nil)
+        let res = validate(info, into: dest)
+        updateSpringLoad(for: onFolder ? dest : nil, valid: !res.isEmpty)
+        return res
     }
 
     func collectionView(_ collectionView: NSCollectionView, acceptDrop info: NSDraggingInfo, indexPath: IndexPath, dropOperation op: NSCollectionView.DropOperation) -> Bool {
-        accept(info, into: dropTarget(row: op == .on ? gridRow(indexPath) : nil))
+        cancelSpringLoad()
+        return accept(info, into: dropTarget(row: op == .on ? gridRow(indexPath) : nil))
     }
 }
 
@@ -3192,6 +3386,8 @@ extension FileListController {
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         if foldedRows.contains(row) { return GroupMetrics.header }
+        // Columns: the side columns' row height (they have no compact one), so all rows line up
+        if viewMode == .columns { return ColumnMetrics.rowH }
         return Metrics.rowHeight + (groupTitles[row] == nil ? 0 : GroupMetrics.header)
     }
 
@@ -3278,7 +3474,15 @@ extension FileListController {
 
     /// Before a folder opens: its own layout (each folder keeps its own), else the defaults.
     func prepareLayout(for url: URL) {
-        guard !AppSettings.syncLayout else { return }
+        guard !AppSettings.syncLayout else {
+            // Layout > Remember the sort order: the sort of this folder (or the last one chosen anywhere)
+            if AppSettings.rememberSort {
+                let own = AppSettings.sortScope == "folder" ? FolderSorts.get(url) : nil
+                sortKey = own?.sort ?? AppSettings.sortKey
+                ascending = own?.ascending ?? !AppSettings.descending
+            }
+            return
+        }
         let l = FolderLayouts.get(url)
         let mode = l?.view ?? AppSettings.defaultView
         if mode != viewMode {

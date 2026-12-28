@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::icons::icon_bgra_chain;
 use rf_win::dock::panel as geo;
 use rf_win::dock::winmove::Screen;
@@ -23,6 +23,7 @@ use rf_win::switcher::session::{Session, Step};
 use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet};
 use rf_win::switcher::watch;
 
+use super::plate::Plate;
 use super::{Closing, keys};
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::glass_watch::{self, PopupGlass};
@@ -108,9 +109,16 @@ pub struct SwitcherView {
     /// resting on the mouse moves it a pixel or two; neither is a choice. Each step by a key starts the measure anew.
     pointer_rest: Option<(i32, i32)>,
     pointer_free: bool,
+    /// The mark of the selected card where there is no glass; with glass it is the engine's lens (see `mark`).
+    plate: Option<Plate>,
+    /// The lens has been put on a card once: from then on it slides.
+    lens_placed: bool,
+    /// The card the ring is on and since when: it fades in on a card while the lens arrives.
+    ring: (isize, Instant),
+    opened: Instant,
     /// Closing has been asked for; further keys and clicks do nothing.
     closing: bool,
-    _subs: Vec<gpui_kit::Subscription>,
+    _subs: Vec<gpui::Subscription>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +219,10 @@ impl SwitcherView {
             glass: cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_switcher_glass),
             pointer_rest: rf_win::dock::panel::cursor(),
             pointer_free: false,
+            plate: None,
+            lens_placed: false,
+            ring: (0, Instant::now()),
+            opened: Instant::now(),
             _subs: vec![sub],
         }
     }
@@ -460,7 +472,15 @@ impl SwitcherView {
                 }
             })
             .collect();
-        fluent_menu::show_on_glass(Menu { quick: Vec::new(), items }, pos, window, cx);
+        // While Alt is held the switcher never takes the foreground (the keys come from the
+        // hook); a focused menu would take it instead, and a full-screen program behind would
+        // lose focus and leave full screen just to show the menu. Once Alt is released
+        // (sticky), the menu may focus as usual.
+        if self.hooked {
+            fluent_menu::show_on_glass_passive(Menu { quick: Vec::new(), items }, pos, window, cx);
+        } else {
+            fluent_menu::show_on_glass(Menu { quick: Vec::new(), items }, pos, window, cx);
+        }
         let me2 = me;
         fluent_menu::on_dismiss_for(
             self.wid,
@@ -493,6 +513,48 @@ impl SwitcherView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Puts the mark on the selected card. With glass behind the panel it is a lens, a clear piece of glass that the engine slides from
+    /// card to card with its own springs and at the display's own rate; the live pictures are above it. Without glass it is a plate the
+    /// view paints, moving the same way. Returns the plate's place (device px) and how far the ring on the card has faded in.
+    fn mark(&mut self, window: &mut Window) -> (Option<[f32; 4]>, f32) {
+        let Some((key, card)) = self.session.selected().and_then(|i| self.session.items().get(i).map(|it| (it.hwnd, self.layout.card(i)))) else {
+            self.plate = None;
+            rf_win::glass::set_lens(self.hwnd, 0, None, false);
+            return (None, 0.0);
+        };
+        let animate = crate::settings::animations();
+        if self.popup.as_ref().is_some_and(|g| !g.fallback()) {
+            self.plate = None;
+            let lens = rf_win::glass::LensSpec {
+                key: key as u64,
+                rect: [card.left as f32, card.top as f32, card.width() as f32, card.height() as f32],
+                clip: [0.0, 0.0, self.layout.window.width() as f32, self.layout.window.height() as f32],
+                radius: CARD_RADIUS * self.layout.scale,
+            };
+            rf_win::glass::set_lens(self.hwnd, 0, Some(lens), animate && self.lens_placed);
+            // (the first card is marked at once: a quick Alt+Tab is over before a lens could have faded in)
+            let first = !std::mem::replace(&mut self.lens_placed, true);
+            if self.ring.0 != key {
+                let since = if first || !animate { None } else { Some(Instant::now()) };
+                self.ring = (key, since.unwrap_or_else(|| Instant::now().checked_sub(RING_IN).unwrap_or_else(Instant::now)));
+            }
+            let t = (self.ring.1.elapsed().as_secs_f32() / RING_IN.as_secs_f32()).min(1.0);
+            if t < 1.0 {
+                window.request_animation_frame();
+            }
+            return (None, t * t * (3.0 - 2.0 * t));
+        }
+        self.lens_placed = false;
+        let now = self.opened.elapsed().as_secs_f32() * 1000.0;
+        let plate = self.plate.get_or_insert_with(|| Plate::at(key, card));
+        plate.go(key, card, now, animate);
+        let (place, moving) = plate.place(now);
+        if moving {
+            window.request_animation_frame();
+        }
+        (Some(place), 0.0)
     }
 
     fn finish(&mut self, how: Closing, cx: &mut Context<Self>) {
@@ -542,13 +604,18 @@ impl SwitcherView {
     }
 }
 
+/// How round a card, and the mark on the selected one, is (logical px).
+const CARD_RADIUS: f32 = 12.0;
+/// How long the ring on a card takes to fade in: the lens is on the card by then.
+const RING_IN: Duration = Duration::from_millis(220);
+
 fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
     c.a = a;
     c
 }
 
 impl Render for SwitcherView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
         // with the glass off (issue 1874) the plain fill is the whole panel, so it is opaque, not the see-through fallback
         let fill = if self.glass {
@@ -583,6 +650,22 @@ impl Render for SwitcherView {
                 .into_any_element();
         }
 
+        let (plate, ring) = self.mark(window);
+        if let Some([l, t, r, b]) = plate {
+            // (under the cards, so that the titles and the pictures stay above it)
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(l / scale))
+                    .top(px(t / scale))
+                    .w(px((r - l) / scale))
+                    .h(px((b - t) / scale))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(with_alpha(theme.accent, 0.22))
+                    .border_2()
+                    .border_color(theme.accent),
+            );
+        }
         for (i, item) in self.session.items().iter().enumerate() {
             let card = self.layout.card(i);
             let pic = self.layout.picture(i);
@@ -605,7 +688,7 @@ impl Render for SwitcherView {
                 .items_center()
                 .justify_center()
                 // (a live picture is drawn over this box by DWM; the large icon is for the windows that have none)
-                .when(!live, |d| d.when_some(icon.clone(), |d, img| d.child(gpui_kit::img(img).size(lg(big)))));
+                .when(!live, |d| d.when_some(icon.clone(), |d, img| d.child(gpui::img(img).size(lg(big)))));
             let row = div()
                 .absolute()
                 .left(lg(label.left - card.left))
@@ -615,7 +698,7 @@ impl Render for SwitcherView {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(div().size(lg(icon_side)).flex_shrink_0().when_some(icon, |d, img| d.child(gpui_kit::img(img).size(lg(icon_side)))))
+                .child(div().size(lg(icon_side)).flex_shrink_0().when_some(icon, |d, img| d.child(gpui::img(img).size(lg(icon_side)))))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(font)).child(title))
                 // The close button, in the card's upper right corner, on the selected card and on the card under the pointer.
                 // Its room is kept on every card, so that a title does not move when the selection does.
@@ -631,8 +714,8 @@ impl Render for SwitcherView {
                         .opacity(if is_selected { 1.0 } else { 0.0 })
                         .group_hover("switcher-card", |s| s.opacity(1.0))
                         .text_color(theme.text_secondary)
-                        .hover(|s| s.bg(theme.danger).text_color(gpui_kit::white()))
-                        .child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::X).size(lg((icon_side * 7 / 10).max(8))))
+                        .hover(|s| s.bg(theme.danger).text_color(gpui::white()))
+                        .child(rf_ui::Icon::new(L::X).size(lg((icon_side * 7 / 10).max(8))))
                         // (the card's own click chooses the window: the press and the click end here)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -648,8 +731,8 @@ impl Render for SwitcherView {
                     .top(lg(card.top))
                     .w(lg(card.width()))
                     .h(lg(card.height()))
-                    .rounded(px(12.))
-                    .bg(if is_selected { with_alpha(theme.accent, 0.22) } else { wash })
+                    .rounded(px(CARD_RADIUS))
+                    .bg(if is_selected { transparent_black() } else { wash })
                     .group("switcher-card")
                     // by default the pointer only lights a card up; the selection is the keys' (Discord, 2026-12-06: "while switching it
                     // keeps interrupted by the mouse, while default explorer don't do that"), a click chooses. With `hover_selects` the
@@ -667,7 +750,9 @@ impl Render for SwitcherView {
                     .child(row)
                     // (the ring is a layer of its own: a border on the card would move its children, and the live pictures sit at
                     // the layout's positions)
-                    .child(div().absolute().top_0().left_0().size_full().rounded(px(12.)).border_2().border_color(if is_selected { theme.accent } else { transparent_black() })),
+                    .when(is_selected && ring > 0.0, |d| {
+                        d.child(div().absolute().top_0().left_0().size_full().rounded(px(CARD_RADIUS)).border_2().border_color(with_alpha(theme.accent, 0.8 * ring)))
+                    }),
             );
         }
         root.into_any_element()

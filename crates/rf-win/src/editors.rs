@@ -72,6 +72,64 @@ fn from_entry(display: &str, icon: &str) -> Option<(usize, PathBuf)> {
     Some((i, exe))
 }
 
+/// What `editor` is started with to open `dir`: the folder. A folder of a WSL distribution is opened in the distribution when the
+/// editor is VS Code with its WSL extension, as `code .` typed there does.
+///
+/// WHY: given `\\wsl.localhost\...`, VS Code opened it as a network folder of Windows, so its terminal, its extensions and Git ran
+/// on Windows and not beside the files. Without the extension the folder stays as it was: VS Code could not open the other form.
+/// Blocking (one folder is listed).
+pub fn folder_args(editor: &Path, dir: &Path) -> Vec<std::ffi::OsString> {
+    if let Some(uri) = wsl_uri(dir)
+        && has_wsl_extension(editor)
+    {
+        return vec!["--folder-uri".into(), uri.into()];
+    }
+    vec![dir.into()]
+}
+
+/// Whether `editor` is VS Code (or its Insiders) and the user has its WSL extension. The other editors made from VS Code have
+/// WSL extensions of their own, which were not tried.
+fn has_wsl_extension(editor: &Path) -> bool {
+    let name = editor.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let data = match name.as_str() {
+        "code.exe" => ".vscode",
+        "code - insiders.exe" => ".vscode-insiders",
+        _ => return false,
+    };
+    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else { return false };
+    std::fs::read_dir(home.join(data).join("extensions"))
+        .is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("ms-vscode-remote.remote-wsl-")))
+}
+
+/// `vscode-remote://wsl+Ubuntu/home/me` for `\\wsl.localhost\Ubuntu\home\me` (or `\\wsl$\...`); `None` for any other folder.
+fn wsl_uri(dir: &Path) -> Option<String> {
+    let (host, rest) = dir.to_str()?.strip_prefix(r"\\")?.split_once('\\')?;
+    if !host.eq_ignore_ascii_case("wsl.localhost") && !host.eq_ignore_ascii_case("wsl$") {
+        return None;
+    }
+    let mut parts = rest.split('\\').filter(|p| !p.is_empty());
+    let mut uri = format!("vscode-remote://wsl+{}", uri_part(parts.next()?));
+    let folders: Vec<String> = parts.map(uri_part).collect();
+    uri.push('/');
+    uri.push_str(&folders.join("/"));
+    Some(uri)
+}
+
+/// One name of a path in a URI: every byte but the letters, digits and `-._~` as `%XX`. A character Windows names can't have
+/// (`:`) is listed by WSL as its stand-in at U+F000 and up, and goes back to what it is in Linux.
+fn uri_part(name: &str) -> String {
+    let linux: String = name.chars().map(|c| if ('\u{F001}'..='\u{F07F}').contains(&c) { char::from((c as u32 - 0xF000) as u8) } else { c }).collect();
+    let mut out = String::new();
+    for b in linux.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Every uninstall entry's name and icon, per user and per machine.
 fn uninstall_entries() -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -205,6 +263,20 @@ pub fn name_of(list: &[Editor], exe: &Path) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wsl_folder_becomes_vs_codes_remote_uri() {
+        let uri = |p: &str| wsl_uri(Path::new(p));
+        assert_eq!(uri(r"\\wsl.localhost\Ubuntu-24.04\home\me").as_deref(), Some("vscode-remote://wsl+Ubuntu-24.04/home/me"));
+        assert_eq!(uri(r"\\WSL$\Debian\").as_deref(), Some("vscode-remote://wsl+Debian/"));
+        assert_eq!(uri("\\\\wsl.localhost\\Ubuntu\\a b#\u{e9}%\\x\u{F03A}y").as_deref(), Some("vscode-remote://wsl+Ubuntu/a%20b%23%C3%A9%25/x%3Ay"));
+        assert_eq!(uri(r"\\nas\share\x"), None);
+        assert_eq!(uri(r"C:\work"), None);
+        // another editor, and a folder of Windows, are given the folder itself
+        for (editor, dir) in [(r"C:\P\Zed.exe", r"\\wsl.localhost\Ubuntu\home"), (r"C:\P\Code.exe", r"C:\work")] {
+            assert_eq!(folder_args(Path::new(editor), Path::new(dir)), [dir]);
+        }
+    }
 
     #[test]
     fn an_uninstall_entry_says_where_its_program_is() {

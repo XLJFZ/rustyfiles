@@ -3,12 +3,12 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GCL_STYLE, GWL_EXSTYLE, GWLP_WNDPROC, GetClassLongPtrW, GetWindowLongPtrW, HWND_TOPMOST, IsWindowVisible, MINMAXINFO, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    CallWindowProcW, DefWindowProcW, GCL_STYLE, GWL_EXSTYLE, GWLP_WNDPROC, GetClassLongPtrW, GetWindowLongPtrW, HWND_TOPMOST, IsWindowVisible, MINMAXINFO, SW_HIDE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WM_DPICHANGED, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
@@ -79,9 +79,39 @@ pub fn remembered(hwnd: isize) -> Option<Rect> {
     placed().iter().find(|(h, _)| *h == hwnd).map(|(_, r)| *r)
 }
 
+/// The windows [`place`] made topmost: the islands, which stay above every ordinary window for as long as they are shown.
+static ON_TOP: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+fn on_top() -> std::sync::MutexGuard<'static, Vec<isize>> {
+    ON_TOP.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The windows among `all` that lost their place above the ordinary ones. Pure.
+fn sunk(all: &[isize], visible: impl Fn(isize) -> bool, topmost: impl Fn(isize) -> bool) -> Vec<isize> {
+    all.iter().copied().filter(|&h| visible(h) && !topmost(h)).collect()
+}
+
+/// Puts the islands that are no longer topmost back above the ordinary windows (called when another window came to the front).
+///
+/// WHY: an island is made topmost where it is placed, and nothing looked at it again. On a user's PC the magnified icons went behind
+/// a maximised window for some minutes, after a program was ended and opened again (Discord, 2026-12-27): the island stood below
+/// that window and only the part beside it was seen. What takes the island down is not known; the line in the log is to find it.
+pub fn put_back_on_top() {
+    let all = on_top().clone();
+    let visible = |h: isize| unsafe { IsWindowVisible(hwnd_of(h)) }.as_bool();
+    for hwnd in sunk(&all, visible, crate::window::is_topmost) {
+        log::warn!("dock: the window {hwnd:#x} was not above the others any more: put back");
+        // (from another thread than the window's: not waited for)
+        unsafe {
+            let _ = SetWindowPos(hwnd_of(hwnd), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
+}
+
 /// The window is going: a handle may be reused by another window later.
 fn forget(hwnd: isize) {
     placed().retain(|(h, _)| *h != hwnd);
+    on_top().retain(|h| *h != hwnd);
 }
 
 /// The reply of a window with no frame to "how big is your client area" (`WM_NCCALCSIZE`): 0 with the rectangle left as it came, which
@@ -158,7 +188,7 @@ fn answer_mouse_activation(h: HWND) {
 }
 
 /// Makes the window an island: always on top, never activated by a click, no taskbar button, not in Alt+Tab, no system corner
-/// rounding, no border colour, no shadow, and left out of Aero Peek. Does not move or resize it, does not activate it, and can be
+/// rounding, no border colour and no shadow. Does not move or resize it, does not activate it, and can be
 /// called again (it changes nothing the second time). Errors are for the window itself (not a window); the DWM attributes only exist
 /// on newer Windows and are ignored where the system does not know them.
 pub fn make_island(hwnd: isize) -> anyhow::Result<()> {
@@ -194,7 +224,7 @@ pub fn make_island(hwnd: isize) -> anyhow::Result<()> {
         set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
         set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
         set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
-        set(DWMWA_EXCLUDED_FROM_PEEK, 1);
+        crate::desktop_peek::track(h);
         answer_mouse_activation(h);
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
@@ -263,6 +293,12 @@ pub fn make_click_through(hwnd: isize) -> anyhow::Result<()> {
 /// 268 x 48 client area).
 pub fn place(hwnd: isize, r: Rect) -> bool {
     remember(hwnd, r);
+    {
+        let mut list = on_top();
+        if !list.contains(&hwnd) {
+            list.push(hwnd);
+        }
+    }
     let o = super::panel::outer_for_client(r, super::panel::frame_insets(hwnd));
     unsafe { SetWindowPos(hwnd_of(hwnd), Some(HWND_TOPMOST), o.left, o.top, o.width().max(1), o.height().max(1), SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING).is_ok() }
 }
@@ -325,6 +361,13 @@ pub fn rect(hwnd: isize) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shown_island_that_lost_its_place_is_put_back() {
+        let (shown, topmost) = ([1, 2, 4], [1, 3]);
+        assert_eq!(sunk(&[1, 2, 3, 5], |h| shown.contains(&h), |h| topmost.contains(&h)), [2]);
+        assert!(sunk(&[], |_| true, |_| false).is_empty());
+    }
 
     #[test]
     fn island_style_adds_tool_window_and_no_activate_and_drops_app_window() {

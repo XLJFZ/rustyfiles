@@ -66,10 +66,23 @@ extension AppSettings {
         set { store(newValue, "newTabOpens") }
     }
 
+    /// A new tab of a folder or of Home opens split in two panes (Windows' dual_pane_new_tabs, issue 5621).
+    static var dualPaneNewTabs: Bool {
+        get { flag("dualPaneNewTabs", false) }
+        set { store(newValue, "dualPaneNewTabs") }
+    }
+
     /// Dual pane: each pane shows its own folder's path above it.
     static var dualPanePaths: Bool {
         get { flag("dualPanePaths", true) }
         set { store(newValue, "dualPanePaths") }
+    }
+
+    /// Dual pane: a tab's title shows both panes' folders, left pane first, with the focused
+    /// pane's part highlighted (Windows' dual_pane_tab_titles, issue 2893).
+    static var dualPaneTabTitles: Bool {
+        get { flag("dualPaneTabTitles", false) }
+        set { store(newValue, "dualPaneTabTitles") }
     }
 
     /// A click on the name of the item already selected renames it once the double-click time is
@@ -98,6 +111,13 @@ extension AppSettings {
         set { store(newValue, "lastTabClose") }
     }
 
+    /// New tabs stand right after the current one; off: at the end of the strip (Windows'
+    /// new_tabs_beside, which is off there: issue 6078).
+    static var newTabsBeside: Bool {
+        get { flag("newTabsBeside", true) }
+        set { store(newValue, "newTabsBeside") }
+    }
+
     /// A tab opened from a menu ("Open in new tab") becomes the active one.
     static var switchToNewTab: Bool {
         get { flag("switchToNewTab", true) }
@@ -109,6 +129,13 @@ extension AppSettings {
     static var externalInNewWindow: Bool {
         get { flag("externalInNewWindow", true) }
         set { store(newValue, "externalInNewWindow") }
+    }
+
+    /// Files and folders opened from other apps go to a tab that already shows the folder
+    /// (Windows' reuse_existing_tab, issue 5602).
+    static var reuseExistingTab: Bool {
+        get { flag("reuseExistingTab", false) }
+        set { store(newValue, "reuseExistingTab") }
     }
 
     // MARK: General › Right-click menu
@@ -269,9 +296,23 @@ extension AppSettings {
         set { store(newValue, "folderSizesOnNetwork") }
     }
 
+    /// Typing in the filter box searches the subfolders too after a moment (and a click elsewhere
+    /// closes the box). Off: the box filters this folder and Enter searches, as before.
+    static var searchWhileTyping: Bool {
+        get { flag("searchWhileTyping", false) }
+        set { store(newValue, "searchWhileTyping") }
+    }
+
     static var autoFolderSizes: Bool {
         get { flag("autoFolderSizes", false) }
         set { store(newValue, "autoFolderSizes") }
+    }
+
+    /// A search from the Home folder looks through the external disks too (those under /Volumes).
+    /// Off: only what lies under the folder searched.
+    static var searchOtherDisks: Bool {
+        get { flag("searchOtherDisks", false) }
+        set { store(newValue, "searchOtherDisks") }
     }
 
     /// Folder sizes count what they take on the disk instead of their bytes.

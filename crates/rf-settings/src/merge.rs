@@ -260,6 +260,23 @@ pub fn save_tracked(cell: &BaselineCell, path: &Path, mine: Table, default_base:
     saved
 }
 
+/// [`save_tracked`] for one process whose saves run on several threads: `order` is the place this picture of the settings has among the
+/// pictures the process took, `newest` the highest place that reached the file. An older picture that comes to its turn late is left
+/// out: compared with the baseline the newer one has just set, every value the newer one changed looked like a change back, and was
+/// written over it. Holding `newest` keeps the process's saves one at a time. Other processes are not in this order.
+pub fn save_in_order(newest: &parking_lot::Mutex<u64>, order: u64, cell: &BaselineCell, path: &Path, mine: Table, default_base: impl FnOnce() -> Table) -> Saved {
+    let mut newest = newest.lock();
+    if order < *newest {
+        return Saved::Nothing;
+    }
+    let saved = save_tracked(cell, path, mine, default_base);
+    // (a newer picture that did not reach the file must not keep an older one from it)
+    if !matches!(saved, Saved::Unreadable | Saved::Failed) {
+        *newest = order;
+    }
+    saved
+}
+
 /// A mutex shared by every process of the user's session that saves this file, so that two saves do not read-modify-write at the
 /// same moment. Waits at most three seconds; if it cannot be had the save goes on without it (the window for a lost change is the few
 /// milliseconds between a read and a rename, against a settings file that would never be saved at all).
@@ -303,12 +320,47 @@ impl Drop for FileLock {
 }
 
 #[cfg(not(windows))]
-struct FileLock;
+struct FileLock(std::fs::File);
 
 #[cfg(not(windows))]
 impl FileLock {
-    fn acquire(_path: &Path) -> Option<FileLock> {
-        Some(FileLock)
+    fn acquire(path: &Path) -> Option<FileLock> {
+        // The settings file is replaced by rename on every save, so a lock on the file itself would
+        // guard whichever inode a process happened to open, not the path the writers share (#5071).
+        // The lock lives in a file of its own beside it, held with std's File::lock (flock).
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(lock_name)
+            .ok()?;
+        // the same three seconds the Windows mutex waits; after that the save goes on without it
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(FileLock(file)),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    log::warn!("settings: the save lock could not be had in 3 s; saving without it");
+                    return None;
+                }
+                Err(std::fs::TryLockError::Error(_)) => return None,
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -557,6 +609,40 @@ size = 9
         assert!(matches!(first, Saved::Failed | Saved::Unreadable), "{first:?}");
         assert_eq!(cell.lock().clone(), Some(table("a = 0
 ")), "the change is still this process's to save");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn an_older_picture_saved_late_does_not_undo_the_newer_one() {
+        let p = scratch("order");
+        std::fs::write(&p, "a = 0\nb = 0\nother = 0\n").unwrap();
+        let newest = parking_lot::Mutex::new(0);
+        let cell: BaselineCell = parking_lot::Mutex::new(Some(table("a = 0\nb = 0\nother = 0\n")));
+        let save = |order, mine: &str| save_in_order(&newest, order, &cell, &p, table(mine), || table(""));
+        let file = || table(&std::fs::read_to_string(&p).unwrap());
+        // `a` is changed, then `b`; the thread with both comes first, the one with `a` alone after it
+        assert_eq!(save(2, "a = 1\nb = 1\nother = 0\n"), Saved::Wrote);
+        assert_eq!(save(1, "a = 1\nb = 0\nother = 0\n"), Saved::Nothing);
+        assert_eq!(file(), table("a = 1\nb = 1\nother = 0\n"), "`b` was not undone");
+        // another process writes meanwhile; a real change back is a newer picture and is saved, and the other's value stays
+        std::fs::write(&p, "a = 1\nb = 1\nother = 5\n").unwrap();
+        assert_eq!(save(3, "a = 1\nb = 0\nother = 0\n"), Saved::Wrote);
+        assert_eq!(file(), table("a = 1\nb = 0\nother = 5\n"));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_newer_picture_that_could_not_be_saved_does_not_hold_back_an_older_one() {
+        let p = scratch("order-failed");
+        let newest = parking_lot::Mutex::new(0);
+        let cell: BaselineCell = parking_lot::Mutex::new(Some(table("a = 0\nb = 0\n")));
+        // (a directory where the file should be: the save fails)
+        std::fs::create_dir_all(&p).unwrap();
+        let failed = save_in_order(&newest, 2, &cell, &p, table("a = 1\nb = 1\n"), || table(""));
+        assert!(matches!(failed, Saved::Failed | Saved::Unreadable), "{failed:?}");
+        std::fs::remove_dir(&p).unwrap();
+        assert_eq!(save_in_order(&newest, 1, &cell, &p, table("a = 1\nb = 0\n"), || table("")), Saved::Wrote);
+        assert_eq!(table(&std::fs::read_to_string(&p).unwrap()), table("a = 1\nb = 0\n"));
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

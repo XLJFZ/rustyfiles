@@ -3,20 +3,20 @@
 //! Apply is disabled while any conflict exists. Renames run on a background thread using a
 //! swap-safe two-phase scheme (`rf_core::rename::plan`).
 //!
-//! Embed: `cx.new(|cx| BulkRename::new(paths, window, cx))`, subscribe to [`BulkRenameEvent::Close`].
-//! The view renders only the 720x520 card; the caller positions it as an overlay.
+//! [`open`] makes it, over a window; subscribe to [`BulkRenameEvent::Close`]. Without glass the view is only the 720x520 card and the
+//! caller lays it over its window. On HyperGlass it is a window of its own, as the dialogs of `prompt.rs` are: glass lies behind a
+//! whole window, so a card drawn inside one can only be a plain card.
 #![allow(dead_code)]
 
 use crate::t;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::rename::{self, CaseKind, Mode, RenameError, RenameItem, RenameSpec};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::theme::{self, Palette};
 
@@ -24,13 +24,34 @@ pub enum BulkRenameEvent {
     Close,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Find,
     Pattern,
     Case,
     Affix,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabFocus {
+    Find,
+    Pattern,
+    Dialog,
+    Prefix,
+}
+
+fn tab_focus_target(tab: Tab) -> TabFocus {
+    match tab {
+        Tab::Find => TabFocus::Find,
+        Tab::Pattern => TabFocus::Pattern,
+        Tab::Case => TabFocus::Dialog,
+        Tab::Affix => TabFocus::Prefix,
+    }
+}
+
+/// The page's size, as a card and as a window.
+const CARD_W: f32 = 720.;
+const CARD_H: f32 = 520.;
 
 pub struct BulkRename {
     dir: PathBuf,
@@ -55,6 +76,14 @@ pub struct BulkRename {
     errors: Vec<String>,
     _subs: Vec<Subscription>,
     _task: Option<Task<()>>,
+    /// The popup material it stands on when it is a window of its own (`None`: the card inside the caller's window).
+    surface: Option<rf_ui::look::Popup>,
+    glass: Option<crate::glass_watch::PopupGlass>,
+    _glass_watch: Option<Task<()>>,
+    /// Keeps Escape working when a tab has no text input (e.g. Letter case) — issue 6790.
+    focus: FocusHandle,
+    /// First focusable control on the Letter case tab so Tab from the dialog reaches it (issue 6790).
+    case_focus: FocusHandle,
 }
 
 impl EventEmitter<BulkRenameEvent> for BulkRename {}
@@ -69,8 +98,60 @@ pub(crate) fn can_bulk_rename(paths: &[PathBuf]) -> bool {
         && paths.iter().all(|p| p.parent() == Some(dir))
 }
 
-pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<BulkRename>) -> BulkRename {
-    BulkRename::new(paths, window, cx)
+/// Opens the page for `paths` over `window`: as a window of its own on the same glass when `window` shows HyperGlass (its handle comes
+/// back too, and the caller only dims itself), else as a card for the caller to lay over itself.
+pub fn open(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) -> (Entity<BulkRename>, Option<AnyWindowHandle>) {
+    let owner_hwnd = crate::look::window::hwnd_of(window);
+    if crate::settings::glass_available() && crate::glass::shown(owner_hwnd) {
+        match open_windowed(paths.clone(), owner_hwnd, window, cx) {
+            Ok((view, handle)) => return (view, Some(handle)),
+            Err(e) => log::warn!("bulk rename window: {e:#}"),
+        }
+    }
+    (cx.new(|cx| BulkRename::new(paths, window, cx)), None)
+}
+
+fn open_windowed(paths: Vec<PathBuf>, owner_hwnd: isize, window: &mut Window, cx: &mut App) -> anyhow::Result<(Entity<BulkRename>, AnyWindowHandle)> {
+    let origin = crate::prompt::origin_in_sight(CARD_W, CARD_H, window, cx);
+    let dark = Palette::for_window(window).dark;
+    let surface = theme::popup(cx, true, false);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(CARD_W), px(CARD_H))))),
+        display_id: window.display(cx).map(|d| d.id()),
+        titlebar: None,
+        focus: true,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: surface.background(false),
+        ..Default::default()
+    };
+    let handle = cx.open_window_sync(options, move |w, cx| {
+        let hwnd = theme::style_popup(w, cx, dark, false);
+        rf_win::window::set_owner(hwnd, owner_hwnd);
+        crate::glass::keep_out_of_capture(hwnd);
+        let view = cx.new(|cx| {
+            let mut v = BulkRename::new(paths, w, cx);
+            v.surface = Some(surface);
+            if surface.glass() {
+                v.glass = Some(crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
+                v._glass_watch = Some(crate::glass_watch::watch(cx, |b: &mut BulkRename| b.glass.as_mut()));
+            }
+            v
+        });
+        // (Alt+F4 is Cancel: the window under it takes its veil off)
+        let closing = view.downgrade();
+        w.on_window_should_close(cx, move |_, cx| {
+            let _ = closing.update(cx, |_, cx| cx.emit(BulkRenameEvent::Close));
+            true
+        });
+        rf_win::window::bring_to_front(hwnd);
+        view
+    })?;
+    let view = handle.entity(cx)?;
+    Ok((view, handle.into()))
 }
 
 impl BulkRename {
@@ -130,10 +211,11 @@ impl BulkRename {
 
         let mut subs = Vec::new();
         for input in [&find, &replace, &pattern, &start, &step, &prefix, &suffix] {
-            subs.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.recompute(cx);
-                }
+            subs.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => this.recompute(cx),
+                // Enter is the Rename button, as in File Explorer's F2 (Discord, 2026-12-25); `apply` checks what the button does
+                InputEvent::PressEnter { .. } => this.apply(cx),
+                _ => {}
             }));
         }
         find.update(cx, |s, cx| s.focus(window, cx));
@@ -161,9 +243,23 @@ impl BulkRename {
             errors: Vec::new(),
             _subs: subs,
             _task: None,
+            surface: None,
+            glass: None,
+            _glass_watch: None,
+            focus: cx.focus_handle(),
+            case_focus: cx.focus_handle().tab_stop(true),
         };
         this.recompute(cx);
         this
+    }
+
+    fn focus_tab(&self, tab: Tab, window: &mut Window, cx: &mut App) {
+        match tab_focus_target(tab) {
+            TabFocus::Find => self.find.update(cx, |s, cx| s.focus(window, cx)),
+            TabFocus::Pattern => self.pattern.update(cx, |s, cx| s.focus(window, cx)),
+            TabFocus::Prefix => self.prefix.update(cx, |s, cx| s.focus(window, cx)),
+            TabFocus::Dialog => self.focus.focus(window, cx),
+        }
     }
 
     fn spec(&self, cx: &App) -> RenameSpec {
@@ -215,7 +311,11 @@ impl BulkRename {
         self.applying = true;
         let work = cx.background_spawn(async move { run_plan(&dir, &pairs) });
         self._task = Some(cx.spawn(async move |this, cx| {
-            let errors = work.await;
+            let (done, errors) = work.await;
+            let _ = cx.update(|cx| {
+                crate::tags::renamed(cx, &done);
+                crate::places::pins_follow_batch(cx, &done);
+            });
             let _ = this.update(cx, |v, cx| {
                 v.applying = false;
                 if errors.is_empty() {
@@ -230,8 +330,25 @@ impl BulkRename {
     }
 }
 
-/// Executes the swap-safe plan; returns one message per failure.
-pub(crate) fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec<String> {
+/// Renames the batch and records it for Ctrl+Z; returns the (old, new) paths of what was renamed, for the tags and pins to follow, and one
+/// message per failure.
+pub(crate) fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
+    let (done, errors) = rename_all(dir, pairs);
+    let paths = in_folder(dir, &done);
+    if !done.is_empty() {
+        crate::undo::push(crate::undo::UndoOp::RenamedAll { dir: dir.to_path_buf(), pairs: done });
+    }
+    (paths, errors)
+}
+
+/// The renames of a batch in `dir` as whole paths.
+pub(crate) fn in_folder(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec<(PathBuf, PathBuf)> {
+    pairs.iter().map(|(old, new)| (dir.join(old), dir.join(new))).collect()
+}
+
+/// Executes the swap-safe plan without recording it (undo and redo of a batch run it too); returns the (old, new) pairs that were
+/// renamed and one message per failure.
+pub(crate) fn rename_all(dir: &std::path::Path, pairs: &[(String, String)]) -> (Vec<(String, String)>, Vec<String>) {
     let pid = std::process::id();
     let tmp = |i: usize| {
         let mut n = 0;
@@ -252,7 +369,7 @@ pub(crate) fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec
             orig_of_tmp.insert(s.to.clone(), s.from.clone());
         }
     }
-    let mut errors = Vec::new();
+    let (mut done, mut errors) = (Vec::new(), Vec::new());
     let mut dead: HashSet<String> = HashSet::new(); // temp names that never got created
     for s in steps {
         if dead.contains(&s.from) {
@@ -271,10 +388,10 @@ pub(crate) fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec
             }
         } else if !temp_names.contains(&s.to) {
             let from = orig_of_tmp.get(&s.from).cloned().unwrap_or_else(|| s.from.clone());
-            crate::undo::push(crate::undo::UndoOp::Renamed { from: dir.join(from), to: dir.join(&s.to) });
+            done.push((from, s.to));
         }
     }
-    errors
+    (done, errors)
 }
 
 fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
@@ -294,7 +411,7 @@ fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Sta
                 .border_1()
                 .border_color(if on { p.accent } else { p.text_tertiary })
                 .when(on, |d| d.bg(p.accent))
-                .when(on, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))),
+                .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text))),
         )
         .child(label)
 }
@@ -354,7 +471,7 @@ impl Render for BulkRename {
             .items_center()
             .border_b_1()
             .border_color(p.divider)
-            .child(Icon::new(L::List).size(px(18.)).text_color(p.text_secondary))
+            .child(Icon::new(L::List).size(icon::LG).text_color(p.text_secondary))
             .child(
                 v_flex()
                     .flex_1()
@@ -371,7 +488,7 @@ impl Render for BulkRename {
                     .rounded(theme::RADIUS_SM)
                     .cursor_pointer()
                     .hover(|s| s.bg(p.hover))
-                    .child(Icon::new(L::X).size(px(14.)))
+                    .child(Icon::new(L::X).size(icon::SM))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(BulkRenameEvent::Close))),
             );
 
@@ -379,8 +496,9 @@ impl Render for BulkRename {
         let tabs = [(Tab::Find, t!("Bul ve değiştir")), (Tab::Pattern, t!("Desen")), (Tab::Case, t!("Büyük/küçük harf")), (Tab::Affix, t!("Önek/sonek"))];
         let mut seg = h_flex().p_0p5().gap_0p5().rounded(theme::RADIUS).bg(p.hover);
         for (i, (t, label)) in tabs.into_iter().enumerate() {
-            seg = seg.child(chip(("br-tab", i), label, self.tab == t, &p).on_click(cx.listener(move |this, _, _, cx| {
+            seg = seg.child(chip(("br-tab", i), label, self.tab == t, &p).on_click(cx.listener(move |this, _, window, cx| {
                 this.tab = t;
+                this.focus_tab(t, window, cx);
                 this.recompute(cx);
             })));
         }
@@ -454,10 +572,14 @@ impl Render for BulkRename {
                     .into_iter()
                     .enumerate()
                 {
-                    row = row.child(chip(("br-case", i), label, self.case_kind == k, &p).on_click(cx.listener(move |this, _, _, cx| {
-                        this.case_kind = k;
-                        this.recompute(cx);
-                    })));
+                    row = row.child(
+                        chip(("br-case", i), label, self.case_kind == k, &p)
+                            .when(i == 0, |d| d.track_focus(&self.case_focus))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.case_kind = k;
+                                this.recompute(cx);
+                            })),
+                    );
                 }
                 h_flex().child(row).into_any_element()
             }
@@ -524,7 +646,7 @@ impl Render for BulkRename {
                                     .text_color(p.text_secondary)
                                     .child(old),
                             )
-                            .child(Icon::new(L::ArrowRight).size(px(14.)).text_color(p.text_tertiary))
+                            .child(Icon::new(L::ArrowRight).size(icon::SM).text_color(p.text_tertiary))
                             .child(match err {
                                 Some(e) => h_flex()
                                     .flex_1()
@@ -598,21 +720,30 @@ impl Render for BulkRename {
         });
 
         v_flex()
-            .w(px(720.))
-            .h(px(520.))
-            .rounded(px(12.))
             .overflow_hidden()
-            .bg(p.card_bg)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
+            .map(|d| match self.surface {
+                // (the window has the size, the round corners and the shadow)
+                Some(surface) => d.size_full().bg(p.popup_fill(surface, self.glass.as_ref())),
+                None => d.w(px(CARD_W)).h(px(CARD_H)).rounded(px(12.)).bg(p.card_bg).border_1().border_color(p.border).shadow_lg(),
+            })
             .text_color(p.text)
+            .track_focus(&self.focus)
             // Escape leaves, as in every other dialog (the inputs keep their other keys; a text
-            // menu open over an input takes the first Escape for itself)
-            .capture_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
+            // menu open over an input takes the first Escape for itself). When focus sits on the
+            // dialog itself (Letter case tab), Tab advances to the first control (issue 6790).
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() && !crate::fluent_menu::is_open(cx) {
                     cx.stop_propagation();
                     cx.emit(BulkRenameEvent::Close);
+                } else if ev.keystroke.key == "tab" && !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt && !ev.keystroke.modifiers.platform && !crate::fluent_menu::is_open(cx) {
+                    if this.focus.is_focused(window) {
+                        cx.stop_propagation();
+                        if ev.keystroke.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                    }
                 }
             }))
             .child(header)
@@ -628,7 +759,15 @@ impl Render for BulkRename {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{can_bulk_rename, run_plan};
+    use super::{Tab, TabFocus, can_bulk_rename, rename_all, tab_focus_target};
+
+    #[test]
+    fn switching_tabs_targets_the_first_input_or_the_dialog() {
+        assert_eq!(tab_focus_target(Tab::Find), TabFocus::Find);
+        assert_eq!(tab_focus_target(Tab::Pattern), TabFocus::Pattern);
+        assert_eq!(tab_focus_target(Tab::Case), TabFocus::Dialog);
+        assert_eq!(tab_focus_target(Tab::Affix), TabFocus::Prefix);
+    }
 
     #[test]
     fn can_bulk_rename_requires_at_least_two_same_plain_parent_items() {
@@ -640,8 +779,42 @@ mod tests {
         assert!(!can_bulk_rename(&[PathBuf::from(r"C:\a\pack.zip\one.txt"), PathBuf::from(r"C:\a\pack.zip\two.txt")]));
     }
 
+    /// Issue 5265: undone one file at a time, shifted numbers ran into the next file's name, and only the last 50 files came back.
+    #[test]
+    fn a_batch_of_shifted_numbers_goes_back_and_forth_whole() {
+        let dir = std::env::temp_dir().join(format!("rf-bulkrename-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = |i: usize| format!("img {i:03}.jpg");
+        for i in 1..=80 {
+            std::fs::write(dir.join(name(i)), i.to_string()).unwrap();
+        }
+        // which file (by its text) each name holds
+        let holds = |shift: usize| (1..=80).all(|i| std::fs::read_to_string(dir.join(name(i + shift))).is_ok_and(|t| t == i.to_string()));
+        let pairs: Vec<_> = (1..=80).map(|i| (name(i), name(i + 1))).collect();
+
+        let (done, errors) = rename_all(&dir, &pairs);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(done.len(), 80);
+        assert!(holds(1));
+
+        let (undone, errors) = rename_all(&dir, &crate::undo::reversed(&done));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(undone.len(), 80);
+        assert!(holds(0));
+
+        let (_, errors) = rename_all(&dir, &done);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(holds(1));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 80, "no temporary name is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Holding the file open with share_mode requires Windows (#5071).
+    #[cfg(windows)]
     #[test]
     fn run_plan_rollback_preserves_files_when_swap_step_fails() {
+        use super::run_plan;
         use std::os::windows::fs::OpenOptionsExt;
         let dir = std::env::temp_dir().join(format!("rf-bulkrename-rollback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -651,9 +824,10 @@ mod tests {
         // Hold a.txt exclusively so moving a.txt -> b.txt (and tmp -> a.txt) fails;
         // rollback must restore b.txt from its temp file without replacing a.txt.
         let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("a.txt")).unwrap();
-        let errs = run_plan(&dir, &[("a.txt".into(), "b.txt".into()), ("b.txt".into(), "a.txt".into())]);
+        let (done, errs) = run_plan(&dir, &[("a.txt".into(), "b.txt".into()), ("b.txt".into(), "a.txt".into())]);
         drop(_lock);
         assert!(!errs.is_empty(), "locked swap must report errors");
+        assert!(done.is_empty(), "nothing got a new name: {done:?}");
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"alpha");
         assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"beta");
         let _ = std::fs::remove_dir_all(&dir);

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gpui_kit::App;
+use gpui::App;
 use rf_core::history::Location;
 
 /// Whether the switch is on now; the pipe, once started, answers only while it is.
@@ -91,7 +91,7 @@ pub fn json(cx: &mut App) -> String {
         if w.is_picker() {
             continue;
         }
-        let pane = |v: &gpui_kit::Entity<crate::folder_view::FolderView>, cx: &App| {
+        let pane = |v: &gpui::Entity<crate::folder_view::FolderView>, cx: &App| {
             let v = v.read(cx);
             let loc = v.location();
             let path = loc.path().map(|p| p.to_string_lossy().into_owned());
@@ -150,9 +150,9 @@ pub fn cli_main() -> i32 {
 }
 
 /// Writes a line where the caller can read it: the redirected output when there is one (`rustyfiles --state > s.json`, a pipe into a
-/// script), else the console of the terminal that started it (a windowed program has none of its own).
+/// script), else the console of the terminal that started it (a windowed program has none of its own). False when there was neither.
 #[cfg(windows)]
-pub(crate) fn write_out(text: &str) {
+pub(crate) fn write_out(text: &str) -> bool {
     use std::io::Write;
     unsafe extern "system" {
         fn GetStdHandle(which: u32) -> isize;
@@ -165,21 +165,23 @@ pub(crate) fn write_out(text: &str) {
         let mut out = std::io::stdout();
         let _ = writeln!(out, "{text}");
         let _ = out.flush();
-        return;
+        return true;
     }
     if unsafe { AttachConsole(PARENT) } != 0
         && let Ok(mut con) = std::fs::OpenOptions::new().write(true).open("CONOUT$")
     {
-        let _ = writeln!(con, "{text}");
+        return writeln!(con, "{text}").is_ok();
     }
+    false
 }
 
 #[cfg(not(windows))]
-pub(crate) fn write_out(text: &str) {
+pub(crate) fn write_out(text: &str) -> bool {
     use std::io::Write;
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{text}");
     let _ = out.flush();
+    true
 }
 
 #[cfg(test)]

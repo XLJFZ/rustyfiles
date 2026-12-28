@@ -240,8 +240,9 @@ impl Drop for Lcd {
 }
 
 /// Reads every display's brightness on a thread of its own and tells `callback` once (one snapshot per display, `available: false`
-/// for one that does not answer), then keeps the displays for [`Screens::set`].
-pub fn open_all(callback: impl Fn(&[BrightnessSnapshot]) + Send + 'static) -> Screens {
+/// for one that does not answer), then keeps the displays for [`Screens::set`]. `external` false: only the laptop's own panel; no
+/// other display is opened or sent anything.
+pub fn open_all(external: bool, callback: impl Fn(&[BrightnessSnapshot]) + Send + 'static) -> Screens {
     let queue = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (tx, rx) = channel::<Msg>();
     let q = queue.clone();
@@ -250,7 +251,14 @@ pub fn open_all(callback: impl Fn(&[BrightnessSnapshot]) + Send + 'static) -> Sc
         // (each display gets the tries of the first reading: `TRIES`)
         // (a laptop's own panel first, when it answers; then the displays that are asked over DDC/CI)
         let lcd = Lcd::open().and_then(|l| l.read().map(|s| (l, s)));
-        let opened: Vec<(Option<Monitors>, BrightnessSnapshot)> = displays().into_iter().map(|d| reading_of(|| Monitors::of(HMONITOR(d as *mut _)))).collect();
+        let mut opened: Vec<(Option<Monitors>, BrightnessSnapshot)> = external.then(displays).unwrap_or_default().into_iter().map(|d| reading_of(|| Monitors::of(HMONITOR(d as *mut _)))).collect();
+        // (that panel is among the displays as well, where it never answers: with it counted twice a laptop's second screen was "3" in
+        // the control centre, issue 6722)
+        if lcd.is_some()
+            && let Some(i) = panel_again(&opened.iter().map(|(_, s)| s.available).collect::<Vec<_>>())
+        {
+            opened.remove(i);
+        }
         let snaps: Vec<BrightnessSnapshot> = lcd.iter().map(|(_, s)| *s).chain(opened.iter().map(|(_, s)| *s)).collect();
         let first_ddc = usize::from(lcd.is_some());
         callback(&snaps);
@@ -281,6 +289,12 @@ pub fn open_all(callback: impl Fn(&[BrightnessSnapshot]) + Send + 'static) -> Sc
     }
     let quit = tx.clone();
     Screens { queue, wake: tx, _end: Subscription::new(move || { let _ = quit.send(Msg::Quit); }) }
+}
+
+/// Which of the displays asked over DDC/CI is the laptop's own panel that already answered as [`Lcd`]: the first one that gave no
+/// answer. Pure.
+fn panel_again(answered: &[bool]) -> Option<usize> {
+    answered.iter().position(|a| !a)
 }
 
 /// A display and its brightness, with the tries of a first reading.
@@ -401,6 +415,15 @@ mod tests {
         assert_eq!(lcd_level(250, 0, true), 100, "a level past the top is the top");
     }
 
+    /// Issue 6722: the panel's own entry among the displays goes, so a laptop's second screen is the second one.
+    #[test]
+    fn a_laptops_panel_is_counted_once() {
+        assert_eq!(panel_again(&[false, true]), Some(0));
+        assert_eq!(panel_again(&[true, false]), Some(1), "the other screen is the primary one");
+        assert_eq!(panel_again(&[true]), None, "the lid is closed");
+        assert_eq!(panel_again(&[]), None, "other screens are switched off in Settings");
+    }
+
     #[test]
     fn the_primary_display_is_the_first_row_and_the_others_keep_their_order() {
         assert_eq!(primary_first(vec![7, 3, 9], 3), [3, 7, 9]);
@@ -414,7 +437,7 @@ mod tests {
     #[ignore = "asks the monitors of the PC it runs on for their brightness; run by hand"]
     fn what_this_pcs_displays_say() {
         let (tx, rx) = channel();
-        let screens = open_all(move |list| {
+        let screens = open_all(true, move |list| {
             let _ = tx.send(list.to_vec());
         });
         let list = rx.recv_timeout(std::time::Duration::from_secs(8)).expect("a reading");

@@ -69,6 +69,36 @@ pub fn band_selection(shown: &[usize], base: &HashSet<usize>, top: f32, bottom: 
     out
 }
 
+/// What an arrow key makes of the selection (issue 4440: the keys moved the folder list behind the bin page and the bin
+/// selection never moved): the new selection and anchor and cursor row and the place of the cursor in `shown`, for the
+/// scroll. `delta` is rows to move by; the extreme values are Home and End. A plain move selects the row it lands on and
+/// makes it the anchor; a Shift move selects every shown row from the anchor to the row it lands on and the anchor stays.
+/// With no cursor and no anchor and nothing selected that is shown a move down lands on the first row and a move up on
+/// the last one. `None` when nothing is shown.
+pub fn key_selection(shown: &[usize], selected: &HashSet<usize>, anchor: Option<usize>, cursor: Option<usize>, delta: isize, extend: bool) -> Option<(HashSet<usize>, Option<usize>, usize, usize)> {
+    let last = shown.len().checked_sub(1)?;
+    let place = |row: usize| shown.iter().position(|r| *r == row);
+    let here = cursor.and_then(place).or_else(|| anchor.and_then(place)).or_else(|| shown.iter().position(|r| selected.contains(r)));
+    let next = if delta <= isize::MIN / 4 {
+        0
+    } else if delta >= isize::MAX / 4 {
+        last
+    } else {
+        match here {
+            Some(c) => (c as isize + delta).clamp(0, last as isize) as usize,
+            None if delta >= 0 => 0,
+            None => last,
+        }
+    };
+    if extend {
+        let from = anchor.and_then(place).or(here).unwrap_or(next);
+        let out = shown[from.min(next)..=from.max(next)].iter().copied().collect();
+        Some((out, Some(shown[from]), shown[next], next))
+    } else {
+        Some((HashSet::from([shown[next]]), Some(shown[next]), shown[next], next))
+    }
+}
+
 /// Every shown row that is not selected, for "invert selection".
 pub fn inverted(shown: &[usize], selected: &HashSet<usize>) -> HashSet<usize> {
     shown.iter().copied().filter(|r| !selected.contains(r)).collect()
@@ -78,7 +108,7 @@ pub fn inverted(shown: &[usize], selected: &HashSet<usize>) -> HashSet<usize> {
 mod selection_tests {
     use std::collections::HashSet;
 
-    use super::{band_selection, click_selection, inverted, sweep_selection};
+    use super::{band_selection, click_selection, inverted, key_selection, sweep_selection};
 
     #[test]
     fn a_box_from_the_empty_space_selects_the_rows_it_meets() {
@@ -131,6 +161,37 @@ mod selection_tests {
         assert_eq!(click_selection(&SHOWN, &set(&[]), None, 4, false, true), (set(&[4]), Some(4)));
         // the anchor was filtered away by the search box
         assert_eq!(click_selection(&SHOWN, &set(&[]), Some(33), 4, false, true), (set(&[4]), Some(4)));
+    }
+
+    #[test]
+    fn an_arrow_key_moves_the_selection_over_the_shown_rows() {
+        // down from the second shown row lands on the third one alone and makes it the anchor and the cursor
+        assert_eq!(key_selection(&SHOWN, &set(&[2]), Some(2), Some(2), 1, false), Some((set(&[9]), Some(9), 9, 2)));
+        // up from the first row and down from the last one stay where they are
+        assert_eq!(key_selection(&SHOWN, &set(&[7]), Some(7), Some(7), -1, false), Some((set(&[7]), Some(7), 7, 0)));
+        assert_eq!(key_selection(&SHOWN, &set(&[5]), Some(5), Some(5), 1, false), Some((set(&[5]), Some(5), 5, 5)));
+        // with nothing picked a move down takes the first row and a move up the last one
+        assert_eq!(key_selection(&SHOWN, &set(&[]), None, None, 1, false), Some((set(&[7]), Some(7), 7, 0)));
+        assert_eq!(key_selection(&SHOWN, &set(&[]), None, None, -1, false), Some((set(&[5]), Some(5), 5, 5)));
+        // Home and End and a page step that runs past the end
+        assert_eq!(key_selection(&SHOWN, &set(&[4]), Some(4), Some(4), isize::MIN / 2, false), Some((set(&[7]), Some(7), 7, 0)));
+        assert_eq!(key_selection(&SHOWN, &set(&[4]), Some(4), Some(4), isize::MAX / 2, false), Some((set(&[5]), Some(5), 5, 5)));
+        assert_eq!(key_selection(&SHOWN, &set(&[2]), Some(2), Some(2), 20, false), Some((set(&[5]), Some(5), 5, 5)));
+        // a cursor the search box hid falls back to the first selected row that is shown
+        assert_eq!(key_selection(&SHOWN, &set(&[9]), Some(33), Some(33), 1, false), Some((set(&[4]), Some(4), 4, 3)));
+        assert_eq!(key_selection(&[], &set(&[]), None, None, 1, false), None);
+    }
+
+    #[test]
+    fn a_shift_arrow_grows_and_shrinks_the_run_from_the_anchor() {
+        // Shift+Down from the anchor takes the next row in and the anchor stays
+        assert_eq!(key_selection(&SHOWN, &set(&[2]), Some(2), Some(2), 1, true), Some((set(&[2, 9]), Some(2), 9, 2)));
+        // and again from the new cursor
+        assert_eq!(key_selection(&SHOWN, &set(&[2, 9]), Some(2), Some(9), 1, true), Some((set(&[2, 9, 4]), Some(2), 4, 3)));
+        // Shift+Up gives the last row of the run back
+        assert_eq!(key_selection(&SHOWN, &set(&[2, 9, 4]), Some(2), Some(4), -1, true), Some((set(&[2, 9]), Some(2), 9, 2)));
+        // Shift+End takes every row from the anchor to the end
+        assert_eq!(key_selection(&SHOWN, &set(&[9]), Some(9), Some(9), isize::MAX / 2, true), Some((set(&[9, 4, 0, 5]), Some(9), 5, 5)));
     }
 
     #[test]
@@ -267,6 +328,57 @@ pub fn delete_through(backend: &dyn BinBackend, keys: &[String]) -> DeleteReport
         }
         Err(e) => {
             // the outcome is unknown: nothing is claimed
+            r.unknown = true;
+            r.error.get_or_insert(format!("{e:#}"));
+        }
+    }
+    r
+}
+
+/// The shell's side of emptying the whole Recycle Bin, so the count before and after can be checked.
+pub trait EmptyBackend {
+    fn count(&self) -> anyhow::Result<u64>;
+    fn empty(&self) -> anyhow::Result<()>;
+}
+
+/// What emptying the Recycle Bin actually did, checked by comparing item counts before and after (issue 5160).
+/// Windows' `SHEmptyRecycleBinW` can return `S_OK` silently while leaving stubborn items behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmptyReport {
+    pub before: u64,
+    pub deleted: u64,
+    pub left: u64,
+    pub error: Option<String>,
+    pub unknown: bool,
+}
+
+impl EmptyReport {
+    pub fn all_done(&self) -> bool {
+        !self.unknown && self.error.is_none() && self.left == 0
+    }
+}
+
+/// Empties the bin through `backend` and verifies the remaining count afterwards.
+pub fn empty_through(backend: &dyn EmptyBackend) -> EmptyReport {
+    let before = match backend.count() {
+        Ok(n) => n,
+        Err(e) => {
+            return EmptyReport { unknown: true, error: Some(format!("{e:#}")), ..Default::default() };
+        }
+    };
+    if before == 0 {
+        return EmptyReport::default();
+    }
+    let mut r = EmptyReport { before, ..Default::default() };
+    if let Err(e) = backend.empty() {
+        r.error = Some(format!("{e:#}"));
+    }
+    match backend.count() {
+        Ok(after) => {
+            r.left = after;
+            r.deleted = before.saturating_sub(after);
+        }
+        Err(e) => {
             r.unknown = true;
             r.error.get_or_insert(format!("{e:#}"));
         }
@@ -799,5 +911,69 @@ mod tests {
         // the store failing is an error, not a success
         let broken = FakeStore { now: now.clone(), written: RefCell::new(vec![]), fail: true };
         assert_eq!(save(&broken, &now, &good), Err(SaveError::Failed("registry refused".into())));
+    }
+
+    struct FakeEmpty {
+        counts: RefCell<std::collections::VecDeque<anyhow::Result<u64>>>,
+        empty_err: Option<&'static str>,
+        emptied: RefCell<usize>,
+    }
+
+    impl EmptyBackend for FakeEmpty {
+        fn count(&self) -> anyhow::Result<u64> {
+            self.counts.borrow_mut().pop_front().expect("unexpected count call")
+        }
+        fn empty(&self) -> anyhow::Result<()> {
+            *self.emptied.borrow_mut() += 1;
+            match self.empty_err {
+                Some(m) => Err(anyhow::anyhow!(m)),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn empty_through_verifies_remaining_items_and_errors() {
+        // All emptied cleanly.
+        let ok = FakeEmpty { counts: RefCell::new([Ok(12), Ok(0)].into()), empty_err: None, emptied: RefCell::new(0) };
+        let r = empty_through(&ok);
+        assert_eq!(r, EmptyReport { before: 12, deleted: 12, left: 0, error: None, unknown: false });
+        assert!(r.all_done());
+        assert_eq!(*ok.emptied.borrow(), 1);
+
+        // Silent Windows failure: empty() returns Ok(()) while all 89 items remain.
+        let silent = FakeEmpty { counts: RefCell::new([Ok(89), Ok(89)].into()), empty_err: None, emptied: RefCell::new(0) };
+        let r = empty_through(&silent);
+        assert_eq!(r, EmptyReport { before: 89, deleted: 0, left: 89, error: None, unknown: false });
+        assert!(!r.all_done());
+
+        // Partial empty.
+        let partial = FakeEmpty { counts: RefCell::new([Ok(10), Ok(3)].into()), empty_err: None, emptied: RefCell::new(0) };
+        let r = empty_through(&partial);
+        assert_eq!(r, EmptyReport { before: 10, deleted: 7, left: 3, error: None, unknown: false });
+        assert!(!r.all_done());
+
+        // Error returned while items remain.
+        let err = FakeEmpty { counts: RefCell::new([Ok(5), Ok(2)].into()), empty_err: Some("access denied"), emptied: RefCell::new(0) };
+        let r = empty_through(&err);
+        assert_eq!(r, EmptyReport { before: 5, deleted: 3, left: 2, error: Some("access denied".into()), unknown: false });
+        assert!(!r.all_done());
+
+        // Already empty: backend.empty() is skipped.
+        let already = FakeEmpty { counts: RefCell::new([Ok(0)].into()), empty_err: None, emptied: RefCell::new(0) };
+        let r = empty_through(&already);
+        assert!(r.all_done());
+        assert_eq!(*already.emptied.borrow(), 0);
+
+        // Count failure before empty: unknown outcome, empty() skipped.
+        let fail_before = FakeEmpty { counts: RefCell::new([Err(anyhow::anyhow!("boom"))].into()), empty_err: None, emptied: RefCell::new(0) };
+        let r = empty_through(&fail_before);
+        assert!(r.unknown && !r.all_done() && r.error.as_deref() == Some("boom"));
+        assert_eq!(*fail_before.emptied.borrow(), 0);
+
+        // Count failure after empty: unknown outcome.
+        let fail_after = FakeEmpty { counts: RefCell::new([Ok(4), Err(anyhow::anyhow!("gone"))].into()), empty_err: None, emptied: RefCell::new(0) };
+        let r = empty_through(&fail_after);
+        assert!(r.unknown && !r.all_done() && r.error.as_deref() == Some("gone"));
     }
 }

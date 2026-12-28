@@ -1,4 +1,4 @@
-//! The app's side of the experimental Glass backdrop (the engine is `rf_win::glass`): the switch that forces it for one run, the reason it
+//! The app's side of the Glass backdrop, HyperGlass (the engine is `rf_win::glass`): the switch that forces it for one run, the reason it
 //! was given up (for the settings page) and the one rule the app's own popups follow.
 
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Bounds, IntoElement, Pixels, Styled, Window, canvas, div, px};
+use gpui::{Bounds, IntoElement, Pixels, Styled, Window, canvas, div, px};
 use rf_win::glass::LensSpec;
 
 /// `RUSTYFILES_GLASS=1`: every main window uses the Glass backdrop for this run, whatever the saved setting says (and nothing is saved).
@@ -27,6 +27,21 @@ pub fn failure() -> Option<String> {
 
 pub fn set_failure(why: Option<String>) {
     *FAILURE.lock().unwrap_or_else(|p| p.into_inner()) = why;
+}
+
+/// Whether the engine's reason means this PC has no graphics card the glass can use (no Direct3D 11 device at feature level 11_0):
+/// then no window will ever get glass in this run, and trying again only costs time.
+pub fn no_device(why: &str) -> bool {
+    why.contains("cannot create the D3D11 device")
+}
+
+/// The engine gave up on a surface: when it is because there is no usable device, HyperGlass is off for this run (the Glass backdrop
+/// shows as Acrylic, nothing asks the engine again; choosing HyperGlass again in Settings tries once more).
+pub fn note_failure(why: &str) {
+    if no_device(why) && crate::settings::glass_gpu() {
+        log::warn!("glass: no graphics device for HyperGlass on this PC; Acrylic is used in its place for this run: {why}");
+        crate::settings::set_glass_no_device(true);
+    }
 }
 
 /// The windows whose glass is on the screen right now (their scene is see-through). The palette asks for every window it paints, so a
@@ -112,16 +127,15 @@ pub fn key_of<T: Hash + ?Sized>(what: &T) -> u64 {
 pub enum LensShape {
     /// The selected row of a list: a capsule for a low row, `LENS_MAX_RADIUS` for a tall one.
     Row,
-    /// The selected tab. The glass takes the tab's own rectangle, made taller downwards by the corner radius, and the clip (the tab
-    /// strip) cuts the extra part off: the top corners are round and the bottom is flat, where the tab meets the toolbar. `radius` is the
-    /// tab's corner radius in logical px.
+    /// The selected tab: the tab's own rectangle with its four corners round, the closed shape the tab has without glass (a bottom
+    /// cut flat looked cut off, the owner, 2026-12-25). `radius` is the tab's corner radius in logical px.
     Tab { radius: f32 },
     /// A circle as high as the box, centred on it (the round glass behind the "+" button).
     Circle,
 }
 
 /// A tab's corner is at most this round (logical px); the glass never gets rounder than the tab it sits in.
-const TAB_MAX_RADIUS: f32 = 12.0;
+const TAB_MAX_RADIUS: f32 = LENS_MAX_RADIUS;
 
 /// The lens for a row, in the engine's units (`shape_spec` with the row shape; the probes call that one). `rect` and `clip` are x, y, w, h in the window's logical px, the scale factor turns them
 /// into device px. The corner radius is a capsule for a low row and `LENS_MAX_RADIUS` for a tall one. `None` when the numbers cannot
@@ -143,8 +157,8 @@ pub(crate) fn shape_spec(shape: LensShape, key: u64, rect: [f32; 4], clip: [f32;
             if !radius.is_finite() {
                 return None;
             }
-            let r = radius.clamp(0.0, TAB_MAX_RADIUS).min(rect[2] / 2.0);
-            ([rect[0], rect[1], rect[2], rect[3] + r], r)
+            let r = radius.clamp(0.0, TAB_MAX_RADIUS).min(rect[2] / 2.0).min(rect[3] / 2.0);
+            (rect, r)
         }
         LensShape::Circle => {
             let d = rect[3];
@@ -280,9 +294,9 @@ pub fn lens_stand_in(dark: bool, height: f32) -> impl IntoElement {
         .left_0()
         .size_full()
         .rounded(px((height / 2.0).min(LENS_MAX_RADIUS)))
-        .bg(gpui_kit::hsla(0., 0., 1., fill))
+        .bg(gpui::hsla(0., 0., 1., fill))
         .border_1()
-        .border_color(gpui_kit::hsla(0., 0., 1., edge))
+        .border_color(gpui::hsla(0., 0., 1., edge))
 }
 
 /// Called from a canvas inside the selected row, on every paint: puts the lens on the row (`rect`) and cuts it at `clip` (the viewport
@@ -352,7 +366,7 @@ pub fn lens_probe_shaped(slot: u8, key: u64, shape: LensShape) -> impl IntoEleme
                 if remember {
                     strips().insert(hwnd, use_clip);
                 }
-                clip = Bounds { origin: gpui_kit::point(px(use_clip[0]), px(use_clip[1])), size: gpui_kit::size(px(use_clip[2]), px(use_clip[3])) };
+                clip = Bounds { origin: gpui::point(px(use_clip[0]), px(use_clip[1])), size: gpui::size(px(use_clip[2]), px(use_clip[3])) };
             }
             report_lens(window, slot, key, shape, bounds, clip);
         },
@@ -683,21 +697,22 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_lens_is_the_tab_made_taller_by_its_corner_and_clipped_by_the_strip() {
+    fn a_tab_lens_is_the_tab_itself_with_its_corners_round() {
         use super::{LensShape, shape_spec};
-        // a 140 x 32 tab at (50, 8) in a strip that is 40 high (so the tab ends at the strip's bottom edge)
+        // a 140 x 28 tab at (50, 10) in a strip that is 40 high: it stands 2 px above the strip's bottom edge, closed all round
         let strip = [0.0, 0.0, 600.0, 40.0];
-        let l = shape_spec(LensShape::Tab { radius: 8.0 }, 5, [50.0, 8.0, 140.0, 32.0], strip, 1.0).unwrap();
-        assert_eq!(l.rect, [50.0, 8.0, 140.0, 40.0], "taller by the radius, downwards");
+        let l = shape_spec(LensShape::Tab { radius: 8.0 }, 5, [50.0, 10.0, 140.0, 28.0], strip, 1.0).unwrap();
+        assert_eq!(l.rect, [50.0, 10.0, 140.0, 28.0], "the tab's own box: nothing below it is cut off");
         assert_eq!(l.clip, strip, "the clip is the strip, not the tab");
         assert_eq!(l.radius, 8.0);
-        assert_eq!(l.rect[1] + l.rect[3] - (strip[1] + strip[3]), 8.0, "the extra part is below the strip's bottom edge, so it is cut flat");
         // device px
-        let l = shape_spec(LensShape::Tab { radius: 8.0 }, 5, [50.0, 8.0, 140.0, 32.0], strip, 1.5).unwrap();
-        assert_eq!((l.rect, l.clip[3], l.radius), ([75.0, 12.0, 210.0, 60.0], 60.0, 12.0));
-        // the tab's own radius, at most 12
-        assert_eq!(shape_spec(LensShape::Tab { radius: 20.0 }, 5, [0.0, 0.0, 100.0, 32.0], strip, 1.0).unwrap().radius, 12.0);
+        let l = shape_spec(LensShape::Tab { radius: 8.0 }, 5, [50.0, 10.0, 140.0, 28.0], strip, 1.5).unwrap();
+        assert_eq!((l.rect, l.clip[3], l.radius), ([75.0, 15.0, 210.0, 42.0], 60.0, 12.0));
+        // the tab's own radius, at most a row's
+        assert_eq!(shape_spec(LensShape::Tab { radius: 20.0 }, 5, [0.0, 0.0, 100.0, 32.0], strip, 1.0).unwrap().radius, 14.0);
         assert_eq!(shape_spec(LensShape::Tab { radius: 0.0 }, 5, [0.0, 0.0, 100.0, 32.0], strip, 1.0).unwrap().rect[3], 32.0);
+        // and never rounder than half the height
+        assert_eq!(shape_spec(LensShape::Tab { radius: 12.0 }, 5, [0.0, 0.0, 100.0, 20.0], strip, 1.0).unwrap().radius, 10.0);
         // never rounder than half the width
         assert_eq!(shape_spec(LensShape::Tab { radius: 12.0 }, 5, [0.0, 0.0, 10.0, 32.0], strip, 1.0).unwrap().radius, 5.0);
         // a radius that is not a number, or a box that cannot be drawn, gives no lens

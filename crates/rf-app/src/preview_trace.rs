@@ -84,9 +84,6 @@ pub fn process_facts(what: &str) {
     }
 }
 
-#[cfg(not(windows))]
-pub fn process_facts(_what: &str) {}
-
 /// What the pane has done for the current target.
 #[derive(Default)]
 pub struct PaneTrace {

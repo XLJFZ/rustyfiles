@@ -406,6 +406,12 @@ unsafe fn frame_dirty(dup: &IDXGIOutputDuplication, info: &DXGI_OUTDUPL_FRAME_IN
     if rects.len() > MAX_DIRTY_RECTS { Dirty::All } else { Dirty::Rects(rects).or_all_if_empty() }
 }
 
+/// Whether a Desktop Duplication frame actually carries a desktop image update (`LastPresentTime != 0` or `AccumulatedFrames > 0`).
+/// A frame with both zero is a pointer/metadata-only update whose `IDXGIResource` can be an uninitialized all-black surface on Windows 10.
+pub(super) fn dup_has_desktop_image(last_present_time: i64, accumulated_frames: u32) -> bool {
+    last_present_time != 0 || accumulated_frames != 0
+}
+
 /// Where a Desktop Duplication frame changed, for the windows that have to be drawn again. A frame that is the first picture, or that
 /// stands for more than one frame of the display (`accumulated`, `DXGI_OUTDUPL_FRAME_INFO::AccumulatedFrames`: the engine leaves
 /// frames alone while no glass is in front, `DupMonitor::gap`) is taken as changed everywhere: how the system merges the rectangles of
@@ -580,91 +586,106 @@ impl DupMonitor {
         if self.throttled_for(now).is_some() {
             return Ok(Pumped::NoWait);
         }
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut res: Option<IDXGIResource> = None;
-        match dup.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
-            Ok(()) => {
-                // A frame counts when the desktop was really presented; one that only moved the cursor carries no new picture. The very
-                // first one (of the monitor, and of every rebuilt duplication) is taken anyway, so a desktop that never changes still gets
-                // mirrored.
-                let want = info.LastPresentTime != 0 || !self.has_image || self.fresh;
-                let mut image = false;
-                let mut bad: Option<String> = None;
-                // the first picture of a monitor, or of a duplication made anew, says nothing about what changed
-                let whole = !self.has_image || self.fresh;
-                if want {
-                    match res.take().and_then(|x| x.cast::<ID3D11Texture2D>().ok()) {
-                        Some(tex) => {
-                            let mut td = D3D11_TEXTURE2D_DESC::default();
-                            tex.GetDesc(&mut td);
-                            // An HDR desktop hands over half floats (linear scRGB) even when 8 bits were asked for; the mirror then holds
-                            // them as they are and the crop pass tone maps (until 1.0.7 the glass gave up on such a desktop and fell
-                            // back).
-                            let hdr = td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-                            let eff_rot = dup_frame_rotation(td.Width, td.Height, self.mode_w, self.mode_h, self.rotation);
-                            if !(hdr || td.Format == DXGI_FORMAT_B8G8R8A8_UNORM) || eff_rot.is_none() {
-                                bad = Some(format!(
-                                    "the duplicated frame is {}x{} {:?}, not {}x{} B8G8R8A8 or FP16",
-                                    td.Width, td.Height, td.Format, self.mode_w, self.mode_h
-                                ));
-                            } else {
-                                let eff_rot = eff_rot.unwrap();
-                                if self.mirror.as_ref().is_none_or(|m| (m.w, m.h, m.hdr.is_some(), m.rotation) != (td.Width, td.Height, hdr, eff_rot)) {
-                                    let made = if hdr { Source::new_hdr(g, td.Width, td.Height, sdr_white_level(&self.output)) } else { Source::new(g, td.Width, td.Height, None) };
-                                    match made {
-                                        Ok(mut m) => {
-                                            m.rotation = eff_rot;
-                                            self.mirror = Some(m);
+        let mut waited_frame = false;
+        let max_attempts = if !self.has_image || self.fresh { 4 } else { 1 };
+        for attempt in 0..max_attempts {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res: Option<IDXGIResource> = None;
+            let wait_ms = if attempt == 0 { timeout_ms } else { timeout_ms.min(16) };
+            match dup.AcquireNextFrame(wait_ms, &mut info, &mut res) {
+                Ok(()) => {
+                    waited_frame = true;
+                    // Only copy frames where DWM actually presented or accumulated a desktop image. A cursor/metadata-only packet
+                    // (`LastPresentTime == 0 && AccumulatedFrames == 0`) carries no desktop update and its DXGI resource can be an
+                    // uninitialized black surface on Windows 10 when Desktop Duplication first starts.
+                    let want = dup_has_desktop_image(info.LastPresentTime, info.AccumulatedFrames);
+                    let mut image = false;
+                    let mut bad: Option<String> = None;
+                    // the first picture of a monitor, or of a duplication made anew, says nothing about what changed
+                    let whole = !self.has_image || self.fresh;
+                    if want {
+                        match res.take().and_then(|x| x.cast::<ID3D11Texture2D>().ok()) {
+                            Some(tex) => {
+                                let mut td = D3D11_TEXTURE2D_DESC::default();
+                                tex.GetDesc(&mut td);
+                                // An HDR desktop hands over half floats (linear scRGB) even when 8 bits were asked for; the mirror then holds
+                                // them as they are and the crop pass tone maps (until 1.0.7 the glass gave up on such a desktop and fell
+                                // back).
+                                let hdr = td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                                let eff_rot = dup_frame_rotation(td.Width, td.Height, self.mode_w, self.mode_h, self.rotation);
+                                if !(hdr || td.Format == DXGI_FORMAT_B8G8R8A8_UNORM) || eff_rot.is_none() {
+                                    bad = Some(format!(
+                                        "the duplicated frame is {}x{} {:?}, not {}x{} B8G8R8A8 or FP16",
+                                        td.Width, td.Height, td.Format, self.mode_w, self.mode_h
+                                    ));
+                                } else {
+                                    let eff_rot = eff_rot.unwrap();
+                                    if self.mirror.as_ref().is_none_or(|m| (m.w, m.h, m.hdr.is_some(), m.rotation) != (td.Width, td.Height, hdr, eff_rot)) {
+                                        let made = if hdr { Source::new_hdr(g, td.Width, td.Height, sdr_white_level(&self.output)) } else { Source::new(g, td.Width, td.Height, None) };
+                                        match made {
+                                            Ok(mut m) => {
+                                                m.rotation = eff_rot;
+                                                self.mirror = Some(m);
+                                            }
+                                            Err(e) => bad = Some(format!("the mirror for this desktop's colour format could not be made: {e}")),
                                         }
-                                        Err(e) => bad = Some(format!("the mirror for this desktop's colour format could not be made: {e}")),
+                                    }
+                                    if bad.is_none()
+                                        && let Some(m) = &self.mirror
+                                    {
+                                        // The whole frame, not only the parts under the windows: a window dragged onto another part of an idle
+                                        // desktop gets no new frame, so the mirror must already hold everything.
+                                        g.ctx.CopyResource(&m.tex, &tex);
+                                        image = true;
+                                        self.has_image = true;
                                     }
                                 }
-                                if bad.is_none()
-                                    && let Some(m) = &self.mirror
-                                {
-                                    // The whole frame, not only the parts under the windows: a window dragged onto another part of an idle
-                                    // desktop gets no new frame, so the mirror must already hold everything.
-                                    g.ctx.CopyResource(&m.tex, &tex);
-                                    image = true;
-                                    self.has_image = true;
-                                }
                             }
+                            // frames that arrive but never become a picture would leave the window "starting" for ever
+                            None => bad = Some("Desktop Duplication delivered a frame without a GPU texture".into()),
                         }
-                        // frames that arrive but never become a picture would leave the window "starting" for ever
-                        None => bad = Some("Desktop Duplication delivered a frame without a GPU texture".into()),
                     }
-                }
-                drop(res);
-                // where it changed: only while the frame is still held, and only for a frame that became the picture
-                let m_rot = self.mirror.as_ref().map_or(Rotation::Identity, |m| m.rotation);
-                let dirty = match dup_dirty(image, whole, info.AccumulatedFrames, || frame_dirty(&dup, &info)) {
-                    Dirty::Rects(rs) if m_rot != Rotation::Identity => {
-                        let (tw, th) = self.mirror.as_ref().map_or((0, 0), |m| (m.w as i32, m.h as i32));
-                        Dirty::Rects(rs.into_iter().map(|r| unrotate_rect(r, m_rot, tw, th)).collect())
+                    drop(res);
+                    // where it changed: only while the frame is still held, and only for a frame that became the picture
+                    let m_rot = self.mirror.as_ref().map_or(Rotation::Identity, |m| m.rotation);
+                    let dirty = match dup_dirty(image, whole, info.AccumulatedFrames, || frame_dirty(&dup, &info)) {
+                        Dirty::Rects(rs) if m_rot != Rotation::Identity => {
+                            let (tw, th) = self.mirror.as_ref().map_or((0, 0), |m| (m.w as i32, m.h as i32));
+                            Dirty::Rects(rs.into_iter().map(|r| unrotate_rect(r, m_rot, tw, th)).collect())
+                        }
+                        other => other,
+                    };
+                    let _ = dup.ReleaseFrame();
+                    if let Some(why) = bad {
+                        return Err(MonError::Monitor(why));
                     }
-                    other => other,
-                };
-                let _ = dup.ReleaseFrame();
-                self.last_taken = Some(Instant::now());
-                if let Some(why) = bad {
-                    return Err(MonError::Monitor(why));
+                    self.broken_since = None;
+                    self.backoff = BACKOFF_FIRST;
+                    if image {
+                        self.last_taken = Some(Instant::now());
+                        self.fresh = false;
+                        return Ok(Pumped::Waited { frame: true, image: true, dirty });
+                    }
+                    if !self.has_image || self.fresh {
+                        // Pointer-only packet while still waiting for the initial desktop image: do not throttle or clear `fresh`.
+                        continue;
+                    }
+                    self.last_taken = Some(Instant::now());
+                    return Ok(Pumped::Waited { frame: true, image: false, dirty: Dirty::none() });
                 }
-                self.fresh = false;
-                self.broken_since = None;
-                self.backoff = BACKOFF_FIRST;
-                Ok(Pumped::Waited { frame: true, image, dirty })
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    // nothing new on screen, but the duplication works
+                    self.broken_since = None;
+                    self.backoff = BACKOFF_FIRST;
+                    return Ok(Pumped::Waited { frame: waited_frame, image: false, dirty: Dirty::none() });
+                }
+                Err(e) if is_device_lost(&e) => return Err(MonError::Device(format!("device lost while capturing the screen: {e}"))),
+                // mode change, lock screen, secure desktop...: build the duplication again after a pause
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => return self.broken(format!("the screen capture was lost: {e}"), Instant::now(), true),
+                Err(e) => return self.broken(format!("AcquireNextFrame failed: {e}"), Instant::now(), e.code() == E_ACCESSDENIED),
             }
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                // nothing new on screen, but the duplication works
-                self.broken_since = None;
-                self.backoff = BACKOFF_FIRST;
-                Ok(Pumped::Waited { frame: false, image: false, dirty: Dirty::none() })
-            }
-            Err(e) if is_device_lost(&e) => Err(MonError::Device(format!("device lost while capturing the screen: {e}"))),
-            // mode change, lock screen, secure desktop...: build the duplication again after a pause
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => self.broken(format!("the screen capture was lost: {e}"), Instant::now(), true),
-            Err(e) => self.broken(format!("AcquireNextFrame failed: {e}"), Instant::now(), e.code() == E_ACCESSDENIED),
         }
+        Ok(Pumped::Waited { frame: waited_frame, image: false, dirty: Dirty::none() })
     }
 }
 
@@ -717,5 +738,13 @@ mod tests {
         assert_eq!(dup_frame_rotation(1920, 1080, 1920, 1080, Rotation::Identity), Some(Rotation::Identity));
         assert_eq!(dup_frame_rotation(1920, 1080, 1920, 1080, Rotation::Deg180), Some(Rotation::Deg180));
         assert_eq!(dup_frame_rotation(1080, 1920, 1920, 1080, Rotation::Identity), None);
+    }
+
+    #[test]
+    fn dup_ignores_cursor_only_zero_present_frames() {
+        assert!(!dup_has_desktop_image(0, 0));
+        assert!(dup_has_desktop_image(12345, 0));
+        assert!(dup_has_desktop_image(0, 1));
+        assert!(dup_has_desktop_image(12345, 2));
     }
 }

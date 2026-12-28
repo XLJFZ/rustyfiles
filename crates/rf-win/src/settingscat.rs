@@ -10,8 +10,9 @@
 //! over the three, 1494 of them distinct, 2.8 s for all of it on one thread):
 //!
 //! * a MODERN entry has a path of nodes, the first of them a `Page` (`SettingsPageInstalledApps`), then groups. An entry whose path
-//!   is the page alone is the page; the others are settings on that page. A page is opened by activating the Settings app with the
-//!   argument `page=<page id>` (tried on a real PC: `page=SettingsPageInstalledApps` opened Apps > Installed apps);
+//!   is the page alone is the page; the others are settings on that page. A page is opened via its documented `ms-settings:` URI
+//!   when known ([`settings_uri`]), because Windows 11 ignores `page=<page id>` activation arguments on several catalogue IDs and
+//!   newer builds; unmapped page IDs fall back to activating the Settings app with `page=<page id>`;
 //! * a CLASSIC entry has a `DeepLink`: a Control Panel item by its canonical name, with an optional page after a backslash
 //!   (`Microsoft.DefaultPrograms\pageFileAssoc`), a command line (`%windir%\system32\mmc.exe ...`), or a shell location (`shell:::{...}`);
 //! * names (`Description`) and search words (`HighKeywords`, `Keywords`) are indirect strings (`@{package?ms-resource://...}`,
@@ -392,6 +393,215 @@ pub fn get_or_start(cache_dir: &Path) -> Option<Arc<Vec<Entry>>> {
 
 const SETTINGS_APP: &str = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
 
+/// Mapping from Windows Settings catalogue page IDs (`AllSystemSettings_*.xml`) to their
+/// documented `ms-settings:` URIs.
+const PAGE_URIS: &[(&str, &str)] = &[
+    ("SettingsPageA9", "ms-settings:a9"),
+    ("SettingsPageAbout", "ms-settings:about"),
+    ("SettingsPageAccountsEmailApp", "ms-settings:emailandaccounts"),
+    ("SettingsPageAccountsPicture", "ms-settings:yourinfo"),
+    ("SettingsPageAccountsSync", "ms-settings:backup"),
+    ("SettingsPageAccountsUsers", "ms-settings:otherusers"),
+    ("SettingsPageActivate", "ms-settings:activation"),
+    ("SettingsPageAdvancedApps", "ms-settings:advanced-apps"),
+    ("SettingsPageAdvancedSystemSettings", "ms-settings:developers"),
+    ("SettingsPageAIComponents", "ms-settings:aicomponents"),
+    ("SettingsPageAppActions", "ms-settings:appactions"),
+    ("SettingsPageAppBrowserProtection", "ms-settings:apps-appbrowserprotection"),
+    ("SettingsPageAppsDefaults", "ms-settings:defaultapps"),
+    ("SettingsPageAppsForWebsites", "ms-settings:appsforwebsites"),
+    ("SettingsPageAppsNotifications", "ms-settings:notifications"),
+    ("SettingsPageAppsSizes", "ms-settings:appsfeatures"),
+    ("SettingsPageAppUpdates", "ms-settings:appupdate"),
+    ("SettingsPageAudio", "ms-settings:sound"),
+    ("SettingsPageBackground", "ms-settings:personalization-background"),
+    ("SettingsPageBackground2", "ms-settings:personalization-background"),
+    ("SettingsPageBatterySaver", "ms-settings:batterysaver"),
+    ("SettingsPageC2D", "ms-settings:clicktodo"),
+    ("SettingsPageClipboard", "ms-settings:clipboard"),
+    ("SettingsPageCloudPC", "ms-settings:privacy-cloudpc"),
+    ("SettingsPageCloudPC2", "ms-settings:privacy-cloudpc"),
+    ("SettingsPageColors", "ms-settings:colors"),
+    ("SettingsPageColors2", "ms-settings:colors"),
+    ("SettingsPageContinuum", "ms-settings:project"),
+    ("SettingsPageDeviceEncryption", "ms-settings:deviceencryption"),
+    ("SettingsPageDeviceEncryption2", "ms-settings:deviceencryption"),
+    ("SettingsPageDevices", "ms-settings:bluetooth"),
+    ("SettingsPageDevicesCameras", "ms-settings:camera"),
+    ("SettingsPageDevicesDL", "ms-settings:personalization-lighting"),
+    ("SettingsPageDevicesKeyboard", "ms-settings:devices-keyboard"),
+    ("SettingsPageDevicesMobileDevices", "ms-settings:mobile-devices"),
+    ("SettingsPageDevicesPen", "ms-settings:pen"),
+    ("SettingsPageDevicesPrinters", "ms-settings:printers"),
+    ("SettingsPageDevicesTouch", "ms-settings:devices-touch"),
+    ("SettingsPageDevicesTouchpad", "ms-settings:devices-touchpad"),
+    ("SettingsPageDisplay", "ms-settings:display"),
+    ("SettingsPageEaseOfAccessAudio", "ms-settings:easeofaccess-audio"),
+    ("SettingsPageEaseOfAccessClosedCaptioning", "ms-settings:easeofaccess-closedcaptioning"),
+    ("SettingsPageEaseOfAccessColorFilter", "ms-settings:easeofaccess-colorfilter"),
+    ("SettingsPageEaseOfAccessEyeGaze", "ms-settings:easeofaccess-eyecontrol"),
+    ("SettingsPageEaseOfAccessHearingAids", "ms-settings:easeofaccess-hearingaids"),
+    ("SettingsPageEaseOfAccessHighContrast", "ms-settings:easeofaccess-highcontrast"),
+    ("SettingsPageEaseOfAccessKeyboard", "ms-settings:easeofaccess-keyboard"),
+    ("SettingsPageEaseOfAccessMagnifier", "ms-settings:easeofaccess-magnifier"),
+    ("SettingsPageEaseOfAccessMouse", "ms-settings:easeofaccess-mouse"),
+    ("SettingsPageEaseOfAccessMousePointer", "ms-settings:easeofaccess-mousepointer"),
+    ("SettingsPageEaseOfAccessNarrator", "ms-settings:easeofaccess-narrator"),
+    ("SettingsPageEaseOfAccessNarratorNS", "ms-settings:easeofaccess-narrator"),
+    ("SettingsPageEaseOfAccessReadingAssist", "ms-settings:easeofaccess-readingassist"),
+    ("SettingsPageEaseOfAccessScreenTint", "ms-settings:easeofaccess-screentint"),
+    ("SettingsPageEaseOfAccessSpeechRecognition", "ms-settings:easeofaccess-speechrecognition"),
+    ("SettingsPageEaseOfAccessTextCursor", "ms-settings:easeofaccess-cursor"),
+    ("SettingsPageEaseOfAccessTextSize", "ms-settings:easeofaccess-display"),
+    ("SettingsPageEaseOfAccessVisualEffects", "ms-settings:easeofaccess-visualeffects"),
+    ("SettingsPageFindMyDevice", "ms-settings:findmydevice"),
+    ("SettingsPageFlights", "ms-settings:windowsinsider"),
+    ("SettingsPageFocus", "ms-settings:quiethours"),
+    ("SettingsPageFonts", "ms-settings:fonts"),
+    ("SettingsPageGameBar", "ms-settings:gaming-gamebar"),
+    ("SettingsPageGameDVR", "ms-settings:gaming-gamedvr"),
+    ("SettingsPageGameMode", "ms-settings:gaming-gamemode"),
+    ("SettingsPageGamingPosture", "ms-settings:gaming-fullscreen"),
+    ("SettingsPageInstalledApps", "ms-settings:appsfeatures"),
+    ("SettingsPageLockScreen", "ms-settings:lockscreen"),
+    ("SettingsPageLockScreenOld", "ms-settings:lockscreen"),
+    ("SettingsPageMaps", "ms-settings:maps"),
+    ("SettingsPageMouse", "ms-settings:mousetouchpad"),
+    ("SettingsPageMultiTasking", "ms-settings:multitasking"),
+    ("SettingsPageNetworkAirplaneMode", "ms-settings:network-airplanemode"),
+    ("SettingsPageNetworkDataUsage", "ms-settings:datausage"),
+    ("SettingsPageNetworkDialup", "ms-settings:network-dialup"),
+    ("SettingsPageNetworkDirectAccess", "ms-settings:network-directaccess"),
+    ("SettingsPageNetworkEthernet", "ms-settings:network-ethernet"),
+    ("SettingsPageNetworkManageAdapterOptions", "ms-settings:network-advancedsettings"),
+    ("SettingsPageNetworkMobileBroadband", "ms-settings:network-cellular"),
+    ("SettingsPageNetworkMobileHotspot", "ms-settings:network-mobilehotspot"),
+    ("SettingsPageNetworkProxy", "ms-settings:network-proxy"),
+    ("SettingsPageNetworkStatus", "ms-settings:network-status"),
+    ("SettingsPageNetworkVPN", "ms-settings:network-vpn"),
+    ("SettingsPageNetworkWiFi", "ms-settings:network-wifi"),
+    ("SettingsPageNetworkWorkplace", "ms-settings:workplace"),
+    ("SettingsPageOptionalFeatures", "ms-settings:optionalfeatures"),
+    ("SettingsPageOtherUsers", "ms-settings:otherusers"),
+    ("SettingsPagePasskeysManagement", "ms-settings:passkeys-advancedoptions"),
+    ("SettingsPagePCSystemAutoPlay", "ms-settings:autoplay"),
+    ("SettingsPagePCSystemBluetooth", "ms-settings:bluetooth"),
+    ("SettingsPagePCSystemDevices", "ms-settings:connecteddevices"),
+    ("SettingsPagePCSystemDeviceSettings", "ms-settings:mousetouchpad"),
+    ("SettingsPagePCSystemDisplay", "ms-settings:display"),
+    ("SettingsPagePCSystemDisplayRemote", "ms-settings:display"),
+    ("SettingsPagePCSystemPower", "ms-settings:powersleep"),
+    ("SettingsPagePersonalization60813048", "ms-settings:personalization-contextmenu"),
+    ("SettingsPagePersonalizationTextInput", "ms-settings:personalization-textinput"),
+    ("SettingsPagePersonalizeCopilot", "ms-settings:personalization-copilot"),
+    ("SettingsPagePowerAndBattery", "ms-settings:powersleep"),
+    ("SettingsPagePrivacyAccountInfo", "ms-settings:privacy-accountinfo"),
+    ("SettingsPagePrivacyActivityHistory", "ms-settings:privacy-activityhistory"),
+    ("SettingsPagePrivacyAppDiagnostics", "ms-settings:privacy-appdiagnostics"),
+    ("SettingsPagePrivacyAppDiagnostics2", "ms-settings:privacy-appdiagnostics"),
+    ("SettingsPagePrivacyAppRequestedDownloads", "ms-settings:privacy-automaticfiledownloads"),
+    ("SettingsPagePrivacyBackgroundApps", "ms-settings:privacy-backgroundapps"),
+    ("SettingsPagePrivacyBroadFileSystemAccess", "ms-settings:privacy-broadfilesystemaccess"),
+    ("SettingsPagePrivacyCalendar", "ms-settings:privacy-calendar"),
+    ("SettingsPagePrivacyCallHistory", "ms-settings:privacy-callhistory"),
+    ("SettingsPagePrivacyContacts", "ms-settings:privacy-contacts"),
+    ("SettingsPagePrivacyCustomPeripherals", "ms-settings:privacy-customdevices"),
+    ("SettingsPagePrivacyDocuments", "ms-settings:privacy-documents"),
+    ("SettingsPagePrivacyDownloadsFolder", "ms-settings:privacy-downloadsfolder"),
+    ("SettingsPagePrivacyEmail", "ms-settings:privacy-email"),
+    ("SettingsPagePrivacyForegroundTextAccess", "ms-settings:privacy-foregroundtextaccess"),
+    ("SettingsPagePrivacyGaze", "ms-settings:privacy-eyetracker"),
+    ("SettingsPagePrivacyGeneral", "ms-settings:privacy-general"),
+    ("SettingsPagePrivacyGraphicsCaptureProgrammatic", "ms-settings:privacy-graphicscaptureprogrammatic"),
+    ("SettingsPagePrivacyGraphicsCaptureWithoutBorder", "ms-settings:privacy-graphicscapturewithoutborder"),
+    ("SettingsPagePrivacyHumanPresence", "ms-settings:privacy-presencesensing"),
+    ("SettingsPagePrivacyLocation", "ms-settings:privacy-location"),
+    ("SettingsPagePrivacyMessaging", "ms-settings:privacy-messaging"),
+    ("SettingsPagePrivacyMicrophone", "ms-settings:privacy-microphone"),
+    ("SettingsPagePrivacyMotionData", "ms-settings:privacy-motion"),
+    ("SettingsPagePrivacyMusicLibrary", "ms-settings:privacy-musiclibrary"),
+    ("SettingsPagePrivacyNotifications", "ms-settings:privacy-notifications"),
+    ("SettingsPagePrivacyPasskeys", "ms-settings:privacy-passkeys"),
+    ("SettingsPagePrivacyPasskeys2", "ms-settings:privacy-passkeys"),
+    ("SettingsPagePrivacyPersonalization", "ms-settings:privacy-speechtyping"),
+    ("SettingsPagePrivacyPhoneCall", "ms-settings:privacy-phonecalls"),
+    ("SettingsPagePrivacyPictures", "ms-settings:privacy-pictures"),
+    ("SettingsPagePrivacyRadios", "ms-settings:privacy-radios"),
+    ("SettingsPagePrivacySIUFSettings", "ms-settings:privacy-feedback"),
+    ("SettingsPagePrivacySpeech", "ms-settings:privacy-speech"),
+    ("SettingsPagePrivacySystemAIModels", "ms-settings:privacy-systemaimodels"),
+    ("SettingsPagePrivacyTasks", "ms-settings:privacy-tasks"),
+    ("SettingsPagePrivacyVideos", "ms-settings:privacy-videos"),
+    ("SettingsPagePrivacyVoiceActivation", "ms-settings:privacy-voiceactivation"),
+    ("SettingsPagePrivacyWebcam", "ms-settings:privacy-webcam"),
+    ("SettingsPageRadialController", "ms-settings:wheel"),
+    ("SettingsPageRationalizedSearchSettings", "ms-settings:cortana-windowssearch"),
+    ("SettingsPageRemoteDesktop", "ms-settings:remotedesktop"),
+    ("SettingsPageRestoreActivation", "ms-settings:activation"),
+    ("SettingsPageRestoreBackup", "ms-settings:backup"),
+    ("SettingsPageRestoreDeveloperOptions", "ms-settings:developers"),
+    ("SettingsPageRestoreMusUpdate", "ms-settings:windowsupdate"),
+    ("SettingsPageRestoreOneBackup", "ms-settings:backup"),
+    ("SettingsPageRestoreRecovery", "ms-settings:recovery"),
+    ("SettingsPageRestoreRestore", "ms-settings:recovery"),
+    ("SettingsPageRestoreTroubleshoot", "ms-settings:troubleshoot"),
+    ("SettingsPageRestoreWindowsInsider", "ms-settings:windowsinsider"),
+    ("SettingsPageResume", "ms-settings:system-resume"),
+    ("SettingsPageSearchIndex", "ms-settings:cortana-windowssearch"),
+    ("SettingsPageSearchPermissionsAndHistory", "ms-settings:search-permissions"),
+    ("SettingsPageSecurityBaselineCheck", "ms-settings:security-baseline"),
+    ("SettingsPageSecurityDeviceProtection", "ms-settings:security-deviceprotection"),
+    ("SettingsPageSecurityVirusThreat", "ms-settings:security-virusandthreatprotection"),
+    ("SettingsPageSharedExperiences", "ms-settings:crossdevice"),
+    ("SettingsPageSharedExperiences2", "ms-settings:crossdevice"),
+    ("SettingsPageSignInOptions", "ms-settings:signinoptions"),
+    ("SettingsPageSound", "ms-settings:sound"),
+    ("SettingsPageSpeech", "ms-settings:speech"),
+    ("SettingsPageStart", "ms-settings:personalization-start"),
+    ("SettingsPageStart2", "ms-settings:personalization-start"),
+    ("SettingsPageStartup", "ms-settings:startupapps"),
+    ("SettingsPageStorageSense", "ms-settings:storagesense"),
+    ("SettingsPageStorageSenseStorageOverview", "ms-settings:storagesense"),
+    ("SettingsPageSystemComponents", "ms-settings:systemcomponents"),
+    ("SettingsPageTaskbar", "ms-settings:taskbar"),
+    ("SettingsPageThemes", "ms-settings:themes"),
+    ("SettingsPageTimeRegionDateTime", "ms-settings:dateandtime"),
+    ("SettingsPageTimeRegionKeyboard", "ms-settings:typing"),
+    ("SettingsPageTimeRegionLanguage", "ms-settings:regionlanguage"),
+    ("SettingsPageTimeRegionRegion", "ms-settings:regionformatting"),
+    ("SettingsPageTimeRegionSpelling", "ms-settings:typing"),
+    ("SettingsPageTroubleshoot", "ms-settings:troubleshoot"),
+    ("SettingsPageUsb", "ms-settings:usb"),
+    ("SettingsPageUserIntent", "ms-settings:deviceusage"),
+    ("SettingsPageVideo", "ms-settings:videoplayback"),
+    ("SettingsPageWindowsDefender", "ms-settings:windowsdefender"),
+    ("SettingsPageWindowsUpdate", "ms-settings:windowsupdate"),
+    ("SettingsPageWorkAccess", "ms-settings:workplace"),
+    ("SettingsPageYourFamilyGroup", "ms-settings:family-group"),
+];
+
+/// Returns the documented `ms-settings:` URI for a Settings catalogue `page` ID, if known.
+pub fn settings_uri(page: &str) -> Option<&'static str> {
+    let page = page.trim();
+    PAGE_URIS.iter().find(|(id, _)| id.eq_ignore_ascii_case(page)).map(|(_, uri)| *uri)
+}
+
+/// How [`open`] launches a Settings catalogue page: via its `ms-settings:` URI when known,
+/// otherwise by activating the Settings app with `page=<page id>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageTarget {
+    Uri(&'static str),
+    ActivateArg(String),
+}
+
+/// Resolves the launch target for a Settings catalogue `page` ID.
+pub fn page_target(page: &str) -> PageTarget {
+    match settings_uri(page) {
+        Some(uri) => PageTarget::Uri(uri),
+        None => PageTarget::ActivateArg(format!("page={page}")),
+    }
+}
+
 /// A command line's program and arguments: the program ends with its `.exe`.
 pub fn split_command(line: &str) -> (String, String) {
     let lower = line.to_ascii_lowercase();
@@ -434,7 +644,10 @@ fn exec(file: &str, params: &str) -> anyhow::Result<()> {
 /// Opens what the entry stands for. Blocks while the system starts it: off the UI thread.
 pub fn open(launch: &Launch) -> anyhow::Result<()> {
     match launch {
-        Launch::Page(page) => crate::activate::packaged(SETTINGS_APP, &format!("page={page}")),
+        Launch::Page(page) => match page_target(page) {
+            PageTarget::Uri(uri) => crate::shell::open(Path::new(uri)),
+            PageTarget::ActivateArg(arg) => crate::activate::packaged(SETTINGS_APP, &arg),
+        },
         Launch::Control(link) => {
             let (name, page) = split_control(link);
             exec("control.exe", &match page {
@@ -628,6 +841,28 @@ mod tests {
         assert_eq!(split_control("Microsoft.System"), ("Microsoft.System", None));
         assert_eq!(keyword_parts("@@a.dll,-1@b.dll,-2"), ["@a.dll,-1", "@b.dll,-2"]);
         assert_eq!(keyword_parts("@{x?ms-resource://y}"), ["@{x?ms-resource://y}"]);
+    }
+
+    #[test]
+    fn known_settings_pages_resolve_to_ms_settings_uris_and_unknown_pages_fall_back() {
+        assert_eq!(page_target("SettingsPagePCSystemBluetooth"), PageTarget::Uri("ms-settings:bluetooth"));
+        assert_eq!(page_target("settingspagepcsystembluetooth"), PageTarget::Uri("ms-settings:bluetooth"));
+        assert_eq!(page_target("SettingsPageInstalledApps"), PageTarget::Uri("ms-settings:appsfeatures"));
+        assert_eq!(page_target("SettingsPagePersonalizeCopilot"), PageTarget::Uri("ms-settings:personalization-copilot"));
+        assert_eq!(page_target("SettingsPageBackground2"), PageTarget::Uri("ms-settings:personalization-background"));
+        assert_eq!(page_target("SettingsPageColors2"), PageTarget::Uri("ms-settings:colors"));
+        assert_eq!(page_target("SettingsPageStart2"), PageTarget::Uri("ms-settings:personalization-start"));
+        assert_eq!(page_target("SettingsPageRestoreMusUpdate"), PageTarget::Uri("ms-settings:windowsupdate"));
+        assert_eq!(page_target("SettingsPageAudio"), PageTarget::Uri("ms-settings:sound"));
+        assert_eq!(page_target("SettingsPageFutureUnknown"), PageTarget::ActivateArg("page=SettingsPageFutureUnknown".into()));
+
+        // Every table entry must be a unique page ID mapped to a well-formed ms-settings: URI.
+        let mut seen = std::collections::HashSet::new();
+        for &(id, uri) in PAGE_URIS {
+            assert!(seen.insert(id.to_ascii_lowercase()), "duplicate page id {id}");
+            assert!(uri.starts_with("ms-settings:") && uri.len() > "ms-settings:".len(), "bad uri for {id}: {uri}");
+            assert!(!uri.chars().any(char::is_whitespace), "whitespace in uri for {id}: {uri}");
+        }
     }
 
     /// Read-only, on this PC's own catalogue (run with `--ignored --nocapture`): counts and times only.

@@ -15,7 +15,7 @@ fixed columns only (name, tags, modified, created, type, size, git, sync). This 
   system lists** as "viewable" (356 on the machine where it was written), by display name in the UI language (that is the
   system's own localized name). With a query: the properties whose display name or canonical name contains it, common ones first.
   A click on a row adds or removes the column at once; at most 8 property columns.
-* **The columns** come after the fixed ones. The header cell has the property's display name, a resize handle on its left edge
+* **The columns** come after the fixed ones until their headers are dragged among them (issue 3781). The header cell has the property's display name, a resize handle on its left edge
   (dragged like the other columns, the width is kept in `settings.toml`), and sorts on a click (a second click flips).
   Numbers are right aligned. A cell stays empty until its value has arrived.
 * **Sorting** by a property: numbers as numbers, dates as dates, text with the app's natural order, files without a value last in

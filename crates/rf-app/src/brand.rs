@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::RenderImage;
+use gpui::RenderImage;
 
 /// The wordmark's SVG: ink `#f2f0ec` for "rusty", ember for "files" and the logo's own colours.
 pub const WORDMARK: &str = include_str!("../assets/rustyfiles-wordmark.svg");
@@ -46,7 +46,7 @@ pub fn wordmark_nested(x: f32, y: f32, height: f32, ink: &str) -> String {
 
 fn render_svg_image(svg: &str, height_px: u32) -> Option<Arc<RenderImage>> {
     use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
     let size = tree.size();
     let scale = height_px.max(1) as f32 / size.height();
     let width = (size.width() * scale).ceil() as u32;

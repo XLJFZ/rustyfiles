@@ -70,6 +70,8 @@ pub const SIZE_CHOICES: [u8; 6] = [70, 85, 100, 115, 130, 145];
 pub struct Dims {
     /// The pinned grid's width in tiles.
     pub cols: usize,
+    /// One tile's width: [`CELL_W`], or a little less beside a near island ([`narrowed`]).
+    pub cell: f32,
     /// The panel's width: the columns and the two sides.
     pub w: f32,
     /// The panel's height when the screen has the room for it.
@@ -79,7 +81,7 @@ pub struct Dims {
 }
 
 /// The panel as it always was: 100 %.
-pub const DIMS: Dims = Dims { cols: COLS, w: PANEL_W, max_h: PANEL_MAX_H, extra_rows: 0 };
+pub const DIMS: Dims = Dims { cols: COLS, cell: CELL_W, w: PANEL_W, max_h: PANEL_MAX_H, extra_rows: 0 };
 
 /// The panel's measures at `percent` of its usual size (held to 70..=145; a value Settings does not offer, written into the file
 /// by hand, goes to the nearest whole column). The height is the percent itself; the width is whole columns, never under four.
@@ -89,7 +91,22 @@ pub fn dims(percent: u8) -> Dims {
     let cols = ((COLS as f32 * p).round() as usize).max(4);
     let max_h = (PANEL_MAX_H * p).round();
     let extra_rows = ((max_h - PANEL_MAX_H) / TILE_H).floor().max(0.0) as usize;
-    Dims { cols, w: cols as f32 * CELL_W + 2.0 * SIDE_PAD, max_h, extra_rows }
+    Dims { cols, cell: CELL_W, w: cols as f32 * CELL_W + 2.0 * SIDE_PAD, max_h, extra_rows }
+}
+
+/// The narrowest a tile gets to let the panel grow out of its island ([`narrowed`]): two lines of a usual name still fit.
+pub const MIN_CELL_W: f32 = 86.0;
+
+/// The measures `d` in `room` logical px of width: where the panel is a little too wide its tiles give way, all of them alike and down
+/// to [`MIN_CELL_W`]. The columns stay, so no pin moves. Where even that is not enough the panel keeps its size (it opens as an ordinary
+/// pop-up there). WHY: a panel that would reach the next island by a few px did not grow out of its own at all, so Start grew on a
+/// 3840 px wide screen and only appeared on a 3200 px wide one (issue 5446).
+pub fn narrowed(d: Dims, room: f32) -> Dims {
+    if room.is_nan() || d.w <= room {
+        return d;
+    }
+    let cell = ((room - 2.0 * SIDE_PAD) / d.cols as f32).floor();
+    if cell < MIN_CELL_W { d } else { Dims { cell, w: d.cols as f32 * cell + 2.0 * SIDE_PAD, ..d } }
 }
 
 /// What the panel spends on its frame whatever it shows: the top, the search field, the gap under it, the line and the bottom row.
@@ -172,6 +189,12 @@ pub fn next_tab_stop(at: TabStop, back: bool, page_button_shown: bool) -> TabSto
 /// Whether the page button is drawn: not over a result list, and not before the apps list has come.
 pub fn page_button_shown(searching: bool, apps_ready: bool) -> bool {
     !searching && apps_ready
+}
+
+/// Whether the page has the list of all apps, so that a click on one of its letters (or F4) opens the letters to jump to: the
+/// all-apps page always (issue 5070: its letters did nothing), the home page when it shows all apps under the pinned ones (`overview`).
+pub fn letters_offered(page: Page, overview: bool) -> bool {
+    page == Page::All || overview
 }
 
 // ---------------------------------------------------------------- the home page's rows
@@ -438,6 +461,15 @@ mod tests {
         assert!(!backspace_goes_back(Page::All, false), "with text typed it deletes");
         assert!(!backspace_goes_back(Page::Home, true), "the home page has no page behind it");
         assert_eq!(Page::default(), Page::Home, "the panel opens on the home page");
+    }
+
+    /// Issue 5070: the letters of the all-apps page did nothing unless the home page showed all apps too.
+    #[test]
+    fn the_letters_to_jump_to_are_offered_wherever_all_apps_are_listed() {
+        assert!(letters_offered(Page::All, false));
+        assert!(letters_offered(Page::All, true));
+        assert!(letters_offered(Page::Home, true), "the home page lists all apps");
+        assert!(!letters_offered(Page::Home, false), "only the pinned and the recommended ones are there");
     }
 
     #[test]
@@ -735,6 +767,23 @@ mod tests {
 
     /// Settings' size of the panel (`dims`): the width goes by whole columns, a taller panel shows more rows when the pins need them,
     /// and 100 % answers as the panel always did.
+    /// Issue 5446: a few px too many are taken from the tiles; the columns and the height stay, and there is a floor.
+    #[test]
+    fn a_panel_a_little_too_wide_narrows_its_tiles_and_keeps_its_columns() {
+        for p in SIZE_CHOICES {
+            let d = dims(p);
+            assert_eq!(narrowed(d, d.w), d, "{p} %: it fits");
+            assert_eq!(narrowed(d, f32::NAN), d);
+            let n = narrowed(d, d.w - 20.0);
+            assert!(n.w <= d.w - 20.0 && n.cell < d.cell && n.cell >= MIN_CELL_W, "{p} %: {n:?}");
+            assert_eq!((n.cols, n.max_h, n.extra_rows), (d.cols, d.max_h, d.extra_rows));
+            assert_eq!(n.w, n.cols as f32 * n.cell + 2.0 * SIDE_PAD);
+            let floor = d.cols as f32 * MIN_CELL_W + 2.0 * SIDE_PAD;
+            assert_eq!(narrowed(d, floor).cell, MIN_CELL_W);
+            assert_eq!(narrowed(d, floor - 1.0), d, "{p} %: too narrow for it, so it keeps its size");
+        }
+    }
+
     #[test]
     fn the_panel_at_another_size_goes_by_whole_columns_and_shows_more_rows() {
         assert_eq!(dims(100), DIMS);

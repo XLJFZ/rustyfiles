@@ -100,6 +100,8 @@ impl Ghost {
             if !ok {
                 return None;
             }
+            // (the glass of the panel or island under it would show it too, as a blurred spot that trails behind the pointer)
+            crate::glass::exclude_from_capture(ghost.win, true);
             let _ = ShowWindow(win, SW_SHOWNOACTIVATE);
             Some(ghost)
         }
@@ -116,6 +118,7 @@ impl Ghost {
 
 impl Drop for Ghost {
     fn drop(&mut self) {
+        crate::glass::exclude_from_capture(self.win, false);
         unsafe {
             let _ = DestroyWindow(HWND(self.win as *mut _));
         }

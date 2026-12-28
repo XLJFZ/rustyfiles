@@ -58,11 +58,24 @@ pub fn place(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect) 
 }
 
 /// Places a panel inward from the active dock edge, keeping the panel upright.
-/// In a right-side dock the first and last islands align the panel to their top
-/// and bottom respectively, just as they align left and right on the bottom dock.
+/// In a side dock the first and last islands align the panel to their top
+/// and bottom respectively, just as they align left and right on the bottom dock; on the top edge the panel hangs below its island,
+/// aligned left and right as on the bottom.
 pub fn place_on_edge(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect, edge: DockEdge) -> Rect {
     match edge {
         DockEdge::Bottom => place(glass, size, scale, side, work),
+        DockEdge::Top => {
+            let w = px(size.0, scale).clamp(1, work.width().max(1));
+            let room = (work.bottom - glass.bottom - px(GAP, scale)).max(1);
+            let h = px(size.1, scale).clamp(1, room);
+            let top = glass.bottom + px(GAP, scale);
+            let wanted = match side {
+                Side::Left => glass.left,
+                Side::Right => glass.right - w,
+            };
+            let left = wanted.clamp(work.left, (work.right - w).max(work.left));
+            Rect::from_xywh(left, top, w, h)
+        }
         DockEdge::Right => {
             let right = (glass.left - px(GAP, scale)).min(work.right).max(work.left + 1);
             let w = px(size.0, scale).clamp(1, right - work.left);
@@ -73,6 +86,18 @@ pub fn place_on_edge(glass: Rect, size: (f32, f32), scale: f32, side: Side, work
             };
             let top = wanted.clamp(work.top, (work.bottom - h).max(work.top));
             Rect::from_xywh(right - w, top, w, h)
+        }
+        DockEdge::Left => {
+            let left = (glass.right + px(GAP, scale)).max(work.left).min(work.right - 1);
+            let room = (work.right - left).max(1);
+            let w = px(size.0, scale).clamp(1, room);
+            let h = px(size.1, scale).clamp(1, work.height().max(1));
+            let wanted = match side {
+                Side::Left => glass.top,
+                Side::Right => glass.bottom - h,
+            };
+            let top = wanted.clamp(work.top, (work.bottom - h).max(work.top));
+            Rect::from_xywh(left, top, w, h)
         }
     }
 }
@@ -103,6 +128,16 @@ pub fn clear_of_islands(panel: Rect, others: &[Rect], scale: f32, work: Rect, ed
             let top = (bottom - panel.height()).max(work.top);
             Rect::from_xywh(panel.left, top, panel.width(), (bottom - top).max(1))
         }
+        DockEdge::Top => {
+            let top = others
+                .iter()
+                .filter(|o| o.width() > 0 && o.height() > 0 && o.left < panel.right && o.right > panel.left)
+                .map(|o| o.bottom + gap)
+                .fold(panel.top, i32::max)
+                .min(work.bottom - 1);
+            let bottom = (top + panel.height()).min(work.bottom);
+            Rect::from_xywh(panel.left, top, panel.width(), (bottom - top).max(1))
+        }
         DockEdge::Right => {
             let right = others
                 .iter()
@@ -111,6 +146,16 @@ pub fn clear_of_islands(panel: Rect, others: &[Rect], scale: f32, work: Rect, ed
                 .fold(panel.right, i32::min)
                 .max(work.left + 1);
             let left = (right - panel.width()).max(work.left);
+            Rect::from_xywh(left, panel.top, (right - left).max(1), panel.height())
+        }
+        DockEdge::Left => {
+            let left = others
+                .iter()
+                .filter(|o| o.width() > 0 && o.height() > 0 && o.top < panel.bottom && o.bottom > panel.top)
+                .map(|o| o.right + gap)
+                .fold(panel.left, i32::max)
+                .min(work.right - 1);
+            let right = (left + panel.width()).min(work.right);
             Rect::from_xywh(left, panel.top, (right - left).max(1), panel.height())
         }
     }
@@ -378,9 +423,14 @@ pub fn frame(elapsed_ms: u32, opening: bool, animate: bool) -> Frame {
 
 // ---------------------------------------------------------------- the few calls into Windows
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMNCRP_DISABLED, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, HWND_TOPMOST, IsWindow, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SetWindowPos, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, DefWindowProcW, GCL_STYLE, GWLP_WNDPROC, GetClassLongPtrW, GetCursorPos, HWND_TOPMOST, IsWindow,
+    SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_NCCALCSIZE, WM_NCDESTROY, WNDPROC,
+};
 
 /// Whether any mouse button is down right now.
 pub fn any_button_down() -> bool {
@@ -484,6 +534,63 @@ fn place_at(hwnd: isize, r: Rect, after: Option<HWND>, flags: SET_WINDOW_POS_FLA
         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(h), WM_GPUI_REPLAY_BOUNDS, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
     }
     placed
+}
+
+const CS_DROPSHADOW: usize = 0x0002_0000;
+
+static PREVIOUS_PROCS: std::sync::Mutex<Vec<(isize, isize)>> = std::sync::Mutex::new(Vec::new());
+
+fn previous_proc(hwnd: isize) -> Option<isize> {
+    PREVIOUS_PROCS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p)
+}
+
+unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Strip GPUI's 8 px invisible resize frame (matching `island::make_popup`) while keeping mouse/keyboard activation.
+    if msg == WM_NCCALCSIZE {
+        return LRESULT(0);
+    }
+    let key = hwnd.0 as isize;
+    let Some(prev) = previous_proc(key) else {
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    };
+    if msg == WM_NCDESTROY {
+        PREVIOUS_PROCS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(h, _)| *h != key);
+    }
+    // SAFETY: `prev` is the procedure `SetWindowLongPtrW(GWLP_WNDPROC)` returned for this window.
+    unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(prev), hwnd, msg, wp, lp) }
+}
+
+/// Aligns a dock panel window with `island::make_popup` (frameless client rect, no class drop shadow, excluded from peek,
+/// and DWM non-client rendering disabled on Windows 10) while keeping normal activation enabled. Idempotent.
+pub fn prepare_panel_window(hwnd: isize) {
+    if hwnd == 0 || !exists(hwnd) {
+        return;
+    }
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        let class_style = GetClassLongPtrW(h, GCL_STYLE);
+        if class_style & CS_DROPSHADOW != 0 {
+            SetClassLongPtrW(h, GCL_STYLE, (class_style & !CS_DROPSHADOW) as isize);
+        }
+        let first = previous_proc(hwnd).is_none();
+        if first {
+            let old = SetWindowLongPtrW(h, GWLP_WNDPROC, panel_proc as *const () as usize as isize);
+            if old != 0 {
+                PREVIOUS_PROCS.lock().unwrap_or_else(|p| p.into_inner()).push((hwnd, old));
+            } else {
+                log::warn!("dock: cannot install frameless panel procedure on {hwnd:#x}");
+            }
+        }
+        let peek: u32 = 1;
+        let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &peek as *const u32 as *const _, size_of::<u32>() as u32);
+        if !crate::osver::system_backdrops() {
+            let policy = DWMNCRP_DISABLED.0 as u32;
+            let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &policy as *const u32 as *const _, size_of::<u32>() as u32);
+        }
+        if first {
+            let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
 }
 
 /// Gives the foreground to `hwnd` (the window that had it before the panel): this process had it a moment ago, so Windows allows it.
@@ -864,6 +971,7 @@ mod tests {
         assert_eq!(frame_insets(0), [0; 4]);
         assert!(!exists(0));
         assert!(!show_at(0, Rect::from_xywh(0, 0, 10, 10)));
+        prepare_panel_window(0);
         hide(0);
         give_back(0);
     }

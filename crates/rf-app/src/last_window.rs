@@ -1,7 +1,7 @@
 //! What happens when the last main window is gone: the app ends, or stays in the notification area. Also looked at again when a
 //! second launch's request (see `rf_win::handover`) held back a quit and then left no window open (GitHub issue 15).
 
-use gpui_kit::App;
+use gpui::App;
 
 /// `RUSTYFILES_GPU_LOG=1`: a line every five seconds with this process's dedicated and shared GPU memory, so the tray
 /// process's figure (about 590 MB dedicated with no window open, measured 2026-12-19) can be watched across opening a folder
@@ -59,7 +59,16 @@ pub(crate) fn next(main_window_open: bool, desktop_preview_open: bool, run_in_ba
 /// Run when a window closes, and again when a request from a second launch has been acted on while a quit was held back. Windows
 /// left behind (menus, flyouts) go with the last main window, so the process cannot linger with nothing on the screen.
 pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
-    let main = crate::workspace::any_main_window(cx);
+    // HyperSearch can be the only window. Replacing or dismissing its menu
+    // closes a popup, not the last window of the app.
+    // The same for a screen snip taken here for `rustyfiles --snip` (issue 2810): its notice comes after its overlay has closed.
+    // And on Linux for a Properties window another program asked for over FileManager1 (issue 5412).
+    #[cfg(target_os = "linux")]
+    let properties = crate::properties_view::window_open(cx);
+    #[cfg(not(target_os = "linux"))]
+    let properties = false;
+    let own = crate::quick_search::window_open(cx) || crate::snip::going_on(cx) || properties;
+    let main = crate::workspace::any_main_window(cx) || (!crate::background::quitting() && own);
     let desktop = crate::shell::desktop::window_open(cx);
     let background = cx.global::<crate::settings::Settings>().run_in_background;
     let what = next(main, desktop, background, crate::background::quitting(), switcher_preview || crate::background::one_shot());
@@ -80,7 +89,7 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
             log_gpu("gpu: last window closed, staying in the tray");
             crate::activate_main_services(cx);
             let s = cx.global::<crate::settings::Settings>().clone();
-            std::thread::spawn(move || s.save());
+            s.save_in_background(|_| {});
             // The pages the last window's folder, pictures and image cache filled stay in the working set until Windows is short of
             // memory, so the tray process idled at that window's peak instead of the small figure it promises (the same cause as
             // DirectLook's issue 440). With no window opened again for a while they go back; the 20 s is DirectLook's.
@@ -89,7 +98,12 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
                 let still_idle = cx.update(|cx| !crate::workspace::any_main_window(cx) && !crate::shell::desktop::window_open(cx));
                 if still_idle {
                     log_gpu("gpu: 20 s in the tray, before the working set trim");
-                    cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                    cx.background_executor()
+                        .spawn(async {
+                            crate::image_cache::drop_shared_thumbs();
+                            rf_win::memory::trim_working_set()
+                        })
+                        .await;
                     log_gpu("gpu: 20 s in the tray, after the working set trim");
                 }
             })

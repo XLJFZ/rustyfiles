@@ -67,18 +67,28 @@ pub fn monitor_at(x: i32, y: i32) -> Option<(f32, (i32, i32, i32, i32))> {
 
 /// Finds where to put the panel for the window in front. Never waits longer than about 200 ms.
 pub fn find_anchor(foreground: isize) -> Anchor {
-    if let Some(rect) = classic_caret(foreground) {
+    let found = accessible(foreground);
+    // (on a page being read, a caret is one left behind in a box the user has clicked away from)
+    let reading = matches!(found, Some((_, AnchorKind::Pointer)));
+    if !reading && let Some(rect) = classic_caret(foreground) {
+        log::debug!("clipboard panel: placed by the system caret");
         return Anchor { rect, kind: AnchorKind::Caret };
     }
-    if let Some(rect) = uia_field() {
+    if !reading && let Some((rect, kind)) = found {
+        if kind == AnchorKind::Caret {
+            log::debug!("clipboard panel: placed by the accessible caret");
+            return Anchor { rect, kind };
+        }
         // (issue 4352: with no text field focused the focused element is the desktop or the whole
         // window, and a panel placed under its left edge lands in the lower left corner. That is
         // not a field to sit next to, so the pointer below is the better anchor.)
         let screen_sized = monitor_at((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2).is_some_and(|(_, work)| covers_work_area(rect, work));
         if !screen_sized {
-            return Anchor { rect, kind: AnchorKind::Field };
+            log::debug!("clipboard panel: placed by the focused box");
+            return Anchor { rect, kind };
         }
     }
+    log::debug!("clipboard panel: placed by the pointer (nothing to type in: {reading})");
     use windows::Win32::Foundation::POINT;
     let mut p = POINT::default();
     if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }.is_ok() {
@@ -121,33 +131,156 @@ fn classic_caret(foreground: isize) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-/// The focused element's rectangle by UI Automation, on a thread of its own with a time budget: a program that does not answer
+/// What the accessibility interfaces know: the caret, for the programs that draw their own (browsers, editors, most new
+/// controls), else the focused element's rectangle. On a thread of its own with a time budget: a program that does not answer
 /// costs the budget and nothing more (the late answer is dropped).
-fn uia_field() -> Option<(i32, i32, i32, i32)> {
+fn accessible(foreground: isize) -> Option<((i32, i32, i32, i32), AnchorKind)> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("rf-clipcaret".into())
-        .spawn(move || {
-            let _ = tx.send(uia_focused_rect());
-        })
+        .spawn(move || accessible_here(foreground, &tx))
         .ok()?;
-    rx.recv_timeout(Duration::from_millis(UIA_BUDGET_MS)).ok().flatten()
+    let deadline = std::time::Instant::now() + Duration::from_millis(UIA_BUDGET_MS);
+    let mut field = None;
+    // (the field comes first and stands in when the search for the caret takes too long)
+    while let Ok((rect, kind)) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        if kind != AnchorKind::Field {
+            return Some((rect, kind));
+        }
+        field = Some((rect, kind));
+    }
+    field
 }
 
-fn uia_focused_rect() -> Option<(i32, i32, i32, i32)> {
+fn accessible_here(foreground: isize, tx: &std::sync::mpsc::Sender<((i32, i32, i32, i32), AnchorKind)>) {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
     use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
     unsafe {
         let inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let rect = (|| {
-            let auto: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let el = auto.GetFocusedElement().ok()?;
-            let r = el.CurrentBoundingRectangle().ok()?;
-            (r.right > r.left && r.bottom > r.top).then_some((r.left, r.top, r.right, r.bottom))
+        (|| {
+            let window = window_rect(foreground)?;
+            let auto: Option<IUIAutomation> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+            let focused = auto.as_ref().and_then(|a| a.GetFocusedElement().ok());
+            if focused.as_ref().is_some_and(only_for_reading) {
+                let _ = tx.send(((0, 0, 0, 0), AnchorKind::Pointer));
+                return Some(());
+            }
+            if let Some(rect) = msaa_caret(foreground).filter(|&r| plausible_caret(r, window)) {
+                let _ = tx.send((rect, AnchorKind::Caret));
+                return Some(());
+            }
+            let el = focused?;
+            if let Ok(r) = el.CurrentBoundingRectangle() && r.right > r.left && r.bottom > r.top {
+                let _ = tx.send(((r.left, r.top, r.right, r.bottom), AnchorKind::Field));
+            }
+            if let Some(rect) = text_caret(&el).filter(|&r| plausible_caret(r, window)) {
+                let _ = tx.send((rect, AnchorKind::Caret));
+            }
+            Some(())
         })();
         if inited {
             CoUninitialize();
         }
+    }
+}
+
+/// Whether the focused element is something being read and not typed in: a web page or its parts outside a text box.
+fn only_for_reading(el: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> bool {
+    use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValuePatternId};
+    unsafe {
+        let Ok(kind) = el.CurrentControlType() else { return false };
+        let takes_text = kind == UIA_EditControlTypeId || kind == UIA_ComboBoxControlTypeId;
+        let read_only = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()
+            .and_then(|v| v.CurrentIsReadOnly().ok()).map(|r| r.as_bool());
+        let chromium = el.CurrentFrameworkId().is_ok_and(|f| f.to_string() == "Chrome");
+        reading_only(takes_text, kind == UIA_DocumentControlTypeId, read_only, chromium)
+    }
+}
+
+/// A box takes text, and so does anything with a value that can be written. Otherwise a read-only document is for reading, and
+/// in a browser (and the programs built on one) so is anything else. Elsewhere nothing is assumed. Pure.
+fn reading_only(takes_text: bool, document: bool, read_only: Option<bool>, chromium: bool) -> bool {
+    !takes_text && read_only != Some(false) && (chromium || document && read_only == Some(true))
+}
+
+/// Whether `rect` can be a text caret in `window`: the height of a line, and inside the window. Some programs answer with
+/// nothing, or with a caret they left behind.
+fn plausible_caret(rect: (i32, i32, i32, i32), window: (i32, i32, i32, i32)) -> bool {
+    let (l, t, r, b) = rect;
+    r >= l && b > t && b - t <= 200 && l >= window.0 && l <= window.2 && t >= window.1 && b <= window.3
+}
+
+fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r).ok()? };
+    Some((r.left, r.top, r.right, r.bottom))
+}
+
+/// The caret object of the focused window (Chrome, Edge and the programs built on them have it).
+fn msaa_caret(foreground: isize) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId, OBJID_CARET};
+    use windows::core::Interface;
+    unsafe {
+        let tid = GetWindowThreadProcessId(HWND(foreground as *mut _), None);
+        let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(tid, &mut gti).ok()?;
+        let focus = if gti.hwndFocus.0.is_null() { HWND(foreground as *mut _) } else { gti.hwndFocus };
+        let mut raw = std::ptr::null_mut();
+        AccessibleObjectFromWindow(focus, OBJID_CARET.0 as u32, &IAccessible::IID, &mut raw).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let caret = IAccessible::from_raw(raw);
+        let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
+        caret.accLocation(&mut x, &mut y, &mut w, &mut h, &VARIANT::from(0i32)).ok()?;
+        (h > 0 && (x != 0 || y != 0)).then_some((x, y, x + w, y + h))
+    }
+}
+
+/// The caret by the focused element's text (UI Automation): the selection, or the character the caret stands at.
+fn text_caret(el: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::UI::Accessibility::{IUIAutomationTextPattern, IUIAutomationTextPattern2, TextUnit_Character, UIA_TextPattern2Id, UIA_TextPatternId};
+    unsafe {
+        let range = match el.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) {
+            Ok(text) => {
+                let mut active = Default::default();
+                text.GetCaretRange(&mut active).ok()?
+            }
+            Err(_) => el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?.GetSelection().ok()?.GetElement(0).ok()?,
+        };
+        first_rect(&range).or_else(|| {
+            // (an empty range has no rectangle: the character at it has one)
+            let wide = range.Clone().ok()?;
+            wide.ExpandToEnclosingUnit(TextUnit_Character).ok()?;
+            let (l, t, _, b) = first_rect(&wide)?;
+            Some((l, t, l, b))
+        })
+    }
+}
+
+fn first_rect(range: &windows::Win32::UI::Accessibility::IUIAutomationTextRange) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData};
+    unsafe {
+        let array = range.GetBoundingRectangles().ok()?;
+        if array.is_null() {
+            return None;
+        }
+        // (x, y, width, height for every line of the range)
+        let mut rect = None;
+        if SafeArrayGetUBound(array, 1).is_ok_and(|last| last >= 3) {
+            let mut data = std::ptr::null_mut();
+            if SafeArrayAccessData(array, &mut data).is_ok() {
+                let v = std::slice::from_raw_parts(data as *const f64, 4);
+                rect = (v[3] > 0.).then(|| (v[0] as i32, v[1] as i32, (v[0] + v[2]) as i32, (v[1] + v[3]) as i32));
+                let _ = SafeArrayUnaccessData(array);
+            }
+        }
+        let _ = SafeArrayDestroy(array);
         rect
     }
 }
@@ -185,6 +318,25 @@ mod tests {
         assert_eq!(place(&caret(-100, 300, -98, 320), PANEL, work), (-360, 324));
         assert_eq!(place(&caret(-1900, 300, -1898, 320), PANEL, work).0, -1900);
         assert_eq!(place(&caret(-2000, 300, -1998, 320), PANEL, work).0, -1920, "an anchor left of the work area is pulled in");
+    }
+
+    #[test]
+    fn a_web_page_being_read_is_not_a_place_to_type() {
+        assert!(reading_only(false, true, Some(true), true), "a page's body");
+        assert!(reading_only(false, false, None, true), "a focused part of a page");
+        assert!(!reading_only(true, false, None, true), "a text box");
+        assert!(!reading_only(false, false, Some(false), true), "a writable value");
+        assert!(!reading_only(false, true, None, false), "a word processor's document");
+        assert!(!reading_only(false, false, None, false), "a terminal");
+    }
+
+    #[test]
+    fn a_caret_is_a_line_high_and_inside_its_window() {
+        let window = (100, 100, 900, 700);
+        assert!(plausible_caret((300, 200, 301, 220), window));
+        assert!(!plausible_caret((0, 0, 0, 0), window), "nothing");
+        assert!(!plausible_caret((300, 200, 800, 600), window), "a whole field");
+        assert!(!plausible_caret((950, 200, 951, 220), window), "outside");
     }
 
     #[test]

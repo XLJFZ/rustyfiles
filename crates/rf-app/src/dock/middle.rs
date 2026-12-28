@@ -17,7 +17,8 @@
 //! At rest there are no timers and no frames. While the pointer moves over the dock: one layout, one shape for the engine, one region
 //! for the system per frame; the icons are never loaded again for it.
 //!
-//! Left click: start the app / bring its last used window forward / minimise it when it is in front. Middle click: another instance.
+//! Left click: start the app / bring its last used window forward / minimise it when it is in front. Middle click: another instance
+//! (with `dock_middle_click_end_task` on, a running app's task ends instead, issue 4209).
 //! A click is answered by the icon (`feedback.rs`): a start bounces it and shows a pulsing mark under it until the app has a window, a
 //! window brought forward gives it a pulse, a minimise a dip, a failed start a shake. Pressing an icon and moving sideways picks it up
 //! (`reorder.rs`): it follows the pointer, the others make room, and on release the pin list (a pinned app) or the island's remembered
@@ -31,12 +32,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::Icon;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::hover::Slot;
-use rf_win::dock::layout::{ICON_REST, MIDDLE_HEIGHT, radius};
+use rf_win::dock::layout::{DockEdge, ICON_REST, MIDDLE_HEIGHT, radius};
 use rf_win::dock::magnify::{self, Frame, Presence};
 use rf_win::dock::{DockItem, IconSource, PinnedApp, Place, hit, model};
 use rf_win::tasklist::Task;
@@ -58,8 +58,28 @@ use crate::t;
 const BASELINE: f32 = (rf_win::dock::layout::MIDDLE_HEIGHT - ICON_REST) / 2.0;
 /// The room an app's name takes under its icon when the names are on (`Settings::dock_labels`): the icons stand this much higher.
 const LABEL_H: f32 = 13.0;
+/// Stands `d` at `along` the dock's edge, `foot` away from it (the window's side at the dock's edge is the foot of every icon).
+pub(super) fn stand<S: Styled>(d: S, edge: DockEdge, along: Pixels, foot: Pixels) -> S {
+    match edge {
+        DockEdge::Bottom => d.left(along).bottom(foot),
+        DockEdge::Top => d.left(along).top(foot),
+        DockEdge::Right => d.top(along).right(foot),
+        DockEdge::Left => d.top(along).left(foot),
+    }
+}
+
+/// [`stand`] measured from the other side: `head` from the side facing the desktop.
+fn hang<S: Styled>(d: S, edge: DockEdge, along: Pixels, head: Pixels) -> S {
+    match edge {
+        DockEdge::Bottom => d.left(along).top(head),
+        DockEdge::Top => d.left(along).bottom(head),
+        DockEdge::Right => d.top(along).left(head),
+        DockEdge::Left => d.top(along).right(head),
+    }
+}
+
 /// The running mark's distance below the icons.
-const DOT_DROP: f32 = 7.0;
+pub(super) const DOT_DROP: f32 = 7.0;
 /// A pointer move of less than this many logical px while the bell is settled does not draw a frame.
 const MIN_MOVE: f32 = 0.25;
 /// How often the taskbar's pins are read again (they change when the user pins or unpins in Windows).
@@ -68,8 +88,12 @@ const PINS_EVERY: Duration = Duration::from_secs(20);
 /// How much of an icon's width is taken off each side while a button is down on it, and how opaque it is then.
 const PRESS_DIP: f32 = 0.07;
 const PRESS_DIM: f32 = 0.78;
+/// The longest a click beside an icon waits for a second one, in ms (`click_after_double`).
+const GAP_WAIT_MS: u32 = 250;
 /// How long an app's sound level stays on its icon after the wheel was turned over it.
 const VOL_HUD_FOR: Duration = Duration::from_millis(1300);
+/// How often the island checks that the pointer is still over its window while the magnification bell is up (issue 6338).
+const LEAVE_WATCH_EVERY: Duration = Duration::from_millis(80);
 /// A wheel event that comes in pixels (a touchpad): this many are a line.
 const WHEEL_PX_PER_LINE: f32 = 16.0;
 
@@ -128,6 +152,33 @@ fn wheel_target(s: Option<&Settings>, running: bool) -> WheelTarget {
     }
 }
 
+/// What a middle click on an app's icon does (issue 4209).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MiddleClick {
+    /// Another instance, whether or not one is running: the middle click as it always was.
+    AnotherInstance,
+    /// The app's task ends without being asked, as the app menu's "End task" row ends it.
+    EndTask,
+}
+
+/// What a middle click on an app's icon does with these settings: with `dock_middle_click_end_task` off another instance, as it
+/// always was, and with it on the task of a running app ends — the same processes the app menu's "End task" row ends. A pinned app
+/// with no window yet has nothing to end and still opens another instance. Without a Settings global another instance, as before.
+/// A file with "close its window" on as well (each switch turns the other off) means the one that loses no work.
+fn middle_click_job(s: Option<&Settings>, running: bool) -> MiddleClick {
+    let end_task = s.is_some_and(|s| s.dock_middle_click_end_task && !s.dock_middle_click_close);
+    if end_task && running {
+        MiddleClick::EndTask
+    } else {
+        MiddleClick::AnotherInstance
+    }
+}
+
+/// How long the bell takes to come in and go out: the animation setting at the chosen speed (a system call).
+fn bell_duration(cx: &App) -> u32 {
+    plan::hover_duration(crate::settings::animations(), plan::animation_speed(cx.try_global::<crate::settings::Settings>()))
+}
+
 pub struct MiddleIsland {
     glass: Rc<RefCell<IslandGlass>>,
     /// The monitor whose dock this island is on: its scale and size, its apps (`rf_win::dock::monitors`) and its thin state are its own.
@@ -137,6 +188,9 @@ pub struct MiddleIsland {
     /// The left island's own launchers (apps dropped on that island, `ownpins::PinFile::left`), read with the pins. Their apps,
     /// running or not, stand on the left island and are not among this island's items.
     left_own: Vec<PinnedApp>,
+    /// The pins and left launchers given to one screen, each with the dock that holds it (`own_pins::screen_pins`), read with the pins. Every
+    /// island has them all; `apply` leaves out the ones another dock holds.
+    given: Vec<(PinnedApp, Option<String>)>,
     /// The running apps' group keys in the order they were first seen: an icon keeps its place when its app is clicked.
     seen_order: Vec<String>,
     items: Vec<DockItem>,
@@ -165,7 +219,7 @@ pub struct MiddleIsland {
     drag_over: bool,
     /// The app icon files are being held over, and the wait after which its window comes forward (as the Windows taskbar does: the
     /// files can then be let go in the window). `None`: not over a running app.
-    drag_raise: Option<(usize, gpui_kit::Task<()>)>,
+    drag_raise: Option<(usize, gpui::Task<()>)>,
     /// The height of the bell over time (0 away, 1 over the dock).
     presence: Presence,
     /// Clock of the animation.
@@ -192,16 +246,24 @@ pub struct MiddleIsland {
     /// Counts the showings of a level: the timer that ends one ends only its own.
     vol_serial: u64,
     rest_items: Vec<(f32, f32)>,
+    rest_prefix: f32,
     /// What the minimize targets were last told for (see `tell_min_targets`): the glass's place, the unit and whether the dock is
     /// away; `None` asks for a telling.
     min_told: Option<(i32, i32, i32, u32, bool, bool)>,
     /// The glass and the icons' boxes as they were drawn last (dock units, the window's coordinates): what a right click is told
     /// "empty glass" or "an icon" by, and where an edge click is routed.
     last_glass: [f32; 4],
+    /// The window's size as it was drawn last (logical px): the pointer is turned with it on the top and left edges ([`Self::on_dock_axes`]).
+    last_view: (f32, f32),
     last_icons: Vec<super::empty::IconBox>,
     /// Inward coordinate of the window edge the dock stands at (the item hit regions end here).
     last_edge: f32,
     edge_pressed_ix: Option<usize>,
+    /// The left button went down in the gap between two icons, where a second click shows the desktop.
+    gap_pressed: bool,
+    /// A click in the gap waits here for the second half of a double click before it is the icon's: that one must not start or
+    /// minimize the app on its way to the desktop.
+    gap_click: Option<gpui::Task<()>>,
     /// What the icons do after a click: the bounce of a start with its pulsing mark, the pulse of a window brought forward, the dip of a
     /// minimise, the shake of a failed start (`feedback.rs`).
     feedback: feedback::Feedback,
@@ -212,7 +274,7 @@ pub struct MiddleIsland {
     /// the order.
     last_groups: Vec<(String, Vec<Task>)>,
     /// The Settings › Dock choices the items were last shaped with (see `model::shape`).
-    last_shape: Option<(bool, bool, bool, String, bool, bool)>,
+    last_shape: Option<(model::HiddenPlaces, bool, String, bool, bool, String)>,
     /// The keys of every running app, on whichever monitor (this island may show only its own monitor's): what the recent apps
     /// leave out (`recent_apps::with_recents`).
     running_everywhere: Vec<String>,
@@ -225,17 +287,24 @@ pub struct MiddleIsland {
     settle: Option<(Vec<reorder::Slide>, u64, u32)>,
     /// The mouse-up that ends a drag also ends a "click" on the icon it was let go over: that click is not one.
     swallow_click: bool,
+    /// The button that just came up (right, middle) was an icon's: the row's handler, which comes next, leaves it alone. The icon is
+    /// drawn on whole pixels and `last_icons` is not, so at its very edge both could take the same click.
+    icon_took: bool,
     /// The right button that cancelled a drag is not a request for a menu (see `reorder::RightGuard`).
     right: reorder::RightGuard,
     /// Every slot as it was drawn last (x, width; the window's units): what a drag measures the pointer against.
     last_slots: Vec<(f32, f32)>,
     /// The look at Escape and the buttons while an icon is in the hand.
-    drag_watch: Option<gpui_kit::Task<()>>,
+    drag_watch: Option<gpui::Task<()>>,
+    /// Polls the real cursor window while the magnification bell is up so a dropped `WM_MOUSELEAVE` cannot leave it stuck (issue 6338).
+    leave_watch: Option<gpui::Task<()>>,
     /// The icon in the hand as a picture under the pointer, while the pointer is off this island (on its way to the left one): the
     /// island cannot draw outside its own window (`rf_win::dock::ghost`).
     ghost: Option<rf_win::dock::ghost::Ghost>,
     /// The apps (keys) that have a window asking for attention: their icon carries a dot (`rf_win::dock::attention`).
     wanting: Vec<String>,
+    /// `iconwatch::generation` of each lone window when its app's icon was last asked for.
+    icon_seen: std::collections::HashMap<isize, u64>,
     /// The apps with a badge on one of their windows (`rf_win::dock::badges`), each with its pictures.
     badges: Vec<BadgePics>,
     /// With the pinned apps that are not running in the left island (`Settings::dock_pins_left`): those apps, with their icon's key and
@@ -263,11 +332,24 @@ impl MiddleIsland {
         let (pins, pins_loaded) = if mon.is_home() {
             cx.spawn(async move |this, cx| {
                 loop {
-                    let (pins, left) = cx.background_executor().spawn(async { (super::own_pins::effective_pins(), super::own_pins::left_launchers()) }).await;
-                    let alive = this.update(cx, |me, cx| me.take_pins(pins, left, cx));
+                    let Ok(docks) = this.update(cx, |_, cx| host::secondary_dock_monitors(cx)) else { break };
+                    let (pins, left, given) = cx.background_executor().spawn(async move {
+                        // The default folder handler can change in the main process while this Dock is running (6700).
+                        crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), std::sync::atomic::Ordering::Relaxed);
+                        (super::own_pins::effective_pins(), super::own_pins::left_launchers(), super::own_pins::screen_pins(&docks))
+                    }).await;
+                    let alive = this.update(cx, |me, cx| me.take_pins(pins, left, given, cx));
                     if alive.is_err() {
                         break;
                     }
+                    cx.background_executor().timer(PINS_EVERY).await;
+                }
+            })
+            .detach();
+            // (which dock holds a pin of one screen is looked at apart from that read: a read that is slow, or never comes back,
+            // then keeps no pin on the wrong screen)
+            cx.spawn(async move |this, cx| {
+                while this.update(cx, |me, cx| me.sort_pins(cx)).is_ok() {
                     cx.background_executor().timer(PINS_EVERY).await;
                 }
             })
@@ -278,12 +360,14 @@ impl MiddleIsland {
             host::middle_island_on(MonId::HOME, cx).map(|home| home.read(cx).pins_shared()).unwrap_or_default()
         };
         let left_own = if mon.is_home() { Vec::new() } else { host::middle_island_on(MonId::HOME, cx).map(|home| home.read(cx).left_own.clone()).unwrap_or_default() };
+        let given = if mon.is_home() { Vec::new() } else { host::middle_island_on(MonId::HOME, cx).map(|home| home.read(cx).given.clone()).unwrap_or_default() };
         let mut me = MiddleIsland {
             glass,
             mon,
             pins,
             pins_loaded,
             left_own,
+            given,
             items: Vec::new(),
             slots: Vec::new(),
             icon_srcs: Vec::new(),
@@ -298,7 +382,7 @@ impl MiddleIsland {
             bell_x: None,
             drag_over: false,
             drag_raise: None,
-            presence: Presence::new(plan::hover_duration(crate::settings::animations())),
+            presence: Presence::new(bell_duration(cx)),
             t0: Instant::now(),
             reported: 0.0,
             frozen: None,
@@ -311,11 +395,15 @@ impl MiddleIsland {
             vol_rest: (String::new(), 0.0),
             vol_serial: 0,
             rest_items: Vec::new(),
+            rest_prefix: 0.0,
             min_told: None,
             last_glass: [0.0; 4],
+            last_view: (0.0, 0.0),
             last_icons: Vec::new(),
             last_edge: 0.0,
             edge_pressed_ix: None,
+            gap_pressed: false,
+            gap_click: None,
             feedback: feedback::Feedback::default(),
             feel_keys: Vec::new(),
             last_groups: Vec::new(),
@@ -326,11 +414,14 @@ impl MiddleIsland {
             drag: None,
             settle: None,
             swallow_click: false,
+            icon_took: false,
             right: reorder::RightGuard::default(),
             last_slots: Vec::new(),
             drag_watch: None,
+            leave_watch: None,
             ghost: None,
             wanting: Vec::new(),
+            icon_seen: std::collections::HashMap::new(),
             badges: Vec::new(),
             left_pins: Vec::new(),
         };
@@ -338,7 +429,7 @@ impl MiddleIsland {
         super::own_pins::register(cx.entity().downgrade(), cx);
         // the island's shape follows Settings › Dock (places, ignored apps, the line) at once, not at the next change of the windows
         cx.observe_global::<Settings>(|me: &mut Self, cx| {
-            let shape = cx.try_global::<Settings>().map(|s| (s.dock_hide_recycle_bin, s.dock_hide_downloads, s.dock_running_divider, s.dock_ignored_apps.clone(), s.dock_show_task_manager, s.dock_recent_apps));
+            let shape = cx.try_global::<Settings>().map(|s| (hidden_places(s, me.mon.is_home()), s.dock_running_divider, s.dock_ignored_apps.clone(), s.dock_show_task_manager, s.dock_recent_apps, s.dock_task_manager_program.clone()));
             if shape != me.last_shape {
                 me.last_shape = shape;
                 let (groups, foreground) = (me.last_groups.clone(), me.last_foreground);
@@ -358,7 +449,7 @@ impl MiddleIsland {
         // until the first refresh is done the dock shows the unhidden places so a hidden one does not flash at start-up
         let mut initial = model::merge(&[], Vec::new(), 0);
         if let Some(s) = cx.try_global::<Settings>() {
-            let hidden = model::HiddenPlaces { recycle_bin: s.dock_hide_recycle_bin, downloads: s.dock_hide_downloads };
+            let hidden = hidden_places(s, me.mon.is_home());
             initial = model::shape(initial, hidden, &s.dock_ignored_apps, s.dock_running_divider, s.dock_show_task_manager);
         }
         me.items = initial;
@@ -438,10 +529,28 @@ impl MiddleIsland {
         .detach();
     }
 
+    /// How many of the left island's own launchers this dock shows there: none on another monitor's dock while the pins are the main
+    /// dock's only.
+    fn left_own_n(&self, cx: &App) -> usize {
+        let main_only = cx.try_global::<Settings>().is_some_and(|s| s.dock_pins_main_only);
+        if !self.mon.is_home() && main_only {
+            0
+        } else {
+            let (_, elsewhere) = self.screen_pins(cx);
+            pins_here(&self.left_own, &elsewhere).len()
+        }
+    }
+
     fn apply(&mut self, groups: Vec<(String, Vec<Task>)>, foreground: isize, cx: &mut Context<Self>) {
         // (kept so that a drop can rebuild the island at once, see `commit_drop`)
         self.last_groups.clone_from(&groups);
+        let prev_foreground = self.last_foreground;
         self.last_foreground = foreground;
+        // Clicking another window mid-animation may drop `WM_MOUSELEAVE` when `SetWindowRgn` grew over the moving pointer;
+        // reconcile immediately on foreground change even if the dock's item list did not change (issue 6338).
+        if foreground != prev_foreground {
+            self.reconcile_pointer(true, cx);
+        }
         // (the task list comes in Z order; the island's order must not follow the clicks)
         let groups = model::keep_order(&mut self.seen_order, groups);
         let (pins_left, pins_main_only) = cx.try_global::<Settings>().map_or((false, false), |s| (s.dock_pins_left, s.dock_pins_main_only));
@@ -449,22 +558,35 @@ impl MiddleIsland {
         // running windows by the pins' rules, and are then taken out again: running or not they stand on the left island and are not
         // this island's. Not on another monitor's dock while the pins are the main dock's only (`dock_pins_main_only`): there their
         // windows show as any running app's.
-        let own_n = if !self.mon.is_home() && pins_main_only { 0 } else { self.left_own.len() };
+        // A pin given to one screen is on that screen's dock only, and so is a launcher of the left island. On the other docks it
+        // is left out before the merge, so a window of its app there is a running app like any other and not the pin. `self.pins`
+        // stays the whole list: a drop is told in that list's places (`reorder::pin_places`).
+        let (_, elsewhere) = self.screen_pins(cx);
+        let pins = pins_here(&self.pins, &elsewhere);
+        let left_own = pins_here(&self.left_own, &elsewhere);
+        let own_n = if !self.mon.is_home() && pins_main_only { 0 } else { left_own.len() };
         let (mut items, mut left) = if own_n == 0 {
-            (model::merge(&self.pins, groups, foreground), Vec::new())
+            (model::merge(&pins, groups, foreground), Vec::new())
         } else {
-            let all: Vec<PinnedApp> = self.left_own.iter().chain(&self.pins).cloned().collect();
+            let all: Vec<PinnedApp> = left_own.iter().chain(pins.iter()).cloned().collect();
             split_own_left(model::merge(&all, groups, foreground), own_n)
         };
         // what the user left out of the island or wants a line in (Settings › Dock)
         if let Some(s) = cx.try_global::<Settings>() {
-            let hidden = model::HiddenPlaces { recycle_bin: s.dock_hide_recycle_bin, downloads: s.dock_hide_downloads };
+            let hidden = hidden_places(s, self.mon.is_home());
             items = model::shape(items, hidden, &s.dock_ignored_apps, s.dock_running_divider, s.dock_show_task_manager);
         }
         // the apps used last that are neither pinned nor running, behind a line of their own (Settings › Dock, off by default)
         if cx.try_global::<Settings>().is_some_and(|s| s.dock_recent_apps) {
-            items = super::recent_apps::with_recents(items, &self.running_everywhere, cx);
+            // (a pin that another screen's dock holds is pinned, not recent: it was left out above, so it is named here)
+            let mut skip = std::borrow::Cow::Borrowed(&self.running_everywhere[..]);
+            if !elsewhere.is_empty() {
+                skip.to_mut().extend(elsewhere.iter().flat_map(|p| p.aumid.clone().into_iter().chain(p.exe.clone())));
+            }
+            items = super::recent_apps::with_recents(items, &skip, cx);
         }
+        // (after the recent apps: their line and their place are found by the places)
+        model::task_manager_in_its_place(&mut items, &super::actions::task_manager_file_name());
         // the pinned apps that are not running go to the left island when the setting says so, on every dock (issue 3072: the other
         // docks kept them in the middle island, so the setting worked on the main monitor only)
         // On the other monitors' docks they are dropped instead when `dock_pins_main_only` is on (issue 1644).
@@ -484,11 +606,16 @@ impl MiddleIsland {
         }
         self.wanting = wanting;
         let badges_changed = self.take_badges(&items, cx);
+        if self.take_window_icons(&items) && items == self.items {
+            self.load_icons(cx);
+        }
         if (attention_changed || badges_changed) && items == self.items {
             cx.notify();
             return;
         }
-        if items == self.items {
+        // (another program chosen as Task Manager: the same place, under another icon)
+        let same_icons = items.iter().zip(&self.icon_srcs).all(|(i, srcs)| !matches!(i, DockItem::Place(Place::TaskManager)) || item_icons(i).as_ref() == srcs.as_ref().map(|(_, s)| s));
+        if items == self.items && same_icons {
             // Most task-list events change nothing the island shows (a window that only moved, was shown again, took the focus within
             // the same app: 26 of 28 refreshes in a minute of ordinary use). Every `notify` asks for a frame, and a frame keeps the
             // vsync thread following the display for a second, so repainting for nothing means dozens of wake-ups a second in a
@@ -504,6 +631,7 @@ impl MiddleIsland {
         // the slides after a drop and a press stay as they are; apps that came or went change the indices they go by
         let same_shape = items.len() == self.items.len() && items.iter().zip(&self.items).all(|(a, b)| item_name(a) == item_name(b));
         self.items = items;
+        hover_preview::windows_changed(&self.glass, &self.items, cx);
         // (other windows, or the same ones under other icons)
         self.min_told = None;
         if !same_shape {
@@ -532,8 +660,7 @@ impl MiddleIsland {
         let shapes: std::collections::HashMap<&str, (Option<&IconSource>, usize, isize)> =
             self.icon_srcs.iter().flatten().map(|(k, s)| (k.as_str(), icon_shape(s))).collect();
         for (key, srcs) in icon_srcs.iter().flatten() {
-            if shapes.get(key.as_str()).is_some_and(|shape| *shape != icon_shape(srcs)) {
-                super::icons::forget_shared(key);
+            if asks_again(shapes.get(key.as_str()), srcs) {
                 self.icons.mark_stale_key(key);
             }
         }
@@ -585,7 +712,7 @@ impl MiddleIsland {
         let env = host::env_on(self.mon, cx);
         let scale = env.unit();
         // the sizes the icons are kept at: the rest size, the peak of the magnification in force, the steps between
-        let peak = cx.global::<Settings>().dock_magnify.strength().peak();
+        let peak = cx.global::<Settings>().dock_hover().strength().peak();
         if self.scale_changed(cx) || peak > self.levels_peak + 0.001 {
             // the bitmaps were made for another unit (the monitor's scale or the dock's size changed) or for a weaker magnification:
             // ask again for all of them, and keep drawing the old ones until the new arrive
@@ -623,6 +750,16 @@ impl MiddleIsland {
                     // a load asked for at a unit or a peak that is not the current one (the size changed meanwhile) is dropped: the ask
                     // at the new one is on its way
                     if me.icon_gen != gen_now {
+                        return false;
+                    }
+                    // A load made from what the icon no longer shows is not its picture: a window that stood under the app while the
+                    // load ran has left it, and this load may end after the one asked for since. It is dropped and the icon asked
+                    // for again (a first load is forgotten: `mark_stale_key` leaves a load on its way alone).
+                    if !load_stands(&me.icon_srcs, &key, &src) {
+                        if !me.icons.mark_stale_key(&key) {
+                            me.icons.retain(|k| k != key);
+                        }
+                        me.load_icons(cx);
                         return false;
                     }
                     let set = made.and_then(icons::to_levels);
@@ -673,6 +810,7 @@ impl MiddleIsland {
         // With the magnification off nothing here changes what is drawn: no frame, no animation, no look at the animations setting.
         // A bell left in from before the setting changed still needs one frame at rest (issue 2431).
         if strength == magnify::Strength::Off {
+            self.leave_watch = None;
             if self.presence.is_in() {
                 self.presence.leave(self.now_ms());
                 cx.notify();
@@ -690,28 +828,86 @@ impl MiddleIsland {
         self.pointer_x = Some(x);
         if entering {
             // the setting is looked at when the bell starts, not on every mouse event (it is a system call)
-            self.presence.set_duration(plan::hover_duration(crate::settings::animations()));
+            self.presence.set_duration(bell_duration(cx));
             self.presence.set_bounce(plan::lively_bounce(cx.try_global::<crate::settings::Settings>()), now);
             self.presence.enter(now);
         }
+        self.ensure_leave_watch(cx);
         // a hair of movement while the bell is settled is not worth a frame: the sizes would not differ by a pixel
         if move_needs_frame(strength, entering, delta, self.presence.settled(now)) {
             cx.notify();
         }
     }
 
-    fn pointer_left(&mut self, cx: &mut Context<Self>) {
+    /// Starts a lightweight poll while magnification is active so a swallowed `WM_MOUSELEAVE` cannot leave icons stuck zoomed;
+    /// stops and drops itself as soon as the bell leaves, keeping zero timers at rest (issue 6338).
+    fn ensure_leave_watch(&mut self, cx: &mut Context<Self>) {
+        if self.leave_watch.is_some() || !self.presence.is_in() {
+            return;
+        }
+        self.leave_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LEAVE_WATCH_EVERY).await;
+                let keep = this.update(cx, |me, cx| {
+                    me.reconcile_pointer(true, cx);
+                    if me.presence.is_in() || me.frozen.is_some() {
+                        true
+                    } else {
+                        me.leave_watch = None;
+                        false
+                    }
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Checks the real OS cursor window and button state against the island's magnification and frozen press state (issue 6338).
+    /// Pass `notify = false` when calling from `render`, which is already painting the current frame.
+    fn reconcile_pointer(&mut self, notify: bool, cx: &mut Context<Self>) {
+        if hit::should_unfreeze(self.frozen.is_some(), self.drag.is_some(), rf_win::dock::panel::any_button_down()) {
+            self.frozen = None;
+            if notify {
+                cx.notify();
+            }
+        }
+        if hit::should_leave_magnify(
+            self.presence.is_in(),
+            self.drag.is_some(),
+            self.drag_over,
+            hit::pointer_over_window(self.glass.borrow().hwnd()),
+        ) {
+            self.finish_pointer_left(notify, cx);
+        }
+    }
+
+    /// Collapses magnification and clears hover/freeze state when the pointer leaves the island.
+    fn finish_pointer_left(&mut self, notify: bool, cx: &mut Context<Self>) {
         // (an icon in the hand keeps the bell where it was held: the pointer is captured, and the drag ends with the button)
         if self.drag.is_some() {
             return;
         }
-        self.frozen = None;
+        self.leave_watch = None;
+        let mut changed = self.frozen.take().is_some();
+        if self.hover_ix.take().is_some() {
+            hover_preview::icon_hover(None, cx);
+            changed = true;
+        }
         if self.presence.is_in() {
             let now = self.now_ms();
-            self.presence.set_duration(plan::hover_duration(crate::settings::animations()));
+            self.presence.set_duration(bell_duration(cx));
             self.presence.leave(now);
+            changed = true;
+        }
+        if notify && changed {
             cx.notify();
         }
+    }
+
+    fn pointer_left(&mut self, cx: &mut Context<Self>) {
+        self.finish_pointer_left(true, cx);
     }
 
     /// A button went down on the dock: the icons stand still until it is up.
@@ -720,14 +916,30 @@ impl MiddleIsland {
         self.frozen = self.bell_x.or(self.pointer_x).map(|x| (x, self.presence.value(now)));
     }
 
-    /// A left button went down at `at` (the window's logical px), either on the empty glass or on an item-aligned strip at the screen edge.
-    /// The second click on the empty glass shows the desktop; an edge strip is routed to its item. The icons stand still either way.
+    /// A point of the window in the axes the island is worked out in: along the dock's edge, and down towards it.
+    fn on_dock_axes(&self, at: Point<Pixels>, cx: &App) -> Point<Pixels> {
+        let (x, y) = rf_win::dock::layout::view_point((f32::from(at.x), f32::from(at.y)), self.last_view, host::dock_edge(cx));
+        point(px(x), px(y))
+    }
+
+    /// A left button went down at `at` (the window's logical px), either on the empty glass or in the room round an item.
+    /// The second click on the empty glass, the gaps between icons included, shows the desktop; the room is routed to its item. The icons
+    /// stand still either way.
     fn pressed_at(&mut self, at: Point<Pixels>, clicks: usize, cx: &mut Context<Self>) {
         let raw_at = at;
-        let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
+        let at = self.on_dock_axes(at, cx);
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        let edge_ix = super::empty::edge_owner(&self.last_icons, point, self.last_edge);
+        if self.over_leading(point.0) {
+            return;
+        }
+        // (a press the icon itself has taken, just before this, is not the room's as well)
+        self.gap_click = None;
+        // (with the switch on, the gap is the nearer icon's like the rest of its room: no wait, and no double click of its own)
+        let at_once = cx.try_global::<Settings>().is_some_and(|s| s.dock_gap_click_at_once);
+        self.gap_pressed = !at_once && self.press_at.is_none() && super::empty::in_gap(self.last_glass, &self.last_icons, point);
+        let rooms = self.press_at.is_none() && !(self.gap_pressed && clicks > 1);
+        let edge_ix = if rooms { super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) } else { None };
         self.edge_pressed_ix = edge_ix;
         if let Some(ix) = edge_ix {
             self.item_pressed(ix, raw_at, cx);
@@ -748,22 +960,47 @@ impl MiddleIsland {
     /// icon in the hand is first moved to where the button came up, so that a release well outside the dock (the moves out there are not
     /// delivered) puts it back instead of dropping it at the last place it was seen.
     fn released_at(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
+        let at = self.on_dock_axes(at, cx);
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        let edge_release = super::empty::edge_owner(&self.last_icons, point, self.last_edge);
+        let edge_release = if self.over_leading(point.0) { None } else { super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) };
         let edge_down = self.edge_pressed_ix.take().or_else(|| {
             edge_release.filter(|ix| self.press_at.is_some_and(|(pressed_ix, _, _)| pressed_ix == *ix))
         });
-        let edge_click = edge_down.filter(|ix| super::empty::item_at_edge(&self.last_icons, point, self.last_edge) == Some(*ix));
+        let edge_click = edge_down.filter(|ix| super::empty::item_at(&self.last_icons, point, self.last_glass[1], self.last_edge) == Some(*ix));
         let now = self.now_ms();
         if let Some(d) = self.drag.as_mut() {
             d.moved(f32::from(at.x) / k, f32::from(at.y) / k, self.last_glass, &self.last_slots, now);
         }
         self.released(cx);
         if let Some(ix) = edge_click {
-            self.click(ix, cx);
+            // (a press that became a drag is not a click: `click` answers that at once)
+            if self.gap_pressed && !self.swallow_click {
+                self.click_after_double(ix, cx);
+            } else {
+                self.click(ix, cx);
+            }
         }
+    }
+
+    /// A click in the gap beside the icon `ix`: the icon's once no second click is likely to follow. The items can change in the
+    /// meantime, so it is found again by what it is.
+    ///
+    /// WHY NOT the whole double-click time: it is half a second by default, and a program beside whose icon one clicked seemed to open
+    /// late (Discord, 1.3.5-beta.2). The second click of a double click comes sooner than this; a slower one still shows the desktop,
+    /// after the icon's click.
+    fn click_after_double(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(ix).cloned() else { return };
+        // SAFETY: it reads a system setting and takes nothing.
+        let wait = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }.min(GAP_WAIT_MS);
+        self.gap_click = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(u64::from(wait))).await;
+            let _ = this.update(cx, |me, cx| {
+                if let Some(ix) = me.items.iter().position(|i| same_item(i, &item)) {
+                    me.click(ix, cx);
+                }
+            });
+        }));
     }
 
     fn released(&mut self, cx: &mut Context<Self>) {
@@ -780,7 +1017,7 @@ impl MiddleIsland {
 
     /// A button went down on the icon `ix`: it dips until the button is up (`released`).
     fn item_pressed(&mut self, ix: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
+        let at = self.on_dock_axes(at, cx);
         let k = host::size_on(self.mon, cx);
         self.press_at = Some((ix, f32::from(at.x) / k, f32::from(at.y) / k));
         self.swallow_click = false;
@@ -791,38 +1028,92 @@ impl MiddleIsland {
         }
     }
 
+    /// The set of docks changed: which dock holds a pin given to one screen is worked out again. Nothing is read while there is no
+    /// such pin.
+    pub(super) fn docks_changed(&mut self, cx: &mut Context<Self>) {
+        self.sort_pins(cx);
+    }
+
+    /// Works out again which dock holds each pin given to one screen, from the pins as they were read last and the docks and
+    /// monitors there are now (`own_pins::screen_pins`), off the UI thread: when the docks change, when a read of the pins has
+    /// come, and at each look. The file is not read for it. A monitor that comes on while the dock starts gets its dock after
+    /// the first read began: that read's answer had its pins on the main dock, and they stayed there.
+    fn sort_pins(&mut self, cx: &mut Context<Self>) {
+        if !self.mon.is_home() || self.given.is_empty() {
+            return;
+        }
+        let docks = host::secondary_dock_monitors(cx);
+        cx.spawn(async move |_, cx| {
+            let sorted_for = docks.clone();
+            let given = cx.background_executor().spawn(async move { super::own_pins::screen_pins(&docks) }).await;
+            let _ = cx.update(|cx| {
+                // (the docks changed meanwhile: that change has asked again, and this answer is not the one to show)
+                if sorted_for != host::secondary_dock_monitors(cx) {
+                    return;
+                }
+                for (_, island) in host::middle_islands(cx) {
+                    island.update(cx, |o, cx| if o.given != given { o.given.clone_from(&given); o.refresh(cx) });
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Reads the pins again now (the dock's own list was just changed from the app menu), off the UI thread. The home dock's island
     /// reads and hands the list to the others; asked of another island it does nothing.
     pub fn reload_pins(&mut self, cx: &mut Context<Self>) {
         if !self.mon.is_home() {
             return;
         }
+        let docks = host::secondary_dock_monitors(cx);
         cx.spawn(async move |this, cx| {
-            let (pins, left) = cx.background_executor().spawn(async { (super::own_pins::effective_pins(), super::own_pins::left_launchers()) }).await;
-            let _ = this.update(cx, |me, cx| me.take_pins(pins, left, cx));
+            let (pins, left, given) = cx.background_executor().spawn(async move { (super::own_pins::effective_pins(), super::own_pins::left_launchers(), super::own_pins::screen_pins(&docks)) }).await;
+            let _ = this.update(cx, |me, cx| me.take_pins(pins, left, given, cx));
         })
         .detach();
     }
 
     /// The pin list just read (by the home dock's island): shown, and handed to the islands of the other docks.
-    fn take_pins(&mut self, pins: Vec<PinnedApp>, left: Vec<PinnedApp>, cx: &mut Context<Self>) {
+    fn take_pins(&mut self, pins: Vec<PinnedApp>, left: Vec<PinnedApp>, given: Vec<(PinnedApp, Option<String>)>, cx: &mut Context<Self>) {
         for (id, other) in host::middle_islands(cx) {
             if id != self.mon {
-                let (list, own) = (pins.clone(), left.clone());
-                other.update(cx, |o, cx| o.set_pins(list, own, cx));
+                let (list, own, given) = (pins.clone(), left.clone(), given.clone());
+                other.update(cx, |o, cx| o.set_pins(list, own, given, cx));
             }
         }
-        self.set_pins(pins, left, cx);
+        self.set_pins(pins, left, given, cx);
+        // (the read was told the docks there were when it began)
+        self.sort_pins(cx);
     }
 
     /// A new pin list: the island is rebuilt when it differs from the one it has (or it has none yet).
-    fn set_pins(&mut self, pins: Vec<PinnedApp>, left: Vec<PinnedApp>, cx: &mut Context<Self>) {
-        if !self.pins_loaded || self.pins != pins || self.left_own != left {
+    fn set_pins(&mut self, pins: Vec<PinnedApp>, left: Vec<PinnedApp>, given: Vec<(PinnedApp, Option<String>)>, cx: &mut Context<Self>) {
+        if !self.pins_loaded || self.pins != pins || self.left_own != left || self.given != given {
             self.pins = pins;
             self.left_own = left;
+            self.given = given;
             self.pins_loaded = true;
             self.refresh(cx);
         }
+    }
+
+    /// The pins given to one screen, told apart for this dock: the ones it holds, and the ones another dock holds.
+    fn screen_pins(&self, cx: &App) -> (Vec<PinnedApp>, Vec<PinnedApp>) {
+        // (a dock that is still being made is not in the host's list and has no name yet: until it is, it holds none of them)
+        let name = host::monitor_name_on(self.mon, cx);
+        split_given(&self.given, self.mon.is_home(), name.as_deref(), pins_main_only(cx))
+    }
+
+    /// What the app's menu offers about this dock's screen (`appmenu::with_screen_row`): nothing with one dock only, or with the
+    /// pins on the main screen only (a screen's own pin would be nowhere to see: issue 1644); else whether the app's pin, or its
+    /// launcher on the left island, is this screen's.
+    pub(super) fn pin_screen(&self, app: &rf_win::dock::DockApp, cx: &App) -> Option<bool> {
+        if host::dock_count(cx) <= 1 || pins_main_only(cx) {
+            return None;
+        }
+        // (only a pin's own app: a running app that merely has a launcher's name and start, a browser's site window beside the
+        // browser, is offered "this screen only" like any app that is not pinned)
+        Some(app.pinned && self.screen_pins(cx).0.iter().any(|p| is_pin(app, p)))
     }
 
     /// The pin list and whether one was read yet: what an island opened later starts with.
@@ -861,6 +1152,32 @@ impl MiddleIsland {
         !same
     }
 
+    /// Marks the icons of the apps whose lone window has another icon than the one that was read (a group is pictured after its app, see
+    /// `iconload`); the old picture stays until the new one is there. Whether there are any.
+    fn take_window_icons(&mut self, items: &[DockItem]) -> bool {
+        let mut any = false;
+        let mut seen = std::collections::HashMap::new();
+        for item in items {
+            let DockItem::App(a) = item else { continue };
+            let [hwnd] = a.windows[..] else { continue };
+            let (now, before) = (rf_win::dock::iconwatch::generation(hwnd), self.icon_seen.get(&hwnd).copied().unwrap_or(0));
+            let mut known = now;
+            if now != before {
+                let key = format!("app:{}", a.key);
+                super::icons::forget_shared(&key);
+                if self.icons.mark_stale_key(&key) {
+                    any = true;
+                } else {
+                    // (its first picture is still on its way: the next change of the list looks again)
+                    known = before;
+                }
+            }
+            seen.insert(hwnd, known);
+        }
+        self.icon_seen = seen;
+        any
+    }
+
     fn icon_for(&self, ix: usize, logical_px: f32, cx: &App) -> Option<std::sync::Arc<RenderImage>> {
         let (key, _) = self.icon_srcs.get(ix)?.as_ref()?;
         match self.levels.get(key) {
@@ -892,12 +1209,14 @@ impl MiddleIsland {
         self.min_told = Some(now);
         let compact_frame;
         let spans = if thin {
-            compact_frame = sq.compact_frame(&Frame::at_rest(&self.rest_items, rest_width), &self.slots);
+            let frame = sq.compact_frame(&Frame::at_rest(&self.rest_items, rest_width), &self.slots);
+            compact_frame = if host::leading_is_merged(self.mon, cx) { plan::align_leading(frame) } else { frame };
             glass.top = glass.bottom - rf_win::dock::layout::px(rf_win::dock::thin::THIN_HEIGHT, unit);
             &compact_frame.spans
         } else {
             &self.rest_items
         };
+        let prefix = host::leading_width_on(self.mon, cx);
         let mut targets = Vec::new();
         if away {
             // no icon to fly to is on screen: an empty rectangle makes Windows drop the flight (see `dock::attention`)
@@ -908,8 +1227,8 @@ impl MiddleIsland {
         } else {
             for (item, &(x, w)) in self.items.iter().zip(spans) {
                 let DockItem::App(a) = item else { continue };
-                let (left, right) = min_target_span(glass.left, x, w, unit);
-                let r = rf_win::dock::layout::edge_axes(rf_win::dock::layout::Rect::new(left, glass.top, right, glass.bottom), edge);
+                let (left, right) = min_target_span(glass.left, prefix + x, w, unit);
+                let r = rf_win::dock::layout::edge_axes_back(rf_win::dock::layout::Rect::new(left, glass.top, right, glass.bottom), edge);
                 targets.extend(a.windows.iter().map(|&h| (h, [r.left, r.top, r.right, r.bottom])));
             }
         }
@@ -925,7 +1244,7 @@ impl MiddleIsland {
             && super::thin::keep_thin_on_hover(self.mon, cx);
         let (x, w) = anchor_span(&self.rest_items, &self.slots, ix, compact_thin, super::thin::squeeze(self.mon, cx), self.width())?;
         let glass = host::visible_glass_rect_on(self.mon, Kind::Middle, cx)?;
-        Some(screen_center_x(if host::vertical(cx) { glass.top } else { glass.left }, x, w, host::env_on(self.mon, cx).unit()))
+        Some(screen_center_x(if host::vertical(cx) { glass.top } else { glass.left }, host::leading_width_on(self.mon, cx) + x, w, host::env_on(self.mon, cx).unit()))
     }
 
     /// The wheel was turned over item `ix`: a running app's own sound level goes a step up or down for each notch (issue 21: "control
@@ -956,8 +1275,9 @@ impl MiddleIsland {
             return;
         }
         let key = a.key.clone();
+        let step = super::right::wheel_step(cx.try_global::<Settings>(), target == WheelTarget::Overall);
         if target == WheelTarget::Overall {
-            if let Some((volume, muted)) = super::right::turn_system_volume(notches) {
+            if let Some((volume, muted)) = super::right::turn_system_volume(notches, step) {
                 self.volume_shown(key, Some(rf_win::appvolume::Level { volume, muted }), cx);
             }
             return;
@@ -967,7 +1287,7 @@ impl MiddleIsland {
         let mut all: Vec<isize> = self.last_groups.iter().flat_map(|(_, tasks)| tasks.iter().map(|t| t.hwnd)).collect();
         all.extend(self.items.iter().filter_map(|i| if let DockItem::App(a) = i { Some(a.windows.iter().copied()) } else { None }).flatten());
         cx.spawn(async move |this, cx| {
-            let level = cx.background_executor().spawn(async move { rf_win::appvolume::nudge(&mine, &all, notches) }).await;
+            let level = cx.background_executor().spawn(async move { rf_win::appvolume::nudge(&mine, &all, notches, i32::from(step)) }).await;
             let _ = this.update(cx, |me, cx| me.volume_shown(key, level, cx));
         })
         .detach();
@@ -998,15 +1318,22 @@ impl MiddleIsland {
         if self.drag.is_some() {
             return;
         }
+        // GPUI keeps its last `mouse_position` on `MouseExited`, so shrink-frame hit tests can spuriously re-fire
+        // `on_hover(true)` after the pointer already moved onto another window (issue 6338).
+        if on && hit::pointer_over_window(self.glass.borrow().hwnd()) == Some(false) {
+            return;
+        }
         // (with "Highlight" the plate follows the pointer: the island is drawn again)
-        if cx.global::<Settings>().dock_magnify.highlights() {
+        if cx.global::<Settings>().dock_hover().highlights() {
             cx.notify();
         }
         if on {
             self.hover_ix = Some(ix);
             let info = match (self.items.get(ix), self.icon_anchor_x(ix, cx)) {
                 (Some(DockItem::App(a)), Some(anchor_x)) if a.running() => {
-                    Some(hover_preview::IconInfo { app: a.clone(), icon: self.icon_for(ix, 48.0, cx), icon_small: self.icon_for(ix, 16.0, cx), anchor_x, glass: self.glass.clone() })
+                    let s = cx.global::<crate::settings::Settings>();
+                    let reach = rf_win::dock::preview::icon_reach(s.dock_magnify.strength().peak(), BASELINE + if s.dock_labels { LABEL_H } else { 0.0 });
+                    Some(hover_preview::IconInfo { app: a.clone(), icon: self.icon_for(ix, 48.0, cx), icon_small: self.icon_for(ix, 16.0, cx), anchor_x, reach, glass: self.glass.clone() })
                 }
                 _ => None,
             };
@@ -1068,12 +1395,18 @@ impl MiddleIsland {
         app_menu::open(app_menu::MenuRequest { app: app.clone(), icon: self.icon_for(ix, 18.0, cx), anchor_x, glass: self.glass.clone() }, cx);
     }
 
+    /// Whether `x` (dock units) is over the shared island's leading row: Start, search and the left launchers answer their own clicks.
+    fn over_leading(&self, x: f32) -> bool {
+        self.rest_prefix > 0.0 && x < self.last_glass[0] + self.rest_prefix
+    }
+
     /// A right click anywhere in the dock's window at `at` (logical px of the window): on the empty glass - or anywhere on the island
     /// with Shift held - opens the dock's menu (`island_menu`: Task Manager, the dock's quick switches). Without Shift, a click on an
-    /// icon (or its running mark) opens that app's menu.
+    /// icon or above or below it opens that app's menu; the gap between two icons is the glass's.
     fn row_right_click(&mut self, at: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
-        let at = if host::vertical(cx) { point(at.y, at.x) } else { at };
-        if self.right.row_up() || self.drag.is_some() {
+        let at = self.on_dock_axes(at, cx);
+        let taken = std::mem::take(&mut self.icon_took);
+        if self.right.row_up() || self.drag.is_some() || taken {
             return;
         }
         let open_glass = |me: &Self, cx: &mut App| {
@@ -1099,9 +1432,14 @@ impl MiddleIsland {
         }
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        // the running mark under an icon is outside the icon's element (so the icon's own handler did not hear this click) but it is
+        if self.over_leading(point.0) {
+            return;
+        }
+        // the room above and below an icon is outside the icon's element (so the icon's own handler did not hear this click) but it is
         // the icon's: its menu
-        if let Some(ix) = super::empty::mark_owner(&self.last_icons, point) {
+        if super::empty::in_gap(self.last_glass, &self.last_icons, point) {
+            open_glass(self, cx);
+        } else if let Some(ix) = super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) {
             self.right_click(ix, cx);
         } else if super::empty::middle_is_empty(self.last_glass, &self.last_icons, point) {
             open_glass(self, cx);
@@ -1140,7 +1478,7 @@ impl MiddleIsland {
                 }
                 let Some(DockItem::App(app)) = me.items.get(ix) else { return };
                 let foreground = rf_win::dock::foreground_root();
-                if let rf_win::dock::ClickAction::Raise(h) = model::click_action(&app.windows, foreground, rf_win::window::is_minimized(foreground)) {
+                if let rf_win::dock::ClickAction::Raise(h) = model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground)) {
                     std::thread::spawn(move || rf_win::dock::launch::activate(h));
                 }
             });
@@ -1232,10 +1570,23 @@ impl MiddleIsland {
         }
     }
 
+    /// Only the click borrows the window. Its previews and its menu still belong to rustyfiles' own icon (6700).
+    pub(super) fn target_for_click(&self, app: &mut rf_win::dock::DockApp, cx: &gpui::App) {
+        let default_fm = crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed);
+        // Catching Explorer also sends the pin to Home, even when Windows still opens folders (6392, 6700).
+        let catch = cx.try_global::<Settings>().is_some_and(|s| s.catch_explorer_windows);
+        if let Some(hwnd) = explorer_restore(app, default_fm, catch, || self.pin_of(app), &self.last_groups, |h| {
+            rf_win::window::is_file_manager(h) && rf_win::window::is_minimized(h)
+        }) {
+            app.windows.push(hwnd);
+        }
+    }
+
     /// A click on an app: what it does is `model::click_action`'s, how the icon answers is `feedback::answer`'s.
-    fn click_app(&mut self, ix: usize, app: rf_win::dock::DockApp, cx: &mut Context<Self>) {
+    fn click_app(&mut self, ix: usize, mut app: rf_win::dock::DockApp, cx: &mut Context<Self>) {
+        self.target_for_click(&mut app, cx);
         let foreground = rf_win::dock::foreground_root();
-        let action = model::click_action(&app.windows, foreground, rf_win::window::is_minimized(foreground));
+        let action = model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground));
         // (an app that is not running and cannot be started: nothing to do, as before)
         if action == rf_win::dock::ClickAction::Start && app.launch.is_none() {
             return;
@@ -1248,7 +1599,8 @@ impl MiddleIsland {
             feedback::Answer::Start => {
                 // the start tells how it went from its own thread; a failure shakes the icon
                 let (tx, rx) = futures::channel::oneshot::channel::<Option<String>>();
-                super::actions::click_app_reporting(&app, foreground, move |result| {
+                let here = super::open_here::wish_with(self.mon, &app, || self.pin_of(&app), cx);
+                super::actions::click_app_reporting(&app, foreground, here, move |result| {
                     let _ = tx.send(result);
                 });
                 let failed = key.clone();
@@ -1293,7 +1645,7 @@ impl MiddleIsland {
     /// held).
     fn drag_pointer(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
         let k = host::size_on(self.mon, cx);
-        let pos = if host::vertical(cx) { point(ev.position.y, ev.position.x) } else { ev.position };
+        let pos = self.on_dock_axes(ev.position, cx);
         let (x, y) = (f32::from(pos.x) / k, f32::from(pos.y) / k);
         let left = ev.pressed_button == Some(MouseButton::Left);
         if self.drag.is_none() {
@@ -1318,7 +1670,7 @@ impl MiddleIsland {
         let now = self.now_ms();
         // the magnification follows the icon in the hand as it follows the pointer; it was held where the button went down
         let margin = host::insets_on(self.mon, Kind::Middle, cx).margins[if host::vertical(cx) { 1 } else { 0 }];
-        let bx = (f32::from(pos.x) - margin) / k;
+        let bx = (f32::from(pos.x) - margin) / k - host::leading_width_on(self.mon, cx);
         let bell_moved = self.pointer_x.is_none_or(|old| (old - bx).abs() > 0.25);
         self.pointer_x = Some(bx);
         let slid = self.drag.as_mut().is_some_and(|d| d.moved(x, y, self.last_glass, &self.last_slots, now));
@@ -1334,7 +1686,8 @@ impl MiddleIsland {
         if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_lock_icons) {
             return;
         }
-        let dur = if crate::settings::animations() { reorder::SLIDE_MS } else { 0 };
+        let speed = plan::animation_speed(cx.try_global::<crate::settings::Settings>());
+        let dur = if crate::settings::animations() { plan::paced(reorder::SLIDE_MS, speed) } else { 0 };
         let bounce = plan::lively_bounce(cx.try_global::<crate::settings::Settings>());
         let Some(drag) = reorder::Drag::begin(reorder::kinds(&self.items), ix, x, &self.last_slots, dur, bounce) else { return };
         self.drag = Some(drag);
@@ -1431,6 +1784,29 @@ impl MiddleIsland {
         cx.notify();
     }
 
+    /// A launcher of the left island was dragged to another place there (`from` -> `to` within `left_pins`). The island's own launchers
+    /// stand first and have a list of their own in `dock-pins.json`; behind them are this island's pins that are not running, whose
+    /// order is the pin list's (the running pins keep their slots). A launcher stays among its kind: dragged past the last one it
+    /// stops there.
+    pub(super) fn reorder_left_pin(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let own_n = self.left_own_n(cx).min(self.left_pins.len());
+        let Some(to) = left_destination(own_n, self.left_pins.len(), from, to) else { return };
+        if from < own_n {
+            let (app, target) = (self.left_pins[from].0.clone(), self.left_pins[to].0.clone());
+            super::reorder::move_item(&mut self.left_own, from, to);
+            self.apply(self.last_groups.clone(), self.last_foreground, cx);
+            super::own_pins::move_left(app, target, cx);
+            return;
+        }
+        let idle: Vec<rf_win::dock::DockApp> = self.left_pins[own_n..].iter().map(|(a, _, _)| a.clone()).collect();
+        let Some(order) = left_pin_order(&self.pins, &idle, from - own_n, to - own_n) else { return };
+        let before: Vec<String> = self.pins.iter().map(|p| p.name.clone()).collect();
+        let placed: Vec<rf_win::dock::pinorder::Placed> = order.iter().map(|&i| rf_win::dock::pinorder::Placed::Existing(i)).collect();
+        self.pins = order.iter().map(|&i| self.pins[i].clone()).collect();
+        self.apply(self.last_groups.clone(), self.last_foreground, cx);
+        super::own_pins::set_order(placed, before, cx);
+    }
+
     /// A drop changed the order: the model is changed here and now (so that nothing flickers back while the file is written), the island is
     /// rebuilt from the task list it last saw, and the pin file is written on a worker thread.
     fn commit_drop(&mut self, landing: Landing, cx: &mut Context<Self>) {
@@ -1460,10 +1836,41 @@ impl MiddleIsland {
         }
     }
 
-    fn middle_click(&mut self, ix: usize) {
-        if let Some(DockItem::App(app)) = self.items.get(ix) {
-            super::actions::middle_click_app(app);
+    /// The middle button came up at `at` (the window's logical px): in the room round an icon it is that icon's click.
+    fn row_middle_click(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.icon_took) {
+            return;
         }
+        let at = self.on_dock_axes(at, cx);
+        let k = host::size_on(self.mon, cx);
+        let point = (f32::from(at.x) / k, f32::from(at.y) / k);
+        if self.over_leading(point.0) {
+            return;
+        }
+        if let Some(ix) = super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) {
+            self.middle_click(ix, cx);
+        }
+    }
+
+    /// A middle click on item `ix`: another instance, or with `dock_middle_click_end_task` on, the end of a running app's task
+    /// (issue 4209); otherwise with `dock_middle_click_close` on, the close of its last-used window, as main's middle click does.
+    fn middle_click(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(DockItem::App(app)) = self.items.get(ix) else { return };
+        if middle_click_job(cx.try_global::<Settings>(), app.running()) == MiddleClick::EndTask {
+            super::actions::end_task_app(rf_win::dock::winops::refs(&app.windows), app.name.clone());
+            return;
+        }
+        let close = cx.global::<Settings>().dock_middle_click_close;
+        match model::icon_middle_click(!app.windows.is_empty(), close) {
+            model::IconMiddleClick::CloseLast => super::actions::close_last_window(app),
+            model::IconMiddleClick::NewInstance => super::actions::middle_click_app(app, super::open_here::wish_with(self.mon, app, || self.pin_of(app), cx)),
+        }
+    }
+
+    /// The pin an app of this dock is started by, when it has one: what tells the app's windows from others (`model::pin_matches`).
+    pub(super) fn pin_of(&self, app: &rf_win::dock::DockApp) -> Option<PinnedApp> {
+        let launch = app.launch.as_ref()?;
+        self.left_own.iter().chain(&self.pins).find(|p| p.launch == *launch).cloned()
     }
 }
 
@@ -1496,6 +1903,20 @@ fn move_needs_frame(strength: magnify::Strength, entering: bool, delta: f32, set
     strength != magnify::Strength::Off && (entering || !settled || delta >= MIN_MOVE)
 }
 
+/// The extra pointer-region boxes of a frame (icons standing out of the glass, posed icons, and the strips from each icon down to
+/// the window edge), converted once from dock units into physical device pixels.
+fn region_boxes(
+    out_of_glass: &[[f32; 4]],
+    posed: &[[f32; 4]],
+    icons: &[super::empty::IconBox],
+    edge: f32,
+    scale: f32,
+    physical: impl Fn([f32; 4]) -> [f32; 4],
+) -> Vec<[f32; 4]> {
+    let edge_boxes = super::empty::edge_boxes(icons, edge);
+    out_of_glass.iter().chain(posed).chain(&edge_boxes).map(|b| physical(plan::to_device(*b, scale))).collect()
+}
+
 fn icon_count(slots: &[Slot]) -> usize {
     slots.iter().filter(|s| **s == Slot::Icon).count()
 }
@@ -1505,6 +1926,8 @@ fn icon_count(slots: &[Slot]) -> usize {
 fn item_icons(item: &DockItem) -> Option<Vec<IconSource>> {
     match item {
         DockItem::App(a) => Some(a.icon_chain()),
+        // (the program it starts, and Windows' own while that has no icon to give; issue 6649)
+        DockItem::Place(p @ Place::TaskManager) => Some(crate::settings::task_manager_program().map(IconSource::File).into_iter().chain([p.icon_source()]).collect()),
         DockItem::Place(p) => Some(vec![p.icon_source()]),
         DockItem::Separator => None,
     }
@@ -1526,9 +1949,23 @@ fn icon_sources(items: &[DockItem]) -> Vec<Option<(String, Vec<IconSource>)>> {
         .collect()
 }
 
+/// Whether a load of the icon `key`, `asked` with these sources, still is that icon's picture: the item that has the key `now`
+/// (of two that share it the first, the one `load_icons` asks for) has the same [`icon_shape`], not counting a source the load was
+/// given in front (the Recycle Bin's state). An icon no item has is left to [`asks_again`] for when one comes. Pure.
+fn load_stands(now: &[Option<(String, Vec<IconSource>)>], key: &str, asked: &[IconSource]) -> bool {
+    now.iter().flatten().find(|(k, _)| k == key).is_none_or(|(_, srcs)| icon_shape(&asked[asked.len().saturating_sub(srcs.len())..]) == icon_shape(srcs))
+}
+
+/// Whether an item's icon is asked for again when the island's items change: `before` is the shape it had a moment ago, `None` when
+/// the item was not there. An item that comes back is asked for too: its picture may have been made while another app's window stood
+/// under it (a browser's site, born under the browser's id), and nothing else would ever replace it. Pure.
+fn asks_again(before: Option<&(Option<&IconSource>, usize, isize)>, now: &[IconSource]) -> bool {
+    before.is_none_or(|shape| *shape != icon_shape(now))
+}
+
 /// What a chain's icon can depend on, apart from the cache key: the source it starts with and the windows that can supply one. A group
 /// of several windows is pictured after the app whatever its order; a lone window may bring its own. Pure.
-fn icon_shape(srcs: &[IconSource]) -> (Option<&IconSource>, usize, isize) {
+pub(super) fn icon_shape(srcs: &[IconSource]) -> (Option<&IconSource>, usize, isize) {
     let windows: Vec<isize> = srcs.iter().filter_map(|s| match s {
         IconSource::Window(h) => Some(*h),
         _ => None,
@@ -1544,6 +1981,15 @@ fn icon_shape(srcs: &[IconSource]) -> (Option<&IconSource>, usize, isize) {
 /// The identity every item's feedback is kept under (empty for the separator and the places), in the items' order.
 fn feel_keys(items: &[DockItem]) -> Vec<String> {
     items.iter().map(|i| if let DockItem::App(a) = i { feedback::key_of(a) } else { String::new() }).collect()
+}
+
+/// Whether two items are the same app or the same place, whatever has changed about it since (its windows, their titles).
+fn same_item(a: &DockItem, b: &DockItem) -> bool {
+    match (a, b) {
+        (DockItem::App(a), DockItem::App(b)) => feedback::key_of(a) == feedback::key_of(b),
+        (DockItem::Place(a), DockItem::Place(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// The name a placeholder takes its letter from.
@@ -1618,10 +2064,10 @@ impl Render for MiddleIsland {
         window.keep_left_to_right(true);
         let env = host::env_on(self.mon, cx);
         let mon = self.mon;
-        let vertical = host::vertical(cx);
+        let edge = host::dock_edge(cx);
+        let vertical = edge.is_vertical();
         // the One bar with window titles: a row of task buttons in the thin bar, which does not grow (thin.rs)
         let titles = super::thin::window_titles();
-        let physical = |b: [f32; 4]| if vertical { [b[1], b[0], b[3], b[2]] } else { b };
         // the dock's size factor: the arithmetic below is in dock units, a length is drawn as units times `k`
         let k = env.size;
         let u = move |v: f32| px(v * k);
@@ -1630,14 +2076,18 @@ impl Render for MiddleIsland {
         self.glass.borrow_mut().set_hidden(empty);
         // the palette follows the tone (what is behind the glass), the fill below it is the island's own while the glass is not running
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
-        let strength = cx.global::<Settings>().dock_magnify.strength();
+        let strength = cx.global::<Settings>().dock_hover().strength();
         // "Highlight": the icons do not grow, the one under the pointer stands on a plate as on Windows' taskbar
-        let highlight = cx.global::<Settings>().dock_magnify.highlights();
+        let highlight = cx.global::<Settings>().dock_hover().highlights();
         // (a file drag that ended or left the window without a drop on an icon: the magnification it held goes)
         if self.drag_over && !cx.has_active_drag() {
             self.drag_over = false;
             self.drag_raise = None;
             self.pointer_left(cx);
+        }
+        // Reconcile pointer presence on active frames too so a mid-animation exit starts shrinking on the very next vsync (issue 6338).
+        if self.presence.is_in() || self.frozen.is_some() {
+            self.reconcile_pointer(false, cx);
         }
         let now = self.now_ms();
         if !self.presence.settled(now) && self.frozen.is_none() {
@@ -1665,20 +2115,33 @@ impl Render for MiddleIsland {
             window.request_animation_frame();
         }
         let mut inset = host::insets_on(mon, Kind::Middle, cx);
-        inset.margins = inset.margins.map(|v| v / k);
-        if vertical { inset.margins = [inset.margins[1], inset.margins[0], inset.margins[3], inset.margins[2]]; }
+        inset.margins = rf_win::dock::layout::view_margins(inset.margins.map(|v| v / k), edge);
         inset.growth /= k;
         let [ml, _, mr, mb] = inset.margins;
         // The window may be narrower than the icons want (the side islands and the screen leave it less): lay the icons out for the
         // island's real width at rest (the window less its margins), so none falls outside it.
         let size = window.viewport_size();
-        let (physical_w, physical_h) = (f32::from(size.width) / k, f32::from(size.height) / k);
+        self.last_view = (f32::from(size.width), f32::from(size.height));
+        let (physical_w, physical_h) = (self.last_view.0 / k, self.last_view.1 / k);
         let (vw, vh) = if vertical { (physical_h, physical_w) } else { (physical_w, physical_h) };
         let real = vw - ml - mr;
-        let rest_width = if real > 0.0 { real.min(self.width()) } else { self.width() };
+        let merged = host::leading_is_merged(mon, cx);
+        let prefix = host::leading_width_on(mon, cx);
+        let rest_width = if merged { (real - prefix).clamp(0.0, self.width()) }
+            else if real > 0.0 { real.min(self.width()) } else { self.width() };
         let rest = if titles { plan::task_rest_layout(&self.slots, &self.running_flags(), rest_width) } else { plan::rest_layout(&self.slots, rest_width) };
         let compact = !titles && cx.try_global::<Settings>().is_some_and(super::thin::compact_wanted);
-        let entry_width = compact.then(|| (rest_width - rf_win::dock::thin::Squeeze::at(0.0).removed_width(&self.slots, &rest)) * host::env_on(mon, cx).unit());
+        let lead_removed_full = if merged {
+            host::left_island_on(mon, cx)
+                .map(|row| row.read(cx).leading_compact_removed(rf_win::dock::thin::Squeeze::at(0.0).icon, cx))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let entry_width = compact.then(|| {
+            (prefix - lead_removed_full + rest_width - rf_win::dock::thin::Squeeze::at(0.0).removed_width(&self.slots, &rest))
+                * host::env_on(mon, cx).unit()
+        });
         super::thin::set_entry_width(mon, entry_width, cx);
         // (a pressed button holds the sizes it went down with)
         let (pointer, height) = match self.frozen {
@@ -1695,10 +2158,41 @@ impl Render for MiddleIsland {
         } else {
             sq.bell(height)
         };
+        let lead_removed = if merged && compact && !sq.is_full() {
+            host::left_island_on(mon, cx)
+                .map(|row| row.read(cx).leading_compact_removed(sq.icon, cx))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let prefix_base = (prefix - lead_removed).max(0.0);
+        let raw_lead_grow = if merged && !titles && height > 0.0 && strength != magnify::Strength::Off {
+            pointer
+                .and_then(|x| host::left_island_on(mon, cx).map(|row| row.read(cx).leading_magnify_extra(x + prefix_base, height, strength, sq.icon, compact, cx)))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let max_lead_grow = inset.growth + (rest_width * 0.35).min(48.0);
+        let lead_grow = raw_lead_grow.min(max_lead_grow).max(0.0);
+        let lead_ratio = if raw_lead_grow > 0.001 { lead_grow / raw_lead_grow } else { 1.0 };
+        let prefix_now = prefix_base + lead_grow;
         let frame = match pointer {
             Some(x) if height > 0.0 && strength != magnify::Strength::Off => {
-                let x = if compact { sq.rest_pointer_x(x, rest_width, &self.slots, &rest) } else { x };
-                magnify::frame(&self.slots, &rest, rest_width, x, height, strength, rest_width + 2.0 * inset.growth)
+                let x = if compact {
+                    let shift = if merged { sq.removed_width(&self.slots, &rest) / 2.0 } else { 0.0 };
+                    sq.rest_pointer_x(x + shift, rest_width, &self.slots, &rest)
+                } else { x };
+                let limit = if merged { (rest_width + inset.growth - lead_grow).max(0.0) } else { rest_width + 2.0 * inset.growth };
+                if merged && lead_grow > 0.0 && limit < rest_width {
+                    let sizes: Vec<f32> = self.slots.iter().zip(&rest)
+                        .filter(|(s, _)| **s == Slot::Icon)
+                        .map(|(_, &(sx, sw))| sw * magnify::factor(x - (sx + sw / 2.0), strength, height))
+                        .collect();
+                    Frame { spans: magnify::fit(&self.slots, &sizes, limit), left: 0.0, width: limit }
+                } else {
+                    magnify::frame(&self.slots, &rest, rest_width, x, height, strength, limit)
+                }
             }
             _ => Frame::at_rest(&rest, rest_width),
         };
@@ -1708,8 +2202,19 @@ impl Render for MiddleIsland {
         let title_size = f32::from(
             cx.try_global::<crate::settings::Settings>().map_or(crate::settings::DOCK_WINDOW_TITLE_SIZE, |s| s.dock_window_title_size).clamp(10, 16),
         );
-        let baseline = BASELINE + if labels { LABEL_H } else { 0.0 };
-        let pic = if titles {
+        // (the full dock's is `BASELINE`; a thin one stands its icons lower, in the middle of its lower glass)
+        let baseline = sq.foot() + if labels { LABEL_H } else { 0.0 };
+        let frame = if merged { plan::align_leading(frame) } else { frame };
+        let app_removed = if compact && !sq.is_full() { sq.removed_width(&self.slots, &frame.spans) } else { 0.0 };
+        // Centre the compacted island symmetrically in both Separate islands and One island (RightIsland follows our trailing edge).
+        let compact_shift = if merged && compact && !sq.is_full() {
+            (lead_removed + app_removed) / 2.0
+        } else {
+            0.0
+        };
+        // App geometry is still relative to the app row; everything that uses window coordinates gets the same leading offset.
+        inset.margins[0] += compact_shift + prefix_now;
+        let mut pic = if titles {
             // (the thin glass, as `thin::picture` lays it at the thin end, with the buttons where the layout put them)
             plan::DockPicture {
                 glass: [ml, inset.margins[1] + MIDDLE_HEIGHT - rf_win::dock::thin::THIN_HEIGHT, rest_width, rf_win::dock::thin::THIN_HEIGHT],
@@ -1717,11 +2222,18 @@ impl Render for MiddleIsland {
                 out_of_glass: Vec::new(),
             }
         } else if compact {
-            super::thin::compact_picture(&frame, &self.slots, inset.margins, baseline, &sq)
+            let mut margins = inset.margins;
+            if merged {
+                margins[0] -= app_removed / 2.0;
+            }
+            super::thin::compact_picture(&frame, &self.slots, margins, baseline, &sq)
         } else {
             super::thin::picture(&frame, &self.slots, inset.margins, baseline, &sq)
         };
-        if self.rest_items != rest {
+        pic.glass[0] -= prefix_now;
+        pic.glass[2] += prefix_now;
+        if self.rest_items != rest || self.rest_prefix != prefix {
+            self.rest_prefix = prefix;
             self.min_told = None;
         }
         self.rest_items.clone_from(&rest);
@@ -1793,8 +2305,9 @@ impl Render for MiddleIsland {
 
         // the glass and the part of the window that takes the pointer follow the frame (only what moved is sent on)
         let scale = env.unit();
-        let edge_boxes: Vec<[f32; 4]> = super::empty::edge_boxes(&self.last_icons, vh).iter().map(|b| physical(plan::to_device(*b, scale))).collect();
-        let boxes: Vec<[f32; 4]> = pic.out_of_glass.iter().chain(&posed).chain(&edge_boxes).map(|b| physical(plan::to_device(*b, scale))).collect();
+        // (from the axes everything above is worked out in, the edge at the bottom, to the window's own, device px)
+        let physical = |b: [f32; 4]| rf_win::dock::layout::view_box(b, (physical_w * scale, physical_h * scale), edge);
+        let boxes = region_boxes(&pic.out_of_glass, &posed, &self.last_icons, vh, scale, &physical);
         let mut glass_px = plan::to_device(pic.glass, scale);
         // (the glass's bottom edge, which does not move while the dock grows or shrinks)
         let bottom_px = (pic.glass[1] + pic.glass[3]) * scale;
@@ -1818,11 +2331,36 @@ impl Render for MiddleIsland {
             super::thin::fit_glass(&mut glass_px, bottom_px, &sq, scale, full_px);
             glass_px[3] / env.scale
         };
+        let leading = if prefix > 0.0 {
+            host::left_island_on(mon, cx).map(|row| {
+                let end_px = (glass_px[1] + glass_px[3]) / env.scale;
+                row.update(cx, |v, _| {
+                    v.set_shared_room(prefix * k, glass_h);
+                    v.set_shared_magnify(pointer.map(|x| x + prefix_base), height * lead_ratio, strength, sq.icon, compact, baseline);
+                });
+                // (from the window's side facing the desktop to the glass's foot; the row stands its icons at the foot, `left.rs`)
+                let [x, y, w, h] = physical([pic.glass[0] * scale, 0.0, prefix_now * scale, end_px * env.scale]).map(|v| px(v / env.scale));
+                div().absolute().left(x).top(y).w(w).h(h).child(row)
+            })
+        } else { None };
         let physical_glass = physical(glass_px);
+        let unified_solid = host::unified_solid(cx);
+        let r_px = rf_win::dock::layout::px(radius(), scale) as f32;
+        let mut boxes = boxes;
+        if lead_grow > 0.0 {
+            let pop = (ICON_REST * (strength.peak() - 1.0) * height * lead_ratio + 4.0) * scale;
+            let lead_y = (glass_px[1] - pop).max(0.0);
+            boxes.push(physical([glass_px[0], lead_y, prefix_now * scale, glass_px[3] + (glass_px[1] - lead_y)]));
+        }
+        // In One island solid mode, square off the trailing Win32 hit-region corners so the seam against RightIsland never pinches.
+        if unified_solid {
+            let strip_w = r_px.min(glass_px[2] * 0.5);
+            boxes.push(physical([glass_px[0] + glass_px[2] - strip_w, glass_px[1], strip_w, glass_px[3]]));
+        }
         // the New Year's snow on the glass as it is drawn in this frame (seasonal.rs); none while the merged bar has taken the glass
         let snow = (!empty && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(mon, cx))
-            .then(|| crate::seasonal::snow_cap(Some(physical_glass.map(|v| v / env.scale)), rf_win::dock::layout::px(radius(), scale) as f32 / env.scale, pal.mix < 0.5));
-        let parts = hit::parts(physical_glass, rf_win::dock::layout::px(radius(), scale) as f32, &boxes, (physical_w * scale).round() as i32, (physical_h * scale).round() as i32);
+            .then(|| crate::seasonal::snow_cap(Some(physical_glass.map(|v| v / env.scale)), r_px / env.scale, pal.mix < 0.5));
+        let parts = hit::parts(physical_glass, r_px, &boxes, (physical_w * scale).round() as i32, (physical_h * scale).round() as i32);
         host::set_middle_frame(mon, &self.glass, physical_glass, parts, cx);
         // side islands that are as tall as the dock (a setting) are as low as it is while it is thin
         host::set_side_squeeze(mon, &sq, cx);
@@ -1847,8 +2385,9 @@ impl Render for MiddleIsland {
                     .into_any_element(),
                 DockItem::Separator => div()
                     .absolute()
-                    .when(!vertical, |d| d.left(u(x)).bottom(u(mb + baseline + (ICON_REST - 36.0) * sq.icon / 2.0)).w(u(w)).h(u(36. * sq.icon)))
-                    .when(vertical, |d| d.top(u(x)).right(u(mb + baseline + (ICON_REST - 36.0) * sq.icon / 2.0)).h(u(w)).w(u(36. * sq.icon)))
+                    .map(|d| stand(d, edge, u(x), u(mb + baseline + (ICON_REST - 36.0) * sq.icon / 2.0)))
+                    .when(!vertical, |d| d.w(u(w)).h(u(36. * sq.icon)))
+                    .when(vertical, |d| d.h(u(w)).w(u(36. * sq.icon)))
                     .bg(pal.separator().hsla())
                     .into_any_element(),
                 DockItem::App(_) | DockItem::Place(_) if titles => {
@@ -1861,7 +2400,7 @@ impl Render for MiddleIsland {
                     let drawn_px = icon_side * scale;
                     let shown = self.icon_srcs.get(ix).and_then(|k| k.as_ref()).and_then(|(key, _)| self.levels.get(key).map(|l| l.pick(drawn_px).clone()).or_else(|| self.icons.get(key)));
                     let picture: AnyElement = match shown {
-                        Some(img) => gpui_kit::img(img).size_full().into_any_element(),
+                        Some(img) => gpui::img(img).size_full().into_any_element(),
                         None => div()
                             .size_full()
                             .rounded(u(icon_side * 0.22))
@@ -1903,10 +2442,11 @@ impl Render for MiddleIsland {
                         .w(u(icon_side))
                         .h(u(icon_side))
                         .child(picture)
-                        .when_some(badge, |d, (img, side)| d.child(gpui_kit::img(img).absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(side))))
+                        // (the badge at the top right, the attention dot at the bottom right, as on the big icons: issue 3215)
+                        .when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().top(u(-1.0)).right(u(-1.0)).size(u(side))))
                         .when(wants, |d| {
                             let r = (icon_side * 0.34).clamp(6.0, 9.0);
-                            d.child(div().absolute().top(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
+                            d.child(div().absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
                         });
                     let hover_bg = pal.hover_fill().hsla();
                     div()
@@ -1970,7 +2510,9 @@ impl Render for MiddleIsland {
                                 (6.0, 3.0)
                             };
                             let (color, size) = if running {
-                                (pal.running_dot(wide).hsla(), 1.0)
+                                let accent = cx.try_global::<look::Env>().map_or(0x0078D4, |e| e.accent);
+                                let use_accent = cx.try_global::<Settings>().is_some_and(|s| s.dock_active_accent);
+                                (look::running_mark_color(pal, wide, accent, use_accent).hsla(), 1.0)
                             } else if let Some(phase) = mark {
                                 let (fade, size) = feedback::mark_look(phase);
                                 let mut c = pal.running_dot(false).hsla();
@@ -1989,7 +2531,12 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().bottom(u(2.0)).left(u(left)).w(u(dw)).h(u(dh)).rounded_full().bg(color))
                         })
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.item_pressed(ix, ev.position, cx)))
-                        .on_click(cx.listener(move |me, _, _, cx| me.click(ix, cx)))
+                        .on_click(cx.listener(move |me, ev, _, cx| {
+                            if !super::left::is_left_click(ev) { return; }
+                            // (the click is the icon's: `released_at`, which comes next, does not make another of the same press)
+                            me.press_at = None;
+                            me.click(ix, cx)
+                        }))
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill))
                         .on_drag_move::<ExternalPaths>(cx.listener(move |me, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                             me.drag_over_icon(ix, ev.bounds.contains(&ev.event.position), cx)
@@ -2000,9 +2547,13 @@ impl Render for MiddleIsland {
                             if ev.modifiers.shift {
                                 return;
                             }
+                            me.icon_took = true;
                             me.right_click(ix, cx);
                         }))
-                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, _| me.middle_click(ix)))
+                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| {
+                            me.icon_took = true;
+                            me.middle_click(ix, cx)
+                        }))
                         .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                         .into_any_element()
                 }
@@ -2015,8 +2566,8 @@ impl Render for MiddleIsland {
                     let under = shadow_o.zip(self.icon_srcs.get(ix).and_then(|k| k.as_ref())).and_then(|(o, (key, _))| Some((self.levels.get(key)?.shadow(drawn_px)?, o)));
                     let picture: AnyElement = match shown {
                         Some(img) => match under {
-                            Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui_kit::img(img).size_full()).into_any_element(),
-                            None => gpui_kit::img(img).size_full().into_any_element(),
+                            Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui::img(img).size_full()).into_any_element(),
+                            None => gpui::img(img).size_full().into_any_element(),
                         },
                         None => div()
                             .size_full()
@@ -2036,10 +2587,12 @@ impl Render for MiddleIsland {
                     // The badge and the attention dot are drawn on the picture as it is posed (grown, raised, moved), so they grow and move
                     // with the icon under the pointer; on the resting box they stayed behind while the icon rose over them.
                     let posed = w + 2.0 * grow * w;
-                    // an app whose window asks for attention (Discord on a message): a dot at the icon's top right, inside its box
+                    // an app whose window asks for attention (Discord on a message): a dot at the icon's bottom right, inside its box
                     let wants = matches!(item, DockItem::App(a) if self.wanting.contains(&a.key));
                     let dot = wants.then(|| (w * 0.26).clamp(7.0, 14.0) * posed / w);
-                    // the badge the app put on its taskbar button (a chat's unread count), at the icon's bottom right as on the taskbar
+                    // the badge the app put on its taskbar button (a chat's unread count), at the icon's top right: the outer side of the
+                    // icon on a dock at the bottom and on one at the right, as macOS draws it (issue 3215). The attention dot took the
+                    // bottom right in its place, so an app with both (Discord with an unread count, flashing) shows both
                     let badge = match item {
                         DockItem::App(a) => self.badges.iter().find(|p| p.key == a.key).and_then(|p| {
                             let (k, side) = rf_win::dock::badges::drawn(p.src, posed * scale, p.images.len() as u32);
@@ -2049,12 +2602,12 @@ impl Render for MiddleIsland {
                     };
                     let has_marks = badge.is_some() || dot.is_some();
                     let marks = |d: gpui::Div| {
-                        d.when_some(badge, |d, (img, side)| d.child(gpui_kit::img(img).absolute().bottom(u(0.0)).right(u(0.0)).size(u(side))))
+                        d.when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().top(u(0.0)).right(u(0.0)).size(u(side))))
                             .when_some(dot, |d, r| {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .top(u(0.0))
+                                        .bottom(u(0.0))
                                         .right(u(0.0))
                                         .size(u(r))
                                         .rounded_full()
@@ -2074,7 +2627,7 @@ impl Render for MiddleIsland {
                         if !has_marks { picture } else { marks(div().absolute().left(u(0.0)).top(u(0.0)).size(u(w)).child(picture)).into_any_element() }
                     } else {
                         let g = grow * w;
-                        marks(div().absolute().when(!vertical, |d| d.left(u(dx - g)).top(u(-up - g))).when(vertical, |d| d.top(u(dx - g)).left(u(-up - g))).w(u(w + 2.0 * g)).h(u(w + 2.0 * g)).opacity(opacity).child(picture)).into_any_element()
+                        marks(hang(div().absolute(), edge, u(dx - g), u(-up - g)).w(u(w + 2.0 * g)).h(u(w + 2.0 * g)).opacity(opacity).child(picture)).into_any_element()
                     };
                     // the plate under the icon the pointer is on ("Highlight"): a little bigger than the icon, drawn first, under the picture.
                     // It must stay on the glass: the window shows nothing outside its region (the glass and the icons' boxes, `hit`), so
@@ -2084,16 +2637,16 @@ impl Render for MiddleIsland {
                         let (pw, ph) = (w + 2.0 * along, w + away + toward_edge);
                         div()
                             .absolute()
-                            .when(!vertical, |d| d.left(u(-along)).top(u(-away)).w(u(pw)).h(u(ph)))
-                            .when(vertical, |d| d.top(u(-along)).left(u(-away)).h(u(pw)).w(u(ph)))
+                            .map(|d| hang(d, edge, u(-along), u(-away)))
+                            .when(!vertical, |d| d.w(u(pw)).h(u(ph)))
+                            .when(vertical, |d| d.h(u(pw)).w(u(ph)))
                             .rounded(u(4.0))
                             .bg(pal.hover_fill().hsla())
                     });
                     div()
                         .id(("dock-item", ix))
                         .absolute()
-                        .when(!vertical, |d| d.left(u(x)).bottom(u(mb + baseline)))
-                        .when(vertical, |d| d.top(u(x)).right(u(mb + baseline)))
+                        .map(|d| stand(d, edge, u(x), u(mb + baseline)))
                         .w(u(w))
                         .h(u(w))
                         .cursor_pointer()
@@ -2129,7 +2682,8 @@ impl Render for MiddleIsland {
                             d.child(
                                 div()
                                     .absolute()
-                                    .top(u(w + 1.0))
+                                    // (between the icon and the dock's edge: over the icon on a top dock)
+                                    .map(|d| if edge == DockEdge::Top { d.bottom(u(w + 1.0)) } else { d.top(u(w + 1.0)) })
                                     .left(u((w - lw) / 2.0))
                                     .w(u(lw))
                                     .h(u(LABEL_H))
@@ -2148,7 +2702,9 @@ impl Render for MiddleIsland {
                             let (dw, dh) = look::running_dot_size(wide);
                             // a start that is on its way pulses; one that failed leaves a red mark that stays a moment
                             let (color, size) = if running {
-                                (pal.running_dot(wide).hsla(), 1.0)
+                                let accent = cx.try_global::<look::Env>().map_or(0x0078D4, |e| e.accent);
+                                let use_accent = cx.try_global::<Settings>().is_some_and(|s| s.dock_active_accent);
+                                (look::running_mark_color(pal, wide, accent, use_accent).hsla(), 1.0)
                             } else if let Some(phase) = mark {
                                 let (fade, size) = feedback::mark_look(phase);
                                 let mut c = pal.running_dot(false).hsla();
@@ -2159,10 +2715,15 @@ impl Render for MiddleIsland {
                             };
                             let (dw, dh) = (dw * size, dh * size);
                             // the mark stays under its icon: it is the icon's child, and the icons stand on one baseline
-                            d.child(div().absolute().when(!vertical, |d| d.bottom(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 })).left(u((w - dw) / 2.0)).w(u(dw)).h(u(dh))).when(vertical, |d| d.right(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 })).top(u((w - dw) / 2.0)).w(u(dh)).h(u(dw))).rounded_full().bg(color))
+                            d.child(stand(div().absolute(), edge, u((w - dw) / 2.0), u(-DOT_DROP - if labels { LABEL_H } else { 0.0 })).when(!vertical, |d| d.w(u(dw)).h(u(dh))).when(vertical, |d| d.w(u(dh)).h(u(dw))).rounded_full().bg(color))
                         })
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.item_pressed(ix, ev.position, cx)))
-                        .on_click(cx.listener(move |me, _, _, cx| me.click(ix, cx)))
+                        .on_click(cx.listener(move |me, ev, _, cx| {
+                            if !super::left::is_left_click(ev) { return; }
+                            // (the click is the icon's: `released_at`, which comes next, does not make another of the same press)
+                            me.press_at = None;
+                            me.click(ix, cx)
+                        }))
                         // files dragged from anywhere and let go on an app: the app opens them (issue 41); the icon takes the dock's
                         // quiet highlight while they are over it
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill))
@@ -2177,9 +2738,13 @@ impl Render for MiddleIsland {
                             if ev.modifiers.shift {
                                 return;
                             }
+                            me.icon_took = true;
                             me.right_click(ix, cx);
                         }))
-                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, _| me.middle_click(ix)))
+                        .on_mouse_up(MouseButton::Middle, cx.listener(move |me, _, _, cx| {
+                            me.icon_took = true;
+                            me.middle_click(ix, cx)
+                        }))
                         .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                         .into_any_element()
                 }
@@ -2194,13 +2759,36 @@ impl Render for MiddleIsland {
 
         // The glass paints its own fill only while the engine's glass is not running. The window is bigger than the glass, so the fill is
         // the glass's rectangle in it (`pic.glass`), not the whole view; its colours are the tone's, as on main.
+        let [glass_x, glass_y, glass_w, glass_down] = physical([pic.glass[0] * scale, pic.glass[1] * scale, pic.glass[2] * scale, glass_px[3]]).map(|v| px(v / env.scale));
         let fill = (fallback && !empty).then(|| {
+            let r = u(radius());
+            let (fx, fy, fw, fh) = if unified_solid {
+                let x0 = physical_glass[0].round();
+                let y0 = physical_glass[1].round();
+                let x1 = (physical_glass[0] + physical_glass[2]).round();
+                let y1 = (physical_glass[1] + physical_glass[3]).round();
+                (px(x0 / env.scale), px(y0 / env.scale), px((x1 - x0) / env.scale), px((y1 - y0) / env.scale))
+            } else {
+                // (flush on a solid bar in the app's theme the fill starts one pixel further in: `host::bar_line_side`)
+                let mut at = [glass_x, glass_y, glass_w, glass_down];
+                if let Some(side) = host::bar_line_side(cx) {
+                    if side < 2 {
+                        at[side] = at[side] + px(1.);
+                    }
+                    at[2 + side % 2] = at[2 + side % 2] - px(1.);
+                }
+                (at[0], at[1], at[2], at[3])
+            };
             div()
                 .absolute()
-                .when(!vertical, |d| d.left(u(pic.glass[0])).top(u(pic.glass[1])).w(u(pic.glass[2])).h(px(glass_h)))
-                .when(vertical, |d| d.top(u(pic.glass[0])).left(u(pic.glass[1])).h(u(pic.glass[2])).w(px(glass_h)))
+                .left(fx)
+                .top(fy)
+                .w(fw)
+                .h(fh)
                 // (the full-width bar is square, as its window's region is: see `hit_radius`)
-                .rounded(u(radius()))
+                .when(!unified_solid, |d| d.rounded(r))
+                .when(unified_solid && !vertical, |d| d.rounded_l(r))
+                .when(unified_solid && vertical, |d| d.rounded_t(r))
                 .bg(pal.fallback_fill().hsla())
         });
         div()
@@ -2209,8 +2797,9 @@ impl Render for MiddleIsland {
             .text_color(pal.text().hsla())
             .children(fill)
             .children(snow)
+            .child(super::drop_hint::end_lost_drag())
             // where an icon in the hand can go: outlined while it is held, lit under the pointer (nothing at rest: `drop_hint.rs`)
-            .children(super::drop_hint::overlay(super::drop_hint::middle(cx), pal, Some(if vertical { [u(pic.glass[1]), u(pic.glass[0]), px(glass_h), u(pic.glass[2])] } else { [u(pic.glass[0]), u(pic.glass[1]), u(pic.glass[2]), px(glass_h)] }), u(radius()), false))
+            .children(super::drop_hint::overlay(super::drop_hint::middle(cx), pal, Some([glass_x, glass_y, glass_w, glass_down]), u(radius()), false))
             .child(
                 // The row covers the whole window, so the pointer over an icon that has grown out of the glass is still over the dock.
                 // (What of the window the system hands to this view at all is the region, see `hit`.)
@@ -2227,16 +2816,18 @@ impl Render for MiddleIsland {
                             super::thin::pointer_on_island(mon, cx);
                             return;
                         }
-                        let strength = cx.global::<Settings>().dock_magnify.strength();
+                        let strength = cx.global::<Settings>().dock_hover().strength();
                         // (dock units from the rest island's left edge)
                         let k = host::size_on(mon, cx);
                         // (the pointer is on the dock: a thin dock grows now, not at the next look at the cursor)
                         super::thin::pointer_on_island(mon, cx);
                         let (p, margin) = if vertical { (ev.position.y, 1) } else { (ev.position.x, 0) };
-                        me.pointer_moved((f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k, strength, ev.pressed_button.is_some(), cx)
+                        let x = (f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k - (compact_shift + prefix_base);
+                        me.pointer_moved(x, strength, ev.pressed_button.is_some(), cx);
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_middle_click(ev.position, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.pressed_at(ev.position, ev.click_count, cx)))
                     .on_mouse_up(MouseButton::Left, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.released_at(ev.position, cx)))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.released_at(ev.position, cx)))
@@ -2254,12 +2845,14 @@ impl Render for MiddleIsland {
                             return;
                         }
                         me.drag_over = true;
-                        let strength = cx.global::<Settings>().dock_magnify.strength();
+                        let strength = cx.global::<Settings>().dock_hover().strength();
                         let k = host::size_on(mon, cx);
                         super::thin::pointer_on_island(mon, cx);
                         let (p, margin) = if vertical { (ev.event.position.y, 1) } else { (ev.event.position.x, 0) };
-                        me.pointer_moved((f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k, strength, false, cx)
+                        let x = (f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k - (compact_shift + prefix_base);
+                        me.pointer_moved(x, strength, false, cx);
                     }))
+                    .children(leading)
                     .children(cells),
             )
     }
@@ -2267,12 +2860,12 @@ impl Render for MiddleIsland {
 
 /// The "Highlight" plate's margins around an icon of side `w` (dock units): along the dock, toward the screen edge the dock stands at,
 /// and away from it. Windows' taskbar puts a 24 px icon on a 40 px plate, so the margin is about a third of the icon; along the dock it
-/// stops short of the next icon (`ICON_GAP` apart). The icon stands `baseline` above the glass's edge and the glass is `glass_h` high:
+/// stops short of the next icon (`icon_gap()` apart). The icon stands `baseline` above the glass's edge and the glass is `glass_h` high:
 /// across the dock the plate keeps `PLATE_INSET` inside the glass, as Windows' plate keeps inside the taskbar, and what would stand out
 /// of the glass would not be shown anyway (a thin dock leaves little room).
 fn highlight_pads(w: f32, baseline: f32, glass_h: f32) -> (f32, f32, f32) {
     const PLATE_INSET: f32 = 2.0;
-    let along = (w * 0.33).clamp(4.0, rf_win::dock::layout::ICON_GAP * 0.8);
+    let along = (w * 0.33).clamp(4.0, (rf_win::dock::layout::icon_gap() * 0.8).max(4.0));
     let below = (baseline - PLATE_INSET).max(0.0);
     let above = (glass_h - baseline - w - PLATE_INSET).max(0.0);
     (along, along.min(below), along.min(above))
@@ -2337,6 +2930,75 @@ fn take_idle_pins(items: &mut Vec<DockItem>) -> Vec<rf_win::dock::DockApp> {
     out
 }
 
+/// The places one monitor's middle island leaves out. With `dock_places_main_only` a dock that is not on the main monitor has
+/// neither, whatever the two hide switches say; the main dock only follows those switches.
+fn hidden_places(s: &Settings, home: bool) -> model::HiddenPlaces {
+    if !home && s.dock_places_main_only {
+        return model::HiddenPlaces::ALL;
+    }
+    model::HiddenPlaces { recycle_bin: s.dock_hide_recycle_bin, downloads: s.dock_hide_downloads }
+}
+
+/// Where the left island's launcher `from` lands when it is let go at `to`: within its own kind, the `own_n` launchers that are the
+/// island's own or the idle pins behind them. `None` when that is where it is.
+fn left_destination(own_n: usize, len: usize, from: usize, to: usize) -> Option<usize> {
+    if from >= len {
+        return None;
+    }
+    let (first, last) = if from < own_n { (0, own_n - 1) } else { (own_n, len - 1) };
+    Some(to.clamp(first, last)).filter(|to| *to != from)
+}
+
+/// Computes the new permutation of `pins` indices when `left_apps[from]` is moved to `left_apps[to]`,
+/// keeping every running pin (and any pin not in `left_apps`) at its original slot.
+fn left_pin_order(pins: &[PinnedApp], left_apps: &[rf_win::dock::DockApp], from: usize, to: usize) -> Option<Vec<usize>> {
+    if from >= left_apps.len() || to >= left_apps.len() || from == to {
+        return None;
+    }
+    let mut slots: Vec<usize> = Vec::with_capacity(left_apps.len());
+    let mut search_from = 0usize;
+    for app in left_apps {
+        let rel = pins[search_from..].iter().position(|p| p.name == app.name && Some(&p.launch) == app.launch.as_ref())?;
+        let idx = search_from + rel;
+        slots.push(idx);
+        search_from = idx + 1;
+    }
+    let mut moved = slots.clone();
+    super::reorder::move_item(&mut moved, from, to);
+    let mut order: Vec<usize> = (0..pins.len()).collect();
+    for (&slot, &picked) in slots.iter().zip(&moved) {
+        order[slot] = picked;
+    }
+    Some(order)
+}
+
+/// The Windows File Explorer pin and the file manager it opens have different app ids. With no Explorer window the pin
+/// would start again and add a Home tab (6700). Ask the window now: a quick click can beat the next task list.
+fn explorer_restore(
+    app: &rf_win::dock::DockApp,
+    default_fm: bool,
+    catch: bool,
+    pin: impl FnOnce() -> Option<PinnedApp>,
+    groups: &[(String, Vec<Task>)],
+    minimized_browser: impl Fn(isize) -> bool,
+) -> Option<isize> {
+    if !(default_fm || catch) || !app.pinned || app.running() || app.key != "microsoft.windows.explorer" {
+        return None;
+    }
+    // The shell pin has no file target. Never take over a shortcut to a particular folder or command.
+    if pin()?.exe.is_some() {
+        return None;
+    }
+    // The Store can group the same windows by package id. Match the Dock's own executable then, so an
+    // installed copy and a portable one running beside it do not restore each other's windows.
+    let (_, tasks) = groups.iter().find(|(id, _)| id == crate::installer::window_app_id()).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        groups.iter().find(|(_, tasks)| tasks.iter().any(|t| t.exe.as_ref() == Some(&exe)))
+    })?;
+    let windows: Vec<_> = tasks.iter().map(|t| t.hwnd).filter(|&h| minimized_browser(h)).collect();
+    rf_win::switcher::mru::last_used_first(&windows).first().copied()
+}
+
 /// Takes the first `n` items of a merged list out: the left island's own launchers, which were merged in front of the pins. What is
 /// left is the middle island's list as it would be without them.
 fn split_own_left(mut items: Vec<DockItem>, n: usize) -> (Vec<DockItem>, Vec<rf_win::dock::DockApp>) {
@@ -2349,6 +3011,34 @@ fn split_own_left(mut items: Vec<DockItem>, n: usize) -> (Vec<DockItem>, Vec<rf_
         })
         .collect();
     (rest, left)
+}
+
+/// The pins a dock merges its windows with: the whole list less the pins another screen's dock holds (`elsewhere`). The list itself when
+/// there are none, which is nearly always: this runs at every change of the windows.
+fn pins_here<'a>(pins: &'a [PinnedApp], elsewhere: &[PinnedApp]) -> std::borrow::Cow<'a, [PinnedApp]> {
+    if elsewhere.is_empty() { pins.into() } else { pins.iter().filter(|p| !elsewhere.contains(p)).cloned().collect() }
+}
+
+/// Settings › Dock › "Pinned apps on the main screen only" (`dock_pins_main_only`, issue 1644).
+fn pins_main_only(cx: &App) -> bool {
+    cx.try_global::<Settings>().is_some_and(|s| s.dock_pins_main_only)
+}
+
+/// The pins given to one screen (`given`, each with the dock that holds it), told apart for one dock, the main one (`home`) or the
+/// one on the monitor `name`: the ones it holds, and the ones another dock holds. With the pins on the main screen only
+/// (`main_only`, issue 1644) none of either: that setting says where every pin is, the ones given to another screen too, so the
+/// main dock has the whole list and the others have no idle pin. The screens stay in the file for when it is switched off.
+fn split_given(given: &[(PinnedApp, Option<String>)], home: bool, name: Option<&str>, main_only: bool) -> (Vec<PinnedApp>, Vec<PinnedApp>) {
+    if main_only {
+        return (Vec::new(), Vec::new());
+    }
+    let (here, elsewhere): (Vec<_>, Vec<_>) = given.iter().cloned().partition(|(_, dock)| if home { dock.is_none() } else { dock.is_some() && dock.as_deref() == name });
+    (here.into_iter().map(|(pin, _)| pin).collect(), elsewhere.into_iter().map(|(pin, _)| pin).collect())
+}
+
+/// Whether an app of the island is this pin's (`model::merge` gives a pin's app the pin's name and what it starts).
+fn is_pin(app: &rf_win::dock::DockApp, pin: &PinnedApp) -> bool {
+    app.name == pin.name && app.launch.as_ref() == Some(&pin.launch)
 }
 
 /// Separates idle pinned apps from `items` for one monitor's middle island. On a monitor other than the main one,
@@ -2397,9 +3087,24 @@ fn shows_desktop(clicks: usize, glass: rf_win::dock::empty_spot::Box4, icons: &[
 mod tests {
     use super::format_task_title;
     use super::nth_app;
+    use super::pins_here;
     use super::split_idle_pins;
     use super::split_own_left;
     use super::take_idle_pins;
+
+    #[test]
+    fn the_places_are_on_the_main_docks_only_when_asked() {
+        use super::{Settings, hidden_places, model::HiddenPlaces};
+        let off = Settings::default();
+        assert_eq!(hidden_places(&off, true), HiddenPlaces::NONE);
+        assert_eq!(hidden_places(&off, false), HiddenPlaces::NONE, "off: every dock has both");
+        let on = Settings { dock_places_main_only: true, ..Default::default() };
+        assert_eq!(hidden_places(&on, true), HiddenPlaces::NONE);
+        assert_eq!(hidden_places(&on, false), HiddenPlaces::ALL);
+        let no_bin = Settings { dock_hide_recycle_bin: true, ..on };
+        assert_eq!(hidden_places(&no_bin, true), HiddenPlaces { recycle_bin: true, downloads: false }, "the main dock still follows the hide switches");
+        assert_eq!(hidden_places(&no_bin, false), HiddenPlaces::ALL);
+    }
 
     #[test]
     fn the_highlight_plate_stays_on_the_glass() {
@@ -2420,6 +3125,51 @@ mod tests {
         assert_eq!(format_task_title(Some("draft.md"), "Notepad"), "draft.md - Notepad");
         assert_eq!(format_task_title(Some("   "), "Explorer"), "Explorer");
         assert_eq!(format_task_title(None, "Explorer"), "Explorer");
+    }
+
+    #[test]
+    fn a_left_launcher_stays_among_its_own_kind() {
+        use super::left_destination;
+        // two of the island's own, then three idle pins
+        assert_eq!(left_destination(2, 5, 0, 1), Some(1));
+        assert_eq!(left_destination(2, 5, 0, 4), Some(1), "past its own kind it stops at the last one");
+        assert_eq!(left_destination(2, 5, 1, 3), None);
+        assert_eq!(left_destination(2, 5, 4, 0), Some(2));
+        assert_eq!(left_destination(2, 5, 2, 0), None);
+        assert_eq!(left_destination(0, 3, 2, 0), Some(0));
+        assert_eq!(left_destination(0, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn left_pin_order_reorders_idle_pins_around_running_slots_and_same_names() {
+        use rf_win::dock::{DockApp, IconSource, Launch, PinnedApp};
+        let app_pin = |name: &str, exe: &str| PinnedApp {
+            name: name.into(),
+            aumid: None,
+            exe: Some(exe.to_lowercase()),
+            launch: Launch::Exe { path: std::path::PathBuf::from(exe), args: String::new() },
+            icon: IconSource::File(std::path::PathBuf::from(exe)),
+        };
+        let to_dock = |p: &PinnedApp| DockApp {
+            key: p.exe.clone().unwrap_or_else(|| p.name.to_lowercase()),
+            name: p.name.clone(),
+            pinned: true,
+            launch: Some(p.launch.clone()),
+            icon: p.icon.clone(),
+            windows: Vec::new(),
+            active: false,
+        };
+        let p0 = app_pin("Browser", r"C:\apps\browser_a.exe");
+        let running = app_pin("Discord", r"C:\apps\discord.exe");
+        let p1 = app_pin("Browser", r"C:\apps\browser_b.exe");
+        let p2 = app_pin("Calc", r"C:\apps\calc.exe");
+        let pins = vec![p0.clone(), running.clone(), p1.clone(), p2.clone()];
+        let left = vec![to_dock(&p0), to_dock(&p1), to_dock(&p2)];
+        // Move third left pin (Calc, pin index 3) before first left pin (Browser A, pin index 0); Discord stays at index 1.
+        let order = super::left_pin_order(&pins, &left, 2, 0).expect("valid reorder");
+        assert_eq!(order, vec![3, 1, 0, 2]);
+        assert_eq!(super::left_pin_order(&pins, &left, 1, 1), None);
+        assert_eq!(super::left_pin_order(&pins, &left, 5, 0), None);
     }
 
     #[test]
@@ -2453,6 +3203,18 @@ mod tests {
     }
 
     #[test]
+    fn a_click_that_waited_finds_its_own_item_again() {
+        use super::same_item;
+        use rf_win::dock::IconSource;
+        let app = |key: &str, name: &str| DockItem::App(rf_win::dock::DockApp { key: key.into(), name: name.into(), pinned: false, launch: None, icon: IconSource::Packaged(key.into()), windows: Vec::new(), active: false });
+        assert!(same_item(&app("a", "A"), &app("a", "A - changed")));
+        assert!(!same_item(&app("a", "A"), &app("b", "A")));
+        let (bin, downloads) = (DockItem::Place(Place::RecycleBin), DockItem::Place(Place::Downloads));
+        assert!(same_item(&bin, &bin) && !same_item(&bin, &downloads), "the places have no key of their own, but are told apart");
+        assert!(!same_item(&bin, &DockItem::Separator));
+    }
+
+    #[test]
     fn the_pinned_apps_that_are_not_running_leave_for_the_left_island() {
         use rf_win::dock::{IconSource, Launch, PinnedApp};
         let pin = |id: &str| PinnedApp { name: id.into(), aumid: Some(id.into()), exe: None, launch: Launch::Packaged(id.into()), icon: IconSource::Packaged(id.into()) };
@@ -2463,6 +3225,49 @@ mod tests {
         assert_eq!(left.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["a"], "a is pinned and not running");
         assert!(items.iter().any(|i| matches!(i, DockItem::App(a) if a.key == "b")), "b runs: it stays in the middle");
         assert!(!items.iter().any(|i| matches!(i, DockItem::App(a) if a.key == "a")));
+    }
+
+    #[test]
+    fn a_pin_given_to_one_screen_is_only_a_running_app_on_another_screens_dock() {
+        use rf_win::dock::{IconSource, Launch, PinnedApp};
+        let pin = |id: &str| PinnedApp { name: id.into(), aumid: Some(id.into()), exe: None, launch: Launch::Packaged(id.into()), icon: IconSource::Packaged(id.into()) };
+        let task = |hwnd: isize, id: &str| Task { hwnd, title: id.into(), pid: hwnd as u32, exe: None, app_id: Some(id.into()), minimized: false, relaunch: None };
+        let apps = |items: &[DockItem]| items.iter().filter_map(|i| match i { DockItem::App(a) => Some((a.key.clone(), a.pinned)), _ => None }).collect::<Vec<_>>();
+        let (pins, elsewhere) = (vec![pin("a"), pin("b"), pin("c")], [pin("b")]);
+        // "b" is another screen's: idle it is not on this dock; a window of it here is a running app after the pinned ones, not the pin
+        assert_eq!(apps(&model::merge(&pins_here(&pins, &elsewhere), Vec::new(), 0)), [("a".to_string(), true), ("c".to_string(), true)]);
+        let open = vec![("b".to_string(), vec![task(2, "b")])];
+        assert_eq!(apps(&model::merge(&pins_here(&pins, &elsewhere), open, 0)), [("a".to_string(), true), ("c".to_string(), true), ("b".to_string(), false)]);
+        // with no such pin the list is the island's own
+        assert!(matches!(pins_here(&pins, &[]), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_pins_on_the_main_screen_only_are_all_on_the_main_dock_whatever_screen_they_were_given_to() {
+        use rf_win::dock::{IconSource, Launch, PinnedApp};
+        let pin = |id: &str| PinnedApp { name: id.into(), aumid: Some(id.into()), exe: None, launch: Launch::Packaged(id.into()), icon: IconSource::Packaged(id.into()) };
+        let apps = |items: &[DockItem]| items.iter().filter_map(|i| match i { DockItem::App(a) => Some(a.key.clone()), _ => None }).collect::<Vec<_>>();
+        // "a" is every dock's, "b" the left monitor's, "c" the main one's
+        let pins = vec![pin("a"), pin("b"), pin("c")];
+        let given = [(pin("b"), Some("left".to_string())), (pin("c"), None)];
+        // what a dock shows with nothing running: the pins it merges, less the idle ones the setting takes from another monitor's
+        let shown = |home: bool, name: Option<&str>, main_only: bool| {
+            let (_, elsewhere) = super::split_given(&given, home, name, main_only);
+            let mut items = model::merge(&pins_here(&pins, &elsewhere), Vec::new(), 0);
+            let _ = split_idle_pins(&mut items, home, false, main_only);
+            apps(&items)
+        };
+        // off: every monitor has its own and the shared one
+        assert_eq!(shown(true, None, false), ["a", "c"]);
+        assert_eq!(shown(false, Some("left"), false), ["a", "b"]);
+        assert_eq!(shown(false, Some("right"), false), ["a"]);
+        // on: all of them on the main dock, in the list's order, and none on another, the left monitor's own included
+        assert_eq!(shown(true, None, true), ["a", "b", "c"]);
+        assert!(shown(false, Some("left"), true).is_empty());
+        assert!(shown(false, Some("right"), true).is_empty());
+        // and no pin counts as this screen's while it is on: the menu's screen rows have nothing to say
+        assert_eq!(super::split_given(&given, false, Some("left"), true), (Vec::new(), Vec::new()));
+        assert_eq!(super::split_given(&given, false, Some("left"), false), (vec![pin("b")], vec![pin("c")]));
     }
 
     #[test]
@@ -2551,6 +3356,41 @@ mod tests {
     }
 
     #[test]
+    fn a_load_asked_with_other_sources_than_the_icon_has_now_is_not_its_picture() {
+        use rf_win::dock::IconSource;
+        let f = |p: &str| IconSource::File(p.into());
+        let w = IconSource::Window;
+        // two pins of one program share a key while idle, and the first is the one that is loaded
+        let item = |key: &str, srcs: Vec<IconSource>| Some((key.to_string(), srcs));
+        let now = [item("app:b", vec![f("b.exe")]), None, item("app:b", vec![f("other.ico")]), item("app:g", vec![f("g.exe"), w(1), w(2)])];
+        let stands = |key: &str, asked: &[IconSource]| super::load_stands(&now, key, asked);
+        // a window stood under the app while the load ran and has left it: this load may end after the one asked for since
+        assert!(!stands("app:b", &[f("b.exe"), w(7)]));
+        assert!(stands("app:b", &[f("b.exe")]), "the second item with the key does not make the first one's load another icon");
+        assert!(stands("app:b", &[f("full.ico"), f("b.exe")]), "a source put in front (the bin's state) is the same icon");
+        assert!(stands("app:g", &[f("g.exe"), w(2), w(1)]), "a group's windows in another order");
+        assert!(!stands("app:g", &[f("g.exe"), w(1)]), "a lone window became a group");
+        assert!(stands("app:gone", &[f("b.exe"), w(7)]), "no item has the icon now: it is asked for again when one comes");
+    }
+
+    #[test]
+    fn a_button_that_comes_back_is_asked_for_its_icon_again() {
+        use rf_win::dock::IconSource;
+        let f = |p: &str| IconSource::File(p.into());
+        let w = IconSource::Window;
+        // A browser's site is born under the browser's id. The browser's button was not in the island (its pin stands idle on the
+        // left island, or it is not pinned): it comes with the site's window and its picture is made from that window's icon. The
+        // window gets its own id and the button goes. Then the browser's own window comes, under the same key.
+        let own = [f("b.exe"), w(8)];
+        assert!(super::asks_again(None, &own), "it was not there a moment ago: what is kept for it was made from other windows");
+        // a button that stays: only what its icon can come from counts, not its place or the order of a group's windows
+        let two = [f("b.exe"), w(8), w(9)];
+        assert!(!super::asks_again(Some(&icon_shape(&own)), &own));
+        assert!(!super::asks_again(Some(&icon_shape(&two)), &[f("b.exe"), w(9), w(8)]));
+        assert!(super::asks_again(Some(&icon_shape(&own)), &two), "a lone window became a group");
+    }
+
+    #[test]
     fn two_apps_that_share_a_program_file_keep_their_icons_apart() {
         use std::path::PathBuf;
         use rf_win::dock::IconSource;
@@ -2634,6 +3474,24 @@ mod tests {
         assert_eq!(wheel_target(Some(&s(false, false)), true), WheelTarget::None, "both off: nothing turns");
         assert_eq!(wheel_target(Some(&s(false, false)), false), WheelTarget::None);
         assert_eq!(Settings::default().dock_scroll_volume_overall, false, "the new switch is off until asked for");
+    }
+
+    /// What a middle click on an app's icon does: another instance as always, unless `dock_middle_click_end_task` is on and the app
+    /// is running — then its task ends, as the app menu's "End task" row ends it (issue 4209).
+    #[test]
+    fn a_middle_click_ends_the_task_only_with_its_switch_on_and_a_running_app() {
+        use super::{MiddleClick, middle_click_job};
+        use crate::settings::Settings;
+        let s = |end_task: bool| Settings { dock_middle_click_end_task: end_task, ..Default::default() };
+        assert_eq!(middle_click_job(None, true), MiddleClick::AnotherInstance, "without settings the middle click is another instance, as it always was");
+        assert_eq!(middle_click_job(None, false), MiddleClick::AnotherInstance);
+        assert_eq!(middle_click_job(Some(&s(false)), true), MiddleClick::AnotherInstance, "the switch off keeps the middle click as it was");
+        assert_eq!(middle_click_job(Some(&s(false)), false), MiddleClick::AnotherInstance);
+        assert_eq!(middle_click_job(Some(&s(true)), true), MiddleClick::EndTask, "on, a running app's task ends");
+        assert_eq!(middle_click_job(Some(&s(true)), false), MiddleClick::AnotherInstance, "a pinned app that is not running has no task to end: another instance");
+        let both = Settings { dock_middle_click_close: true, ..s(true) };
+        assert_eq!(middle_click_job(Some(&both), true), MiddleClick::AnotherInstance, "both on: its window is asked to close, no task ends");
+        assert_eq!(Settings::default().dock_middle_click_end_task, false, "the new switch is off until asked for");
     }
 
     #[test]
@@ -2721,6 +3579,11 @@ mod tests {
         assert!(item_icons(&DockItem::Place(Place::RecycleBin)).is_some());
         assert!(item_icons(&DockItem::Place(Place::Downloads)).is_some());
         assert!(item_icons(&DockItem::Place(Place::TaskManager)).is_some());
+        // issue 6649: the program chosen as Task Manager shows its own icon, with Windows' one behind it
+        crate::settings::TASK_MANAGER_PROGRAM.write().push_str(r"C:\Argus\argus.exe");
+        let chosen = item_icons(&DockItem::Place(Place::TaskManager));
+        crate::settings::TASK_MANAGER_PROGRAM.write().clear();
+        assert_eq!(chosen, Some(vec![rf_win::dock::model::IconSource::File(r"C:\Argus\argus.exe".into()), Place::TaskManager.icon_source()]));
     }
 
     #[test]
@@ -2734,6 +3597,44 @@ mod tests {
 
     fn task(hwnd: isize, title: &str, app: &str) -> Task {
         Task { hwnd, title: title.into(), pid: hwnd as u32, exe: Some(std::path::PathBuf::from(app)), app_id: None, minimized: false, relaunch: None }
+    }
+
+    #[test]
+    fn file_explorer_restores_a_minimized_browser_without_launching_home_again() {
+        use rf_win::dock::{ClickAction, IconSource, Launch, PinnedApp};
+        let pin = PinnedApp {
+            name: "File Explorer".into(), aumid: Some("microsoft.windows.explorer".into()), exe: None,
+            launch: Launch::Link("File Explorer.lnk".into()), icon: IconSource::File("explorer.exe".into()),
+        };
+        let id = crate::installer::window_app_id();
+        let mut browser = task(7, "Home", "rustyfiles.exe");
+        browser.app_id = Some(id.into());
+        // The last snapshot still shows it up. The picker belongs to the same program and is not a restore target.
+        let groups = vec![(id.to_string(), vec![task(6, "Open", "rustyfiles.exe"), browser])];
+        let items = model::merge(std::slice::from_ref(&pin), groups.clone(), 0);
+        let DockItem::App(app) = &items[0] else { panic!() };
+        assert_eq!(model::click_action(&app.windows, 0, false), ClickAction::Start);
+        let restore = |app, enabled, pin: &PinnedApp| super::explorer_restore(app, enabled, false, || Some(pin.clone()), &groups, |h| h == 7);
+        let mut click = app.clone();
+        click.windows.extend(restore(app, true, &pin));
+        assert_eq!(model::click_action(&click.windows, 0, false), ClickAction::Raise(7));
+        assert_eq!(model::click_action(&click.windows, 7, true), ClickAction::Raise(7));
+        assert_eq!(model::middle_click_action(), ClickAction::Start);
+        assert_eq!(restore(app, false, &pin), None);
+        assert_eq!(super::explorer_restore(app, false, true, || Some(pin.clone()), &groups, |h| h == 7), Some(7));
+        assert_eq!(super::explorer_restore(app, true, true, || Some(pin.clone()), &groups, |_| false), None);
+        let mut store = vec![("files_publisher!rustyfiles".into(), vec![task(7, "Home", "other/rustyfiles.exe")])];
+        assert_eq!(super::explorer_restore(app, true, false, || Some(pin.clone()), &store, |_| true), None);
+        store[0].1[0].exe = Some(std::env::current_exe().unwrap());
+        assert_eq!(super::explorer_restore(app, true, false, || Some(pin.clone()), &store, |_| true), Some(7));
+        let targeted = PinnedApp { exe: Some("explorer.exe".into()), ..pin.clone() };
+        assert_eq!(restore(app, true, &targeted), None);
+        let mut other = app.clone();
+        other.key = "microsoft.windows.controlpanel".into();
+        assert_eq!(restore(&other, true, &pin), None);
+        let mut running = app.clone();
+        running.windows.push(9);
+        assert_eq!(restore(&running, true, &pin), None);
     }
 
     /// `MiddleIsland::apply` repaints only when the items differ. What the island does not draw (a window's title, whether it is
@@ -2772,6 +3673,7 @@ mod tests {
     fn a_resting_icon_sits_in_the_middle_of_the_island() {
         let above = rf_win::dock::layout::MIDDLE_HEIGHT - BASELINE - ICON_REST;
         assert_eq!(above, BASELINE, "as much room over the icon as under it");
+        assert_eq!(rf_win::dock::thin::Squeeze::FULL.foot(), BASELINE, "the full dock's icons stand where the previews expect them");
     }
 
     #[test]
@@ -2789,5 +3691,26 @@ mod tests {
         assert!(host.contains("d.tucked || d.fullscreen"), "away is tucked or full-screen");
         assert!(host.contains("visibility_changed"), "a visibility change re-tells at once");
         assert!(text.contains("pub fn visibility_changed"), "the middle island re-tells on a visibility change");
+    }
+
+    #[test]
+    fn edge_boxes_are_transformed_once_into_physical_device_pixels() {
+        let icon = super::super::empty::IconBox { ix: 0, icon: [20.0, 10.0, 44.0, 44.0], mark: [20.0, 54.0, 44.0, 7.0] };
+        let out_of_glass = [[10.0, 2.0, 44.0, 44.0]];
+        let posed = [[30.0, 4.0, 44.0, 44.0]];
+        let edge = 76.0; // 22 dock units below the icon's bottom (54.0)
+
+        // 150 % horizontal: scaled once by 1.5 (not twice by 2.25)
+        let horiz = super::region_boxes(&out_of_glass, &posed, &[icon], edge, 1.5, |b| b);
+        assert_eq!(horiz, vec![[15.0, 3.0, 66.0, 66.0], [45.0, 6.0, 66.0, 66.0], [30.0, 81.0, 66.0, 33.0]]);
+
+        // 150 % vertical: scaled once by 1.5 and swapped once onto the physical axes (not swapped back)
+        let vert = super::region_boxes(&out_of_glass, &posed, &[icon], edge, 1.5, |b| [b[1], b[0], b[3], b[2]]);
+        assert_eq!(vert, vec![[3.0, 15.0, 66.0, 66.0], [6.0, 45.0, 66.0, 66.0], [81.0, 30.0, 33.0, 66.0]]);
+
+        // the top edge: the strip reaches the top of the window. Turned over twice it lay at the bottom, below the glass, and took the
+        // clicks of the window under it (a browser's address bar)
+        let top = super::region_boxes(&[], &[], &[icon], edge, 1.5, |b| rf_win::dock::layout::view_box(b, (300.0, edge * 1.5), rf_win::dock::layout::DockEdge::Top));
+        assert_eq!(top, vec![[30.0, 0.0, 66.0, 33.0]]);
     }
 }

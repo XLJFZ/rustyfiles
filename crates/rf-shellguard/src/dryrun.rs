@@ -108,7 +108,7 @@ pub fn render(inp: &Inputs, args: &Args, now: Millis) -> Vec<String> {
         Ok(v) => Some(v.is_some()),
         Err(_) => None,
     };
-    let facts = make_facts(&inp.state, inp.build.clone(), inp.safe_mode, inp.shift_held, args.panic, false, value_present, false);
+    let facts = make_facts(&inp.state, inp.build.clone(), inp.safe_mode, inp.shift_held, args.panic, false, false, value_present, false);
     out.push("Plan, step by step (every step assumed to succeed; Explorer assumed not to be up yet):".into());
     if args.panic {
         out.push("  (--panic first asks a running guard to do this itself and starts nothing if one answers)".into());

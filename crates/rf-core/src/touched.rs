@@ -236,6 +236,27 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_changes_the_servers_folder_it_goes_into() {
+        // issue 3412: a drop on a pane, on a folder's row in it, or from a menu, where the address can have either slash
+        for (dest, shown) in [
+            ("ftp://u:pw@h:2121/in", r"ftp://u:pw@h:2121\in"),
+            (r"ftp://h\in", "ftp://h/in/"),
+            ("sftp://me@h:22/in", r"SFTP://me@h:22\in"),
+        ] {
+            let t = Touched::by_transfer(false, &paths(&[r"C:\out\album"]), Path::new(dest), Mapped::default(), unc);
+            assert_eq!(t.changed(Path::new(shown)), Some(false), "{shown}");
+            assert_eq!(t.changed(&Path::new(shown).join("album")), Some(false), "a folder that was written into");
+            assert_eq!(t.changed(&Path::new(shown).join("other")), None);
+            assert_eq!(t.changed(Path::new("ftp://other/in")), None, "another server");
+            assert_eq!(t.changed(Path::new(r"C:\out")), None, "a copy changes nothing where it takes from");
+        }
+        let root = Touched::by_transfer(true, &paths(&[r"C:\out\a.txt"]), Path::new("ftp://h/"), Mapped::default(), unc);
+        assert_eq!(root.changed(Path::new("ftp://h")), Some(false), "the server's root, with and without its slash");
+        assert_eq!(root.changed(Path::new("ftp://h/in")), None);
+        assert_eq!(root.changed(Path::new(r"C:\out")), Some(false), "a move changes the folder it takes from");
+    }
+
+    #[test]
     fn the_spellings_of_one_wsl_folder_are_the_same_folder() {
         let t = Touched::by_transfer(true, &paths(&[r"\\wsl$\Ubuntu\tmp\a.txt"]), Path::new(r"C:\in"), Mapped::default(), unc);
         assert_eq!(t.changed(Path::new(r"\\wsl.localhost\Ubuntu\tmp")), Some(true));

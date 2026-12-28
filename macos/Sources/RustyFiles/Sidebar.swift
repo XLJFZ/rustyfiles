@@ -6,7 +6,7 @@ import AppKit
 /// background of its own: the window's glass shows.
 @MainActor
 final class SidebarView: FlippedView {
-    enum Kind { case home, place, pinned, cloud, drive, tag, tree, downloads, trash, settings, header }
+    enum Kind { case home, place, pinned, cloud, drive, connect, tag, tree, downloads, trash, settings, header }
 
     struct Item {
         let kind: Kind
@@ -132,6 +132,7 @@ final class SidebarView: FlippedView {
             }
         }
         b.add(String(localized: "Copy path"), "clipboard-copy") { MenuActions.copyPaths([url]) }
+        MenuActions.googleDriveLink(url, b)
         b.add(String(localized: "Open in Terminal"), "square-terminal") { MenuActions.openInTerminal(url) }
         b.add(String(localized: "Properties"), "wrench", key: "i") { PropertiesWindow.show([url]) }
         b.add(String(localized: "Disk usage"), "chart-pie") { [weak self] in self?.onDiskUsage?(url) }
@@ -154,6 +155,7 @@ final class SidebarView: FlippedView {
     private let list = SidebarListView()
     private let divider = Divider()
     private let bottom = SidebarListView()
+    private var cloudWatcher: DirectoryWatcher?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -178,6 +180,19 @@ final class SidebarView: FlippedView {
         NotificationCenter.default.addObserver(self, selector: #selector(refreshEjectIndicators), name: Self.ejectStateChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfPinsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: NSApplication.didBecomeActiveNotification, object: nil)
+        watchCloudStorage()
+    }
+
+    /// Watches ~/Library/CloudStorage so adding or removing a cloud provider updates the sidebar without restarting.
+    private func watchCloudStorage() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/CloudStorage")
+        cloudWatcher = DirectoryWatcher(url: dir) { [weak self] in self?.reload() }
+    }
+
+    @objc private func appDidBecomeActive() {
+        if cloudWatcher == nil { watchCloudStorage() }
+        reload()
     }
 
     @objc private func settingsChanged(_ note: Notification) {
@@ -203,7 +218,10 @@ final class SidebarView: FlippedView {
 
     func reload() {
         let fm = FileManager.default
-        var items: [Item] = [Item(kind: .home, title: String(localized: "Home"), icon: "house", url: BrowserTab.homeURL)]
+        var items: [Item] = [
+            Item(kind: .home, title: String(localized: "Home"), icon: "house", url: BrowserTab.homeURL),
+            Item(kind: .place, title: String(localized: "Recents"), icon: "clock", url: BrowserTab.recentsURL),
+        ]
 
         func addSection(_ section: AppSettings.SidebarSection, _ title: String, rows: () -> [Item]) {
             let expanded = !AppSettings.isSidebarSectionFolded(section)
@@ -239,6 +257,7 @@ final class SidebarView: FlippedView {
                     .filter { (try? $0.resourceValues(forKeys: [.volumeIsBrowsableKey]))?.volumeIsBrowsable ?? false }
                 if !volumes.isEmpty {
                     addSection(.drives, String(localized: "Drives")) {
+                        // without it a Mac that is not on a share has no way to reach one from here
                         volumes.filter { !AppSettings.hidesPlace($0) }.map { v in
                             let values = try? v.resourceValues(forKeys: Set(keys))
                             let icon = values?.volumeIsLocal == false ? "server" : "hard-drive"
@@ -251,7 +270,7 @@ final class SidebarView: FlippedView {
                             }
                             item.ejectable = Self.isEjectable(v)
                             return item
-                        }
+                        } + [Item(kind: .connect, title: String(localized: "Connect to Server…"), icon: "server", url: nil)]
                     }
                 }
             case .tree:
@@ -280,13 +299,19 @@ final class SidebarView: FlippedView {
 
     /// The cloud folders this Mac syncs: iCloud Drive, then each File Provider root under
     /// ~/Library/CloudStorage by its provider's name (the account added when one has several).
-    static func cloudPlaces() -> [(title: String, url: URL)] {
+    static func cloudPlaces(in library: URL? = nil) -> [(title: String, url: URL)] {
         let fm = FileManager.default
-        let lib = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library")
+        let lib = library ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library")
         var out: [(String, URL)] = []
         let icloud = lib.appendingPathComponent("Mobile Documents/com~apple~CloudDocs")
         if fm.fileExists(atPath: icloud.path) { out.append(("iCloud Drive", icloud)) }
-        let roots = ((try? fm.contentsOfDirectory(at: lib.appendingPathComponent("CloudStorage"), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
+        // Only real folders are File Provider roots; stray files or packages in CloudStorage are not.
+        let roots = ((try? fm.contentsOfDirectory(at: lib.appendingPathComponent("CloudStorage"), includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? [])
+            .filter {
+                let v = try? $0.resourceValues(forKeys: Set(keys))
+                return v?.isDirectory == true && v?.isPackage != true
+            }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         let names: [String: String] = ["GoogleDrive": "Google Drive", "OneDrive": "OneDrive", "Dropbox": "Dropbox", "Box": "Box", "pCloudDrive": "pCloud Drive"]
         let providers = roots.map { $0.lastPathComponent.split(separator: "-", maxSplits: 1).map(String.init) }
@@ -519,6 +544,24 @@ final class SidebarListView: HoverView {
 
     private func index(at p: NSPoint) -> Int? {
         rowIndex(at: p).flatMap { items[$0].kind == .header ? nil : $0 }
+    }
+
+    override func isAccessibilityElement() -> Bool { false }
+    override func accessibilityRole() -> NSAccessibility.Role? { .list }
+    override func accessibilityLabel() -> String? { String(localized: "Sidebar") }
+    override func accessibilityChildren() -> [Any]? {
+        let rows = rects()
+        return zip(items.indices, rows).map { i, r in
+            let item = items[i]
+            let el = NSAccessibilityElement()
+            el.setAccessibilityParent(self)
+            el.setAccessibilityRole(item.kind == .header ? .group : .button)
+            el.setAccessibilityLabel(item.title)
+            if let win = window {
+                el.setAccessibilityFrame(win.convertToScreen(convert(r, to: nil)))
+            }
+            return el
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {

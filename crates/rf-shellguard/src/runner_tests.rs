@@ -132,6 +132,19 @@ fn a_hung_host_is_killed_and_restarted() {
 }
 
 #[test]
+fn only_a_host_that_does_not_answer_and_its_first_answer_after_that_are_in_the_log() {
+    let mut w = world();
+    w.procs.waits.extend([ready(101)]);
+    w.procs.waits.extend(std::iter::repeat_n((10_000, Wait::Timeout), 6));
+    w.procs.waits.push_back((1_000, Wait::Extra));
+    w.procs.hung.extend([false, false, true, false, false, false]);
+    w.hotkey.pressed.push_back(true);
+    let (_, lines) = go(&mut w, false);
+    let ticks: Vec<&str> = lines.iter().map(String::as_str).filter(|l| l.contains("Tick")).collect();
+    assert_eq!(ticks, ["event: Tick { host_hung: true }", "event: Tick { host_hung: false }"]);
+}
+
+#[test]
 fn the_host_asking_to_leave_returns_to_explorer() {
     let mut w = world();
     w.procs.waits.extend([ready(101), (3_600_000, Wait::HostExited { pid: 101, code: crate::machine::EXIT_LEAVE })]);
@@ -684,4 +697,41 @@ fn beside_guard_exits_quietly_when_the_session_ends() {
     let (code, _) = beside(&mut w, 4242);
     assert_eq!(code, 0);
     assert_eq!(count(&w, "taskbar.show"), 0);
+}
+
+#[test]
+fn duplicate_guard_leaves_the_running_shell_alone_and_arms_no_hotkey() {
+    let mut w = world();
+    w.session.guard_claimed = false;
+    let (report, _) = go(&mut w, false);
+    assert_eq!(report, RunReport { outcome: Some(Outcome::AnotherGuard), exit_code: 0 });
+    assert_eq!(count(&w, "procs.spawn_host"), 0);
+    assert_eq!(count(&w, "hotkey.arm"), 0);
+    assert_eq!(count(&w, "registry.delete_shell_value"), 0);
+    assert_eq!(count(&w, "procs.start_explorer"), 0);
+    assert!(w.registry.shell.is_some());
+
+    // --panic still falls back to Explorer even when another guard holds the session mutex (e.g. hung guard).
+    let mut w = world();
+    w.session.guard_claimed = false;
+    w.procs.explorer_up.extend([false, true]);
+    let (report, _) = go(&mut w, true);
+    assert_eq!(report, RunReport { outcome: Some(Outcome::FellBack(Reason::Panic)), exit_code: 0 });
+    assert!(w.registry.shell.is_none());
+}
+
+#[test]
+fn host_exiting_with_another_host_code_leaves_switch_and_crash_log_clean() {
+    let mut w = world();
+    w.procs.waits.push_back((100, Wait::HostExited { pid: 101, code: crate::machine::EXIT_ANOTHER_HOST }));
+    let (report, _) = go(&mut w, false);
+    assert_eq!(report, RunReport { outcome: Some(Outcome::AnotherHost), exit_code: 0 });
+    assert_eq!(count(&w, "procs.spawn_host"), 1);
+    assert_eq!(count(&w, "registry.delete_shell_value"), 0);
+    assert_eq!(count(&w, "procs.start_explorer"), 0);
+    assert_eq!(count(&w, "workarea.restore"), 0);
+    assert_eq!(count(&w, "taskbar.show"), 0);
+    assert!(w.registry.shell.is_some());
+    assert!(w.store.file.crashes().is_empty());
+    assert_eq!(w.store.file.fallback_reason(), None);
 }

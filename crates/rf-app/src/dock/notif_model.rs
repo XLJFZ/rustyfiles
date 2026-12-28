@@ -5,6 +5,8 @@
 //! The words are passed a translator (`Words`), as in `cc_model.rs`, so a test can ask for both languages; every Turkish text used
 //! here has its English pair in `i18n_en` (a test checks that).
 
+use std::collections::HashSet;
+
 use rf_win::toasts::{Access, Ago, Group, Toast};
 
 use super::cc_model::Words;
@@ -36,9 +38,38 @@ pub const LEAVE_APART_MS: u32 = 55;
 pub const LEAVE_SPREAD_MS: u32 = 440;
 /// How far a leaving notification slides, logical px.
 pub const LEAVE_SLIDE: f32 = 72.0;
-/// How long the panel keeps a notification out of sight after asking Windows to remove it. Windows answers within a poll; one that is
-/// still listed after this was refused, and is shown again.
-pub const LEAVE_HOLD_MS: u32 = 1500;
+/// How long the panel keeps a notification out of sight after asking Windows to remove it.
+/// Must stay above `POLL_EVERY` (2 s) plus debounced removal read and WinRT latency so items do not snap back (issue 5158).
+pub const LEAVE_HOLD_MS: u32 = 4000;
+
+/// Whether a leaving notification has finished its slide-out animation and should be collapsed out of the list
+/// instead of occupying an empty invisible row while waiting for Windows to confirm removal (issue 5158).
+pub fn is_hidden_leaving(since_ms: i64) -> bool {
+    since_ms >= i64::from(LEAVE_MS)
+}
+
+/// Keeps existing app group order steady across removals (issue 5158): groups with newly arrived notifications
+/// move to the top in `new_groups` (newest-first) order, while groups that only kept or lost items preserve their
+/// previous relative order from `prev_keys`.
+pub fn keep_group_order(prev_keys: &[String], prev_ids: &HashSet<u32>, toasts: &[Toast], new_groups: Vec<Group>) -> Vec<Group> {
+    if prev_keys.is_empty() {
+        return new_groups;
+    }
+    let key_of = |g: &Group| g.items.first().map(|&i| rf_win::toasts::group_key(&toasts[i])).unwrap_or_default();
+    let mut arrived = Vec::new();
+    let mut stayed = Vec::new();
+    for g in new_groups {
+        let has_new = g.items.iter().any(|&i| !prev_ids.contains(&toasts[i].id));
+        if has_new {
+            arrived.push(g);
+        } else {
+            stayed.push((key_of(&g), g));
+        }
+    }
+    stayed.sort_by_key(|(k, _)| prev_keys.iter().position(|p| p == k).unwrap_or(usize::MAX));
+    arrived.extend(stayed.into_iter().map(|(_, g)| g));
+    arrived
+}
 
 /// When notification `i` of `n` that leave together starts to go, ms after the first.
 ///
@@ -231,7 +262,7 @@ mod tests {
         assert_eq!(access_line(Access::Denied, EN), "Notification access is off. Allow it in Windows.");
         assert_eq!(unknown_app(EN), "Unknown app");
         // the other words of the panel
-        for k in ["Bildirimler", "Bildirim yok", "Tümünü temizle", "Bu bildirimi kaldır", "Bildirim ayarlarını aç"] {
+        for k in ["Bildirimler", "Bildirim yok", "Tümünü temizle", "Bu bildirimi kaldır", "Bu uygulamanın bildirimlerini temizle", "Bildirim ayarlarını aç"] {
             assert!(!tr_en(k).is_empty());
         }
     }
@@ -274,5 +305,30 @@ mod tests {
         assert_eq!(child_index(&g, &list, 3), Some(3));
         assert_eq!(child_index(&g, &list, 1), Some(4));
         assert_eq!(child_index(&g, &list, 9), None);
+    }
+
+    #[test]
+    fn groups_keep_order_on_removal_and_move_to_top_on_arrival() {
+        let prev = vec![toast(1, "discord", 300), toast(2, "grok", 250), toast(3, "grok", 100), toast(4, "outlook", 200)];
+        let prev_groups = group(&prev);
+        let prev_keys: Vec<String> = prev_groups.iter().map(|g| rf_win::toasts::group_key(&prev[g.items[0]])).collect();
+        let prev_ids: HashSet<u32> = prev.iter().map(|t| t.id).collect();
+        assert_eq!(prev_keys, ["discord", "grok", "outlook"]);
+
+        // Removing the newest Grok toast drops its timestamp below Outlook, yet Grok keeps its position.
+        let after_remove = vec![toast(1, "discord", 300), toast(3, "grok", 100), toast(4, "outlook", 200)];
+        let kept = keep_group_order(&prev_keys, &prev_ids, &after_remove, group(&after_remove));
+        assert_eq!(kept.iter().map(|g| g.app_id.as_str()).collect::<Vec<_>>(), ["discord", "grok", "outlook"]);
+
+        // A newly arrived Outlook toast moves Outlook to the top while Discord and Grok keep their relative order.
+        let after_arrive = vec![toast(1, "discord", 300), toast(3, "grok", 100), toast(4, "outlook", 200), toast(5, "outlook", 400)];
+        let moved = keep_group_order(&prev_keys, &prev_ids, &after_arrive, group(&after_arrive));
+        assert_eq!(moved.iter().map(|g| g.app_id.as_str()).collect::<Vec<_>>(), ["outlook", "discord", "grok"]);
+
+        // Slide-out completion hides the row from layout.
+        assert!(!is_hidden_leaving(0));
+        assert!(!is_hidden_leaving(i64::from(LEAVE_MS) - 1));
+        assert!(is_hidden_leaving(i64::from(LEAVE_MS)));
+        assert!(LEAVE_HOLD_MS > 2000);
     }
 }

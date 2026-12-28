@@ -12,6 +12,7 @@
 //!
 //! PROTOCOL (the child's stdin and stdout, which no other process can reach; little endian, one request at a time per helper):
 //!   request: `RFT1`, size u32, n u32 (UTF-16 units of the path), n x u16
+//!            or `RFT2`, size u32, place f32 (0 the start, 1 the end), n u32, n x u16: the picture at that place (`frame`)
 //!   answer:  `RFA1`, status u8 (0 a picture, 1 nothing), and for 0: width u32, height u32, width x height x 4 bytes of BGRA
 //! Anything that does not fit (bad magic, a length over the limits, a cut) is an error on the reading side, never a panic.
 //!
@@ -21,13 +22,21 @@
 //! idle for `IDLE_EXIT` ends by itself, and one whose stdin closes (this process gone) ends at once.
 //!
 //! FALLBACK. Every case below leaves that file's thumbnail to the shell, as before this module: a helper that cannot be started, dies,
-//! answers garbage or takes over `LIMIT` (it is killed then), and an answer of "nothing" (not a video it can do, a black or empty green first
-//! picture: that is a normal answer, not a failure). The next request starts a new helper. After `GIVE_UP_AFTER` failures in a row
+//! answers garbage or takes over `LIMIT` (it is killed then), and an answer of "nothing" (not a video it can do, a video black
+//! all along, an empty green picture: that is a normal answer, not a failure). The next request starts a new helper. After `GIVE_UP_AFTER` failures in a row
 //! the video path is off for the rest of the run (logged), and a file that took a helper down is not tried again in this run.
 //!
-//! BLACK FIRST PICTURES. Many clips start with a fade or a black frame; a thumbnail of it is useless and Windows picks a frame
-//! further in. Frame 0 is what is made; if the whole thumbnail is nearly black the answer is "nothing" and the shell's choice is
-//! shown. The flat green of an empty decoded picture gets the same answer (issue 4224). Picking a later frame ourselves would be: seek to the sync sample nearest a tenth of the clip and decode from there.
+//! THE SHELL'S PICTURES. The same helper also asks the shell for a picture that would load another program's DLL into the process
+//! (`shell_picture`, issue 5483): a folder with such a type's files in it, a PDF Windows cannot draw. It is a helper of its own, so
+//! that a provider that crashes does not switch the video path off; after `GIVE_UP_AFTER` failures those keep their icons.
+//!
+//! PICTURES WINDOWS DOES NOT KNOW. A third helper makes the thumbnails of EXR, HDR, TGA and a few more (`picture`), for the same
+//! reason: a damaged file ends only that process.
+//!
+//! BLACK FIRST PICTURES. Many clips start with a fade or a black frame, and a thumbnail of it is useless. When the first picture is
+//! nearly black, the helper takes the one a tenth into the video, then a quarter and a half, until one is not black. Only when all of
+//! them are is the answer "nothing" and the shell's choice shown. The flat green of an empty decoded picture gets that answer at once
+//! (issue 4224).
 
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -59,6 +68,7 @@ pub const MAX_PATH_UNITS: usize = 32_768;
 /// The largest side of a picture the protocol carries; thumbnails are a few hundred pixels.
 pub const MAX_SIDE: u32 = 2048;
 const REQUEST_MAGIC: &[u8; 4] = b"RFT1";
+const FRAME_MAGIC: &[u8; 4] = b"RFT2";
 const REPLY_MAGIC: &[u8; 4] = b"RFA1";
 
 /// Whether a file of this name may be made here (by its extension only: nothing is opened).
@@ -98,15 +108,27 @@ fn read_u32(r: &mut impl Read) -> io::Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
-pub fn write_request(w: &mut impl Write, path: &Path, size: u32) -> io::Result<()> {
+/// What the helper is asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub path: PathBuf,
+    pub size: u32,
+    /// The picture at this place of the video (0 to 1) instead of its thumbnail.
+    pub place: Option<f32>,
+}
+
+pub fn write_request(w: &mut impl Write, path: &Path, size: u32, place: Option<f32>) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.is_empty() || wide.len() > MAX_PATH_UNITS {
         return Err(bad("path length"));
     }
     let mut buf = Vec::with_capacity(12 + wide.len() * 2);
-    buf.extend_from_slice(REQUEST_MAGIC);
+    buf.extend_from_slice(if place.is_some() { FRAME_MAGIC } else { REQUEST_MAGIC });
     buf.extend_from_slice(&size.to_le_bytes());
+    if let Some(place) = place {
+        buf.extend_from_slice(&place.to_le_bytes());
+    }
     buf.extend_from_slice(&(wide.len() as u32).to_le_bytes());
     for u in &wide {
         buf.extend_from_slice(&u.to_le_bytes());
@@ -117,7 +139,7 @@ pub fn write_request(w: &mut impl Write, path: &Path, size: u32) -> io::Result<(
 }
 
 /// Reads one request; `Ok(None)` when the input ended cleanly before a request began.
-pub fn read_request(r: &mut impl Read) -> io::Result<Option<(PathBuf, u32)>> {
+pub fn read_request(r: &mut impl Read) -> io::Result<Option<Request>> {
     use std::os::windows::ffi::OsStringExt;
     let mut magic = [0u8; 4];
     // (a clean end is no byte at all; a cut inside the magic is an error)
@@ -129,10 +151,14 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<(PathBuf, u32)>> {
             n => got += n,
         }
     }
-    if &magic != REQUEST_MAGIC {
+    if &magic != REQUEST_MAGIC && &magic != FRAME_MAGIC {
         return Err(bad("request magic"));
     }
     let size = read_u32(r)?;
+    let place = if &magic == FRAME_MAGIC { Some(f32::from_bits(read_u32(r)?)) } else { None };
+    if place.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+        return Err(bad("place"));
+    }
     let n = read_u32(r)? as usize;
     if n == 0 || n > MAX_PATH_UNITS {
         return Err(bad("path length"));
@@ -143,7 +169,7 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<(PathBuf, u32)>> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     let wide: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    Ok(Some((PathBuf::from(std::ffi::OsString::from_wide(&wide)), size)))
+    Ok(Some(Request { path: PathBuf::from(std::ffi::OsString::from_wide(&wide)), size, place }))
 }
 
 pub fn write_reply(w: &mut impl Write, pic: Option<&Bgra>) -> io::Result<()> {
@@ -212,12 +238,21 @@ type Spawner = dyn Fn() -> io::Result<Conn> + Send + Sync;
 
 /// The helpers and the rules for them. Generic over how a helper is started so that the fallbacks can be tried against fakes.
 struct Pool {
+    /// What its helpers make, for the log.
+    what: &'static str,
+    /// Whether a path is for this pool at all.
+    takes: fn(&Path) -> bool,
     spawn: Box<Spawner>,
     /// One entry per permit: a helper, or `None` when none is running in that place. A taken entry is out of the list.
     free: Mutex<Vec<Option<Conn>>>,
     turn: Condvar,
     failures: AtomicU32,
     limit: Duration,
+    /// How long a caller waits for a place before it goes without.
+    wait: Duration,
+    /// Whether a file that takes too long counts towards switching the helpers off. A hung driver would hang on the next one too; a
+    /// large picture on a slow disk says nothing about the others.
+    slow_is_failure: bool,
     recycle_after: Duration,
     bad_files: Mutex<HashSet<PathBuf>>,
 }
@@ -225,11 +260,15 @@ struct Pool {
 impl Pool {
     fn new(spawn: Box<Spawner>, permits: usize, limit: Duration, recycle_after: Duration) -> Pool {
         Pool {
+            what: "video",
+            takes: is_for_video,
             spawn,
             free: Mutex::new((0..permits).map(|_| None).collect()),
             turn: Condvar::new(),
             failures: AtomicU32::new(0),
             limit,
+            wait: limit,
+            slow_is_failure: true,
             recycle_after,
             bad_files: Mutex::new(HashSet::new()),
         }
@@ -239,10 +278,10 @@ impl Pool {
         self.failures.load(Ordering::Relaxed) >= GIVE_UP_AFTER
     }
 
-    /// Waits up to the limit for a place.
+    /// Waits for a place, up to `wait`.
     fn take(&self) -> Option<Option<Conn>> {
         let list = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut list, t) = self.turn.wait_timeout_while(list, self.limit, |l| l.is_empty()).unwrap_or_else(|e| e.into_inner());
+        let (mut list, t) = self.turn.wait_timeout_while(list, self.wait, |l| l.is_empty()).unwrap_or_else(|e| e.into_inner());
         if t.timed_out() && list.is_empty() {
             return None;
         }
@@ -256,21 +295,30 @@ impl Pool {
 
     fn fail(&self, path: &Path, why: &str, file_at_fault: bool) {
         let n = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
-        log::warn!("video thumbnail helper: {why} on {} ({n} in a row)", path.display());
+        log::warn!("{} thumbnail helper: {why} on {} ({n} in a row)", self.what, path.display());
         if n == GIVE_UP_AFTER {
-            log::warn!("video thumbnail helper: {GIVE_UP_AFTER} failures in a row, our own video thumbnails are off until the next start (the shell makes them)");
+            log::warn!("{} thumbnail helper: {GIVE_UP_AFTER} failures in a row, it is off until the next start", self.what);
         }
         if file_at_fault {
-            let mut bad = self.bad_files.lock().unwrap_or_else(|e| e.into_inner());
-            if bad.len() < BAD_FILES {
-                bad.insert(path.to_path_buf());
-            }
+            self.leave_out(path);
+        }
+    }
+
+    /// This file is not asked about again.
+    fn leave_out(&self, path: &Path) {
+        let mut bad = self.bad_files.lock().unwrap_or_else(|e| e.into_inner());
+        if bad.len() < BAD_FILES {
+            bad.insert(path.to_path_buf());
         }
     }
 
     /// The thumbnail of a video, or `None` when the shell is to make it (see the notes at the top).
     fn make(&self, path: &Path, size: u32) -> Option<Bgra> {
-        if !handles(path) || self.off() || self.bad_files.lock().unwrap_or_else(|e| e.into_inner()).contains(path) {
+        self.ask(path, size, None)
+    }
+
+    fn ask(&self, path: &Path, size: u32, place: Option<f32>) -> Option<Bgra> {
+        if !(self.takes)(path) || self.off() || self.bad_files.lock().unwrap_or_else(|e| e.into_inner()).contains(path) {
             return None;
         }
         let mut conn = match self.take()? {
@@ -292,7 +340,7 @@ impl Pool {
             }
         }
         let mut c = conn?;
-        if let Err(e) = write_request(&mut c.tx, path, size.max(16)) {
+        if let Err(e) = write_request(&mut c.tx, path, size.max(16), place) {
             c.end();
             self.fail(path, &format!("could not be written to ({e})"), false);
             self.give_back(None);
@@ -313,7 +361,12 @@ impl Pool {
             }
             Err(RecvTimeoutError::Timeout) => {
                 c.end();
-                self.fail(path, &format!("took over {:?}", self.limit), true);
+                if self.slow_is_failure {
+                    self.fail(path, &format!("took over {:?}", self.limit), true);
+                } else {
+                    log::warn!("{} thumbnail helper: took over {:?} on {}", self.what, self.limit, path.display());
+                    self.leave_out(path);
+                }
                 self.give_back(None);
                 None
             }
@@ -395,6 +448,19 @@ fn pool() -> &'static Pool {
     P.get_or_init(|| Pool::new(Box::new(spawn_helper), helpers(), LIMIT, RECYCLE_AFTER))
 }
 
+/// The picture at `place` (0 the start, 1 the end) of a video, its long side at most `size`, for a tile the pointer slides over
+/// (`flip_tiles`); `None` when there is none. Called from a worker; it waits for the helper.
+///
+/// It has a helper of its own: behind the thumbnails of a folder just opened, the pictures would come long after the pointer. The two
+/// never decode at once for longer than one small seek, which is not what made the PC stutter (`PERMITS`).
+pub fn frame(path: &Path, size: u32, place: f32) -> Option<Bgra> {
+    static P: OnceLock<Pool> = OnceLock::new();
+    if !is_video_file(path) {
+        return None;
+    }
+    P.get_or_init(|| Pool::new(Box::new(spawn_helper), 1, LIMIT, RECYCLE_AFTER)).ask(path, size, Some(place.clamp(0.0, 1.0)))
+}
+
 /// How many helpers: `PERMITS`, or `RUSTYFILES_VIDEO_HELPERS` (1 to 4) for measuring the choice (see `notes/tools`).
 fn helpers() -> usize {
     std::env::var("RUSTYFILES_VIDEO_HELPERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(PERMITS, |n| n.clamp(1, 4))
@@ -408,9 +474,53 @@ fn trace(ok: bool) {
     }
 }
 
-/// Hands the maker to rf-win (once).
+/// Hands the makers to rf-win (once).
 pub fn register() {
     rf_win::thumbs::set_video_thumbnail(thumbnail);
+    rf_win::thumbs::set_outside_shell(shell_picture);
+    rf_win::thumbs::set_outside_picture(picture);
+}
+
+/// Whether a path is for the video helpers: [`handles`], and not a folder of such a name (`folder.mp4`). The helper asks the shell for a
+/// folder's picture, and a provider that crashed there would count against the videos (issue 5483).
+fn is_for_video(path: &Path) -> bool {
+    handles(path) && !path.is_dir()
+}
+
+/// Whether the helper asks the shell for this path's picture: a folder's preview or a PDF's page, nothing else.
+pub fn is_for_shell(path: &Path) -> bool {
+    path.is_dir() || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// The shell's picture of a folder or a PDF, made in the helper so that a thumbnail provider that crashes or hangs ends only that
+/// process (issue 5483: Adobe's PDFShell64.dll). `None` when there is none. Called from a worker; it waits for the helper.
+pub fn shell_picture(path: &Path, size: u32) -> Option<Bgra> {
+    static P: OnceLock<Pool> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut pool = Pool::new(Box::new(spawn_helper), 1, LIMIT, RECYCLE_AFTER);
+        (pool.what, pool.takes) = ("shell", is_for_shell);
+        pool
+    })
+    .make(path, size)
+}
+
+/// The thumbnail of a picture type Windows has none for, made in a helper of its own: a damaged file that ends it does not count
+/// against the videos or the shell's pictures. Called from a worker; it waits for the helper.
+fn picture(path: &Path, size: u32) -> Option<Bgra> {
+    static P: OnceLock<Pool> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut pool = Pool::new(Box::new(spawn_helper), 1, LIMIT, RECYCLE_AFTER);
+        (pool.what, pool.takes, pool.slow_is_failure) = ("picture", is_for_picture, false);
+        // (all the thumbnail workers may ask at once, and the last one's turn comes after the others' pictures)
+        pool.wait = LIMIT * 4;
+        pool
+    })
+    .make(path, size)
+}
+
+/// Whether the helper reads this file as a picture.
+pub fn is_for_picture(path: &Path) -> bool {
+    rf_win::thumbs::is_own_picture(path) && !path.is_dir()
 }
 
 /// The video's first picture as a thumbnail, its long side at most `size`; `None` when this is not for the file (see the notes above).
@@ -428,6 +538,38 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 5483: a provider that ends the shell's helper costs that folder's preview only, and the next one is asked again.
+    #[test]
+    fn a_folder_whose_provider_ends_the_helper_keeps_its_icon_and_the_next_is_drawn() {
+        let dir = std::env::temp_dir().join(format!("rf-shell-helper-{}", std::process::id()));
+        let (bad, good) = (dir.join("bad"), dir.join("good.mp4"));
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::create_dir_all(&good).unwrap();
+        let started = std::sync::Arc::new(AtomicU32::new(0));
+        let n = started.clone();
+        let mut pool = Pool::new(
+            Box::new(move || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                if n.fetch_add(1, Ordering::SeqCst) > 0 {
+                    tx.send(Ok(Some(Bgra { width: 1, height: 1, data: vec![0; 4] }))).unwrap();
+                }
+                // (the first one's answers end here without one: the process is gone)
+                Ok(Conn { tx: Box::new(io::sink()), rx, kill: Box::new(|| ()), last_used: Instant::now() })
+            }),
+            1,
+            Duration::from_secs(2),
+            RECYCLE_AFTER,
+        );
+        assert!(pool.make(&good, 64).is_none() && started.load(Ordering::SeqCst) == 0, "the video helper takes no folder, whatever its name");
+        pool.takes = is_for_shell;
+        assert!(pool.make(&bad, 64).is_none());
+        assert!(pool.make(&good, 64).is_some());
+        assert!(pool.make(&bad, 64).is_none(), "not asked about again");
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert!(!is_for_shell(&dir.join("a.txt")) && is_for_shell(&dir.join("a.PDF")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_typescript_file_is_not_sent_to_the_video_helper() {
@@ -473,9 +615,11 @@ mod tests {
     fn a_request_and_an_answer_make_the_round_trip() {
         let mut buf = Vec::new();
         let p = PathBuf::from("C:\\Videos\\clip \u{1F3AC} 1.mp4");
-        write_request(&mut buf, &p, 256).unwrap();
+        write_request(&mut buf, &p, 256, None).unwrap();
+        write_request(&mut buf, &p, 320, Some(0.25)).unwrap();
         let mut r = &buf[..];
-        assert_eq!(read_request(&mut r).unwrap(), Some((p, 256)));
+        assert_eq!(read_request(&mut r).unwrap(), Some(Request { path: p.clone(), size: 256, place: None }));
+        assert_eq!(read_request(&mut r).unwrap(), Some(Request { path: p, size: 320, place: Some(0.25) }));
         assert_eq!(read_request(&mut r).unwrap(), None, "a clean end");
 
         let mut buf = Vec::new();
@@ -491,9 +635,17 @@ mod tests {
     #[test]
     fn cut_and_garbage_input_is_an_error() {
         let mut req = Vec::new();
-        write_request(&mut req, Path::new("C:\\a\\b.mp4"), 128).unwrap();
-        for n in 1..req.len() {
-            assert!(read_request(&mut &req[..n]).is_err(), "request cut at {n}");
+        for place in [None, Some(0.5)] {
+            req.clear();
+            write_request(&mut req, Path::new("C:\\a\\b.mp4"), 128, place).unwrap();
+            for n in 1..req.len() {
+                assert!(read_request(&mut &req[..n]).is_err(), "request cut at {n}");
+            }
+        }
+        for place in [f32::NAN, -1.0, 2.0] {
+            req.clear();
+            write_request(&mut req, Path::new("C:\\a\\b.mp4"), 128, Some(place)).unwrap();
+            assert!(read_request(&mut &req[..]).is_err(), "place {place}");
         }
         let mut rep = Vec::new();
         write_reply(&mut rep, Some(&pic(4, 4))).unwrap();
@@ -535,7 +687,7 @@ mod tests {
         }
         // and a writer refuses what a reader would
         assert!(write_reply(&mut Vec::new(), Some(&Bgra { width: 2, height: 2, data: vec![0; 3] })).is_err());
-        assert!(write_request(&mut Vec::new(), Path::new(""), 1).is_err());
+        assert!(write_request(&mut Vec::new(), Path::new(""), 1, None).is_err());
     }
 
     #[derive(Clone, Copy)]
@@ -678,6 +830,36 @@ mod tests {
         assert_eq!(r.killed.load(Ordering::Relaxed), 1);
         set(&r, Does::Picture);
         assert!(r.pool.make(Path::new("C:\\v\\b.mp4"), 256).is_some());
+    }
+
+    /// Large pictures on a slow disk: each costs itself only. A file that ends the helper still counts.
+    #[test]
+    fn slow_pictures_do_not_switch_the_picture_path_off() {
+        let mut r = rig(40, 60_000);
+        r.pool.takes = |p| p.extension().is_some_and(|e| e == "exr");
+        r.pool.slow_is_failure = false;
+        set(&r, Does::Hang);
+        for i in 0..5 {
+            assert!(r.pool.make(Path::new(&format!("C:\\v\\{i}.exr")), 256).is_none());
+        }
+        assert!(!r.pool.off());
+        set(&r, Does::Picture);
+        assert!(r.pool.make(Path::new("C:\\v\\0.exr"), 256).is_none(), "not asked about again");
+        assert!(r.pool.make(Path::new("C:\\v\\x.exr"), 256).is_some());
+        set(&r, Does::Die);
+        for i in 5..8 {
+            assert!(r.pool.make(Path::new(&format!("C:\\v\\{i}.exr")), 256).is_none());
+        }
+        assert!(r.pool.off());
+    }
+
+    #[test]
+    fn the_picture_helper_takes_only_types_windows_does_not_know() {
+        let dir = std::env::temp_dir().join(format!("rf-picture-helper-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.exr")).unwrap();
+        assert!(is_for_picture(&dir.join("a.EXR")) && is_for_picture(&dir.join("a.tga")));
+        assert!(!is_for_picture(&dir.join("a.png")) && !is_for_picture(&dir.join("a.mp4")) && !is_for_picture(&dir.join("folder.exr")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

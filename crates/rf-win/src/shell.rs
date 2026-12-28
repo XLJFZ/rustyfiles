@@ -45,6 +45,31 @@ thread_local! {
     static UI_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The window the opens started on this thread belong to (0: none), see [`set_open_owner`].
+    static OPEN_OWNER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// The window in front when it is one of this process's, 0 otherwise. Called on the interface's thread at the click that opens a
+/// file, for [`set_open_owner`] on the thread that opens it.
+pub fn own_foreground_window() -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let fg = unsafe { GetForegroundWindow() };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+    if !fg.is_invalid() && pid == std::process::id() { fg.0 as isize } else { 0 }
+}
+
+/// Makes the opens of the calling thread belong to window `hwnd` (from [`own_foreground_window`]). Only for a worker thread the
+/// interface's thread does not wait for: the shell may send messages to the owner while it works.
+///
+/// WHY (issue 4867, measured by the reporter): opening an online-only file of a cloud folder (Files On-Demand) shows Windows' download
+/// window only when the launch has an owner window; with none it downloaded for seconds with no sign the double click worked, and a
+/// second double click started the program twice. File Explorer gives one.
+pub fn set_open_owner(hwnd: isize) {
+    OPEN_OWNER.with(|c| c.set(hwnd));
+}
+
 /// Marks the calling thread as the interface's (the GPUI thread of the app, DirectLook, the dock), first thing when the app runs.
 pub fn mark_ui_thread() {
     UI_THREAD.with(|c| c.set(true));
@@ -63,11 +88,30 @@ fn off_ui<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     std::thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
-fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
-    off_ui(|| exec_here(path, verb, args))
+/// Whether a plain open of `path` can bring up a window of the shell's own that the user must see: SmartScreen asking
+/// about a program, a script, a shortcut or a downloaded file (issue 5595). For anything else the shell's error box
+/// would only double ours: a file whose program was removed gets that box and then our Open with window (issue 1520).
+fn shell_may_ask(path: &Path, downloaded: bool) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    downloaded
+        || rf_core::openrules::runs_by_itself(&ext)
+        || matches!(ext.as_str(), "js" | "jse" | "wsf" | "wsh" | "msc" | "cpl" | "reg")
 }
 
-fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
+fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
+    // A plain open of something SmartScreen can ask about lets the shell show its prompt: with SEE_MASK_FLAG_NO_UI a
+    // downloaded program never got it and the launch failed silently as "cancelled" (issue 5595). Every other open
+    // and the other verbs (properties, openas) keep the flag: their errors are ours to say.
+    let no_ui = if verb.is_none() && shell_may_ask(path, crate::fileinfo::zone_blocked(path)) {
+        0
+    } else {
+        SEE_MASK_FLAG_NO_UI
+    };
+    off_ui(|| exec_here(path, verb, args, no_ui))
+}
+
+/// `no_ui`: `SEE_MASK_FLAG_NO_UI` for no window of the shell's own when it fails, 0 to let it show one.
+fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>, no_ui: u32) -> anyhow::Result<()> {
     ensure_com();
     let file = wide(path);
     let verb_w = verb.map(wide);
@@ -79,7 +123,8 @@ fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Res
     let (mon_mask, monitor) = launch_monitor();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: mon_mask | if launch.address { SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI } else { SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI },
+        hwnd: windows::Win32::Foundation::HWND(OPEN_OWNER.with(|c| c.get()) as *mut _),
+        fMask: mon_mask | SEE_MASK_NOASYNC | no_ui | if launch.address { 0 } else { SEE_MASK_INVOKEIDLIST },
         lpVerb: verb_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: args_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
@@ -161,10 +206,17 @@ fn is_run_dialog_path(path: &Path) -> bool {
 /// which other programs rewrite: 360 Total Security points it at its own program and renames its `DelegateExecute`, after which the
 /// chooser never appeared from rustyfiles while it still did from Explorer (issue 1147, found by the reporter).
 pub fn open(path: &Path) -> anyhow::Result<()> {
+    // Issue 5076: Win32 path normalisation strips trailing dots and spaces from every component, so a file inside a folder like
+    // `Inc.` fails to open under its plain path (and `SHCreateItemFromParsingName` rejects `\\?\` paths too). Resolve to the 8.3
+    // short path first, or return a clear error when short names are disabled on the volume.
+    let path = crate::wide::openable_path(path)?;
+    let path = path.as_path();
     // A file straight under `\\server` can only be a shared printer (disk shares are folders): connect it as File Explorer's double
     // click does (issue 2488).
     if path.parent().is_some_and(|p| crate::network::server_root(p).is_some()) && path.to_str().is_some_and(|s| s.starts_with(r"\\")) {
-        std::process::Command::new("rundll32.exe")
+        // (by its full path, as PowerShell is: by the name alone another rundll32.exe could be found first)
+        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        std::process::Command::new(root.join(r"System32\rundll32.exe"))
             .arg("printui.dll,PrintUIEntry")
             .arg("/in")
             .arg(format!("/n{}", path.display()))
@@ -227,6 +279,12 @@ fn is_app_missing(hr: u32) -> bool {
     matches!(hr, 0x8004_01F5 | 0x8007_0483)
 }
 
+/// The extension Windows' association lookup uses for `path`: `.txt`, or `.gitignore` for a name that is only a dotfile (issue
+/// 6187: it has its own type, not an empty one).
+fn assoc_ext(path: &Path) -> String {
+    format!(".{}", rf_core::openrules::type_ext(path).unwrap_or_default())
+}
+
 /// Whether `path` is a file of a type Windows knows nothing about: no program name, no command line and no delegate for "open"
 /// (asked without Windows' fallback for unknown types), and no class of its own. Anything that is not a file (a folder, an
 /// address) keeps the shell's own "open".
@@ -240,7 +298,7 @@ fn no_app_opens(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_else(|| ".".to_string());
+    let ext = assoc_ext(path);
     let ext_w = wide(&ext);
     let has = |what: ASSOCSTR| {
         let mut buf = [0u16; 1024];
@@ -263,6 +321,24 @@ fn no_app_opens(path: &Path) -> bool {
     !has_class(&ext)
 }
 
+/// Whether `ext` (no dot) is a file type Windows knows: `HKEY_CLASSES_ROOT\.<ext>` is there. The Save dialog adds the chosen type's
+/// extension to a name whose last part is none, as Windows' own does: the ".0" of "report_v2.0" is no type (issue 2567).
+pub fn is_known_ext(ext: &str) -> bool {
+    use windows::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegOpenKeyExW};
+    if ext.is_empty() {
+        return false;
+    }
+    let key = wide(&format!(".{ext}"));
+    let mut h = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, PCWSTR(key.as_ptr()), Some(0), KEY_READ, &mut h) }.is_err() {
+        return false;
+    }
+    unsafe {
+        let _ = RegCloseKey(h);
+    }
+    true
+}
+
 /// Whether the extension `ext` (".lnk") names a class of its own (`HKEY_CLASSES_ROOT\.lnk` = "lnkfile").
 fn has_class(ext: &str) -> bool {
     use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RegGetValueW};
@@ -273,6 +349,40 @@ fn has_class(ext: &str) -> bool {
     r.is_ok() && buf[0] != 0
 }
 
+/// Windows' own part behind "Open with" (`OpenWith.exe`), as the registry names it for files of an unknown type.
+const CHOOSER_DELEGATE: &str = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
+
+/// Whether the chooser may be asked for through the `openas` verb of `HKCR\Unknown` ([`explorer_chooser`]): on Windows 11, and only
+/// while that verb is still Windows' own. 360 Total Security renames its `DelegateExecute`, and the chooser then never appears
+/// (issue 1147).
+fn windows_chooser(win11: bool, delegate: Option<&str>) -> bool {
+    win11 && delegate.is_some_and(|d| d.eq_ignore_ascii_case(CHOOSER_DELEGATE))
+}
+
+/// The chooser File Explorer shows, with "Always" beside "Just once" (issue 5177). The verb is taken from the `Unknown` class
+/// whatever the file's own type is, so a type without an `openas` verb of its own (`.cmd`, issue 207) gets it too. `owner`: the
+/// window the chooser belongs to (the Properties window's "Change"), or none.
+fn explorer_chooser(path: &Path, owner: Option<windows::Win32::Foundation::HWND>) -> anyhow::Result<()> {
+    use windows::Win32::UI::Shell::SEE_MASK_CLASSNAME;
+    ensure_com();
+    let file = wide(path);
+    let (mon_mask, monitor) = launch_monitor();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: mon_mask | SEE_MASK_CLASSNAME | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: owner.unwrap_or_default(),
+        lpVerb: windows::core::w!("openas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpClass: windows::core::w!("Unknown"),
+        nShow: SW_SHOWNORMAL.0,
+        Anonymous: monitor,
+        ..Default::default()
+    };
+    // SAFETY: info and the path buffer outlive the call
+    unsafe { ShellExecuteExW(&mut info)? };
+    Ok(())
+}
+
 /// Shows the shell's "Open with" chooser for `path`, and opens the file with the app picked there (with "Always" the app becomes the
 /// type's default). Modal: run it on the STA shell thread.
 ///
@@ -281,10 +391,22 @@ fn has_class(ext: &str) -> bool {
 /// still tried when the chooser cannot be shown at all. Cancelling the chooser is not an error.
 ///
 /// OAIF_REGISTER_EXT matches the Properties chooser. Without it the right click chooser hid the Always choice on Windows 10
-/// (issue 2528).
+/// (issue 2528). Windows 11 leaves "Always" out of `SHOpenWithDialog` with any flags, so there File Explorer's own way comes first
+/// ([`explorer_chooser`], which returns once the chooser is up).
 pub fn open_with(path: &Path) -> anyhow::Result<()> {
     use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
     use windows::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SHOpenWithDialog};
+    // Issue 5076: direct "Open with" calls also need the 8.3 form for trailing-dot/space paths.
+    let path = crate::wide::openable_path(path)?;
+    let path = path.as_path();
+    let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
+    if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
+        match off_ui(|| explorer_chooser(path, None)) {
+            Ok(()) => return Ok(()),
+            Err(e) => log::warn!("open with: File Explorer's chooser could not be shown ({e:#}); trying SHOpenWithDialog"),
+        }
+    }
     ensure_com();
     let file = wide(path);
     let info = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC };
@@ -364,6 +486,19 @@ pub fn is_inalterm(program: &str) -> bool {
 pub fn is_inalterm_selected() -> bool {
     let chosen = &TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).0;
     is_inalterm(chosen)
+}
+
+/// The profile Windows Terminal opens `dir` with; empty for its default one. `profile`, the one chosen in Settings, counts only when
+/// Windows Terminal is the terminal `chosen`; the automatic one opens the default profile.
+///
+/// WHY a folder of a WSL distribution gets that distribution's own profile instead: any other one came up as a Windows shell on
+/// `\\wsl.localhost\...`, where Linux's programs are not there and cmd.exe does not even stay in the folder.
+fn wt_profile_in(dir: &Path, chosen: &str, profile: String) -> String {
+    let profile = if is_windows_terminal(chosen) { profile } else { String::new() };
+    if !chosen.is_empty() && !is_windows_terminal(chosen) {
+        return profile;
+    }
+    crate::wt_profiles::for_wsl_folder(dir, &profile).unwrap_or(profile)
 }
 
 /// `-p <profile>` for Windows Terminal, before its other arguments; nothing for the default profile. (`;` is escaped as in a folder:
@@ -520,8 +655,7 @@ pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
 
 fn open_terminal_here(dir: &Path) -> anyhow::Result<()> {
     let (chosen, profile, custom) = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    // the profile counts only when Windows Terminal is the terminal chosen; the automatic one opens the default profile
-    let profile = if is_windows_terminal(&chosen) { profile } else { String::new() };
+    let profile = wt_profile_in(dir, &chosen, profile);
     let custom = (is_windows_terminal(&chosen) && !custom.is_empty()).then(|| wt_custom_args(&custom, &dir.to_string_lossy(), &wt_default_is_windows_powershell));
     let wt_ps = ps_misreads(&dir.to_string_lossy()) && wt_profile_is_windows_powershell(&profile);
     if !chosen.is_empty() {
@@ -593,7 +727,7 @@ fn wt_start_args(dir: &str, wt_ps: bool) -> Vec<String> {
 const WT_WINDOWS_POWERSHELL: &str = "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}";
 
 /// `defaultProfile` out of the text of Windows Terminal's settings.json (an id, or a profile's name). Pure.
-fn wt_default_profile(settings: &str) -> Option<&str> {
+pub(crate) fn wt_default_profile(settings: &str) -> Option<&str> {
     const KEY: &str = "\"defaultProfile\"";
     let rest = &settings[settings.find(KEY)? + KEY.len()..];
     let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
@@ -660,6 +794,13 @@ fn ps_single_quoted(s: &str) -> String {
     out
 }
 
+/// The window Windows is told the question comes from. With none, or with one that is not in front, the consent prompt opens
+/// minimized, as a button on the taskbar, and with rustyfiles as the shell it is easily missed. The dock's own windows never come to
+/// the front, so it is whichever window is there now (Start's own while it is open).
+pub(crate) fn asking_window() -> windows::Win32::Foundation::HWND {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+}
+
 /// Opens an elevated terminal in `dir` (Windows asks for permission: UAC): the terminal chosen in
 /// Settings, else Windows Terminal if present, else PowerShell. Declining the permission prompt is not an error.
 pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
@@ -667,7 +808,7 @@ pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
 }
 
 /// Starts `program` with `args` in `dir` as administrator (Windows asks for permission): the terminal add-on, when it is the
-/// terminal chosen, for "Open in terminal as administrator". A "no" at the prompt is not an error.
+/// terminal chosen, for "Open in Terminal as administrator". A "no" at the prompt is not an error.
 pub fn run_elevated(program: &Path, args: &[String], dir: &Path) -> anyhow::Result<()> {
     off_ui(|| {
         ensure_com();
@@ -675,6 +816,7 @@ pub fn run_elevated(program: &Path, args: &[String], dir: &Path) -> anyhow::Resu
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: asking_window(),
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(args.as_ptr()),
@@ -705,7 +847,12 @@ fn chosen_admin_terminal(chosen: &str, dir: &Path) -> Option<(String, String)> {
     let d = dir.to_string_lossy();
     let args = match name.as_str() {
         "powershell.exe" | "pwsh.exe" => vec!["-NoExit".into(), "-Command".into(), ps_go_to(&d)],
-        "cmd.exe" => vec!["/K".into(), "cd".into(), "/d".into(), d.into_owned()],
+        // (always in quotes: cmd reads its line itself, and an `&` in a folder's name without a space ended the `cd` and began a command)
+        // cmd puts a variable's value in for `%NAME%` even between quotes, and a value can bring quotes of its own (`%CMDCMDLINE%`): a
+        // folder so named could run a command as administrator. There is no way to write the sign there, so such a folder opens in
+        // Windows Terminal or PowerShell (reported privately).
+        "cmd.exe" if d.contains('%') => return None,
+        "cmd.exe" => return Some((chosen.to_string(), format!("/K cd /d \"{d}\""))),
         _ => terminal_dir_args(&name, &d, false),
     };
     Some((chosen.to_string(), command_line(&args)))
@@ -718,6 +865,7 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: asking_window(),
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(args.as_ptr()),
@@ -731,7 +879,7 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
     let declined = |e: &windows::core::Error| e.code().0 as u32 == 0x8007_04C7;
     // the profile or the arguments chosen for Windows Terminal, when Windows Terminal is the terminal chosen
     let (chosen, profile, custom) = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let profile = if is_windows_terminal(&chosen) { profile } else { String::new() };
+    let profile = wt_profile_in(dir, &chosen, profile);
     let custom = (is_windows_terminal(&chosen) && !custom.is_empty()).then(|| command_line(&wt_custom_args(&custom, &dir.to_string_lossy(), &wt_default_is_windows_powershell)));
     // a terminal chosen in Settings that is not Windows Terminal starts as administrator itself (issue 4635); one that
     // is gone falls through to Windows Terminal rather than nothing, as the plain row does
@@ -767,7 +915,15 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
 fn terminal_args(dir: &Path, profile: &str, wt_ps: bool) -> String {
     let d = wt_escaped(&dir.to_string_lossy());
     let tail = if d.ends_with('\\') { "\\" } else { "" };
-    let profile = if profile.is_empty() { String::new() } else { format!("-p \"{}\" ", wt_escaped(&profile.replace('"', ""))) };
+    // (a backslash at its end would take the closing quote with it, and the folder's words would be read as arguments: doubled, like
+    // the folder's)
+    let profile = if profile.is_empty() {
+        String::new()
+    } else {
+        let p = wt_escaped(&profile.replace('"', ""));
+        let slashes = "\\".repeat(p.len() - p.trim_end_matches('\\').len());
+        format!("-p \"{p}{slashes}\" ")
+    };
     let ps = if wt_ps && ps_misreads(&d) { format!(" \"{}\" {}", powershell().display(), wt_escaped(&powershell_args(dir))) } else { String::new() };
     format!("{profile}-d \"{d}{tail}\"{ps}")
 }
@@ -827,7 +983,17 @@ pub fn notify_updated(dir: &std::path::Path) {
 /// apps (SHOpenWithDialog's remarks; issue 1289): the chooser then also opens the file with the app picked, as "Open with" does.
 /// Modal: run it on the STA shell thread.
 pub fn open_with_dialog(owner: windows::Win32::Foundation::HWND, path: &Path) -> anyhow::Result<()> {
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
     use windows::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SHOpenWithDialog};
+    // Windows 11 leaves "Always" out of SHOpenWithDialog here too, so "Change" only opened the file once and set no default (the
+    // user, 2026-12-23): File Explorer's own chooser first, as in `open_with` (issue 5177)
+    let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
+    if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
+        match explorer_chooser(path, Some(owner)) {
+            Ok(()) => return Ok(()),
+            Err(e) => log::warn!("properties: File Explorer's chooser could not be shown ({e:#}); trying SHOpenWithDialog"),
+        }
+    }
     ensure_com();
     let file = wide(path);
     let info = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC };
@@ -1066,6 +1232,27 @@ mod tests {
         }
     }
 
+    /// Issue 6187: a name that is only a dot and a word (`.gitignore`) asks Windows for its own type, not for an empty one.
+    #[test]
+    fn a_dotfile_is_looked_up_by_its_own_extension() {
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\notes.txt")), ".txt");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\.gitignore")), ".gitignore");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\README")), ".");
+    }
+
+    /// Issue 5595: only what SmartScreen can ask about lets the shell show its own window on a plain open; a plain
+    /// document keeps SEE_MASK_FLAG_NO_UI, so a missing program is not said twice (issue 1520).
+    #[test]
+    fn only_what_smartscreen_asks_about_lets_the_shell_show_a_window() {
+        for p in [r"C:\x\setup.exe", r"C:\x\run.BAT", r"C:\x\tool.msi", r"C:\x\link.lnk", r"C:\x\a.ps1", r"C:\x\a.js"] {
+            assert!(super::shell_may_ask(Path::new(p), false), "{p}");
+        }
+        assert!(super::shell_may_ask(Path::new(r"C:\x\photo.jpg"), true), "a downloaded file");
+        for p in [r"C:\x\photo.jpg", r"C:\x\notes.txt", r"C:\x\archive.zip", r"C:\x\noext"] {
+            assert!(!super::shell_may_ask(Path::new(p), false), "{p}");
+        }
+    }
+
     /// Issue 1520: "no application" from a type whose program is gone leads to the chooser; other failures stay errors.
     #[test]
     fn a_missing_program_is_told_from_other_open_failures() {
@@ -1075,6 +1262,17 @@ mod tests {
         assert!(!super::is_app_missing(0x8007_0005));
         let e = anyhow::Error::new(windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_01F5u32 as i32))).context("open");
         assert!(super::app_missing(&e));
+    }
+
+    /// Issue 5177: Windows 11's own chooser (the one with "Always") is used only while its registry entry is Windows' own.
+    #[test]
+    fn windows_own_chooser_is_used_only_while_nothing_replaced_it() {
+        let own = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
+        assert!(super::windows_chooser(true, Some(own)));
+        assert!(super::windows_chooser(true, Some(&own.to_uppercase())), "a CLSID is the same in capitals");
+        assert!(!super::windows_chooser(true, None), "360 Total Security renames the value (issue 1147)");
+        assert!(!super::windows_chooser(true, Some("{00000000-0000-0000-0000-000000000000}")), "another program's");
+        assert!(!super::windows_chooser(false, Some(own)), "Windows 10 has \"Always\" in SHOpenWithDialog (issue 2528)");
     }
 
     /// Issue 1147: a type nothing opens is told from one a program (a Store app too) opens, without Windows' fallback.
@@ -1088,6 +1286,10 @@ mod tests {
         std::fs::write(&text, b"x").unwrap();
         assert!(super::no_app_opens(&unknown));
         assert!(!super::no_app_opens(&text), "Notepad opens .txt on every Windows");
+        // a name that is only an extension is of that type for Windows (".gitignore", issue 6187)
+        let dot = dir.join(".txt");
+        std::fs::write(&dot, b"x").unwrap();
+        assert!(!super::no_app_opens(&dot), "a file named .txt is a text file");
         // a program runs itself and a shortcut opens its target: neither is a type nothing opens (the 1.1.3 test package showed
         // "Pick an app" for an .exe)
         for name in ["a.exe", "a.bat", "a.cmd", "a.lnk", "a.cpl"] {
@@ -1226,6 +1428,13 @@ mod wt_argument_tests {
         commands
     }
 
+    #[test]
+    fn a_profile_that_ends_in_a_backslash_stays_one_argument() {
+        for p in ["x\\", "x\\\\", "two words\\", "x"] {
+            assert_eq!(argv(&super::terminal_args(std::path::Path::new(r"C:\My Folder"), p, false)), ["-p", p, "-d", r"C:\My Folder"]);
+        }
+    }
+
     fn opened(text: &str, dir: &str) -> Vec<Vec<String>> {
         terminal_reads(&command_line(&wt_custom_args(&argv(text), dir, &|| false)))
     }
@@ -1349,6 +1558,9 @@ mod terminal_tests {
             Some((r"C:\Tools\inalterm.exe".into(), r#"--cwd "C:\work dir""#.into()))
         );
         assert_eq!(super::chosen_admin_terminal("cmd.exe", dir).map(|(_, a)| a), Some(r#"/K cd /d "C:\work dir""#.into()));
+        assert_eq!(super::chosen_admin_terminal("cmd", std::path::Path::new(r"C:\a&calc")).map(|(_, a)| a), Some(r#"/K cd /d "C:\a&calc""#.into()), "a name is never a command");
+        assert!(super::chosen_admin_terminal("cmd.exe", std::path::Path::new(r"C:\%CMDCMDLINE%&calc&")).is_none(), "nor is a variable in it");
+        assert!(super::chosen_admin_terminal("pwsh.exe", std::path::Path::new(r"C:\100%")).is_some());
         assert!(super::chosen_admin_terminal("", dir).is_none());
         assert!(super::chosen_admin_terminal("wt.exe", dir).is_none());
     }

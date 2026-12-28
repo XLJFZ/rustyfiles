@@ -231,6 +231,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             cut_corners: true,
             shape: Some(shape),
             shadow: a.shadow.then_some(rf_win::glass::Shadow::SOFT),
+            notch_ear: None,
         };
         let glass = rf_win::glass::render_offscreen_shape((&pic, w, h), a.rect, opts, a.scale, &a.params, a.calm)?;
         println!("shape {shape:?} in a window of {:?} drawn in {:.0} ms ({}{})", a.rect, t.elapsed().as_secs_f64() * 1000.0, if a.dark { "dark" } else { "light" }, if a.shadow { ", with the shadow" } else { "" });

@@ -289,6 +289,24 @@
       }
     },
     {
+      "id": "argus-mono",
+      "name": "Argus Mono",
+      "author": "Argus Mono contributors",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "dark",
+      "description": "Near-black monochrome with soft white text, a silver accent and quiet grey borders; its light side is clean paper grey.",
+      "colors": [
+        "#090909",
+        "#181818",
+        "#E4E4E4"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/argus-mono/argus-mono.zip",
+        "sha256": "b94050765e53de33d8cf0cc4d1d31dcd0d78b0a0fbb8424098574e06ee01031c"
+      }
+    },
+    {
       "id": "0-protan-prism-theme--0-protan-prism",
       "name": "0 Protan Prism",
       "author": "Brian Ortega",

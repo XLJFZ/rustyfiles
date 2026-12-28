@@ -398,6 +398,70 @@ impl Shake {
     }
 }
 
+/// One pointer shape's picture, and the run of movement it was read in.
+struct Shape {
+    key: isize,
+    run: u32,
+    img: CursorImage,
+}
+
+/// The pictures of the pointer shapes seen so far, by the pointer's handle, and the one being drawn. While the real pointers are
+/// invisible a new shape cannot be read, but one seen before (the text cursor, the hand) is still drawn as itself.
+///
+/// A picture is good for one run of movement, not for good: when the user picks other pointers, Windows changes the picture under the
+/// standard pointer's handle and keeps the handle. Kept by handle alone, the blur stayed the old pointer until the helper started
+/// again (LQuatre/rustycursor#2).
+#[derive(Default)]
+pub struct Shapes {
+    now: Option<Shape>,
+    /// The others, at most `MAX`.
+    seen: Vec<Shape>,
+    run: u32,
+}
+
+impl Shapes {
+    const MAX: usize = 16;
+
+    /// A new run of movement: every shape is read again when it is next drawn.
+    pub fn new_run(&mut self) {
+        self.run = self.run.wrapping_add(1);
+    }
+
+    /// Makes the pointer `key` the one being drawn; `read` takes its picture.
+    pub fn pick(&mut self, key: isize, read: impl FnOnce() -> Option<CursorImage>) {
+        if self.now.as_ref().is_some_and(|s| s.key == key && s.run == self.run) {
+            return;
+        }
+        let known = match self.seen.iter().position(|s| s.key == key) {
+            Some(i) => Some(self.seen.swap_remove(i)),
+            None => self.now.take_if(|s| s.key == key),
+        };
+        let img = match known {
+            Some(s) if s.run == self.run => Some(s.img),
+            // One that reads as nothing is our own invisible pointer (a shape first seen while hiding): its last picture goes on being
+            // drawn, or, for a shape never seen, the last one drawn.
+            known => read().filter(|img| img.visible().is_some()).or(known.map(|s| s.img)),
+        };
+        let Some(img) = img else { return };
+        if let Some(old) = self.now.replace(Shape { key, run: self.run, img }) {
+            if self.seen.len() >= Self::MAX {
+                self.seen.remove(0);
+            }
+            self.seen.push(old);
+        }
+    }
+
+    /// The picture being drawn, whichever pointer it is of.
+    pub fn picture(&self) -> Option<&CursorImage> {
+        self.now.as_ref().map(|s| &s.img)
+    }
+
+    /// Whether the picture being drawn is of `key`.
+    pub fn is(&self, key: isize) -> bool {
+        self.now.as_ref().is_some_and(|s| s.key == key)
+    }
+}
+
 /// How many times its size the pointer grows to while shaken.
 pub const SHAKE_SCALE: f32 = 3.5;
 
@@ -829,11 +893,7 @@ mod win {
         trail: Trail,
         copies: Vec<Ghost>,
         placed: Vec<Placed>,
-        /// The picture being drawn and the pointer it is of.
-        cursor: Option<(isize, CursorImage)>,
-        /// Pictures of the shapes seen so far: while the real pointers are invisible a new shape cannot be read, but one seen before
-        /// (the text cursor, the hand) is still drawn as itself. At most `MAX_SHAPES`.
-        shapes: Vec<(isize, CursorImage)>,
+        shapes: Shapes,
         canvas: Canvas,
         shake: Shake,
         grow: Grow,
@@ -842,8 +902,6 @@ mod win {
         /// `big` at the size of this frame.
         scaled: CursorImage,
     }
-
-    const MAX_SHAPES: usize = 16;
 
     impl Helper {
         fn new() -> Option<Helper> {
@@ -862,7 +920,7 @@ mod win {
                 // clicks fall through (TRANSPARENT), never takes the focus or a taskbar button, above ordinary windows
                 let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
                 let win = CreateWindowExW(ex, class, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None).ok()?;
-                let h = Helper { sink, win, shown: false, trail: Trail::default(), copies: Vec::with_capacity(MAX_COPIES), placed: Vec::with_capacity(MAX_COPIES), cursor: None, shapes: Vec::new(), canvas: Canvas::default(), shake: Shake::default(), grow: Grow::default(), big: None, scaled: CursorImage::default() };
+                let h = Helper { sink, win, shown: false, trail: Trail::default(), copies: Vec::with_capacity(MAX_COPIES), placed: Vec::with_capacity(MAX_COPIES), shapes: Shapes::default(), canvas: Canvas::default(), shake: Shake::default(), grow: Grow::default(), big: None, scaled: CursorImage::default() };
                 h.listen(true).then_some(h)
             }
         }
@@ -922,6 +980,9 @@ mod win {
             // (a run starts only after `QUIET` without input, or after a pause: the last path is from long ago)
             self.trail.reset();
             self.shake.reset();
+            // (the user may have picked other pointers since)
+            self.shapes.new_run();
+            self.big = None;
             unsafe {
                 let _ = SetWindowPos(self.win, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
@@ -974,17 +1035,19 @@ mod win {
                         }
                         continue;
                     }
-                    // Hidden only while a blur of this very shape is drawn (`ready`), so the pointer never disappears; a hidden pointer
-                    // always gets its blur, whatever the start speed.
-                    let hide = p.blur
-                        && p.hide
-                        && p.opacity > 0
-                        // (once hidden, the shape's handle may read differently; the picture drawn is the last real one)
-                        && (HIDDEN.load(Ordering::Relaxed) || self.ready(ci.hCursor))
-                        && self.trail.hide_wanted(HIDDEN.load(Ordering::Relaxed), threshold_px_per_s(f32::from(p.hide_speed), dpi));
+                    let hidden = HIDDEN.load(Ordering::Relaxed);
+                    let blur = p.blur && p.opacity > 0;
+                    let hide = blur && p.hide && self.trail.hide_wanted(hidden, threshold_px_per_s(f32::from(p.hide_speed), dpi));
+                    // The shape's picture before the pointer is hidden: from the invisible one it could not be taken.
+                    if blur && (fast || hide) {
+                        self.shapes.pick(ci.hCursor.0 as isize, || capture(ci.hCursor));
+                    }
+                    // Hidden only while a blur of this very shape is drawn, so the pointer never disappears; a hidden pointer always gets
+                    // its blur, whatever the start speed. (Once hidden, the shape's handle may read differently; the picture drawn is the
+                    // last real one.)
+                    let hide = hide && (hidden || self.shapes.is(ci.hCursor.0 as isize));
                     want_hidden(hide);
-                    let draw = p.blur && (fast || hide) && p.opacity > 0;
-                    if !(draw && self.draw(ci.hCursor, dpi, p)) {
+                    if !(blur && (fast || hide) && self.draw(dpi, p)) {
                         want_hidden(false);
                         self.hide();
                         if !self.trail.visible() && last_input.elapsed() >= QUIET {
@@ -1025,31 +1088,8 @@ mod win {
             self.present(rect)
         }
 
-        /// Whether the blur has the picture of this shape (and may hide the real pointer).
-        fn ready(&self, cursor: HCURSOR) -> bool {
-            self.cursor.as_ref().is_some_and(|(k, _)| *k == cursor.0 as isize)
-        }
-
-        fn draw(&mut self, cursor: HCURSOR, dpi: u32, p: Params) -> bool {
-            let key = cursor.0 as isize;
-            if self.cursor.as_ref().is_none_or(|(k, _)| *k != key) {
-                // a new shape (or the first): read its picture once, not every frame. One that reads as nothing is our own invisible
-                // pointer (a shape first seen while hiding): the last picture goes on being drawn.
-                if let Some(i) = self.shapes.iter().position(|(k, _)| *k == key) {
-                    let (k, img) = self.shapes.swap_remove(i);
-                    if let Some(old) = self.cursor.replace((k, img)) {
-                        self.shapes.push(old);
-                    }
-                } else if let Some(img) = capture(cursor).filter(|img| img.px.iter().any(|&px| px >> 24 != 0)) {
-                    if let Some(old) = self.cursor.replace((key, img)) {
-                        if self.shapes.len() >= MAX_SHAPES {
-                            self.shapes.remove(0);
-                        }
-                        self.shapes.push(old);
-                    }
-                }
-            }
-            let Some((_, img)) = &self.cursor else { return false };
+        fn draw(&mut self, dpi: u32, p: Params) -> bool {
+            let Some(img) = self.shapes.picture() else { return false };
             // Dense copies whose strength follows their age (Trail::copies). Two looks were turned down on 2026-12-13: a copy each 6 px
             // fading evenly ("other pointers following this one"), and very faint copies each 1.5 px over 150 ms (a smear, "not blur").
             // One copy covers about 10 px of travel at 100 % (a 32 px pointer's shape), more on scaled screens.
@@ -1672,6 +1712,66 @@ mod tests {
 
     fn img(w: usize, h: usize, px: u32) -> CursorImage {
         CursorImage { w, h, hot_x: 0, hot_y: 0, px: vec![px; w * h] }
+    }
+
+    const ARROW: isize = 0x10003;
+    const HAND: isize = 0x1001F;
+
+    /// What `pick` draws for `key` when the pointer reads as `px` (0: the invisible one the hider puts in place).
+    fn picked(s: &mut Shapes, key: isize, px: u32) -> u32 {
+        s.pick(key, || Some(img(2, 2, px)));
+        s.picture().unwrap().px[0]
+    }
+
+    /// Windows keeps a standard pointer's handle when the user picks other pointers and changes the picture under it.
+    #[test]
+    fn new_pointers_under_the_same_handle_are_drawn_from_the_next_run() {
+        let mut s = Shapes::default();
+        assert_eq!(picked(&mut s, ARROW, 0xFFFF_FFFF), 0xFFFF_FFFF);
+        assert_eq!(picked(&mut s, HAND, 0xFFEE_EEEE), 0xFFEE_EEEE);
+        s.new_run();
+        assert_eq!(picked(&mut s, ARROW, 0xFF11_1111), 0xFF11_1111, "a shape seen before");
+        s.new_run();
+        assert_eq!(picked(&mut s, ARROW, 0xFF22_2222), 0xFF22_2222, "the shape being drawn");
+        assert_eq!(picked(&mut s, HAND, 0xFF33_3333), 0xFF33_3333);
+    }
+
+    #[test]
+    fn a_shape_is_read_once_a_run() {
+        let mut s = Shapes::default();
+        let mut reads = 0;
+        for _ in 0..3 {
+            s.new_run();
+            for key in [ARROW, ARROW, HAND, ARROW, HAND] {
+                s.pick(key, || {
+                    reads += 1;
+                    Some(img(2, 2, 0xFF00_0000))
+                });
+            }
+        }
+        assert_eq!(reads, 6);
+    }
+
+    #[test]
+    fn the_invisible_pointer_never_replaces_a_picture() {
+        let mut s = Shapes::default();
+        s.pick(ARROW, || Some(img(2, 2, 0)));
+        assert!(s.picture().is_none(), "nothing to draw yet");
+        picked(&mut s, ARROW, 0xFF11_1111);
+        picked(&mut s, HAND, 0xFF22_2222);
+        s.new_run();
+        assert_eq!(picked(&mut s, ARROW, 0), 0xFF11_1111, "a known shape keeps its last picture");
+        assert_eq!(picked(&mut s, 7, 0), 0xFF11_1111, "an unknown one leaves the last picture drawn");
+        assert!(s.is(ARROW) && !s.is(7));
+    }
+
+    #[test]
+    fn shapes_are_kept_up_to_a_limit() {
+        let mut s = Shapes::default();
+        for key in 0..100 {
+            picked(&mut s, key, 0xFF00_0000);
+        }
+        assert_eq!(s.seen.len(), Shapes::MAX);
     }
 
     #[test]

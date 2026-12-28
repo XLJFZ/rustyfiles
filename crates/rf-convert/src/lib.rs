@@ -14,8 +14,7 @@
 //!   carried over, EXIF only when asked for ([`Metadata`]; the platform hands the picture upright, so nothing ends up turned);
 //! * WebP is lossy (the `webp-lossy` crate) below quality 100 and lossless at 100; AVIF is written by rav1e (slow for a big photo).
 //!
-//! [`mp3`] is an MP3 encoder of our own (there is none in pure Rust). Nothing calls it yet: [`audio`] writes MP3 through Windows'
-//! encoders.
+//! [`mp3`] is an MP3 encoder of our own (there is none in pure Rust): [`audio::Mp3Sink`] writes the converter's MP3 files with it.
 
 pub mod audio;
 pub mod doc;
@@ -32,8 +31,11 @@ pub mod video;
 
 pub use picture_more::{Deep, Frame, Metadata, encode_animation, encode_deep, holds_animation, prepare_exif, read_deep, read_exif};
 pub use table::{TableFormat, TableOptions, convert_table_file, table_targets};
-pub use audio::{AudioFormat, AudioOptions, audio_targets, is_audio};
-pub use doc::{Block, Converted, DocFormat, Document, convert_document_file, document_targets, is_document_source, natural_cmp};
+pub use audio::{AudioFormat, AudioOptions, audio_own_format, audio_targets, is_audio};
+pub use doc::{
+    Block, Converted, DocFormat, Document, convert_document_file, convert_document_file_with_template, document_targets, is_document_source, natural_cmp, read_document,
+    write_document, write_document_with_template,
+};
 pub use pdf::PicturePdf;
 pub use text::{TextFormat, convert_text_file, text_targets};
 pub use video::{Encoders, VideoJob, VideoOptions, VideoQuality, VideoTarget, is_video, video_targets};
@@ -176,6 +178,14 @@ pub fn picture_targets<'a>(exts: impl IntoIterator<Item = &'a str>) -> Vec<Pictu
     PictureFormat::ALL.into_iter().filter(|f| Some(*f) != all_are).collect()
 }
 
+/// The format every one of these files already is, the one [`picture_targets`] leaves out: offered apart, to write the files again
+/// smaller or at another quality (issue 2847). `None` for a mixed selection, and for a format that is no target (HEIC).
+pub fn picture_own_format<'a>(exts: impl IntoIterator<Item = &'a str>) -> Option<PictureFormat> {
+    let mut formats = exts.into_iter().map(PictureFormat::of_ext);
+    let first = formats.next()??;
+    formats.all(|f| f == Some(first)).then_some(first)
+}
+
 /// How a picture is written.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PictureOptions {
@@ -251,6 +261,25 @@ fn fitted(w: u32, h: u32, max: u32) -> (u32, u32) {
     (scale(w), scale(h))
 }
 
+/// A picture made `w` x `h`. The colour of a pixel counts by how much of it is seen: what a see-through pixel holds (black, most often)
+/// would otherwise show as a dark edge round the picture.
+fn resized(img: &image::RgbaImage, w: u32, h: u32, filter: image::imageops::FilterType) -> image::RgbaImage {
+    if opaque(img.as_raw()) {
+        return image::imageops::resize(img, w, h, filter);
+    }
+    let weighed = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(img.width(), img.height(), |x, y| {
+        let [r, g, b, a] = img.get_pixel(x, y).0.map(u16::from);
+        image::Rgba([r * a, g * a, b * a, a * 257])
+    });
+    let small = image::imageops::resize(&weighed, w, h, filter);
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let [r, g, b, a] = small.get_pixel(x, y).0.map(f32::from);
+        // (255 x 257 is a whole pixel's alpha, 255 x 255 its brightest colour)
+        let colour = |c: f32| if a > 0.0 { (c / a * 257.0).round().min(255.0) as u8 } else { 0 };
+        image::Rgba([colour(r), colour(g), colour(b), (a / 257.0).round() as u8])
+    })
+}
+
 /// Encodes `picture` as a file of `format`. The bytes are the whole file.
 pub fn encode_picture(picture: Picture<'_>, format: PictureFormat, options: &PictureOptions) -> anyhow::Result<Vec<u8>> {
     encode_picture_with(picture, format, options, None)
@@ -265,13 +294,13 @@ pub fn encode_picture_with(picture: Picture<'_>, format: PictureFormat, options:
         (a, b) => a.or(b),
     };
     let (w, h) = limit.map_or((picture.width, picture.height), |m| fitted(picture.width, picture.height, m.max(1)));
-    let resized;
+    let smaller;
     let rgba: &[u8] = if (w, h) == (picture.width, picture.height) {
         picture.rgba
     } else {
         let src = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba.to_vec()).context("the picture's data does not fit its size")?;
-        resized = image::imageops::resize(&src, w, h, image::imageops::FilterType::CatmullRom).into_raw();
-        &resized
+        smaller = resized(&src, w, h, image::imageops::FilterType::CatmullRom).into_raw();
+        &smaller
     };
     let solid = opaque(rgba);
     // three channels where the format has no transparency or the picture has none; four otherwise
@@ -428,6 +457,17 @@ mod tests {
         assert!(picture_targets(["png", "jpg"]).contains(&PictureFormat::Png));
     }
 
+    /// Issue 2847: what the targets leave out is offered as the files' own format, and only then.
+    #[test]
+    fn the_own_format_is_the_one_every_file_is() {
+        assert_eq!(picture_own_format(["jpg", "jpeg", "jfif"]), Some(PictureFormat::Jpeg));
+        assert_eq!(picture_own_format(["png"]), Some(PictureFormat::Png));
+        assert_eq!(picture_own_format(["png", "jpg"]), None);
+        assert_eq!(picture_own_format(["heic"]), None, "read but not written");
+        assert_eq!(picture_own_format(["jpg", "txt"]), None);
+        assert_eq!(picture_own_format([]), None);
+    }
+
     #[test]
     fn every_target_is_written_and_read_back_at_its_size() {
         let (w, h) = (40, 24);
@@ -488,6 +528,20 @@ mod tests {
         let small = encode_picture(Picture { width: w, height: h, rgba: &rgba }, PictureFormat::Png, &PictureOptions { max_side: Some(60), ..Default::default() }).unwrap();
         let back = image::load_from_memory(&small).unwrap();
         assert_eq!((back.width(), back.height()), (60, 30));
+    }
+
+    #[test]
+    fn a_see_through_picture_made_smaller_gets_no_dark_edge() {
+        // white, with see-through pixels that hold black
+        let rgba: Vec<u8> = (0..64 * 64).flat_map(|i| if (i % 64 + i / 64) % 5 < 2 { [0, 0, 0, 0] } else { [255; 4] }).collect();
+        let options = PictureOptions { max_side: Some(24), ..Default::default() };
+        for format in [PictureFormat::Png, PictureFormat::Ico] {
+            let bytes = encode_picture(Picture { width: 64, height: 64, rgba: &rgba }, format, &options).unwrap();
+            let small = image::load_from_memory(&bytes).unwrap().into_rgba8();
+            assert_eq!(small.width(), 24);
+            assert!(small.pixels().any(|p| (1..255).contains(&p[3])), "some pixels are half seen");
+            assert!(small.pixels().all(|p| p[3] == 0 || p[0] > 250), "{format:?}");
+        }
     }
 
     #[test]

@@ -4,20 +4,21 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{HWND, PROPERTYKEY, S_OK};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, PROPERTYKEY, S_OK, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::System::Variant::{PSTF_UTC, VARIANT, VariantToFileTime, VariantToStringAlloc, VariantToUInt64};
 use windows::Win32::UI::Shell::{
     CMF_NORMAL, CMINVOKECOMMANDINFO, FOLDERID_RecycleBinFolder, IContextMenu, IEnumIDList, IShellFolder, IShellFolder2,
     KF_FLAG_DEFAULT, SHBindToObject, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS,
     SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHGDN_FORPARSING, SHGDN_NORMAL,
-    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHCreateShellItemArray, SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW, StrRetToBufW,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_SHOWELEVATIONPROMPT, SHCreateShellItemArray, SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW, StrRetToBufW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
-use windows::core::{GUID, Interface, PCSTR, PCWSTR, s};
+use windows::core::{GUID, Interface, PCSTR, PCWSTR, s, w};
 
 use crate::shell::ensure_com;
 
@@ -199,7 +200,7 @@ pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Restored {
     /// Put back where they were deleted from.
-    pub done: usize,
+    pub done: Vec<(std::path::PathBuf, std::path::PathBuf)>,
     /// No longer in the bin (emptied, restored, or deleted for good meanwhile).
     pub gone: usize,
     /// Their old place is taken: left in the bin for the shell's restore, which asks what to do (original, item in the bin).
@@ -218,22 +219,23 @@ pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel:
         if cancel() {
             break;
         }
-        if std::fs::symlink_metadata(bin).is_err() {
+        let (to, from) = (crate::wide::exact(orig), crate::wide::exact(bin));
+        if std::fs::symlink_metadata(&from).is_err() {
             out.gone += 1;
             continue;
         }
-        if std::fs::symlink_metadata(orig).is_ok() {
+        if std::fs::symlink_metadata(&to).is_ok() {
             out.taken.push((orig.clone(), bin.clone()));
             continue;
         }
-        if let Some(dir) = orig.parent() {
+        if let Some(dir) = to.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match std::fs::rename(bin, orig) {
+        match std::fs::rename(&from, &to) {
             Ok(()) => {
-                out.done += 1;
+                out.done.push((orig.clone(), bin.clone()));
                 if let Some(info) = info_record_of(bin) {
-                    let _ = std::fs::remove_file(info);
+                    let _ = std::fs::remove_file(crate::wide::exact(&info));
                 }
             }
             // (another volume, a lock: the shell's restore may still manage it)
@@ -243,7 +245,7 @@ pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel:
             }
         }
     }
-    if out.done > 0 {
+    if !out.done.is_empty() {
         // (the bin may be empty now: its icon and views are told, as after a fast recycle)
         crate::fastrecycle::notify_bin();
     }
@@ -367,6 +369,16 @@ pub fn items_by_keys(keys: &[String]) -> anyhow::Result<Vec<RecycleItem>> {
     Ok(found.iter().map(|p| read_item(&folder, p.0)).collect())
 }
 
+/// Flags for the first (quiet) pass of deleting items from the Recycle Bin: suppresses duplicate confirmations and
+/// keeps the empty, frozen shell progress window away (issue #870).
+const BIN_DELETE_QUIET_FLAGS: u32 = FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0;
+
+/// Flags for the elevation retry pass when the quiet pass hit an access-denied / elevation-required error on a
+/// protected item (such as a folder originally from `C:\ProgramData`, issue #4819): keeps `FOF_NOCONFIRMATION`
+/// because rustyfiles already confirmed, enables `FOFX_SHOWELEVATIONPROMPT`, and omits `FOF_NOERRORUI`/`FOF_SILENT`
+/// so Windows can present its administrator / UAC elevation prompt.
+const BIN_DELETE_ELEVATE_FLAGS: u32 = FOF_NOCONFIRMATION.0 | FOFX_SHOWELEVATIONPROMPT.0;
+
 /// Deletes exactly the items whose keys are given, for good: the shell's file engine deletes the bin's own items (built from the
 /// bin's ID list and theirs), so the item's `$R` data and `$I` record go together, and its scope is only the items found by key.
 /// No keys, or none found: an error, nothing is deleted.
@@ -382,16 +394,57 @@ pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
     // could open behind rustyfiles and look like an empty, frozen dialog (issue 870). The engine's own progress window is left out
     // too (FOF_SILENT): it still came up empty and frozen, as it opened on the shell thread, which does not paint while the engine
     // works, and it took the foreground from rustyfiles (issue 870 again in 1.1.6; measured with the test below).
-    let aborted = unsafe {
-        let root = Pidl(SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)?);
-        let children: Vec<*const ITEMIDLIST> = found.iter().map(|p| p.0 as *const _).collect();
-        let items = SHCreateShellItemArray(Some(root.0), None, Some(&children))?;
-        let op = crate::fileops::new_op(FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0)?;
-        op.DeleteItems(&items)?;
-        op.PerformOperations()?;
-        op.GetAnyOperationsAborted()?.as_bool()
+    // If that quiet pass hits an access-denied / elevation-required failure (e.g. a folder from ProgramData, issue #4819),
+    // retry only the remaining items with `BIN_DELETE_ELEVATE_FLAGS` so Windows can ask for administrator rights.
+    let root = Pidl(unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)? });
+    let mut initial = Some(found);
+    run_delete_passes(
+        |flags| {
+            let pidls = match initial.take() {
+                Some(first) => first,
+                None => {
+                    let remaining = find_by_keys(&folder, keys)?;
+                    if remaining.is_empty() {
+                        return Ok(None);
+                    }
+                    remaining
+                }
+            };
+            let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| p.0 as *const _).collect();
+            let items = unsafe { SHCreateShellItemArray(Some(root.0), None, Some(&children))? };
+            crate::fileops::delete_array_pass(&items, flags).map(Some)
+        },
+        crate::fastrecycle::notify_bin,
+    )
+}
+
+/// Runs the quiet Recycle Bin delete pass first, retrying remaining items with [`BIN_DELETE_ELEVATE_FLAGS`] only when
+/// the quiet pass recorded an access-denied or elevation-required error (issue #4819).
+fn run_delete_passes(
+    mut run_pass: impl FnMut(u32) -> anyhow::Result<Option<crate::fileops::DeleteArrayPass>>,
+    notify: impl FnOnce(),
+) -> anyhow::Result<()> {
+    let Some(first) = run_pass(BIN_DELETE_QUIET_FLAGS)? else {
+        return finish_delete_items(false, notify);
     };
-    finish_delete_items(aborted, crate::fastrecycle::notify_bin)
+    let needs_elevation = first.failures.iter().any(|&hr| crate::fileops::needs_rights(hr));
+    if !needs_elevation {
+        if let Some(err) = first.perform_err {
+            notify();
+            return Err(err.into());
+        }
+        return finish_delete_items(first.aborted, notify);
+    }
+    match run_pass(BIN_DELETE_ELEVATE_FLAGS)? {
+        Some(second) => {
+            if let Some(err) = second.perform_err {
+                notify();
+                return Err(err.into());
+            }
+            finish_delete_items(second.aborted, notify)
+        }
+        None => finish_delete_items(false, notify),
+    }
 }
 
 fn finish_delete_items(aborted: bool, notify: impl FnOnce()) -> anyhow::Result<()> {
@@ -429,13 +482,87 @@ impl rf_core::recycle_bin::BinBackend for ShellBin {
     }
 }
 
+/// One piece of work on the whole bin at a time, in every process of the session.
+///
+/// WHY (issue 5976): the busy flag lived on one Recycle Bin page, so Empty Recycle Bin from another place ran while a delete of the
+/// picked items was still going. Both worked on the same tens of thousands of items and the delete then ran on paths the emptying had
+/// already removed. The Dock and the desktop have menus of their own and can be another process than the file window, so this is a named
+/// mutex. Callers keep this work off the interface thread (see the module note). After ten minutes the work goes on without the lock:
+/// another process that hangs must not lock the bin for good.
+struct BinWork(HANDLE);
+
+impl BinWork {
+    fn wait() -> Option<BinWork> {
+        let work = Self::try_for(600_000);
+        if work.is_none() {
+            log::warn!("recycle bin: other work on it did not end in ten minutes; going on beside it");
+        }
+        work
+    }
+
+    fn try_for(ms: u32) -> Option<BinWork> {
+        let handle = unsafe { CreateMutexW(None, false, w!("Local\\rustyfiles-recycle-bin")) }.ok()?;
+        let got = unsafe { WaitForSingleObject(handle, ms) };
+        // (abandoned: whoever held it ended in the middle, and its work with it)
+        if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
+            return Some(BinWork(handle));
+        }
+        let _ = unsafe { CloseHandle(handle) };
+        None
+    }
+}
+
+impl Drop for BinWork {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Deletes the picked items for good and checks the result against the bin listing before and after, holding the
+/// bin work lock for the whole of it so an emptying cannot slip in between the listing and the delete (issue 5976).
+pub fn delete_verified(keys: &[String]) -> rf_core::recycle_bin::DeleteReport {
+    let _work = BinWork::wait();
+    rf_core::recycle_bin::delete_through(&ShellBin::new(keys), keys)
+}
+
 /// Empties the bin on all drives. With `confirm == false` no confirmation dialog, progress UI or
-/// sound is shown (the caller is expected to have asked already).
+/// sound is shown (the caller is expected to have asked already). Waits while picked items are being
+/// deleted, and a delete waits while this runs (issue 5976); not while Windows' own question is open, which can stand for hours.
 pub fn empty(confirm: bool) -> anyhow::Result<()> {
+    let work = BinWork::wait();
+    if confirm {
+        drop(work);
+        return empty_locked(true);
+    }
+    empty_locked(false)
+}
+
+/// [`empty`] itself; the caller has waited for the other work on the bin.
+fn empty_locked(confirm: bool) -> anyhow::Result<()> {
     ensure_com();
     let flags = if confirm { 0 } else { SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND };
-    unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), flags)? };
+    unsafe { SHEmptyRecycleBinW(crate::fileops::dialog_owner(), PCWSTR::null(), flags)? };
     Ok(())
+}
+
+/// Empties the bin on all drives and verifies the remaining item count before and after (issue 5160).
+pub fn empty_verified(confirm: bool) -> rf_core::recycle_bin::EmptyReport {
+    let _work = BinWork::wait();
+    struct SystemEmpty {
+        confirm: bool,
+    }
+    impl rf_core::recycle_bin::EmptyBackend for SystemEmpty {
+        fn count(&self) -> anyhow::Result<u64> {
+            info().map(|(n, _)| n)
+        }
+        fn empty(&self) -> anyhow::Result<()> {
+            empty_locked(self.confirm)
+        }
+    }
+    rf_core::recycle_bin::empty_through(&SystemEmpty { confirm })
 }
 
 /// `(item_count, total_bytes)` across all drives.
@@ -499,9 +626,22 @@ fn read_record(input: impl std::io::Read) -> std::io::Result<Option<InfoRecord>>
     Ok(if bytes.len() as u64 > RECORD_MAX { None } else { parse_info_record(&bytes) })
 }
 
+/// Where the last read of the bin stands, for the log: a page that said "Loading..." for good left nothing to go by (issue 4962).
+static READING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn reading(what: String) {
+    *READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = what;
+}
+
+/// What the last read of the bin is, or was, looking at; empty when none has started.
+pub fn reading_now() -> String {
+    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
 /// One-shot reads include removable disks (issue 622). Network drives may be offline. The second
 /// result says whether all local folders could be checked, so a failed check cannot mean "empty".
 fn user_dirs() -> anyhow::Result<(Vec<PathBuf>, bool)> {
+    reading("the drives".into());
     let sid = crate::dock::startuser::current_sid().ok_or_else(|| anyhow::anyhow!("missing user SID"))?;
     let mask = unsafe { GetLogicalDrives() };
     anyhow::ensure!(mask != 0, std::io::Error::last_os_error());
@@ -520,11 +660,12 @@ fn user_dirs() -> anyhow::Result<(Vec<PathBuf>, bool)> {
     let dirs: Vec<PathBuf> = letters
         .iter()
         .map(|&l| {
+            reading(format!("the volume {l}:"));
             let fs = crate::drives::label_and_fs_of(Path::new(&format!("{l}:\\"))).map(|(_, fs)| fs).unwrap_or_default();
             bin_dir_for(l, &sid, &fs)
         })
         .collect();
-    let dirs = dirs.into_iter().filter(|d| match d.try_exists() {
+    let dirs = dirs.into_iter().inspect(|d| reading(d.display().to_string())).filter(|d| match d.try_exists() {
         Ok(exists) => exists,
         // Empty card readers can have a drive letter but no mounted medium.
         Err(e) if e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_NOT_READY.0 as i32) => false,
@@ -635,6 +776,7 @@ pub fn load_records(batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn 
     let (dirs, complete) = user_dirs()?;
     if dirs.is_empty() && !complete {
         // If storage is unavailable, try the shell on the caller's background thread (issue 2113).
+        reading("Windows' own listing".into());
         let items = list()?;
         for chunk in items.chunks(batch.max(1)) {
             if cancel() { break; }
@@ -642,6 +784,7 @@ pub fn load_records(batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn 
         }
         return Ok(Listing::default());
     }
+    reading(format!("the records of {}", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")));
     let mut result = list_records(&dirs, batch, cancel, on_batch);
     result.errors += usize::from(!complete);
     Ok(result)
@@ -888,7 +1031,8 @@ mod tests {
             (root.join("gone").join("d.txt"), bin.join("$RD4.txt")),
         ];
         let r = restore_moved(&pairs, &|| false);
-        assert_eq!((r.done, r.gone), (2, 1));
+        assert_eq!(r.done, vec![pairs[0].clone(), pairs[3].clone()]);
+        assert_eq!(r.gone, 1);
         assert_eq!(r.taken, vec![(root.join("here").join("c.txt"), bin.join("$RC3.txt"))]);
         assert_eq!(std::fs::read(root.join("here").join("a.txt")).unwrap(), b"a");
         assert!(!bin.join("$IA1.txt").exists(), "the record goes with it");
@@ -953,6 +1097,102 @@ mod tests {
         let err = super::finish_delete_items(true, || aborted_notified = true).expect_err("aborted returns error");
         assert!(err.to_string().contains("cancelled"));
         assert!(aborted_notified);
+    }
+
+    /// Issue #4819: normal Recycle Bin deletes stay strictly on the single quiet pass (keeping issue #870's silent flags),
+    /// while access-denied / elevation-required failures retry remaining items with `FOFX_SHOWELEVATIONPROMPT`.
+    #[test]
+    fn bin_delete_retries_with_elevation_only_on_access_denied_or_elevation_required() {
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::UI::Shell::{COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_REQUIRES_ELEVATION};
+        use crate::fileops::DeleteArrayPass;
+
+        // 1. Clean delete: only the quiet pass runs.
+        let mut seen = Vec::new();
+        let mut notified = false;
+        run_delete_passes(
+            |flags| {
+                seen.push(flags);
+                Ok(Some(DeleteArrayPass { aborted: false, failures: Vec::new(), perform_err: None }))
+            },
+            || notified = true,
+        )
+        .unwrap();
+        assert_eq!(seen, vec![BIN_DELETE_QUIET_FLAGS]);
+        assert!(notified);
+
+        // 2. Protected folder from ProgramData: quiet pass hits COPYENGINE_E_ACCESS_DENIED_SRC (and aborts),
+        //    so a second pass runs with FOF_NOCONFIRMATION | FOFX_SHOWELEVATIONPROMPT (without FOF_NOERRORUI / FOF_SILENT).
+        for rights_hr in [COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_REQUIRES_ELEVATION, windows::core::HRESULT(0x80070005_u32 as i32)] {
+            let mut seen = Vec::new();
+            let mut notified = false;
+            run_delete_passes(
+                |flags| {
+                    seen.push(flags);
+                    if seen.len() == 1 {
+                        Ok(Some(DeleteArrayPass { aborted: true, failures: vec![rights_hr], perform_err: None }))
+                    } else {
+                        Ok(Some(DeleteArrayPass { aborted: false, failures: Vec::new(), perform_err: None }))
+                    }
+                },
+                || notified = true,
+            )
+            .unwrap();
+            assert_eq!(seen, vec![BIN_DELETE_QUIET_FLAGS, BIN_DELETE_ELEVATE_FLAGS]);
+            assert_eq!(BIN_DELETE_ELEVATE_FLAGS & FOF_NOERRORUI.0, 0);
+            assert_eq!(BIN_DELETE_ELEVATE_FLAGS & FOF_SILENT.0, 0);
+            assert_ne!(BIN_DELETE_ELEVATE_FLAGS & FOFX_SHOWELEVATIONPROMPT.0, 0);
+            assert_ne!(BIN_DELETE_ELEVATE_FLAGS & FOF_NOCONFIRMATION.0, 0);
+            assert!(notified);
+        }
+
+        // 3. User cancels the UAC prompt on the elevation pass: returns cancellation error and still notifies bin state.
+        let mut seen = Vec::new();
+        let mut notified = false;
+        let err = run_delete_passes(
+            |flags| {
+                seen.push(flags);
+                if seen.len() == 1 {
+                    Ok(Some(DeleteArrayPass { aborted: true, failures: vec![COPYENGINE_E_ACCESS_DENIED_SRC], perform_err: None }))
+                } else {
+                    Ok(Some(DeleteArrayPass { aborted: true, failures: Vec::new(), perform_err: None }))
+                }
+            },
+            || notified = true,
+        )
+        .expect_err("declined UAC must return cancelled");
+        assert_eq!(seen, vec![BIN_DELETE_QUIET_FLAGS, BIN_DELETE_ELEVATE_FLAGS]);
+        assert!(err.to_string().contains("cancelled"));
+        assert!(notified);
+
+        // 4. Non-rights failure does NOT run an elevation pass and propagates the error.
+        let mut seen = Vec::new();
+        let mut notified = false;
+        let err = run_delete_passes(
+            |flags| {
+                seen.push(flags);
+                Ok(Some(DeleteArrayPass { aborted: false, failures: vec![E_FAIL], perform_err: Some(windows::core::Error::from(E_FAIL)) }))
+            },
+            || notified = true,
+        )
+        .expect_err("non-rights error propagates");
+        assert_eq!(seen, vec![BIN_DELETE_QUIET_FLAGS]);
+        assert!(notified);
+        let _ = err;
+    }
+
+    #[test]
+    fn bin_work_is_one_at_a_time() {
+        // Issue 5976: while one piece of bin work holds the lock, the next one cannot start. It can once the
+        // first is done, so emptying and deleting picked items wait for each other instead of overlapping.
+        // (asked from another thread: a mutex of Windows lets the thread that holds it in again)
+        let free = || std::thread::spawn(|| super::BinWork::try_for(0).is_some()).join().unwrap();
+        let first = super::BinWork::wait();
+        assert!(first.is_some());
+        assert!(!free());
+        drop(first);
+        // (another test may have it for a moment)
+        assert!((0..100).any(|_| free() || { std::thread::sleep(std::time::Duration::from_millis(20)); false }));
     }
 
     #[test]

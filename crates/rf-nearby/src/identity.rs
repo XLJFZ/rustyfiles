@@ -23,7 +23,14 @@ impl Identity {
     /// The identity kept in `dir`, or a new one written there (the folder is made when missing).
     pub fn load_or_create(dir: &Path) -> anyhow::Result<Identity> {
         let (cert_path, key_path) = (dir.join(CERT_FILE), dir.join(KEY_FILE));
-        if let (Ok(cert), Ok(key)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
+        // (a file that is there and can't be read right now is an error, not a reason for a new identity: every paired device would
+        // take this one for a stranger. One that is missing or empty, as a first start cut short leaves it, is made anew)
+        let kept = |path: &Path| match std::fs::read(path) {
+            Ok(b) => Ok(Some(b).filter(|b| !b.is_empty())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        if let (Some(cert), Some(key)) = (kept(&cert_path)?, kept(&key_path)?) {
             return Ok(Identity::from_parts(CertificateDer::from(cert), key));
         }
         std::fs::create_dir_all(dir).with_context(|| format!("cannot make {}", dir.display()))?;

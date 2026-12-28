@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::band::{AppBarCalls, Applied, Band, MAX_REGISTER_TRIES, TrayId, announcement_is_restart};
-use super::layout::{DockEdge, Rect, placement_area_on_edge};
+use super::layout::{DockEdge, Rect, edge_axes, edge_axes_back, placement_area_on_edge};
 use crate::shellhost::ShellMode;
 use crate::shellhost::watch::{Cause, ModeWatch, Seen, SystemLook};
 
@@ -101,11 +101,17 @@ pub enum SystemEvent {
     /// A window focus or size change arrived that may affect full-screen state on a secondary monitor
     /// (sent only while [`watch_all_monitors`] is on and the primary monitor's own state did not change).
     FullscreenHint,
+    /// A window is on another monitor now (dragged, Win+Shift+Arrow, or moved by a program): a dock that shows only its own monitor's
+    /// windows lists them again. The task list's events do not say this: the window keeps its place in the list.
+    WindowChangedMonitor,
     /// The system time or time zone changed, or the machine woke up: show the clock again.
     TimeChanged,
     /// The shell window came, went or is another one (Explorer closed, restarted or replaced), and the mode is now this. Sent from the
     /// watch in [`crate::shellhost::watch`]; the receiver compares the mode with the one it knows to see whether the MODE changed.
     ShellChanged(ShellMode),
+    /// A display woke from power-off, the machine resumed from sleep, or the display topology changed: glass surfaces that fell back
+    /// while capture was unavailable should try again. Coalesced with [`SystemEvent::LayoutChanged`].
+    DisplayWake,
 }
 
 #[derive(Default)]
@@ -376,6 +382,13 @@ struct Ctx {
     other_register_tries: u8,
     /// Whether `TIMER_RETRY` is currently armed (issue 777: pairs with `PROBE_PAUSED` so one retry round probes at most once).
     retry_armed: bool,
+    /// The apply running now was started by `TIMER_RETRY`, not by a change of the screen or of the taskbar.
+    retry_round: bool,
+    /// The home band / the other monitors' bands gave up after [`MAX_REGISTER_TRIES`]: a retry round (armed by the other kind) does not
+    /// start them over, only a real change does. Before this the two kinds shared the one timer and kept starting each other again
+    /// every 16 s for good (seen after a Remote Desktop session changed the monitors, 2026-12-22).
+    home_gave_up: bool,
+    others_gave_up: bool,
     /// Whether the shell window is still the one the host saw (see `shellhost/watch.rs`).
     shell: ModeWatch,
     started: std::time::Instant,
@@ -392,6 +405,12 @@ struct Ctx {
     others: Vec<OtherBar>,
     /// Whether `RegisterShellHookWindow` succeeded for this system window (deregistered on `WM_DESTROY`).
     shell_hooked: bool,
+    /// Whether `GUID_CONSOLE_DISPLAY_STATE` last reported the console display turned off (`0`).
+    display_off: bool,
+    /// A display wake, system resume, or display topology change arrived and will emit [`SystemEvent::DisplayWake`] once `TIMER_DEBOUNCE` fires.
+    wake_pending: bool,
+    /// The band was not moved because a program was in full screen (see [`waits_for_fullscreen`]): done when it has left.
+    band_deferred: bool,
 }
 
 impl Ctx {
@@ -423,6 +442,9 @@ impl DockSystem {
                 register_tries: 0,
                 other_register_tries: 0,
                 retry_armed: false,
+                retry_round: false,
+                home_gave_up: false,
+                others_gave_up: false,
                 shell: ModeWatch::new(&SystemLook),
                 started: std::time::Instant::now(),
                 last_monitor: None,
@@ -433,6 +455,9 @@ impl DockSystem {
                 edge_seen: (false, None, None),
                 others: Vec::new(),
                 shell_hooked: false,
+                display_off: false,
+                wake_pending: false,
+                band_deferred: false,
             });
             run(ctx, tx);
             let _ = end_tx.send(());
@@ -486,8 +511,18 @@ impl DockSystem {
         let m = primary_monitor()?;
         let shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         let band = edge_band().or(shared.band).or(own_band());
-        // The active band may still belong to the previous edge during a change.
-        let edge = band.map_or(shared.edge, |b| if b.width() < b.height() { DockEdge::Right } else { DockEdge::Bottom });
+        // The active band may still belong to the previous edge during a change: its SHAPE tells the orientation (tall or wide),
+        // and within that orientation the edge the dock now stands at (`shared.edge`) tells which side — the shape alone cannot
+        // tell left from right or top from bottom. Before `shared.edge` was ever set on this orientation it keeps the old default.
+        let edge = band.map_or(shared.edge, |b| {
+            let vertical = b.width() < b.height();
+            match (vertical, shared.edge) {
+                (true, e @ (DockEdge::Left | DockEdge::Right)) => e,
+                (true, _) => DockEdge::Right,
+                (false, e @ (DockEdge::Bottom | DockEdge::Top)) => e,
+                (false, _) => DockEdge::Bottom,
+            }
+        });
         Some((m, placement_area_on_edge(m.work, band, m.rect, edge)))
     }
 
@@ -836,21 +871,14 @@ fn secondary_taskbars() -> Vec<Rect> {
 /// stands across that monitor (its rectangle, shown or slid away, overlaps it along the edge). Any other cut (another program's
 /// toolbar) is kept. Pure.
 fn untrim_autohidden(asked: Rect, got: Rect, bars: &[Rect], edge: DockEdge) -> Rect {
-    let across = |b: &Rect| match edge {
-        DockEdge::Bottom => b.left < asked.right && b.right > asked.left && b.right - b.left >= (asked.right - asked.left) / 2,
-        DockEdge::Right => b.top < asked.bottom && b.bottom > asked.top && b.bottom - b.top >= (asked.bottom - asked.top) / 2,
-    };
-    let (cut, thick): (i32, fn(&Rect) -> i32) = match edge {
-        DockEdge::Bottom => (asked.bottom - got.bottom, |b| b.bottom - b.top),
-        DockEdge::Right => (asked.right - got.right, |b| b.right - b.left),
-    };
-    if cut <= 0 || !bars.iter().any(|b| across(b) && (thick(b) - cut).abs() <= 1) {
+    // (in the dock's own axes its edge is always the bottom: one rule for the four edges)
+    let (a, g) = (edge_axes(asked, edge), edge_axes(got, edge));
+    let cut = a.bottom - g.bottom;
+    let across = |b: &Rect| b.left < a.right && b.right > a.left && b.width() >= a.width() / 2;
+    if cut <= 0 || !bars.iter().map(|b| edge_axes(*b, edge)).any(|b| across(&b) && (b.height() - cut).abs() <= 1) {
         return got;
     }
-    match edge {
-        DockEdge::Bottom => Rect::new(got.left, got.top, got.right, asked.bottom),
-        DockEdge::Right => Rect::new(got.left, got.top, asked.right, got.bottom),
-    }
+    edge_axes_back(Rect { bottom: a.bottom, ..g }, edge)
 }
 
 struct RealBar {
@@ -893,7 +921,9 @@ impl AppBarCalls for RealBar {
         let mut d = bar_data(self.hwnd);
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: edge.left, top: edge.top, right: edge.right, bottom: edge.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_QUERYPOS, &mut d) };
@@ -912,7 +942,9 @@ impl AppBarCalls for RealBar {
         let mut d = bar_data(self.hwnd);
         d.uEdge = match self.edge {
             DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
             DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
         unsafe { bar_message(windows::Win32::UI::Shell::ABM_SETPOS, &mut d) };
@@ -925,16 +957,37 @@ impl AppBarCalls for RealBar {
     }
 }
 
+/// Whether the band stays as it is for now. An exclusive full-screen game switches the resolution, and moving the band for the new
+/// one changes the work area under it a second or so later: some games answer by dropping to a small window in the top left corner
+/// (issue 5832). Only a band already held waits; the first registration and giving the band back go through.
+fn waits_for_fullscreen(held: bool, wanted: bool, fullscreen: bool) -> bool {
+    held && wanted && fullscreen
+}
+
 /// Brings the band in line with what the app wants (see `band.rs` for the rules) and tells the app when it changed.
 unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ctx) {
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
     // If a previous probe already timed out and `TIMER_RETRY` is waiting, skip consuming extra retries on intervening events.
     let paused_before = probe_paused() && ctx.retry_armed;
     // While the host owns the bottom edge no band is registered (the host sets the work area itself): the wish is "none".
+    // Nor while the host keeps the band itself with no shell at all (`set_own_band`): there is no taskbar to register with, our tray
+    // host passes the message on to an Explorer that is not there, and every `ABM_NEW` was refused (and retried) for nothing.
+    let host_owns = own_band().is_some();
     let (want, edge) = {
         let shared = ctx.shared();
-        (if APPBAR_SUPPRESSED.load(Ordering::SeqCst) { None } else { shared.want }, shared.edge)
+        (if APPBAR_SUPPRESSED.load(Ordering::SeqCst) || host_owns { None } else { shared.want }, shared.edge)
     };
+    if !ctx.retry_round {
+        ctx.home_gave_up = false;
+        ctx.others_gave_up = false;
+    }
+    if want.is_none() {
+        ctx.register_tries = 0;
+    }
+    ctx.band_deferred = waits_for_fullscreen(ctx.band.registered(), want.is_some(), super::fullscreen::on_primary());
+    if ctx.band_deferred {
+        return;
+    }
     let view = primary_monitor().map(|m| (m.rect, m.work));
     let applied = ctx.band.apply_on(&mut RealBar::home(hwnd, edge), want, view, edge);
     APPBAR_HELD.store(ctx.band.registered(), Ordering::SeqCst);
@@ -963,7 +1016,7 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
             ctx.emit(SystemEvent::LayoutChanged);
         }
         Applied::RegisterFailed => {
-            if !paused_before {
+            if !paused_before && !(ctx.retry_round && ctx.home_gave_up) {
                 ctx.register_tries += 1;
                 if ctx.register_tries < MAX_REGISTER_TRIES {
                     let delay = retry_delay_ms(ctx.register_tries);
@@ -975,6 +1028,7 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
                 } else {
                     log::warn!("dock: the desktop toolbar could not be registered ({} tries); it is tried again at the next change of the screen or of the taskbar", ctx.register_tries);
                     ctx.register_tries = 0;
+                    ctx.home_gave_up = true;
                 }
             }
         }
@@ -994,7 +1048,10 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
 unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut Ctx, edge: DockEdge, paused_before: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SetTimer};
     // While the host owns the edges it sets these monitors' work areas itself: no band is registered.
-    let want = if APPBAR_SUPPRESSED.load(Ordering::SeqCst) { Vec::new() } else { other_want() };
+    let want = if APPBAR_SUPPRESSED.load(Ordering::SeqCst) || own_band().is_some() { Vec::new() } else { other_want() };
+    if want.is_empty() {
+        ctx.other_register_tries = 0;
+    }
     if want.is_empty() && ctx.others.is_empty() {
         return;
     }
@@ -1041,7 +1098,7 @@ unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut 
         ctx.emit(SystemEvent::LayoutChanged);
     }
     if refused {
-        if !paused_before {
+        if !paused_before && !(ctx.retry_round && ctx.others_gave_up) {
             ctx.other_register_tries += 1;
             if ctx.other_register_tries < MAX_REGISTER_TRIES {
                 let delay = retry_delay_ms(ctx.other_register_tries);
@@ -1052,6 +1109,7 @@ unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut 
             } else {
                 log::warn!("dock: a secondary monitor's toolbar could not be registered ({} tries); it is tried again at the next change of the screen or of the taskbar", ctx.other_register_tries);
                 ctx.other_register_tries = 0;
+                ctx.others_gave_up = true;
             }
         }
     } else {
@@ -1123,6 +1181,8 @@ const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 /// borderless resize-only transitions and secondary monitors (even in shell mode without Explorer).
 const HSHELL_FULLSCREEN_ENTER: usize = 0x0035;
 const HSHELL_FULLSCREEN_EXIT: usize = 0x0036;
+/// `HSHELL_MONITORCHANGED` (winuser.h): a window went to another monitor. Not sent for moves on one monitor.
+const HSHELL_MONITORCHANGED: usize = 16;
 
 /// Pure filter for `"SHELLHOOK"` messages on the system window: wakes full-screen checking only on activation, destruction,
 /// or full-screen transitions (ignoring flashes, title redraws, and `HSHELL_GETMINRECT`).
@@ -1156,13 +1216,40 @@ unsafe extern "system" fn on_fullscreen_event(
     request_fullscreen_check();
 }
 
+/// Console display power states carried by `GUID_CONSOLE_DISPLAY_STATE` (`WM_POWERBROADCAST` / `PBT_POWERSETTINGCHANGE`).
+const DISPLAY_POWER_OFF: u32 = 0;
+const DISPLAY_POWER_ON: u32 = 1;
+
+/// Reads the `u32` display power state from a `GUID_CONSOLE_DISPLAY_STATE` notification payload. Pure.
+fn display_power_state(data: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = data.get(..4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Updates `was_off` from a `GUID_CONSOLE_DISPLAY_STATE` payload and returns `true` only when the display transitioned from off to on.
+///
+/// Ignores the initial `On` notification Windows sends on registration and plain dim/undim transitions (`On -> Dimmed -> On`).
+fn display_power_woke(was_off: &mut bool, state: u32) -> bool {
+    match state {
+        DISPLAY_POWER_OFF => {
+            *was_off = true;
+            false
+        }
+        DISPLAY_POWER_ON => std::mem::replace(was_off, false),
+        _ => false,
+    }
+}
+
 fn run(ctx: Box<Ctx>, tx: std::sync::mpsc::Sender<Result<isize, String>>) {
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
+    use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-        EVENT_SYSTEM_MOVESIZEEND, GetMessageW, MSG, RegisterClassExW, RegisterShellHookWindow, SetTimer, TranslateMessage,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GetMessageW, MSG, RegisterClassExW, RegisterShellHookWindow, SetTimer,
+        TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::w;
     let _ = shellhook_msg();
@@ -1191,6 +1278,7 @@ fn run(ctx: Box<Ctx>, tx: std::sync::mpsc::Sender<Result<isize, String>>) {
         if RegisterShellHookWindow(hwnd).as_bool() {
             (&mut *raw).shell_hooked = true;
         }
+        let display_power = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
         SetTimer(Some(hwnd), TIMER_POLL, POLL_MS, None);
         SYSTEM_WINDOW.store(hwnd.0 as isize, Ordering::SeqCst);
         // Event-driven full-screen detection on this existing message loop (zero new threads, no `EVENT_OBJECT_LOCATIONCHANGE`
@@ -1216,14 +1304,20 @@ fn run(ctx: Box<Ctx>, tx: std::sync::mpsc::Sender<Result<isize, String>>) {
                 let _ = UnhookWinEvent(h);
             }
         }
+        if let Ok(p) = display_power {
+            let _ = UnregisterPowerSettingNotification(p);
+        }
     }
 }
 
 unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+    use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CREATESTRUCTW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, KillTimer, PostQuitMessage, SetTimer, SetWindowLongPtrW, WM_CLOSE, WM_DESTROY,
-        WM_DISPLAYCHANGE, WM_ENDSESSION, WM_NCCREATE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMECHANGE, WM_TIMER,
+        CREATESTRUCTW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, KillTimer,
+        PBT_POWERSETTINGCHANGE, PostQuitMessage, SetTimer, SetWindowLongPtrW, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+        WM_NCCREATE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMECHANGE, WM_TIMER,
     };
     // WM_DWMCOLORIZATIONCOLORCHANGED
     const WM_DWM_COLOR: u32 = 0x0320;
@@ -1306,11 +1400,16 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
             if shellhook_may_toggle_fullscreen(wp.0) {
                 request_fullscreen_check();
             }
+            if wp.0 == HSHELL_MONITORCHANGED {
+                ctx.emit(SystemEvent::WindowChangedMonitor);
+            }
             return LRESULT(0);
         }
         match msg {
             WM_CHECK_FULLSCREEN => {
                 FS_CHECK_QUEUED.store(false, Ordering::Release);
+                // (another window came to the front: the islands are looked at too)
+                super::island::put_back_on_top();
                 if !check_fullscreen(ctx) && WATCH_ALL.load(Ordering::Relaxed) {
                     ctx.emit(SystemEvent::FullscreenHint);
                 }
@@ -1343,6 +1442,7 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
+                ctx.wake_pending = true;
                 schedule_layout(ctx);
                 LRESULT(0)
             }
@@ -1370,8 +1470,18 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
             }
             WM_POWERBROADCAST => {
                 if wp.0 == PBT_RESUME {
+                    ctx.wake_pending = true;
                     ctx.emit(SystemEvent::TimeChanged);
                     schedule_layout(ctx);
+                } else if wp.0 as u32 == PBT_POWERSETTINGCHANGE && lp.0 != 0 {
+                    let s = &*(lp.0 as *const POWERBROADCAST_SETTING);
+                    if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+                        let data = std::slice::from_raw_parts(s.Data.as_ptr(), s.DataLength as usize);
+                        if display_power_state(data).is_some_and(|st| display_power_woke(&mut ctx.display_off, st)) {
+                            ctx.wake_pending = true;
+                            schedule_layout(ctx);
+                        }
+                    }
                 }
                 LRESULT(1) // TRUE: the request is granted
             }
@@ -1380,20 +1490,30 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                     TIMER_DEBOUNCE => {
                         let _ = KillTimer(Some(hwnd), TIMER_DEBOUNCE);
                         ctx.layout_pending = false;
+                        let woke = std::mem::take(&mut ctx.wake_pending);
                         // the band depends on the monitor (its size, the taskbar's place): ask again, then tell the app
                         apply_reservation(hwnd, ctx);
                         ctx.last_monitor = primary_monitor();
                         ctx.emit(SystemEvent::LayoutChanged);
+                        if woke {
+                            ctx.emit(SystemEvent::DisplayWake);
+                        }
                     }
                     TIMER_RETRY => {
                         let _ = KillTimer(Some(hwnd), TIMER_RETRY);
                         ctx.retry_armed = false;
                         set_probe_paused(false);
+                        ctx.retry_round = true;
                         apply_reservation(hwnd, ctx);
+                        ctx.retry_round = false;
                     }
 
                     TIMER_POLL => {
                         let _ = check_fullscreen(ctx);
+                        if ctx.band_deferred && !ctx.fullscreen.load(Ordering::Relaxed) {
+                            apply_reservation(hwnd, ctx);
+                            schedule_layout(ctx);
+                        }
                         ctx.ticks = ctx.ticks.wrapping_add(1);
                         // every 2 s: a DPI change does not always come with a message to a window that is not shown
                         if ctx.ticks.is_multiple_of(4) {
@@ -1479,6 +1599,14 @@ mod tests {
     }
 
     #[test]
+    fn only_a_held_band_waits_for_a_full_screen_program_to_leave() {
+        assert!(waits_for_fullscreen(true, true, true));
+        assert!(!waits_for_fullscreen(true, true, false));
+        assert!(!waits_for_fullscreen(false, true, true), "the first registration goes through");
+        assert!(!waits_for_fullscreen(true, false, true), "giving the band back goes through");
+    }
+
+    #[test]
     fn the_primary_monitor_is_readable() {
         // read-only: this machine has a display (the suite needs a desktop session anyway)
         let m = primary_monitor().expect("a primary monitor");
@@ -1559,6 +1687,15 @@ mod tests {
         assert_eq!(untrim_autohidden(mon, offered, &[Rect::new(0, 1392, 2560, 1440)], DockEdge::Bottom), offered);
         // nothing cut: as offered
         assert_eq!(untrim_autohidden(mon, mon, &[Rect::new(-2560, 1392, 0, 1440)], DockEdge::Bottom), mon);
+        // the same on the other edges, each with a taskbar 48 px thick along it
+        for (edge, offered, bar) in [
+            (DockEdge::Top, Rect::new(-2560, 48, 0, 1440), Rect::new(-2560, 0, 0, 48)),
+            (DockEdge::Left, Rect::new(-2512, 0, 0, 1440), Rect::new(-2560, 0, -2512, 1440)),
+            (DockEdge::Right, Rect::new(-2560, 0, -48, 1440), Rect::new(-48, 0, 0, 1440)),
+        ] {
+            assert_eq!(untrim_autohidden(mon, offered, &[bar], edge), mon, "{edge:?}");
+            assert_eq!(untrim_autohidden(mon, offered, &[], edge), offered, "{edge:?}: another program's cut is kept");
+        }
     }
 
     #[test]
@@ -1585,7 +1722,31 @@ mod tests {
         assert_eq!(SystemEvent::Fullscreen(true), SystemEvent::Fullscreen(true));
         assert_ne!(SystemEvent::Fullscreen(true), SystemEvent::Fullscreen(false));
         assert_eq!(SystemEvent::FullscreenHint, SystemEvent::FullscreenHint);
+        assert_eq!(SystemEvent::DisplayWake, SystemEvent::DisplayWake);
         assert!(size_of::<SystemEvent>() <= 2);
+    }
+
+    #[test]
+    fn display_power_wake_fires_only_after_the_display_was_off() {
+        assert_eq!(display_power_state(&[]), None);
+        assert_eq!(display_power_state(&[1, 0, 0]), None);
+        assert_eq!(display_power_state(&0u32.to_le_bytes()), Some(DISPLAY_POWER_OFF));
+        assert_eq!(display_power_state(&1u32.to_le_bytes()), Some(DISPLAY_POWER_ON));
+        assert_eq!(display_power_state(&2u32.to_le_bytes()), Some(2));
+
+        let mut was_off = false;
+        // Initial registration notification (`On`) and dim/undim cycles do not count as a wake from power-off.
+        assert!(!display_power_woke(&mut was_off, DISPLAY_POWER_ON));
+        assert!(!display_power_woke(&mut was_off, 2));
+        assert!(!display_power_woke(&mut was_off, DISPLAY_POWER_ON));
+        // Off -> On fires once; repeated On does not fire again.
+        assert!(!display_power_woke(&mut was_off, DISPLAY_POWER_OFF));
+        assert!(display_power_woke(&mut was_off, DISPLAY_POWER_ON));
+        assert!(!display_power_woke(&mut was_off, DISPLAY_POWER_ON));
+        // Off -> Dimmed -> On still counts as waking from off.
+        assert!(!display_power_woke(&mut was_off, DISPLAY_POWER_OFF));
+        assert!(!display_power_woke(&mut was_off, 2));
+        assert!(display_power_woke(&mut was_off, DISPLAY_POWER_ON));
     }
 
     #[test]

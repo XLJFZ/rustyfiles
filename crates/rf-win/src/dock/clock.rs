@@ -190,19 +190,36 @@ pub fn other_clocks() -> Vec<OtherClock> {
         .collect()
 }
 
+/// All Windows time zones indexed by lowercased `TimeZoneKeyName`, populated once on first use so repeated lookups do not
+/// re-enumerate Windows' time zone registry table.
+fn time_zones() -> &'static std::collections::HashMap<String, windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    use windows::Win32::System::Time::{DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation};
+
+    static ZONES: OnceLock<HashMap<String, DYNAMIC_TIME_ZONE_INFORMATION>> = OnceLock::new();
+    ZONES.get_or_init(|| {
+        let mut map = HashMap::with_capacity(160);
+        for i in 0..1000u32 {
+            let mut z = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            if unsafe { EnumDynamicTimeZoneInformation(i, &mut z) } != 0 {
+                break;
+            }
+            let key = crate::wide::from_wide(&z.TimeZoneKeyName).to_ascii_lowercase();
+            if !key.is_empty() {
+                map.entry(key).or_insert(z);
+            }
+        }
+        map
+    })
+}
+
 /// The time zone Windows knows by the key name `key` (`Pacific Standard Time`).
 fn zone_named(key: &str) -> Option<windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION> {
-    use windows::Win32::System::Time::{DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation};
-    for i in 0..1000u32 {
-        let mut z = DYNAMIC_TIME_ZONE_INFORMATION::default();
-        if unsafe { EnumDynamicTimeZoneInformation(i, &mut z) } != 0 {
-            return None;
-        }
-        if crate::wide::from_wide(&z.TimeZoneKeyName).eq_ignore_ascii_case(key) {
-            return Some(z);
-        }
+    if key.is_empty() {
+        return None;
     }
-    None
+    time_zones().get(&key.to_ascii_lowercase()).copied()
 }
 
 impl OtherClock {
@@ -282,14 +299,15 @@ pub fn locale_names() -> LocaleNames {
     }
 }
 
-/// The clock as the island shows it now, with or without the seconds (with them the time is in the user's long form). The
-/// formats can change while the app runs (the user switches region settings): read them again with [`system_formats`] now and
-/// then (at every minute change is cheap) rather than keeping them for ever.
+/// The clock as the island shows it now, with or without the seconds (with them: the user's short form with the seconds added,
+/// `calendar::with_seconds`). The long form was taken for them before, and a user whose short form is 12-hour and long form
+/// 24-hour lost the AM/PM as soon as the seconds were on (Discord, 2026-12-23). The formats can change while the app runs (the
+/// user switches region settings): read them again with [`system_formats`] now and then (at every minute change is cheap)
+/// rather than keeping them for ever.
 pub fn system_lines(seconds: bool) -> ClockLines {
-    use windows::Win32::Globalization::LOCALE_STIMEFORMAT;
     let mut f = system_formats();
     if seconds {
-        f.time = locale_string(LOCALE_STIMEFORMAT).unwrap_or_else(|| "HH:mm:ss".into());
+        f.time = super::calendar::with_seconds(&f.time);
     }
     let t = local_time();
     if f.date.contains("ddd") || f.date.contains("MMM") {
@@ -317,6 +335,13 @@ mod tests {
 
     fn us() -> ClockFormats {
         ClockFormats { time: "h:mm tt".into(), date: "M/d/yyyy".into(), am: "AM".into(), pm: "PM".into() }
+    }
+
+    #[test]
+    fn a_12_hour_clock_keeps_its_am_pm_with_the_seconds() {
+        let t = ClockTime { year: 2026, month: 11, day: 12, hour: 14, minute: 5, second: 7, millisecond: 0 };
+        let f = ClockFormats { time: super::super::calendar::with_seconds(&us().time), ..us() };
+        assert_eq!(lines(&t, &f).time, "2:05:07 PM");
     }
 
     #[test]
@@ -419,5 +444,18 @@ mod other_clock_tests {
         for c in super::other_clocks() {
             assert!(c.now().is_some(), "{}", c.name);
         }
+    }
+
+    /// Cached time zone table finds multiple zones case-insensitively without losing parity with Windows' enumeration.
+    #[test]
+    fn zone_cache_handles_multiple_zones_and_misses() {
+        let utc_lo = super::zone_named("utc").expect("utc");
+        let utc_hi = super::zone_named("UTC").expect("UTC");
+        assert_eq!(utc_lo.Bias, utc_hi.Bias);
+        let pst = super::zone_named("Pacific Standard Time").expect("Pacific Standard Time");
+        assert_eq!(pst.Bias, 480);
+        assert!(super::zone_named("").is_none());
+        assert!(super::zone_named("No Such Standard Time").is_none());
+        assert!(super::time_zones().len() >= 50);
     }
 }

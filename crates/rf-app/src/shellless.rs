@@ -71,10 +71,10 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
     }
     // our own engine did its part first: the sentence says how much is left and that the rest was done (never "nothing was changed")
     if let Some(p) = err.downcast_ref::<PartlyDone>() {
-        let n = p.left.unwrap_or(0).to_string();
+        let n = p.left.unwrap_or(0);
         return match p.op {
-            Op::Copy => crate::t!("{n} öğe kopyalanamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.").replace("{n}", &n),
-            Op::Move => crate::t!("{n} öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.").replace("{n}", &n),
+            Op::Copy => crate::organizer::plural(n, crate::t!("1 öğe kopyalanamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı."), crate::t!("{n} öğe kopyalanamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.")),
+            Op::Move => crate::organizer::plural(n, crate::t!("1 öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı."), crate::t!("{n} öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.")),
             _ => crate::t!("Bazı öğeler silinemedi (kilitli, salt okunur ya da izin yok); geri kalanı silindi. Ayrıntıyı gösterecek Windows kabuğu (Explorer) çalışmıyor.").to_string(),
         };
     }
@@ -85,6 +85,9 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
     if let Some(n) = err.downcast_ref::<rf_win::fileops::IntoOwnFolder>() {
         let name = n.folder.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| n.folder.display().to_string());
         return crate::t!("{name} kendi içine ya da kendi alt klasörüne kopyalanamaz ya da taşınamaz. Hiçbir şey değiştirilmedi.").replace("{name}", &name);
+    }
+    if err.is::<rf_win::protected::Blocked>() {
+        return crate::t!("Windows'un fidye yazılımı koruması (Denetimli klasör erişimi) rustyfiles'ın bu klasörü değiştirmesini engelledi. İzin vermek için: Windows Güvenliği > Virüs ve tehdit koruması > Fidye yazılımı korumasını yönet > Denetimli klasör erişimi üzerinden bir uygulamaya izin ver.").to_string();
     }
     if let Some(s) = err.downcast_ref::<EngineStalled>() {
         return crate::t!("Windows'un dosya motoru {n} saniyede başlamadı; Explorer kapanmış ya da takılmış olabilir. İşlem yine de bitebilir: Windows'un kendi penceresine bakın.").replace("{n}", &s.waited.as_secs().to_string());
@@ -166,8 +169,13 @@ mod tests {
         let text = op_failure_text(&p);
         assert!(text.contains('3') && !text.contains("{n}") && text.contains("Geri kalan"), "{text}");
         assert!(!text.contains("Hiçbir şey değiştirilmedi"), "{text}");
+        let one: anyhow::Error = PartlyDone { op: Op::Move, left: Some(1) }.into();
+        assert_eq!(op_failure_text(&one), crate::t!("1 öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı."));
         let d: anyhow::Error = PartlyDone { op: Op::PermanentDelete, left: None }.into();
         assert!(op_failure_text(&d).contains("geri kalanı silindi"));
+        // issue 5494: Windows' own words for it were "cannot find the file specified"
+        let b: anyhow::Error = rf_win::protected::Blocked.into();
+        assert_ne!(op_failure_text(&b), format!("{b:#}"));
         // anything else is its own text
         assert_eq!(op_failure_text(&anyhow::anyhow!("disk full")), "disk full");
     }

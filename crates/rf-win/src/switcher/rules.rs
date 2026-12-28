@@ -92,6 +92,8 @@ const NEVER_CLASSES: &[&str] = &[
 pub struct WindowFacts {
     pub hwnd: isize,
     pub visible: bool,
+    /// A desktop pet or lyrics window can stay visible after DeleteTab (#5642).
+    pub off_taskbar: bool,
     pub ex_style: u32,
     /// `GetAncestor(GA_ROOTOWNER)`; the window itself (or 0) when it has no owner.
     pub root_owner: isize,
@@ -110,6 +112,12 @@ pub struct WindowFacts {
     pub pid: u32,
     /// One of our own shell windows.
     pub shell_window: bool,
+    /// The activation record knows this window (`mru::order` sets it): its place in the facts is its last-use place, so an
+    /// always-on-top window among them is not demoted for its style alone (a full-screen game is topmost and was used last).
+    pub last_used: bool,
+    /// A full-screen Microsoft Store (UWP) `ApplicationFrameWindow` parked in an immersive Z-order band.
+    /// When unfocused, Windows cloaks it with `CLOAKED_SHELL` while it remains active and switchable.
+    pub immersive_fullscreen: bool,
 }
 
 /// Where a cloaked window is.
@@ -172,7 +180,7 @@ fn is_tool(f: &WindowFacts) -> bool {
 /// Whether the walk counts the window as visible: visible, not a tool window, not hidden by its own app. (A window the shell
 /// cloaked counts as visible: its dialog is still the entry of its app.)
 fn walk_visible(f: &WindowFacts) -> bool {
-    f.visible && !is_tool(f) && f.cloak & CLOAKED_APP == 0
+    f.visible && !f.off_taskbar && !is_tool(f) && f.cloak & CLOAKED_APP == 0
 }
 
 /// Raymond Chen's walk. `index` holds every top-level window (invisible ones too: an invisible owner is a step of the walk).
@@ -212,7 +220,7 @@ pub fn pre(f: &WindowFacts, index: &HashMap<isize, &WindowFacts>) -> Pre {
     if !f.visible {
         return Pre::Skip(Why::NotVisible);
     }
-    if NEVER_CLASSES.iter().any(|c| f.class.eq_ignore_ascii_case(c)) {
+    if f.off_taskbar || NEVER_CLASSES.iter().any(|c| f.class.eq_ignore_ascii_case(c)) {
         return Pre::Skip(Why::NeverListed);
     }
     if f.ex_style & WS_EX_NOACTIVATE != 0 && f.ex_style & WS_EX_APPWINDOW == 0 {
@@ -271,11 +279,16 @@ pub fn needing_desktop(facts: &[WindowFacts]) -> Vec<isize> {
 /// The verdict for one window once its desktop is known (`Unknown` for a window that needed none is ignored). `minimized` is the
 /// window's own state: on this desktop only a minimized one is a suspended app.
 pub fn verdict(pre: Pre, desktop: Desktop, minimized: bool) -> Verdict {
+    verdict_for(pre, desktop, minimized, false)
+}
+
+fn verdict_for(pre: Pre, desktop: Desktop, minimized: bool, immersive_fullscreen: bool) -> Verdict {
     match pre {
         Pre::Listed => Verdict::Listed,
         Pre::Skip(w) => Verdict::Skip(w),
         Pre::NeedsDesktop => match desktop {
             Desktop::Current if minimized => Verdict::Suspended,
+            Desktop::Current if immersive_fullscreen => Verdict::Listed,
             Desktop::Current => Verdict::Skip(Why::CloakedNotMinimized),
             Desktop::Other => Verdict::OtherDesktop,
             Desktop::Unknown => Verdict::Skip(Why::DesktopUnknown),
@@ -291,7 +304,7 @@ pub fn select(facts: &[WindowFacts], desktops: &HashMap<isize, Desktop>, opts: O
     let mut counts = Counts { windows_seen: facts.len(), ..Counts::default() };
     for (i, f) in facts.iter().enumerate() {
         let p = pre(f, &index);
-        let v = verdict(p, desktops.get(&f.hwnd).copied().unwrap_or(Desktop::Unknown), f.minimized);
+        let v = verdict_for(p, desktops.get(&f.hwnd).copied().unwrap_or(Desktop::Unknown), f.minimized, f.immersive_fullscreen);
         match v {
             Verdict::Listed => out.push(Chosen { index: i, suspended: false, other_desktop: false }),
             Verdict::Suspended => {
@@ -310,9 +323,10 @@ pub fn select(facts: &[WindowFacts], desktops: &HashMap<isize, Desktop>, opts: O
             Verdict::Skip(_) => {}
         }
     }
-    // (the z-order puts always-on-top windows first whether or not they were used last: they go after the ordinary ones; the sort is
-    // stable, so each group keeps its z-order)
-    out.sort_by_key(|c| facts[c.index].ex_style & WS_EX_TOPMOST != 0);
+    // (the z-order puts always-on-top windows first whether or not they were used last: one the activation record does not know
+    // goes after the ordinary ones, while a recorded one keeps its last-use place, a full-screen game included; the sort is
+    // stable, so each group keeps its order)
+    out.sort_by_key(|c| facts[c.index].ex_style & WS_EX_TOPMOST != 0 && !facts[c.index].last_used);
     counts.listed = out.len();
     counts.minimized = out.iter().filter(|c| facts[c.index].minimized).count();
     (out, counts)
@@ -445,6 +459,14 @@ mod tests {
     }
 
     #[test]
+    fn a_popup_taken_off_the_taskbar_does_not_displace_its_owner() {
+        let owner = WindowFacts { last_popup: 11, ..win(10, "Player") };
+        let lyrics = WindowFacts { root_owner: 10, off_taskbar: true, ..win(11, "Lyrics") };
+        let pet = WindowFacts { off_taskbar: true, ex_style: WS_EX_APPWINDOW, ..win(12, "Pet") };
+        assert_eq!(list(&[lyrics, pet, owner, win(20, "Editor")]), vec![10, 20]);
+    }
+
+    #[test]
     fn a_dialog_replaces_its_owner_as_the_entry_of_the_app() {
         // owner 10 has an open dialog 11 (visible, owned by 10): Alt+Tab shows one entry, the dialog
         let mut owner = win(10, "Editor");
@@ -545,6 +567,28 @@ mod tests {
         // the option for other desktops does not bring it back: it is not on another desktop
         let (chosen, _) = select(&facts, &desktops, Options { other_desktops: true });
         assert_eq!(chosen.len(), 1);
+    }
+
+    #[test]
+    fn a_fullscreen_store_app_cloaked_by_the_shell_on_this_desktop_is_listed() {
+        // Unfocused full-screen Store app (Band=8, CLOAKED_SHELL, WS_EX_TOPMOST, not minimized)
+        let mut w = win(1, "Store App");
+        w.cloak = CLOAKED_SHELL;
+        w.ex_style = WS_EX_TOPMOST;
+        w.class = "ApplicationFrameWindow".into();
+        w.immersive_fullscreen = true;
+        let facts = [w.clone(), win(2, "here")];
+        assert_eq!(needing_desktop(&facts), vec![1]);
+        let desktops = HashMap::from([(1, Desktop::Current)]);
+        let (chosen, counts) = select(&facts, &desktops, Options::default());
+        let hwnds: Vec<isize> = chosen.iter().map(|c| facts[c.index].hwnd).collect();
+        assert_eq!(hwnds, vec![2, 1]);
+        assert_eq!((counts.cloaked_not_minimized, counts.suspended, counts.listed), (0, 0, 2));
+        // Still left out by default when on another virtual desktop
+        let other = HashMap::from([(1, Desktop::Other)]);
+        let (chosen, counts) = select(&facts, &other, Options::default());
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(counts.on_other_desktop, 1);
     }
 
     #[test]
@@ -655,6 +699,17 @@ mod tests {
         let facts = [topmost(win(1, "t1")), win(2, "a"), topmost(win(3, "t2")), win(4, "b")];
         let (chosen, _) = select(&facts, &HashMap::new(), Options::default());
         assert_eq!(chosen.iter().map(|c| facts[c.index].hwnd).collect::<Vec<_>>(), vec![2, 4, 1, 3]);
+    }
+
+    #[test]
+    fn a_recorded_always_on_top_window_keeps_its_last_use_place() {
+        // a full-screen game is topmost and was used just before the browser: it stays second, not last
+        let mut game = topmost(win(1, "game"));
+        game.last_used = true;
+        let mut browser = win(2, "browser");
+        browser.last_used = true;
+        let facts = [browser, game, win(3, "chat")];
+        assert_eq!(order_of(&facts, 2), vec![2, 1, 3]);
     }
 
     #[test]

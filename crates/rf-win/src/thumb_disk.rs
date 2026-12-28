@@ -5,7 +5,7 @@
 //! 13 KB read back costs 0.18 ms (measured with `thumb_probe`, 256 px, JPEG q85; storing it 0.7 ms).
 //!
 //! WHAT IS KEPT: the finished picture of a thumbnail request (after it was made to fit), a JPEG (q85) when it has no
-//! transparency and a QOI file when it has, a file's own icon (a shortcut's, a program's: see rf-win's `make_or_read`, which
+//! transparency and a QOI file when it has or is a very small picture (`Key::came_small`), a file's own icon (a shortcut's, a program's: see rf-win's `make_or_read`, which
 //! makes such an icon again once it was served from here), and a folder's own picture under its own kind (issue 1342: the shell
 //! caches pictures of files only). Plain file-type icons are not kept (they cost nothing to make), nor a picture that was made
 //! in under `MIN_COST`.
@@ -42,6 +42,8 @@ pub const MAX_PX: u32 = 512;
 pub const MIN_COST: Duration = Duration::from_millis(2);
 /// JPEG quality of an opaque picture (the probe's measure: 13.5 KB at 256 px).
 const JPEG_QUALITY: u8 = 85;
+/// A picture up to this many pixels a side that did not fill its box is kept exactly (see `Key::came_small`).
+const SMALL_PX: u32 = 128;
 /// A hit renews the file's time only when it is older than this, so that reading does not mean writing.
 const TOUCH_AFTER: Duration = Duration::from_secs(3600);
 /// A folder with more entries than this is not read through for its key (see `folder_facts`): its picture is made the old way
@@ -63,6 +65,8 @@ enum Codec {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Key {
     text: String,
+    /// The pixels the picture was asked to fill: `fit`, or the size asked of the shell where there is none.
+    box_px: u32,
 }
 
 impl Key {
@@ -70,7 +74,13 @@ impl Key {
     /// `kind` tells the shell's kinds of request apart (one falls back to an icon, one does not).
     pub fn new(path: &Path, size: u64, mtime_ns: u64, px: u32, fit: u32, kind: u8) -> Self {
         let p = path.to_string_lossy().to_lowercase();
-        Self { text: format!("{p}\n{size}\n{mtime_ns}\n{px}\n{fit}\n{kind}") }
+        Self { text: format!("{p}\n{size}\n{mtime_ns}\n{px}\n{fit}\n{kind}"), box_px: if fit > 0 { fit } else { px } }
+    }
+
+    /// A picture that is small in the file itself (pixel art, a game's texture), not one made small for its tile: it is drawn
+    /// enlarged, where a JPEG's smeared colours show in every pixel (issue 3539). Such a picture is kept without loss, a few KB.
+    fn came_small(&self, w: u32, h: u32) -> bool {
+        w.max(h) <= SMALL_PX && w.max(h) < self.box_px
     }
 
     /// 128 bits of the text, two FNV-1a passes with different starts (the name of the cache file).
@@ -292,7 +302,7 @@ fn encode(b: &Bgra, key: &Key) -> Option<Vec<u8>> {
     }
     let opaque = b.data.chunks_exact(4).all(|p| p[3] == 255);
     let mut payload = Vec::with_capacity(16 * 1024);
-    let codec = if opaque {
+    let codec = if opaque && !key.came_small(b.width, b.height) {
         let rgb: Vec<u8> = b.data.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut payload, JPEG_QUALITY).write_image(&rgb, b.width, b.height, ExtendedColorType::Rgb8).ok()?;
         Codec::Jpeg
@@ -334,6 +344,10 @@ fn decode(bytes: &[u8], key: &Key) -> Option<Bgra> {
     let (w, h, klen) = (u32_at(6)?, u32_at(10)?, u32_at(14)? as usize);
     let kend = 18usize.checked_add(klen)?;
     if body.get(18..kend)? != key.text.as_bytes() {
+        return None;
+    }
+    // (a very small picture that an earlier version kept as a JPEG: made again)
+    if codec == Codec::Jpeg && key.came_small(w, h) {
         return None;
     }
     let plen = u32_at(kend)? as usize;
@@ -410,9 +424,9 @@ pub fn clear_async(dir: Option<PathBuf>) {
 
 /// A request's place in the cache, or `None` when it is not for the cache (off, an icon, too big, something that is neither a
 /// file nor a folder, a path that cannot be asked about, a folder whose entries cannot all be read, a folder with more than
-/// `MAX_FOLDER_ENTRIES` entries). `kind` is 1 for a thumbnail that falls back to an icon, 2 for one that does not and 5 (3 until
-/// 2026-12-18, see `thumbs::make_or_read`) for a folder's own picture: the shell caches pictures of files only, so a folder of albums was drawn again on every visit,
-/// 43 ms a tile (issue 1342).
+/// `MAX_FOLDER_ENTRIES` entries). `kind` distinguishes thumbnails with and without an icon fallback, per-file icons and folder
+/// pictures (see `thumbs::make_or_read`). The shell caches pictures of files only, so a folder of albums was drawn again on
+/// every visit, 43 ms a tile (issue 1342).
 pub fn key_for(path: &Path, px: u32, fit: u32, kind: u8) -> Option<(Arc<Store>, Key)> {
     if px > MAX_PX || fit > MAX_PX {
         return None;
@@ -444,6 +458,9 @@ pub fn key_for(path: &Path, px: u32, fit: u32, kind: u8) -> Option<(Arc<Store>, 
 fn folder_facts(dir: &Path) -> Option<(u64, u64)> {
     let mut bytes = 0u64;
     let mut newest = fs::metadata(dir).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos().min(u64::MAX as u128) as u64;
+    if let Some(facts) = listed_without_access_stamp(dir, newest) {
+        return facts;
+    }
     let mut entries = 0usize;
     for e in fs::read_dir(dir).ok()? {
         let Ok(e) = e else { return None };
@@ -461,6 +478,67 @@ fn folder_facts(dir: &Path) -> Option<(u64, u64)> {
         }
     }
     Some((bytes, newest))
+}
+
+/// `folder_facts` read through a handle of the folder whose Last Access time is held (issue 3297): a folder listed in the file
+/// list or pinned in the sidebar had its Last Access set to now, because its picture's key reads its entries and Windows stamps a
+/// folder whose entries are read. `SetFileTime` with 0xFFFFFFFF keeps reads through that handle from stamping it, so the entries
+/// are read through the same handle (`FileIdExtdDirectoryInfo`, as `fastcopy::listed_ids`). `None` when the folder can't be read
+/// this way (no right to hold the time, as on a read-only share; a file system without the class) or has a look-alike name (issue
+/// 6692): `folder_facts` then reads it as before. `Some(None)` is `folder_facts`' own `None`.
+fn listed_without_access_stamp(dir: &Path, mut newest: u64) -> Option<Option<(u64, u64)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, FILETIME, HANDLE};
+    use windows::Win32::Storage::FileSystem::{FILE_ID_EXTD_DIR_INFO, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, GetFileInformationByHandleEx, SetFileTime};
+    const FILE_LIST_DIRECTORY: u32 = 1;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // 100 ns ticks from 1601 to 1970
+    const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+    if crate::fileinfo::has_look_alike_name(dir) {
+        return None;
+    }
+    let f = fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY | FILE_WRITE_ATTRIBUTES).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).ok()?;
+    let h = HANDLE(f.as_raw_handle());
+    let hold = FILETIME { dwLowDateTime: u32::MAX, dwHighDateTime: u32::MAX };
+    unsafe { SetFileTime(h, None, Some(&hold), None) }.ok()?;
+    let mut bytes = 0u64;
+    let mut entries = 0usize;
+    // u64 elements: the records hold 8-byte fields
+    let mut buf = vec![0u64; 8 * 1024];
+    let mut class = FileIdExtdDirectoryRestartInfo;
+    loop {
+        if let Err(e) = unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) } {
+            if class == FileIdExtdDirectoryInfo && e.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                return Some(Some((bytes, newest)));
+            }
+            // (on the first call: the class is not offered here, so the folder is read the old way)
+            return (class == FileIdExtdDirectoryInfo).then_some(None);
+        }
+        class = FileIdExtdDirectoryInfo;
+        let base = buf.as_ptr().cast::<u8>();
+        let mut off = 0;
+        loop {
+            let e = unsafe { &*base.add(off).cast::<FILE_ID_EXTD_DIR_INFO>() };
+            let name = unsafe { std::slice::from_raw_parts(e.FileName.as_ptr(), e.FileNameLength as usize / 2) };
+            // ("." and ".." are listed here; `read_dir` leaves them out, and the key must not change with the way it was read)
+            if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+                entries += 1;
+                if entries > MAX_FOLDER_ENTRIES {
+                    return Some(None);
+                }
+                bytes += e.EndOfFile.max(0) as u64;
+                if e.LastWriteTime >= UNIX_EPOCH_TICKS {
+                    newest = newest.max(((e.LastWriteTime - UNIX_EPOCH_TICKS) as u64).saturating_mul(100));
+                }
+            }
+            if e.NextEntryOffset == 0 {
+                break;
+            }
+            off += e.NextEntryOffset as usize;
+        }
+    }
 }
 
 /// `get` that cannot take its caller down.
@@ -552,9 +630,11 @@ mod tests {
     fn an_opaque_picture_comes_back_as_a_jpeg_and_one_with_alpha_exactly() {
         let dir = temp("roundtrip");
         let s = Store::new(dir.clone(), 1 << 30);
+        // (made to fit a box of 96 px)
+        let fitted = Key::new(Path::new(r"C:\Pictures\A.jpg"), 1000, 1, 256, 96, 1);
         let opaque = picture(96, 64, false);
-        assert!(s.put(&key(1), &opaque));
-        let back = s.get(&key(1)).expect("hit");
+        assert!(s.put(&fitted, &opaque));
+        let back = s.get(&fitted).expect("hit");
         assert_eq!((back.width, back.height), (96, 64));
         assert!(back.data.chunks_exact(4).all(|p| p[3] == 255));
         // JPEG is lossy: close, not equal
@@ -565,6 +645,26 @@ mod tests {
         assert!(s.put(&key(2), &alpha));
         let back = s.get(&key(2)).expect("hit");
         assert_eq!(back.data, alpha.data, "QOI is lossless");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Pixel art is drawn enlarged, and a JPEG's smeared colours showed in every pixel of it (issue 3539).
+    #[test]
+    fn a_very_small_picture_comes_back_exactly() {
+        let dir = temp("small");
+        let s = Store::new(dir.clone(), 1 << 30);
+        // (a tile of 230 px, and a picture of 16 px that no one made smaller)
+        let tile = Key::new(Path::new(r"C:\Pictures\Grass.png"), 433, 1, 256, 230, 1);
+        let art = picture(16, 16, false);
+        assert!(s.put(&tile, &art));
+        assert_eq!(s.get(&tile).expect("hit").data, art.data);
+
+        // the JPEG an earlier version left for it is not used, and is gone
+        let mut old = tile.clone();
+        old.box_px = 0;
+        assert!(s.put(&old, &art));
+        assert!(s.get(&tile).is_none());
+        assert!(!s.file_of(&tile).exists());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -752,6 +852,41 @@ mod tests {
         fs::remove_file(album.join(format!("f{MAX_FOLDER_ENTRIES}.bin"))).unwrap();
         configure(Some(dir.join("cache")), true, 64);
         assert!(key_for(&album, 256, 0, 3).is_some(), "a folder at the cap is kept");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Issue 3297: a folder's picture key is read without setting the folder's Last Access time, and is the same key `read_dir`
+    /// gives, so the pictures kept before still match.
+    #[test]
+    fn a_folder_key_leaves_last_access_alone_and_matches_read_dir() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("folderatime");
+        let album = dir.join("album");
+        fs::create_dir_all(album.join("inner")).unwrap();
+        fs::write(album.join("a.jpg"), vec![0u8; 1234]).unwrap();
+        fs::write(album.join("b.jpg"), vec![0u8; 56]).unwrap();
+        let ns = |t: std::time::SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+        let own = ns(fs::metadata(&album).unwrap().modified().unwrap());
+        let mut want = (0u64, own);
+        for e in fs::read_dir(&album).unwrap().flatten() {
+            let m = e.metadata().unwrap();
+            want.0 += m.len();
+            want.1 = want.1.max(ns(m.modified().unwrap()));
+        }
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        // (FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS: a folder's times are set through a handle of it)
+        let f = fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(&album).unwrap();
+        f.set_times(fs::FileTimes::new().set_accessed(old)).unwrap();
+        drop(f);
+        assert_eq!(listed_without_access_stamp(&album, own), Some(Some(want)), "the same facts as read_dir");
+        assert_eq!(fs::metadata(&album).unwrap().accessed().unwrap(), old, "Last Access untouched");
+        // (issue 6692: under a name that ends in a space the folder is read without asking for write access)
+        let odd = PathBuf::from(format!(r"\\?\{}\Windows \System32", dir.display()));
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("w.jpg"), vec![0u8; 300]).unwrap();
+        assert_eq!(listed_without_access_stamp(&odd, 0), None);
+        assert_eq!(folder_facts(&odd).map(|f| f.0), Some(300));
+        fs::remove_dir_all(odd.parent().unwrap()).unwrap();
         let _ = fs::remove_dir_all(dir);
     }
 }

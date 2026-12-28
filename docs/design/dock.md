@@ -20,6 +20,16 @@ it exits.
 
 A dot under an app means it is running; the app in front has a wider dot.
 
+## The one Dock (setting "Dock tarzı" / Dock style, "Tek ada" / One island)
+
+The fourth choice of the Dock style pick (Settings, Dock page, GENEL; issues 1864 and 3385: "unify the three islands", "merge side panels into the center dock"): the three islands are drawn as ONE Dock, one continuous glass pill behind them, while each island keeps its own settings, contents and behaviour exactly as it has them.
+
+* HOW. One glass, drawn by the backdrop window (`band_backdrop.rs`, the window the one bar uses) whose shape is the BOUNDING RECTANGLE of the three islands' glasses (`rf_win::dock::band_backdrop::union_rects`), at the Dock's corner radius, with its rim all round: it grows out of the middle island's own pill (`unified_frame`; the one bar's `merge_bar_frame` instead dissolves the rim and the radius as it fills the whole edge). The window is the pill itself, not a band: nothing of the screen is taken. The islands hand their own glass over as they do for the one bar (`pill_wipe_effects`, `IslandGlass::set_merged`), so there is no seam and no double glass.
+* JOINED. The side islands stand against the middle one with nothing between them (`rf_win::dock::layout::joined_centred`): the parts keep their own width, and the pill as a whole is centred on the edge (along the edge, so a right-edge dock joins one under the other). The room between them was the middle's to widen into, so it has none now (`growth_room` is 0) and the magnified icons make room among themselves instead.
+* NOTHING IS IMPOSED. The pill follows the islands as they are drawn now: a taller side island (`dock_side_tall`), independent side sizes, a thin middle, the dock on the right edge or another monitor. Their heights, panels, magnification, clicks and every setting stay theirs (the left island's own place settings have nothing left to move, since it stands against the middle).
+* WHEN IT STANDS. It is a look at rest: it needs no reserved band and no maximised window (`wanted_unified`), and hides only with the Dock (a full-screen program, auto hide). It writes `dock_unified` and turns the one bar's fields off (`dock_backdrop_always`, `dock_maximized_backdrop`).
+* START WITH THE APPS. One island draws Start, search and the rest of the left island in the middle island's window, before the apps, so they share its magnification. The setting "Merge the left island into the middle island" (`dock_merge_left`, issue 1939) does the same with the right island left where it was; it has no effect in the one bar.
+
 **The Start button** (`start_button.rs`). The logo is four squares (8 px, 1.5 px apart, 1.2 px corners) filled with one diagonal gradient, light sky
 blue (`GRADIENT_FROM`, 0x7FDBFF) at the top left to a deeper blue (`GRADIENT_TO`, 0x0A84E0) at the bottom right; both colours live in that file only.
 The toolkit fills one shape with one gradient, so each square has the piece of the big gradient its place has (`square_stops`; its two ends sit a corner
@@ -33,6 +43,14 @@ pointer is followed by a probe on mouse moves, not by the toolkit's hover callba
 the same press and release once; one opened by a press on the logo does not play it twice. With animations off (the app's setting or Windows') every
 state changes at once. The states are a pure function of the events and the time (`StartButton`, tested); a frame is asked for only while something
 moves, so the button at rest costs nothing.
+
+**The network's speed** (setting "Ağ hızını göster" / Show the network speed, `dock_network_speed`, off by default; `net_speed.rs`,
+`rf_win::sysstatus::netspeed`). The network button gets the download and upload speed in two lines beside its symbol. Windows has no
+event for it, so the adapters' counters (`GetIfTable2`) are read once a second on a background thread, and not at all while the setting
+is off, the dock is away (auto-hide, a full-screen program) or the button is hidden. Only the network cards in the PC are counted: a
+VPN's traffic goes through one of them too. The button is as wide as the widest speed, so the island stands still while the numbers
+change, and it is the plain symbol while there is no speed to show. On a dock at the screen's side the speed is in the tooltip only,
+which names the connection and its state with the setting off too.
 
 ## Magnification (the middle island)
 
@@ -148,8 +166,13 @@ input (not built).
 A click in the very bottom-left corner of a screen does what the Start button does, one in the very bottom-right corner shows the
 desktop (and the next brings the windows back), as with Windows' taskbar (issue 313). On every monitor that has a Dock, also while the
 Dock is auto-hidden (it comes up for Start). Only while the Dock has hidden Windows' taskbar, whose own corners are there otherwise,
-and not under a full-screen program. No setting; the "Show desktop strip" switch does not matter. A right click in a corner does
-nothing.
+and not under a full-screen program. No setting. A right click in a corner does nothing.
+
+With the "Show desktop strip" on, the bottom-right corner is larger (issue 3286): all the room from the end of the right island's glass,
+where the strip is, to the screen's edge, as high as the glass and down to the bottom edge (`corners::beside_strip`; on a Dock at the
+right, the room under the island). Only on the monitor with the strip, and only while the Dock is on show and "Reserve room" is on:
+with it off a maximized window lies there for good, and its scroll bar would lose its clicks. An auto-hidden Dock keeps no room, but
+has the larger corner while it is out, since it is over the window then anyway. Else it is the small square.
 
 The side islands stand in from the edges and their windows are clipped to the glass, so each corner is a window of its own: a square of
 6 logical px (the monitor's scale, not the Dock's size), topmost, never activated, a tool window, layered with alpha 1 (alpha 0 or
@@ -540,9 +563,9 @@ while there is a secondary dock or a second monitor in the list); the list of do
   work area of that monitor is written down before the first change and put back on every way out, by the code that already did it for
   every monitor whose taskbar we hid (nothing new in the restore, and the guard process restores from the same state file). The dock's
   islands stand on the monitor's bottom edge inside the band (`monitors::placement_area` puts the band back into the area, from the
-  bands the host told lately, only while the hide is in force). Without the hide, the monitor's own taskbar (if it has one) reserves its
-  strip and the dock stands above it inside the work area; NO band is reserved and NO desktop toolbar is registered on a second monitor,
-  so a maximised window there runs under the dock. Not done either: the band in a session with no Explorer (`shell::live`'s own work-area
+  bands the host told lately, whether or not the hide is in force). Without the hide, the monitor's own taskbar (if it has one) reserves
+  its strip and the dock keeps a band of its own registered with Explorer on that monitor (issue 2191), so a maximised window there stops
+  above the dock as on the primary one. Not done either: the band in a session with no Explorer (`shell::live`'s own work-area
   keeper), and the glass-grown panels' field on a secondary monitor whose search is a button (the panel's field is laid out for the
   field's width).
 * ONE MONITOR OF ANOTHER SCALE: the app menu, the previews and the dock's own islands use that monitor's scale and size; the PANELS'
@@ -575,7 +598,7 @@ the monitor, its scale or its work area changes (the islands move; a panel left 
 only put away: a destroyed panel window is never opened again) and when its button is clicked again. Opening and closing ease over
 120 ms (opacity and a 6 px rise; at once with animations off). The panel's glass is the popups' (`glass_watch::PopupGlass`: a plain
 fill until the engine has drawn, for good if it fails) but with the system's ordinary round corners (`DWMWCP_ROUND`, 8 px at 100 %,
-`PopupGlass::start_panel`; menus and dropdowns keep the small 4 px ones), dark or light with the tone its island has at the moment the panel opens (`IslandGlass::dark`, the island's target tone: the brightness behind its glass with the system's theme as the fallback); the panel's own views paint with the island's palette (`host::frame_palette`). The panel is brought
+`PopupGlass::start_panel`; menus and dropdowns keep the small 4 px ones), dark or light with Windows' theme at the moment the panel opens, not with the island's tone (issue 4160: a bright strip of wallpaper behind the island turned the panel white over a dark window); the panel's own views, and the island's row while it stands on the grown glass, paint with `panel::palette`. The panel is brought
 to the front without the last-resort tap of the Alt key that `bring_to_front` has (that tap goes into whatever window is in front and
 can light up its menu bar); if Windows refuses the foreground the panel closes itself by the 1.2 s foreground rule.
 
@@ -1057,7 +1080,8 @@ setting switched on while the dock runs needs no special case.
   month before and after (a click on the name goes back to today), the month grid, the time WITH SECONDS in the user's own time
   pattern, and "Tarih ve saat ayarları" (opens `ms-settings:dateandtime`).
 * The grid is always six rows of seven (the panel does not change its height from month to month). The week starts on the user's own
-  first day (`GetLocaleInfoEx(LOCALE_IFIRSTDAYOFWEEK)`); week numbers are off. Today is filled with the accent colour, the days of the
+  first day (`GetLocaleInfoEx(LOCALE_IFIRSTDAYOFWEEK)`). The optional `dock_calendar_weeks` switch (off by default)
+  adds the ISO week number of each row's Thursday before the seven days. Today is filled with the accent colour, the days of the
   neighbouring months are dimmed, the chosen day (the keyboard's) has a ring. A click on a day chooses it; on a dimmed day, moves to
   its month. The years are 1900 to 2100; the month buttons stop at the ends.
 * Keys: the arrows move the chosen day (left and right a day, up and down a week: the day above or below in the grid), Page Up and Page
@@ -1184,6 +1208,15 @@ one at a time under a lock, each reading the file again.
 An app is found again among the pins by its AppUserModelID, then its program, then the program it starts, and by NAME only when the
 dock already shows it as pinned (a second build of the same app with the same name is not "pinned"). Not yet done: dragging to reorder
 or to pin.
+
+A PIN OF ONE SCREEN (issue 3636). With more than one dock, the app's menu offers "Yalnızca bu ekrana sabitle" / "Her ekrana sabitle":
+the pin gets the monitor's device path (`OwnPin::screen`, left out of the file for a pin of every dock) and only that monitor's dock
+holds it; on the others its app is a running app like any other. It stays one list in one order. A pin whose monitor has no dock of
+its own (not connected, the main one, or the other monitors' docks are off) stands on the main dock and goes back when the monitor
+does. The row acts on the pin that surely is the app's (`ownpins::sure_in`), never on another pin of the same program. A launcher
+of the left island is given to a screen by the same row, and a pin that moves between the left island and the middle keeps its screen.
+With "Sabit uygulamalar yalnızca ana ekranda" on (`dock_pins_main_only`, issue 1644) that setting says where the pins are: all of them
+stand on the main dock, the ones given to another screen too, and the two rows are not offered; the screens stay in the file.
 
 ### The hover previews (setting "Simge üzerinde pencere önizlemesi", on by default for the dock; the dock itself is opt-in)
 
@@ -1467,6 +1500,9 @@ dock floats over Explorer's).
   an icon shows nothing.
 * **Simge sağ tık menüsü** / Right-click menu on icons. On by default (`dock_app_menu`). Off: a right click on an icon does nothing, as
   before.
+* **Sağ tık menüsünde gösterilenler** / Shown in the right-click menu. One chip for each row of that menu; everything is shown by default
+  (`dock_app_menu_hidden`, the names of the hidden rows: `admin`, `location`, `dock_pin`, `start_pin`, `properties`, `monitor`, `fit`,
+  `close`, `end_task`). The app's name always stays, and so do the lines of its jump list. An app whose rows are all hidden keeps them.
 * **Adalar arasındaki boşlukta Dock menüsü** / Dock menu in the gap between islands. Off by default (`dock_gap_menu`). On: a right
   click between two islands, or between the dock and the edge it stands at, opens the Dock's menu instead of the desktop's (see "A
   right click between the islands").

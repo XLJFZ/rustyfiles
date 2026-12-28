@@ -153,6 +153,35 @@ fn is_codec(want: &'static str) -> fn(&Codec) -> bool {
 
 const V: Option<(&str, (u32, u32))> = Some(("avc1", (640, 360)));
 
+/// Bad reception: a broken packet, and later a piece with bytes of its own in between. The film goes on after both.
+#[test]
+fn a_damaged_recording_is_read_to_its_end() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for (name, packet, mux, audio) in [("t_h264_aac.ts", 188, TS, AAC), ("t_h264_ac3.m2ts", 192, M2TS, &["-c:a", "ac3", "-b:a", "192k"][..])] {
+        let clip = make_av(name, H264, audio, mux);
+        let whole = rustdecoder::container::read(&mut File::open(&clip).unwrap()).unwrap();
+        let mut bytes = std::fs::read(&clip).unwrap();
+        let packets = bytes.len() / packet;
+        bytes[packets / 3 * packet + packet - 188] = 0;
+        let at = packets * 2 / 3 * packet;
+        bytes.splice(at..at, [0x5A; 77]);
+        let mut c = std::io::Cursor::new(bytes);
+        let movie = rustdecoder::container::read(&mut c).unwrap();
+        assert_eq!(movie.tracks.len(), whole.tracks.len());
+        for (t, w) in movie.tracks.iter().zip(&whole.tracks) {
+            assert_eq!(t.samples.last().map(|s| s.pts), w.samples.last().map(|s| s.pts), "{name}: {:?} goes to the end", t.kind);
+            assert!(t.samples.len() <= w.samples.len() && t.samples.len() + 24 > w.samples.len(), "{name}: {} of {}", t.samples.len(), w.samples.len());
+            let mut buf = Vec::new();
+            for i in 0..t.samples.len() {
+                t.read_sample(&mut c, i, &mut buf).unwrap_or_else(|e| panic!("{name}: {:?} {i}: {e}", t.kind));
+            }
+        }
+    }
+}
+
 #[test]
 fn hevc_aac_ts() {
     check_clip("t_hevc_aac.ts", HEVC, AAC, TS, Expect { video: Some(("hvc1", (640, 360))), audio: Some((is_aac, 48000, 1, Bytes::Header(7), 1)) });
@@ -176,6 +205,32 @@ fn h264_pcm_bluray_m2ts() {
     check_clip("t_h264_lpcm16.m2ts", H264, a, M2TS, Expect { video: V, audio: Some((is_codec("pcm16"), 48000, 2, Bytes::Header(4), 1)) });
     let a = &["-c:a", "pcm_bluray", "-ac", "2", "-sample_fmt", "s32"];
     check_clip("t_h264_lpcm24.m2ts", H264, a, M2TS, Expect { video: V, audio: Some((is_codec("pcm24"), 48000, 2, Bytes::Header(4), 1)) });
+}
+
+/// A Blu-ray has its channels in an order of its own, and one channel more where their number is odd: every sample is where ffmpeg has it.
+#[test]
+fn bluray_channels_are_in_the_usual_order() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for layout in ["mono", "stereo", "3.0", "5.0(side)", "5.1(side)", "7.0", "7.1"] {
+        // (each channel another tone)
+        let n = match layout { "mono" => 1, "stereo" => 2, "3.0" => 3, "5.0(side)" => 5, "5.1(side)" => 6, "7.0" => 7, _ => 8 };
+        let tones: Vec<String> = (0..n).map(|c| format!("0.4*sin({}*t)", 1000 + 700 * c)).collect();
+        let source = format!("aevalsrc={}:c={layout}:s=48000:d=1", tones.join("|"));
+        let clip = temp_dir().join(format!("t_bluray_{layout}.m2ts"));
+        let made = std::process::Command::new("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", &source, "-c:a", "pcm_bluray"]).args(M2TS).arg(&clip).status().unwrap();
+        assert!(made.success(), "{layout}");
+        let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap().expect("a sound track");
+        assert_eq!(dec.info().channels, n, "{layout}");
+        assert!((dec.info().duration - dec.first_pts() - 1.0).abs() < 0.02, "{layout}: {} s", dec.info().duration);
+        let ours = dec.decode_all().unwrap().1;
+        let raw = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&clip).args(["-f", "f32le", "-"]).output().unwrap().stdout;
+        let theirs: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(ours.len(), theirs.len(), "{layout}: length");
+        assert!(ours == theirs, "{layout}: samples");
+    }
 }
 
 #[test]
@@ -210,6 +265,28 @@ fn check_ps(name: &str, video: &[&str], audio: &[&str], mux: &[&str], mpeg2: boo
 fn mpeg2_ac3_vob() {
     let v = &["-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-g", "12", "-bf", "2"];
     check_ps("p_mpeg2_ac3.vob", v, &["-c:a", "ac3", "-b:a", "192k"], &["-f", "vob"], true, is_codec("ac3"), 1);
+}
+
+/// A concert DVD: uncompressed sound, in stereo and in 5.1.
+#[test]
+fn dvd_pcm_sounds_as_in_ffmpeg() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    let v = &["-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-g", "12"];
+    for (name, layout, n) in [("p_pcm2.vob", "stereo", 2u16), ("p_pcm6.vob", "5.1", 6)] {
+        let pan = format!("pan={layout}|{}", (0..n).map(|c| format!("c{c}={}*c0", 0.9 - 0.12 * c as f32)).collect::<Vec<_>>().join("|"));
+        let clip = make_av(name, v, &["-af", &pan, "-c:a", "pcm_s16be"], &["-f", "vob"]);
+        let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap_or_else(|e| panic!("{name}: {e}")).expect("a sound track");
+        assert_eq!((dec.info().sample_rate, dec.info().channels), (48000, n), "{name}");
+        assert!((dec.info().duration - dec.first_pts() - 3.0).abs() < 0.05, "{name}: {} s", dec.info().duration);
+        let ours = dec.decode_all().unwrap().1;
+        let raw = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&clip).args(["-f", "f32le", "-"]).output().unwrap().stdout;
+        let theirs: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(ours.len(), theirs.len(), "{name}: length");
+        assert!(ours == theirs, "{name}: samples");
+    }
 }
 
 #[test]

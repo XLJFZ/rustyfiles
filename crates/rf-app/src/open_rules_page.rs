@@ -3,11 +3,10 @@
 //! the extensions are asked for in a small dialog, a program is chosen in a file dialog or typed as a path, and the order is changed
 //! with the arrows. Only rustyfiles follows the lists; Windows' own defaults are not touched.
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::openrules::{self, OpenRule};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::settings::{self, Settings};
 use crate::settings_view::{button, card, card_body, section, shell, switch};
@@ -29,8 +28,8 @@ fn small_button(id: impl Into<ElementId>, icon: L, tip: &'static str, p: &Palett
         .cursor_pointer()
         .tab_index(0)
         .hover(|s| s.bg(p.pressed))
-        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
-        .child(Icon::new(icon).size(px(14.)))
+        .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
+        .child(Icon::new(icon).size(icon::SM))
         .on_click(move |_, window, cx| run(window, cx))
         .into_any_element()
 }
@@ -170,7 +169,7 @@ fn program_row(p: &Palette, ix: usize, pi: usize, n: usize, path: &str, is_defau
         .items_center()
         .border_t_1()
         .border_color(p.border)
-        .child(Icon::new(L::AppWindow).size(px(16.)).flex_shrink_0().text_color(p.text_secondary))
+        .child(Icon::new(L::AppWindow).size(icon::MD).text_color(p.text_secondary))
         .child(
             v_flex()
                 .flex_1()
@@ -215,7 +214,7 @@ fn program_row(p: &Palette, ix: usize, pi: usize, n: usize, path: &str, is_defau
 }
 
 fn rule_card(p: &Palette, ix: usize, r: &OpenRule) -> AnyElement {
-    let (on, n) = (r.double_click, r.programs.len());
+    let (on, only, n) = (r.double_click, r.only_these, r.programs.len());
     let head = h_flex()
         .gap_2()
         .child(button(("or-exts", ix), p, t!("Uzantıları değiştir"), move |window, cx| ask_exts(Some(ix), window, cx)))
@@ -251,6 +250,24 @@ fn rule_card(p: &Palette, ix: usize, r: &OpenRule) -> AnyElement {
                     settings::update(cx, move |s| {
                         if let Some(r) = s.open_rules.get_mut(ix) {
                             r.double_click = !on;
+                        }
+                    })
+                })),
+        )
+        .child(
+            h_flex()
+                .min_h(px(52.))
+                .pl(px(50.))
+                .pr_4()
+                .gap_3()
+                .items_center()
+                .border_t_1()
+                .border_color(p.border)
+                .child(div().flex_1().min_w_0().text_sm().child(t!("\"Birlikte aç\" menüsünde yalnızca bu programları göster")))
+                .child(switch(("or-only", ix), p, only, move |_, cx| {
+                    settings::update(cx, move |s| {
+                        if let Some(r) = s.open_rules.get_mut(ix) {
+                            r.only_these = !only;
                         }
                     })
                 })),
@@ -303,13 +320,13 @@ pub fn page(p: &Palette, s: &Settings) -> Vec<AnyElement> {
 
 #[cfg(test)]
 mod tests {
-    // (not `super::*`: the glob of the UI kit above carries its own `test` attribute)
+    // Explicit imports keep GPUI's test attribute from shadowing #[test].
     use rf_core::openrules::OpenRule;
 
     use super::{exts_answer, rule_line};
 
     fn rule(exts: &[&str], programs: &[&str], double_click: bool) -> OpenRule {
-        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click }
+        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click, ..Default::default() }
     }
 
     #[test]

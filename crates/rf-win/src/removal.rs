@@ -66,10 +66,13 @@ struct State {
     /// Volumes that can't be watched (a virtual drive such as Google Drive's refuses the
     /// notification): not tried again while the letter stays, instead of every few seconds.
     refused: std::collections::HashSet<char>,
+    /// Letters let go of and not yet seen again: one that is watched again never left (issue 5738).
+    let_go_of: std::collections::HashSet<char>,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static CALLBACK: OnceLock<Mutex<Option<OnQuery>>> = OnceLock::new();
+static STAYED: OnceLock<Box<dyn Fn(char) + Send + Sync>> = OnceLock::new();
 
 /// How long the system's removal request waits for the app; the eject proceeds regardless.
 const APP_WAIT: Duration = Duration::from_secs(3);
@@ -86,6 +89,12 @@ pub fn start(on_query_remove: impl Fn(char, Sender<()>) + Send + 'static) {
     // (not waited for: opening each drive's root can take a while with a sleeping disk, and the
     // app's start must not wait on it)
     let _ = start_inner(on_query_remove);
+}
+
+/// Called on the removal thread for a drive that was let go of and turned out to stay (a lock or a removal that was only
+/// asked about, or failed): what the app moved away from it can come back (issue 5738). Set before [`start`]; the first wins.
+pub fn on_stayed(f: impl Fn(char) + Send + Sync + 'static) {
+    let _ = STAYED.set(Box::new(f));
 }
 
 /// [`start`], with a receiver that gets a message once the drives are registered.
@@ -152,6 +161,15 @@ fn sync(hwnd: HWND) {
                 st.refused.insert(l);
             }
         }
+    }
+    st.let_go_of.retain(|l| mask & (1 << (*l as u8 - b'A')) != 0);
+    let back: Vec<char> = st.let_go_of.iter().copied().filter(|l| st.regs.contains_key(l)).collect();
+    for l in &back {
+        st.let_go_of.remove(l);
+    }
+    drop(st);
+    if let Some(f) = STAYED.get() {
+        back.into_iter().for_each(f);
     }
 }
 
@@ -231,6 +249,7 @@ fn on_device_change(hwnd: HWND, event: u32, lp: LPARAM) -> LRESULT {
     match event {
         DBT_DEVICEQUERYREMOVE => {
             if let Some(letter) = handle_info().and_then(|(h, n)| letter_for(h, n)) {
+                log::info!("{letter}: Windows asks to remove it");
                 let_go(letter);
             }
             LRESULT(1) // allow
@@ -243,7 +262,10 @@ fn on_device_change(hwnd: HWND, event: u32, lp: LPARAM) -> LRESULT {
                 Some((letter_for(h, n)?, volume_word(guid.to_u128())?))
             });
             match told {
-                Some((letter, VolumeWord::GetOutOfTheWay)) => let_go(letter),
+                Some((letter, VolumeWord::GetOutOfTheWay)) => {
+                    log::info!("{letter}: a lock or dismount of it is announced");
+                    let_go(letter);
+                }
                 Some((letter, VolumeWord::ItStays)) => {
                     state().lock().released.remove(&letter);
                     sync(hwnd);
@@ -303,6 +325,7 @@ fn let_go(letter: char) {
             unregister(r);
         }
         st.released.insert(letter, Instant::now());
+        st.let_go_of.insert(letter);
     }
     let (tx, rx) = std::sync::mpsc::channel();
     if let Some(cb) = CALLBACK.get().and_then(|c| c.lock().as_ref().map(|f| f as *const OnQuery)) {
@@ -347,6 +370,10 @@ mod tests {
     fn query_remove_releases_and_failed_removal_reregisters() {
         let (seen_tx, seen_rx) = std::sync::mpsc::channel::<char>();
         let seen_tx = Mutex::new(seen_tx);
+        let (stayed_tx, stayed_rx) = std::sync::mpsc::channel::<char>();
+        on_stayed(move |l| {
+            let _ = stayed_tx.send(l);
+        });
         if let Some(ready) = start_inner(move |l, ack| {
             let _ = seen_tx.lock().send(l);
             let _ = ack.send(());
@@ -382,5 +409,6 @@ mod tests {
         assert!(!registered().contains(&letter));
         unsafe { SendMessageW(hwnd, WM_DEVICECHANGE, Some(WPARAM(DBT_DEVICEQUERYREMOVEFAILED as usize)), Some(LPARAM(&mut msg as *mut _ as isize))) };
         assert!(registered().contains(&letter), "watched again after a failed removal");
+        assert_eq!(stayed_rx.recv_timeout(Duration::from_secs(1)).unwrap(), letter, "and the app is told it stayed (issue 5738)");
     }
 }

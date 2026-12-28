@@ -122,14 +122,6 @@ impl ChosenColumns {
             c.width = width.clamp(MIN_WIDTH, MAX_WIDTH);
         }
     }
-
-    /// Moves a column to a new place (the others close up).
-    pub fn move_to(&mut self, from: usize, to: usize) {
-        if from < self.cols.len() && to < self.cols.len() && from != to {
-            let c = self.cols.remove(from);
-            self.cols.insert(to, c);
-        }
-    }
 }
 
 /// How many of the columns, taken in order, fit into `room` pixels (a column is shown whole or not at all).
@@ -256,6 +248,41 @@ impl PropCell {
     }
 }
 
+/// Maps Windows' `System.Rating` integer scale (0..=99) to 0..=5 stars (issue 6058).
+pub fn rating_stars(value: u64) -> u8 {
+    match value {
+        0 => 0,
+        1..=12 => 1,
+        13..=37 => 2,
+        38..=62 => 3,
+        63..=87 => 4,
+        _ => 5,
+    }
+}
+
+/// Five star glyphs for a 1..=5 star rating, or empty for unrated (issue 6058).
+pub fn rating_stars_text(stars: u8) -> &'static str {
+    match stars {
+        1 => "★☆☆☆☆",
+        2 => "★★☆☆☆",
+        3 => "★★★☆☆",
+        4 => "★★★★☆",
+        5 => "★★★★★",
+        _ => "",
+    }
+}
+
+/// Extracts the star count (1..=5) from a `System.Rating` cell, if rated.
+pub fn rating_cell_stars(cell: &PropCell) -> Option<u8> {
+    let raw = match &cell.value {
+        PropValue::Int(v) if *v > 0 => *v as u64,
+        PropValue::Float(v) if *v > 0.0 => *v as u64,
+        _ => return None,
+    };
+    let stars = rating_stars(raw);
+    (stars > 0).then_some(stars)
+}
+
 // ------------------------------------------------------------------ sorting and grouping
 
 /// Every entry's index in the order of a sort by a property. `values` is aligned with `entries`.
@@ -264,12 +291,14 @@ impl PropCell {
 pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> Vec<u32> {
     let empty = PropValue::Empty;
     let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
+    // (a property is never the name: see `set_folders_first_by_name_only`)
+    let mixed = crate::sort::folders_first_by_name_only();
     idx.sort_unstable_by(|&x, &y| {
         let (a, b) = (&entries[x as usize], &entries[y as usize]);
-        if spec.dirs_first && a.is_dir() != b.is_dir() {
+        if spec.dirs_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Less } else { Ordering::Greater };
         }
-        if spec.files_first && a.is_dir() != b.is_dir() {
+        if spec.files_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Greater } else { Ordering::Less };
         }
         let (va, vb) = (values.get(x as usize).unwrap_or(&empty), values.get(y as usize).unwrap_or(&empty));
@@ -532,11 +561,15 @@ pub const COMMON: &[(Category, &[&str])] = &[
 pub fn category_of_ext(ext: &str) -> Option<Category> {
     let e = ext.to_ascii_lowercase();
     let is = |list: &[&str]| list.contains(&e.as_str());
-    if is(&["jpg", "jpeg", "jpe", "png", "heic", "heif", "webp", "avif", "jxl", "tif", "tiff", "gif", "bmp", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "srw", "pef"]) {
+    if is(&[
+        "jpg", "jpeg", "jpe", "jfif", "png", "heic", "heif", "hif", "webp", "avif", "jxl", "tif", "tiff", "gif", "bmp",
+        "psd", "psb", "pdd", "arw", "cr2", "cr3", "crw", "dng", "erf", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf",
+        "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
+    ]) {
         Some(Category::Pictures)
     } else if is(&["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac"]) {
         Some(Category::Music)
-    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "flv"]) {
+    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "flv", "mxf", "m2v", "vob"]) {
         Some(Category::Video)
     } else if is(&["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf"]) {
         Some(Category::Documents)
@@ -625,6 +658,10 @@ mod tests {
     fn a_folder_is_of_the_kind_most_of_its_files_are() {
         assert_eq!(category_of_ext("JPG"), Some(Category::Pictures));
         assert_eq!(category_of_ext("ts"), Some(Category::Video));
+        // the player opens these too, so their folder offers the video properties (issue 2852)
+        assert_eq!(category_of_ext("mxf"), Some(Category::Video));
+        assert_eq!(category_of_ext("M2V"), Some(Category::Video));
+        assert_eq!(category_of_ext("vob"), Some(Category::Video));
         assert_eq!(category_of_ext("txt"), None);
         let photos = [Some("jpg"), Some("jpg"), Some("png"), None, Some("txt")];
         assert_eq!(dominant_category(photos), Some(Category::Pictures));
@@ -633,6 +670,19 @@ mod tests {
         assert_eq!(dominant_category([Some("mp3"), Some("flac")]), Some(Category::Music));
         assert_eq!(dominant_category(std::iter::empty::<Option<&str>>()), None);
         assert!(common_of(Category::Pictures).contains(&"System.Photo.DateTaken"));
+    }
+
+    #[test]
+    fn camera_and_photoshop_files_offer_picture_properties() {
+        for ext in ["CRW", "erf", "kdc", "mef", "mos", "mrw", "NRW", "raw", "rwl", "sr2", "srf", "x3f", "HIF", "JFIF", "PSD", "psb", "pdd"] {
+            assert_eq!(category_of_ext(ext), Some(Category::Pictures), "{ext}");
+        }
+        for ext in ["xmp", "ACR"] {
+            assert_eq!(category_of_ext(ext), None, "{ext}");
+        }
+        let photos = [Some("NRW"), Some("HIF"), Some("psb"), Some("xmp"), Some("ACR")];
+        assert_eq!(dominant_category(photos), Some(Category::Pictures));
+        assert_eq!(dominant_category([Some("NRW"), Some("xmp")]), None);
     }
 
     use super::*;
@@ -661,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn columns_are_capped_toggled_and_moved() {
+    fn columns_are_capped_and_toggled() {
         let mut c = ChosenColumns::default();
         for i in 0..MAX_COLUMNS + 3 {
             c.toggle(&format!("System.Test.P{i}"), 100);
@@ -671,8 +721,6 @@ mod tests {
         assert_eq!(c.len(), MAX_COLUMNS - 1);
         assert!(c.toggle("System.Test.New", 5), "room again");
         assert_eq!(c.get(c.len() - 1).unwrap().width, MIN_WIDTH, "a width is kept in range");
-        c.move_to(0, 2);
-        assert_eq!(c.get(2).unwrap().name, "System.Test.P1");
         c.set_width(0, 5000);
         assert_eq!(c.get(0).unwrap().width, MAX_WIDTH);
         assert!(!c.toggle("bad name", 100));
@@ -894,5 +942,27 @@ mod tests {
         assert_eq!(chooser_rows(&all, "system.zeta"), vec![ChooserRow::Item(4)]);
         assert_eq!(chooser_rows(&all, "  "), chooser_rows(&all, ""));
         assert!(chooser_rows(&all, "yok böyle").is_empty());
+    }
+
+    #[test]
+    fn rating_values_map_to_windows_star_tiers() {
+        assert_eq!(rating_stars(0), 0);
+        assert_eq!(rating_stars(1), 1);
+        assert_eq!(rating_stars(12), 1);
+        assert_eq!(rating_stars(13), 2);
+        assert_eq!(rating_stars(25), 2);
+        assert_eq!(rating_stars(37), 2);
+        assert_eq!(rating_stars(38), 3);
+        assert_eq!(rating_stars(50), 3);
+        assert_eq!(rating_stars(62), 3);
+        assert_eq!(rating_stars(63), 4);
+        assert_eq!(rating_stars(75), 4);
+        assert_eq!(rating_stars(87), 4);
+        assert_eq!(rating_stars(88), 5);
+        assert_eq!(rating_stars(99), 5);
+        assert_eq!(rating_stars_text(0), "");
+        assert_eq!(rating_stars_text(4), "★★★★☆");
+        assert_eq!(rating_cell_stars(&PropCell::new("75", PropValue::Int(75))), Some(4));
+        assert_eq!(rating_cell_stars(&PropCell::new("0", PropValue::Int(0))), None);
     }
 }

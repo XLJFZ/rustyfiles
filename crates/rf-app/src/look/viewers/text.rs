@@ -8,9 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::h_flex;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex};
 use parking_lot::RwLock;
 use rf_core::textload::TextFile;
 
@@ -128,17 +127,10 @@ pub struct TextView {
 pub(crate) fn syntax_highlight(path: &Path, text: &str, dark: bool) -> Option<Spans> {
     use syntect::easy::HighlightLines;
     use syntect::highlighting::ThemeSet;
-    use syntect::parsing::SyntaxSet;
     use std::sync::OnceLock;
-    static SS: OnceLock<SyntaxSet> = OnceLock::new();
     static TS: OnceLock<ThemeSet> = OnceLock::new();
-    let ss = SS.get_or_init(SyntaxSet::load_defaults_newlines);
     let ts = TS.get_or_init(ThemeSet::load_defaults);
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let syntax = ss.find_syntax_by_extension(ext).or_else(|| ss.find_syntax_by_first_line(text.lines().next().unwrap_or("")))?;
-    if syntax.name == "Plain Text" {
-        return None;
-    }
+    let (ss, syntax) = super::code_syntax::find(path, text.lines().next().unwrap_or(""))?;
     let theme = &ts.themes[if dark { "base16-ocean.dark" } else { "InspiredGitHub" }];
     let mut h = HighlightLines::new(syntax, theme);
     let mut out = Vec::new();
@@ -303,15 +295,22 @@ impl TextView {
             while sel.ordered().1.line == text_select::END && !file.is_indexed() {
                 ex.timer(Duration::from_millis(20)).await;
             }
-            text_select::copy_text(|i| file.line(i), &sel, COPY_MAX)
+            text_select::copy_file(&file, &sel, COPY_MAX)
         });
         self.copying = Some(cx.spawn(async move |_, cx| match task.await {
             Some(text) => {
                 let _ = cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
             }
-            None => log::warn!("look: the selection is over {} MB: not copied", COPY_MAX >> 20),
+            None => log::warn!("look: the selection could not be read or exceeded {} MB", COPY_MAX >> 20),
         }));
         true
+    }
+}
+
+/// The byte length can rule out a longer line cheaply, but a shorter line with multibyte letters can have more bytes.
+fn remember_width(cols: &std::cell::Cell<usize>, line: &str) {
+    if line.len() > cols.get() {
+        cols.set(cols.get().max(line.chars().count()));
     }
 }
 
@@ -339,13 +338,13 @@ fn links(line: &str) -> Vec<Range<usize>> {
         }
         let mut end = line[start..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`')).map_or(line.len(), |i| start + i);
         loop {
-            let tail = line[start..end].chars().next_back();
-            let opened = line[start..end].matches('(').count();
-            let closed = line[start..end].matches(')').count();
-            match tail {
+            let url = &line[start..end];
+            match url.chars().next_back() {
                 Some('.' | ',' | ';' | ':' | '!' | '?') => end -= 1,
-                Some(')') if closed > opened => end -= 1,
-                Some(']' | '}') => end -= 1,
+                Some(')') if url.matches(')').count() > url.matches('(').count() => end -= 1,
+                // The closing bracket of an IPv6 address belongs to the link, even at the end of a sentence.
+                Some(']') if url.matches(']').count() > url.matches('[').count() => end -= 1,
+                Some('}') => end -= 1,
                 _ => break,
             }
         }
@@ -546,8 +545,8 @@ impl Render for TextView {
                     if let Some(r) = sel_range.clone() {
                         highlights = text_select::with_selection(highlights, r, sel_bg);
                     }
-                    if !wrap && line.len() > cols.get() {
-                        cols.set(line.chars().count());
+                    if !wrap {
+                        remember_width(&cols, &line);
                     }
                     let targets: Vec<String> = found.iter().map(|r| link_target(&line[r.clone()])).collect();
                     // A line that starts in Hebrew, Arabic or Persian is laid out right to left and stands at the right edge
@@ -565,7 +564,7 @@ impl Render for TextView {
                     } else {
                         let room = view_w - 16.0 - if numbers { f32::from(gutter) } else { 0.0 } - font_size;
                         let rows = if wrap && room > font_size * 4.0 {
-                            let mut wrapper = window.text_system().line_wrapper(gpui_kit::font(family.clone()), px(font_size));
+                            let mut wrapper = window.text_system().line_wrapper(gpui::font(family.clone()), px(font_size));
                             let ends: Vec<usize> = wrapper.wrap_line(&[LineFragment::text(&line)], px(room), IndentAdjustment::NoIndent).map(|b| b.ix).collect();
                             rows_between(&line, &ends)
                         } else {
@@ -700,12 +699,14 @@ impl Render for TextView {
 #[cfg(test)]
 mod tests {
     use super::{PDF, RLE, expand_tabs, link_target, links, rows_between, rtl_row};
-    use gpui_kit::HighlightStyle;
+    use gpui::HighlightStyle;
 
     #[test]
     fn web_links_are_found_without_the_punctuation_around_them() {
         let pick = |l: &str| links(l).into_iter().map(|r| l[r].to_string()).collect::<Vec<_>>();
         assert_eq!(pick("see https://example.com/a?b=1."), ["https://example.com/a?b=1"]);
+        assert_eq!(pick("see http://[::1]."), ["http://[::1]"]);
+        assert_eq!(pick("[https://[2001:db8::1]] and [https://example.com]"), ["https://[2001:db8::1]", "https://example.com"]);
         assert_eq!(pick("(docs at http://x.org/wiki/Foo_(bar)) and www.rust-lang.org, ok"), ["http://x.org/wiki/Foo_(bar)", "www.rust-lang.org"]);
         assert_eq!(pick("<a href=\"https://e.com/x\">"), ["https://e.com/x"]);
         assert_eq!(pick("HTTPS://UPPER.CASE/Path"), ["HTTPS://UPPER.CASE/Path"]);
@@ -713,6 +714,16 @@ mod tests {
         assert_eq!(pick("ğüş https://ü.example/ş — next"), ["https://ü.example/ş"]);
         assert_eq!(link_target("www.a.b"), "https://www.a.b");
         assert_eq!(link_target("http://a.b"), "http://a.b");
+    }
+
+    #[test]
+    fn a_shorter_multibyte_line_keeps_the_longest_line_in_reach() {
+        let cols = std::cell::Cell::new(0);
+        super::remember_width(&cols, &"a".repeat(160));
+        super::remember_width(&cols, &"é".repeat(90));
+        assert_eq!(cols.get(), 160);
+        super::remember_width(&cols, &"é".repeat(210));
+        assert_eq!(cols.get(), 210);
     }
 
     #[test]

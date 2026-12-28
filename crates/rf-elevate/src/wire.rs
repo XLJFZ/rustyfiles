@@ -10,7 +10,7 @@
 //! frame   = tag(u8) len(u32 le) payload[len]     (len <= MAX_FRAME)
 //! BEGIN   = volume letter(u8) records(u32)       first frame
 //! LINKS   = count(u32) link*count                any number of these
-//! link    = record(u32) parent(u32) flags(u8) [size(u64) unless a folder] name_len(u16) name[name_len] (UTF-8)
+//! link    = record(u32) parent(u32) flags(u8) [size(u64) alloc(u64) unless a folder] name_len(u16) name[name_len] (UTF-8)
 //! END     = total links(u32)                     last frame; the total must match what was sent
 //! ERROR   = code(u8)                             instead of everything else, or in place of the rest
 //! ```
@@ -21,7 +21,8 @@
 use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"RFMT";
-pub const WIRE_VERSION: u8 = 1;
+/// 2: a file's size on disk after its size (#1155).
+pub const WIRE_VERSION: u8 = 2;
 /// The biggest frame payload either end accepts.
 pub const MAX_FRAME: usize = 1 << 20;
 /// The writer sends a frame when this much is waiting.
@@ -60,6 +61,8 @@ pub struct WireLink<'a> {
     pub dir: bool,
     /// The size of the file's data (0 for a folder).
     pub size: u64,
+    /// What the file's data takes on the volume (0 for a folder).
+    pub alloc: u64,
     pub name: &'a str,
 }
 
@@ -148,6 +151,7 @@ impl<W: Write> Writer<W> {
         self.buf.push(l.dir as u8);
         if !l.dir {
             self.buf.extend_from_slice(&l.size.to_le_bytes());
+            self.buf.extend_from_slice(&l.alloc.to_le_bytes());
         }
         self.buf.extend_from_slice(&(l.name.len() as u16).to_le_bytes());
         self.buf.extend_from_slice(l.name.as_bytes());
@@ -234,12 +238,13 @@ pub fn read_stream<R: Read>(
                         1 => true,
                         _ => return Err(WireError::Malformed("flags")),
                     };
-                    let size = if dir {
-                        0
+                    let (size, alloc) = if dir {
+                        (0, 0)
                     } else {
-                        let b = payload.get(at..at + 8).ok_or(WireError::Malformed("size"))?;
-                        at += 8;
-                        u64::from_le_bytes(b.try_into().map_err(|_| WireError::Malformed("size"))?)
+                        let b = payload.get(at..at + 16).ok_or(WireError::Malformed("size"))?;
+                        at += 16;
+                        let half = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or_default());
+                        (half(0), half(8))
                     };
                     let nl = payload.get(at..at + 2).ok_or(WireError::Malformed("name"))?;
                     let nl = u16::from_le_bytes([nl[0], nl[1]]) as usize;
@@ -254,7 +259,7 @@ pub fn read_stream<R: Read>(
                     if seen > MAX_LINKS {
                         return Err(WireError::TooBig);
                     }
-                    on_link(&WireLink { record, parent, dir, size, name });
+                    on_link(&WireLink { record, parent, dir, size, alloc, name });
                 }
                 if at != payload.len() {
                     return Err(WireError::Malformed("links length"));
@@ -277,7 +282,7 @@ mod tests {
     use super::*;
 
     fn l(record: u32, parent: u32, dir: bool, size: u64, name: &str) -> WireLink<'_> {
-        WireLink { record, parent, dir, size, name }
+        WireLink { record, parent, dir, size, alloc: size.next_multiple_of(4096), name }
     }
 
     fn encode(links: &[WireLink<'_>]) -> Vec<u8> {
@@ -293,7 +298,10 @@ mod tests {
 
     fn decode(b: &[u8]) -> Result<(Vec<(u32, u32, bool, u64, String)>, char, u64), WireError> {
         let mut got = Vec::new();
-        let (v, n) = read_stream(&mut &b[..], |k| got.push((k.record, k.parent, k.dir, k.size, k.name.to_string())), |_| {})?;
+        let (v, n) = read_stream(&mut &b[..], |k| {
+            assert_eq!(k.alloc, if k.dir { 0 } else { k.size.next_multiple_of(4096) }, "the size on disk comes through beside the size");
+            got.push((k.record, k.parent, k.dir, k.size, k.name.to_string()))
+        }, |_| {})?;
         Ok((got, v, n))
     }
 
@@ -411,7 +419,8 @@ mod tests {
             p.extend_from_slice(&5u32.to_le_bytes());
             p.push(flags);
             if flags == 0 {
-                p.extend_from_slice(&0u64.to_le_bytes());
+                // the size and the size on disk
+                p.extend_from_slice(&[0u8; 16]);
             }
             p.extend_from_slice(&name_len.to_le_bytes());
             p.extend_from_slice(name);

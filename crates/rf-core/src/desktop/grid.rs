@@ -83,7 +83,59 @@ impl Spacing {
         let at_100 = |v: i32| (v as i64 * 100 + pct / 2).div_euclid(pct);
         let (icon, x, y) = (icon_px as i64, at_100(spacing.0), at_100(spacing.1));
         let fits = |v: i64| v >= icon && v <= icon + 200;
-        ((16..=256).contains(&icon) && fits(x) && fits(y)).then_some(Spacing { icon: icon as u32, x: x as u32, y: y as u32 })
+        if !((16..=256).contains(&icon) && fits(x) && fits(y)) {
+            return None;
+        }
+        // Ctrl + wheel leaves sizes between our steps (43). The icon is drawn at the nearest step, so the measured step between the
+        // icons has to belong to that one: with 43 kept here the grid of the 48-pixel icons came out 5 pixels wider than Explorer's,
+        // the last columns fell off the screen and the whole import was refused. (Sizes far past our largest keep their own number.)
+        let step = IconSize::from_px(icon as u32).px() as i64;
+        let icon = if icon <= 128 && x >= step && y >= step { step } else { icon };
+        Some(Spacing { icon: icon as u32, x: x as u32, y: y as u32 })
+    }
+}
+
+/// How much room the icons have between them, chosen on the desktop's own menu (issue 4108). It is kept apart from the [`Spacing`]
+/// that came from Explorer, so that Normal is that very grid again, whatever Windows' icon spacing was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Room {
+    Narrow,
+    #[default]
+    Normal,
+    Wide,
+    ExtraWide,
+}
+
+impl Room {
+    pub const ALL: [Room; 4] = [Room::Narrow, Room::Normal, Room::Wide, Room::ExtraWide];
+
+    /// (a layout file says nothing about the room it always had)
+    pub(super) fn is_normal(&self) -> bool {
+        *self == Room::Normal
+    }
+
+    /// What it adds to the default grid's step at 100 %, across and down. Narrow keeps two label lines clear of the next row: they
+    /// need 89 of the 99 pixels.
+    const fn extra(self) -> (i32, i32) {
+        match self {
+            Room::Narrow => (-11, -9),
+            Room::Normal => (0, 0),
+            Room::Wide => (25, 20),
+            Room::ExtraWide => (50, 40),
+        }
+    }
+
+    /// The spacing with this room. A layout from before the spacing was known (`None`) is on the bare square grid: that one is
+    /// widened, and Normal leaves it as it is.
+    pub fn of(self, spacing: Option<Spacing>) -> Option<Spacing> {
+        if self == Room::Normal {
+            return spacing;
+        }
+        let medium = IconSize::Medium;
+        let sp = spacing.unwrap_or(Spacing { icon: medium.px(), x: medium.pitch(), y: medium.pitch() });
+        let (x, y) = self.extra();
+        Some(Spacing { icon: sp.icon, x: sp.x.saturating_add_signed(x), y: sp.y.saturating_add_signed(y) })
     }
 }
 
@@ -285,6 +337,12 @@ mod tests {
         // the numbers measured in issue 3687: spacing 115 by 147 and icon 48 at 150 %
         assert_eq!(Spacing::from_view((115, 147), 48, 150), Some(Spacing { icon: 48, x: 77, y: 98 }));
         // nonsense is refused: no icon, a step smaller than the icon, a step far past it, negative numbers
+        // a size between the steps: the grid is the one Explorer's icons stand on
+        let odd = Spacing::from_view((76, 93), 43, 100);
+        assert_eq!(odd, Some(Spacing { icon: 48, x: 76, y: 93 }));
+        let m = metrics_spaced(IconSize::from_px(43), 100, odd);
+        assert_eq!((m.pitch_x, m.pitch_y), (76, 93));
+        assert_eq!(Spacing::from_view((283, 307), 256, 100), Some(Spacing { icon: 256, x: 283, y: 307 }));
         assert_eq!(Spacing::from_view((75, 99), 0, 100), None);
         assert_eq!(Spacing::from_view((40, 99), 48, 100), None);
         assert_eq!(Spacing::from_view((75, 400), 48, 100), None);
@@ -326,6 +384,29 @@ mod tests {
         assert_eq!(m(IconSize::Large, 150), (144, 185, 185)); // 184.5
         assert_eq!(m(IconSize::Large, 200), (192, 246, 246));
         assert_eq!(metrics(IconSize::Medium, 100).icon_inset_x(), 13);
+    }
+
+    /// Issue 4108.
+    #[test]
+    fn the_chosen_room_widens_or_narrows_the_grid() {
+        let steps = |size, base, room: Room| {
+            let g = metrics_spaced(size, 100, room.of(base));
+            (g.pitch_x, g.pitch_y)
+        };
+        let win = Some(Spacing::WINDOWS_11);
+        assert_eq!(Room::ALL.map(|r| steps(IconSize::Medium, win, r)), [(64, 90), (75, 99), (100, 119), (125, 139)]);
+        // the same room round the other sizes; small icons are at the least width already
+        assert_eq!(Room::ALL.map(|r| steps(IconSize::Large, win, r)), [(112, 138), (123, 147), (148, 167), (173, 187)]);
+        assert_eq!(Room::ALL.map(|r| steps(IconSize::Small, win, r)), [(64, 74), (64, 83), (84, 103), (109, 123)]);
+        // the icons themselves stay as large as they are
+        assert!(Room::ALL.iter().all(|r| metrics_spaced(IconSize::Medium, 150, r.of(win)).icon_px == 72));
+        // Normal is the grid the layout is on, also Windows' changed spacing and the bare grid of an old layout
+        let changed = Some(Spacing { icon: 48, x: 110, y: 130 });
+        assert_eq!((Room::Normal.of(changed), Room::Normal.of(None)), (changed, None));
+        assert_eq!(steps(IconSize::Medium, changed, Room::Wide), (135, 150));
+        assert_eq!(steps(IconSize::Medium, None, Room::Wide), (100, 95));
+        // a spacing with hardly any room round the icon cannot go under it
+        assert_eq!(steps(IconSize::Large, Some(Spacing { icon: 48, x: 50, y: 50 }), Room::Narrow), (96, 96));
     }
 
     #[test]

@@ -40,7 +40,7 @@ impl Lang {
             Lang::System => "system",
             Lang::Tr => "tr",
             Lang::En => "en",
-            Lang::Other(i) => LOCALES.get(i as usize).map_or("en", |l| l.0),
+            Lang::Other(i) => LOCALE_CODES.get(i as usize).copied().unwrap_or("en"),
         }
     }
 
@@ -49,7 +49,7 @@ impl Lang {
             "system" => Lang::System,
             "tr" | "tr-TR" => Lang::Tr,
             "en" | "en-US" => Lang::En,
-            c => LOCALES.iter().position(|l| l.0.eq_ignore_ascii_case(c)).map_or(Lang::System, |i| Lang::Other(i as u16)),
+            c => LOCALE_CODES.iter().position(|code| code.eq_ignore_ascii_case(c)).map_or(Lang::System, |i| Lang::Other(i as u16)),
         }
     }
 
@@ -79,7 +79,7 @@ impl Lang {
     /// (issue 2481, discussion 4246); the layout itself is still left to right.
     pub fn all() -> Vec<Lang> {
         let mut v = vec![Lang::Tr, Lang::En];
-        let mut others: Vec<Lang> = (0..LOCALES.len() as u16).map(Lang::Other).collect();
+        let mut others: Vec<Lang> = (0..LOCALE_CODES.len() as u16).map(Lang::Other).collect();
         others.sort_by_key(|l| l.native_name().to_lowercase());
         v.extend(others);
         v
@@ -170,7 +170,7 @@ fn match_tag(tag: &str) -> Lang {
         "ar" | "he" | "iw" | "fa" => return Lang::En,
         _ => {}
     }
-    let pick = |code: &str| LOCALES.iter().position(|l| l.0.eq_ignore_ascii_case(code)).map(|i| Lang::Other(i as u16));
+    let pick = |code: &str| LOCALE_CODES.iter().position(|c| c.eq_ignore_ascii_case(code)).map(|i| Lang::Other(i as u16));
     // exact tag first ("pt-BR", "en-GB", "es-ES")
     if let Some(l) = pick(tag) {
         return l;
@@ -188,9 +188,9 @@ fn match_tag(tag: &str) -> Lang {
         return l;
     }
     // same language, any region ("de-AT" → "de-DE")
-    LOCALES
+    LOCALE_CODES
         .iter()
-        .position(|l| l.0.split('-').next().is_some_and(|x| x.eq_ignore_ascii_case(lang)))
+        .position(|c| c.split('-').next().is_some_and(|x| x.eq_ignore_ascii_case(lang)))
         .map_or(Lang::En, |i| Lang::Other(i as u16))
 }
 
@@ -260,14 +260,38 @@ pub fn set(lang: Lang) {
 ///
 /// "Just now" is the Start panel's own text. The three counted ones are templates ("{n} min ago", "vor {n} Min.", "3 分钟前"),
 /// because the place of the number differs: Turkish puts it first ("5 dakika önce"), German and Chinese do not. A language
-/// that has not translated them falls back to English, as every other missing text does.
-fn relative_words(kind: rf_core::format::Relative) -> &'static str {
+/// that has not translated them falls back to English, as every other missing text does. A locale file has one template for
+/// each unit, so the forms Arabic needs for the small numbers come from [`arabic_ago`].
+fn relative_words(kind: rf_core::format::Relative, n: i64) -> &'static str {
     use rf_core::format::Relative;
+    if active().code() == "ar"
+        && let Some(words) = arabic_ago(kind, n)
+    {
+        return words;
+    }
     match kind {
         Relative::Now => t("Az önce"),
         Relative::Minute => ago_template("@ago_minute", "{n} dakika önce", "{n} min ago"),
         Relative::Hour => ago_template("@ago_hour", "{n} saat önce", "{n} h ago"),
         Relative::Day => ago_template("@ago_day", "{n} gün önce", "{n} d ago"),
+    }
+}
+
+/// Arabic's own forms of a relative time, where the word follows the number: one and two are said by the word alone, 3 to 10
+/// (and 103 to 110, ...) take the plural. `None`: the locale file's template, which is right for every other number.
+fn arabic_ago(kind: rf_core::format::Relative, n: i64) -> Option<&'static str> {
+    use rf_core::format::Relative;
+    let (one, two, few) = match kind {
+        Relative::Now => return None,
+        Relative::Minute => ("منذ دقيقة", "منذ دقيقتين", "منذ {n} دقائق"),
+        Relative::Hour => ("منذ ساعة", "منذ ساعتين", "منذ {n} ساعات"),
+        Relative::Day => ("منذ يوم", "منذ يومين", "منذ {n} أيام"),
+    };
+    match n {
+        1 => Some(one),
+        2 => Some(two),
+        _ if (3..=10).contains(&(n % 100)) => Some(few),
+        _ => None,
     }
 }
 
@@ -299,30 +323,79 @@ pub fn is_tr() -> bool {
 static EN: LazyLock<HashMap<&'static str, &'static str>> =
     LazyLock::new(|| crate::i18n_en::EN.iter().copied().collect());
 
-/// Parsed locale files, each on first use. Texts are leaked once (a few hundred per language).
-static TABLES: LazyLock<Vec<OnceLock<HashMap<u32, &'static str>>>> = LazyLock::new(|| LOCALES.iter().map(|_| OnceLock::new()).collect());
+/// Compact unpacked locale table: one contiguous text allocation plus a sorted index.
+struct LocaleTable {
+    text: &'static str,
+    entries: Box<[(u32, u32, u16)]>,
+}
 
-/// A locale file as build.rs stored it (deflated) back to its text; an unreadable one is empty (and its language falls back to English).
-fn inflate(packed: &[u8]) -> String {
+impl LocaleTable {
+    fn empty() -> Self {
+        Self { text: "", entries: Box::new([]) }
+    }
+
+    fn get(&self, id: u32) -> Option<&'static str> {
+        let idx = self.entries.binary_search_by_key(&id, |e| e.0).ok()?;
+        let (_, off, len) = self.entries[idx];
+        Some(&self.text[off as usize..off as usize + len as usize])
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Unpacked locale tables, each on first use (one text allocation per language instead of thousands).
+static TABLES: LazyLock<Vec<OnceLock<LocaleTable>>> = LazyLock::new(|| LOCALE_CODES.iter().map(|_| OnceLock::new()).collect());
+
+fn locale_blob(i: usize) -> Option<&'static [u8]> {
+    let start = *LOCALE_OFFSETS.get(i)? as usize;
+    let end = *LOCALE_OFFSETS.get(i + 1)? as usize;
+    LOCALE_DATA.get(start..end)
+}
+
+/// Unpacks one language written by build.rs: its texts in the order of the ids at the front of `LOCALE_DATA`, `\0` between them,
+/// `\u{1}` for one it does not have. A corrupt one returns empty (and falls back to English).
+fn unpack(code: &str, packed: &[u8]) -> LocaleTable {
     use std::io::Read as _;
     let mut text = String::new();
     if let Err(e) = flate2::read::DeflateDecoder::new(packed).read_to_string(&mut text) {
-        log::warn!("i18n: a locale file could not be unpacked: {e}");
-        text.clear();
+        log::warn!("i18n: {code} could not be unpacked: {e}");
+        return LocaleTable::empty();
     }
-    text
+    let (ids, _) = LOCALE_DATA[..LOCALE_IDS * 4].as_chunks::<4>();
+    if text.split('\0').count() != ids.len() {
+        log::warn!("i18n: {code} has another number of texts than ids");
+        return LocaleTable::empty();
+    }
+    let mut entries = Vec::with_capacity(ids.len());
+    let mut off = 0usize;
+    for (id, one) in ids.iter().zip(text.split('\0')) {
+        if one != "\u{1}" {
+            let Ok(len) = u16::try_from(one.len()) else {
+                log::warn!("i18n: {code} has a text that is too long");
+                return LocaleTable::empty();
+            };
+            entries.push((u32::from_le_bytes(*id), off as u32, len));
+        }
+        off += one.len() + 1;
+    }
+    entries.sort_unstable_by_key(|e| e.0);
+    LocaleTable { text: Box::leak(text.into_boxed_str()), entries: entries.into_boxed_slice() }
 }
 
-fn table(i: u16) -> Option<&'static HashMap<u32, &'static str>> {
-    let cell = TABLES.get(i as usize)?;
-    Some(cell.get_or_init(|| {
-        let raw: HashMap<String, String> = serde_json::from_str(&inflate(LOCALES[i as usize].1)).unwrap_or_else(|e| {
-            log::warn!("i18n: {} unreadable: {e}", LOCALES[i as usize].0);
-            HashMap::new()
-        });
-        raw.into_iter()
-            .filter_map(|(k, v)| Some((u32::from_str_radix(&k, 16).ok()?, &*Box::leak(v.into_boxed_str()))))
-            .collect()
+fn table(i: u16) -> Option<&'static LocaleTable> {
+    let idx = i as usize;
+    let cell = TABLES.get(idx)?;
+    Some(cell.get_or_init(|| match locale_blob(idx) {
+        Some(packed) => unpack(LOCALE_CODES[idx], packed),
+        None => LocaleTable::empty(),
     }))
 }
 
@@ -342,7 +415,7 @@ pub fn english_of(shown: &str) -> Option<&'static str> {
         for (&tr, &en) in EN.iter() {
             let local = match i {
                 None => tr,
-                Some(i) => table(i).and_then(|t| t.get(&key_id(tr)).copied()).unwrap_or(en),
+                Some(i) => table(i).and_then(|t| t.get(key_id(tr))).unwrap_or(en),
             };
             m.entry(local).or_insert(en);
         }
@@ -361,7 +434,7 @@ fn lookup(key: &str) -> Option<&'static str> {
     match active() {
         Lang::Tr | Lang::System => None,
         Lang::En => EN.get(key).copied(),
-        Lang::Other(i) => table(i).and_then(|t| t.get(&key_id(key)).copied()).or_else(|| EN.get(key).copied()),
+        Lang::Other(i) => table(i).and_then(|t| t.get(key_id(key))).or_else(|| EN.get(key).copied()),
     }
 }
 
@@ -401,7 +474,7 @@ pub fn tx(tr: &'static str, en: &'static str) -> &'static str {
     match active() {
         Lang::Tr | Lang::System => tr,
         Lang::En => en,
-        Lang::Other(i) => table(i).and_then(|t| t.get(&key_id(&format!("en:{en}"))).copied()).unwrap_or(en),
+        Lang::Other(i) => table(i).and_then(|t| t.get(key_id(&format!("en:{en}")))).unwrap_or(en),
     }
 }
 
@@ -440,7 +513,7 @@ pub fn td(s: &str) -> String {
 /// A counted / templated text of a non-Turkish, non-English language ("@items_one"...).
 fn template(key: &str) -> Option<&'static str> {
     match active() {
-        Lang::Other(i) => table(i).and_then(|t| t.get(&key_id(key)).copied()),
+        Lang::Other(i) => table(i).and_then(|t| t.get(key_id(key))),
         _ => None,
     }
 }
@@ -454,12 +527,23 @@ pub fn pct(v: f32) -> String {
     }
 }
 
+/// Does `n` take the singular text in this language (Unicode CLDR's plural rules)? Not everywhere is that 1 alone: Russian says
+/// "21 элемент", and Arabic has its plural after 3 to 10 only ("5 عناصر", but "25 عنصر").
+fn takes_singular(code: &str, n: usize) -> bool {
+    match code {
+        "ar" => !(3..=10).contains(&(n % 100)),
+        "ru-RU" | "uk-UA" | "be-BY" | "hr-HR" | "sr-Cyrl" | "lt-LT" | "lv-LV" => n % 10 == 1 && n % 100 != 11,
+        "fr-FR" => n < 2,
+        _ => n == 1,
+    }
+}
+
 fn counted(n: usize, tr: &str, one: &str, other: &str, en_one: &str, en_other: &str) -> String {
     match active() {
         Lang::Tr | Lang::System => tr.replace("{n}", &n.to_string()),
-        _ => {
+        lang => {
             let fallback = if n == 1 { en_one } else { en_other };
-            template(if n == 1 { one } else { other }).unwrap_or(fallback).replace("{n}", &n.to_string())
+            template(if takes_singular(lang.code(), n) { one } else { other }).unwrap_or(fallback).replace("{n}", &n.to_string())
         }
     }
 }
@@ -474,6 +558,16 @@ pub fn items_selected(n: usize) -> String {
     counted(n, "{n} öğe seçildi", "@selected_one", "@selected_other", "{n} item selected", "{n} items selected")
 }
 
+/// "4 klasör" / "4 folders".
+pub fn folders(n: usize) -> String {
+    counted(n, "{n} klasör", "@folders_one", "@folders_other", "{n} folder", "{n} folders")
+}
+
+/// "24 dosya" / "24 files".
+pub fn files(n: usize) -> String {
+    counted(n, "{n} dosya", "@files_one", "@files_other", "{n} file", "{n} files")
+}
+
 #[macro_export]
 macro_rules! t {
     ($s:literal) => {
@@ -485,16 +579,26 @@ macro_rules! t {
 mod tests {
     use super::*;
 
-    /// Every locale is stored deflated (build.rs) and comes back as a table of its texts: one that failed would fall back to
-    /// English silently.
+    /// Every locale is stored deflated (build.rs) and comes back with the exact same entries as its JSON file.
     #[test]
     fn every_stored_locale_unpacks_into_its_texts() {
-        assert!(LOCALES.len() > 40, "the locale files are embedded");
-        for (i, (code, packed)) in LOCALES.iter().enumerate() {
+        assert!(LOCALE_CODES.len() > 40, "the locale files are embedded");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rf-app/locales");
+        for (i, &code) in LOCALE_CODES.iter().enumerate() {
+            let packed = locale_blob(i).unwrap_or_else(|| panic!("{code}: missing blob"));
             assert!(!packed.is_empty(), "{code}");
-            let text = inflate(packed);
-            assert!(text.trim_start().starts_with('{'), "{code} is JSON after unpacking");
-            assert!(table(i as u16).is_some_and(|t| t.len() > 100), "{code} has its texts");
+            let unpacked = table(i as u16).expect("locale table");
+            assert!(unpacked.len() > 100, "{code} has its texts");
+            let json = std::fs::read_to_string(dir.join(format!("{code}.json"))).unwrap();
+            let expected: HashMap<String, String> = serde_json::from_str(&json).unwrap();
+            let mut valid = 0usize;
+            for (k, v) in &expected {
+                if let Ok(id) = u32::from_str_radix(k, 16) {
+                    valid += 1;
+                    assert_eq!(unpacked.get(id), Some(v.as_str()), "{code} key {k}");
+                }
+            }
+            assert_eq!(unpacked.len(), valid, "{code} entry count");
         }
     }
 
@@ -536,15 +640,30 @@ mod tests {
         assert_eq!(match_tag("ar-SA"), Lang::En);
         assert_eq!(match_tag("he-IL"), Lang::En);
         assert_eq!(match_tag("fa-IR"), Lang::En);
-        if let Some(i) = LOCALES.iter().position(|l| l.0 == "de-DE") {
+        if let Some(i) = LOCALE_CODES.iter().position(|&c| c == "de-DE") {
             assert_eq!(match_tag("de-AT"), Lang::Other(i as u16));
         }
-        if let Some(i) = LOCALES.iter().position(|l| l.0 == "zh-Hant") {
+        if let Some(i) = LOCALE_CODES.iter().position(|&c| c == "zh-Hant") {
             assert_eq!(match_tag("zh-TW"), Lang::Other(i as u16));
         }
-        if let Some(i) = LOCALES.iter().position(|l| l.0 == "es-419") {
+        if let Some(i) = LOCALE_CODES.iter().position(|&c| c == "es-419") {
             assert_eq!(match_tag("es-MX"), Lang::Other(i as u16));
         }
+    }
+
+    #[test]
+    fn arabic_relative_times_follow_the_number() {
+        use rf_core::format::Relative::{Day, Hour, Minute, Now};
+        assert_eq!(arabic_ago(Minute, 1), Some("منذ دقيقة"));
+        assert_eq!(arabic_ago(Hour, 2), Some("منذ ساعتين"));
+        for n in [3, 10, 103, 110] {
+            assert_eq!(arabic_ago(Day, n), Some("منذ {n} أيام"), "{n}");
+        }
+        // the locale file's template
+        for n in [0, 11, 59, 99, 100, 101, 102, 111] {
+            assert_eq!(arabic_ago(Minute, n), None, "{n}");
+        }
+        assert_eq!(arabic_ago(Now, 0), None);
     }
 
     #[test]
@@ -558,6 +677,8 @@ mod tests {
         assert_eq!(pct(53.), "%53");
         set(Lang::En);
         assert_eq!(t("Yeni klasör"), "New folder");
+        assert_eq!(t("Pil azaldı"), "Low battery");
+        assert_eq!(t("Pilde"), "On battery");
         assert_eq!(items(1), "1 item");
         assert_eq!(items(3), "3 items");
         assert_eq!(items_selected(2), "2 items selected");
@@ -578,55 +699,146 @@ mod tests {
         assert_eq!(td("kullanıcı dosyası.txt"), "kullanıcı dosyası.txt");
         assert_eq!(rf_core::format::size(1536), "1.50 KB");
         // the relative times of the file list follow the UI language, not just "Turkish or not"
-        assert_eq!(relative_words(rf_core::format::Relative::Now), "Just now");
+        assert_eq!(relative_words(rf_core::format::Relative::Now, 0), "Just now");
         assert_eq!(
-            relative_words(rf_core::format::Relative::Minute),
+            relative_words(rf_core::format::Relative::Minute, 5),
             "{n} min ago"
         );
-        assert_eq!(relative_words(rf_core::format::Relative::Day), "{n} d ago");
+        assert_eq!(relative_words(rf_core::format::Relative::Day, 5), "{n} d ago");
         // every locale file: readable, and a missing text falls back to English
-        for i in 0..LOCALES.len() as u16 {
+        for i in 0..LOCALE_CODES.len() as u16 {
             set(Lang::Other(i));
-            assert!(!table(i).unwrap().is_empty(), "{} is empty or unreadable", LOCALES[i as usize].0);
+            assert!(!table(i).unwrap().is_empty(), "{} is empty or unreadable", LOCALE_CODES[i as usize]);
             assert!(!t("Yeni klasör").is_empty());
             assert!(items(5).contains('5'));
             // issue 381: a shown name leads to its English one (the settings search)
             let shown = t("Yeni klasör");
-            assert!(shown == "New folder" || english_of(shown) == Some("New folder"), "{}: {shown}", LOCALES[i as usize].0);
-            // every locale has the three counted relative times, and the number is in them
+            assert!(shown == "New folder" || english_of(shown) == Some("New folder"), "{}: {shown}", LOCALE_CODES[i as usize]);
+            // every locale has the three counted relative times, and the number is in them (asked with one that every language
+            // writes: Arabic says 1 and 2 by the word alone)
             for kind in [
                 rf_core::format::Relative::Minute,
                 rf_core::format::Relative::Hour,
                 rf_core::format::Relative::Day,
             ] {
-                let words = relative_words(kind);
+                let words = relative_words(kind, 11);
                 assert!(
                     words.contains("{n}"),
                     "{}: {words:?} has no number",
-                    LOCALES[i as usize].0
+                    LOCALE_CODES[i as usize]
                 );
             }
         }
-        if let Some(i) = LOCALES.iter().position(|l| l.0 == "zh-Hans") {
+        // the finished text, as the file list shows it; Arabic changes the word with the number, the others keep their template.
+        // (a thread for each: rf-core keeps a drawn text for a second without the language in its key)
+        let ago = |lang: Lang, kind: rf_core::format::Relative, n: i64| {
+            let unit = match kind {
+                rf_core::format::Relative::Now => 0,
+                rf_core::format::Relative::Minute => 60_000,
+                rf_core::format::Relative::Hour => 3_600_000,
+                rf_core::format::Relative::Day => 86_400_000,
+            };
+            let show = move || {
+                set(lang);
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+                rf_core::format::datetime(now - n * unit)
+            };
+            std::thread::spawn(show).join().unwrap()
+        };
+        use rf_core::format::Relative::{Day, Hour, Minute, Now};
+        let mut wrong = Vec::new();
+        for (code, kind, n, want) in [
+            ("ar", Now, 0, "الآن"),
+            ("ar", Minute, 1, "منذ دقيقة"),
+            ("ar", Minute, 2, "منذ دقيقتين"),
+            ("ar", Minute, 3, "منذ 3 دقائق"),
+            ("ar", Minute, 10, "منذ 10 دقائق"),
+            ("ar", Minute, 11, "منذ 11 دقيقة"),
+            ("ar", Minute, 59, "منذ 59 دقيقة"),
+            ("ar", Hour, 1, "منذ ساعة"),
+            ("ar", Hour, 2, "منذ ساعتين"),
+            ("ar", Hour, 5, "منذ 5 ساعات"),
+            ("ar", Hour, 11, "منذ 11 ساعة"),
+            ("ar", Hour, 23, "منذ 23 ساعة"),
+            ("ar", Day, 1, "منذ يوم"),
+            ("ar", Day, 2, "منذ يومين"),
+            ("ar", Day, 5, "منذ 5 أيام"),
+            ("de-DE", Minute, 1, "vor 1 Min."),
+            ("de-DE", Minute, 5, "vor 5 Min."),
+            ("de-DE", Hour, 2, "vor 2 Std."),
+            ("de-DE", Day, 5, "vor 5 Tagen"),
+            ("ru-RU", Minute, 1, "1 мин назад"),
+            ("ru-RU", Minute, 5, "5 мин назад"),
+            ("ru-RU", Hour, 2, "2 ч назад"),
+            ("ru-RU", Day, 5, "5 дн. назад"),
+            ("en", Minute, 1, "1 min ago"),
+            ("en", Minute, 5, "5 min ago"),
+            ("en", Hour, 2, "2 h ago"),
+            ("en", Day, 5, "5 d ago"),
+            ("tr", Minute, 1, "1 dakika önce"),
+            ("tr", Minute, 5, "5 dakika önce"),
+            ("tr", Hour, 2, "2 saat önce"),
+            ("tr", Day, 5, "5 gün önce"),
+        ] {
+            let got = ago(Lang::from_code(code), kind, n);
+            if got != want {
+                wrong.push(format!("{code}: {got:?}, not {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "relative times:\n{}", wrong.join("\n"));
+        if let Some(i) = LOCALE_CODES.iter().position(|&c| c == "zh-Hans") {
             set(Lang::Other(i as u16));
             assert_eq!(
-                relative_words(rf_core::format::Relative::Minute),
+                relative_words(rf_core::format::Relative::Minute, 5),
                 "{n} 分钟前"
             );
             assert_eq!(
-                relative_words(rf_core::format::Relative::Hour),
+                relative_words(rf_core::format::Relative::Hour, 5),
                 "{n} 小时前"
             );
-            assert_eq!(relative_words(rf_core::format::Relative::Day), "{n} 天前");
+            assert_eq!(relative_words(rf_core::format::Relative::Day, 5), "{n} 天前");
+        }
+        // the word after a number: not every language has its singular for 1 alone
+        for (code, n, shown) in [
+            ("ar", 0, "0 عنصر"),
+            ("ar", 1, "1 عنصر"),
+            ("ar", 3, "3 عناصر"),
+            ("ar", 10, "10 عناصر"),
+            ("ar", 11, "11 عنصر"),
+            ("ar", 25, "25 عنصر"),
+            ("ar", 100, "100 عنصر"),
+            ("ar", 103, "103 عناصر"),
+            ("ru-RU", 5, "5 элементов"),
+            ("ru-RU", 11, "11 элементов"),
+            ("ru-RU", 21, "21 элемент"),
+            ("ru-RU", 111, "111 элементов"),
+            ("fr-FR", 0, "0 élément"),
+            ("fr-FR", 2, "2 éléments"),
+            // one form for 1 alone, as before
+            ("de-DE", 21, "21 Elemente"),
+            ("pl-PL", 21, "21 elementów"),
+        ] {
+            set(Lang::from_code(code));
+            assert_eq!(items(n), shown, "{code}");
+        }
+        set(Lang::from_code("ar"));
+        assert_eq!(items_selected(25), "تم تحديد 25 عنصر");
+        assert_eq!(items_selected(4), "تم تحديد 4 عناصر");
+        // the singular text is shown with other numbers too, so the number has to be in it in every language
+        for i in 0..LOCALE_CODES.len() as u16 {
+            set(Lang::Other(i));
+            for key in ["@items_one", "@selected_one"] {
+                assert!(template(key).is_none_or(|s| s.contains("{n}")), "{} {key}", LOCALE_CODES[i as usize]);
+            }
         }
         set(Lang::Tr);
         assert_eq!(td("Listeleme hatası (kod 87)"), "Listeleme hatası (kod 87)", "Turkish is the text itself");
         assert_eq!(english_of("Yeni klasör"), Some("New folder"));
         assert_eq!(english_of("bambaşka bir metin"), None);
         assert_eq!(rf_core::format::size(1536), "1,50 KB");
-        assert_eq!(relative_words(rf_core::format::Relative::Now), "Az önce");
+        assert_eq!(relative_words(rf_core::format::Relative::Now, 0), "Az önce");
         assert_eq!(
-            relative_words(rf_core::format::Relative::Minute),
+            relative_words(rf_core::format::Relative::Minute, 5),
             "{n} dakika önce"
         );
     }

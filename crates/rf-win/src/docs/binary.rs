@@ -124,9 +124,9 @@ impl Db {
 
     /// The payload of a table leaf cell: what is on the page plus its overflow pages, at most
     /// [`MAX_PAYLOAD`] bytes of it.
-    fn payload(&mut self, page: &[u8], at: usize, len: usize) -> Result<Vec<u8>> {
+    fn payload(&mut self, page: &[u8], at: usize, len: usize, index: bool) -> Result<Vec<u8>> {
         let u = self.usable;
-        let x = u - 35;
+        let x = if index { ((u - 12) * 64 / 255) - 23 } else { u - 35 };
         let local = if len <= x {
             len
         } else {
@@ -204,22 +204,28 @@ impl Db {
     /// first `first` of them (row id, values) to `row`.
     fn table(&mut self, root: u32, first: usize, row: &mut dyn FnMut(i64, Vec<Value>)) -> Result<u64> {
         let mut count = 0u64;
-        let mut stack = vec![root];
-        while let Some(n) = stack.pop() {
+        // (a page, or one row on it)
+        let mut stack = vec![(root, None::<usize>)];
+        while let Some((n, own)) = stack.pop() {
+            // (a row that is only counted needs no page)
+            if own.is_some() && count as usize >= first {
+                count += 1;
+                continue;
+            }
             let page = self.page(n)?;
             // (page 1 starts with the file header)
             let h = if n == 1 { 100 } else { 0 };
             let kind = page[h];
             let cells = u16::from_be_bytes([page[h + 3], page[h + 4]]) as usize;
-            let ptrs = h + if kind == 5 { 12 } else { 8 };
+            let ptrs = h + if matches!(kind, 2 | 5) { 12 } else { 8 };
             let cell_at = |i: usize| page.get(ptrs + i * 2..ptrs + i * 2 + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
             match kind {
                 // interior: children left to right (pushed in reverse)
                 5 => {
-                    stack.push(u32::from_be_bytes([page[h + 8], page[h + 9], page[h + 10], page[h + 11]]));
+                    stack.push((u32::from_be_bytes([page[h + 8], page[h + 9], page[h + 10], page[h + 11]]), None));
                     for i in (0..cells).rev() {
                         if let Some(b) = cell_at(i).and_then(|at| page.get(at..at + 4)) {
-                            stack.push(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                            stack.push((u32::from_be_bytes([b[0], b[1], b[2], b[3]]), None));
                         }
                     }
                 }
@@ -229,13 +235,40 @@ impl Db {
                             if let Some(at) = cell_at(i).filter(|at| *at < page.len()) {
                                 let (len, a) = varint(&page[at..]);
                                 let (rowid, b) = varint(&page[(at + a).min(page.len())..]);
-                                if let Ok(payload) = self.payload(&page, at + a + b, len as usize) {
+                                if let Ok(payload) = self.payload(&page, at + a + b, len as usize, false) {
                                     let values = self.record(&payload);
                                     row(rowid as i64, values);
                                 }
                             }
                         }
                         count += 1;
+                    }
+                }
+                // a table WITHOUT ROWID is kept like an index: rows are on the pages in between too, each after the page before it
+                2 | 10 => {
+                    let mut row_at = |db: &mut Db, i: usize| {
+                        if (count as usize) < first
+                            && let Some(at) = cell_at(i).map(|at| at + if kind == 2 { 4 } else { 0 }).filter(|at| *at < page.len())
+                        {
+                            let (len, a) = varint(&page[at..]);
+                            if let Ok(payload) = db.payload(&page, at + a, len as usize, true) {
+                                row(0, db.record(&payload));
+                            }
+                        }
+                        count += 1;
+                    };
+                    if let Some(i) = own {
+                        row_at(self, i);
+                    } else if kind == 10 {
+                        (0..cells).for_each(|i| row_at(self, i));
+                    } else {
+                        stack.push((u32::from_be_bytes([page[h + 8], page[h + 9], page[h + 10], page[h + 11]]), None));
+                        for i in (0..cells).rev() {
+                            if let Some(b) = cell_at(i).and_then(|at| page.get(at..at + 4)) {
+                                stack.push((n, Some(i)));
+                                stack.push((u32::from_be_bytes([b[0], b[1], b[2], b[3]]), None));
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -245,42 +278,121 @@ impl Db {
     }
 }
 
-/// Column names of a `CREATE TABLE` statement, and which one is the row id (an INTEGER PRIMARY
-/// KEY column is stored as the row's id, not in the row).
-fn columns(sql: &str) -> (Vec<String>, Option<usize>) {
-    let Some(open) = sql.find('(') else { return (Vec::new(), None) };
-    // (the statement comes from the file: a damaged one with its last `)` before the first `(` must not panic)
-    let end = sql.rfind(')').filter(|&e| e > open).unwrap_or(sql.len());
-    let body = &sql[open + 1..end];
-    let mut parts = Vec::new();
-    let (mut depth, mut start) = (0i32, 0usize);
-    for (i, c) in body.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(&body[start..i]);
-                start = i + 1;
+/// The words of an SQL statement and whether each was in quotes, without its comments; `(`, `)` and `,` are words of their own.
+fn sql_words(sql: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut rest = sql;
+    while let Some(c) = rest.chars().next() {
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.find('\n').map_or("", |i| &comment[i..]);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.find("*/").map_or("", |i| &comment[i + 2..]);
+        } else if matches!(c, '"' | '\'' | '`' | '[') {
+            let close = if c == '[' { ']' } else { c };
+            let mut word = String::new();
+            rest = &rest[1..];
+            while let Some(i) = rest.find(close) {
+                word.push_str(&rest[..i]);
+                rest = &rest[i + 1..];
+                // (the quote twice is the quote itself)
+                if c == '[' || !rest.starts_with(close) {
+                    break;
+                }
+                word.push(close);
+                rest = &rest[1..];
             }
-            _ => {}
+            out.push((word, true));
+        } else if matches!(c, '(' | ')' | ',') {
+            out.push((c.to_string(), false));
+            rest = &rest[1..];
+        } else if c.is_whitespace() {
+            rest = &rest[c.len_utf8()..];
+        } else {
+            let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '"' | '\'' | '`' | '[')).unwrap_or(rest.len());
+            out.push((rest[..end].to_string(), false));
+            rest = &rest[end..];
         }
     }
-    parts.push(&body[start..]);
-    let mut names = Vec::new();
-    let mut rowid = None;
-    for p in parts {
-        let p = p.trim();
-        let first = p.split_whitespace().next().unwrap_or("");
-        if matches!(first.to_ascii_uppercase().as_str(), "PRIMARY" | "UNIQUE" | "CHECK" | "FOREIGN" | "CONSTRAINT" | "") {
+    out
+}
+
+/// What a `CREATE TABLE` says about the rows.
+#[derive(Debug, Default, PartialEq)]
+struct Shape {
+    names: Vec<String>,
+    /// The column that is the row's own number: it is NULL in the row itself.
+    rowid: Option<usize>,
+    /// The columns in the order a row has them: without the computed ones, and with the key first in a table `WITHOUT ROWID`.
+    stored: Vec<usize>,
+}
+
+fn shape(sql: &str) -> Shape {
+    let words = sql_words(sql);
+    let is = |w: &(String, bool), s: &str| !w.1 && w.0.eq_ignore_ascii_case(s);
+    let Some(open) = words.iter().position(|w| is(w, "(")) else { return Shape::default() };
+    // the parts between the commas, each word with how deep in parentheses it is
+    let mut parts: Vec<Vec<(usize, &(String, bool))>> = vec![Vec::new()];
+    let (mut depth, mut end) = (0usize, words.len());
+    for (i, w) in words.iter().enumerate().skip(open + 1) {
+        if is(w, ")") {
+            if depth == 0 {
+                end = i;
+                break;
+            }
+            depth -= 1;
+        }
+        if is(w, ",") && depth == 0 {
+            parts.push(Vec::new());
+        } else if let Some(p) = parts.last_mut() {
+            p.push((depth, w));
+        }
+        if is(w, "(") {
+            depth += 1;
+        }
+    }
+    let mut out = Shape::default();
+    let mut integers = Vec::new();
+    let mut computed = Vec::new();
+    let mut key: Vec<String> = Vec::new();
+    let mut descending = false;
+    for p in &parts {
+        let Some((_, first)) = p.first() else { continue };
+        let at = |s: &str| p.iter().position(|(d, w)| *d == 0 && is(w, s));
+        let primary = at("PRIMARY").filter(|i| p.get(i + 1).is_some_and(|(_, w)| is(w, "KEY")));
+        if ["PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"].iter().any(|s| is(first, s)) {
+            if let Some(i) = primary {
+                // PRIMARY KEY (a, b DESC): the first word of each
+                let list: Vec<_> = p[i + 2..].iter().take_while(|(d, w)| *d > 0 || is(w, "(")).collect();
+                key = list.windows(2).filter(|w| is(w[0].1, "(") || is(w[0].1, ",")).map(|w| w[1].1.0.clone()).collect();
+            }
             continue;
         }
-        let upper = p.to_ascii_uppercase();
-        if upper.contains("INTEGER PRIMARY KEY") {
-            rowid = Some(names.len());
+        let n = out.names.len();
+        out.names.push(first.0.clone());
+        // (only the type INTEGER alone makes a key the row's number, not INT or INTEGER(4))
+        let more = |w: &(String, bool)| ["CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "DEFAULT", "COLLATE", "REFERENCES", "GENERATED", "AS"].iter().any(|s| is(w, s));
+        integers.push(p.get(1).is_some_and(|(_, w)| w.0.eq_ignore_ascii_case("INTEGER")) && p.get(2).is_none_or(|(_, w)| more(w)));
+        computed.push(at("AS").is_some() && at("STORED").is_none());
+        if let Some(i) = primary {
+            key = vec![out.names[n].clone()];
+            descending = p.get(i + 2).is_some_and(|(_, w)| is(w, "DESC"));
         }
-        names.push(first.trim_matches(['"', '`', '[', ']', '\'']).to_string());
     }
-    (names, rowid)
+    let mut keys: Vec<usize> = Vec::new();
+    for k in &key {
+        if let Some(i) = out.names.iter().position(|n| n.eq_ignore_ascii_case(k)).filter(|i| !keys.contains(i)) {
+            keys.push(i);
+        }
+    }
+    let after: Vec<_> = words.get(end + 1..).unwrap_or(&[]).to_vec();
+    if after.windows(2).any(|w| is(&w[0], "WITHOUT") && is(&w[1], "ROWID")) {
+        out.stored = keys;
+    } else if let [k] = keys[..] {
+        out.rowid = Some(k).filter(|k| integers[*k] && !descending);
+    }
+    let rest: Vec<usize> = (0..out.names.len()).filter(|i| !computed[*i] && !out.stored.contains(i)).collect();
+    out.stored.extend(rest);
+    out
 }
 
 /// What is read of one row's payload (see [`Db::payload`]).
@@ -308,15 +420,21 @@ pub(super) fn sqlite(path: &Path, tr: Tr) -> Result<String> {
         out.push_str(&format!("{others} {}\n\n", tr("dizin, görünüm ve tetikleyici")));
     }
     for (name, root, sql) in tables.iter().take(SQLITE_TABLES) {
-        let (names, rowid_col) = columns(sql);
-        let mut rows: Vec<Vec<String>> = vec![names.clone()];
+        let shape = shape(sql);
+        let mut rows: Vec<Vec<String>> = vec![shape.names.clone()];
         // a virtual table has no pages of its own
         let count = if *root == 0 {
             None
         } else {
             db.table(*root, SQLITE_ROWS, &mut |rowid, values| {
-                let mut r: Vec<String> = values.iter().map(Value::show).collect();
-                if let Some(c) = rowid_col.filter(|c| *c < r.len()) {
+                let mut r = vec![String::new(); shape.names.len()];
+                for (i, v) in values.iter().enumerate() {
+                    match shape.stored.get(i) {
+                        Some(&c) => r[c] = v.show(),
+                        None => r.push(v.show()),
+                    }
+                }
+                if let Some(c) = shape.rowid {
                     r[c] = rowid.to_string();
                 }
                 rows.push(r);
@@ -565,12 +683,58 @@ mod tests {
         assert_eq!(varint(&[0x7f]), (127, 1));
         assert_eq!(varint(&[0x81, 0x00]), (128, 2));
         assert_eq!(varint(&[0xff; 9]), (u64::MAX, 9));
-        let (names, rowid) = columns("CREATE TABLE \"kişi\" (id INTEGER PRIMARY KEY, \"ad\" TEXT NOT NULL, puan REAL DEFAULT (1.5), PRIMARY KEY (id), CHECK (puan > 0))");
+        let Shape { names, rowid, .. } = shape("CREATE TABLE \"kişi\" (id INTEGER PRIMARY KEY, \"ad\" TEXT NOT NULL, puan REAL DEFAULT (1.5), PRIMARY KEY (id), CHECK (puan > 0))");
         assert_eq!(names, vec!["id", "ad", "puan"]);
         assert_eq!(rowid, Some(0));
         // a damaged statement whose last `)` comes before its first `(`: read to the end, no panic
-        assert_eq!(columns("CREATE TABLE t) (a, b").0, vec!["a", "b"]);
-        assert_eq!(columns(")(").0, Vec::<String>::new());
+        assert_eq!(shape("CREATE TABLE t) (a, b").names, vec!["a", "b"]);
+        assert_eq!(shape(")(").names, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_table_is_read_with_its_keys_quotes_and_comments() {
+        // (as DB Browser for SQLite writes it: the key at the end)
+        let s = shape("CREATE TABLE \"k\" (\"id\" INTEGER, \"first name\" TEXT, -- first, last\n [a b] TEXT DEFAULT 'x,)', /* , */ `c``d` INT, PRIMARY KEY(\"id\" AUTOINCREMENT))");
+        assert_eq!(s, Shape { names: ["id", "first name", "a b", "c`d"].map(String::from).to_vec(), rowid: Some(0), stored: vec![0, 1, 2, 3] });
+        // these keys are not the row's number
+        for sql in ["(id INT PRIMARY KEY)", "(id INTEGER(4) PRIMARY KEY)", "(id INTEGER PRIMARY KEY DESC)", "(id INTEGER, b INTEGER, PRIMARY KEY (id, b))", "(id INTEGER UNIQUE)"] {
+            assert_eq!(shape(&format!("CREATE TABLE t {sql}")).rowid, None, "{sql}");
+        }
+        assert_eq!(shape("create table t (id integer not null primary key)").rowid, Some(0));
+        // the key comes first in a row without a number, a computed column is in no row
+        let s = shape("CREATE TABLE t (a TEXT, k TEXT, n INT GENERATED ALWAYS AS (a * 2) VIRTUAL, m INT AS (1) STORED, j INT, PRIMARY KEY (j DESC, k)) STRICT, WITHOUT ROWID");
+        assert_eq!((s.rowid, s.stored), (None, vec![4, 1, 0, 3]));
+    }
+
+    /// Two rows of a table WITHOUT ROWID on one page, and one on the page above them.
+    #[test]
+    fn a_table_without_row_numbers_has_its_rows() {
+        const PAGE: usize = 512;
+        let mut file = vec![0u8; PAGE * 3];
+        let row = |k: u8, v: u8| vec![5, 3, 15, 15, k, v];
+        let put = |page: &mut [u8], at: usize, cell: &[u8], slot: usize| {
+            page[at..at + cell.len()].copy_from_slice(cell);
+            page[slot..slot + 2].copy_from_slice(&(at as u16).to_be_bytes());
+        };
+        let (top, below) = file.split_at_mut(PAGE);
+        // the page above: "b", with the page of "a" before it and the page of "c" after it
+        top[100] = 2;
+        top[104] = 1;
+        top[108..112].copy_from_slice(&3u32.to_be_bytes());
+        put(top, 400, &[vec![0, 0, 0, 2], row(b'b', b'2')].concat(), 112);
+        for (page, k, v) in [(0, b'a', b'1'), (1, b'c', b'3')] {
+            let page = &mut below[page * PAGE..(page + 1) * PAGE];
+            (page[0], page[4]) = (10, 1);
+            put(page, 300, &row(k, v), 8);
+        }
+        let p = std::env::temp_dir().join(format!("rf-sqlite-norowid-{}.db", std::process::id()));
+        std::fs::write(&p, &file).unwrap();
+        let mut db = Db { file: File::open(&p).unwrap(), page_size: PAGE, usable: PAGE, encoding: 1, pages: 3, budget: 100 };
+        let mut rows = Vec::new();
+        let count = db.table(1, 8, &mut |_, v| rows.push(v.iter().map(Value::show).collect::<String>()));
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(count.unwrap(), 3);
+        assert_eq!(rows, ["a1", "b2", "c3"]);
     }
 
     /// A row claiming a terabyte whose overflow chain loops back on itself: one MB is read, not the whole page budget.
@@ -587,7 +751,7 @@ mod tests {
         let local = ((PAGE - 12) * 32 / 255) - 23;
         let mut cell = vec![b'x'; local];
         cell.extend_from_slice(&2u32.to_be_bytes());
-        let out = db.payload(&cell, 0, 1 << 40);
+        let out = db.payload(&cell, 0, 1 << 40, false);
         let _ = std::fs::remove_file(&p);
         let out = out.unwrap();
         assert_eq!(out.len(), MAX_PAYLOAD);

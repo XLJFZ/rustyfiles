@@ -9,7 +9,7 @@
 //! the identity, and would start a shortcut such as "pythonw.exe + a script" or "chrome.exe --profile-directory=..." wrongly. So:
 //!
 //! 1. the shortcut file itself is looked for in the two Start-menu folders, by the entry's name (the AppsFolder shows a shortcut under
-//!    its file name) and CONFIRMED by its target being the entry's target ([`find_shortcut`]); the shell then runs it like a double
+//!    its file name) and confirmed by its target and arguments ([`find_shortcut`]); the shell then runs it like a double
 //!    click would (`ShellExecuteEx` on a file path needs no Explorer);
 //! 2. when no shortcut is found (the entry comes from a registered program, not a shortcut), the program is started with the entry's
 //!    arguments and its own folder as the start folder.
@@ -61,9 +61,16 @@ pub fn same_target(a: &Path, b: &Path) -> bool {
     !a.as_os_str().is_empty() && norm(a) == norm(b)
 }
 
-/// The shortcut file of an entry: found by name in the Start menu and confirmed by its target. Reads shortcuts through COM: shell thread.
-pub fn find_shortcut(app_name: &str, target: &Path) -> Option<PathBuf> {
-    find_shortcut_in(&start_menu_roots(), app_name, &|lnk| crate::shortcut::resolve(lnk).is_ok_and(|info| same_target(&info.target, target)))
+/// Two shortcuts of the same name (#2889) can even start the same program with different
+/// profiles or scripts. Arguments can be case-sensitive. Read shortcuts on the shell thread.
+pub fn find_shortcut(app_name: &str, target: &Path, args: &str) -> Option<PathBuf> {
+    find_launch_in(&start_menu_roots(), app_name, target, args)
+}
+
+fn find_launch_in(roots: &[PathBuf], app_name: &str, target: &Path, args: &str) -> Option<PathBuf> {
+    find_shortcut_in(roots, app_name, &|lnk| {
+        crate::shortcut::resolve(lnk).is_ok_and(|info| same_target(&info.target, target) && info.args.trim() == args.trim())
+    })
 }
 
 /// `System.Link.Arguments` of an AppsFolder item (`shell:AppsFolder\<id>`), when it has any.
@@ -131,6 +138,31 @@ mod tests {
         // a root that does not exist is skipped
         assert_eq!(find_shortcut_in(&[root.join("missing"), root.clone()], "Other", &|_| true), Some(root.join("Other.lnk")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_named_shortcuts_to_one_program_keep_their_own_arguments() {
+        let root = scratch("profiles");
+        let target = root.join("Tool.exe");
+        std::fs::write(&target, b"test target").unwrap();
+        let roots = [root.join("common"), root.join("user")];
+        for (dir, args) in roots.iter().zip(["--profile Alpha", "--profile Beta"]) {
+            std::fs::create_dir(dir).unwrap();
+            let link = dir.join("Tool.lnk");
+            crate::shortcut::create(&link, &target).unwrap();
+            let mut details = crate::shortcut::details(&link).unwrap();
+            details.args = args.into();
+            crate::shortcut::save(&link, &details).unwrap();
+        }
+        let user = roots[1].join("Tool.lnk");
+        // Windows may expand the short name of the temporary folder when resolving a link.
+        let program = crate::shortcut::resolve(&user).unwrap().target;
+        let find = |args| find_launch_in(&roots, "Tool", &program, args);
+        assert_eq!(find("--profile Beta"), Some(user));
+        assert_eq!(find(" --profile Alpha "), Some(roots[0].join("Tool.lnk")));
+        assert_eq!(find("--profile beta"), None);
+        assert_eq!(find(""), None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

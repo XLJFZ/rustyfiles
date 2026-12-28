@@ -18,7 +18,7 @@ use crate::dock::backdrop::IslandGlass;
 use crate::dock::cal_view::{self, CalView};
 use crate::dock::host::{Kind, MonId};
 use crate::dock::notif_view::{self, NotifView};
-use gpui_kit::*;
+use gpui::*;
 
 /// The clock's panel.
 pub const CALENDAR: PanelId = PanelId("calendar");
@@ -135,16 +135,13 @@ fn create(id: PanelId, cx: &mut App) -> bool {
     }
     let Some((scale, _)) = host::monitor_work(cx) else { return false };
     let Some(near) = host::visible_glass_rect(Kind::Right, cx) else { return false };
-    // (the tone of the clock's and the bell's panel is the right island's)
     let Some(island) = panel(cx).and_then(|p| p.right_island.clone()) else { return false };
     let display = cx.primary_display().map(|d| d.id());
     if id == CALENDAR {
-        let isl = island.clone();
-        let Some(handle) = open_hidden(cal_view::size(), display, near, scale, move |window, cx| CalView::new(isl, window, cx), cx) else { return false };
+        let Some(handle) = open_hidden(cal_view::size(), display, near, scale, CalView::new, cx) else { return false };
         return register(id, island, handle.window_id(), hwnd_of(&handle, cx), Rc::new(CalHooks { handle }), cx);
     }
-    let isl = island.clone();
-    let Some(handle) = open_hidden((notif_view::WIDTH, 300.0), display, near, scale, move |window, cx| NotifView::new(isl, window, cx), cx) else { return false };
+    let Some(handle) = open_hidden((notif_view::WIDTH, 300.0), display, near, scale, NotifView::new, cx) else { return false };
     let Ok(view) = handle.entity(cx) else { return false };
     register(id, island, handle.window_id(), hwnd_of(&handle, cx), Rc::new(NotifHooks { handle, view }), cx)
 }

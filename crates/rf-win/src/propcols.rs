@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use rf_core::attrs;
+use rf_core::media_duration::MediaProbe;
 use rf_core::propcols::{PropCell, PropKind, PropValue};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -312,6 +313,9 @@ pub fn precheck(attributes: u32) -> Result<(), ReadFail> {
 /// The one property a folder can answer from its own `desktop.ini` (issue 2038).
 pub const COMMENT: &str = "System.Comment";
 
+/// Explorer's star rating (0..=99 integer scale; issue 6058).
+pub const RATING: &str = "System.Rating";
+
 /// The target of a link: a shortcut answers it from the property system and an NTFS symbolic
 /// link or junction from its reparse point (issue 4784).
 pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
@@ -345,24 +349,30 @@ fn ini_text(bytes: &[u8], acp: u32) -> String {
     }
 }
 
-/// The cells of a folder. Only the Comment column from the folder note and the Link target
-/// column of a symbolic link or junction have a value.
+/// The cells of a folder. The Comment column comes from the folder note, Rating from its
+/// `desktop.ini` property set (issue 6058), and Link target from a symbolic link or junction.
 /// Explorer only honours `desktop.ini` in a folder marked read only or system so only those are read.
 fn folder_cells(path: &Path, attributes: u32, names: &[Arc<str>], target: Option<&Path>) -> Vec<PropCell> {
-    let note = if attributes & (attrs::READONLY | attrs::SYSTEM) != 0 {
-        std::fs::read(path.join("desktop.ini")).ok().and_then(|bytes| {
+    let want_ini = attributes & (attrs::READONLY | attrs::SYSTEM) != 0 && names.iter().any(|n| &**n == COMMENT || &**n == RATING);
+    let ini = want_ini.then(|| {
+        std::fs::read(path.join("desktop.ini")).ok().map(|bytes| {
             let acp = unsafe { windows::Win32::Globalization::GetACP() };
-            rf_core::wintags::folder_note(&ini_text(&bytes, acp))
+            ini_text(&bytes, acp)
         })
-    } else {
-        None
-    };
+    }).flatten();
+    let note = ini.as_deref().and_then(rf_core::wintags::folder_note);
+    let rating = ini.as_deref().and_then(rf_core::wintags::folder_rating);
     names
         .iter()
         .map(|n| {
             if &**n == COMMENT {
                 match &note {
                     Some(text) => PropCell::new(text, PropValue::text(text)),
+                    None => PropCell::empty(),
+                }
+            } else if &**n == RATING {
+                match rating {
+                    Some(r) => PropCell::new(&r.to_string(), PropValue::Int(i64::from(r))),
                     None => PropCell::empty(),
                 }
             } else if &**n == LINK_TARGET {
@@ -392,6 +402,170 @@ fn with_link_target(mut cells: Vec<PropCell>, names: &[Arc<str>], target: Option
         }
     }
     cells
+}
+
+// ------------------------------------------------------------------ video values Windows left blank
+
+/// The video properties a file's own header can answer when Windows' handler cannot (issue 2852):
+/// MKV needs the optional Web Media Extensions handler and ProRes in MOV often has no frame rate
+/// or bitrate from the system, so those columns stood blank although the header carries the
+/// values. Only empty cells are filled, in Windows' own units, so a filled cell sorts and groups
+/// exactly like one the system gave.
+pub const DURATION: &str = "System.Media.Duration";
+pub const FRAME_WIDTH: &str = "System.Video.FrameWidth";
+pub const FRAME_HEIGHT: &str = "System.Video.FrameHeight";
+pub const FRAME_RATE: &str = "System.Video.FrameRate";
+pub const TOTAL_BITRATE: &str = "System.Video.TotalBitrate";
+
+fn cell_is_empty(cell: &PropCell) -> bool {
+    cell.value.is_empty() && cell.text.is_empty()
+}
+
+/// Whether any asked-for video cell came back empty.
+fn video_fallback_wanted(names: &[Arc<str>], cells: &[PropCell]) -> bool {
+    names.iter().zip(cells).any(|(n, c)| {
+        matches!(&**n, DURATION | FRAME_WIDTH | FRAME_HEIGHT | FRAME_RATE | TOTAL_BITRATE) && cell_is_empty(c)
+    })
+}
+
+/// The duration the cells already carry, in 100-nanosecond ticks.
+fn duration_ticks(names: &[Arc<str>], cells: &[PropCell]) -> Option<u64> {
+    names.iter().zip(cells).find_map(|(n, c)| match (&**n, &c.value) {
+        (DURATION, PropValue::Int(v)) if *v > 0 => Some(*v as u64),
+        _ => None,
+    })
+}
+
+/// Whether the header has to be read: a size, rate or duration cell is empty, or the bitrate is
+/// empty and no duration is known yet to divide the file size by.
+fn video_probe_wanted(names: &[Arc<str>], cells: &[PropCell]) -> bool {
+    let empty = |want: &str| names.iter().zip(cells).any(|(n, c)| &**n == want && cell_is_empty(c));
+    empty(DURATION) || empty(FRAME_WIDTH) || empty(FRAME_HEIGHT) || empty(FRAME_RATE) || (empty(TOTAL_BITRATE) && duration_ticks(names, cells).is_none())
+}
+
+/// The containers the header probe reads (the same list the status bar's duration uses).
+fn has_probe_ext(path: &Path) -> bool {
+    const EXTS: &[&str] = &["mp4", "m4v", "mov", "m4a", "3gp", "3g2", "mkv", "webm", "mka"];
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
+/// "HH:MM:SS", the text Explorer shows for a duration (and the status bar already writes).
+fn duration_text(ticks: u64) -> String {
+    let secs = rf_core::format::duration_secs_from_100ns(ticks).unwrap_or(0);
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+/// A frame rate as a plain number ("30", "29.97"): the column's own header, in the UI language,
+/// already says what it is, so no unit text of ours is added beside it.
+fn frame_rate_text(milli: u32) -> String {
+    let (whole, frac) = (milli / 1000, milli % 1000);
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let mut text = format!("{whole}.{frac:03}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    text
+}
+
+/// The whole file's bitrate: what `System.Video.TotalBitrate` means, from size and duration.
+fn total_bitrate_bps(file_size: u64, duration_100ns: u64) -> Option<u64> {
+    if file_size == 0 || duration_100ns == 0 {
+        return None;
+    }
+    let bps = u128::from(file_size) * 8 * 10_000_000 / u128::from(duration_100ns);
+    (bps > 0).then(|| u64::try_from(bps).unwrap_or(u64::MAX))
+}
+
+fn int_cell(text: String, value: u64) -> PropCell {
+    PropCell::new(&text, PropValue::Int(value.min(i64::MAX as u64) as i64))
+}
+
+/// Fills the empty video cells from the header probe (and the bitrate from size and duration).
+/// A cell Windows answered is never touched.
+pub fn fill_video_cells(names: &[Arc<str>], cells: &mut [PropCell], probe: &MediaProbe, file_size: u64) {
+    for (name, cell) in names.iter().zip(cells.iter_mut()) {
+        if !cell_is_empty(cell) {
+            continue;
+        }
+        *cell = match &**name {
+            DURATION => probe.duration_100ns.map_or_else(PropCell::empty, |t| int_cell(duration_text(t), t)),
+            FRAME_WIDTH => probe.width.map_or_else(PropCell::empty, |w| int_cell(w.to_string(), u64::from(w))),
+            FRAME_HEIGHT => probe.height.map_or_else(PropCell::empty, |h| int_cell(h.to_string(), u64::from(h))),
+            FRAME_RATE => probe.frame_rate_milli.map_or_else(PropCell::empty, |f| int_cell(frame_rate_text(f), u64::from(f))),
+            _ => continue,
+        };
+    }
+    // the bitrate last: its duration may be the one just filled, or one Windows gave
+    let Some(ticks) = duration_ticks(names, cells).or(probe.duration_100ns) else { return };
+    let Some(bps) = total_bitrate_bps(file_size, ticks) else { return };
+    for (name, cell) in names.iter().zip(cells.iter_mut()) {
+        if &**name == TOTAL_BITRATE && cell_is_empty(cell) {
+            *cell = int_cell(format!("{} kbps", bps.saturating_add(500) / 1000), bps);
+        }
+    }
+}
+
+/// After a read: fills the video cells Windows left blank from the file's own header. Runs on the
+/// caller's thread, never the shell thread (parsing must not queue behind shell work) and never
+/// the interface thread (the caller is a read worker). The caller has already refused
+/// online-only files and folders, so the probe never downloads a placeholder (issue 2852).
+fn fill_missing_video_cells(path: &Path, names: &[Arc<str>], cells: &mut [PropCell], file_size: u64) {
+    if !video_fallback_wanted(names, cells) {
+        return;
+    }
+    let probe = if video_probe_wanted(names, cells) && has_probe_ext(path) {
+        rf_core::media_duration::probe(path)
+    } else {
+        MediaProbe::default()
+    };
+    fill_video_cells(names, cells, &probe, file_size);
+}
+
+// ------------------------------------------------------------------ picture sizes Windows left blank
+
+pub const IMAGE_DIMENSIONS: &str = "System.Image.Dimensions";
+pub const IMAGE_WIDTH: &str = "System.Image.HorizontalSize";
+pub const IMAGE_HEIGHT: &str = "System.Image.VerticalSize";
+
+/// After a read: fills the size of a WebP or JPEG XL picture that Windows left blank (issue 6403: Windows reads them only with an
+/// optional package) from the file's own header, in Windows' own words, so that it sorts and groups with the other pictures. On
+/// the caller's thread, as [`fill_missing_video_cells`]; the caller has refused online-only files.
+fn fill_missing_image_cells(path: &Path, names: &[Arc<str>], cells: &mut [PropCell], limit: Duration) {
+    let ours = |n: &str| matches!(n, IMAGE_DIMENSIONS | IMAGE_WIDTH | IMAGE_HEIGHT);
+    if !names.iter().zip(cells.iter()).any(|(n, c)| ours(n) && cell_is_empty(c)) {
+        return;
+    }
+    let Some((w, h)) = crate::look::decode::web_picture_size(path) else { return };
+    // (the property system answers only on a thread with COM: the shell's)
+    let sides = names.iter().any(|n| matches!(&**n, IMAGE_WIDTH | IMAGE_HEIGHT));
+    let words = sides.then(|| call_timed(QUEUE_WAIT, limit, move || [number_text(IMAGE_WIDTH, w), number_text(IMAGE_HEIGHT, h)])).flatten();
+    let [wide_text, high_text] = words.unwrap_or_default();
+    for (name, cell) in names.iter().zip(cells.iter_mut()).filter(|(n, c)| ours(n) && cell_is_empty(c)) {
+        *cell = match &**name {
+            // (Windows puts these two marks round it, so that it reads the same way in a right-to-left text)
+            IMAGE_DIMENSIONS => {
+                let text = format!("\u{202a}{w} x {h}\u{202c}");
+                PropCell::new(&text, PropValue::text(&text))
+            }
+            _ => {
+                let (px, text) = if &**name == IMAGE_WIDTH { (w, &wide_text) } else { (h, &high_text) };
+                int_cell(text.clone().unwrap_or_else(|| px.to_string()), u64::from(px))
+            }
+        };
+    }
+}
+
+/// How Windows writes the number `v` for the property `name` ("1920 pixels", in the language of Windows).
+fn number_text(name: &str, v: u32) -> Option<String> {
+    let w = wide(name);
+    let mut key = PROPERTYKEY::default();
+    unsafe {
+        PSGetPropertyKeyFromName(PCWSTR(w.as_ptr()), &mut key).ok()?;
+        let text = take_pwstr(PSFormatForDisplayAlloc(&key, &PROPVARIANT::from(v), PDFF_DEFAULT).ok()?);
+        Some(text.trim().to_string()).filter(|t| !t.is_empty())
+    }
 }
 
 /// Runs `f` on the shell thread. The two limits are kept apart: `queue_wait` is how long the job may
@@ -425,8 +599,10 @@ impl PropSource for SystemSource {
         // (asked on the caller's own thread: a placeholder's attributes are read without recalling it.
         // The caller only reads plain local folders: network shares are left out by the view, because
         // this call has no time limit of its own.)
+        let mut file_size = 0;
         match std::fs::symlink_metadata(path) {
             Ok(md) => {
+                file_size = md.len();
                 let attributes = md.file_attributes();
                 if is_online_only(attributes) {
                     return Err(ReadFail::OnlineOnly);
@@ -441,16 +617,20 @@ impl PropSource for SystemSource {
                     None
                 };
                 if attributes & attrs::DIRECTORY != 0 {
-                    // a folder answers only the Comment column from its note (issue 2038) and a
-                    // folder link the Link target column (issue 4784)
-                    if target.is_some() || names.iter().any(|n| &**n == COMMENT) {
+                    // a folder answers the Comment column from its note (issue 2038), Rating from
+                    // its desktop.ini (issue 6058), and a folder link the Link target column (issue 4784)
+                    if target.is_some() || names.iter().any(|n| &**n == COMMENT || &**n == RATING) {
                         return Ok(folder_cells(path, attributes, names, target.as_deref()));
                     }
                     return Err(ReadFail::Unavailable);
                 }
                 let (p, n, keys, flags) = (path.to_path_buf(), names.to_vec(), self.keys.clone(), self.flags);
                 return match call_timed(QUEUE_WAIT, self.limit, move || read_on_sta(&p, &n, &keys, flags)) {
-                    Some(Ok(cells)) => Ok(with_link_target(cells, names, target.as_deref())),
+                    Some(Ok(mut cells)) => {
+                        fill_missing_video_cells(path, names, &mut cells, file_size);
+                        fill_missing_image_cells(path, names, &mut cells, self.limit);
+                        Ok(with_link_target(cells, names, target.as_deref()))
+                    }
                     // a broken link's store may not open at all: its stored target is still a value
                     Some(Err(_)) if target.is_some() => {
                         Ok(with_link_target(vec![PropCell::empty(); names.len()], names, target.as_deref()))
@@ -895,6 +1075,88 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(!shared.state.lock().running);
+    }
+
+    /// Issue 6403: a WebP picture Windows cannot read gets its size from its own header, written as Windows writes a PNG's.
+    #[test]
+    fn a_blank_webp_size_is_filled_in_windows_own_words() {
+        let data = |n: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/look").join(n);
+        let wanted = names(&[IMAGE_DIMENSIONS, IMAGE_WIDTH, IMAGE_HEIGHT, "System.Title"]);
+        let blank = || vec![PropCell::empty(); 4];
+        let (w, h) = image::image_dimensions(data("a.webp")).unwrap();
+        let mut cells = blank();
+        fill_missing_image_cells(&data("a.webp"), &wanted, &mut cells, Duration::from_secs(5));
+        assert_eq!((&cells[1].value, &cells[2].value), (&PropValue::Int(i64::from(w)), &PropValue::Int(i64::from(h))));
+        assert_eq!(cells[3], PropCell::empty());
+        let png = SystemSource::new(Duration::from_secs(5)).read(&data("a.png"), &wanted).unwrap();
+        let (pw, ph) = image::image_dimensions(data("a.png")).unwrap();
+        let as_png = |t: &str| t.replacen(&w.to_string(), &pw.to_string(), 1).replacen(&h.to_string(), &ph.to_string(), 1);
+        assert_eq!(png[0].text.to_string(), as_png(&cells[0].text));
+        assert_eq!(png[1].text.to_string(), as_png(&cells[1].text));
+        // what Windows gave stays, and other files are left alone
+        let mut cells = vec![cell("x"), PropCell::empty(), PropCell::empty(), PropCell::empty()];
+        fill_missing_image_cells(&data("a.webp"), &wanted, &mut cells, Duration::from_secs(5));
+        assert_eq!(cells[0], cell("x"));
+        let mut cells = blank();
+        fill_missing_image_cells(&data("a.png"), &wanted, &mut cells, Duration::from_secs(5));
+        assert_eq!(cells, blank());
+    }
+
+    /// Issue 2852: a video whose handler is missing shows blank cells; the header fills them, in
+    /// Windows' units so they sort as numbers, and a cell Windows answered is left alone.
+    #[test]
+    fn empty_video_cells_fill_from_the_header_probe() {
+        let wanted = names(&[DURATION, FRAME_WIDTH, FRAME_HEIGHT, FRAME_RATE, TOTAL_BITRATE, "System.Title"]);
+        let probe = MediaProbe { duration_100ns: Some(900_000_000), width: Some(1_920), height: Some(1_080), frame_rate_milli: Some(29_970) };
+        // 90 seconds, 11_250_000 bytes: exactly 1_000_000 bits a second
+        let mut cells = vec![PropCell::empty(), PropCell::empty(), PropCell::empty(), PropCell::empty(), PropCell::empty(), cell("Clip")];
+        assert!(video_fallback_wanted(&wanted, &cells));
+        assert!(video_probe_wanted(&wanted, &cells));
+        fill_video_cells(&wanted, &mut cells, &probe, 11_250_000);
+        assert_eq!(cells[0], PropCell::new("00:01:30", PropValue::Int(900_000_000)));
+        assert_eq!(cells[1], PropCell::new("1920", PropValue::Int(1_920)));
+        assert_eq!(cells[2], PropCell::new("1080", PropValue::Int(1_080)));
+        assert_eq!(cells[3], PropCell::new("29.97", PropValue::Int(29_970)));
+        assert_eq!(cells[4], PropCell::new("1000 kbps", PropValue::Int(1_000_000)));
+        assert_eq!(cells[5], cell("Clip"), "not a video cell, not touched");
+
+        // what Windows gave stays, even when the header disagrees
+        let mut cells = vec![PropCell::new("00:00:10", PropValue::Int(100_000_000)), PropCell::empty()];
+        fill_video_cells(&names(&[DURATION, FRAME_WIDTH]), &mut cells, &probe, 11_250_000);
+        assert_eq!(cells[0].value, PropValue::Int(100_000_000));
+        assert_eq!(cells[1].value, PropValue::Int(1_920));
+
+        // nothing known: nothing invented
+        let mut cells = vec![PropCell::empty(), PropCell::empty()];
+        fill_video_cells(&names(&[FRAME_RATE, TOTAL_BITRATE]), &mut cells, &MediaProbe::default(), 11_250_000);
+        assert!(cells.iter().all(|c| c.value.is_empty() && c.text.is_empty()));
+        assert_eq!(frame_rate_text(30_000), "30");
+        assert_eq!(frame_rate_text(23_976), "23.976");
+        assert_eq!(total_bitrate_bps(0, 100_000_000), None);
+        assert_eq!(total_bitrate_bps(1_000, 0), None);
+    }
+
+    #[test]
+    fn a_blank_bitrate_needs_no_header_when_windows_gave_the_duration() {
+        // ProRes in MOV: duration and size from Windows, frame rate and bitrate blank. The
+        // bitrate divides out of size and duration; the rate still needs the header.
+        let wanted = names(&[DURATION, FRAME_RATE, TOTAL_BITRATE]);
+        let mut cells = vec![PropCell::new("00:00:10", PropValue::Int(100_000_000)), PropCell::empty(), PropCell::empty()];
+        assert!(video_probe_wanted(&wanted, &cells), "the frame rate is still missing");
+        let probe = MediaProbe { frame_rate_milli: Some(25_000), ..MediaProbe::default() };
+        fill_video_cells(&wanted, &mut cells, &probe, 12_500_000);
+        assert_eq!(cells[1], PropCell::new("25", PropValue::Int(25_000)));
+        assert_eq!(cells[2], PropCell::new("10000 kbps", PropValue::Int(10_000_000)));
+
+        // only the bitrate blank and the duration known: no header read at all
+        let wanted = names(&[DURATION, TOTAL_BITRATE]);
+        let cells = vec![PropCell::new("00:00:10", PropValue::Int(100_000_000)), PropCell::empty()];
+        assert!(video_fallback_wanted(&wanted, &cells));
+        assert!(!video_probe_wanted(&wanted, &cells));
+        // and a read with no video column in it never probes
+        assert!(!video_fallback_wanted(&names(&["System.Title"]), &[PropCell::empty()]));
+        assert!(has_probe_ext(Path::new("clip.MKV")));
+        assert!(!has_probe_ext(Path::new("clip.avi")));
     }
 
     /// The real property system on files made here: sizes and names are always there.

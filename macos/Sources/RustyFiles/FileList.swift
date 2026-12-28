@@ -252,12 +252,12 @@ final class ListHeaderView: HoverView {
     var sortKey: ListColumn = .name { didSet { needsDisplay = true } }
     var ascending = true { didSet { needsDisplay = true } }
     var onSort: ((ListColumn) -> Void)?
-    /// A column was dragged to this width (its content width, without the list's own edge room).
-    var onResize: ((ListColumn, CGFloat) -> Void)?
+    /// Columns dragged to new content widths (without the list's own edge room).
+    var onResize: (([(ListColumn, CGFloat)]) -> Void)?
     /// A double click on a column's edge: it is automatic again.
     var onResetWidth: ((ListColumn) -> Void)?
 
-    private var resizing: (column: Int, startX: CGFloat, startWidth: CGFloat)?
+    private var resizing: (left: Int, right: Int, startX: CGFloat, leftStart: CGFloat, rightStart: CGFloat)?
 
     private var columns: [(ListColumn, NSRect)] {
         guard let table else { return [] }
@@ -325,24 +325,39 @@ final class ListHeaderView: HoverView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if let i = handle(at: pt), let table {
+        if let i = handle(at: pt), let table, i > 0, i < table.tableColumns.count {
             if event.clickCount == 2 {
-                onResetWidth?(columns[i].0)
+                // Double-clicking a divider resets the column to its left (or right when Name is on the left).
+                let target = i > 1 ? columns[i - 1].0 : columns[i].0
+                onResetWidth?(target)
                 return
             }
-            resizing = (i, event.locationInWindow.x, table.tableColumns[i].width)
+            resizing = (i - 1, i, event.locationInWindow.x, table.tableColumns[i - 1].width, table.tableColumns[i].width)
             return
         }
         if let (col, _) = columns.first(where: { $0.1.contains(pt) }) { onSort?(col) }
     }
 
-    /// Dragging a column's left edge to the left widens it; the name column gives the room.
+    /// Dragging a divider resizes the two adjacent columns together so the divider tracks
+    /// the pointer directly instead of shifting Name and unrelated columns (issue 2491).
     override func mouseDragged(with event: NSEvent) {
         guard let resizing, let table else { return }
-        let col = columns[resizing.column].0
-        let isLast = resizing.column == table.tableColumns.count - 1
-        let w = max(resizing.startWidth - (event.locationInWindow.x - resizing.startX), table.tableColumns[resizing.column].minWidth)
-        onResize?(col, w - (isLast ? geometry.trail : 0))
+        let dx = event.locationInWindow.x - resizing.startX
+        let isRightLast = resizing.right == table.tableColumns.count - 1
+        let leftMin = table.tableColumns[resizing.left].minWidth
+        let rightMin = table.tableColumns[resizing.right].minWidth + (isRightLast ? geometry.trail : 0)
+        let clampedDx = min(max(dx, leftMin - resizing.leftStart), resizing.rightStart - rightMin)
+        let newLeft = resizing.leftStart + clampedDx
+        let newRight = resizing.rightStart - clampedDx
+        let rightContent = newRight - (isRightLast ? geometry.trail : 0)
+        let leftCol = columns[resizing.left].0
+        let rightCol = columns[resizing.right].0
+        // Name takes the remaining width automatically, so only persist non-Name columns.
+        if leftCol == .name {
+            onResize?([(rightCol, rightContent)])
+        } else {
+            onResize?([(leftCol, newLeft), (rightCol, rightContent)])
+        }
         needsDisplay = true
         window?.invalidateCursorRects(for: self)
     }
@@ -382,6 +397,17 @@ final class FileRowView: NSTableRowView, NSViewToolTipOwner {
     var groupCount: Int?
     /// The group is folded: the row is its header alone.
     var groupFolded = false
+    /// Columns: the row is laid out as the side columns' rows are (MillerRows).
+    var inColumn = false
+    /// Columns: a folder, so the arrow at the right, as in the side columns.
+    var chevron = false
+
+    /// The fill of a selected, hovered or shaded row.
+    var box: NSRect {
+        let inset = groupTitle == nil ? 0 : GroupMetrics.header
+        return inColumn ? NSRect(x: 4, y: bounds.minY, width: bounds.width - 9, height: bounds.height)
+            : NSRect(x: 6, y: bounds.minY + inset, width: bounds.width - 6 - (6 + geometry.gutter), height: bounds.height - inset)
+    }
 
     override func drawBackground(in dirtyRect: NSRect) {}
     override func drawSelection(in dirtyRect: NSRect) {}
@@ -395,7 +421,8 @@ final class FileRowView: NSTableRowView, NSViewToolTipOwner {
             GroupMetrics.draw(groupTitle, count: groupCount, folded: groupFolded, hot: false, in: r, palette: p)
         }
         if groupFolded { return }
-        let box = NSRect(x: 6, y: bounds.minY + inset, width: bounds.width - 6 - (6 + geometry.gutter), height: bounds.height - inset)
+        let box = self.box
+        defer { if chevron { Draw.icon("chevron-right", in: NSRect(x: box.maxX - 20, y: box.minY, width: 12, height: box.height), size: 12, color: p.textTertiary) } }
         if isSelected && onLens { return }
         if isSelected {
             // among alternating row colours the plain selection fill is about as faint as a
@@ -427,11 +454,20 @@ final class NameCellView: NSTableCellView {
     private(set) var boxRect = NSRect.zero
     /// Room above for a group header.
     var topInset: CGFloat = 0 { didSet { needsLayout = true } }
+    /// Columns: the room left of the cell's right edge, so that names are cut where the side columns cut them.
+    var trailPad: CGFloat = 8 { didSet { needsLayout = true } }
+    /// Columns: a field as high as the text, so that it sits where the side columns draw theirs.
+    /// nil: the usual 20.
+    var textHeight: CGFloat? { didSet { needsLayout = true } }
+    /// The file this cell shows now: a thumbnail that arrives late is for it or it is dropped.
+    var thumbPath = ""
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         let icon = NSImageView()
         icon.imageScaling = .scaleProportionallyUpOrDown
+        // or a drop on a folder's icon goes to the image view and is lost (issue 3800)
+        icon.unregisterDraggedTypes()
         let text = NSTextField(labelWithString: "")
         text.font = Metrics.textSm
         text.lineBreakMode = .byTruncatingTail
@@ -476,8 +512,9 @@ final class NameCellView: NSTableCellView {
         boxRect = showsBox ? NSRect(x: lead - 2, y: base + (rowH - 16) / 2 - 2, width: 20, height: 20) : .zero
         imageView?.frame = NSRect(x: lead + boxW, y: base + (rowH - 16) / 2, width: 16, height: 16)
         let x = lead + boxW + 16 + 8
-        let h: CGFloat = 20
-        textField?.frame = NSRect(x: x - 2, y: base + (rowH - h) / 2, width: max(bounds.width - x - 8, 0), height: h)
+        // (renaming: the field's frame needs more room than the text alone)
+        let h = textHeight.map { textField?.isEditable == true ? max(20, min($0 + 5, rowH)) : $0 } ?? 20
+        textField?.frame = NSRect(x: x - 2, y: base + (rowH - h) / 2, width: max(bounds.width - x - trailPad, 0), height: h)
     }
 }
 
@@ -542,6 +579,54 @@ final class TextCellView: HoverView {
 @MainActor
 final class FileTableView: NSTableView, NSServicesMenuRequestor {
     weak var list: FileListController?
+
+    /// Computes alternating stripe rects (odd 0-based row indices) below `existingCount` rows
+    /// down to `maxY`, keeping parity continuous with the rows above (issue 3600).
+    nonisolated static func extraStripeRects(
+        existingCount: Int,
+        startY: CGFloat,
+        rowHeight: CGFloat,
+        step: CGFloat? = nil,
+        maxY: CGFloat,
+        x: CGFloat,
+        width: CGFloat
+    ) -> [NSRect] {
+        let stride = step ?? rowHeight
+        guard rowHeight > 0, stride > 0, width > 0, maxY > startY else { return [] }
+        let startCount = max(existingCount, 0)
+        // Row indices are 0-based and odd rows (1, 3, 5, ...) are shaded.
+        var offset = startCount % 2 == 1 ? 0 : 1
+        var rects: [NSRect] = []
+        while true {
+            let y = startY + CGFloat(offset) * stride
+            guard y < maxY else { break }
+            rects.append(NSRect(x: x, y: y, width: width, height: rowHeight))
+            offset += 2
+        }
+        return rects
+    }
+
+    /// Trailing alternating stripe rects matching `FileRowView.box` insets (issue 3600).
+    func trailingStripeRects(maxY: CGFloat) -> [NSRect] {
+        guard AppSettings.alternatingRows && AppSettings.extendAlternatingRows,
+              let list, list.displayedFolder != nil else { return [] }
+        let inColumn = list.viewMode == .columns
+        let count = numberOfRows
+        let rowH = inColumn ? ColumnMetrics.rowH : Metrics.rowHeight
+        let startY = count > 0 ? rect(ofRow: count - 1).maxY : 0
+        let x: CGFloat = inColumn ? 4 : 6
+        let width = inColumn ? bounds.width - 9 : bounds.width - 6 - (6 + list.geometry.gutter)
+        return Self.extraStripeRects(existingCount: count, startY: startY, rowHeight: rowH, maxY: maxY, x: x, width: width)
+    }
+
+    override func drawBackground(inClipRect clipRect: NSRect) {
+        super.drawBackground(inClipRect: clipRect)
+        let p = Palette.of(self)
+        let maxY = max(clipRect.maxY, bounds.maxY, enclosingScrollView?.contentView.bounds.maxY ?? 0)
+        for r in trailingStripeRects(maxY: maxY) where r.intersects(clipRect) {
+            Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.stripe)
+        }
+    }
 
     override func magnify(with event: NSEvent) { list?.pinched(event) }
     override func otherMouseUp(with event: NSEvent) {
@@ -661,6 +746,11 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
             selectRowIndexes(IndexSet(integer: r), byExtendingSelection: false)
             return
         }
+        // Ctrl+double-click on a folder: a new tab, as a middle click does (issue 3256);
+        // a file falls through to the normal double-click open.
+        if r >= 0, event.clickCount >= 2, event.modifierFlags.contains(.control), list?.middleClicked(row: r) == true {
+            return
+        }
         if r < 0, event.clickCount == 2, !event.modifierFlags.contains(.control) {
             list?.emptySpaceDoubleClicked()
             return
@@ -704,6 +794,9 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
     override func rightMouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         let r = row(at: p)
+        // A Ctrl+double-click may arrive as a right click instead of a left one: on a folder
+        // it is the new-tab gesture, not the menu (issue 3256).
+        if event.clickCount >= 2, event.modifierFlags.contains(.control), r >= 0, list?.middleClicked(row: r) == true { return }
         guard r >= 0, !isBesideName(p, row: r), let list, list.archiveIsNil else { return super.rightMouseDown(with: event) }
         if !selectedRowIndexes.contains(r) { selectRowIndexes([r], byExtendingSelection: false) }
         if RightDrag.track(event, in: self, urls: { list.selectedURLs }) { return }
@@ -724,6 +817,8 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
     /// for the folder's own menu (New, Disk usage…) is there, as on Windows (issue 239).
     private func isBesideName(_ p: NSPoint, row r: Int) -> Bool {
         let c = column(at: p)
+        // Columns: the arrow at the right belongs to its folder, as in the side columns
+        if let rv = rowView(atRow: r, makeIfNecessary: false) as? FileRowView, rv.chevron, rv.convert(p, from: self).x >= rv.box.maxX - 24 { return false }
         guard c >= 0, tableColumns[c].identifier.rawValue == ListColumn.name.rawValue,
               let cell = view(atColumn: c, row: r, makeIfNecessary: false) as? NameCellView,
               let text = cell.textField else { return false }

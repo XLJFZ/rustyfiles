@@ -58,6 +58,9 @@ pub(super) enum Picked {
     Rec { path: PathBuf },
     /// A folder tile of the pinned grid (issue 88): it moves in the grid only.
     Folder { name: String, slot: usize },
+    /// An app inside an open folder of the pinned grid (issue 3990): it reorders inside the folder and leaves it when dropped outside
+    /// the folder's card.
+    FolderApp { app: AppEntry, folder_tile: usize, slot: usize },
 }
 
 impl Picked {
@@ -67,19 +70,20 @@ impl Picked {
             Picked::Listed { .. } => Item::Listed,
             Picked::Rec { .. } => Item::Recommended,
             Picked::Folder { .. } => Item::Folder,
+            Picked::FolderApp { .. } => Item::FolderApp,
         }
     }
 
     fn app(&self) -> Option<&AppEntry> {
         match self {
-            Picked::Pin { app, .. } | Picked::Listed { app } => Some(app),
+            Picked::Pin { app, .. } | Picked::Listed { app } | Picked::FolderApp { app, .. } => Some(app),
             Picked::Rec { .. } | Picked::Folder { .. } => None,
         }
     }
 
     fn slot(&self) -> Option<usize> {
         match self {
-            Picked::Pin { slot, .. } | Picked::Folder { slot, .. } => Some(*slot),
+            Picked::Pin { slot, .. } | Picked::Folder { slot, .. } | Picked::FolderApp { slot, .. } => Some(*slot),
             _ => None,
         }
     }
@@ -129,6 +133,8 @@ struct Carry {
     /// The page of the grid that is shown: its first slot and its tile count.
     first: usize,
     count: usize,
+    /// Columns of the grid being reordered (the pinned grid's columns, or the open folder's).
+    cols: usize,
     slides: Slides,
     shortcut: Shortcut,
     /// The pointer is out of the panel and the grid, where an app is dropped as a file (as of the last move).
@@ -149,6 +155,9 @@ pub(super) struct DragState {
     click: rules::ClickGate,
     /// The pinned grid's bounds as of the last frame (panel window coordinates).
     pub(super) grid: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The open folder's grid and card bounds as of the last frame (panel window coordinates, issue 3990).
+    pub(super) folder_grid: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) folder_card: Rc<Cell<Option<Bounds<Pixels>>>>,
     poll: Option<Task<()>>,
     shortcut_task: Option<Task<()>>,
 }
@@ -269,7 +278,23 @@ impl StartView {
 
     /// The slot of the pinned tile that is held, if one is.
     pub(super) fn held_pin(&self) -> Option<usize> {
-        self.drag.carry.as_ref().and_then(|c| c.picked.slot())
+        match &self.drag.carry.as_ref()?.picked {
+            Picked::Pin { slot, .. } | Picked::Folder { slot, .. } => Some(*slot),
+            _ => None,
+        }
+    }
+
+    /// The `(folder_tile, slot)` of an app held inside an open folder, if one is (issue 3990).
+    pub(super) fn held_folder_app(&self) -> Option<(usize, usize)> {
+        match &self.drag.carry.as_ref()?.picked {
+            Picked::FolderApp { folder_tile, slot, .. } => Some((*folder_tile, *slot)),
+            _ => None,
+        }
+    }
+
+    /// Whether an app picked from an open folder is currently held outside the folder's card (letting go takes it out).
+    pub(super) fn dragging_out_of_folder(&self) -> bool {
+        self.drag.carry.as_ref().is_some_and(|c| matches!(c.picked, Picked::FolderApp { .. }) && c.outside)
     }
 
     /// Whether a click may do its work: a click that ends a drag does not (the first call after a drag says no, once).
@@ -290,10 +315,25 @@ impl StartView {
     /// The cell the held tile would land in, in cells: the empty place in the grid.
     pub(super) fn landing_cell(&self) -> Option<(f32, f32)> {
         let c = self.drag.carry.as_ref()?;
+        if matches!(c.picked, Picked::FolderApp { .. }) {
+            return None;
+        }
         let from = rules::local_slot(c.picked.slot()?, c.first, c.count)?;
         let over = c.over.map(|s| rules::clamped_local_slot(s, c.first, c.count));
         let cell = *rules::cells_while_held(c.count, from, over).get(from)?;
-        Some(((cell % self.dims.cols) as f32, (cell / self.dims.cols) as f32))
+        Some(((cell % c.cols) as f32, (cell / c.cols) as f32))
+    }
+
+    /// The cell an app held inside an open folder would land in, in cells (issue 3990). `None` while held outside the folder's grid.
+    pub(super) fn folder_landing_cell(&self) -> Option<(f32, f32)> {
+        let c = self.drag.carry.as_ref()?;
+        if !matches!(c.picked, Picked::FolderApp { .. }) {
+            return None;
+        }
+        let over = c.over?;
+        let from = rules::local_slot(c.picked.slot()?, c.first, c.count)?;
+        let cell = *rules::cells_while_held(c.count, from, Some(rules::clamped_local_slot(over, c.first, c.count))).get(from)?;
+        Some(((cell % c.cols) as f32, (cell / c.cols) as f32))
     }
 
     /// The first slot and the number of tiles of the grid's page that is shown.
@@ -307,13 +347,13 @@ impl StartView {
         let b = self.drag.grid.get()?;
         let (first, count) = self.page_tiles();
         let local = rules::local_slot(slot, first, count)?;
-        Some(point(b.origin.x + px(CELL_W * (local % self.dims.cols) as f32), b.origin.y + px(page::TILE_H * (local / self.dims.cols) as f32)))
+        Some(point(b.origin.x + px(self.dims.cell * (local % self.dims.cols) as f32), b.origin.y + px(page::TILE_H * (local / self.dims.cols) as f32)))
     }
 
     fn grid_box(&self) -> Option<Grid> {
         let b = self.drag.grid.get()?;
         let (first, count) = self.page_tiles();
-        Some(Grid { origin: (f32::from(b.origin.x), f32::from(b.origin.y)), cell: (CELL_W, page::TILE_H), cols: self.dims.cols, rows: self.layout.rows, first, count })
+        Some(Grid { origin: (f32::from(b.origin.x), f32::from(b.origin.y)), cell: (self.dims.cell, page::TILE_H), cols: self.dims.cols, rows: self.layout.rows, first, count })
     }
 
     /// The rectangles a point is judged by. The grid is there only while the home page shows it.
@@ -324,6 +364,51 @@ impl StartView {
     }
 
     // ------------------------------------------------------------------ drawing: the probes
+
+    /// The top left corner, in the window, of the app tile at `slot` inside the open folder, once it has been drawn (issue 3990).
+    pub(super) fn folder_tile_origin(&self, slot: usize) -> Option<Point<Pixels>> {
+        let b = self.drag.folder_grid.get()?;
+        let scroll_y = self.folder.as_ref().map_or(px(0.), |f| f.scroll.offset().y);
+        Some(point(
+            b.origin.x + px(CELL_W * (slot % folder::FOLDER_COLS) as f32),
+            b.origin.y + scroll_y + px(page::TILE_H * (slot / folder::FOLDER_COLS) as f32),
+        ))
+    }
+
+    fn folder_grid_box(&self, pos: (f32, f32)) -> Option<Grid> {
+        let b = self.drag.folder_grid.get()?;
+        let top = f32::from(b.origin.y);
+        let bottom = top + f32::from(b.size.height);
+        if pos.1 < top || pos.1 >= bottom {
+            return None;
+        }
+        let f = self.folder.as_ref()?;
+        let count = self.folder_at(f.tile)?.apps.len();
+        let scroll_y = f32::from(f.scroll.offset().y);
+        let cols = folder::FOLDER_COLS;
+        Some(Grid { origin: (f32::from(b.origin.x), top + scroll_y), cell: (CELL_W, page::TILE_H), cols, rows: count.div_ceil(cols), first: 0, count })
+    }
+
+    fn folder_where(&self, pos: Point<Pixels>) -> Where {
+        let p = (f32::from(pos.x), f32::from(pos.y));
+        let Some(c) = self.drag.folder_card.get() else {
+            return Where::Panel;
+        };
+        let card = (f32::from(c.origin.x), f32::from(c.origin.y), f32::from(c.size.width), f32::from(c.size.height));
+        rules::where_in_folder(p, card, self.folder_grid_box(p))
+    }
+
+    /// Remembers the open folder's grid bounds for the next mouse move.
+    pub(super) fn folder_grid_probe(&self) -> AnyElement {
+        let seen = self.drag.folder_grid.clone();
+        canvas(move |bounds, _, _| seen.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full().into_any_element()
+    }
+
+    /// Remembers the open folder's card bounds for the next mouse move.
+    pub(super) fn folder_card_probe(&self) -> AnyElement {
+        let seen = self.drag.folder_card.clone();
+        canvas(move |bounds, _, _| seen.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full().into_any_element()
+    }
 
     /// Remembers the pinned grid's bounds for the next mouse move (an empty element the size of the grid).
     pub(super) fn grid_probe(&self) -> AnyElement {
@@ -368,7 +453,7 @@ impl StartView {
     /// it is known (a pinned tile).
     pub(super) fn drag_press(&mut self, picked: Picked, at: Point<Pixels>, tile_origin: Option<Point<Pixels>>, cx: &mut Context<Self>) {
         // (before the pins have been read a reorder would write over a list that is still to come)
-        let ready = self.live() && !self.drag_active() && (!matches!(picked, Picked::Pin { .. } | Picked::Folder { .. }) || self.pins_loaded) && self.app_menu.is_none() && self.power == PowerMenu::Closed;
+        let ready = self.live() && !self.drag_active() && (!matches!(picked, Picked::Pin { .. } | Picked::Folder { .. } | Picked::FolderApp { .. }) || self.pins_loaded) && self.app_menu.is_none() && self.power == PowerMenu::Closed;
         if !ready {
             self.drag.press = None;
             return;
@@ -436,11 +521,17 @@ impl StartView {
             self.hand_to_system(vec![path.clone()], None, cx);
             return;
         }
-        let (first, count) = self.page_tiles();
-        let cells: Vec<(f32, f32)> = (0..count).map(|j| ((j % self.dims.cols) as f32, (j / self.dims.cols) as f32)).collect();
+        let (first, count, cols) = match &picked {
+            Picked::FolderApp { folder_tile, .. } => (0, self.folder_at(*folder_tile).map_or(0, |f| f.apps.len()), folder::FOLDER_COLS),
+            _ => {
+                let (first, count) = self.page_tiles();
+                (first, count, self.dims.cols)
+            }
+        };
+        let cells: Vec<(f32, f32)> = (0..count).map(|j| ((j % cols) as f32, (j / cols) as f32)).collect();
         let duration = if crate::settings::animations() { rules::SLIDE_MS } else { 0 };
-        let looking = picked.app().cloned();
-        let shortcut = if picked.app().is_some() { Shortcut::Looking } else { Shortcut::Missing };
+        let looking = if matches!(picked, Picked::FolderApp { .. }) { None } else { picked.app().cloned() };
+        let shortcut = if looking.is_some() { Shortcut::Looking } else { Shortcut::Missing };
         self.drag.carry = Some(Carry {
             picked,
             pos: at,
@@ -450,6 +541,7 @@ impl StartView {
             onto: None,
             first,
             count,
+            cols,
             slides: Slides::at_rest(&cells, duration),
             shortcut,
             outside: false,
@@ -486,8 +578,8 @@ impl StartView {
 
     /// One look at the left button. False when the drag is over.
     fn poll_pointer(&mut self, cx: &mut Context<Self>) -> bool {
-        let cols = self.dims.cols;
         let Some(c) = self.drag.carry.as_mut() else { return false };
+        let cols = c.cols;
         // (the release itself is heard as a mouse event and ends the drag with its drop; a button that looks up for a few looks in a row
         // while no mouse event comes either is a lost pointer. Events that keep coming settle it: touch and pen do not set the button.)
         let quiet = u64::try_from(c.last_event.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -517,6 +609,25 @@ impl StartView {
 
     /// The held thing is at `pos` (panel window coordinates): where it is, what that means, what to show.
     fn carry_to(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.carry.as_ref().is_some_and(|c| matches!(c.picked, Picked::FolderApp { .. })) {
+            let at = self.folder_where(pos);
+            let Some(c) = self.drag.carry.as_mut() else { return };
+            c.pos = pos;
+            c.last_event = Instant::now();
+            c.onto = None;
+            c.pending = None;
+            let over = match at {
+                Where::Grid(slot) => Some(slot),
+                _ => None,
+            };
+            if over != c.over {
+                let cols = c.cols;
+                make_room(c, over, cols);
+            }
+            c.outside = at == Where::Outside;
+            cx.notify();
+            return;
+        }
         let scene = self.drag_scene(window, cx);
         let screen = geo::cursor().unwrap_or((i32::MIN, i32::MIN));
         let cols = self.dims.cols;
@@ -629,6 +740,16 @@ impl StartView {
         crate::dock::drop_hint::clear(cx);
         // (the release ends a drag: it is not a click on whatever lies under it)
         self.drag.click.drag_ended();
+        if let Picked::FolderApp { app, folder_tile, slot } = c.picked {
+            let at = self.folder_where(ev.position);
+            match rules::drop_for(Item::FolderApp, at, Some(slot), false) {
+                rules::Drop::Reorder { to } => self.commit_folder_reorder(folder_tile, slot, to, cx),
+                rules::Drop::TakeOutOfFolder => self.take_out_of_folder(&app, cx),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
         let at = rules::where_is((f32::from(ev.position.x), f32::from(ev.position.y)), screen, &scene);
         // on the middle of another tile: into its folder
         if let (Some(onto), Some(from)) = (c.onto, c.picked.slot()) {
@@ -658,7 +779,7 @@ impl StartView {
                 }
             }
             // (a shortcut that came too late, or none: the pointer said so; everything stays as it was)
-            rules::Drop::HandToSystem | rules::Drop::Nothing | rules::Drop::NotAllowed => {}
+            rules::Drop::HandToSystem | rules::Drop::Nothing | rules::Drop::NotAllowed | rules::Drop::TakeOutOfFolder => {}
         }
         cx.notify();
     }
@@ -800,7 +921,7 @@ impl StartView {
                     .absolute()
                     .left(left)
                     .top(top)
-                    .w(px(CELL_W))
+                    .w(px(self.dims.cell))
                     .h(px(page::TILE_H))
                     .items_center()
                     .pt(px(12.))
@@ -815,13 +936,14 @@ impl StartView {
         }
         let app = picked.app()?.clone();
         let ghost = match picked {
-            Picked::Pin { .. } => {
+            Picked::Pin { .. } | Picked::FolderApp { .. } => {
+                let w = if matches!(picked, Picked::FolderApp { .. }) { CELL_W } else { self.dims.cell };
                 let icon = self.app_picture(&app, page::TILE_ICON, pal, cx);
                 v_flex()
                     .absolute()
                     .left(left)
                     .top(top)
-                    .w(px(CELL_W))
+                    .w(px(w))
                     .h(px(page::TILE_H))
                     .items_center()
                     .pt(px(12.))

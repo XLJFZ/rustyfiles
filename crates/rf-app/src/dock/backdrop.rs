@@ -32,7 +32,7 @@ pub fn radius_px(scale: f32) -> f32 {
 /// region is expected to clip it away, see `rf_win::dock::hit`), the soft shadow around it. The window is bigger than the glass;
 /// everything outside the shape is transparent.
 pub fn options(dark: bool, scale: f32, shape: [f32; 4]) -> GlassOptions {
-    GlassOptions { dark, radius_px: Some(radius_px(scale)), cut_corners: true, shape: Some(shape), shadow: shadow_on().then_some(Shadow::SOFT) }
+    GlassOptions { dark, radius_px: Some(radius_px(scale)), cut_corners: true, shape: Some(shape), shadow: shadow_on().then_some(Shadow::SOFT), notch_ear: None }
 }
 
 fn shadow_on() -> bool {
@@ -76,9 +76,9 @@ pub struct IslandGlass {
     backdrop_dark: Option<bool>,
 }
 
-/// Settings › Dock: the glass's tone follows what is behind it (`Settings::dock_adaptive_tone`, on by default). Set by the host when
+/// Settings › Dock: the glass's tone follows what is behind it (`Settings::dock_adaptive_tone`, off by default). Set by the host when
 /// the dock starts and whenever its settings change.
-static ADAPTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ADAPTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_adaptive(on: bool) {
     ADAPTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -225,7 +225,7 @@ impl IslandGlass {
     }
 
     pub fn settled(&self) -> bool {
-        self.opacity_zero || self.machine.settled()
+        self.plain || self.opacity_zero || self.machine.settled()
     }
 
     /// The colours the island paints with at `now_ms`: the system's while the glass is not running, otherwise those that suit what
@@ -360,6 +360,9 @@ impl IslandGlass {
 
     /// One look at the engine. True when the island's picture has to change (its fill appeared or went).
     pub fn tick(&mut self, now_ms: u64) -> bool {
+        if self.plain {
+            return false;
+        }
         let before = self.machine.fallback();
         let engine = if self.attached { rf_win::glass::state(self.hwnd) } else { GlassState::Off };
         // a window we never managed to attach is "off" for the machine, but that is a failure it already knows
@@ -368,6 +371,7 @@ impl IslandGlass {
             Act::Nothing => {}
             Act::GiveUp(why) => {
                 log::warn!("dock glass: giving up on this island for now, it paints its own fill: {why}");
+                crate::glass::note_failure(&why);
                 self.release();
             }
             Act::Retry => {
@@ -376,6 +380,24 @@ impl IslandGlass {
             }
         }
         before != self.machine.fallback()
+    }
+
+    /// Attempts to restore HyperGlass on this island after a display wake if it fell back while the display was off (#4729).
+    ///
+    /// Returns `true` when recovery started an attach attempt; healthy running or solid-mode islands are left untouched.
+    pub fn recover_after_wake(&mut self, now_ms: u64) -> bool {
+        if self.plain || self.hwnd == 0 {
+            return false;
+        }
+        if self.attached {
+            let _ = self.tick(now_ms);
+        }
+        if self.machine.recover_after_wake() {
+            log::info!("dock glass: display woke, trying glass again");
+            self.attach(now_ms);
+            return true;
+        }
+        false
     }
 
     /// Takes the glass off the window (the capture exclusion goes with it). Safe to call twice, and without glass.
@@ -563,5 +585,50 @@ mod tests {
         g.set_backdrop_dark(Some(false), 4_000);
         g.start(0, true, 1.0, 5_000);
         assert!(!g.dark());
+    }
+
+    #[test]
+    fn recover_after_wake_skips_plain_unattached_zero_hwnd_and_healthy_islands() {
+        let mut g = IslandGlass::new();
+        // Zero hwnd: never attempts attach.
+        g.start(0, true, 1.0, 0);
+        assert!(!g.recover_after_wake(10_000));
+
+        // Plain mode: never attempts attach even if a failed phase was recorded.
+        g.hwnd = 1;
+        g.plain = true;
+        g.machine.attach_failed(0);
+        assert!(!g.recover_after_wake(10_000));
+        assert!(matches!(g.machine.phase, Phase::Failed { .. }));
+
+        // Running glass: stays Running without detaching or reattaching.
+        g.plain = false;
+        g.machine = Machine { phase: Phase::Running, retries: 0 };
+        assert!(!g.recover_after_wake(10_000));
+        assert_eq!(g.machine.phase, Phase::Running);
+    }
+
+    #[test]
+    fn plain_island_is_settled_and_skips_engine_ticks_until_glass_is_re_enabled() {
+        let mut g = IslandGlass::new();
+        g.set_opacity_zero(false);
+        g.set_plain(true);
+        g.start(0, true, 1.0, 0);
+        // Plain mode skips attach(), leaving Machine in Phase::Starting; settled() must still be true so host poll loops idle.
+        assert!(g.settled());
+        assert!(!g.tick(10));
+
+        // Switching back to glass mode becomes unsettled until the glass engine reports Running.
+        g.set_plain(false);
+        assert!(!g.settled());
+
+        // Switching back to plain mode settles again and prevents failed-phase retries from firing while plain.
+        g.machine.attach_failed(0);
+        assert!(!g.settled());
+        g.set_plain(true);
+        assert!(g.settled());
+        assert!(!g.tick(10_000));
+        assert_eq!(g.machine.retries, 0);
+        assert!(matches!(g.machine.phase, Phase::Failed { .. }));
     }
 }

@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{App, Window};
+use gpui::{App, Window};
 
 use crate::i18n::tx;
 
@@ -140,7 +140,10 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathB
             }))
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        anyhow::ensure!(powershell_runs_a_file(&all), "{}", tx("Dosya yollarını geçirmek için PowerShell -File kullanın.", "Use PowerShell -File to pass file paths."));
+        anyhow::ensure!(rf_core::launchguard::powershell_runs_a_file(&all), "{}", tx("Dosya yollarını geçirmek için PowerShell -File kullanın.", "Use PowerShell -File to pass file paths."));
+    }
+    if arguments.iter().any(|a| matches!(a, Arg::Path(p) if rf_core::launchguard::splits_terminal(&exe, &p.to_string_lossy()))) {
+        anyhow::bail!("{}", tx("Adında noktalı virgül olan bir yol Windows Terminal'e verilemez.", "A path with a semicolon in its name cannot be passed to Windows Terminal."));
     }
     let mut command = std::process::Command::new(&exe);
     command.args(existing);
@@ -158,47 +161,11 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathB
     if let Some(dir) = working_dir.filter(|p| p.is_dir()).or(folder).or_else(|| exe.parent().map(Path::to_path_buf)) {
         command.current_dir(dir);
     }
+    // (a console program dropped on from the desktop showed nothing: issue 5824)
+    #[cfg(windows)]
+    rf_win::stdhandles::drop_null_std_handles();
     command.spawn()?;
     Ok(None)
-}
-
-/// Whether PowerShell, given `args`, runs a script FILE with what follows as its arguments, so that a file name among them is never
-/// read as PowerShell (`$(calc).txt`). An allowlist (a private security report showed a list of refused switches missed `/c`, `–c` with
-/// another dash, `-cwa`, `-commandw` and plain arguments, which Windows PowerShell takes as a command): the `-File` switch must come,
-/// and before it only switches that are not a command and the values of the few that take one.
-pub(crate) fn powershell_runs_a_file(args: &[String]) -> bool {
-    // a switch's name: after `-`, `/` or another dash (PowerShell takes the en and em dashes and the horizontal bar too)
-    let switch = |a: &str| -> Option<String> {
-        let t = a.trim_start_matches(['-', '/', '\u{2013}', '\u{2014}', '\u{2015}']);
-        (t.len() < a.len() && !t.is_empty()).then(|| t.to_ascii_lowercase())
-    };
-    let is = |name: &str, full: &str, shortest: usize| name.len() >= shortest && full.starts_with(name);
-    // switches that take a value (the next argument)
-    let takes_value = |n: &str| {
-        is(n, "executionpolicy", 2) || n == "ep" || is(n, "windowstyle", 1) || is(n, "workingdirectory", 2) || n == "wd" || is(n, "configurationname", 4)
-            || is(n, "inputformat", 2) || is(n, "outputformat", 2) || is(n, "settingsfile", 2) || is(n, "version", 1)
-    };
-    let mut value_next = false;
-    for a in args {
-        if value_next {
-            value_next = false;
-            continue;
-        }
-        let Some(n) = switch(a) else { return false };
-        // -File: what follows is the script and its arguments
-        if is(&n, "file", 1) {
-            return true;
-        }
-        if takes_value(&n) {
-            value_next = true;
-            continue;
-        }
-        // anything that is or may be a command
-        if n.starts_with('c') || n.starts_with('e') || n == "cwa" {
-            return false;
-        }
-    }
-    false
 }
 
 pub(crate) fn launch_error(error: anyhow::Error, window: &mut Window, cx: &mut App) {
@@ -208,22 +175,6 @@ pub(crate) fn launch_error(error: anyhow::Error, window: &mut Window, cx: &mut A
 #[cfg(test)]
 mod tests {
     use super::{Arg, launch};
-
-    #[test]
-    fn powershell_takes_paths_only_after_file() {
-        let ok = |v: &[&str]| super::powershell_runs_a_file(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert!(ok(&["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:/s.ps1", "$(calc).txt"]));
-        assert!(ok(&["-f", "C:/s.ps1", "x"]));
-        assert!(ok(&["/File", "C:/s.ps1"]));
-        assert!(!ok(&["C:/x/$(calc).txt"]), "a plain argument is a command to Windows PowerShell");
-        assert!(!ok(&["-Command", "Get-Item", "x"]));
-        assert!(!ok(&["/c", "x"]));
-        assert!(!ok(&["\u{2013}c", "x"]), "another dash");
-        assert!(!ok(&["-cwa", "x"]));
-        assert!(!ok(&["-commandw", "x"]));
-        assert!(!ok(&["-EncodedCommand", "AAA"]));
-        assert!(!ok(&["-NoProfile"]), "no -File at all");
-    }
 
     /// Issue 1290: `cmd /c ... {selection}` with "a(bc).txt" was refused. The path goes to cmd in quotes now, where the parentheses
     /// and the space are plain; a path with a character cmd would still act on, even in quotes, is refused as before.

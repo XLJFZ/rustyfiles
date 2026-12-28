@@ -13,6 +13,9 @@ use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+/// Where the nightly builds are published. A repository of their own: an installed copy reads only the ten newest releases of
+/// [`REPO`], so a build a day there would push the stable release out of that list (and be announced everywhere a release is).
+const NIGHTLY_REPO: &str = "https://github.com/gelenmedya/rustyfiles-nightly";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
@@ -33,6 +36,11 @@ pub fn window_app_id() -> &'static str {
 /// the updater's own hooks, which never apply anything). The update is not lost: the next such start applies it, and so does the
 /// button in Settings and in the status bar.
 ///
+/// WHY NOT A SHELL PLACE (issue 6154, this PC, 2026-12-24, beside Explorer with the dock on): rustyfiles is the default folder handler, so
+/// opening Fonts starts it with `::{CLSID}\1\Fonts`. That start applied the waiting 1.3.4 update, Velopack ended the dock and the
+/// guard, then restarted rustyfiles with the same Fonts argument. The new process handed Fonts to Explorer and exited, and the
+/// dock did not come back. A shell place is handed to Explorer and this process ends, so it must not apply an update.
+///
 /// WHY NOT A `packaged` ONE (the update of issue 1711): started by a program inside an MSIX package, we can run inside that package too
 /// (an Open/Save dialog there starts us with `--pick`, and with no rustyfiles running yet that process stays as the main app). Windows
 /// can send what it writes under %LOCALAPPDATA% to the package's private folder while what it deletes there is really deleted: the
@@ -50,6 +58,7 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
     match first_arg {
         None => true,
         Some(a) if a.starts_with("--settings=") => true,
+        Some(a) if rf_win::default_fm::is_shell_place(a) => false,
         Some(a) => !a.starts_with("--"),
     }
 }
@@ -58,10 +67,15 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
 pub fn startup() {
     let first = std::env::args().nth(1);
     // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
-    let dismissed = crate::settings::Settings::dismissed_update_only();
-    let pending = dismissed.as_ref().and_then(|_| manager()).and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
+    let (dismissed, channel) = crate::settings::Settings::update_choices_only();
+    set_update_channel(channel);
+    // (a beta also asks: a nightly build from before it, downloaded earlier, must not be put over it, issue 6384; and so does any copy
+    // with a test build waiting: it may be one from a channel the user has left since)
+    let asks = dismissed.is_some() || (is_beta(env!("CARGO_PKG_VERSION")) && !is_nightly(env!("CARGO_PKG_VERSION"))) || test_build_waits();
+    let pending = asks.then(manager).flatten().and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
+    let refused = pending.as_deref().is_some_and(|v| !takes(v));
     VelopackApp::build()
-        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
+        .set_auto_apply_on_startup(!refused && applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
         // (an install registers nothing new by itself: what a new install may take over is asked in its first window, `ask_first_start`)
         .on_after_install_fast_callback(|_| after_install_or_update())
         .on_after_update_fast_callback(|_| {
@@ -115,6 +129,8 @@ fn before_uninstall() {
     if rf_win::default_fm::is_enabled(classes) {
         let _ = rf_win::default_fm::disable(classes);
     }
+    // (its DLL stays, outside the install folder: a packaged app can keep the registration in a hive of its own, and without the DLL
+    // that app opens no file dialog any more; see `dialog_registration`)
     let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
     // "rustyfiles as the Windows shell": the next sign-in starts Explorer again, and so does this session when we were its shell
     // (issue 1086: the value stayed and named a file the uninstall had deleted)
@@ -137,6 +153,8 @@ fn before_uninstall() {
     // and "Open with" entries go first, while its program is there, then the folder (what a running add-on holds stays).
     crate::hyperdownload::unregister_host();
     if let Some(root) = crate::addons::root().filter(|r| !r.starts_with(crate::settings::local_data_dir().unwrap_or_default())) {
+        rf_win::shell::ensure_com();
+        crate::addons::remove_start_entries();
         let _ = std::fs::remove_dir_all(root);
     }
 }
@@ -312,17 +330,90 @@ fn update_channel() -> crate::settings::UpdateChannel {
 /// is published. The feed's assets carry their version, so the channel's rule (`UpdateChannel::accepts`) is applied there.
 struct ChannelSource {
     inner: GithubSource,
+    /// [`NIGHTLY_REPO`], asked by the Nightly channel only.
+    nightly: Option<GithubSource>,
     channel: crate::settings::UpdateChannel,
+}
+
+fn is_nightly(version: &str) -> bool {
+    version.split_once('-').is_some_and(|(_, pre)| pre.starts_with("nightly"))
+}
+
+/// Whether `offered` is a nightly build from before this copy was built (or of the same day, which cannot be told apart by the
+/// version), for a copy that is not a nightly itself. Pure.
+///
+/// WHY (issue 6384): "1.3.5-nightly…" stands above "1.3.5-beta.2" in the order of versions whatever their dates are. A copy on the
+/// Nightly channel that had taken beta.2 was given the nightly build of the day before, again after every start.
+fn older_nightly(offered: &str, own: &str, built: i64) -> bool {
+    if !is_nightly(offered) || is_nightly(own) {
+        return false;
+    }
+    let Some(day) = offered.split_once("-nightly.").and_then(|(_, rest)| rest.split('.').next()?.parse::<u32>().ok()) else { return false };
+    let Some(own_day) = chrono::DateTime::from_timestamp(built, 0).and_then(|t| t.format("%Y%m%d").to_string().parse::<u32>().ok()) else { return false };
+    day <= own_day
+}
+
+/// [`older_nightly`] for this copy.
+fn older_than_this(offered: &str) -> bool {
+    env!("RUSTYFILES_BUILT").parse().is_ok_and(|built| older_nightly(offered, env!("CARGO_PKG_VERSION"), built))
+}
+
+/// Whether the channel of the settings takes `version` in a copy of version `own` built at `built`. Pure.
+fn channel_takes(channel: crate::settings::UpdateChannel, version: &str, own: &str, built: i64) -> bool {
+    channel.effective(own).accepts(version) && !older_nightly(version, own, built)
+}
+
+/// [`channel_takes`] for this copy and the channel as it is now. Asked for a downloaded update too, not only for what the feed offers:
+/// one that was downloaded on Nightly still waited after the user went back to Stable, and the next restart installed it.
+fn takes(version: &str) -> bool {
+    channel_takes(update_channel(), version, env!("CARGO_PKG_VERSION"), env!("RUSTYFILES_BUILT").parse().unwrap_or(0))
+}
+
+/// Whether the folder of downloaded updates holds a test build, by its file names (a start waits for this: no package is opened).
+fn test_build_waits() -> bool {
+    let packages = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("packages")));
+    packages.and_then(|dir| std::fs::read_dir(dir).ok()).is_some_and(|files| {
+        files.flatten().any(|f| f.file_name().to_string_lossy().strip_suffix("-full.nupkg").is_some_and(|n| n.contains("-beta") || n.contains("-nightly")))
+    })
+}
+
+/// The downloaded update that waits for the restart, unless this copy does not take it (any more, see [`takes`]).
+fn waiting_update(um: &UpdateManager) -> Option<VelopackAsset> {
+    um.get_update_pending_restart().filter(|a| takes(&a.Version))
+}
+
+/// The two feeds of the Nightly channel as one. One that cannot be read leaves the other's releases, and only both failing is a
+/// failed check. The difference packages are left out: each is made from the release before it in its OWN repository, so a chain
+/// across the two never fits, and Velopack would download it before it turned to the full package. Pure.
+fn nightly_feed<E: std::fmt::Display>(releases: Result<VelopackAssetFeed, E>, nightlies: Result<VelopackAssetFeed, E>) -> Result<VelopackAssetFeed, E> {
+    let mut feed = match (releases, nightlies) {
+        (Ok(mut all), Ok(more)) => {
+            all.Assets.extend(more.Assets);
+            all
+        }
+        (Ok(one), Err(e)) | (Err(e), Ok(one)) => {
+            log::warn!("update: one of the two feeds of the Nightly channel could not be read: {e}");
+            one
+        }
+        (Err(e), Err(_)) => return Err(e),
+    };
+    feed.Assets.retain(|a| a.Type.eq_ignore_ascii_case("Full"));
+    Ok(feed)
 }
 
 impl UpdateSource for ChannelSource {
     fn get_release_feed(&self, channel: &str, app: &velopack::bundle::Manifest, staged_user_id: &str) -> Result<VelopackAssetFeed, velopack::Error> {
-        let mut feed = self.inner.get_release_feed(channel, app, staged_user_id)?;
-        feed.Assets.retain(|a| self.channel.accepts(&a.Version));
+        let releases = self.inner.get_release_feed(channel, app, staged_user_id);
+        let mut feed = match &self.nightly {
+            Some(nightly) => nightly_feed(releases, nightly.get_release_feed(channel, app, staged_user_id))?,
+            None => releases?,
+        };
+        feed.Assets.retain(|a| self.channel.accepts(&a.Version) && !older_than_this(&a.Version));
         Ok(feed)
     }
     fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
-        self.inner.download_release_entry(asset, local_file, progress_sender)
+        let from = self.nightly.as_ref().filter(|_| is_nightly(&asset.Version)).unwrap_or(&self.inner);
+        from.download_release_entry(asset, local_file, progress_sender)
     }
 }
 
@@ -336,7 +427,8 @@ fn manager() -> Option<UpdateManager> {
     // whenever the channel is not Stable, and the feed is then narrowed to the channel's own releases
     let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
     let prereleases = channel != crate::settings::UpdateChannel::Stable;
-    UpdateManager::new(ChannelSource { inner: GithubSource::new(REPO, None, prereleases), channel }, None, None).ok()
+    let nightly = (channel == crate::settings::UpdateChannel::Nightly).then(|| GithubSource::new(NIGHTLY_REPO, None, true));
+    UpdateManager::new(ChannelSource { inner: GithubSource::new(REPO, None, prereleases), nightly, channel }, None, None).ok()
 }
 
 /// This build's version (Velopack's when installed, else the crate's). Read once.
@@ -407,28 +499,76 @@ pub fn check_quietly(download: bool) {
     check_with(download, true)
 }
 
-/// Whether the feed's newest version `target` is newer than the update `waiting` for the restart: the numbers first, then a release
-/// beats a pre-release of the same numbers ("1.1.5" over "1.1.5-beta.1"), then the pre-releases by their numbers. Pure.
+/// Whether the feed's newest version `target` is newer than the update `waiting` for the restart, using SemVer precedence.
 pub fn newer_than_waiting(target: &str, waiting: &str) -> bool {
-    fn split(v: &str) -> (Vec<u64>, Option<Vec<u64>>) {
-        let v = v.trim().trim_start_matches('v').split('+').next().unwrap_or("");
-        let (core, pre) = match v.split_once('-') {
-            Some((c, p)) => (c, Some(p)),
-            None => (v, None),
-        };
-        let nums = |s: &str| s.split(['.', '-']).map(|p| p.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)).collect::<Vec<u64>>();
-        let mut c = nums(core);
-        c.resize(3, 0);
-        (c, pre.map(nums))
+    use std::cmp::Ordering;
+
+    fn split(v: &str) -> Option<([&str; 3], Option<&str>)> {
+        let v = v.trim().trim_start_matches('v');
+        let v = v.split_once('+').map_or(v, |(version, _)| version);
+        let (core, prerelease) = v
+            .split_once('-')
+            .map_or((v, None), |(core, prerelease)| (core, Some(prerelease)));
+        if prerelease.is_some_and(|p| p.is_empty() || p.split('.').any(str::is_empty)) {
+            return None;
+        }
+        let mut parts = core.split('.');
+        let mut core = ["0"; 3];
+        for part in &mut core {
+            let Some(value) = parts.next() else { break };
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            *part = value;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((core, prerelease))
     }
-    let (tc, tp) = split(target);
-    let (wc, wp) = split(waiting);
-    if tc != wc {
-        return tc > wc;
+
+    fn number_cmp(a: &str, b: &str) -> Ordering {
+        let a = a.trim_start_matches('0');
+        let b = b.trim_start_matches('0');
+        let a = if a.is_empty() { "0" } else { a };
+        let b = if b.is_empty() { "0" } else { b };
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
     }
-    match (tp, wp) {
+
+    fn prerelease_cmp(a: &str, b: &str) -> Ordering {
+        let a: Vec<_> = a.split('.').collect();
+        let b: Vec<_> = b.split('.').collect();
+        for (a, b) in a.iter().zip(&b) {
+            let a_num = a.bytes().all(|c| c.is_ascii_digit());
+            let b_num = b.bytes().all(|c| c.is_ascii_digit());
+            let order = match (a_num, b_num) {
+                (true, true) => number_cmp(a, b),
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => a.cmp(b),
+            };
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        a.len().cmp(&b.len())
+    }
+
+    let Some((target_core, target_pre)) = split(target) else {
+        return false;
+    };
+    let Some((waiting_core, waiting_pre)) = split(waiting) else {
+        return false;
+    };
+    for (target, waiting) in target_core.iter().zip(waiting_core) {
+        let order = number_cmp(target, waiting);
+        if order != Ordering::Equal {
+            return order == Ordering::Greater;
+        }
+    }
+    match (target_pre, waiting_pre) {
         (None, Some(_)) => true,
-        (Some(t), Some(w)) => t > w,
+        (Some(target), Some(waiting)) => prerelease_cmp(target, waiting) == Ordering::Greater,
         _ => false,
     }
 }
@@ -478,7 +618,7 @@ fn check_with(download: bool, quiet: bool) {
     // taking it now makes the one restart land on the newest version (the user, 2026-12-08: a copy found an update and could not look
     // again, and one several releases behind should come up to the newest in one update). Without anything newer, or when the feed
     // cannot be reached, the waiting update stays as it was.
-    let waiting = um.get_update_pending_restart();
+    let waiting = waiting_update(&um);
     let keep_waiting = |why: &str| match &waiting {
         Some(ready) => {
             log::info!("update: {why}; {} still waits for the restart", ready.Version);
@@ -597,7 +737,7 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
 
 /// Starts the background checks: soon after start, then every 2 hours (when auto-download is
 /// on; the Check button works either way). Calls `changed` on the UI thread after each.
-pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App) + 'static) {
+pub fn spawn_checks(cx: &mut gpui::App, changed: impl Fn(&mut gpui::App) + 'static) {
     // test copies don't look for updates, unless they fake one (RUSTYFILES_FAKE_UPDATE)
     let fake = std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some();
     // the Store edition: the Store updates it, the checks below ask the Store (asked first, so that a test copy of the package says
@@ -634,7 +774,7 @@ pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App)
 }
 
 /// Redraws the windows a few times a second while a check or download runs (progress on About).
-pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
+pub async fn redraw_while_busy(cx: &mut gpui::AsyncApp) {
     cx.background_executor().timer(Duration::from_millis(50)).await;
     while busy() {
         cx.update(|cx| cx.refresh_windows());
@@ -647,10 +787,17 @@ pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
 /// with `exit`, which closes no window, and a session is otherwise saved only when its window closes: after "Restart and update"
 /// the window came back without the folders that were open (issue 3684). Deferred, so that the window whose button was pressed is
 /// not asked for its session while it handles the click.
-pub fn restart_to_update_saving(cx: &mut gpui_kit::App) {
+pub fn restart_to_update_saving(cx: &mut gpui::App) {
+    set_update_channel(cx.global::<crate::settings::Settings>().beta_updates);
     cx.defer(|cx| {
         crate::workspace::save_all_sessions(cx);
-        std::thread::spawn(restart_to_update);
+        // (the session is one window's tabs; this is all of them, issue 5132)
+        crate::restart_windows::remember(cx);
+        std::thread::spawn(|| {
+            restart_to_update();
+            // (it only comes back here when there was no restart)
+            crate::restart_windows::forget();
+        });
     });
 }
 
@@ -663,18 +810,17 @@ pub fn restart_to_update() {
         return;
     }
     let Some(um) = manager() else { return };
-    let pending = PENDING.lock().unwrap().clone();
+    // (the channel may have been changed since the download)
+    let pending = PENDING.lock().unwrap().clone().filter(|info| takes(&info.TargetFullRelease.Version));
+    let Some(asset) = pending.map(|info| info.TargetFullRelease).or_else(|| waiting_update(&um)) else {
+        log::info!("update: nothing that waits is for this channel");
+        set(State::Idle);
+        return;
+    };
     rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
     std::thread::sleep(Duration::from_millis(300));
     // the dock is its own process and holds the exe open too; the new version's start brings it back
     crate::dock::control::stop_for_update();
-    let asset = match pending {
-        Some(info) => info.TargetFullRelease.clone(),
-        None => match um.get_update_pending_restart() {
-            Some(asset) => asset,
-            None => return,
-        },
-    };
     // our window with the installer's logo while Velopack applies the update silently (its own
     // box is a plain progress dialog); Velopack's box when that window couldn't start
     let splash = crate::update_splash::launch();
@@ -682,6 +828,8 @@ pub fn restart_to_update() {
         Ok(()) => {
             // a launch in the next moments must not be forwarded to a process that ends now (see rf_win::handover)
             rf_win::handover::GATE.leave_now();
+            // (Velopack waits for this process: one that hangs while it ends would hold the update back)
+            crate::end_after_pdf(0);
             std::process::exit(0)
         }
         Err(e) => {
@@ -741,7 +889,7 @@ pub fn donate_answered(s: &mut crate::settings::Settings, donated: bool) {
 
 /// Counted at each start of the app that opens a window (not for test copies or a dialog-only start). The very first start of a
 /// new install also asks whether folders open in rustyfiles (`ask_first_start`).
-pub fn count_start(cx: &mut gpui_kit::App) {
+pub fn count_start(cx: &mut gpui::App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() {
         return;
     }
@@ -772,7 +920,7 @@ fn window_counts_as_a_start(test_copy: bool, start_just_counted: bool) -> bool {
 /// for 30 and 40 starts ([`star_due`], [`donate_due`]), never came. That is nearly everyone since running in the background became
 /// the default (1.2.2): the strips were seen by far fewer people from then on. A window opening beside an open one is not a start,
 /// as a second tab never was.
-pub fn count_window_from_none(cx: &mut gpui_kit::App) {
+pub fn count_window_from_none(cx: &mut gpui::App) {
     let test_copy = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some();
     if !window_counts_as_a_start(test_copy, START_COUNTED.swap(false, std::sync::atomic::Ordering::Relaxed)) {
         return;
@@ -801,7 +949,7 @@ static FIRST_START_ASK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// VirusTotal matched the 1.3.0 Setup with "Registry Persistence Mechanisms in Recycle Bin" and "Bypass UAC Using DelegateExecute",
 /// and Microsoft Defender's cloud named it Trojan:Win32/Malgent and removed it from people's downloads (issues 3698, 3746, 2422).
 /// The same registrations after a Yes in a window are the user's choice, and an automated run never gets there.
-pub fn ask_first_start(cx: &mut gpui_kit::App) {
+pub fn ask_first_start(cx: &mut gpui::App) {
     if !FIRST_START_ASK.swap(false, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -837,13 +985,13 @@ fn first_start_message() -> String {
         base
     }
 }
-fn first_start_question(dialogs: bool, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+fn first_start_question(dialogs: bool, window: &mut gpui::Window, cx: &mut gpui::App) {
     use crate::prompt::{Button, Check, Kind};
     let tick = std::rc::Rc::new(std::cell::Cell::new(dialogs));
     let picked = tick.clone();
-    let yes = Button::new(crate::t!("Evet"), Kind::Primary, move |_, _, cx| {
+    let yes = Button::new(crate::t!("Evet"), Kind::Primary, move |_, window, cx| {
         log::warn!("first start: the user chose rustyfiles as the file manager (Open / Save dialogs: {})", picked.get());
-        crate::suggest::open_folders_in_rustyfiles(picked.get(), cx);
+        crate::suggest::open_folders_in_rustyfiles(picked.get(), window, cx);
         Ok(())
     });
     let later = Button::new(crate::t!("Şimdi değil"), Kind::Normal, |_, _, _| Ok(()));
@@ -1127,7 +1275,7 @@ mod start_apply_tests {
     /// A waiting update is applied when the user opens rustyfiles, and never by a process started behind the user's back.
     #[test]
     fn only_a_start_the_user_means_applies_a_waiting_update() {
-        for open in [None, Some(r"C:\Users\x\Documents"), Some("D:\\"), Some("report.pdf"), Some("--settings=dock"), Some("--settings=speed")] {
+        for open in [None, Some(r"C:\Users\x\Documents"), Some("D:\\"), Some("report.pdf"), Some("--settings=dock/dock"), Some("--settings=system/diagnostics#action:speed_test")] {
             assert!(applies_update_at_start(open, false, Some("1.2.2"), None), "{open:?}");
             assert!(!applies_update_at_start(open, true, Some("1.2.2"), None), "{open:?} inside a package: the new version would land in its private folder");
             // Later on the card put this version off (issue 2076): it waits for the Restart button
@@ -1137,6 +1285,16 @@ mod start_apply_tests {
         }
         for side in ["--pick", "--dock", "--shell", "--quick-search", "--no-window", "--update-splash", "--bar-preview", "--shell-probe", "--veloapp-updated", "--veloapp-obsolete", "--open-with-folder"] {
             assert!(!applies_update_at_start(Some(side), false, Some("1.2.2"), None), "{side}");
+        }
+        // a Fonts / Control Panel start is handed to Explorer and this process ends: applying there killed the dock and
+        // Velopack restarted with the same argument (issue 6154)
+        for place in [
+            r"::{26EE0668-A00A-44D7-9371-BEB064C98683}\1\Fonts",
+            "::{26EE0668-A00A-44D7-9371-BEB064C98683}",
+            "shell:Fonts",
+            "Shell:ControlPanelFolder",
+        ] {
+            assert!(!applies_update_at_start(Some(place), false, Some("1.2.2"), None), "{place}");
         }
     }
 }
@@ -1169,7 +1327,7 @@ mod important_tests {
 
 #[cfg(test)]
 mod waiting_tests {
-    use super::newer_than_waiting;
+    use super::{channel_takes, newer_than_waiting};
 
     /// A release that came out after an update was downloaded replaces it; the same or an older one does not (the user, 2026-12-08).
     #[test]
@@ -1187,5 +1345,80 @@ mod waiting_tests {
         // the local packages' names ("-local.N") and a leading v
         assert!(newer_than_waiting("v1.1.6", "1.1.5-local.4"));
         assert!(!newer_than_waiting("1.1.5-local.3", "1.1.5-local.4"));
+    }
+
+    #[test]
+    fn prerelease_identifiers_follow_semver_order() {
+        assert!(newer_than_waiting("1.4.0-rc.1", "1.4.0-beta.10"));
+        assert!(newer_than_waiting("1.4.0-beta.1", "1.4.0-alpha.1"));
+        assert!(newer_than_waiting("1.4.0-beta.alpha", "1.4.0-beta.2"));
+        assert!(newer_than_waiting("1.4.0-beta.10", "1.4.0-beta.2"));
+        assert!(!newer_than_waiting("1.4.0-beta.2", "1.4.0-beta.10"));
+        assert!(newer_than_waiting("1.4.0-alpha.1", "1.4.0-alpha"));
+    }
+
+    #[test]
+    fn build_metadata_does_not_change_precedence() {
+        assert!(!newer_than_waiting("1.4.0+newer", "1.4.0+older"));
+        assert!(!newer_than_waiting(
+            "1.4.0-beta.2+newer",
+            "1.4.0-beta.2+older"
+        ));
+    }
+
+    #[test]
+    fn invalid_version_strings_are_not_considered_newer() {
+        assert!(!newer_than_waiting("garbage", "1.4.0"));
+        assert!(!newer_than_waiting("1.4.0", "garbage"));
+        assert!(!newer_than_waiting("1.4.0-", "1.4.0-beta.1"));
+    }
+
+    #[test]
+    fn the_nightly_channel_reads_both_feeds_and_takes_full_packages_only() {
+        use super::{VelopackAsset, VelopackAssetFeed, is_nightly, nightly_feed, older_nightly};
+        let feed = |v: &[(&str, &str)]| {
+            let assets = v.iter().map(|(version, kind)| VelopackAsset { Version: version.to_string(), Type: kind.to_string(), ..Default::default() }).collect();
+            Ok::<_, String>(VelopackAssetFeed { Assets: assets })
+        };
+        let versions = |f: Result<VelopackAssetFeed, String>| f.unwrap().Assets.into_iter().map(|a| a.Version).collect::<Vec<_>>();
+        let releases = || feed(&[("1.3.5-beta.1", "Full"), ("1.3.5-beta.1", "Delta"), ("1.3.4", "Full")]);
+        let nightlies = || feed(&[("1.3.5-nightly.20261227.gabc1234", "Full")]);
+        assert_eq!(versions(nightly_feed(releases(), nightlies())), ["1.3.5-beta.1", "1.3.4", "1.3.5-nightly.20261227.gabc1234"]);
+        assert_eq!(versions(nightly_feed(releases(), Err("offline".into()))), ["1.3.5-beta.1", "1.3.4"]);
+        assert_eq!(versions(nightly_feed(Err("offline".into()), nightlies())), ["1.3.5-nightly.20261227.gabc1234"]);
+        assert!(nightly_feed(Err("a".to_string()), Err("b".to_string())).is_err());
+        // a nightly is newer than the betas of its version and older than the version itself
+        assert!(newer_than_waiting("1.3.5-nightly.20261227.gabc1234", "1.3.5-beta.2"));
+        assert!(newer_than_waiting("1.3.5", "1.3.5-nightly.20261227.gabc1234"));
+        // issue 6384: a nightly from before a beta was built is not an update of it, although its version stands higher
+        let built = 1_798_292_700; // 2026-12-26 13:45 UTC
+        assert!(older_nightly("1.3.5-nightly.20261225.g71619f2", "1.3.5-beta.2", built));
+        assert!(older_nightly("1.3.5-nightly.20261226.gabc1234", "1.3.5-beta.2", built), "the same day: the next one is surely newer");
+        assert!(!older_nightly("1.3.5-nightly.20261227.gabc1234", "1.3.5-beta.2", built));
+        assert!(!older_nightly("1.3.5-nightly.20261225.g71619f2", "1.3.5-nightly.20261224.gabc1234", built), "among nightlies the version's own day counts");
+        // a downloaded build waits for its own channel only
+        use crate::settings::UpdateChannel::{Canary, Nightly, Stable};
+        let later = "1.3.5-nightly.20261227.gabc1234";
+        assert!(channel_takes(Nightly, later, "1.3.4", built) && !channel_takes(Stable, later, "1.3.4", built) && !channel_takes(Canary, later, "1.3.4", built));
+        assert!(channel_takes(Canary, "1.3.5-beta.3", "1.3.4", built) && !channel_takes(Stable, "1.3.5-beta.3", "1.3.4", built));
+        assert!(channel_takes(Stable, "1.3.5", "1.3.4", built));
+        assert!(!older_nightly("1.3.5-beta.3", "1.3.5-beta.2", built) && !older_nightly("1.3.5", "1.3.5-beta.2", built));
+        assert!(is_nightly("1.3.5-nightly.20261227.gabc1234") && !is_nightly("1.3.5-beta.2") && !is_nightly("1.3.5"));
+    }
+
+    #[test]
+    fn nightly_labels_keep_date_and_hash_ordering() {
+        assert!(newer_than_waiting(
+            "1.4.0-nightly.20261219.abc1234",
+            "1.4.0-nightly.20261218.def5678"
+        ));
+        assert!(newer_than_waiting(
+            "1.4.0-nightly.20261218.def5678",
+            "1.4.0-nightly.20261218.abc1234"
+        ));
+        assert!(newer_than_waiting(
+            "1.4.0-nightly.20261218.f123",
+            "1.4.0-nightly.20261218.e999"
+        ));
     }
 }

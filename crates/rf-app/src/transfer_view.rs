@@ -11,12 +11,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::format;
 use rf_core::transfer::{self as xfer, Outcome, Ring, Stage, Strip};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::fastcopy::Resolve;
 
 use crate::settings::TransferProgress;
@@ -69,8 +68,10 @@ pub(crate) fn surface(mode: TransferProgress, status_bar_on: bool, picker: bool)
 /// window the work started from the question is on them. The dialog opens only from the
 /// choose button there. Work started on the desktop has no strip or card to ask on. The
 /// same holds for the Status Center setting and for work with no asking window at all.
-pub(crate) fn question_in_dialog(mode: TransferProgress, asking_window: bool) -> bool {
-    mode == TransferProgress::StatusCenter || !asking_window
+/// `always_dialog` is the user's own choice of the dialog, wherever the progress shows
+/// (issues 1524 and 4288).
+pub(crate) fn question_in_dialog(mode: TransferProgress, always_dialog: bool, asking_window: bool) -> bool {
+    always_dialog || mode == TransferProgress::StatusCenter || !asking_window
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -241,9 +242,9 @@ fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: &'static str
         .rounded(theme::RADIUS_SM)
         .text_color(p.text_secondary)
         .cursor_pointer()
-        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+        .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
         .hover(|s| s.bg(p.pressed).text_color(p.text))
-        .child(Icon::new(icon).size(px(12.)))
+        .child(Icon::new(icon).size(icon::XS))
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx)
@@ -277,21 +278,43 @@ fn open_center(ops: &Entity<Ops>, window: &mut Window, cx: &mut App) {
     ops.update(cx, |o, cx| o.show_center(owner, cx));
 }
 
-/// The three answers the Status Center's dialog gives for everything, and its "choose for each".
-fn answer_buttons(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Vec<AnyElement> {
+/// The answer of the three that is drawn highlighted: the one the setting names (issue 4492).
+pub(crate) fn is_primary(answer: &Resolve, chosen: crate::settings::ConflictPrimary) -> bool {
+    use crate::settings::ConflictPrimary as C;
+    matches!((answer, chosen), (Resolve::KeepBoth, C::KeepBoth) | (Resolve::Replace, C::Replace) | (Resolve::Skip, C::Skip))
+}
+
+/// The highlighted answer among those that are offered: a clash of cloud folders has no Replace, and Keep both stands in for it.
+pub(crate) fn offered_primary(chosen: crate::settings::ConflictPrimary, folder_conflict: bool) -> crate::settings::ConflictPrimary {
+    use crate::settings::ConflictPrimary as C;
+    if folder_conflict && chosen == C::Replace { C::KeepBoth } else { chosen }
+}
+
+/// The answer the settings highlight (Keep both while the settings are not loaded).
+pub(crate) fn primary_answer(cx: &App) -> crate::settings::ConflictPrimary {
+    cx.try_global::<crate::settings::Settings>().map(|s| s.conflict_primary).unwrap_or_default()
+}
+
+/// The three answers the Status Center's dialog gives for everything, and its "choose for each". `chosen`: the one drawn highlighted.
+fn answer_buttons(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::ConflictPrimary) -> Vec<AnyElement> {
     let id = v.id;
-    let ans = |name: &'static str, label: &'static str, r: Resolve, primary: bool| {
+    let chosen = offered_primary(chosen, v.folder_conflict);
+    let ans = |name: &'static str, label: &'static str, r: Resolve| {
         let ops = ops.clone();
+        let primary = is_primary(&r, chosen);
         text_button((name, id as usize), p, label, primary, move |_, cx| ops.update(cx, |o, cx| o.answer(id, r.clone(), cx)))
     };
     let one = v.question == Some(1);
-    let mut v_out = vec![
-        ans("q-replace", t!("Değiştir"), Resolve::Replace, false),
-        ans("q-skip", t!("Atla"), Resolve::Skip, false),
-        ans("q-both", t!("İkisini de tut"), Resolve::KeepBoth, true),
-    ];
+    let mut v_out = Vec::new();
+    if !v.folder_conflict {
+        v_out.push(ans("q-replace", t!("Değiştir"), Resolve::Replace));
+    }
+    v_out.extend([
+        ans("q-skip", t!("Atla"), Resolve::Skip),
+        ans("q-both", t!("İkisini de tut"), Resolve::KeepBoth),
+    ]);
     // one item only: keep both, the arriving one under a name the user types (discussion 1194)
-    if one {
+    if one && !v.cloud_transfer {
         let ops2 = ops.clone();
         v_out.push(text_button(("q-as", id as usize), p, t!("Başka adla…"), false, move |window, cx| ask_name_for(&ops2, id, window, cx)));
     }
@@ -336,7 +359,21 @@ fn ask_name_for(ops: &Entity<Ops>, id: u64, window: &mut Window, cx: &mut App) {
     );
 }
 
+/// What stands before the question on the strip and the card: the work does not go on by itself (issue 4288).
+fn waiting_text() -> &'static str {
+    t!("Seçiminizi bekliyor")
+}
+
+/// The colour of a question the work waits for: the accent is also the colour of a copy that runs, so the question passed for
+/// one more line of status (issue 4288). The orange of the warning that a comparison of two folders shows.
+fn asking_color() -> Hsla {
+    gpui::rgb(0xFF9F0A).into()
+}
+
 fn question_text(v: &OpView) -> String {
+    if v.folder_conflict {
+        return crate::conflict_dialog::folder_note().to_owned();
+    }
     format!("{} ({})", t!("Hedefte aynı adlı öğeler var"), v.question.unwrap_or(0))
 }
 
@@ -352,16 +389,16 @@ fn failure_text(v: &OpView) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// What the strip would show now (the window shows its status bar for it even on Home).
-pub(crate) fn strip_due(ops: &Entity<Ops>, cx: &App) -> bool {
-    let views = ops.read(cx).views();
+pub(crate) fn strip_due(ops: &Entity<Ops>, window: AnyWindowHandle, cx: &App) -> bool {
+    let views = ops.read(cx).views_for(window, &crate::workspace::browser_windows(cx));
     let briefs: Vec<xfer::Brief> = views.iter().map(|v| v.brief).collect();
     xfer::strip_pick(&briefs) != Strip::Nothing
 }
 
 /// The strip for the newest running operation (or a question, or an unseen failure), `avail`
 /// pixels wide: the middle of the status bar.
-pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Option<AnyElement> {
-    let views = ops.read(cx).views();
+pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindowHandle, cx: &App) -> Option<AnyElement> {
+    let views = ops.read(cx).views_for(window, &crate::workspace::browser_windows(cx));
     let briefs: Vec<xfer::Brief> = views.iter().map(|v| v.brief).collect();
     let (v, others) = match xfer::strip_pick(&briefs) {
         Strip::Nothing => return None,
@@ -390,7 +427,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
             .rounded(theme::RADIUS_SM)
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
             .on_click(center.clone())
     };
     let words = |s: String, color: Hsla| div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(color).child(s);
@@ -405,7 +442,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
             frame
                 .child(
                     main(failure_text(v))
-                        .child(Icon::new(L::CircleAlert).size(px(14.)).text_color(p.danger))
+                        .child(Icon::new(L::CircleAlert).size(icon::SM).text_color(p.danger))
                         .child(words(failure_text(v), p.text)),
                 )
                 .child(dismiss)
@@ -419,20 +456,22 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
             let ops = ops.clone();
             icon_button(("strip-cancel", id as usize), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(id, cx)))
         };
-        // the copy stands still until this is answered: an accent-tinted bar, not a status line like the others (issue 95: the
-        // question went unseen and the copy "would not begin")
+        // the copy stands still until this is answered: a tinted bar, not a status line like the others (issue 95: the question
+        // went unseen and the copy "would not begin"), and a warning's colour, sign and weight (issue 4288: it still did)
+        let ask = asking_color();
         return Some(
             frame
-                .bg(p.accent.opacity(0.14))
+                .bg(ask.opacity(0.22))
                 .border_1()
-                .border_color(p.accent.opacity(0.45))
+                .border_color(ask.opacity(0.8))
                 .rounded(theme::RADIUS_SM)
                 .child(
                     main(t!("Durum Merkezi").to_string())
-                        .child(Icon::new(L::CircleAlert).size(px(14.)).text_color(p.accent))
-                        .child(words(question_text(v), p.text)),
+                        .child(Icon::new(L::TriangleAlert).size(icon::SM).text_color(ask))
+                        // (what it waits for first: a narrow window cuts the end)
+                        .child(words(format!("{} · {}", waiting_text(), question_text(v)), p.text).font_weight(FontWeight::SEMIBOLD)),
                 )
-                .children(answer_buttons(ops, p, v))
+                .children(answer_buttons(ops, p, v, primary_answer(cx)))
                 .child(cancel)
                 .into_any_element(),
         );
@@ -474,7 +513,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
             .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
             .hover(|s| s.opacity(0.9))
-            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Durum Merkezi")).build(w, cx))
+            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Durum Merkezi"), cx))
             .child(format!("+{others}"))
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
@@ -493,7 +532,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
                     .children(speed.map(|s| div().w(px(xfer::SPEED_W)).flex_shrink_0().text_right().whitespace_nowrap().child(s)))
                     .children(eta.map(|s| div().w(px(xfer::ETA_W)).flex_shrink_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(s))),
             )
-            .when(fit.buttons, |d| d.child(pause).child(cancel))
+            .when(fit.buttons, |d| d.when(!v.cloud_transfer, |d| d.child(pause)).child(cancel))
             .when(fit.chip, |d| d.child(chip))
             .into_any_element(),
     )
@@ -507,8 +546,8 @@ const CARD_W: f32 = 340.0;
 
 /// The cards at the bottom right corner of the content, `bottom` pixels above its lower edge
 /// (above the status bar). `None` when no card is due.
-pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Option<AnyElement> {
-    let views = ops.read(cx).views();
+pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWindowHandle, cx: &App) -> Option<AnyElement> {
+    let views = ops.read(cx).views_for(window, &crate::workspace::browser_windows(cx));
     let stages: Vec<(u64, Stage)> = views.iter().map(|v| (v.id, v.stage)).collect();
     let stack = xfer::stack(&stages);
     if stack.shown.is_empty() {
@@ -531,14 +570,14 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Op
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
-                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Durum Merkezi")).build(w, cx))
+                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Durum Merkezi"), cx))
                 .child(format!("+{}", stack.more))
                 .on_click(move |_, window, cx| open_center(&ops, window, cx)),
         );
     }
     for id in &stack.shown {
         let Some(v) = views.iter().find(|v| v.id == *id) else { continue };
-        let card = card(ops, p, v);
+        let card = card(ops, p, v, primary_answer(cx));
         col = col.child(if animate {
             // slides up and fades in once (the id is the operation's, so a redraw does not restart it)
             card.with_animation(("card-in", v.id as usize), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
@@ -549,7 +588,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Op
     Some(col.into_any_element())
 }
 
-fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
+fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::ConflictPrimary) -> Stateful<Div> {
     let id = v.id as usize;
     let shell = v_flex()
         .id(("card", id))
@@ -569,7 +608,7 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
         h_flex()
             .gap_2()
             .items_center()
-            .child(Icon::new(icon).size(px(14.)).text_color(color))
+            .child(Icon::new(icon).size(icon::SM).text_color(color))
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().font_weight(FontWeight::SEMIBOLD).child(text))
     };
     let dismiss = {
@@ -582,7 +621,7 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
         let vid = v.id;
         icon_button(("card-cancel", id), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(vid, cx)))
     };
-    let green: Hsla = gpui_kit::rgb(0x30D158).into();
+    let green: Hsla = gpui::rgb(0x30D158).into();
     match v.stage {
         Stage::Result(Outcome::Failed) => {
             let details = {
@@ -614,16 +653,21 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
             let own = v.action.clone().map(|(label, run)| text_button(("card-act", id), p, label, false, move |_, cx| run(cx)));
             shell
                 .child(title(L::CircleCheck, green, v.title.clone()))
-                .child(div().text_xs().text_color(p.text_secondary).child(t!("Tamamlandı")))
+                .child(div().text_xs().text_color(p.text_secondary).child(match v.took_ms {
+                    Some(ms) => crate::status_center::completed_in(ms),
+                    None => t!("Tamamlandı").to_string(),
+                }))
                 .child(h_flex().gap_2().items_center().children(open).children(undo).children(own).child(div().flex_1()).child(dismiss))
         }
         Stage::Result(Outcome::Cancelled) => shell
             .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleSlash, p.text_secondary, v.title.clone()))).child(dismiss))
             .child(div().text_xs().text_color(p.text_secondary).child(t!("İptal edildi"))),
         Stage::Asking => shell
-            .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleAlert, p.accent, v.title.clone()))).child(cancel))
+            .border_color(asking_color().opacity(0.8))
+            .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::TriangleAlert, asking_color(), v.title.clone()))).child(cancel))
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(waiting_text()))
             .child(div().text_xs().text_color(p.text_secondary).child(question_text(v)))
-            .child(h_flex().gap_2().flex_wrap().children(answer_buttons(ops, p, v))),
+            .child(h_flex().gap_2().flex_wrap().children(answer_buttons(ops, p, v, chosen))),
         _ => running_card(ops, p, v, shell, cancel),
     }
 }
@@ -658,7 +702,7 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(Icon::new(L::LoaderCircle).size(px(14.)).text_color(accent))
+                    .child(Icon::new(L::LoaderCircle).size(icon::SM).text_color(accent))
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().text_color(p.text_secondary).child(pace))
                     .child(bar(p, v.frac, accent, Some(56.)))
                     .child(fold)
@@ -679,7 +723,7 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(L::LoaderCircle).size(px(14.)).text_color(accent))
+                .child(Icon::new(L::LoaderCircle).size(icon::SM).text_color(accent))
                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().font_weight(FontWeight::SEMIBOLD).child(v.title.clone()))
                 .child(fold),
         )
@@ -693,17 +737,31 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
                 .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(totals.unwrap_or_default()))
                 .child(div().flex_shrink_0().child(if v.paused { t!("Duraklatıldı").to_string() } else { pace })),
         )
-        .child(h_flex().gap_2().items_end().child(div().flex_1().children(bars)).child(pause).child(cancel))
+        .child(h_flex().gap_2().items_end().child(div().flex_1().children(bars)).when(!v.cloud_transfer, |d| d.child(pause)).child(cancel))
 }
 
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{RingCache, Surface, bytes_text, question_in_dialog, ring_picture, speed_text, surface};
+    use super::{RingCache, Surface, bytes_text, is_primary, offered_primary, question_in_dialog, ring_picture, speed_text, surface};
     use crate::settings::TransferProgress;
-    use gpui_kit::rgb;
+    use gpui::rgb;
     use rf_core::{format, transfer as xfer};
     use std::sync::Arc;
+
+    #[test]
+    fn exactly_the_answer_the_setting_names_is_highlighted() {
+        use crate::settings::ConflictPrimary as C;
+        use rf_win::fastcopy::Resolve as R;
+        for (chosen, want) in [(C::KeepBoth, R::KeepBoth), (C::Replace, R::Replace), (C::Skip, R::Skip)] {
+            let lit: Vec<R> = [R::Replace, R::Skip, R::KeepBoth].into_iter().filter(|r| is_primary(r, chosen)).collect();
+            assert_eq!(lit, vec![want], "{chosen:?}");
+        }
+        assert_eq!(C::default(), C::KeepBoth, "off by default: Keep both stays the highlighted answer, as before");
+        // cloud folders offer no Replace: one of the two that are left is highlighted all the same
+        assert_eq!([C::KeepBoth, C::Replace, C::Skip].map(|c| offered_primary(c, true)), [C::KeepBoth, C::KeepBoth, C::Skip]);
+        assert_eq!([C::KeepBoth, C::Replace, C::Skip].map(|c| offered_primary(c, false)), [C::KeepBoth, C::Replace, C::Skip]);
+    }
 
     #[test]
     fn the_setting_picks_where_the_progress_goes() {
@@ -724,17 +782,33 @@ mod tests {
     #[test]
     fn a_question_opens_its_dialog_at_once_only_where_nothing_else_can_ask_it() {
         use TransferProgress::{FloatingCard, StatusBar, StatusCenter};
-        assert!(question_in_dialog(StatusCenter, true));
-        assert!(!question_in_dialog(StatusBar, true), "the strip asks in its own window");
-        assert!(!question_in_dialog(FloatingCard, true));
+        assert!(question_in_dialog(StatusCenter, false, true));
+        assert!(!question_in_dialog(StatusBar, false, true), "the strip asks in its own window");
+        assert!(!question_in_dialog(FloatingCard, false, true));
         // no asking window: the dialog asks where the work started
-        assert!(question_in_dialog(StatusBar, false));
-        assert!(question_in_dialog(FloatingCard, false));
+        for mode in [StatusBar, FloatingCard, StatusCenter] {
+            assert!(question_in_dialog(mode, false, false), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_dialog_setting_opens_the_question_in_the_dialog_wherever_progress_shows() {
+        use TransferProgress::{FloatingCard, StatusBar, StatusCenter};
+        for mode in [StatusBar, FloatingCard, StatusCenter] {
+            for asking_window in [true, false] {
+                assert!(question_in_dialog(mode, true, asking_window), "{mode:?}, asking window: {asking_window}");
+            }
+        }
+        assert!(crate::settings::Settings::default().conflict_in_dialog, "on by default (issue 6414)");
+        assert!(!crate::settings::Settings::parse_migrated("conflict_in_dialog = false\n").unwrap().conflict_in_dialog, "turned off stays off");
+        // the strip and the card stay: where the progress shows does not depend on the setting
+        assert_eq!(surface(StatusBar, true, false), Surface::Strip);
+        assert_eq!(surface(FloatingCard, true, false), Surface::Card);
     }
 
     #[test]
     fn a_full_ring_cache_hands_back_what_it_gave_up() {
-        let pic = || Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]));
+        let pic = || Arc::new(gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]));
         let mut c = RingCache::default();
         let a = c.get((1, 0, 0), 2, pic);
         let b = c.get((2, 0, 0), 2, pic);

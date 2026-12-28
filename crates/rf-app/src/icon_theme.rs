@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::SystemTime};
 
-use gpui_kit::RenderImage;
+use gpui::RenderImage;
 
 use crate::icons::Category;
 #[cfg(test)]
@@ -171,6 +171,12 @@ fn appearance_pack(pack: &str, dark: bool, packs: &[String]) -> String {
         .or_else(|| variants.iter().find(|(_, p)| p == &base))
         .map(|(_, p)| p.clone())
         .unwrap_or_else(|| pack.to_string())
+}
+
+/// The installed pack `pack` is a variant of: `Papirus` for `Papirus-Dark`.
+fn base_pack(pack: &str, packs: &[String]) -> Option<String> {
+    let (base, suffix) = pack.rsplit_once('-')?;
+    (!suffix.is_empty() && packs.iter().any(|p| p == base)).then(|| base.to_string())
 }
 
 /// Resolve the selected pack through `appearance_pack` once per pack and appearance.
@@ -399,23 +405,24 @@ fn read_asset(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
+/// How a drawing that comes from anywhere is read (`rf_win::look::decode::svg_resolvers`: no local files, one list of fonts).
+#[cfg(windows)]
+pub(crate) use rf_win::look::decode::svg_resolvers;
+
+#[cfg(not(windows))]
+pub(crate) fn svg_resolvers() -> resvg::usvg::Resolvers<'static> {
+    use resvg::usvg;
+    static FONTS: std::sync::LazyLock<usvg::FontdbResolver> = std::sync::LazyLock::new(usvg::FontdbResolver::system);
+    usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver { resolve_data: usvg::ImageHrefResolver::default_data_resolver(), resolve_string: Box::new(|_, _, _| None) },
+        font: &*FONTS,
+    }
+}
+
 pub(crate) fn raster_svg_bytes(svg: &[u8], px: u32) -> Option<Arc<RenderImage>> {
     use resvg::{tiny_skia, usvg};
-    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    let mut opt = usvg::Options::default();
     // A pack is user-installed third-party content: `<image href>` must not open local files.
-    opt.image_href_resolver = usvg::ImageHrefResolver {
-        resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-        resolve_string: Box::new(|_, _| None),
-    };
-    opt.fontdb = FONTS
-        .get_or_init(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            Arc::new(db)
-        })
-        .clone();
-    let tree = usvg::Tree::from_data(&svg, &opt).ok()?;
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default(), &svg_resolvers()).ok()?;
     let px = raster_px(px);
     let scale = px as f32 / tree.size().width().max(tree.size().height()).max(1.);
     let mut pix = tiny_skia::Pixmap::new(px, px)?;
@@ -584,7 +591,13 @@ pub fn image_for_names(pack: &str, names: &[&str], px: u32) -> Option<Arc<Render
     let path = cached_path(key, || {
         let (root, t) = theme(&pack)?;
         let mut visited = vec![pack.clone()];
-        find_icon(&root, &t, names, px, &mut visited)
+        find_icon(&root, &t, names, px, &mut visited).or_else(|| {
+            // (Papirus-Light and Papirus-Dark hold little more than links into Papirus, and unpacking without administrator rights
+            // leaves the links out: the pack they belong to still has the icon)
+            let base = base_pack(&pack, &available_packs())?;
+            let (root, t) = theme(&base)?;
+            find_icon(&root, &t, names, px, &mut vec![pack.clone(), base])
+        })
     })?;
     decode(&path, px)
 }
@@ -752,7 +765,7 @@ mod tests {
     #[test]
     fn a_prewarmed_picture_can_cross_threads() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<Arc<gpui_kit::RenderImage>>();
+        assert_send_sync::<Arc<gpui::RenderImage>>();
         assert_send_sync::<Mutex<HashMap<(String, String, u32), Option<PathBuf>>>>();
     }
 
@@ -917,12 +930,21 @@ mod tests {
 
     #[test]
     fn special_folders_get_their_own_icon_names_without_leaking_to_subfolders() {
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\Downloads"))[0], "folder-downloads");
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\Documents"))[0], "folder-documents");
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\OneDrive\Pictures"))[0], "folder-pictures");
+        use rf_win::known::KnownFolder;
+        for (kind, parent, expected) in [
+            (KnownFolder::Downloads, r"C:\Users\x", "folder-downloads"),
+            (KnownFolder::Documents, r"C:\Users\x", "folder-documents"),
+            (KnownFolder::Pictures, r"C:\Users\x\OneDrive", "folder-pictures"),
+        ] {
+            // The name the folder has on this PC, which need not be the English one (issue 5506): OneDrive can name it in another
+            // language ("Documentos"), and a moved folder has any name, or none when it is a whole drive.
+            let path = kind.path();
+            let Some(name) = path.as_deref().and_then(Path::file_name) else { continue };
+            assert_eq!(special_folder_names(&Path::new(parent).join(name)).first(), Some(&expected), "{kind:?} is {name:?} here");
+            assert!(special_folder_names(&Path::new(r"C:\Users\x\Downloads").join(name)).is_empty(), "a nested {name:?} inside Downloads stays a plain folder");
+            assert!(special_folder_names(&Path::new(r"H:\Workspace\repo").join(name)).is_empty(), "project folders named {name:?} stay plain folders");
+        }
         assert!(special_folder_names(Path::new(r"C:\Users\x\Downloads\Subfolder")).is_empty(), "subfolders inside Downloads stay plain folders");
-        assert!(special_folder_names(Path::new(r"C:\Users\x\Downloads\Pictures")).is_empty(), "a nested Pictures inside Downloads stays a plain folder");
-        assert!(special_folder_names(Path::new(r"H:\Workspace\repo\Documents")).is_empty(), "project folders named Documents stay plain folders");
         assert!(special_folder_names(Path::new(r"C:\Users\x\Random")).is_empty());
     }
 
@@ -1036,6 +1058,15 @@ mod tests {
         let found = find_icon(&root, &t, FOLDER_NAMES, 32, &mut Vec::new()).unwrap();
         assert_eq!(found, root.join("places/scalable/folder.svg"), "32px folder lookup skips actions, symbolic and 16pt panel glyphs");
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn a_variant_falls_back_to_the_pack_it_belongs_to() {
+        let packs = ["Papirus", "Papirus-Dark", "Tela-circle"].map(String::from);
+        assert_eq!(base_pack("Papirus-Dark", &packs).as_deref(), Some("Papirus"));
+        for alone in ["Papirus", "Tela-circle", "Papirus-", "-Dark", ""] {
+            assert_eq!(base_pack(alone, &packs), None, "{alone}");
+        }
     }
 
     #[test]

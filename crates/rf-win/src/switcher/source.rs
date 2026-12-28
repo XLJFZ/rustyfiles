@@ -4,7 +4,7 @@
 //!   cheap facts the Alt+Tab walk needs (its style, its root owner, its last active popup); a visible one also gets its class,
 //!   title, size, cloak bits and process. No window is sent a message: titles are read the way the taskbar's list reads them.
 //! * [`desktops`] asks the virtual desktop manager (`IVirtualDesktopManager`, documented, in-process) for the windows that need it:
-//!   only those cloaked by the shell, usually a handful. It is COM, so it runs on the shell thread (`sta::call`, with a limit)
+//!   only those cloaked by the shell, usually a handful. It is COM, so it runs on a thread of its own (`sta::call_desktops`, with a limit)
 //!   unless the caller says [`ComRoute::CallingThread`] (the windowless probe, which has no shell thread and creates no window).
 //! * [`app_process`] finds the process a Store app's frame really belongs to (the frame is a window of `ApplicationFrameHost`; the
 //!   app's own window is a `CoreWindow` child of it), so that the program name, the icon and "windows of this app" are the app's.
@@ -16,21 +16,21 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetLastActivePopup, GetPropW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RemovePropW, SetPropW,
+    EnumChildWindows, EnumWindows, FindWindowExW, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetLastActivePopup, GetPropW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RemovePropW, SetPropW,
 };
 use windows::core::{BOOL, w};
 
 use super::rules::{Desktop, WindowFacts};
 
-/// How long the shell thread may take to answer the virtual desktop questions.
+/// How long that thread may take to answer the virtual desktop questions.
 pub const DESKTOP_LIMIT: Duration = Duration::from_millis(400);
 
 /// Where the COM calls run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComRoute {
-    /// On the shell STA thread through `sta::call` (what the app uses).
-    ShellThread,
+    /// On the STA thread kept for it, through `sta::call_desktops` (what the app uses).
+    OwnThread,
     /// On the calling thread, which becomes an apartment (the windowless probe: no shell thread, so no window at all).
     CallingThread,
 }
@@ -70,7 +70,7 @@ pub fn is_shell_window(h: isize) -> bool {
 
 // ---------------------------------------------------------------- the facts
 
-fn cloak_bits(h: HWND) -> u32 {
+pub(crate) fn cloak_bits(h: HWND) -> u32 {
     let mut v: u32 = 0;
     if unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() { v } else { 0 }
 }
@@ -109,6 +109,7 @@ fn facts_of(h: HWND) -> WindowFacts {
     if !visible {
         return f;
     }
+    f.off_taskbar = crate::tasklist::off_taskbar(raw);
     f.cloak = cloak_bits(h);
     f.minimized = unsafe { IsIconic(h) }.as_bool();
     f.class = class_of(h);
@@ -123,6 +124,12 @@ fn facts_of(h: HWND) -> WindowFacts {
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     f.pid = pid;
     f.shell_window = is_shell_window(raw);
+    if f.class.eq_ignore_ascii_case("ApplicationFrameWindow")
+        && f.ex_style & super::rules::WS_EX_TOPMOST != 0
+        && f.ex_style & (super::rules::WS_EX_NOACTIVATE | super::rules::WS_EX_TOOLWINDOW) == 0
+    {
+        f.immersive_fullscreen = crate::dock::fullscreen::window_band(h).is_some_and(crate::dock::fullscreen::is_immersive_app_band);
+    }
     f
 }
 
@@ -136,6 +143,20 @@ pub fn gather() -> Vec<WindowFacts> {
     let mut out: Vec<WindowFacts> = Vec::with_capacity(512);
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut Vec<WindowFacts> as isize));
+    }
+    // Full-screen Microsoft Store (UWP) apps live in higher Z-order bands (`ZBID_IMMERSIVE_*`), which `EnumWindows`
+    // omits for a desktop-band process. `FindWindowExW` still finds their `ApplicationFrameWindow` frames.
+    let mut cur: Option<HWND> = None;
+    for _ in 0..4096 {
+        let Ok(next) = (unsafe { FindWindowExW(None, cur, w!("ApplicationFrameWindow"), None) }) else { break };
+        if next.0.is_null() {
+            break;
+        }
+        let raw = next.0 as isize;
+        if !out.iter().any(|w| w.hwnd == raw) {
+            out.push(facts_of(next));
+        }
+        cur = Some(next);
     }
     out
 }
@@ -163,7 +184,7 @@ fn ask_desktops(hwnds: &[isize]) -> HashMap<isize, Desktop> {
     out
 }
 
-/// Where each of `hwnds` is. A window the manager could not answer for (or all of them, when the shell thread did not answer in
+/// Where each of `hwnds` is. A window the manager could not answer for (or all of them, when the thread did not answer in
 /// [`DESKTOP_LIMIT`]) is missing from the map, which the rules read as `Unknown`.
 pub fn desktops(hwnds: Vec<isize>, route: ComRoute) -> HashMap<isize, Desktop> {
     if hwnds.is_empty() {
@@ -171,7 +192,7 @@ pub fn desktops(hwnds: Vec<isize>, route: ComRoute) -> HashMap<isize, Desktop> {
     }
     match route {
         ComRoute::CallingThread => ask_desktops(&hwnds),
-        ComRoute::ShellThread => crate::sta::call(DESKTOP_LIMIT, move || ask_desktops(&hwnds)).unwrap_or_default(),
+        ComRoute::OwnThread => crate::sta::call_desktops(DESKTOP_LIMIT, move || ask_desktops(&hwnds)).unwrap_or_default(),
     }
 }
 
@@ -243,18 +264,36 @@ pub fn exe_of(pid: u32) -> Option<PathBuf> {
     crate::tasklist::exe_of(pid)
 }
 
-/// Whether `h` is on the current Windows virtual desktop (`false` if unknown, so launches do not jump to another desktop).
+/// Whether `h` is on the current Windows virtual desktop (`false` if unknown).
 pub fn is_on_current_virtual_desktop(h: isize) -> bool {
+    ask_desktop(h) == Ok(true)
+}
+
+/// Whether a folder opened from outside may go into the window `h`: it is on the desktop in front, so the launch does not jump to
+/// another one (issue 2033). On Windows 10 with no Explorer running (rustyfiles as the shell) nobody answers that: the class is not
+/// registered. The window is taken then. Counted as "unknown", every folder got a new window (issue 6943). Windows 11 (build 26300)
+/// answers without Explorer too.
+pub fn launch_may_use(h: isize) -> bool {
+    may_use(ask_desktop(h))
+}
+
+/// Any other error is a window whose desktop is unknown, and that one is left alone. Pure.
+fn may_use(answer: Result<bool, windows::core::HRESULT>) -> bool {
+    answer.unwrap_or_else(|code| code == windows::Win32::Foundation::REGDB_E_CLASSNOTREG)
+}
+
+fn ask_desktop(h: isize) -> Result<bool, windows::core::HRESULT> {
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
     use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
     if h == 0 {
-        return false;
+        return Ok(false);
     }
     crate::shell::ensure_com();
-    let Ok(mgr) = (unsafe { CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL) }) else {
-        return false;
+    let ask = || unsafe {
+        let mgr: IVirtualDesktopManager = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL)?;
+        mgr.IsWindowOnCurrentVirtualDesktop(hwnd(h))
     };
-    matches!(unsafe { mgr.IsWindowOnCurrentVirtualDesktop(hwnd(h)) }, Ok(b) if b.as_bool())
+    ask().map(|b| b.as_bool()).map_err(|e| e.code())
 }
 
 #[cfg(test)]
@@ -287,7 +326,7 @@ mod tests {
 
     #[test]
     fn no_desktop_questions_for_no_windows() {
-        assert!(desktops(Vec::new(), ComRoute::ShellThread).is_empty());
+        assert!(desktops(Vec::new(), ComRoute::OwnThread).is_empty());
         assert!(desktops(Vec::new(), ComRoute::CallingThread).is_empty());
     }
 
@@ -301,5 +340,14 @@ mod tests {
     #[test]
     fn zero_handle_is_not_on_current_virtual_desktop() {
         assert!(!is_on_current_virtual_desktop(0));
+        assert!(!launch_may_use(0));
+    }
+
+    #[test]
+    fn a_launch_uses_an_open_window_when_there_is_no_explorer_to_ask() {
+        use windows::Win32::Foundation::{E_FAIL, REGDB_E_CLASSNOTREG};
+        assert!(may_use(Err(REGDB_E_CLASSNOTREG)));
+        assert!(!may_use(Err(E_FAIL)), "unknown stays unknown");
+        assert!(may_use(Ok(true)) && !may_use(Ok(false)));
     }
 }

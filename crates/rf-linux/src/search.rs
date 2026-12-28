@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
-use rf_core::{Entry, attrs};
+use rf_core::Entry;
 
 #[path = "../../rf-win/src/search/matcher.rs"]
 mod matcher;
-pub(crate) use matcher::Matcher;
+// (pub: rf-app matches the members of an archive with it, issue 2993, as on Windows)
+pub use matcher::Matcher;
 
 /// Match recent paths by the same filename rules as indexed results.
 pub fn name_matcher(pattern: &str) -> impl Fn(&str) -> bool + use<> {
@@ -88,21 +89,27 @@ fn walk<'s>(sc: &rayon::Scope<'s>, sh: &'s Shared<'s>, dir: PathBuf) {
             break;
         }
         let Ok(de) = item else { continue };
-        // as the folder's own listing shows it (crate::platform::listing): a link is listed, with its own details, and not followed
-        let name = de.file_name().to_string_lossy().into_owned();
-        let link = de.file_type().is_ok_and(|ft| ft.is_symlink());
-        let Ok(meta) = de.metadata() else { continue };
-        let entry = crate::platform::listing::entry_from(&name, &meta, link);
         count += 1;
-        let a = entry.attrs;
-        if a & attrs::HIDDEN != 0 && !sh.include_hidden {
+        let file_name = de.file_name();
+        let name = file_name.to_string_lossy();
+        if !sh.include_hidden && name.starts_with('.') {
             continue;
         }
-        let path = de.path();
-        if entry.is_dir() && !link && !NOT_WALKED.iter().any(|n| path == Path::new(n)) {
-            subdirs.push(path.clone());
+        // read_dir usually knows the type already. Only a hit needs size, dates and permissions.
+        let Ok(kind) = de.file_type() else { continue };
+        if kind.is_dir() {
+            let path = de.path();
+            if !NOT_WALKED.iter().any(|n| path == Path::new(n)) {
+                subdirs.push(path);
+            }
         }
-        if sh.matcher.is_match(&entry.name) {
+        if sh.matcher.is_match(&name) {
+            // A symlink is listed (never recursed into above), resolving its target metadata so
+            // symlinks to directories open as folders inside rustyfiles; broken symlinks fall back to lstat.
+            let link = kind.is_symlink();
+            let path = de.path();
+            let Ok(meta) = (if link { std::fs::metadata(&path).or_else(|_| de.metadata()) } else { de.metadata() }) else { continue };
+            let entry = crate::platform::listing::entry_from(&name, &meta, link);
             if sh.reserved.fetch_add(1, Ordering::Relaxed) >= sh.max {
                 sh.stop.store(true, Ordering::Relaxed);
                 break;
@@ -176,7 +183,8 @@ pub fn search(
         on_batch(b);
     };
     std::thread::scope(|ts| {
-        let walker = ts.spawn(|| {
+        // Let the last sender drop with the walk. An empty result should not wait for the cancellation timer.
+        let walker = ts.spawn(move || {
             if max > 0 {
                 let sh = &shared;
                 pool.scope(|sc| walk(sc, sh, q.root.clone()));
@@ -189,14 +197,7 @@ pub fn search(
             }
             match rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(b) => emit(b, was_cancelled),
-                Err(RecvTimeoutError::Timeout) => {
-                    if walker.is_finished() {
-                        while let Ok(b) = rx.try_recv() {
-                            emit(b, was_cancelled);
-                        }
-                        break;
-                    }
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
@@ -268,6 +269,19 @@ mod tests {
         assert_eq!(n, vec!["Report.TXT", "deep_report.md", "loop_report", "report2.txt"]);
         let (n, _) = run(&root, "report", 100, true);
         assert_eq!(n, vec![".report_dot", "Report.TXT", "deep_report.md", "loop_report", "report2.txt", "report_cached.txt"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_name_miss_still_descends_into_directories_and_counts_skipped_names() {
+        let root = tree("selective");
+        std::fs::write(root.join(".hidden"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), root.join("broken.link")).unwrap();
+        let (names, stats) = run(&root, "deep_report", 100, false);
+        assert_eq!(names, ["deep_report.md"]);
+        assert_eq!((stats.dirs_scanned, stats.entries_scanned), (5, 12));
+        assert_eq!(run(&root, "broken", 100, false).0, ["broken.link"]);
+        assert_eq!(run(&root, "absent", 100, false).1.hits, 0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

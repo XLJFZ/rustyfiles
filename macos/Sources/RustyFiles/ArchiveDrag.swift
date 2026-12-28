@@ -85,6 +85,7 @@ final class ArchivePromises: NSObject, NSFilePromiseProviderDelegate, @unchecked
             _ = try p.archive.extract(innerPaths: [p.inner], dest: scratch.path)
             try FileManager.default.moveItem(at: scratch.appendingPathComponent(p.inner), to: url)
             try? FileManager.default.removeItem(at: scratch)
+            _ = recheckLinks(dest: url.deletingLastPathComponent().path, items: [url.path])
             completionHandler(nil)
         } catch {
             completionHandler(error)

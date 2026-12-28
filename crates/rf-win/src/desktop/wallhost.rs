@@ -1,5 +1,5 @@
 //! The shell-mode live wallpaper host (issues #1310, #961, #332): gives live wallpaper apps
-//! (Wallpaper Engine, Lively Wallpaper, Welpeper Live, Sucrose, Rainmeter) the `Progman` / `WorkerW` window
+//! (Wallpaper Engine, Lively Wallpaper, Welpeper Live, FrameRust, Sucrose, Rainmeter) the `Progman` / `WorkerW` window
 //! hierarchy they expect when Explorer is not running, without calling `SetShellWindow`.
 //!
 //! WHY NOT `SetShellWindow`: rustyfiles' shell mode detection (`shellhost::mode`), `rf-shellguard`,
@@ -239,10 +239,12 @@ fn host_lock() -> std::sync::MutexGuard<'static, Option<HostHandle>> {
     HOST.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Our shell-mode `Progman` handle while the host is running, `None` otherwise. Lock-free.
+/// The window of the running host that the desktop's own windows sit directly above, `None` when it is not running. Lock-free.
+/// Our `Progman`, or the `WorkerW` of [`ensure_icons`] above it once that is there (as in [`explorer_desktop_anchor`]): placed
+/// directly above `Progman`, the desktop came under that `WorkerW`, which nobody sees and which took every click on the icons.
 pub fn anchor_hwnd() -> Option<isize> {
     let h = PROGMAN_HWND.load(Ordering::Acquire);
-    (h != 0).then_some(h)
+    (h != 0).then(|| live_icons().unwrap_or(h))
 }
 
 /// Whether the shell-mode wallpaper host is currently running.
@@ -1150,7 +1152,8 @@ unsafe extern "system" fn worker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 /// The program a running process file belongs to, when it is one of the live wallpaper programs that look for the desktop's `WorkerW`:
 /// Wallpaper Engine's player (`wallpaper32.exe`, `wallpaper64.exe`), Lively (its main program and its players all begin with
-/// `lively`) and Welpeper Live (its program and its variants begin with `welpeper`). Compared without case; anything else is `None`.
+/// `lively`), Welpeper Live (its program and its variants begin with `welpeper`), and FrameRust (`frame-rust.exe`, `frame-tools.exe`).
+/// Compared without case; anything else is `None`.
 pub fn wallpaper_app_of(exe_name: &str) -> Option<&'static str> {
     let e = exe_name.to_ascii_lowercase();
     if e == "wallpaper32.exe" || e == "wallpaper64.exe" {
@@ -1159,6 +1162,10 @@ pub fn wallpaper_app_of(exe_name: &str) -> Option<&'static str> {
         Some("Lively")
     } else if e.starts_with("welpeper") && e.ends_with(".exe") {
         Some("Welpeper Live")
+    } else if e == "frame-rust.exe" || e == "frame-tools.exe" {
+        Some("FrameRust")
+    } else if e == "rustywallpaper.exe" || e == "rustywallpaper-engine.exe" {
+        Some("RustyWallpaper")
     } else {
         None
     }
@@ -1206,9 +1213,16 @@ mod tests {
         assert_eq!(super::wallpaper_app_of("Lively.PlayerWebView2.exe"), Some("Lively"));
         assert_eq!(super::wallpaper_app_of("WelpeperLive.exe"), Some("Welpeper Live"));
         assert_eq!(super::wallpaper_app_of("welpeper-live.EXE"), Some("Welpeper Live"));
+        assert_eq!(super::wallpaper_app_of("frame-rust.exe"), Some("FrameRust"));
+        assert_eq!(super::wallpaper_app_of("Frame-Tools.EXE"), Some("FrameRust"));
+        assert_eq!(super::wallpaper_app_of("rustywallpaper.exe"), Some("RustyWallpaper"));
+        assert_eq!(super::wallpaper_app_of("RustyWallpaper-Engine.EXE"), Some("RustyWallpaper"));
         // the Steam UI of Wallpaper Engine and unrelated names are not players
         assert_eq!(super::wallpaper_app_of("wallpaperui.exe"), None);
         assert_eq!(super::wallpaper_app_of("wallpaper64.dll"), None);
+        assert_eq!(super::wallpaper_app_of("frame-rust.dll"), None);
+        assert_eq!(super::wallpaper_app_of("frame-other.exe"), None);
+        assert_eq!(super::wallpaper_app_of("rustywallpaper.dll"), None);
         assert_eq!(super::wallpaper_app_of("explorer.exe"), None);
     }
 
@@ -1353,6 +1367,19 @@ mod tests {
         let asked = |after: HWND| unsafe { FindWindowExW(None, Some(after), CLASS_WORKERW, PCWSTR::null()) }.map(|h| h.0 as isize).unwrap_or(0);
         println!("progman {:#x}, icons {icons:#x}, worker {worker:#x}; the next WorkerW under icons: {:#x}", progman.0 as isize, asked(icons_h));
         assert_eq!(asked(icons_h), worker, "the next WorkerW under the one with SHELLDLL_DefView is the wallpaper's");
+        // the desktop's own windows stay above all three when they are put back in place: under the one with SHELLDLL_DefView, which
+        // draws nothing but takes the mouse, no icon could be clicked
+        let cover = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0), w!("STATIC"), PCWSTR::null(), WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0), 0, 0, 1, 1, None, None, None, None)
+        }
+        .expect("a window of the desktop");
+        crate::desktop::cover::prepare(cover.0 as isize).unwrap();
+        for _ in 0..3 {
+            crate::desktop::cover::reinsert_all();
+            assert_eq!(prev_of(icons).map(|(p, _)| p), Some(cover.0 as isize), "the desktop is directly above the WorkerW with SHELLDLL_DefView");
+            assert_eq!(asked(icons_h), worker);
+        }
+        let _ = unsafe { DestroyWindow(cover) };
         // a program that sends 0x052C again (Wallpaper Engine repeats it) changes nothing
         let _ = spawn();
         assert_eq!((WORKER_HWND.load(Ordering::Acquire), ICONS_HWND.load(Ordering::Acquire)), (worker, icons));

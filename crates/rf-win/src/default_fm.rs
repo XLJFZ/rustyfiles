@@ -22,12 +22,49 @@ fn set_shell_class_verb(base: &Key, exe: &str, clsid: &str, shell_name: &str) ->
     set_command(base, &format!(r"{clsid}\shell\open\command"), &format!("\"{exe}\" \"{shell_name}\""))
 }
 
+/// Packaged Codex can open a folder directly but fails to reveal a file with only Folder registered
+/// (issue 5543). Fill an unused Directory verb without taking over another program's choice.
+fn add_directory_open(base: &Key, classes_root: &str, command: &str) -> anyhow::Result<bool> {
+    let shell = base.create(r"Directory\shell")?;
+    let default = shell.get_string("").unwrap_or_default();
+    if !default.is_empty() && !default.eq_ignore_ascii_case("open") {
+        return Ok(false);
+    }
+    let backup = backup_key(classes_root);
+    if shell.open("open").is_ok() {
+        // Only update an existing command when we wrote it and the executable moved.
+        let Ok(saved) = CURRENT_USER.open(&backup).and_then(|k| k.get_string("AutoDirectory")) else { return Ok(false) };
+        if verb_command(classes_root, r"Directory\shell\open").as_deref() != Some(saved.as_str()) {
+            return Ok(false);
+        }
+        if saved == command && default.eq_ignore_ascii_case("open") {
+            return Ok(false);
+        }
+    } else if let Ok(machine) = windows_registry::LOCAL_MACHINE.open(format!(r"{classes_root}\Directory\shell")) {
+        let verb = machine.get_string("").unwrap_or_default();
+        if machine.open("open").is_ok() || !["", "none", "open"].iter().any(|v| verb.eq_ignore_ascii_case(v)) {
+            return Ok(false);
+        }
+    }
+    let backup = CURRENT_USER.create(backup)?;
+    if backup.get_string("Saved").is_err() {
+        backup.set_string("ShellDefault", &default)?;
+        backup.set_string("OpenCommand", "")?;
+        backup.set_string("Saved", "1")?;
+    }
+    backup.set_string("AutoDirectory", command)?;
+    shell.create(r"open\command")?.set_string("", command)?;
+    shell.set_string("", "open")?;
+    Ok(true)
+}
+
 /// Registers `exe` under `classes_root` (normally `CLASSES`; tests pass a scratch key).
 pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     let base = CURRENT_USER.create(classes_root)?;
     let cmd = format!("\"{exe}\" \"%1\"");
     set_command(&base, r"Folder\shell\open\command", &cmd)?;
     set_command(&base, r"Folder\shell\explore\command", &cmd)?;
+    add_directory_open(&base, classes_root, &cmd)?;
     set_command(&base, &format!(r"{WIN_E_CLSID}\shell\opennewwindow\command"), &format!("\"{exe}\""))?;
     for (clsid, shell_name) in SHELL_CLASS_VERBS {
         set_shell_class_verb(&base, exe, clsid, shell_name)?;
@@ -46,7 +83,10 @@ pub fn register_app(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     // (Windows shows this as the archives' type, in Explorer's Type column: in the interface's language, issue 1450's search)
     p.set_string("", type_name())?;
     // the zip folder icon, not ours: archives must still look like archives
-    base.create(format!(r"{PROGID}\DefaultIcon"))?.set_expand_string("", r"%SystemRoot%\system32\zipfldr.dll")?;
+    let icon = base.create(format!(r"{PROGID}\DefaultIcon"))?;
+    if !keeps_icon(icon.get_string("").ok().as_deref()) {
+        icon.set_expand_string("", r"%SystemRoot%\system32\zipfldr.dll")?;
+    }
     // a plain command: `DelegateExecute` (needed above to beat HKLM's) would make Windows list
     // this handler as File Explorer
     let _ = base.remove_tree(format!(r"{PROGID}\shell"));
@@ -54,7 +94,9 @@ pub fn register_app(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     // the name and icon "Open with" / Default apps show for this handler
     let app = base.create(format!(r"{PROGID}\Application"))?;
     app.set_string("ApplicationName", "rustyfiles")?;
-    app.set_string("ApplicationIcon", format!("\"{exe}\",0"))?;
+    // (an update registers again: the icon chosen in Settings stays, as long as its file is there)
+    let chosen = app.get_string("ApplicationIcon").ok().filter(|v| is_chosen_icon(v));
+    app.set_string("ApplicationIcon", chosen.unwrap_or_else(|| app_icon_value(exe)))?;
     app.set_string("ApplicationCompany", "rustyfiles")?;
     for e in ARCHIVE_EXTS {
         base.create(format!(r"{e}\OpenWithProgids"))?.set_string(PROGID, "")?;
@@ -72,6 +114,44 @@ pub fn register_app(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+
+/// `file`'s first icon, the way the registry names it.
+fn app_icon_value(file: &str) -> String {
+    format!("\"{file}\",0")
+}
+
+/// Whether an `ApplicationIcon` is one that was chosen in Settings (not a rustyfiles.exe, here or where it was before an update)
+/// and can still be drawn.
+fn is_chosen_icon(value: &str) -> bool {
+    crate::tasklist::icon_resource(value).is_some_and(|(file, _)| !crate::app_icon::points_at_us(&file.to_string_lossy()) && file.exists())
+}
+
+/// Writes the icon chosen in Settings > "App icon" (`None`: the program's own) into our entry under "Open with" and in Windows'
+/// Default apps, which kept the program's own icon whatever was chosen (issue 5789). True when it changed. Only an entry that is
+/// there gets it: choosing an icon registers nothing.
+pub fn set_app_icon(icon: Option<&str>, classes_root: &str) -> bool {
+    // (the program that the entry opens: not always the one that runs, a portable copy can be beside an installed one)
+    let Some(exe) = verb_command(classes_root, &format!(r"{PROGID}\shell\open")).as_deref().and_then(program_of) else { return false };
+    let Ok(app) = CURRENT_USER.options().read().write().open(format!(r"{classes_root}\{PROGID}\Application")) else { return false };
+    let wanted = match icon.map(str::trim).filter(|i| !i.is_empty()) {
+        Some(i) => app_icon_value(i),
+        None => app_icon_value(&exe.to_string_lossy()),
+    };
+    if app.get_string("ApplicationIcon").is_ok_and(|v| v.eq_ignore_ascii_case(&wanted)) {
+        return false;
+    }
+    app.set_string("ApplicationIcon", wanted).is_ok()
+}
+
+/// Whether the archives' icon as it is registered stays: one is there, ours or one that the user put in its place.
+///
+/// WHY: every update registers again, and it wrote the zip folder icon over the user's own (issue 4877). An icon whose file is gone
+/// (its program was uninstalled) shows as a blank page, so that one is replaced. A value that names no full path cannot be told and
+/// stays.
+fn keeps_icon(value: Option<&str>) -> bool {
+    let Some((file, _)) = value.and_then(|v| crate::tasklist::icon_resource(&crate::localized::expand_env(v))) else { return false };
+    !file.is_absolute() || file.exists()
+}
 
 /// True when the archive app registration points at `exe`.
 /// The archives' type name as Windows shows it, in the interface's language.
@@ -105,6 +185,9 @@ pub fn add_archives(exe: &str, classes_root: &str) -> bool {
     let added = !app_registered(exe, classes_root) && register_app(exe, classes_root).is_ok();
     let mut class_verbs = false;
     if let Ok(base) = CURRENT_USER.create(classes_root) {
+        if let Some(command) = verb_command(classes_root, r"Folder\shell\open") {
+            class_verbs |= add_directory_open(&base, classes_root, &command).unwrap_or(false);
+        }
         for (clsid, shell_name) in SHELL_CLASS_VERBS {
             if verb_command(classes_root, &format!(r"{clsid}\shell\open")).is_none_or(|c| c.trim().is_empty()) {
                 class_verbs |= set_shell_class_verb(&base, exe, clsid, shell_name).is_ok();
@@ -157,6 +240,13 @@ pub fn other_folder_handler(classes_root: &str) -> Option<OtherHandler> {
 pub fn take_over_folders(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     let base = CURRENT_USER.create(classes_root)?;
     let backup = CURRENT_USER.create(backup_key(classes_root))?;
+    // An explicit takeover may follow an automatic registration that another program replaced.
+    if let Ok(saved) = backup.get_string("AutoDirectory") {
+        if verb_command(classes_root, r"Directory\shell\open").as_deref() != Some(saved.as_str()) {
+            backup.remove_value("Saved")?;
+        }
+        backup.remove_value("AutoDirectory")?;
+    }
     for (class, default_name, open_name, saved_name) in HANDLER_CLASSES {
         // `Directory` always, as before. `Drive` only where another program stands: with no key of the user's there, a drive opens
         // through `Folder`, which is ours already, and a key made here would only be one more thing to undo.
@@ -370,6 +460,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn directory_open_for_packaged_apps_is_reversible() {
+        let root = format!(r"Software\rustyfiles-test-directory-{}\Classes", std::process::id());
+        let base = CURRENT_USER.create(&root).unwrap();
+        let shell = base.create(r"Directory\shell").unwrap();
+        let exe = r"C:\Program Files\rustyfiles.exe";
+        let command = format!(r#""{exe}" "%1""#);
+        enable(exe, &root).unwrap();
+        assert_eq!(shell.get_string("").unwrap(), "open");
+        assert_eq!(shell.open(r"open\command").unwrap().get_string("").unwrap(), command);
+        assert!(base.open(r"Drive\shell").is_err());
+        enable(exe, &root).unwrap();
+        disable(&root).unwrap();
+        assert!(shell.get_string("").is_err());
+        assert!(shell.open("open").is_err());
+
+        // An older install has only Folder. A later choice of another handler must survive disable.
+        set_command(&base, r"Folder\shell\open\command", &command).unwrap();
+        assert!(add_archives(exe, &root));
+        assert_eq!(shell.open(r"open\command").unwrap().get_string("").unwrap(), command);
+        assert!(!add_archives(exe, &root));
+        shell.create(r"open\command").unwrap().set_string("", "other.exe %1").unwrap();
+        disable(&root).unwrap();
+        assert_eq!(shell.open(r"open\command").unwrap().get_string("").unwrap(), "other.exe %1");
+        let _ = CURRENT_USER.remove_tree(software_root(&root));
+    }
+
+    #[test]
+    fn enabling_leaves_existing_directory_verbs_alone() {
+        let root = format!(r"Software\rustyfiles-test-verbs-{}\Classes", std::process::id());
+        let shell = CURRENT_USER.create(format!(r"{root}\Directory\shell")).unwrap();
+        let exe = r"C:\x\rustyfiles.exe";
+        shell.set_string("", "custom").unwrap();
+        enable(exe, &root).unwrap();
+        assert_eq!(shell.get_string("").unwrap(), "custom");
+        assert!(shell.open("open").is_err());
+        shell.remove_value("").unwrap();
+        shell.create(r"open\command").unwrap().set_string("DelegateExecute", "other").unwrap();
+        add_archives(exe, &root);
+        disable(&root).unwrap();
+        let k = shell.open(r"open\command").unwrap();
+        assert_eq!(k.get_string("DelegateExecute").unwrap(), "other");
+        assert!(k.get_string("").is_err());
+        let _ = CURRENT_USER.remove_tree(software_root(&root));
+    }
+
+    #[test]
     fn enable_disable_in_scratch_key() {
         let root = format!(r"Software\rustyfiles-test-{}\Classes", std::process::id());
         enable(r"C:\x\rustyfiles.exe", &root).unwrap();
@@ -429,6 +565,67 @@ mod tests {
         assert!(!should_forward_to_explorer(r"C:\Windows"));
     }
 
+    /// Issue 5789: "Open with" and Default apps show the icon chosen in Settings, also after an update, and the program's own again
+    /// when the choice is taken back.
+    #[test]
+    fn open_with_shows_the_chosen_app_icon() {
+        let root = format!(r"Software\rustyfiles-openwith-{}\Classes", std::process::id());
+        let key = format!(r"{root}\{PROGID}\Application");
+        let icon = || CURRENT_USER.open(&key).unwrap().get_string("ApplicationIcon").unwrap();
+        // (a program with an icon that is on every PC)
+        let folder = format!(r"{}\explorer.exe", std::env::var("WINDIR").unwrap());
+        assert!(!set_app_icon(Some(&folder), &root));
+        assert!(CURRENT_USER.open(&key).is_err(), "choosing an icon registers nothing");
+        enable(r"C:\x\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), r#""C:\x\rustyfiles.exe",0"#);
+        assert!(set_app_icon(Some(&folder), &root));
+        assert_eq!(icon(), format!("\"{folder}\",0"));
+        assert!(!set_app_icon(Some(&folder), &root), "nothing to do the second time");
+        enable(r"C:\y\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), format!("\"{folder}\",0"), "an update keeps it");
+        assert!(set_app_icon(None, &root));
+        assert_eq!(icon(), r#""C:\y\rustyfiles.exe",0"#, "the program that the entry opens now");
+        enable(r"C:\z\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), r#""C:\z\rustyfiles.exe",0"#, "the program's own icon follows the program");
+        // the chosen file was deleted: the program's own rather than a blank page
+        assert!(set_app_icon(Some(r"Z:\gone\mine.ico"), &root));
+        enable(r"C:\z\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), r#""C:\z\rustyfiles.exe",0"#);
+        disable(&root).unwrap();
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
+
+    /// Issue 4877: an icon the user gave the archives is still there after an update, which registers again.
+    #[test]
+    fn an_update_keeps_the_users_own_archive_icon() {
+        let root = format!(r"Software\rustyfiles-icon-{}\Classes", std::process::id());
+        let key = format!(r"{root}\{PROGID}\DefaultIcon");
+        let icon = || CURRENT_USER.open(&key).unwrap().get_string("").unwrap();
+        let zip = r"%SystemRoot%\system32\zipfldr.dll";
+        enable(r"C:\x\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), zip, "a new registration has the zip folder icon");
+        // (a program with an icon that is on every PC)
+        let own = format!(r#""{}\explorer.exe",0"#, std::env::var("WINDIR").unwrap());
+        CURRENT_USER.create(&key).unwrap().set_string("", &own).unwrap();
+        enable(r"C:\y\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), own);
+        assert_eq!(verb_command(&root, &format!(r"{PROGID}\shell\open")).as_deref(), Some(r#""C:\y\rustyfiles.exe" "%1""#), "the rest is written again");
+        // its program was uninstalled: the zip folder icon rather than a blank page
+        CURRENT_USER.create(&key).unwrap().set_string("", r#""Z:\uninstalled\WinRAR.exe",0"#).unwrap();
+        enable(r"C:\y\rustyfiles.exe", &root).unwrap();
+        assert_eq!(icon(), zip);
+        disable(&root).unwrap();
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
+
+    #[test]
+    fn an_archive_icon_that_can_be_shown_is_kept() {
+        assert!(!keeps_icon(None) && !keeps_icon(Some("")) && !keeps_icon(Some("  ")));
+        assert!(keeps_icon(Some(r"%WINDIR%\explorer.exe")) && keeps_icon(Some(r"%WINDIR%\explorer.exe,-100")));
+        assert!(keeps_icon(Some("imageres.dll,-174")), "found by Windows itself");
+        assert!(!keeps_icon(Some(r"Z:\uninstalled\WinRAR.exe,0")));
+    }
+
     #[test]
     fn a_registration_from_before_an_archive_type_was_added_gains_it() {
         let root = format!(r"Software\rustyfiles-types-{}\Classes", std::process::id());
@@ -460,6 +657,7 @@ mod tests {
         std::fs::copy(&me, &fake).unwrap();
         assert!(heal(&fake.display().to_string(), &root));
         assert_eq!(registered_exe(&root), Some(fake.clone()));
+        assert_eq!(verb_command(&root, r"Directory\shell\open"), verb_command(&root, r"Folder\shell\open"));
         assert!(!heal(&fake.display().to_string(), &root)); // already fine
         let _ = CURRENT_USER.remove_tree(format!(r"Software\rustyfiles-heal-{}", std::process::id()));
         let _ = std::fs::remove_file(&fake);

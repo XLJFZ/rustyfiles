@@ -136,8 +136,12 @@ mod tests {
         let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
         let mut data = vec![0; 120 * 100 * 4];
         let result = fill(&factory, &path, (240, 200), (120, 100), &mut data);
+        let decoded = decode_sized(&path, 120);
         let _ = std::fs::remove_file(&path);
         result.unwrap();
+        let (preview, original) = decoded.unwrap();
+        assert_eq!(original, (240, 200));
+        assert_eq!((preview.width, preview.height), (120, 100));
         let pixel = |x: usize, y: usize| {
             let i = (y * 120 + x) * 4;
             (data[i + 2] > 80, data[i + 1] > 80, data[i] > 80)

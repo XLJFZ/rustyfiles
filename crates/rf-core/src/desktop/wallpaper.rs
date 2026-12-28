@@ -296,7 +296,7 @@ impl Tracker {
                 let b = normalized_monitors(&now, &stamps);
                 let monitors = a.iter().map(|e| (&e.0, e.1)).ne(b.iter().map(|e| (&e.0, e.1)));
                 let pictures = a.iter().map(|e| &e.2).ne(b.iter().map(|e| &e.2));
-                let rewritten = !pictures && a.iter().map(|e| e.3).ne(b.iter().map(|e| e.3));
+                let rewritten = a.len() == b.len() && a.iter().zip(b.iter()).any(|(x, y)| x.2 == y.2 && x.3 != y.3);
                 Changed {
                     first: false,
                     monitors,
@@ -577,6 +577,34 @@ mod tests {
         let mut w = mk(r"D:\b.png", Position::Fit, Rgb(1, 2, 3));
         w.monitors.push(MonitorWallpaper { device: "C".into(), rect: Rect::new(1920, 0, 3840, 1080), picture: Some(PathBuf::from(r"D:\b.png")) });
         assert!(t.update(w, &stamps).unwrap().monitors);
+    }
+
+    #[test]
+    fn tracker_reports_in_place_rewrite_even_when_another_monitor_changes_path() {
+        let stamps = FakeStamps(std::cell::RefCell::new(vec![
+            (PathBuf::from(r"D:\a.png"), FileStamp { modified_ms: 10, size: 5 }),
+            (PathBuf::from(r"D:\same.jpg"), FileStamp { modified_ms: 20, size: 7 }),
+            (PathBuf::from(r"D:\b.png"), FileStamp { modified_ms: 30, size: 9 }),
+        ]));
+        let mk = |p0: &str, p1: &str| Wallpaper {
+            source: Source::DesktopWallpaperCom,
+            monitors: vec![
+                MonitorWallpaper { device: "M1".into(), rect: Rect::new(0, 0, 1920, 1080), picture: Some(PathBuf::from(p0)) },
+                MonitorWallpaper { device: "M2".into(), rect: Rect::new(1920, 0, 3840, 1080), picture: Some(PathBuf::from(p1)) },
+            ],
+            position: Position::Fill,
+            position_assumed: false,
+            background: Rgb(0, 0, 0),
+            kind: BackgroundKind::Picture,
+            slideshow: None,
+            per_desktop: Vec::new(),
+        };
+        let mut t = Tracker::default();
+        assert!(t.update(mk(r"D:\a.png", r"D:\same.jpg"), &stamps).unwrap().first);
+        // M1 changes to a new path while M2's file is rewritten in place.
+        stamps.0.borrow_mut()[1].1 = FileStamp { modified_ms: 99, size: 8 };
+        let c = t.update(mk(r"D:\b.png", r"D:\same.jpg"), &stamps).unwrap();
+        assert!(c.pictures && c.rewritten);
     }
 
     #[allow(clippy::too_many_arguments)]

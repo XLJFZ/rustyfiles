@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::organize::safety::norm;
 use rf_core::organize::store::{LoadOutcome, RulesFile};
 use rf_core::organize::{FileFact, FileKind, Plan, PlanContext, ProtectedPaths, Rule, Step};
@@ -118,6 +118,50 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut RulesFile)) {
     save(cx);
     auto::sync(cx);
     cx.refresh_windows();
+}
+
+/// The rules follow a folder renamed or moved in rustyfiles, as the pins do (`places::pins_follow`): the (old, new) paths of one batch.
+pub fn follow(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
+    let mut rules = state(cx).file.rules.clone();
+    if followed(&mut rules, pairs) {
+        update(cx, move |file| file.rules = rules);
+    }
+}
+
+/// [`follow`] on the rules themselves: the folder a rule looks at and the one it moves to. Whether any did. Every path is looked up
+/// once, so two folders may take each other's names.
+fn followed(rules: &mut [Rule], pairs: &[(PathBuf, PathBuf)]) -> bool {
+    use rf_core::organize::Action;
+    let goes = |old: &Path| {
+        // (the nearest one, when a folder and something in it were both renamed)
+        let (from, to) = pairs.iter().filter(|(from, _)| old.starts_with(from)).max_by_key(|(from, _)| from.as_os_str().len())?;
+        crate::places::pins_after(&[old.to_path_buf()], from, Some(to))?.pop()
+    };
+    let mut changed = false;
+    for rule in rules {
+        if let Some(new) = goes(&rule.folder) {
+            rule.folder = new;
+            changed = true;
+        }
+        match &mut rule.action {
+            Action::MoveTo { folder } => {
+                if let Some(new) = goes(folder) {
+                    *folder = new;
+                    changed = true;
+                }
+            }
+            Action::MoveToTemplate { template } => {
+                // (a brace in the folder's new name would be read as a placeholder: the rule stays as it was)
+                let before = template.matches(['{', '}']).count();
+                if let Some(new) = goes(Path::new(template)).map(|p| p.to_string_lossy().into_owned()).filter(|t| t.matches(['{', '}']).count() == before) {
+                    *template = new;
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
 }
 
 /// The page has shown the problem: it goes away. Not while rules cannot be saved: that has to
@@ -343,10 +387,6 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
         Layer::Preview(e) => e.clone().into_any_element(),
         Layer::Editor(e) => e.clone().into_any_element(),
     })
-}
-
-pub fn is_open(window: &Window, cx: &App) -> bool {
-    cx.try_global::<Host>().and_then(|h| h.0.as_ref()).is_some_and(|(handle, _, _)| *handle == window.window_handle())
 }
 
 /// Opens the rule editor: a new rule (`rule` is its starting point, e.g. the starter) or the

@@ -95,29 +95,33 @@ pub fn set_units(u: Option<Units>) {
 
 /// The size names of a language by its code, the Windows app's ("ru-RU") or the Mac's ("ru"), where it has its own: the Cyrillic
 /// ones, and Polish "B" with a decimal comma ("1,50 MB", "512 B"; one word for bytes, "bajtów", would be wrong after 2, 3 and 4).
-/// Pure.
+/// Arabic has its own words too, with a decimal point and one word for bytes after every number, as Windows writes them; its IEC
+/// names stay Latin. Persian and Hebrew keep the usual names. Pure.
 pub fn units_for(code: &str) -> Option<Units> {
     const LATIN: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     const LATIN_IEC: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     const CYR: [&str; 5] = ["КБ", "МБ", "ГБ", "ТБ", "ПБ"];
     const CYR_IEC: [&str; 5] = ["КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"];
+    const ARABIC: [&str; 5] = ["كيلوبايت", "ميغابايت", "غيغابايت", "تيرابايت", "بيتابايت"];
     // (exact codes: a Latin-script Serbian, "sr-Latn", must not get the Cyrillic names; the Mac's "sr" is Cyrillic)
-    let (bytes, units, iec) = match code {
-        "ru-RU" | "ru" | "uk-UA" | "uk" | "be-BY" | "be" => ("байт", CYR, CYR_IEC),
-        "bg" => ("байта", CYR, CYR_IEC),
-        "sr-Cyrl" | "sr" => ("бајтова", CYR, CYR_IEC),
-        "pl-PL" | "pl" => ("B", LATIN, LATIN_IEC),
+    let (bytes, units, iec, mark) = match code {
+        "ru-RU" | "ru" | "uk-UA" | "uk" | "be-BY" | "be" => ("байт", CYR, CYR_IEC, ','),
+        "bg" => ("байта", CYR, CYR_IEC, ','),
+        "sr-Cyrl" | "sr" => ("бајтова", CYR, CYR_IEC, ','),
+        "pl-PL" | "pl" => ("B", LATIN, LATIN_IEC, ','),
+        "ar" => ("بايت", ARABIC, LATIN_IEC, '.'),
         _ => return None,
     };
-    Some(Units { bytes, units, iec, mark: ',' })
+    Some(Units { bytes, units, iec, mark })
 }
 
 /// The words of the relative times ("5 minutes ago"), in the UI language.
 ///
 /// This crate has no translation table of its own (the texts live in `rf-app`), so the app hands the words over instead of a
 /// flag: `set_english` alone made every language but Turkish say "3 h ago". The function is asked for a template ("{n} min ago",
-/// "vor {n} Min.", "3 分钟前") and puts the number in where `{n}` stands.
-pub type RelativeWords = fn(Relative) -> &'static str;
+/// "vor {n} Min.", "3 分钟前") and puts the number in where `{n}` stands. It is given the number too, because in some languages
+/// the word changes with it (Arabic), and a template without `{n}` is shown as it is.
+pub type RelativeWords = fn(Relative, i64) -> &'static str;
 
 static RELATIVE_WORDS: std::sync::OnceLock<RelativeWords> = std::sync::OnceLock::new();
 
@@ -163,17 +167,77 @@ fn turkish_relative(kind: Relative) -> &'static str {
 /// Turkish by `en` (the flag `set_english` sets).
 fn relative(kind: Relative, n: i64, en: bool) -> String {
     let template = match RELATIVE_WORDS.get() {
-        Some(f) => f(kind),
+        Some(f) => f(kind, n),
         None if en => english_relative(kind),
         None => turkish_relative(kind),
     };
     template.replace("{n}", &n.to_string())
 }
 
+/// A relative time in the UI language's words, for a place that counts the time itself (the Start panel's recent documents): the
+/// same text as the file list's, "5 min ago", "vor 5 Min.", "منذ 5 دقائق", so the number and "ago" stand where the language puts them.
+pub fn ago(kind: Relative, n: i64) -> String {
+    relative(kind, n, ENGLISH.load(Ordering::Relaxed))
+}
+
+/// The decimal mark sizes are written with in the interface language, for other numbers that should match them ("4,2 sn" beside
+/// "34,5 MB"): the language's own mark when it has one, a point in English, a comma otherwise (Turkish).
+pub fn decimal_mark() -> char {
+    match UNITS.read().ok().and_then(|g| g.as_ref().map(|u| u.mark)) {
+        Some(m) => m,
+        None if ENGLISH.load(Ordering::Relaxed) => '.',
+        None => ',',
+    }
+}
+
 /// "0 bayt", "512 bayt", "1,2 KB", "34,5 MB", "1,02 GB" (Turkish decimal comma).
 pub fn size(bytes: u64) -> String {
     let decimal = DECIMAL.load(Ordering::Relaxed);
     size_with(bytes, ENGLISH.load(Ordering::Relaxed), decimal, !decimal && IEC.load(Ordering::Relaxed))
+}
+
+/// [`size`] in one unit whatever the size, so that the sizes of a list compare at a glance (issue 5810). `step`: 0 bytes, 1 KB, 2 MB,
+/// 3 GB; `None`: the unit follows the size, as [`size`] has it.
+pub fn size_in_step(bytes: u64, step: Option<usize>) -> String {
+    let Some(step) = step else { return size(bytes) };
+    let decimal = DECIMAL.load(Ordering::Relaxed);
+    let own = UNITS.read().ok().and_then(|g| g.clone());
+    fixed_in(bytes, step, ENGLISH.load(Ordering::Relaxed), decimal, !decimal && IEC.load(Ordering::Relaxed), own.as_ref())
+}
+
+/// KB are whole and rounded up, as File Explorer's Size column has them; MB and GB have two decimals, rounded up too, so that a small
+/// file does not read as an empty one.
+fn fixed_in(bytes: u64, step: usize, en: bool, decimal: bool, iec: bool, own: Option<&Units>) -> String {
+    let step = step.min(5);
+    let unit = if step == 0 && bytes == 1 && en && own.is_none() { "byte" } else { unit_names(en, iec, own)[step] };
+    let mark = own.map_or(if en { '.' } else { ',' }, |o| o.mark);
+    // (a language with a comma of its own here, Russian or Polish, sets thousands apart with a space)
+    let group = if mark == '.' { ',' } else if own.is_some() { '\u{a0}' } else { '.' };
+    let parts: u128 = if step < 2 { 1 } else { 100 };
+    let base: u128 = if decimal { 1000 } else { 1024 };
+    let n = (u128::from(bytes) * parts).div_ceil(base.pow(step as u32));
+    let digits = (n / parts).to_string();
+    let mut s = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            s.push(group);
+        }
+        s.push(c);
+    }
+    if parts > 1 {
+        s.push_str(&format!("{mark}{:02}", n % parts));
+    }
+    format!("{s} {unit}")
+}
+
+/// The names of the units, bytes first.
+fn unit_names(en: bool, iec: bool, own: Option<&Units>) -> [&'static str; 6] {
+    if let Some(o) = own {
+        let names = if iec { &o.iec } else { &o.units };
+        return [o.bytes, names[0], names[1], names[2], names[3], names[4]];
+    }
+    let bytes = if en { "bytes" } else { "bayt" };
+    if iec { [bytes, "KiB", "MiB", "GiB", "TiB", "PiB"] } else { [bytes, "KB", "MB", "GB", "TB", "PB"] }
 }
 
 fn size_with(bytes: u64, en: bool, decimal: bool, iec: bool) -> String {
@@ -183,15 +247,7 @@ fn size_with(bytes: u64, en: bool, decimal: bool, iec: bool) -> String {
 
 fn size_in(bytes: u64, en: bool, decimal: bool, iec: bool, own: Option<&Units>) -> String {
     let base: f64 = if decimal { 1000.0 } else { 1024.0 };
-    let mut units: [&str; 6] = if iec {
-        [if en { "bytes" } else { "bayt" }, "KiB", "MiB", "GiB", "TiB", "PiB"]
-    } else {
-        [if en { "bytes" } else { "bayt" }, "KB", "MB", "GB", "TB", "PB"]
-    };
-    if let Some(o) = own {
-        let names = if iec { &o.iec } else { &o.units };
-        units = [o.bytes, names[0], names[1], names[2], names[3], names[4]];
-    }
+    let units = unit_names(en, iec, own);
     if (bytes as f64) < base {
         // ("1 byte", not "1 bytes")
         let word = if bytes == 1 && units[0] == "bytes" { "byte" } else { units[0] };
@@ -237,7 +293,21 @@ fn size_in(bytes: u64, en: bool, decimal: bool, iec: bool, own: Option<&Units>) 
 
 #[cfg(test)]
 mod units_tests {
-    use super::{size_in, units_for};
+    use super::{fixed_in, size_in, units_for};
+
+    /// Issue 5810: one unit for the whole column.
+    #[test]
+    fn a_size_in_a_fixed_unit_keeps_it_and_is_never_shown_as_nothing() {
+        let shown = |bytes: u64, step: usize| fixed_in(bytes, step, true, false, false, None);
+        assert_eq!([shown(0, 0), shown(1, 0), shown(1_234_567, 0)], ["0 bytes", "1 byte", "1,234,567 bytes"]);
+        assert_eq!([shown(0, 1), shown(1, 1), shown(1024, 1), shown(1025, 1)], ["0 KB", "1 KB", "1 KB", "2 KB"]);
+        assert_eq!([shown(1, 2), shown(1536 << 10, 2), shown(5 << 40, 2)], ["0.01 MB", "1.50 MB", "5,242,880.00 MB"]);
+        assert_eq!([shown(0, 3), shown(5 << 20, 3), shown(1536 << 20, 3)], ["0.00 GB", "0.01 GB", "1.50 GB"]);
+        assert!(shown(u64::MAX, 3).ends_with(" GB"));
+        assert_eq!(fixed_in(1_500_000, 1, true, true, false, None), "1,500 KB");
+        assert_eq!(fixed_in(1536 << 20, 2, false, false, true, None), "1.536,00 MiB");
+        assert_eq!(fixed_in(1536 << 20, 2, true, false, false, units_for("ru-RU").as_ref()), "1\u{a0}536,00 МБ");
+    }
 
     #[test]
     fn a_cyrillic_language_has_its_own_size_names_and_comma() {
@@ -260,6 +330,28 @@ mod units_tests {
         assert_eq!(units_for("sr"), units_for("sr-Cyrl"));
         assert!(units_for("zh-Hans").is_none());
         assert!(units_for("sr-Latn").is_none(), "Latin-script Serbian keeps KB, MB");
+    }
+
+    #[test]
+    fn arabic_has_its_own_size_names_and_keeps_the_decimal_point() {
+        let ar = units_for("ar").expect("Arabic has its own size names");
+        let shown = |bytes: u64| size_in(bytes, true, false, false, Some(&ar));
+        // one word for every number, as Windows writes it
+        assert_eq!(shown(0), "0 بايت");
+        assert_eq!(shown(1), "1 بايت");
+        assert_eq!(shown(1023), "1023 بايت");
+        // 100 and more has no decimals
+        assert_eq!(shown(340 << 10), "340 كيلوبايت");
+        assert_eq!(shown(1536 << 10), "1.50 ميغابايت");
+        assert_eq!(shown(2_254_857_830), "2.10 غيغابايت");
+        assert_eq!(shown(1536 << 30), "1.50 تيرابايت");
+        assert_eq!(shown(1536 << 40), "1.50 بيتابايت");
+        assert_eq!(size_in(1_500_000, true, true, false, Some(&ar)), "1.50 ميغابايت", "powers of 1000 have the same names");
+        assert_eq!(size_in(1536, true, false, true, Some(&ar)), "1.50 KiB", "the IEC names stay Latin");
+        // the others keep what they had
+        assert_eq!(units_for("ru-RU").unwrap().mark, ',');
+        assert_eq!(units_for("pl-PL").unwrap().mark, ',');
+        assert!(units_for("fa-IR").is_none() && units_for("he-IL").is_none(), "Persian and Hebrew keep KB, MB");
     }
 
     #[test]
@@ -425,8 +517,10 @@ mod tests {
         assert_eq!(datetime_with(now, DateStyle::Universal, now, false).len(), 16);
         // and once the UI language hands its words over, they are the ones every relative time says, whatever `en` holds.
         // (one value for the whole process, so the fallback above is asked for first, in this same test)
-        fn german(kind: Relative) -> &'static str {
+        // (they are asked with the number: a word may change with it)
+        fn german(kind: Relative, n: i64) -> &'static str {
             match kind {
+                Relative::Day if n == 1 => "gestern",
                 Relative::Now => "gerade eben",
                 Relative::Minute => "vor {n} Min.",
                 Relative::Hour => "vor {n} Std.",
@@ -439,6 +533,7 @@ mod tests {
             assert_eq!(datetime_with(now - 5 * 60_000, DateStyle::Relative, now, en), "vor 5 Min.");
             assert_eq!(datetime_with(now - 3 * 3_600_000, DateStyle::Relative, now, en), "vor 3 Std.");
             assert_eq!(datetime_with(now - 2 * 86_400_000, DateStyle::Relative, now, en), "vor 2 Tagen");
+            assert_eq!(datetime_with(now - 86_400_000, DateStyle::Relative, now, en), "gestern");
         }
         assert_eq!(size_with(1500, false, true, false), "1,50 KB");
         assert_eq!(size_with(1500, false, false, false), "1,46 KB");

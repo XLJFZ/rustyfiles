@@ -33,7 +33,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::grow::Corner;
 use rf_win::dock::grow_panels;
 use rf_win::dock::layout::Rect;
@@ -44,6 +44,7 @@ use super::control_centre::CcView;
 use super::grow_host;
 use super::host::{self, Kind, MonId};
 use super::left::LeftIsland;
+use super::look::{Env, Palette};
 use super::start::StartView;
 
 // The clock's panel and the bell's panel (the calendar and the notifications): their slots and hooks are in `panel_more.rs`, a child of
@@ -105,7 +106,7 @@ struct Slot {
     side: Side,
     hwnd: isize,
     window: WindowId,
-    /// The island's glass: its tone (dark or light) is the panel's.
+    /// The island's glass, which the panel grows out of.
     island: Rc<RefCell<IslandGlass>>,
     hooks: Rc<dyn Hooks>,
 }
@@ -133,6 +134,8 @@ struct PanelHost {
     previous: isize,
     /// A window the opener hands over as the one to go back to, and when (see `tray_panel::toggle_overflow_from_keyboard`).
     previous_hint: Option<(isize, Instant)>,
+    /// The tone of the panel that is open or on its way out, see [`palette`].
+    dark: bool,
     opened_at: Instant,
     been_front: bool,
     mouse_was_down: bool,
@@ -142,7 +145,7 @@ struct PanelHost {
     watcher: Option<Task<()>>,
     /// What is typed in the Start panel's field (the left island shows it).
     typed: String,
-    /// The islands' glass the panels made later take their tone from (set at the dock's start by `init` and `init_control_centre`).
+    /// The islands' glass the panels made later grow out of (set at the dock's start by `init` and `init_control_centre`).
     left_island: Option<Rc<RefCell<IslandGlass>>>,
     right_island: Option<Rc<RefCell<IslandGlass>>>,
     /// When the button that asked for the panel now opening was clicked, and whether its window had to be made for it (both for the log).
@@ -176,6 +179,7 @@ fn host_global(cx: &mut App) -> &mut PanelHost {
             close_seqs: grow_panels::CloseSeqs::default(),
             previous: 0,
             previous_hint: None,
+            dark: true,
             opened_at: Instant::now(),
             been_front: false,
             mouse_was_down: false,
@@ -213,12 +217,9 @@ struct StartHooks {
 
 impl Hooks for StartHooks {
     fn on_open(&self, dark: bool, cx: &mut App) {
-        // the input field's colours come from the component theme: make it the panel's tone
-        apply_input_theme(dark, cx);
         let _ = self.handle.update(cx, |v, window, cx| v.on_open(dark, window, cx));
     }
-    fn on_reopen(&self, dark: bool, cx: &mut App) {
-        apply_input_theme(dark, cx);
+    fn on_reopen(&self, _dark: bool, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.on_reopen(window, cx));
     }
     fn on_shown(&self, dark: bool, cx: &mut App) {
@@ -234,8 +235,12 @@ impl Hooks for StartHooks {
         // 720 where the room above the island allows it, else all of that room (the window is placed from this; `geo::place` also
         // keeps it inside the work area)
         let room = host::monitor_work(cx)
-            .zip(host::visible_glass_rect(Kind::Left, cx))
-            .map(|((scale, work), glass)| if host::vertical(cx) { work.height() as f32 / scale } else { rf_win::dock::startpage::room_above(glass.top, work.top, scale, geo::GAP) });
+            .zip(host::start_anchor(cx))
+            .map(|((scale, work), glass)| match host::dock_edge(cx) {
+                rf_win::dock::layout::DockEdge::Bottom => rf_win::dock::startpage::room_above(glass.top, work.top, scale, geo::GAP),
+                rf_win::dock::layout::DockEdge::Top => rf_win::dock::startpage::room_above(work.bottom, glass.bottom, scale, geo::GAP),
+                _ => work.height() as f32 / scale,
+            });
         let d = super::start::dims(cx);
         (d.w, room.map_or(d.max_h, |room| rf_win::dock::startpage::panel_height_in(d, room)))
     }
@@ -263,7 +268,7 @@ impl Hooks for StartHooks {
     }
 }
 
-/// The Start panel at the dock's start-up: only remembers the left island (its glass gives the panel its tone, the entity shows what is
+/// The Start panel at the dock's start-up: only remembers the left island (the panel grows out of its glass, the entity shows what is
 /// typed in the panel). The window is made when the panel is first opened, see [`create_start`]. The other parameters are what the window
 /// used to be made from at this point and are looked up again when it is made (the display may have changed by then).
 pub fn init(island: Rc<RefCell<IslandGlass>>, left: Entity<LeftIsland>, _display: Option<DisplayId>, _scale: f32, _near: Rect, cx: &mut App) {
@@ -278,12 +283,11 @@ fn create_start(cx: &mut App) -> bool {
         return true;
     }
     let Some((scale, _)) = host::monitor_work(cx) else { return false };
-    let Some(near) = host::visible_glass_rect(Kind::Left, cx) else { return false };
-    let Some(island) = panel(cx).and_then(|p| p.left_island.clone()) else { return false };
+    let Some(near) = host::start_anchor(cx) else { return false };
+    let Some(island) = host::island_glass(host::leading_kind(cx), cx).or_else(|| panel(cx).and_then(|p| p.left_island.clone())) else { return false };
     let display = cx.primary_display().map(|d| d.id());
-    let isl = island.clone();
     let d = super::start::dims(cx);
-    let Some(handle) = open_hidden((d.w, d.max_h), display, near, scale, move |window, cx| StartView::new(isl, window, cx), cx) else { return false };
+    let Some(handle) = open_hidden((d.w, d.max_h), display, near, scale, StartView::new, cx) else { return false };
     let Ok(hwnd) = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)) else { return false };
     let Ok(view) = handle.entity(cx) else { return false };
     let window = handle.window_id();
@@ -330,8 +334,8 @@ impl Hooks for CcHooks {
     }
 }
 
-/// The control centre at the dock's start-up: only remembers the right island (the glass that gives this panel and the clock's and the
-/// bell's their tone). The window is made when the panel is first opened, see [`create_control_centre`].
+/// The control centre at the dock's start-up: only remembers the right island (the glass that this panel and the clock's and the
+/// bell's grow out of). The window is made when the panel is first opened, see [`create_control_centre`].
 pub fn init_control_centre(island: Rc<RefCell<IslandGlass>>, _display: Option<DisplayId>, _scale: f32, _near: Rect, cx: &mut App) {
     host_global(cx).right_island = Some(island);
 }
@@ -345,8 +349,7 @@ fn create_control_centre(cx: &mut App) -> bool {
     let Some(near) = host::visible_glass_rect(Kind::Right, cx) else { return false };
     let Some(island) = panel(cx).and_then(|p| p.right_island.clone()) else { return false };
     let display = cx.primary_display().map(|d| d.id());
-    let isl = island.clone();
-    let Some(handle) = open_hidden((super::cc_model::WIDTH, 300.0), display, near, scale, move |window, cx| CcView::new(isl, window, cx), cx) else { return false };
+    let Some(handle) = open_hidden((super::cc_model::WIDTH, 300.0), display, near, scale, CcView::new, cx) else { return false };
     let Ok(hwnd) = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)) else { return false };
     let Ok(view) = handle.entity(cx) else { return false };
     let window = handle.window_id();
@@ -367,6 +370,19 @@ pub fn is_open(cx: &App) -> bool {
     panel(cx).is_some_and(|p| p.open.is_some() || p.after.is_some())
 }
 
+/// The panel that is open on this monitor's dock (not one that is on its way out).
+pub(super) fn open_on(mon: MonId, cx: &App) -> Option<PanelId> {
+    panel(cx).and_then(|p| p.open).filter(|_| host::active(cx) == mon)
+}
+
+/// A panel opened or closed: the right islands draw their buttons again (the open panel's button keeps a plate, `right.rs`). Not an
+/// update of the island: a key pressed in the tray strip opens a panel from inside one.
+fn right_islands_follow(cx: &mut App) {
+    for right in host::right_islands(cx) {
+        cx.notify(right.entity_id());
+    }
+}
+
 /// Whether `hwnd` is one of the dock's panel windows.
 pub(super) fn is_panel_window(hwnd: isize, cx: &App) -> bool {
     hwnd != 0 && panel(cx).is_some_and(|p| p.slots.iter().any(|s| s.hwnd == hwnd))
@@ -375,6 +391,19 @@ pub(super) fn is_panel_window(hwnd: isize, cx: &App) -> bool {
 /// The window that had foreground before the currently open panel took it, if any.
 pub(super) fn previous_window(cx: &App) -> Option<isize> {
     panel(cx).filter(|p| p.open.is_some()).map(|p| p.previous).filter(|&h| h != 0)
+}
+
+pub(super) fn shared_start_open(cx: &App) -> bool {
+    host::leading_kind(cx) == Kind::Middle && panel(cx).is_some_and(|p| p.open == Some(PanelId::START))
+}
+
+/// The Start row is moving to another window. Return its glass before closing the old host, but leave right-island panels alone.
+pub(super) fn leading_layout_changed(cx: &mut App) {
+    if panel(cx).is_some_and(|p| p.open == Some(PanelId::START)) {
+        close(CloseCause::LayoutChanged, cx);
+    } else if grow_host::active_for(PanelId::START, cx) {
+        grow_host::abort(cx);
+    }
 }
 
 /// The Start panel's view (the file answers from the main app are handed to it).
@@ -558,8 +587,10 @@ fn open_waiting(cx: &mut App) {
 /// With "Start and search in the middle" the Start panel opens in the middle of the screen, as Windows 11's does, not lined up with
 /// its island's left edge (that put it off-centre once there were many apps; Discord, 2026-12-15). It then no longer shares its
 /// island's corner, so it opens as an ordinary pop-up (`grow_host::fits`) rather than growing out of the island.
+/// Start's island is the left one, or the middle one where the two are shared (one island): asked only about the left one, the panel
+/// lined up with the shared island's edge. No other panel opens from the middle island.
 fn centred_for_start(kind: Kind, rect: Rect, work: Rect, cx: &App) -> Rect {
-    if kind == Kind::Left && host::start_in_middle(cx) { geo::centred_in(rect, work) } else { rect }
+    if kind == host::leading_kind(cx) && host::start_in_middle(cx) { geo::centred_in(rect, work) } else { rect }
 }
 
 /// Where a panel of `size` stands above the island `kind`. A panel that grows keeps the place its grown glass is counted from. An
@@ -592,10 +623,35 @@ fn content_of(id: PanelId, grown: Option<Rect>, panel_rect: Rect, side: Side) ->
     grown.map_or(panel_rect, |g| grown_content(id, g, panel_rect, side))
 }
 
-/// Whether the open panel is dark: the tone of the island it sits above at this moment decides (the island follows what is behind its
-/// glass, and the panel is opened over the same wallpaper, so it takes the same look; it does not follow the island while open).
-fn dark_now(island: &RefCell<IslandGlass>) -> bool {
-    island.borrow().dark()
+/// Whether a panel that opens now is dark: Windows' theme decides, not the tone of the island it sits above. The island follows the
+/// brightness behind its own glass, a strip of wallpaper at the screen's edge; the panel is far larger and mostly over something else,
+/// and a bright strip turned it white over a dark window in the dark theme (issue 4160).
+fn dark_now(cx: &App) -> bool {
+    cx.try_global::<Env>().is_none_or(|e| e.dark)
+}
+
+/// The colours of the open panel, and of the island's row while that stands on the panel's grown glass (`grow_host::island_fade`): the
+/// tone the panel opened with, which is also its glass's. It does not change while the panel is open.
+pub fn palette(cx: &App) -> Palette {
+    Palette::of(panel(cx).map_or_else(|| dark_now(cx), |p| p.dark))
+}
+
+/// An accent or font update must keep the open panel's tone (issue 4160).
+pub(crate) fn panel_theme(cx: &App) -> Option<crate::theme::Palette> {
+    panel(cx).filter(|p| p.open.is_some()).map(|p| panel_palette(p.dark))
+}
+
+fn panel_palette(dark: bool) -> crate::theme::Palette {
+    if super::look::follows_app_theme() {
+        // One bar's hints take the app's colours. Start's input sits on the panel's own glass.
+        let mut palette = super::look::app_theme(dark);
+        palette.dark = dark;
+        palette
+    } else if dark {
+        crate::theme::Palette::dark()
+    } else {
+        crate::theme::Palette::light()
+    }
 }
 
 fn open_panel(id: PanelId, cx: &mut App) {
@@ -620,17 +676,18 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let Some(p) = cx.try_global::<PanelHost>() else { return };
     let Some(slot) = p.slot(id) else { return };
     let (kind, side, hwnd, hooks) = (slot.kind, slot.side, slot.hwnd, slot.hooks.clone());
-    // the tone is the glass of the island of the active monitor (the panel's own slot remembers the home dock's)
+    let (kind, anchor) = panel_anchor(id, kind, cx);
+    // the glass the panel grows out of is that of the island of the active monitor (the panel's own slot remembers the home dock's)
     let island = host::island_glass(kind, cx).unwrap_or_else(|| slot.island.clone());
     let other = p.open.filter(|o| *o != id);
     // (as it is drawn now: a thin dock stays thin under an open panel, and the glass at rest left an empty strip above its row, issue 3327)
-    let Some(glass) = host::current_glass_rect(kind, cx) else { return };
-    let dark = dark_now(&island);
+    let Some(glass) = anchor else { return };
+    let dark = dark_now(cx);
     // A panel that grows out of its island (with the setting on) has a window as big as the grown glass; see grow_host.rs.
     let size = hooks.size(cx);
     let panel_rect = centred_for_start(kind, geo::place_on_edge(glass, size, scale, side, work, host::dock_edge(cx)), work, cx);
-    // (not where the grown glass would lie under another island: that screen opens the panel the ordinary way, see `grow_host::fits`)
-    let grow_cfg = grow_host::config(id, kind, cx).filter(|_| !host::vertical(cx)).filter(|cfg| grow_host::fits(*cfg, glass, panel_rect, scale, cx));
+    // (a panel grows upwards out of its island, so only from a dock at the bottom; not where the grown glass would lie under another island: that screen opens the panel the ordinary way, see `grow_host::fits`)
+    let grow_cfg = grow_host::config(id, kind, cx).filter(|_| host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Bottom).filter(|cfg| grow_host::fits(*cfg, glass, panel_rect, scale, cx));
     // (a panel that grows gives up its own bottom row, the island's row is its bottom row: placed with the smaller height)
     let panel_rect = match grow_cfg {
         Some(cfg) => placed(kind, glass, grow_host::panel_size(cfg, size), scale, side, work, true, cx),
@@ -672,6 +729,7 @@ fn open_panel(id: PanelId, cx: &mut App) {
         p.open = Some(id);
         p.rect = rect;
         p.content = content;
+        p.dark = dark;
         p.opened_at = Instant::now();
         p.been_front = false;
         p.mouse_was_down = geo::any_button_down();
@@ -679,6 +737,10 @@ fn open_panel(id: PanelId, cx: &mut App) {
         p.serial
     };
     start_state_changed(id, true, cx);
+    right_islands_follow(cx);
+    // Reversing the close animation can reopen Start in a different tone.
+    let palette = panel_palette(dark);
+    palette.install(cx.global::<rf_ui::Theme>().font_family.clone(), cx);
     if reversal {
         hooks.on_reopen(dark, cx);
     } else {
@@ -699,14 +761,14 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let is_grown = grown.is_some();
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
+        geo::prepare_panel_window(hwnd);
+        geo::show_at(hwnd, rect);
         if is_grown {
-            // the window's region is the island's rectangle (or where the glass is) before the window is shown (the styling and the
-            // region are window calls: made here, with nothing of the app borrowed, like the showing below)
+            // Applied after `show_at` so `SetWindowRgn` targets the already-visible, already-sized frameless window.
             if let Some(prepare_window) = cx.update(grow_host::before_show) {
                 prepare_window();
             }
         }
-        geo::show_at(hwnd, rect);
         // (the quiet kind: no tap of the Alt key into the window that is in front; the click that opened the panel was ours)
         rf_win::window::bring_to_front_quietly(hwnd);
         if is_grown && let Some(island) = cx.update(|cx| grow_host::island_to_raise(cx)) {
@@ -751,11 +813,11 @@ pub fn relayout_sized(id: PanelId, size: (f32, f32), cx: &mut App) {
 }
 
 /// The host's layout was worked out again (an island's width changed: the clock's text, an icon moved between the tray strip and the
-/// overflow panel). An ordinary panel needs nothing (it is lined up with the island's edge, which does not move). A panel grown out of
-/// its island works its glass out again for the island's new rectangle and moves its window. Called from inside the layout, so the
-/// work is deferred.
+/// overflow panel). A grown panel follows its island's new rectangle. So does an ordinary Start panel on the shared island:
+/// its leading edge can move when the apps change (issue 1939). The work is deferred because this runs inside the layout.
 pub fn layout_applied(cx: &mut App) {
-    let Some(id) = grow_host::current_id(cx) else { return };
+    let merged_start = shared_start_open(cx);
+    let Some(id) = grow_host::current_id(cx).or(merged_start.then_some(PanelId::START)) else { return };
     if panel(cx).and_then(|p| p.open) != Some(id) {
         return;
     }
@@ -772,9 +834,29 @@ pub fn side_glass_moved(mon: MonId, cx: &mut App) {
     cx.defer(move |cx| refit(id, None, cx));
 }
 
+/// The middle island's glass begins somewhere else on this monitor (a low dock whose apps changed): Start opened from it follows.
+/// Deferred like [`side_glass_moved`].
+pub(super) fn lead_moved(mon: MonId, cx: &mut App) {
+    if host::active(cx) == mon && shared_start_open(cx) {
+        cx.defer(|cx| refit(PanelId::START, None, cx));
+    }
+}
+
 /// The open panel's window is placed again with the size it has (its glass has finished going to a new size: `grow_host::end_resize`).
 pub fn place_again(id: PanelId, cx: &mut App) {
     refit(id, None, cx);
+}
+
+// Start keeps its slot when the setting changes, but the row can live in either window (issue 1939).
+fn panel_anchor(id: PanelId, kind: Kind, cx: &App) -> (Kind, Option<Rect>) {
+    if id == PanelId::START {
+        let kind = host::leading_kind(cx);
+        // the shared row's leading rect inside the middle glass when merged; the island's glass as it is drawn when not
+        let rect = if kind == Kind::Middle { host::start_anchor(cx) } else { host::current_glass_rect(kind, cx) };
+        (kind, rect)
+    } else {
+        (kind, host::current_glass_rect(kind, cx))
+    }
 }
 
 /// Places the open panel again: with the size it asks for now (`size`, or the hooks' own when `None`) and the island's glass as it is
@@ -786,9 +868,10 @@ fn refit(id: PanelId, size: Option<(f32, f32)>, cx: &mut App) {
     }
     let Some(slot) = p.slot(id) else { return };
     let (kind, side, hwnd, hooks) = (slot.kind, slot.side, slot.hwnd, slot.hooks.clone());
+    let (kind, anchor) = panel_anchor(id, kind, cx);
     let island = host::island_glass(kind, cx).unwrap_or_else(|| slot.island.clone());
     let Some((scale, work)) = host::monitor_work(cx) else { return };
-    let Some(glass) = host::current_glass_rect(kind, cx) else { return };
+    let Some(glass) = anchor else { return };
     let size = size.unwrap_or_else(|| hooks.size(cx));
     let grow_cfg = grow_host::cfg_of(id, cx);
     // The islands may have moved since the panel opened (a pinned or launched app widens the middle island): the grown glass is checked
@@ -802,7 +885,7 @@ fn refit(id: PanelId, size: Option<(f32, f32)>, cx: &mut App) {
     }
     let panel_rect = placed(kind, glass, grow_cfg.map_or(size, |cfg| grow_host::panel_size(cfg, size)), scale, side, work, grow_cfg.is_some(), cx);
     let grown = grow_cfg.and_then(|cfg| {
-        let dark = dark_now(&island);
+        let dark = panel(cx).is_none_or(|p| p.dark);
         grow_host::prepare(grow_host::Prep { id, cfg, side, island_glass: glass, panel: panel_rect, hwnd, island, dark, scale }, cx)
     });
     let rect = grown.unwrap_or(panel_rect);
@@ -911,7 +994,7 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
     let rect = grow_host::visible_rect(cx).unwrap_or(rect);
     // (and the island stays above it: the panel's window covers the island's row, and a panel that was activated again is on top)
     grow_host::keep_island_above(cx);
-    let keep = host::visible_glass_rect(kind, cx).unwrap_or_default();
+    let keep = panel_anchor(open, kind, cx).1.unwrap_or_default();
     let fg = rf_win::dock::foreground_root();
     let front = fg == hwnd;
     let down = geo::any_button_down();
@@ -1037,6 +1120,7 @@ pub fn close(cause: CloseCause, cx: &mut App) {
     if let Some(left) = left {
         left.update(cx, |l, cx| if id == PanelId::START { l.panel_changed(false, cx) } else { cx.notify() });
     }
+    right_islands_follow(cx);
     hooks.on_close(cx);
     let restore = cause.restores_foreground();
     let wait_ms = match wait {
@@ -1097,6 +1181,7 @@ fn put_away_now(id: PanelId, cx: &mut App) {
         p.typed.clear();
     }
     start_state_changed(id, false, cx);
+    right_islands_follow(cx);
     hooks.on_close(cx);
     // (a panel that was growing out of its island: the island has its glass, the window its region and frame back; before the window
     // goes, so the island never stands without a glass for a frame)
@@ -1116,6 +1201,9 @@ fn start_state_changed(id: PanelId, open: bool, cx: &mut App) {
     }
     let Some(left) = host::left_island_on(host::active(cx), cx).or_else(|| panel(cx).and_then(|p| p.left.clone())) else { return };
     left.update(cx, |l, cx| l.panel_changed(open, cx));
+    if host::leading_kind(cx) == Kind::Middle {
+        super::thin::task_changed();
+    }
 }
 
 /// The dock ends: the panels' windows go with it.
@@ -1170,15 +1258,4 @@ pub fn only_panels_left(cx: &App) -> bool {
     mine.extend(super::lang_hint::window_ids(cx));
     let open: Vec<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
     crate::shell::cover::only_these_left(&open, &mine, &crate::shell::cover::window_ids(cx))
-}
-
-/// The component theme (the text field's colours) follows the panel's tone, not the app's theme setting: the dock process has no
-/// other component to disagree.
-fn apply_input_theme(dark: bool, cx: &mut App) {
-    use gpui_kit::component::theme::{Theme, ThemeMode};
-    Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-    Theme::update(cx, |t| t.background = gpui_kit::transparent_black());
-    if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
-        Theme::update(cx, |t| t.font_family = "Segoe UI Variable Text".into());
-    }
 }
