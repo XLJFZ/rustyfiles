@@ -51,6 +51,10 @@ const METHODS_HEAD_H: f32 = 40.0;
 /// How often an open menu looks at the foreground and the mouse (the app menu's rate).
 const WATCH_EVERY: Duration = Duration::from_millis(50);
 
+/// A list the watch put away this short a time before a press was put away by that press (the message of a press can wait for a frame
+/// or two; two presses of a person are further apart).
+const SAME_PRESS: Duration = Duration::from_millis(100);
+
 // ---------------------------------------------------------------- the rows (pure)
 
 /// What the right click was on.
@@ -368,6 +372,9 @@ struct MenuHost {
     been_front: bool,
     mouse_was_down: bool,
     watcher: Option<Task<()>>,
+    /// The open menu is the list the language button opens, and when a click last put that list away.
+    language_list: bool,
+    list_clicked_away: Option<Instant>,
 }
 
 impl Global for MenuHost {}
@@ -386,6 +393,17 @@ pub fn is_open(cx: &App) -> bool {
 /// Whether the menu is open for a right click on the `kind` island.
 pub fn is_open_on(kind: host::Kind, cx: &App) -> bool {
     cx.try_global::<MenuHost>().is_some_and(|h| h.open && h.kind == Some(kind))
+}
+
+/// Whether the language button's list was open on `mon` when the button that is going down now went down. The press on the button is a
+/// click outside the list too, so the watch may have put it away a moment before the press gets here: that counts as open, or the
+/// release would open it again.
+pub fn language_list_pressed(mon: MonId, cx: &App) -> bool {
+    cx.try_global::<MenuHost>().is_some_and(|h| h.mon == Some(mon) && list_pressed(h.open && h.language_list, h.list_clicked_away.map(|t| t.elapsed())))
+}
+
+fn list_pressed(open: bool, clicked_away: Option<Duration>) -> bool {
+    open || clicked_away.is_some_and(|ago| ago < SAME_PRESS)
 }
 
 pub fn window_ids(cx: &App) -> Vec<WindowId> {
@@ -465,8 +483,12 @@ fn open_now(req: MenuRequest, cx: &mut App) {
         p.basis = Some((scale, work, glass_top));
         p.mon = Some(req.mon);
         p.kind = Some(req.kind);
+        p.language_list = req.spot == Spot::Status(Status::Language) && req.ime.is_some();
+        p.list_clicked_away = None;
         p.serial
     };
+    // (the tip of what was clicked would lie over the menu)
+    super::tray_tip::dismiss(cx);
     let mut items = items(req.spot, req.kind == host::Kind::Right, req.mon.is_home(), &req.offered, req.tray);
     if req.spot == Spot::Glass && rf_win::engine_guard::shell_present() {
         items.push(Item::Row(Row::Quit));
@@ -579,12 +601,12 @@ pub fn close(cause: CloseCause, cx: &mut App) {
     {
         let h = cx.global_mut::<MenuHost>();
         h.open = false;
+        h.list_clicked_away = (h.language_list && cause == CloseCause::ClickOutside).then(Instant::now);
         h.serial += 1;
         h.watcher = None;
     }
     let _ = handle.update(cx, |v, _, cx| v.on_close(cx));
     // (the window that had the keyboard is not taken back here: the menu was opened by a click on the dock, which kept it)
-    let _ = cause;
     cx.spawn(async move |cx| {
         if animate {
             cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 20)).await;
@@ -1091,6 +1113,15 @@ mod tests {
         assert_eq!(rows(&super::ime_items(true, 0, false)), modes);
         assert_eq!(rows(&super::ime_items(false, 2, true)), [Row::ImeSwitch(0), Row::ImeSwitch(1)], "the input language's list: the input methods to switch to");
         assert!(super::ime_items(false, 0, false).is_empty(), "nothing to add: the menu is as before");
+    }
+
+    #[test]
+    fn a_press_on_the_language_button_knows_its_list_was_open() {
+        use std::time::Duration;
+        assert!(super::list_pressed(true, None), "the watch has not seen the press yet");
+        assert!(super::list_pressed(false, Some(Duration::from_millis(8))), "the watch was first: the same press put the list away");
+        assert!(!super::list_pressed(false, Some(Duration::from_millis(400))), "put away by an earlier click somewhere else: this one opens it");
+        assert!(!super::list_pressed(false, None), "never open, or closed by a choice or Esc");
     }
 
     #[test]

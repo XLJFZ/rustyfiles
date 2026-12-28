@@ -608,7 +608,7 @@ pub fn wt_arguments_for(profile: &str) -> String {
 
 /// `args` as one text that `CommandLineToArgvW`, and so Windows Terminal, reads back as the same arguments: for `ShellExecuteExW`,
 /// which takes no list. Backslashes count only before a quote, so those are doubled there and before the closing one.
-fn command_line(args: &[String]) -> String {
+pub fn command_line(args: &[String]) -> String {
     let quoted = |arg: &String| {
         if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
             return arg.clone();
@@ -810,9 +810,20 @@ pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
 /// Starts `program` with `args` in `dir` as administrator (Windows asks for permission): the terminal add-on, when it is the
 /// terminal chosen, for "Open in Terminal as administrator". A "no" at the prompt is not an error.
 pub fn run_elevated(program: &Path, args: &[String], dir: &Path) -> anyhow::Result<()> {
+    run_elevated_line(program, &command_line(args), dir)
+}
+
+/// Whether a program was not started because it runs only as administrator (`ERROR_ELEVATION_REQUIRED`: its manifest, or "Run this
+/// program as an administrator" in its properties). Such a start answers with this error and asks nobody (issue 7234).
+pub fn needs_elevation(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(740)
+}
+
+/// [`run_elevated`] with the arguments as the one line the program gets.
+pub fn run_elevated_line(program: &Path, line: &str, dir: &Path) -> anyhow::Result<()> {
     off_ui(|| {
         ensure_com();
-        let (file, args, verb, cwd) = (wide(program), wide(command_line(args)), wide("runas"), wide(dir));
+        let (file, args, verb, cwd) = (wide(program), wide(line), wide("runas"), wide(dir));
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,

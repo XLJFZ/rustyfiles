@@ -174,6 +174,11 @@ pub fn dismiss_if(reply: &Rc<RefCell<Option<Reply>>>, cx: &mut App) {
     }
 }
 
+/// Whether the open dialog is the one that asks the question of `reply`.
+pub fn shows(reply: &Rc<RefCell<Option<Reply>>>, cx: &App) -> bool {
+    is_open(cx) && cx.try_global::<Host>().and_then(|h| h.0.as_ref()).is_some_and(|(_, view, _, _)| Rc::ptr_eq(&view.read(cx).reply, reply))
+}
+
 /// Whether a question's dialog is open in a window that is still there.
 pub fn is_open(cx: &App) -> bool {
     let Some(Some((owner, _, _, _))) = cx.try_global::<Host>().map(|h| &h.0) else { return false };

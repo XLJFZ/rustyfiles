@@ -2209,6 +2209,8 @@ fn drag_ftp_items_out(items: Vec<(String, bool)>) {
                 return;
             }
         };
+        // (a program they are dropped on may open them where they are, and save there)
+        crate::archive_view::note_as_made(&dest);
         rf_win::sta::run_drag(move |owner| {
             if let Err(e) = rf_win::dnd::drag_out_copy_only(owner, ui_thread, &real) {
                 log::warn!("drag: {e:#}");

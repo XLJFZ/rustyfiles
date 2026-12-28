@@ -623,5 +623,13 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             o = ApplyLens(i, o, pos.xy);
     }
     if (uExt.x > 0.5 && (any(isnan(o)) || any(isinf(o)))) return float4(1, 0, 1, 1);
+    // The target has 8 bits, the frosted backdrop is far smoother than that: a dark, slow gradient came out in bands of one colour over
+    // 100 px wide. Half a step of still noise either way (interleaved gradient noise) hides the steps and is too weak to be seen itself.
+    // Not in point mode, which has to match a picture to the pixel.
+    if (uExt.w <= 0.5)
+    {
+        float ign = frac(52.9829189 * frac(dot(floor(pos.xy), float2(0.06711056, 0.00583715))));
+        o.rgb = clamp(o.rgb + (ign - 0.5) / 255.0 * o.a, 0.0, o.a);
+    }
     return o;
 }

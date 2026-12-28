@@ -1247,7 +1247,7 @@ pub fn parse_label(raw: &str) -> (String, Option<String>, Option<char>) {
                 out.push('&');
             } else if mnemonic.is_none()
                 && let Some(&next) = chars.peek()
-                && next.is_alphanumeric()
+                && (next.is_alphanumeric() || next.is_ascii_punctuation())
             {
                 mnemonic = next.to_lowercase().next();
             }
@@ -1920,6 +1920,8 @@ mod tests {
         assert_eq!(parse_label("Save && Close"), ("Save & Close".to_string(), None, None));
         assert_eq!(parse_label("Rock & Roll"), ("Rock  Roll".to_string(), None, None));
         assert_eq!(parse_label("Trailing&"), ("Trailing".to_string(), None, None));
+        // Punctuation can be an access key too. Issue 7219 is the backtick.
+        assert_eq!(parse_label("Tool(&`)"), ("Tool(`)".to_string(), None, Some('`')));
     }
 
     #[test]

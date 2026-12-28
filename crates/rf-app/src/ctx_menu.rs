@@ -1150,7 +1150,9 @@ impl FolderView {
         let group = self.group;
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         let mut v: Vec<Item> = Vec::new();
-        v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
+        if mp.layout {
+            v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
+        }
         if mp.sort {
             let mut sort_menu = sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx));
             if self.can_pin_folder_layout(cx) {
@@ -2965,7 +2967,7 @@ fn strip_bracket_key(title: &str) -> &str {
         let inner = t.strip_suffix(close)?;
         let at = inner.rfind(open)?;
         let key = &inner[at + open.len_utf8()..];
-        (key.chars().count() == 1 && key.chars().all(|c| c.is_alphanumeric())).then(|| t[..at].trim_end())
+        (key.chars().count() == 1 && key.chars().all(|c| c.is_alphanumeric() || c.is_ascii_punctuation())).then(|| t[..at].trim_end())
     };
     cut('(', ')').or_else(|| cut('（', '）')).unwrap_or(t)
 }
@@ -3150,6 +3152,7 @@ mod twin_tests {
         // issue 902: an East Asian menu writes the access key after the title
         assert_eq!(twins(&t(&["Bandizip"]), &t(&["Bandizip(&B)"]), false), (vec![true], vec![false]));
         assert_eq!(twins(&t(&["Bandizip"]), &t(&["Bandizip (&B)"]), false), (vec![true], vec![false]));
+        assert_eq!(twins(&t(&["Tool"]), &t(&["Tool(&`)"]), false), (vec![true], vec![false]));
         // (a real word in brackets is no access key)
         assert_eq!(twins(&t(&["Open"]), &t(&["Open (new)"]), false), (vec![true], vec![true]));
     }

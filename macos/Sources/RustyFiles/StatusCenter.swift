@@ -22,6 +22,8 @@ final class StatusCenter {
         let folder: URL?
         private(set) var done: UInt64 = 0
         private(set) var total: UInt64 = 0
+        /// `done` and `total` are items, not bytes (a move on one disk, the organizer).
+        private(set) var inItems = false
         private(set) var state: State = .running
         let cancel: (() -> Void)?
         /// Pauses (true) or resumes the work; nil: it can't be paused.
@@ -34,6 +36,7 @@ final class StatusCenter {
         /// Bytes a second, smoothed so the number does not jump about.
         private(set) var speed: Double = 0
         private var lastSample: (time: Date, done: UInt64)?
+        private var cloned: UInt64 = 0
         /// The first progress this run saw: a resumed transfer starts with bytes that were
         /// already there, which say nothing about its speed.
         private var firstSample: (time: Date, done: UInt64)?
@@ -54,8 +57,23 @@ final class StatusCenter {
             StatusCenter.shared.changed()
         }
 
-        @MainActor func update(done: UInt64, total: UInt64) {
+        /// The two amounts in words: "3 MB" and "10 MB", or "3" and "5 items".
+        var amounts: (done: String, total: String) {
+            guard inItems else { return (formatSize(bytes: done), formatSize(bytes: total)) }
+            let n = Int(total)
+            return (Int(done).formatted(), n == 1 ? String(localized: "1 item") : String(localized: "\(n) items"))
+        }
+
+        /// `cloned`: how much of `done` came as clones.
+        @MainActor func update(done: UInt64, total: UInt64, cloned: UInt64 = 0, inItems: Bool = false) {
             let now = Date()
+            self.inItems = inItems
+            if cloned > self.cloned {
+                // a clone is there at once, so its bytes count neither for the speed nor for the average
+                firstSample?.done += cloned - self.cloned
+                if lastSample != nil { lastSample = (now, done) }
+                self.cloned = cloned
+            }
             if let last = lastSample {
                 let dt = now.timeIntervalSince(last.time)
                 if dt >= 0.2, done >= last.done {
@@ -63,7 +81,7 @@ final class StatusCenter {
                     speed = speed == 0 ? instant : speed * 0.75 + instant * 0.25
                     lastSample = (now, done)
                 }
-            } else {
+            } else if !inItems {
                 lastSample = (now, done)
                 firstSample = (now, done)
             }
@@ -375,7 +393,7 @@ final class StatusCardView: HoverView {
             if card.total > 0 {
                 let f = Double(card.done) / Double(card.total)
                 Draw.roundedRect(NSRect(x: bar.minX, y: bar.minY, width: bar.width * CGFloat(min(max(f, 0), 1)), height: 4), radius: 2, fill: p.accent)
-                first = String(localized: "\(formatSize(bytes: card.done)) of \(formatSize(bytes: card.total))") + " · \(Int(f * 100))%"
+                first = String(localized: "\(card.amounts.done) of \(card.amounts.total)") + " · \(Int(f * 100))%"
                 // "48.3 MB/s · about 2 min left"
                 var parts: [String] = []
                 if !speed.isEmpty { parts.append(speed) }
@@ -386,16 +404,16 @@ final class StatusCardView: HoverView {
                 first = String(localized: "Waiting for the other device…")
             }
         case .done:
-            first = card.total > 0 ? String(localized: "Done · \(formatSize(bytes: card.total))") : String(localized: "Done")
+            first = card.total > 0 ? String(localized: "Done · \(card.amounts.total)") : String(localized: "Done")
             let avg = card.averageSpeed.map { formatSize(bytes: UInt64($0)) + "/s" } ?? ""
             second = String(localized: "in \(StatusCenter.duration(card.elapsed))") + (avg.isEmpty ? "" : " · " + String(localized: "\(avg) on average"))
         case .cancelled:
             first = String(localized: "Stopped")
-            if card.total > 0 { second = String(localized: "\(formatSize(bytes: card.done)) of \(formatSize(bytes: card.total)) had arrived") }
+            if card.total > 0 { second = String(localized: "\(card.amounts.done) of \(card.amounts.total) had arrived") }
         case .failed(let message):
             first = message
             color = p.danger
-            if card.total > 0 { second = String(localized: "\(formatSize(bytes: card.done)) of \(formatSize(bytes: card.total)) had arrived") }
+            if card.total > 0 { second = String(localized: "\(card.amounts.done) of \(card.amounts.total) had arrived") }
         }
         let y0: CGFloat = card.state == .running ? 42 : 32
         Draw.text(first, in: NSRect(x: 12, y: y0, width: textW, height: 16), font: Metrics.textXs, color: color)

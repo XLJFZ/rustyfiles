@@ -102,6 +102,8 @@ struct StatusPress {
     /// While it is dragged: where it would be put, an index into the buttons the island shows (`status_order::drop_index`); `None`
     /// while the pointer is away from the island (a release there changes nothing).
     target: Option<usize>,
+    /// The language button's list was open when the button went down: the click puts it away.
+    list_open: bool,
 }
 
 /// The right island's symbols (network, volume, the bell…), dock units: sized to sit within the 20-unit separator
@@ -494,7 +496,8 @@ impl RightIsland {
             return;
         }
         let Some(at) = geo::cursor() else { return };
-        self.status_press = Some(StatusPress { which, press: Press { button: PointerButton::Left, count, at, dragging: false }, target: None });
+        let list_open = which == Status::Language && super::island_menu::language_list_pressed(self.mon, cx);
+        self.status_press = Some(StatusPress { which, press: Press { button: PointerButton::Left, count, at, dragging: false }, target: None, list_open });
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(STATUS_POLL).await;
@@ -538,7 +541,12 @@ impl RightIsland {
                     }
                 } else if self.status_hit(sp.which, cursor, cx) {
                     if sp.which == Status::Language {
-                        self.open_methods_menu(cx);
+                        // (a second click closes it, as the other buttons close their panels)
+                        if sp.list_open {
+                            super::island_menu::close(geo::CloseCause::Button, cx);
+                        } else {
+                            self.open_methods_menu(cx);
+                        }
                     } else if sp.which == Status::ImeMode {
                         self.toggle_ime(cx);
                     } else {

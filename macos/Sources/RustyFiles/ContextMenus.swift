@@ -200,6 +200,8 @@ enum MenuActions {
                     if !all { tags.append(name) }
                     try? (u as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
                 }
+                // a tag does not touch the folder, so its watch stays quiet (issue 7148)
+                FileOps.notifyChanged(urls.map { $0.deletingLastPathComponent() })
             }
             item.image = TagStore.dot(TagStore.color(tag.color))
         }

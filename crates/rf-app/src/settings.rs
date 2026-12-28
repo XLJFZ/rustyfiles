@@ -1027,7 +1027,7 @@ show_hidden = true").unwrap();
         assert!(prefs.show_hidden, "Show hidden items should be visible by default");
         // issue 5203: a settings file from before these switches shows the rows as it did
         let old: MenuPrefs = toml::from_str("refresh = false").unwrap();
-        assert!(!old.refresh && old.sort && old.group_by && old.disk_usage && old.copy_name);
+        assert!(!old.refresh && old.layout && old.sort && old.group_by && old.disk_usage && old.copy_name);
         assert!(!prefs.open_in_background_tab, "Open in new tab in background is off by default: \"Open in new tab\" stays a side button");
     }
 

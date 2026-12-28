@@ -872,8 +872,8 @@ struct FolderRules {
 }
 
 /// A program (or a shortcut to one) is started with the files as its arguments. A shortcut to a folder takes them like a folder, by
-/// the same rules (`rules`): never in the read-only preview, never into the Public Desktop, copied out of the Public Desktop. Never
-/// elevated: a program that asks for administrator rights is not started from here.
+/// the same rules (`rules`): never in the read-only preview, never into the Public Desktop, copied out of the Public Desktop. A
+/// program that runs only as administrator is started with Windows' question, as File Explorer does (issue 7234).
 fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx: &mut Context<DesktopView>) {
     enum Outcome {
         Started,
@@ -906,16 +906,25 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
         }
         let mut cmd = std::process::Command::new(&exe);
         if !extra.trim().is_empty() {
-            cmd.raw_arg(extra);
+            cmd.raw_arg(&extra);
         }
         cmd.args(&files);
         // (a console program's window stayed empty: issue 5824)
         rf_win::stdhandles::drop_null_std_handles();
         if cwd.is_dir() {
-            cmd.current_dir(cwd);
+            cmd.current_dir(&cwd);
         }
         match cmd.spawn() {
             Ok(_) => Outcome::Started,
+            // a program that runs only as administrator: Windows asks, as for a double click (issue 7234)
+            Err(e) if rf_win::shell::needs_elevation(&e) && exe.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) => {
+                let names: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+                let line = format!("{extra} {}", rf_win::shell::command_line(&names));
+                match rf_win::shell::run_elevated_line(&exe, line.trim(), &cwd) {
+                    Ok(()) => Outcome::Started,
+                    Err(e) => Outcome::Failed(format!("{e:#}")),
+                }
+            }
             Err(e) => Outcome::Failed(e.to_string()),
         }
     };

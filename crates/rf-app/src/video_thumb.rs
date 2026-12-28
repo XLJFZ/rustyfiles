@@ -13,6 +13,7 @@
 //! PROTOCOL (the child's stdin and stdout, which no other process can reach; little endian, one request at a time per helper):
 //!   request: `RFT1`, size u32, n u32 (UTF-16 units of the path), n x u16
 //!            or `RFT2`, size u32, place f32 (0 the start, 1 the end), n u32, n x u16: the picture at that place (`frame`)
+//!            or `RFT3`, size u32, n u32, n x u16: the shell's picture of the path (`shell_picture`), whatever type it is
 //!   answer:  `RFA1`, status u8 (0 a picture, 1 nothing), and for 0: width u32, height u32, width x height x 4 bytes of BGRA
 //! Anything that does not fit (bad magic, a length over the limits, a cut) is an error on the reading side, never a panic.
 //!
@@ -27,8 +28,10 @@
 //! the video path is off for the rest of the run (logged), and a file that took a helper down is not tried again in this run.
 //!
 //! THE SHELL'S PICTURES. The same helper also asks the shell for a picture that would load another program's DLL into the process
-//! (`shell_picture`, issue 5483): a folder with such a type's files in it, a PDF Windows cannot draw. It is a helper of its own, so
-//! that a provider that crashes does not switch the video path off; after `GIVE_UP_AFTER` failures those keep their icons.
+//! (`shell_picture`, issues 5483 and 7052): a folder with such a type's files in it, a file of such a type that we cannot draw
+//! ourselves. It is a helper of its own, so that a provider that crashes or spins does not switch the video path off and ends with
+//! that process at `LIMIT`; after `GIVE_UP_AFTER` failures those keep their icons. The request says it is the shell's (`RFT3`), so
+//! a video container whose provider is foreign is still decoded as a video when the video path asks.
 //!
 //! PICTURES WINDOWS DOES NOT KNOW. A third helper makes the thumbnails of EXR, HDR, TGA and a few more (`picture`), for the same
 //! reason: a damaged file ends only that process.
@@ -69,6 +72,7 @@ pub const MAX_PATH_UNITS: usize = 32_768;
 pub const MAX_SIDE: u32 = 2048;
 const REQUEST_MAGIC: &[u8; 4] = b"RFT1";
 const FRAME_MAGIC: &[u8; 4] = b"RFT2";
+const SHELL_MAGIC: &[u8; 4] = b"RFT3";
 const REPLY_MAGIC: &[u8; 4] = b"RFA1";
 
 /// Whether a file of this name may be made here (by its extension only: nothing is opened).
@@ -115,16 +119,18 @@ pub struct Request {
     pub size: u32,
     /// The picture at this place of the video (0 to 1) instead of its thumbnail.
     pub place: Option<f32>,
+    /// The shell's picture of the path instead of a video's thumbnail.
+    pub shell: bool,
 }
 
-pub fn write_request(w: &mut impl Write, path: &Path, size: u32, place: Option<f32>) -> io::Result<()> {
+pub fn write_request(w: &mut impl Write, path: &Path, size: u32, place: Option<f32>, shell: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.is_empty() || wide.len() > MAX_PATH_UNITS {
         return Err(bad("path length"));
     }
     let mut buf = Vec::with_capacity(12 + wide.len() * 2);
-    buf.extend_from_slice(if place.is_some() { FRAME_MAGIC } else { REQUEST_MAGIC });
+    buf.extend_from_slice(if place.is_some() { FRAME_MAGIC } else if shell { SHELL_MAGIC } else { REQUEST_MAGIC });
     buf.extend_from_slice(&size.to_le_bytes());
     if let Some(place) = place {
         buf.extend_from_slice(&place.to_le_bytes());
@@ -151,11 +157,12 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<Request>> {
             n => got += n,
         }
     }
-    if &magic != REQUEST_MAGIC && &magic != FRAME_MAGIC {
+    if &magic != REQUEST_MAGIC && &magic != FRAME_MAGIC && &magic != SHELL_MAGIC {
         return Err(bad("request magic"));
     }
     let size = read_u32(r)?;
     let place = if &magic == FRAME_MAGIC { Some(f32::from_bits(read_u32(r)?)) } else { None };
+    let shell = &magic == SHELL_MAGIC;
     if place.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
         return Err(bad("place"));
     }
@@ -169,7 +176,7 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<Request>> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     let wide: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    Ok(Some(Request { path: PathBuf::from(std::ffi::OsString::from_wide(&wide)), size, place }))
+    Ok(Some(Request { path: PathBuf::from(std::ffi::OsString::from_wide(&wide)), size, place, shell }))
 }
 
 pub fn write_reply(w: &mut impl Write, pic: Option<&Bgra>) -> io::Result<()> {
@@ -242,6 +249,8 @@ struct Pool {
     what: &'static str,
     /// Whether a path is for this pool at all.
     takes: fn(&Path) -> bool,
+    /// Whether this pool asks for the shell's pictures instead of video thumbnails.
+    shell: bool,
     spawn: Box<Spawner>,
     /// One entry per permit: a helper, or `None` when none is running in that place. A taken entry is out of the list.
     free: Mutex<Vec<Option<Conn>>>,
@@ -262,6 +271,7 @@ impl Pool {
         Pool {
             what: "video",
             takes: is_for_video,
+            shell: false,
             spawn,
             free: Mutex::new((0..permits).map(|_| None).collect()),
             turn: Condvar::new(),
@@ -340,7 +350,7 @@ impl Pool {
             }
         }
         let mut c = conn?;
-        if let Err(e) = write_request(&mut c.tx, path, size.max(16), place) {
+        if let Err(e) = write_request(&mut c.tx, path, size.max(16), place, self.shell) {
             c.end();
             self.fail(path, &format!("could not be written to ({e})"), false);
             self.give_back(None);
@@ -487,18 +497,19 @@ fn is_for_video(path: &Path) -> bool {
     handles(path) && !path.is_dir()
 }
 
-/// Whether the helper asks the shell for this path's picture: a folder's preview or a PDF's page, nothing else.
+/// Whether the shell helper takes this path at all: a folder, or a file of some type. Which of those are sent is decided where the
+/// provider is known (`rf_win::thumbs`): only a type whose provider is a DLL from outside Windows, and a folder holding such a file.
 pub fn is_for_shell(path: &Path) -> bool {
-    path.is_dir() || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    path.is_dir() || path.extension().is_some()
 }
 
-/// The shell's picture of a folder or a PDF, made in the helper so that a thumbnail provider that crashes or hangs ends only that
-/// process (issue 5483: Adobe's PDFShell64.dll). `None` when there is none. Called from a worker; it waits for the helper.
+/// The shell's picture of a folder or a file, made in the helper so that a thumbnail provider that crashes, hangs or spins ends only
+/// that process (issues 5483 and 7052). `None` when there is none. Called from a worker; it waits for the helper.
 pub fn shell_picture(path: &Path, size: u32) -> Option<Bgra> {
     static P: OnceLock<Pool> = OnceLock::new();
     P.get_or_init(|| {
         let mut pool = Pool::new(Box::new(spawn_helper), 1, LIMIT, RECYCLE_AFTER);
-        (pool.what, pool.takes) = ("shell", is_for_shell);
+        (pool.what, pool.takes, pool.shell) = ("shell", is_for_shell, true);
         pool
     })
     .make(path, size)
@@ -567,7 +578,7 @@ mod tests {
         assert!(pool.make(&good, 64).is_some());
         assert!(pool.make(&bad, 64).is_none(), "not asked about again");
         assert_eq!(started.load(Ordering::SeqCst), 2);
-        assert!(!is_for_shell(&dir.join("a.txt")) && is_for_shell(&dir.join("a.PDF")));
+        assert!(is_for_shell(&dir.join("a.txt")) && is_for_shell(&dir.join("a.PDF")) && is_for_shell(&dir.join("a.insv")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -615,11 +626,13 @@ mod tests {
     fn a_request_and_an_answer_make_the_round_trip() {
         let mut buf = Vec::new();
         let p = PathBuf::from("C:\\Videos\\clip \u{1F3AC} 1.mp4");
-        write_request(&mut buf, &p, 256, None).unwrap();
-        write_request(&mut buf, &p, 320, Some(0.25)).unwrap();
+        write_request(&mut buf, &p, 256, None, false).unwrap();
+        write_request(&mut buf, &p, 320, Some(0.25), false).unwrap();
+        write_request(&mut buf, &p, 128, None, true).unwrap();
         let mut r = &buf[..];
-        assert_eq!(read_request(&mut r).unwrap(), Some(Request { path: p.clone(), size: 256, place: None }));
-        assert_eq!(read_request(&mut r).unwrap(), Some(Request { path: p, size: 320, place: Some(0.25) }));
+        assert_eq!(read_request(&mut r).unwrap(), Some(Request { path: p.clone(), size: 256, place: None, shell: false }));
+        assert_eq!(read_request(&mut r).unwrap(), Some(Request { path: p.clone(), size: 320, place: Some(0.25), shell: false }));
+        assert_eq!(read_request(&mut r).unwrap(), Some(Request { path: p, size: 128, place: None, shell: true }), "the shell's picture of the same file");
         assert_eq!(read_request(&mut r).unwrap(), None, "a clean end");
 
         let mut buf = Vec::new();
@@ -637,14 +650,14 @@ mod tests {
         let mut req = Vec::new();
         for place in [None, Some(0.5)] {
             req.clear();
-            write_request(&mut req, Path::new("C:\\a\\b.mp4"), 128, place).unwrap();
+            write_request(&mut req, Path::new("C:\\a\\b.mp4"), 128, place, false).unwrap();
             for n in 1..req.len() {
                 assert!(read_request(&mut &req[..n]).is_err(), "request cut at {n}");
             }
         }
         for place in [f32::NAN, -1.0, 2.0] {
             req.clear();
-            write_request(&mut req, Path::new("C:\\a\\b.mp4"), 128, Some(place)).unwrap();
+            write_request(&mut req, Path::new("C:\\a\\b.mp4"), 128, Some(place), false).unwrap();
             assert!(read_request(&mut &req[..]).is_err(), "place {place}");
         }
         let mut rep = Vec::new();
@@ -687,7 +700,7 @@ mod tests {
         }
         // and a writer refuses what a reader would
         assert!(write_reply(&mut Vec::new(), Some(&Bgra { width: 2, height: 2, data: vec![0; 3] })).is_err());
-        assert!(write_request(&mut Vec::new(), Path::new(""), 1, None).is_err());
+        assert!(write_request(&mut Vec::new(), Path::new(""), 1, None, false).is_err());
     }
 
     #[derive(Clone, Copy)]

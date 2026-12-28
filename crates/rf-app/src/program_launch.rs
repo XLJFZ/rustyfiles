@@ -164,8 +164,19 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathB
     // (a console program dropped on from the desktop showed nothing: issue 5824)
     #[cfg(windows)]
     rf_win::stdhandles::drop_null_std_handles();
-    command.spawn()?;
-    Ok(None)
+    match command.spawn() {
+        Ok(_) => Ok(None),
+        // a program that runs only as administrator: Windows asks, as for a double click (issue 7234). Not for a script: a
+        // batch file's arguments are quoted safely by the start above only.
+        #[cfg(windows)]
+        Err(e) if rf_win::shell::needs_elevation(&e) && exe.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) && !to_cmd => {
+            let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let dir = command.get_current_dir().unwrap_or(Path::new("")).to_path_buf();
+            rf_win::shell::run_elevated(&exe, &args, &dir)?;
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub(crate) fn launch_error(error: anyhow::Error, window: &mut Window, cx: &mut App) {

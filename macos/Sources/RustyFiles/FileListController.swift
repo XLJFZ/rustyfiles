@@ -60,7 +60,10 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     let tiles = TileCollectionView()
     private let tileLayout = NSCollectionViewFlowLayout()
     private let tileScroll = SwipeScrollView()
-    private(set) var viewMode: ViewMode = AppSettings.defaultView
+    private(set) var viewMode: ViewMode = AppSettings.defaultView {
+        // the tag dots are read for the Details view only
+        didSet { if viewMode == .details, oldValue != .details, let url { loadColumnData(url, same: true) } }
+    }
     /// The Settings page, shown in the card in place of the folder.
     private(set) var settingsView: SettingsView?
     /// The Home page, the same way.
@@ -109,8 +112,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     private var hoverAnchor: Int?
     /// Each row's group header, for the first row of every group (details only).
     private var groupTitles: [Int: String] = [:]
-    /// Tags and Git states of the folder shown, by name (filled when their columns are on).
-    private var tagsByName: [String: String] = [:]
+    /// Tags and Git states of the folder shown, by name (Git when its column is on, tags for the dots too).
+    private var tagsByName: [String: [String]] = [:]
     private var gitByName: [String: String] = [:]
     /// The Spotlight properties of the items, for the property columns that are on.
     private var propsByName: [String: [ListColumn: String]] = [:]
@@ -990,7 +993,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         if isGathered != columnsGathered || isCloudFolder != columnsCloud { rebuildColumns() }
         arrange(folder)
         hideSettings()
-        loadColumnData(url)
+        loadColumnData(url, same: same)
         message.isHidden = true
         searchSpinner.stopAnimation(nil)
         searchSpinner.isHidden = true
@@ -2547,6 +2550,10 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             cell.trailPad = !inColumn ? 8 : item.isDir && !display.isPackage(item) ? 5 + 24 - 4 : 5 + 8 - 4
             cell.textHeight = inColumn ? ceil(Metrics.textSm.ascender - Metrics.textSm.descender) : nil
             cell.topInset = groupTitles[row] == nil ? 0 : GroupMetrics.header
+            // as on Windows: the tags' colours beside the name while their column is off (issue 7148)
+            let tags = viewMode == .details && !AppSettings.showsColumn(.tags) ? tagsByName[item.name] ?? [] : []
+            cell.tagDots = tags.compactMap { TagStore.color(of: $0) }
+            cell.textField?.setAccessibilityHelp(tags.isEmpty ? nil : tags.joined(separator: ", "))
             cell.showsBox = AppSettings.selectionBoxes
             cell.checked = tableView.selectedRowIndexes.contains(row)
             cell.textField?.stringValue = display.name(item)
@@ -2597,7 +2604,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             }
         case .modified: cell.text = display.date(item.modifiedMs)
         case .created: cell.text = item.createdMs > 0 ? display.date(item.createdMs) : ""
-        case .tags: cell.text = tagsByName[item.name] ?? ""
+        case .tags: cell.text = (tagsByName[item.name] ?? []).joined(separator: ", ")
         case .git: cell.text = gitByName[item.name] ?? ""
         case .dimensions, .duration, .artist, .album, .title, .camera: cell.text = propsByName[item.name]?[col] ?? ""
         case .folder:
@@ -3439,22 +3446,27 @@ extension FileListController {
         }
     }
 
-    /// Tags and Git states for the folder, read off the main thread when their columns are on.
-    func loadColumnData(_ dir: URL) {
-        tagsByName = [:]
-        gitByName = [:]
-        propsByName = [:]
+    /// Tags and Git states for the folder, read off the main thread when their columns are on;
+    /// tags for the dots beside the names too, but not over the network (a question per file).
+    /// `same`: the folder already shown keeps what it has until the new values are here, or the
+    /// dots would blink at each change in it.
+    func loadColumnData(_ dir: URL, same: Bool = false) {
+        if !same || archive != nil {
+            tagsByName = [:]
+            gitByName = [:]
+            propsByName = [:]
+        }
         guard archive == nil else { return }
-        let wantTags = AppSettings.showsColumn(.tags), wantGit = AppSettings.showsColumn(.git)
+        let wantTags = AppSettings.showsColumn(.tags) || viewMode == .details && !onNetwork, wantGit = AppSettings.showsColumn(.git)
         let props = ListColumn.optional.filter { $0.isProperty && AppSettings.showsColumn($0) }
         guard wantTags || wantGit || !props.isEmpty else { return }
         DispatchQueue.global(qos: .utility).async {
-            var tags: [String: String] = [:]
+            var tags: [String: [String]] = [:]
             if wantTags {
                 let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
                 for n in names {
                     if let t = try? dir.appendingPathComponent(n).resourceValues(forKeys: [.tagNamesKey]).tagNames, !t.isEmpty {
-                        tags[n] = t.joined(separator: ", ")
+                        tags[n] = t
                     }
                 }
             }
@@ -3463,6 +3475,8 @@ extension FileListController {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self, self.url?.standardizedFileURL == dir.standardizedFileURL else { return }
+                    // nothing new to draw: a name being edited keeps its field
+                    guard tags != self.tagsByName || git != self.gitByName || found != self.propsByName else { return }
                     self.tagsByName = tags
                     self.gitByName = git
                     self.propsByName = found

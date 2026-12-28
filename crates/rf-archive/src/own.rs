@@ -516,7 +516,7 @@ pub(crate) fn extract(
             new_dirs.insert(r.to_path_buf());
         }
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
-            total += e.size;
+            total = total.saturating_add(e.size);
             small += (e.size <= parwrite::SMALL) as usize;
         }
     }

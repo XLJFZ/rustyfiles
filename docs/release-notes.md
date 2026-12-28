@@ -98,7 +98,8 @@ One to three sentences on what you can do with it.
 
 One file per version, `crates/rf-app/whats_new/<version>.toml` (`src/whats_new.rs` says how it is read). It takes the highlights, not
 the list: at most eight cards, each one change in one or two sentences, with `action` where there is a setting to open. Every text is
-in English and Turkish.
+in English and Turkish. Another language is optional: its locale code (`fr-FR = "..."`) beside `en` and `tr`, in every text of the
+file or in none. Where it is missing, the page is in English.
 
 ## In a pull request
 

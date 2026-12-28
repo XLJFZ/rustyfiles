@@ -187,6 +187,8 @@ pub fn copy_ftp(cx: &mut gpui::App, items: Vec<(String, bool)>, cut: bool) {
         if real.is_empty() {
             return Err(left.unwrap_or_else(|| anyhow::anyhow!("clipboard")));
         }
+        // (a program they are pasted into may open them where they are, and save there)
+        crate::archive_view::note_as_made(&dest);
         if rf_win::clipboard::sequence() != seq {
             return Ok(true);
         }
@@ -337,6 +339,7 @@ fn copy_to_temp(items: &[ShellChild]) -> anyhow::Result<Vec<PathBuf>> {
     for e in std::fs::read_dir(&dest)? {
         out.push(e?.path());
     }
+    crate::archive_view::note_as_made(&dest);
     Ok(out)
 }
 

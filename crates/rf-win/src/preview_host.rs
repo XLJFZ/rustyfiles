@@ -1143,27 +1143,42 @@ fn holes_in(at: RECT, holes: &[RECT]) -> Vec<RECT> {
 
 /// Gives the host placed `at` a window region without the holes that lie on it, or none when none does.
 fn apply_holes(hwnd: HWND, at: RECT) {
-    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
     let holes = HOLES.with(|h| holes_in(at, &h.borrow()));
+    if !holes.is_empty() || HAS_REGION.with(|r| r.get()) {
+        let cut = cut_region(hwnd, ((at.right - at.left).max(1), (at.bottom - at.top).max(1)), &holes);
+        HAS_REGION.with(|r| r.set(cut));
+    }
+}
+
+/// [`set_holes`] for a video's window that is not the host (rustdecoder's), wherever it is now. Any thread.
+pub fn set_holes_of(hwnd: isize, holes: &[RECT]) {
+    let (hwnd, mut at) = (HWND(hwnd as *mut _), RECT::default());
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut at) }.is_ok() {
+        // (larger than any window: one that grows meanwhile is not cut off at its old size)
+        cut_region(hwnd, (i16::MAX.into(), i16::MAX.into()), &holes_in(at, holes));
+    }
+}
+
+/// Gives the window a region of `size` without `holes` (its own coordinates), or none when there is no hole. Whether it has one now.
+fn cut_region(hwnd: HWND, size: (i32, i32), holes: &[RECT]) -> bool {
+    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
     unsafe {
         if holes.is_empty() {
-            if HAS_REGION.with(|r| r.replace(false)) {
-                SetWindowRgn(hwnd, None, true);
-            }
-            return;
+            SetWindowRgn(hwnd, None, true);
+            return false;
         }
-        let rgn = CreateRectRgn(0, 0, (at.right - at.left).max(1), (at.bottom - at.top).max(1));
+        let rgn = CreateRectRgn(0, 0, size.0, size.1);
         for r in holes {
             let hole = CreateRectRgn(r.left, r.top, r.right, r.bottom);
             CombineRgn(Some(rgn), Some(rgn), Some(hole), RGN_DIFF);
             let _ = DeleteObject(hole.into());
         }
         // (the system owns the region once it is set)
-        if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+        let set = SetWindowRgn(hwnd, Some(rgn), true) != 0;
+        if !set {
             let _ = DeleteObject(rgn.into());
-        } else {
-            HAS_REGION.with(|r| r.set(true));
         }
+        set
     }
 }
 
@@ -1742,6 +1757,26 @@ mod watch_tests {
     }
 
     /// A hole is cut only where it lies on the host, and in the host's own coordinates; one beside it cuts nothing.
+    #[test]
+    fn a_videos_own_window_gets_the_hole_and_loses_it_again() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion, RGN_ERROR};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        unsafe {
+            let w = CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_POPUP, 100, 200, 300, 200, None, None, None, None).unwrap();
+            let rgn = CreateRectRgn(0, 0, 0, 0);
+            super::set_holes_of(w.0 as isize, &[RECT { left: 150, top: 190, right: 250, bottom: 230 }]);
+            let _ = GetWindowRgn(w, rgn);
+            let seen = [(60, 10), (60, 40), (10, 10), (900, 900)].map(|(x, y)| PtInRegion(rgn, x, y).as_bool());
+            super::set_holes_of(w.0 as isize, &[]);
+            let after = GetWindowRgn(w, rgn);
+            let _ = DeleteObject(rgn.into());
+            let _ = DestroyWindow(w);
+            assert_eq!(seen, [false, true, true, true], "only the hole is out, also when the window grows");
+            assert_eq!(after, RGN_ERROR, "no region is left");
+        }
+    }
+
     #[test]
     fn holes_are_clipped_to_the_host_and_made_relative() {
         use windows::Win32::Foundation::RECT;

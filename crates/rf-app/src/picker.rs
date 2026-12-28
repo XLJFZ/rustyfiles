@@ -572,21 +572,41 @@ fn start_folders(pinned: Option<String>, active: Option<String>, last: Option<St
     out
 }
 
-/// Picks the first usable starting folder from `candidates`, falling back to `Location::Home`. Pure.
-fn resolve_start_folder(candidates: Vec<StartCandidate>, mut check: impl FnMut(&Path, std::time::Duration) -> Option<bool>) -> Location {
-    for c in candidates {
-        let p = PathBuf::from(&c.path);
-        let ok = if c.require_confirmed {
-            check(&p, std::time::Duration::from_millis(500)) == Some(true)
-        } else {
-            // (bounded: a folder on a place that has to wake up first, a WSL distribution, must not hold the dialog's window back)
-            check(&p, std::time::Duration::from_secs(2)) != Some(false)
-        };
-        if ok {
-            return Location::Path(p);
+/// Picks the first usable starting folder from `candidates`, falling back to `Location::Home`. The candidates are checked side by
+/// side, each with its own limit, so that folders which do not answer do not add their limits together (issue 7026). The order still
+/// decides: a usable folder is taken only once every folder above it has said no, and nothing below it is waited for. A pinned folder
+/// that is slow to answer (a network drive, a WSL distribution) is not passed over for one that answers first.
+fn resolve_start_folder(candidates: Vec<StartCandidate>, check: impl Fn(&Path, std::time::Duration) -> Option<bool> + Send + Sync + 'static) -> Location {
+    let check = std::sync::Arc::new(check);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, bool)>();
+    for (i, c) in candidates.iter().enumerate() {
+        let check = check.clone();
+        let tx = tx.clone();
+        let (path, require_confirmed) = (c.path.clone(), c.require_confirmed);
+        std::thread::spawn(move || {
+            let p = PathBuf::from(&path);
+            let ok = if require_confirmed {
+                check(&p, std::time::Duration::from_millis(500)) == Some(true)
+            } else {
+                // (bounded: a folder on a place that has to wake up first, a WSL distribution, must not hold the dialog's window back)
+                check(&p, std::time::Duration::from_secs(2)) != Some(false)
+            };
+            let _ = tx.send((i, ok));
+        });
+    }
+    drop(tx);
+    let mut answered: Vec<Option<bool>> = vec![None; candidates.len()];
+    loop {
+        // the first folder that has not said no decides: it is taken, or waited for
+        let Some(first) = answered.iter().position(|a| *a != Some(false)) else { return Location::Home };
+        if answered[first] == Some(true) {
+            return Location::Path(PathBuf::from(&candidates[first].path));
+        }
+        match rx.recv() {
+            Ok((i, ok)) => answered[i] = Some(ok),
+            Err(_) => return Location::Home,
         }
     }
-    Location::Home
 }
 
 fn start_folder_candidates(req: &Request, cx: &App) -> Vec<StartCandidate> {
@@ -1801,6 +1821,47 @@ mod start_folder_tests {
         // All candidates invalid -> falls back to Home
         let bad = start_folders(None, Some(r"Z:\Gone".into()), Some(r"Y:\Gone".into()), &req(None, Some(false)));
         assert_eq!(resolve_start_folder(bad, |_, _| Some(false)), Location::Home);
+    }
+
+    /// The candidates are checked side by side: three slow answers cost one wait, not three, and the order still decides.
+    #[test]
+    fn slow_start_folders_are_checked_side_by_side() {
+        let cands = start_folders(Some(r"E:\Pinned".into()), None, Some(r"D:\Last".into()), &req(Some(r"C:\Default"), Some(false)));
+        let started = std::time::Instant::now();
+        let chosen = resolve_start_folder(cands, |p, _| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Some(p == Path::new(r"D:\Last"))
+        });
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"D:\Last")));
+        assert!(started.elapsed() < std::time::Duration::from_millis(700), "three 300 ms checks took {:?}", started.elapsed());
+    }
+
+    /// A dead drive further down the list does not hold the window back once a usable folder above it has answered.
+    #[test]
+    fn a_dead_folder_below_the_winner_does_not_delay_the_window() {
+        let cands = start_folders(Some(r"C:\Pinned".into()), None, Some(r"Z:\Dead".into()), &req(Some(r"C:\Default"), Some(false)));
+        let started = std::time::Instant::now();
+        let chosen = resolve_start_folder(cands, |p, _| {
+            if p == Path::new(r"Z:\Dead") {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+            Some(true)
+        });
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"C:\Pinned")));
+        assert!(started.elapsed() < std::time::Duration::from_millis(400), "the dead folder held the window for {:?}", started.elapsed());
+    }
+
+    /// A slow folder at the top of the list is still the one chosen: the order decides, not who answers first.
+    #[test]
+    fn a_slow_folder_above_a_fast_one_is_still_chosen() {
+        let cands = start_folders(Some(r"Z:\Slow".into()), None, Some(r"C:\Last".into()), &req(None, Some(false)));
+        let chosen = resolve_start_folder(cands, |p, _| {
+            if p == Path::new(r"Z:\Slow") {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Some(true)
+        });
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"Z:\Slow")));
     }
 
     #[test]

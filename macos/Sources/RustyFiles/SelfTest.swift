@@ -37,6 +37,15 @@ enum SelfTest {
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 0).first == .pinned
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 2) == sidebarOrder,
               "a sidebar drop can move a section to either end or leave it in place")
+        do {
+            // a user's own tag list without Finder's red: a file tagged red still gets a red dot (issue 7148)
+            let finderRed = NSWorkspace.shared.fileLabels.count > 6 ? NSWorkspace.shared.fileLabels[6] : ""
+            let savedTags = UserDefaults.standard.object(forKey: "tagList")
+            TagStore.all = [TagStore.Tag(name: "selftest-only", color: 2)]
+            check(!finderRed.isEmpty && TagStore.color(of: finderRed) == TagStore.color(6) && TagStore.color(of: "no such tag") == nil,
+                  "a Finder colour tag has its colour even when the user's tag list leaves it out (issue 7148)")
+            UserDefaults.standard.set(savedTags, forKey: "tagList")
+        }
 
         do {
             let fakeLib = root.appendingPathComponent("Library")
@@ -623,6 +632,7 @@ enum SelfTest {
                 let note = b.appendingPathComponent("folder/inner/note.txt")
                 Transfer(.move, [note], into: b).start(window: nil) { made in
                     check(fm.fileExists(atPath: b.appendingPathComponent("note.txt").path) && !fm.fileExists(atPath: note.path), "move puts it in its new place")
+                    check(StatusCenter.shared.cards.first?.amounts.total == String(localized: "1 item"), "a move on one disk counts items, not bytes")
                     um.undo()
                     check(fm.fileExists(atPath: note.path) && !fm.fileExists(atPath: b.appendingPathComponent("note.txt").path), "undo move puts it back")
                     // 6. Trash and back
@@ -736,6 +746,11 @@ enum SelfTest {
                         try? fm.createDirectory(at: c, withIntermediateDirectories: true)
                         let paused = Transfer(.copy, [a.appendingPathComponent("big.bin")], into: c)
                         paused.paused = true
+                        // the folder's one file (5 bytes) is cloned, the next item can't be read
+                        let shut = root.appendingPathComponent("shut.txt")
+                        fm.createFile(atPath: shut.path, contents: Data("shut".utf8), attributes: [.posixPermissions: 0])
+                        Transfer(.copy, [a.appendingPathComponent("folder"), shut], into: c).start(window: nil) { _ in }
+                        let failed = StatusCenter.shared.cards.first
                         paused.start(window: nil) { made in
                             check(made.count == 1 && fm.fileExists(atPath: c.appendingPathComponent("big.bin").path), "a resumed copy finishes")
                             // 11. dragged out of an archive: to another app (a promise) and within the app
@@ -762,11 +777,12 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { finish(root) } } } } } } } } } } } } } } } } } } }
+                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { tagDots(root) { finish(root) } } } } } } } } } } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                             check(!fm.fileExists(atPath: c.appendingPathComponent("big.bin").path), "a paused copy writes nothing")
+                            check(failed?.done == 5, "a cloned file counts as arrived")
                             paused.paused = false
                         }
                     }
@@ -927,9 +943,15 @@ enum SelfTest {
             var back: [URL] = []
             Transfer(.copy, [volume.appendingPathComponent("links")], into: root).start(window: nil) { back = $0 }
             if let was { d.set(was, forKey: "verifyCopies") } else { d.removeObject(forKey: "verifyCopies") }
+            // (more than the image holds: copyfile deletes the file it could not finish)
+            let huge = root.appendingPathComponent("huge.bin")
+            try? Data(repeating: 7, count: 25_000_000).write(to: huge)
+            Transfer(.copy, [huge], into: volume).start(window: nil) { _ in }
+            let full = StatusCenter.shared.cards.first
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 check(back.count == 1 && fm.fileExists(atPath: src.appendingPathComponent("f.txt").path),
                       "a checked copy of a folder holding a link to nothing goes through")
+                check(full?.state != .running && full?.done == 0, "a file that did not fit has not arrived")
                 _ = hdiutil(["detach", volume.path])
                 done()
             }
@@ -1194,6 +1216,43 @@ enum SelfTest {
         }
     }
 
+    /// tags show as dots beside the name while the Tags column is off, at once when given from the
+    /// menu (issue 7148)
+    private static func tagDots(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("tag-dots")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let files = ["a.txt", "b.txt"].map { dir.appendingPathComponent($0) }
+        for f in files { FileManager.default.createFile(atPath: f.path, contents: Data("a".utf8)) }
+        let tags = TagStore.all.filter { TagStore.color($0.color) != nil }.prefix(2).map(\.name)
+        try? (files[0] as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
+        let d = UserDefaults.standard, keys = ["viewMode", "columns"], was = keys.map { d.object(forKey: $0) }
+        AppSettings.setShowsColumn(.tags, false)
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        wc.list.setViewMode(.details)
+        // (by name: the window does not always list the two files in this order)
+        @MainActor func dots(_ name: String) -> Int? {
+            guard let row = wc.list.folder?.rowOf(name: name) else { return nil }
+            return (wc.list.table.view(atColumn: 0, row: Int(row), makeIfNecessary: true) as? NameCellView)?.tagDots.count
+        }
+        func later(_ then: @escaping @MainActor () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { MainActor.assumeIsolated(then) } }
+        later {
+            check(tags.count == 2 && dots("a.txt") == 2 && dots("b.txt") == 0, "a file's two tags are two dots beside its name (got \(String(describing: dots("a.txt"))))")
+            let b = MenuBuilder()
+            MenuActions.tagsMenu([files[1]], b)
+            if let i = b.menu.items.firstIndex(where: { $0.title == tags.first }) { b.menu.performActionForItem(at: i) }
+            later {
+                check(dots("b.txt") == 1 && dots("a.txt") == 2, "a tag given from the menu shows at once (got \(String(describing: dots("b.txt"))))")
+                AppSettings.setShowsColumn(.tags, true)
+                later {
+                    check(dots("a.txt") == 0, "with the Tags column on the names carry no dots")
+                    for (k, v) in zip(keys, was) { d.set(v, forKey: k) }
+                    wc.close()
+                    done()
+                }
+            }
+        }
+    }
+
     /// 18. a picture replaced in place (Finder's Replace) shows its new thumbnail in Tiles
     /// without leaving the folder (issue 1976): the cache was keyed by path alone.
     private static func replacedPicture(_ root: URL, then done: @escaping () -> Void) {
@@ -1300,6 +1359,10 @@ enum SelfTest {
         let set = NSWorkspace.shared.setIcon(picture, forFile: custom, options: [])
         check(set && ItemDisplay.hasOwnIcon(custom) && !ItemDisplay.hasOwnIcon(plain),
               "a folder's own Finder icon is seen, a plain folder has none")
+        let developer = fm.homeDirectoryForCurrentUser.appendingPathComponent("Developer")
+        check(ItemDisplay.hasOwnIcon(developer.path) && !ItemDisplay.hasOwnIcon(dir.appendingPathComponent("Developer").path)
+                && SidebarView.placeIcon(developer) == "place-developer",
+              "the home folder's Developer shows its system icon, a Developer elsewhere the plain one (issue 7164)")
         if let f = try? Folder.open(path: dir.path, column: .name, ascending: true, foldersFirst: true, showHidden: false),
            let ci = f.rowOf(name: "custom").flatMap({ f.item(row: $0) }), let pi = f.rowOf(name: "plain").flatMap({ f.item(row: $0) }) {
             let display = ItemDisplay()

@@ -46,6 +46,7 @@ use crate::settings_nav::Sub;
 /// - `whats_new_seen`: the version whose "What's new" page was already decided on; resetting it would show the page again.
 /// - `disk_list_width`: the disk usage page's divider, as it was last dragged.
 /// - `dock_one_switch`: set once a build with the one switch has read the file; the parts it held off are `migrate`'s business.
+/// - `dock_bar_before`: the one bar's look, put aside while the Dock has no bar.
 /// - `sidebar_devices_split`: the devices hidden with the drives were given their own switch, once.
 /// - `parts_unnamed_in_old_file`: serde-skipped, the migration's working set; never in the file to begin with.
 pub(crate) const KEEP_ALWAYS: &[&str] = &[
@@ -53,7 +54,7 @@ pub(crate) const KEEP_ALWAYS: &[&str] = &[
 
     "strip_answered_ms", "discord_shown_ms", "discord_answered_ms", "discord_next_ms",
     "review_shown_ms", "review_answered_ms", "review_next_ms",
-    "adaptive_offered", "background_notice_due", "background_offered", "dock_one_switch", "flight_offered", 
+    "adaptive_offered", "background_notice_due", "background_offered", "dock_bar_before", "dock_one_switch", "flight_offered", 
     "donate_never", "donate_next_ms", "donate_seen", "first_start_ms", "live_wallpaper_notice_due", 
     "live_wallpaper_offered", "parts_unnamed_in_old_file", "quick_setup_clicked", 
     "seasonal_notice", "seasonal_strip_seen", "star_asked", "starts", "tip_answered_ms", 

@@ -98,6 +98,8 @@ impl StartView {
         let picture = self.folder_picture(&folder.apps, page::TILE_ICON, pal, cx);
         let name = folder.name.clone();
         let held_name = folder.name.clone();
+        // (a long name ends in dots after two lines: the hover gives it whole)
+        let full_name = SharedString::from(folder.name.clone());
         v_flex()
             .id(("pin", i))
             .relative()
@@ -113,6 +115,7 @@ impl StartView {
             .when(!selected, |d| d.hover(move |s| s.bg(hover)))
             .child(picture)
             .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_ellipsis().child(name))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(full_name.clone(), cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.click_allowed() {
                     this.open_folder(i, cx)

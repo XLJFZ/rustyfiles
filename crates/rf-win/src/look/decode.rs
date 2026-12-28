@@ -428,6 +428,34 @@ fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
     }
 }
 
+/// Why a JPEG XL picture cannot be shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JxlProblem {
+    /// Windows has no JPEG XL codec that works: it comes from the Microsoft Store.
+    NoCodec,
+    /// Not a JPEG XL picture, a damaged one, or a file that cannot be opened.
+    Unreadable,
+}
+
+/// A JPEG XL picture through Windows' codec alone, its longest side at most `max_side`: never the shell's small thumbnail in its place.
+pub fn decode_jxl(path: &Path, max_side: u32) -> Result<Bgra, JxlProblem> {
+    let failed = match wic(path, max_side) {
+        Ok(d) => return d.frames.into_iter().next().map(|(b, _)| b).ok_or(JxlProblem::Unreadable),
+        Err(e) => e,
+    };
+    log::warn!("jpeg xl: {}: {failed:#}", path.display());
+    let whole_header = std::fs::File::open(path).ok().and_then(|f| jxl_size(&mut std::io::BufReader::new(f))).is_some();
+    Err(jxl_problem(failed.downcast_ref::<windows::core::Error>().map(|e| e.code()), whole_header))
+}
+
+/// Windows lists a JPEG XL decoder that does not start until its extension is installed; a Windows without it finds none for the file.
+/// It finds none for a file that is no JPEG XL picture either, so the file's own header has the last word.
+fn jxl_problem(code: Option<windows::core::HRESULT>, whole_header: bool) -> JxlProblem {
+    use windows::Win32::Foundation::{WINCODEC_ERR_COMPONENTINITIALIZEFAILURE, WINCODEC_ERR_COMPONENTNOTFOUND};
+    let no_decoder = code.is_some_and(|c| c == WINCODEC_ERR_COMPONENTINITIALIZEFAILURE || c == WINCODEC_ERR_COMPONENTNOTFOUND);
+    if no_decoder && whole_header { JxlProblem::NoCodec } else { JxlProblem::Unreadable }
+}
+
 /// Kamera RAW dosyasının içine gömülü en büyük JPEG önizleme.
 fn raw_embedded_jpeg(bytes: &[u8], max_side: u32, raw_orientation: u8, manage_jpeg: bool) -> anyhow::Result<Decoded> {
     let mut candidates = Vec::new();
@@ -921,9 +949,30 @@ pub(crate) fn own_picture_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     if std::fs::metadata(path).ok()?.len() > OWN_THUMBNAIL_MAX_FILE {
         return None;
     }
+    // (upright and in its own colours, which the image crate leaves out for a TIFF)
+    if crate::thumbs::is_tiff(path) && let Some(d) = tiff(path, size) {
+        return d.frames.into_iter().next().map(|(b, _)| b);
+    }
     let bytes = std::fs::read(path).ok()?;
     let decoded = with_image_crate_frames(&bytes, size, 1, shrink, false, false).or_else(|_| wic(path, size)).ok()?;
     decoded.frames.into_iter().next().map(|(b, _)| b)
+}
+
+/// Windows' thumbnail of a TIFF, turned as the file's orientation says. Only the file's header is read.
+pub(crate) fn tiff_upright(path: &Path, picture: Bgra) -> Bgra {
+    let Some(orientation @ 2..=8) = raw_container_orientation(path) else { return picture };
+    // (should a Windows turn it itself: a picture that stands where the file's lies is upright already)
+    if orientation >= 5
+        && image::image_dimensions(path).is_ok_and(|(w, h)| w != h && w.cmp(&h) == picture.height.cmp(&picture.width))
+    {
+        return picture;
+    }
+    let Bgra { width, height, data } = picture;
+    // (the channels' order does not matter for turning)
+    let Some(image) = RgbaImage::from_raw(width, height, data) else { return Bgra { width: 0, height: 0, data: Vec::new() } };
+    let image = orient(DynamicImage::ImageRgba8(image), orientation).into_rgba8();
+    let (width, height) = image.dimensions();
+    Bgra { width, height, data: image.into_raw() }
 }
 
 /// The largest picture file our own decoders make a thumbnail of (a 100-megapixel JPEG or a layered TIFF fits; beyond it the row
@@ -1008,6 +1057,25 @@ fn decode_full_with_orientation(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_jpeg_xl_codec_is_told_from_a_damaged_file() {
+        use super::{JxlProblem::*, jxl_problem};
+        use windows::Win32::Foundation::{E_FAIL, WINCODEC_ERR_COMPONENTINITIALIZEFAILURE as NOT_STARTED, WINCODEC_ERR_COMPONENTNOTFOUND as NOT_FOUND};
+        for code in [NOT_STARTED, NOT_FOUND] {
+            assert_eq!(jxl_problem(Some(code), true), NoCodec);
+            assert_eq!(jxl_problem(Some(code), false), Unreadable, "no JPEG XL picture: a codec would not help");
+        }
+        assert_eq!(jxl_problem(Some(E_FAIL), true), Unreadable, "the codec is there and gave up on the file");
+        assert_eq!(jxl_problem(None, true), Unreadable);
+        // through Windows, with or without the codec
+        let file = std::env::temp_dir().join(format!("rf-broken-{}.jxl", std::process::id()));
+        std::fs::write(&file, b"not a picture").unwrap();
+        let read = super::decode_jxl(&file, 256).err();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read, Some(Unreadable));
+        assert_eq!(super::decode_jxl(&file, 256).err(), Some(Unreadable), "a file that is gone");
+    }
+
     /// 54 bytes that ask for 65,535 x 2,147,483,647 pixels: an error, where the program ended before.
     #[test]
     fn a_header_that_asks_for_terabytes_is_an_error() {
@@ -1432,6 +1500,41 @@ mod tests {
         let tags = [(259, 3, vec![8, 0]), (317, 3, vec![2, 0]), (338, 3, vec![0, 0])];
         std::fs::write(&path, tiff_file(3, 4, &stored, &tags)).unwrap();
         assert_eq!(rgb(&decode_full(&path, 64).unwrap()), [0, 1, 2, 3, 4, 5].map(px));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A TIFF's thumbnail stands upright, whether Windows makes it or our own reader.
+    #[test]
+    fn a_tiffs_thumbnail_is_upright() {
+        let dir = std::env::temp_dir().join(format!("rf-tiff-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 96 x 64, its left half red and its right half blue
+        let pixels = [[220, 20, 20].repeat(48), [20, 20, 220].repeat(48)].concat().repeat(64);
+        // (red as the thumbnail has it: blue, green, red)
+        let red = |b: &Bgra, x: u32, y: u32| b.data[((y * b.width + x) * 4 + 2) as usize] > 128;
+        let corners = |b: &Bgra| {
+            let (r, d) = (b.width - 8, b.height - 8);
+            [(8, 8), (r, 8), (8, d), (r, d)].map(|(x, y)| red(b, x, y))
+        };
+        for (orientation, stands, upright) in [
+            (1u8, false, [true, false, true, false]),
+            (3, false, [false, true, false, true]),
+            (6, true, [true, true, false, false]),
+            (8, true, [false, false, true, true]),
+        ] {
+            let path = dir.join(format!("o{orientation}.tif"));
+            let tags = [(257, 3, vec![64, 0]), (278, 3, vec![64, 0]), (274, 3, vec![orientation, 0])];
+            std::fs::write(&path, tiff_file(96, 3, &pixels, &tags)).unwrap();
+            let windows = crate::thumbs::get_image(&path, 64, crate::thumbs::Kind::ThumbnailOnly).unwrap();
+            for b in [windows, own_picture_thumbnail(&path, 64).unwrap()] {
+                assert_eq!((b.height > b.width, corners(&b)), (stands, upright), "orientation {orientation}: {} x {}", b.width, b.height);
+                // one that already stands is not turned again
+                if stands {
+                    let again = tiff_upright(&path, b);
+                    assert_eq!((again.height > again.width, corners(&again)), (true, upright));
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

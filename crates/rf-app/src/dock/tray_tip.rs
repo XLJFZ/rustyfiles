@@ -243,7 +243,8 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
         return;
     }
     let Some(anchor) = h.anchor.clone().filter(|a| a.key == key) else { return };
-    if host::is_fullscreen(cx) {
+    // (the island hears the pointer leave and come back when its menu opens over it, so a press alone does not keep the tip away)
+    if host::is_fullscreen(cx) || super::island_menu::is_open(cx) {
         dismiss(cx);
         return;
     }

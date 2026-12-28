@@ -462,8 +462,7 @@ fn arrived_in(dir: &std::path::Path, since: i64) -> Vec<Recent> {
 /// A file of Downloads as a recent item, when it was made there since `since` and is not a download still being written.
 fn arrived_file(e: &std::fs::DirEntry, meta: &std::fs::Metadata, since: i64) -> Option<Recent> {
     let name = e.file_name().to_string_lossy().into_owned();
-    let ext = name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
-    if matches!(ext.as_str(), "crdownload" | "part" | "tmp" | "partial" | "download") || name.eq_ignore_ascii_case("desktop.ini") {
+    if still_downloading(&name) || name.eq_ignore_ascii_case("desktop.ini") {
         return None;
     }
     let at = ms_of(meta.created().or_else(|_| meta.modified()).ok()?);
@@ -477,8 +476,29 @@ fn arrived_file(e: &std::fs::DirEntry, meta: &std::fs::Metadata, since: i64) -> 
     })
 }
 
+/// Whether `name` is a download still being written: the browser gives it its real name when it is complete.
+fn still_downloading(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "crdownload" | "part" | "tmp" | "partial" | "download")
+}
+
+/// Whether what changed in Downloads can change the recent list. A download being written reports a change at every write, and a big
+/// one would have the list read again every few seconds for as long as it takes, although it is not listed before it is complete. Pure.
+fn downloads_changed(ch: &rf_win::watch::Changes) -> bool {
+    ch.rescan || ch.names.iter().any(|n| !still_downloading(n))
+}
+
 #[cfg(test)]
 mod arrived_tests {
+    #[test]
+    fn a_download_being_written_does_not_read_the_list_again_and_a_complete_one_does() {
+        let changed = |names: &[&str], rescan| super::downloads_changed(&rf_win::watch::Changes { names: names.iter().map(|n| n.to_string()).collect(), rescan });
+        assert!(!changed(&["Unconfirmed 1234.crdownload", "b.pdf.PART"], false));
+        assert!(changed(&["a.pdf.crdownload", "a.pdf"], false), "it got its real name");
+        assert!(changed(&["Telegram Desktop"], false), "a folder inside Downloads");
+        assert!(changed(&[], true), "the names could not be told");
+    }
+
     #[test]
     fn the_recent_list_never_probes_a_wsl_path_on_its_own() {
         use std::path::Path;
@@ -928,6 +948,10 @@ pub struct Places {
     recent_read: Option<std::time::Instant>,
     /// The watch on Windows' Recent folder (see `watch_recent`).
     _recent_watch: Option<rf_win::watch::DirWatch>,
+    /// The watch on Downloads (see `watch_recent`).
+    _downloads_watch: Option<rf_win::watch::DirWatch>,
+    /// Asks `watch_recent` for another reading (see `read_recent_again`).
+    recent_again: Option<futures::channel::mpsc::UnboundedSender<()>>,
     /// The cloud / WSL entries have been read (the other half of `extras_loaded`).
     cloud_done: bool,
     /// The first reading of the recent items (see `first_recent`): waiting its moment, or reading.
@@ -975,6 +999,8 @@ impl Places {
                 _recent_task: None,
                 recent_read: None,
                 _recent_watch: None,
+                _downloads_watch: None,
+                recent_again: None,
                 cloud_done: false,
                 _first_recent: None,
                 first_recent_now: false,
@@ -1163,19 +1189,31 @@ impl Places {
     fn watch_recent(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = rf_win::dock::startrecent::recent_dir() else { return };
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        self.recent_again = Some(tx.clone());
+        // Downloads too: what arrives there is in the list, but writes nothing in Windows' Recent folder, so Home left open did not show it
+        if let Some(downloads) = rf_win::known::KnownFolder::Downloads.path().filter(|d| recent_probe_allowed(d)) {
+            let tx = tx.clone();
+            match rf_win::watch::watch_dir_changes(&downloads, std::time::Duration::from_millis(1500), move |ch| {
+                if RECENT_ARRIVALS.load(std::sync::atomic::Ordering::Relaxed) && downloads_changed(&ch) {
+                    let _ = tx.unbounded_send(());
+                }
+            }) {
+                Ok(w) => self._downloads_watch = Some(w),
+                Err(e) => log::warn!("recent items: Downloads cannot be watched: {e:#}"),
+            }
+        }
         // (a file opened in a program writes its shortcut in two or three steps: one reading after them)
         match rf_win::watch::watch_dir(&dir, std::time::Duration::from_millis(1500), move || {
             let _ = tx.unbounded_send(());
         }) {
             Ok(w) => self._recent_watch = Some(w),
-            Err(e) => {
-                log::warn!("recent items: the folder cannot be watched: {e:#}");
-                return;
-            }
+            Err(e) => log::warn!("recent items: the folder cannot be watched: {e:#}"),
         }
         self._recent_task = Some(cx.spawn(async move |this, cx| {
             use futures::StreamExt;
             while rx.next().await.is_some() {
+                // (several changes that came during the last reading are one more reading, not one each)
+                while rx.try_recv().is_ok() {}
                 let began = std::time::Instant::now();
                 // "Remove from recent items" (issue 2360): read the removals here, on the UI thread, before the background read
                 let removed: Vec<(std::path::PathBuf, i64)> = cx.try_read_global::<crate::settings::Settings, _>(|s, _| s.recent_removed.clone()).unwrap_or_default();
@@ -1185,8 +1223,6 @@ impl Places {
                     (recent, rf_win::dock::startrecent::recent_tracking_on())
                 });
                 let (recent, tracking) = read.await;
-                // (several changes that came during the reading are one more reading, not one each)
-                while rx.try_recv().is_ok() {}
                 let alive = this.update(cx, |p, cx| {
                     p.recent_read = Some(began);
                     if !same_recent(&p.recent, &recent) || p.recent_off == tracking {
@@ -1200,6 +1236,13 @@ impl Places {
                 }
             }
         }));
+    }
+
+    /// The recent items are read again now: what rustyfiles copied or moved changed them, which no watched folder tells.
+    pub fn read_recent_again(&self) {
+        if let Some(tx) = &self.recent_again {
+            let _ = tx.unbounded_send(());
+        }
     }
 
     /// Home is shown: the recent items it lists are read now, not at the moment `refresh` set for them.
@@ -2211,6 +2254,11 @@ mod pins_follow_tests {
 /// How many looks in a row (5 s apart) a device may be missing from This PC before it leaves the sidebar.
 const DEVICE_MISSES: u8 = 4;
 
+/// Phones have no drive letter. The shell binds their drop handler by parsing name (issue 7191).
+pub(crate) fn send_to_devices(devices: &[rf_win::shellfolder::ShellChild]) -> impl Iterator<Item = (PathBuf, String, L)> + '_ {
+    devices.iter().map(|d| (PathBuf::from(&d.parsing), d.name.clone(), L::Usb))
+}
+
 /// The devices to show after a look at This PC that found `found`: a device that is missing keeps its place until it has been missing
 /// `limit` looks in a row (`misses` counts them). Issue 217: a receiver on the Wi-Fi (Denon AVR-X1800H), a DSL box, are media devices
 /// the shell finds on the network on one look and not on the next, and they came and went in the sidebar every few seconds; Explorer
@@ -2269,6 +2317,15 @@ mod steady_device_tests {
 
     fn dev(name: &str) -> ShellChild {
         ShellChild { name: name.into(), parsing: format!("::{{x}}\\{name}"), is_folder: true, fs_path: None, size: None, modified_ms: None, created_ms: None }
+    }
+
+    #[test]
+    fn send_to_uses_the_device_parsing_name_even_without_a_drive() {
+        let mut phone = dev("Apple iPhone");
+        phone.parsing = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\usb#phone".into();
+        let (target, label, _) = super::send_to_devices(std::slice::from_ref(&phone)).next().unwrap();
+        assert_eq!(target.as_os_str(), std::ffi::OsStr::new(&phone.parsing));
+        assert_eq!(label, phone.name);
     }
 
     #[test]

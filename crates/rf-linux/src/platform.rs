@@ -1446,6 +1446,31 @@ pub mod fastcopy {
         pub done: usize,
     }
 
+    /// The two answers of a job that is carried on, as on Windows ([`resume`] does nothing here yet).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SourceAway {
+        pub at: PathBuf,
+    }
+    impl std::fmt::Display for SourceAway {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} is not there; the job is kept", self.at.display())
+        }
+    }
+    impl std::error::Error for SourceAway {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ItemsGone {
+        pub kind: Transfer,
+        pub items: Vec<PathBuf>,
+        pub maybe_cut: Vec<PathBuf>,
+    }
+    impl std::fmt::Display for ItemsGone {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} items are no longer at the source, the rest was done", self.items.len())
+        }
+    }
+    impl std::error::Error for ItemsGone {}
+
     pub fn on_wsl(_p: &Path) -> bool { false }
     pub fn set_journal_dir(_dir: PathBuf) {}
     pub fn interrupted() -> Vec<Interrupted> { Vec::new() }
@@ -2297,7 +2322,7 @@ pub mod foldersize {
                         s.done.store(true, Ordering::Release);
                         s
                     } else {
-                        Slot { seed: shared_cache().provisional(d), ..Default::default() }
+                        Slot { seed: shared_cache().last_known(d), ..Default::default() }
                     }
                 })
                 .collect();
@@ -2439,6 +2464,12 @@ pub mod foldersize {
         pub fn provisional(&self, dir: &Path) -> Option<FolderSize> {
             let g = self.inner.lock().ok()?;
             g.map.get(dir).filter(|e| e.provisional).map(|e| e.size)
+        }
+
+        /// The last size known for `dir`, measured or remembered (issue 7295).
+        pub fn last_known(&self, dir: &Path) -> Option<FolderSize> {
+            let g = self.inner.lock().ok()?;
+            g.map.get(dir).map(|e| e.size)
         }
 
         pub fn insert(&self, dir: &Path, size: FolderSize) {
@@ -3961,6 +3992,9 @@ pub mod handover {
         /// (the return is whether a quit was held back for this request: never here, `Gate::try_leave` holds none back)
         pub fn done(mut self) -> bool { self.answer("ok\n"); false }
         pub fn refuse(mut self) -> bool { trace("first: request refused, the second launch shows it itself"); self.answer("no\n"); false }
+        /// Leaves the second launch waiting until this process has ended: the kernel closes the connection then, which reads as a "no",
+        /// and its next try finds nobody and becomes the first (issue 7293).
+        pub fn until_the_end(self) { std::mem::forget(self); }
     }
     impl Drop for Ack {
         fn drop(&mut self) { let _ = self.answer("ok\n"); }
@@ -3988,14 +4022,32 @@ pub mod handover {
         });
     }
 
-    fn send(app: &str, message: &str, lim: &Limits) -> Option<bool> {
-        let mut s = UnixStream::connect(socket_path(app)).ok()?;
+    fn send(app: &str, message: &str, lim: &Limits) -> Option<bool> { request(app, message, lim).ok()? }
+
+    /// `Ok(None)`: the message went over and no answer came in time. The other one is slow (starting on a busy disk), not gone: a gone
+    /// one closes the connection, which is heard at once.
+    fn request(app: &str, message: &str, lim: &Limits) -> std::io::Result<Option<bool>> {
+        let mut s = UnixStream::connect(socket_path(app))?;
         let _ = s.set_write_timeout(Some(lim.connect));
         let _ = s.set_read_timeout(Some(lim.stall));
-        s.write_all(format!("{}\n", message.replace('\n', " ")).as_bytes()).ok()?;
+        s.write_all(format!("{}\n", message.replace('\n', " ")).as_bytes())?;
         let mut reply = String::new();
-        BufReader::new(&s).read_line(&mut reply).ok()?;
-        Some(reply.trim() == "ok")
+        match BufReader::new(&s).read_line(&mut reply) {
+            Ok(_) => Ok(Some(reply.trim() == "ok")),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether an upgrade put another file in place of the program this process runs. A package replaces the file and leaves the process
+    /// alone, so the old version went on in the background and took every launch of the new one (issue 7293).
+    pub fn program_replaced() -> bool { std::env::current_exe().is_ok_and(|exe| replaced(&exe)) }
+    /// `exe` as /proc/self/exe names it: with " (deleted)" once its file is gone. Without a new file there (an uninstall) there is no
+    /// newer version to leave to.
+    fn replaced(exe: &std::path::Path) -> bool {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let Some(path) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") else { return false };
+        PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())).is_file()
     }
 
     /// Brings the running window forward: Wayland gives no program that right, Hyprland's own command does.
@@ -4010,26 +4062,32 @@ pub mod handover {
     pub fn acquire_in(app: &str, message: &str, lim: &Limits) -> Role {
         // A "no" is asked again for a moment: the running one may be between two states (a window closing, one being made). Going on
         // at once made a second rustyfiles with a window of its own, which then lived on in the background (issue 2).
-        let mut answer = send(app, message, lim);
+        let mut answer = request(app, message, lim);
         let mut tries = 0;
-        while answer == Some(false) && tries < 6 {
+        while matches!(answer, Ok(Some(false))) && tries < 6 {
             std::thread::sleep(Duration::from_millis(250));
             tries += 1;
-            answer = send(app, message, lim);
+            answer = request(app, message, lim);
         }
         match answer {
-            Some(true) => {
+            Ok(Some(true)) => {
                 trace(&format!("second: handed over (after {tries} retries)"));
                 std::thread::sleep(Duration::from_millis(150));
                 raise_running();
                 return Role::Forwarded;
             }
             // the running one is leaving: this one shows the folder itself (without the socket)
-            Some(false) => {
+            Ok(Some(false)) => {
                 trace("second: refused, showing it here");
                 return Role::Primary(InstanceGuard);
             }
-            None => trace("second: nobody answered, this one is the first"),
+            // the running one has the message and shows the folder when it gets to it, as on Windows: taking its socket over here
+            // left two processes, both with a window for the same folder
+            Ok(None) => {
+                trace("second: no answer in time, left to the running one");
+                return Role::Forwarded;
+            }
+            Err(_) => trace("second: nobody answered, this one is the first"),
         }
         // nobody answered: a socket left by a crash is taken over
         bind(app);
@@ -4054,6 +4112,41 @@ pub mod handover {
                 ack.done();
             });
             assert!(matches!(send(&app, "/tmp/some folder", &lim), Some(true)));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "/tmp/some folder");
+            let _ = std::fs::remove_file(socket_path(&app));
+        }
+
+        #[test]
+        fn a_replaced_program_is_noticed() {
+            let dir = std::env::temp_dir().join(format!("rf-test-replaced-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("sleep");
+            std::fs::copy("/bin/sleep", &exe).unwrap();
+            let mut child = std::process::Command::new(&exe).arg("30").spawn().unwrap();
+            let seen = || std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
+            assert!(!replaced(&seen()), "the same file is still there");
+            std::fs::remove_file(&exe).unwrap();
+            assert!(!replaced(&seen()), "uninstalled: nothing newer to leave to");
+            std::fs::write(&exe, "new").unwrap();
+            assert!(replaced(&seen()));
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_slow_first_instance_keeps_its_socket() {
+            let app = format!("rf-test-slow-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_millis(200), exit_wait: Duration::from_secs(1) };
+            // it holds its socket and does not serve it yet: still starting
+            assert!(matches!(acquire_in(&app, "", &lim), Role::Primary(_)));
+            assert!(matches!(acquire_in(&app, "/tmp/some folder", &lim), Role::Forwarded));
+            // once it serves, the message is there
+            let (tx, rx) = std::sync::mpsc::channel();
+            serve_with(&app, &TEST_GATE, move |m, ack| {
+                let _ = tx.send(m);
+                ack.done();
+            });
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "/tmp/some folder");
             let _ = std::fs::remove_file(socket_path(&app));
         }
@@ -4532,6 +4625,17 @@ pub mod look {
             pub width: u32,
             pub height: u32,
         }
+
+        /// Why a JPEG XL picture cannot be shown.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum JxlProblem {
+            /// Windows has no JPEG XL codec that works: it comes from the Microsoft Store.
+            NoCodec,
+            /// Not a JPEG XL picture, a damaged one, or a file that cannot be opened.
+            Unreadable,
+        }
+        /// Windows' codec reads these there; nothing here does.
+        pub fn decode_jxl(_path: &Path, _max_side: u32) -> Result<Bgra, JxlProblem> { Err(JxlProblem::Unreadable) }
 
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
@@ -6286,6 +6390,7 @@ pub mod thumbs {
     pub struct Response {
         pub key: u64,
         pub image: Option<Arc<Bgra>>,
+        pub source: Option<rf_core::previewpane::PictureSource>,
         pub dropped: bool,
         pub waited: Duration,
         pub took: Duration,
@@ -6331,7 +6436,8 @@ pub mod thumbs {
                         };
                         let started = std::time::Instant::now();
                         let image = get_image(&req.path, req.fit.unwrap_or(req.size), req.kind).ok().map(Arc::new);
-                        on_done(Response { key: req.key, image, dropped: false, waited: started - queued, took: started.elapsed(), urgent: req.urgent });
+                        let source = image.as_ref().map(|_| rf_core::previewpane::PictureSource::Thumbnail);
+                        on_done(Response { key: req.key, image, source, dropped: false, waited: started - queued, took: started.elapsed(), urgent: req.urgent });
                     }
                 });
             }
@@ -6344,7 +6450,7 @@ pub mod thumbs {
             drop(q);
             self.queue.1.notify_one();
             for (d, at) in dropped {
-                (self.on_done)(Response { key: d.key, image: None, dropped: true, waited: at.elapsed(), took: Duration::ZERO, urgent: d.urgent });
+                (self.on_done)(Response { key: d.key, image: None, source: None, dropped: true, waited: at.elapsed(), took: Duration::ZERO, urgent: d.urgent });
             }
         }
         pub fn clear(&self) { self.queue.0.lock().clear(); }
@@ -6619,6 +6725,8 @@ pub mod window {
     pub fn exists(_hwnd: isize) -> bool { false }
     pub fn foreground() -> isize { 0 }
     pub fn set_cloaked(_hwnd: isize, _cloaked: bool) {}
+    pub fn draw_cloaked_at(_hwnd: isize, _r: crate::dock::layout::Rect) {}
+    pub fn wait_until_composed() {}
     pub fn set_click_through(_hwnd: isize) {}
     pub fn rect_of(_hwnd: isize) -> Option<[i32; 4]> { None }
     pub fn look_active(_hwnd: isize) {}

@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use velopack::sources::{GithubSource, UpdateSource};
+use velopack::download::{download_url_as_string, download_url_to_file};
+use velopack::sources::UpdateSource;
 use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
@@ -216,6 +217,17 @@ fn any_important(releases: &[(String, String)], current: &str, target: &str) -> 
 /// The waiting version whose release notes were already read by [`learn_importance`].
 static IMPORTANCE_LEARNED: Mutex<Option<String>> = Mutex::new(None);
 
+/// The repository's newest releases as GitHub's API lists them. Without a token, also when the environment holds one: it is the
+/// user's, and a check that is refused has the public feed ([`release_tags`]).
+fn github_releases(repo: &str, count: usize, timeout: Duration) -> Result<Vec<serde_json::Value>, velopack::Error> {
+    let api = repo.replace("https://github.com/", "https://api.github.com/repos/");
+    let options = velopack::HttpOptions {
+        Headers: vec![velopack::HttpHeader { Name: "Accept".into(), Value: "application/vnd.github+json".into() }],
+        TimeoutMilliseconds: timeout.as_millis() as u64,
+    };
+    Ok(serde_json::from_str(&download_url_as_string(&format!("{api}/releases?per_page={count}"), Some(&options))?)?)
+}
+
 /// Reads the latest releases' notes from GitHub and remembers whether the update to `target` is an important one. One request, only
 /// when an update was downloaded; on any failure the update is an ordinary one. Blocking. The same waiting version is asked about
 /// once. Every check used to spend one more GitHub call on notes it had already read (issue 3701).
@@ -223,18 +235,7 @@ fn learn_importance(target: &str) {
     if IMPORTANCE_LEARNED.lock().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(target) {
         return;
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
-    let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=15";
-    let answer = agent
-        .get(api)
-        .header("User-Agent", format!("rustyfiles/{}", version()))
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .ok()
-        .filter(|r| r.status() == 200)
-        .and_then(|mut r| r.body_mut().read_to_string().ok())
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.as_array().cloned());
+    let answer = github_releases(REPO, 15, Duration::from_secs(8)).ok();
     let learned = answer.is_some();
     let releases: Vec<(String, String)> = answer
         .unwrap_or_default()
@@ -325,13 +326,8 @@ fn update_channel() -> crate::settings::UpdateChannel {
     }
 }
 
-/// The GitHub source with the channel's releases kept and the rest left out. Velopack's source knows only "pre-releases or
-/// not", which cannot tell a beta from a nightly build: without this, a Canary copy would take a nightly build the day one
-/// is published. The feed's assets carry their version, so the channel's rule (`UpdateChannel::accepts`) is applied there.
+/// The update channel chooses versions. Velopack's channel (win or win-arm64) chooses the package for this machine.
 struct ChannelSource {
-    inner: GithubSource,
-    /// [`NIGHTLY_REPO`], asked by the Nightly channel only.
-    nightly: Option<GithubSource>,
     channel: crate::settings::UpdateChannel,
 }
 
@@ -401,20 +397,159 @@ fn nightly_feed<E: std::fmt::Display>(releases: Result<VelopackAssetFeed, E>, ni
     Ok(feed)
 }
 
+/// One public file of a release (the feed or a manifest). Velopack's default is no time limit, and a server that never
+/// finishes its answer would keep the check's thread for good.
+fn read_public(url: &str) -> Result<String, velopack::Error> {
+    let options = velopack::HttpOptions { Headers: vec![], TimeoutMilliseconds: CHECK_TIMEOUT.as_millis() as u64 };
+    download_url_as_string(url, Some(&options))
+}
+
 impl UpdateSource for ChannelSource {
-    fn get_release_feed(&self, channel: &str, app: &velopack::bundle::Manifest, staged_user_id: &str) -> Result<VelopackAssetFeed, velopack::Error> {
-        let releases = self.inner.get_release_feed(channel, app, staged_user_id);
-        let mut feed = match &self.nightly {
-            Some(nightly) => nightly_feed(releases, nightly.get_release_feed(channel, app, staged_user_id))?,
-            None => releases?,
+    fn get_release_feed(&self, channel: &str, app: &velopack::bundle::Manifest, _staged_user_id: &str) -> Result<VelopackAssetFeed, velopack::Error> {
+        let read = |repo| {
+            let tags = release_tags(repo, self.channel, github_releases(repo, 10, CHECK_TIMEOUT), |url| read_public(url))?;
+            release_feed(repo, channel, &app.version.to_string(), tags, |url| read_public(url))
         };
-        feed.Assets.retain(|a| self.channel.accepts(&a.Version) && !older_than_this(&a.Version));
-        Ok(feed)
+        let releases = read(REPO);
+        if self.channel == crate::settings::UpdateChannel::Nightly {
+            nightly_feed(releases, read(NIGHTLY_REPO))
+        } else {
+            releases
+        }
     }
+
     fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
-        let from = self.nightly.as_ref().filter(|_| is_nightly(&asset.Version)).unwrap_or(&self.inner);
-        from.download_release_entry(asset, local_file, progress_sender)
+        // Each manifest is matched to its v{version} tag below. Even a later click on Download needs no API call or URL cache.
+        let repo = if is_nightly(&asset.Version) { NIGHTLY_REPO } else { REPO };
+        let url = format!("{repo}/releases/download/v{}/{}", asset.Version, asset.FileName);
+        download_url_to_file(&url, local_file, None, |pct| {
+            if let Some(tx) = &progress_sender {
+                let _ = tx.send(pct);
+            }
+        })
     }
+}
+
+/// The two repositories publish v{version} tags. Only take the entry's own release link, never a link in its notes.
+fn atom_release_tags<'a>(repo: &str, atom: &'a str) -> Vec<&'a str> {
+    let prefix = format!("{repo}/releases/tag/");
+    let mut tags = Vec::new();
+    for entry in atom.split("<entry>").skip(1) {
+        let Some((entry, _)) = entry.split_once("</entry>") else { continue };
+        let header = entry.split("<content").next().unwrap_or_default();
+        for link in header.split("<link ").skip(1) {
+            let Some((link, _)) = link.split_once('>') else { continue };
+            let Some((_, href)) = link.split_once("href=") else { continue };
+            let Some(quote @ ('"' | '\'')) = href.chars().next() else { continue };
+            let Some((url, _)) = href[1..].split_once(quote) else { continue };
+            if let Some(tag) = url.strip_prefix(&prefix).filter(|t| release_version(t).is_some()) {
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+                break;
+            }
+        }
+    }
+    tags
+}
+
+fn release_version(tag: &str) -> Option<&str> {
+    let v = tag.strip_prefix('v')?;
+    let (major, minor, patch) = version_parts(v)?;
+    let (version, build) = v.split_once('+').map_or((v, None), |(s, b)| (s, Some(b)));
+    let (core, pre) = version.split_once('-').map_or((version, None), |(s, p)| (s, Some(p)));
+    let valid = |part: &str, prerelease: bool| part.split('.').all(|id| {
+        let leading_zero = id.len() > 1 && id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit());
+        !id.is_empty() && !(prerelease && leading_zero) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    (core == format!("{major}.{minor}.{patch}") && pre.is_none_or(|p| valid(p, true)) && build.is_none_or(|b| valid(b, false))).then_some(v)
+}
+
+fn unreadable_feed() -> velopack::Error {
+    velopack::Error::Other(crate::t!("GitHub'daki güncelleme listesi okunamadı. Lütfen daha sonra yeniden deneyin.").into())
+}
+
+/// A shared address can run out of API requests (discussion 4485). The public feed still lists the same tags.
+fn release_tags(
+    repo: &str,
+    channel: crate::settings::UpdateChannel,
+    releases: Result<Vec<serde_json::Value>, velopack::Error>,
+    read: impl FnOnce(&str) -> Result<String, velopack::Error>,
+) -> Result<Vec<String>, velopack::Error> {
+    let tags = match releases {
+        Ok(list) if !list.is_empty() => list.into_iter()
+            .filter(|r| r["draft"] != true && (channel != crate::settings::UpdateChannel::Stable || r["prerelease"] != true))
+            .map(|r| r["tag_name"].as_str().map(str::to_owned).ok_or_else(unreadable_feed))
+            .collect::<Result<Vec<_>, _>>()?,
+        Err(e) if !is_rate_limit(&e.to_string()) => return Err(e),
+        result => {
+            let limit = result.err();
+            log::info!("update: GitHub API {}. Reading {repo}/releases.atom", if limit.is_some() { "rate limited" } else { "returned no releases" });
+            let atom = match read(&format!("{repo}/releases.atom")) {
+                Ok(atom) => atom,
+                Err(e) => {
+                    log::warn!("update: could not read {repo}/releases.atom: {e}");
+                    return Err(limit.unwrap_or_else(unreadable_feed));
+                }
+            };
+            let tags = atom_release_tags(repo, &atom);
+            if tags.is_empty() {
+                return Err(limit.unwrap_or_else(unreadable_feed));
+            }
+            tags.into_iter().map(str::to_owned).collect()
+        }
+    };
+    let mut accepted = Vec::new();
+    for tag in tags {
+        // a release that is not a version of the program (a tag for something else) must not stop the updates
+        let Some(version) = release_version(&tag) else { continue };
+        if channel.accepts(version) && !older_than_this(version) {
+            accepted.push(tag);
+        }
+    }
+    Ok(accepted)
+}
+
+/// Velopack's GitHub source skips unreadable manifests, even the newest one. That made a failed check look up to date.
+/// Read the newest one first. Missing an intermediate delta only means we need the full package (discussion 4485).
+fn release_feed(
+    repo: &str,
+    channel: &str,
+    current: &str,
+    mut tags: Vec<String>,
+    read: impl Fn(&str) -> Result<String, velopack::Error>,
+) -> Result<VelopackAssetFeed, velopack::Error> {
+    tags.retain(|t| newer_than_waiting(t, current));
+    let Some(latest) = tags.iter().reduce(|a, b| if newer_than_waiting(b, a) { b } else { a }) else {
+        return Ok(VelopackAssetFeed::default());
+    };
+    let manifest = |tag: &str| -> Result<VelopackAssetFeed, velopack::Error> {
+        let url = format!("{repo}/releases/download/{tag}/releases.{channel}.json");
+        let mut feed: VelopackAssetFeed = serde_json::from_str(&read(&url)?)?;
+        feed.Assets.retain(|a| tag.strip_prefix('v') == Some(a.Version.as_str()) && a.PackageId == "rustyfiles"
+            && a.FileName.ends_with(".nupkg") && !a.FileName.contains(['/', '\\', ':']));
+        if !feed.Assets.iter().any(|a| a.Type.eq_ignore_ascii_case("Full")) {
+            return Err(unreadable_feed());
+        }
+        Ok(feed)
+    };
+    let mut feed = manifest(latest).map_err(|e| {
+        log::warn!("update: cannot read {repo} {latest} ({channel}): {e}");
+        unreadable_feed()
+    })?;
+    if repo != NIGHTLY_REPO && feed.Assets.iter().any(|a| a.Type.eq_ignore_ascii_case("Delta")) {
+        for tag in tags.iter().filter(|t| *t != latest) {
+            match manifest(tag) {
+                Ok(more) => feed.Assets.extend(more.Assets),
+                Err(e) => {
+                    log::info!("update: missing {tag} in the delta chain, using the full package: {e}");
+                    feed.Assets.retain(|a| a.Type.eq_ignore_ascii_case("Full"));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(feed)
 }
 
 /// Whether a version is a beta: it has a pre-release part ("0.7.0-beta.1"; build metadata after a plus does not count). Pure.
@@ -423,12 +558,8 @@ pub fn is_beta(version: &str) -> bool {
 }
 
 fn manager() -> Option<UpdateManager> {
-    // a beta or nightly copy follows at least its own channel (`UpdateChannel::effective`); pre-releases are asked for
-    // whenever the channel is not Stable, and the feed is then narrowed to the channel's own releases
     let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
-    let prereleases = channel != crate::settings::UpdateChannel::Stable;
-    let nightly = (channel == crate::settings::UpdateChannel::Nightly).then(|| GithubSource::new(NIGHTLY_REPO, None, true));
-    UpdateManager::new(ChannelSource { inner: GithubSource::new(REPO, None, prereleases), nightly, channel }, None, None).ok()
+    UpdateManager::new(ChannelSource { channel }, None, None).ok()
 }
 
 /// This build's version (Velopack's when installed, else the crate's). Read once.
@@ -582,7 +713,12 @@ static RATE_LIMITED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 /// Whether a failed check was refused for the rate limit and not for the network or anything else. Pure.
 fn is_rate_limit(error: &str) -> bool {
-    error.to_ascii_lowercase().contains("rate limit")
+    error.starts_with("http status: 429") || error.to_ascii_lowercase().contains("rate limit")
+}
+
+fn rate_limit_message(left: Duration) -> String {
+    crate::t!("GitHub istek sınırına ulaşıldı. Yaklaşık {n} dakika sonra yeniden deneyin.")
+        .replace("{n}", &left.as_secs().div_ceil(60).max(1).to_string())
 }
 
 /// The wait still left after a rate limit answer at `limited_at`. Pure.
@@ -628,9 +764,8 @@ fn check_with(download: bool, quiet: bool) {
         None => false,
     };
     if let Some(left) = rate_limit_left(*RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()), std::time::Instant::now()) {
-        let minutes = left.as_secs().div_ceil(60);
         if !keep_waiting("the GitHub rate limit wait is still running") {
-            set(State::Failed(format!("GitHub rate limit reached. Try again in about {minutes} minutes.")));
+            set(State::Failed(rate_limit_message(left)));
         }
         return;
     }
@@ -670,11 +805,14 @@ fn check_with(download: bool, quiet: bool) {
             }
         }
         Some(Err(e)) => {
-            if is_rate_limit(&e.to_string()) {
+            let message = if is_rate_limit(&e.to_string()) {
                 *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
-            }
+                rate_limit_message(RATE_LIMIT_WAIT)
+            } else {
+                e.to_string()
+            };
             if !keep_waiting(&format!("the check failed ({e})")) {
-                set(State::Failed(e.to_string()))
+                set(State::Failed(message))
             }
         }
         None => {
@@ -1111,6 +1249,80 @@ mod tests {
         let body = agent.get("https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
         println!("{} bytes", body.len());
         assert!(body.contains("releases.win.json"));
+    }
+
+    #[test]
+    fn atom_reads_only_release_links_from_complete_entries_in_this_repository() {
+        use super::{REPO, atom_release_tags};
+        let link = |v: &str| format!(r#"<link rel="alternate" type="text/html" href="{REPO}/releases/tag/{v}"/>"#);
+        let stable = link("v1.3.5");
+        let beta = link("v1.3.6-beta.2");
+        let nightly = link("v1.3.6-nightly.20261228.g1234567").replace('"', "'");
+        let atom = format!("<feed><entry>{stable}<content>{beta}</content></entry><entry>{stable}</entry>
+            <entry>{beta}</entry><entry>{nightly}</entry><entry><content>{}</content></entry>
+            <entry>{}</entry><entry>{}</entry><entry>{}</entry><entry>{}", link("v9.0.0"), link(""),
+            link("../bad"), link("v1.2.0").replace(REPO, super::NIGHTLY_REPO), link("v9.0.1"));
+        assert_eq!(atom_release_tags(REPO, &atom), ["v1.3.5", "v1.3.6-beta.2", "v1.3.6-nightly.20261228.g1234567"]);
+        assert!(atom_release_tags(REPO, "<entry><link href='broken></entry>").is_empty());
+        assert!(atom_release_tags(REPO, "").is_empty());
+        for invalid in ["v1.2.3.extra", "v1.2.3-", "v1.2.3-beta.02", "v1.2.3+", "v1.2.3/../other"] {
+            assert!(atom_release_tags(REPO, &format!("<entry>{}</entry>", link(invalid))).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_refused_or_empty_release_list_can_use_atom_but_network_failures_do_not() {
+        use super::{REPO, release_tags};
+        use crate::settings::UpdateChannel::{Canary, Stable};
+        let atom = |url: &str| {
+            assert_eq!(url, format!("{REPO}/releases.atom"));
+            Ok(format!("<entry><link href='{REPO}/releases/tag/v1.3.5'/></entry>
+                <entry><link href='{REPO}/releases/tag/v1.3.6-beta.1'/></entry>"))
+        };
+        let refused = || Err(velopack::Error::Other("http status: 403: API rate limit exceeded".into()));
+        assert_eq!(release_tags(REPO, Stable, refused(), atom).unwrap(), ["v1.3.5"]);
+        assert_eq!(release_tags(REPO, Canary, Ok(vec![]), atom).unwrap(), ["v1.3.5", "v1.3.6-beta.1"]);
+        let error = release_tags(REPO, Stable, refused(), |_| Ok("broken".into())).unwrap_err();
+        assert!(is_rate_limit(&error.to_string()));
+        let offline = Err(velopack::Error::Other("connection reset by peer".into()));
+        assert!(release_tags(REPO, Stable, offline, |_| panic!("not a rate limit")).is_err());
+        let releases = vec![serde_json::json!({"tag_name":"v1.3.5","draft":true}),
+            serde_json::json!({"tag_name":"v1.3.6-beta.1","prerelease":true})];
+        assert!(release_tags(REPO, Stable, Ok(releases), |_| panic!("no stable release")).unwrap().is_empty());
+        assert!(is_rate_limit("http status: 429"));
+    }
+
+    #[test]
+    fn a_readable_api_list_uses_the_selected_channel_without_asking_atom() {
+        use super::{REPO, release_tags};
+        use crate::settings::UpdateChannel::{Canary, Stable};
+        let releases = vec![serde_json::json!({"tag_name":"v1.3.5"}), serde_json::json!({"tag_name":"v1.3.6-beta.1","prerelease":true}),
+            serde_json::json!({"tag_name":"v1.3.7","draft":true})];
+        let no_atom = |_: &str| panic!("unexpected Atom request");
+        assert_eq!(release_tags(REPO, Stable, Ok(releases.clone()), no_atom).unwrap(), ["v1.3.5"]);
+        assert_eq!(release_tags(REPO, Canary, Ok(releases), no_atom).unwrap(), ["v1.3.5", "v1.3.6-beta.1"]);
+        let invalid = vec![serde_json::json!({"tag_name":"v1.3.5.extra"})];
+        assert!(release_tags(REPO, Stable, Ok(invalid), no_atom).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_latest_manifest_is_an_error_but_an_incomplete_delta_chain_uses_the_full_package() {
+        use super::{REPO, release_feed};
+        let tags = || vec!["v1.3.4".to_string(), "v1.3.5".to_string()];
+        for body in ["broken", r#"{"Assets":[]}"#, r#"{"Assets":[{"PackageId":"rustyfiles","Version":"1.3.4","FileName":"other.nupkg","Type":"Full"}]}"#] {
+            assert!(release_feed(REPO, "win", "1.3.3", tags(), |_| Ok(body.into())).is_err());
+        }
+        let feed = release_feed(REPO, "win-arm64", "1.3.3", tags(), |url| {
+            assert!(url.ends_with("/releases.win-arm64.json"));
+            if url.contains("/v1.3.4/") {
+                return Err(super::unreadable_feed());
+            }
+            Ok(r#"{"Assets":[{"PackageId":"rustyfiles","Version":"1.3.5","Type":"Full","FileName":"full.nupkg"},
+                {"PackageId":"rustyfiles","Version":"1.3.5","Type":"Delta","FileName":"delta.nupkg"}]}"#.into())
+        }).unwrap();
+        assert_eq!(feed.Assets.len(), 1);
+        assert_eq!(feed.Assets[0].Type, "Full");
+        assert!(release_feed(REPO, "win", "1.3.5", tags(), |_| panic!("already current")).unwrap().Assets.is_empty());
     }
 
     /// The patch step after a delta download has no percent: the card says the update is being

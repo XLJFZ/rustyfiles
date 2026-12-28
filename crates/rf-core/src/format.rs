@@ -96,12 +96,14 @@ pub fn set_units(u: Option<Units>) {
 /// The size names of a language by its code, the Windows app's ("ru-RU") or the Mac's ("ru"), where it has its own: the Cyrillic
 /// ones, and Polish "B" with a decimal comma ("1,50 MB", "512 B"; one word for bytes, "bajtów", would be wrong after 2, 3 and 4).
 /// Arabic has its own words too, with a decimal point and one word for bytes after every number, as Windows writes them; its IEC
-/// names stay Latin. Persian and Hebrew keep the usual names. Pure.
+/// names stay Latin. French counts in "octets" ("1,50 Mo", "512 octets"), as Windows does. Persian and Hebrew keep the usual names. Pure.
 pub fn units_for(code: &str) -> Option<Units> {
     const LATIN: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     const LATIN_IEC: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     const CYR: [&str; 5] = ["КБ", "МБ", "ГБ", "ТБ", "ПБ"];
     const CYR_IEC: [&str; 5] = ["КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"];
+    const FRENCH: [&str; 5] = ["Ko", "Mo", "Go", "To", "Po"];
+    const FRENCH_IEC: [&str; 5] = ["Kio", "Mio", "Gio", "Tio", "Pio"];
     const ARABIC: [&str; 5] = ["كيلوبايت", "ميغابايت", "غيغابايت", "تيرابايت", "بيتابايت"];
     // (exact codes: a Latin-script Serbian, "sr-Latn", must not get the Cyrillic names; the Mac's "sr" is Cyrillic)
     let (bytes, units, iec, mark) = match code {
@@ -109,6 +111,7 @@ pub fn units_for(code: &str) -> Option<Units> {
         "bg" => ("байта", CYR, CYR_IEC, ','),
         "sr-Cyrl" | "sr" => ("бајтова", CYR, CYR_IEC, ','),
         "pl-PL" | "pl" => ("B", LATIN, LATIN_IEC, ','),
+        "fr-FR" | "fr" => ("octets", FRENCH, FRENCH_IEC, ','),
         "ar" => ("بايت", ARABIC, LATIN_IEC, '.'),
         _ => return None,
     };
@@ -190,6 +193,16 @@ pub fn decimal_mark() -> char {
     }
 }
 
+/// The mark between the thousands of a whole number, the one [`size_in_step`] uses: "2,516,582" in English, "2.516.582" in Turkish,
+/// a space that does not break in a language with a decimal comma of its own (French, Russian, Polish).
+pub fn group_mark() -> char {
+    group_of(decimal_mark(), UNITS.read().is_ok_and(|g| g.is_some()))
+}
+
+fn group_of(mark: char, own: bool) -> char {
+    if mark == '.' { ',' } else if own { '\u{a0}' } else { '.' }
+}
+
 /// "0 bayt", "512 bayt", "1,2 KB", "34,5 MB", "1,02 GB" (Turkish decimal comma).
 pub fn size(bytes: u64) -> String {
     let decimal = DECIMAL.load(Ordering::Relaxed);
@@ -209,10 +222,13 @@ pub fn size_in_step(bytes: u64, step: Option<usize>) -> String {
 /// file does not read as an empty one.
 fn fixed_in(bytes: u64, step: usize, en: bool, decimal: bool, iec: bool, own: Option<&Units>) -> String {
     let step = step.min(5);
-    let unit = if step == 0 && bytes == 1 && en && own.is_none() { "byte" } else { unit_names(en, iec, own)[step] };
+    let unit = match unit_names(en, iec, own)[step] {
+        "bytes" if bytes == 1 => "byte",
+        "octets" if bytes < 2 => "octet",
+        other => other,
+    };
     let mark = own.map_or(if en { '.' } else { ',' }, |o| o.mark);
-    // (a language with a comma of its own here, Russian or Polish, sets thousands apart with a space)
-    let group = if mark == '.' { ',' } else if own.is_some() { '\u{a0}' } else { '.' };
+    let group = group_of(mark, own.is_some());
     let parts: u128 = if step < 2 { 1 } else { 100 };
     let base: u128 = if decimal { 1000 } else { 1024 };
     let n = (u128::from(bytes) * parts).div_ceil(base.pow(step as u32));
@@ -250,7 +266,12 @@ fn size_in(bytes: u64, en: bool, decimal: bool, iec: bool, own: Option<&Units>) 
     let units = unit_names(en, iec, own);
     if (bytes as f64) < base {
         // ("1 byte", not "1 bytes")
-        let word = if bytes == 1 && units[0] == "bytes" { "byte" } else { units[0] };
+        // (French has the singular after 0 too: "0 octet")
+        let word = match units[0] {
+            "bytes" if bytes == 1 => "byte",
+            "octets" if bytes < 2 => "octet",
+            other => other,
+        };
         return format!("{bytes} {word}");
     }
     let mut v = bytes as f64;
@@ -317,6 +338,18 @@ mod units_tests {
         assert_eq!(size_in(1536, true, false, true, Some(&ru)), "1,50 КиБ");
         assert!(units_for("de-DE").is_none(), "the others keep KB, MB");
         assert_eq!(size_in(1536, true, false, false, None), "1.50 KB");
+    }
+
+    #[test]
+    fn french_counts_in_octets_with_a_decimal_comma() {
+        let fr = units_for("fr-FR").unwrap();
+        assert_eq!(size_in(1536 * 1024, true, false, false, Some(&fr)), "1,50 Mo");
+        assert_eq!(size_in(1536, true, false, true, Some(&fr)), "1,50 Kio");
+        assert_eq!([0, 1, 2].map(|n| size_in(n, true, false, false, Some(&fr))), ["0 octet", "1 octet", "2 octets"]);
+        assert_eq!(fixed_in(1, 0, true, false, false, Some(&fr)), "1 octet");
+        assert_eq!(fixed_in(1536 << 20, 2, true, false, false, Some(&fr)), "1\u{a0}536,00 Mo");
+        assert_eq!(units_for("fr"), Some(fr));
+        assert_eq!([super::group_of('.', false), super::group_of(',', false), super::group_of(',', true)], [',', '.', '\u{a0}']);
     }
 
     #[test]

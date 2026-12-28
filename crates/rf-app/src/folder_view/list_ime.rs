@@ -47,6 +47,13 @@ fn from_input_method(composing: bool, text: &str) -> bool {
     !text.is_empty() && !text.chars().any(char::is_control) && (composing || text.chars().any(wide))
 }
 
+/// Whether a committed text is a press of the Space key that never came as a key: a Chinese input method takes the key itself and
+/// writes a space, narrow or full width, so Space no longer opened the preview (issue 7206). `since_key`: how long ago Space
+/// did come as a key, when the space is only that key's character.
+fn space_key_taken(composing: bool, text: &str, since_key: Option<Duration>) -> bool {
+    !composing && matches!(text, " " | "\u{3000}") && since_key.is_none_or(|d| d > Duration::from_millis(500))
+}
+
 impl FolderView {
     /// Whether an input method may write in the list now: where typed letters look for a name.
     fn takes_input_method(&self, cx: &App) -> bool {
@@ -113,8 +120,13 @@ impl EntityInputHandler for FolderView {
         if composition.is_open() {
             cx.notify();
         }
-        if from_input_method(composition.is_open(), text) {
-            let now = Instant::now();
+        let now = Instant::now();
+        let typing = !self.typeahead.0.is_empty() && now.duration_since(self.typeahead.1) <= TYPEAHEAD_PAUSE;
+        if !typing && !self.tc_on && space_key_taken(composition.is_open(), text, self.space_key_at.map(|at| now.duration_since(at))) {
+            if self.can_preview() || QUICK_LOOK_OPEN.load(Ordering::Relaxed) {
+                cx.emit(FolderEvent::QuickLook);
+            }
+        } else if from_input_method(composition.is_open(), text) {
             if composition.goes_on {
                 self.typeahead.1 = now;
             }
@@ -150,7 +162,19 @@ impl EntityInputHandler for FolderView {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
-    use super::{from_input_method, writes_with_input_method};
+    use super::{from_input_method, space_key_taken, writes_with_input_method};
+    use std::time::Duration;
+
+    #[test]
+    fn a_space_the_input_method_writes_for_a_key_that_never_came_is_the_key() {
+        assert!(space_key_taken(false, " ", None));
+        assert!(space_key_taken(false, "\u{3000}", Some(Duration::from_secs(3))));
+        // the key came and was handled: its character is not a second press
+        assert!(!space_key_taken(false, " ", Some(Duration::from_millis(5))));
+        // Space that picks a candidate writes the candidate
+        assert!(!space_key_taken(true, " ", None));
+        assert!(!space_key_taken(false, "苹果", None));
+    }
 
     #[test]
     fn only_the_keyboards_of_languages_written_with_an_input_method_turn_it_on() {

@@ -255,6 +255,9 @@ final class Transfer: @unchecked Sendable {
     }
     private var done: UInt64 = 0
     private var total: UInt64 = 0
+    private var cloned: UInt64 = 0
+    /// `done` and `total` are items, not bytes (a move on one disk).
+    private var inItems = false
     private var lastReport = Date.distantPast
     private var touched: [URL] = []
     /// What takes back what was done, in the order it was done (also after a failure).
@@ -307,6 +310,8 @@ final class Transfer: @unchecked Sendable {
             let result = Result { try self.run(card: card, window: window) }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    // (the last report may have come too soon to reach the card)
+                    card.update(done: self.done, total: self.total, cloned: self.cloned, inItems: self.inItems)
                     switch result {
                     case .success(let made):
                         if self.cancelled { card.cancelled() } else { card.succeed() }
@@ -400,6 +405,7 @@ final class Transfer: @unchecked Sendable {
 
         // how much there is to do, for the progress
         let sameVolume = kind == .move && Self.defaultKind(steps.map(\.source), into: dest) == .move
+        inItems = sameVolume
         total = sameVolume ? UInt64(steps.count) : steps.reduce(0) { $0 + Self.size(of: $1.source) }
         report(card)
 
@@ -545,6 +551,21 @@ final class Transfer: @unchecked Sendable {
 
     fileprivate func nextFile() { fileDone = 0 }
 
+    /// copyfile deletes a file it could not finish.
+    fileprivate func lostFile() {
+        done -= fileDone
+        fileDone = 0
+    }
+
+    /// A cloned file has arrived, but nothing was written for it: the speed limit leaves it out.
+    fileprivate func clonedFile(_ bytes: UInt64) -> Bool {
+        waitWhilePaused()
+        done += bytes
+        cloned += bytes
+        if bytes > 0, let card = currentCard { report(card) }
+        return !cancelled
+    }
+
     /// The first item copyfile could not copy (its path and why), set from the status callback (issue 712).
     fileprivate var failure: (path: String, code: Int32)?
 
@@ -665,8 +686,8 @@ final class Transfer: @unchecked Sendable {
         let now = Date()
         guard now.timeIntervalSince(lastReport) >= 0.1 || done >= total else { return }
         lastReport = now
-        let (d, t) = (done, total)
-        DispatchQueue.main.async { MainActor.assumeIsolated { card.update(done: d, total: t) } }
+        let (d, t, c, items) = (done, total, cloned, inItems)
+        DispatchQueue.main.async { MainActor.assumeIsolated { card.update(done: d, total: t, cloned: c, inItems: items) } }
     }
 }
 
@@ -688,6 +709,7 @@ private let transferCallback: @convention(c) (Int32, Int32, copyfile_state_t?, U
     // (Not for extended attributes: a disk that keeps none, such as exFAT, must still take the file itself.)
     if stage == COPYFILE_ERR && what != COPYFILE_COPY_XATTR {
         transfer.failed(src.map { String(cString: $0) } ?? "", errno)
+        if what == COPYFILE_RECURSE_FILE { transfer.lostFile() }
         return COPYFILE_QUIT
     }
     if let dst, stage == COPYFILE_FINISH, what == COPYFILE_RECURSE_FILE || what == COPYFILE_RECURSE_DIR {
@@ -695,6 +717,15 @@ private let transferCallback: @convention(c) (Int32, Int32, copyfile_state_t?, U
         transfer.finished(String(cString: dst))
     }
     if what == COPYFILE_RECURSE_FILE && stage == COPYFILE_START { transfer.nextFile() }
+    // copyfile reports no progress for a clone
+    if what == COPYFILE_RECURSE_FILE && stage == COPYFILE_FINISH, let state, let src {
+        var cloned = false
+        var st = stat()
+        copyfile_state_get(state, UInt32(COPYFILE_STATE_WAS_CLONED), &cloned)
+        if cloned && lstat(src, &st) == 0 {
+            return transfer.clonedFile(UInt64(max(st.st_size, 0))) ? COPYFILE_CONTINUE : COPYFILE_QUIT
+        }
+    }
     if what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS, let state {
         var copied: off_t = 0
         copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied)

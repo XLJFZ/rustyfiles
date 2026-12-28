@@ -123,14 +123,17 @@ pub fn middle_is_empty(glass: Box4, icons: &[IconBox], point: (f32, f32)) -> boo
     empty_spot::is_empty(glass, radius(), &wholes, point)
 }
 
-/// The part of each icon's hit area that reaches from the icon's bottom (including its running mark) to the window edge.
+/// The part of each icon's hit area that reaches from the icon's bottom (including its running mark) to the window edge. As wide
+/// as its room ([`cell_owner`]): under the glass only these boxes are in the window's region, so half a gap left out on each side
+/// stayed dead at the screen's edge although the click would have been the icon's (issue 5796).
 pub fn edge_boxes(icons: &[IconBox], edge: f32) -> Vec<Box4> {
+    let side = rf_win::dock::layout::icon_gap() / 2.0;
     icons
         .iter()
         .filter_map(|b| {
             let bottom = b.icon[1] + b.icon[3];
             let height = edge - bottom;
-            (height.is_finite() && height > 0.0).then_some([b.icon[0], bottom, b.icon[2], height])
+            (height.is_finite() && height > 0.0).then_some([b.icon[0] - side, bottom, b.icon[2] + 2.0 * side, height])
         })
         .collect()
 }
@@ -357,14 +360,16 @@ mod tests {
     fn the_screen_edge_strip_belongs_only_to_the_item_above_it() {
         let icons = [
             IconBox { ix: 2, icon: [10.0, 30.0, 20.0, 20.0], mark: [10.0, 50.0, 20.0, 4.0] },
-            IconBox { ix: 5, icon: [40.0, 30.0, 20.0, 20.0], mark: [40.0, 50.0, 20.0, 4.0] },
+            IconBox { ix: 5, icon: [80.0, 30.0, 20.0, 20.0], mark: [80.0, 50.0, 20.0, 4.0] },
         ];
         assert_eq!(cell_owner(&icons, (15.0, 52.0), 20.0, 100.0), Some(2), "the running-mark strip belongs to its item");
+        let side = rf_win::dock::layout::icon_gap() / 2.0;
         let edge = edge_boxes(&icons, 100.0);
-        assert_eq!(edge, [[10.0, 50.0, 20.0, 50.0], [40.0, 50.0, 20.0, 50.0]]);
-        let region = rf_win::dock::hit::parts([0.0; 4], 0.0, &edge, 100, 100);
+        assert_eq!(edge, [[10.0 - side, 50.0, 20.0 + 2.0 * side, 50.0], [80.0 - side, 50.0, 20.0 + 2.0 * side, 50.0]]);
+        let region = rf_win::dock::hit::parts([0.0; 4], 0.0, &edge, 120, 100);
         assert!(rf_win::dock::hit::takes_pointer(&region, 15, 80));
-        assert!(!rf_win::dock::hit::takes_pointer(&region, 35, 80), "the gap stays click-through");
+        assert!(rf_win::dock::hit::takes_pointer(&region, 31, 80), "half the gap beside an icon is its room down to the edge");
+        assert!(!rf_win::dock::hit::takes_pointer(&region, 55, 80), "farther from any icon it stays click-through");
     }
 
     #[test]

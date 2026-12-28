@@ -362,7 +362,7 @@ fn add_into_with(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: 
         cx,
         title,
         move |t| {
-            sources.iter().chain([&started]).try_for_each(|p| rf_win::fileops::refuse_look_alike(p))?;
+            rf_win::fileops::refuse_look_alike(&started)?;
             writing(&started, true);
             let cancel = t.cancel.clone();
             let opts = options(&started);
@@ -372,7 +372,13 @@ fn add_into_with(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: 
                 let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
                 if let (Some(was), [copy]) = (&back, sources.as_slice()) {
                     let mut prog = crate::status_center::archive_progress_pub(&t);
-                    return rf_archive::put_back(&started, copy, was, &opts, &mut prog, &cancelled).map(|_| true);
+                    // (looked at first: a save made while the archive is written is not in it)
+                    let going = std::fs::symlink_metadata(copy).map(|m| state(&m));
+                    rf_archive::put_back(&started, copy, was, &opts, &mut prog, &cancelled)?;
+                    if let (Ok(going), Some(dir)) = (going, copy_folder(copy)) {
+                        note_put_back(&dir, copy, going);
+                    }
+                    return Ok(true);
                 }
                 let Some(answers) = ask_clashes(&t, &started, &sources, &inner_dir, &opts)? else { return Ok(false) };
                 let taken_as = |top: &str| answers.get(top).cloned().unwrap_or(rf_archive::Taken::KeepBoth);
@@ -423,7 +429,7 @@ fn ask_clashes(
         .into_iter()
         .filter_map(|(top, there)| {
             let src = sources.iter().find(|s| s.file_name().is_some_and(|n| n.to_string_lossy() == top))?.clone();
-            let m = std::fs::metadata(&src).ok();
+            let m = std::fs::metadata(rf_win::wide::exact(&src)).ok();
             let dst_time = (there.modified_ms > 0).then(|| std::time::UNIX_EPOCH + std::time::Duration::from_millis(there.modified_ms as u64));
             let dst = there.path.split('/').fold(archive.to_path_buf(), |p, c| p.join(c));
             let c = Conflict {
@@ -750,6 +756,7 @@ fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool) -> Op
         let _ = std::fs::remove_dir_all(&dir);
         return None;
     };
+    note_as_made(&dir);
     let mut g = NESTED_COPIES.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     if m.len() > 64 {
@@ -1082,6 +1089,7 @@ fn extract_items_with(
             };
             out[i] = p;
         }
+        note_as_made(&dir);
     }
     Ok(out)
 }
@@ -1107,7 +1115,8 @@ fn folder_bytes(path: &Path) -> u64 {
 }
 
 /// Deletes extraction folders older than two days and then the oldest folders until the rest fit the size limit. A folder an app
-/// still holds open may refuse removal on Windows and is left for a later clean.
+/// still holds open may refuse removal on Windows and is left for a later clean. One with a file that was saved since is kept, and
+/// is not counted ([`keeps`]).
 pub fn clean_temp() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -1153,6 +1162,130 @@ fn on_clipboard(folder: &Path) -> bool {
     std::fs::File::open(&mark).is_ok_and(|f| f.take(10).read_to_string(&mut text).is_ok()) && text == rf_win::clipboard::sequence().to_string()
 }
 
+/// The end of the name of the file beside a folder of temp copies, with the size and the time each copy was made with (JSON). It tells
+/// a copy that was saved since from an untouched one. Beside the folder, so that it is never among the copies.
+///
+/// WHY: a file opened from an archive is saved to its temp copy, and that copy is the only place with the change until it goes into
+/// the archive (never, for one that cannot be written). The next extraction deleted it: after two days, or at once when the copies
+/// were over the size limit.
+const AS_MADE: &str = ".as-made";
+
+/// The size of a file and its modified time in milliseconds.
+type State = (u64, u64);
+
+fn unix_ms(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn state(m: &std::fs::Metadata) -> State {
+    (m.len(), m.modified().map_or(0, unix_ms))
+}
+
+/// The metadata of a file that could be deleted now: an error for one a program holds open. The file itself is asked, as its folder's
+/// listing can be behind while it is written.
+fn free_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // DELETE | FILE_READ_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT: a link itself, not its target
+        std::fs::File::options().access_mode(0x1_0080).custom_flags(0x0220_0000).open(path)?.metadata()
+    }
+    #[cfg(not(windows))]
+    std::fs::symlink_metadata(path)
+}
+
+/// Every file under `dir` by its path there, without our own marks. `free`: see [`free_metadata`]. `None`: not all could be read.
+fn states(dir: &Path, free: bool) -> Option<HashMap<String, State>> {
+    let mut all = HashMap::new();
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(at) = left.pop() {
+        for e in std::fs::read_dir(&at).ok()? {
+            let e = e.ok()?;
+            let path = e.path();
+            if e.file_type().ok()?.is_dir() {
+                left.push(path);
+                continue;
+            }
+            if at == dir && [CUT_WAITS, ON_CLIPBOARD].iter().any(|mark| e.file_name() == *mark) {
+                continue;
+            }
+            match if free { free_metadata(&path) } else { e.metadata() } {
+                Ok(m) => all.insert(path.strip_prefix(dir).ok()?.to_string_lossy().into_owned(), state(&m)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+        }
+    }
+    Some(all)
+}
+
+fn as_made_file(dir: &Path) -> PathBuf {
+    let mut name = dir.as_os_str().to_owned();
+    name.push(AS_MADE);
+    name.into()
+}
+
+/// How the copies in `dir` were made. `Ok(None)`: it was never written down.
+fn as_made(dir: &Path) -> std::io::Result<Option<HashMap<String, State>>> {
+    match std::fs::read(as_made_file(dir)) {
+        Ok(text) => Ok(Some(serde_json::from_slice(&text)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes down how the copies in `dir`, a new folder under [`temp_root`], were made (see [`AS_MADE`]): before anyone is given them.
+pub(crate) fn note_as_made(dir: &Path) {
+    let Some(made) = states(dir, false) else { return };
+    if let Err(e) = serde_json::to_vec(&made).map_err(Into::into).and_then(|text| std::fs::write(as_made_file(dir), text)) {
+        log::warn!("archive: how the copies were made could not be written down: {e}");
+    }
+}
+
+/// The folder under [`temp_root`] that `copy` is in.
+fn copy_folder(copy: &Path) -> Option<PathBuf> {
+    let root = temp_root();
+    let folder = copy.strip_prefix(&root).ok()?.components().next()?;
+    Some(root.join(folder))
+}
+
+/// `copy` in `dir` is in its archive as it was at `went`: it is cleaned like an untouched one again, unless it was saved since.
+fn note_put_back(dir: &Path, copy: &Path, went: State) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let (Ok(Some(mut made)), Ok(name)) = (as_made(dir), copy.strip_prefix(dir)) else { return };
+    made.insert(name.to_string_lossy().into_owned(), went);
+    // (cut short, it cannot be read, and the folder is kept)
+    if let Err(e) = serde_json::to_vec(&made).map_err(Into::into).and_then(|text| std::fs::write(as_made_file(dir), text)) {
+        log::warn!("archive: the saved copy could not be noted: {e}");
+    }
+}
+
+/// Whether the clean leaves `dir`, a folder of copies, alone: a file in it was saved or added since, is open in a
+/// program, or that cannot be told. A file that is gone is no change.
+fn keeps(dir: &Path) -> bool {
+    let (Some(now), Ok(then)) = (states(dir, true), as_made(dir)) else { return true };
+    if let Some(then) = then {
+        return now.iter().any(|(name, state)| then.get(name) != Some(state));
+    }
+    // Nothing written down: a folder of an older version. What comes out of an archive has the archive's older time (2 s: or none).
+    // Copies from a server or a phone are most often only pasted, and their times say nothing.
+    // The time the folder was made, not changed: a program that saves a new file and renames it changes the folder after the file.
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let from_a_device = ["ftp-", "cihaz-onizleme-", "cihaz-"].iter().any(|p| name.strip_prefix(p).is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit())));
+    let made = std::fs::metadata(dir).and_then(|m| m.created());
+    !from_a_device && made.map_or(true, |made| now.values().any(|s| s.1 > unix_ms(made) + 2000))
+}
+
+/// Deletes a folder of copies and what was written down about it.
+fn remove_copies(dir: &Path) -> bool {
+    let gone = std::fs::remove_dir_all(dir).is_ok();
+    if gone {
+        let _ = std::fs::remove_file(as_made_file(dir));
+    }
+    gone
+}
+
 fn clean_temp_in(root: &Path, max_bytes: u64) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let old = std::time::Duration::from_secs(2 * 24 * 3600);
@@ -1160,22 +1293,32 @@ fn clean_temp_in(root: &Path, max_bytes: u64) {
     for e in rd.flatten() {
         let Ok(m) = e.metadata() else { continue };
         if !m.is_dir() {
+            // (the folder it was about is gone: deleted by another program, or by an older version)
+            if e.path().to_string_lossy().strip_suffix(AS_MADE).is_some_and(|dir| !Path::new(dir).exists()) {
+                let _ = std::fs::remove_file(e.path());
+            }
             continue;
         }
         let made = m.created().or_else(|_| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         if made.elapsed().is_ok_and(|a| a > old) {
-            let _ = std::fs::remove_dir_all(e.path());
+            if !keeps(&e.path()) {
+                remove_copies(&e.path());
+            }
         } else if !e.path().join(CUT_WAITS).exists() && !on_clipboard(&e.path()) {
             folders.push((made, e.path(), folder_bytes(&e.path())));
         }
     }
     folders.sort_by_key(|f| f.0);
-    let mut total: u64 = folders.iter().map(|f| f.2).fold(0, u64::saturating_add);
+    let sum = |folders: &[(std::time::SystemTime, PathBuf, u64)]| folders.iter().map(|f| f.2).fold(0, u64::saturating_add);
+    if sum(&folders) > max_bytes {
+        folders.retain(|(_, path, _)| !keeps(path));
+    }
+    let mut total = sum(&folders);
     for (_, path, bytes) in folders {
         if total <= max_bytes {
             break;
         }
-        if std::fs::remove_dir_all(&path).is_ok() {
+        if remove_copies(&path) {
             total = total.saturating_sub(bytes);
         }
     }
@@ -2064,6 +2207,157 @@ mod tests {
         assert!(base.join("copied").join("copy.bin").exists());
         assert!(!base.join("pasted-over").exists(), "something else was copied since: cleaned as before");
         assert!(base.join("newest").join("copy.bin").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `root/<name>` as an extraction leaves it: `notes.txt` and `sub/photo.bin`, 40 bytes each, with the time the archive gave them.
+    fn copies(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for file in ["notes.txt", "sub/photo.bin"] {
+            std::fs::write(dir.join(file), [b'a'; 40]).unwrap();
+            let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+            std::fs::File::options().write(true).open(dir.join(file)).unwrap().set_modified(then).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        dir
+    }
+
+    /// The folder `dir` was made three days ago.
+    #[cfg(windows)]
+    fn three_days_old(dir: &Path) {
+        use std::os::windows::fs::{FileTimesExt as _, OpenOptionsExt as _};
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600);
+        // (FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS to open a folder)
+        let f = std::fs::File::options().access_mode(0x100).custom_flags(0x0200_0000).open(dir).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_created(then)).unwrap();
+    }
+
+    /// The only copy with the change was deleted with the untouched ones.
+    #[test]
+    fn temp_clean_keeps_a_copy_that_was_saved() {
+        let base = std::env::temp_dir().join(format!("rf-av-clean-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let [saved, added, swapped, untouched, moved_out, newest] = ["saved", "added", "swapped", "untouched", "moved-out", "newest"].map(|n| copies(&base, n));
+        for dir in [&saved, &added, &swapped, &untouched, &moved_out, &newest] {
+            note_as_made(dir);
+        }
+        // (the same size: only the time tells)
+        std::fs::write(saved.join("notes.txt"), [b'b'; 40]).unwrap();
+        std::fs::write(added.join("sub").join("new.txt"), b"x").unwrap();
+        // (as Office and many editors save: a new file beside it takes its name)
+        std::fs::write(swapped.join("~notes.tmp"), [b'b'; 40]).unwrap();
+        std::fs::rename(swapped.join("~notes.tmp"), swapped.join("notes.txt")).unwrap();
+        std::fs::remove_file(moved_out.join("notes.txt")).unwrap();
+        // the newest alone fills the limit: the saved ones are not counted
+        clean_temp_in(&base, 80);
+        assert_eq!(std::fs::read(saved.join("notes.txt")).unwrap(), [b'b'; 40]);
+        assert!(added.join("sub").join("new.txt").exists());
+        assert_eq!(std::fs::read(swapped.join("notes.txt")).unwrap(), [b'b'; 40]);
+        assert!(!untouched.exists() && !as_made_file(&untouched).exists());
+        assert!(!moved_out.exists(), "a file that is gone is no change");
+        assert!(newest.exists());
+        #[cfg(windows)]
+        {
+            for dir in [&saved, &added, &swapped, &newest] {
+                three_days_old(dir);
+            }
+            clean_temp_in(&base, u64::MAX);
+            assert!(saved.join("notes.txt").exists() && added.join("sub").join("new.txt").exists() && swapped.join("notes.txt").exists());
+            assert!(!newest.exists());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn temp_clean_takes_a_saved_copy_once_it_is_in_the_archive() {
+        let base = std::env::temp_dir().join(format!("rf-av-clean-put-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = copies(&base, "saved");
+        note_as_made(&dir);
+        let copy = dir.join("sub").join("photo.bin");
+        std::fs::write(&copy, b"first").unwrap();
+        let went = state(&std::fs::metadata(&copy).unwrap());
+        // saved once more while the first save was going into the archive
+        std::fs::write(&copy, b"second save").unwrap();
+        note_put_back(&dir, &copy, went);
+        clean_temp_in(&base, 0);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"second save");
+        note_put_back(&dir, &copy, state(&std::fs::metadata(&copy).unwrap()));
+        clean_temp_in(&base, 0);
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A program that has an untouched copy open may save it any moment: none of its folder goes.
+    #[cfg(windows)]
+    #[test]
+    fn temp_clean_leaves_a_folder_with_an_open_file_whole() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let base = std::env::temp_dir().join(format!("rf-av-clean-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = copies(&base, "open");
+        note_as_made(&dir);
+        // (FILE_SHARE_READ)
+        let open = std::fs::File::options().read(true).share_mode(1).open(dir.join("sub").join("photo.bin")).unwrap();
+        clean_temp_in(&base, 0);
+        assert!(dir.join("notes.txt").exists() && dir.join("sub").join("photo.bin").exists());
+        drop(open);
+        clean_temp_in(&base, 0);
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Folders of a version that wrote nothing down, and a note that cannot be read.
+    #[cfg(windows)]
+    #[test]
+    fn temp_clean_goes_by_the_time_where_nothing_was_written_down() {
+        let base = std::env::temp_dir().join(format!("rf-av-clean-no-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let [untouched, saved, swapped, broken, server, noted_server, not_a_server] =
+            ["untouched", "saved", "swapped", "broken", "ftp-18a0", "ftp-18a1", "ftp-list-18a0"].map(|n| copies(&base, n));
+        note_as_made(&noted_server);
+        std::fs::write(as_made_file(&broken), b"{\"notes.txt\":[4").unwrap();
+        std::fs::write(as_made_file(&base.join("gone")), b"{}").unwrap();
+        for dir in [&saved, &server, &noted_server, &not_a_server] {
+            std::fs::write(dir.join("notes.txt"), b"saved").unwrap();
+        }
+        for dir in [&untouched, &saved, &swapped, &broken, &server, &noted_server, &not_a_server] {
+            three_days_old(dir);
+        }
+        // (the folder changes after the file it gets)
+        std::fs::write(swapped.join("~notes.tmp"), b"saved").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::rename(swapped.join("~notes.tmp"), swapped.join("notes.txt")).unwrap();
+        let changed = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        assert!(changed(&swapped) > changed(&swapped.join("notes.txt")));
+        clean_temp_in(&base, u64::MAX);
+        assert_eq!([&untouched, &saved, &swapped, &broken, &not_a_server].map(|d| d.exists()), [false, true, true, true, true]);
+        assert_eq!([&server, &noted_server].map(|d| d.exists()), [false, true]);
+        assert!(!as_made_file(&base.join("gone")).exists() && as_made_file(&broken).exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn what_is_taken_out_is_noted_as_it_was_made() {
+        let base = std::env::temp_dir().join(format!("rf-av-noted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let pack = |file: &Path, to: &Path| rf_archive::compress(&[file.to_path_buf()], to, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
+        std::fs::write(base.join("x.txt"), b"one").unwrap();
+        let (inside, outside) = (base.join("Noted in.zip"), base.join("Noted out.zip"));
+        pack(&base.join("x.txt"), &inside);
+        pack(&inside, &outside);
+        let opened = extract_items(&[inside.join("x.txt")], &|| false, &mut |_| {}).unwrap().remove(0);
+        let nested = resolved(outside, PathBuf::from("Noted in.zip")).0;
+        for copy in [opened, nested] {
+            let dir = copy_folder(&copy).unwrap();
+            assert_eq!(as_made(&dir).unwrap().unwrap().len(), 1);
+            assert!(!keeps(&dir), "{}", copy.display());
+            std::fs::write(&copy, b"two").unwrap();
+            assert!(keeps(&dir), "{}", copy.display());
+            remove_copies(&dir);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

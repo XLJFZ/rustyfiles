@@ -1,4 +1,4 @@
-//! The dock's hover previews (shell plan increment B8): resting the pointer on a RUNNING app's icon for about 400 ms opens a small glass
+//! The dock's hover previews (shell plan increment B8): resting the pointer on a RUNNING app's icon for the opening delay opens a small glass
 //! preview above the icon with one card per window of the app: a live picture of the window (DWM, through the switcher's `ThumbApi`,
 //! with this pop-up as the destination), the app's large icon for a minimised window, the title, and on the card under the pointer a
 //! small x. A click on a card brings that window to the front with the switcher's activation sequence; the x asks the window to close,
@@ -101,14 +101,18 @@ struct PreviewHost {
 
 impl Global for PreviewHost {}
 
-fn close_grace(cx: &App) -> u64 {
-    cx.try_global::<Settings>().map_or(preview::GRACE_MS, |s| u64::from(s.dock_preview_close_ms))
+fn preview_delays(cx: &App) -> (u64, u64, u64) {
+    cx.try_global::<Settings>().map_or((preview::DWELL_MS, preview::SWAP_MS, preview::GRACE_MS), |s| {
+        (s.dock_preview_open_ms.into(), s.dock_preview_switch_ms.into(), s.dock_preview_close_ms.into())
+    })
 }
 
 fn host_g(cx: &mut App) -> &mut PreviewHost {
     if !cx.has_global::<PreviewHost>() {
         let mut machine = Machine::new();
-        machine.set_grace(close_grace(cx));
+        let (open, switch, close) = preview_delays(cx);
+        machine.set_hover_delays(open, switch);
+        machine.set_grace(close);
         cx.set_global(PreviewHost {
             machine,
             info: None,
@@ -127,17 +131,17 @@ fn host_g(cx: &mut App) -> &mut PreviewHost {
     cx.global_mut::<PreviewHost>()
 }
 
-/// Hands the close-delay setting to the machine when settings reload (issue 6202).
-/// If no preview host exists yet, `host_g` reads the setting when it creates one.
-pub fn sync_grace(cx: &mut App) {
+/// Keep the original hover time when settings change during a wait. Only replace a timer if its deadline moved.
+pub fn sync_delays(cx: &mut App) {
+    let (open, switch, close) = preview_delays(cx);
     if !cx.has_global::<PreviewHost>() {
         return;
     }
-    let ms = close_grace(cx);
     let host = cx.global_mut::<PreviewHost>();
-    let before = host.machine.grace();
-    host.machine.set_grace(ms);
-    if host.machine.grace() != before {
+    let before = host.machine.deadline();
+    host.machine.set_hover_delays(open, switch);
+    host.machine.set_grace(close);
+    if host.machine.deadline() != before {
         rearm(cx);
     }
 }
@@ -518,6 +522,10 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
             let mut glasses = vec![axes(glass)];
             glasses.extend([host::Kind::Left, host::Kind::Right].into_iter().filter_map(|kind| host::current_glass_rect(kind, cx)).map(|r| axes(r)));
             preview::pointer_away(pointer, axes(rect), &glasses, scale, host::size_on(host::active(cx), cx))
+                // The hit region includes the narrow strips below the icons, even when the
+                // glass floats above the screen edge. Only keep a strip the island owns.
+                && !cx.try_global::<PreviewHost>().and_then(|h| h.info.as_ref())
+                    .is_some_and(|i| rf_win::dock::hit::pointer_over_window(i.glass.borrow().hwnd()) == Some(true))
         }
     {
         feed(Input::Icon(None), cx);
@@ -1039,6 +1047,17 @@ mod tests {
         assert_eq!(super::bar_height(96., true), 32.);
         assert_eq!(super::bar_height(26., true), 14.);
         assert_eq!(super::bar_height(10., true), 0.);
+    }
+
+    #[test]
+    fn preview_open_and_switch_delays_default_for_old_files_and_keep_zero_on_save() {
+        use crate::settings::Settings;
+        let old = Settings::parse_lenient_pub("dock_preview_close_ms = 400\n").unwrap();
+        assert_eq!(u64::from(old.dock_preview_open_ms), rf_win::dock::preview::DWELL_MS);
+        assert_eq!(u64::from(old.dock_preview_switch_ms), rf_win::dock::preview::SWAP_MS);
+        let custom = Settings { dock_preview_open_ms: 0, dock_preview_switch_ms: 0, ..old };
+        let back = Settings::parse_lenient_pub(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert_eq!((back.dock_preview_open_ms, back.dock_preview_switch_ms, back.dock_preview_close_ms), (0, 0, 400));
     }
 
     #[test]

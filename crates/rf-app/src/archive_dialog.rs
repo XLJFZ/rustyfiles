@@ -194,7 +194,8 @@ fn remembered(mut last: ArchiveChoices, plan: &Plan, part: usize, own: &str) -> 
 }
 
 /// A typed part size in bytes: a number and KB, MB or GB (MB when none; 1 MB = 1024 KB), with at most two decimals after a comma
-/// or a point ("1,000" is refused as unclear). `None` below 64 KB, which would make thousands of parts.
+/// or a point ("1,000" is refused as unclear). The French names count too: the field's own example is "250 Mo" there. `None` below
+/// 64 KB, which would make thousands of parts.
 fn part_size(text: &str) -> Option<u64> {
     let text = text.trim();
     let end = text.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).unwrap_or(text.len());
@@ -206,9 +207,9 @@ fn part_size(text: &str) -> Option<u64> {
     }
     let number: f64 = number.replace(',', ".").parse().ok()?;
     let shift = match unit.trim().to_ascii_lowercase().as_str() {
-        "k" | "kb" | "kib" => 10,
-        "" | "m" | "mb" | "mib" => 20,
-        "g" | "gb" | "gib" => 30,
+        "k" | "kb" | "kib" | "ko" | "kio" => 10,
+        "" | "m" | "mb" | "mib" | "mo" | "mio" => 20,
+        "g" | "gb" | "gib" | "go" | "gio" => 30,
         _ => return None,
     };
     let bytes = (number * (1u64 << shift) as f64).round();
@@ -754,6 +755,7 @@ mod tests {
         assert_eq!(part_size("1.5G"), Some(3 << 29));
         assert_eq!(part_size("512 KB"), Some(512 << 10));
         assert_eq!(part_size("100 MiB"), Some(100 << 20));
+        assert_eq!([part_size("250 Mo"), part_size("1,5 Go"), part_size("512 Ko")], [Some(250 << 20), Some(3 << 29), Some(512 << 10)], "French");
         assert_eq!(part_size("1.44 MB"), Some((1.44 * 1048576.0_f64).round() as u64), "a floppy");
     }
 

@@ -1917,6 +1917,12 @@ fn region_boxes(
     out_of_glass.iter().chain(posed).chain(&edge_boxes).map(|b| physical(plan::to_device(*b, scale))).collect()
 }
 
+/// Extend toward the screen edge only, without taking any of the gap between icons.
+fn hover_size(width: f32, height: f32, foot: f32, vertical: bool) -> (f32, f32) {
+    let cross = height + foot.max(0.0);
+    if vertical { (cross, width) } else { (width, cross) }
+}
+
 fn icon_count(slots: &[Slot]) -> usize {
     slots.iter().filter(|s| **s == Slot::Icon).count()
 }
@@ -2374,6 +2380,7 @@ impl Render for MiddleIsland {
             let Draw { x, w, held, dx, grow, up, opacity, mark, failed } = draws[ix];
             // (an app's or a place's picture on whole device pixels: `plan::whole_pixels`)
             let (x, w) = if matches!(item, DockItem::Separator) { (x, w) } else { plan::whole_pixels(x, w, scale) };
+            let task_foot = mb + (rf_win::dock::thin::THIN_HEIGHT - plan::TASK_BTN_H) / 2.0 + up;
             let cell = match item {
                 DockItem::Separator if titles => div()
                     .absolute()
@@ -2452,8 +2459,8 @@ impl Render for MiddleIsland {
                     div()
                         .id(("dock-item", ix))
                         .absolute()
-                        .left(u(x + dx))
-                        .bottom(u(mb + (rf_win::dock::thin::THIN_HEIGHT - plan::TASK_BTN_H) / 2.0 + up))
+                        .left(u(0.0))
+                        .bottom(u(task_foot))
                         .w(u(w))
                         .h(u(plan::TASK_BTN_H))
                         .rounded(u(6.0))
@@ -2542,7 +2549,6 @@ impl Render for MiddleIsland {
                             me.drag_over_icon(ix, ev.bounds.contains(&ev.event.position), cx)
                         }))
                         .on_drop(cx.listener(move |me, paths: &ExternalPaths, _, cx| me.files_dropped(ix, paths.paths().to_vec(), cx)))
-                        .on_hover(cx.listener(move |me, on: &bool, _, cx| me.item_hover(ix, *on, cx)))
                         .on_mouse_up(MouseButton::Right, cx.listener(move |me, ev: &MouseUpEvent, _, cx| {
                             if ev.modifiers.shift {
                                 return;
@@ -2646,7 +2652,7 @@ impl Render for MiddleIsland {
                     div()
                         .id(("dock-item", ix))
                         .absolute()
-                        .map(|d| stand(d, edge, u(x), u(mb + baseline)))
+                        .map(|d| stand(d, edge, u(0.0), u(mb + baseline)))
                         .w(u(w))
                         .h(u(w))
                         .cursor_pointer()
@@ -2732,7 +2738,6 @@ impl Render for MiddleIsland {
                             me.drag_over_icon(ix, ev.bounds.contains(&ev.event.position), cx)
                         }))
                         .on_drop(cx.listener(move |me, paths: &ExternalPaths, _, cx| me.files_dropped(ix, paths.paths().to_vec(), cx)))
-                        .on_hover(cx.listener(move |me, on: &bool, _, cx| me.item_hover(ix, *on, cx)))
                         .on_mouse_up(MouseButton::Right, cx.listener(move |me, ev: &MouseUpEvent, _, cx| {
                             // Shift+Right-click bubbles up to `row_right_click` to open the dock's own menu.
                             if ev.modifiers.shift {
@@ -2748,6 +2753,29 @@ impl Render for MiddleIsland {
                         .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                         .into_any_element()
                 }
+            };
+            // Windows already gives the strip under the icon to this row (empty::edge_boxes).
+            // One hover target for both parts keeps the preview open across the running mark.
+            // Presses and drops still go to the original child and the row, including gap double clicks.
+            let cell = if matches!(item, DockItem::Separator) {
+                cell
+            } else {
+                let (along, height, foot) = if titles {
+                    (x + dx, plan::TASK_BTN_H, task_foot)
+                } else {
+                    (x, w, mb + baseline)
+                };
+                let (width, height) = hover_size(w, height, foot, vertical);
+                div()
+                    .id(("dock-hover", ix))
+                    .absolute()
+                    .map(|d| stand(d, edge, u(along), u(0.0)))
+                    .w(u(width))
+                    .h(u(height))
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |me, on: &bool, _, cx| me.item_hover(ix, *on, cx)))
+                    .child(cell)
+                    .into_any_element()
             };
             if held {
                 held_cell = Some(cell);
@@ -3694,23 +3722,38 @@ mod tests {
     }
 
     #[test]
+    fn hover_reaches_the_last_pixel_without_widening_the_icon() {
+        let (w, h) = super::hover_size(44.0, 44.0, 22.0, false);
+        let hit = |x, y| rf_win::dock::empty_spot::contains([20.0, 10.0, w, h], (x, y));
+        assert!(hit(42.0, 53.0) && hit(42.0, 54.0) && hit(42.0, 75.0));
+        assert!(!hit(42.0, 76.0) && !hit(64.0, 75.0) && !hit(19.0, 75.0));
+        assert_eq!(super::hover_size(44.0, 44.0, 22.0, true), (66.0, 44.0));
+        assert_eq!(super::hover_size(140.0, 32.0, 4.0, false), (140.0, 36.0));
+        assert_eq!(super::hover_size(24.0, 24.0, 0.0, false), (24.0, 24.0));
+    }
+
+    #[test]
     fn edge_boxes_are_transformed_once_into_physical_device_pixels() {
         let icon = super::super::empty::IconBox { ix: 0, icon: [20.0, 10.0, 44.0, 44.0], mark: [20.0, 54.0, 44.0, 7.0] };
         let out_of_glass = [[10.0, 2.0, 44.0, 44.0]];
         let posed = [[30.0, 4.0, 44.0, 44.0]];
         let edge = 76.0; // 22 dock units below the icon's bottom (54.0)
 
+        // the strip under an icon is as wide as its room: half a gap more on each side
+        let side = rf_win::dock::layout::icon_gap() / 2.0;
+        let (sx, sw) = ((20.0 - side) * 1.5, (44.0 + 2.0 * side) * 1.5);
+
         // 150 % horizontal: scaled once by 1.5 (not twice by 2.25)
         let horiz = super::region_boxes(&out_of_glass, &posed, &[icon], edge, 1.5, |b| b);
-        assert_eq!(horiz, vec![[15.0, 3.0, 66.0, 66.0], [45.0, 6.0, 66.0, 66.0], [30.0, 81.0, 66.0, 33.0]]);
+        assert_eq!(horiz, vec![[15.0, 3.0, 66.0, 66.0], [45.0, 6.0, 66.0, 66.0], [sx, 81.0, sw, 33.0]]);
 
         // 150 % vertical: scaled once by 1.5 and swapped once onto the physical axes (not swapped back)
         let vert = super::region_boxes(&out_of_glass, &posed, &[icon], edge, 1.5, |b| [b[1], b[0], b[3], b[2]]);
-        assert_eq!(vert, vec![[3.0, 15.0, 66.0, 66.0], [6.0, 45.0, 66.0, 66.0], [81.0, 30.0, 33.0, 66.0]]);
+        assert_eq!(vert, vec![[3.0, 15.0, 66.0, 66.0], [6.0, 45.0, 66.0, 66.0], [81.0, sx, 33.0, sw]]);
 
         // the top edge: the strip reaches the top of the window. Turned over twice it lay at the bottom, below the glass, and took the
         // clicks of the window under it (a browser's address bar)
         let top = super::region_boxes(&[], &[], &[icon], edge, 1.5, |b| rf_win::dock::layout::view_box(b, (300.0, edge * 1.5), rf_win::dock::layout::DockEdge::Top));
-        assert_eq!(top, vec![[30.0, 0.0, 66.0, 33.0]]);
+        assert_eq!(top, vec![[sx, 0.0, sw, 33.0]]);
     }
 }

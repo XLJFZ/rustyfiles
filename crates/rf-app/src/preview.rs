@@ -20,6 +20,8 @@ use crate::theme::{self, Palette};
 // the same pane laid out for a wide and low box (setting preview_position = bottom)
 #[path = "preview_wide.rs"]
 mod wide;
+#[path = "preview_histogram.rs"]
+mod histogram;
 
 const TEXT_LIMIT: usize = 48 * 1024;
 /// A longer line is shown in pieces (see `break_long_lines`).
@@ -121,6 +123,7 @@ pub struct Preview {
     draft_task: Option<(u32, Task<()>)>,
     /// Keep a picture briefly between files of one kind, until the target is refreshed.
     last_thumb: Option<(std::sync::Arc<RenderImage>, u32)>,
+    histogram: Option<histogram::Histogram>,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
     archive_copy: Option<(PathBuf, PathBuf)>,
     _archive_task: Option<Task<()>>,
@@ -515,6 +518,7 @@ impl Preview {
             #[cfg(windows)]
             draft_task: None,
             last_thumb: None,
+            histogram: None,
             archive_copy: None,
             _archive_task: None,
             in_archive: false,
@@ -586,7 +590,15 @@ impl Preview {
             self.trace.asked(want, true, self.last_thumb.is_some());
         }
         // (the pane's picture is what the user waits for: it is not made behind the list's own tiles)
-        let thumb = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { None };
+        let (thumb, source) = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { (None, None) };
+        // Neither a held picture nor an icon tells us anything about the selected photo.
+        if let (Some(im), Some(source)) = (&thumb, source) && !self.large && self.wide.is_none() && matches!(icons::category(e), Category::Image)
+            && cx.global::<crate::settings::Settings>().preview_histogram
+        {
+            histogram::Histogram::request(&mut self.histogram, im, source, cx);
+        } else {
+            self.histogram = None;
+        }
         match thumb {
             Some(im) => {
                 #[cfg(windows)]
@@ -1540,6 +1552,7 @@ impl Preview {
             }
             TargetDecision::New => {}
         }
+        self.histogram = None;
         // A video poster must not stand in for a document while its handler is being looked up.
         if !hold_between_same_kind(&self.target, &target) {
             self.last_thumb = None;
@@ -2227,6 +2240,9 @@ impl Preview {
                     )
                 }
             })
+            .when(matches!(cat, Category::Image) && !handler, |c| {
+                c.children(self.histogram.as_ref().and_then(|h| h.chart(&p)))
+            })
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
             .child(
                 div()
@@ -2334,9 +2350,9 @@ pub(crate) fn size_and_bytes(n: u64) -> String {
     if short.starts_with(&format!("{n} ")) { short } else { format!("{short} ({} {})", group(n), t!("bayt")) }
 }
 
-/// 1234567 → "1.234.567"
+/// 1234567 → "1.234.567", with the thousands mark of the sizes beside it ("2,40 Mo (2 516 582 octets)" in French)
 pub(crate) fn group(n: u64) -> String {
-    let sep = if crate::i18n::is_tr() { '.' } else { ',' };
+    let sep = rf_core::format::group_mark();
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -2451,14 +2467,14 @@ impl Drop for ClearTip {
 /// WHY: gpui keeps the view of the last tooltip after hiding it (until the next one is built), so the view's going away comes too
 /// late to close the hole: a strip of the pane's own background stayed over the PDF where the tooltip had been (issue 1164).
 #[cfg(windows)]
-fn tips_frame(window: &Window, cx: &mut App) {
+pub(crate) fn tips_frame(window: &Window, cx: &mut App) {
     let win = window.window_handle().window_id().as_u64();
     let Some(frame) = CLEAR_TIPS.with(|t| t.borrow_mut().frame(win)) else { return };
     cx.defer(move |_| with_tips(|t| t.sweep(win, frame)));
 }
 
 #[cfg(not(windows))]
-fn tips_frame(_window: &Window, _cx: &mut App) {}
+pub(crate) fn tips_frame(_window: &Window, _cx: &mut App) {}
 
 /// `bounds` (window coordinates) in screen pixels, the way [`Preview::place_host`] places the host.
 #[cfg(windows)]
@@ -2481,8 +2497,12 @@ fn with_tips(f: impl FnOnce(&mut ClearTips)) {
         return;
     };
     // (no preview was ever hosted: the preview thread is not started for a tooltip)
-    if rf_win::preview_host::host_exists() {
-        rf_win::sta::run_preview(move |_| rf_win::preview_host::set_holes(holes));
+    let videos = crate::look::viewers::rd_video::open_windows();
+    if rf_win::preview_host::host_exists() || !videos.is_empty() {
+        rf_win::sta::run_preview(move |_| {
+            videos.iter().for_each(|w| rf_win::preview_host::set_holes_of(*w, &holes));
+            rf_win::preview_host::set_holes(holes);
+        });
     }
 }
 

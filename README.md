@@ -10,6 +10,7 @@
   <a href="docs/readme/README.es.md">Español</a> ·
   <a href="docs/readme/README.fr.md">Français</a> ·
   <a href="docs/readme/README.ar.md">العربية</a> ·
+  <a href="docs/readme/README.fa.md">فارسی</a> ·
   <a href="docs/readme/README.pt-BR.md">Português (Brasil)</a> ·
   <a href="docs/readme/README.ru.md">Русский</a> ·
   <a href="docs/readme/README.tr.md">Türkçe</a> ·

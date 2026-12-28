@@ -156,14 +156,25 @@ fn check_arrival(src: &Path, dst: &mut PathBuf, replace: Option<(u64, u64)>) -> 
     Ok(())
 }
 
-/// The name `dst` has while it is being written. A name takes 255 bytes at most, and one near that has no room for more.
-fn part_path(dst: &Path) -> PathBuf {
+/// A part left by an unplug or in use by another copy must survive a retry (issue 5632).
+/// Claim the name and create the private file in one step. Leave room for the number within 255 bytes.
+fn create_part(dst: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     let name = dst.file_name().unwrap_or_default().to_string_lossy();
     let mut end = name.len().min(240);
     while !name.is_char_boundary(end) {
         end -= 1;
     }
-    dst.with_file_name(format!(".{}.rf-part", &name[..end]))
+    let stem = &name[..end];
+    for n in 0..1000 {
+        let part = if n == 0 { format!(".{stem}.rf-part") } else { format!(".{stem}.{n}.rf-part") };
+        let path = dst.with_file_name(part);
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// What asking for a file's bytes to be on the disk came to. A file system that has no such call (some network and FUSE ones) says so;
@@ -190,20 +201,27 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     if !md.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a pipe, socket or device cannot be copied"));
     }
-    let mut from = std::fs::File::open(src)?;
-    let tmp = part_path(dst);
-    // New, and for its owner alone until it has the source's permissions: a private file could be read by everyone while it was copied.
-    // (What a crash left at the name goes first, and so does a link somebody put there.)
-    let _ = std::fs::remove_file(&tmp);
-    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let from = std::fs::File::open(src)?;
+    let (tmp, to) = create_part(dst)?;
+    let result = write_part(src, from, to, &md, run).and_then(|finished| {
+        if finished {
+            std::fs::rename(&tmp, dst)?;
+        }
+        Ok(finished)
+    });
+    if !matches!(result, Ok(true)) {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &std::fs::Metadata, run: &mut Run) -> std::io::Result<bool> {
     let mut buf = vec![0u8; 1 << 20];
     let limit = run.tracker.limit.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
     let mut copied: u64 = 0;
     loop {
         if run.cancelled() {
-            drop(to);
-            let _ = std::fs::remove_file(&tmp);
             return Ok(false);
         }
         let n = from.read(&mut buf)?;
@@ -227,8 +245,6 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     }
     // (a full or failing disk can tell of it only here, and a move removes the original once this has succeeded)
     reached_the_disk(to.sync_all())?;
-    drop(to);
-    std::fs::rename(&tmp, dst)?;
     Ok(true)
 }
 
@@ -314,8 +330,6 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
             }
             Ok(false) => false,
             Err(e) => {
-                // (what was written before the disk was full or the source could not be read further: hidden, and as big as that)
-                let _ = std::fs::remove_file(part_path(dst));
                 run.fail(src, &e);
                 true
             }
@@ -333,6 +347,31 @@ fn remove_any(p: &Path) -> std::io::Result<()> {
 fn same_place(a: &Path, b: &Path) -> bool {
     let folder = |p: &Path| p.parent().and_then(|d| std::fs::metadata(d).ok()).map(|m| (m.dev(), m.ino()));
     a == b || (a.file_name() == b.file_name() && folder(a).is_some_and(|f| folder(b) == Some(f)))
+}
+
+// The temporary file was synced before the rename. On exFAT the new directory entry
+// can still be lost on unplug (issue 5632). Flush the volume holding the destination
+// and check that the final name is still reachable before giving up the source.
+fn check_move_destination(dir: &std::fs::File, dst: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    const EXFAT_SUPER_MAGIC: u32 = 0x2011bab0;
+    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the directory stays open and fstatfs initializes fs on success.
+    unsafe {
+        if libc::fstatfs(dir.as_raw_fd(), fs.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if fs.assume_init().f_type as u32 == EXFAT_SUPER_MAGIC {
+            if libc::syncfs(dir.as_raw_fd()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // exFAT's directory fsync also requests a device flush. With syncfs alone
+            // an unplug still left just the part on disk after a successful rename (issue 5632).
+            dir.sync_all()?;
+        }
+    }
+    std::fs::symlink_metadata(dst)?;
+    Ok(())
 }
 
 /// Copy or move `sources` into `dest_dir`. Returns like `fileops::transfer_tracked`.
@@ -498,17 +537,36 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 }
             }
         }
+        // Open before writing so syncfs can report writeback errors from this copy.
+        let move_dir = if kind == Transfer::Move {
+            match std::fs::File::open(dest_dir) {
+                Ok(dir) => Some(dir),
+                Err(e) => {
+                    run.fail(dest_dir, &e);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let before = run.errors.len();
         if !copy_tree(src, dst, &mut run) {
             return Ok(false);
         }
-        tracker.results.lock().unwrap().push((src.clone(), dst.clone()));
-        // a move across file systems removes the source only when all of it arrived
-        if kind == Transfer::Move && run.errors.len() == before {
+        if run.errors.len() != before {
+            continue;
+        }
+        if let Some(dir) = move_dir {
+            if let Err(e) = check_move_destination(&dir, dst) {
+                run.fail(dst, &e);
+                continue;
+            }
             if let Err(e) = remove_any(src) {
                 run.fail(src, &e);
+                continue;
             }
         }
+        tracker.results.lock().unwrap().push((src.clone(), dst.clone()));
     }
     if !run.errors.is_empty() {
         anyhow::bail!("{} item(s) failed:\n{}", run.errors.len(), run.errors.join("\n"));
@@ -782,14 +840,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A directory merge takes the copy-and-remove path even on one filesystem.
+    #[test]
+    fn a_move_keeps_the_source_if_the_destination_disappears_after_copying() {
+        let d = scratch("lost-destination");
+        let src = d.join("folder");
+        let dst = d.join("out/folder");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a"), b"original").unwrap();
+        let t = Tracker::new(Box::new(move |total, done, _| {
+            if done == total {
+                std::fs::remove_dir_all(&dst).unwrap();
+            }
+        }), Arc::new(Default::default()));
+        assert!(transfer(Transfer::Move, std::slice::from_ref(&src), &d.join("out"), &t).is_err());
+        assert_eq!(std::fs::read(src.join("a")).unwrap(), b"original");
+        assert!(t.results.lock().unwrap().is_empty());
+        assert_eq!(t.failures.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// An unplug can leave a part behind. Another copy can also be using one (issue 5632).
+    #[test]
+    fn retrying_a_copy_preserves_occupied_part_names() {
+        let d = scratch("retry-part");
+        let out = d.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let src = d.join("a");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(out.join(".a.rf-part"), b"interrupted").unwrap();
+        std::fs::write(out.join(".a.1.rf-part"), b"busy").unwrap();
+        let t = tracker();
+        assert!(transfer(Transfer::Copy, std::slice::from_ref(&src), &out, &t).unwrap());
+        assert_eq!(std::fs::read(out.join("a")).unwrap(), b"new");
+        assert_eq!(std::fs::read(out.join(".a.rf-part")).unwrap(), b"interrupted");
+        assert_eq!(std::fs::read(out.join(".a.1.rf-part")).unwrap(), b"busy");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3);
+        assert_eq!(*t.results.lock().unwrap(), [(src, out.join("a"))]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_retry_removes_only_its_own_part() {
+        let d = scratch("cancel-retry");
+        let out = d.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let src = d.join("a");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(out.join("a"), b"previous").unwrap();
+        std::os::unix::fs::symlink("a", out.join(".a.rf-part")).unwrap();
+        let mut t = tracker();
+        let cancel = t.cancel.clone();
+        t.on_progress = Box::new(move |_, _, name| {
+            if name.is_some() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(!transfer(Transfer::Copy, std::slice::from_ref(&src), &out, &t).unwrap());
+        assert_eq!(std::fs::read(src).unwrap(), b"new");
+        assert_eq!(std::fs::read(out.join("a")).unwrap(), b"previous");
+        assert_eq!(std::fs::read_link(out.join(".a.rf-part")).unwrap(), Path::new("a"));
+        assert_eq!(std::fs::read_dir(out).unwrap().count(), 2);
+        assert!(t.results.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     /// A copy that stops half way left its hidden ".rf-part" file behind, which nobody saw taking up the room.
     #[test]
     fn a_copy_that_fails_leaves_no_hidden_file() {
         let d = scratch("leftover");
         std::fs::create_dir(d.join("out")).unwrap();
         // (a file that can be opened, but gives an error when it is read from its start)
-        assert!(transfer(Transfer::Copy, &[PathBuf::from("/proc/self/mem")], &d.join("out"), &tracker()).is_err());
+        let t = tracker();
+        assert!(transfer(Transfer::Copy, &[PathBuf::from("/proc/self/mem")], &d.join("out"), &t).is_err());
         assert_eq!(std::fs::read_dir(d.join("out")).unwrap().count(), 0);
+        assert!(t.results.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 

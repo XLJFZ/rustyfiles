@@ -497,7 +497,7 @@ pub struct SizeBatch {
 impl SizeBatch {
     /// Starts at once and returns immediately (nothing touches the disk on the calling thread).
     pub fn start(dirs: Vec<PathBuf>) -> Arc<Self> {
-        let b = Arc::new(SizeBatch { slots: dirs.iter().map(|d| Slot { seed: shared_cache().provisional(d), ..Default::default() }).collect(), stop: AtomicBool::new(false) });
+        let b = Arc::new(SizeBatch { slots: dirs.iter().map(|d| Slot { seed: shared_cache().last_known(d), ..Default::default() }).collect(), stop: AtomicBool::new(false) });
         let s = sched();
         let mut jobs = s.jobs.lock();
         for (i, dir) in dirs.into_iter().enumerate() {
@@ -642,6 +642,12 @@ impl FolderSizeCache {
     pub fn provisional(&self, dir: &Path) -> Option<FolderSize> {
         let map = self.map.lock();
         map.get(&key(dir)).filter(|e| e.provisional).map(|e| e.size)
+    }
+
+    /// The last size known for `dir`, measured in this run or remembered from an earlier one, however old: to stand in while it is
+    /// measured again (issue 7295). No disk access.
+    pub fn last_known(&self, dir: &Path) -> Option<FolderSize> {
+        self.map.lock().get(&key(dir)).map(|e| e.size)
     }
 
     pub fn insert(&self, dir: &Path, size: FolderSize) {
@@ -1299,6 +1305,7 @@ mod tests {
         assert!(matches!(b.state(0), SizeState::Done(s) if s.bytes == 76_500));
         assert!(fresh.provisional(&root).is_none());
         assert_eq!(fresh.get(&root).map(|s| s.bytes), Some(76_500));
+        assert_eq!(fresh.last_known(&root).map(|s| s.bytes), Some(76_500), "measured in this run counts too");
         fresh.invalidate(&root);
         std::fs::remove_dir_all(&root).unwrap();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

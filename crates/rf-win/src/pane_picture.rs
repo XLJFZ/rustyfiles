@@ -19,7 +19,7 @@ use std::path::Path;
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
     IWICBitmapFrameDecode, IWICColorContext, WICColorContextProfile,
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
     WICBitmapTransformOptions, WICBitmapTransformRotate0, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
     WICBitmapTransformRotate90, WICDecodeMetadataCacheOnDemand,
@@ -50,6 +50,17 @@ fn upright(orientation: u16) -> WICBitmapTransformOptions {
         7 => WICBitmapTransformOptions(WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0),
         8 => WICBitmapTransformRotate270,
         _ => WICBitmapTransformRotate0,
+    }
+}
+
+// `src` turned upright. It is made in memory first, as in `rotate.rs` (issue 1420): the rotator asks its source for columns, and each
+// time the file was decoded and scaled from the top again (6 megapixels on their side: 10 seconds as a JPEG, 47 as a TIFF).
+fn turned(factory: &IWICImagingFactory, src: &IWICBitmapSource, orientation: u16) -> windows::core::Result<IWICBitmapSource> {
+    unsafe {
+        let whole = factory.CreateBitmapFromSource(src, WICBitmapCacheOnLoad)?;
+        let rotator = factory.CreateBitmapFlipRotator()?;
+        rotator.Initialize(&whole, upright(orientation))?;
+        rotator.cast()
     }
 }
 
@@ -428,9 +439,7 @@ pub(crate) fn decode_sized(path: &Path, size: u32) -> anyhow::Result<(Bgra, (u32
             };
         }
         if orientation != 1 {
-            let rotator = factory.CreateBitmapFlipRotator()?;
-            rotator.Initialize(&src, upright(orientation))?;
-            src = rotator.cast()?;
+            src = turned(&factory, &src, orientation)?;
         }
         // A bad or unsupported profile can fail as late as CopyPixels. Keep the ordinary preview.
         if let Some(picture) = profile.and_then(|p| transform_to_srgb(&factory, &p, &src, sw, sh)) {
@@ -507,6 +516,66 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture of 300 x 200 whose pixels say where they are, counting the rows it is asked for.
+    #[windows::core::implement(IWICBitmapSource)]
+    struct Counted(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+    impl windows::Win32::Graphics::Imaging::IWICBitmapSource_Impl for Counted_Impl {
+        fn GetSize(&self, width: *mut u32, height: *mut u32) -> windows::core::Result<()> {
+            unsafe { (*width, *height) = (300, 200) };
+            Ok(())
+        }
+        fn GetPixelFormat(&self) -> windows::core::Result<windows::core::GUID> {
+            Ok(GUID_WICPixelFormat32bppBGRA)
+        }
+        fn GetResolution(&self, x: *mut f64, y: *mut f64) -> windows::core::Result<()> {
+            unsafe { (*x, *y) = (96., 96.) };
+            Ok(())
+        }
+        fn CopyPalette(&self, _: windows::core::Ref<windows::Win32::Graphics::Imaging::IWICPalette>) -> windows::core::Result<()> {
+            Err(windows::Win32::Foundation::E_NOTIMPL.into())
+        }
+        fn CopyPixels(&self, part: *const windows::Win32::Graphics::Imaging::WICRect, stride: u32, size: u32, to: *mut u8) -> windows::core::Result<()> {
+            let (x, y, w, h) = unsafe { part.as_ref() }.map_or((0, 0, 300, 200), |r| (r.X as usize, r.Y as usize, r.Width as usize, r.Height as usize));
+            assert!(h == 0 || (h - 1) * stride as usize + w * 4 <= size as usize);
+            self.0.fetch_add(h as u32, std::sync::atomic::Ordering::Relaxed);
+            for row in 0..h {
+                let to = unsafe { std::slice::from_raw_parts_mut(to.add(row * stride as usize), w * 4) };
+                for (column, pixel) in to.chunks_exact_mut(4).enumerate() {
+                    pixel.copy_from_slice(&[((x + column) % 256) as u8, ((x + column) / 256) as u8, (y + row) as u8, 255]);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// However a picture is turned, its file is read through once: asked by the rotator itself, a source gave every row again for each
+    /// few columns, and a photo taken sideways took seconds.
+    #[test]
+    fn a_turned_picture_reads_its_source_once() {
+        ensure_com();
+        // row by row, as the converter after the rotator asks (asked for everything at once, the rotator reads its source once by itself)
+        let whole = |src: &IWICBitmapSource, w: u32, h: u32| {
+            let mut data = vec![0; (w * h * 4) as usize];
+            for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
+                let part = windows::Win32::Graphics::Imaging::WICRect { X: 0, Y: y as i32, Width: w as i32, Height: 1 };
+                unsafe { src.CopyPixels(&part, w * 4, row) }.unwrap();
+            }
+            image::RgbaImage::from_raw(w, h, data).unwrap()
+        };
+        for o in 2..=8u16 {
+            let rows = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let src: IWICBitmapSource = Counted(rows.clone()).into();
+            let mut expected = image::DynamicImage::ImageRgba8(whole(&src, 300, 200));
+            expected.apply_orientation(image::metadata::Orientation::from_exif(o as u8).unwrap());
+            rows.store(0, std::sync::atomic::Ordering::Relaxed);
+            let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+            let got = whole(&turned(&factory, &src, o).unwrap(), expected.width(), expected.height());
+            assert!(got == expected.into_rgba8(), "orientation {o}");
+            assert_eq!(rows.load(std::sync::atomic::Ordering::Relaxed), 200, "orientation {o}: rows read");
+        }
     }
 
     #[test]

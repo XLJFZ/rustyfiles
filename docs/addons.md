@@ -44,6 +44,8 @@ experimental.
 - rustyfiles unpacks it into `<add-ons folder>\<id>\<version>\` and keeps `installed.json` (version, program) in `<add-ons folder>\<id>\`.
   The add-ons folder is `%LOCALAPPDATA%\rustyfiles-addons` for an installed rustyfiles, and the `addons` folder of the data folder for
   a portable copy or a copy started with `RUSTYFILES_CONFIG_DIR`.
+- rustyfiles puts a shortcut called by the entry's `name` in the Start menu (the user can turn that off), so the name has to be one a
+  file can have. Your add-on is then found in Start and in HyperSearch; do not make a shortcut of your own there.
 - Keep your settings and data outside that folder (in `%APPDATA%\<your add-on>`, say): an update puts a new version folder there and
   removes the old one.
 

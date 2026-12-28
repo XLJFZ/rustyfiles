@@ -173,11 +173,11 @@ final class ItemDisplay {
     }
 
     /// Standard macOS folders that carry system icons (Desktop, Downloads, Movies, etc.) without
-    /// setting custom-icon extended attributes (issue 2343).
+    /// setting custom-icon extended attributes (issues 2343, 7164).
     nonisolated private static let standardFolderPaths: Set<String> = {
         let home = NSHomeDirectory()
-        let homeSubs = ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Movies", "Public", "Library", "Applications"]
-        return Set([home, "/Applications", "/Library", "/System", "/Users"] + homeSubs.map { "\(home)/\($0)" })
+        let homeSubs = ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Movies", "Public", "Library", "Applications", "Developer", "Sites"]
+        return Set([home, "/Applications", "/Applications/Utilities", "/Library", "/System", "/System/Library", "/Users"] + homeSubs.map { "\(home)/\($0)" })
     }()
 
     /// Finder marks a folder with an icon of its own in its attributes: the custom-icon flag of

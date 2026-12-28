@@ -432,6 +432,12 @@ fn root_kind(k: DriveKind) -> RootKind {
     }
 }
 
+/// The theme folder's picture for a tree row: every folder's, as in the file list (docs/themes.md). A root is a drive or the
+/// profile and keeps its own icon. Pure.
+fn theme_picture(theme: Option<PathBuf>, root: Option<RootKind>) -> Option<PathBuf> {
+    theme.filter(|_| root.is_none())
+}
+
 /// Freedesktop names for tree roots, so a drive row is a disk or a CD rather than a folder.
 fn root_icon_names(kind: RootKind) -> &'static [&'static str] {
     match kind {
@@ -1083,8 +1089,15 @@ impl SidebarTree {
         let req_px = crate::image_cache::ICON_PX;
         let (dir, name) = (info.path.parent().unwrap_or_else(|| std::path::Path::new("")), info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let e = rf_core::Entry::new(&name, rf_core::EntryKind::Dir, 0, 0, 0, 0x10 | 0x1);
+        // The theme's picture comes first, before a pack and a folder's own icon, as it does in the file list.
+        let themed = theme_picture(crate::themes::folder_icon_file(false), root);
+        // (a hidden folder's is as faint as its outline would be)
+        let faint = hidden && themed.is_some();
         // Pack lookup (including `desktop.ini`) runs on a worker. The shell call stays the native path when no pack is active.
-        let folder_picture = if freedesktop {
+        let folder_picture = if let Some(file) = themed {
+            let px = crate::image_cache::ui_px(crate::workspace::sidebar_icon_px(cx.global::<crate::settings::Settings>()) as u32);
+            self.images.update(cx, |c, cx| c.theme_icon(file, px, cx))
+        } else if freedesktop {
             let mut names: Vec<&'static str> = match root {
                 Some(kind) => root_icon_names(kind).to_vec(),
                 None => crate::icon_theme::special_folder_names(info.path).to_vec(),
@@ -1204,7 +1217,7 @@ impl SidebarTree {
                     .child(match folder_picture.or(root_drive_icon) {
                         // an animated pack icon plays only with an element id (scoped to this row's id)
                         Some(picture) if picture.frame_count() > 1 => img(picture).size(px(icon_px)).id("anim-icon").into_any_element(),
-                        Some(picture) => img(picture).size(px(icon_px)).into_any_element(),
+                        Some(picture) => img(picture).size(px(icon_px)).when(faint, |d| d.opacity(0.55)).into_any_element(),
                         None if windows_home => crate::icons::windows_home_icon(px(icon_px)),
                         None => Icon::new(Self::row_icon(root, expanded))
                             .size(px(icon_px))
@@ -1707,6 +1720,19 @@ mod tests {
         assert_eq!(delete_target(Path::new(r"D:\joker")), Some(PathBuf::from(r"D:\joker")));
         assert_eq!(delete_target(Path::new(r"D:\")), None);
         assert_eq!(delete_target(Path::new(r"\\server\share\folder")), Some(PathBuf::from(r"\\server\share\folder")));
+    }
+
+    /// A theme with a picture for folders gives it to the tree's folders; a drive or the profile never takes it, and without one
+    /// no row changes.
+    #[test]
+    fn tree_folders_take_the_theme_s_picture_and_roots_do_not() {
+        use super::theme_picture;
+        let file = PathBuf::from(r"themes\Demo\icons\folder.svg");
+        assert_eq!(theme_picture(Some(file.clone()), None), Some(file.clone()));
+        for root in [RootKind::Profile, RootKind::Fixed, RootKind::Removable, RootKind::Network, RootKind::Optical, RootKind::External] {
+            assert_eq!(theme_picture(Some(file.clone()), Some(root)), None, "a root keeps its own icon");
+        }
+        assert_eq!(theme_picture(None, None), None);
     }
 
     /// Issue 3186: a tab that opens on Home scrolls the sidebar back to its top once, not at every frame, and only while the tree follows.

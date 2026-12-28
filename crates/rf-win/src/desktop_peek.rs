@@ -9,7 +9,11 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, w};
 
-const MARK: PCWSTR = w!("Rustyfiles.DesktopPeek");
+/// The mark's key is a number, not a name. Windows keeps a new property name in a table all programs share, and `SetPropW`
+/// can fail there (error 8, about one time in 18 on one PC); that window then vanished during the slide for as long as it
+/// lived (#2675). A number below 0xC000 needs no entry in the table. The value has no meaning of its own, and only this
+/// process reads it, on its own windows.
+const MARK: PCWSTR = PCWSTR(0x7DB3 as *const u16);
 const SLIDE: PCWSTR = w!("VirtualDesktopHotkeySwitcher");
 static SLIDING: AtomicBool = AtomicBool::new(false);
 
@@ -21,8 +25,18 @@ pub(crate) fn track(h: HWND) {
         }
     });
     // The mark belongs to this window, so reusing its handle cannot enroll a different window.
-    unsafe { let _ = SetPropW(h, MARK, Some(HANDLE(std::ptr::dangling_mut()))); }
+    mark(h);
     apply(h);
+}
+
+fn mark(h: HWND) {
+    if let Err(e) = unsafe { SetPropW(h, MARK, Some(HANDLE(std::ptr::dangling_mut()))) } {
+        log::debug!("desktop Peek: a window has no mark: {e}");
+    }
+}
+
+fn is_marked(h: HWND) -> bool {
+    unsafe { !GetPropW(h, MARK).is_invalid() }
 }
 
 fn apply(h: HWND) {
@@ -36,7 +50,7 @@ unsafe extern "system" fn visit(h: HWND, _: LPARAM) -> BOOL {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == std::process::id() && !GetPropW(h, MARK).is_invalid() {
+        if pid == std::process::id() && is_marked(h) {
             apply(h);
         }
     }
@@ -104,5 +118,20 @@ mod tests {
         assert!(!matches("VirtualDesktopHotkeySwitcherPreview"));
         assert!(!matches("MultitaskingViewFrame"));
         assert!(!matches(""));
+    }
+
+    /// A message-only window is never shown: it can carry the mark without a window appearing.
+    #[test]
+    fn the_mark_is_a_number_that_a_window_takes_and_gives_back() {
+        use super::*;
+        let key = MARK.0 as usize;
+        assert!((1..0xC000).contains(&key), "a name, or the number of one, depends on the table all programs share");
+        let h = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.expect("a message-only window");
+        assert!(!is_marked(h), "no mark yet");
+        mark(h);
+        assert!(is_marked(h));
+        unsafe { RemovePropW(h, MARK) }.expect("the window gives the mark back");
+        assert!(!is_marked(h));
+        unsafe { DestroyWindow(h) }.expect("destroy the test window");
     }
 }

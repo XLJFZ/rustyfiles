@@ -1280,3 +1280,22 @@ fn acrylic_and_blur_underlay_shader_behavior() {
         }
     }
 }
+
+/// A dark, slow gradient has no wide bands of one colour behind the glass: the 8 bits of the target alone gave bands over 100 px wide.
+#[test]
+fn a_dark_gradient_has_no_bands() {
+    if !can_draw() {
+        return;
+    }
+    let (sw, sh) = (900u32, 300u32);
+    let src = picture(sw, sh, |x, _| [20 + (x / 60) as u8; 3]);
+    let rect = (50, 50, 800u32, 200u32);
+    for warp in drivers() {
+        let out = render_with(&src, sw, sh, rect, 8.0, &Look::regular(true, &LookParams::DEFAULT), warp).expect("render");
+        let row: Vec<u8> = (100..700).map(|x| px(&out, rect.2, x, 100)[1]).collect();
+        let longest = row.chunk_by(|a, b| a == b).map(<[u8]>::len).max().unwrap_or(0);
+        assert!(longest <= 60, "a band of one colour {longest} px wide (warp {warp})");
+        // the noise itself stays within one step of its neighbours
+        assert!(row.windows(2).all(|p| p[0].abs_diff(p[1]) <= 1), "the noise is stronger than one step (warp {warp})");
+    }
+}

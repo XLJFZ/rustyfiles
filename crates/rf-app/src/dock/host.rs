@@ -3612,8 +3612,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
     // (the previews' size is read when one opens)
     rf_win::dock::preview::set_size(cx.global::<Settings>().dock_preview_size.max(1) as f32 / 100.0);
-    // (the hover preview's close delay reaches the running machine immediately, issue 6202)
-    super::hover_preview::sync_grace(cx);
+    // (preview timing changes reach the running dock immediately)
+    super::hover_preview::sync_delays(cx);
     let Some(host) = host_mut(cx) else { return };
     host.settings_stamp = stamp;
     let ch = changes(&host.prefs, &new);

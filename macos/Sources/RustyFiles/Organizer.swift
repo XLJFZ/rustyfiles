@@ -140,7 +140,7 @@ enum Organizer {
                     failures.append(src.lastPathComponent + ": " + error.localizedDescription)
                 }
                 let n = UInt64(i + 1), total = UInt64(steps.count)
-                DispatchQueue.main.async { MainActor.assumeIsolated { card.update(done: n, total: total) } }
+                DispatchQueue.main.async { MainActor.assumeIsolated { card.update(done: n, total: total, inItems: true) } }
             }
             let ops = undo, errors = failures
             DispatchQueue.main.async {
