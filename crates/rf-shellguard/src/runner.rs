@@ -215,7 +215,9 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
     loop {
         while let Some(ev) = queue.pop_front() {
             let now = r.sys.clock.now_ms();
-            (r.log)(&format!("event: {}", short(&ev)));
+            if worth_a_line(&state, &ev) {
+                (r.log)(&format!("event: {}", short(&ev)));
+            }
             let (next, actions) = step(state, ev, now);
             state = next;
             for a in &actions {
@@ -252,6 +254,13 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
         };
         queue.push_back(ev);
     }
+}
+
+/// Whether `ev` goes into the log. The check of a running host that answers does not: it comes every ten seconds for as long as the
+/// session lasts, and its lines pushed what the log is for (why a host was ended, when it came back) out of the file within a day.
+/// The first good check after a bad one is written: it says that the host answered again.
+fn worth_a_line(state: &State, ev: &Event) -> bool {
+    !matches!((&state.phase, ev), (Phase::Running { hung_ticks: 0, .. }, Event::Tick { host_hung: false }))
 }
 
 fn short(ev: &Event) -> String {

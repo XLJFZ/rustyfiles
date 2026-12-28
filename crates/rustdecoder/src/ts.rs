@@ -189,6 +189,28 @@ impl Layout {
     }
 }
 
+/// Breaks in a recording that are gone over at most: every one costs a read of a whole block.
+const BREAKS_MAX: usize = 256;
+
+/// Where the packets go on after the broken one at `from`: the first place with a sync byte at the start of each of the next few.
+fn resync<R: Read + Seek>(r: &mut R, from: u64, packet: usize) -> Result<Option<u64>> {
+    const NEED: usize = 5;
+    let mut at = from + 1;
+    let mut b = vec![0u8; 1 << 18];
+    loop {
+        r.seek(SeekFrom::Start(at))?;
+        let n = read_full(r, &mut b)?;
+        let span = packet * NEED;
+        if n < span {
+            return Ok(None);
+        }
+        if let Some(o) = (0..=n - span).find(|&o| (0..NEED).all(|k| b[o + k * packet + packet - 188] == SYNC)) {
+            return Ok(Some(at + o as u64));
+        }
+        at += (n - span + 1) as u64;
+    }
+}
+
 fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
@@ -824,6 +846,14 @@ impl Es {
         }
     }
 
+    /// Packets are missing here: what was being collected is dropped, and the stream goes on with its next PES.
+    fn broken(&mut self) {
+        self.open = false;
+        self.cur.clear();
+        self.hdr_skip = 0;
+        self.fb = FrameBuf { base: self.fb.total(), ..Default::default() };
+    }
+
     pub(crate) fn finish_unit(&mut self) {
         if !self.is_unit_based() || !self.open {
             return;
@@ -980,14 +1010,27 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
 
     let mut block = vec![0u8; packet * BLOCK_PACKETS];
     let mut offset = 0u64;
+    let mut breaks = 0usize;
     'file: loop {
         let n = read_full(r, &mut block)?;
         let whole = n / packet * packet;
         for (k, p) in block[..whole].chunks_exact(packet).enumerate() {
             let ts = &p[packet - 188..];
             if ts[0] != SYNC {
-                log::warn!("transport stream: sync lost at byte {}, the rest is ignored", offset + (k * packet) as u64);
-                break 'file;
+                // (bad reception, or a cut recording joined to another: the film goes on after it)
+                let at = offset + (k * packet) as u64;
+                breaks += 1;
+                let Some(next) = (if breaks > BREAKS_MAX { None } else { resync(r, at, packet)? }) else {
+                    log::warn!("transport stream: sync lost at byte {at}, the rest is ignored");
+                    break 'file;
+                };
+                log::warn!("transport stream: sync lost at byte {at}, goes on at {next}");
+                es.iter_mut().for_each(Es::broken);
+                pat = Section::default();
+                pmt_secs.clear();
+                offset = next;
+                r.seek(SeekFrom::Start(next))?;
+                continue 'file;
             }
             let pid = pid_of(ts);
             if pid == 0x1FFF {
@@ -1089,7 +1132,7 @@ pub(crate) fn build_tracks(es: Vec<Es>, packet: usize) -> Vec<Track> {
             Format::Lpcm => {
                 if let Some((rate, ch, bits)) = e.lpcm {
                     t.kind = Kind::Audio;
-                    t.fourcc = *b"lpcm";
+                    t.fourcc = crate::mp4::BLURAY_PCM;
                     t.codec = Codec::Pcm { bits, float: false, big_endian: true };
                     t.timescale = rate;
                     t.sample_rate = rate;

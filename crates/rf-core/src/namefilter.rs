@@ -56,6 +56,13 @@ pub fn parse(text: &str) -> NameFilter {
     NameFilter { name: name.join(" "), exts, not_exts }
 }
 
+/// Does `name` end in `.` and `ext` (lower case, with a dot of its own), and is there a name before that?
+fn ends_with_ext(name: &str, ext: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization as _;
+    let name: String = name.nfc().flat_map(char::to_lowercase).collect();
+    name.strip_suffix(ext).and_then(|rest| rest.strip_suffix('.')).is_some_and(|stem| !stem.is_empty())
+}
+
 impl NameFilter {
     /// Is the extension of `name` one of those asked for (any, when none was)? A name with no extension, and one that is only an
     /// extension (`.gitignore`), has none.
@@ -74,9 +81,13 @@ impl NameFilter {
             ext.nfc().flat_map(char::to_lowercase).collect::<String>()
         });
         // (an ASCII extension, nearly every one, is compared as it is, with nothing made for it: this runs for every name in the list)
-        let one_of = |list: &[String]| match &lower {
-            None => list.iter().any(|e| e.eq_ignore_ascii_case(ext)),
-            Some(l) => list.iter().any(|e| e == l),
+        let one_of = |list: &[String]| {
+            list.iter().any(|e| match &lower {
+                // ("tar.gz": the end of the name, with something before it)
+                _ if e.contains('.') => ends_with_ext(name, e),
+                None => e.eq_ignore_ascii_case(ext),
+                Some(l) => e == l,
+            })
         };
         !one_of(&self.not_exts) && (self.exts.is_empty() || one_of(&self.exts))
     }
@@ -106,6 +117,16 @@ mod tests {
         assert!(parse("rapor").ext_ok("anything"), "no extension asked for: any");
         let tr = parse("ext:İŞ");
         assert!(tr.ext_ok("a.i̇ş"));
+    }
+
+    /// An extension of two parts was compared with the last part alone, so it found nothing.
+    #[test]
+    fn an_extension_of_two_parts_is_found() {
+        let f = parse("ext:tar.gz,zip");
+        assert!(f.ext_ok("backup.tar.gz") && f.ext_ok("Backup.TAR.GZ") && f.ext_ok("a.zip"));
+        assert!(!f.ext_ok("notes.gz") && !f.ext_ok("mytar.gz") && !f.ext_ok(".tar.gz") && !f.ext_ok("a.tar"));
+        let without = parse("-ext:min.js");
+        assert!(!without.ext_ok("app.min.js") && without.ext_ok("app.js"));
     }
 
     /// Issue 1068: `-ext:lnk` shows the Desktop without its shortcuts.

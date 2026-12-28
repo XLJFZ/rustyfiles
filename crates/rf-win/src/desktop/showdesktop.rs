@@ -96,11 +96,14 @@ impl<O: WindowOps> Driver<O> {
     }
 }
 
-/// Whether Explorer's taskbar window is there (Explorer runs as the shell, its taskbar maybe hidden by the dock).
+/// Whether Explorer runs as the shell (its taskbar maybe hidden by the dock).
+///
+/// WHY not "is there a `Shell_TrayWnd`": in shell mode that window is OURS (the tray host makes one, so that programs find a taskbar
+/// for their icons). It was taken for Explorer's, and Alt+F4 on the desktop asked for Windows' box, which only Explorer can show:
+/// nothing came up. An explorer.exe that only shows folders does not count either: it is not the shell.
 pub fn explorer_running() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-    use windows::core::w;
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.is_ok_and(|h| !h.0.is_null())
+    use crate::shellhost::mode;
+    mode::detect() == mode::ShellMode::Beside
 }
 
 /// Explorer's own Show Desktop (what Win+D does there): every program goes, including those with no minimize box, whose window the
@@ -237,6 +240,16 @@ pub fn order_now(top_to_bottom: &[Hwnd]) {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// To be run where rustyfiles is the shell: its own taskbar window is there, and it is not Explorer's.
+    #[test]
+    #[ignore = "needs a session with rustyfiles as the shell"]
+    fn our_own_taskbar_window_is_not_explorer() {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        let tray = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) };
+        assert!(tray.is_ok_and(|h| !h.0.is_null()), "the tray host's window is there");
+        assert!(!explorer_running());
+    }
 
     /// A fake desktop: windows with a state, and a log of what was done to them.
     struct Fake {

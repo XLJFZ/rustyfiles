@@ -491,22 +491,24 @@ pub fn is_playable(path: &Path) -> bool {
     )
 }
 
-/// Whether Windows has a decoder (hardware or software) for `codec` ("hevc", "h264", "av1",
-/// "vp9"; FilmCraft's codec names). HEVC and AV1 come from Store extensions that may be
-/// missing; an unknown codec answers false.
+/// Whether our Media Foundation player plays `codec` ("hevc", "h264", "vp9"; FilmCraft's codec
+/// names): Windows has a decoder (hardware or software) for it. HEVC comes from a Store extension
+/// that may be missing; an unknown codec answers false.
+///
+/// WHY (issue 4334): AV1 answers false even where its Store extension is installed. MFPlay opens such
+/// a file, then its Play fails with E_NOTIMPL and the player is empty again, so DirectLook called a
+/// video FilmCraft decodes unsupported.
 pub fn mf_decodes(codec: &str) -> bool {
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
-        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_VP90,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
+        MFVideoFormat_HEVC, MFVideoFormat_VP90,
     };
     let c = codec.to_ascii_lowercase();
     let sub = if c.contains("hevc") || c.contains("265") {
         MFVideoFormat_HEVC
     } else if c.contains("h264") || c.contains("avc") || c.contains("264") {
         MFVideoFormat_H264
-    } else if c.contains("av1") || c.contains("av01") {
-        MFVideoFormat_AV1
     } else if c.contains("vp9") || c.contains("vp09") {
         MFVideoFormat_VP90
     } else {
@@ -1408,6 +1410,7 @@ mod mf_tests {
         // Windows always ships an H.264 decoder
         assert!(super::mf_decodes("h264"));
         assert!(!super::mf_decodes("prores"));
+        assert!(!super::mf_decodes("AV1 (Main Profile)"), "MFPlay can't play it, whatever is installed");
         // HEVC comes from a Store extension: print, don't assert
         eprintln!("hevc decoder: {}", super::mf_decodes("hevc"));
     }

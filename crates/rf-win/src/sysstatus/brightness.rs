@@ -251,7 +251,14 @@ pub fn open_all(external: bool, callback: impl Fn(&[BrightnessSnapshot]) + Send 
         // (each display gets the tries of the first reading: `TRIES`)
         // (a laptop's own panel first, when it answers; then the displays that are asked over DDC/CI)
         let lcd = Lcd::open().and_then(|l| l.read().map(|s| (l, s)));
-        let opened: Vec<(Option<Monitors>, BrightnessSnapshot)> = external.then(displays).unwrap_or_default().into_iter().map(|d| reading_of(|| Monitors::of(HMONITOR(d as *mut _)))).collect();
+        let mut opened: Vec<(Option<Monitors>, BrightnessSnapshot)> = external.then(displays).unwrap_or_default().into_iter().map(|d| reading_of(|| Monitors::of(HMONITOR(d as *mut _)))).collect();
+        // (that panel is among the displays as well, where it never answers: with it counted twice a laptop's second screen was "3" in
+        // the control centre, issue 6722)
+        if lcd.is_some()
+            && let Some(i) = panel_again(&opened.iter().map(|(_, s)| s.available).collect::<Vec<_>>())
+        {
+            opened.remove(i);
+        }
         let snaps: Vec<BrightnessSnapshot> = lcd.iter().map(|(_, s)| *s).chain(opened.iter().map(|(_, s)| *s)).collect();
         let first_ddc = usize::from(lcd.is_some());
         callback(&snaps);
@@ -282,6 +289,12 @@ pub fn open_all(external: bool, callback: impl Fn(&[BrightnessSnapshot]) + Send 
     }
     let quit = tx.clone();
     Screens { queue, wake: tx, _end: Subscription::new(move || { let _ = quit.send(Msg::Quit); }) }
+}
+
+/// Which of the displays asked over DDC/CI is the laptop's own panel that already answered as [`Lcd`]: the first one that gave no
+/// answer. Pure.
+fn panel_again(answered: &[bool]) -> Option<usize> {
+    answered.iter().position(|a| !a)
 }
 
 /// A display and its brightness, with the tries of a first reading.
@@ -400,6 +413,15 @@ mod tests {
         assert_eq!(lcd_level(80, 40, true), 80);
         assert_eq!(lcd_level(80, 40, false), 40);
         assert_eq!(lcd_level(250, 0, true), 100, "a level past the top is the top");
+    }
+
+    /// Issue 6722: the panel's own entry among the displays goes, so a laptop's second screen is the second one.
+    #[test]
+    fn a_laptops_panel_is_counted_once() {
+        assert_eq!(panel_again(&[false, true]), Some(0));
+        assert_eq!(panel_again(&[true, false]), Some(1), "the other screen is the primary one");
+        assert_eq!(panel_again(&[true]), None, "the lid is closed");
+        assert_eq!(panel_again(&[]), None, "other screens are switched off in Settings");
     }
 
     #[test]

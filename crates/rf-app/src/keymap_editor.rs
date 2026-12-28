@@ -249,15 +249,10 @@ const MENU_KEYS: &[(&str, &str)] = &[
 ];
 
 /// The commands Settings' list does not have whose built-in keys (`actions::bind`) a custom shortcut takes over, as it is bound
-/// everywhere (issue 5006: F1 recorded for New tab, and the command palette lost it without a word): (name, keys as shown,
+/// everywhere (issue 5006): (name, keys as shown,
 /// action name). Compared with the listed ones by [`conflicts`]; the page has no rows for them.
 const UNLISTED_KEYS: &[(&str, &str, &str)] = &[
-    ("Komut paleti", "F1", "ToggleCommandPalette"),
-    ("Komut paleti", "Ctrl+Shift+P", "ToggleCommandPalette"),
     ("Aç", "Enter", "OpenSelected"),
-    ("DirectLook'ta aç", "Ctrl+Enter", "OpenInDirectLook"),
-    ("Yinele", "Ctrl+Y", "Redo"),
-    ("Tırnak içinde kopyala", "Ctrl+Alt+C", "CopyPathQuoted"),
     ("Sonraki alana geç", "Tab", "FocusNextPane"),
     ("Önceki alana geç", "Shift+Tab", "FocusPrevPane"),
     ("Numaralı sekmeye geç", "Ctrl+1", "SelectTab1"),
@@ -287,6 +282,35 @@ const UNLISTED_KEYS: &[(&str, &str, &str)] = &[
     ("Seçimi genişletme", "Shift+PageDown", "ExtendPageDown"),
 ];
 
+/// The other built-in keys (`actions::bind`) of commands in Settings: (keys as shown, action name). A custom
+/// shortcut on them takes them over like the shown ones (issue 6322: Ctrl+R recorded for Recycle Bin, and Refresh lost it without a word).
+const SECOND_KEYS: &[(&str, &str)] = &[
+    ("Ctrl+Shift+P", "ToggleCommandPalette"),
+    ("Ctrl+R", "Refresh"),
+    ("Ctrl+D", "DeleteItems"),
+    ("Ctrl+Insert", "CopyItems"),
+    ("Shift+Insert", "PasteItems"),
+    ("Alt+D", "FocusAddress"),
+    ("Ctrl+E", "FocusSearch"),
+    ("Ctrl+PageDown", "NextTab"),
+    ("Ctrl+PageUp", "PrevTab"),
+    ("Menu", "ShowContextMenu"),
+    ("Ctrl++", "ZoomIn"),
+    ("Back", "GoBack"),
+    ("Forward", "GoForward"),
+];
+
+/// A custom shortcut replaces both defaults, including in the Settings search index (issue 6322).
+pub fn row_keys(action: &str, primary: &str, custom: Option<&str>) -> String {
+    if let Some(keys) = custom {
+        return pretty(keys);
+    }
+    match SECOND_KEYS.iter().find(|(_, a)| *a == action) {
+        Some((other, _)) => format!("{primary} / {other}"),
+        None => primary.to_string(),
+    }
+}
+
 /// The keys a menu shows beside a command it lists with its built-in keys `built_in` ("Ctrl+Shift+C"): the user's own when Settings ›
 /// Keyboard shortcuts gave the command some (they replace the built-in ones, `actions::bind_defaults`), else `built_in`.
 pub fn menu_keys(built_in: &'static str, cx: &App) -> SharedString {
@@ -296,6 +320,33 @@ pub fn menu_keys(built_in: &'static str, cx: &App) -> SharedString {
         .and_then(|(_, action)| custom_keys(action, cx))
         .map(|keys| pretty(&keys).into())
         .unwrap_or_else(|| built_in.into())
+}
+
+/// A button's tooltip with the keys its command has now (issue 6326: a changed shortcut went on showing the built-in one): "Yenile  (F5)"
+/// says the user's own keys, and only "Yenile" once the shortcut was taken away. `built_in` are the built-in keys as the command's
+/// row in Settings has them; they are not read from `tip`, because some languages translate them ("Strg+T").
+pub fn current_tip(tip: &str, built_in: &str, cx: &App) -> String {
+    tip_with_keys(tip, built_in, &|action| custom_keys(action, cx))
+}
+
+fn tip_with_keys(tip: &str, built_in: &str, custom: &dyn Fn(&str) -> Option<String>) -> String {
+    let keys = command_of(built_in).and_then(|action| custom(&action));
+    let (Some(keys), Some((words, rest))) = (keys, tip.split_once("  (")) else { return tip.to_string() };
+    // (what follows the keys stays: "Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler")
+    let after = rest.split_once(')').map_or("", |(_, after)| after);
+    if is_cleared(&keys) { format!("{words}{after}") } else { format!("{words}  ({}){after}", pretty(&keys)) }
+}
+
+/// The action name of the command with these built-in keys: its keys in Settings, or its second ones (the palette's Ctrl+Shift+P).
+fn command_of(built_in: &str) -> Option<String> {
+    if built_in.is_empty() {
+        return None;
+    }
+    crate::command_palette::shortcut_entries()
+        .into_iter()
+        .find(|(_, keys, _)| *keys == built_in)
+        .map(|(_, _, action)| action)
+        .or_else(|| SECOND_KEYS.iter().find(|(keys, _)| *keys == built_in).map(|(_, action)| action.to_string()))
 }
 
 /// A shortcut as compared between commands: "Ctrl+Shift+K" and "ctrl-shift-k" are the same,
@@ -317,7 +368,7 @@ pub fn canon(shown: &str) -> String {
 }
 
 /// Commands whose keys another command has too: action name → the other command's label. The other one may be off the list
-/// ([`UNLISTED_KEYS`]).
+/// ([`UNLISTED_KEYS`]), and the keys may be ones the list does not show ([`SECOND_KEYS`]).
 /// `entries` is (label, built-in keys as shown, action name); a custom shortcut replaces the
 /// built-in one in the comparison.
 pub fn conflicts(entries: &[(&'static str, &'static str, String)], custom: &dyn Fn(&str) -> Option<String>) -> std::collections::HashMap<String, &'static str> {
@@ -325,6 +376,9 @@ pub fn conflicts(entries: &[(&'static str, &'static str, String)], custom: &dyn 
     // (one moved in settings.toml by hand has freed its built-in keys, as `custom` says; one cleared there has no keys at all)
     let unlisted = UNLISTED_KEYS.iter().filter(|(_, _, a)| !custom(a).is_some_and(|k| is_cleared(&k)));
     all.extend(unlisted.map(|&(label, keys, action)| (crate::i18n::t(label), keys, action.to_string())));
+    // (a command with keys of its own has none of its built-in ones)
+    let second = SECOND_KEYS.iter().filter(|(_, a)| custom(a).is_none());
+    all.extend(second.filter_map(|&(keys, action)| entries.iter().find(|(_, _, a)| a == action).map(|(label, _, a)| (*label, keys, a.clone()))));
     conflicts_on(&all, custom, &|digit| rf_win::keys::shifted_char(0x30 + digit as u16))
 }
 
@@ -409,10 +463,37 @@ mod tests {
 
     #[test]
     fn the_commands_whose_keys_menus_show_are_commands_settings_lists() {
-        // (the action names a renamed command would no longer match; "Open" and "Redo" are not in Settings' list: they keep their keys)
+        // Open keeps its keys outside Settings.
         let entries = crate::command_palette::shortcut_entries();
         for (_, action) in super::MENU_KEYS {
-            assert!(entries.iter().any(|(_, _, a)| a == action) || ["OpenSelected", "Redo"].contains(action), "{action}");
+            assert!(entries.iter().any(|(_, _, a)| a == action) || *action == "OpenSelected", "{action}");
+        }
+    }
+
+    /// Issue 6326: the toolbar's tooltips went on naming F5 after Refresh was given another key.
+    #[test]
+    fn a_tooltip_names_the_keys_the_command_has_now() {
+        let tip = |tip: &str, built_in: &str, keys: Option<&str>| super::tip_with_keys(tip, built_in, &|_| keys.map(str::to_string));
+        assert_eq!(tip("Refresh  (F5)", "F5", None), "Refresh  (F5)");
+        assert_eq!(tip("Refresh  (F5)", "F5", Some("ctrl-f8")), "Refresh  (Ctrl+F8)");
+        assert_eq!(tip("Refresh  (F5)", "F5", Some(&super::cleared_key("Refresh"))), "Refresh");
+        // the words after the keys stay, and keys a language translates are replaced too
+        assert_eq!(tip("Neuer Tab  (Strg+T) · Rechtsklick: alle Tabs", "Ctrl+T", Some("f8")), "Neuer Tab  (F8) · Rechtsklick: alle Tabs");
+        assert_eq!(tip("New tab  (Ctrl+T) · right-click: all tabs", "Ctrl+T", Some(&super::cleared_key("NewTab"))), "New tab · right-click: all tabs");
+        // a button without keys
+        assert_eq!(tip("Shelf", "", Some("f8")), "Shelf");
+    }
+
+    #[test]
+    fn the_keys_in_the_toolbars_tooltips_belong_to_their_commands() {
+        for (keys, action) in [
+            ("Alt+←", "GoBack"), ("Alt+→", "GoForward"), ("Alt+↑", "GoUp"), ("F5", "Refresh"), ("Ctrl+F", "FocusSearch"),
+            ("Ctrl+Shift+P", "ToggleCommandPalette"), ("Ctrl+T", "NewTab"), ("Ctrl+Shift+N", "NewFolder"), ("Ctrl+X", "CutItems"),
+            ("Ctrl+C", "CopyItems"), ("Ctrl+V", "PasteItems"), ("F2", "RenameItem"), ("Del", "DeleteItems"), ("Alt+Enter", "Properties"),
+            ("F4", "EditFiles"), ("Ctrl+Shift+`", "OpenTerminal"), ("Ctrl+H", "ToggleHidden"), ("Ctrl+Shift+D", "ToggleDualPane"),
+            ("Ctrl+Z", "Undo"), ("Ctrl+Y", "Redo"), ("Ctrl+Shift+G", "ToggleAllGroups"), ("Alt+P", "TogglePreview"),
+        ] {
+            assert_eq!(super::command_of(keys).as_deref(), Some(action), "{keys}");
         }
     }
 
@@ -509,9 +590,16 @@ mod tests {
         }
     }
 
-    /// Issue 5006: F1 recorded for New tab takes it from the command palette, which Settings' list does not have.
     #[test]
-    fn a_custom_shortcut_on_an_unlisted_commands_keys_is_reported() {
+    fn settings_shows_both_defaults_until_the_command_is_changed() {
+        assert_eq!(super::row_keys("Refresh", "F5", None), "F5 / Ctrl+R");
+        assert_eq!(super::row_keys("Refresh", "F5", Some("f9")), "F9");
+        assert_eq!(super::row_keys("Refresh", "F5", Some(&super::cleared_key("Refresh"))), "—");
+    }
+
+    /// Issue 5006: F1 recorded for New tab takes it from the command palette.
+    #[test]
+    fn a_custom_shortcut_on_the_command_palettes_keys_is_reported() {
         let entries = crate::command_palette::shortcut_entries();
         assert!(super::conflicts(&entries, &|_: &str| None).is_empty());
         let f1 = |a: &str| (a == "NewTab").then(|| "f1".to_string());
@@ -543,6 +631,45 @@ mod tests {
             assert!(actions.contains(&bound), "{bound}");
             assert!(listed.iter().all(|(_, _, a)| a != action), "{action} is on Settings' list");
         }
+    }
+
+    /// Issue 6322: Ctrl+R recorded for another command takes it from Refresh, whose row shows F5.
+    #[test]
+    fn a_custom_shortcut_on_a_commands_second_keys_is_reported() {
+        let entries = crate::command_palette::shortcut_entries();
+        let label = |action: &str| entries.iter().find(|(_, _, a)| a == action).unwrap().0;
+        for (keys, action) in super::SECOND_KEYS {
+            let recorded = super::canon(keys).replace("ctrl++", "ctrl-+").replace("ctrl+", "ctrl-").replace("alt+", "alt-").replace("shift+", "shift-");
+            let taken = |a: &str| (a == "NewTab").then(|| recorded.clone());
+            let c = super::conflicts(&entries, &taken);
+            assert_eq!(c.get("NewTab"), Some(&label(action)), "{keys}");
+            assert_eq!(c.get(*action), Some(&label("NewTab")), "{keys}");
+            // the other command moved to keys of its own, or left without any: these are free
+            for own in ["ctrl-alt-f9".to_string(), super::cleared_key(action)] {
+                let moved = |a: &str| if a == *action { Some(own.clone()) } else { taken(a) };
+                assert!(super::conflicts(&entries, &moved).is_empty(), "{keys}");
+            }
+        }
+    }
+
+    /// A key bound in `actions::bind` and unknown here could be taken from its command without a word (issue 6322).
+    #[test]
+    fn every_built_in_key_is_known_to_the_clash_check() {
+        // (Esc is not recorded; Backspace may be given away on purpose, issue 6080; the last three are the tree's and the dialogs' own Tab)
+        const OTHERS: &[&str] = &["ClearSelection", "BackspaceBack", "LeaveTree", "DialogNext", "DialogPrev"];
+        let entries = crate::command_palette::shortcut_entries();
+        let mut known: std::collections::HashSet<(String, &str)> = entries.iter().map(|(_, k, a)| (super::canon(k), a.as_str())).collect();
+        known.extend(super::UNLISTED_KEYS.iter().map(|(_, k, a)| (super::canon(k), *a)));
+        known.extend(super::SECOND_KEYS.iter().map(|(k, a)| (super::canon(k), *a)));
+        let source = include_str!("actions.rs").split("mod tests {").next().unwrap();
+        let mut seen = 0;
+        for rest in source.split("KeyBinding::new(\"").skip(1) {
+            let (keys, rest) = rest.split_once("\", ").unwrap();
+            let action = rest.split(',').next().unwrap();
+            seen += 1;
+            assert!(OTHERS.contains(&action) || known.contains(&(super::canon(&pretty(keys)), action)), "{keys} of {action}");
+        }
+        assert!(seen > 100, "{seen}");
     }
 
     #[test]

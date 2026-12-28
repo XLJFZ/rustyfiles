@@ -97,6 +97,7 @@ fn editable_keys() -> [PROPERTYKEY; 5] {
 pub fn editable(path: &Path) -> Option<Editable> {
     use windows::Win32::UI::Shell::PropertiesSystem::{GPS_READWRITE, IPropertyStoreCapabilities};
     use windows::core::Interface;
+    crate::fileops::refuse_look_alike(path).ok()?;
     ensure_com();
     let w = wide(path);
     let store: IPropertyStore = unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_READWRITE) }.ok()?;
@@ -116,6 +117,7 @@ pub fn editable(path: &Path) -> Option<Editable> {
 pub fn set_editable(path: &Path, old: &Editable, new: &Editable) -> anyhow::Result<()> {
     use windows::Win32::System::Com::StructuredStorage::{InitPropVariantFromStringAsVector, PROPVARIANT};
     use windows::Win32::UI::Shell::PropertiesSystem::{GPS_READWRITE, PSCoerceToCanonicalValue};
+    crate::fileops::refuse_look_alike(path)?;
     ensure_com();
     let w = wide(path);
     let store: IPropertyStore = unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_READWRITE) }?;

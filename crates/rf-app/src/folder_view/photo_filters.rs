@@ -438,6 +438,25 @@ mod tests {
     }
 
     #[test]
+    fn path_tags_and_ratings_intersect_before_grouping() {
+        use super::super::{view_of_kept, GroupBy, SortSpec, SortThen};
+        let entries = [entry("a.jpg"), entry("b.jpg"), entry("c.jpg")];
+        let mut f = PhotoFilters::default();
+        for (name, rating) in [("a.jpg", "4"), ("b.jpg", "3"), ("c.jpg", "4")] {
+            insert(&mut f, name, "Nikon", rating);
+        }
+        f.selected[RATING].insert("4".into());
+        for (without_tagged, expected) in [(false, 0), (true, 2)] {
+            let keep = |i: u32| (i < 2) != without_tagged;
+            let view = view_of_kept(&entries, super::Arc::new(vec![0, 1, 2]), Some(&keep), &Filter::default(),
+                SortSpec::default(), SortThen::NONE, GroupBy::Folder, Some(&|_| (0, String::from("album"))), Some(&f));
+            assert_eq!(view.visible, [expected]);
+            assert_eq!(view.row_of_vi, [1]);
+            assert_eq!(view.rows.len(), 2);
+        }
+    }
+
+    #[test]
     fn one_make_can_include_several_models_and_still_filter_by_rating() {
         let mut f = PhotoFilters::default();
         for (name, make, model, rating) in [

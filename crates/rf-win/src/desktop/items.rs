@@ -426,14 +426,6 @@ impl DesktopItems {
         }
     }
 
-    /// The names to leave out changed ("Hide files by name").
-    pub fn set_hide_names(&self, names: Vec<String>) {
-        let changes = self.state.lock().model.set_hide_names(names);
-        if !changes.is_empty() {
-            (self.on_change)(changes);
-        }
-    }
-
     /// Reads the virtual items' settings and the Recycle Bin again (also what the registry watch does).
     pub fn refresh_virtuals(&self) {
         let changes = refresh(&self.state, self.virtuals.as_ref(), Some(&self.bin));

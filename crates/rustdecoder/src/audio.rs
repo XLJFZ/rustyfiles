@@ -188,7 +188,8 @@ impl AudioDecoder {
                     (l.pts.max(0) + step) as f64 / track.timescale.max(1) as f64
                 }
                 (Kind_::Pcm { bits, .. }, Some(l)) => {
-                    let fb = (*bits as u64 / 8) * channels as u64;
+                    let stored = if track.fourcc == crate::mp4::BLURAY_PCM { channels.next_multiple_of(2) } else { channels };
+                    let fb = (*bits as u64 / 8) * stored as u64;
                     (l.pts.max(0) as f64 + (l.size as u64 / fb.max(1)) as f64) / track.timescale.max(1) as f64
                 }
                 (_, Some(l)) => track.seconds(l.pts) + 1024.0 / sample_rate as f64,
@@ -388,8 +389,14 @@ impl AudioDecoder {
                 let slack = (rate / ts) as i64 + 1;
                 self.pending_start = if self.cursor_set && (derived - self.cursor).abs() <= slack { self.cursor } else { derived };
                 self.cursor_set = true;
+                if self.track.fourcc == crate::mp4::PCM_U8 {
+                    self.buf.iter_mut().for_each(|b| *b ^= 0x80);
+                }
                 convert_pcm(&self.buf, *bits, *float, *big_endian, &mut self.pending);
                 let ch = self.info.channels as usize;
+                if self.track.fourcc == crate::mp4::BLURAY_PCM {
+                    bluray_order(&mut self.pending, ch);
+                }
                 self.pending.truncate(self.pending.len() / ch * ch);
                 self.cursor = self.pending_start + (self.pending.len() / ch) as i64;
                 Ok(true)
@@ -462,6 +469,27 @@ fn opus_packet_frames(p: &[u8]) -> Option<usize> {
         _ => (*p.get(1)? & 0x3f) as usize,
     };
     Some(count * unit * 120)
+}
+
+/// The frames of a Blu-ray's PCM with `ch` channels, put in the usual order (front left, right, centre, bass, back, side) and
+/// without the empty channel that fills up an odd number.
+fn bluray_order(pcm: &mut Vec<f32>, ch: usize) {
+    let to: &[usize] = match ch {
+        6 => &[0, 1, 2, 4, 5, 3],
+        7 => &[0, 1, 2, 5, 3, 4, 6],
+        8 => &[0, 1, 2, 6, 4, 5, 7, 3],
+        _ => &[0, 1, 2, 3, 4],
+    };
+    let stored = ch.next_multiple_of(2);
+    let frames = pcm.len() / stored;
+    let mut frame = [0f32; 8];
+    for i in 0..frames {
+        for (c, &t) in to.iter().take(ch).enumerate() {
+            frame[t] = pcm[i * stored + c];
+        }
+        pcm[i * ch..(i + 1) * ch].copy_from_slice(&frame[..ch]);
+    }
+    pcm.truncate(frames * ch);
 }
 
 /// Raw PCM bytes to `f32`, appended to `out`.

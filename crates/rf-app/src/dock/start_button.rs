@@ -27,7 +27,7 @@
 //! still in motion: the island asks for frames only then, so a button at rest costs nothing.
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use gpui::*;
 use rf_ui::FluentBuilder as _;
@@ -695,20 +695,7 @@ fn decode_custom_icon(bytes: &[u8], is_svg: bool, px_size: u32) -> Option<Arc<Re
 
 fn raster_start_svg(svg: &[u8], px_size: u32) -> Option<Arc<RenderImage>> {
     use resvg::{tiny_skia, usvg};
-    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    let mut opt = usvg::Options::default();
-    opt.image_href_resolver = usvg::ImageHrefResolver {
-        resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-        resolve_string: Box::new(|_, _| None),
-    };
-    opt.fontdb = FONTS
-        .get_or_init(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            Arc::new(db)
-        })
-        .clone();
-    let tree = usvg::Tree::from_data(svg, &opt).ok()?;
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default(), &crate::icon_theme::svg_resolvers()).ok()?;
     let size = tree.size();
     let scale = px_size as f32 / size.width().max(size.height()).max(1.0);
     let tx = (px_size as f32 - size.width() * scale) * 0.5;

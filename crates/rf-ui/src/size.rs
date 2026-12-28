@@ -1,6 +1,6 @@
 //! Measurements for inline rename and the dock's search field.
 
-use gpui::{AbsoluteLength, Div, Hsla, Pixels, Rems, Styled, div};
+use gpui::{AbsoluteLength, DefiniteLength, Div, Hsla, Pixels, Rems, Styled, div};
 
 use crate::tokens::{BORDER, input, radius, space, typography};
 
@@ -42,6 +42,15 @@ impl RenameSize {
         compact(field).px(self.inset).text_size(self.font)
     }
 
+    /// A name centred in a row. The field is as tall as the box inside its outline and has the label's own line height, so its line
+    /// is centred on the same point as the label's and is rounded to the same pixel at every display scale. (It was a 20 px line
+    /// lifted by a fixed 2 px: right at 100% only, and up to 2 pixels too high at 150%, issue 1146.) The line can be taller than
+    /// the box, more so with larger text: the clip keeps the selection off the outline.
+    #[inline]
+    pub fn in_row<T: Styled>(self, field: T, line: DefiniteLength) -> T {
+        field.h_full().py(Pixels::ZERO).px(self.inset).overflow_hidden().text_size(self.font).line_height(line)
+    }
+
     /// A wrapped name grows by the tile's line height. If the view changes during
     /// rename, the same editor can occupy a row with the usual compact insets.
     #[inline]
@@ -75,7 +84,7 @@ pub fn dock_input<T: Styled>(field: T, font: Pixels) -> T {
 #[cfg(test)]
 mod tests {
     use super::{RenameSize, dock_input, dock_text, row_rename_frame};
-    use gpui::{Styled, black, div, px, rems, white};
+    use gpui::{Styled, black, div, phi, px, relative, rems, white};
 
     #[test]
     fn frame_keeps_the_label_origin_and_leaves_two_pixels_for_the_caret() {
@@ -99,6 +108,16 @@ mod tests {
         let mut caption = RenameSize::caption().single(div());
         assert_eq!(caption.style().padding.left, Some(rems(0.25).into()));
         assert_eq!(caption.text_style().font_size.unwrap().to_pixels(px(20.)), px(15.));
+    }
+
+    #[test]
+    fn a_name_in_a_row_keeps_the_labels_line_and_has_no_offset_of_its_own() {
+        let mut field = RenameSize::label(px(14.)).in_row(div(), phi());
+        assert_eq!(field.text_style().line_height, Some(phi()));
+        assert_eq!(field.style().size.height, Some(relative(1.).into()));
+        assert_eq!(field.style().padding.top, Some(px(0.).into()));
+        assert_eq!(field.style().padding.bottom, Some(px(0.).into()));
+        assert_eq!(field.style().margin.top, None);
     }
 
     #[test]

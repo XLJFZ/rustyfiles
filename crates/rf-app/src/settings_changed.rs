@@ -355,7 +355,7 @@ pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(div().text_sm().whitespace_normal().child(title.clone()))
+                                    .child(div().text_sm().whitespace_normal().child(crate::settings_keys::title_now(&title, s)))
                                     .when(!line.is_empty(), |d| d.child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(line))),
                             )
                             .child(reset)

@@ -82,6 +82,22 @@ fn breaks_anywhere(ch: char) -> bool {
     matches!(ch as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
 }
 
+/// A line of code with its tabs as the spaces up to the next column of four. Pure.
+fn expand_tabs(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut col = 0;
+    for ch in line.chars() {
+        let width = if ch == '\t' { 4 - col % 4 } else { 1 };
+        if ch == '\t' {
+            out.push_str(&"    "[..width]);
+        } else {
+            out.push(ch);
+        }
+        col += width;
+    }
+    out
+}
+
 fn be16(d: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*d.get(at)?, *d.get(at + 1)?]))
 }
@@ -405,6 +421,8 @@ struct Gen<'a> {
     y: f32,
     links: Vec<String>,
     images: Vec<Image>,
+    /// How many lists the text being written is in.
+    list_depth: usize,
     missing: usize,
     rtl: bool,
     too_long: bool,
@@ -431,7 +449,7 @@ impl<'a> Gen<'a> {
         slots.extend(fonts.cjk.iter().map(|d| load(d)));
         ensure!(slots[R].is_some(), "the regular font could not be read");
         let (pw, ph) = if landscape { (PH, PW) } else { (PW, PH) };
-        let mut g = Gen { pw, ph, slots, pages: Vec::new(), y: MT, links: Vec::new(), images: Vec::new(), missing: 0, rtl: false, too_long: false };
+        let mut g = Gen { pw, ph, slots, pages: Vec::new(), y: MT, links: Vec::new(), images: Vec::new(), list_depth: 0, missing: 0, rtl: false, too_long: false };
         g.pages.push(PageBuf::default());
         Ok(g)
     }
@@ -484,8 +502,10 @@ impl<'a> Gen<'a> {
             let mono = look.mono || span.code;
             let size = if span.code && !look.mono { look.size * 0.92 } else { look.size };
             let slot = self.style_slot(look.bold || span.bold, span.italic, mono);
-            let color = if span.link.is_some() { LINK } else { look.color };
-            let link = span.link.as_ref().map(|u| {
+            // (a link to a place in the document itself, `#usage`, has nowhere to go in the PDF: it is plain text, as in a Word file)
+            let target = span.link.as_ref().filter(|u| !u.starts_with('#'));
+            let color = if target.is_some() { LINK } else { look.color };
+            let link = target.map(|u| {
                 self.links.push(u.clone());
                 self.links.len() - 1
             });
@@ -497,10 +517,14 @@ impl<'a> Gen<'a> {
                         toks.push(Tok::Break(size));
                         continue;
                     }
-                    c if c.is_whitespace() && c != '\u{a0}' => {
+                    // (spaces that begin a line are an indent, and several in a row line words up under each other: a text file means
+                    // them, and a page or a Markdown file has had its own made one before it comes here)
+                    c if c.is_whitespace() && c != '\u{a0}' && !(word.is_empty() && matches!(toks.last(), None | Some(Tok::Break(_)))) => {
                         flush(self, &mut word, &mut toks);
-                        if !matches!(toks.last(), Some(Tok::Space(_))) {
-                            toks.push(Tok::Space(self.space_width(slot, size)));
+                        let w = self.space_width(slot, size);
+                        match toks.last_mut() {
+                            Some(Tok::Space(space)) => *space += w,
+                            _ => toks.push(Tok::Space(w)),
                         }
                         continue;
                     }
@@ -510,7 +534,7 @@ impl<'a> Gen<'a> {
                 if breaks_anywhere(ch) {
                     flush(self, &mut word, &mut toks);
                 }
-                let ch = if ch == '\u{a0}' { ' ' } else { ch };
+                let ch = if ch.is_whitespace() { ' ' } else { ch };
                 let (s, gid) = self.glyph(slot, ch);
                 let w = self.slots[s].as_ref().unwrap().adv(gid) * size;
                 match word.last_mut() {
@@ -786,7 +810,7 @@ impl<'a> Gen<'a> {
             Block::Table { rows, header } => self.table(rows, *header, x, w, bars),
             Block::List { ordered, start, items } => {
                 for (n_item, item) in items.iter().enumerate() {
-                    let depth_marker = if *ordered { format!("{}.", *start as usize + n_item) } else { ["\u{2022}", "\u{25E6}", "\u{25AA}"][bars.len() % 3].to_string() };
+                    let depth_marker = if *ordered { format!("{}.", *start as usize + n_item) } else { ["\u{2022}", "\u{25E6}", "\u{25AA}"][self.list_depth % 3].to_string() };
                     let look = Look { size: 11.0, bold: false, color, mono: false };
                     let mt = self.tokens(&[Span::plain(depth_marker)], look);
                     let mlines = self.wrap(&mt, 200.0, 11.0);
@@ -794,6 +818,7 @@ impl<'a> Gen<'a> {
                     let indent = (mw + 7.0).max(19.0);
                     let tx = x + indent;
                     let last_item = n_item + 1 == items.len();
+                    self.list_depth += 1;
                     match item.first() {
                         Some(Block::Para(spans)) => {
                             let toks = self.tokens(spans, look);
@@ -812,6 +837,7 @@ impl<'a> Gen<'a> {
                             self.blocks(item, tx, w - indent, bars, color, true);
                         }
                     }
+                    self.list_depth -= 1;
                     if last_item {
                         self.gap(gap_after, bars);
                     }
@@ -830,7 +856,7 @@ impl<'a> Gen<'a> {
             }
             let slot = self.style_slot(false, false, true);
             let mut cur: Vec<Seg> = Vec::new();
-            for ch in span.text.chars() {
+            for ch in expand_tabs(&span.text).chars() {
                 if ch.is_control() || matches!(ch, '\u{200b}' | '\u{feff}' | '\u{ad}') {
                     continue;
                 }
@@ -1324,6 +1350,18 @@ mod tests {
     }
 
     #[test]
+    fn code_keeps_its_tabs() {
+        assert_eq!(expand_tabs("\tif a {\tb\t\tc"), "    if a {  b       c");
+        let Some(f) = fonts() else { return };
+        let width = |code: &str| {
+            let mut g = Gen::new(&f, false).unwrap();
+            let toks = g.code_tokens(&[Span::plain(code)], Look { size: 9.5, bold: false, color: BLACK, mono: true });
+            toks.iter().map(|t| if let Tok::Word(_, w) = t { *w } else { 0.0 }).sum::<f32>()
+        };
+        assert_eq!(width("\tx"), width("    x"));
+    }
+
+    #[test]
     fn the_cut_down_font_still_has_its_glyphs() {
         let Some(f) = fonts() else { return };
         let face = ttf_parser::Face::parse(&f.regular, 0).unwrap();
@@ -1351,6 +1389,22 @@ mod tests {
         fn close(&mut self) {}
     }
 
+    #[test]
+    fn a_text_file_keeps_its_indent_and_columns() {
+        let Some(f) = fonts() else { return };
+        let mut g = Gen::new(&f, false).unwrap();
+        g.blocks(&crate::doc_read::plain("ab\n    ab\nab      ab\nab ab").blocks, ML, 400.0, &[], BLACK, false);
+        // where each piece of text begins, from the left
+        let xs: Vec<f32> = g.pages[0].ops.lines().filter_map(|l| l.split(" rg 1 0 0 1 ").nth(1)?.split(' ').next()?.parse().ok()).collect();
+        let space = g.space_width(R, 11.0);
+        let word = g.slots[R].as_ref().unwrap();
+        let ab: f32 = "ab".chars().map(|c| word.adv(word.face.glyph_index(c).unwrap().0) * 11.0).sum();
+        // the lines: "ab" | the first space of the indent, "ab" | "ab", "ab" | "ab", "ab"
+        let want = [0.0, 0.0, 4.0 * space, 0.0, ab + 6.0 * space, 0.0, ab + space];
+        assert_eq!(xs.len(), want.len(), "{xs:?}");
+        assert!(xs.iter().zip(want).all(|(x, w)| (x - ML - w).abs() < 0.05), "{xs:?} {want:?}");
+    }
+
     /// Issue 5739: Chinese text takes its glyphs from the system's Chinese font, a collection, and is cut down from it.
     #[test]
     fn chinese_text_has_its_glyphs() {
@@ -1371,6 +1425,16 @@ mod tests {
     }
 
     #[test]
+    fn a_link_inside_the_document_is_plain_text() {
+        let Some(f) = fonts() else { return };
+        let doc = crate::doc_read::markdown("[Usage](#usage) and [web](https://a.com)", None);
+        let pdf = document_pdf(&doc, &f, &mut Vec::new()).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches("/Subtype /Link").count(), 1);
+        assert!(text.contains("/URI (https://a.com)"));
+    }
+
+    #[test]
     fn pictures_make_one_page_each() {
         let mut p = PicturePdf::new();
         let rgba: Vec<u8> = (0..40 * 20).flat_map(|i| [(i % 255) as u8, 80, 160, if i % 7 == 0 { 0 } else { 255 }]).collect();
@@ -1382,6 +1446,18 @@ mod tests {
         assert_eq!(text.matches("/Type /Page ").count(), 2);
         assert!(text.contains("/DCTDecode") && text.contains("/SMask"));
         assert!(text.contains("/MediaBox [0 0 30 15]"));
+    }
+
+    #[test]
+    fn a_list_in_a_list_has_bullets_of_its_own() {
+        let Some(f) = fonts() else { return };
+        let doc = crate::doc_read::markdown("- a\n  - b\n    - c\n- d\n", None);
+        let mut g = Gen::new(&f, false).unwrap();
+        g.blocks(&doc.blocks, ML, 400.0, &[], BLACK, false);
+        let used: BTreeSet<char> = g.slots.iter().flatten().flat_map(|s| s.used.values().copied()).collect();
+        for bullet in ['\u{2022}', '\u{25E6}', '\u{25AA}'] {
+            assert!(used.contains(&bullet), "{bullet} in {used:?}");
+        }
     }
 
     #[test]

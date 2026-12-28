@@ -144,6 +144,12 @@ pub enum Kind {
 
 /// The fourcc of an MXF track whose PCM is in AES3 element form (see [`Codec::Pcm`]).
 pub const AES3: [u8; 4] = *b"aes3";
+/// The fourcc of a Blu-ray's PCM: its channels are in the disc's own order, and an odd number of them is filled up to an even one.
+pub const BLURAY_PCM: [u8; 4] = *b"bdpc";
+
+/// The fourcc of a track of 8-bit PCM that counts from 0 to 255 with silence at 128, as WAV, AVI and Matroska have it; any other
+/// 8-bit PCM is signed.
+pub const PCM_U8: [u8; 4] = *b"raw ";
 
 impl Codec {
     /// A short name for audio codecs, `"other"` for the rest.
@@ -170,7 +176,7 @@ pub enum Codec {
     Hevc { config: Vec<u8> },
     /// AAC; the AudioSpecificConfig from `esds`.
     Aac { config: Vec<u8> },
-    /// VP9 (Matroska / WebM); the optional `CodecPrivate` (usually empty).
+    /// VP9; the optional `CodecPrivate` of Matroska / WebM (usually empty), nothing in MP4.
     Vp9 { config: Vec<u8> },
     /// AV1 (Matroska / WebM); the `av1C` payload.
     Av1 { config: Vec<u8> },
@@ -443,7 +449,21 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                 .unwrap_or(0);
         }
     }
+    // MP4 has one name for all MPEG audio: only the first frame tells an MP3 from the MP2 of a TV recording, which has a decoder of its own
+    for t in movie.tracks.iter_mut().filter(|t| t.codec == Codec::Mp3) {
+        let mut head = [0u8; 2];
+        let Some(s) = t.samples.first() else { continue };
+        if r.seek(SeekFrom::Start(s.offset)).and_then(|_| r.read_exact(&mut head)).is_ok() && is_layer_2(head) {
+            t.fourcc = *b"mp2 ";
+            t.codec = Codec::Other;
+        }
+    }
     Ok(movie)
+}
+
+/// An MPEG audio frame of layer II, by the first two bytes: 11 set bits, the version, then the layer (`10` is II, `01` is III).
+fn is_layer_2(head: [u8; 2]) -> bool {
+    head[0] == 0xFF && head[1] & 0xE0 == 0xE0 && (head[1] >> 1) & 3 == 2
 }
 
 /// What fragments need from `moov` per track, kept beside [`Track`].
@@ -869,10 +889,19 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                     t.par = Some((h, v));
                 }
             }
+            // (QuickTime's names for MPEG video: the decoder knows it by these)
+            match &fourcc {
+                b"m2v1" => t.fourcc = *b"mpg2",
+                b"m1v " => t.fourcc = *b"mpg1",
+                _ => {}
+            }
             t.codec = match &fourcc {
-                b"avc1" | b"avc3" => child(&kids, b"avcC").map_or(Codec::Other, |x| Codec::H264 { config: x.to_vec() }),
-                b"hvc1" | b"hev1" => child(&kids, b"hvcC").map_or(Codec::Other, |x| Codec::Hevc { config: x.to_vec() }),
+                // (dva1, dvav, dvh1, dvhe: the same with Dolby Vision's extra data, which a decoder that does not know it leaves out)
+                b"avc1" | b"avc3" | b"dva1" | b"dvav" => child(&kids, b"avcC").map_or(Codec::Other, |x| Codec::H264 { config: x.to_vec() }),
+                b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => child(&kids, b"hvcC").map_or(Codec::Other, |x| Codec::Hevc { config: x.to_vec() }),
                 b"av01" => child(&kids, b"av1C").map_or(Codec::Other, |x| Codec::Av1 { config: x.to_vec() }),
+                // (the stream says all its decoder needs; what `vpcC` repeats is not what WebM keeps here)
+                b"vp09" => Codec::Vp9 { config: Vec::new() },
                 _ => Codec::Other,
             };
         }
@@ -901,6 +930,10 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
             }
             t.channels = channels;
             t.sample_rate = rate;
+            // (QuickTime LPCM: flag 4 = signed)
+            if &fourcc == b"lpcm" && bits == 8 && lpcm_flags & 4 == 0 {
+                t.fourcc = PCM_U8;
+            }
             let kids = children(c.rest()).unwrap_or_default();
             t.codec = match &fourcc {
                 b"mp4a" => match esds(&kids) {
@@ -919,7 +952,8 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                 b"ac-3" => Codec::Ac3 { config: child(&kids, b"dac3").unwrap_or_default().to_vec() },
                 b"ec-3" => Codec::Eac3 { config: child(&kids, b"dec3").unwrap_or_default().to_vec() },
                 b"twos" => Codec::Pcm { bits: if bits == 8 { 8 } else { 16 }, float: false, big_endian: true },
-                b"sowt" => Codec::Pcm { bits: 16, float: false, big_endian: false },
+                b"sowt" => Codec::Pcm { bits: if bits == 8 { 8 } else { 16 }, float: false, big_endian: false },
+                &PCM_U8 if bits == 8 => Codec::Pcm { bits: 8, float: false, big_endian: false },
                 b"in24" => Codec::Pcm { bits: 24, float: false, big_endian: !little_endian(&kids) },
                 b"in32" => Codec::Pcm { bits: 32, float: false, big_endian: !little_endian(&kids) },
                 b"fl32" => Codec::Pcm { bits: 32, float: true, big_endian: !little_endian(&kids) },

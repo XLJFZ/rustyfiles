@@ -23,7 +23,7 @@ pub mod search;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LCIDToLocaleName, LOCALE_SISO639LANGNAME2, LOCALE_SLOCALIZEDDISPLAYNAME};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList, HKL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, HKL, ToUnicodeEx, VK_LMENU, VK_RMENU};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_INPUTLANGCHANGEREQUEST};
 
 /// `WM_IME_CONTROL` and its requests (imm.h).
@@ -578,44 +578,70 @@ fn parse_keyboard_entry(entry: &str) -> Option<(u16, String)> {
     (klid.len() == 8 && klid.bytes().all(|b| b.is_ascii_hexdigit())).then(|| (lang, klid.to_ascii_lowercase()))
 }
 
-/// The keyboard `(lang, klid)` pairs and IME languages registered in `User Profile`.
-fn installed_profile_entries() -> (Vec<(u16, String)>, Vec<u16>) {
-    let Ok(profiles) = windows_registry::CURRENT_USER.open(r"Control Panel\International\User Profile") else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut klids = Vec::new();
-    let mut ime_langs = Vec::new();
-    for lang in profiles.keys().into_iter().flatten() {
-        let Ok(key) = profiles.open(&lang) else { continue };
+/// What the user's language list (`User Profile`) says about the input methods.
+#[derive(Default)]
+struct Installed {
+    /// The keyboards, as `(lang, klid)`.
+    klids: Vec<(u16, String)>,
+    /// The languages with an IME of their own.
+    ime_langs: Vec<u16>,
+    /// The languages in the list for which no input method is written down: Windows types in them with their usual one, and nothing
+    /// says which that is (issue 7106: Arabic (Qatar) and Japanese stood in Windows' list and were missing in the Dock's).
+    unnamed: Vec<u16>,
+    /// The languages in the user's order.
+    order: Vec<u16>,
+}
+
+fn installed_profile_entries() -> Installed {
+    let mut found = Installed::default();
+    let Ok(profiles) = windows_registry::CURRENT_USER.open(r"Control Panel\International\User Profile") else { return found };
+    for tag in profiles.keys().into_iter().flatten() {
+        let Ok(key) = profiles.open(&tag) else { continue };
+        let before = (found.klids.len(), found.ime_langs.len());
         for (name, _) in key.values().into_iter().flatten() {
             if let Some(pair) = parse_keyboard_entry(&name) {
-                klids.push(pair);
-            } else if let Some((l, _, _)) = parse_profile_entry(&name)
-                && !ime_langs.contains(&l)
-            {
-                ime_langs.push(l);
+                found.klids.push(pair);
+            } else if let Some((l, _, _)) = parse_profile_entry(&name) {
+                found.ime_langs.push(l);
             }
         }
+        if before == (found.klids.len(), found.ime_langs.len())
+            && let Some(lang) = lang_of_tag(&tag)
+        {
+            found.unnamed.push(lang);
+        }
     }
-    (klids, ime_langs)
+    found.order = profiles.get_multi_string("Languages").unwrap_or_default().iter().filter_map(|t| lang_of_tag(t)).collect();
+    found
+}
+
+/// The language of a tag in the user's list: "ar-QA" → 0x4001, "ja" → 0x0411 (a tag without a region stands for its usual one).
+fn lang_of_tag(tag: &str) -> Option<u16> {
+    let tag = crate::wide::wide(tag);
+    let lcid = unsafe { windows::Win32::Globalization::LocaleNameToLCID(windows::core::PCWSTR(tag.as_ptr()), 0) };
+    // (0x1000 is what every language without a number of its own gets: it names none)
+    u16::try_from(lcid & 0xFFFF).ok().filter(|&l| l != 0 && l != 0x1000)
 }
 
 /// Drops transient/mixed HKLs returned by `GetKeyboardLayoutList` (e.g. EN language + PT layout) that are
 /// not actually installed in the user's language profile (#3481). Pure.
-fn filter_installed_layouts(list: Vec<isize>, installed_klids: &[(u16, String)], ime_langs: &[u16], klid_of: impl Fn(isize) -> Option<String>) -> Vec<isize> {
-    if installed_klids.is_empty() && ime_langs.is_empty() {
-        return list;
-    }
-    list.into_iter()
-        .filter(|&layout| {
+/// A language that is in the list without an input method keeps its layouts. The languages come in the user's order.
+fn filter_installed_layouts(list: Vec<isize>, installed: &Installed, klid_of: impl Fn(isize) -> Option<String>) -> Vec<isize> {
+    let mut list = list;
+    if !installed.klids.is_empty() || !installed.ime_langs.is_empty() {
+        list.retain(|&layout| {
             let lang = lang_id(layout);
-            (is_ime_language(layout) && ime_langs.contains(&lang))
-                || klid_of(layout).is_some_and(|klid| installed_klids.iter().any(|(l, k)| *l == lang && k.eq_ignore_ascii_case(&klid)))
-        })
-        .collect()
+            installed.unnamed.contains(&lang)
+                || (is_ime_language(layout) && installed.ime_langs.contains(&lang))
+                || klid_of(layout).is_some_and(|klid| installed.klids.iter().any(|(l, k)| *l == lang && k.eq_ignore_ascii_case(&klid)))
+        });
+    }
+    // (stable: the layouts of one language, and languages the list does not name, keep the system's order)
+    list.sort_by_key(|&layout| installed.order.iter().position(|&l| l == lang_id(layout)).unwrap_or(usize::MAX));
+    list
 }
 
-/// The layouts the user has installed, in the system's order.
+/// The layouts the user has installed, in the order of the user's languages.
 pub fn layouts() -> Vec<isize> {
     let raw = unsafe {
         let n = GetKeyboardLayoutList(None);
@@ -627,8 +653,7 @@ pub fn layouts() -> Vec<isize> {
         list.truncate(got.max(0) as usize);
         list.into_iter().map(|h| h.0 as isize).collect()
     };
-    let (klids, ime_langs) = installed_profile_entries();
-    filter_installed_layouts(raw, &klids, &ime_langs, layout_klid)
+    filter_installed_layouts(raw, &installed_profile_entries(), layout_klid)
 }
 
 /// The window that has the keyboard in the window in front, and the layout ITS thread types in. `None` when no window is in front for
@@ -659,6 +684,28 @@ pub fn of_foreground() -> Option<(isize, isize)> {
         let hkl = GetKeyboardLayout(tid);
         (!hkl.0.is_null()).then_some((focus.0 as isize, hkl.0 as isize))
     }
+}
+
+/// Whether the Ctrl+Alt of the key being handled is AltGr: the right Alt alone, on a layout that has AltGr. Windows sends that key as
+/// left Ctrl + right Alt, so a really held left Ctrl with the right Alt looks the same and counts too. For the thread that got the key.
+pub fn altgr_held() -> bool {
+    let down = |vk: u16| unsafe { GetKeyState(vk.into()) } < 0;
+    down(VK_RMENU.0) && !down(VK_LMENU.0) && has_altgr(unsafe { GetKeyboardLayout(0) })
+}
+
+/// Whether the right Alt of a layout is AltGr: some key types a character with Ctrl+Alt. Windows has no call that tells it.
+fn has_altgr(layout: HKL) -> bool {
+    let mut state = [0u8; 256];
+    for vk in [0x11, 0xA2, 0x12, 0xA5] {
+        state[vk] = 0x80;
+    }
+    let mut units = [0u16; 8];
+    // (the keys that type: digits, letters and the OEM ones; flag 4 leaves a dead key the user has typed alone)
+    (0x30..=0xE2u32).any(|vk| {
+        let n = unsafe { ToUnicodeEx(vk, 0, &state, &mut units, 4, Some(layout)) };
+        // (below 0 is a dead key; a control character is no text)
+        n < 0 || (n > 0 && units[0] >= 0x20 && units[0] != 0x7F)
+    })
 }
 
 /// The short name Windows' own indicator writes for a layout's language: the three letters of ISO 639-2 in capitals ("ENG", "TUR",
@@ -757,6 +804,21 @@ mod tests {
         assert_eq!(lang_id(0x041F_041F), 0x041F);
         assert_eq!(lang_id(0xFFFF_FFFF_F014_0409_u64 as isize), 0x0409);
         assert_eq!(lang_id(0), 0);
+    }
+
+    /// Only the layouts this computer has are asked: loading one would put it in the user's list.
+    #[test]
+    fn a_layout_that_types_with_ctrl_and_alt_has_altgr() {
+        for layout in layouts() {
+            let has = has_altgr(HKL(layout as *mut _));
+            match layout as u32 {
+                // US English and Persian
+                0x0409_0409 | 0x0429_0429 => assert!(!has),
+                // German, Polish (programmers), Turkish Q
+                0x0407_0407 | 0x0415_0415 | 0x041F_041F => assert!(has),
+                _ => {}
+            }
+        }
     }
 
     #[test]
@@ -898,9 +960,26 @@ mod tests {
         assert_eq!(parse_keyboard_entry("0411:{10A67BC8-22FA-4A59-90DC-2546652C56BF}{186F700C-71CF-43FE-A00E-AACB1D9E6D3D}"), None);
         // System has EN+EN (0x04090409), PT+PT (0x08160816), and a ghost mixed EN+PT (0x08160409)
         let raw = vec![0x0409_0409, 0x0816_0816, 0x0816_0409];
-        let installed = vec![(0x0409, "00000409".into()), (0x0816, "00000816".into())];
+        let installed = Installed { klids: vec![(0x0409, "00000409".into()), (0x0816, "00000816".into())], ..Default::default() };
         let klid_of = |l: isize| Some(format!("0000{:04x}", ((l as usize >> 16) & 0xFFFF) as u16));
-        assert_eq!(filter_installed_layouts(raw, &installed, &[], klid_of), vec![0x0409_0409, 0x0816_0816]);
+        assert_eq!(filter_installed_layouts(raw, &installed, klid_of), vec![0x0409_0409, 0x0816_0816]);
+    }
+
+    /// Issue 7106: the reporter's list. Arabic (Qatar) and Japanese stand in it without an input method.
+    #[test]
+    fn languages_without_a_written_input_method_stay_and_the_users_order_is_kept() {
+        assert_eq!((lang_of_tag("ar-QA"), lang_of_tag("ja"), lang_of_tag("id")), (Some(0x4001), Some(0x0411), Some(0x0421)));
+        let order: Vec<u16> = ["en-GB", "id", "ar-QA", "el", "de-DE", "ja"].iter().filter_map(|t| lang_of_tag(t)).collect();
+        let installed = Installed {
+            klids: vec![(0x0407, "00000407".into()), (0x0408, "00000408".into()), (0x0809, "00000409".into()), (0x0421, "00000409".into())],
+            unnamed: vec![0x4001, 0x0411],
+            order,
+            ..Default::default()
+        };
+        let klid_of = |l: isize| Some(format!("0000{:04x}", ((l as usize >> 16) & 0xFFFF) as u16));
+        // (the last one is a mix the user does not have: it still goes)
+        let raw = vec![0x0409_0809, 0x0408_0408, 0x0407_0407, 0x0411_0411, 0x0409_0421, 0x0401_4001, 0x0407_0408];
+        assert_eq!(filter_installed_layouts(raw, &installed, klid_of), vec![0x0409_0809, 0x0409_0421, 0x0401_4001, 0x0408_0408, 0x0407_0407, 0x0411_0411]);
     }
 }
 

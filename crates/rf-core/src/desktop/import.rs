@@ -20,11 +20,13 @@ pub struct RawView {
     pub positions: Vec<RawPosition>,
     pub spacing: Option<(i32, i32)>,
     pub icon_px: Option<i32>,
+    /// The view is laid out from the right (a Windows in Arabic, Hebrew ...).
+    pub mirrored: bool,
 }
 
 impl From<Vec<RawPosition>> for RawView {
     fn from(positions: Vec<RawPosition>) -> Self {
-        RawView { positions, spacing: None, icon_px: None }
+        RawView { positions, ..Default::default() }
     }
 }
 
@@ -41,11 +43,13 @@ pub struct RawPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Assumption {
     pub scale_percent: u32,
+    /// They count from the RIGHT edge of the virtual screen, as a window laid out from the right gives them.
+    pub mirrored: bool,
 }
 
 impl Default for Assumption {
     fn default() -> Self {
-        Assumption { scale_percent: 100 }
+        Assumption { scale_percent: 100, mirrored: false }
     }
 }
 
@@ -87,10 +91,12 @@ pub struct Converted {
 /// cell's corner: (75 - 48) / 2 across, and a little down), so the cell is the one that holds the icon's centre. A point up to half a
 /// cell outside a monitor still belongs to it.
 fn locate(x: i32, y: i32, vs: Rect, monitors: &[MonitorSpec], grids: &[Grid], a: Assumption) -> Option<(usize, Cell)> {
-    let px = (x as i64 * a.scale_percent as i64 + 50).div_euclid(100) as i32 + vs.left;
+    let across = (x as i64 * a.scale_percent as i64 + 50).div_euclid(100) as i32;
     let py = (y as i64 * a.scale_percent as i64 + 50).div_euclid(100) as i32 + vs.top;
     monitors.iter().enumerate().find_map(|(i, m)| {
         let g = &grids[i];
+        // (the icon's left edge either way: a mirrored point is its right edge, counted from the right)
+        let px = if a.mirrored { vs.right - across - g.metrics.icon_px as i32 } else { vs.left + across };
         let slack = (g.metrics.pitch_x / 2) as i32;
         let hit = Rect::new(m.rect.left - slack, m.rect.top - slack, m.rect.right + slack, m.rect.bottom + slack);
         if !hit.contains(px, py) {
@@ -99,7 +105,9 @@ fn locate(x: i32, y: i32, vs: Rect, monitors: &[MonitorSpec], grids: &[Grid], a:
         let half = g.metrics.icon_px as i32 / 2;
         let (lx, ly) = (px - m.rect.left - g.origin.0 + half, py - m.rect.top - g.origin.1 + half);
         let (pw, ph) = (g.metrics.pitch_x as i32, g.metrics.pitch_y as i32);
-        let (cx, cy) = (lx.div_euclid(pw), ly.div_euclid(ph));
+        // (a mirrored view's columns start at the right edge of the room, so what is left over past the last one lies at the left)
+        let cx = if a.mirrored { g.cols as i32 - 1 - (m.work.width() - lx).div_euclid(pw) } else { lx.div_euclid(pw) };
+        let cy = ly.div_euclid(ph);
         (cx >= 0 && cy >= 0 && g.contains(Cell::new(cx as u32, cy as u32))).then(|| (i, Cell::new(cx as u32, cy as u32)))
     })
 }
@@ -148,9 +156,10 @@ pub fn observed_pitch(raw: &[RawPosition]) -> Option<(u32, u32)> {
 /// For each common scale: how many positions would land on a monitor's grid if the raw numbers were in units of that scale. The
 /// probe prints this; it does not change anything.
 pub fn diagnose(raw: &[RawPosition], monitors: &[MonitorSpec], size: IconSize) -> Vec<(u32, usize)> {
+    let a = Assumption::default();
     let vs = virtual_screen(&monitors.iter().map(|m| m.rect).collect::<Vec<_>>());
     let gs = grids(monitors, &|pct| metrics(size, pct));
-    [100u32, 125, 150, 175, 200].into_iter().map(|p| (p, raw.iter().filter(|r| locate(r.x, r.y, vs, monitors, &gs, Assumption { scale_percent: p }).is_some()).count())).collect()
+    [100u32, 125, 150, 175, 200].into_iter().map(|p| (p, raw.iter().filter(|r| locate(r.x, r.y, vs, monitors, &gs, Assumption { scale_percent: p, ..a }).is_some()).count())).collect()
 }
 
 /// `((min x, max x), (min y, max y))` of the raw points.
@@ -204,12 +213,30 @@ mod tests {
         assert_eq!(at("d"), Some((0, 0, 0)));
     }
 
+    /// A Windows in Arabic counts its desktop from the right: raw column 0 is the one at the right edge.
+    #[test]
+    fn a_view_laid_out_from_the_right_keeps_its_icons_at_the_right() {
+        use crate::desktop::grid::{Spacing, metrics_spaced};
+        let a = Assumption { mirrored: true, ..Default::default() };
+        let grid = |pct| metrics_spaced(IconSize::Medium, pct, Spacing::from_view((76, 93), 43, 100));
+        let m = [land()];
+        let last = Grid::new(m[0].work, grid(100)).cols - 1;
+        let c = convert_with(&[raw("bin", 16, 2), raw("next", 92, 95), raw("far", 16 + 76 * last as i32, 2)], &m, &grid, a).unwrap();
+        let at: Vec<(u32, u32)> = c.assignments.iter().map(|(_, _, c)| (c.col, c.row)).collect();
+        assert_eq!(at, [(last, 0), (last - 1, 1), (0, 0)]);
+        // two screens: the point counts from the right end of both together, which is the landscape one's
+        let c = convert_with(&[raw("bin", 16, 562), raw("left", 1920 + 16, 2)], &[land(), port()], &grid, a).unwrap();
+        assert_eq!(c.assignments.iter().map(|(_, m, _)| *m).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(c.assignments[0].2, Cell::new(last, 0));
+        assert_eq!(c.assignments[1].2, Cell::new(Grid::new(port().work, grid(100)).cols - 1, 0));
+    }
+
     #[test]
     fn a_scale_assumption_is_applied_to_the_raw_numbers() {
         let m = [land()];
         // raw numbers in units of 150 % pixels: 50 raw = 75 physical = one cell
         let pts = [raw("a", 50, 100)];
-        let c = convert(&pts, &m, IconSize::Medium, Assumption { scale_percent: 150 }).unwrap();
+        let c = convert(&pts, &m, IconSize::Medium, Assumption { scale_percent: 150, mirrored: false }).unwrap();
         assert_eq!((c.assignments[0].2.col, c.assignments[0].2.row), (1, 2));
         let c = convert(&pts, &m, IconSize::Medium, Assumption::default()).unwrap();
         assert_eq!((c.assignments[0].2.col, c.assignments[0].2.row), (0, 1), "100 %: the icon at (50,100) has its centre at (74,124), inside cell (0,1)");

@@ -180,12 +180,17 @@ fn fetch(rpc: &Option<Rpc>) -> (Option<Rpc>, Option<Vec<Live>>) {
     (Some(r), Some(list))
 }
 
+/// What to ask about the disk `folder` is on: its drive (`C:\`), and where there are no drive letters the folder itself, since
+/// another disk can be mounted anywhere above it.
+fn volume_root(folder: &std::path::Path) -> PathBuf {
+    if cfg!(windows) { folder.components().take(1).collect::<PathBuf>().join("\\") } else { folder.to_path_buf() }
+}
+
 /// What the finished list needs from the disk: whether each file is still there, and the Downloads folder's free space.
 fn look_at_disk(list: &[Entry]) -> (Vec<bool>, Option<u64>) {
     let there = list.iter().map(|e| e.path.exists()).collect();
     let free = dirs::download_dir().and_then(|d| {
-        let root: PathBuf = d.components().take(1).collect::<PathBuf>().join("\\");
-        rf_win::volume::volume_info(&root).ok().map(|v| v.free)
+        rf_win::volume::volume_info(&volume_root(&d)).ok().map(|v| v.free)
     });
     (there, free)
 }
@@ -910,12 +915,13 @@ struct DownloadsWindow {
 
 impl Render for DownloadsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_window(window);
+        let material = crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop);
+        let p = Palette::for_window(window).on_material(material, window);
         // (follows the setting both ways: glass when it is Glass, its Mica back when it is not or the engine gives up)
         self.glass.sync(
             crate::theme::window_glass(),
             p.dark,
-            crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
+            material,
             window,
             cx,
             |w: &mut DownloadsWindow| &mut w.glass,
@@ -923,7 +929,8 @@ impl Render for DownloadsWindow {
         v_flex()
             .relative()
             .size_full()
-            .bg(p.content_bg)
+            // (without a material behind it the content's thin wash lies on the window's own ground, issue 6397)
+            .bg(if p.window_bg.a >= 1.0 { p.window_bg.blend(p.content_bg) } else { p.content_bg })
             .child(
                 p.title_bar(theme::TITLEBAR_H, rf_ui::tokens::typography::CAPTION.apply(
                     div().text_color(p.text_secondary).child("hyperdownload"),
@@ -986,6 +993,13 @@ mod tests {
     // (not `super::*`: the toolkit's glob import brings a `test` attribute of its own)
     use super::live_of;
     use serde_json::json;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_free_space_is_that_of_the_folders_disk() {
+        let root = super::volume_root(&std::env::temp_dir());
+        assert!(rf_win::volume::volume_info(&root).unwrap().free > 0);
+    }
 
     /// A torrent from a browser's magnet gets Watch too when its main file is a video; a document, a seeding torrent or an HTTP
     /// download does not.

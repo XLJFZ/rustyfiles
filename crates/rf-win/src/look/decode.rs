@@ -105,6 +105,51 @@ fn exif_fields(raw: &[u8], default_orientation: u8) -> (u8, Vec<(String, String)
     (orientation, fields)
 }
 
+/// The sRGB byte of a linear light value. Below 0 and "not a number" are black, 1 and above (a lamp, the sky) are white.
+///
+/// WHY a table: a 4K frame has 25 million samples and `powf` takes several times as long as reading the file. The table is indexed by
+/// the number's own bits (exponent and 11 bits of the fraction) from 2^-13 up, where the curve's result is still under half a step.
+fn srgb_byte(v: f32) -> u8 {
+    const FIRST: u32 = 0x3900_0000; // 2^-13
+    const ONE: u32 = 0x3f80_0000;
+    const SHIFT: u32 = 12;
+    static TABLE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        (FIRST >> SHIFT..ONE >> SHIFT)
+            .map(|i| {
+                let v = f32::from_bits((i << SHIFT) | 1 << (SHIFT - 1));
+                let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+                (s * 255.).round() as u8
+            })
+            .collect()
+    });
+    if !(v >= f32::from_bits(FIRST)) {
+        0
+    } else if v >= 1. {
+        255
+    } else {
+        TABLE[((v.to_bits() - FIRST) >> SHIFT) as usize]
+    }
+}
+
+/// OpenEXR and Radiance pictures keep light as it is (linear), the screen wants sRGB: put on it unchanged, a render looks far too
+/// dark. An EXR's colours are also already multiplied by its alpha, which our pictures are not.
+fn linear_to_srgb(img: DynamicImage) -> RgbaImage {
+    let (w, h) = (img.width(), img.height());
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    let mut put = |r: f32, g: f32, b: f32, a: f32| {
+        out.extend_from_slice(&[srgb_byte(r), srgb_byte(g), srgb_byte(b), (a.clamp(0., 1.) * 255.).round() as u8]);
+    };
+    match &img {
+        DynamicImage::ImageRgb32F(img) => img.pixels().for_each(|p| put(p[0], p[1], p[2], 1.)),
+        DynamicImage::ImageRgba32F(img) => img.pixels().for_each(|p| {
+            let k = if p[3] > 0. && p[3] < 1. { 1. / p[3] } else { 1. };
+            put(p[0] * k, p[1] * k, p[2] * k, p[3]);
+        }),
+        _ => return img.into_rgba8(),
+    }
+    RgbaImage::from_raw(w, h, out).expect("four bytes were written for every pixel")
+}
+
 fn orient(img: DynamicImage, o: u8) -> DynamicImage {
     match o {
         2 => img.fliph(),
@@ -222,7 +267,8 @@ fn with_image_crate_frames(
     decode_limits().reserve(dec.total_bytes())?;
     let img = orient(DynamicImage::from_decoder(dec)?, orientation);
     let (width, height) = (img.width(), img.height());
-    let mut fitted = resize(img.into_rgba8(), max_side);
+    let linear = matches!(format, image::ImageFormat::OpenExr | image::ImageFormat::Hdr);
+    let mut fitted = resize(if linear { linear_to_srgb(img) } else { img.into_rgba8() }, max_side);
     if let Some(profile) = profile {
         // Only transform the fitted pixels. A broken profile still leaves a usable picture.
         let (w, h) = fitted.dimensions();
@@ -251,34 +297,24 @@ fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     svg_sized(bytes, max_side, false)
 }
 
-/// usvg's options for an SVG file that comes from anywhere: an `<image href>` may only carry its picture inside the file
+/// What usvg may reach for while it reads an SVG file that comes from anywhere: an `<image href>` may only carry its picture inside the file
 /// (`data:`). usvg's default opens whatever path the href names, so showing a folder with an SVG in it made rustyfiles read
 /// any local file, or connect to another computer's share and offer the user's sign-in there (reported privately). Icon packs
-/// were already drawn this way (`icon_theme.rs`).
-pub(crate) fn svg_options<'a>() -> resvg::usvg::Options<'a> {
+/// were already drawn this way (`icon_theme.rs`). The system's fonts are one list for the whole program, read by the first
+/// drawing that has text in it: reading them is slow, and most drawings have none.
+pub fn svg_resolvers() -> resvg::usvg::Resolvers<'static> {
     use resvg::usvg;
-    usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver { resolve_data: usvg::ImageHrefResolver::default_data_resolver(), resolve_string: Box::new(|_, _| None) },
-        ..usvg::Options::default()
+    static FONTS: std::sync::LazyLock<usvg::FontdbResolver> = std::sync::LazyLock::new(usvg::FontdbResolver::system);
+    usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver { resolve_data: usvg::ImageHrefResolver::default_data_resolver(), resolve_string: Box::new(|_, _, _| None) },
+        font: &*FONTS,
     }
 }
 
 /// `exact`: the converter asked for this longest side, so a small drawing is drawn that big too (the viewer stops at 1024).
 fn svg_sized(bytes: &[u8], max_side: u32, exact: bool) -> anyhow::Result<Decoded> {
     use resvg::{tiny_skia, usvg};
-    let mut opt = svg_options();
-    // sistem yazı tipleri yalnız metin içeren SVG'de gerekir; yüklemesi pahalı, bir kez yapılır
-    if bytes.windows(5).any(|w| w == b"<text") {
-        static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-        opt.fontdb = FONTS
-            .get_or_init(|| {
-                let mut db = usvg::fontdb::Database::new();
-                db.load_system_fonts();
-                std::sync::Arc::new(db)
-            })
-            .clone();
-    }
-    let tree = usvg::Tree::from_data(bytes, &opt)?;
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &svg_resolvers())?;
     let size = tree.size();
     let (w, h) = (size.width().max(1.0), size.height().max(1.0));
     // küçük SVG'ler net görünsün diye en az 1024 piksele büyütülür
@@ -516,6 +552,15 @@ fn camera_jpeg(path: &Path, max_side: u32, detail: Option<(u8, (u32, u32))>) -> 
                 decoded.source = DecodedSource::EmbeddedJpeg;
                 return Some(decoded);
             }
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+                && let Some(rgba) = crate::embedded_thumb::dng_jpeg(&bytes)
+            {
+                let orientation = raw_orientation.unwrap_or(1);
+                let image = orient(DynamicImage::ImageRgba8(rgba), orientation);
+                let (width, height) = (image.width(), image.height());
+                let frame = to_bgra(shrink_raw_preview(image.into_rgba8(), max_side));
+                return Some(Decoded { source: DecodedSource::EmbeddedJpeg, frames: vec![(frame, 0)], orientation, exif: Vec::new(), width, height });
+            }
             // An embedded JPEG can carry its own RGB profile, just like a standalone photo (#2171).
             if let Ok(mut decoded) = with_image_crate_frames(&bytes, max_side, raw_orientation.unwrap_or(1), shrink_raw_preview, false, true) {
                 decoded.source = DecodedSource::EmbeddedJpeg;
@@ -578,7 +623,7 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     }
     if ext == "svg" || ext == "svgz" {
         let bytes = std::fs::read(path).ok()?;
-        let tree = resvg::usvg::Tree::from_data(&bytes, &svg_options()).ok()?;
+        let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default(), &svg_resolvers()).ok()?;
         return Some((tree.size().width().round() as u32, tree.size().height().round() as u32));
     }
     // (issue 1318: read from the file's own header; without Windows' JPEG XL codec the WIC reading below fails and DirectLook's
@@ -610,6 +655,17 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
         let (mut fw, mut fh) = (0u32, 0u32);
         frame.GetSize(&mut fw, &mut fh).ok()?;
         Some((fw, fh))
+    }
+}
+
+/// The size of a WebP or JPEG XL picture from its header alone, without Windows' codecs; `None` for every other file.
+pub(crate) fn web_picture_size(path: &Path) -> Option<(u32, u32)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let file = || std::fs::File::open(path).ok().map(std::io::BufReader::new);
+    match ext.as_str() {
+        "webp" => image::ImageReader::new(file()?).with_guessed_format().ok()?.into_dimensions().ok(),
+        "jxl" => jxl_size(&mut file()?),
+        _ => None,
     }
 }
 
@@ -1174,6 +1230,34 @@ mod tests {
         assert!(embedded.frames[0].0.data[2].abs_diff(188) <= 2);
         let unconverted = raw_embedded_jpeg(&bytes, 8, 6, false).unwrap();
         assert!(unconverted.frames[0].0.data[2].abs_diff(128) <= 1);
+    }
+
+    #[test]
+    fn the_linear_table_matches_the_srgb_curve() {
+        for i in 0..=100_000u32 {
+            let v = i as f32 / 100_000.;
+            let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+            assert!((s * 255. - f32::from(srgb_byte(v))).abs() < 0.6, "{v}");
+        }
+        assert_eq!([-1., f32::NAN, 0., 1., 40., f32::INFINITY, f32::NEG_INFINITY].map(srgb_byte), [0, 0, 0, 255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn an_exr_and_an_hdr_are_shown_in_the_screens_colours() {
+        let mut exr = Cursor::new(Vec::new());
+        // half grey; the same grey half covered (an EXR's colours are multiplied by its alpha); a lamp; nothing at all
+        let pixels = vec![0.5, 0.5, 0.5, 1., 0.25, 0.25, 0.25, 0.5, 9., 1., 0., 1., 0., 0., 0., 0.];
+        image::Rgba32FImage::from_raw(4, 1, pixels).unwrap().write_to(&mut exr, image::ImageFormat::OpenExr).unwrap();
+        let all = with_image_crate(exr.get_ref(), 64).unwrap();
+        assert_eq!(all.frames[0].0.data, [188, 188, 188, 255, 188, 188, 188, 128, 0, 255, 255, 255, 0, 0, 0, 0]);
+        // the converter writes 8 bits a colour too, so it gets the same picture
+        let whole = with_image_crate_oriented(exr.get_ref(), u32::MAX, 1, shrink).unwrap();
+        assert_eq!(whole.frames[0].0.data, all.frames[0].0.data);
+
+        let mut hdr = Vec::new();
+        image::codecs::hdr::HdrEncoder::new(&mut hdr).encode(&[image::Rgb([0.5f32, 0.5, 0.5]); 4], 2, 2).unwrap();
+        let hdr = with_image_crate(&hdr, 64).unwrap();
+        assert!(hdr.frames[0].0.data.chunks_exact(4).all(|p| p == [188, 188, 188, 255]));
     }
 
     #[test]

@@ -83,7 +83,15 @@ impl Spacing {
         let at_100 = |v: i32| (v as i64 * 100 + pct / 2).div_euclid(pct);
         let (icon, x, y) = (icon_px as i64, at_100(spacing.0), at_100(spacing.1));
         let fits = |v: i64| v >= icon && v <= icon + 200;
-        ((16..=256).contains(&icon) && fits(x) && fits(y)).then_some(Spacing { icon: icon as u32, x: x as u32, y: y as u32 })
+        if !((16..=256).contains(&icon) && fits(x) && fits(y)) {
+            return None;
+        }
+        // Ctrl + wheel leaves sizes between our steps (43). The icon is drawn at the nearest step, so the measured step between the
+        // icons has to belong to that one: with 43 kept here the grid of the 48-pixel icons came out 5 pixels wider than Explorer's,
+        // the last columns fell off the screen and the whole import was refused. (Sizes far past our largest keep their own number.)
+        let step = IconSize::from_px(icon as u32).px() as i64;
+        let icon = if icon <= 128 && x >= step && y >= step { step } else { icon };
+        Some(Spacing { icon: icon as u32, x: x as u32, y: y as u32 })
     }
 }
 
@@ -329,6 +337,12 @@ mod tests {
         // the numbers measured in issue 3687: spacing 115 by 147 and icon 48 at 150 %
         assert_eq!(Spacing::from_view((115, 147), 48, 150), Some(Spacing { icon: 48, x: 77, y: 98 }));
         // nonsense is refused: no icon, a step smaller than the icon, a step far past it, negative numbers
+        // a size between the steps: the grid is the one Explorer's icons stand on
+        let odd = Spacing::from_view((76, 93), 43, 100);
+        assert_eq!(odd, Some(Spacing { icon: 48, x: 76, y: 93 }));
+        let m = metrics_spaced(IconSize::from_px(43), 100, odd);
+        assert_eq!((m.pitch_x, m.pitch_y), (76, 93));
+        assert_eq!(Spacing::from_view((283, 307), 256, 100), Some(Spacing { icon: 256, x: 283, y: 307 }));
         assert_eq!(Spacing::from_view((75, 99), 0, 100), None);
         assert_eq!(Spacing::from_view((40, 99), 48, 100), None);
         assert_eq!(Spacing::from_view((75, 400), 48, 100), None);

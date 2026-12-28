@@ -86,15 +86,95 @@ enum Outcome {
     Failed(String),
 }
 
+/// Linux: the list that asked for a network place to open elsewhere than in the tab in front, and the event it opens it with.
+#[cfg(target_os = "linux")]
+type OpenConnected = (WeakEntity<crate::folder_view::FolderView>, fn(Location) -> crate::folder_view::FolderEvent);
+
+/// Linux: why a network place did not open and what to do about it, with GVfs's own words after it (alone they said little:
+/// "Location is already mounted"). `server`: the place is a server whose shares could not be listed.
+#[cfg(target_os = "linux")]
+pub(crate) fn network_trouble(error: &str, server: bool) -> String {
+    use rf_win::gvfs::Trouble;
+    let said = match rf_win::gvfs::trouble(error) {
+        Trouble::Name => crate::t!("No computer with this name was found. Check the name, or use the computer's IP address."),
+        Trouble::NoAnswer => crate::t!("The computer does not answer. Check that it is on, on the same network, and shares folders."),
+        Trouble::NoGvfs => crate::t!("Network places need GVfs, which is not installed. Install it with its SMB part, then try again."),
+        Trouble::NoFolder => crate::t!("The share is connected, but this folder is not in it any more. It may have been moved, renamed or deleted."),
+        Trouble::NoShare if !server => crate::t!("The computer has no shared folder with this name. Check the address."),
+        _ if server => crate::t!("The shared folders of this computer could not be listed. Open one directly in the address bar: smb://server/share"),
+        _ => crate::t!("The network place could not be opened. Check the address and try again."),
+    };
+    format!("{said}\n\n{error}")
+}
+
+/// The share the network folder `uri` is in; `None` for a whole server and the other schemes.
+#[cfg(target_os = "linux")]
+fn share_of(uri: &str) -> Option<String> {
+    rf_win::gvfs::folder_address(uri).filter(|a| a == uri).map(|a| rf_win::gvfs::share_address(&a))
+}
+
+/// A share being connected (issue 6358), and what was asked of it meanwhile, which opens after it. `T`: see [`OpenConnected`].
+#[cfg(target_os = "linux")]
+pub(super) struct Connecting<T = OpenConnected> {
+    share: String,
+    uri: String,
+    /// Opens in the tab in front.
+    front: bool,
+    /// False while its password is asked for, which can be cancelled.
+    busy: bool,
+    waiting: Vec<(String, Option<T>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl<T> Connecting<T> {
+    /// Another folder of the share: each new tab or window asked for opens, the tab in front goes to the last one only. A second click
+    /// on the same pin asks for nothing more.
+    fn also(&mut self, uri: String, open: Option<T>) {
+        if open.is_none() {
+            self.waiting.retain(|(_, open)| open.is_some());
+            if self.front && self.uri == uri {
+                return;
+            }
+        }
+        self.waiting.push((uri, open));
+    }
+
+    /// Whether the tab in front was asked to go elsewhere since.
+    fn left(&self) -> bool {
+        self.front && self.waiting.iter().any(|(_, open)| open.is_none())
+    }
+}
+
 impl Workspace {
     /// Linux: connects the network address `uri` through GVfs, off the UI thread, signed in with `password` when there is one,
     /// and opens the folder GVfs shows it at; the sidebar's network places are read again to list it. A place that wants a
-    /// login asks for the password, and asks again when the server refused it.
+    /// login asks for the password, and asks again when the server refused it. `open`: how the folder opens once it is there,
+    /// `None` for the tab in front.
     #[cfg(target_os = "linux")]
-    pub(super) fn connect_network_place(&mut self, uri: String, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn connect_network_place(&mut self, uri: String, password: Option<String>, open: Option<OpenConnected>, window: &mut Window, cx: &mut Context<Self>) {
+        // a folder of a share, or a share (issue 6358): what is asked while it is being connected waits for that
+        if let Some(share) = share_of(&uri) {
+            if let Some(c) = self.network_opening.iter_mut().find(|c| c.busy && rf_win::gvfs::same_address(&c.share, &share)) {
+                c.also(uri, open);
+                return;
+            }
+            // (one whose password was not given: what waited for it went with it)
+            self.network_opening.retain(|c| !rf_win::gvfs::same_address(&c.share, &share));
+            self.network_opening.push(Connecting { share, uri: uri.clone(), front: open.is_none(), busy: true, waiting: Vec::new() });
+        }
+        self.connect_now(uri, password, open, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn connect_now(&mut self, uri: String, password: Option<String>, open: Option<OpenConnected>, window: &mut Window, cx: &mut Context<Self>) {
         let u = uri.clone();
+        let share = share_of(&uri);
+        let in_share = share.is_some();
         let work = cx.background_spawn(async move {
             let limit = Duration::from_secs(30);
+            if in_share {
+                return rf_win::gvfs::open_folder(&u, password.as_deref(), limit);
+            }
             match password {
                 Some(pw) => rf_win::gvfs::mount_with_password(&u, &pw, limit),
                 None => rf_win::gvfs::mount(&u, limit),
@@ -102,13 +182,44 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            let _ = this.update_in(cx, |ws, window, cx| match result {
-                Ok(dir) => {
-                    ws.places.update(cx, |p, cx| p.refresh(cx));
-                    ws.navigate(Location::Path(dir), window, cx);
+            let _ = this.update_in(cx, |ws, window, cx| {
+                let at = share.and_then(|share| ws.network_opening.iter().position(|c| c.share == share));
+                if let (Some(at), Err(e)) = (at, &result) && rf_win::gvfs::wants_login(e) {
+                    ws.network_opening[at].busy = false;
+                    return ws.ask_network_password(uri, rf_win::gvfs::login_refused(e), open, window, cx);
                 }
-                Err(e) if rf_win::gvfs::wants_login(&e) => ws.ask_network_password(uri, rf_win::gvfs::login_refused(&e), window, cx),
-                Err(e) => crate::prompt::notice(crate::t!("Could not connect to the network place"), format!("{e:#}"), window, cx),
+                let connecting = at.map(|at| ws.network_opening.remove(at));
+                let left = connecting.as_ref().is_some_and(|c| c.left());
+                let mut connected = true;
+                match result {
+                    Ok(dir) => {
+                        ws.places.update(cx, |p, cx| p.refresh(cx));
+                        match open {
+                            _ if left => {}
+                            // (a list closed meanwhile opens nothing: what it asked for went with it)
+                            Some((view, event)) => {
+                                let _ = view.update(cx, |_, cx| cx.emit(event(Location::Path(dir))));
+                            }
+                            None => ws.navigate(Location::Path(dir), window, cx),
+                        }
+                    }
+                    Err(e) if rf_win::gvfs::wants_login(&e) => ws.ask_network_password(uri, rf_win::gvfs::login_refused(&e), open, window, cx),
+                    Err(e) => {
+                        let error = format!("{e:#}");
+                        // (the share can be connected all the same: its row, and Disconnect in the pin's menu)
+                        connected = rf_win::gvfs::trouble(&error) == rf_win::gvfs::Trouble::NoFolder;
+                        if connected {
+                            ws.places.update(cx, |p, cx| p.refresh(cx));
+                        }
+                        if !(connected && left) {
+                            crate::prompt::notice(crate::t!("Could not connect to the network place"), network_trouble(&error, false), window, cx)
+                        }
+                    }
+                }
+                // (a share that did not connect said so: once is enough for all that waited for it)
+                for (uri, open) in connecting.filter(|_| connected).into_iter().flat_map(|c| c.waiting) {
+                    ws.connect_network_place(uri, None, open, window, cx);
+                }
             });
         })
         .detach();
@@ -117,7 +228,7 @@ impl Workspace {
     /// Linux: the password of the network place `uri`, for the user GVfs signs in as (the address's, or the login's);
     /// `refused`: the last one was not accepted. Cancel or Escape leaves the place unconnected.
     #[cfg(target_os = "linux")]
-    fn ask_network_password(&mut self, uri: String, refused: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_network_password(&mut self, uri: String, refused: bool, open: Option<OpenConnected>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::prompt::{Button, Kind};
         let msg = if refused {
             crate::t!("The password was not accepted. Try again.")
@@ -135,8 +246,48 @@ impl Workspace {
                     if pw.is_empty() {
                         return Err(crate::t!("Parola boş olamaz").to_string());
                     }
-                    let uri = uri.clone();
-                    let _ = me.update(cx, |ws, cx| ws.connect_network_place(uri, Some(pw), window, cx));
+                    let (uri, open) = (uri.clone(), open.clone());
+                    let _ = me.update(cx, |ws, cx| {
+                        if let Some(c) = ws.network_opening.iter_mut().find(|c| c.uri == uri) {
+                            c.busy = true;
+                        }
+                        ws.connect_now(uri, Some(pw), open, window, cx)
+                    });
+                    Ok(())
+                }),
+                Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn ask_share_password(
+        &mut self,
+        root: String,
+        refused: bool,
+        tab: Entity<crate::folder_view::FolderView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::prompt::{Button, Kind};
+        let msg = if refused {
+            crate::t!("The password was not accepted. Try again.")
+        } else {
+            crate::t!("This place asks for a password. It is used for this connection only and is not saved.")
+        };
+        crate::prompt::show_secret(
+            format!("{} — {}", crate::t!("Parola"), rf_win::gvfs::login_target(&root)),
+            Some(msg.to_string()),
+            crate::t!("Parola").to_string(),
+            vec![
+                Button::new(crate::t!("Tamam"), Kind::Primary, move |text, _window, cx| {
+                    let pw = text.unwrap_or_default();
+                    if pw.is_empty() {
+                        return Err(crate::t!("Parola boş olamaz").to_string());
+                    }
+                    let _ = tab.update(cx, |view, cx| view.set_network_share_password(root.clone(), pw, cx));
                     Ok(())
                 }),
                 Button::cancel(),
@@ -178,7 +329,7 @@ impl Workspace {
         #[cfg(target_os = "linux")]
         if rf_win::gvfs::is_uri(&text) {
             self.focus_active(window, cx);
-            self.connect_network_place(text.trim().to_string(), None, window, cx);
+            self.connect_network_place(text.trim().to_string(), None, None, window, cx);
             cx.notify();
             return;
         }
@@ -490,6 +641,31 @@ fn resolve_and_run(text: &str, typed: &Path, open_dir: Option<&Path>, open_shell
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod connecting_tests {
+    use super::Connecting;
+
+    /// A second pin of a share still being connected, or a new tab asked for, was dropped without a word.
+    #[test]
+    fn what_is_asked_of_a_share_being_connected_waits() {
+        let at = |s: &str| format!("smb://nas/docs/{s}");
+        let mut c: Connecting<&str> = Connecting { share: "smb://nas/docs".into(), uri: at("a"), front: true, busy: true, waiting: Vec::new() };
+        c.also(at("a"), None);
+        assert!(c.waiting.is_empty() && !c.left(), "a double click asks once");
+        c.also(at("b"), None);
+        c.also(at("a"), Some("new tab"));
+        c.also(at("c"), None);
+        assert_eq!(c.waiting, [(at("a"), Some("new tab")), (at("c"), None)], "the tab in front goes to the last one");
+        assert!(c.left());
+        c.also(at("a"), None);
+        assert!(!c.left(), "back to the first");
+        assert_eq!(c.waiting, [(at("a"), Some("new tab"))]);
+        let mut tab: Connecting<&str> = Connecting { front: false, ..c };
+        tab.also(at("a"), None);
+        assert!(!tab.left() && tab.waiting.len() == 2, "a tab opens, and the one in front goes there too");
     }
 }
 

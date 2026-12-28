@@ -20,7 +20,7 @@ use windows::core::PCWSTR;
 
 use crate::engine_guard::{self as guard, Life, NoShellEngine, Op, Plan};
 use crate::shell::ensure_com;
-use crate::wide::wide;
+use crate::wide::{exact, wide};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {
@@ -28,7 +28,23 @@ pub enum Transfer {
     Move,
 }
 
+/// Whether a plain call of Windows, or the shell, would take another item than the one `p` names (see [`crate::wide::exact`]).
+fn look_alike(p: &Path) -> bool {
+    matches!(exact(p), std::borrow::Cow::Owned(_))
+}
+
+/// The refusal for a path only a `\\?\` call reaches, for the ways that have none (the shell, the archive code): they would do their
+/// work on the item beside it, whose name is the same without the last dot or space.
+pub fn refuse_look_alike(p: &Path) -> anyhow::Result<()> {
+    if !look_alike(p) {
+        return Ok(());
+    }
+    let name = crate::wide::trailing_dot_or_space(p).or(p.file_name()).unwrap_or_default().to_string_lossy().into_owned();
+    anyhow::bail!(crate::tr::tr("Windows cannot do this with \"{name}\": a name that ends with a dot or a space, or is the name of a device, leads it to another item. Rename it first.").replace("{name}", &name))
+}
+
 fn item(p: &Path) -> anyhow::Result<IShellItem> {
+    refuse_look_alike(p)?;
     let w = crate::wide::shell_name(p);
     match unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) } {
         Ok(item) => Ok(item),
@@ -342,7 +358,7 @@ fn quietly(
             }
             return r;
         }
-        let left: Vec<PathBuf> = items.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).cloned().collect();
+        let left: Vec<PathBuf> = items.iter().filter(|p| std::fs::symlink_metadata(exact(p)).is_ok()).cloned().collect();
         log::info!("{held:?}: {} failure(s) {:?}, {} item(s) left", failures.len(), failures.iter().map(|(h, _)| h.0).collect::<Vec<_>>(), left.len());
         if left.is_empty() {
             return r;
@@ -474,7 +490,7 @@ fn recycle_asking(paths: &[PathBuf], tracker: &Arc<Tracker>, run: impl Fn(&[Path
             if std::mem::take(&mut *tracker.unrecyclable.lock().unwrap()).is_empty() { r.map(Pass::Done) } else { Ok(Pass::Refused) }
         },
         &|p: &Path| !crate::organize::on_fixed_drive(p) || crate::organize::bin_settings(p).disabled,
-        &|p: &Path| p.symlink_metadata().is_ok(),
+        &|p: &Path| exact(p).symlink_metadata().is_ok(),
         &mut spared,
     );
     tracker.spare_unrecyclable.store(false, Ordering::Relaxed);
@@ -503,17 +519,17 @@ pub fn delete(paths: &[PathBuf], permanent: bool) -> anyhow::Result<bool> {
 /// The engine part of every delete. With no shell: a permanent delete is our own parallel delete alone (what it cannot remove is an
 /// error that says so), the Recycle Bin is refused.
 fn delete_through_engine(paths: &[PathBuf], permanent: bool, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-    // An item named like a device (`nul`) is removed here by its `\\?\` name: neither the engine nor a plain file call reaches it
-    // ([`device_named`]). Only for a permanent delete: the Recycle Bin cannot take such an item.
+    // An item named like a device (`nul`) or with a dot or a space at its end is removed here by its `\\?\` name: neither the engine
+    // nor a plain file call reaches it ([`device_named`], [`exact`]). Only for a permanent delete: the engine cannot recycle it.
     let rest: Vec<PathBuf>;
-    let paths = if permanent && paths.iter().any(|p| device_named(p)) {
-        for p in paths.iter().filter(|p| device_named(p)) {
-            remove_device_named(p)?;
+    let paths = if permanent && paths.iter().any(|p| look_alike(p)) {
+        for p in paths.iter().filter(|p| look_alike(p)) {
+            remove_exactly(p)?;
             if let Some(dir) = p.parent() {
                 crate::shell::notify_updated(dir);
             }
         }
-        rest = paths.iter().filter(|p| !device_named(p)).cloned().collect();
+        rest = paths.iter().filter(|p| !look_alike(p)).cloned().collect();
         if rest.is_empty() {
             return Ok(true);
         }
@@ -585,8 +601,8 @@ pub fn device_named(p: &Path) -> bool {
     n > 0 && n < full.len() && full.starts_with(&dev)
 }
 
-/// Removes an item [`device_named`] for good, by its `\\?\` name, which Windows takes as written.
-fn remove_device_named(p: &Path) -> std::io::Result<()> {
+/// Removes an item for good by its `\\?\` name, which Windows takes as written.
+fn remove_exactly(p: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStringExt;
     let mut w = crate::wide::long_path(p);
     w.pop(); // NUL
@@ -594,10 +610,26 @@ fn remove_device_named(p: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(&p)?.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) }
 }
 
+/// Gives `path` a new name that was typed. One that ends with a dot or a space is refused: the program makes no such names.
 pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+    if look_alike(path) || new_name.ends_with(['.', ' ']) {
+        rf_core::rename::validate(new_name).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    rename_back(path, new_name)
+}
+
+/// [`rename`] to a name the item had before (an undo), whatever it ends with.
+pub fn rename_back(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+    // The shell would rename the item beside it, or give the item another name than the one asked for (an undo gives `Notes.` back)
+    let to = path.with_file_name(new_name);
+    if look_alike(path) || crate::wide::trailing_dot_or_space(&to).is_some() {
+        return match rename_no_replace(path, &to) {
+            Err(e) if e.raw_os_error().is_some_and(|c| in_use(windows::Win32::Foundation::WIN32_ERROR(c as u32).to_hresult())) => Err(InUse.into()),
+            r => Ok(r.map(|()| true)?),
+        };
+    }
     if guard::plan(Op::Rename, guard::shell_present()) == Plan::Own {
         // no shell: the same rename as a plain file call, failing instead of replacing; the app's own undo list records it as before
-        let to = path.with_file_name(new_name);
         log::info!("rename: no shell window, renaming directly");
         rename_no_replace(path, &to)?;
         return Ok(true);
@@ -665,8 +697,8 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// `name`, `name (2)`, … (the caller passes the name in the UI language) — returns the created path.
 pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
-    let p = unique_name(dir, name, "");
-    match std::fs::create_dir(&p) {
+    let p = unique_name(dir, name.trim_end_matches(['.', ' ']), "");
+    match std::fs::create_dir(exact(&p)) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, true)?,
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
         r => r?,
@@ -676,7 +708,7 @@ pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 
 pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let p = unique_name(dir, name, ".txt");
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(exact(&p)) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, false)?,
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
         r => drop(r?),
@@ -721,12 +753,12 @@ pub fn new_folder_in_shell(parsing: &str, name: &str) -> anyhow::Result<bool> {
 
 pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let first = dir.join(format!("{stem}{ext}"));
-    if !first.exists() {
+    if !exact(&first).exists() {
         return first;
     }
     (2..)
         .map(|i| dir.join(format!("{stem} ({i}){ext}")))
-        .find(|p| !p.exists())
+        .find(|p| !exact(p).exists())
         .unwrap()
 }
 
@@ -1067,7 +1099,7 @@ fn resolved(p: &Path) -> PathBuf {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = p.to_path_buf();
     loop {
-        if let Ok(real) = std::fs::canonicalize(&cur) {
+        if let Ok(real) = std::fs::canonicalize(exact(&cur)) {
             return tail.iter().rev().fold(real, |acc, n| acc.join(n));
         }
         match (cur.file_name().map(|n| n.to_os_string()), cur.parent().map(|d| d.to_path_buf())) {
@@ -1086,7 +1118,7 @@ pub fn lands_inside(dest_dir: &Path, src: &Path) -> bool {
         return true;
     }
     // a link or junction at the destination (or `subst`, a mapped drive against its share, an 8.3 name) leading back into the source
-    match std::fs::symlink_metadata(src) {
+    match std::fs::symlink_metadata(exact(src)) {
         Ok(m) if m.is_dir() && !crate::fastcopy::is_reparse(&m) => name_inside(&resolved(dest_dir), &resolved(src)),
         _ => false,
     }
@@ -1095,7 +1127,7 @@ pub fn lands_inside(dest_dir: &Path, src: &Path) -> bool {
 /// The refusal for a copy or move of folders into themselves, before the first byte of either engine.
 pub fn refuse_into_own_folder(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<()> {
     for s in sources {
-        let is_dir = std::fs::symlink_metadata(s).map(|m| m.is_dir()).unwrap_or(false);
+        let is_dir = std::fs::symlink_metadata(exact(s)).map(|m| m.is_dir()).unwrap_or(false);
         if is_dir && lands_inside(dest_dir, s) {
             return Err(IntoOwnFolder { folder: s.clone() }.into());
         }
@@ -1124,6 +1156,20 @@ pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>)
     let mut flags = if permanent { FOF_NOCONFIRMATION.0 as u32 } else { recycle_flags() };
     flags |= FOF_SILENT.0 as u32;
     delete_through_engine(paths, permanent, flags, tracker)
+}
+
+/// Items of a phone or a camera deleted for good. Windows' engine may end such a job with an error of its own although the device has
+/// deleted them (issue 6399: "Catastrophic failure" after a folder that was gone), so after an error the device is asked: when none of
+/// the items is listed any more, the job is done.
+pub fn delete_on_device(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    let done = delete_tracked(paths, true, tracker);
+    match &done {
+        Err(e) if crate::shellfolder::all_gone(paths) => {
+            log::warn!("delete on a device: the engine ended with {e:#}, but the items are gone");
+            Ok(true)
+        }
+        _ => done,
+    }
 }
 
 /// For tests against the real shell engine: which windows it opens while it works (issues 1123, 870).
@@ -1382,6 +1428,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The plain path of `Studio Inc.` leads Windows to `Studio Inc` beside it: every way that changes files has to reach the one that
+    /// was picked, or say that it cannot.
+    #[test]
+    fn a_name_with_a_dot_or_a_space_at_its_end_never_means_the_item_beside_it() {
+        use crate::wide::twins::{Twins, content, verbatim};
+        // renamed, and given its name back (Ctrl+Z)
+        Twins::each("rename", |t| {
+            let named = t.dir.join("Renamed");
+            assert!(rename(&t.picked, "Renamed").unwrap());
+            assert_eq!((content(&named), content(&t.picked)), ("picked".into(), String::new()));
+            t.beside_is_untouched();
+            assert!(rename_back(&named, &t.picked.file_name().unwrap().to_string_lossy()).unwrap());
+            assert_eq!((content(&named), content(&t.picked)), (String::new(), "picked".into()));
+        });
+        // put back from the bin (Ctrl+Z after Delete), also one that an older version recycled as `$RABC123.`
+        Twins::each("bin", |t| {
+            for bin_name in [crate::fastrecycle::bin_names(&t.picked, "ABC123").0, "$RABC123.".into()] {
+                let bin = t.dir.join(bin_name);
+                rename_no_replace(&t.picked, &bin).unwrap();
+                let r = crate::recycle::restore_moved(&[(t.picked.clone(), bin.clone())], &|| false);
+                assert_eq!(r.done, [(t.picked.clone(), bin)]);
+                assert_eq!(content(&t.picked), "picked");
+            }
+        });
+        // its attributes, and a new item made inside it
+        Twins::each("inside", |t| {
+            let hidden = |p: &Path| std::os::windows::fs::MetadataExt::file_attributes(&std::fs::metadata(verbatim(p)).unwrap()) & 2 != 0;
+            crate::fileinfo::set_attrs(&t.picked, 2, 0).unwrap();
+            assert_eq!((hidden(&t.picked), hidden(&t.beside)), (true, false));
+            if verbatim(&t.picked).is_dir() {
+                let made = [new_folder(&t.picked, "New").unwrap(), new_text_file(&t.picked, "New").unwrap()];
+                assert!(made.iter().all(|p| verbatim(p).exists() && !verbatim(&t.beside).join(p.file_name().unwrap()).exists()));
+            }
+        });
+        // the shell has no way to it
+        Twins::each("shell", |t| {
+            let to = t.dir.join("to");
+            ensure_com();
+            assert!(crate::dnd::data_object(&[t.beside.clone()]).is_ok());
+            assert!(crate::dnd::data_object(&[t.picked.clone()]).is_err());
+            assert!(crate::dnd::data_object(&[t.picked.clone(), t.dir.join("to")]).is_err());
+            assert!(crate::ctxmenu::parse(&t.picked).is_err());
+            assert!(crate::shellfolder::id_list(&t.picked.to_string_lossy()).is_err());
+            assert!(copy_quietly(&[t.picked.clone()], &to).is_err());
+            assert!(shell_move_quiet(&[t.picked.clone()], &to).is_err());
+            assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0);
+            assert_eq!(content(&t.picked), "picked");
+        });
+        // for good with our own delete switched off: gone without the shell, which would ask about it and take the one beside it
+        Twins::each("engine-delete", |t| {
+            assert!(delete(&[t.picked.clone()], true).unwrap());
+            assert_eq!(content(&t.picked), "");
+        });
     }
 
     /// Issue 5266: Windows' engine too gives an item the name asked for, by a copy as by a move, and leaves the others theirs.

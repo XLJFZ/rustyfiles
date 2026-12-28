@@ -89,7 +89,7 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
             log_gpu("gpu: last window closed, staying in the tray");
             crate::activate_main_services(cx);
             let s = cx.global::<crate::settings::Settings>().clone();
-            std::thread::spawn(move || s.save());
+            s.save_in_background(|_| {});
             // The pages the last window's folder, pictures and image cache filled stay in the working set until Windows is short of
             // memory, so the tray process idled at that window's peak instead of the small figure it promises (the same cause as
             // DirectLook's issue 440). With no window opened again for a while they go back; the 20 s is DirectLook's.
@@ -98,7 +98,12 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
                 let still_idle = cx.update(|cx| !crate::workspace::any_main_window(cx) && !crate::shell::desktop::window_open(cx));
                 if still_idle {
                     log_gpu("gpu: 20 s in the tray, before the working set trim");
-                    cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                    cx.background_executor()
+                        .spawn(async {
+                            crate::image_cache::drop_shared_thumbs();
+                            rf_win::memory::trim_working_set()
+                        })
+                        .await;
                     log_gpu("gpu: 20 s in the tray, after the working set trim");
                 }
             })

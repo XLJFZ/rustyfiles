@@ -320,13 +320,20 @@ final class PreviewPane: FlippedView {
         return out
     }
 
+    /// What the "Contains" row says.
+    nonisolated static func containsText(_ folder: URL) -> String {
+        guard let n = try? FileManager.default.contentsOfDirectory(atPath: folder.path).count else {
+            return String(localized: "Unknown")
+        }
+        return n == 1 ? String(localized: "1 item") : String(localized: "\(n) items")
+    }
+
     /// Read off the main thread: a folder's contents and size; a picture's dimensions; a
     /// recording's length; Finder tags.
     nonisolated private static func slowProperties(_ url: URL, folder: Bool) -> [(String, String)] {
         var out: [(String, String)] = []
         if folder {
-            let n = (try? FileManager.default.contentsOfDirectory(atPath: url.path).count) ?? 0
-            out.append((String(localized: "Contains"), n == 1 ? String(localized: "1 item") : String(localized: "\(n) items")))
+            out.append((String(localized: "Contains"), containsText(url)))
             // a folder at the root of a disk (Users, System, Applications…) is most of the disk:
             // its size waits for "Calculate size", as in the list (issue 324)
             let parent = url.deletingLastPathComponent()

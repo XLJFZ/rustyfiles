@@ -11,12 +11,13 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_ASYNCVERBSTATE, CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE,
     CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, FOLDERVIEWMODE, FVTEXTTYPE, GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IFolderView, IFolderView2,
-    IFolderView2_Impl, IFolderView_Impl, ILFindLastID, IShellFolder, IShellItem, IShellItemArray, SHBindToObject, SHCreateItemFromIDList,
-    SHCreateShellItemArrayFromShellItem, SHParseDisplayName, SORTCOLUMN, SORTDIRECTION, SORT_ASCENDING, SORT_DESCENDING, SVGIO_SELECTION, SVGIO_TYPE_MASK, _SVGIO,
+    FOLDERID_Desktop, IFolderView2_Impl, IFolderView_Impl, ILFindLastID, IShellFolder, IShellItem, IShellItemArray, SHBindToObject, SHCreateItemFromIDList,
+    SHCreateShellItemArrayFromShellItem, SHGetDesktopFolder, SHGetKnownFolderIDList, SHParseDisplayName, SORTCOLUMN, SORTDIRECTION, SORT_ASCENDING, SORT_DESCENDING, SVGIO_SELECTION, SVGIO_TYPE_MASK, _SVGIO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, InsertMenuW, MF_BYPOSITION, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
+    CreatePopupMenu, DestroyMenu, GetForegroundWindow, GetWindowThreadProcessId, HMENU, InsertMenuW, IsWindowVisible,
+    MF_BYPOSITION, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SW_SHOWNORMAL, SendNotifyMessageW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NCACTIVATE, WM_NULL,
 };
 use windows::core::{BOOL, GUID, IUnknownImpl, Interface, PCSTR, PCWSTR, PSTR, implement};
 
@@ -56,9 +57,36 @@ pub struct ExtraItem {
     pub enabled: bool,
 }
 
+/// A row of a submenu of our own ([`ExtraSub`]).
+#[derive(Debug, Clone)]
+pub enum SubRow {
+    Separator,
+    /// `id` is returned in `MenuOutcome::Custom`, as an [`ExtraItem`]'s.
+    Item { id: u32, label: String, enabled: bool, mark: SubMark },
+    Sub(ExtraSub),
+}
+
+/// What stands in front of a submenu's row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubMark {
+    None,
+    /// The chosen one of a group.
+    Dot,
+    /// A switch that is on.
+    Check,
+}
+
+/// A submenu of our own, above everything else in a folder's Windows menu: the desktop's "View" and "Sort by", which in Windows are
+/// Explorer's desktop view's and not the folder's, so the menu the shell gives us comes without them.
+#[derive(Debug, Clone)]
+pub struct ExtraSub {
+    pub label: String,
+    pub rows: Vec<SubRow>,
+}
+
 const EXTRA_BASE: u32 = 0x9000;
 
-struct Pidl(*mut ITEMIDLIST);
+pub(crate) struct Pidl(pub(crate) *mut ITEMIDLIST);
 impl Drop for Pidl {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -67,7 +95,8 @@ impl Drop for Pidl {
     }
 }
 
-fn parse(path: &Path) -> anyhow::Result<Pidl> {
+pub(crate) fn parse(path: &Path) -> anyhow::Result<Pidl> {
+    crate::fileops::refuse_look_alike(path)?;
     let w = crate::wide::shell_name(path);
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     match unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None) } {
@@ -395,9 +424,25 @@ impl Drop for AttachedSite {
     }
 }
 
+/// The desktop itself, which is the root of everything the shell shows, and not the folder its files are in.
+pub(crate) fn desktop_root() -> anyhow::Result<Pidl> {
+    Ok(Pidl(unsafe { SHGetKnownFolderIDList(&FOLDERID_Desktop, 0, None)? }))
+}
+
 fn menu_for_background(owner: HWND, dir: &Path) -> anyhow::Result<(IContextMenu, Option<AttachedSite>)> {
     let pidl = parse(dir)?;
     let sf: IShellFolder = unsafe { SHBindToObject(None, pidl.0, None)? };
+    background_menu_of(owner, pidl, sf)
+}
+
+/// The menu of the empty desktop. WHY not [`menu_for_background`] with the desktop's folder: some programs put their row only on the
+/// desktop and look at what the menu is for. For the folder, NVIDIA App stayed away (issue 6696); measured with the same extensions,
+/// Windows gives its row for the root and not for the folder.
+fn menu_for_desktop(owner: HWND) -> anyhow::Result<(IContextMenu, Option<AttachedSite>)> {
+    background_menu_of(owner, desktop_root()?, unsafe { SHGetDesktopFolder()? })
+}
+
+fn background_menu_of(owner: HWND, pidl: Pidl, sf: IShellFolder) -> anyhow::Result<(IContextMenu, Option<AttachedSite>)> {
     let cm: IContextMenu = unsafe { sf.CreateViewObject(owner)? };
     let mut attached = None;
     if let Ok(item) = unsafe { SHCreateItemFromIDList::<IShellItem>(pidl.0) }
@@ -419,8 +464,10 @@ pub fn show_for_items(
     extended: bool,
     extra: &[ExtraItem],
 ) -> anyhow::Result<MenuOutcome> {
+    let target = ShellTarget::Items(items.to_vec());
+    let watch = crate::menuskip::watch(&target);
     let cm = menu_for_items(owner, items)?;
-    run_menu(owner, &cm, working_dir(&ShellTarget::Items(items.to_vec())).as_deref(), items, screen, extended, true, extra)
+    run_menu(owner, &cm, watch, working_dir(&target).as_deref(), items, screen, extended, Place::Items, extra, &[])
 }
 
 /// Menu for one item (used by the sidebar).
@@ -431,9 +478,11 @@ pub fn show_for_one(
     extended: bool,
     extra: &[ExtraItem],
 ) -> anyhow::Result<MenuOutcome> {
+    let target = ShellTarget::One(item.to_path_buf());
+    let watch = crate::menuskip::watch(&target);
     let cm = menu_for_one(owner, item)?;
     // no inline rename from the sidebar
-    run_menu(owner, &cm, working_dir(&ShellTarget::One(item.to_path_buf())).as_deref(), &[item.to_path_buf()], screen, extended, false, extra)
+    run_menu(owner, &cm, watch, working_dir(&target).as_deref(), &[item.to_path_buf()], screen, extended, Place::Other, extra, &[])
 }
 
 /// Background (empty space) menu of a folder.
@@ -444,8 +493,35 @@ pub fn show_for_background(
     extended: bool,
     extra: &[ExtraItem],
 ) -> anyhow::Result<MenuOutcome> {
+    show_for_background_with(owner, dir, screen, extended, extra, &[])
+}
+
+/// [`show_for_background`] with submenus of our own at the top.
+pub fn show_for_background_with(
+    owner: HWND,
+    dir: &Path,
+    screen: (i32, i32),
+    extended: bool,
+    extra: &[ExtraItem],
+    subs: &[ExtraSub],
+) -> anyhow::Result<MenuOutcome> {
+    let watch = crate::menuskip::watch(&ShellTarget::Background(dir.to_path_buf()));
     let (cm, _site) = menu_for_background(owner, dir)?;
-    run_menu(owner, &cm, Some(dir), &[], screen, extended, false, extra)
+    run_menu(owner, &cm, watch, Some(dir), &[], screen, extended, Place::Other, extra, subs)
+}
+
+/// The empty desktop's classic menu, with rows and submenus of our own at the top; `dir` is the folder its commands run in.
+pub fn show_for_desktop(
+    owner: HWND,
+    dir: &Path,
+    screen: (i32, i32),
+    extended: bool,
+    extra: &[ExtraItem],
+    subs: &[ExtraSub],
+) -> anyhow::Result<MenuOutcome> {
+    let watch = crate::menuskip::watch(&ShellTarget::Desktop(dir.to_path_buf()));
+    let (cm, _site) = menu_for_desktop(owner)?;
+    run_menu(owner, &cm, watch, Some(dir), &[], screen, extended, Place::Desktop, extra, subs)
 }
 
 // ---------- the shell menu as data (rendered by the app's own Fluent menu) ----------
@@ -459,6 +535,8 @@ pub enum ShellTarget {
     One(PathBuf),
     /// The empty area of a folder.
     Background(PathBuf),
+    /// The empty desktop, with the folder its files are in ([`menu_for_desktop`]).
+    Desktop(PathBuf),
 }
 
 /// A menu bitmap as top-down BGRA rows (premultiplied, as the shell hands them out).
@@ -581,7 +659,7 @@ fn working_dir(target: &ShellTarget) -> Option<PathBuf> {
         },
         // (a drive root has no parent and is its own folder: metadata says so, as for any folder)
         ShellTarget::One(item) => one(item),
-        ShellTarget::Background(dir) => Some(dir.clone()),
+        ShellTarget::Background(dir) | ShellTarget::Desktop(dir) => Some(dir.clone()),
     }
 }
 
@@ -594,7 +672,7 @@ fn open_with_ext(target: &ShellTarget) -> Option<String> {
             items.iter().all(|p| ext(p).as_ref() == Some(&first)).then_some(first)
         }
         ShellTarget::One(item) => ext(item),
-        ShellTarget::Background(_) => None,
+        ShellTarget::Background(_) | ShellTarget::Desktop(_) => None,
     }
 }
 
@@ -674,13 +752,17 @@ fn unplate_app_icons(items: &mut [ShellItem], ext: &str) {
     }
 }
 
-fn context_menu_for(owner: HWND, target: &ShellTarget) -> anyhow::Result<(IContextMenu, bool, Option<AttachedSite>)> {
+fn context_menu_for(owner: HWND, target: &ShellTarget) -> anyhow::Result<(IContextMenu, Place, Option<AttachedSite>)> {
     Ok(match target {
-        ShellTarget::Items(items) => (menu_for_items(owner, items)?, true, None),
-        ShellTarget::One(item) => (menu_for_one(owner, item)?, false, None),
+        ShellTarget::Items(items) => (menu_for_items(owner, items)?, Place::Items, None),
+        ShellTarget::One(item) => (menu_for_one(owner, item)?, Place::Other, None),
         ShellTarget::Background(dir) => {
             let (cm, site) = menu_for_background(owner, dir)?;
-            (cm, false, site)
+            (cm, Place::Other, site)
+        }
+        ShellTarget::Desktop(_) => {
+            let (cm, site) = menu_for_desktop(owner)?;
+            (cm, Place::Desktop, site)
         }
     })
 }
@@ -806,17 +888,34 @@ fn trim_separators(items: &mut Vec<ShellItem>) {
     }
 }
 
+/// What a menu is opened on, as far as its flags go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Items of a file list, which can be renamed there.
+    Items,
+    /// A single item without a rename box (the sidebar), or a folder's empty area.
+    Other,
+    /// The empty desktop.
+    Desktop,
+}
+
 /// Flags for `IContextMenu::QueryContextMenu`.
 ///
 /// `CMF_ASYNCVERBSTATE` is only passed on Windows 11: Explorer asks for it so Windows omits commands registered for Windows 11's
 /// new menu (e.g. Bandizip's "Bandizip >" over its own classic rows). On Windows 10 there is no new menu, so omitting the flag
 /// lets `DefContextMenu` compute `IExplorerCommand` states synchronously without putting items in greyed out first.
-fn query_flags(can_rename: bool, extended: bool, is_win11: bool) -> u32 {
-    let mut flags = CMF_NORMAL | CMF_EXPLORE;
+///
+/// `CMF_EXPLORE` says the menu is for a window that shows folders. The desktop is not one, and Explorer's own desktop menu is asked
+/// without it: with it NVIDIA App leaves its row out (issue 6696, measured with every other flag the same).
+fn query_flags(place: Place, extended: bool, is_win11: bool) -> u32 {
+    let mut flags = CMF_NORMAL;
+    if place != Place::Desktop {
+        flags |= CMF_EXPLORE;
+    }
     if is_win11 {
         flags |= CMF_ASYNCVERBSTATE;
     }
-    if can_rename {
+    if place == Place::Items {
         flags |= CMF_CANRENAME;
     }
     if extended {
@@ -826,11 +925,12 @@ fn query_flags(can_rename: bool, extended: bool, is_win11: bool) -> u32 {
 }
 
 fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
-    let (cm, can_rename, site) = context_menu_for(owner, target)?;
+    let _watch = crate::menuskip::watch(target);
+    let (cm, place, site) = context_menu_for(owner, target)?;
     unsafe {
         let hmenu = CreatePopupMenu()?;
         let is_win11 = crate::osver::is_win11();
-        let flags = query_flags(can_rename, extended, is_win11);
+        let flags = query_flags(place, extended, is_win11);
         if let Err(e) = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags).ok() {
             let _ = DestroyMenu(hmenu);
             return Err(e.into());
@@ -1002,7 +1102,7 @@ fn target_items(target: &ShellTarget) -> Vec<PathBuf> {
     match target {
         ShellTarget::Items(v) => v.clone(),
         ShellTarget::One(p) => vec![p.clone()],
-        ShellTarget::Background(_) => Vec::new(),
+        ShellTarget::Background(_) | ShellTarget::Desktop(_) => Vec::new(),
     }
 }
 
@@ -1060,6 +1160,14 @@ fn made_file(before: &std::collections::HashSet<std::ffi::OsString>, after: std:
     new.next().is_none().then_some(one)
 }
 
+/// The one picture that Windows' "Set as desktop background" was chosen for. Several pictures make a slide show, which stays Windows'.
+fn wallpaper_is_ours<'a>(verb: &str, items: &'a [PathBuf]) -> Option<&'a Path> {
+    match items {
+        [one] if verb.eq_ignore_ascii_case("setdesktopwallpaper") => Some(one),
+        _ => None,
+    }
+}
+
 fn invoke_offset(owner: HWND, cm: &IContextMenu, dir: Option<&Path>, items: &[PathBuf], offset: u32, (x, y): (i32, i32), own_rows: bool) -> anyhow::Result<MenuOutcome> {
     let verb = verb_of(cm, offset as usize);
     if verb.eq_ignore_ascii_case("rename") {
@@ -1073,6 +1181,14 @@ fn invoke_offset(owner: HWND, cm: &IContextMenu, dir: Option<&Path>, items: &[Pa
         && let Some(target) = shortcut_location(items)
     {
         return Ok(MenuOutcome::OpenLocation(target));
+    }
+    // Windows' "Set as desktop background" asks Explorer's desktop to take the picture: with rustyfiles as the shell nobody does, and
+    // the old picture stayed (Discord, 1.3.5-beta.2). Ours is set directly.
+    if let Some(picture) = wallpaper_is_ours(&verb, items)
+        && !crate::desktop::showdesktop::explorer_running()
+    {
+        crate::fileactions::set_wallpaper(picture)?;
+        return Ok(MenuOutcome::Invoked(verb));
     }
     // (the ANSI copy only for an ASCII path: other text would reach an ANSI handler as UTF-8 bytes; Unicode handlers read the W one)
     let dir_a = dir.filter(|d| d.to_string_lossy().is_ascii()).and_then(|d| std::ffi::CString::new(d.to_string_lossy().as_bytes()).ok());
@@ -1357,24 +1473,100 @@ unsafe fn bitmap_bgra(hbm: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<She
     Some(ShellIcon { width: w as u32, height: h as u32, bgra: buf, monochrome })
 }
 
+/// Told `true` before one of Windows' menus takes the front from the app's window and `false` when it is gone: the app's window keeps
+/// its active look meanwhile, as Explorer's does under its menus.
+static ACTIVE_LOOK: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Sets what is told when one of Windows' menus opens and closes (see [`ACTIVE_LOOK`]). Once, at start.
+pub fn on_active_look(tell: fn(bool)) {
+    let _ = ACTIVE_LOOK.set(tell);
+}
+
+/// Takes the mouse buttons for up on this thread. The right click that asked for the menu belongs to the app's window: this thread took
+/// over the state with the button down and never hears of its release, and a menu that takes a button for down passes over every
+/// key, Escape too.
+fn forget_buttons() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState, VK_LBUTTON, VK_RBUTTON};
+    let mut keys = [0u8; 256];
+    unsafe {
+        if GetKeyboardState(&mut keys).is_ok() {
+            keys[VK_LBUTTON.0 as usize] &= 0x7f;
+            keys[VK_RBUTTON.0 as usize] &= 0x7f;
+            let _ = SetKeyboardState(&keys);
+        }
+    }
+}
+
+/// Shows `hmenu` and waits for the choice. `owner`, the thread's hidden window, has to be in front for that. The app's window that was
+/// in front looks active under the menu and is in front again after it (issue 3609: its Mica or Acrylic went flat under the menu and
+/// stayed flat after it, and the keyboard stayed with the hidden window until the next click).
+unsafe fn track(owner: HWND, hmenu: HMENU, (x, y): (i32, i32)) -> BOOL {
+    unsafe {
+        let front = GetForegroundWindow();
+        let mut process = 0;
+        GetWindowThreadProcessId(front, Some(&mut process));
+        let ours = front != owner && process == std::process::id();
+        let tell = ACTIVE_LOOK.get().filter(|_| ours);
+        if let Some(tell) = tell {
+            tell(true);
+        }
+        let _ = SetForegroundWindow(owner);
+        crate::menu_theme::apply();
+        forget_buttons();
+        let cmd = TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, owner, None);
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        if let Some(tell) = tell {
+            tell(false);
+        }
+        if ours && IsWindowVisible(front).as_bool() {
+            // (none is in front for a moment while a click that closed the menu brings its window there)
+            let mut now = GetForegroundWindow();
+            for _ in 0..20 {
+                if !now.is_invalid() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                now = GetForegroundWindow();
+            }
+            if now == owner {
+                let _ = SetForegroundWindow(front);
+            } else if now != front {
+                // (a click on another program closed the menu: the window was told to look active and is not. Sent, not posted: a
+                // posted message would come after the window's own activation, when that follows)
+                let _ = SendNotifyMessageW(front, WM_NCACTIVATE, WPARAM(0), LPARAM(0));
+            }
+        }
+        cmd
+    }
+}
+
 fn run_menu(
     owner: HWND,
     cm: &IContextMenu,
+    watch: crate::menuskip::Watch,
     dir: Option<&Path>,
     items: &[PathBuf],
     (x, y): (i32, i32),
     extended: bool,
-    can_rename: bool,
+    place: Place,
     extra: &[ExtraItem],
+    subs: &[ExtraSub],
 ) -> anyhow::Result<MenuOutcome> {
     unsafe {
         let hmenu = CreatePopupMenu()?;
-        let flags = query_flags(can_rename, extended, crate::osver::is_win11());
+        let flags = query_flags(place, extended, crate::osver::is_win11());
         if let Err(e) = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags).ok() {
             let _ = DestroyMenu(hmenu);
             return Err(e.into());
         }
+        // (Windows has answered: from here the menu waits for the user)
+        drop(watch);
+        // (among our own rows on the desktop already)
+        if place == Place::Desktop {
+            remove_verbs(hmenu, cm, |v| v.eq_ignore_ascii_case("display") || v.eq_ignore_ascii_case("personalize"));
+        }
         insert_extras(hmenu, extra);
+        insert_subs(hmenu, subs);
         // inalterm chosen as rustyfiles' terminal: Windows Terminal's own "Open in Terminal" goes, our row (named inalterm) stays
         // (user, 2026-12-23: "the old context menu should not show Terminal when inalterm is the default, inalterm instead")
         if crate::shell::is_inalterm_selected() {
@@ -1405,10 +1597,7 @@ fn run_menu(
             }));
         });
 
-        let _ = SetForegroundWindow(owner);
-        crate::menu_theme::apply();
-        let cmd = TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, owner, None);
-        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        let cmd = track(owner, hmenu, (x, y));
         MENU_HOOK.with(|h| *h.borrow_mut() = None);
 
         let id = cmd.0 as u32;
@@ -1480,6 +1669,61 @@ fn insert_extras(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, extra: &
     }
 }
 
+/// Puts our own submenus at the very top of Windows' menu, with a line under them, less those it already has.
+fn insert_subs(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, subs: &[ExtraSub]) {
+    let existing = labels_of(hmenu);
+    let mut at = 0;
+    for s in subs.iter().filter(|s| !existing.contains(&plain_label(&s.label))) {
+        if insert_sub(hmenu, at, s) {
+            at += 1;
+        }
+    }
+    if at > 0 && !existing.is_empty() {
+        // SAFETY: a live menu of this thread
+        let _ = unsafe { InsertMenuW(hmenu, at, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null()) };
+    }
+}
+
+/// One submenu, in front of the row `at`. The menu it is put in owns it: `DestroyMenu` of that one takes it along.
+fn insert_sub(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, at: u32, sub: &ExtraSub) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{CheckMenuRadioItem, MF_CHECKED, MF_POPUP};
+    // SAFETY: both menus are live and this thread's, and every label is a zero-ended string that outlives its call
+    unsafe {
+        let Ok(own) = CreatePopupMenu() else { return false };
+        for (i, row) in sub.rows.iter().enumerate() {
+            let i = i as u32;
+            match row {
+                SubRow::Separator => {
+                    let _ = InsertMenuW(own, i, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+                }
+                SubRow::Item { id, label, enabled, mark } => {
+                    let label = wide(label);
+                    let mut f = MF_BYPOSITION | MF_STRING;
+                    if !enabled {
+                        f |= MF_GRAYED;
+                    }
+                    if *mark == SubMark::Check {
+                        f |= MF_CHECKED;
+                    }
+                    let _ = InsertMenuW(own, i, f, (EXTRA_BASE + id) as usize, PCWSTR(label.as_ptr()));
+                    if *mark == SubMark::Dot {
+                        let _ = CheckMenuRadioItem(own, i, i, i, MF_BYPOSITION.0);
+                    }
+                }
+                SubRow::Sub(s) => {
+                    insert_sub(own, i, s);
+                }
+            }
+        }
+        let label = wide(&sub.label);
+        let put = InsertMenuW(hmenu, at, MF_BYPOSITION | MF_STRING | MF_POPUP, own.0 as usize, PCWSTR(label.as_ptr())).is_ok();
+        if !put {
+            let _ = DestroyMenu(own);
+        }
+        put
+    }
+}
+
 /// Which rows of a menu are separators, top to bottom.
 fn separators_of(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU) -> Vec<bool> {
     use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW, MFT_SEPARATOR, MIIM_FTYPE};
@@ -1525,10 +1769,7 @@ pub fn show_simple(owner: HWND, screen: (i32, i32), items: &[ExtraItem]) -> Opti
             }
             let _ = InsertMenuW(hmenu, i as u32, f, (EXTRA_BASE + it.id) as usize, PCWSTR(label.as_ptr()));
         }
-        let _ = SetForegroundWindow(owner);
-        crate::menu_theme::apply();
-        let cmd = TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, screen.0, screen.1, owner, None);
-        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        let cmd = track(owner, hmenu, (screen.0, screen.1));
         let _ = DestroyMenu(hmenu);
         let id = cmd.0 as u32;
         (id >= EXTRA_BASE).then(|| id - EXTRA_BASE)
@@ -1580,14 +1821,22 @@ mod tests {
 
     #[test]
     fn query_flags_uses_async_verb_state_only_on_win11() {
-        let win10 = super::query_flags(false, false, false);
+        let win10 = super::query_flags(super::Place::Other, false, false);
         assert_eq!(win10 & super::CMF_ASYNCVERBSTATE, 0);
         assert_ne!(win10 & super::CMF_EXPLORE, 0);
 
-        let win11 = super::query_flags(true, true, true);
+        let win11 = super::query_flags(super::Place::Items, true, true);
         assert_ne!(win11 & super::CMF_ASYNCVERBSTATE, 0);
         assert_ne!(win11 & super::CMF_CANRENAME, 0);
         assert_ne!(win11 & super::CMF_EXTENDEDVERBS, 0);
+    }
+
+    /// Issue 6696: with CMF_EXPLORE, NVIDIA App leaves its row out of the desktop's menu.
+    #[test]
+    fn the_desktop_is_not_asked_for_as_a_folder_window() {
+        let flags = super::query_flags(super::Place::Desktop, false, true);
+        assert_eq!(flags & (super::CMF_EXPLORE | super::CMF_CANRENAME), 0);
+        assert_ne!(flags & super::CMF_ASYNCVERBSTATE, 0);
     }
 
     #[test]
@@ -1718,6 +1967,8 @@ mod tests {
 
     #[test]
     fn our_entries_land_below_the_first_block_of_a_real_menu() {
+        use super::{ExtraSub, SubMark, SubRow, insert_subs};
+        use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemID, GetMenuState, GetSubMenu, MF_CHECKED};
         // a menu shaped like an installer package's: Install, Repair, Uninstall | Open with | Properties
         let rows = |hmenu| -> Vec<String> {
             use windows::Win32::UI::WindowsAndMessaging::{GetMenuStringW, MF_BYPOSITION};
@@ -1740,6 +1991,23 @@ mod tests {
             let extra = [ExtraItem { id: 1, label: "Copy path".into(), enabled: true }, ExtraItem { id: 2, label: "Tag...".into(), enabled: true }];
             insert_extras(hmenu, &extra);
             assert_eq!(rows(hmenu), ["Install", "Repair", "Uninstall", "-", "Copy path", "Tag...", "-", "Open with", "-", "Properties"]);
+            // the desktop's own submenus: above all of it, and not a second one of a name that is there already
+            let row = |id, label: &str, mark| SubRow::Item { id, label: label.into(), enabled: true, mark };
+            let spacing = ExtraSub { label: "Spacing".into(), rows: vec![row(12, "Narrow", SubMark::Dot)] };
+            let view = ExtraSub {
+                label: "View".into(),
+                rows: vec![row(10, "Large", SubMark::None), row(11, "Small", SubMark::Dot), SubRow::Separator, SubRow::Sub(spacing), row(13, "Align", SubMark::Check)],
+            };
+            insert_subs(hmenu, &[view, ExtraSub { label: "Open with".into(), rows: Vec::new() }]);
+            let all = rows(hmenu);
+            assert_eq!(all[..3], ["View", "-", "Install"]);
+            assert_eq!(all.len(), 12);
+            let sub = GetSubMenu(hmenu, 0);
+            assert_eq!(rows(sub), ["Large", "Small", "-", "Spacing", "Align"]);
+            let on = |m, i| GetMenuState(m, i, MF_BYPOSITION) & MF_CHECKED.0 != 0;
+            assert_eq!([0, 1, 4].map(|i| on(sub, i)), [false, true, true]);
+            assert_eq!(GetMenuItemID(sub, 1), super::EXTRA_BASE + 11);
+            assert_eq!(rows(GetSubMenu(sub, 3)), ["Narrow"]);
             let _ = DestroyMenu(hmenu);
         }
     }
@@ -2010,6 +2278,15 @@ mod background_cascading_menus {
         fn drop(&mut self) {
             let _ = windows_registry::CURRENT_USER.remove_tree(&self.0);
         }
+    }
+
+    #[test]
+    fn only_one_picture_is_made_the_background_by_us() {
+        let one = [PathBuf::from(r"C:\x\a.jpg")];
+        let two = [PathBuf::from(r"C:\x\a.jpg"), PathBuf::from(r"C:\x\b.jpg")];
+        assert_eq!(super::wallpaper_is_ours("SetDesktopWallpaper", &one), Some(one[0].as_path()));
+        assert_eq!(super::wallpaper_is_ours("setdesktopwallpaper", &two), None);
+        assert_eq!(super::wallpaper_is_ours("open", &one), None);
     }
 
     struct SessionGuard(Option<u64>);

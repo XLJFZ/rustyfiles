@@ -295,6 +295,7 @@ fn in_system_folder(dir: &Path) -> bool {
     let roots = ROOTS.get_or_init(|| ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].iter().filter_map(|v| std::env::var(v).ok()).filter(|r| r.len() > 3).collect());
     let s = dir.to_string_lossy();
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    // ("C:\Windows " with a space at the end is another folder: `has_look_alike_name`)
     roots.iter().any(|r| s.get(..r.len()).is_some_and(|h| h.eq_ignore_ascii_case(r)) && matches!(s.as_bytes().get(r.len()), None | Some(b'\\')))
 }
 
@@ -302,7 +303,7 @@ fn in_system_folder(dir: &Path) -> bool {
 /// Access and that of every folder below it set to now, because its size is measured by reading them and Windows stamps a folder
 /// whose entries are read. `SetFileTime` with 0xFFFFFFFF keeps reads through that handle from stamping it, and unlike writing the
 /// old time back it leaves the change time and the USN journal alone. `None`, with `f` not called, when the folder can't be read
-/// this way (no right to hold the time, a file system without the class).
+/// this way (no right to hold the time, a file system without the class) or has a look-alike name (issue 6692).
 fn for_each_held(dir: &Path, f: &mut impl FnMut(&WIN32_FIND_DATAW)) -> Option<Result<(), u32>> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -314,6 +315,9 @@ fn for_each_held(dir: &Path, f: &mut impl FnMut(&WIN32_FIND_DATAW)) -> Option<Re
     thread_local! {
         // one per worker, not one per folder; u64 elements: the records hold 8-byte fields
         static BUF: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(vec![0; 8 * 1024]);
+    }
+    if crate::fileinfo::has_look_alike_name(dir) {
+        return None;
     }
     let folder = std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY | FILE_WRITE_ATTRIBUTES).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).ok()?;
     let h = HANDLE(folder.as_raw_handle());
@@ -918,9 +922,27 @@ mod tests {
         for p in [windows.clone(), windows.to_uppercase(), format!(r"{windows}\System32"), format!(r"\\?\{programs}\Common Files")] {
             assert!(in_system_folder(Path::new(&p)), "{p}");
         }
-        for p in [format!("{windows}.old"), format!("{programs} 2"), windows[..3].to_string(), r"D:\Windows\x".into(), r"\\nas\media".into()] {
+        for p in [format!("{windows}.old"), format!("{programs} 2"), format!(r"{windows} \System32"), windows[..3].to_string(), r"D:\Windows\x".into(), r"\\nas\media".into()] {
             assert!(!in_system_folder(Path::new(&p)), "{p}");
         }
+    }
+
+    /// Issue 6692: what is under a name that ends in a space is measured without asking for write access.
+    #[test]
+    fn a_look_alike_folder_is_measured_the_plain_way() {
+        let root = tree("lookalike");
+        // (only the \\?\ form makes a name that ends in a space)
+        let odd = PathBuf::from(format!(r"\\?\{}\Windows ", root.display()));
+        std::fs::create_dir_all(odd.join("System32")).unwrap();
+        std::fs::write(odd.join(r"System32\w.bin"), vec![4u8; 300]).unwrap();
+        assert!(for_each_held(&odd, &mut |_| {}).is_none());
+        assert!(for_each_held(&odd.join("System32"), &mut |_| {}).is_none());
+        assert!(for_each_held(&root, &mut |_| {}).is_some(), "other folders keep their Last Access time");
+        let s = folder_size(&odd, &|| false, &mut |_| {}).unwrap();
+        assert_eq!((s.bytes, s.files, s.dirs), (300, 1, 1));
+        let s = folder_size(&root, &|| false, &mut |_| {}).unwrap();
+        assert_eq!((s.bytes, s.files, s.dirs), (76_300, 4, 5), "the same from the folder above, by its usual path");
+        std::fs::remove_dir_all(format!(r"\\?\{}", root.display())).unwrap();
     }
 
     /// The held listing hands over the same records as `for_each_raw`, also past one buffer.

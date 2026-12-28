@@ -158,6 +158,12 @@ impl Tiff<'_> {
     }
 }
 
+/// The moment (Unix ms) a camera's clock showed `at`: a photo says the time of the place, and it is read as this computer's own, as the
+/// other dates are when they are grouped by month. (An hour that comes twice when the clocks go back is the first one.)
+fn clock_ms(at: chrono::NaiveDateTime, zone: &impl chrono::TimeZone) -> Option<i64> {
+    zone.from_local_datetime(&at).earliest().map(|t| t.timestamp_millis())
+}
+
 /// Make, model, and DateTimeOriginal (formatted text + Unix ms) of an EXIF note.
 fn exif_all(raw: &[u8]) -> (Option<String>, Option<String>, Option<String>, Option<i64>) {
     let little = match raw.get(..4) {
@@ -175,7 +181,7 @@ fn exif_all(raw: &[u8]) -> (Option<String>, Option<String>, Option<String>, Opti
         .and_then(|exif| t.text(exif as usize, 0x9003))
         .and_then(|s| chrono::NaiveDateTime::parse_from_str(&s, "%Y:%m:%d %H:%M:%S").ok());
     let taken_text = taken_dt.map(|d| d.format("%Y-%m-%d %H:%M").to_string());
-    let taken_ms = taken_dt.map(|d| d.and_utc().timestamp_millis());
+    let taken_ms = taken_dt.and_then(|d| clock_ms(d, &chrono::Local));
     (make, model, taken_text, taken_ms)
 }
 
@@ -450,6 +456,16 @@ mod tests {
             let _ = exif_fields(&full[..n]);
         }
         assert_eq!(exif_fields(b"JFIF"), (None, None));
+    }
+
+    #[test]
+    fn a_photo_of_the_last_evening_of_a_month_stays_in_it() {
+        use chrono::Datelike;
+        let zone = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        let at = chrono::NaiveDate::from_ymd_opt(2024, 1, 31).unwrap().and_hms_opt(23, 30, 0).unwrap();
+        let ms = clock_ms(at, &zone).unwrap();
+        let back = chrono::DateTime::from_timestamp_millis(ms).unwrap().with_timezone(&zone);
+        assert_eq!((back.month(), back.day()), (1, 31));
     }
 
     #[test]

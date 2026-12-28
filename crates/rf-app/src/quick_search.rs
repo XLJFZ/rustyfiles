@@ -885,6 +885,27 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
     None
 }
 
+/// [`score`] for a file's name: a query of several words that is nowhere in the name as it was typed also finds the names that hold
+/// every one of its words, in any order. "26h2 .iso" found nothing beside "Windows11 26H2.iso", as the space was looked for too.
+/// Such a name stays below every other match.
+pub(crate) fn file_score(name: &str, q: &str) -> Option<i32> {
+    score(name, q).or_else(|| {
+        let n = fold(name);
+        let mut words = q.split_whitespace();
+        (q.contains(char::is_whitespace) && words.all(|w| n.contains(w))).then(|| 100 + (40 - n.chars().count() as i32).max(0) / 2)
+    })
+}
+
+/// What the file index is asked for: it looks for one text, so of several words it gets the longest and [`file_score`] picks from
+/// what comes back. A pattern goes to it as it is, and so do `ext:` words.
+fn index_query(query: &str) -> &str {
+    let query = query.trim();
+    if query.contains(['*', '?']) || rf_core::namefilter::has_ext_word(query) {
+        return query;
+    }
+    query.split_whitespace().rev().max_by_key(|w| w.chars().count()).unwrap_or(query)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Target {
@@ -1037,8 +1058,8 @@ fn expand_percent_vars(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Resolve a complete drive path directly, even when it has not been indexed.
-fn direct_file_path(query: &str) -> Option<Item> {
+/// The drive path a query spells out, whether it exists or not.
+fn typed_drive_path(query: &str) -> Option<PathBuf> {
     let query = query.trim();
     // Explorer copies paths in double quotes, and PowerShell can quote them either way.
     let query = query.strip_prefix('"').and_then(|path| path.strip_suffix('"'))
@@ -1052,17 +1073,51 @@ fn direct_file_path(query: &str) -> Option<Item> {
     if !path.is_absolute() || !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))) {
         return None;
     }
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() && !metadata.is_dir() {
-        return None;
-    }
-    Some(Item {
-        title: file_name(path),
+    Some(path.to_path_buf())
+}
+
+fn path_item(path: PathBuf, dir: bool) -> Item {
+    Item {
+        title: file_name(&path),
         detail: path.parent().map(|parent| parent.display().to_string()).unwrap_or_default(),
-        target: Target::Path { path: path.to_path_buf(), dir: metadata.is_dir() },
+        target: Target::Path { path, dir },
         section: Section::Files,
         score: 0,
-    })
+    }
+}
+
+/// Resolve a complete drive path directly, even when it has not been indexed.
+fn direct_file_path(query: &str) -> Option<Item> {
+    let path = typed_drive_path(query)?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    (metadata.is_file() || metadata.is_dir()).then(|| path_item(path, metadata.is_dir()))
+}
+
+/// The most rows shown for a typed path that does not exist (yet).
+const MAX_NEAR_PATHS: usize = 8;
+
+/// What a typed drive path that does not exist comes closest to: the entries of its folder that start with its last part (it is still
+/// being typed), else the nearest folder above it that is there. Such a path had nothing but the web search (Discord, 2026-12-26).
+fn near_paths(query: &str) -> Vec<Item> {
+    let Some(path) = typed_drive_path(query) else { return Vec::new() };
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return Vec::new() };
+    let start = name.to_string_lossy().to_lowercase();
+    let mut near: Vec<(bool, String, PathBuf)> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            name.starts_with(&start).then(|| (!e.path().is_dir(), name, e.path()))
+        })
+        .collect();
+    if near.is_empty() {
+        return folder.ancestors().find(|a| a.is_dir()).map(|a| path_item(a.to_path_buf(), true)).into_iter().collect();
+    }
+    // folders first, then by name
+    near.sort();
+    near.truncate(MAX_NEAR_PATHS);
+    near.into_iter().map(|(file, _, path)| path_item(path, !file)).collect()
 }
 
 /// Searches every source for `query` (blocks: run off the UI thread).
@@ -1073,6 +1128,11 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     }
     if let Some(item) = direct_file_path(query) {
         return Found { items: vec![item], index_building: false, index_off: false };
+    }
+    let near = near_paths(query);
+    if !near.is_empty() {
+        let items = near.into_iter().chain(search_local(query, engine, false)).collect();
+        return Found { items, index_building: false, index_off: false };
     }
     if fold(query.trim()).is_empty() {
         // nothing typed: what was opened most lately, unless the setting says to show nothing (`quick_search_recent`)
@@ -1087,9 +1147,14 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     }
     let mut items = merge(query, local, files.items);
     if let Some(result) = answer {
-        items.insert(0, Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0 });
+        items.insert(0, calc_item(result));
     }
     Found { items, index_building: files.index_building, index_off: files.index_off }
+}
+
+/// The row of a typed calculation's answer.
+pub(crate) fn calc_item(result: String) -> Item {
+    Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0 }
 }
 
 /// Whether the app `id` is among the installed apps. An empty list (not read yet, or the read failed) keeps everything: nothing is
@@ -1249,7 +1314,7 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         if !seen.insert(p.clone()) {
             return;
         }
-        let s = if glob { Some(500) } else { score(&file_name(&p), &q) };
+        let s = if glob { Some(500) } else { file_score(&file_name(&p), &q) };
         if let Some(s) = s {
             // a shallower path is likelier what is meant
             let depth = p.components().count() as i32;
@@ -1267,9 +1332,9 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         }
         // the best names first, whatever their place in the index (a common fragment matches
         // tens of thousands of files)
-        let rank = |name: &str| if glob { Some(500) } else { score(name, &q) };
+        let rank = |name: &str| if glob { Some(500) } else { file_score(name, &q) };
         let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(found) = rf_win::indexer::search_ranked(query.trim(), &root, hidden, MAX_FILE_RESULT_LIMIT, &rank) {
+        if let Some(found) = rf_win::indexer::search_ranked(index_query(query), &root, hidden, MAX_FILE_RESULT_LIMIT, &rank) {
             for (_, p) in found {
                 add(p, &mut hits);
             }
@@ -1305,7 +1370,7 @@ fn matching_history<'a>(used: &'a HashMap<String, Use>, query: &str) -> impl Ite
     used.values().filter_map(move |u| match &u.target {
         Target::Path { path, .. } => {
             let name = file_name(path);
-            glob.as_ref().map_or_else(|| score(&name, &q).is_some(), |matches| matches(&name)).then_some(path)
+            glob.as_ref().map_or_else(|| file_score(&name, &q).is_some(), |matches| matches(&name)).then_some(path)
         }
         _ => None,
     })
@@ -2672,7 +2737,7 @@ mod tests {
     }
 
     // (not `super::*`: gpui's own `test` attribute would come with it)
-    use super::{Bookmark, Section, Target, WebSearch, app_score, direct_web_url, drag_path, fold, parse_bookmarks, recycle_bin_item, score, score_with, search, web_url};
+    use super::{Bookmark, Section, Target, WebSearch, app_score, direct_web_url, drag_path, file_score, fold, index_query, parse_bookmarks, recycle_bin_item, score, score_with, search, web_url};
 
     #[test]
     fn the_saved_list_of_apps_comes_back_as_it_was_and_a_broken_or_empty_one_is_no_list() {
@@ -2743,6 +2808,21 @@ mod tests {
         assert!(score("Notepad", "note pad").is_some());
         // the match must start at a word of the name
         assert_eq!(score("PhoneNotes", "one note"), None);
+        // a file is found by its words too, wherever they are in the name, below what holds the text as it was typed
+        assert_eq!(score("Windows11 26H2.iso", "26h2 .iso"), None);
+        let words = file_score("Windows11 26H2.iso", "26h2 .iso").unwrap();
+        assert!(file_score("Windows11 26H2.iso", "iso windows").is_some());
+        assert!(file_score("Şarkı listesi 2026.txt", &fold("2026 şarkı")).is_some());
+        assert_eq!(file_score("Windows11 26H2.iso", "26h2 .zip"), None);
+        assert_eq!(file_score("Windows11 26H2.iso", "zip"), None);
+        assert!(words < file_score("one note.txt", "one note").unwrap());
+        assert!(words < score("OneNote", "one note").unwrap());
+        // the index is asked for the longest word; one word, a pattern and `ext:` go to it as they were typed
+        assert_eq!(index_query(" 26h2 .iso "), "26h2");
+        assert_eq!(index_query("a windows b"), "windows");
+        assert_eq!(index_query("report"), "report");
+        assert_eq!(index_query("26h2 *.iso"), "26h2 *.iso");
+        assert_eq!(index_query("ext:pdf my report"), "ext:pdf my report");
     }
 
     #[test]
@@ -2812,6 +2892,32 @@ mod tests {
         assert_eq!(super::expand_percent_vars("%%"), "%%");
         assert!(super::direct_file_path(r"%no such name here%\a").is_none());
         assert!(super::direct_file_path("50% off").is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_path_that_is_not_there_offers_what_is_nearest() {
+        let root = std::env::temp_dir().join(format!("rf-near-path-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Reports")).unwrap();
+        std::fs::write(root.join("report.txt"), "a").unwrap();
+        std::fs::write(root.join("other.txt"), "a").unwrap();
+        let paths = |q: &str| super::near_paths(q).into_iter().map(|i| i.target).collect::<Vec<_>>();
+        // half a name: what starts with it, folders first
+        assert_eq!(
+            paths(&root.join("REP").display().to_string()),
+            [Target::Path { path: root.join("Reports"), dir: true }, Target::Path { path: root.join("report.txt"), dir: false }]
+        );
+        // nothing like it: the nearest folder that is there, however far up
+        let above = [Target::Path { path: root.clone(), dir: true }];
+        assert_eq!(paths(&root.join("shell-startup.log").display().to_string()), above);
+        assert_eq!(paths(&root.join(r"no\such\folder").display().to_string()), above);
+        // the web search stays, below them
+        let found = search(&root.join("nope").display().to_string(), WebSearch::Google, false, false, false);
+        assert_eq!(found.items[0].target, above[0]);
+        assert_eq!(found.items.last().unwrap().section, Section::Web);
+        // and what is no drive path is left to the search
+        assert!(paths("report").is_empty() && paths("50% off").is_empty() && paths(r"\\server\share\x").is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

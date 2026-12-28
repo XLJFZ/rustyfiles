@@ -13,7 +13,7 @@ use crate::theme::{self, Palette};
 /// that came for that moment would be a flash in the middle of the window (Firefox waits as long).
 pub const WAIT_MS: u64 = 200;
 
-/// Rows shown at most; past them the list scrolls with the tab in front.
+/// Rows shown at most; past them the list scrolls with the tab reached.
 const VISIBLE: usize = 12;
 const ROW_H: f32 = 34.;
 const ROW_GAP: f32 = 2.;
@@ -52,7 +52,7 @@ pub struct RecentTabList {
     /// It has come (before: it waits, see [`Comes::Soon`]).
     pub up: bool,
     pub scroll: ScrollHandle,
-    /// The row it was scrolled to: again only when another one is in front, so the wheel can take the list elsewhere meanwhile.
+    /// The row it was scrolled to: again only when another one is reached, so the wheel can take the list elsewhere meanwhile.
     pub scrolled_to: Option<usize>,
     /// The wait; dropped with the list, so a wait that is over too late shows nothing.
     pub _wait: Option<Task<()>>,
@@ -88,6 +88,11 @@ pub fn place_room(panel_w: f32, name_w: f32) -> f32 {
     room - name_w.min(room * NAME_SHARE)
 }
 
+/// Whether `at` is on the panel whose rows `scroll` scrolls.
+pub fn over(scroll: &ScrollHandle, at: Point<Pixels>) -> bool {
+    scroll.bounds().dilate(px(PANEL_PAD + 1.)).contains(&at)
+}
+
 /// Hears the wheel for the list; the window draws it before the folder. WHY: while the list is up a key is held, mostly Ctrl, and a
 /// folder takes Ctrl and the wheel for the size of its items wherever the pointer is in it, before anything drawn after it hears of it.
 pub fn wheel(scroll: &ScrollHandle) -> AnyElement {
@@ -97,7 +102,7 @@ pub fn wheel(scroll: &ScrollHandle) -> AnyElement {
         move |_, _, window, _| {
             let view = window.current_view();
             window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture || !scroll.bounds().dilate(px(PANEL_PAD + 1.)).contains(&ev.position) {
+                if phase != DispatchPhase::Capture || !over(&scroll, ev.position) {
                     return;
                 }
                 let d = ev.delta.pixel_delta(window.line_height());
@@ -115,14 +120,14 @@ pub fn wheel(scroll: &ScrollHandle) -> AnyElement {
     .into_any_element()
 }
 
-/// The list in the middle of a window `viewport` large; `front`: the row of the tab in front.
-pub fn panel(rows: Vec<Row>, front: usize, scroll: &ScrollHandle, viewport: Size<Pixels>, p: &Palette) -> AnyElement {
+/// The list in the middle of a window `viewport` large; `reached`: the row of the tab that opens when the keys are let go.
+pub fn panel(rows: Vec<Row>, reached: usize, scroll: &ScrollHandle, viewport: Size<Pixels>, p: &Palette) -> AnyElement {
     let w = width(f32::from(viewport.width));
     let name_max = text_room(w) * NAME_SHARE;
     let most_h = (VISIBLE as f32 * (ROW_H + ROW_GAP) - ROW_GAP).min(f32::from(viewport.height) - 64.).max(ROW_H);
     let mut list = v_flex().id("recent-tabs").gap(px(ROW_GAP)).max_h(px(most_h)).overflow_y_scroll().track_scroll(scroll);
     for (i, row) in rows.into_iter().enumerate() {
-        let sel = i == front;
+        let sel = i == reached;
         let has_place = !row.place.is_empty();
         list = list.child(
             h_flex()

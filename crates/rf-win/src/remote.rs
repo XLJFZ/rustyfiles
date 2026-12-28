@@ -28,8 +28,7 @@ pub fn make_dir(dir_url: &str, name: &str) -> std::io::Result<()> {
     if is_sftp(dir_url) { sftp::make_dir(dir_url, name) } else { ftp::make_dir(dir_url, name) }
 }
 
-/// Makes an empty file `name` in `dir_url`. On SFTP only if the name is free (`AlreadyExists` otherwise); on FTP, which has no such
-/// create, an empty file is uploaded over whatever is there, as before.
+/// Makes an empty file `name` in `dir_url`. `AlreadyExists` lets New try the next number.
 pub fn new_file(dir_url: &str, name: &str) -> std::io::Result<()> {
     if is_sftp(dir_url) {
         return sftp::new_file(dir_url, name);
@@ -38,6 +37,9 @@ pub fn new_file(dir_url: &str, name: &str) -> std::io::Result<()> {
     if rf_core::rename::validate(name).is_err() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
+    // FTP has no exclusive create like SFTP's (#1716). The name may have been taken since the
+    // window listed this folder. Check again before sending an empty file over it.
+    check_new_name(dir_url, name, &ftp::list(dir_url)?)?;
     let tmp = std::env::temp_dir().join(format!("rustyfiles-new-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
     let file = tmp.join(name);
@@ -45,6 +47,13 @@ pub fn new_file(dir_url: &str, name: &str) -> std::io::Result<()> {
     let r = ftp::upload(&file, dir_url);
     let _ = std::fs::remove_file(&file);
     r
+}
+
+fn check_new_name(dir_url: &str, name: &str, there: &[rf_core::Entry]) -> std::io::Result<()> {
+    if there.iter().any(|e| same_name(dir_url, name, &e.name)) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(())
 }
 
 /// Downloads the file `url` to `dest`.
@@ -57,13 +66,13 @@ pub fn download_into(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Resul
     if is_sftp(url) { sftp::download_into(url, is_dir, dest_dir) } else { ftp::download_into(url, is_dir, dest_dir) }
 }
 
-/// [`download_into`], saying which server paths inside the item did not come down. Only SFTP knows: on FTP the list is empty. Only
-/// SFTP stops when `stop` says so (`Interrupted`); an FTP download runs to its end.
+/// [`download_into`], saying which server paths inside the item did not come down. Only SFTP stops when `stop` says so
+/// (`Interrupted`); an FTP download runs to its end.
 pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path, stop: &dyn Fn() -> bool) -> std::io::Result<sftp::Fetched> {
     if is_sftp(url) {
         sftp::download_checked(url, is_dir, dest_dir, stop)
     } else {
-        ftp::download_into(url, is_dir, dest_dir).map(|path| sftp::Fetched { path, left_out: Vec::new() })
+        ftp::download_checked(url, is_dir, dest_dir)
     }
 }
 
@@ -82,10 +91,14 @@ pub fn upload_tree_as(local: &Path, dir_url: &str, name: &str) -> std::io::Resul
     if is_sftp(dir_url) { sftp::upload_tree_as(local, dir_url, name) } else { ftp::upload_tree_as(local, dir_url, name) }
 }
 
-/// Whether two names of one folder of the server are one item: on SFTP as they are written (a Unix server tells `a.txt` from
+/// How an upload reserves a name in a server folder: on SFTP as written (a Unix server tells `a.txt` from
 /// `A.txt`), on FTP whatever their case (Windows' and phones' FTP servers do not).
+pub fn name_key(dir_url: &str, name: &str) -> String {
+    if is_sftp(dir_url) { name.to_owned() } else { name.to_lowercase() }
+}
+
 pub fn same_name(dir_url: &str, a: &str, b: &str) -> bool {
-    if is_sftp(dir_url) { a == b } else { a.to_lowercase() == b.to_lowercase() }
+    name_key(dir_url, a) == name_key(dir_url, b)
 }
 
 /// The name a copy kept beside `name` gets in a folder where `taken` says which names are used: "name (2).ext", "name (3).ext"…,
@@ -111,6 +124,20 @@ mod tests {
         assert_eq!(kept_name(".bashrc", false, &none), ".bashrc (2)");
         let taken = |n: &str| n == "a (2).txt" || n == "a (3).txt";
         assert_eq!(kept_name("a.txt", false, &taken), "a (4).txt");
+    }
+
+    #[test]
+    fn a_new_text_document_on_ftp_passes_over_names_taken_since_the_last_refresh() {
+        use rf_core::{Entry, EntryKind};
+        let url = "ftp://h/folder";
+        let there = [
+            Entry::new("New text document.txt", EntryKind::File, 33, 0, 0, 0),
+            Entry::new("New text document (2).TXT", EntryKind::Dir, 0, 0, 0, 0),
+        ];
+        for name in ["New text document.txt", "New text document (2).txt"] {
+            assert_eq!(check_new_name(url, name, &there).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        check_new_name(url, "New text document (3).txt", &there).unwrap();
     }
 
     #[test]

@@ -96,13 +96,63 @@ fn hevc_pcm_in_mkv() {
 }
 
 #[test]
+fn h264_mp2_in_mkv() {
+    check_clip("mkv_h264_mp2.mkv", H264, &["-c:a", "mp2", "-b:a", "128k"], &[], |c| matches!(c, Codec::Other));
+    if have_ffmpeg() {
+        // (the name the sound decoder knows it by, as in a TV recording)
+        let movie = rustdecoder::container::read(&mut File::open(temp_dir().join("mkv_h264_mp2.mkv")).unwrap()).unwrap();
+        assert_eq!(&movie.audio().unwrap().fourcc, b"mp2 ");
+    }
+}
+
+#[test]
 fn vp9_opus_in_webm() {
     check_clip("webm_vp9_opus.webm", VP9, &["-c:a", "libopus", "-b:a", "64k"], &[], is_opus);
 }
 
 #[test]
+fn vp9_aac_in_mp4() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    let clip = make_av("mp4_vp9_aac.mp4", VP9, &["-c:a", "aac", "-b:a", "96k"], &["-f", "mp4"]);
+    let mut f = File::open(&clip).unwrap();
+    let movie = rustdecoder::container::read(&mut f).unwrap();
+    let v = movie.video().expect("video track");
+    assert!(matches!(v.codec, Codec::Vp9 { .. }), "{:?}", v.codec);
+    compare_track(&clip, v, "v:0");
+    let mut buf = Vec::new();
+    for i in 0..v.samples.len() {
+        v.read_sample(&mut f, i, &mut buf).unwrap();
+        assert_eq!(buf[0] >> 6, 2, "VP9 frame marker, sample {i}");
+    }
+}
+
+#[test]
 fn vp9_vorbis_in_webm() {
     check_clip("webm_vp9_vorbis.webm", VP9, &["-c:a", "libvorbis", "-b:a", "64k"], &[], is_vorbis);
+}
+
+/// A DVD saved as MKV (and QuickTime's MPEG video): the track has the name its decoder goes by, and every picture.
+#[test]
+fn mpeg_video_in_mkv_and_mov() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for (name, codec, fourcc) in [("mkv_mpeg2.mkv", "mpeg2video", b"mpg2"), ("mkv_mpeg1.mkv", "mpeg1video", b"mpg1"), ("mov_mpeg2.mov", "mpeg2video", b"mpg2")] {
+        let clip = make_mkv(name, &["-c:v", codec, "-pix_fmt", "yuv420p", "-g", "12", "-bf", "2"], &["-c:a", "aac"], &[]);
+        let mut f = File::open(&clip).unwrap();
+        let movie = rustdecoder::container::read(&mut f).unwrap();
+        let v = movie.video().expect("video track");
+        assert_eq!(&v.fourcc, fourcc, "{name}");
+        assert_eq!(v.samples.len(), ffprobe_packets(&clip, "v:0").len(), "{name}");
+        let mut buf = Vec::new();
+        v.read_sample(&mut f, 0, &mut buf).unwrap();
+        // (the first one has the sequence header the decoder starts from)
+        assert_eq!(buf[..4], [0, 0, 1, 0xB3], "{name}");
+    }
 }
 
 #[test]

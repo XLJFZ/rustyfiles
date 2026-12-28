@@ -79,7 +79,7 @@ pub(crate) fn ico(w: u32, h: u32, rgba: &[u8], cap: Option<u32>) -> anyhow::Resu
     let mut frames = Vec::new();
     for s in ico_sizes(w.max(h), cap) {
         let (fw, fh) = fitted(w, h, s);
-        let small = if (fw, fh) == (w, h) { src.clone() } else { image::imageops::resize(&src, fw, fh, image::imageops::FilterType::Lanczos3) };
+        let small = if (fw, fh) == (w, h) { src.clone() } else { crate::resized(&src, fw, fh, image::imageops::FilterType::Lanczos3) };
         let mut canvas = image::RgbaImage::new(s, s);
         image::imageops::replace(&mut canvas, &small, i64::from((s - fw) / 2), i64::from((s - fh) / 2));
         frames.push(IcoFrame::as_png(canvas.as_raw(), s, s, ExtendedColorType::Rgba8)?);
@@ -102,7 +102,7 @@ fn fit_frames(frames: &[Frame], max: Option<u32>) -> anyhow::Result<(u32, u32, V
             f.rgba.clone()
         } else {
             let img = image::RgbaImage::from_raw(w, h, f.rgba.clone()).context("a frame's data does not fit its size")?;
-            image::imageops::resize(&img, nw, nh, image::imageops::FilterType::CatmullRom).into_raw()
+            crate::resized(&img, nw, nh, image::imageops::FilterType::CatmullRom).into_raw()
         };
         out.push(Frame { width: nw, height: nh, rgba, delay_ms: f.delay_ms });
     }
@@ -124,9 +124,15 @@ pub fn encode_animation(frames: &[Frame], format: PictureFormat, options: &Pictu
             {
                 let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut out, 10);
                 enc.set_repeat(image::codecs::gif::Repeat::Infinite)?;
+                // (a GIF counts hundredths of a second: each frame ends at the one nearest to its time, so that the rests do not add
+                // up and 25 ms a frame does not play as 20)
+                let (mut time, mut shown) = (0u64, 0u64);
                 for f in frames {
                     let img = image::RgbaImage::from_raw(w, h, f.rgba).context("a frame's data does not fit its size")?;
-                    let delay = image::Delay::from_numer_denom_ms(f.delay_ms.max(20), 1);
+                    time += u64::from(f.delay_ms.max(20));
+                    let hundredths = ((time + 5) / 10 - shown).max(2);
+                    shown += hundredths;
+                    let delay = image::Delay::from_numer_denom_ms((hundredths * 10) as u32, 1);
                     enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay))?;
                 }
             }
@@ -188,6 +194,29 @@ pub fn read_deep(path: &Path) -> Option<Deep> {
     Some(Deep { width: rgba.width(), height: rgba.height(), rgba16: rgba.into_raw() })
 }
 
+/// [`crate::resized`] for a 16-bit picture, in floats: 16 bits would lose the shades of a pixel that is hardly seen.
+fn resized_deep(src: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>, w: u32, h: u32) -> Vec<u16> {
+    const FILTER: image::imageops::FilterType = image::imageops::FilterType::CatmullRom;
+    // (a whole pixel is one half: the filter goes past it beside an edge, and an alpha cut off at 1 would leave the colour too bright)
+    const WHOLE: f32 = 65_535.0 * 2.0;
+    if src.pixels().all(|p| p[3] == u16::MAX) {
+        return image::imageops::resize(src, w, h, FILTER).into_raw();
+    }
+    let weighed = image::Rgba32FImage::from_fn(src.width(), src.height(), |x, y| {
+        let [r, g, b, a] = src.get_pixel(x, y).0.map(f32::from);
+        let seen = a / WHOLE;
+        image::Rgba([r / 65_535.0 * seen, g / 65_535.0 * seen, b / 65_535.0 * seen, seen])
+    });
+    let small = image::imageops::resize(&weighed, w, h, FILTER);
+    let word = |v: f32| v.round().min(65_535.0) as u16;
+    let straight = |p: &image::Rgba<f32>| {
+        let [r, g, b, a] = p.0;
+        let colour = |c: f32| if a > 0.0 { word(c / a * 65_535.0) } else { 0 };
+        [colour(r), colour(g), colour(b), word(a * WHOLE)]
+    };
+    small.pixels().flat_map(straight).collect()
+}
+
 /// A 16-bit picture written as PNG or TIFF at 16 bits a channel. Any other format is an error: the caller makes 8 bits of it.
 pub fn encode_deep(deep: &Deep, format: PictureFormat, options: &PictureOptions, exif: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
     ensure!(matches!(format, PictureFormat::Png | PictureFormat::Tiff), "{} cannot hold 16 bits a channel", format.label());
@@ -198,7 +227,7 @@ pub fn encode_deep(deep: &Deep, format: PictureFormat, options: &PictureOptions,
         &deep.rgba16
     } else {
         let src = image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(deep.width, deep.height, deep.rgba16.clone()).context("the picture's data does not fit its size")?;
-        resized = image::imageops::resize(&src, w, h, image::imageops::FilterType::CatmullRom).into_raw();
+        resized = resized_deep(&src, w, h);
         &resized
     };
     let solid = data.chunks_exact(4).all(|p| p[3] == u16::MAX);
@@ -390,6 +419,18 @@ mod tests {
     }
 
     #[test]
+    fn a_gif_plays_as_long_as_the_animation_it_came_from() {
+        use image::AnimationDecoder;
+        for (delay_ms, whole) in [(25, 1000), (33, 1320), (42, 1680), (100, 4000)] {
+            let frames: Vec<Frame> = frames(40, 8, 8).into_iter().map(|f| Frame { delay_ms, ..f }).collect();
+            let gif = encode_animation(&frames, PictureFormat::Gif, &PictureOptions::default()).unwrap();
+            let back = image::codecs::gif::GifDecoder::new(Cursor::new(gif)).unwrap().into_frames().collect_frames().unwrap();
+            let took: u32 = back.iter().map(|f| f.delay().numer_denom_ms().0).sum();
+            assert_eq!(took, whole, "{delay_ms} ms a frame");
+        }
+    }
+
+    #[test]
     fn webp_with_loss_is_smaller_and_close_and_lossless_is_exact() {
         let (w, h) = (96, 64);
         // (a photo's kind of picture: with fine noise on it, where lossless coding is the bigger)
@@ -507,6 +548,24 @@ mod tests {
         std::fs::write(dir.join("eight.png"), eight).unwrap();
         assert!(read_deep(&dir.join("eight.png")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_see_through_16_bit_picture_made_smaller_gets_no_dark_edge() {
+        // slanted bars of one colour, with see-through pixels that hold black between them
+        let ink = [60_000u16, 30_000, 9_000];
+        let rgba16: Vec<u16> = (0..64 * 64).flat_map(|i| if (i % 64 + i / 64) % 26 < 13 { [0; 4] } else { [ink[0], ink[1], ink[2], u16::MAX] }).collect();
+        let deep = Deep { width: 64, height: 64, rgba16 };
+        let options = PictureOptions { max_side: Some(24), ..Default::default() };
+        for format in [PictureFormat::Png, PictureFormat::Tiff] {
+            let small = image::load_from_memory(&encode_deep(&deep, format, &options, None).unwrap()).unwrap();
+            assert_eq!((small.width(), small.color()), (24, ColorType::Rgba16));
+            let small = small.into_rgba16();
+            assert!(small.pixels().any(|p| (1..u16::MAX).contains(&p[3])), "some pixels are half seen");
+            for p in small.pixels().filter(|p| p[3] > 0) {
+                assert!((0..3).all(|c| p[c].abs_diff(ink[c]) <= 2), "{format:?}: {:?} is not the colour {ink:?}", p.0);
+            }
+        }
     }
 
     #[test]

@@ -38,6 +38,11 @@
 //!    of Esc with Ctrl and Shift both down and no Alt or Windows key is swallowed and posted as `TaskManager`; its auto-repeats are
 //!    swallowed and not posted again; its release is swallowed because its press was (also after Ctrl or Shift came up, or the layer
 //!    stood down). Ctrl and Shift themselves pass (rule 3). Not while the layer stands down (rule 1); injected and late events pass.
+//! 11. The volume keys (`Shared::volume_on`, a setting; only beside Explorer): Explorer shows its pop-up for the KEY, not for the change of
+//!    the volume, so the key is swallowed and posted as `Volume`, each auto-repeat too, and the interface changes the volume. Also in a
+//!    full-screen program (there is nothing to open over it), and also for a key another program sends (a mouse's or a touchpad's own
+//!    software; but not one of a lower integrity). With Alt or a Windows key down it passes, as it does with a stale heartbeat and with
+//!    a remote PC's window in front, whose volume it is then. A release follows its press.
 
 use std::sync::Arc;
 
@@ -49,6 +54,10 @@ use super::service::KeyProbe;
 use super::shared::{Shared, Tracked};
 use crate::switcher::chord::{Chord, Effect, Key};
 use crate::switcher::hook::{LLKHF_ALTDOWN, RawKey, VK_LMENU, VK_MENU, VK_RMENU, translate};
+
+/// Mute, volume down, volume up.
+const VK_VOLUME_MUTE: u32 = 0xAD;
+const VK_VOLUME_UP: u32 = 0xAF;
 
 /// The Esc key.
 const VK_ESCAPE: u32 = 0x1B;
@@ -97,6 +106,8 @@ pub struct KeyLayer {
     lock_down: [bool; 2],
     /// The Esc of Ctrl+Shift+Esc was swallowed and its release is still to come (rule 10).
     task_manager_down: bool,
+    /// The volume keys whose press was swallowed and whose release is still to come (rule 11), by their distance from the mute key.
+    volume_down: [bool; 3],
     /// The keyboard's own state, asked once at the press of E or D (see `on_event`); `None` in the layer's unit tests that do not need it.
     probe: Option<Arc<dyn KeyProbe>>,
 }
@@ -123,6 +134,7 @@ impl KeyLayer {
             locks: [false; 2],
             lock_down: [false; 2],
             task_manager_down: false,
+            volume_down: [false; 3],
             probe: None,
         }
     }
@@ -176,6 +188,9 @@ impl KeyLayer {
         // A remote keyboard is indistinguishable from other software input. Do not accept
         // lower-integrity events or route injected keys through the general shortcut machine.
         const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
+        if let Some(taken) = self.volume_step(k, stale, log_only, k.flags & LLKHF_LOWER_IL_INJECTED != 0) {
+            return taken;
+        }
         if !k.injected() {
             // A physical Win hold cannot confirm a remote hold whose release was lost.
             match k.vk {
@@ -553,6 +568,31 @@ impl KeyLayer {
         }
         self.task_manager_down = true;
         self.shared.post(Posted::TaskManager);
+        Some(!log_only)
+    }
+
+    /// The volume keys (rule 11). `Some(swallow)` when the event is one of them and was taken here, `None` when it goes its usual way.
+    fn volume_step(&mut self, k: &RawKey, stale: bool, log_only: bool, untrusted: bool) -> Option<bool> {
+        use crate::shellhost::appcmd::VolumeAction;
+        if !(VK_VOLUME_MUTE..=VK_VOLUME_UP).contains(&k.vk) {
+            return None;
+        }
+        let i = (k.vk - VK_VOLUME_MUTE) as usize;
+        if !k.down {
+            return std::mem::take(&mut self.volume_down[i]).then_some(!log_only);
+        }
+        let other = k.flags & LLKHF_ALTDOWN != 0 || self.win.any_down();
+        if stale || k.late || untrusted || other || !self.shared.volume_on() || self.shared.remote_in_front() {
+            // (an auto-repeat of a press that was taken while this changed goes to Windows, and its release with it)
+            self.volume_down[i] = false;
+            return None;
+        }
+        // (a held mute key toggles once; the other two go on for as long as they are held, as Windows' do)
+        let repeat = std::mem::replace(&mut self.volume_down[i], true);
+        let action = [VolumeAction::ToggleMute, VolumeAction::Down, VolumeAction::Up][i];
+        if !(repeat && action == VolumeAction::ToggleMute) {
+            self.shared.post(Posted::Volume(action));
+        }
         Some(!log_only)
     }
 
@@ -2710,6 +2750,48 @@ mod tests {
         assert!(!r.feed.push_raw(ESC, 0x01, 0, false));
         ctrl_shift_up(&mut r);
         assert_eq!(r.posted(), vec![Posted::TaskManager]);
+    }
+
+    // ---------------------------------------------------------------- the volume keys (rule 11)
+
+    #[test]
+    fn the_volume_keys_are_taken_only_while_the_switch_is_on() {
+        use crate::shellhost::appcmd::VolumeAction::{Down, ToggleMute, Up};
+        let mut r = rig();
+        assert!(!r.feed.push_raw(0xAF, 0x30, 0, true) && !r.feed.push_raw(0xAF, 0x30, 0, false), "off: Windows' own");
+        r.shared.set_volume(true);
+        assert!(r.feed.push_raw(0xAF, 0x30, 0, true) && r.feed.push_raw(0xAF, 0x30, 0, true) && r.feed.push_raw(0xAF, 0x30, 0, false));
+        assert!(!r.feed.push_raw(0xAF, 0x30, 0, false), "a release with no press of ours passes");
+        assert!(r.feed.push_raw(0xAE, 0x2E, 0, true) && r.feed.push_raw(0xAE, 0x2E, 0, false));
+        assert!(r.feed.push_raw(0xAD, 0x20, 0, true) && r.feed.push_raw(0xAD, 0x20, 0, true) && r.feed.push_raw(0xAD, 0x20, 0, false));
+        assert!(!r.feed.push_raw(0xB3, 0x22, 0, true), "play/pause is not a volume key");
+        assert_eq!(r.posted(), vec![Posted::Volume(Up), Posted::Volume(Up), Posted::Volume(Down), Posted::Volume(ToggleMute)], "a held mute toggles once");
+    }
+
+    #[test]
+    fn the_volume_keys_pass_when_nobody_answers_and_with_the_windows_key() {
+        let mut r = rig();
+        r.shared.set_volume(true);
+        r.win_down(VK_LWIN);
+        assert!(!r.feed.push_raw(0xAF, 0x30, 0, true));
+        r.feed.push_raw(0xAF, 0x30, 0, false);
+        r.win_up(VK_LWIN);
+        assert!(r.feed.push_raw(0xAE, 0x2E, 0, true));
+        r.clock.set(r.clock.now_ms() + STALE_AFTER_MS + 1);
+        assert!(r.feed.push_raw(0xAE, 0x2E, 0, false), "the release of a taken press");
+        assert!(!r.feed.push_raw(0xAE, 0x2E, 0, true), "no beat for a second: Windows changes the volume");
+        assert!(!r.feed.push_raw(0xAE, 0x2E, 0, false));
+        assert_eq!(r.posted().iter().filter(|p| matches!(p, Posted::Volume(_))).count(), 1);
+    }
+
+    #[test]
+    fn a_volume_key_sent_by_a_mouses_software_and_one_in_a_full_screen_game_are_taken_too() {
+        let mut r = rig();
+        r.shared.set_volume(true);
+        r.shared.beat(true);
+        assert!(r.feed.push_raw(0xAF, 0x30, LLKHF_INJECTED, true) && r.feed.push_raw(0xAF, 0x30, LLKHF_INJECTED, false));
+        assert!(!r.feed.push_raw(0xAF, 0x30, LLKHF_INJECTED | 0x02, true), "not from a program of a lower integrity");
+        assert_eq!(r.posted().len(), 1);
     }
 
     #[test]

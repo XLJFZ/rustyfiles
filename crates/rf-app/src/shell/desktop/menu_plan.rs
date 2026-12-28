@@ -40,6 +40,8 @@ pub struct ItemCtx {
     pub compress: bool,
     /// Every selected item has the name of an archive rustyfiles can read.
     pub archives: bool,
+    /// The single selected item has the name of a picture Windows can show as the background.
+    pub image: bool,
     /// Offering "Pin to dock" is supported for the single selected item in the live shell host.
     pub dock_pin: bool,
 }
@@ -62,6 +64,8 @@ pub enum ItemCmd {
     Compress,
     /// Extract the selected archives, with the submenu and the click a file window has.
     Extract,
+    /// The selected picture becomes the desktop background, as in a file window.
+    SetBackground,
     Properties,
 }
 
@@ -121,6 +125,10 @@ pub fn item_menu(sel: &[Kind], ctx: ItemCtx) -> Vec<Row<ItemCmd>> {
             open.push(Row::Cmd(Extract, !ctx.read_only));
         }
     }
+    // (Windows' own row for it is under Show more options, and hands the picture to Explorer's desktop)
+    if single && ctx.image && matches!(sel[0], Kind::File { dir: false, .. }) {
+        open.push(Row::Cmd(SetBackground, !ctx.read_only));
+    }
     if one_virtual == Some(VirtualKind::RecycleBin) {
         open.push(Row::Cmd(EmptyBin, ctx.bin_full && !ctx.read_only && !ctx.bin_locked));
     }
@@ -173,7 +181,7 @@ pub struct BgCtx {
     pub redo: Option<String>,
     /// The desktop can open a terminal in its folder (it has one).
     pub has_folder: bool,
-    /// The settings hide every icon: the menu's own switch cannot bring them back.
+    /// The settings, Windows or a policy hide every icon: the menu's own switch cannot bring them back.
     pub icons_forced_hidden: bool,
     /// A wallpaper slideshow is running: "Next desktop background" is offered, as in Windows' own menu (issue 206).
     pub slideshow: bool,
@@ -351,7 +359,7 @@ mod tests {
     fn cmds(rows: &[Row<ItemCmd>]) -> Vec<(ItemCmd, bool)> {
         rows.iter().filter_map(|r| if let Row::Cmd(c, e) = r { Some((*c, *e)) } else { None }).collect()
     }
-    const RW: ItemCtx = ItemCtx { read_only: false, bin_full: true, bin_locked: false, compress: true, archives: false, dock_pin: false };
+    const RW: ItemCtx = ItemCtx { read_only: false, bin_full: true, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false };
 
     #[test]
     fn a_file_has_open_open_with_shortcut_path_and_properties() {
@@ -379,11 +387,24 @@ mod tests {
         assert_eq!(cmds(&item_menu(&[dir()], RW))[1], (OpenLocation, true));
         assert!(cmds(&item_menu(&[public()], RW)).contains(&(OpenLocation, true)), "a Public Desktop item is somewhere too");
         // (the protected preview looks at a folder without changing anything)
-        assert!(cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, dock_pin: false })).contains(&(OpenLocation, true)));
+        assert!(cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false })).contains(&(OpenLocation, true)));
         // two items can be in two folders: no one folder holds the selection
         assert!(!cmds(&item_menu(&[file(), dir()], RW)).iter().any(|(c, _)| *c == OpenLocation));
         assert!(!cmds(&item_menu(&[file(), v(VirtualKind::ThisPc)], RW)).iter().any(|(c, _)| *c == OpenLocation));
         assert!(!cmds(&item_menu(&[v(VirtualKind::RecycleBin)], RW)).iter().any(|(c, _)| *c == OpenLocation));
+    }
+
+    #[test]
+    fn a_picture_can_become_the_background_and_nothing_else_can() {
+        let pic = ItemCtx { image: true, ..RW };
+        let has = |sel: &[Kind], ctx| cmds(&item_menu(sel, ctx)).into_iter().find(|(c, _)| *c == SetBackground).map(|(_, on)| on);
+        assert_eq!(has(&[file()], pic), Some(true));
+        assert_eq!(has(&[public()], pic), Some(true));
+        assert_eq!(has(&[file()], ItemCtx { read_only: true, ..pic }), Some(false), "the protected preview changes nothing");
+        assert_eq!(has(&[file()], RW), None, "not a picture");
+        assert_eq!(has(&[dir()], pic), None, "a folder may be named x.jpg");
+        assert_eq!(has(&[file(), file()], pic), None, "one picture");
+        assert_eq!(has(&[v(VirtualKind::ThisPc)], pic), None);
     }
 
     #[test]
@@ -397,7 +418,7 @@ mod tests {
 
     #[test]
     fn the_read_only_preview_makes_no_shortcut_but_still_opens_and_shows_properties() {
-        let m = cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, dock_pin: false }));
+        let m = cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false }));
         assert!(m.contains(&(CreateShortcut, false)));
         assert!(m.contains(&(Open, true)) && m.contains(&(Properties, true)));
     }
@@ -442,13 +463,13 @@ mod tests {
         let m = item_menu(&[v(VirtualKind::RecycleBin)], RW);
         assert_eq!(m, [Row::Cmd(Open, true), Row::Cmd(EmptyBin, true), Row::Sep, Row::Cmd(Properties, true), Row::Sep, Row::More]);
         // an empty bin has nothing to empty, and the protected preview does not empty it
-        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: false, bin_full: false, bin_locked: false, compress: true, archives: false, dock_pin: false })).contains(&(EmptyBin, false)));
-        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: true, bin_full: true, bin_locked: false, compress: true, archives: false, dock_pin: false })).contains(&(EmptyBin, false)));
+        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: false, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false })).contains(&(EmptyBin, false)));
+        assert!(cmds(&item_menu(&[v(VirtualKind::RecycleBin)], ItemCtx { read_only: true, bin_full: true, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false })).contains(&(EmptyBin, false)));
     }
 
     #[test]
     fn a_scratch_desktops_bin_is_the_real_one_and_cannot_be_emptied_from_there() {
-        let scratch = ItemCtx { read_only: false, bin_full: true, bin_locked: true, compress: true, archives: false, dock_pin: false };
+        let scratch = ItemCtx { read_only: false, bin_full: true, bin_locked: true, compress: true, archives: false, image: false, dock_pin: false };
         let m = cmds(&item_menu(&[v(VirtualKind::RecycleBin)], scratch));
         assert!(m.contains(&(EmptyBin, false)), "shown dimmed, not usable");
         // everything else of the bin's menu still works there
@@ -500,7 +521,7 @@ mod tests {
             vec![v(VirtualKind::Network), v(VirtualKind::UserFiles)],
         ];
         for sel in sels {
-            for ctx in [RW, ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, dock_pin: false }] {
+            for ctx in [RW, ItemCtx { read_only: true, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false }] {
                 let m = item_menu(&sel, ctx);
                 assert!(matches!(m.first(), Some(Row::Cmd(Open, true))), "{sel:?}");
                 assert_eq!(m.last(), Some(&Row::More));
@@ -512,7 +533,7 @@ mod tests {
 
     #[test]
     fn the_quick_buttons_follow_who_owns_the_item() {
-        let q = |sel: &[Kind], ro: bool| item_quick(sel, ItemCtx { read_only: ro, bin_full: false, bin_locked: false, compress: true, archives: false, dock_pin: false });
+        let q = |sel: &[Kind], ro: bool| item_quick(sel, ItemCtx { read_only: ro, bin_full: false, bin_locked: false, compress: true, archives: false, image: false, dock_pin: false });
         assert_eq!(q(&[file()], false), Quick { cut: true, copy: true, rename: true, delete: true });
         assert_eq!(q(&[file(), dir()], false), Quick { cut: true, copy: true, rename: false, delete: true }, "rename is for one");
         assert_eq!(q(&[public()], false), Quick { cut: false, copy: true, rename: false, delete: true }, "the Public Desktop is copied, and deleted only for everyone");

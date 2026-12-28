@@ -51,6 +51,8 @@ pub struct Facts {
     pub now_ms: i64,
     /// rustyfiles is the default file manager.
     pub file_manager: bool,
+    /// A portable copy that can go away: it is not offered as the default file manager (issue 6401).
+    pub can_go_away: bool,
     /// The administrator switch is on.
     pub admin: bool,
     /// A copy, move or delete is running.
@@ -63,7 +65,7 @@ pub struct Facts {
 fn settled(t: Tip, s: &Settings, f: &Facts) -> bool {
     s.tips_done.iter().any(|d| d == t.key())
         || match t {
-            Tip::FileManager => f.file_manager,
+            Tip::FileManager => f.file_manager || f.can_go_away,
             Tip::CatchExplorer => s.catch_explorer_windows,
             Tip::Archives => s.quick_setup_clicked.iter().any(|k| k == "archives"),
             Tip::Admin => f.admin,
@@ -406,6 +408,18 @@ mod tests {
         assert_eq!(due(&s, &f), None, "everything is on");
     }
 
+    /// Issue 6401: neither the tip nor Quick setup's row; the row is there while it is on, as the way back.
+    #[test]
+    fn a_portable_copy_is_not_offered_as_the_file_manager() {
+        assert_eq!(due(&used_for(5, 20), &Facts { can_go_away: true, ..at(NOW) }), Some(Tip::Dock));
+        let now = |can_go_away, file_manager| super::Now { file_manager, can_go_away, dialogs: false, has_dialog_dll: false, start_with_windows: false, admin: false };
+        let offered = |can_go_away, on| super::Item::FileManager.offered(&now(can_go_away, on));
+        // (Linux's Quick setup has no such row at all)
+        let windows = !cfg!(target_os = "linux");
+        assert_eq!((offered(false, false), offered(false, true)), (windows, windows), "an installed copy");
+        assert_eq!((offered(true, false), offered(true, true)), (false, windows), "a portable copy");
+    }
+
     #[test]
     fn a_tip_comes_once_and_the_next_waits_a_day() {
         let mut s = used_for(5, 20);
@@ -483,6 +497,7 @@ const ITEMS: [Item; 9] = [
 /// What is read outside the settings: the registrations (kept by the start-up and the switches) and the helper's task.
 struct Now {
     file_manager: bool,
+    can_go_away: bool,
     dialogs: bool,
     has_dialog_dll: bool,
     start_with_windows: bool,
@@ -519,6 +534,7 @@ fn now() -> Now {
     let (has_dialog_dll, start_with_windows) = slow_facts();
     Now {
         file_manager: crate::DEFAULT_FM.load(Relaxed),
+        can_go_away: rf_win::portable::can_go_away(),
         dialogs: crate::FILE_DIALOGS.load(Relaxed),
         has_dialog_dll,
         start_with_windows,
@@ -557,7 +573,8 @@ impl Item {
         }
     }
 
-    /// Shown at all: the dialogs need their DLL beside the program, the administrator switch a feature that uses it.
+    /// Shown at all: the dialogs need their DLL beside the program, the administrator switch a feature that uses it. A portable copy
+    /// that can go away does not offer to open folders (issue 6401); where that is on already, the row stays, to turn it off.
     fn offered(self, n: &Now) -> bool {
         // Linux has no Explorer to replace or catch, no dock or HyperGlass, no Windows dialogs, archive page or start-up entry:
         // a switch for one of them did nothing there
@@ -565,6 +582,7 @@ impl Item {
             return false;
         }
         match self {
+            Item::FileManager => !n.can_go_away || n.file_manager,
             Item::Dialogs => n.has_dialog_dll || n.dialogs,
             Item::Admin => crate::admin_helper::OFFERED || n.admin,
             _ => true,
@@ -575,7 +593,7 @@ impl Item {
         match self {
             Item::FileManager => n.file_manager,
             Item::CatchExplorer => s.catch_explorer_windows,
-            Item::Dock => s.dock_enabled,
+            Item::Dock => s.dock_enabled && !s.desktop_only,
             Item::Glass => s.backdrop == BackdropPref::Glass,
             Item::Archives => s.quick_setup_clicked.iter().any(|k| k == "archives"),
             Item::Dialogs => n.dialogs,
@@ -619,7 +637,12 @@ fn turn(item: Item, on: bool, cx: &mut App) {
             });
         }
         Item::CatchExplorer => settings::update(cx, |s| s.catch_explorer_windows = on),
-        Item::Dock => settings::update(cx, |s| s.dock_enabled = on),
+        Item::Dock => settings::update(cx, |s| {
+            s.dock_enabled = on;
+            if on {
+                s.desktop_only = false;
+            }
+        }),
         Item::Glass => settings::update(cx, |s| {
             s.backdrop = if on {
                 BackdropPref::Glass
@@ -737,7 +760,7 @@ pub(crate) fn invitation(p: &Palette, now_ms: i64, cx: &mut App) -> Option<AnyEl
         // Remember the day before another pane draws it, without reapplying settings on a render.
         cx.update_global::<Settings, _>(|s, _| card.shown(s, now_ms));
         let snapshot = cx.global::<Settings>().clone();
-        std::thread::spawn(move || snapshot.save());
+        snapshot.save_in_background(|_| {});
     }
     let answer = move |choice: InvitationAnswer, cx: &mut App| {
         let now = chrono::Utc::now().timestamp_millis();
@@ -829,7 +852,7 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
                         .rounded(theme::RADIUS_SM)
                         .cursor_pointer()
                         .hover(|st| st.bg(p.hover))
-                        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Kapat; Ayarlar › Genel'den yeniden açılır"), cx))
+                        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Kapat; Ayarlar › Yardım ve ipuçları'ndan yeniden açılır"), cx))
                         .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
                         .on_click(|_, _, cx| settings::update(cx, |s| s.quick_setup_closed = true)),
                 ),
@@ -901,6 +924,7 @@ pub fn strip(p: &Palette, busy: bool, cx: &mut App) -> Option<AnyElement> {
     let facts = Facts {
         now_ms: chrono::Utc::now().timestamp_millis(),
         file_manager: crate::DEFAULT_FM.load(Relaxed),
+        can_go_away: rf_win::portable::can_go_away(),
         admin: crate::admin_helper::ON.load(Relaxed),
         busy,
         other_strip: crate::installer::star_due(s) || crate::installer::donate_due(s),

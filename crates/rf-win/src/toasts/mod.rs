@@ -29,6 +29,7 @@
 //! and the timing of the hint reads ([`HintTimer`]). The Windows
 //! calls are [`listener`] and [`hint`]; the clock conversions at the end of this file.
 
+pub mod activate;
 pub mod hint;
 pub mod listener;
 pub mod mute;
@@ -771,7 +772,12 @@ mod tests {
     /// why the check looks at the call with its opening bracket).
     #[test]
     fn the_call_that_asks_for_consent_is_never_made() {
-        for (name, src) in [("mod.rs", include_str!("mod.rs")), ("listener.rs", include_str!("listener.rs")), ("hint.rs", include_str!("hint.rs"))] {
+        for (name, src) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("listener.rs", include_str!("listener.rs")),
+            ("hint.rs", include_str!("hint.rs")),
+            ("activate.rs", include_str!("activate.rs")),
+        ] {
             let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
             // (built from two halves so that this test does not contain the name itself)
             let ask = ["Request", "AccessAsync("].concat();

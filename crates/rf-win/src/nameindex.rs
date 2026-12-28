@@ -566,11 +566,23 @@ pub fn optional_excluded_names() -> &'static [&'static str] {
 }
 
 pub fn skipped(dir: &Path) -> bool {
-    // a cache folder says so (Cargo's target/, many tools' caches): https://bford.info/cachedir/
-    skipped_by_rule(dir) || dir.join("CACHEDIR.TAG").exists()
+    skipped_by_rule(dir) || dir.join(CACHE_TAG).exists()
 }
 
-/// [`skipped`] without looking into the folder (the MFT build knows the folder's contents already).
+/// A cache folder says so with this file (Cargo's target/, many tools' caches): https://bford.info/cachedir/
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+
+/// Whether a folder's own listing (its names in one pool, and their lengths) holds [`CACHE_TAG`].
+fn lists_cache_tag(names: &[u8], lens: &[u16]) -> bool {
+    let mut off = 0usize;
+    lens.iter().any(|&len| {
+        let name = &names[off..off + len as usize];
+        off += len as usize;
+        name.eq_ignore_ascii_case(CACHE_TAG.as_bytes())
+    })
+}
+
+/// [`skipped`] without looking into the folder (the MFT build knows the folder's contents already, and a walk lists it next).
 fn skipped_by_rule(dir: &Path) -> bool {
     let Some(raw) = dir.file_name().map(|n| n.to_string_lossy()) else { return false };
     let lowered;
@@ -616,7 +628,9 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
         return;
     }
     let Listing { names, lens, flags, ids: file_ids } = list(&dir);
-    if lens.is_empty() {
+    // (a cache folder is told by its listing, which is read anyway: asking the disk for the tag in every folder before took a third
+    // of a build's time. Not the folder the build was asked for, entry 0: its caller has looked at it.)
+    if lens.is_empty() || (id != 0 && lists_cache_tag(&names, &lens)) {
         return;
     }
     let frns: Vec<(u32, u64)> = flags.iter().zip(&file_ids).enumerate().filter(|(_, (f, id))| **f & DIR != 0 && **id != 0).map(|(k, (_, id))| (k as u32, *id)).collect();
@@ -642,7 +656,7 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
             let sub = dir.join(String::from_utf8_lossy(name).as_ref());
             let child = base + i as u32;
             // the folder itself is listed (it can be found by name), its contents aren't
-            if !skipped(&sub) {
+            if !skipped_by_rule(&sub) {
                 sc.spawn(move |sc| walk(sc, b, sub, child));
             }
         }
@@ -817,7 +831,7 @@ impl Index {
                 if e.dir() && f & REPARSE == 0 && !std::mem::replace(&mut seen_dirs[l.record as usize], true) {
                     ix.frn.insert(t.file_id(l.record), child);
                     let path = ix.path(child);
-                    let cache = kids(l.record).iter().any(|&j| t.name(&t.links[j as usize]).eq_ignore_ascii_case("CACHEDIR.TAG"));
+                    let cache = kids(l.record).iter().any(|&j| t.name(&t.links[j as usize]).eq_ignore_ascii_case(CACHE_TAG));
                     // the folder itself is listed (it can be found by name), its contents aren't
                     if !cache && !skipped_by_rule(&path) {
                         queue.push_back((l.record, child));
@@ -1956,6 +1970,9 @@ mod tests {
         // a search started inside one is left to the disk walk
         assert!(ix.search("rapor", Some(&root.join("web/node_modules")), false, 10).is_none());
         assert!(ix.search("rapor", Some(&root.join("build")), false, 10).is_none());
+        // the folder a build is asked for is indexed, tag or not
+        let build = Index::build(&root.join("build"), &AtomicBool::new(false));
+        assert_eq!(names(&build.search("rapor", None, false, 10).unwrap()), ["rapor.o"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
