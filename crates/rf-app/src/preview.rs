@@ -114,6 +114,7 @@ pub struct Preview {
     /// Keep a picture briefly between files of one kind, until the target is refreshed.
     last_thumb: Option<(std::sync::Arc<RenderImage>, u32)>,
     bridge_selection: u64,
+    warmed_bridge: Option<(PathBuf, u64, std::time::Instant)>,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
     archive_copy: Option<(PathBuf, PathBuf)>,
     _archive_task: Option<Task<()>>,
@@ -444,14 +445,21 @@ enum TargetDecision {
     New,
 }
 
-fn bridge_selection(target: &Option<(PathBuf, Entry)>) -> u64 {
+fn bridge_selection(target: Option<(&Path, &Entry)>, warmed: Option<(PathBuf, u64, std::time::Instant)>) -> u64 {
     #[cfg(windows)]
-    if target.as_ref().is_some_and(|(path, entry)| !entry.is_dir() && !entry.is_cloud_placeholder() && rf_win::thumbs::may_use_bridge_preview(path)) {
+    if let Some((path, entry)) = target
+        && !entry.is_dir() && !entry.is_cloud_placeholder() && rf_win::thumbs::may_use_bridge_preview(path)
+    {
+        // Reuse only the immediately preceding prefetch, and never after a long pause.
+        if let Some((next, id, started)) = warmed && next == path && started.elapsed() < std::time::Duration::from_secs(2) {
+            return id;
+        }
         // The render can change without changing the source's listing entry.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         return NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let _ = target;
+    #[cfg(not(windows))]
+    let _ = (target, warmed);
     0
 }
 
@@ -520,6 +528,7 @@ impl Preview {
             draft_task: None,
             last_thumb: None,
             bridge_selection: 0,
+            warmed_bridge: None,
             archive_copy: None,
             _archive_task: None,
             in_archive: false,
@@ -617,8 +626,12 @@ impl Preview {
                             return;
                         }
                         let _ = this.update(cx, |pv, cx| {
-                            if cx.global::<crate::settings::Settings>().preview_prefetch_jpeg && !pv.images.read(cx).pane_photo_cached(&directory, &next, want, 0) {
-                                pv.images.update(cx, |cache, cx| { let _ = cache.pane_picture(&directory, &next, want, 0, cx); });
+                            if !cx.global::<crate::settings::Settings>().preview_prefetch_jpeg { return; }
+                            let path = directory.join(&*next.name);
+                            let id = bridge_selection(Some((&path, &next)), None);
+                            if id != 0 { pv.warmed_bridge = Some((path, id, std::time::Instant::now())); }
+                            if !pv.images.read(cx).pane_photo_cached(&directory, &next, want, id) {
+                                pv.images.update(cx, |cache, cx| { let _ = cache.pane_picture(&directory, &next, want, id, cx); });
                             }
                         });
                     }));
@@ -1505,6 +1518,7 @@ impl Preview {
             self.warm = None;
             self.adjacent = None;
             self.power_watch = None;
+            self.warmed_bridge = None;
         }
         #[cfg(windows)]
         let next = if enabled && matches!(target_decision(&self.target, &target), TargetDecision::New) {
@@ -1581,7 +1595,7 @@ impl Preview {
             }));
         }
         self.target = target;
-        self.bridge_selection = bridge_selection(&self.target);
+        self.bridge_selection = bridge_selection(self.target.as_ref().map(|(path, e)| (path.as_path(), e)), self.warmed_bridge.take());
         self.changed_at = std::time::Instant::now();
         if let Some((_, e)) = &self.target {
             self.trace.selected(&e.ext, e.size);
@@ -2819,13 +2833,26 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn jpeg_prefetch_and_cloud_files_keep_their_ordinary_cache_key() {
+    fn jpeg_prefetch_reuses_only_the_next_matching_bridge_selection() {
         use rf_core::{Entry, EntryKind, attrs};
-        let photo = |name: &str, flags| Some((std::path::Path::new(r"C:\photos").join(name), Entry::new(name, EntryKind::File, 4096, 0, 0, flags)));
+        use std::time::{Duration, Instant};
+        let dir = Path::new(r"C:\photos");
         for name in ["a.jpg", "a.JPEG"] {
-            assert_eq!(super::bridge_selection(&photo(name, 0)), 0);
+            let path = dir.join(name);
+            let local = Entry::new(name, EntryKind::File, 4096, 0, 0, 0);
+            let target = Some((path.as_path(), &local));
+            let id = super::bridge_selection(target, None);
+            assert_eq!(id != 0, rf_win::thumbs::may_use_bridge_preview(&path));
+            let mut warmed = Some((path.clone(), id, Instant::now()));
+            assert_eq!(super::bridge_selection(target, warmed.take()), id);
+            if id != 0 {
+                assert_ne!(super::bridge_selection(target, warmed.take()), id);
+                assert_ne!(super::bridge_selection(target, Some((dir.join("b.jpg"), id, Instant::now()))), id);
+                assert_ne!(super::bridge_selection(target, Some((path.clone(), id, Instant::now() - Duration::from_secs(3)))), id);
+            }
+            let cloud = Entry::new(name, EntryKind::File, 4096, 0, 0, attrs::RECALL_ON_DATA_ACCESS);
+            assert_eq!(super::bridge_selection(Some((&path, &cloud)), Some((path.clone(), id, Instant::now()))), 0);
         }
-        assert_eq!(super::bridge_selection(&photo("a.nef", attrs::RECALL_ON_DATA_ACCESS)), 0);
     }
 
     #[test]
