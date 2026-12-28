@@ -273,6 +273,11 @@ impl DeleteReport {
     }
 }
 
+/// The shell reported a cancellation. A fresh listing can still show that the entire selection went.
+#[derive(Debug, thiserror::Error)]
+#[error("the deletion was cancelled")]
+pub struct DeleteCancelled;
+
 /// The error a [`BinBackend`] gives when the shell did not answer within its time limit. The job it was given may still run later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimedOut;
@@ -309,7 +314,8 @@ pub fn delete_through(backend: &dyn BinBackend, keys: &[String]) -> DeleteReport
     if asked.is_empty() {
         return r;
     }
-    if let Err(e) = backend.delete_keys(&asked) {
+    let result = backend.delete_keys(&asked);
+    if let Err(e) = &result {
         r.error = Some(format!("{e:#}"));
         if e.downcast_ref::<TimedOut>().is_some() {
             // The request is still queued on the shell thread, which is the same thread a listing would wait on: do not wait for
@@ -325,6 +331,11 @@ pub fn delete_through(backend: &dyn BinBackend, keys: &[String]) -> DeleteReport
             r.left = asked.iter().filter(|k| after.contains(*k)).count();
             r.deleted = r.requested - r.left;
             r.collateral = before.iter().filter(|k| !asked_set.contains(k) && !after.contains(*k)).count();
+            // Windows can say it cancelled after deleting every picked item. Trust the two listings
+            // only for that answer, and only when exactly the requested items disappeared.
+            if r.left == 0 && r.collateral == 0 && result.is_err_and(|e| e.is::<DeleteCancelled>()) {
+                r.error = None;
+            }
         }
         Err(e) => {
             // the outcome is unknown: nothing is claimed
@@ -370,13 +381,18 @@ pub fn empty_through(backend: &dyn EmptyBackend) -> EmptyReport {
         return EmptyReport::default();
     }
     let mut r = EmptyReport { before, ..Default::default() };
-    if let Err(e) = backend.empty() {
+    let result = backend.empty();
+    if let Err(e) = &result {
         r.error = Some(format!("{e:#}"));
     }
     match backend.count() {
         Ok(after) => {
             r.left = after;
             r.deleted = before.saturating_sub(after);
+            // Issue 5976: Windows returned COPYENGINE_E_USER_CANCELLED with all 51,477 items gone.
+            if after == 0 && result.is_err_and(|e| e.is::<DeleteCancelled>()) {
+                r.error = None;
+            }
         }
         Err(e) => {
             r.unknown = true;
@@ -684,6 +700,33 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_delete_counts_as_done_only_when_exactly_the_selection_is_gone() {
+        struct Cancelled(FakeBin);
+        impl BinBackend for Cancelled {
+            fn list_keys(&self) -> anyhow::Result<Vec<String>> { self.0.list_keys() }
+            fn delete_keys(&self, keys: &[String]) -> anyhow::Result<()> {
+                self.0.delete_keys(keys)?;
+                Err(DeleteCancelled.into())
+            }
+        }
+        let asked = s(&["a", "b"]);
+        let bin = || Cancelled(FakeBin::new(&["a", "b", "c"]));
+        let done = delete_through(&bin(), &asked);
+        assert!(done.all_done() && done.error.is_none());
+        assert_eq!(done.deleted, 2);
+
+        let mut partial = bin();
+        partial.0.stuck = s(&["b"]);
+        let r = delete_through(&partial, &asked);
+        assert!(r.error.is_some() && r.left == 1);
+
+        let mut extra = bin();
+        extra.0.also_deletes = Some("c".into());
+        let r = delete_through(&extra, &asked);
+        assert!(r.error.is_some() && r.collateral == 1);
+    }
+
+    #[test]
     fn an_error_is_reported_with_what_happened_anyway() {
         let mut bin = FakeBin::new(&["a", "b"]);
         bin.fail_with = Some("access denied");
@@ -930,6 +973,19 @@ mod tests {
                 None => Ok(()),
             }
         }
+    }
+
+    #[test]
+    fn a_cancelled_empty_still_needs_a_verified_zero() {
+        struct Cancelled(RefCell<std::collections::VecDeque<anyhow::Result<u64>>>);
+        impl EmptyBackend for Cancelled {
+            fn count(&self) -> anyhow::Result<u64> { self.0.borrow_mut().pop_front().unwrap() }
+            fn empty(&self) -> anyhow::Result<()> { Err(DeleteCancelled.into()) }
+        }
+        let check = |after| empty_through(&Cancelled(RefCell::new([Ok(5), after].into())));
+        assert!(check(Ok(0)).all_done());
+        assert!(!check(Ok(1)).all_done());
+        assert!(check(Err(anyhow::anyhow!("offline"))).unknown);
     }
 
     #[test]

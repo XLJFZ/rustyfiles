@@ -31,6 +31,8 @@ pub enum Fixed {
     PinStart,
     /// Take the app off rustyfiles' Start.
     UnpinStart,
+    /// Take an idle app out of the dock's recent apps list (issue 6561).
+    RemoveRecent,
     /// Windows' own Properties of the shortcut or the program.
     Properties,
     /// "Open on monitor N". A running app: its window (the one used last) is moved to the monitor of this number and brought
@@ -82,6 +84,16 @@ pub fn fixed_rows(can_start: bool, on_disk: bool, can_pin: bool, pinned: bool, w
     if windows > 0 && can_end {
         rows.push(Fixed::EndTask);
     }
+    rows
+}
+
+/// The fixed rows with "Remove from recent apps" put in right after the dock's pin row when `recent` is true (issue 6561).
+pub fn with_recent_row(mut rows: Vec<Fixed>, recent: bool) -> Vec<Fixed> {
+    if !recent {
+        return rows;
+    }
+    let at = rows.iter().position(|r| matches!(r, Fixed::Pin | Fixed::Unpin)).or_else(|| rows.iter().position(|r| matches!(r, Fixed::Open)));
+    rows.insert(at.map_or(0, |i| i + 1), Fixed::RemoveRecent);
     rows
 }
 
@@ -178,6 +190,7 @@ impl Hideable {
             Fixed::OpenLocation => Some(Hideable::OpenLocation),
             Fixed::Pin | Fixed::Unpin | Fixed::PinHere | Fixed::PinEverywhere => Some(Hideable::DockPin),
             Fixed::PinStart | Fixed::UnpinStart => Some(Hideable::StartPin),
+            Fixed::RemoveRecent => None,
             Fixed::Properties => Some(Hideable::Properties),
             Fixed::MoveToMonitor(_) => Some(Hideable::Monitor),
             Fixed::FitToScreen => Some(Hideable::Fit),
@@ -710,6 +723,8 @@ mod tests {
     fn starts_pin_row_goes_under_the_docks_own() {
         assert_eq!(with_start_row(vec![Fixed::Open, Fixed::Pin, Fixed::CloseWindow], Some(false)), vec![Fixed::Open, Fixed::Pin, Fixed::PinStart, Fixed::CloseWindow]);
         assert_eq!(with_start_row(vec![Fixed::Open, Fixed::Unpin], Some(true)), vec![Fixed::Open, Fixed::Unpin, Fixed::UnpinStart]);
+        assert_eq!(with_recent_row(vec![Fixed::Open, Fixed::Pin], false), vec![Fixed::Open, Fixed::Pin]);
+        assert_eq!(with_recent_row(vec![Fixed::Open, Fixed::Pin], true), vec![Fixed::Open, Fixed::Pin, Fixed::RemoveRecent]);
         assert_eq!(with_start_row(vec![Fixed::Open, Fixed::CloseWindow], Some(false)), vec![Fixed::Open, Fixed::PinStart, Fixed::CloseWindow]);
         assert_eq!(with_start_row(vec![Fixed::Open, Fixed::Pin], None), vec![Fixed::Open, Fixed::Pin], "not offered");
     }

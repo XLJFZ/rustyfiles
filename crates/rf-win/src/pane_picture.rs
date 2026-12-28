@@ -250,6 +250,53 @@ fn srgb_source(factory: &IWICImagingFactory, profile: &IWICColorContext, src: &I
     }
 }
 
+// Floating point pixels in the colors of their profile, at `width` x `height`; what is under 0 or over 1 is cut off. The colour
+// transform takes no floats, so they go to it as 16-bit numbers, a band of rows at a time. `None` for 16-bit floats: the codec has
+// made sRGB of them. (Scaled first: the size in a damaged file's header may be anything, and nothing here is set aside by it.)
+fn float_to_srgb(factory: &IWICImagingFactory, profile: &IWICColorContext, src: &IWICBitmapSource, width: u32, height: u32) -> Option<Bgra> {
+    use windows::Win32::Graphics::Imaging::{
+        GUID_WICPixelFormat128bppPRGBAFloat, GUID_WICPixelFormat128bppRGBAFloat, GUID_WICPixelFormat64bppRGBA, GUID_WICPixelFormat96bppRGBFloat, WICRect,
+    };
+    const ROWS: u32 = 256;
+    unsafe {
+        let format = src.GetPixelFormat().ok()?;
+        if ![GUID_WICPixelFormat96bppRGBFloat, GUID_WICPixelFormat128bppRGBAFloat, GUID_WICPixelFormat128bppPRGBAFloat].contains(&format) {
+            return None;
+        }
+        let convert = |src: &IWICBitmapSource, format| -> Option<IWICBitmapSource> {
+            let conv = factory.CreateFormatConverter().ok()?;
+            conv.Initialize(src, format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            conv.cast().ok()
+        };
+        let (mut w, mut h) = (0, 0);
+        src.GetSize(&mut w, &mut h).ok()?;
+        let mut src = src.clone();
+        if (w, h) != (width, height) {
+            // (multiplied by its alpha, so that a see-through pixel's color does not bleed into the ones beside it)
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler.Initialize(&convert(&src, &GUID_WICPixelFormat128bppPRGBAFloat)?, width, height, WICBitmapInterpolationModeFant).ok()?;
+            src = scaler.cast().ok()?;
+        }
+        let conv = convert(&src, &GUID_WICPixelFormat128bppRGBAFloat)?;
+        let mut data = Vec::new();
+        for top in (0..height).step_by(ROWS as usize) {
+            let rows = ROWS.min(height - top);
+            let mut floats = vec![0; width as usize * rows as usize * 16];
+            let band = WICRect { X: 0, Y: top as i32, Width: width as i32, Height: rows as i32 };
+            conv.CopyPixels(&band, width * 16, &mut floats).ok()?;
+            let mut shorts = vec![0; floats.len() / 2];
+            for (short, float) in shorts.as_chunks_mut::<2>().0.iter_mut().zip(floats.as_chunks::<4>().0) {
+                *short = ((f32::from_le_bytes(*float).clamp(0., 1.) * 65535. + 0.5) as u16).to_le_bytes();
+            }
+            let band = factory.CreateBitmapFromMemory(width, rows, &GUID_WICPixelFormat64bppRGBA, width * 8, &shorts).ok()?;
+            let band = transform_to_srgb(factory, profile, &band.cast().ok()?, width, rows)?.data;
+            data.try_reserve(band.len()).ok()?;
+            data.extend(band);
+        }
+        Some(Bgra { width, height, data })
+    }
+}
+
 // Filtering encoded RGB darkens small highlights. Let the codec do the coarse
 // reduction, then form a 2K preview in premultiplied linear scRGB. WIC pulls
 // scanlines through this chain, without a full-size float bitmap.
@@ -305,6 +352,11 @@ fn copy_bgra(src: &IWICBitmapSource, width: u32, height: u32) -> Option<Bgra> {
 /// The picture at `size` pixels on its long side (turned upright by its EXIF orientation), straight-alpha BGRA.
 /// Blocking, COM: for a worker thread, never the UI thread.
 pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
+    decode_sized(path, size).map(|(picture, _)| picture)
+}
+
+/// [`decode`], and the whole picture's own size as it is shown.
+pub(crate) fn decode_sized(path: &Path, size: u32) -> anyhow::Result<(Bgra, (u32, u32))> {
     ensure_com();
     let name = wide(path);
     unsafe {
@@ -330,14 +382,26 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         let (sw, sh) = fitted(dw, dh, size);
         let (tw, th) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
         let mut src: IWICBitmapSource = frame.cast()?;
-        let profile = document_profile(&factory, &frame, path);
+        let mut profile = document_profile(&factory, &frame, path);
+        // A TIFF of floating point numbers (SampleFormat 3): Windows takes them for linear light and gives them in sRGB, whatever the
+        // profile says, or with the profile put on top of that.
+        let float = frame.GetMetadataQueryReader().ok().is_some_and(|r| {
+            let mut v = PROPVARIANT::default();
+            r.GetMetadataByName(w!("/ifd/{ushort=339}"), &mut v).is_ok() && v.to_string().starts_with('3')
+        });
+        if float && let Some(profile) = profile.take()
+            && let Some(picture) = float_to_srgb(&factory, &profile, &src, tw, th)
+        {
+            (fw, fh) = (tw, th);
+            src = factory.CreateBitmapFromMemory(fw, fh, &GUID_WICPixelFormat32bppBGRA, fw * 4, &picture.data)?.cast()?;
+        }
         let srgb = profile.as_ref().is_some_and(already_srgb);
         let profile = profile.filter(|_| !srgb);
         if fw.max(fh) > 2048 && size <= 2048
             && let Some(profile) = &profile
             && let Some(picture) = photo_preview(&factory, profile, &src, (fw, fh), (tw, th), orientation)
         {
-            return Ok(picture);
+            return Ok((picture, (dw, dh)));
         }
         if (tw, th) != (fw, fh) {
             // A JPEG decoder can subsample before WIC filters the image. For ordinary
@@ -370,14 +434,14 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         }
         // A bad or unsupported profile can fail as late as CopyPixels. Keep the ordinary preview.
         if let Some(picture) = profile.and_then(|p| transform_to_srgb(&factory, &p, &src, sw, sh)) {
-            return Ok(picture);
+            return Ok((picture, (dw, dh)));
         }
         let conv = factory.CreateFormatConverter()?;
         conv.Initialize(&src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let stride = sw * 4;
         let mut data = vec![0u8; stride as usize * sh as usize];
         conv.CopyPixels(std::ptr::null(), stride, &mut data)?;
-        Ok(Bgra { width: sw, height: sh, data })
+        Ok((Bgra { width: sw, height: sh, data }, (dw, dh)))
     }
 }
 

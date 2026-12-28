@@ -57,6 +57,156 @@ const SYSTEM_MOUNTS: &[&str] = &["/boot", "/boot/efi", "/efi", "/home", "/var", 
 /// File systems that are not for files (or are only the container of one).
 const NOT_FILES: &[&str] = &["swap", "crypto_LUKS", "LVM2_member", "linux_raid_member", "zfs_member", "bcache", "ddf_raid_member", "isw_raid_member", "BitLocker"];
 const NETWORK_FS: &[&str] = &["nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone", "davfs", "fuse.davfs2", "9p", "virtiofs", "afpfs", "fuse.s3fs"];
+/// User-space FUSE file systems used to mount phones and cameras (Android MTP, PTP, iOS).
+const REMOVABLE_FUSE_FS: &[&str] = &[
+    "fuse.aft-mtp-mount",
+    "fuse.android-file-transfer",
+    "fuse.simple-mtpfs",
+    "fuse.jmtpfs",
+    "fuse.mtpfs",
+    "fuse.mtp",
+    "fuse.go-mtpfs",
+    "go-mtpfs",
+    "fuse.ifuse",
+    "fuse.gphotofs",
+];
+
+fn is_removable_fuse_mount(m: &Mount) -> bool {
+    if NETWORK_FS.contains(&m.fstype.as_str()) {
+        return false;
+    }
+    let fs = m.fstype.to_ascii_lowercase();
+    if REMOVABLE_FUSE_FS.contains(&fs.as_str()) {
+        return true;
+    }
+    let src = m.source.to_ascii_lowercase();
+    let is_fuse = fs == "fuse" || fs == "fuse3" || fs.starts_with("fuse.");
+    if !is_fuse {
+        return false;
+    }
+    if src.contains("aft-mtp")
+        || src.contains("simple-mtp")
+        || src.contains("jmtpfs")
+        || src.contains("mtpfs")
+        || src.contains("ifuse")
+        || fs.contains("mtp")
+    {
+        return true;
+    }
+    // Generic FUSE3 mounts placed directly under /media/<Device> (e.g. aft-mtp-mount reporting fstype=fuse3).
+    m.point.starts_with("/media") && m.point != Path::new("/media")
+}
+
+/// Readable label for a GVfs MTP/PTP directory (`mtp:host=Vendor_Model_Serial` -> `Vendor Model`).
+fn gvfs_device_label(dir_name: &str) -> Option<String> {
+    let rest = dir_name
+        .strip_prefix("mtp:host=")
+        .or_else(|| dir_name.strip_prefix("gphoto2:host="))?;
+    let host = rest.split(',').next().unwrap_or(rest);
+    if host.is_empty() {
+        return None;
+    }
+    // Unescape %xx percent encoding used by GVfs mount names.
+    let decoded = unescape_percent(host);
+    // Drop trailing USB bus/serial token when GVfs appends `_<hex/alnum serial>` or `[usb:...]`.
+    let clean = decoded.split('[').next().unwrap_or(&decoded).trim_end_matches('_');
+    let parts: Vec<&str> = clean.split('_').filter(|s| !s.is_empty()).collect();
+    let label = if parts.len() >= 3
+        && parts.last().is_some_and(|last| last.len() >= 6 && last.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        parts[..parts.len() - 1].join(" ")
+    } else if !parts.is_empty() {
+        parts.join(" ")
+    } else {
+        clean.to_string()
+    };
+    let label = label.trim().to_string();
+    (!label.is_empty()).then_some(label)
+}
+
+fn unescape_percent(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn gvfs_removable_volumes(gvfs_root: &Path) -> Vec<Volume> {
+    let Ok(rd) = std::fs::read_dir(gvfs_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(label) = gvfs_device_label(&name) else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let fs = if name.starts_with("gphoto2:") { "PTP" } else { "MTP" };
+        out.push(Volume {
+            mount: Some(path),
+            fs: fs.to_string(),
+            label,
+            removable: true,
+            usb: true,
+            network: false,
+            source: name,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+fn removable_fuse_volumes(mounts: &[Mount], existing: &[Volume]) -> Vec<Volume> {
+    let mut out = Vec::new();
+    for m in mounts {
+        if !is_removable_fuse_mount(m) {
+            continue;
+        }
+        if existing.iter().any(|v| v.mount.as_deref() == Some(m.point.as_path())) {
+            continue;
+        }
+        let label = m
+            .point
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "MTP".to_string());
+        let fs = if m.fstype.to_ascii_lowercase().contains("mtp") || m.source.to_ascii_lowercase().contains("mtp") {
+            "MTP".to_string()
+        } else {
+            m.fstype.clone()
+        };
+        out.push(Volume {
+            mount: Some(m.point.clone()),
+            fs,
+            label,
+            removable: true,
+            usb: true,
+            network: false,
+            source: m.source.clone(),
+            ..Default::default()
+        });
+    }
+    out
+}
 /// The EFI system partition and Microsoft's reserved one, by GPT type.
 const HIDDEN_PART_TYPES: &[&str] = &["c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "e3c9e316-0b5c-4db8-817d-f92df00215ae", "de94bba4-06d1-4d40-a16a-bfd50179d6ac", "21686148-6449-6e6f-744e-656564454649"];
 
@@ -223,8 +373,18 @@ pub fn scan() -> Vec<Volume> {
             out.push(Volume { mount: Some(m.point.clone()), fs: m.fstype.clone(), network: true, source: m.source.clone(), ..Default::default() });
         }
     }
+    let fuse_devs = removable_fuse_volumes(&mounts, &out);
+    out.extend(fuse_devs);
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let gvfs_root = PathBuf::from(runtime_dir).join("gvfs");
+        for v in gvfs_removable_volumes(&gvfs_root) {
+            if !out.iter().any(|o| o.mount == v.mount) {
+                out.push(v);
+            }
+        }
+    }
     // the root first, then fixed, removable, network; stable within each
-    out.sort_by_key(|v| (v.mount.as_deref() != Some(Path::new("/")), v.network, v.removable, v.dev.clone(), v.source.clone()));
+    out.sort_by_key(|v| (v.mount.as_deref() != Some(Path::new("/")), v.network, v.removable, v.dev.clone(), v.mount.clone(), v.source.clone()));
     out
 }
 
@@ -323,6 +483,13 @@ pub fn mask() -> u32 {
         names.sort();
         names.hash(&mut h);
     }
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if let Ok(rd) = std::fs::read_dir(PathBuf::from(runtime_dir).join("gvfs")) {
+            let mut names: Vec<_> = rd.flatten().map(|e| e.file_name()).collect();
+            names.sort();
+            names.hash(&mut h);
+        }
+    }
     let fingerprint = h.finish();
     let mut last = LAST.lock();
     // nothing changed: the full scan (udev files of every partition) is not done again (this runs on the UI thread)
@@ -376,11 +543,20 @@ pub fn eject(letter: char) -> anyhow::Result<()> {
     if v.mount.as_deref() == Some(Path::new("/")) {
         anyhow::bail!("the system drive cannot be ejected");
     }
-    if v.network {
+    if v.network || v.dev.is_empty() {
         let point = v.mount.clone().unwrap_or_default();
-        let ok = Command::new("umount").arg(&point).status().is_ok_and(|s| s.success())
-            || Command::new("fusermount3").arg("-u").arg(&point).status().is_ok_and(|s| s.success());
+        let is_gvfs = v.source.starts_with("mtp:") || v.source.starts_with("gphoto2:");
+        let ok = if is_gvfs {
+            Command::new("gio").args(["mount", "-u"]).arg(&point).status().is_ok_and(|s| s.success())
+        } else {
+            Command::new("fusermount3").arg("-u").arg(&point).status().is_ok_and(|s| s.success())
+                || Command::new("fusermount").arg("-u").arg(&point).status().is_ok_and(|s| s.success())
+                || Command::new("umount").arg(&point).status().is_ok_and(|s| s.success())
+        };
         anyhow::ensure!(ok, "could not unmount {}", point.display());
+        if !v.network && !is_gvfs && point.starts_with("/media") {
+            let _ = std::fs::remove_dir(&point);
+        }
         return Ok(());
     }
     if v.mount.is_some() {
@@ -490,5 +666,33 @@ mod tests {
         assert_eq!(unmounted_efi_b.root(), PathBuf::from("/dev/sdf2"));
         assert_ne!(mounted_a.root(), unmounted_b.root());
         assert_ne!(unmounted_efi_a.root(), unmounted_efi_b.root());
+    }
+
+    #[test]
+    fn android_mtp_and_fuse_removable_mounts_are_detected_without_touching_network_or_portals() {
+        let text = concat!(
+            "101 25 0:62 / /media/Xiaomi\\04013T rw,nosuid,nodev - fuse.aft-mtp-mount aft-mtp-mount rw\n",
+            "102 25 0:63 / /run/media/user/Pixel\\0408 rw - fuse.simple-mtpfs simple-mtpfs rw\n",
+            "103 25 0:64 / /media/Galaxy\\040S24 rw - fuse3 aft-mtp-mount rw\n",
+            "104 25 0:65 / /mnt/nas rw - fuse.sshfs user@nas:/data rw\n",
+            "105 25 0:66 / /run/user/1000/doc rw - fuse.portal portal rw\n",
+        );
+        let mounts = parse_mountinfo(text);
+        let vols = removable_fuse_volumes(&mounts, &[]);
+        assert_eq!(vols.len(), 3);
+        assert_eq!(vols[0].label, "Xiaomi 13T");
+        assert_eq!(vols[0].mount.as_deref(), Some(Path::new("/media/Xiaomi 13T")));
+        assert!(vols[0].removable && vols[0].usb && !vols[0].network && vols[0].dev.is_empty());
+        assert_eq!(vols[0].fs, "MTP");
+        assert_eq!(vols[1].label, "Pixel 8");
+        assert_eq!(vols[2].label, "Galaxy S24");
+    }
+
+    #[test]
+    fn gvfs_mtp_and_ptp_directory_names_become_readable_labels() {
+        assert_eq!(gvfs_device_label("mtp:host=Xiaomi_13T_Pro_abc12345"), Some("Xiaomi 13T Pro".into()));
+        assert_eq!(gvfs_device_label("mtp:host=Google_Pixel%208"), Some("Google Pixel 8".into()));
+        assert_eq!(gvfs_device_label("gphoto2:host=Canon_EOS_R6_00112233"), Some("Canon EOS R6".into()));
+        assert_eq!(gvfs_device_label("smb-share:server=nas,share=docs"), None);
     }
 }

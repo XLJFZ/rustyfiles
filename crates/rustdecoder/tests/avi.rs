@@ -135,6 +135,26 @@ fn pcm_8_bit_sounds_as_in_ffmpeg() {
     }
 }
 
+/// The sound of security cameras: one byte a sample on the A-law or µ-law curve.
+#[test]
+fn a_law_and_mu_law_sound_as_in_ffmpeg() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for (name, codec) in [("a_alaw.avi", "pcm_alaw"), ("a_mulaw.avi", "pcm_mulaw"), ("a_alaw.mov", "pcm_alaw"), ("a_mulaw.mov", "pcm_mulaw")] {
+        // (loud noise, so that every step of the curve is there)
+        let clip = make_av(name, H264, &["-af", "aeval=random(0)*2-1:c=mono,aresample=8000", "-c:a", codec], &[]);
+        let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap_or_else(|e| panic!("{name}: {e}")).expect("a sound track");
+        assert_eq!((dec.info().sample_rate, dec.info().channels), (8000, 1), "{name}");
+        assert!((dec.info().duration - 3.0).abs() < 0.05, "{name}: {} s", dec.info().duration);
+        let ours = dec.decode_all().unwrap().1;
+        let theirs = av::ffmpeg_audio(&clip);
+        assert_eq!(ours.len(), theirs.len(), "{name}: length");
+        assert!(ours == theirs, "{name}: samples");
+    }
+}
+
 #[test]
 fn h264_aac() {
     check_clip("a_h264_aac.avi", H264, &["-c:a", "aac", "-b:a", "96k"], |c| matches!(c, Codec::Aac { .. }), (48000, 1), false);

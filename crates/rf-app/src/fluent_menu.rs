@@ -279,6 +279,39 @@ fn pending_expired(since: Option<Instant>, now: Instant) -> bool {
 fn menu_w() -> f32 {
     sized(if crate::settings::compact_menus() { 280. } else { 300. })
 }
+/// Width needed for a compact menu level so short menus hug their longest label instead of spanning the full `max_w` (#6489).
+/// `measure` returns the rendered pixel width of a label/hint in the menu's actual font and compact text size.
+fn compact_width_from_measure(items: &[Item], quick_count: usize, max_w: f32, scale: f32, mut measure: impl FnMut(&str) -> f32) -> f32 {
+    let min_w = (176.0 * scale).round();
+    let quick_w = if quick_count > 0 { (quick_count as f32 * 36.0 + 16.0) * scale } else { 0.0 };
+    let has_checked = items.iter().any(|it| matches!(it, Item::Action { checked: true, .. }));
+    let tick_w = if has_checked { liquid::TICK_COL } else { 0.0 };
+    let panel_pad = 8.0 * scale;
+    let row_chrome = (8.0 + 16.0 + 8.0 + 12.0) * scale + tick_w + panel_pad;
+    let mut best = min_w.max(quick_w);
+    for it in items {
+        let w = match it {
+            Item::Action { label, hint, side, .. } => {
+                let side_w = if side.is_some() { 22.0 * scale } else { 0.0 };
+                let hint_w = hint.as_ref().map_or(0.0, |h| 16.0 * scale + measure(h));
+                row_chrome + side_w + measure(label) + hint_w
+            }
+            Item::Sub { label, hint, .. } => {
+                let hint_w = hint.as_ref().map_or(0.0, |h| 14.0 * scale + measure(h));
+                row_chrome + measure(label) + hint_w + 22.0 * scale
+            }
+            Item::Pair { left, right } => {
+                let mut half = |label: &str| (16.0 + 16.0 + 8.0) * scale + measure(label);
+                panel_pad + (8.0 + 1.0 + 8.0) * scale + tick_w + half(&left.label) + half(&right.label)
+            }
+            Item::Separator => 0.0,
+        };
+        if w > best {
+            best = w;
+        }
+    }
+    best.ceil().clamp(min_w, max_w)
+}
 /// The quick bar's button row height: lower with compact menus.
 fn quick_row_h() -> f32 {
     sized(if crate::settings::compact_menus() { 36. } else { 44. })
@@ -308,6 +341,12 @@ const EDGE: f32 = 8.;
 /// Bound the entire wait through merging the shell rows, including Send to (issues 1998, 4146, 4058).
 const SHELL_WAIT: Duration = Duration::from_millis(120);
 const HOVER_DELAY: Duration = Duration::from_millis(220);
+/// Delay before closing submenus after the pointer leaves every open menu panel (issue 6491).
+const LEAVE_DELAY: Duration = Duration::from_millis(300);
+
+fn should_close_submenu_on_leave(setting_on: bool, any_level_hovered: bool, has_open_submenu: bool) -> bool {
+    setting_on && !any_level_hovered && has_open_submenu
+}
 
 pub struct MenuView {
     /// HyperSearch opens its result actions with Right, so Left takes the user back to the list.
@@ -328,6 +367,8 @@ pub struct MenuView {
     /// Rows held back until their lazy items arrive (`hold_back`): added at the end, after a line, only when something came.
     held: std::collections::HashMap<&'static str, Item>,
     hover_gen: u64,
+    leave_gen: u64,
+    hover_levels: RefCell<std::collections::HashSet<usize>>,
     focus: FocusHandle,
     /// Set when the levels live in their own Acrylic popup windows.
     popup: Option<PopupState>,
@@ -341,6 +382,8 @@ pub struct MenuView {
     original_icons: bool,
     /// The menu is at least this wide (see [`show_wide`]); 0 for the usual width.
     min_w: f32,
+    /// Per-level measured compact widths (keyed by submenu path `open[..lv]`), measured with GPUI's text system (#6489).
+    measured_widths: RefCell<BTreeMap<Vec<usize>, f32>>,
     /// The highlight capsule of each level (keyed by the path of open submenus that leads to it), drawn at every paint of that level.
     glides: RefCell<BTreeMap<Vec<usize>, Glide>>,
     /// The scroll of each level's list (a level taller than the screen scrolls): a submenu opens beside its row where the row is now.
@@ -498,6 +541,8 @@ fn show_ex(
         pending_since: Default::default(),
         held: Default::default(),
         hover_gen: 0,
+        leave_gen: 0,
+        hover_levels: RefCell::new(std::collections::HashSet::new()),
         focus: cx.focus_handle(),
         popup: None,
         surface,
@@ -506,6 +551,7 @@ fn show_ex(
         windows_icons: explorer_context || cx.global::<crate::settings::Settings>().menu_windows_icons,
         original_icons,
         min_w,
+        measured_widths: RefCell::new(BTreeMap::new()),
         glides: RefCell::new(BTreeMap::new()),
         scrolls: RefCell::new(Vec::new()),
         fits: RefCell::new(Vec::new()),
@@ -1148,7 +1194,18 @@ impl Render for LevelView {
         let vh = f32::from(window.viewport_size().height);
         let panel = self.menu.update(cx, |m, cx| {
             let levels = m.levels();
-            levels.get(level).cloned().map(|items| m.render_level(level, &items, &p, Some(vh), cx))
+            levels.get(level).cloned().map(|items| {
+                let changed = m.measure_level(level, &items, window, cx);
+                if changed && m.popup.is_some() {
+                    let menu = m.popup.as_ref().map(|_| self.menu.clone());
+                    if let Some(menu) = menu {
+                        cx.defer(move |cx| {
+                            let _ = sync_popups(&menu, cx);
+                        });
+                    }
+                }
+                m.render_level(level, &items, &p, Some(vh), cx)
+            })
         });
         // the highlight capsule is still gliding: draw again next frame (and only then)
         if self.menu.read(cx).glide_busy(level) {
@@ -1336,12 +1393,18 @@ fn grows_in_place(have: &LevelKey, wanted: &LevelKey) -> bool {
 /// could scroll. One of ours is never less than one of the device's, so a level that fits its window never scrolls.
 const FIT_SLACK: f32 = 1.0;
 
-/// Where a submenu `width` wide starts, for a parent menu that starts at `parent`: beside it in the reading direction (`rtl`: at its
-/// left), or on the other side when it would pass the edge of the area from `left` to `right`. Pure.
-fn submenu_x(parent: f32, width: f32, left: f32, right: f32, rtl: bool) -> f32 {
-    let (after, before) = (parent + width - 2., parent - width + 2.);
+/// Where a submenu `width` wide starts beside a parent menu at `parent` that is `parent_w` wide. Pure.
+fn submenu_x_for(parent: f32, parent_w: f32, width: f32, left: f32, right: f32, rtl: bool) -> f32 {
+    let (after, before) = (parent + parent_w - 2., parent - width + 2.);
     let x = if rtl && before >= left + EDGE || after + width > right - EDGE { before } else { after };
     x.max(left + EDGE)
+}
+
+/// Where a submenu `width` wide starts, for a parent menu that starts at `parent`: beside it in the reading direction (`rtl`: at its
+/// left), or on the other side when it would pass the edge of the area from `left` to `right`. Pure.
+#[cfg(test)]
+fn submenu_x(parent: f32, width: f32, left: f32, right: f32, rtl: bool) -> f32 {
+    submenu_x_for(parent, width, width, left, right, rtl)
 }
 
 /// Whether a level `full` high has to scroll inside an area `cap` high (none: the level is laid out at its own height). Pure.
@@ -1544,6 +1607,33 @@ impl MenuView {
             }
             _ => {}
         }
+    }
+
+    fn level_hover(&mut self, lv: usize, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.hover_levels.borrow_mut().insert(lv);
+            self.leave_gen += 1;
+            return;
+        }
+        self.hover_levels.borrow_mut().remove(&lv);
+        if !should_close_submenu_on_leave(rf_settings::menu_close_submenu_on_leave(), !self.hover_levels.borrow().is_empty(), !self.open.is_empty()) {
+            return;
+        }
+        self.leave_gen += 1;
+        let gen_ = self.leave_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LEAVE_DELAY).await;
+            let _ = this.update(cx, |m, cx| {
+                if m.leave_gen != gen_ || !should_close_submenu_on_leave(rf_settings::menu_close_submenu_on_leave(), !m.hover_levels.borrow().is_empty(), !m.open.is_empty()) {
+                    return;
+                }
+                m.open.clear();
+                m.hl = None;
+                m.note_open_levels();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn hover_row(&mut self, level: usize, ix: usize, is_sub: bool, cx: &mut Context<Self>) {
@@ -2127,9 +2217,45 @@ fn lucide_menu_icon(icon: L, explorer_context: bool, original_icons: bool, tint:
 }
 
 impl MenuView {
-    /// The width of every level: the usual one, or more for a menu opened with [`show_wide`].
-    fn width(&self) -> f32 {
-        menu_w().max(self.min_w)
+    /// Width of level `lv`: fixed `menu_w()` normally, or that level's own measured compact width (#6489),
+    /// or at least `self.min_w` for menus opened with [`show_wide`].
+    fn level_width(&self, lv: usize) -> f32 {
+        let base = menu_w();
+        let w = if crate::settings::compact_menus() {
+            let path = self.open.get(..lv).unwrap_or(&self.open);
+            self.measured_widths.borrow().get(path).copied().unwrap_or(base)
+        } else {
+            base
+        };
+        w.max(self.min_w)
+    }
+
+    /// Measures level `lv`'s compact width with GPUI's text system using the menu's actual font and size (#6489).
+    /// Returns `true` when the cached width changed.
+    fn measure_level(&self, lv: usize, items: &[Item], window: &Window, cx: &App) -> bool {
+        if !crate::settings::compact_menus() {
+            return false;
+        }
+        let mut style = window.text_style();
+        style.font_family = cx.global::<rf_ui::Theme>().font_family.clone();
+        let size = compact_text();
+        let base = menu_w();
+        let scale = crate::settings::text_scale();
+        let quick_count = if lv == 0 { self.quick.len() } else { 0 };
+        let measured = compact_width_from_measure(items, quick_count, base, scale, |text| {
+            if text.is_empty() {
+                return 0.0;
+            }
+            let line = window.text_system().layout_line(text, size, &[style.to_run(text.len())], None);
+            f32::from(line.width)
+        });
+        let path = self.open.get(..lv).unwrap_or(&self.open).to_vec();
+        let mut cache = self.measured_widths.borrow_mut();
+        let changed = cache.get(&path).is_none_or(|&prev| (prev - measured).abs() >= 1.0);
+        if changed {
+            cache.insert(path, measured);
+        }
+        changed
     }
 
     /// Whether the panels are drawn with the opaque `border_1` panel (the in-window fallback and the Solid popups), as
@@ -2156,11 +2282,12 @@ impl MenuView {
             let bordered = self.bordered() && self.popup.is_some() && std::env::var_os("RF_INWINDOW_MENU").is_none();
             let wanted = popup_height(items, quick, &m, bordered);
             let mut h = wanted.min(max_h);
+            let w = self.level_width(lv);
             let (x, y) = match out.last() {
                 None => {
                     let (px_, py_) = (f32::from(anchor.x), f32::from(anchor.y));
-                    let mut x = if px_ + self.width() > right - EDGE { px_ - self.width() } else { px_ };
-                    x = x.clamp(ax + EDGE, (right - EDGE - self.width()).max(ax + EDGE));
+                    let mut x = if px_ + w > right - EDGE { px_ - w } else { px_ };
+                    x = x.clamp(ax + EDGE, (right - EDGE - w).max(ax + EDGE));
                     let shown = self.popup.as_ref().filter(|pp| pp.late_shell).and_then(|pp| {
                         pp.wins.borrow().first().map(|(_, key)| (f32::from(key.bounds.origin.y), f32::from(key.bounds.size.height)))
                     });
@@ -2170,13 +2297,14 @@ impl MenuView {
                 }
                 Some(prev) => {
                     let (px0, py0) = (f32::from(prev.origin.x), f32::from(prev.origin.y));
+                    let parent_w = f32::from(prev.size.width);
                     let parent = &levels[lv - 1];
                     let ix = self.open[lv - 1];
                     let parent_quick = lv == 1 && !self.quick.is_empty();
                     // (a parent that scrolls: where the row is now; the offset is 0 or below)
                     let scrolled = f32::from(self.scroll_of(lv - 1).offset().y);
                     let row_y = py0 + m.pad_y + if parent_quick { quick_h(&m) } else { 0. } + parent[..ix].iter().map(|i| i.height(&m)).sum::<f32>() + scrolled;
-                    let x = submenu_x(px0, self.width(), ax, right, gpui::layout_rtl());
+                    let x = submenu_x_for(px0, parent_w, w, ax, right, gpui::layout_rtl());
                     let mut y = row_y - m.pad_y;
                     if y + h > bottom - EDGE {
                         y = (bottom - EDGE - h).max(ay + EDGE);
@@ -2195,7 +2323,7 @@ impl MenuView {
                 }
                 fits[lv] = wanted <= h;
             }
-            out.push(Bounds::new(point(px(x), px(y)), size(px(self.width()), px(h))));
+            out.push(Bounds::new(point(px(x), px(y)), size(px(w), px(h))));
         }
         out
     }
@@ -2248,9 +2376,11 @@ impl MenuView {
             list.into_any_element()
         };
         v_flex()
+            .id(("menu-level", lv))
             .w_full()
             .px(px(m.pad_x))
             .py(px(m.pad_y))
+            .on_hover(cx.listener(move |m, on: &bool, _, cx| m.level_hover(lv, *on, cx)))
             .when(quick, |d| d.child(self.render_quick(p, cx)))
             .child(body)
             .into_any_element()
@@ -2265,6 +2395,9 @@ impl Render for MenuView {
         // there. The panels are children of the content, so its corner is taken off their places.)
         let area = rf_ui::root::content_bounds(window);
         let levels = self.levels();
+        for (lv, items) in levels.iter().enumerate() {
+            self.measure_level(lv, items, window, cx);
+        }
         let rects = self.layout(area, self.pos);
         let mut panels: Vec<AnyElement> = Vec::new();
         for (lv, (items, r)) in levels.iter().zip(&rects).enumerate() {
@@ -2276,7 +2409,7 @@ impl Render for MenuView {
                     .absolute()
                     .left(px(x))
                     .top(px(y))
-                    .w(px(self.width()))
+                    .w(px(f32::from(r.size.width)))
                     .bg(p.popup_fill(Popup::Card, None))
                     .text_color(p.text)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2752,5 +2885,35 @@ mod tests {
         assert!(!level_scrolls(482.0, Some(478.0), Some(true)));
         // one the screen cut short still does
         assert!(level_scrolls(700.0, Some(480.0), Some(false)));
+    }
+
+    #[test]
+    fn submenus_close_on_leave_only_when_enabled_and_outside_all_levels() {
+        assert!(!super::should_close_submenu_on_leave(false, false, true));
+        assert!(!super::should_close_submenu_on_leave(true, true, true));
+        assert!(!super::should_close_submenu_on_leave(true, false, false));
+        assert!(super::should_close_submenu_on_leave(true, false, true));
+    }
+
+    #[test]
+    fn compact_menu_fits_width_to_longest_label_within_bounds() {
+        let short = vec![
+            super::Item::action("View", super::MenuIcon::None, |_, _| {}),
+            super::Item::action("Copy", super::MenuIcon::None, |_, _| {}),
+        ];
+        let with_hint = vec![
+            super::Item::action("Refresh", super::MenuIcon::None, |_, _| {}).hint("Ctrl+Shift+R"),
+        ];
+        let very_long = vec![
+            super::Item::action("Open this command in a brand new elevated terminal window", super::MenuIcon::None, |_, _| {}),
+        ];
+        let measure = |s: &str| s.chars().count() as f32 * 6.5;
+        assert_eq!(super::compact_width_from_measure(&short, 0, 280.0, 1.0, measure), 176.0);
+        let hinted = super::compact_width_from_measure(&with_hint, 0, 280.0, 1.0, measure);
+        assert!(hinted > 176.0 && hinted < 280.0);
+        assert_eq!(super::compact_width_from_measure(&very_long, 0, 280.0, 1.0, measure), 280.0);
+        assert!(super::compact_width_from_measure(&short, 6, 280.0, 1.0, measure) >= 6.0 * 36.0 + 16.0);
+        // Submenu placement uses the parent's own width rather than the child's.
+        assert_eq!(super::submenu_x_for(100., 180., 260., 0., 1920., false), 278.);
     }
 }

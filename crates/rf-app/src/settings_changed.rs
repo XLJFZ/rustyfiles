@@ -379,7 +379,7 @@ pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<
                         crate::settings_view::open_place(crate::settings_nav::Place::sub(sub), cx);
                         window.refresh();
                     })
-                    .child(t!("Bu sayfada {n} değişiklik daha").replace("{n}", &unnamed.to_string()))
+                    .child(crate::organizer::plural(unnamed, t!("Bu sayfada 1 değişiklik daha"), t!("Bu sayfada {n} değişiklik daha")))
                     .into_any_element(),
             );
         }

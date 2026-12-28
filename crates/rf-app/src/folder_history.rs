@@ -80,9 +80,13 @@ fn take_in(st: &mut Store, on_disk: Vec<Visit>) {
     visits.retain(|v| !forgotten.iter().any(|(k, at)| v.last_ms <= *at && (k.is_empty() || *k == key(&v.path))));
 }
 
-/// The same folder whatever its case or a trailing separator (Windows paths).
+/// The same folder whatever its case or a trailing separator (Windows paths). On Linux "Work" and "work" are two folders.
 fn key(p: &Path) -> String {
-    p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()
+    let s = p.to_string_lossy();
+    if cfg!(target_os = "linux") && s.starts_with('/') {
+        return s.trim_end_matches('/').to_string();
+    }
+    s.trim_end_matches(['\\', '/']).to_lowercase()
 }
 
 /// Notes a visit to `loc` (folders on disk or the network only; a path carrying a password is never kept).
@@ -167,7 +171,7 @@ pub fn set_excluded(excluded: &[String]) {
 /// Puts `dir` on the list of folders left out, once.
 pub fn leave_out(list: &mut Vec<String>, dir: &Path) {
     let d = dir.to_string_lossy().trim_end_matches('\\').to_string();
-    if !d.is_empty() && !list.iter().any(|e| e.eq_ignore_ascii_case(&d)) {
+    if !d.is_empty() && !list.iter().any(|e| key(Path::new(e)) == key(dir)) {
         list.push(d);
     }
 }
@@ -324,6 +328,24 @@ mod tests {
         touch(&mut v, Path::new(r"C:\a"), 4);
         assert_eq!(v[0].count, 2, "the latest folder again is a reload");
         assert_eq!(v[0].last_ms, 4);
+    }
+
+    /// The last visited of the two took the other's place in the list, and leaving one out left out both.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn folders_that_differ_in_case_are_two_on_linux() {
+        let (big, small) = (Path::new("/home/ali/Work"), Path::new("/home/ali/work"));
+        let mut v = Vec::new();
+        touch(&mut v, big, 1);
+        touch(&mut v, small, 2);
+        touch(&mut v, Path::new("/home/ali/Work/"), 3);
+        assert_eq!(v.iter().map(|v| v.count).collect::<Vec<_>>(), [2, 1]);
+        let mut out = Vec::new();
+        leave_out(&mut out, small);
+        leave_out(&mut out, small);
+        assert!(is_excluded(&small.join("a"), &out) && !is_excluded(big, &out));
+        leave_out(&mut out, big);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]

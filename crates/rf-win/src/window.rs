@@ -96,6 +96,23 @@ pub fn is_minimized(hwnd: isize) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(hwnd as *mut _)).as_bool() }
 }
 
+// The Dock is another process. The program name alone would let a File Explorer click restore
+// an Open/Save dialog or a download window. This property goes away with the window (6700).
+const FILE_MANAGER: windows::core::PCWSTR = windows::core::w!("rustyfiles.FileManager");
+
+pub fn mark_file_manager(hwnd: isize) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    if let Err(e) = unsafe { SetPropW(HWND(hwnd as *mut _), FILE_MANAGER, Some(HANDLE(std::ptr::dangling_mut()))) } {
+        log::warn!("could not mark the file manager window for the Dock: {e}");
+    }
+}
+
+pub fn is_file_manager(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    hwnd != 0 && !unsafe { GetPropW(HWND(hwnd as *mut _), FILE_MANAGER) }.is_invalid()
+}
+
 /// The pointer's current screen coordinates in physical pixels (`None` when the desktop cannot be queried).
 pub fn cursor_pos() -> Option<(i32, i32)> {
     let mut pt = windows::Win32::Foundation::POINT::default();
@@ -886,6 +903,18 @@ mod hide_tests {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
+
+    #[test]
+    fn only_the_marked_file_manager_window_is_a_restore_target() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_POPUP};
+        let h = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
+        let id = h.0 as isize;
+        assert!(!is_file_manager(id));
+        mark_file_manager(id);
+        assert!(is_file_manager(id));
+        unsafe { DestroyWindow(h) }.unwrap();
+        assert!(!is_file_manager(id));
+    }
 
     #[test]
     fn only_mouse_activation_is_refused_and_everything_else_goes_to_the_window() {

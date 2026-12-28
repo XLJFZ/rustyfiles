@@ -85,6 +85,12 @@ pub struct RightIsland {
     speed: Option<net_speed::Texts>,
     /// The task that reads it, while the setting is on.
     speed_task: Option<Task<()>>,
+    /// The chevron of the hidden tray icons on its way over and back, while their panel opens and closes (`tray_turn`).
+    tray_turn: rf_win::dock::grow::Motion,
+    /// The button the control centre was opened with (three of them open it), and whether it was open at the last drawing: the button
+    /// is forgotten once the control centre has closed, so one opened by a key does not light it (`lit_status`).
+    controls_from: Option<Status>,
+    controls_open: bool,
     /// Measured clock width in dock units for the current time/date text and active dock font.
     clock_measure: Option<(String, String, Option<String>, f32)>,
 }
@@ -150,7 +156,7 @@ impl RightIsland {
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), lang_task: None, vol_rest: 0.0, tip_on: None, desktop_hold: None, ime_icons: Default::default(), speed: None, speed_task: None, clock_measure: None };
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), lang_task: None, vol_rest: 0.0, tip_on: None, desktop_hold: None, ime_icons: Default::default(), speed: None, speed_task: None, tray_turn: rf_win::dock::grow::Motion::closed(), controls_from: None, controls_open: false, clock_measure: None };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
         island.start_clock(cx);
         island.network_speed_changed(cx);
@@ -536,6 +542,7 @@ impl RightIsland {
                     } else if sp.which == Status::ImeMode {
                         self.toggle_ime(cx);
                     } else {
+                        self.controls_from = Some(sp.which);
                         run_status(sp.which, cx);
                     }
                 }
@@ -560,6 +567,20 @@ impl RightIsland {
     fn clock_width(&self) -> f32 {
         let base = plan::clock_width(&self.lines);
         self.clock_measure.as_ref().map_or(base, |(_, _, _, w)| base.max(*w))
+    }
+
+    /// How far the chevron of the hidden tray icons has turned over (0 to 1), and another frame while it is on its way. It goes with the
+    /// time and the curve of the glass that grows into the panel, and turns round where it is when the panel does.
+    fn tray_turn(&mut self, window: &mut Window, cx: &App) -> f32 {
+        let (open, now) = (super::tray_strip::overflow_rect(cx).is_some(), super::backdrop::now_ms());
+        if open != self.tray_turn.is_opening() {
+            let animate = crate::settings::animations();
+            if open { self.tray_turn.open(now, animate) } else { self.tray_turn.close(now, animate) }
+        }
+        if !self.tray_turn.settled(now) {
+            window.request_animation_frame();
+        }
+        rf_win::dock::grow::ease_out(self.tray_turn.s_at(now))
     }
 
     fn sync_clock_measure(&mut self, window: &Window, cx: &App) {
@@ -1205,6 +1226,17 @@ fn ime_button(icon: Option<std::sync::Arc<RenderImage>>, pal: Palette, k: f32) -
         .into_any_element()
 }
 
+/// The island's own button that belongs to the open panel. The network, the volume and the battery symbol all open the control centre:
+/// the one that was pressed (`from`), or the first of them on the island when a key opened it.
+fn lit_status(open: Option<geo::PanelId>, from: Option<Status>, buttons: &[Status]) -> Option<Status> {
+    let opens_controls = |b: &Status| matches!(b, Status::Network | Status::Volume | Status::Battery);
+    match open? {
+        super::panel::EJECT => Some(Status::Eject),
+        super::panel::CONTROL_CENTRE_ID => from.filter(opens_controls).or_else(|| buttons.iter().copied().find(opens_controls)),
+        _ => None,
+    }
+}
+
 /// Whether the symbols open our own control centre (the setting "rustyfiles denetim merkezini kullan"; on by default).
 fn own_control_centre(cx: &App) -> bool {
     cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_own_control_centre)
@@ -1542,6 +1574,14 @@ impl Render for RightIsland {
 
         // the island's own buttons, in the user's order (none on a secondary monitor's island, and none when the user hid them all)
         let buttons = self.status_buttons(cx);
+        // the button of the open panel keeps the plate it has under the pointer, as the logo does while Start is open
+        let open = super::panel::open_on(mon, cx);
+        let controls_open = open == Some(super::panel::CONTROL_CENTRE_ID);
+        if self.controls_open && !controls_open {
+            self.controls_from = None;
+        }
+        self.controls_open = controls_open;
+        let lit = lit_status(open, self.controls_from, &buttons);
         // (issue 1932: on the right edge the island is a narrow column, so the clock breaks at its separators into as many centred
         // lines as the column holds — `plan::vertical_lines` — shrunk only when one piece alone is wider than the column; the
         // block takes their height, `vertical_clock_h`)
@@ -1575,6 +1615,7 @@ impl Render for RightIsland {
             .justify_center()
             .rounded(px(8. * k))
             .cursor_pointer()
+            .when(open == Some(super::panel::CALENDAR), |d| d.bg(hover))
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
             .font_features(clock_features())
@@ -1612,6 +1653,7 @@ impl Render for RightIsland {
                     div()
                         .when(!vertical, |d| d.ml(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k))).when(vertical, |d| d.mt(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k)))
                         .when(dragged.is_some_and(|(w, _)| w == which), |d| d.opacity(0.35))
+                        .when(lit == Some(which), |d| d.rounded(px(8. * k)).bg(hover))
                         .id(("dock-status", i))
                         .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, e: &MouseDownEvent, _, cx| {
@@ -1621,11 +1663,12 @@ impl Render for RightIsland {
                         // a right click on the volume symbol with its menu switch off: the output devices, to choose from
                         // (Shift+Right-click opens the dock menu instead; switch on, the island menu handles it)
                         .when(which == Status::Volume, |d| {
-                            d.on_mouse_up(MouseButton::Right, |ev: &MouseUpEvent, _, cx| {
+                            d.on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| {
                                 if !ev.modifiers.shift && !volume_right_click_opens_menu(cx) {
+                                    me.controls_from = Some(Status::Volume);
                                     open_output_devices(cx);
                                 }
-                            })
+                            }))
                         })
                         // the wheel over it: the system's volume, as over Windows' own symbol (issue 136)
                         .when(which == Status::Volume, |d| d.on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.volume_scrolled(ev, cx))))
@@ -1644,7 +1687,7 @@ impl Render for RightIsland {
         });
 
         // the other programs' tray icons, with a thin separator after them (nothing at all without a tray source); the primary monitor's
-        let tray = if home { super::tray_strip::strip_element(pal, cx) } else { None };
+        let tray = if home { super::tray_strip::strip_element(pal, self.tray_turn(window, cx), cx) } else { None };
 
         // (keys are listened to, and focus tracked, only while a strip is drawn)
         let focus = tray.is_some().then(|| self.focus.get_or_insert_with(|| cx.focus_handle()).clone());
@@ -1698,6 +1741,7 @@ impl Render for RightIsland {
                     d.child(
                         div()
                             .id("dock-bell-tip")
+                            .when(open == Some(super::panel::NOTIFICATIONS), |d| d.rounded(px(8. * k)).bg(hover))
                             .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k))).when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)))
                             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Bell, *on, cx)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
@@ -1741,6 +1785,20 @@ fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_open_panels_button_is_lit() {
+        use super::super::panel::{CALENDAR, CONTROL_CENTRE_ID, EJECT};
+        use super::{Status, lit_status};
+        let row = [Status::Security, Status::Language, Status::Volume, Status::Network, Status::Battery];
+        assert_eq!(lit_status(None, Some(Status::Volume), &row), None, "nothing is open");
+        assert_eq!(lit_status(Some(CONTROL_CENTRE_ID), Some(Status::Battery), &row), Some(Status::Battery), "the one that was pressed");
+        assert_eq!(lit_status(Some(CONTROL_CENTRE_ID), None, &row), Some(Status::Volume), "opened by a key: the first of the three");
+        assert_eq!(lit_status(Some(CONTROL_CENTRE_ID), Some(Status::Eject), &row), Some(Status::Volume));
+        assert_eq!(lit_status(Some(CONTROL_CENTRE_ID), None, &[Status::Language]), None, "the user hid all three");
+        assert_eq!(lit_status(Some(EJECT), None, &row), Some(Status::Eject));
+        assert_eq!(lit_status(Some(CALENDAR), Some(Status::Volume), &row), None, "the clock has a plate of its own");
+    }
+
     #[test]
     fn a_wheel_notch_over_the_volume_symbol_is_two_percent() {
         assert_eq!(super::volume_after_notches(0.40, 1, 2), 0.42);

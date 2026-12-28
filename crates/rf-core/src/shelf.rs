@@ -1,11 +1,25 @@
 //! The shelf: a staging list of items collected from different folders, to copy/move/delete
 //! them together later (Files' "Shelf pane"). Ordered, unique (case-insensitive on Windows).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone)]
 pub struct Shelf {
     items: Vec<PathBuf>,
+    /// The marked rows (as [`key`]s), and the one a Shift+click counts from.
+    selected: HashSet<String>,
+    anchor: Option<String>,
+}
+
+/// What a click on a row marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    Only,
+    /// Ctrl: this row changes, the others stay as they are.
+    Toggle,
+    /// Shift: every row from the last one clicked to this one.
+    Range,
 }
 
 fn key(p: &Path) -> String {
@@ -39,6 +53,7 @@ impl Shelf {
     pub fn remove(&mut self, p: &Path) {
         let k = key(p);
         self.items.retain(|i| key(i) != k);
+        self.selected.remove(&k);
     }
     /// Drops items that no longer exist (moved/deleted elsewhere). Blocking (stats each item).
     pub fn prune_missing(&mut self) {
@@ -46,6 +61,52 @@ impl Shelf {
     }
     pub fn clear(&mut self) {
         self.items.clear();
+        self.deselect();
+    }
+    pub fn is_selected(&self, p: &Path) -> bool {
+        self.selected.contains(&key(p))
+    }
+    pub fn selected_len(&self) -> usize {
+        self.selected.len()
+    }
+    pub fn deselect(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+    pub fn select(&mut self, p: &Path, pick: Pick) {
+        let k = key(p);
+        let at = |k: &str| self.items.iter().position(|i| key(i) == k);
+        let Some(to) = at(&k) else { return };
+        match pick {
+            Pick::Only => self.selected = HashSet::from([k.clone()]),
+            Pick::Toggle => {
+                if !self.selected.remove(&k) {
+                    self.selected.insert(k.clone());
+                }
+            }
+            Pick::Range => {
+                // (the anchor stays, so the next Shift+click counts from the same row)
+                let from = self.anchor.as_deref().and_then(at).unwrap_or(to);
+                self.selected = self.items[from.min(to)..=from.max(to)].iter().map(|i| key(i)).collect();
+                if self.anchor.is_some() {
+                    return;
+                }
+            }
+        }
+        self.anchor = Some(k);
+    }
+    /// What a drag of the row `grabbed` takes along: every marked row when it is one of them, else that row alone. The grabbed one
+    /// comes first and the ones above it last, as in a drag from the file list.
+    pub fn dragged_with(&self, grabbed: &Path) -> Vec<PathBuf> {
+        if !self.is_selected(grabbed) {
+            return vec![grabbed.to_path_buf()];
+        }
+        let mut out: Vec<PathBuf> = self.items.iter().filter(|i| self.is_selected(i)).cloned().collect();
+        let k = key(grabbed);
+        if let Some(at) = out.iter().position(|i| key(i) == k) {
+            out.rotate_left(at);
+        }
+        out
     }
     /// After a move: replaces moved items with their new locations.
     pub fn relocate(&mut self, from: &Path, to: &Path) {
@@ -72,5 +133,56 @@ mod tests {
         assert_eq!(s.len(), 2);
         s.relocate(Path::new(r"C:\c"), Path::new(r"D:\c"));
         assert!(s.contains(Path::new(r"d:\C")));
+    }
+
+    fn shelf_of(names: &[&str]) -> Shelf {
+        let mut s = Shelf::default();
+        s.add(names.iter().map(PathBuf::from));
+        s
+    }
+
+    fn marked(s: &Shelf) -> Vec<String> {
+        s.items().iter().filter(|i| s.is_selected(i)).map(|i| i.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn clicks_mark_rows_as_in_a_file_list() {
+        let mut s = shelf_of(&["a", "b", "c", "d"]);
+        s.select(Path::new("b"), Pick::Only);
+        s.select(Path::new("D"), Pick::Toggle);
+        assert_eq!(marked(&s), ["b", "d"]);
+        s.select(Path::new("b"), Pick::Range);
+        assert_eq!(marked(&s), ["b", "c", "d"]);
+        s.select(Path::new("a"), Pick::Range);
+        assert_eq!(marked(&s), ["a", "b", "c", "d"], "counted from the same row again");
+        s.select(Path::new("c"), Pick::Toggle);
+        assert_eq!(marked(&s), ["a", "b", "d"]);
+        s.select(Path::new("not there"), Pick::Only);
+        assert_eq!(marked(&s), ["a", "b", "d"]);
+        s.deselect();
+        s.select(Path::new("c"), Pick::Range);
+        assert_eq!(marked(&s), ["c"], "nothing to count from: the row itself");
+    }
+
+    #[test]
+    fn a_drag_takes_the_marked_rows_with_the_grabbed_one_first() {
+        let mut s = shelf_of(&["a", "b", "c", "d"]);
+        s.select(Path::new("a"), Pick::Only);
+        s.select(Path::new("c"), Pick::Toggle);
+        s.select(Path::new("d"), Pick::Toggle);
+        assert_eq!(s.dragged_with(Path::new("c")), ["c", "d", "a"].map(PathBuf::from));
+        assert_eq!(s.dragged_with(Path::new("b")), [PathBuf::from("b")], "a row that is not marked goes alone");
+    }
+
+    #[test]
+    fn a_row_that_left_is_not_marked_when_it_comes_back() {
+        let mut s = shelf_of(&["a", "b"]);
+        s.select(Path::new("a"), Pick::Only);
+        s.remove(Path::new("A"));
+        s.add([PathBuf::from("a")]);
+        assert_eq!(s.selected_len(), 0);
+        s.select(Path::new("b"), Pick::Only);
+        s.clear();
+        assert_eq!(s.selected_len(), 0);
     }
 }

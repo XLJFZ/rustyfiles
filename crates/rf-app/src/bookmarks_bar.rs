@@ -365,7 +365,7 @@ impl Workspace {
         let is_folder = matches!(b, Bookmark::Folder { .. });
         let tip: SharedString = match b {
             Bookmark::Link { target, .. } => target.clone().into(),
-            Bookmark::Folder { children, .. } => t!("{n} yer imi").replace("{n}", &children.len().to_string()).into(),
+            Bookmark::Folder { children, .. } => crate::organizer::plural(children.len(), t!("1 yer imi"), t!("{n} yer imi")).into(),
         };
         let accent = p.accent;
         let drag = BookmarkDrag {

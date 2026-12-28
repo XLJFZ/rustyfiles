@@ -209,6 +209,13 @@ pub struct AudioReader {
     block: Vec<f32>,
     /// The first block, decoded while opening (the channels and the rate of some codecs are known only from it).
     first: Option<Vec<f32>>,
+    /// The channels and the rate of the recording being read, 0 before its first sound. An Ogg can hold several, one after the other,
+    /// each with its own; the file as a whole has those of the first ([`Self::channels`], [`Self::sample_rate`]).
+    now: (u16, u32),
+    /// Brings a later recording of another rate to the first one's.
+    resampler: Option<Resampler>,
+    /// What the resampler still held when its recording ended.
+    tail: Vec<f32>,
     pub sample_rate: u32,
     pub channels: u16,
     /// The bits a sample has in the file, when the codec says (PCM, FLAC, ALAC): a 24-bit source is not made 16-bit by default.
@@ -235,7 +242,7 @@ impl AudioReader {
         let params = track.codec_params.clone();
         let bits_per_sample = params.bits_per_sample.or(params.bits_per_coded_sample);
         let engine = Engine::new(&params)?;
-        let mut reader = Self { format, engine, track_id, pos, len, block: Vec::new(), first: None, sample_rate: 0, channels: 0, bits_per_sample };
+        let mut reader = Self { format, engine, track_id, pos, len, block: Vec::new(), first: None, now: (0, 0), resampler: None, tail: Vec::new(), sample_rate: 0, channels: 0, bits_per_sample };
         // the first sound: its size says the channels and the rate
         let first = reader.decode_next()?.context("the file has no sound")?;
         ensure!(reader.channels > 0 && reader.sample_rate > 0, "the file's sound has no channels or no sample rate");
@@ -265,7 +272,41 @@ impl AudioReader {
         }
     }
 
+    /// The next decoded samples, with the channels and at the rate of the file's first recording.
     fn decode_next(&mut self) -> anyhow::Result<Option<Vec<f32>>> {
+        let Some(block) = self.decode_own()? else {
+            self.end_resampler();
+            return Ok((!self.tail.is_empty()).then(|| std::mem::take(&mut self.tail)));
+        };
+        let (channels, rate) = self.now;
+        if self.channels == 0 {
+            (self.channels, self.sample_rate) = (channels, rate);
+        }
+        if (channels, rate) == (self.channels, self.sample_rate) && self.tail.is_empty() {
+            return Ok(Some(block));
+        }
+        ensure!(channels == self.channels || self.channels <= 2, "the sound changes its channels in the middle");
+        ensure!((1..=RATE_MAX).contains(&rate), "the file's sample rate of {rate} Hz is not one of sound");
+        let mut mixed = Vec::new();
+        mix_channels(&block, channels as usize, self.channels as usize, &mut mixed);
+        let mut out = std::mem::take(&mut self.tail);
+        if rate == self.sample_rate {
+            out.extend_from_slice(&mixed);
+        } else {
+            let (to, channels) = (self.sample_rate, self.channels as usize);
+            self.resampler.get_or_insert_with(|| Resampler::new(rate, to, channels)).push(&mixed, &mut out);
+        }
+        Ok(Some(out))
+    }
+
+    fn end_resampler(&mut self) {
+        if let Some(mut r) = self.resampler.take() {
+            r.finish(&mut self.tail);
+        }
+    }
+
+    /// The next decoded samples as the recording being read has them ([`Self::now`]).
+    fn decode_own(&mut self) -> anyhow::Result<Option<Vec<f32>>> {
         let mut bad = 0u32;
         loop {
             let packet = match self.format.next_packet() {
@@ -277,6 +318,8 @@ impl AudioReader {
                     let Some(track) = self.format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL) else { return Ok(None) };
                     self.track_id = track.id;
                     self.engine = Engine::new(&track.codec_params)?;
+                    self.end_resampler();
+                    self.now = (0, 0);
                     continue;
                 }
                 Err(e) => bail!("the file could not be read: {e}"),
@@ -291,12 +334,11 @@ impl AudioReader {
                         if decoded.frames() == 0 {
                             continue;
                         }
-                        if self.channels == 0 {
-                            self.channels = spec.channels.count() as u16;
-                            self.sample_rate = spec.rate;
+                        if self.now.0 == 0 {
+                            self.now = (spec.channels.count() as u16, spec.rate);
                         }
                         // (a change of channels or rate in the middle of a file would make a mess of the result: say so)
-                        ensure!(spec.channels.count() as u16 == self.channels && spec.rate == self.sample_rate, "the sound changes its channels or sample rate in the middle");
+                        ensure!((spec.channels.count() as u16, spec.rate) == self.now, "the sound changes its channels or sample rate in the middle");
                         if buf.as_ref().is_none_or(|b| b.capacity() < decoded.capacity() * spec.channels.count()) {
                             *buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
                         }
@@ -318,11 +360,10 @@ impl AudioReader {
                         if frames == 0 {
                             continue;
                         }
-                        if self.channels == 0 {
-                            self.channels = planar.len() as u16;
-                            self.sample_rate = decoder.sample_rate();
+                        if self.now.0 == 0 {
+                            self.now = (planar.len() as u16, decoder.sample_rate());
                         }
-                        ensure!(planar.len() == self.channels as usize && planar.iter().all(|ch| ch.len() >= frames), "the sound changes its channels in the middle");
+                        ensure!(planar.len() == self.now.0 as usize && planar.iter().all(|ch| ch.len() >= frames), "the sound changes its channels in the middle");
                         let order = opus_order(decoder.head().mapping_family, planar.len());
                         let planes: Vec<&Vec<f32>> = order.map_or_else(|| planar.iter().collect(), |o| o.iter().map(|&c| &planar[c]).collect());
                         let mut out = Vec::with_capacity(frames * planar.len());
@@ -1058,45 +1099,60 @@ mod tests {
     /// Two recordings put one after the other are one Ogg file, which is how a web radio's is made.
     #[test]
     fn a_joined_ogg_is_read_to_its_end() {
-        // (a tenth of a second of a tone, made with ffmpeg)
-        let one = include_bytes!("../tests/data/tone.opus").as_slice();
+        // (a tenth of a second of a tone each, made with ffmpeg: Opus in mono and in stereo, and Vorbis at 24000 Hz)
+        let mono = include_bytes!("../tests/data/tone.opus").as_slice();
+        let stereo = include_bytes!("../tests/data/tone-stereo.opus").as_slice();
+        let slow = include_bytes!("../tests/data/tone-24k.ogg").as_slice();
         let dir = tmp("joined");
-        let length = |name: &str, times: usize| {
-            let p = dir.join(name);
-            std::fs::write(&p, one.repeat(times)).unwrap();
+        let read = |parts: &[&[u8]]| {
+            let p = dir.join("joined.ogg");
+            std::fs::write(&p, parts.concat()).unwrap();
             let (samples, rate, channels) = decode_all(&p);
-            assert_eq!((rate, channels), (48000, 1));
-            samples.len()
+            (samples.len() / channels as usize, rate, channels, rms(&samples[samples.len() * 3 / 4..]))
         };
-        let single = length("one.opus", 1);
-        assert!(single >= 4800, "{single}");
-        assert_eq!(length("three.opus", 3), 3 * single);
+        let (one, ..) = read(&[mono]);
+        assert!(one >= 4800, "{one}");
+        let (three, rate, channels, _) = read(&[mono, mono, mono]);
+        assert_eq!((three, rate, channels), (3 * one, 48000, 1));
+        // a later recording with other channels takes the first one's
+        let (two, ..) = read(&[stereo]);
+        for (parts, wanted) in [([mono, stereo], 1), ([stereo, mono], 2)] {
+            let (frames, rate, channels, loud) = read(&parts);
+            assert_eq!((frames, rate, channels), (one + two, 48000, wanted));
+            assert!(loud > 0.02, "the second recording is heard: {loud}");
+        }
+        // and one at another rate is as long as before, not half or twice that
+        let (own, own_rate, ..) = read(&[slow]);
+        assert_eq!(own_rate, 24000);
+        let (frames, rate, ..) = read(&[mono, slow, mono]);
+        assert_eq!(rate, 48000);
+        assert!(frames.abs_diff(2 * one + 2 * own) <= 2, "{frames} for {one} + 2 * {own} + {one}");
+        let (frames, rate, ..) = read(&[slow, mono]);
+        assert_eq!(rate, 24000);
+        assert!(frames.abs_diff(own + one / 2) <= 2, "{frames} for {own} + {one} / 2");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn a_joined_vorbis_is_read_to_its_end_or_says_why_not() {
+    fn a_joined_vorbis_is_read_to_its_end() {
         // (a tenth of a second of a tone each, made with ffmpeg: 24000 Hz in mono and 16000 Hz in stereo)
         let one = include_bytes!("../tests/data/tone-24k.ogg").as_slice();
         let other = include_bytes!("../tests/data/tone-16k-stereo.ogg").as_slice();
         let dir = tmp("joined-vorbis");
-        let read = |parts: &[&[u8]]| -> anyhow::Result<usize> {
+        let read = |parts: &[&[u8]]| {
             let p = dir.join("joined.ogg");
             std::fs::write(&p, parts.concat()).unwrap();
-            let mut r = AudioReader::open(&p)?;
-            let mut samples = 0;
-            while let Some(b) = r.next_block()? {
-                samples += b.len();
-            }
-            Ok(samples)
+            let (samples, rate, channels) = decode_all(&p);
+            (samples.len() / channels as usize, rate, channels)
         };
-        let single = read(&[one]).unwrap();
+        let (single, ..) = read(&[one]);
         assert!(single >= 2000, "{single}");
-        assert_eq!(read(&[one, one, one]).unwrap(), 3 * single);
-        // a part with other channels and another rate is an error: a file that ends before it would look finished
-        assert!(read(&[other]).is_ok(), "it is a good file by itself");
-        let e = read(&[one, other]).unwrap_err().to_string();
-        assert!(e.contains("changes its channels or sample rate"), "{e}");
+        assert_eq!(read(&[one, one, one]), (3 * single, 24000, 1));
+        // a part with other channels and another rate, both at once, takes the first one's
+        let (own, ..) = read(&[other]);
+        let (frames, rate, channels) = read(&[one, other, one]);
+        assert_eq!((rate, channels), (24000, 1));
+        assert!(frames.abs_diff(2 * single + own * 3 / 2) <= 2, "{frames} for 2 * {single} + {own} * 3 / 2");
         let _ = std::fs::remove_dir_all(dir);
     }
 

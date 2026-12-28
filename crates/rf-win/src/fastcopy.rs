@@ -1102,6 +1102,22 @@ fn own_names(paths: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A destination that is gone is made again: Undo of a move that merged folders moves files back into the source folder the
+/// merge removed once it was empty (issue 1632: "Undo fails after a folder-merge Move"). Nothing else asks for a folder that
+/// does not exist; one the user cannot write to still fails afterwards, as before.
+pub(crate) fn make_again(dest_dir: &Path) {
+    if on_a_drive(dest_dir) && !exact(dest_dir).exists() {
+        let _ = std::fs::create_dir_all(exact(dest_dir));
+    }
+}
+
+/// Whether `p` is a whole path on a drive or a network share. (A phone's or a server's folder has a name of the shell's, `::{…}\…`,
+/// whose second letter is a colon too.)
+fn on_a_drive(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    p.is_absolute() && matches!(p.components().next(), Some(Component::Prefix(d)) if matches!(d.kind(), Prefix::Disk(_) | Prefix::UNC(..)))
+}
+
 /// Copy or move with our engine where it can, the shell engine for the rest. Returns like
 /// `fileops::transfer_tracked`; undo pairs land in `tracker.results`. A verification failure
 /// is an `Err` (the copies stay).
@@ -1121,12 +1137,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
     // A folder into itself or one of its own subfolders is refused here, before the destination is made or a byte is read (issue 3283):
     // the plan below only compared names, and what it let through reached an engine that walks what it has just written.
     crate::fileops::refuse_into_own_folder(sources, dest_dir)?;
-    // A destination that is gone is made again: Undo of a move that merged folders moves files back into the source folder the
-    // merge removed once it was empty (issue 1632: "Undo fails after a folder-merge Move"). Nothing else asks for a folder that
-    // does not exist; one the user cannot write to still fails below, as before.
-    if !exact(dest_dir).exists() && local_fs(dest_dir) {
-        let _ = std::fs::create_dir_all(exact(dest_dir));
-    }
+    make_again(dest_dir);
     // pasting where the items already are ("x - Copy"), and anything not on a plain file
     // system path: the shell's way
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
@@ -2466,6 +2477,19 @@ mod tests {
         assert!(transfer(Transfer::Move, &[dst.join("resim.jpg")], &gone, Arc::new(tracker())).unwrap());
         assert_eq!(std::fs::read(gone.join("resim.jpg")).unwrap(), b"jpg");
         assert!(!dst.join("resim.jpg").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_a_folder_on_a_drive_is_made_again() {
+        for shell in [r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\x", r"\\?\usb#vid_04e8\x", r"C:x", "x"] {
+            assert!(!on_a_drive(Path::new(shell)), "{shell}");
+        }
+        assert!(on_a_drive(Path::new(r"\\nas\photos\x")));
+        let base = base("made-again");
+        let gone = base.join("one").join("two");
+        make_again(&gone);
+        assert!(gone.is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 

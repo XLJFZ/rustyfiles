@@ -989,6 +989,19 @@ pub fn release(session: u64) {
     drop(take_session(session));
 }
 
+/// Whether a verb starts something Windows asks permission for (UAC): "Run as administrator" and the installers' own rows. Pure.
+fn asks_permission(verb: &str) -> bool {
+    ["runas", "runasuser", "install", "repair", "uninstall"].iter().any(|v| v.eq_ignore_ascii_case(verb.trim()))
+}
+
+/// The window a command is run in the name of. `owner` is the shell thread's hidden window, and a permission question asked for a
+/// window that is not in front opens minimized (see `shell::asking_window`; Discord, 1.3.5-beta.3: "Run as administrator" from a
+/// folder), so those commands name the window in front.
+fn asker(owner: HWND, verb: &str) -> HWND {
+    let front = if asks_permission(verb) { crate::shell::asking_window() } else { HWND::default() };
+    if front.is_invalid() { owner } else { front }
+}
+
 /// Invokes a canonical verb ("properties", "Windows.ModernShare", "openas"…) on `target`
 /// without showing a menu. Call on the shell STA thread.
 pub fn invoke_verb(owner: HWND, target: &ShellTarget, verb: &str, screen: (i32, i32)) -> anyhow::Result<()> {
@@ -1005,7 +1018,7 @@ pub fn invoke_verb(owner: HWND, target: &ShellTarget, verb: &str, screen: (i32, 
         let info = CMINVOKECOMMANDINFOEX {
             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
             fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
-            hwnd: owner,
+            hwnd: asker(owner, verb),
             lpDirectory: dir_a.as_ref().map_or(PCSTR::null(), |d| PCSTR(d.as_ptr() as *const u8)),
             lpDirectoryW: dir_w.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
             lpVerb: PCSTR(verb_a.as_ptr() as *const u8),
@@ -1198,7 +1211,7 @@ fn invoke_offset(owner: HWND, cm: &IContextMenu, dir: Option<&Path>, items: &[Pa
         lpDirectoryW: dir_w.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
         cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
         fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
-        hwnd: owner,
+        hwnd: asker(owner, &verb),
         lpVerb: PCSTR(offset as usize as *const u8),
         lpVerbW: PCWSTR(offset as usize as *const u16),
         nShow: SW_SHOWNORMAL.0,
@@ -1780,6 +1793,12 @@ pub fn show_simple(owner: HWND, screen: (i32, i32), items: &[ExtraItem]) -> Opti
 mod tests {
 
     /// Issue 2544: the shell's New > Folder is the app's only in a folder's menu (no items) where the app has rows of its own.
+    #[test]
+    fn only_the_commands_windows_asks_about_name_the_window_in_front() {
+        assert!(["runas", "RunAs", "runasuser", "install", "repair", "uninstall"].iter().all(|v| asks_permission(v)));
+        assert!(["", "open", "properties", "paste", "print", "Windows.ModernShare"].iter().all(|v| !asks_permission(v)));
+    }
+
     #[test]
     fn the_shells_new_folder_is_ours_only_in_a_folders_own_menu() {
         let none: [std::path::PathBuf; 0] = [];

@@ -14,6 +14,7 @@ use rf_win::dock::layout::Rect;
 use super::{Hooks, PanelId, Side, Slot, host, host_global, open_hidden, panel};
 use crate::dock::host::Kind;
 use crate::dock::tray_overflow::OverflowView;
+use crate::dock::tray_strip;
 
 /// The overflow panel.
 pub const OVERFLOW: PanelId = PanelId("tray-overflow");
@@ -26,9 +27,11 @@ struct OverflowHooks {
 impl Hooks for OverflowHooks {
     fn on_open(&self, dark: bool, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.on_open(dark, window, cx));
+        tray_strip::overflow_turned(cx);
     }
     fn on_reopen(&self, _dark: bool, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.on_reopen(window, cx));
+        tray_strip::overflow_turned(cx);
     }
     fn redraw(&self, cx: &mut App) {
         let _ = self.handle.update(cx, |_, window, _| window.refresh());
@@ -38,6 +41,7 @@ impl Hooks for OverflowHooks {
     }
     fn on_close(&self, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.on_close(window, cx));
+        tray_strip::overflow_turned(cx);
     }
     fn on_hidden(&self, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
@@ -63,7 +67,7 @@ pub(super) fn create(cx: &mut App) -> bool {
     let Some(island) = panel(cx).and_then(|p| p.right_island.clone()) else { return false };
     let display = cx.primary_display().map(|d| d.id());
     // (the window starts at the size the panel has now: its icons' grid, or the empty panel's text; it is fitted again as they change)
-    let size = crate::dock::tray_strip::overflow_size(cx);
+    let size = tray_strip::overflow_size(cx);
     let Some(handle) = open_hidden(size, display, near, scale, OverflowView::new, cx) else { return false };
     let Ok(view) = handle.entity(cx) else { return false };
     let hwnd = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0);

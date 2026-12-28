@@ -1726,8 +1726,7 @@ fn render_names(op: &OpState, p: &Palette) -> AnyElement {
                         .min_w_0()
                         .whitespace_nowrap()
                         .overflow_hidden()
-                        .text_ellipsis() // adds "..." for long names
-                        .child(crate::rtl::display_text(n)),
+                        .map(|d| crate::rtl::cut_name(d, crate::rtl::display_text(n))), // adds "..." for long names
                 ),
         );
     }
@@ -1880,7 +1879,8 @@ pub enum ExtractTo {
 /// WHY (Discord, 2026-12-17, 1.3.0-beta.2). With every part selected, each part was extracted as an archive of its own: the same
 /// files several times over, with the question about replacing them for each part after the first.
 fn one_per_set(archives: Vec<std::path::PathBuf>, set_of: &dyn Fn(&std::path::Path) -> Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
-    let key = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
+    // (whatever the case, but on Linux "A.zip" and "a.zip" are two archives: the second was left out)
+    let key = crate::quick_jump::path_key;
     let mut taken = std::collections::HashSet::new();
     let mut out = Vec::new();
     for a in archives {
@@ -1945,8 +1945,12 @@ pub fn extract_pick(cx: &mut App, archives: Vec<std::path::PathBuf>) {
 
 /// Asks for a folder (Windows' folder dialog) and copies the items there: F5 of Total Commander's keys in a tab with one pane.
 pub fn copy_pick(cx: &mut App, sources: Vec<std::path::PathBuf>) {
+    copy_pick_titled(cx, sources, t!("Klasöre kopyala").to_string());
+}
+
+/// [`copy_pick`] with the folder dialog's title given: "Şuraya çıkar…" on items inside an archive asks with its own.
+pub(crate) fn copy_pick_titled(cx: &mut App, sources: Vec<std::path::PathBuf>, title: String) {
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
-    let title = t!("Klasöre kopyala").to_string();
     rf_win::sta::run(move |owner| {
         let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder));
     });
@@ -2387,12 +2391,49 @@ pub fn compress_level(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std:
     }, Some(Box::new(move |_, cx: &mut App| reread(cx))));
 }
 
-/// Pictures written in another format next to their originals (the converter). Nothing is replaced: a name that is taken gets a
-/// number. The files run a few at a time; one that cannot be read is named when the work ends, and the others are still made.
+/// The pictures right in `folders` that are to be converted to `format` (issue 1151), by name. Not those in folders below, not hidden
+/// ones, and not those already in that format: they would only be the same pictures again.
+fn pictures_in(folders: &[std::path::PathBuf], format: rf_convert::PictureFormat) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut found = Vec::new();
+    for folder in folders {
+        let from = found.len();
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ext = rf_convert::ext_of(&path);
+            if rf_convert::is_picture(&ext) && rf_convert::PictureFormat::of_ext(&ext) != Some(format) && !is_hidden(&entry) && path.is_file() {
+                found.push(path);
+            }
+        }
+        found[from..].sort();
+    }
+    Ok(found)
+}
+
+/// Whether the system hides this entry: a name with a dot in front on Linux and the Mac (where Windows' "._" companions of
+/// pictures are such names too), the attribute on Windows.
+fn is_hidden(entry: &std::fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        entry.metadata().is_ok_and(|m| m.file_attributes() & rf_core::attrs::HIDDEN != 0)
+    }
+    #[cfg(not(windows))]
+    entry.file_name().to_string_lossy().starts_with('.')
+}
+
+/// Pictures written in another format next to their originals (the converter); of folders, the pictures in them. Nothing is replaced:
+/// a name that is taken gets a number. The files run a few at a time; one that cannot be read is named when the work ends, and the
+/// others are still made.
 pub fn convert_pictures(cx: &mut App, sources: Vec<std::path::PathBuf>, format: rf_convert::PictureFormat, options: rf_convert::PictureOptions) {
     let title = format!("{} {} → {}", t!("Dönüştürülüyor:"), named(&sources), format.label());
     let (reread, noted) = reread_after();
     start_with(cx, title, move |t| {
+        let mut sources = sources;
+        if sources.iter().all(|p| p.is_dir()) {
+            sources = pictures_in(&sources, format)?;
+            anyhow::ensure!(!sources.is_empty(), "{}", t!("Burada {format} biçimine dönüştürülecek resim yok").replace("{format}", format.label()));
+        }
         noted.note_made(&sources.iter().filter_map(|p| p.parent().map(|d| d.to_path_buf())).collect::<Vec<_>>());
         let progress = |done: u32, total: u32, name: &str| (t.on_progress)(total, done, Some(name.to_string()));
         let convert = |source: &std::path::Path| crate::convert_cli::menu_picture(source, format, &options);
@@ -3165,6 +3206,31 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    /// Issue 1151: of a folder, the pictures right in it are converted, less those already in the format.
+    #[test]
+    fn the_pictures_right_in_a_folder_are_found() {
+        use rf_convert::PictureFormat as F;
+        let root = std::env::temp_dir().join(format!("rf-pictures-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b, empty) = (root.join("a"), root.join("b"), root.join("empty"));
+        for d in [&a.join("below"), &a.join("folder.png"), &b, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in ["2.PNG", "1.jpg", "3.jpeg", "notes.txt", "below/4.png"] {
+            std::fs::write(a.join(f), b"x").unwrap();
+        }
+        std::fs::write(b.join("0.heic"), b"x").unwrap();
+        std::fs::write(b.join(".hidden.png"), b"x").unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("attrib").arg("+h").arg(b.join(".hidden.png")).status().unwrap().success());
+        let found = |dirs: &[&std::path::PathBuf], f| super::pictures_in(&dirs.iter().map(|d| d.to_path_buf()).collect::<Vec<_>>(), f).unwrap();
+        assert_eq!(found(&[&a, &b], F::Webp), [a.join("1.jpg"), a.join("2.PNG"), a.join("3.jpeg"), b.join("0.heic")]);
+        assert_eq!(found(&[&a], F::Jpeg), [a.join("2.PNG")], "a JPEG is not made a JPEG again");
+        assert!(found(&[&empty], F::Png).is_empty());
+        assert!(super::pictures_in(&[root.join("gone")], F::Png).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_drive_and_a_share_are_told_from_what_is_in_them() {
@@ -4393,6 +4459,9 @@ mod one_per_set_tests {
         assert_eq!(got, vec![p(r"C:\d\Film.part1.rar"), p(r"C:\d\other.zip"), p(r"C:\d\backup.7z.001")]);
         // archives that are no parts of a set are all kept, in their order
         assert_eq!(super::one_per_set(vec![p("b.zip"), p("a.zip")], &set_of), vec![p("b.zip"), p("a.zip")]);
+        // two archives that differ in case are two on Linux
+        #[cfg(target_os = "linux")]
+        assert_eq!(super::one_per_set(vec![p("/d/A.zip"), p("/d/a.zip")], &set_of), vec![p("/d/A.zip"), p("/d/a.zip")]);
     }
 }
 

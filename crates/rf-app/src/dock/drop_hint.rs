@@ -103,6 +103,33 @@ pub fn clear(cx: &mut App) {
     show(Hint::Off, Hint::Off, cx);
 }
 
+/// The "+" badge for an island that appends dropped items at its end (issue 6529).
+/// Drawn after the row of icons so the last icon never covers it, and placed at the bottom end on vertical docks.
+pub fn plus_badge(hint: Hint, pal: Palette, vertical: bool) -> Option<Div> {
+    let alpha = match hint {
+        Hint::Off => return None,
+        Hint::Can => CAN_ALPHA,
+        Hint::Over => OVER_ALPHA,
+    };
+    let box_ = if vertical {
+        div().absolute().left_0().right_0().bottom(px(6.)).flex().justify_center()
+    } else {
+        div().absolute().right(px(6.)).top_0().bottom_0().flex().items_center()
+    };
+    Some(
+        box_.child(
+            div()
+                .size(px(18.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(outline(pal, alpha))
+                .child(rf_ui::Icon::new(rf_ui::IconName::Plus).size(px(13.)).text_color(pal.fallback_fill().hsla())),
+        ),
+    )
+}
+
 /// The outline (and under the pointer the highlight) over an island's glass (`glass`: left, top, width, height in the island's
 /// window; `None` when the glass is the whole box), `None` when the island has nothing to say. Drawn under the icons.
 ///

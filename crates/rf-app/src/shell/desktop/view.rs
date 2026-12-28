@@ -1421,7 +1421,7 @@ impl DesktopView {
         }
         let other = self.on_other_display();
         if other > 0 {
-            bar = bar.child(piece(t!("Diğer ekranda {n} öğe var").replace("{n}", &other.to_string()), p.text_secondary));
+            bar = bar.child(piece(crate::organizer::plural(other, t!("Diğer ekranda 1 öğe var"), t!("Diğer ekranda {n} öğe var")), p.text_secondary));
         }
         let n = self.sel.selected.len();
         bar.child(div().flex_1()).child(div().flex_shrink_0().child(if n > 0 { crate::i18n::items_selected(n) } else { crate::i18n::items(self.placed.len()) }))
