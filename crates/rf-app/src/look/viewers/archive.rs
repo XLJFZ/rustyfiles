@@ -42,11 +42,12 @@ impl Viewer for ArchiveViewer {
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
         self.view.as_ref().map_or_else(|| div().into_any_element(), |v| v.clone().into_any_element())
     }
-    fn more_menu(&self) -> Vec<MoreItem> {
+    fn more_menu(&self, _cx: &App) -> Vec<MoreItem> {
         // DirectLook ayrı süreç: çıkarma rustyfiles'ın işlem merkezinde yapılır, arşiv oraya gönderilir.
         let path = self.path.clone();
         vec![MoreItem {
             label: t!("rustyfiles'ta aç").into(),
+            enabled: true,
             action: Rc::new(move |_, cx: &mut App| {
                 crate::look::LookManager::close(cx);
                 open_in_rustyfiles(path.clone());

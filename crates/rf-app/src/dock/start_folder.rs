@@ -112,7 +112,7 @@ impl StartView {
             .when(selected, |d| d.bg(sel_fill).child(theme::selection_pill(&theme)))
             .when(!selected, |d| d.hover(move |s| s.bg(hover)))
             .child(picture)
-            .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).child(name))
+            .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_ellipsis().child(name))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.click_allowed() {
                     this.open_folder(i, cx)

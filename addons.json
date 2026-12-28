@@ -845,6 +845,47 @@
       "screenshots": [
         "https://raw.githubusercontent.com/maximemchlt/dockplay/v0.1.1/assets/screenshot.png"
       ]
+    },
+    {
+      "id": "rustypop",
+      "name": "RustyPop",
+      "version": "0.1.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "GermanAndresLopez",
+      "experimental": true,
+      "source": "https://github.com/GermanAndresLopez/rustypop",
+      "files": {
+        "x64": {
+          "url": "https://github.com/GermanAndresLopez/rustypop/releases/download/v0.1.0/rustypop-0.1.0-x64.zip",
+          "sha256": "257589d6f65ac9ab02eaf4f1433b6215d03c300939612bdb5633e0e4530ad75d",
+          "size": 785802
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/GermanAndresLopez/rustypop/releases/download/v0.1.0/rustypop-256.png",
+      "summary": "An animated 3D card for a few seconds when a device connects",
+      "description": "Connect Bluetooth earbuds, a gamepad, a USB drive or a mouse, and a small card appears for a few seconds with an animated 3D model, the name and, where the device reports it, the battery or the free space. 15 models in four styles (Premium, Retro, Clay, Hologram), six backgrounds, sounds of its own, and settings for each type and each device. It follows rustyfiles' theme, accent, font, text size, language and HyperGlass. Written in Rust: it takes about 5 MB while it waits and no CPU; everything 3D lives in a process of its own that ends with the card. It uses no network and needs no administrator rights. Its settings are in %APPDATA%\\rustypop. Starting with Windows is off until you turn it on.",
+      "usage": "Click Open: RustyPop waits beside the clock and shows its settings the first time. Connect something, or choose See a demo. A click on the icon beside the clock opens the settings; a right click lets you pause it or quit.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/GermanAndresLopez/rustypop/v0.1.0/assets/store-cards.png",
+        "https://raw.githubusercontent.com/GermanAndresLopez/rustypop/v0.1.0/assets/store-devices.png",
+        "https://raw.githubusercontent.com/GermanAndresLopez/rustypop/v0.1.0/assets/store-styles.png",
+        "https://raw.githubusercontent.com/GermanAndresLopez/rustypop/v0.1.0/assets/en/settings-premium.png",
+        "https://raw.githubusercontent.com/GermanAndresLopez/rustypop/v0.1.0/assets/en/introduction.png"
+      ],
+      "locales": {
+        "es-419": {
+          "summary": "Una tarjeta 3D animada durante unos segundos cuando se conecta un aparato",
+          "description": "Conecta unos auriculares Bluetooth, un mando, una memoria USB o un ratón y durante unos segundos aparece una pequeña tarjeta con un modelo 3D animado, el nombre y, si el aparato lo informa, la batería o el espacio libre. 15 modelos en cuatro estilos (Premium, Retro, Arcilla, Holograma), seis fondos, sonidos propios y ajustes para cada tipo y cada aparato. Sigue el tema, el color de énfasis, la fuente, el tamaño del texto, el idioma y HyperGlass de rustyfiles. Escrito en Rust: ocupa unos 5 MB mientras espera y no usa CPU; todo lo 3D vive en un proceso aparte que termina con la tarjeta. No usa la red ni necesita permisos de administrador. Guarda sus ajustes en %APPDATA%\\rustypop. Iniciar con Windows está desactivado hasta que tú lo actives.",
+          "usage": "Pulsa Abrir: RustyPop espera junto al reloj y la primera vez muestra sus ajustes. Conecta algo, o elige Ver una demo. Un clic en el icono junto al reloj abre los ajustes; el clic derecho permite pausarlo o salir."
+        },
+        "es-ES": {
+          "summary": "Una tarjeta 3D animada durante unos segundos cuando se conecta un aparato",
+          "description": "Conecta unos auriculares Bluetooth, un mando, una memoria USB o un ratón y durante unos segundos aparece una pequeña tarjeta con un modelo 3D animado, el nombre y, si el aparato lo informa, la batería o el espacio libre. 15 modelos en cuatro estilos (Premium, Retro, Arcilla, Holograma), seis fondos, sonidos propios y ajustes para cada tipo y cada aparato. Sigue el tema, el color de énfasis, la fuente, el tamaño del texto, el idioma y HyperGlass de rustyfiles. Escrito en Rust: ocupa unos 5 MB mientras espera y no usa CPU; todo lo 3D vive en un proceso aparte que termina con la tarjeta. No usa la red ni necesita permisos de administrador. Guarda sus ajustes en %APPDATA%\\rustypop. Iniciar con Windows está desactivado hasta que tú lo actives.",
+          "usage": "Pulsa Abrir: RustyPop espera junto al reloj y la primera vez muestra sus ajustes. Conecta algo, o elige Ver una demo. Un clic en el icono junto al reloj abre los ajustes; el clic derecho permite pausarlo o salir."
+        }
+      }
     }
   ]
 }

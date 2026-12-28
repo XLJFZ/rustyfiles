@@ -411,13 +411,28 @@ pub fn connect() -> Result<Rpc, Unavailable> {
     cmd.env_remove("RUSTYFILES_CONFIG_DIR");
     cmd.spawn().map_err(|e| Unavailable::NoAnswer(format!("{}: {e}", exe.display())))?;
     let until = Instant::now() + Duration::from_secs(15);
+    let mut refused = None;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(150));
-        if let Some(r) = read_rpc(&dir).filter(answers) {
-            return Ok(r);
+        if let Some(r) = read_rpc(&dir) {
+            let answer = r.call("aria2.getVersion", vec![]);
+            if is_there(&answer) {
+                return Ok(r);
+            }
+            refused = answer.err();
         }
     }
-    Err(Unavailable::NoAnswer("hyperdownload did not start".into()))
+    Err(Unavailable::NoAnswer(not_reached(refused.as_deref())))
+}
+
+/// What is said after the wait. The add-on writes `rpc.json` once it listens, so with a `refused` answer it did start and something on
+/// this PC stands between (a program that changes connections did, Discord 2026-12-28): "did not start" alone sent people looking for
+/// the wrong thing. Pure.
+fn not_reached(refused: Option<&str>) -> String {
+    match refused {
+        Some(e) => format!("hyperdownload started, but rustyfiles cannot reach it on 127.0.0.1 ({e}). A VPN, a proxy or a DPI bypass program may be in the way."),
+        None => "hyperdownload did not start".into(),
+    }
 }
 
 /// Downloads in progress by their unfinished file (`<file>.hdpart`): the share done, for that file's icon in its folder.
@@ -870,6 +885,13 @@ mod tests {
         assert_eq!((s.status.as_str(), s.total, s.done, s.speed), ("active", 1000, 250, 50));
         assert_eq!(s.path, Some(PathBuf::from("C:\\d\\a.zip")));
         assert_eq!(seen(&json!({ "files": [{ "path": "" }] })).path, None);
+    }
+
+    #[test]
+    fn an_add_on_that_started_but_cannot_be_reached_says_so() {
+        assert_eq!(not_reached(None), "hyperdownload did not start");
+        let text = not_reached(Some("io: Connection refused"));
+        assert!(text.contains("started, but") && text.contains("io: Connection refused"), "{text}");
     }
 
     #[test]

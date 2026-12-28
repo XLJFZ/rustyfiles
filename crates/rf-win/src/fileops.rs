@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_REQUIRES_ELEVATION, COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
+    COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_REQUIRES_ELEVATION, COPYENGINE_E_USER_CANCELLED, COPYENGINE_S_MERGE, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
     FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation,
     IShellItem, IShellItemArray, SHCreateItemFromParsingName,
 };
@@ -277,7 +277,7 @@ pub(crate) fn delete_array_pass(items: &IShellItemArray, flags: u32) -> anyhow::
     let op = new_op(flags)?;
     let tracker = quiet_tracker();
     let life = Life::new();
-    let sink: IFileOperationProgressSink = Sink { tracker: tracker.clone(), last: std::sync::Mutex::new((0, 0)), life }.into();
+    let sink: IFileOperationProgressSink = Sink { tracker: tracker.clone(), last: std::sync::Mutex::new((0, 0)), brought: Default::default(), life }.into();
     let cookie = unsafe { op.Advise(&sink)? };
     let res = (|| -> anyhow::Result<DeleteArrayPass> {
         unsafe { op.DeleteItems(items)? };
@@ -516,27 +516,67 @@ pub fn delete(paths: &[PathBuf], permanent: bool) -> anyhow::Result<bool> {
     delete_through_engine(paths, permanent, flags, quiet_tracker())
 }
 
+/// A path can disappear between selecting it and building the shell's queue. Returning on the
+/// first error loses both the items already queued and every item after it.
+fn delete_batch(
+    paths: &[PathBuf], tracker: &Tracker, life: &Life,
+    mut queue: impl FnMut(&Path) -> anyhow::Result<()>,
+    perform: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    let mut queued = false;
+    let mut failed = None;
+    for p in paths {
+        if stopped_while_preparing(tracker, life) {
+            return Ok(false);
+        }
+        match queue(p) {
+            Ok(()) => queued = true,
+            Err(e) if e.downcast_ref::<windows::core::Error>().is_some_and(|e| declined(e.code()) || e.code() == E_ABORT) => return Ok(false),
+            // Only a missing disk item is already done. A phone's parsing name is no file path.
+            Err(_) if p.is_absolute() && exact(p).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(e) => {
+                failed.get_or_insert_with(|| e.context(p.display().to_string()));
+            }
+        }
+        life.beat();
+    }
+    if stopped_while_preparing(tracker, life) || (queued && !perform()?) {
+        return Ok(false);
+    }
+    failed.map_or(Ok(true), Err)
+}
+
 /// The engine part of every delete. With no shell: a permanent delete is our own parallel delete alone (what it cannot remove is an
 /// error that says so), the Recycle Bin is refused.
 fn delete_through_engine(paths: &[PathBuf], permanent: bool, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     // An item named like a device (`nul`) or with a dot or a space at its end is removed here by its `\\?\` name: neither the engine
     // nor a plain file call reaches it ([`device_named`], [`exact`]). Only for a permanent delete: the engine cannot recycle it.
-    let rest: Vec<PathBuf>;
-    let paths = if permanent && paths.iter().any(|p| look_alike(p)) {
+    if permanent && paths.iter().any(|p| look_alike(p)) {
+        let mut failed = None;
         for p in paths.iter().filter(|p| look_alike(p)) {
-            remove_exactly(p)?;
+            if tracker.stopped() {
+                return Ok(false);
+            }
+            if let Err(e) = remove_exactly(p) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    failed.get_or_insert_with(|| anyhow::Error::from(e).context(p.display().to_string()));
+                }
+                continue;
+            }
             if let Some(dir) = p.parent() {
                 crate::shell::notify_updated(dir);
             }
         }
-        rest = paths.iter().filter(|p| !look_alike(p)).cloned().collect();
-        if rest.is_empty() {
-            return Ok(true);
+        let rest: Vec<_> = paths.iter().filter(|p| !look_alike(p)).cloned().collect();
+        if !rest.is_empty() && !delete_regular(&rest, permanent, flags, tracker)? {
+            return Ok(false);
         }
-        &rest[..]
-    } else {
-        paths
-    };
+        return failed.map_or(Ok(true), Err);
+    }
+    delete_regular(paths, permanent, flags, tracker)
+}
+
+fn delete_regular(paths: &[PathBuf], permanent: bool, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let op_kind = if permanent { Op::PermanentDelete } else { Op::RecycleDelete };
     if guard::plan(op_kind, guard::shell_present()) == Plan::Own {
         let threads = crate::fastdelete::threads_for(paths);
@@ -552,14 +592,10 @@ fn delete_through_engine(paths: &[PathBuf], permanent: bool, flags: u32, tracker
         let paths = paths.to_vec();
         engine(op_kind, move |life| {
             let op = new_op(flags)?;
-            for p in &paths {
-                if stopped_while_preparing(&tracker, &life) {
-                    return Ok(false);
-                }
-                unsafe { op.DeleteItem(&item(p)?, None)? };
-                life.beat();
-            }
-            perform_tracked(&op, tracker, life)
+            delete_batch(&paths, &tracker, &life,
+                |p| unsafe { op.DeleteItem(&item(p)?, None).map_err(Into::into) },
+                || perform_tracked(&op, tracker.clone(), life.clone()),
+            )
         })
     };
     // (to the Recycle Bin: what the bin will not take is asked about, never deleted for good on the app's own "yes", issue 3806)
@@ -952,6 +988,8 @@ fn item_path(it: &IShellItem) -> Option<PathBuf> {
 struct Sink {
     tracker: Arc<Tracker>,
     last: std::sync::Mutex<(u32, u32)>,
+    /// Where the items this job brought are now ([`Sink::arrived`]).
+    brought: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// Raised at the engine's first sign of life (see `engine_guard::supervise`).
     life: Arc<Life>,
 }
@@ -979,6 +1017,24 @@ impl Sink {
             }
         }
     }
+    /// [`Sink::record`] for a copy or a move: only what is new at the destination, as Undo takes all of it away. A folder that was
+    /// there and took the new items in is told as done like them, with a code of its own, and the items in it follow one by one: undone
+    /// with them, it took the files along that had been there before. What lies in a folder that arrived as a whole goes with that one.
+    fn arrived(&self, hr: HRESULT, src: Ref<IShellItem>, created: Ref<IShellItem>) {
+        if hr == COPYENGINE_S_MERGE {
+            return;
+        }
+        if hr.is_ok()
+            && let Some(to) = created.as_ref().and_then(item_path)
+        {
+            let mut brought = self.brought.lock().unwrap();
+            if to.ancestors().skip(1).any(|d| brought.contains(d)) {
+                return;
+            }
+            brought.insert(to);
+        }
+        self.record(hr, src, created);
+    }
     fn item(&self, item: Ref<IShellItem>) {
         if let Some(it) = item.as_ref() {
             if let Ok(name) = unsafe { it.GetDisplayName(SIGDN_NORMALDISPLAY) } {
@@ -1003,9 +1059,9 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         self.check()
     }
     fn PreMoveItem(&self, _f: u32, item: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR) -> windows_core::Result<()> { self.item(item); self.check() }
-    fn PostMoveItem(&self, _f: u32, i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, c: Ref<IShellItem>) -> windows_core::Result<()> { self.record(hr, i, c); self.check() }
+    fn PostMoveItem(&self, _f: u32, i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, c: Ref<IShellItem>) -> windows_core::Result<()> { self.arrived(hr, i, c); self.check() }
     fn PreCopyItem(&self, _f: u32, item: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR) -> windows_core::Result<()> { self.item(item); self.check() }
-    fn PostCopyItem(&self, _f: u32, i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, c: Ref<IShellItem>) -> windows_core::Result<()> { self.record(hr, i, c); self.check() }
+    fn PostCopyItem(&self, _f: u32, i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, c: Ref<IShellItem>) -> windows_core::Result<()> { self.arrived(hr, i, c); self.check() }
     fn PreDeleteItem(&self, f: u32, item: Ref<IShellItem>) -> windows_core::Result<()> {
         // an item the bin will not take is not deleted for good here: it is noted and the pass ends (`recycle_asking`). Ends: the
         // whole operation is CANCELLED, and so is every item after it. A plain failure (E_FAIL) let the engine go on and try the same
@@ -1044,7 +1100,10 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 
 /// Performs the operation with the progress sink attached. Ok(true) when everything completed, Ok(false) when the user cancelled part of it.
 fn perform_tracked(op: &IFileOperation, tracker: Arc<Tracker>, life: Arc<Life>) -> anyhow::Result<bool> {
-    let sink: IFileOperationProgressSink = Sink { tracker: tracker.clone(), last: std::sync::Mutex::new((0, 0)), life: life.clone() }.into();
+    // (what an earlier pass of the same job brought counts too, by the long names, which are what this engine reports)
+    let earlier: Vec<PathBuf> = tracker.results.lock().unwrap().iter().map(|(_, to)| to.clone()).collect();
+    let brought = std::sync::Mutex::new(crate::wide::long_names(&earlier).into_iter().collect());
+    let sink: IFileOperationProgressSink = Sink { tracker: tracker.clone(), last: std::sync::Mutex::new((0, 0)), brought, life: life.clone() }.into();
     let cookie = unsafe { op.Advise(&sink)? };
     let r = life.while_working(&tracker.cancel, || -> anyhow::Result<bool> {
         unsafe {
@@ -1138,6 +1197,7 @@ pub fn refuse_into_own_folder(sources: &[PathBuf], dest_dir: &Path) -> anyhow::R
 /// `transfer` with in-app progress (no shell progress window).
 pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     refuse_into_own_folder(sources, dest_dir)?;
+    crate::fastcopy::make_again(dest_dir);
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
     if kind == Transfer::Move && same_dir {
         return Ok(true);
@@ -1306,6 +1366,77 @@ mod tests {
             let _ = std::process::Command::new("cmd").args(["/C", "rmdir"]).arg(&link).output();
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delete_batch_keeps_both_neighbors_of_a_missing_item() {
+        let d = scratch("delete-batch");
+        let paths = [d.join("first"), d.join("gone/file"), d.join("last")];
+        std::fs::write(&paths[0], b"a").unwrap();
+        std::fs::create_dir(&paths[2]).unwrap();
+        let mut queued = Vec::new();
+        let mut ran = false;
+        let done = delete_batch(&paths, &quiet_tracker(), &Life::new(), |p| {
+            std::fs::symlink_metadata(p)?;
+            queued.push(p.to_owned());
+            Ok(())
+        }, || { ran = true; Ok(true) });
+        assert!(done.unwrap() && ran);
+        assert_eq!(queued, [paths[0].clone(), paths[2].clone()]);
+        assert!(delete_batch(&paths[1..2], &quiet_tracker(), &Life::new(), |_| anyhow::bail!("gone"),
+            || panic!("an empty queue must not run")).unwrap());
+
+        let denied = d.join("denied");
+        std::fs::write(&denied, b"b").unwrap();
+        let paths = [paths[0].clone(), denied, paths[2].clone()];
+        let mut seen = Vec::new();
+        let mut ran = false;
+        let err = delete_batch(&paths, &quiet_tracker(), &Life::new(), |p| {
+            if p == paths[1] { anyhow::bail!("access denied"); }
+            seen.push(p.to_owned());
+            Ok(())
+        }, || { ran = true; Ok(true) }).unwrap_err();
+        assert!(ran && format!("{err:#}").contains("access denied"));
+        assert_eq!(seen, [paths[0].clone(), paths[2].clone()]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn delete_batch_stops_on_cancel_even_with_items_queued() {
+        let paths = [PathBuf::from("first"), PathBuf::from("second")];
+        let t = quiet_tracker();
+        let done = delete_batch(&paths, &t, &Life::new(), |p| {
+            assert_eq!(p, paths[0]);
+            t.cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        }, || panic!("cancelled"));
+        assert!(!done.unwrap());
+    }
+
+    #[test]
+    fn delete_batch_skips_a_missing_exact_name_and_keeps_its_neighbor() {
+        let d = scratch("missing-dot");
+        let keep = d.join("notes");
+        let remove = d.join("other");
+        std::fs::write(&keep, b"keep").unwrap();
+        std::fs::write(&remove, b"other").unwrap();
+        guard::with_no_shell(|| {
+            assert!(delete_tracked(&[d.join("notes."), remove.clone()], true, quiet_tracker()).unwrap());
+        });
+        assert!(!remove.exists() && keep.exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    #[ignore] // needs the Windows shell
+    fn the_shell_deletes_both_sides_of_a_missing_path() {
+        let d = scratch("missing-between");
+        let paths = [d.join("first.txt"), d.join("gone/file.txt"), d.join("last")];
+        std::fs::write(&paths[0], b"a").unwrap();
+        std::fs::create_dir(&paths[2]).unwrap();
+        assert!(guard::shell_present());
+        assert!(delete_tracked(&paths, true, quiet_tracker()).unwrap());
+        std::fs::remove_dir(d).unwrap();
     }
 
     /// Issue 3622: a quiet pass the engine aborted over an item that needs administrator rights (or one in use) is not final: the
@@ -1504,6 +1635,60 @@ mod tests {
             std::fs::create_dir_all(d.join("dst")).unwrap();
         }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Ctrl+Z after a folder went into one of its name took the whole folder away, with the files that were there before.
+    #[test]
+    fn undo_knows_only_what_a_merge_brought() {
+        if guard::not_run_without_shell("fileops::tests::undo_knows_only_what_a_merge_brought") {
+            return;
+        }
+        let write = |p: PathBuf| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+        };
+        // (with a junction in the folder our own engine leaves it to Windows' engine)
+        for (kind, own) in [(Transfer::Copy, false), (Transfer::Move, false), (Transfer::Copy, true), (Transfer::Move, true)] {
+            // (Windows' engine reports long names, and TEMP can be a short one)
+            let d = crate::wide::long_names(&[scratch(&format!("merge-{kind:?}-{own}"))]).remove(0);
+            let (from, to) = (d.join("from").join("Photos"), d.join("to").join("Photos"));
+            ["new.txt", r"both\new.txt", r"fresh\a.txt", r"fresh\in\b.txt"].map(|f| write(from.join(f)));
+            ["old.txt", r"both\old.txt"].map(|f| write(to.join(f)));
+            write(d.join("elsewhere").join("c.txt"));
+            let mut brought = vec![r"both\new.txt", "fresh", "new.txt"];
+            if own {
+                let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(from.join("link")).arg(d.join("elsewhere")).output();
+                assert!(made.unwrap().status.success());
+                brought.insert(2, "link");
+            }
+            let engine = if own { crate::fastcopy::transfer } else { transfer_tracked };
+            let t = quiet_tracker();
+            assert!(engine(kind, std::slice::from_ref(&from), &d.join("to"), t.clone()).unwrap());
+            let mut pairs = t.results.lock().unwrap().clone();
+            pairs.sort();
+            assert_eq!(pairs, brought.iter().map(|f| (from.join(f), to.join(f))).collect::<Vec<_>>(), "{kind:?}, our own engine: {own}");
+            let new = ["new.txt", r"both\new.txt", r"fresh\a.txt", r"fresh\in\b.txt"];
+            let old_there = || to.join("old.txt").exists() && to.join("both").join("old.txt").exists() && d.join("elsewhere").join("c.txt").exists();
+            assert!(new.iter().all(|f| to.join(f).exists()) && old_there());
+            // Undo: a copy goes away, a move goes back, into folders it has removed
+            for (was, is) in &pairs {
+                match kind {
+                    Transfer::Move => assert!(engine(kind, std::slice::from_ref(is), was.parent().unwrap(), quiet_tracker()).unwrap()),
+                    // (not by the bin, which is the user's own)
+                    _ if is.is_symlink() => std::fs::remove_dir(is).unwrap(),
+                    _ if is.is_dir() => std::fs::remove_dir_all(is).unwrap(),
+                    _ => std::fs::remove_file(is).unwrap(),
+                }
+            }
+            assert!(new.iter().all(|f| from.join(f).exists()) && old_there(), "{kind:?}, our own engine: {own}");
+            assert!(brought.iter().all(|f| !to.join(f).exists()));
+            // Redo: the same items once more
+            for (was, is) in &pairs {
+                assert!(engine(kind, std::slice::from_ref(was), is.parent().unwrap(), quiet_tracker()).unwrap());
+            }
+            assert!(new.iter().all(|f| to.join(f).exists() && from.join(f).exists() == (kind == Transfer::Copy)) && old_there());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
     }
 
     /// A file called `nul` (made by its `\\?\` name) was listed and could not be deleted: its plain path means the NUL device.

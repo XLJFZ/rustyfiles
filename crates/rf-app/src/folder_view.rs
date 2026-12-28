@@ -8408,13 +8408,14 @@ impl FolderView {
                 return label;
             }
             // (the name's own width, so that the marks and the name are centred together under the picture)
+            // (while renaming the box has no width of its own so the wrapper takes the room the marks leave: issue 7248)
             h_flex()
                 .w_full()
                 .justify_center()
                 .items_start()
                 .children(mark.map(|m| m.mt(px(1.))))
                 .children(sync.map(|m| m.mt(px(1.)).px_0p5()))
-                .child(div().flex_shrink_1().min_w_0().child(label))
+                .child(div().flex_shrink_1().min_w_0().when(renaming_here, |d| d.flex_1()).child(label))
                 .into_any_element()
         };
         // Settings › "Show checkboxes when selecting items" in every layout, not only Details (issues 650, 667)
