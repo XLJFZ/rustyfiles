@@ -267,6 +267,28 @@ fn mpeg2_ac3_vob() {
     check_ps("p_mpeg2_ac3.vob", v, &["-c:a", "ac3", "-b:a", "192k"], &["-f", "vob"], true, is_codec("ac3"), 1);
 }
 
+/// A concert DVD: uncompressed sound, in stereo and in 5.1.
+#[test]
+fn dvd_pcm_sounds_as_in_ffmpeg() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    let v = &["-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-g", "12"];
+    for (name, layout, n) in [("p_pcm2.vob", "stereo", 2u16), ("p_pcm6.vob", "5.1", 6)] {
+        let pan = format!("pan={layout}|{}", (0..n).map(|c| format!("c{c}={}*c0", 0.9 - 0.12 * c as f32)).collect::<Vec<_>>().join("|"));
+        let clip = make_av(name, v, &["-af", &pan, "-c:a", "pcm_s16be"], &["-f", "vob"]);
+        let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap_or_else(|e| panic!("{name}: {e}")).expect("a sound track");
+        assert_eq!((dec.info().sample_rate, dec.info().channels), (48000, n), "{name}");
+        assert!((dec.info().duration - dec.first_pts() - 3.0).abs() < 0.05, "{name}: {} s", dec.info().duration);
+        let ours = dec.decode_all().unwrap().1;
+        let raw = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&clip).args(["-f", "f32le", "-"]).output().unwrap().stdout;
+        let theirs: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(ours.len(), theirs.len(), "{name}: length");
+        assert!(ours == theirs, "{name}: samples");
+    }
+}
+
 #[test]
 fn mpeg2_mp2_mpg() {
     let v = &["-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-g", "12"];

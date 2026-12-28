@@ -54,6 +54,8 @@ use crate::settings::Settings;
 
 /// How often the islands look at the brightness behind their glass: no faster than four times a second.
 const TONE_EVERY: Duration = Duration::from_millis(250);
+/// How often an active incoming remote-desktop session is checked while HyperGlass is enabled on the Dock.
+const REMOTE_WATCH_EVERY: Duration = Duration::from_secs(2);
 
 /// How often a full-screen program on a secondary monitor is looked for (the home dock's is the system watcher's, which looks as often).
 const SECONDARY_FULLSCREEN_EVERY: Duration = Duration::from_millis(500);
@@ -141,6 +143,8 @@ pub struct Prefs {
     pub start_main_only: bool,
     /// The dock hides at the bottom edge until the pointer reaches it.
     pub autohide: bool,
+    /// ... and its band stays reserved meanwhile (`Settings::dock_autohide_keep_room`).
+    pub keep_room: bool,
     /// The islands on a solid fill, without glass.
     pub opaque: bool,
     /// The One bar's task buttons with window titles (`thin::titles_wanted`): the middle islands lay their items out again.
@@ -215,6 +219,7 @@ impl Prefs {
             search: s.dock_search,
             start_main_only: s.dock_start_main_only,
             autohide: s.dock_autohide && !s.desktop_only,
+            keep_room: s.dock_autohide_keep_room,
             opaque: s.dock_opaque || s.dock_performance,
             window_titles: super::thin::titles_wanted(s),
             opacity: s.dock_opacity.map(|v| v.min(100)),
@@ -242,9 +247,9 @@ impl Prefs {
         self.opaque || self.theme_solid
     }
 
-    /// Whether the dock keeps windows from going under it: never while it hides itself (it comes up over them).
+    /// Whether the dock keeps windows from going under it: never while it hides itself (it comes up over them), unless its room is to be kept.
     pub fn reserves(&self) -> bool {
-        self.reserve && !self.autohide && !self.desktop_only
+        self.reserve && (!self.autohide || self.keep_room) && !self.desktop_only
     }
 
     /// The side of an island (as `DockEdge::inward_margin` counts them) on which its own fill starts one pixel further in. A solid
@@ -333,7 +338,7 @@ pub struct Changes {
 pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
     Changes {
         desktop_only: old.desktop_only != new.desktop_only,
-        reserve: old.reserve != new.reserve || old.position != new.position || old.edge_gap != new.edge_gap,
+        reserve: old.reserve != new.reserve || old.keep_room != new.keep_room || old.position != new.position || old.edge_gap != new.edge_gap,
         city: old.city != new.city || old.location != new.location,
         weather_unit: old.fahrenheit != new.fahrenheit,
         size: old.size != new.size || old.position != new.position || old.other_same != new.other_same || old.other_size != new.other_size,
@@ -548,11 +553,19 @@ pub struct Host {
     wake_gen: u64,
     /// Polls backdrop brightness for adaptive tone; runs only while `Settings::dock_adaptive_tone` is on.
     tone_watch: Option<Task<()>>,
+    /// True while an active incoming remote-desktop host session forces the Dock off capture-excluded HyperGlass (#1046).
+    remote_plain: bool,
+    /// Polls for incoming remote-desktop host sessions; runs only while the Dock uses HyperGlass.
+    remote_watch: Option<Task<()>>,
 }
 
 impl Global for Host {}
 
 impl Host {
+    fn effective_plain(&self) -> bool {
+        self.prefs.effective_plain() || self.remote_plain
+    }
+
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
@@ -772,7 +785,12 @@ fn bar_offset(edge: DockEdge, (dx, dy): (i32, i32)) -> (i32, i32) {
 
 /// True when One island is active in solid/plain mode (painted natively by GPUI with square touching inner seam).
 pub fn unified_solid(cx: &App) -> bool {
-    cx.try_global::<Host>().is_some_and(|h| h.prefs.unified && (h.prefs.effective_plain() || !crate::settings::glass_available()))
+    cx.try_global::<Host>().is_some_and(|h| h.prefs.unified && (h.effective_plain() || !crate::settings::glass_available()))
+}
+
+/// True while an active incoming remote-desktop session is temporarily forcing the Dock onto its solid fill.
+pub(super) fn is_remote_plain(cx: &App) -> bool {
+    cx.try_global::<Host>().is_some_and(|h| h.remote_plain)
 }
 
 /// [`visible_glass_rect`] for the dock on this monitor.
@@ -1361,7 +1379,7 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
     super::gaps::refresh(cx);
     // (and an open panel stands on its glass: it follows the top edge)
     super::panel::side_glass_moved(mon, cx);
-    if cx.try_global::<Host>().is_some_and(|h| h.prefs.unified && !h.prefs.effective_plain()) {
+    if cx.try_global::<Host>().is_some_and(|h| h.prefs.unified && !h.effective_plain()) {
         cx.defer(super::band_backdrop::refresh);
     }
 }
@@ -1461,7 +1479,7 @@ pub fn set_middle_frame(mon: MonId, glass: &Rc<RefCell<IslandGlass>>, shape: [f3
     let (region, pill_moved, move_right, lead_moved) = {
         let Some(host) = host_mut(cx) else { return };
         let unified = host.prefs.unified;
-        let use_glass_pill = unified && !host.prefs.effective_plain() && crate::settings::glass_available();
+        let use_glass_pill = unified && !host.effective_plain() && crate::settings::glass_available();
         let edge = host.prefs.position;
         let Some(dock) = host.dock_mut(mon) else { return };
         let live = dock.geo.map(|g| {
@@ -1652,7 +1670,7 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     // a window as not seen (rf-glass `measure`), so its capture still closes after the grace and a game does not pay for them.
     let already_parked = !dock.parked.is_empty();
     let edge = host.prefs.position;
-    let glass_drawn = !host.prefs.effective_plain() && crate::settings::glass_available();
+    let glass_drawn = !host.effective_plain() && crate::settings::glass_available();
     // (Windows 10 only for now: it was tried there and nowhere else)
     let windows_10 = (1..rf_win::osver::WIN11_BUILD).contains(&rf_win::osver::build());
     let stay_parked = windows_10 && !visible && for_fullscreen && glass_drawn && !dock.tucked;
@@ -1727,7 +1745,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
     if host.prefs.desktop_only {
         return None;
     }
-    let plain = host.prefs.effective_plain();
+    let plain = host.effective_plain();
     // "Tek ada" (issues 1864, 3385): in solid mode GPUI paints the seamless unified pill directly on Middle+Right;
     // in HyperGlass mode `band_backdrop` supplies the continuous refracting glass pill behind them.
     let unified = host.prefs.unified;
@@ -1739,8 +1757,8 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
     } else {
         match host.prefs.maximized_backdrop {
             crate::settings::DockMaximizedBackdrop::Off => return None,
-            // (a followed theme without glass: the bar is as solid as its islands)
-            _ if host.prefs.theme_solid => rf_win::dock::band_backdrop::Style::Solid,
+            // (a followed theme without glass, or a remote session where glass would vanish from capture: the bar is solid too)
+            _ if host.prefs.theme_solid || host.remote_plain => rf_win::dock::band_backdrop::Style::Solid,
             crate::settings::DockMaximizedBackdrop::MergeBar => rf_win::dock::band_backdrop::Style::MergeBar,
             crate::settings::DockMaximizedBackdrop::Blur => rf_win::dock::band_backdrop::Style::Blur,
             crate::settings::DockMaximizedBackdrop::Solid => rf_win::dock::band_backdrop::Style::Solid,
@@ -2977,7 +2995,7 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                 let Some(host) = host_mut(cx) else { return false };
                 let bar_now = host.prefs.bar_slides();
                 let unified_now = host.prefs.unified || bar_now;
-                let use_glass_pill = host.prefs.unified && !host.prefs.effective_plain() && crate::settings::glass_available();
+                let use_glass_pill = host.prefs.unified && !host.effective_plain() && crate::settings::glass_available();
                 let Some(dock) = host.dock_mut(mon) else { return false };
                 if dock.slide_gen != this_slide {
                     return false;
@@ -3188,15 +3206,19 @@ fn wake_glass_poll(cx: &mut App) {
 /// (PR 1423); both from a task of the message loop, as every glass call here is made (see the module docs: letting go of the glass
 /// engine and attaching it again restyle the window, and inside an update of the app GPUI could not take the messages that brings).
 fn apply_opaque(cx: &mut App) {
-    let Some(on) = cx.try_global::<Host>().map(|h| h.prefs.effective_plain()) else { return };
-    set_plain(cx, on);
+    let Some((on, hide, zoomed)) = cx.try_global::<Host>().map(|h| {
+        (h.effective_plain(), h.prefs.hide_maximized, h.docks.iter().any(|d| super::thin::is_zoomed_on(d.id, cx)))
+    }) else {
+        return;
+    };
+    set_plain(cx, on || (hide && zoomed));
 }
 
 /// The islands go plain (no glass) while the bar's "hide when maximized" switch is on and a window is maximized: opaque, like the
 /// taskbar in TranslucentTB's normal mode, and glass again in the background. Called whenever that state may have changed.
 pub(super) fn sync_plain(cx: &mut App) {
     let Some((opaque, hide, zoomed)) = cx.try_global::<Host>().map(|h| {
-        (h.prefs.effective_plain(), h.prefs.hide_maximized, h.docks.iter().any(|d| super::thin::is_zoomed_on(d.id, cx)))
+        (h.effective_plain(), h.prefs.hide_maximized, h.docks.iter().any(|d| super::thin::is_zoomed_on(d.id, cx)))
     }) else {
         return;
     };
@@ -3205,6 +3227,84 @@ pub(super) fn sync_plain(cx: &mut App) {
         return;
     }
     set_plain(cx, on);
+}
+
+/// Watches for active incoming remote-desktop sessions (#1046) only while the Dock uses HyperGlass. When a remote session
+/// connects and HyperGlass hides windows from screen capture (`WDA_EXCLUDEFROMCAPTURE`), the Dock switches temporarily to its
+/// solid fill so it stays visible in the stream, and restores HyperGlass once the session disconnects.
+fn sync_remote_watch(cx: &mut App) {
+    let Some((want, running, was_remote_plain)) = cx.try_global::<Host>().map(|h| {
+        (
+            !h.prefs.desktop_only && !h.prefs.effective_plain() && crate::settings::glass_available(),
+            h.remote_watch.is_some(),
+            h.remote_plain,
+        )
+    }) else {
+        return;
+    };
+    if !want {
+        if running || was_remote_plain {
+            if let Some(h) = host_mut(cx) {
+                h.remote_watch = None;
+                h.remote_plain = false;
+            }
+            if was_remote_plain {
+                sync_plain(cx);
+                super::band_backdrop::on_settings(cx);
+                if cx.try_global::<Host>().is_some_and(|h| h.prefs.unified) {
+                    request_layout(cx);
+                }
+            }
+        }
+        return;
+    }
+    if running {
+        return;
+    }
+    let task = cx.spawn(async move |cx| {
+        let mut guard = rf_win::dock::remote_session::RemoteCaptureGuard::new();
+        let mut first = true;
+        loop {
+            if !first {
+                cx.background_executor().timer(REMOTE_WATCH_EVERY).await;
+            }
+            first = false;
+            let (next_guard, force_plain) = cx
+                .background_executor()
+                .spawn(async move {
+                    let on = rf_win::dock::remote_session::poll(&mut guard);
+                    (guard, on)
+                })
+                .await;
+            guard = next_guard;
+            let alive = cx.update(|cx| {
+                let Some(h) = host_mut(cx) else { return false };
+                if h.prefs.desktop_only || h.prefs.effective_plain() || !crate::settings::glass_available() {
+                    return false;
+                }
+                if h.remote_plain != force_plain {
+                    h.remote_plain = force_plain;
+                    if force_plain {
+                        log::info!("dock: remote desktop session active while glass hides from capture; switching to solid fill");
+                    } else {
+                        log::info!("dock: remote desktop session ended; restoring glass");
+                    }
+                    sync_plain(cx);
+                    super::band_backdrop::on_settings(cx);
+                    if cx.try_global::<Host>().is_some_and(|h| h.prefs.unified) {
+                        request_layout(cx);
+                    }
+                }
+                true
+            });
+            if !alive {
+                break;
+            }
+        }
+    });
+    if let Some(h) = host_mut(cx) {
+        h.remote_watch = Some(task);
+    }
 }
 
 /// Turns every island's glass off (plain) or back on; the windows paint again afterwards.
@@ -3507,6 +3607,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     // (read by every island's next look at its backdrop)
     super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
     sync_tone_watch(cx);
+    sync_remote_watch(cx);
     // the published calendar's events follow its address (fetched again only when it changed)
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
     // (the previews' size is read when one opens)
@@ -4024,6 +4125,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         last_primary: rf_win::dock::primary_monitor(),
         wake_gen: 0,
         tone_watch: None,
+        remote_plain: false,
+        remote_watch: None,
     };
     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass
     // is told where it is in its window now, before it starts: it never covers the whole window, not even for a frame.
@@ -4070,6 +4173,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     sync_autohide(cx);
     // adaptive tone's watch (nothing runs while the setting is off)
     sync_tone_watch(cx);
+    sync_remote_watch(cx);
     // the screen's bottom corners: Start and Show desktop
     super::corners::start(cx);
     // the room between the islands as a right-click target (nothing runs while the setting is off)
@@ -4568,7 +4672,7 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
+        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, keep_room: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
     }
 
     fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {
@@ -4714,6 +4818,13 @@ mod tests {
         assert!(p.reserves());
         p.autohide = true;
         assert!(!p.reserves());
+        // unless its room is kept: the band stays, and turning the switch tells the bands again
+        let hidden = p.clone();
+        p.keep_room = true;
+        assert!(p.reserves());
+        assert!(changes(&hidden, &p).reserve);
+        p.reserve = false;
+        assert!(!p.reserves(), "windows may go under the dock: there is no room to keep");
     }
 
     #[test]

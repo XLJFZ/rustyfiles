@@ -61,6 +61,31 @@ pub fn is_online_only_path(path: &Path) -> bool {
     a != INVALID_FILE_ATTRIBUTES && crate::propcols::is_online_only(a)
 }
 
+/// Picture types that Windows has no thumbnails for: a folder of renders and textures showed nothing but icons.
+const OWN_PICTURES: [&str; 8] = ["exr", "hdr", "tga", "qoi", "pbm", "pgm", "ppm", "pnm"];
+
+/// Whether a file of this name is one of them.
+pub fn is_own_picture(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| OWN_PICTURES.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// A maker of their thumbnails in a process of its own, which the program registers.
+///
+/// WHY not here: this runs for files that nobody opened, the release build ends on a panic, and their readers have seen far fewer broken
+/// files than the PNG and JPEG ones. It also makes one picture at a time, and a 4K EXR takes 130 MB while it is read.
+static OUTSIDE_PICTURE: std::sync::OnceLock<fn(&Path, u32) -> Option<Bgra>> = std::sync::OnceLock::new();
+
+/// Registers the maker of the thumbnails of [`OWN_PICTURES`] (once; a second call is ignored).
+pub fn set_outside_picture(f: fn(&Path, u32) -> Option<Bgra>) {
+    let _ = OUTSIDE_PICTURE.set(f);
+}
+
+/// Such a file's thumbnail made in this process, for the helper that is asked by [`set_outside_picture`]'s maker; `None` for a file of
+/// any other type. Blocking.
+pub fn own_picture_here(path: &Path, size: u32) -> Option<Bgra> {
+    is_own_picture(path).then(|| crate::look::decode::own_picture_thumbnail(path, size)).flatten()
+}
+
 /// Whether the shell has a thumbnail provider for files of this extension (lower case, no dot): one a program registered for the
 /// type itself, for its class or for its kind. Read from the registry once for each extension and remembered until the program ends
 /// (a provider installed meanwhile is seen after a restart).
@@ -70,6 +95,9 @@ pub fn is_online_only_path(path: &Path) -> bool {
 /// showed its picture.
 pub fn has_provider(ext: &str) -> bool {
     static KNOWN: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
+    if OWN_PICTURES.contains(&ext) {
+        return true;
+    }
     if ext.is_empty() || ext.len() > 32 || !ext.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '+' | '~')) {
         return false;
     }
@@ -422,6 +450,13 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         if in_burst() && crate::pane_picture::handles(path) && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size) {
             return Ok(b);
         }
+    }
+    // A picture type Windows has no thumbnails for. A file we cannot read is left to the shell: another program may know it.
+    if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        && is_own_picture(path)
+        && let Some(b) = OUTSIDE_PICTURE.get().and_then(|make| make(path, size))
+    {
+        return Ok(b);
     }
     // A customised folder's icon straight from the file its desktop.ini names. The shell keeps a folder's desktop.ini in this
     // process: asked again after the icon was changed a second time, it gave the first icon back (issue 65). A file that gives no
@@ -1531,6 +1566,13 @@ fn make_or_read_with_cache(
     if matches!(req.kind, Kind::Cloud) || (!matches!(req.kind, Kind::Icon) && is_online_only_path(&req.path)) {
         return make();
     }
+    // The icon that stands in for the picture of such a file is not kept: its maker may only have been busy, or ended by the file
+    // before, and a kept icon would stay until the file changes.
+    if matches!(req.kind, Kind::Thumbnail) && is_own_picture(&req.path) && !req.path.is_dir() {
+        let only = Request { path: req.path.clone(), kind: Kind::ThumbnailOnly, ..*req };
+        return make_or_read_with_cache(&only, disk_key)
+            .or_else(|| get_image(&req.path, req.size, Kind::Icon).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit)))));
+    }
     let dir_gen = req.path.parent().map(|dir| {
         picture_generation(dir, req.path.file_name().and_then(|s| s.to_str()).unwrap_or(""))
     }).unwrap_or(0);
@@ -2014,6 +2056,65 @@ mod tests {
         assert!(!super::is_common_picture(Path::new("c.mp4")) && !super::is_common_picture(Path::new("d")));
     }
 
+    #[test]
+    fn a_picture_type_windows_does_not_know_gets_a_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("rf-own-types-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in super::OWN_PICTURES {
+            let file = dir.join(format!("a.{}", ext.to_uppercase()));
+            let picture = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(200, 100, image::Rgb([200, 120, 40])));
+            let picture = match ext {
+                "exr" | "hdr" => image::DynamicImage::ImageRgb32F(picture.into_rgb32f()),
+                "pbm" | "pgm" => image::DynamicImage::ImageLuma8(picture.into_luma8()),
+                _ => picture,
+            };
+            picture.save_with_format(&file, image::ImageFormat::from_extension(ext).unwrap()).unwrap();
+            let b = super::own_picture_here(&file, 64).expect(ext);
+            assert_eq!((b.width, b.height, b.data[3]), (64, 32, 255), "{ext}");
+            // a file cut in the middle is no picture, or what there is of it, and never more than that
+            let bytes = std::fs::read(&file).unwrap();
+            for part in [0, 7, 20, bytes.len() / 2] {
+                std::fs::write(&file, &bytes[..part]).unwrap();
+                let _ = super::own_picture_here(&file, 64);
+            }
+        }
+        std::fs::write(dir.join("a.txt"), "no picture").unwrap();
+        assert!(super::own_picture_here(&dir.join("a.txt"), 64).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The icon shown for want of a picture is not written to the disk, where it would stay; a picture is.
+    #[test]
+    fn an_icon_is_not_kept_for_a_picture_type_windows_does_not_know() {
+        use super::{Arc, Kind, Request};
+        let dir = std::env::temp_dir().join(format!("rf-own-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::set_outside_picture(super::own_picture_here);
+        let (good, bad) = (dir.join("good.exr"), dir.join("bad.exr"));
+        image::DynamicImage::new_rgb32f(400, 200).save_with_format(&good, image::ImageFormat::OpenExr).unwrap();
+        std::fs::write(&bad, "no picture").unwrap();
+        let store = Arc::new(crate::thumb_disk::Store::new(dir.join("kept"), 16 << 20));
+        let ask = |file: &Path| {
+            let req = Request::new(1, file.to_path_buf(), 64, Kind::Thumbnail);
+            super::make_or_read_with_cache(&req, |path, px, fit, kind| Some((store.clone(), crate::thumb_disk::Key::new(path, 1, 1, px, fit, kind))))
+        };
+        let kept = |file: &Path| (0..=20).any(|kind| store.get(&crate::thumb_disk::Key::new(file, 1, 1, 64, 0, kind)).is_some());
+        let icon = ask(&bad).expect("the icon of its type");
+        assert_eq!(icon.width, icon.height);
+        let picture = ask(&good).unwrap();
+        assert_eq!((picture.width, picture.height), (64, 32));
+        // (the writer works through its list in order: once the picture is there, the icon would be too)
+        let started = std::time::Instant::now();
+        while !kept(&good) && started.elapsed().as_secs() < 10 {
+            // (a picture made in under two milliseconds is not written)
+            let _ = ask(&good);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(kept(&good) && !kept(&bad));
+        // (the writer may still be busy with another copy of the picture)
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Issue 5483: a folder is judged by the files directly in it, as the shell draws only those on its preview.
     #[test]
     fn a_folder_with_a_file_of_a_foreign_provider_is_told_from_one_without() {
@@ -2197,6 +2298,8 @@ mod tests {
         // (Windows registers one for its own picture types; nothing does for a type nobody knows, a name that is no extension, or none)
         assert!(super::has_provider("jpg"), "{:?}", super::provider_of("jpg"));
         assert!(!super::has_provider("rustyfiles-another-unknown-type"));
+        // (Windows has none for these; we make them)
+        assert!(super::has_provider("exr") && super::has_provider("tga"));
         assert!(!super::has_provider(""));
         assert!(!super::has_provider(r"a\b"));
         // what this machine says about the types the list never asked for (printed for a look: `-- --nocapture`)

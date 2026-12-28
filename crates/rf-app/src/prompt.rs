@@ -848,6 +848,11 @@ impl Render for DialogView {
         });
         let room = if windowed && cfg!(windows) { window.display(cx).map(|d| d.visible_bounds().size.height) } else { None };
         let (settled, keep_top) = (self.anchor.clone(), self.body.is_some());
+        // What is between the title and the buttons scrolls when the dialog would be taller than its window, or than the screen for a
+        // window of its own: a list of thirty errors pushed the title and OK out of sight.
+        let limited = !windowed || room.is_some();
+        let title_only = self.message.is_none() && self.input.is_none() && self.textarea.is_none() && self.body.is_none()
+            && self.error.is_none() && choice_rows.is_empty() && self.checks.is_empty();
         div()
             .id("dialog-layer")
             .absolute()
@@ -898,9 +903,7 @@ impl Render for DialogView {
                 v_flex()
                     .relative()
                     .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
-                    // in a small window the body scrolls and the buttons stay in sight
-                    .when(held, |d| d.max_h(window.viewport_size().height - px(CARD_MARGIN)))
-                    // a window of its own is no taller than the screen's free area: there too the body scrolls
+                    .when(!windowed, |d| d.max_h(window.viewport_size().height - px(CARD_MARGIN)))
                     .when_some(room, |d, h| d.max_h(h))
                     .bg(p.popup_fill(self.surface, self.glass.as_ref()))
                     .when(!windowed, |d| rf_ui::tokens::raised(d).border_color(p.border))
@@ -920,16 +923,20 @@ impl Render for DialogView {
                     .children(self.rich.as_ref().map(|r| {
                         div()
                             .id("dlg-rich")
-                            .when(room.is_some(), |d| d.min_h_0().overflow_y_scroll())
+                            .when(limited, |d| d.min_h_0().overflow_y_scroll())
                             .child(rich_body(&self.title, self.message.clone(), r, &p))
                     }))
                     .when(self.rich.is_none(), |d| d.child(
+                        div().flex_shrink_0().px_6().pt_6().map(|d| if title_only { d.pb_6() } else { d.pb_3() })
+                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone())),
+                    ))
+                    .when(self.rich.is_none() && !title_only, |d| d.child(
                         v_flex()
                             .id("dlg-content")
-                            .when(held || room.is_some(), |d| d.min_h_0().overflow_y_scroll())
-                            .p_6()
+                            .when(limited, |d| d.min_h_0().overflow_y_scroll())
+                            .px_6()
+                            .pb_6()
                             .gap_3()
-                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
                             .children(self.message.clone().map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
                             .children(self.input.as_ref().map(|i| text_box(i, self.masked, None, if self.error.is_some() { p.danger } else { p.accent }, &p)))
                             .children(self.textarea.as_ref().map(|t| {

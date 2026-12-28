@@ -558,6 +558,16 @@ pub fn items_selected(n: usize) -> String {
     counted(n, "{n} öğe seçildi", "@selected_one", "@selected_other", "{n} item selected", "{n} items selected")
 }
 
+/// "4 klasör" / "4 folders".
+pub fn folders(n: usize) -> String {
+    counted(n, "{n} klasör", "@folders_one", "@folders_other", "{n} folder", "{n} folders")
+}
+
+/// "24 dosya" / "24 files".
+pub fn files(n: usize) -> String {
+    counted(n, "{n} dosya", "@files_one", "@files_other", "{n} file", "{n} files")
+}
+
 #[macro_export]
 macro_rules! t {
     ($s:literal) => {

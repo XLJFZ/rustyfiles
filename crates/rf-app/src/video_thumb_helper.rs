@@ -4,13 +4,14 @@
 //! WHY ITS OWN PROCESS. The release profile aborts on a panic, and a graphics driver can crash outright: whichever of them happens
 //! while a file is decoded ends only this process, and the file manager shows the shell's thumbnail for that file.
 //!
-//! It also asks the shell for the picture of a folder or a PDF, so that another program's thumbnail provider is loaded here and not into
+//! It also makes the thumbnails of picture types that Windows has none for (EXR, HDR, TGA…), and
+//! asks the shell for the picture of a folder or a PDF, so that another program's thumbnail provider is loaded here and not into
 //! the file manager (issue 5483).
 //!
 //! WHAT IT CAN DO. Only what its parent asks on stdin, one request after another: read the named file (read only), answer on stdout.
 //! It writes no file, opens no window, makes no connection, and logs nothing (stdout is the protocol). Nobody else can talk to it: its
 //! stdin and stdout are the anonymous pipes of the process that started it. It still looks at what it is asked: an absolute path of a
-//! file (not a device or a pipe) with the extension of a container it reads, of a PDF or of a folder, and a size within limits.
+//! file (not a device or a pipe) with the extension of a container or a picture it reads, of a PDF or of a folder, and a size within limits.
 //!
 //! LIFETIME. It keeps its GPU device and compiled shaders between requests (the point of a helper over a process per file). It ends
 //! when stdin closes or holds a request it cannot read (the reading thread ends the process even while a decode hangs), and after
@@ -89,6 +90,7 @@ pub fn run() -> i32 {
         let size = size.clamp(16, 1024);
         let work = || match place {
             Some(place) => frame(&mut converters, &mut held, &path, size, place),
+            None if crate::video_thumb::is_for_picture(&path) => rf_win::thumbs::own_picture_here(&path, size),
             None if crate::video_thumb::is_for_shell(&path) => rf_win::thumbs::shell_picture_here(&path, size),
             None => make(&mut converters, &path, size),
         };
@@ -104,7 +106,7 @@ pub fn run() -> i32 {
 fn allowed(path: &Path) -> bool {
     let for_shell = crate::video_thumb::is_for_shell(path);
     path.is_absolute()
-        && (for_shell || crate::video_thumb::is_video_file(path))
+        && (for_shell || crate::video_thumb::is_for_picture(path) || crate::video_thumb::is_video_file(path))
         && !path.to_string_lossy().starts_with(r"\\.\")
         && !path.to_string_lossy().starts_with(r"\\?\GLOBALROOT")
         && std::fs::metadata(path).is_ok_and(|m| m.is_file() || for_shell)

@@ -402,8 +402,10 @@ impl Workspace {
         }
         // The look at the disk is also what tells a typed FILE from a folder (Explorer opens the file), so it does not depend on the
         // setting: with `address_commands` off only the starting of programs is dropped (`resolve_and_run`).
-        let commands = cx.global::<crate::settings::Settings>().address_commands;
-        let browse_archives = cx.global::<crate::settings::Settings>().browse_archives;
+        let s = cx.global::<crate::settings::Settings>();
+        let commands = s.address_commands;
+        let browse_archives = s.browse_archives;
+        let mount_disk_images = s.mount_disk_images_on_open;
         let command_possible = command_possible(
             matches!(loc, Location::Path(_)),
             from_completion,
@@ -421,7 +423,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let work = cx.background_spawn(async move { resolve_and_run(&text, &typed, open_dir.as_deref(), open_shell.as_ref(), commands && command_possible, browse_archives) });
+        let work = cx.background_spawn(async move { resolve_and_run(&text, &typed, open_dir.as_deref(), open_shell.as_ref(), commands && command_possible, browse_archives, mount_disk_images) });
         self.focus_active(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = work.await;
@@ -598,24 +600,32 @@ fn working_dir(open_dir: Option<&Path>) -> PathBuf {
 
 /// A typed path that names a file is opened (Explorer), unless it is an archive that opens as a folder here: that one keeps going
 /// there, as a double-click on it does (`FolderView::open_entry`).
-fn opens_as_file(p: &Path, is_file: bool, browse_archives: bool) -> bool {
-    is_file && !(browse_archives && crate::archive_view::is_browsable(p) && !crate::archive_view::runs_as_program(p))
+fn opens_as_file(p: &Path, is_file: bool, browse_archives: bool, mount_disk_images: bool) -> bool {
+    opens_as_file_with(p, is_file, browse_archives, mount_disk_images, |p| rf_win::fileactions::has_verb(p, "mount"))
+}
+
+fn opens_as_file_with(p: &Path, is_file: bool, browse_archives: bool, mount_disk_images: bool, has_mount: impl FnOnce(&Path) -> bool) -> bool {
+    is_file
+        && !(browse_archives
+            && crate::archive_view::is_browsable(p)
+            && !crate::archive_view::runs_as_program(p)
+            && !crate::archive_view::mounts_as_disk_image_with(p, mount_disk_images, has_mount))
 }
 
 /// Place or command or neither, and the starting itself. Runs on a worker thread.
-fn resolve_and_run(text: &str, typed: &Path, open_dir: Option<&Path>, open_shell: Option<&Open>, commands: bool, browse_archives: bool) -> Outcome {
+fn resolve_and_run(text: &str, typed: &Path, open_dir: Option<&Path>, open_shell: Option<&Open>, commands: bool, browse_archives: bool, mount_disk_images: bool) -> Outcome {
     let began = Instant::now();
     let intent = addrcmd::decide(text, &place_readings(typed, open_dir), &|p| path_exists_in_time(p, began));
     if !matches!(intent, Intent::Place(_)) && crate::shell_address::may_be(typed) && let Some(loc) = shell_place_in_time(text, open_shell) {
         return match loc {
             // (`This PC\Data (D:)\note.txt` is a path after all)
-            Location::Path(p) if opens_as_file(&p, path_is_file_in_time(&p, Instant::now()), browse_archives) => Outcome::File(p),
+            Location::Path(p) if opens_as_file(&p, path_is_file_in_time(&p, Instant::now()), browse_archives, mount_disk_images) => Outcome::File(p),
             loc => Outcome::Shell(loc),
         };
     }
     match intent {
         Intent::Place(p) => {
-            if opens_as_file(&p, path_is_file_in_time(&p, began), browse_archives) { Outcome::File(p) } else { Outcome::Go(p) }
+            if opens_as_file(&p, path_is_file_in_time(&p, began), browse_archives, mount_disk_images) { Outcome::File(p) } else { Outcome::Go(p) }
         }
         Intent::Neither => Outcome::Neither,
         Intent::Command(_) if !commands => Outcome::Neither,
@@ -728,7 +738,7 @@ mod tests {
 
     fn run(text: &str, open_dir: Option<&std::path::Path>, commands: bool) -> super::Outcome {
         let Some(super::Location::Path(typed)) = super::parse_location(text) else { panic!("not a path: {text}") };
-        super::resolve_and_run(text, &typed, open_dir, None, commands, true)
+        super::resolve_and_run(text, &typed, open_dir, None, commands, true, false)
     }
 
     #[test]
@@ -821,14 +831,14 @@ mod tests {
         std::fs::create_dir_all(root.join("cmd")).unwrap();
         std::fs::create_dir_all(root.join("docs")).unwrap();
         // a folder of the same name as the program wins
-        assert!(matches!(super::resolve_and_run("cmd", std::path::Path::new("cmd"), Some(&root), None, true, true), super::Outcome::Go(p) if p == root.join("cmd")));
-        assert!(matches!(super::resolve_and_run("docs", std::path::Path::new("docs"), Some(&root), None, true, true), super::Outcome::Go(p) if p == root.join("docs")));
+        assert!(matches!(super::resolve_and_run("cmd", std::path::Path::new("cmd"), Some(&root), None, true, true, false), super::Outcome::Go(p) if p == root.join("cmd")));
+        assert!(matches!(super::resolve_and_run("docs", std::path::Path::new("docs"), Some(&root), None, true, true, false), super::Outcome::Go(p) if p == root.join("docs")));
         // an absolute place that exists
-        assert!(matches!(super::resolve_and_run(&root.to_string_lossy(), &root, None, None, true, true), super::Outcome::Go(p) if p == root));
+        assert!(matches!(super::resolve_and_run(&root.to_string_lossy(), &root, None, None, true, true, false), super::Outcome::Go(p) if p == root));
         // neither a place nor a program: nothing is started
-        assert!(matches!(super::resolve_and_run("no-such-thing-rustyfiles", std::path::Path::new("no-such-thing-rustyfiles"), Some(&root), None, true, true), super::Outcome::Neither));
-        assert!(matches!(super::resolve_and_run("https://example.com", std::path::Path::new("https://example.com"), Some(&root), None, true, true), super::Outcome::Neither));
-        assert!(matches!(super::resolve_and_run(r"Z:\no\such\dir", std::path::Path::new(r"Z:\no\such\dir"), None, None, true, true), super::Outcome::Neither));
+        assert!(matches!(super::resolve_and_run("no-such-thing-rustyfiles", std::path::Path::new("no-such-thing-rustyfiles"), Some(&root), None, true, true, false), super::Outcome::Neither));
+        assert!(matches!(super::resolve_and_run("https://example.com", std::path::Path::new("https://example.com"), Some(&root), None, true, true, false), super::Outcome::Neither));
+        assert!(matches!(super::resolve_and_run(r"Z:\no\such\dir", std::path::Path::new(r"Z:\no\such\dir"), None, None, true, true, false), super::Outcome::Neither));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -928,5 +938,23 @@ mod tests {
         assert!(!super::path_is_file_in_time(&root.join("missing.txt"), Instant::now()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_typed_iso_follows_the_mount_disk_images_setting_and_mount_verb() {
+        use std::path::Path;
+        let iso = Path::new(r"C:\Games\disc.iso");
+        let zip = Path::new(r"C:\Games\pack.zip");
+        // setting off: browses into .iso like a folder when browse_archives is on
+        assert!(!super::opens_as_file_with(iso, true, true, false, |_| true));
+        // setting on + Windows has the mount verb: opens as a file so Windows mounts it
+        assert!(super::opens_as_file_with(iso, true, true, true, |_| true));
+        // setting on + no mount verb: falls back to browsing as a folder
+        assert!(!super::opens_as_file_with(iso, true, true, true, |_| false));
+        // regular archives still browse as folders even with mount_disk_images on
+        assert!(!super::opens_as_file_with(zip, true, true, true, |_| true));
+        // with browse_archives off, both open as files
+        assert!(super::opens_as_file_with(iso, true, false, false, |_| false));
+        assert!(super::opens_as_file_with(zip, true, false, false, |_| false));
     }
 }

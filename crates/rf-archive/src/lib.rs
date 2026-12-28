@@ -4976,7 +4976,7 @@ mod tests {
         assert_eq!(fs::read(dest.join("proje/sub/deep/c.txt")).unwrap(), "çğüşiö unicode içerik".as_bytes());
         assert!(dest.join("proje/empty").is_dir());
 
-        // 4b. asked: a replaced file takes the old one's place, a replaced folder takes all of the old one's, a skipped one stays out
+        // 4b. asked: a replaced file takes the old one's place, a folder goes into the one there, a skipped one stays out
         let clashes = add_clashes(&arch, &[src.join("b.txt"), src.join("ek"), src.join("yok.txt")], "proje/sub", opts).unwrap();
         let names: Vec<(&str, bool)> = clashes.iter().map(|(n, e)| (n.as_str(), e.is_dir)).collect();
         assert_eq!(names, [("b.txt", false), ("ek", true)], "{name}");
@@ -4986,8 +4986,8 @@ mod tests {
         let st = add_with(&arch, &[src.join("b.txt"), src.join("ek")], "proje/sub", opts, &|_| Taken::Replace, &mut |_| {}, &|| false).unwrap();
         assert_eq!(st.renamed, 0, "{name}: {st:?}");
         let now = paths_of(&arch, opts);
-        assert!(now.iter().any(|p| p == "proje/sub/ek/x.txt") && !now.iter().any(|p| p == "proje/sub/ek/a.txt"), "{name}: {now:?}");
-        assert_eq!(now.len(), count - 1, "{name}: the old ek/a.txt went, nothing was doubled: {now:?}");
+        assert!(now.iter().any(|p| p == "proje/sub/ek/x.txt") && now.iter().any(|p| p == "proje/sub/ek/a.txt"), "{name}: {now:?}");
+        assert_eq!(now.len(), count, "{name}: the old ek/a.txt stayed, nothing was doubled: {now:?}");
         let st = add_with(&arch, &[src.join("b.txt")], "proje/sub", opts, &|_| Taken::Skip, &mut |_| {}, &|| false).unwrap();
         assert_eq!(st.added_files, 0, "{name}");
         let dest = out.join("d1b");

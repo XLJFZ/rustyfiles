@@ -35,6 +35,7 @@ impl Workspace {
             return (col, false);
         }
         let list: Vec<SidebarGroup> = s.sidebar_groups.clone();
+        let names = s.pinned_names.clone();
         let mut active_shown = false;
         let count = list.len();
         for (gi, g) in list.into_iter().enumerate() {
@@ -43,7 +44,7 @@ impl Workspace {
             if g.folded && !rail {
                 continue;
             }
-            let named: Vec<(String, &Path)> = g.folders.iter().map(|f| (rf_core::history::pin_name(f), f.as_path())).collect();
+            let named: Vec<(String, &Path)> = g.folders.iter().map(|f| (crate::places::group_folder_title(f, &names), f.as_path())).collect();
             let labels = crate::places::pin_labels(&named);
             for (j, (path, title)) in g.folders.iter().zip(labels).enumerate() {
                 let loc = Location::Path(path.clone());
@@ -229,6 +230,7 @@ impl Workspace {
             .hover(|d| d.bg(p.hover).text_color(p.text))
             .child(Icon::new(L::Plus).size(icon::SM))
             .when(!rail, |d| d.child(t!("Yeni grup")))
+            .when(self.rail_stays(cx), |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni grup"), cx)))
             .on_click(cx.listener(|_, _, window, cx| groups::new_group_dialog(Vec::new(), window, cx)))
             .into_any_element()
     }

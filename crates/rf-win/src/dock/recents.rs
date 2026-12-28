@@ -59,7 +59,22 @@ pub enum Noted {
 /// app the user chose and neither can be started from the island either.
 fn is_never_recent(text: &str) -> bool {
     let text = text.to_lowercase();
-    text.contains("lockapp") || text.contains("searchhost") || text.contains("searchapp.exe")
+    text.contains("lockapp") || text.contains("searchhost") || text.contains("searchapp.exe") || is_installer_label(&text)
+}
+
+/// Whether a program's file name (not its parent folder) or display name is an installer or uninstaller (issue 6561).
+fn is_installer_label(text: &str) -> bool {
+    let file = text.rsplit(['\\', '/']).next().unwrap_or(text);
+    let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".lnk")).unwrap_or(file);
+    if stem == "msiexec" || stem == "uninst" || stem == "setup" || stem == "install" || stem == "installer" || stem == "uninstall" || stem == "uninstaller" {
+        return true;
+    }
+    if let Some(rest) = stem.strip_prefix("unins") {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    stem.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| matches!(word, "setup" | "installer" | "uninstall" | "uninstaller" | "uninst"))
 }
 
 /// Whether the dock app is such a shell surface, by its key or its name or what it starts.
@@ -307,6 +322,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(note(&mut list, &[], 300), Noted::Apps);
         assert_eq!(keys(&list), ["a"], "dropped on note");
+    }
+
+    #[test]
+    fn installers_and_uninstallers_are_never_recent_apps() {
+        let mut list = Vec::new();
+        let items = [
+            app("msiexec", false, &[1], true),
+            app("unins000", false, &[2], true),
+            app("setup", false, &[3], true),
+            app("foo-setup", false, &[4], true),
+            app("App Installer", false, &[5], true),
+            app("Uninstall Foo", false, &[6], true),
+            app("firefox", false, &[7], true),
+        ];
+        assert_eq!(note(&mut list, &items, 100), Noted::Apps);
+        assert_eq!(keys(&list), ["firefox"]);
+        // A normal app inside a folder named "setup" is still kept.
+        assert!(!is_never_recent(r"c:\users\setup\apps\editor.exe"));
+        assert!(is_never_recent(r"c:\program files\foo\unins000.exe"));
     }
 
     #[test]

@@ -465,8 +465,8 @@ impl StartView {
                 .gap(px(4.))
                 .pb(px(14.))
                 .child(div().size(px(pane::ICON)).mb(px(6.)).flex().items_center().justify_center().child(picture))
-                .child(div().w_full().px(px(6.)).text_center().text_base().font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(title))
-                .when_some(sub, |d, s| d.child(div().w_full().px(px(6.)).text_center().text_xs().text_color(secondary).line_clamp(3).child(s))),
+                .child(div().w_full().px(px(6.)).text_center().text_base().font_weight(FontWeight::SEMIBOLD).line_clamp(2).text_ellipsis().child(title))
+                .when_some(sub, |d, s| d.child(div().w_full().px(px(6.)).text_center().text_xs().text_color(secondary).line_clamp(3).text_ellipsis().child(s))),
         );
         let info = self.pane_info(&entry);
         if !info.is_empty() {

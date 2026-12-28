@@ -1,4 +1,4 @@
-use gpui::{App, Entity, Styled, Window};
+use gpui::{App, Entity, ParentElement, SharedString, Styled, TextOverflow, Window, div};
 use rf_ui::input::InputState;
 pub use rf_ui::input::{first_strong_is_rtl, has_rtl};
 
@@ -32,6 +32,23 @@ pub fn display_path(path: &str) -> String {
     out
 }
 
+/// Puts `text` into its `cell`, at the side its line starts from. In a right-to-left window the cell is a flex row for that; a text
+/// that is itself the item of such a row never gets narrower than its line: a long name lost its beginning, without an ellipsis, or
+/// ran out of its card. In an element of its own it is cut or wrapped as the cell says.
+///
+/// The "…" of a right-to-left text is followed by a mark that keeps it at the end of the text, on the left: in the isolate of
+/// [`display_text`] it stood on the right, before the first word (issue 115). Such a text is one line here; a cell that wraps is
+/// given its lines one by one.
+pub fn at_start<E: Styled + ParentElement>(cell: E, text: impl Into<SharedString>) -> E {
+    let text = text.into();
+    let cell = if first_strong_is_rtl(&text) { cell.text_overflow(TextOverflow::Truncate("…\u{200f}".into())) } else { cell };
+    if crate::i18n::active().is_rtl() {
+        cell.flex().child(div().min_w_0().overflow_hidden().child(text))
+    } else {
+        cell.child(text)
+    }
+}
+
 pub fn display_text(text: &str) -> String {
     if text.starts_with('\u{2067}') && text.ends_with('\u{2069}') {
         return text.to_owned();
@@ -41,6 +58,19 @@ pub fn display_text(text: &str) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// What stands for the part of `name` that does not fit. The isolate of [`display_text`] makes the line run left to right, and a bare
+/// "…" went to the right of a Hebrew or Arabic name, before its first word. A right-to-left mark after it keeps it at the name's end,
+/// as the grid's own cut has it (issue 115). A name that starts in Latin letters gets the plain "…".
+fn ellipsis(name: &str) -> &'static str {
+    if first_strong_is_rtl(name) { "…\u{200f}" } else { "…" }
+}
+
+/// Puts `name`, as [`display_text`] gives it, into its `cell` on one line, cut at its end when it does not fit.
+pub fn cut_name<E: Styled + gpui::ParentElement>(cell: E, name: impl Into<gpui::SharedString>) -> E {
+    let name = name.into();
+    cell.text_overflow(gpui::TextOverflow::Truncate(ellipsis(&name).into())).child(name)
 }
 
 /// The text a rename box holds for `name` and the byte offset of the name inside it. The box holds the same isolate the
@@ -209,6 +239,19 @@ mod tests {
         assert_eq!(display_text("\u{2067}سلام\u{2069}"), "\u{2067}سلام\u{2069}");
         assert_eq!(display_text("Folder سلام"), "Folder سلام");
         assert_eq!(display_text("123 سلام"), "\u{2067}123 سلام\u{2069}");
+    }
+
+    #[test]
+    fn a_cut_right_to_left_name_ends_in_its_ellipsis() {
+        // Hebrew only; Hebrew, then Latin, with an extension; Arabic: the mark stands behind the "…"
+        for name in ["תיקייה ארוכה מאוד עם שם שלא נכנס", "דוחות Final Report 2025.pdf", "تقارير المشروع الكبير"] {
+            assert_eq!(ellipsis(name), "…\u{200f}", "{name:?}");
+            assert_eq!(ellipsis(&display_text(name)), "…\u{200f}", "{name:?}");
+        }
+        // a name that starts in Latin letters, and one without letters, are cut as they were
+        for name in ["A very long folder name.pdf", "Report דוחות.pdf", "2025-12-28"] {
+            assert_eq!(ellipsis(&display_text(name)), "…", "{name:?}");
+        }
     }
 
     #[test]

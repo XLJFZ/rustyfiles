@@ -7,7 +7,9 @@
 //! Only plain servers are asked: `\\wsl$`, `\\wsl.localhost`, `\\tsclient` (redirectors, not TCP servers), WebDAV names
 //! (`\\host@SSL\...`) and the local machine go straight to the listing. A name that does not resolve goes to the listing too: Windows
 //! then gives its own error. A server reached only over SMB over QUIC (UDP) would read as silent; pressing F5 a few seconds later
-//! asks again.
+//! asks again. A server can be serving the one connection it already has and refusing every further one (a router sharing a USB
+//! disk, a report of 2026-12-27), so a connection this PC still holds to it ([`established`]) counts as an answer — but only with a
+//! word from the host itself ([`answers_ping`]), for Windows keeps a row listed long after the other side is gone.
 //!
 //! A network drive that is not an SMB share is never asked. Cloud drives mounted through WinFsp (Filen, rclone) are network drives
 //! of a server name that exists nowhere (`\\Filen\Filen`): no machine has that name, Windows spends 2 to 4 seconds finding that
@@ -100,11 +102,28 @@ pub fn answers(server: &str) -> bool {
     answers_by(server, tcp)
 }
 
-/// One connection attempt: whether `addr` takes it within `limit`.
-type Connect = fn(std::net::SocketAddr, Duration) -> bool;
+/// What one connection attempt said: it `Took` the connection, the host `Refused` it (a word from the host itself: a dead host
+/// cannot refuse, the stack says it only for a port that answered), or it stayed `Silent`.
+enum Tried {
+    Took,
+    Refused,
+    Silent,
+}
 
-fn tcp(addr: std::net::SocketAddr, limit: Duration) -> bool {
-    TcpStream::connect_timeout(&addr, limit).is_ok()
+/// One connection attempt: what `addr` said within `limit`.
+type Connect = fn(std::net::SocketAddr, Duration) -> Tried;
+
+/// How a connection attempt ended: taking it, a refusal from the host, or neither.
+fn tried(r: std::io::Result<()>) -> Tried {
+    match r {
+        Ok(()) => Tried::Took,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Tried::Refused,
+        Err(_) => Tried::Silent,
+    }
+}
+
+fn tcp(addr: std::net::SocketAddr, limit: Duration) -> Tried {
+    tried(TcpStream::connect_timeout(&addr, limit).map(|_| ()))
 }
 
 /// [`answers`] with the connection attempt given: the tests stand in for a server that never answers, because no real address
@@ -124,7 +143,7 @@ fn answers_by(server: &str, connect: Connect) -> bool {
     ok
 }
 
-/// The question itself, on a thread of its own so a name lookup that hangs cannot hold the caller past twice [`ASK_FOR`].
+/// The question itself, on a thread of its own so a name lookup that hangs cannot hold the caller past three times [`ASK_FOR`].
 fn ask(server: &str, connect: Connect) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     let host = server.to_string();
@@ -149,20 +168,113 @@ fn ask(server: &str, connect: Connect) -> bool {
         // workgroup computer, the common case for a mapped drive) resolves over NetBIOS or LLMNR broadcast, which alone can
         // take close to ASK_FOR; taking that out of the connection's own time left as little as nothing to answer in, so a
         // server that does answer, just not inside what was left, read as silent (reported as "accessible", #4897).
-        let _ = tx.send(any_answers(candidates, ASK_FOR, connect));
+        let tried = any_answers(candidates, ASK_FOR, connect);
+        // A server can be serving the one connection it already has and refusing every further one: a router sharing a USB disk
+        // (a report of 2026-12-27: eleven mapped drives on one router, each reading "the server does not answer" while Explorer,
+        // on the living session, opened them all). Such a server shows in Windows' table of connections, its session to this PC
+        // still listed as established — but so does a server that is gone, for Windows keeps a row listed long after the other
+        // side disappeared (a NAS switched off, a dropped VPN), and the row alone would hang the listing on Windows' own
+        // timeout, the very thing this question is asked to avoid. So the row is an answer only with a word from the host itself:
+        // a refusal of the connection just attempted, or an echo answered within the same budget.
+        let v4s: Vec<std::net::Ipv4Addr> = addrs.iter().filter_map(|a| match a.ip() {
+            std::net::IpAddr::V4(v4) => Some(v4),
+            std::net::IpAddr::V6(_) => None,
+        }).collect();
+        let _ = tx.send(match tried {
+            Tried::Took => true,
+            Tried::Refused => established(&v4s, &PORTS).is_some(),
+            Tried::Silent => established(&v4s, &PORTS).is_some_and(|ip| answers_ping(ip, ASK_FOR)),
+        });
     });
     // The limit passed. With the name still being looked up nothing is known about any server: Windows takes seconds to give up
     // on a name no machine has, and that is what a cloud drive's made-up server name is. The listing goes ahead. The wait here
-    // covers a slow lookup (up to about ASK_FOR) and then the connection's own full ASK_FOR, so neither is shortchanged.
-    rx.recv_timeout(ASK_FOR * 2 + Duration::from_millis(200)).unwrap_or_else(|_| !named.load(std::sync::atomic::Ordering::Relaxed))
+    // covers a slow lookup (up to about ASK_FOR), the connection's own full ASK_FOR and an echo's, so none is shortchanged.
+    rx.recv_timeout(ASK_FOR * 3 + Duration::from_millis(200)).unwrap_or_else(|_| !named.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Whether any of `candidates` takes a TCP connection within `limit`, all tried at once: an address that never answers (a link-local
+/// The address this PC holds an established TCP connection to, when it is one of `ips` on one of `ports`: read from Windows' own
+/// table of connections, nothing goes over the network. The redirector's session to a share's server is one, so a mapped drive or
+/// a `\\server` folder being served right now has a server this PC is connected to. Only IPv4 is looked at here (`GetTcpTable`): a
+/// server on IPv6 is left to the connection question alone.
+fn established(ips: &[std::net::Ipv4Addr], ports: &[u16]) -> Option<std::net::Ipv4Addr> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetTcpTable, MIB_TCP_STATE_ESTAB, MIB_TCPTABLE};
+    let mut size = 16 * 1024u32;
+    let mut table: Vec<u64> = Vec::new();
+    for _ in 0..4 {
+        table = vec![0u64; (size as usize).div_ceil(8)];
+        // SAFETY: `table` holds `size` bytes for Windows to fill
+        let code = unsafe { GetTcpTable(Some(table.as_mut_ptr() as *mut MIB_TCPTABLE), &mut size, false) };
+        match code {
+            0 => break,
+            // ERROR_INSUFFICIENT_BUFFER: `size` now says how much it wants
+            122 => continue,
+            _ => return None,
+        }
+    }
+    // SAFETY: Windows wrote a row count and that many rows inside `table`, both read while it lives. The C struct ends in a row
+    // array of one; the rows past the first lie in the rest of the allocation.
+    unsafe {
+        let t = &*(table.as_ptr() as *const MIB_TCPTABLE);
+        for i in 0..t.dwNumEntries as usize {
+            let r = &*t.table.as_ptr().add(i);
+            // (dwRemoteAddr and the low half of dwRemotePort are in network byte order)
+            let to = std::net::Ipv4Addr::from(u32::from_be(r.dwRemoteAddr));
+            if r.Anonymous.dwState == MIB_TCP_STATE_ESTAB.0 as u32
+                && ports.contains(&u16::from_be((r.dwRemotePort & 0xffff) as u16))
+                && ips.contains(&to)
+            {
+                return Some(to);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `ip` answers an ICMP echo within `wait` (`IcmpSendEcho`): a word from the host itself, asked of a server whose
+/// session this PC still holds after the connection question came back without one. A host that is gone sends nothing, and a
+/// reply with a status other than success — a router saying "destination unreachable" — is not the host's own word. Three echoes
+/// are asked, each given a third of `wait`: as `ping` asks its four, for a link can lose a single echo (the router of the report
+/// answered in about 40 ms on a link whose new connections wait out whole seconds, and there one lost echo read a drive that was
+/// being served as "the server does not answer", 2026-12-28).
+fn answers_ping(ip: std::net::Ipv4Addr, wait: Duration) -> bool {
+    use windows::Win32::NetworkManagement::IpHelper::{IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY, IP_SUCCESS};
+    let Ok(h) = (unsafe { IcmpCreateFile() }) else { return false };
+    // (an echo with data in it, and room for the answer's record, its data and the error of an unroutable address)
+    let asked = b"rustyfiles";
+    let size = std::mem::size_of::<ICMP_ECHO_REPLY>() + asked.len() + 64;
+    let mut reply = vec![0u64; size.div_ceil(8)];
+    // (the wait of one echo is also the pause before the next: a reply comes back long before its time is up, or not at all)
+    let one = u32::try_from(wait.as_millis().div_ceil(3)).unwrap_or(u32::MAX);
+    let answered = (0..3).any(|_| {
+        // SAFETY: the handle is the one just made, the reply has room for the echo sent (the destination is in network byte order)
+        let n = unsafe {
+            IcmpSendEcho(
+                h,
+                u32::from_le_bytes(ip.octets()),
+                asked.as_ptr() as *const _,
+                asked.len() as u16,
+                None,
+                reply.as_mut_ptr() as *mut _,
+                size as u32,
+                one,
+            )
+        };
+        // SAFETY: `reply` holds the record Windows wrote for the echo just sent (nothing is read without its reply)
+        n > 0 && (unsafe { (*(reply.as_ptr() as *const ICMP_ECHO_REPLY)).Status }) == IP_SUCCESS
+    });
+    // SAFETY: the one question this handle was made for is asked and read
+    unsafe {
+        let _ = IcmpCloseHandle(h);
+    }
+    answered
+}
+
+/// The best word of `candidates` within `limit`, all tried at once: an address that never answers (a link-local
 /// IPv6 address the server does not listen on, given first by the name lookup) waits out its time without holding up the others
 /// (issue 1361: tried one after another, the first took the whole limit and a server that answered on IPv4 read as silent).
-fn any_answers(candidates: Vec<std::net::SocketAddr>, limit: Duration, connect: Connect) -> bool {
+fn any_answers(candidates: Vec<std::net::SocketAddr>, limit: Duration, connect: Connect) -> Tried {
     if candidates.is_empty() || limit.is_zero() {
-        return false;
+        return Tried::Silent;
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let n = candidates.len();
@@ -174,14 +286,17 @@ fn any_answers(candidates: Vec<std::net::SocketAddr>, limit: Duration, connect: 
     }
     drop(tx);
     let until = Instant::now() + limit;
+    let mut best = Tried::Silent;
     for _ in 0..n {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(true) => return true,
-            Ok(false) => {}
-            Err(_) => return false,
+            Ok(Tried::Took) => return Tried::Took,
+            // (a refusal from one address is still a word from the host)
+            Ok(Tried::Refused) => best = Tried::Refused,
+            Ok(Tried::Silent) => {}
+            Err(_) => return best,
         }
     }
-    false
+    best
 }
 
 // ROUTER SHARES. One request can take a whole router down, internet included: a TP-Link router sharing the USB drive plugged into it
@@ -327,13 +442,13 @@ mod tests {
 
     /// A server that never answers: the attempt waits out its whole time. Stood in for rather than reached, because a VPN or
     /// proxy on a TUN adapter answers every address itself (a TEST-NET or unused private address connected in 1 to 25 ms here).
-    fn silent(_: std::net::SocketAddr, limit: Duration) -> bool {
+    fn silent(_: std::net::SocketAddr, limit: Duration) -> Tried {
         std::thread::sleep(limit);
-        false
+        Tried::Silent
     }
 
     /// The silent stand-in for 10.255.255.1, a real connection for everything else.
-    fn silent_or_tcp(a: std::net::SocketAddr, limit: Duration) -> bool {
+    fn silent_or_tcp(a: std::net::SocketAddr, limit: Duration) -> Tried {
         if a.ip() == std::net::Ipv4Addr::new(10, 255, 255, 1) { silent(a, limit) } else { tcp(a, limit) }
     }
 
@@ -347,10 +462,10 @@ mod tests {
         let silent_addr: std::net::SocketAddr = format!("10.255.255.1:{port}").parse().unwrap();
         let open: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let t = Instant::now();
-        assert!(any_answers(vec![silent_addr, open], Duration::from_millis(1500), silent_or_tcp));
+        assert!(matches!(any_answers(vec![silent_addr, open], Duration::from_millis(1500), silent_or_tcp), Tried::Took));
         assert!(t.elapsed() < Duration::from_millis(1000), "took {:?}", t.elapsed());
         drop(listener);
-        assert!(!any_answers(vec![silent_addr], Duration::from_millis(300), silent_or_tcp));
+        assert!(!matches!(any_answers(vec![silent_addr], Duration::from_millis(300), silent_or_tcp), Tried::Took));
     }
 
     #[test]
@@ -371,9 +486,42 @@ mod tests {
         let t = Instant::now();
         assert!(ask("192.0.2.1", |_, limit| {
             std::thread::sleep(limit.saturating_sub(Duration::from_millis(100)));
-            true
+            Tried::Took
         }));
         assert!(t.elapsed() < ASK_FOR + Duration::from_millis(500), "took {:?}", t.elapsed());
+    }
+
+    /// A server this PC is already connected to has a row in the table: a real connection to a listener on this machine stands in
+    /// for the redirector's SMB session to a share's server. A port only listened on is not an answer — only a connection's
+    /// remote end is one.
+    #[test]
+    fn a_server_this_pc_is_connected_to_has_a_row_in_the_table() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(established(&[std::net::Ipv4Addr::LOCALHOST], &[port]).is_none(), "a listener alone is no answer");
+        let client = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        let _served = listener.accept().unwrap();
+        assert!(established(&[std::net::Ipv4Addr::LOCALHOST], &[port]).is_some(), "an established connection is an answer");
+        drop(client);
+        drop(_served);
+    }
+
+    /// How a connection attempt ended is told apart, the refusal standing on its own: a dead host cannot refuse, so a refusal is
+    /// a word from a live one with no room for another connection.
+    #[test]
+    fn a_refusal_is_told_from_a_taken_connection_and_a_silent_one() {
+        assert!(matches!(tried(Ok(())), Tried::Took));
+        assert!(matches!(tried(Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))), Tried::Refused));
+        for kind in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::HostUnreachable, std::io::ErrorKind::ConnectionAborted] {
+            assert!(matches!(tried(Err(std::io::Error::from(kind))), Tried::Silent), "{kind:?}");
+        }
+    }
+
+    /// A host that is there answers an echo: this machine answers on loopback, as the router of the report answered in 44 ms while
+    /// its one connection was being served.
+    #[test]
+    fn a_host_that_is_there_answers_an_echo() {
+        assert!(answers_ping(std::net::Ipv4Addr::LOCALHOST, Duration::from_secs(2)));
     }
 
     #[test]

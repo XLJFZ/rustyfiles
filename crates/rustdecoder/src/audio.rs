@@ -392,7 +392,11 @@ impl AudioDecoder {
                 if self.track.fourcc == crate::mp4::PCM_U8 {
                     self.buf.iter_mut().for_each(|b| *b ^= 0x80);
                 }
-                convert_pcm(&self.buf, *bits, *float, *big_endian, &mut self.pending);
+                match self.track.fourcc {
+                    crate::mp4::A_LAW => self.pending.extend(self.buf.iter().map(|&b| a_law(b) as f32 / 32768.0)),
+                    crate::mp4::MU_LAW => self.pending.extend(self.buf.iter().map(|&b| mu_law(b) as f32 / 32768.0)),
+                    _ => convert_pcm(&self.buf, *bits, *float, *big_endian, &mut self.pending),
+                }
                 let ch = self.info.channels as usize;
                 if self.track.fourcc == crate::mp4::BLURAY_PCM {
                     bluray_order(&mut self.pending, ch);
@@ -490,6 +494,22 @@ fn bluray_order(pcm: &mut Vec<f32>, ch: usize) {
         pcm[i * ch..(i + 1) * ch].copy_from_slice(&frame[..ch]);
     }
     pcm.truncate(frames * ch);
+}
+
+/// A G.711 A-law byte as a 16-bit sample: a sign, three bits of a step size that doubles, and four bits within the step.
+fn a_law(b: u8) -> i16 {
+    let b = b ^ 0x55;
+    let (step, low) = ((b >> 4) & 7, ((b & 0xF) as i16) << 4);
+    let v = if step == 0 { low + 8 } else { (low + 0x108) << (step - 1) };
+    if b & 0x80 != 0 { v } else { -v }
+}
+
+/// A G.711 µ-law byte as a 16-bit sample. All its bits are stored the other way round.
+fn mu_law(b: u8) -> i16 {
+    let b = !b;
+    let v = ((((b & 0xF) as i16) << 3) + 0x84) << ((b >> 4) & 7);
+    let v = v - 0x84;
+    if b & 0x80 != 0 { -v } else { v }
 }
 
 /// Raw PCM bytes to `f32`, appended to `out`.

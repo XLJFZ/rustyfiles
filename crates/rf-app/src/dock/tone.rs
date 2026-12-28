@@ -7,7 +7,8 @@
 //!
 //! Hysteresis keeps the island from flickering when the brightness sits near the line: it switches to dark text only above
 //! [`TO_DARK_TEXT_ABOVE`] and back to light text only below [`TO_LIGHT_TEXT_BELOW`]; between the two it stays as it is. The change of
-//! the foreground is eased over [`EASE_MS`]. Everything here is pure: the brightness and the time are arguments.
+//! the foreground is eased over [`EASE_MS`]. Another picture that comes to rest between the two lines (from a white window to a light
+//! blue wallpaper) is not near the line by chance: there the system's theme decides ([`NEW_PICTURE`]). Everything here is pure: the brightness and the time are arguments.
 //!
 //! WHEN THE GLASS IS NOT RUNNING there is no brightness to go by: the island paints its own fill and the system's theme decides, as
 //! it did before. The same when the engine has not measured yet, and it is where the island starts from.
@@ -16,6 +17,10 @@
 pub const TO_DARK_TEXT_ABOVE: f32 = 0.58;
 /// ... and darker than this for the dark glass to come back.
 pub const TO_LIGHT_TEXT_BELOW: f32 = 0.46;
+/// How far the brightness has to be from the one the island last went by for what is behind it to count as another picture.
+pub const NEW_PICTURE: f32 = 0.15;
+/// Two looks this close to each other: the picture has come to rest (a window that is fading or a video is passed over).
+pub const AT_REST: f32 = 0.02;
 /// How long the foreground takes to change.
 pub const EASE_MS: u64 = 300;
 
@@ -45,13 +50,16 @@ pub struct Tone {
     from: f32,
     to: f32,
     since_ms: u64,
+    /// The brightness the island last went by, and the one of the last look.
+    went_by: Option<f32>,
+    last: Option<f32>,
 }
 
 impl Tone {
     /// An island that has not looked at anything yet: the system's theme, at rest.
     pub fn new(system_dark: bool) -> Tone {
         let to = if system_dark { 0.0 } else { 1.0 };
-        Tone { system_dark, light: !system_dark, from: to, to, since_ms: 0 }
+        Tone { system_dark, light: !system_dark, from: to, to, since_ms: 0, went_by: None, last: None }
     }
 
     /// The glass tint the engine is asked for: dark glass goes with light text.
@@ -109,13 +117,31 @@ impl Tone {
         before != self.light
     }
 
+    /// What the island wants over a backdrop of this brightness. Outside the two lines the brightness decides. Between them the island
+    /// stays as it is, unless another picture has come to rest there: then the system's theme decides, once.
+    fn wants_light_over(&mut self, luma: f32) -> bool {
+        let between = (TO_LIGHT_TEXT_BELOW..=TO_DARK_TEXT_ABOVE).contains(&luma);
+        let at_rest = self.last.is_some_and(|l| (l - luma).abs() < AT_REST);
+        self.last = Some(luma);
+        if !between {
+            self.went_by = Some(luma);
+        } else if at_rest && self.went_by.is_some_and(|l| (l - luma).abs() >= NEW_PICTURE) {
+            self.went_by = Some(luma);
+            return !self.system_dark;
+        }
+        wants_light_glass(self.light, luma)
+    }
+
     /// One look at the backdrop: `Some(brightness)` while the glass runs and has been measured, `None` otherwise (the system decides).
     /// True when the target changed, so the island has to be drawn again (and the engine told the tint).
     pub fn feed(&mut self, luma: Option<f32>, now_ms: u64) -> bool {
         let before = self.light;
         let want = match luma {
-            Some(l) if l.is_finite() => wants_light_glass(self.light, l),
-            _ => !self.system_dark,
+            Some(l) if l.is_finite() => self.wants_light_over(l),
+            _ => {
+                (self.went_by, self.last) = (None, None);
+                !self.system_dark
+            }
         };
         self.retarget(want, now_ms);
         before != self.light
@@ -157,6 +183,35 @@ mod tests {
         assert!(wants_light_glass(true, 0.46), "exactly on the line is not below it");
         assert!(!wants_light_glass(true, 0.4599));
         assert!(wants_light_glass(true, 1.0));
+    }
+
+    #[test]
+    fn another_picture_between_the_lines_goes_by_the_system_theme() {
+        let mut t = Tone::new(true);
+        assert!(t.feed(Some(0.95), 0), "a white window: dark text");
+        assert!(!t.feed(Some(0.52), 250), "the first look at the desktop may be a window still fading");
+        assert!(t.feed(Some(0.52), 500), "the light blue wallpaper: back to the dark theme's glass");
+        assert!(t.glass_dark());
+        assert!(!t.feed(Some(0.55), 750) && !t.feed(Some(0.55), 1000), "small changes there turn nothing");
+        // a light system, coming from a dark window
+        let mut t = Tone::new(false);
+        t.feed(Some(0.05), 0);
+        assert!(t.glass_dark());
+        t.feed(Some(0.5), 250);
+        assert!(t.feed(Some(0.5), 500) && t.wants_light());
+    }
+
+    #[test]
+    fn a_moving_picture_or_a_near_one_between_the_lines_turns_nothing() {
+        let mut t = Tone::new(true);
+        t.feed(Some(0.95), 0);
+        for (i, l) in [0.57, 0.5, 0.56, 0.48, 0.54].into_iter().enumerate() {
+            assert!(!t.feed(Some(l), 250 * (i as u64 + 1)), "a video that never rests: {l}");
+        }
+        let mut t = Tone::new(true);
+        t.feed(Some(0.6), 0);
+        assert!(!t.feed(Some(0.55), 250) && !t.feed(Some(0.55), 500), "too near to be another picture");
+        assert!(t.wants_light());
     }
 
     #[test]

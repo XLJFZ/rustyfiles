@@ -179,6 +179,36 @@ fn addon_launch(path: std::path::PathBuf, lang: &str, theme: crate::settings::Th
     Launch::Exe { path, args: format!("--lang {lang} --theme {}", theme.code()) }
 }
 
+/// Whether a dock pin/app represents Windows File Explorer (its AUMID, its taskbar shortcut, or bare `explorer.exe`).
+fn is_file_explorer_pin(key: &str, launch: Option<&Launch>) -> bool {
+    if key.eq_ignore_ascii_case("microsoft.windows.explorer") {
+        return true;
+    }
+    match launch {
+        Some(Launch::Packaged(id)) => id.eq_ignore_ascii_case("microsoft.windows.explorer"),
+        Some(Launch::Link(p)) => p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("file explorer.lnk")),
+        Some(Launch::Exe { path, args }) => {
+            args.trim().is_empty() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
+        }
+        None => false,
+    }
+}
+
+/// When `catch_explorer_windows` is enabled and the user launches the File Explorer dock pin, open rustyfiles at Home directly
+/// instead of spawning `explorer.exe` only to veil and close it (zero flash).
+fn effective_launch(action: ClickAction, key: &str, launch: Option<Launch>, catch_explorer_windows: bool, own_exe: Option<std::path::PathBuf>) -> Option<Launch> {
+    if matches!(action, ClickAction::Start) && catch_explorer_windows && is_file_explorer_pin(key, launch.as_ref()) {
+        if let Some(path) = own_exe {
+            return Some(Launch::Exe { path, args: rf_core::history::HOME_SHELL_PARSING.to_string() });
+        }
+    }
+    launch
+}
+
+fn catch_explorer_on() -> bool {
+    crate::settings::CATCH_EXPLORER_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A click on an app: start, bring forward or minimise, as `rf_win::dock::model::click_action` decides.
 pub fn click_app(app: &DockApp, foreground: isize) {
     let action = rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground));
@@ -186,7 +216,8 @@ pub fn click_app(app: &DockApp, foreground: isize) {
     if action == ClickAction::Start {
         rf_win::look::win::allow_any_foreground();
     }
-    perform(action, app.launch.clone(), None, cursor, true, |_| {});
+    let launch = effective_launch(action, &app.key, app.launch.clone(), catch_explorer_on(), std::env::current_exe().ok());
+    perform(action, launch, None, cursor, true, |_| {});
 }
 
 /// [`click_app`] that says how it went: `done` is called from the worker thread when the action is over, with `None` when it worked and
@@ -198,14 +229,17 @@ pub fn click_app_reporting(app: &DockApp, foreground: isize, here: Option<super:
     if action == ClickAction::Start {
         rf_win::look::win::allow_any_foreground();
     }
-    perform(action, app.launch.clone(), here, cursor, true, done);
+    let launch = effective_launch(action, &app.key, app.launch.clone(), catch_explorer_on(), std::env::current_exe().ok());
+    perform(action, launch, here, cursor, true, done);
 }
 
 /// A middle click on an app: another instance. `here` as for [`click_app_reporting`].
 pub fn middle_click_app(app: &DockApp, here: Option<super::open_here::Wish>) {
+    let action = rf_win::dock::model::middle_click_action();
     let cursor = rf_win::window::cursor_pos().unwrap_or((0, 0));
     rf_win::look::win::allow_any_foreground();
-    perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), here, cursor, false, |_| {});
+    let launch = effective_launch(action, &app.key, app.launch.clone(), catch_explorer_on(), std::env::current_exe().ok());
+    perform(action, launch, here, cursor, false, |_| {});
 }
 
 /// A middle click on an app with `dock_middle_click_end_task` on: the app's task ends without being asked, as the app menu's "End
@@ -392,5 +426,21 @@ mod tests {
         assert!(!downloads[0].is_empty());
         let tm = place_args(Place::TaskManager);
         assert_eq!(tm, vec!["taskmgr".to_string()]);
+    }
+
+    #[test]
+    fn file_explorer_pin_launches_rustyfiles_home_directly_when_catch_is_on() {
+        let own = Some(std::path::PathBuf::from(r"C:\Apps\rustyfiles.exe"));
+        let lnk = Some(Launch::Link(std::path::PathBuf::from(r"C:\Pins\File Explorer.lnk")));
+        let expected = Some(Launch::Exe {
+            path: std::path::PathBuf::from(r"C:\Apps\rustyfiles.exe"),
+            args: rf_core::history::HOME_SHELL_PARSING.to_string(),
+        });
+        assert_eq!(effective_launch(ClickAction::Start, "microsoft.windows.explorer", lnk.clone(), true, own.clone()), expected);
+        assert_eq!(effective_launch(ClickAction::Start, "other", lnk.clone(), true, own.clone()), expected);
+        assert_eq!(effective_launch(ClickAction::Start, "microsoft.windows.explorer", lnk.clone(), false, own.clone()), lnk);
+        assert_eq!(effective_launch(ClickAction::Raise(123), "microsoft.windows.explorer", lnk.clone(), true, own.clone()), lnk);
+        let notepad = Some(Launch::Exe { path: std::path::PathBuf::from(r"C:\Windows\notepad.exe"), args: String::new() });
+        assert_eq!(effective_launch(ClickAction::Start, "notepad", notepad.clone(), true, own), notepad);
     }
 }

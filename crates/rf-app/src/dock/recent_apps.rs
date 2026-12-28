@@ -88,6 +88,36 @@ pub fn with_recents(items: Vec<DockItem>, elsewhere: &[String], cx: &gpui::App) 
     recents::place(items, recent)
 }
 
+/// Whether `key` is currently in the remembered recent apps list.
+pub fn contains(key: &str) -> bool {
+    let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    st.loaded && st.list.iter().any(|r| r.key == key)
+}
+
+/// Removes `key` from the remembered recent apps list and writes the updated file in the background (issue 6561).
+pub fn remove(key: &str, cx: &mut gpui::App) {
+    let to_write = {
+        let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        let before = st.list.len();
+        st.list.retain(|r| r.key != key);
+        if st.list.len() == before {
+            return;
+        }
+        st.written = Some(Instant::now());
+        st.list.clone()
+    };
+    if let Some(path) = path() {
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(e) = recents::save(&path, &to_write) {
+                    log::warn!("dock: the recent apps could not be written: {e}");
+                }
+            })
+            .detach();
+    }
+    super::own_pins::reload_islands(cx);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ORDER_WRITE_EVERY, writes_now};

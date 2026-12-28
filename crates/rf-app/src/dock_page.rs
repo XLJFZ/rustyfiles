@@ -331,6 +331,16 @@ fn dock_rows() -> Vec<Entry> {
             Control::Switch(|s| s.dock_autohide, |s, v| s.dock_autohide = v),
         ),
         e(
+            "dock-autohide-keep-room",
+            "dock_autohide_keep_room",
+            Dock,
+            Needs::AutoHide,
+            L::ArrowDownToLine,
+            t!("Dock gizliyken yerini boş bırak"),
+            Some(t!("Otomatik gizleme açıkken de büyütülmüş pencerelerin altında Dock'un yeri boş kalır; böylece pencerenin altındaki düğmelere uzanınca Dock çıkmaz. OLED ekranını korumak için gizleyenlere göredir. \"Dock için ekranda yer ayır\" açık olmalı.")),
+            Control::Switch(|s| s.dock_autohide_keep_room, |s, v| s.dock_autohide_keep_room = v),
+        ),
+        e(
             "dock-autohide-windows",
             "dock_autohide_windows",
             Dock,
@@ -612,7 +622,7 @@ fn look_rows() -> Vec<Entry> {
             L::Gauge,
             t!("Animasyon hızı"),
             Some(t!("Dock'un hareketlerinin hızı: simgelerin büyümesi, yerine kayması, Dock'un incelip kalınlaşması ve gizlenirken kayması.")),
-            Control::Pick(|s| s.dock_animation_speed, |s, v| s.dock_animation_speed = v, animation_speed_choices),
+            Control::Pick(|s| s.dock_animation_speed, |s, v| s.dock_animation_speed = v, crate::settings_view::animation_speed_choices),
         ),
         // (the name of the setting is still `dock_start_grow`: it was the Start panel's, and now every panel's)
         e(
@@ -1344,7 +1354,7 @@ fn tray_rows() -> Vec<Entry> {
             "dock-battery-level",
             "dock_battery_level",
             Tray,
-            dock,
+            Needs::NormalBatteryIcon,
             L::BatteryMedium,
             t!("Pil seviyesini göster"),
             Some(t!("Pil düğmesi simgesinin altında yüzdeyi yazar; şarj olurken yeşil, pil azalınca turuncu, çok azalınca kırmızı olur. Yalnızca pili olan bilgisayarlarda görünür.")),
@@ -1809,7 +1819,7 @@ fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_h
         .when(e.id == "dock-side-tall", |d| d.child(note_line(p, t!("Dock'un tamamını büyütmek için Dock boyutu'nu kullanın."), false)))
         // (auto-hide alone does not keep maximized windows off the Dock's room, band_backdrop.rs; nothing in Settings said so plainly,
         // I2508: design 2.4)
-        .when(e.field == "dock_reserve" && s.dock_autohide, |d| d.child(note_line(p, t!("Dock kendiliğinden gizlenirken pencereler yine altına girer; tek çubuk tarzı bunu yine de ister."), false)))
+        .when(e.field == "dock_reserve" && s.dock_autohide && !s.dock_autohide_keep_room, |d| d.child(note_line(p, t!("Dock kendiliğinden gizlenirken pencereler yine altına girer; tek çubuk tarzı bunu yine de ister."), false)))
         // (with the Dock off that is the reason, whatever else the row needs; away from the Dock's own page, where its switch is not at
         // the top, the line has the button that turns it on: design 4.5)
         .when(state == RowState::Inert && !(shell_holds_dock && e.field == "dock_enabled"), |d| {
@@ -2037,11 +2047,6 @@ fn autohide_delay_choices() -> Vec<(u8, String)> {
     vec![(0, t!("Hemen").into()), (3, "300 ms".into()), (6, "600 ms".into()), (9, "900 ms".into()), (15, "1500 ms".into())]
 }
 
-/// Percent of the usual speed (`Settings::dock_animation_speed`).
-fn animation_speed_choices() -> Vec<(u8, String)> {
-    vec![(35, t!("Çok yavaş").into()), (50, t!("Yavaş").into()), (75, t!("Biraz yavaş").into()), (100, t!("Normal").into()), (150, t!("Hızlı").into()), (200, t!("Çok hızlı").into())]
-}
-
 /// In logical px (`Settings::dock_left_centre_space`): from the least gap between two islands to the default, which keeps the whole
 /// room for the icons to grow (issue 971). Before those, "Touching" (issue 3158: "fully adjustable from touching").
 fn left_centre_space_choices() -> Vec<(u8, String)> {
@@ -2141,6 +2146,8 @@ const MERGED: &[(&str, &[&str])] = &[
     ("dock_backdrop_always", &["dock_maximized_backdrop", "dock_unified"]),
     ("dock_apps_left", &["dock_left_centre"]),
     ("dock_scroll_volume", &["dock_scroll_volume_overall"]),
+    // (no row of the Dock's: "Moving with Tab" on the Shortcuts page)
+    ("tab_focus_cycle", &["tab_switches_panes"]),
 ];
 
 /// The fields of an entry's row: what its Modified bar, its reset and the page reset's line look at.
@@ -2790,7 +2797,7 @@ mod tests {
         assert_eq!(secs, Section::ALL.to_vec(), "an empty section would be a heading with nothing under it");
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
-        assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
+        assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_keep_room", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);
@@ -2890,7 +2897,7 @@ mod tests {
                 assert!(e.needs.met(&off), "the switch that starts the dock must work while the dock is off");
                 assert_eq!(e.state(&off), RowState::Live);
             } else {
-                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::TrayHost | Needs::StartBeside | Needs::SeparateIslands), "{}", e.field);
+                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::TrayHost | Needs::StartBeside | Needs::SeparateIslands | Needs::NormalBatteryIcon), "{}", e.field);
                 assert!(!e.needs.met(&off), "{} must not be usable while the dock is off", e.field);
                 assert!(e.needs.met(&on));
                 assert!(!e.needs.reason().is_empty());
@@ -2901,7 +2908,7 @@ mod tests {
         assert!(Needs::Nothing.reason().is_empty());
         // how the dock hides and comes back: only while it hides automatically
         let shown = Settings { dock_enabled: true, dock_autohide: false, ..Default::default() };
-        for f in ["dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search"] {
+        for f in ["dock_autohide_keep_room", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search"] {
             let e = entries().into_iter().find(|e| e.field == f).unwrap();
             assert_eq!(e.needs, Needs::AutoHide, "{f}");
             assert_eq!(e.state(&shown), RowState::Inert, "{f} does nothing while the dock never hides");

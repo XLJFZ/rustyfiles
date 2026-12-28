@@ -929,7 +929,7 @@ impl StartView {
                     .rounded(px(8.))
                     .bg(pal.pressed_fill().hsla())
                     .child(picture)
-                    .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).child(name.clone()))
+                    .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_ellipsis().child(name.clone()))
                     .opacity(0.95)
                     .into_any_element(),
             );
@@ -951,7 +951,7 @@ impl StartView {
                     .rounded(px(8.))
                     .bg(pal.pressed_fill().hsla())
                     .child(icon)
-                    .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).child(app.name.clone()))
+                    .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_ellipsis().child(app.name.clone()))
             }
             _ => {
                 let icon = self.app_picture(&app, 24.0, pal, cx);

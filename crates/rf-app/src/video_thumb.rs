@@ -30,6 +30,9 @@
 //! (`shell_picture`, issue 5483): a folder with such a type's files in it, a PDF Windows cannot draw. It is a helper of its own, so
 //! that a provider that crashes does not switch the video path off; after `GIVE_UP_AFTER` failures those keep their icons.
 //!
+//! PICTURES WINDOWS DOES NOT KNOW. A third helper makes the thumbnails of EXR, HDR, TGA and a few more (`picture`), for the same
+//! reason: a damaged file ends only that process.
+//!
 //! BLACK FIRST PICTURES. Many clips start with a fade or a black frame, and a thumbnail of it is useless. When the first picture is
 //! nearly black, the helper takes the one a tenth into the video, then a quarter and a half, until one is not black. Only when all of
 //! them are is the answer "nothing" and the shell's choice shown. The flat green of an empty decoded picture gets that answer at once
@@ -245,6 +248,11 @@ struct Pool {
     turn: Condvar,
     failures: AtomicU32,
     limit: Duration,
+    /// How long a caller waits for a place before it goes without.
+    wait: Duration,
+    /// Whether a file that takes too long counts towards switching the helpers off. A hung driver would hang on the next one too; a
+    /// large picture on a slow disk says nothing about the others.
+    slow_is_failure: bool,
     recycle_after: Duration,
     bad_files: Mutex<HashSet<PathBuf>>,
 }
@@ -259,6 +267,8 @@ impl Pool {
             turn: Condvar::new(),
             failures: AtomicU32::new(0),
             limit,
+            wait: limit,
+            slow_is_failure: true,
             recycle_after,
             bad_files: Mutex::new(HashSet::new()),
         }
@@ -268,10 +278,10 @@ impl Pool {
         self.failures.load(Ordering::Relaxed) >= GIVE_UP_AFTER
     }
 
-    /// Waits up to the limit for a place.
+    /// Waits for a place, up to `wait`.
     fn take(&self) -> Option<Option<Conn>> {
         let list = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut list, t) = self.turn.wait_timeout_while(list, self.limit, |l| l.is_empty()).unwrap_or_else(|e| e.into_inner());
+        let (mut list, t) = self.turn.wait_timeout_while(list, self.wait, |l| l.is_empty()).unwrap_or_else(|e| e.into_inner());
         if t.timed_out() && list.is_empty() {
             return None;
         }
@@ -290,10 +300,15 @@ impl Pool {
             log::warn!("{} thumbnail helper: {GIVE_UP_AFTER} failures in a row, it is off until the next start", self.what);
         }
         if file_at_fault {
-            let mut bad = self.bad_files.lock().unwrap_or_else(|e| e.into_inner());
-            if bad.len() < BAD_FILES {
-                bad.insert(path.to_path_buf());
-            }
+            self.leave_out(path);
+        }
+    }
+
+    /// This file is not asked about again.
+    fn leave_out(&self, path: &Path) {
+        let mut bad = self.bad_files.lock().unwrap_or_else(|e| e.into_inner());
+        if bad.len() < BAD_FILES {
+            bad.insert(path.to_path_buf());
         }
     }
 
@@ -346,7 +361,12 @@ impl Pool {
             }
             Err(RecvTimeoutError::Timeout) => {
                 c.end();
-                self.fail(path, &format!("took over {:?}", self.limit), true);
+                if self.slow_is_failure {
+                    self.fail(path, &format!("took over {:?}", self.limit), true);
+                } else {
+                    log::warn!("{} thumbnail helper: took over {:?} on {}", self.what, self.limit, path.display());
+                    self.leave_out(path);
+                }
                 self.give_back(None);
                 None
             }
@@ -458,6 +478,7 @@ fn trace(ok: bool) {
 pub fn register() {
     rf_win::thumbs::set_video_thumbnail(thumbnail);
     rf_win::thumbs::set_outside_shell(shell_picture);
+    rf_win::thumbs::set_outside_picture(picture);
 }
 
 /// Whether a path is for the video helpers: [`handles`], and not a folder of such a name (`folder.mp4`). The helper asks the shell for a
@@ -481,6 +502,25 @@ pub fn shell_picture(path: &Path, size: u32) -> Option<Bgra> {
         pool
     })
     .make(path, size)
+}
+
+/// The thumbnail of a picture type Windows has none for, made in a helper of its own: a damaged file that ends it does not count
+/// against the videos or the shell's pictures. Called from a worker; it waits for the helper.
+fn picture(path: &Path, size: u32) -> Option<Bgra> {
+    static P: OnceLock<Pool> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut pool = Pool::new(Box::new(spawn_helper), 1, LIMIT, RECYCLE_AFTER);
+        (pool.what, pool.takes, pool.slow_is_failure) = ("picture", is_for_picture, false);
+        // (all the thumbnail workers may ask at once, and the last one's turn comes after the others' pictures)
+        pool.wait = LIMIT * 4;
+        pool
+    })
+    .make(path, size)
+}
+
+/// Whether the helper reads this file as a picture.
+pub fn is_for_picture(path: &Path) -> bool {
+    rf_win::thumbs::is_own_picture(path) && !path.is_dir()
 }
 
 /// The video's first picture as a thumbnail, its long side at most `size`; `None` when this is not for the file (see the notes above).
@@ -790,6 +830,36 @@ mod tests {
         assert_eq!(r.killed.load(Ordering::Relaxed), 1);
         set(&r, Does::Picture);
         assert!(r.pool.make(Path::new("C:\\v\\b.mp4"), 256).is_some());
+    }
+
+    /// Large pictures on a slow disk: each costs itself only. A file that ends the helper still counts.
+    #[test]
+    fn slow_pictures_do_not_switch_the_picture_path_off() {
+        let mut r = rig(40, 60_000);
+        r.pool.takes = |p| p.extension().is_some_and(|e| e == "exr");
+        r.pool.slow_is_failure = false;
+        set(&r, Does::Hang);
+        for i in 0..5 {
+            assert!(r.pool.make(Path::new(&format!("C:\\v\\{i}.exr")), 256).is_none());
+        }
+        assert!(!r.pool.off());
+        set(&r, Does::Picture);
+        assert!(r.pool.make(Path::new("C:\\v\\0.exr"), 256).is_none(), "not asked about again");
+        assert!(r.pool.make(Path::new("C:\\v\\x.exr"), 256).is_some());
+        set(&r, Does::Die);
+        for i in 5..8 {
+            assert!(r.pool.make(Path::new(&format!("C:\\v\\{i}.exr")), 256).is_none());
+        }
+        assert!(r.pool.off());
+    }
+
+    #[test]
+    fn the_picture_helper_takes_only_types_windows_does_not_know() {
+        let dir = std::env::temp_dir().join(format!("rf-picture-helper-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.exr")).unwrap();
+        assert!(is_for_picture(&dir.join("a.EXR")) && is_for_picture(&dir.join("a.tga")));
+        assert!(!is_for_picture(&dir.join("a.png")) && !is_for_picture(&dir.join("a.mp4")) && !is_for_picture(&dir.join("folder.exr")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

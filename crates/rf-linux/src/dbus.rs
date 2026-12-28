@@ -698,7 +698,15 @@ pub mod filemanager1 {
     }
 
     fn is_current_default() -> bool {
-        default_dir_handler_in_config().as_deref() == Some(crate::default_fm::DESKTOP_ID)
+        default_dir_handler_in_config().as_deref().is_some_and(is_our_entry)
+    }
+
+    /// The desktop ids rustyfiles may be the default file manager under: the per-user entry it
+    /// writes itself, and the one the `.deb`, `.rpm` and AppImage packages install. A desktop's
+    /// own "Default applications" page and `xdg-mime default rustyfiles.desktop inode/directory`
+    /// write the packaged id, which must count as ours too (issue 5412).
+    pub(crate) fn is_our_entry(id: &str) -> bool {
+        id == crate::default_fm::DESKTOP_ID || id == super::taskbar_progress::PACKAGE_DESKTOP_ID
     }
 
     fn default_dir_handler_in_config() -> Option<String> {
@@ -1032,7 +1040,7 @@ pub mod taskbar_progress {
     const INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
     const MEMBER: &str = "Update";
     /// Desktop entry installed by the `.deb`, `.rpm`, and AppImage packages (`packaging/linux/rustyfiles.desktop`).
-    const PACKAGE_DESKTOP_ID: &str = "rustyfiles.desktop";
+    pub(crate) const PACKAGE_DESKTOP_ID: &str = "rustyfiles.desktop";
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub enum State {
@@ -1322,6 +1330,17 @@ mod tests {
         let mimeapps = "[Added Associations]\ninode/directory=other.desktop;\n[Default Applications]\ninode/directory=com.rustyfiles.linux.desktop;org.kde.dolphin.desktop;\n";
         assert_eq!(filemanager1::parse_default_dir_handler(mimeapps).as_deref(), Some("com.rustyfiles.linux.desktop"));
         assert_eq!(filemanager1::parse_default_dir_handler("[Added Associations]\ninode/directory=com.rustyfiles.linux.desktop;\n"), None);
+    }
+
+    /// Issue 5412: a packaged rustyfiles is the default under `rustyfiles.desktop`, a build from
+    /// the source tree under `com.rustyfiles.linux.desktop`; both must count, or the running app
+    /// leaves "Show in folder" unanswered in the first case.
+    #[test]
+    fn filemanager1_counts_the_packaged_and_the_per_user_entry_as_ours() {
+        assert!(filemanager1::is_our_entry("rustyfiles.desktop"));
+        assert!(filemanager1::is_our_entry(crate::default_fm::DESKTOP_ID));
+        assert!(!filemanager1::is_our_entry("org.kde.dolphin.desktop"));
+        assert!(!filemanager1::is_our_entry(""));
     }
 
     #[test]
