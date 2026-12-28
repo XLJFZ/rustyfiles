@@ -108,7 +108,15 @@ impl Prepared {
 #[derive(Clone)]
 pub struct MoreItem {
     pub label: SharedString,
+    pub enabled: bool,
     pub action: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl MoreItem {
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
 }
 
 pub trait Viewer: 'static {
@@ -125,7 +133,7 @@ pub trait Viewer: 'static {
     fn take_loaded(&mut self, _loaded: Loaded) {}
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared;
     fn render(&mut self, window: &mut Window, cx: &mut App) -> AnyElement;
-    fn more_menu(&self) -> Vec<MoreItem> {
+    fn more_menu(&self, _cx: &App) -> Vec<MoreItem> {
         vec![]
     }
     /// How far down the window its open "More" menu reaches (0 when closed), told before each `render`. For a viewer that shows its

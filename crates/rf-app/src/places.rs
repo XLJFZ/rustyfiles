@@ -1732,7 +1732,7 @@ fn dialog_folders_follow(s: &mut crate::settings::Settings, from: &std::path::Pa
 
 /// Everything in the settings that follows a folder: the pins, their names, the sidebar's folder groups and the folders of the
 /// projects that are not open; and when it was renamed or moved, the folders listed with the drives, their pictures, the folder
-/// aliases and the folders of the apps' Open / Save windows. Whether any did.
+/// aliases, the background picture and the folders of the apps' Open / Save windows. Whether any did.
 fn follow_in(s: &mut crate::settings::Settings, from: &std::path::Path, to: Option<&std::path::Path>) -> bool {
     let mut changed = crate::projects::follow(s, from, to);
     if let Some(to) = to {
@@ -1762,7 +1762,7 @@ fn follow_in(s: &mut crate::settings::Settings, from: &std::path::Path, to: Opti
             s.drive_place_icons = next;
             changed = true;
         }
-        for folder in s.folder_aliases.values_mut() {
+        for folder in s.folder_aliases.values_mut().chain(&mut s.background_image) {
             if let Some(next) = pins_after(std::slice::from_ref(folder), from, Some(to)).and_then(|moved| moved.into_iter().next()) {
                 *folder = next;
                 changed = true;
@@ -2106,6 +2106,17 @@ mod pins_follow_tests {
         s.recycle_pin_position = Some(1); // b, bin, c
         super::put_back(&mut s, &dropped);
         assert_eq!((s.pinned, s.recycle_pin_position), (Some(vec![p("a"), p("b"), p("c")]), Some(2)));
+    }
+
+    #[test]
+    fn the_background_picture_follows_its_file_and_its_folder() {
+        let p = |name: &str| Path::new("top").join(name);
+        let mut s = crate::settings::Settings { background_image: Some(p("a").join("sea.jpg")), ..Default::default() };
+        assert!(!super::follow_in(&mut s, &p("a"), None), "deleted: kept");
+        assert!(super::follow_in(&mut s, &p("a"), Some(&p("b"))));
+        assert!(super::follow_in(&mut s, &p("b").join("sea.jpg"), Some(&p("b").join("lake.jpg"))));
+        assert_eq!(s.background_image, Some(p("b").join("lake.jpg")));
+        assert!(!super::follow_in(&mut s, &p("a"), Some(&p("c"))), "another folder");
     }
 
     #[test]

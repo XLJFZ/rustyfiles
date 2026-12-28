@@ -239,7 +239,8 @@ pub enum Side {
 /// index into [`LineDiff::hunks`] and `from` is the side it is taken from. `d` must be the diff of
 /// the two texts ([`diff_lines`]). The other text comes back with that block replaced, keeping its
 /// own line ending and its last line break (a text with mixed endings is joined with the first one
-/// it has; an empty text follows the copied lines). `None` when there is no such block.
+/// it has; a text with no line break takes the copied lines' ending, and an empty text their last
+/// break too). `None` when there is no such block.
 pub fn copy_block(left: &str, right: &str, d: &LineDiff, block: usize, from: Side) -> Option<String> {
     let start = *d.hunks.get(block)?;
     // the block runs up to the next unchanged row (the next hunk starts after those)
@@ -264,7 +265,8 @@ pub fn copy_block(left: &str, right: &str, d: &LineDiff, block: usize, from: Sid
     lines.extend_from_slice(&target[..target_span.start]);
     lines.extend_from_slice(&source[source_span]);
     lines.extend_from_slice(&target[target_span.end..]);
-    let ending = line_ending(target_text);
+    // (a text with no line break has no ending of its own to keep: it takes the copied lines', so CRLF lines copied into an empty file stay CRLF)
+    let ending = line_ending(if target_text.contains('\n') { target_text } else { source_text });
     let mut out = lines.join(ending);
     let last_break = if target_text.is_empty() { source_text.ends_with('\n') } else { target_text.ends_with('\n') };
     if last_break && !lines.is_empty() {
@@ -596,6 +598,10 @@ mod tests {
         assert_eq!(copy(left, right, 0, Side::Left).unwrap(), "a\nb", "no last break in the target, none in the answer");
         // an empty target has no ending of its own: it follows the copied lines
         assert_eq!(copy("x\n", "", 0, Side::Left).unwrap(), "x\n");
+        assert_eq!(copy("x\r\ny\r\n", "", 0, Side::Left).unwrap(), "x\r\ny\r\n", "copied CRLF lines keep CRLF");
+        assert_eq!(copy("", "x\r\ny\r\n", 0, Side::Right).unwrap(), "x\r\ny\r\n");
+        // nor has a text of one line with no break: the copied lines' ending joins them, and no last break is added
+        assert_eq!(copy("a\r\nb\r\n", "a", 0, Side::Left).unwrap(), "a\r\nb");
     }
 
     #[test]
