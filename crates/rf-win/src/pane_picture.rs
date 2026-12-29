@@ -610,7 +610,7 @@ pub(crate) fn decode_sized(path: &Path, size: u32) -> anyhow::Result<(Bgra, (u32
         // notably linear TIFFs, must still go through the ICC transform below.
         if matches!(path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str(),
             "jpg" | "jpeg" | "jpe" | "jfif" | "tif" | "tiff")
-            && fw.max(fh) > 2048 && size <= 2048 && fw.max(fh) <= 16384
+            && !float && (tw, th) != (fw, fh) && size <= 2048 && fw.max(fh) <= 16384
             && u64::from(fw) * u64::from(fh) <= 64 * 1024 * 1024
             && (srgb || profile.as_ref().is_some_and(display_p3))
         {

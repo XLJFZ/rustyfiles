@@ -58,8 +58,27 @@ fn strip(reader: &mut (impl Read + Seek), w: u32, h: u32) -> Option<u64> {
 
 type Kernel = (usize, Vec<f32>);
 
-// Sample at pixel centres and widen the cubic kernel when reducing.
+// Integrate each output pixel's footprint in linear light for substantial
+// reductions. Integer edge coordinates keep adjacent strips contiguous
+// even at fractional ratios. Retain cubic interpolation near native size.
 fn weights(input: usize, output: usize) -> Vec<Kernel> {
+    if input >= 2 * output {
+        return (0..output).map(|i| {
+            let left = i * input;
+            let right = left + input;
+            let first = left / output;
+            let end = right.div_ceil(output);
+            let mut taps: Vec<_> = (first..end).map(|j| {
+                let span = right.min((j + 1) * output) - left.max(j * output);
+                (span as f64 / input as f64) as f32
+            }).collect();
+            // Put the rounding residual on the smallest contribution.
+            let residual = 1.0 - taps.iter().copied().map(f64::from).sum::<f64>();
+            let k = if taps[0] < taps[taps.len() - 1] { 0 } else { taps.len() - 1 };
+            taps[k] = (f64::from(taps[k]) + residual) as f32;
+            (first, taps)
+        }).collect();
+    }
     let ratio = input as f64 / output as f64;
     (0..output).map(|i| {
         let mid = (i as f64 + 0.5) * ratio - 0.5;
@@ -284,6 +303,19 @@ mod tests {
             let mut bad = data.clone();
             bad[at] = byte;
             assert_eq!(check(&bad), None);
+        }
+    }
+
+    #[test]
+    fn area_fit_covers_fractional_edges_without_ringing() {
+        let k = weights(5, 2);
+        assert_eq!((k[0].0, k[1].0), (0, 2));
+        assert_eq!(k[0].1, k[1].1.iter().copied().rev().collect::<Vec<_>>());
+        assert!((k[0].1[2] - 0.2).abs() < 1e-7);
+        for (i, (start, taps)) in weights(1962, 654).iter().enumerate() {
+            assert_eq!(*start, i * 3);
+            assert_eq!(taps.len(), 3);
+            assert!(taps.iter().all(|v| (*v - 1.0 / 3.0).abs() < 1e-7));
         }
     }
 
