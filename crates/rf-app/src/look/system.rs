@@ -93,8 +93,14 @@ pub(super) fn allowed(path: &Path, cx: &App) -> bool {
 
 /// The list's selection moved while a preview is open: the preview shows that file. A type the user left out is not shown, and the
 /// preview closes: the file it showed is no longer the selected one (issue 6176, where the left out file was previewed).
+/// A preview that is minimized or covered stays as it is: a video clicked in the list played unseen behind the window (issue 7559).
+/// Space brings it back with the file selected then.
 pub fn follow(path: PathBuf, cx: &mut App) {
-    if allowed(&path, cx) { LookManager::switch(path, cx) } else { LookManager::close(cx) }
+    if !allowed(&path, cx) {
+        LookManager::close(cx)
+    } else if LookManager::toggle_action_for(cx) == super::ToggleAction::Close {
+        LookManager::switch(path, cx)
+    }
 }
 
 /// Sistem geneli Hızlı Bakış: kanca ve Explorer'dan açılan önizlemenin kaynağı.

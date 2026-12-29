@@ -32,6 +32,9 @@ const SCRUB_EVERY: Duration = Duration::from_millis(80);
 /// After a jump the bar stays on its target this long at most, until the player reports it (the
 /// Media Foundation and rustdecoder routes report their position with a delay).
 const SEEK_HOLD: Duration = Duration::from_millis(800);
+/// A video that shows no picture for this long after it was opened starts without one (a very slow disk, a window that is
+/// not drawn): silence for longer looks like a video that does not work.
+const PICTURE_WAIT: Duration = Duration::from_secs(3);
 
 /// The music view's window (cover, tags, the waveform timeline and the transport row).
 const MUSIC_WINDOW: (f32, f32) = (580.0, 356.0);
@@ -348,6 +351,28 @@ fn sink() -> Box<dyn AudioSink> {
     })
 }
 
+/// Whether a video just opened starts to play now: with its first picture on the screen, so that the sound is never ahead of it.
+/// `first` is the time of the first picture the decoder has ready: one that comes later than the video's start (`pos`) is not waited for.
+fn may_start(picture: bool, first: Option<f64>, pos: f64, frame: f64, waited: Duration) -> bool {
+    picture || first.is_some_and(|t| t > pos + frame) || waited >= PICTURE_WAIT
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::{Duration, PICTURE_WAIT, may_start};
+
+    #[test]
+    fn the_sound_waits_for_the_first_picture() {
+        let (f, soon) = (0.04, Duration::from_millis(400));
+        assert!(!may_start(false, None, 0.0, f, soon), "nothing decoded yet");
+        assert!(!may_start(false, Some(0.0), 0.0, f, soon), "decoded, not on the screen yet");
+        assert!(may_start(true, Some(0.04), 0.0, f, soon));
+        assert!(may_start(false, Some(2.0), 0.0, f, soon), "the picture begins two seconds into the file");
+        assert!(!may_start(false, Some(30.0), 30.0, f, soon), "jumped before it started: the picture of that place");
+        assert!(may_start(false, None, 0.0, f, PICTURE_WAIT), "it never comes");
+    }
+}
+
 /// Where the next jump starts: at the last one's target while the player has not told of it yet (`pos` is up to 250 ms old, and two
 /// quick presses went forward by one).
 fn jump_from(last: Option<(f64, Duration)>, pos: f64) -> f64 {
@@ -410,6 +435,8 @@ pub struct MediaView {
     wave: Arc<Vec<f32>>,
     lyrics: Vec<(f64, String)>,
     opened_at: Instant,
+    /// Opened to play, but its first picture is not on the screen yet: when the wait began ([`may_start`]).
+    starting: Option<Instant>,
     first_frame_logged: bool,
     mf_rect: Option<[i32; 4]>,
     mf_owner: isize,
@@ -471,6 +498,7 @@ impl MediaView {
             wave: Arc::new(Vec::new()),
             lyrics: Vec::new(),
             opened_at: Instant::now(),
+            starting: None,
             first_frame_logged: false,
             mf_rect: None,
             mf_owner: 0,
@@ -532,7 +560,13 @@ impl MediaView {
                 p.set_volume(volume);
                 p.set_mute(self.muted);
                 p.set_loop(looping);
-                p.play();
+                // (a video plays from its first picture on, see `tick`: the window is not even there yet, and the sound
+                // was ahead of the picture by all that takes)
+                if self.video {
+                    self.starting = Some(Instant::now());
+                } else {
+                    p.play();
+                }
                 self.player = Some(p);
                 self.tick(cx);
             }
@@ -563,7 +597,13 @@ impl MediaView {
         self._tasks.push(cx.spawn(async move |this, cx| {
             let r = job.await;
             // the viewer may be gone by now: the window then goes down with `r`
-            let _ = this.update(cx, |v, cx| v.rd_opened(r, cx));
+            let _ = this.update(cx, |v, cx| {
+                #[cfg(windows)]
+                if let Ok(rd) = &r {
+                    rd.stay_above(owner);
+                }
+                v.rd_opened(r, cx);
+            });
         }));
     }
 
@@ -655,6 +695,7 @@ impl MediaView {
             let Some(err) = probe.await else { return };
             let _ = this.update(cx, |v, cx| {
                 v.player = None;
+                v.starting = None;
                 if !windows_may {
                     log::info!("look: neither FilmCraft nor Windows decodes {}: {err}", v.path.display());
                     v.failed = Some(t!("Bu biçim desteklenmiyor (ne FilmCraft ne de Windows çözebildi)").to_string());
@@ -718,9 +759,16 @@ impl MediaView {
             loop {
                 cx.background_executor().timer(wait).await;
                 let job = this.update(cx, |v, cx| {
-                    let p = v.player.as_ref()?;
+                    let (picture, laid_out) = (v.image.is_some(), v.target.0 != 0);
+                    let p = v.player.as_mut()?;
+                    if let Some(since) = v.starting
+                        && may_start(picture, p.next_frame_at().filter(|_| laid_out), p.state().position, p.frame_duration(), since.elapsed())
+                    {
+                        v.starting = None;
+                        p.play();
+                    }
                     let st = p.state();
-                    wait = if st.playing { TICK } else { std::time::Duration::from_millis(33) };
+                    wait = if st.playing || v.starting.is_some() { TICK } else { std::time::Duration::from_millis(33) };
                     let coarse = |s: &PlayerState| ((s.position * 10.0) as i64, s.playing, s.ended, (s.duration * 10.0) as i64);
                     if coarse(&st) != coarse(&v.state) {
                         cx.notify();
@@ -879,7 +927,9 @@ impl MediaView {
             return;
         }
         if let Some(p) = &mut self.player {
-            if p.state().playing {
+            if self.starting.take().is_some() {
+                // (pressed before the first picture: it stays paused on it)
+            } else if p.state().playing {
                 p.pause();
             } else {
                 p.play();
@@ -897,7 +947,8 @@ impl MediaView {
             self.scrub_resume = false;
             // our own player would play a scrap of sound after every jump: it waits for the
             // drag to end (its picture follows a jump while paused too)
-            if let Some(p) = self.player.as_mut().filter(|p| p.state().playing) {
+            let starting = self.starting.take().is_some();
+            if let Some(p) = self.player.as_mut().filter(|p| starting || p.state().playing) {
                 p.pause();
                 self.scrub_resume = true;
             }
@@ -979,8 +1030,8 @@ impl MediaView {
         let pos = if self.scrub.is_some() || held.is_some() { shown * dur } else { pos };
         let frac = shown as f32;
         let scrubbing = self.scrub.is_some();
-        // (paused only for the drag: the button keeps saying what happens when it ends)
-        let playing = playing || self.scrub_resume;
+        // (paused only for the drag, or until the first picture: the button keeps saying what happens next)
+        let playing = playing || self.scrub_resume || self.starting.is_some();
         let fg: Hsla = if light_text { white().into() } else { rgb(0x1a1a1a).into() };
         let track: Hsla = if light_text { hsla(0., 0., 1., 0.3) } else { hsla(0., 0., 0., 0.2) };
         let accent = cx.global::<rf_ui::Theme>().accent;
@@ -1106,7 +1157,8 @@ impl MediaView {
                 v.push_mf_sound();
                 cx.notify();
             })))
-            .child(div().w(px(34.)).text_right().child(format!("{:.0}%", self.volume * 100.0)))
+            // (wide enough for "100 %", which has a space in French and German)
+            .child(div().w(px(38.)).whitespace_nowrap().text_right().child(crate::i18n::pct(self.volume * 100.0)))
             .into_any_element()
     }
 }

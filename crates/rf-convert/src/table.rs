@@ -749,6 +749,18 @@ mod tests {
     }
 
     #[test]
+    fn a_long_number_keeps_every_digit_in_an_ods_file() {
+        let dir = tmp("longods");
+        let src = dir.join("data.json");
+        std::fs::write(&src, r#"[{"id":1234567890123456789},{"id":-9007199254740993}]"#).unwrap();
+        let made = convert_table_file(&src, TableFormat::Ods, &TableOptions::default()).unwrap();
+        let read = read_table(&made[0]).unwrap();
+        let ids: Vec<String> = read[0].rows.iter().skip(1).map(|r| r[0].text()).collect();
+        assert_eq!(ids, ["1234567890123456789", "-9007199254740993"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_sum_in_a_workbook_reads_as_excel_shows_it() {
         let numbers = [
             (1.1 + 2.2, "3.3"),

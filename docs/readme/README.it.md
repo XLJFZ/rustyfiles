@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Questa è una traduzione; fa fede il <a href="../../README.md">README</a> in inglese.</sub></p>
@@ -700,6 +701,7 @@ rustyfiles è gratuito e resta gratuito. Queste persone ne sostengono il lavoro 
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Ringraziamenti
 

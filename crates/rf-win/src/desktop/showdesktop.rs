@@ -126,6 +126,12 @@ pub fn explorer_toggle_desktop() -> windows::core::Result<()> {
     }
 }
 
+/// Whether a window stays out of Show Desktop and Minimize All as our own shell or dock window.
+/// Main file manager windows still minimize even when they share the worker's process.
+fn is_own_non_file_manager(same_process: bool, is_cover: bool, is_file_manager: bool) -> bool {
+    (same_process && !is_file_manager) || is_cover
+}
+
 /// The real system. COMPILED, NEVER RUN: it would minimize and restore the user's windows.
 pub struct SystemOps;
 
@@ -159,7 +165,9 @@ impl WindowOps for SystemOps {
                     tool_window: !app && (ex & WS_EX_TOOLWINDOW.0 != 0 || owned),
                     minimizable: style & WS_MINIMIZEBOX.0 != 0,
                     minimized: unsafe { IsIconic(w) }.as_bool(),
-                    ours: pid == own_pid || super::cover::is_cover(h),
+                    // Main file manager windows can share the Show Desktop worker's process (Role::Main),
+                    // so only desktop covers and other windows of this process stay excluded (#7753).
+                    ours: is_own_non_file_manager(pid == own_pid, super::cover::is_cover(h), crate::window::is_file_manager(h)),
                     shell: crate::dock::fullscreen::is_shell_class(&class),
                     // (the same measure as the Dock's running apps and Alt+Tab use, see `switcher::rules::is_speck`)
                     speck: crate::window::rect(h).is_some_and(|(r, _)| crate::switcher::rules::is_speck(r[2] - r[0], r[3] - r[1])),
@@ -397,6 +405,16 @@ mod tests {
         let mut d = Driver::new(f);
         d.minimize_all();
         assert_eq!(d.ops.log(), ["min 1"]);
+    }
+
+    #[test]
+    fn main_file_manager_window_is_not_excluded_from_show_desktop() {
+        assert!(!is_own_non_file_manager(true, false, true), "a main file manager window in the same process should minimize");
+        assert!(is_own_non_file_manager(true, true, true), "a desktop cover should stay excluded");
+        assert!(is_own_non_file_manager(true, false, false), "other windows in the same process should stay excluded");
+        assert!(is_own_non_file_manager(false, true, false), "desktop covers in another process should stay excluded");
+        assert!(!is_own_non_file_manager(false, false, false), "another app's window should minimize");
+        assert!(!is_own_non_file_manager(false, false, true), "a main file manager window in another process should minimize");
     }
 
     #[test]

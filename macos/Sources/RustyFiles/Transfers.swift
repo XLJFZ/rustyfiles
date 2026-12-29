@@ -396,6 +396,9 @@ final class Transfer: @unchecked Sendable {
         try FileManager.default.removeItem(at: from)
     }
 
+    /// What quitting stops.
+    private var work: RunningWork?
+
     init(_ kind: Kind, _ sources: [URL], into dest: URL) {
         self.kind = kind
         self.sources = sources
@@ -426,7 +429,9 @@ final class Transfer: @unchecked Sendable {
         limit = Double(AppSettings.copyLimit) * 1_000_000
         verify = AppSettings.verifyCopies
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try self.run(card: card, window: window) }
+            let result = Result { try self.run(card: card, window: window, title: title) }
+            // (here, not on the main thread: a quit waits there for this)
+            self.work?.end()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     // (the last report may have come too soon to reach the card)
@@ -470,7 +475,7 @@ final class Transfer: @unchecked Sendable {
         var numbered = false
     }
 
-    private func run(card: StatusCenter.Card, window: NSWindow?) throws -> [URL] {
+    private func run(card: StatusCenter.Card, window: NSWindow?, title: String) throws -> [URL] {
         let fm = FileManager.default
         var steps: [Step] = []
         for src in sources {
@@ -537,6 +542,9 @@ final class Transfer: @unchecked Sendable {
             }
             given.insert(key(steps[i].target))
         }
+
+        // (not before the names are settled: while that question is open there is nothing to stop)
+        work = RunningWork(title) { [weak self] in self?.cancelled = true }
 
         // out of an archive: their links were made elsewhere, and are looked at again here (also after an error or Stop).
         // Only what this run put there: a link in an item that was there before, and stays, is not its to delete.

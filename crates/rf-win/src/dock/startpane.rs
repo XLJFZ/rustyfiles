@@ -83,6 +83,8 @@ pub struct Facts {
     pub pinned_dock: bool,
     /// An app: it cannot be pinned to the dock (no launchable shortcut, executable, or package identity), so `PinDock` is hidden.
     pub no_dock_pin: bool,
+    /// An app: it is a shortcut pinned to Start (issue 4730), nothing that is installed, so `Uninstall` is hidden.
+    pub shortcut: bool,
     /// A file, a folder or a program file: an installed app is that very program (or, for a program file, bears its
     /// name), so it can be pinned in Start as that app. An app result needs no such permission: it always can pin.
     pub pin_start: bool,
@@ -102,7 +104,9 @@ pub fn actions(kind: Kind, f: Facts) -> Vec<Act> {
             } else if !f.no_dock_pin {
                 v.push(Act::PinDock);
             }
-            v.push(Act::Uninstall);
+            if !f.shortcut {
+                v.push(Act::Uninstall);
+            }
             v
         }
         Kind::Program => {
@@ -205,7 +209,7 @@ mod tests {
     #[test]
     fn opening_is_always_first_and_every_kind_has_it() {
         for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
-            for f in [Facts::default(), Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, pin_start: true }] {
+            for f in [Facts::default(), Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, shortcut: false, pin_start: true }] {
                 let a = actions(kind, f);
                 assert_eq!(a[0], Act::Open, "{kind:?}");
                 let unique: std::collections::HashSet<Act> = a.iter().copied().collect();
@@ -230,6 +234,8 @@ mod tests {
         assert!(!unpinnable.contains(&Act::PinDock));
         let pinned_even_if_flag = actions(Kind::App, Facts { has_program: false, pinned_start: false, pinned_dock: true, no_dock_pin: true, ..Default::default() });
         assert!(pinned_even_if_flag.contains(&Act::UnpinDock));
+        let shortcut = actions(Kind::App, Facts { has_program: true, pinned_start: true, shortcut: true, ..Default::default() });
+        assert_eq!(shortcut, [Act::Open, Act::Admin, Act::Location, Act::UnpinStart, Act::PinDock], "nothing to uninstall");
         // removal is last, and apart
         assert_eq!(*classic.last().unwrap(), Act::Uninstall);
         assert!(starts_group(&classic, classic.len() - 1));

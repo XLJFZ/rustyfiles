@@ -156,12 +156,18 @@ impl KeyLayer {
     }
 
     /// Seeds which Alt keys are already down when the hook starts, so their later release clears
-    /// `shared.believed` instead of leaving Alt believed-down.
+    /// `shared.believed` instead of leaving Alt believed-down. When either Alt key is already held,
+    /// the press was not seen by this layer (for example after a reinstall during an Alt+Tab hold
+    /// started in a window the hook could not see), so give the rest of this hold to Windows until
+    /// Alt is released instead of opening our switcher on top of Windows' own.
     pub fn with_alt_held(mut self, alt_left: bool, alt_right: bool) -> KeyLayer {
         self.held.lalt = alt_left;
         self.held.ralt = alt_right;
         self.phys_down.set(VK_LMENU, alt_left);
         self.phys_down.set(VK_RMENU, alt_right);
+        if alt_left || alt_right {
+            self.given_up = true;
+        }
         self
     }
 
@@ -230,6 +236,7 @@ impl KeyLayer {
         if self.shared.take_forget_alt() {
             self.held.lalt = false;
             self.held.ralt = false;
+            self.given_up = false;
         }
         if self.shared.take_forget_win() {
             self.forget_win_held();
@@ -1352,6 +1359,50 @@ mod tests {
         r.alt_down();
         assert!(r.tab_down());
         assert!(matches!(r.posted().as_slice(), [Posted::Chord { effect: Effect::Open { .. }, .. }]));
+    }
+
+    #[test]
+    fn a_layer_seeded_with_alt_held_gives_the_hold_to_windows_until_alt_is_released() {
+        let clock = Arc::new(Clock::manual());
+        clock.set(10_000);
+        let shared = Arc::new(Shared::new(clock, false));
+        shared.set_wanted(true, true);
+        shared.beat(false);
+        let mask = Arc::new(FakeMask::default());
+        let mut layer = KeyLayer::new(shared.clone(), mask.clone(), false, false).with_alt_held(true, false);
+        let mut feed = FakeFeed::default();
+        feed.start_raw(Box::new(move |k| layer.on_event(k))).unwrap();
+        // Alt was already down when the hook started/reinstalled (e.g. an Alt+Tab hold already in Windows' own switcher).
+        assert!(!feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, true), "Tab passes to Windows while the seeded Alt stays held");
+        assert!(!feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, false));
+        assert!(!feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, true), "further Tabs in the same hold also pass");
+        assert!(!feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, false));
+        assert!(shared.pop().is_none(), "our switcher is never opened");
+        assert_eq!(mask.sent(), 0);
+        // Once Alt is released, the next ordinary Alt+Tab is ours again.
+        assert!(!feed.push_raw(VK_LMENU, SCAN_ALT, 0, false));
+        assert!(!shared.believed().alt);
+        feed.push_raw(VK_LMENU, SCAN_ALT, ALT_DOWN, true);
+        assert!(feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, true));
+        assert!(matches!(shared.pop(), Some(Posted::Chord { effect: Effect::Open { .. }, .. })));
+    }
+
+    #[test]
+    fn forgetting_a_seeded_alt_after_an_unseen_release_restores_the_next_alt_tab() {
+        let clock = Arc::new(Clock::manual());
+        clock.set(10_000);
+        let shared = Arc::new(Shared::new(clock, false));
+        shared.set_wanted(true, true);
+        shared.beat(false);
+        let mask = Arc::new(FakeMask::default());
+        let mut layer = KeyLayer::new(shared.clone(), mask, false, false).with_alt_held(true, false);
+        let mut feed = FakeFeed::default();
+        feed.start_raw(Box::new(move |k| layer.on_event(k))).unwrap();
+        // Alt came up where the hook could not see it, so the heartbeat cleared it via forget_alt.
+        shared.close_current_chord();
+        feed.push_raw(VK_LMENU, SCAN_ALT, ALT_DOWN, true);
+        assert!(feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, true), "the next fresh Alt+Tab is ours again");
+        assert!(matches!(shared.pop(), Some(Posted::Chord { effect: Effect::Open { .. }, .. })));
     }
 
     #[test]

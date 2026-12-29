@@ -44,23 +44,22 @@ fn decode_codepage(raw: &[u8], cp: u32) -> Option<String> {
 pub fn legacy_oem_codepage() -> u32 {
     static CP: OnceLock<u32> = OnceLock::new();
     *CP.get_or_init(|| {
-        let lang = ["LC_ALL", "LC_CTYPE", "LANG"]
-            .iter()
-            .filter_map(|v| std::env::var(v).ok())
-            .find(|v| !v.is_empty() && v != "C" && v != "POSIX")
-            .or_else(apple_language)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let lang = env_language().or_else(|| apple_languages().into_iter().next()).unwrap_or_default().to_ascii_lowercase();
         oem_codepage_for_locale(&lang)
     })
 }
 
 #[cfg(not(windows))]
-fn apple_language() -> Option<String> {
+fn env_language() -> Option<String> {
+    ["LC_ALL", "LC_CTYPE", "LANG"].iter().filter_map(|v| std::env::var(v).ok()).find(|v| !v.is_empty() && v != "C" && v != "POSIX")
+}
+
+#[cfg(not(windows))]
+fn apple_languages() -> Vec<String> {
     // `defaults read -g AppleLanguages` prints `( "tr-TR", "en-US" )`
-    let out = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLanguages"]).output().ok()?;
-    let text = String::from_utf8(out.stdout).ok()?;
-    text.split('"').nth(1).map(str::to_string)
+    let out = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLanguages"]).output();
+    let text = out.ok().and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default();
+    text.split('"').skip(1).step_by(2).map(str::to_string).collect()
 }
 
 /// [`oem_codepage_for_language`] of a whole locale, in lower case ("zh_tw.utf-8", "zh-hant-hk"): Chinese has two pages, and the
@@ -150,9 +149,48 @@ fn password_codepages() -> Vec<u32> {
     out
 }
 
+/// Off Windows: the OEM and the ANSI page Windows has for each of the user's languages. WHY all of them: a Mac in English whose
+/// second language is Polish (en-PL, pl-PL) has no Polish letter in the pages of the first one.
 #[cfg(not(windows))]
 fn password_codepages() -> Vec<u32> {
-    vec![legacy_oem_codepage()]
+    static CPS: OnceLock<Vec<u32>> = OnceLock::new();
+    CPS.get_or_init(|| codepages_for_languages(env_language().into_iter().chain(apple_languages()))).clone()
+}
+
+#[cfg(not(windows))]
+fn codepages_for_languages(langs: impl Iterator<Item = String>) -> Vec<u32> {
+    let mut langs: Vec<String> = langs.collect();
+    if langs.is_empty() {
+        // (no language set: the pages of English, as for names)
+        langs.push(String::new());
+    }
+    let mut out = Vec::new();
+    for lang in langs {
+        let oem = oem_codepage_for_locale(&lang.to_ascii_lowercase());
+        for cp in [oem, ansi_codepage_beside(oem)] {
+            if !out.contains(&cp) {
+                out.push(cp);
+            }
+        }
+    }
+    out
+}
+
+/// The ANSI page Windows uses in the regions that have this OEM page (LOCALE_IDEFAULTANSICODEPAGE).
+#[cfg(not(windows))]
+fn ansi_codepage_beside(oem: u32) -> u32 {
+    match oem {
+        852 => 1250,
+        866 => 1251,
+        737 => 1253,
+        857 => 1254,
+        862 => 1255,
+        720 => 1256,
+        775 => 1257,
+        // (one page for both)
+        874 | 932 | 936 | 949 | 950 | 1258 => oem,
+        _ => 1252,
+    }
 }
 
 /// `text` in a code page; `None` when the page lacks one of its characters.
@@ -172,7 +210,21 @@ fn encode_codepage(text: &str, cp: u32) -> Option<Vec<u8>> {
 
 #[cfg(not(windows))]
 fn encode_codepage(text: &str, cp: u32) -> Option<Vec<u8>> {
-    oem_cp::encode_string_checked(text, oem_cp::code_table::ENCODING_TABLE_CP_MAP.get(&(cp as u16))?)
+    match oem_cp::code_table::ENCODING_TABLE_CP_MAP.get(&(cp as u16)) {
+        Some(table) => oem_cp::encode_string_checked(text, table),
+        // (the tables hold only the OEM pages with one byte a letter)
+        None => PAGE_ENCODER.get().and_then(|write| write(cp, text)),
+    }
+}
+
+#[cfg(not(windows))]
+static PAGE_ENCODER: OnceLock<fn(u32, &str) -> Option<Vec<u8>>> = OnceLock::new();
+
+/// Sets, once, what writes a text in the pages the tables of `oem_cp` lack: the ANSI ones and the Chinese, Japanese and Korean ones
+/// (rf-core's `legacynames::encode`, which this crate can't reach). Windows writes them itself.
+#[cfg(not(windows))]
+pub fn set_page_encoder(f: fn(u32, &str) -> Option<Vec<u8>>) {
+    let _ = PAGE_ENCODER.set(f);
 }
 
 /// Reads a name in a guessed code page; `None` when its bytes don't fit it.
@@ -474,6 +526,17 @@ mod tests {
         assert_eq!(encode_codepage("şifre", 437), None, "a letter that the page lacks is never replaced by another");
         #[cfg(windows)]
         assert_eq!(encode_codepage("密码", 936), Some(vec![0xC3, 0xDC, 0xC2, 0xEB]));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_password_is_tried_in_both_pages_of_every_language_of_the_user() {
+        let pages = |langs: &[&str]| codepages_for_languages(langs.iter().map(|l| l.to_string()));
+        assert_eq!(pages(&["en-PL", "pl-PL"]), [437, 1252, 852, 1250]);
+        assert_eq!(pages(&["pl_PL.UTF-8", "pl-PL"]), [852, 1250], "each page once");
+        assert_eq!(pages(&["tr-TR"]), [857, 1254]);
+        assert_eq!(pages(&["zh-Hant-TW", "ja-JP"]), [950, 932], "one page for both");
+        assert_eq!(pages(&[]), [437, 1252], "no language set");
     }
 
     #[test]

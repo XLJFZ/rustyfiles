@@ -39,10 +39,6 @@ pub fn who_holds(paths: &[PathBuf]) -> anyhow::Result<Vec<Locker>> {
     Ok(out)
 }
 
-pub fn who_holds_within(paths: &[PathBuf], _limit: std::time::Duration) -> Vec<Locker> {
-    who_holds(paths).unwrap_or_default()
-}
-
 /// One held file and the programs holding it (the same shape Windows' [`holdings`] reports).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeldFile {

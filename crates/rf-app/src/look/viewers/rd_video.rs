@@ -175,6 +175,14 @@ impl RdVideo {
     pub fn take_events(&self) -> Vec<WindowEvent> {
         self.w().take_events()
     }
+
+    /// The viewer window is raised while it opens, and the video's window, made on a thread of its own at the same time, could end
+    /// up behind it: only black was seen. For the thread of the viewer window, so that it is not being raised meanwhile.
+    pub fn stay_above(&self, owner: isize) {
+        if rf_win::look::win::put_above(self.w().hwnd(), owner) {
+            log::info!("look: the video's window was behind the viewer's; put above it");
+        }
+    }
 }
 
 #[cfg(windows)]

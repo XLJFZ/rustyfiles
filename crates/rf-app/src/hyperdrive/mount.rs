@@ -363,7 +363,7 @@ fn drain(generation: u64, name: &str, cx: &mut App) {
                 }
             }
         }
-        if ok && !uncertain { crate::workspace::release_drive(letter, cx); }
+        if ok && !uncertain { crate::workspace::drive_gone(letter, cx); }
         changed(generation, cx);
     })));
     if id == 0 {

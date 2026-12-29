@@ -306,13 +306,21 @@ pub mod default_fm {
         roots.iter().any(|d| d.join("applications").join(DESKTOP_ID).is_file())
     }
 
+    /// `exe` as the program of an `Exec` key: in quotes only when the path has a character the Desktop Entry Specification reserves.
+    /// `xdg-mime` takes the quotes for a part of the name (xdg-utils issue 151), finds no such program and answers with another file
+    /// manager, so the switch in Settings went back to off. A path with a space still meets that: without quotes nothing could start it.
+    fn exec_program(exe: &str) -> String {
+        if exe.contains(|c: char| c.is_whitespace() || "\"'\\><~|&;$*?#()`".contains(c)) { format!("\"{exe}\"") } else { exe.to_string() }
+    }
+
     /// The desktop entry, written for this user when no package installed one (a build run from its folder).
     /// It names no `StartupWMClass`: the package's own `rustyfiles.desktop` names it, and with two entries claiming the window GNOME
     /// took this one, so a pinned rustyfiles got a second icon in the dock. Alone, this entry is found by its file name, which is the
     /// window's app id.
     pub fn entry_text(exe: &str) -> String {
+        let program = exec_program(exe);
         format!(
-            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec=\"{exe}\" %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\n"
+            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec={program} %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\n"
         )
     }
 
@@ -365,19 +373,28 @@ pub mod default_fm {
         }
         Ok(())
     }
-    /// At a start: an entry an older version wrote for this user still claims the window (see [`entry_text`]). Only that line goes.
+    /// At a start: an entry an older version wrote for this user still claims the window (see [`entry_text`]) or has its program in
+    /// quotes it does not need (see [`exec_program`]). Only those change.
     pub fn heal(_exe: &str, _classes: &str) -> bool {
-        dirs::data_dir().is_some_and(|d| drop_window_class(&d.join("applications").join(DESKTOP_ID)))
+        let Some(entry) = dirs::data_dir().map(|d| d.join("applications").join(DESKTOP_ID)) else { return false };
+        drop_window_class(&entry) | drop_exec_quotes(&entry)
     }
     pub(crate) fn drop_window_class(entry: &std::path::Path) -> bool {
         let Ok(text) = std::fs::read_to_string(entry) else { return false };
         text.contains(WINDOW_CLASS_LINE) && std::fs::write(entry, text.replace(WINDOW_CLASS_LINE, "")).is_ok()
+    }
+    pub(crate) fn drop_exec_quotes(entry: &std::path::Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(entry) else { return false };
+        let Some(exe) = text.lines().find_map(|l| l.strip_prefix("Exec=\"")?.strip_suffix("\" %U")) else { return false };
+        let new = text.replace(&format!("Exec=\"{exe}\" %U"), &format!("Exec={} %U", exec_program(exe)));
+        new != text && std::fs::write(entry, new).is_ok()
     }
     pub fn add_archives(_exe: &str, _classes: &str) -> bool { false }
     pub fn set_app_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
     pub fn forwarded_recently(_arg: &str) -> bool { false }
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }
+    pub fn other_copy(_exe: &str, _classes: &str) -> Option<OtherHandler> { None }
     pub fn take_over_folders(exe: &str, classes: &str) -> anyhow::Result<()> { enable(exe, classes) }
     pub fn is_shell_place(_arg: &str) -> bool { false }
     pub fn open_place_in_explorer(_arg: &str) -> bool { false }
@@ -396,6 +413,7 @@ pub mod desktop {
         use std::path::Path;
         pub fn show_back_now() -> bool { false }
         pub fn recover(_record: &Path) {}
+        pub fn opacity() -> f32 { 1.0 }
     }
     pub mod regnotify {
         use std::sync::Arc;
@@ -524,6 +542,8 @@ pub mod dock {
             }
         }
         pub fn set_radius(_r: f32) {}
+        pub fn set_panel_radius(_r: f32) {}
+        pub fn set_field_radius(_r: u8) {}
         pub fn set_edge_gap(_g: f32) {}
         pub fn set_icon_gap(_g: f32) {}
         pub fn margin_bottom() -> f32 { 4.0 }
@@ -744,6 +764,7 @@ pub mod glass {
 }
 
 pub mod hotkey {
+    pub const DOUBLE_CTRL: &str = "ctrl ctrl";
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum HotkeyError {
         Invalid,
@@ -816,8 +837,6 @@ pub mod jumplists {}
 
 pub mod keys {
     pub fn shift_down() -> bool { false }
-    pub fn ctrl_down() -> bool { false }
-    pub fn alt_down() -> bool { false }
     pub fn left_button_down() -> bool { false }
     pub fn let_go_of_stale_modifiers() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
@@ -1851,7 +1870,6 @@ pub mod convert_video {
     pub use crate::ffmpeg_video::{Reporter, Stopped, available, run};
     pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
-    pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }
 }
 
 pub mod thumb_disk {

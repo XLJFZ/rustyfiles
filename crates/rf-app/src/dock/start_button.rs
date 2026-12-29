@@ -16,7 +16,7 @@
 //!   - pressed, the squares close the gap and shrink ([`SPREAD_PRESSED`], [`PRESS_SCALE`]): for a moment the logo is one small tile;
 //!   - released, they burst out a little past their place ([`SPREAD_OVERSHOOT`], [`OVERSHOOT`]) and close again in about
 //!     [`RELEASE_MS`], at the size under the pointer.
-//!   When the panel opens by some other way than a click on the logo (the keyboard, the search field) the same press and release
+//!   When the Windows key opens Start, the same press and release
 //!   plays once. With animations off every state changes at once.
 //! * PIXELS: GPUI snaps every quad's edges to device pixels, so every length here is a whole number of device pixels ([`layout`]):
 //!   the squares move by whole pixels and never overlap, and at rest the layout is exactly [`logo_geometry`]'s.
@@ -485,8 +485,7 @@ impl StartButton {
         }
     }
 
-    /// The Start panel opened or closed. Open keeps the logo lit. When it opened without a press on the logo (the keyboard, the
-    /// search field) the press and release plays once; when the user pressed the logo a moment ago that press was it.
+    /// A keyboard activation plays a press and release unless the button already handled the physical press.
     pub fn panel_changed(&mut self, open: bool, now: u64, animate: bool) {
         if open == self.panel_open {
             return;
@@ -516,6 +515,12 @@ impl StartButton {
         }
         self.retarget_glow(now, animate);
     }
+}
+
+/// Start and Search use the same panel window. Only its current button gets a press and stays active.
+pub(super) fn panel_buttons(logo: &mut StartButton, search: &mut StartButton, open: bool, from_search: bool, now: u64, animate: bool) {
+    logo.panel_changed(open && !from_search, now, animate);
+    search.panel_changed(open && from_search, now, animate);
 }
 
 // ---------------------------------------------------------------- drawing
@@ -979,6 +984,24 @@ mod tests {
         c.press(100, ON);
         c.panel_changed(true, 150, ON);
         assert!(near(c.frame(5000).scale, PRESS_SCALE));
+    }
+
+    #[test]
+    fn search_moves_only_the_magnifier_and_switching_back_activates_start() {
+        let (mut logo, mut search) = (StartButton::new(), StartButton::new());
+        super::panel_buttons(&mut logo, &mut search, true, true, 0, ON);
+        let pressed = u64::from(PRESS_MS);
+        assert!(!logo.moving(0));
+        assert_eq!(logo.frame(pressed), StartButton::new().frame(0));
+        assert!(near(search.frame(pressed).scale, PRESS_SCALE));
+        assert!(near(search.frame(800).glow, 1.0));
+        super::panel_buttons(&mut logo, &mut search, true, false, 900, ON);
+        assert!(near(logo.frame(900 + pressed).scale, PRESS_SCALE));
+        assert!(near(search.frame(1700).glow, 0.0));
+        super::panel_buttons(&mut logo, &mut search, false, false, 1800, ON);
+        super::panel_buttons(&mut logo, &mut search, true, true, 2500, OFF);
+        assert!(!logo.moving(2500) && !search.moving(2500));
+        assert!(near(search.frame(2500).scale, 1.0));
     }
 
     #[test]

@@ -87,6 +87,11 @@ pub fn own_picture_here(path: &Path, size: u32) -> Option<Bgra> {
     is_own_picture(path).then(|| crate::look::decode::own_picture_thumbnail(path, size)).flatten()
 }
 
+/// A picture's bytes (JPEG, PNG) as a thumbnail, its longer side at most `size`: the cover inside a video, for the same helper.
+pub fn picture_of_bytes(bytes: &[u8], size: u32) -> Option<Bgra> {
+    crate::look::decode::picture_of_bytes(bytes, size)
+}
+
 /// Whether the shell has a thumbnail provider for files of this extension (lower case, no dot): one a program registered for the
 /// type itself, for its class or for its kind. Read from the registry once for each extension and remembered until the program ends
 /// (a provider installed meanwhile is seen after a restart).
@@ -450,7 +455,7 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
             return Ok((b, Some(PictureSource::Thumbnail)));
         }
         // SVG drawings from the file itself (issue 1001): Windows has no thumbnail provider for them either
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        if is_drawing(path)
             && let Some(b) = crate::look::decode::svg_thumbnail(path, size)
         {
             return Ok((b, Some(PictureSource::File)));
@@ -471,7 +476,7 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
         // where WIC took 200 to 2400 ms, the same picture in the same process. Only while the folder's first tiles are
         // being made at normal priority (`Burst`): in background mode the shell is the better deal, because it decodes
         // in another process at its own priority.
-        if in_burst() && crate::pane_picture::handles(path) && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size) {
+        if in_burst() && crate::pane_picture::handles(path) && !four_colour_jpeg(path) && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size) {
             return Ok((b, Some(PictureSource::File)));
         }
     }
@@ -1468,6 +1473,8 @@ pub struct Request {
     pub kind: Kind,
     /// The picture the user is looking at right now (the preview pane's): see `ThumbPool` lanes.
     pub urgent: bool,
+    /// Both sides of the preview pane's picture box in device pixels, when known.
+    pub pane_bounds: Option<(u32, u32)>,
     /// The pixels the picture's box has on the screen, when the asker knows them: a picture that comes out bigger is made to fit
     /// them (`fit_to`). `None` leaves the picture as Windows gave it, which is what every asker that gives its size in the
     /// interface's own pixels counts on (on a scaled display the bigger picture is what keeps it sharp there).
@@ -1483,7 +1490,7 @@ pub struct Request {
 
 impl Request {
     pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-        Self { key, path, size, kind, urgent: false, fit: None, keep_icon: false, plain_folder: false, queued: std::time::Instant::now() }
+        Self { key, path, size, kind, urgent: false, pane_bounds: None, fit: None, keep_icon: false, plain_folder: false, queued: std::time::Instant::now() }
     }
 }
 
@@ -1518,10 +1525,13 @@ const LANE_THREADS: usize = 2;
 /// to 2.5 s on a warm thread (up to 30 s on a lane thread while the list's workers made their tiles through the shell
 /// at the same moment) and WIC's 12 ms; on an idle machine 23 to 75 ms and 9 ms. Everything else, and a file WIC cannot
 /// read, is the shell's.
-fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
+fn urgent_image(path: &Path, size: u32, kind: Kind, bounds: Option<(u32, u32)>) -> Option<Bgra> {
     // (not a cloud placeholder: decoding it would download it; `get_image` asks for its picture without reading it)
-    if matches!(kind, Kind::Thumbnail) && crate::pane_picture::handles(path) && !is_online_only_path(path) {
-        if let Ok(b) = crate::pane_picture::decode(path, size) {
+    // The shell's cached JPEG XL thumbnail can lose the frame's ICC profile (#4858).
+    // Try the optional Windows codec here only, leaving list thumbnails and Compare alone.
+    let jxl = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"));
+    if matches!(kind, Kind::Thumbnail) && (crate::pane_picture::handles(path) || jxl) && !is_online_only_path(path) {
+        if let Ok((b, _)) = crate::pane_picture::decode_in(path, size, bounds) {
             return Some(b);
         }
     }
@@ -1647,6 +1657,46 @@ fn mark_rebuilt_for_gen(path: &Path, size: u32, fit: u32, kind: u8, dir_gen: u32
     map.insert((refresh_path_key(path), size, fit, kind), dir_gen);
 }
 
+/// Whether the file is a JPEG in CMYK (four colour parts), as print programs save it. Our own decoder turns those into RGB without
+/// their colour profile, far too vivid; the shell reads the profile, so it is asked for them first (issue 7627). Reads the file's
+/// header only.
+fn four_colour_jpeg(path: &Path) -> bool {
+    std::fs::File::open(path).ok().and_then(|f| jpeg_parts(&mut std::io::BufReader::new(f))) == Some(4)
+}
+
+/// How many colour parts a JPEG has, from its frame header; `None` for any other file.
+fn jpeg_parts(r: &mut (impl std::io::Read + std::io::Seek)) -> Option<u8> {
+    let mut two = [0u8; 2];
+    r.read_exact(&mut two).ok()?;
+    if two != [0xFF, 0xD8] {
+        return None;
+    }
+    // (a real file has a few dozen parts before the frame header; a broken one must not be walked for ever)
+    for _ in 0..1000 {
+        r.read_exact(&mut two).ok()?;
+        // (any number of FF may stand before a marker)
+        while two[0] == 0xFF && two[1] == 0xFF {
+            r.read_exact(&mut two[1..]).ok()?;
+        }
+        let [0xFF, marker] = two else { return None };
+        match marker {
+            0x01 | 0xD0..=0xD7 => continue,
+            0xD8..=0xDA => return None,
+            _ => {}
+        }
+        r.read_exact(&mut two).ok()?;
+        let rest = u16::from_be_bytes(two).checked_sub(2)?;
+        // (C4, C8 and CC are tables, not frame headers)
+        if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            let mut head = [0u8; 6];
+            r.read_exact(&mut head).ok()?;
+            return Some(head[5]);
+        }
+        r.seek(std::io::SeekFrom::Current(rest.into())).ok()?;
+    }
+    None
+}
+
 /// Decodes a picture directly from disk on a manual F5 refresh, bypassing Windows' thumbnail cache and any stale EXIF
 /// embedded thumbnail for common image formats before falling back to [`get_image`].
 fn remade_thumbnail(req: &Request) -> Option<Arc<Bgra>> {
@@ -1655,7 +1705,8 @@ fn remade_thumbnail(req: &Request) -> Option<Arc<Bgra>> {
     unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(w.as_ptr().cast()), None) };
     let direct = (!req.path.is_dir()
         && matches!(req.kind, Kind::Thumbnail | Kind::ThumbnailOnly)
-        && is_common_picture(&req.path))
+        && is_common_picture(&req.path)
+        && !four_colour_jpeg(&req.path))
         .then(|| crate::look::decode::own_picture_thumbnail(&req.path, req.size))
         .flatten();
     let made = direct.or_else(|| get_image(&req.path, req.size, req.kind).ok())?;
@@ -1669,13 +1720,14 @@ pub fn has_own_picture(name: &str) -> bool {
 
 // Pictures kept under 4 and 5 had the colours of straight-alpha icons divided by their alpha a second time.
 // Pictures kept under 6 could be .url shortcut icons framed in a 1 px gray square by the shell above 48 px (issue 6472).
-// (7 and 9 were earlier KEPT_FOLDER; 8 is KEPT_VIDEO; 11 is KEPT_FOLDER, 12 is KEPT_TIFF.)
+// (7 and 9 were earlier KEPT_FOLDER; 8 was an earlier KEPT_VIDEO; 11 is KEPT_FOLDER, 12 is KEPT_TIFF, 13 is KEPT_VIDEO.)
 const KEPT_ICON: u8 = 10;
 // Folders kept under 7 could be the plain folder, where the shell had kept their preview without alpha (issue 4116).
 // Folders kept under 9 could be Windows' copy from before the folder's files changed (issue 7296).
 const KEPT_FOLDER: u8 = 11;
 // Videos kept under 1 that start black had Windows' choice: the player's icon, or the same intro on every episode (issue 5878).
-const KEPT_VIDEO: u8 = 8;
+// Videos kept under 8 that start black lack the cover the file carries (issue 7677).
+const KEPT_VIDEO: u8 = 13;
 // TIFFs kept under 1 lay as the pixels do in the file, without its orientation.
 const KEPT_TIFF: u8 = 12;
 
@@ -1847,7 +1899,7 @@ impl Lane {
                             let req = q.lock().pop();
                             let Some(req) = req else { break };
                             let started = std::time::Instant::now();
-                            let (image, source) = urgent_image(&req.path, req.size, req.kind)
+                            let (image, source) = urgent_image(&req.path, req.size, req.kind, req.pane_bounds)
                                 .map(|b| (b, Some(PictureSource::File)))
                                 .or_else(|| sourced_image(&req.path, req.size, req.kind).ok())
                                 .map_or((None, None), |(b, source)| (Some(Arc::new(b)), source));
@@ -1915,7 +1967,12 @@ fn is_quick(req: &Request) -> bool {
         || is_common_picture(&req.path)
         || crate::embedded_thumb::handles(&req.path)
         || crate::psd_thumb::handles(&req.path)
-        || req.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        || is_drawing(&req.path)
+}
+
+/// A drawing [`crate::look::decode::svg_thumbnail`] is asked for.
+fn is_drawing(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svghmi"))
 }
 
 /// The index `take_next` serves: the first request the caller may take in the newest frame that
@@ -2096,6 +2153,28 @@ impl ThumbPool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pane_converts_the_jxl_frame_profile_when_the_codec_is_installed() {
+        use crate::look::decode::{JxlProblem, decode_jxl};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/linear8.jxl");
+        assert!(super::urgent_image(&path, 8, super::Kind::Icon, None).is_none());
+        if matches!(decode_jxl(&path, 8), Err(JxlProblem::NoCodec)) {
+            // The urgent lane will try the shell instead.
+            assert!(super::urgent_image(&path, 8, super::Kind::Thumbnail, None).is_none());
+            return;
+        }
+        // Lossless 8 x 8 RGB (128, 64, 32) with the linear profile from linear16.png.
+        assert_eq!(crate::pane_picture::source_colour(&path).as_deref(), Some("Linear test RGB (ICC)"));
+        for size in [8, 4] {
+            let picture = super::urgent_image(&path, size, super::Kind::Thumbnail, None).unwrap();
+            assert_eq!((picture.width, picture.height), (size, size));
+            for pixel in picture.data.chunks_exact(4) {
+                assert!(pixel[2].abs_diff(188) <= 2 && pixel[1].abs_diff(137) <= 2 && pixel[0].abs_diff(99) <= 2, "{pixel:?}");
+                assert_eq!(pixel[3], 255);
+            }
+        }
+    }
+
     /// Issue 4116: a folder's preview can be made anew when the copy Windows keeps is no preview.
     #[test]
     fn a_folders_preview_can_be_made_anew() {
@@ -2216,6 +2295,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(super::is_common_picture(Path::new("a.JPG")) && super::is_common_picture(Path::new("b.png")));
         assert!(!super::is_common_picture(Path::new("c.mp4")) && !super::is_common_picture(Path::new("d")));
+    }
+
+    /// Issue 7627: a CMYK JPEG is told by its frame header, whatever stands before it, and a broken file is just not one.
+    #[test]
+    fn a_cmyk_jpeg_is_told_by_its_header() {
+        let parts = |bytes: &[u8]| super::jpeg_parts(&mut std::io::Cursor::new(bytes));
+        let file = |frame: u8, colours: u8| {
+            let mut v = vec![0xFF, 0xD8, 0xFF, 0xE2, 0, 6, 0xFF, 0xC0, 1, 2, 0xFF, 0xC4, 0, 3, 9, 0xFF, 0xFF, frame, 0, 8 + 3 * colours, 8, 0, 16, 0, 16, colours];
+            v.resize(v.len() + 3 * colours as usize, 1);
+            v
+        };
+        assert_eq!(parts(&file(0xC0, 4)), Some(4));
+        assert_eq!((parts(&file(0xC2, 3)), parts(&file(0xC0, 1))), (Some(3), Some(1)), "progressive RGB, and grey");
+        let whole = file(0xC0, 4);
+        assert!((0..20).all(|n| parts(&whole[..n]).is_none()), "cut off before the frame header ends");
+        assert_eq!(parts(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(parts(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 1]), None, "a length that cannot be");
+        let real = std::env::temp_dir().join(format!("rf-cmyk-{}.jpg", std::process::id()));
+        image::RgbImage::from_pixel(16, 16, image::Rgb([200, 40, 90])).save(&real).unwrap();
+        assert!(!super::four_colour_jpeg(&real));
+        assert_eq!(super::jpeg_parts(&mut std::fs::File::open(&real).unwrap()), Some(3));
+        let _ = std::fs::remove_file(&real);
     }
 
     #[test]

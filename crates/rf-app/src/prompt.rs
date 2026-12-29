@@ -99,7 +99,7 @@ pub struct DialogView {
     /// The default button (the one Enter presses) and where it was drawn last: Windows' "Snap To" puts the pointer on it (issue 148).
     snap_ix: Option<usize>,
     snap_at: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The layout around a big symbol (see [`Rich`]); `None`: the plain one.
+    /// The layout with a symbol by the title (see [`Rich`]); `None`: the plain one.
     rich: Option<Rich>,
     /// The window the dialog belongs to, when it is a window of its own on HyperGlass (see [`show_windowed`]); `None`: it is drawn
     /// inside that window. The buttons' work runs in the owner either way.
@@ -114,13 +114,13 @@ pub struct DialogView {
     _sub: Option<Subscription>,
 }
 
-/// A dialog laid out around a big symbol, as Windows' own "File In Use" is: the symbol on the left; on the right the title, the item
-/// it is about (its icon, its name, the folder it is in), the message and a list (the programs that hold it).
+/// A dialog that shows what it is about: a symbol in the title's line, and under it the item (its icon, its name, the folder it is
+/// in), the message and a list (the programs that hold it).
 pub struct Rich {
     pub symbol: IconName,
     /// The item: its icon, its name, and where it is.
     pub item: (IconName, SharedString, Option<SharedString>),
-    /// The list's heading and its rows (an icon, a text, a small text at the end).
+    /// The list's heading and its rows (an icon, a text, a small text after it).
     pub list: Option<(SharedString, Vec<(IconName, SharedString, SharedString)>)>,
 }
 
@@ -216,7 +216,7 @@ pub fn ask(title: impl Into<SharedString>, message: String, window: &mut Window,
 
 /// A question with buttons of its own: the receiver gets the index of the button pressed. Escape, or a dialog put away some other
 /// way, drops the sender (the waiting side reads it as the last button, Cancel by custom).
-/// Laid out around a big symbol when `rich` is given ([`Rich`]).
+/// Laid out with a symbol by the title when `rich` is given ([`Rich`]).
 pub fn pick_rich(
     title: impl Into<SharedString>,
     message: String,
@@ -383,7 +383,8 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let dark = Palette::for_window(window).dark;
     // Automatic keeps the dialog's glass. A chosen menu material takes precedence (issue 3660). A window without glass that asks this
     // way only because it is partly off the screen keeps the plain card its dialogs are at any other place (issue 7494).
-    let glass = topmost || (crate::settings::glass_available() && crate::glass::shown(owner_hwnd));
+    // One asked from the desktop is on glass when the desktop's menus are, and not with "No glass" chosen (issue 7733).
+    let glass = (topmost && crate::fluent_menu::desktop_has_glass()) || (crate::settings::glass_available() && crate::glass::shown(owner_hwnd));
     let surface = theme::popup(cx, glass, !glass);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(width), px(height))))),
@@ -470,7 +471,7 @@ fn focus_view(view: &Entity<DialogView>, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// The dialog's width: the plain one, and the one around a big symbol.
+/// The dialog's width: the plain one, and the one with a symbol by its title.
 const PLAIN_W: f32 = 440.;
 const RICH_W: f32 = 520.;
 
@@ -990,8 +991,11 @@ pub(crate) fn segmented(id: impl Into<SharedString>, options: &[SharedString], s
     seg
 }
 
-/// The colour of the big symbol: Windows' warning amber.
-const LOCK_AMBER: Hsla = Hsla { h: 38. / 360., s: 0.95, l: 0.52, a: 1. };
+/// The colour of the symbol by a dialog's title: Windows' warning amber, and on a light card the Dock's darker one, as the first has a
+/// contrast of only 1.9 to 1 there.
+fn symbol_color(dark: bool) -> Hsla {
+    if dark { Hsla { h: 38. / 360., s: 0.95, l: 0.52, a: 1. } } else { rgb(0xD97706).into() }
+}
 
 /// A dialog in a window of its own: the window is made as tall as the dialog, keeping its middle where it was (or its top, with
 /// `keep_top`) unless that would put a part of it past the screen's free area, after this paint. Whether the window had the dialog's height already.
@@ -1022,64 +1026,58 @@ pub(crate) fn text_box(i: &Entity<InputState>, masked: bool, suffix: Option<AnyE
         .when_some(suffix, |d, s| d.suffix(s))
 }
 
-/// The top of a [`Rich`] dialog: the big symbol in a tinted square on the left; the title, the item, the message and the list on
-/// the right.
+/// The top of a [`Rich`] dialog: the symbol, small, in the title's line; under it, all from the same edge, the item, the message and
+/// the list. The gaps are 12 between these and 8 or 4 inside them. (The symbol stood in a 64 px tile beside the whole text: higher
+/// than the title, on the middle of nothing, and with an empty column under it.)
 fn rich_body(title: &SharedString, message: Option<SharedString>, r: &Rich, p: &Palette) -> impl IntoElement {
     let (icon, name, place) = r.item.clone();
-    h_flex()
+    v_flex()
         .p_6()
-        .gap_5()
-        .items_start()
+        .gap_3()
         .child(
-            div()
-                .size(px(64.))
-                .flex_shrink_0()
-                .flex()
+            h_flex()
+                .gap_2()
                 .items_center()
-                .justify_center()
-                .rounded(px(16.))
-                .bg(Hsla { a: 0.14, ..LOCK_AMBER })
-                .child(Icon::new(r.symbol).size(px(34.)).text_color(LOCK_AMBER)),
+                .child(Icon::new(r.symbol).size(icon::XL).text_color(symbol_color(p.dark)))
+                .child(div().flex_1().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.clone())),
         )
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
+            h_flex()
                 .gap_3()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded(theme::RADIUS_SM)
+                .bg(p.hover)
+                .child(Icon::new(icon).size(px(28.)).text_color(p.accent))
                 .child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .px_3()
-                        .py_2()
-                        .rounded(theme::RADIUS_SM)
-                        .bg(p.hover)
-                        .child(Icon::new(icon).size(px(28.)).text_color(p.accent))
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_ellipsis().overflow_hidden().whitespace_nowrap().child(name))
-                                .children(place.map(|pl| div().text_xs().text_color(p.text_secondary).text_ellipsis().overflow_hidden().whitespace_nowrap().child(pl))),
-                        ),
-                )
-                .children(message.map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
-                .children(r.list.clone().map(|(heading, rows)| {
                     v_flex()
-                        .gap_1()
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(heading))
-                        // (a list that scrolls past ten rows: a long one pushed the buttons off the screen, Discord 2026-12-14)
-                        .child(v_flex().id("dlg-rich-list").max_h(px(300.)).overflow_y_scroll().children(rows.into_iter().map(|(ic, text, end)| {
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .py_1()
-                                .child(Icon::new(ic).size(icon::MD).text_color(p.text_secondary))
-                                .child(div().flex_1().min_w_0().text_sm().text_ellipsis().overflow_hidden().whitespace_nowrap().child(text))
-                                .child(div().flex_shrink_0().text_xs().text_color(p.text_tertiary).child(end))
-                        })))
-                })),
+                        .min_w_0()
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_ellipsis().overflow_hidden().whitespace_nowrap().child(name))
+                        .children(place.map(|pl| div().text_xs().text_color(p.text_secondary).text_ellipsis().overflow_hidden().whitespace_nowrap().child(pl))),
+                ),
         )
+        // (its paragraphs a small gap apart, not a whole empty line)
+        .children(message.map(|m| {
+            v_flex().gap_2().text_sm().text_color(p.text_secondary).children(m.split("\n\n").map(|part| div().child(part.to_owned())))
+        }))
+        .children(r.list.clone().map(|(heading, rows)| {
+            v_flex()
+                .gap_1()
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(heading))
+                // (a list that scrolls past ten rows: a long one pushed the buttons off the screen, Discord 2026-12-14)
+                .child(v_flex().id("dlg-rich-list").max_h(px(300.)).overflow_y_scroll().children(rows.into_iter().map(|(ic, text, end)| {
+                    // (what belongs to a row's text stands right after it, not at the far edge)
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .py_1()
+                        .child(Icon::new(ic).size(icon::MD).text_color(p.text_secondary))
+                        .child(div().min_w_0().text_sm().text_ellipsis().overflow_hidden().whitespace_nowrap().child(text))
+                        // (several programs named for one file must leave room for the file's name)
+                        .child(div().flex_shrink_0().max_w(relative(0.6)).text_xs().text_ellipsis().overflow_hidden().whitespace_nowrap().text_color(p.text_tertiary).child(end))
+                })))
+        }))
 }
 
 /// The button after `from` going `step` (round); from none: the first going forward, the last going back.

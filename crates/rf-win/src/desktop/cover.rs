@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GW_HWNDPREV, GetClassLongPtrW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetPropW, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     MINMAXINFO, SetPropW, WM_GETMINMAXINFO, WM_NCCALCSIZE,
-    HWND_NOTOPMOST, HWND_TOP, IsIconic, IsWindowVisible, SC_CLOSE, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos,
+    HWND_TOP, IsIconic, IsWindowVisible, SC_CLOSE, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos,
     WINDOWPOS, WM_CLOSE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_MOVE, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
@@ -491,17 +491,6 @@ pub fn activate(hwnd: isize) {
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd_of(hwnd)) };
 }
 
-/// Takes the topmost style off a window that has it (a pop-up of the toolkit starts topmost). [`place`] ends up doing the same through
-/// the procedure; this is for the moment before the procedure is in.
-pub fn make_not_topmost(hwnd: isize) {
-    if !is_ours(hwnd) {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowPos(hwnd_of(hwnd), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    }
-}
-
 /// Listens for what moves the shell's desktop above our windows (the foreground changes, windows are minimized and restored), and for
 /// what goes under them (a desktop widget sent to the bottom, [`urgency`]), and calls `on_event` from a thread of its own, coalesced. The callback must only hand the news to the thread that owns the windows.
 pub struct ZWatch {
@@ -676,7 +665,7 @@ mod tests {
         }
         // the things that change a window are each guarded: count them against the guards
         // the functions that act on a window by its handle, each starting with the ownership check
-        let acting = ["fn prepare(", "fn place(", "fn make_not_topmost(", "fn activate("];
+        let acting = ["fn prepare(", "fn place(", "fn activate("];
         for f in acting {
             let at = code.find(f).unwrap_or_else(|| panic!("{f} exists"));
             let body = &code[at..];

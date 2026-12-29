@@ -92,6 +92,19 @@ pub fn slider_to_volume(fraction: f32, steps: u32) -> f32 {
     (f * parts as f32).round() / parts as f32
 }
 
+/// Where a turn of the wheel from `now` to `wanted` ends: the nearest position the endpoint has, and at least the next one that way.
+/// WHY (Discord, 2026-12-29, the wheel raised the volume and could not lower it): on a device with few positions 2 % is less than one of
+/// them, and rounding put the level back where it was, so the wheel stuck there in that direction.
+pub fn step_towards(now: f32, wanted: f32, steps: u32) -> f32 {
+    let to = slider_to_volume(wanted, steps);
+    let from = slider_to_volume(now, steps);
+    if to != from || wanted == now {
+        return to;
+    }
+    let parts = if steps >= 2 { (steps - 1).min(100) } else { 100 };
+    slider_to_volume(from + (wanted - now).signum() / parts as f32, steps)
+}
+
 fn clamp01(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
@@ -264,11 +277,6 @@ pub fn can_switch_to(s: &AudioSnapshot, id: &str) -> bool {
 /// Follows the default input device (the microphone): as [`subscribe`]. Starts its thread the first time.
 pub fn subscribe_input(callback: impl Fn(&AudioSnapshot) + Send + Sync + 'static) -> Subscription {
     engine_of(Flow::Input).hub.subscribe(callback)
-}
-
-/// The microphone's state as last read (`None` before the first reading).
-pub fn input_snapshot() -> Option<AudioSnapshot> {
-    INPUT.get().and_then(|e| e.hub.latest())
 }
 
 /// The user moved the microphone's slider: as [`set_volume`].
@@ -669,6 +677,12 @@ mod tests {
     fn a_pointer_position_is_cut_to_the_range_and_rounded_to_a_position_the_endpoint_has() {
         // no step info: whole percent
         assert_eq!(slider_to_volume(0.333, 0), 0.33);
+        // 33 positions: 17/32 down by the wheel's 2 % came back to 17/32
+        assert_eq!(slider_to_volume(0.52, 33), 17.0 / 32.0);
+        assert_eq!(step_towards(17.0 / 32.0, 0.52, 33), 16.0 / 32.0);
+        assert_eq!(step_towards(0.40, 0.42, 0), 0.42);
+        assert_eq!(step_towards(0.0, 0.0, 33), 0.0);
+        assert_eq!(step_towards(1.0, 1.0, 33), 1.0);
         assert_eq!(slider_to_volume(7.0, 0), 1.0);
         assert_eq!(slider_to_volume(-1.0, 0), 0.0);
         assert_eq!(slider_to_volume(f32::NAN, 0), 0.0);

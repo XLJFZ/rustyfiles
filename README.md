@@ -20,7 +20,8 @@
   <a href="docs/readme/README.uk.md">Українська</a> ·
   <a href="docs/readme/README.id.md">Bahasa Indonesia</a> ·
   <a href="docs/readme/README.vi.md">Tiếng Việt</a> ·
-  <a href="docs/readme/README.nl.md">Nederlands</a>
+  <a href="docs/readme/README.nl.md">Nederlands</a> ·
+  <a href="docs/readme/README.uz.md">Oʻzbekcha</a>
 </p>
 
 <img alt="rustyfiles: a file manager for Windows and macOS that never freezes. Written in Rust. Drawn as a rustyfiles window on a folder of 100,000 files, opened in 105 ms" src="docs/readme/cover.png" width="100%">
@@ -74,11 +75,11 @@
 </table>
 
 > [!WARNING]
-> **Microsoft Defender and some other antivirus programs may flag the download as a trojan (for example "Trojan:Win32/Wacatac.B!ml").
+> **Microsoft Defender and some other antivirus programs may flag the download as a trojan (for example "Trojan:Win32/Wacatac.B!ml" or "Trojan:Win32/Malgent").
 > This is a false positive.** It is a machine-learning guess about the small launcher that the installer (Velopack) puts next to the
 > app. Since 1.1.6 that launcher is our own, built from this repository (`crates/rf-launcher`), in the installer, the portable zip and
 > every updated copy. We are still waiting for a code-signing certificate from SignPath Foundation to sign every release. The files have
-> been reported to Microsoft. Details and updates are in [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200). If Defender or your browser removes the download, try the [SourceForge mirror](https://sourceforge.net/projects/rustyfiles/): several people report that the same release downloads there without the warning.
+> been reported to Microsoft. Details and updates are in [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200) and [#3698](https://github.com/gelenmedya/rustyfiles/issues/3698). If Defender or your browser removes the download, try the [SourceForge mirror](https://sourceforge.net/projects/rustyfiles/): several people report that the same release downloads there without the warning.
 
 > [!IMPORTANT]
 > **Get rustyfiles only from this repository's [Releases](https://github.com/gelenmedya/rustyfiles/releases), from
@@ -264,7 +265,8 @@ timed from the Delete key until the folder is gone. Arke 0.12 took 22 ms on the 
 
 The copy engine handles name conflicts itself
 (replace, skip or keep both), pauses and resumes, can verify every copy byte by byte and can cap its
-speed. The copy test script is `crates/rf-win/examples/copybench.rs`.
+speed. `rustyfiles copy <items> --to <folder>` runs it from a terminal. The copy test script is
+`crates/rf-win/examples/copybench.rs`.
 
 All numbers: one machine (Ryzen 7 9800X3D, 32 GB, NVMe SSD, Windows 11), November and December 2026.
 
@@ -709,6 +711,7 @@ rustyfiles is free and stays free. These people support its work on [GitHub Spon
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Thanks
 

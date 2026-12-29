@@ -131,7 +131,7 @@ impl OverflowView {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(super::panel::OVERFLOW, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_dock_panel(self.hwnd, dark),
+                None => PopupGlass::start_island_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }

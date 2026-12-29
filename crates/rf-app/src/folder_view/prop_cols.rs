@@ -1078,13 +1078,18 @@ impl FolderView {
             })
             .checked(on)
         };
-        let mut items = vec![
-            fixed(t!("Değiştirme tarihi"), c.modified, |c| c.modified = !c.modified),
-            fixed(t!("Oluşturma tarihi"), c.created, |c| c.created = !c.created),
-            fixed(t!("Tür"), c.kind, |c| c.kind = !c.kind),
-            fixed(t!("Boyut"), c.size, |c| c.size = !c.size),
-            fixed(t!("Süre"), c.duration, |c| c.duration = !c.duration),
-        ];
+        // (the rows are the columns this list can show, by the names its header has: in search results the type's column is the
+        // Location, a creation date is never shown, and a duration only on a local disk; ticking those did nothing, issue 7692)
+        let search = self.is_search();
+        let mut items = vec![fixed(t!("Değiştirme tarihi"), c.modified, |c| c.modified = !c.modified)];
+        if !search {
+            items.push(fixed(t!("Oluşturma tarihi"), c.created, |c| c.created = !c.created));
+        }
+        items.push(fixed(if search { t!("Konum") } else { t!("Tür") }, c.kind, |c| c.kind = !c.kind));
+        items.push(fixed(t!("Boyut"), c.size, |c| c.size = !c.size));
+        if self.props_local() {
+            items.push(fixed(t!("Süre"), c.duration, |c| c.duration = !c.duration));
+        }
         let chosen = self.props_chosen(cx);
         if !chosen.is_empty() {
             items.push(Item::Separator);

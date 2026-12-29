@@ -544,10 +544,15 @@ pub fn delete_verified(keys: &[String]) -> rf_core::recycle_bin::DeleteReport {
 pub fn empty(confirm: bool) -> anyhow::Result<()> {
     let work = BinWork::wait();
     if confirm {
+        // The user can say No, or another item can arrive while Windows asks.
         drop(work);
         return empty_locked(true);
     }
-    empty_locked(false)
+    empty_locked(false)?;
+    // The sidebar and desktop already asked. Windows can return success with items left (issue 5160).
+    let left = checked_count()?;
+    anyhow::ensure!(left == 0, crate::tr::tr("Geri Dönüşüm Kutusu'nda {count} öğe kaldı").replace("{count}", &left.to_string()));
+    Ok(())
 }
 
 /// [`empty`] itself; the caller has waited for the other work on the bin.
@@ -555,6 +560,30 @@ fn empty_locked(confirm: bool) -> anyhow::Result<()> {
     ensure_com();
     let flags = if confirm { 0 } else { SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND };
     unsafe { SHEmptyRecycleBinW(crate::fileops::dialog_owner(), PCWSTR::null(), flags) }.map_err(delete_error)
+}
+
+/// Windows can count zero while a folder without its record still holds files (issue 3183).
+/// Check only a reported zero. A disagreement means we can't verify the result, never permission
+/// to delete anything directly from the bin's storage.
+fn checked_count() -> anyhow::Result<u64> {
+    let (n, _) = info()?;
+    if n == 0 {
+        let (dirs, complete) = user_dirs()?;
+        check_empty_storage(&dirs, complete)?;
+    }
+    Ok(n)
+}
+
+fn check_empty_storage(dirs: &[PathBuf], complete: bool) -> anyhow::Result<()> {
+    if !complete {
+        log::warn!("recycle bin: some drives could not be checked after Windows reported an empty bin");
+    }
+    let left = keys_of_dirs(dirs)?.len();
+    if left != 0 {
+        log::warn!("recycle bin: Windows counts zero but {left} item(s) remain on disk");
+        anyhow::bail!(crate::tr::tr("Geri Dönüşüm Kutusu boşaltılamadı"));
+    }
+    Ok(())
 }
 
 /// Empties the bin on all drives and verifies the remaining item count before and after (issue 5160).
@@ -565,7 +594,7 @@ pub fn empty_verified(confirm: bool) -> rf_core::recycle_bin::EmptyReport {
     }
     impl rf_core::recycle_bin::EmptyBackend for SystemEmpty {
         fn count(&self) -> anyhow::Result<u64> {
-            info().map(|(n, _)| n)
+            checked_count()
         }
         fn empty(&self) -> anyhow::Result<()> {
             empty_locked(self.confirm)
@@ -635,26 +664,28 @@ fn read_record(input: impl std::io::Read) -> std::io::Result<Option<InfoRecord>>
     Ok(if bytes.len() as u64 > RECORD_MAX { None } else { parse_info_record(&bytes) })
 }
 
-/// Where the last read of the bin stands, for the log: a page that said "Loading..." for good left nothing to go by (issue 4962).
-static READING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Where the reads of the bin that are under way stand, by drive, for the log: a page that said "Loading..." for good left nothing to
+/// go by (issue 4962).
+static READING: std::sync::Mutex<std::collections::BTreeMap<char, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-fn reading(what: String) {
-    *READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = what;
+fn reading(letter: char, what: String) {
+    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(letter, what);
 }
 
-/// What the last read of the bin is, or was, looking at; empty when none has started.
+fn read_done(letter: char) {
+    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&letter);
+}
+
+/// What the reads of the bin are looking at now; empty when none is under way.
 pub fn reading_now() -> String {
-    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().cloned().collect::<Vec<_>>().join(", ")
 }
 
-/// One-shot reads include removable disks (issue 622). Network drives may be offline. The second
-/// result says whether all local folders could be checked, so a failed check cannot mean "empty".
-fn user_dirs() -> anyhow::Result<(Vec<PathBuf>, bool)> {
-    reading("the drives".into());
-    let sid = crate::dock::startuser::current_sid().ok_or_else(|| anyhow::anyhow!("missing user SID"))?;
+/// The local drives, which may have a bin: removable, fixed and RAM disks (issue 622). Network drives may be offline.
+fn bin_letters() -> anyhow::Result<Vec<char>> {
     let mask = unsafe { GetLogicalDrives() };
     anyhow::ensure!(mask != 0, std::io::Error::last_os_error());
-    let letters: Vec<char> = (0..26u32)
+    Ok((0..26u32)
         .filter(|i| mask & (1 << i) != 0)
         .map(|i| (b'A' + i as u8) as char)
         .filter(|c| {
@@ -662,28 +693,41 @@ fn user_dirs() -> anyhow::Result<(Vec<PathBuf>, bool)> {
             let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
             matches!(kind, 2 | 3 | 6) // removable, fixed or RAM disk
         })
-        .collect();
-    let mut complete = true;
+        .collect())
+}
+
+/// This user's bin folder on one drive, when there is one. The second result is false when the drive could not be checked.
+fn user_dir_on(l: char, sid: &str) -> (Option<PathBuf>, bool) {
     // a FAT or exFAT volume has no per-user bin folders: Windows puts the $I/$R files straight into X:\$Recycle.Bin (seen on an
     // exFAT disk here, 2026-12-21), and the bin looked empty in rustyfiles while Explorer's was full (issue 4722)
-    let dirs: Vec<PathBuf> = letters
-        .iter()
-        .map(|&l| {
-            reading(format!("the volume {l}:"));
-            let fs = crate::drives::label_and_fs_of(Path::new(&format!("{l}:\\"))).map(|(_, fs)| fs).unwrap_or_default();
-            bin_dir_for(l, &sid, &fs)
-        })
-        .collect();
-    let dirs = dirs.into_iter().inspect(|d| reading(d.display().to_string())).filter(|d| match d.try_exists() {
-        Ok(exists) => exists,
+    reading(l, format!("the volume {l}:"));
+    let fs = crate::drives::label_and_fs_of(Path::new(&format!("{l}:\\"))).map(|(_, fs)| fs).unwrap_or_default();
+    let dir = bin_dir_for(l, sid, &fs);
+    reading(l, dir.display().to_string());
+    let found = match dir.try_exists() {
+        Ok(true) => (Some(dir), true),
+        Ok(false) => (None, true),
         // Empty card readers can have a drive letter but no mounted medium.
-        Err(e) if e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_NOT_READY.0 as i32) => false,
+        Err(e) if e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_NOT_READY.0 as i32) => (None, true),
         Err(e) => {
-            complete = false;
-            log::debug!("recycle bin {}: {e}", d.display());
-            false
+            log::debug!("recycle bin {}: {e}", dir.display());
+            (None, false)
         }
-    }).collect();
+    };
+    read_done(l);
+    found
+}
+
+/// The bin folders of all local drives, for the one-shot reads. The second result says whether all of them could be checked, so a
+/// failed check cannot mean "empty".
+fn user_dirs() -> anyhow::Result<(Vec<PathBuf>, bool)> {
+    let sid = crate::dock::startuser::current_sid().ok_or_else(|| anyhow::anyhow!("missing user SID"))?;
+    let (mut dirs, mut complete) = (Vec::new(), true);
+    for l in bin_letters()? {
+        let (dir, checked) = user_dir_on(l, &sid);
+        dirs.extend(dir);
+        complete &= checked;
+    }
     Ok((dirs, complete))
 }
 
@@ -781,11 +825,93 @@ fn list_records(dirs: &[PathBuf], batch: usize, cancel: &dyn Fn() -> bool, on_ba
     result
 }
 
+/// What the read of one drive's bin came to.
+#[derive(Default)]
+struct DriveRead {
+    listing: Listing,
+    /// The drive has a bin folder of this user.
+    found: bool,
+    /// The drive could be checked.
+    complete: bool,
+}
+
+/// How long one drive's bin may take before the log names it.
+const SLOW_DRIVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Reads the drives side by side and hands on each drive's rows as they come: one after another, a drive that had to wake up first
+/// kept back the rows of all the others (issue 5185: seconds of "Loading..." for a few small files). `cancel` ends the wait at once,
+/// also when a drive does not answer; its thread stops by itself when it does.
+fn read_drives(
+    letters: &[char],
+    read: std::sync::Arc<dyn Fn(char, &dyn Fn() -> bool, &mut dyn FnMut(Vec<RecycleItem>)) -> DriveRead + Send + Sync>,
+    cancel: &dyn Fn() -> bool,
+    on_batch: &mut dyn FnMut(Vec<RecycleItem>),
+) -> DriveRead {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    enum Part {
+        Rows(Vec<RecycleItem>),
+        Done(DriveRead),
+    }
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    // (bounded: the disk must not run far ahead of the page)
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Part>(3);
+    let mut whole = DriveRead { complete: true, ..Default::default() };
+    for &l in letters {
+        let (tx, stop, read) = (tx.clone(), stop.clone(), read.clone());
+        let started = std::thread::Builder::new().name("bin-read".into()).spawn(move || {
+            let done = read(l, &|| stop.load(Ordering::Relaxed), &mut |rows| {
+                if tx.send(Part::Rows(rows)).is_err() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            });
+            let _ = tx.send(Part::Done(done));
+        });
+        if started.is_err() {
+            whole.complete = false;
+        }
+    }
+    drop(tx);
+    loop {
+        if cancel() {
+            stop.store(true, Ordering::Relaxed);
+            return whole;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(Part::Rows(rows)) => on_batch(rows),
+            Ok(Part::Done(d)) => {
+                whole.listing.skipped += d.listing.skipped;
+                whole.listing.errors += d.listing.errors;
+                whole.found |= d.found;
+                whole.complete &= d.complete;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return whole,
+        }
+    }
+}
+
 pub fn load_records(batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<RecycleItem>)) -> anyhow::Result<Listing> {
-    let (dirs, complete) = user_dirs()?;
-    if dirs.is_empty() && !complete {
+    let sid = crate::dock::startuser::current_sid().ok_or_else(|| anyhow::anyhow!("missing user SID"))?;
+    let read = move |l: char, stop: &dyn Fn() -> bool, rows: &mut dyn FnMut(Vec<RecycleItem>)| {
+        let started = std::time::Instant::now();
+        let (dir, complete) = user_dir_on(l, &sid);
+        let listing = match &dir {
+            Some(d) => {
+                reading(l, format!("the records of {}", d.display()));
+                list_records(std::slice::from_ref(d), batch, stop, rows)
+            }
+            None => Listing::default(),
+        };
+        read_done(l);
+        if started.elapsed() >= SLOW_DRIVE {
+            log::warn!("recycle bin: the read of drive {l}: took {} ms", started.elapsed().as_millis());
+        }
+        DriveRead { listing, found: dir.is_some(), complete }
+    };
+    let whole = read_drives(&bin_letters()?, std::sync::Arc::new(read), cancel, on_batch);
+    if !whole.found && !whole.complete && !cancel() {
         // If storage is unavailable, try the shell on the caller's background thread (issue 2113).
-        reading("Windows' own listing".into());
         let items = list()?;
         for chunk in items.chunks(batch.max(1)) {
             if cancel() { break; }
@@ -793,9 +919,8 @@ pub fn load_records(batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn 
         }
         return Ok(Listing::default());
     }
-    reading(format!("the records of {}", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")));
-    let mut result = list_records(&dirs, batch, cancel, on_batch);
-    result.errors += usize::from(!complete);
+    let mut result = whole.listing;
+    result.errors += usize::from(!whole.complete);
     Ok(result)
 }
 
@@ -1373,6 +1498,34 @@ mod tests {
     }
 
     /// The items of a bin folder are listed from their records, a batch at a time, as the shell's listing would show them.
+    /// Issue 5185: one drive after another, a sleeping drive kept back the rows of the ones that answer at once.
+    #[test]
+    fn a_slow_drive_does_not_hold_the_rows_of_the_others() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let row = |name: &str| RecycleItem { name: name.into(), original_location: String::new(), deleted_ms: 0, size: 0, parsing_path: String::new(), is_dir: false };
+        let awake = std::sync::Arc::new(AtomicBool::new(false));
+        let gate = awake.clone();
+        let read = move |l: char, stop: &dyn Fn() -> bool, rows: &mut dyn FnMut(Vec<RecycleItem>)| {
+            while l == 'A' && !gate.load(Ordering::SeqCst) && !stop() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            rows(vec![row(&l.to_string())]);
+            DriveRead { listing: Listing { skipped: 1, errors: 0 }, found: true, complete: l != 'A' }
+        };
+        let read = std::sync::Arc::new(read);
+        let mut seen = Vec::new();
+        // (drive A sleeps until B's row is on the page)
+        let whole = read_drives(&['A', 'B'], read.clone(), &|| false, &mut |rows| {
+            seen.extend(rows.into_iter().map(|r| r.name));
+            awake.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(seen, ["B", "A"]);
+        assert!(whole.found && !whole.complete && whole.listing.skipped == 2);
+        // a page that was left does not wait for the drive
+        awake.store(false, Ordering::SeqCst);
+        read_drives(&['A'], read, &|| true, &mut |_| panic!("nothing is shown after a cancel"));
+    }
+
     #[test]
     fn the_items_of_a_bin_folder_are_listed_from_their_records() {
         let root = std::env::temp_dir().join(format!("rf-binrecords-{}", std::process::id()));
@@ -1427,6 +1580,24 @@ mod tests {
         assert_eq!(has_records(&[empty.clone(), root.join("no-such-folder")]), None);
         assert_eq!(has_records(&[empty, bin.clone()]), Some(true));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checking_an_empty_bin_keeps_unpaired_data_and_ignores_loose_records() {
+        let dir = std::env::temp_dir().join(format!("rf-empty-check-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dirs = std::slice::from_ref(&dir);
+        std::fs::write(dir.join("$IAAAAAA"), b"info").unwrap();
+        assert!(check_empty_storage(dirs, true).is_ok());
+        assert!(check_empty_storage(dirs, false).is_ok(), "an unreadable drive alone does not mean emptying failed");
+        let folder = dir.join("$RBBBBBB");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("file"), b"kept").unwrap();
+        assert!(check_empty_storage(dirs, true).is_err());
+        assert!(check_empty_storage(dirs, false).is_err(), "still check the drives we could read");
+        assert_eq!(std::fs::read(folder.join("file")).unwrap(), b"kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(check_empty_storage(dirs, true).is_err());
     }
 
     /// The keys of a bin folder are its `$R` entries (the items, not their records), and a missing folder fails verification.

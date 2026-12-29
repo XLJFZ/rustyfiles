@@ -247,6 +247,15 @@ pub fn anchor_hwnd() -> Option<isize> {
     (h != 0).then(|| live_icons().unwrap_or(h))
 }
 
+/// Our shell-mode `SHELLDLL_DefView` handle while the host is running, `None` otherwise. Lock-free.
+pub fn defview_hwnd() -> Option<isize> {
+    if !is_running() {
+        return None;
+    }
+    let h = DEFVIEW_HWND.load(Ordering::Acquire);
+    (h != 0 && unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool()).then_some(h)
+}
+
 /// Whether the shell-mode wallpaper host is currently running.
 pub fn is_running() -> bool {
     anchor_hwnd().is_some()

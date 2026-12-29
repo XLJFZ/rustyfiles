@@ -1,8 +1,8 @@
 //! Starting Windows' Task Manager from the dock: a right click on the empty part of an island (`empty_spot`), as a right click on
 //! Windows' taskbar offers it. This file is the decision that it starts ONCE and the way it is started; the call itself is
-//! `launch::start` (the shell's "open", as a double click in Explorer would), made on the shell thread (`sta`) by `rf-app`.
+//! `launch::start` (the shell's default action, as a double click in Explorer would), made on the shell thread (`sta`) by `rf-app`.
 //!
-//! NO ELEVATION IS REQUESTED BY US. The verb is "open", never "runas": Task Manager's own manifest says what it needs, and the system
+//! NO ELEVATION IS REQUESTED BY US. No verb is named, so it is the default one, "open", and never "runas": Task Manager's own manifest says what it needs, and the system
 //! asks the user (or not) by its own rules, exactly as when the taskbar starts it. If Task Manager is already open, starting it again
 //! brings the running one forward, which is what is wanted.
 
@@ -181,10 +181,11 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // the shell call that starts it uses the verb "open" only: a source check so that "runas" never creeps into the dock's start of
-        // programs (`launch::open_with_shell`) without a test noticing
+        // the one shell call that starts it names no verb (the default, as a double click): a source check so that "runas" never creeps
+        // into the dock's start of programs (`launch::open_with_shell`) without a test noticing
         let src = include_str!("launch.rs");
-        assert!(src.contains("lpVerb: w!(\"open\")"));
+        assert!(src.contains("lpVerb: PCWSTR::null()"));
+        assert_eq!(src.matches("lpVerb:").count(), 1);
         assert!(!src.contains("runas"));
     }
 

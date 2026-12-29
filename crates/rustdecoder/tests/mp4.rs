@@ -134,6 +134,52 @@ fn mp2_and_mp3_sound_are_told_apart() {
     }
 }
 
+/// QuickTime writes 1 as the sample size of uncompressed sound and says the frame's size in the sample description only.
+#[test]
+fn quicktime_uncompressed_sound_is_read_whole() {
+    fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        [&(payload.len() as u32 + 8).to_be_bytes()[..], kind, payload].concat()
+    }
+    fn be(vals: &[u32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+    // stereo, 48 kHz, two chunks of 100 frames
+    for (fourcc, version, frame) in [(b"sowt", 0u16, 4usize), (b"twos", 0, 4), (b"in24", 1, 6), (b"fl32", 1, 8)] {
+        let pcm: Vec<u8> = (0..200 * frame).map(|i| i as u8).collect();
+        let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        entry.extend([version, 0, 0, 0, 2, 16, 0, 0].iter().flat_map(|v: &u16| v.to_be_bytes()));
+        entry.extend(be(&[48000 << 16]));
+        if version == 1 {
+            entry.extend(be(&[1, frame as u32 / 2, frame as u32, 2]));
+        }
+        let stbl = [
+            bx(b"stsd", &[be(&[0, 1]), bx(fourcc, &entry)].concat()),
+            bx(b"stts", &be(&[0, 1, 200, 1])),
+            bx(b"stsc", &be(&[0, 1, 1, 100, 1])),
+            bx(b"stsz", &be(&[0, 1, 200])),
+            bx(b"stco", &be(&[0, 2, 8, 8 + 100 * frame as u32])),
+        ]
+        .concat();
+        let hdlr = bx(b"hdlr", &[&be(&[0])[..], b"mhlrsoun", &be(&[0, 0, 0])].concat());
+        let mdia = bx(b"mdia", &[bx(b"mdhd", &be(&[0, 0, 0, 48000, 200, 0])), hdlr, bx(b"minf", &bx(b"stbl", &stbl))].concat());
+        let tkhd = bx(b"tkhd", &be(&[1, 0, 0, 1, 0, 200, 0, 0, 0, 0, 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000, 0, 0]));
+        let moov = bx(b"moov", &[bx(b"mvhd", &be(&[0, 0, 0, 48000, 200])), bx(b"trak", &[tkhd, mdia].concat())].concat());
+        let mut file = std::io::Cursor::new([bx(b"mdat", &pcm), moov].concat());
+
+        let name = String::from_utf8_lossy(fourcc);
+        let m = mp4::read(&mut file).unwrap();
+        let a = &m.tracks[0];
+        let got: Vec<(i64, u32)> = a.samples.iter().map(|s| (s.pts, s.size)).collect();
+        assert_eq!(got, [(0, 100 * frame as u32), (100, 100 * frame as u32)], "{name}");
+        let (mut buf, mut all) = (Vec::new(), Vec::new());
+        for i in 0..a.samples.len() {
+            a.read_sample(&mut file, i, &mut buf).unwrap();
+            all.extend_from_slice(&buf);
+        }
+        assert_eq!(all, pcm, "{name}");
+    }
+}
+
 #[test]
 fn not_an_mp4() {
     let mut c = std::io::Cursor::new(b"this is plain text, not a movie".to_vec());

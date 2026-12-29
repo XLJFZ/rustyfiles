@@ -260,7 +260,7 @@ pub const RIGHT_SEP_HEIGHT: f32 = 20.0;
 const CLOCK_CHAR: f32 = 7.0;
 /// The clock block is never narrower than a ten character date ("12.11.2026"), so 9:59 -> 10:00 does not move the island.
 const CLOCK_MIN_CHARS: usize = 10;
-/// Padding inside the clock block, so its click target is not tight around the digits.
+/// Padding inside the clock block, on each side of its text, so its click target is not tight around the digits.
 pub const CLOCK_PAD: f32 = 8.0;
 /// The clock block's height (its click target).
 pub const CLOCK_H: f32 = 36.0;

@@ -607,7 +607,8 @@ impl SidebarTree {
         let s = cx.global::<crate::settings::Settings>();
         let filter = TreeFilter { show_hidden: s.show_hidden, show_system: s.show_system_files, dot_hidden: !s.show_dot_files };
         // (a place the sidebar already shows selected, a pinned Desktop, is not opened in the tree as well: Discord, 2026-11-29, a click
-        // on the pinned Desktop unfolded the whole user folder below)
+        // on the pinned Desktop unfolded the whole user folder below; `follow_pin` is the switch for those who want it. Issue 7670)
+        // Only one tree should expand and scroll for each navigation.
         let follow = s.sidebar_tree_follow && !shown_elsewhere;
         let mut changed = self.model.set_filter(filter);
         let key = (cur.map(Path::to_path_buf), follow);
@@ -1425,16 +1426,15 @@ impl Render for SidebarTree {
         self.taller = self.taller_rows(f32::from(window.rem_size()), cx);
         let now = self.now();
         if let Some(row) = self.model.take_scroll_target() {
-            // The sidebar is never scrolled under the pointer: a click on a pinned folder, a drive or a tag is a navigation too, and
-            // following it by scrolling took the row just clicked away from under the pointer. The
-            // branch is still opened and the folder marked; it is scrolled to when the navigation came from somewhere else.
-            let sidebar = self.scroll.bounds();
-            if !sidebar.contains(&window.mouse_position()) {
+            // The sidebar is not scrolled under the pointer: following a click on a drive or a tag by scrolling took the row just clicked
+            // away. Only an explicit request to reveal a pin does it (issue 7670).
+            let reveal_pin = self.pin.is_none() && cx.global::<crate::settings::Settings>().sidebar_tree_follow_pins
+                && self.places.read(cx).pinned.iter().any(|pin| self.model.is_marked(&pin.path));
+            if reveal_pin || !self.scroll.bounds().contains(&window.mouse_position()) {
                 self.goal = Some(Goal { row, centre: true, tries: 2 });
             }
         }
-        // Home has just opened (a new tab, the Home button): the sidebar shows its top again, as the pointer-free rule above says for
-        // a scroll the user did not ask for with the wheel (issue 3186)
+        // Home has just opened: keep the sidebar still under the pointer (issue 3186).
         if std::mem::take(&mut self.to_top) && !self.scroll.bounds().contains(&window.mouse_position()) {
             self.scroll.set_offset(point(self.scroll.offset().x, px(0.)));
             self.goal = None;
@@ -1541,6 +1541,15 @@ impl Render for SidebarTree {
 }
 
 // ---- the window's side ---------------------------------------------------------------------------
+
+/// Keep the pin selected if the tree cannot show this location (for example a UNC share, issue 7670).
+pub(super) fn follow_pin<'a>(s: &crate::settings::Settings, path: &Path, mut roots: impl Iterator<Item = &'a Path>) -> bool {
+    if !s.sidebar_tree_follow || !s.sidebar_tree_follow_pins || rf_core::hyperdrive::is_cloud(path) {
+        return false;
+    }
+    let key = norm(path);
+    roots.any(|root| is_under(&norm(root), &key))
+}
 
 impl Workspace {
     /// Makes the tree when the setting is on (and drops it when it goes off). Called once per frame before the sidebar is built.
@@ -1934,6 +1943,21 @@ mod tests {
     // (not `super::*`: the window module's glob imports bring GPUI's own `test` attribute along)
     use super::{DriveKind, Duration, ListFailure, Msg, NavTree, PathBuf, RootKind, RootSpec, list_folders, read_changes, root_kind};
     use std::time::Instant;
+
+    #[test]
+    fn a_pin_yields_to_the_tree_only_when_following_and_reachable() {
+        use std::path::Path;
+        let mut s = crate::settings::Settings::default();
+        let follows = |s: &crate::settings::Settings, p: &str| super::follow_pin(s, Path::new(p), [Path::new(r"C:\"), Path::new(r"Y:\")].into_iter());
+        assert!(!follows(&s, r"C:\Users\Me\Documents"));
+        s.sidebar_tree_follow_pins = true;
+        assert!(follows(&s, r"C:\Users\Me\Documents"));
+        assert!(follows(&s, r"Y:\Studio\Atlas\Design"));
+        assert!(!follows(&s, r"\\host\share\Folder"));
+        assert!(!follows(&s, r"D:\Missing"));
+        s.sidebar_tree_follow = false;
+        assert!(!follows(&s, r"Y:\Studio\Atlas\Design"));
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rf-tree-{}-{name}", std::process::id()));

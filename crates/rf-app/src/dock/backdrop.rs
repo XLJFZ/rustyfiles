@@ -275,8 +275,30 @@ impl IslandGlass {
             return changed;
         }
         // a glass that is not running measures nothing: the system's theme decides, as for the fallback fill
-        let luma = if self.attached && !self.machine.fallback() { rf_win::glass::backdrop_luma(self.hwnd) } else { None };
-        let changed = self.tone.feed(luma, now_ms);
+        let changed = self.tone.feed(self.luma(), now_ms);
+        if changed {
+            self.send_tint();
+        }
+        changed
+    }
+
+    /// The brightness behind a running glass, once the engine has measured it.
+    fn luma(&self) -> Option<f32> {
+        if self.attached && !self.machine.fallback() { rf_win::glass::backdrop_luma(self.hwnd) } else { None }
+    }
+
+    /// The tone the island has (`true` is the light glass) and the brightness it goes by, for the islands of one dock to settle on
+    /// their tones together (`tone::shared_tones`). `None` when the backdrop does not decide here: then [`Self::poll_tone`] does.
+    pub fn measured(&self) -> Option<(bool, f32)> {
+        if self.backdrop_dark.is_some() || !adaptive() || self.hidden || self.merged || self.opacity_zero {
+            return None;
+        }
+        self.luma().filter(|l| l.is_finite()).map(|l| (!self.tone.glass_dark(), l))
+    }
+
+    /// Takes the tone the islands settled on. True when the island has to be drawn again.
+    pub fn take_tone(&mut self, light: bool, now_ms: u64) -> bool {
+        let changed = self.tone.set_forced(!light, now_ms);
         if changed {
             self.send_tint();
         }
@@ -487,6 +509,7 @@ mod tests {
         assert!(g.tone_settled(0));
         assert!(!g.poll_tone(10), "nothing is measured without glass: no change, no redraw");
         assert!(!g.poll_tone(260));
+        assert_eq!(g.measured(), None, "and it has no say in the tone of the others");
         // the user switches the system to the light theme: the look turns over 300 ms
         g.sync(false, 1.0, 1_000);
         assert!(!g.tone_settled(1_100));

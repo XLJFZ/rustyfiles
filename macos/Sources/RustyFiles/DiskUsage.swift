@@ -8,6 +8,7 @@ import AppKit
 final class DiskUsageView: FlippedView {
     var onShowInFolder: ((URL) -> Void)?
     var onOpenInNewTab: ((URL) -> Void)?
+    var onTrash: ((URL) -> Void)?
 
     private var scan: DiskScan?
     private var cur: [UInt32] = []
@@ -71,7 +72,7 @@ final class DiskUsageView: FlippedView {
         return scan!
     }
 
-    private func restart() {
+    func restart() {
         guard let root else { return }
         scan?.cancel()
         scan = DiskScan.start(root: root.path)
@@ -213,15 +214,7 @@ final class DiskUsageView: FlippedView {
         b.add(String(localized: "Copy item path"), "clipboard-copy") { MenuActions.copyPaths([url]) }
         b.add(String(localized: "Move to Trash"), "trash") { [weak self] in
             guard FileListController.confirmTrash([url]) else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                let pairs = (try? FileOps.trash([url])) ?? []
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        FileUndo.shared.record(.moves(pairs), title: String(localized: "Move to Trash"))
-                        self?.restart()
-                    }
-                }
-            }
+            self?.onTrash?(url)
         }
         return b.done()
     }

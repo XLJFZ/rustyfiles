@@ -855,9 +855,28 @@ mod dropbox_tests {
         assert_eq!(super::dropbox_folders(r#"{"personal": {"path": "/home/me/Dropbox"}}"#), [std::path::PathBuf::from("/home/me/Dropbox")]);
         assert!(super::dropbox_folders("{").is_empty() && super::dropbox_folders("{}").is_empty());
     }
+
+    #[test]
+    fn a_folder_called_box_is_the_clouds_only_where_box_is_installed() {
+        let top = std::env::temp_dir().join(format!("rf-box-{}", std::process::id()));
+        let (home, local) = (top.join("home"), top.join("local"));
+        std::fs::create_dir_all(home.join("Box")).unwrap();
+        assert_eq!(super::box_folder(&home, &local), None, "a folder of the user's own");
+        std::fs::create_dir_all(local.join("Box").join("Box")).unwrap();
+        assert_eq!(super::box_folder(&home, &local), Some(home.join("Box")));
+        std::fs::remove_dir(home.join("Box")).unwrap();
+        assert_eq!(super::box_folder(&home, &local), None, "its folder is not there");
+        let _ = std::fs::remove_dir_all(&top);
+    }
 }
 
-/// Cloud folders (OneDrive, Dropbox, iCloud, Google Drive) and WSL distributions.
+/// Box Drive's folder in the user's folder (issue 7578: its app does not always register it with Windows as a sync root). "Box" is also
+/// an everyday name for a folder, so it counts only next to the app's own data folder.
+fn box_folder(home: &std::path::Path, local: &std::path::Path) -> Option<PathBuf> {
+    local.join("Box").join("Box").is_dir().then(|| home.join("Box")).filter(|p| p.is_dir())
+}
+
+/// Cloud folders (OneDrive, Dropbox, iCloud, Box, Google Drive) and WSL distributions.
 pub(crate) fn load_cloud_and_wsl() -> Vec<Pinned> {
     let mut out = Vec::new();
     let mut add = |title: String, path: PathBuf, icon: L, shell_icon: Option<String>| {
@@ -887,6 +906,11 @@ pub(crate) fn load_cloud_and_wsl() -> Vec<Pinned> {
     if let Some(home) = dirs::home_dir() {
         add("iCloud Drive".into(), home.join("iCloudDrive"), L::Cloud, None);
         add("Dropbox".into(), home.join("Dropbox"), L::Cloud, None);
+        if cfg!(windows)
+            && let Some(path) = dirs::data_local_dir().and_then(|local| box_folder(&home, &local))
+        {
+            add("Box".into(), path, L::Cloud, None);
+        }
     }
     // Dropbox records its real location in info.json (in `~/.dropbox` on Linux and macOS)
     let info = if cfg!(windows) { dirs::data_local_dir().map(|d| d.join("Dropbox")) } else { dirs::home_dir().map(|d| d.join(".dropbox")) };
@@ -1464,7 +1488,7 @@ impl Places {
                 let _ = cx.update(|cx| {
                     for letter in gone {
                         log::info!("places: {letter}: is gone; panes on it go Home");
-                        crate::workspace::release_drive(letter, cx);
+                        crate::workspace::drive_gone(letter, cx);
                     }
                 });
             }

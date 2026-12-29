@@ -255,6 +255,8 @@ struct CoverWindow {
     /// Whether a live wallpaper child window is currently covering this monitor (transparent cover
     /// when `true`, normal static wallpaper fallback when `false`).
     live_active: bool,
+    /// Last icon opacity pushed to `view`, so unchanged polls trigger no redraw.
+    icon_opacity: f32,
 }
 
 /// What was read once for all the monitors.
@@ -290,6 +292,17 @@ struct CoverHost {
 /// apps behind the icons show through, opaque otherwise.
 pub(crate) fn cover_background(live_wallpaper: bool) -> WindowBackgroundAppearance {
     if live_wallpaper { WindowBackgroundAppearance::Transparent } else { WindowBackgroundAppearance::Opaque }
+}
+
+/// Effective desktop icon opacity (`0.0..=1.0`) for a cover window.
+/// Mirrors `SHELLDLL_DefView`'s layered alpha only while a live wallpaper is actively showing through and "Show desktop icons"
+/// follows Windows; explicit `Show` (or an opaque/static desktop) keeps icons at full opacity.
+fn effective_icon_opacity(live_active: bool, show_icons: rf_core::desktop::virtuals::IconChoice, defview_opacity: f32) -> f32 {
+    if live_active && show_icons == rf_core::desktop::virtuals::IconChoice::Follow && defview_opacity.is_finite() {
+        defview_opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
 }
 
 impl Global for CoverHost {}
@@ -396,8 +409,15 @@ fn sync_live_wallpaper(cx: &mut App) {
 /// when at least one monitor currently shows a live wallpaper.
 fn sync_live_monitors(cx: &mut App) -> bool {
     let Some(live_enabled) = cx.try_global::<CoverHost>().map(|h| h.live_wallpaper) else { return false };
+    let show_icons = cx.try_global::<Settings>().map_or(rf_core::desktop::virtuals::IconChoice::Follow, |s| s.desktop_show_icons);
     let rects = if live_enabled { rf_win::desktop::wallhost::active_wallpaper_rects() } else { Vec::new() };
+    let defview_opacity = if live_enabled && show_icons == rf_core::desktop::virtuals::IconChoice::Follow {
+        rf_win::desktop::explorer_icons::opacity()
+    } else {
+        1.0
+    };
     let mut updates: Vec<(WindowHandle<DesktopView>, Entity<DesktopView>, bool)> = Vec::new();
+    let mut opacity_updates: Vec<(Entity<DesktopView>, f32)> = Vec::new();
     let mut any_active = false;
     let mut returned_to_static = false;
     {
@@ -411,6 +431,11 @@ fn sync_live_monitors(cx: &mut App) -> bool {
                     returned_to_static = true;
                 }
                 updates.push((w.handle, w.view.clone(), active));
+            }
+            let opacity = effective_icon_opacity(active, show_icons, defview_opacity);
+            if w.icon_opacity != opacity {
+                w.icon_opacity = opacity;
+                opacity_updates.push((w.view.clone(), opacity));
             }
         }
     }
@@ -433,6 +458,9 @@ fn sync_live_monitors(cx: &mut App) -> bool {
             host._follower.poke(rf_win::desktop::wallwatch::Cause::Manual);
         }
         sync_corner_patches(cx);
+    }
+    for (view, opacity) in opacity_updates {
+        view.update(cx, |v, cx| v.set_icon_opacity(opacity, cx));
     }
     // (issue 2782: Explorer's own icons would show through a see-through desktop, under ours)
     follow_explorer_icons(any_active);
@@ -966,6 +994,13 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
         virtual_names: shared.names.clone(),
     };
     let live_active = host.live_wallpaper && rf_win::desktop::wallhost::monitor_has_live_wallpaper(m.rect, &rf_win::desktop::wallhost::active_wallpaper_rects());
+    let show_icons = cx.try_global::<Settings>().map_or(rf_core::desktop::virtuals::IconChoice::Follow, |s| s.desktop_show_icons);
+    let defview_opacity = if live_active && show_icons == rf_core::desktop::virtuals::IconChoice::Follow {
+        rf_win::desktop::explorer_icons::opacity()
+    } else {
+        1.0
+    };
+    let icon_opacity = effective_icon_opacity(live_active, show_icons, defview_opacity);
     // The window is made HIDDEN, and shown by `place` below once it is a cover window: made visible at once it would flash above
     // every program (a pop-up starts topmost) before the first message of the loop.
     let opts = WindowOptions {
@@ -988,6 +1023,7 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
         cx.new(|cx| {
             let mut v = DesktopView::hosted(hosted, cx);
             v.set_live_active(live_active, cx);
+            v.set_icon_opacity(icon_opacity, cx);
             v
         })
     }) {
@@ -1002,7 +1038,7 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
     let Ok(hwnd) = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)) else { return };
     let Ok(view) = handle.entity(cx) else { return };
     let seen = Have { key: m.device_key.clone(), rect: m.rect, scale_percent: m.scale_percent, work: m.work };
-    cx.global_mut::<CoverHost>().windows.push(CoverWindow { key: m.device_key.clone(), handle, view: view.clone(), hwnd, seen, live_active });
+    cx.global_mut::<CoverHost>().windows.push(CoverWindow { key: m.device_key.clone(), handle, view: view.clone(), hwnd, seen, live_active, icon_opacity });
     let rect = m.rect;
     // the style, the procedure, the place and the show: from the message loop
     cx.spawn(async move |cx| {
@@ -1066,7 +1102,7 @@ pub fn stop(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (explicit names: `use super::*` would bring in the toolkit's own `test` attribute through its glob and break `#[test]`)
-    use super::{ImportOutcome, MonitorInfo, MonitorSpec, Rect, RawPosition, RawView, ImportFailure, RowPatch, Spacing, Store, Settings, app_watch_wait, import_at_start, import_once, import_view_once, is_same_display, logical_bounds, row_patch};
+    use super::{ImportOutcome, MonitorInfo, MonitorSpec, Rect, RawPosition, RawView, ImportFailure, RowPatch, Spacing, Store, Settings, app_watch_wait, effective_icon_opacity, import_at_start, import_once, import_view_once, is_same_display, logical_bounds, row_patch};
     use super::source::Mode;
     use rf_core::desktop::geom::Size;
     use rf_core::desktop::items::ItemId;
@@ -1405,5 +1441,21 @@ mod tests {
         // after that a full process snapshot once a minute is enough: 60 an hour instead of 720
         assert_eq!(app_watch_wait(24), Duration::from_secs(60));
         assert_eq!(app_watch_wait(10_000), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn icon_opacity_follows_defview_only_when_live_and_show_icons_follows_windows() {
+        use rf_core::desktop::virtuals::IconChoice;
+        // live wallpaper active + Follow: mirrors SHELLDLL_DefView opacity
+        assert_eq!(effective_icon_opacity(true, IconChoice::Follow, 0.0), 0.0);
+        assert_eq!(effective_icon_opacity(true, IconChoice::Follow, 0.5), 0.5);
+        assert_eq!(effective_icon_opacity(true, IconChoice::Follow, 1.0), 1.0);
+        assert_eq!(effective_icon_opacity(true, IconChoice::Follow, f32::NAN), 1.0);
+        // explicit Show overrides SHELLDLL_DefView opacity
+        assert_eq!(effective_icon_opacity(true, IconChoice::Show, 0.0), 1.0);
+        assert_eq!(effective_icon_opacity(true, IconChoice::Show, 0.5), 1.0);
+        // static / inactive live wallpaper always keeps full opacity
+        assert_eq!(effective_icon_opacity(false, IconChoice::Follow, 0.0), 1.0);
+        assert_eq!(effective_icon_opacity(false, IconChoice::Show, 0.0), 1.0);
     }
 }

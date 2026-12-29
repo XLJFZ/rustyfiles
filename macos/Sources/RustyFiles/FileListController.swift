@@ -757,7 +757,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
     }
 
-    private var isFocused: Bool {
+    var isFocused: Bool {
         let r = table.window?.firstResponder
         return r === table || r === tiles
     }
@@ -868,6 +868,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             diskView = v
             v.onShowInFolder = { [weak self] u in self?.onShowInFolder?(u) }
             v.onOpenInNewTab = { [weak self] u in self?.onOpenInNewTab?(u) }
+            v.onTrash = { [weak self, weak v] u in self?.trash([u]) { _ in v?.restart() } }
             card.addSubview(v)
         }
         v.onRescan = onRescan
@@ -950,6 +951,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             applyScrollBars()
         case "previewDetails":
             previewPane.needsLayout = true
+        case "statusBarSpace": updateSpace()
         case "showCommandBar", "showStatusBar", "previewPosition", "toolbarHidden", "toolbarAdded":
             commandBar.needsLayout = true
             card.needsLayout = true
@@ -1012,7 +1014,12 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         if viewMode == .details || viewMode == .columns { table.tile() }
         adaptLayout(for: url)
         updateMillerColumns()
-        if !same { refreshGit() }
+        if !same {
+            refreshGit()
+            // (another volume's number must not stand here until this one answers)
+            status.space = ""
+        }
+        updateSpace()
         var rows = IndexSet(names.compactMap { folder.rowOf(name: $0).map(Int.init) })
         if let target = selectFirstIn, target.standardizedFileURL.path == url.standardizedFileURL.path || !same {
             selectFirstIn = nil
@@ -1246,10 +1253,36 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         onChange?()
     }
 
+    /// The folders whose volume is being asked for its free space: a share that doesn't answer
+    /// keeps one thread waiting, not one more for every change of the folder.
+    private var askingSpace: Set<String> = []
+
+    /// The free space of the volume the folder is on, in the status bar (issue 6074). Asked again
+    /// with every listing, so it follows what is copied and deleted here.
+    private func updateSpace() {
+        guard AppSettings.statusBarSpace, AppSettings.showStatusBar, let url, url.isFileURL, archive == nil else {
+            status.space = ""
+            return
+        }
+        guard askingSpace.insert(url.path).inserted else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let text = HomeView.spaceText(of: url)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.askingSpace.remove(url.path)
+                    // the pane went elsewhere meanwhile: that folder asks for itself
+                    if self.url == url, AppSettings.statusBarSpace { self.status.space = text }
+                }
+            }
+        }
+    }
+
     private func updateStatus() {
         guard let folder else {
             status.count = ""
             status.selection = ""
+            status.space = ""
             return
         }
         let n = isFolded ? groupCounts.values.reduce(0, +) : Int(folder.count())
@@ -1261,7 +1294,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
         var text = rows.count == 1 ? String(localized: "1 item selected") : String(localized: "\(rows.count) items selected")
         let files = rows.compactMap { folder.item(row: UInt32($0)) }.filter { !$0.isDir }
-        if !files.isEmpty { text += "  " + formatSize(bytes: files.reduce(0) { $0 + $1.size }) }
+        if !files.isEmpty, !files.contains(where: \.unread) { text += "  " + formatSize(bytes: files.reduce(0) { $0 + $1.size }) }
         status.selection = text
     }
 
@@ -1456,16 +1489,6 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                         done: { [weak self] in self?.onOpenFolder?(dest) }, failed: { [weak self] in self?.onError?($0) })
     }
 
-    /// "Extract here" for an archive file in a folder: as on Windows, into a new folder named
-    /// after it unless everything in it is under one folder already.
-    private func extractHere(_ file: URL) {
-        let into = file.deletingLastPathComponent()
-        ArchiveWork.extract([file], into: into, { u in
-            let target = smartExtractTarget(archive: u.path, into: into.path)
-            return (target[0], URL(fileURLWithPath: target[1]).lastPathComponent)
-        }, done: { [weak self] in self?.reloadSelecting($0) }, failed: { [weak self] in self?.onError?($0) })
-    }
-
     /// Asks where to extract, then extracts there.
     func chooseAndExtract(_ work: @escaping (URL) -> Void) {
         let panel = NSOpenPanel()
@@ -1564,22 +1587,32 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         // the row after the last one goes away keeps the cursor near where it was
         let next = (selectedRows.last ?? 0) + 1
         let after = folder.flatMap { f in next < Int(f.count()) ? f.item(row: UInt32(next))?.name : nil }
-        run { try FileOps.trashKeepingNoTrash(urls) } done: { [weak self] r in
-            if !r.moved.isEmpty { FileUndo.shared.record(.moves(r.moved), title: String(localized: "Move to Trash")) }
-            self?.reloadSelecting(after.map { [$0] } ?? [])
+        trash(urls) { [weak self] _ in self?.reloadSelecting(after.map { [$0] } ?? []) }
+    }
+
+    /// Moves `urls` to the Trash and shows an error. `then` runs with what was moved, and with nothing after deleting for good.
+    func trash(_ urls: [URL], then: @escaping ([(from: URL, to: URL)]) -> Void = { _ in }) {
+        run { FileOps.trashKeepingNoTrash(urls) } done: { [weak self] r in
+            if !r.moved.isEmpty {
+                FileUndo.shared.record(.moves(r.moved), title: String(localized: "Move to Trash"))
+                then(r.moved)
+            }
+            if let e = r.error { self?.onError?(e.localizedDescription) }
             // on a volume without a Trash (an SMB share): offered for deleting for good, as Finder does
-            if !r.noTrash.isEmpty { self?.offerDeleteForGood(r.noTrash) }
+            if !r.noTrash.isEmpty { self?.offerDeleteForGood(r.noTrash) { then([]) } }
         }
     }
 
-    /// Runs `work` off the main thread; errors are shown, the result goes to `done`.
-    func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T, done: @escaping (T) -> Void) {
+    /// Runs `work` off the main thread; errors are shown (after `failed`), the result goes to `done`.
+    func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T, failed: @escaping () -> Void = {}, done: @escaping (T) -> Void) {
         Task.detached(priority: .userInitiated) {
             let result = Result { try work() }
             await MainActor.run { [weak self] in
                 switch result {
                 case .success(let v): done(v)
-                case .failure(let e): self?.onError?(e.localizedDescription)
+                case .failure(let e):
+                    failed()
+                    self?.onError?(e.localizedDescription)
                 }
             }
         }
@@ -1697,12 +1730,52 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     // MARK: rename
 
+    // AppKit reports UTF-16 ranges. Count user-perceived characters between filenames.
+    struct RenamePosition {
+        let distance: Int
+        let fromEnd: Bool
+        let inExtension: Bool
+
+        static func stem(_ value: String, directory: Bool) -> String {
+            let part = (value as NSString).deletingPathExtension
+            return directory || part.isEmpty ? value : part
+        }
+
+        init(_ text: String, utf16: Int, directory: Bool, fromEnd: Bool) {
+            let stem = Self.stem(text, directory: directory)
+            let beyond = utf16 > stem.utf16.count
+            let part = beyond ? text : stem
+            let limit = min(max(0, utf16), part.utf16.count)
+            var column = 0, units = 0
+            for character in part {
+                units += String(character).utf16.count
+                if units > limit { break }
+                column += 1
+            }
+            self.fromEnd = fromEnd
+            self.inExtension = beyond
+            self.distance = fromEnd ? part.count - column : column
+        }
+
+        func offset(in text: String, directory: Bool) -> Int {
+            let part = inExtension ? text : Self.stem(text, directory: directory)
+            let n = min(part.count, distance)
+            return part.prefix(fromEnd ? part.count - n : n).utf16.count
+        }
+    }
+
+    private struct RenameStep {
+        let directory: URL
+        let name: String
+        let position: RenamePosition
+    }
+    private var pendingStep: RenameStep?
     private var renaming: (row: Int, original: String)?
     /// A name is being edited in the list.
     var isRenaming: Bool { renaming != nil }
 
     /// The name field of row `row` in the view that is showing.
-    private func nameField(_ row: Int, make: Bool) -> NSTextField? {
+    func nameField(_ row: Int, make: Bool) -> NSTextField? {
         switch viewMode {
         case .details, .columns:
             return (table.view(atColumn: 0, row: row, makeIfNecessary: make) as? NameCellView)?.textField
@@ -1739,6 +1812,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     func beginRename() {
+        let step = pendingStep
+        pendingStep = nil
         // several items: the bulk rename (bulk_rename.rs), as F2 does on Windows
         if selectedRows.count > 1, archive == nil { return bulkRename() }
         if archive != nil, !archiveEditable { return }
@@ -1760,8 +1835,13 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         field.superview?.layoutSubtreeIfNeeded()
         table.window?.makeFirstResponder(field)
         // the name without its extension is selected, as on Windows
-        let stem = item.isDir ? item.name.count : ((item.name as NSString).deletingPathExtension as NSString).length
-        field.currentEditor()?.selectedRange = NSRange(location: 0, length: stem == 0 ? (item.name as NSString).length : stem)
+        if let step, step.directory == url, step.name == item.name, viewMode == .details {
+            let at = step.position.offset(in: item.name, directory: item.isDir)
+            field.currentEditor()?.selectedRange = NSRange(location: at, length: 0)
+        } else {
+            let stem = RenamePosition.stem(item.name, directory: item.isDir)
+            field.currentEditor()?.selectedRange = NSRange(location: 0, length: stem.utf16.count)
+        }
     }
 
     /// A name back to a label: not editable, no frame. A rename that ended without endRename
@@ -1779,11 +1859,48 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         field.superview?.needsLayout = true
     }
 
-    private func endRename(commit: Bool) {
+    /// The name an item still has, after a rename that failed: the list kept showing the refused
+    /// one. (Not if the folder was listed again meanwhile, or the name is being edited again.)
+    private func showName(_ original: String, row: Int) {
+        guard renaming?.row != row, folder?.item(row: UInt32(row))?.name == original else { return }
+        nameField(row, make: false)?.stringValue = display.name(original: original)
+    }
+
+    private func stepRename(_ editor: NSTextView, down: Bool, fromEnd: Bool) -> Bool {
+        guard let edit = renaming, viewMode == .details, archive == nil, !isGathered,
+              let folder, let url, let original = folder.item(row: UInt32(edit.row)),
+              original.name == edit.original, !editor.hasMarkedText() else { return false }
+        let range = editor.selectedRange()
+        if range.length != 0 {
+            editor.setSelectedRange(NSRange(location: down ? NSMaxRange(range) : range.location, length: 0))
+            return true
+        }
+        let stride = down ? 1 : -1
+        var row = edit.row + stride
+        while foldedRows.contains(row) { row += stride }
+        guard row >= 0, row < Int(folder.count()), let target = folder.item(row: UInt32(row)) else { return true }
+        let value = editor.string
+        let next = RenameStep(directory: url, name: target.name,
+                              position: RenamePosition(value, utf16: range.location, directory: original.isDir, fromEnd: fromEnd))
+        let clean = value.trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { NSSound.beep(); return true }
+        if clean == edit.original {
+            endRename(commit: false)
+            selectRows(IndexSet(integer: row), scrollToFirst: true)
+            pendingStep = next
+            beginRename()
+        } else {
+            // Do not advance on a failed rename. Identify the neighbour by name after the sort changes.
+            endRename(commit: true, movingTo: next, editorValue: value)
+        }
+        return true
+    }
+
+    private func endRename(commit: Bool, movingTo step: RenameStep? = nil, editorValue: String? = nil) {
         guard let (row, original) = renaming else { return }
         renaming = nil
         guard let field = nameField(row, make: false) else { return }
-        let newName = field.stringValue.trimmingCharacters(in: .whitespaces)
+        let newName = (editorValue ?? field.stringValue).trimmingCharacters(in: .whitespaces)
         Self.plainLabel(field)
         focus()
         guard commit, !newName.isEmpty, newName != original, let url else {
@@ -1801,7 +1918,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
         if archive != nil {
             let from = memberPath(original)
-            editArchive { try $0.rename(from: from, toName: newName) }
+            editArchive { try $0.rename(from: from, toName: newName) } failed: { [weak self] in self?.showName(original, row: row) }
             return
         }
         let from = folder?.childPath(row: UInt32(row)).map(URL.init(fileURLWithPath:)) ?? url.appendingPathComponent(original)
@@ -1831,13 +1948,32 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                 return
             }
         }
-        run { try FileOps.rename(from, to: newName) } done: { [weak self] made in
+        run { try FileOps.rename(from, to: newName) } failed: { [weak self] in self?.showName(original, row: row) } done: { [weak self] made in
             FileUndo.shared.record(.moves([(from: made, to: from)]), title: String(localized: "Rename"))
-            self?.reloadSelecting([made.lastPathComponent])
+            guard let self else { return }
+            if step != nil && (self.url != url || self.renaming != nil) { return }
+            if let step, self.selectedNames == [original], self.viewMode == .details {
+                self.pendingStep = step
+                self.reloadSelecting([step.name], rename: true)
+            } else {
+                self.reloadSelecting([made.lastPathComponent])
+            }
         }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        let event = NSApp.currentEvent
+        let flags = event?.modifierFlags ?? []
+        let vertical = event?.type == .keyDown && (event?.keyCode == 125 || event?.keyCode == 126)
+        if AppSettings.renameKeepCaret, flags.intersection([.shift, .command]).isEmpty {
+            // macOS may reserve Control+Up/Down for Mission Control. Option is an alternative.
+            if vertical && !flags.intersection([.control, .option]).isEmpty {
+                return stepRename(textView, down: event?.keyCode == 125, fromEnd: true)
+            }
+            if selector == #selector(NSResponder.moveUp(_:)) || selector == #selector(NSResponder.moveDown(_:)) {
+                return stepRename(textView, down: selector == #selector(NSResponder.moveDown(_:)), fromEnd: flags.contains(.control))
+            }
+        }
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
             endRename(commit: true)
@@ -1900,9 +2036,13 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     /// Whether an item's contents are still in the cloud (macOS marks it "dataless").
-    static func isOnlineOnly(_ path: String) -> Bool {
+    nonisolated static func isOnlineOnly(_ path: String) -> Bool {
         var st = stat()
-        return lstat(path, &st) == 0 && st.st_flags & 0x4000_0000 != 0
+        return lstat(path, &st) == 0 && isDatalessFlags(st.st_flags)
+    }
+
+    nonisolated static func isDatalessFlags(_ flags: UInt32) -> Bool {
+        flags & 0x4000_0000 != 0
     }
     /// The grid's groups: the first row of each, and its title.
     var gridStarts: [Int] = [0]
@@ -1984,9 +2124,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     /// Rewrites the archive off the main thread, then lists it again.
-    private func editArchive(_ work: @escaping @Sendable (Archive) throws -> Void) {
+    private func editArchive(_ work: @escaping @Sendable (Archive) throws -> Void, failed: @escaping () -> Void = {}) {
         guard let a = archive?.archive else { return }
-        run { try work(a) } done: { [weak self] _ in self?.onRefresh?() }
+        run { try work(a) } failed: { failed() } done: { [weak self] _ in self?.onRefresh?() }
     }
 
     /// Files from the disk into the folder shown in the archive (paste, a drop, "Add files…").
@@ -2058,13 +2198,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         b.add(String(localized: "Copy"), "copy") { Clipboard.put([u], cut: false) }
         b.add(String(localized: "Copy path"), "clipboard-copy") { MenuActions.copyPaths([u]) }
         b.separator()
-        b.add(String(localized: "Move to Trash"), "trash") {
-            DispatchQueue.global(qos: .userInitiated).async {
-                let pairs = (try? FileOps.trash([u])) ?? []
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated { FileUndo.shared.record(.moves(pairs), title: String(localized: "Move to Trash")) }
-                }
-            }
+        b.add(String(localized: "Move to Trash"), "trash") { [weak self] in
+            if AppSettings.confirmDelete == .always, !Self.confirmTrash([u]) { return }
+            self?.trash([u])
         }
         b.add(String(localized: "Properties"), "wrench") { PropertiesWindow.show([u]) }
         return b.done()
@@ -2093,7 +2229,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     /// Items that could not go to the Trash because their volume has none (issue 1312).
-    private func offerDeleteForGood(_ urls: [URL]) {
+    private func offerDeleteForGood(_ urls: [URL], then: @escaping () -> Void) {
         let a = NSAlert()
         a.alertStyle = .warning
         a.messageText = urls.count == 1
@@ -2103,7 +2239,10 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         a.addButton(withTitle: String(localized: "Delete Immediately"))
         a.addButton(withTitle: String(localized: "Cancel"))
         let go = { [weak self] in
-            self?.run { try TrashBin.delete(urls) } done: { [weak self] in self?.reloadSelecting([]) }
+            self?.run { try TrashBin.delete(urls) } done: { [weak self] in
+                self?.reloadSelecting([])
+                then()
+            }
         }
         if let w = card.window {
             a.beginSheetModal(for: w) { if $0 == .alertFirstButtonReturn { go() } }
@@ -2594,7 +2733,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             cell.text = (dir as NSString).abbreviatingWithTildeInPath
         case .type: cell.text = display.kind(item)
         case .size:
-            if item.isDir && archive != nil {
+            if item.isDir && (archive != nil || item.unread) {
                 cell.text = ""
             } else if item.isDir, let path = folder.childPath(row: UInt32(row)) {
                 // App bundles are directories too: they must get a folder size rather than
@@ -2792,7 +2931,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             }
             return
         }
-        previewURLs = selectedURLs
+        // An open Quick Look panel follows selection and loads each item it is given; a dataless
+        // item handed to it is downloaded whole (issue 7622). Explicit Space-bar previews (beginQuickLook) are unchanged.
+        previewURLs = selectedURLs.filter { !Self.isOnlineOnly($0.path) }
         guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible,
             panel.dataSource === self
         else { return }
@@ -3247,7 +3388,7 @@ extension FileListController {
         }
     }
 
-    private func cancelSpringLoad() {
+    func cancelSpringLoad() {
         springTimer?.invalidate()
         springTimer = nil
         springTarget = nil

@@ -285,8 +285,9 @@ pub struct Flake {
 /// number alone (a fixed hash, as the frost's grains are), so nothing is kept between frames and nothing is allocated but
 /// the list itself. Bigger flakes are nearer: they fall faster, sway wider and show stronger. The count follows the area
 /// (the amount names the count on 1920x1080) and never passes 320 on one desktop, however big the monitor or the amount.
+/// `t` and what grows with it are `f64`: the shell runs for days, and after one an `f32` moved the flakes in jumps of half a pixel.
 #[cfg(any(windows, test))]
-pub fn flakes(w: f32, h: f32, snow: SnowConfig, t: f32) -> Vec<Flake> {
+pub fn flakes(w: f32, h: f32, snow: SnowConfig, t: f64) -> Vec<Flake> {
     if w < 8.0 || h < 8.0 {
         return Vec::new();
     }
@@ -309,10 +310,10 @@ pub fn flakes(w: f32, h: f32, snow: SnowConfig, t: f32) -> Vec<Flake> {
             let r = (1.5 + depth * 3.5) * f32::from(snow.size) / 100.0;
             let fall = (26.0 + depth * 46.0) * f32::from(snow.speed) / 100.0;
             // wrapped over a little more than the height, so a flake leaves at the bottom before it is back at the top
-            let y = (start * (h + 24.0) + fall * t).rem_euclid(h + 24.0) - 12.0;
-            let sway = (t * (0.35 + depth * 0.4) + phase).sin() * (6.0 + depth * 14.0) * f32::from(snow.sway) / 100.0;
+            let y = (f64::from(start * (h + 24.0)) + f64::from(fall) * t).rem_euclid(f64::from(h) + 24.0) as f32 - 12.0;
+            let sway = (t * f64::from(0.35 + depth * 0.4) + f64::from(phase)).sin() as f32 * (6.0 + depth * 14.0) * f32::from(snow.sway) / 100.0;
             let drift = t * 4.0;
-            let x = (lane * (w + 40.0) + sway + drift).rem_euclid(w + 40.0) - 20.0;
+            let x = (f64::from(lane * (w + 40.0) + sway) + drift).rem_euclid(f64::from(w) + 40.0) as f32 - 20.0;
             Flake { x, y, r, a: 0.45 + depth * 0.50 }
         })
         .collect()
@@ -321,7 +322,7 @@ pub fn flakes(w: f32, h: f32, snow: SnowConfig, t: f32) -> Vec<Flake> {
 /// The falling snow as one canvas over the wallpaper (the desktop puts it under its icons): white discs with a soft edge
 /// faked by a second, larger, fainter disc, no picture and no texture of its own. It takes no clicks.
 #[cfg(windows)]
-pub fn falling_snow(snow: SnowConfig, t: f32) -> AnyElement {
+pub fn falling_snow(snow: SnowConfig, t: f64) -> AnyElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -483,6 +484,24 @@ mod tests {
         }
         // the same moment is the same snow (no randomness between frames)
         assert_eq!(now, flakes(w, h, snow, 10.0));
+    }
+
+    #[test]
+    fn the_snow_falls_as_evenly_after_a_month_as_at_the_start() {
+        let snow = SnowConfig { sway: 0, ..SnowConfig::default() };
+        let step = |t: f64| {
+            let (a, b) = (flakes(1920.0, 1080.0, snow, t), flakes(1920.0, 1080.0, snow, t + 1.0 / 30.0));
+            // (a flake that wrapped to the top in between is left out)
+            a.iter().zip(&b).map(|(a, b)| (b.y >= a.y).then_some(b.y - a.y)).collect::<Vec<_>>()
+        };
+        let mut seen = 0;
+        for (first, later) in step(0.0).into_iter().zip(step(30.0 * 86_400.0)) {
+            if let (Some(first), Some(later)) = (first, later) {
+                assert!((first - later).abs() < 0.01, "{first} px a picture at the start, {later} px a month later");
+                seen += 1;
+            }
+        }
+        assert!(seen > 150, "only {seen} of 180 flakes were compared");
     }
 
     #[test]

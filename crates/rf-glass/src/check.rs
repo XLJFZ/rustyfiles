@@ -86,7 +86,7 @@ pub fn run(excluded: &[isize], max_wait: Duration, monitor_at: (i32, i32)) -> Re
         }
         let first_image = first_image.ok_or("no picture made with the exclusion list arrived in time (a static screen sends no frame by itself)")?;
         let (list_call, reported) = match &mon {
-            Monitor::Session(s) => (s.last_set_time, s.reported_list().map(|l| l.len())),
+            Monitor::Session(s, _) => (s.last_set_time, s.reported_list().map(|l| l.len())),
             Monitor::Dup(_) => (Duration::ZERO, None),
         };
         let m = mon.mirror().ok_or("no mirror")?;
@@ -547,7 +547,7 @@ pub fn probe_resume(pause: Duration, limit: Duration, monitor_at: (i32, i32)) ->
             mon.pump(&gpu, 2, &ex, None, &[]).map_err(why)?;
         }
         let arrived0 = match &mon {
-            Monitor::Session(m) => m.arrived(),
+            Monitor::Session(m, _) => m.arrived(),
             Monitor::Dup(_) => 0,
         };
         ex.nudge();
@@ -555,7 +555,7 @@ pub fn probe_resume(pause: Duration, limit: Duration, monitor_at: (i32, i32)) ->
         // (the frame the list forces arrives within a few milliseconds; it is not taken)
         std::thread::sleep(pause);
         let mut rep = ResumeReport::default();
-        if let Monitor::Session(m) = &mon {
+        if let Monitor::Session(m, _) = &mon {
             rep.frame_was_queued = m.arrived() > arrived0;
         }
         // the engine's resume, and then its first turn: the list is sent again and the frames are taken

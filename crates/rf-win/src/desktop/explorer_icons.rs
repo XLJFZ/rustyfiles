@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClassNameW, GetParent, GetShellWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible, SW_HIDE, SW_SHOWNA,
-    ShowWindowAsync,
+    FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetParent, GetShellWindow, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SW_HIDE, SW_SHOWNA,
+    ShowWindowAsync, WS_EX_LAYERED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -108,9 +109,29 @@ fn is_explorer_view(view: isize, explorer_pid: u32) -> bool {
     }
 }
 
-/// Explorer's desktop icon window and Explorer's process id, or `None` when Explorer is not the shell (rustyfiles as the shell, whose
-/// own wallpaper host's windows are left out; `ShellAppRuntime`'s bare `Progman` has no icon window).
-fn explorer_view() -> Option<(isize, u32)> {
+/// Maps `SHELLDLL_DefView`'s extended style and `GetLayeredWindowAttributes` result to a `0.0..=1.0` icon opacity.
+///
+/// Wallpaper Engine applies `"iconopacity": 0` with `WS_EX_LAYERED` + `LWA_ALPHA` and `alpha = 1` (since `alpha = 0` makes a
+/// Win32 layered window click-through), so `alpha <= 1` maps to `0.0`.
+pub fn opacity_from_layered(ex_style: u32, layered: Option<(u32, u8)>) -> f32 {
+    if ex_style & WS_EX_LAYERED.0 == 0 {
+        return 1.0;
+    }
+    let Some((flags, alpha)) = layered else {
+        return 1.0;
+    };
+    if flags & LWA_ALPHA.0 == 0 || alpha == 255 {
+        return 1.0;
+    }
+    if alpha <= 1 {
+        return 0.0;
+    }
+    f32::from(alpha) / 255.0
+}
+
+/// Explorer's `SHELLDLL_DefView` and Explorer's process id, or `None` when Explorer is not the shell (rustyfiles as the shell,
+/// whose own wallpaper host's windows are left out; `ShellAppRuntime`'s bare `Progman` has no icon window).
+fn explorer_defview() -> Option<(HWND, u32)> {
     // SAFETY: the calls below only read the window manager's state.
     let shell = unsafe { GetShellWindow() };
     if shell.0.is_null() {
@@ -123,8 +144,40 @@ fn explorer_view() -> Option<(isize, u32)> {
     // (Windows 10 and 11 up to 23H2 move the icons into a `WorkerW` above the wallpaper's once a wallpaper program asked for one)
     let anchor = hwnd(super::wallhost::explorer_desktop_anchor(shell.0 as isize));
     let defview = unsafe { FindWindowExW(Some(anchor), None, w!("SHELLDLL_DefView"), PCWSTR::null()) }.ok().filter(|h| !h.0.is_null())?;
+    (owner_pid(defview) == pid).then_some((defview, pid))
+}
+
+/// Explorer's desktop icon window and Explorer's process id, or `None` when Explorer is not the shell.
+fn explorer_view() -> Option<(isize, u32)> {
+    let (defview, pid) = explorer_defview()?;
+    // SAFETY: reads the window manager's state.
     let view = unsafe { FindWindowExW(Some(defview), None, w!("SysListView32"), PCWSTR::null()) }.ok().filter(|h| !h.0.is_null())?;
     (owner_pid(view) == pid).then_some((view.0 as isize, pid))
+}
+
+fn window_opacity(h: HWND) -> f32 {
+    // SAFETY: reads the window manager's state and sends no message to the window's owner.
+    let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+    if ex & WS_EX_LAYERED.0 == 0 {
+        return 1.0;
+    }
+    let mut alpha = 0u8;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    // SAFETY: plain out-pointers; a non-layered or gone window returns an error.
+    let layered = unsafe { GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)) }
+        .is_ok()
+        .then_some((flags.0, alpha));
+    opacity_from_layered(ex, layered)
+}
+
+/// Desktop icon opacity (`0.0..=1.0`) set on `SHELLDLL_DefView` via `WS_EX_LAYERED` + `LWA_ALPHA` (for example by Wallpaper
+/// Engine). Checks our shell-mode host's `SHELLDLL_DefView` first, then Explorer's; returns `1.0` when not layered or unavailable.
+/// Read-only; sends no cross-process messages.
+pub fn opacity() -> f32 {
+    let defview = super::wallhost::defview_hwnd()
+        .map(hwnd)
+        .or_else(|| explorer_defview().map(|(h, _)| h));
+    defview.map_or(1.0, window_opacity)
 }
 
 /// Whether process `pid` created at `created` (the system's 100 ns count) still runs. A process that was ended but is still held
@@ -269,5 +322,22 @@ mod tests {
         assert_eq!(recovery(false, true, true, false), Recovery::Clear { show: false });
         // the user turned Windows' "Show desktop icons" off meanwhile: that is Explorer's to keep hidden
         assert_eq!(recovery(false, true, false, true), Recovery::Clear { show: false });
+    }
+
+    #[test]
+    fn layered_defview_alpha_maps_to_desktop_icon_opacity() {
+        let layered = WS_EX_LAYERED.0;
+        let alpha = LWA_ALPHA.0;
+        // not layered, missing attributes, or layered without LWA_ALPHA: full opacity
+        assert_eq!(opacity_from_layered(0, Some((alpha, 0))), 1.0);
+        assert_eq!(opacity_from_layered(0, None), 1.0);
+        assert_eq!(opacity_from_layered(layered, None), 1.0);
+        assert_eq!(opacity_from_layered(layered, Some((0, 0))), 1.0);
+        // 0 and 1 both mean 0% (Wallpaper Engine sets alpha = 1 to avoid click-through)
+        assert_eq!(opacity_from_layered(layered, Some((alpha, 0))), 0.0);
+        assert_eq!(opacity_from_layered(layered, Some((alpha, 1))), 0.0);
+        // intermediate values scale linearly and 255 is full opacity
+        assert_eq!(opacity_from_layered(layered, Some((alpha, 128))), 128.0 / 255.0);
+        assert_eq!(opacity_from_layered(layered, Some((alpha, 255))), 1.0);
     }
 }

@@ -1,11 +1,13 @@
 //! Network places on a KDE desktop through KIOFuse: `org.kde.KIOFuse.VFS.mountUrl` shows a KIO address (`smb://server`) as an
-//! ordinary folder under `$XDG_RUNTIME_DIR/kio-fuse-XXXXXX/<scheme>/<server>/…`. Logins are the ones KDE already has: KIOFuse
-//! asks for none itself. Asked over D-Bus with `busctl`, as gvfs.rs runs `gio`. GVfs stays the way everywhere else.
+//! ordinary folder under `$XDG_RUNTIME_DIR/kio-fuse-XXXXXX/<scheme>/<server>/…`. Logins are KDE's own: its password window
+//! and KWallet. Asked over D-Bus with `busctl`, as gvfs.rs runs `gio`. GVfs stays the way everywhere else.
 //!
 //! KIOFuse has no way to unmount one place, so these have no "Disconnect".
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 /// An address's scheme as rustyfiles takes it, and as KIO names it.
@@ -14,7 +16,7 @@ const SCHEMES: [(&str, &str); 4] = [("smb", "smb"), ("nfs", "nfs"), ("dav", "web
 /// The start of the name of KIOFuse's mount folder in `$XDG_RUNTIME_DIR`.
 const MOUNT_PREFIX: &str = "kio-fuse-";
 
-/// How long a mount may take.
+/// How long a mount may take: KDE's password window waits for the user inside it.
 const MOUNT_LIMIT: Duration = Duration::from_secs(300);
 
 /// Whether this desktop is KDE, whose own tools are then asked first.
@@ -47,24 +49,91 @@ fn is_unavailable(err: &str) -> bool {
     err.contains("was not provided by any .service files") || err.contains("ServiceUnknown") || err.contains("not activatable")
 }
 
+/// Whether KIO is the way for `uri` here.
+pub fn applies(uri: &str) -> bool {
+    on_kde() && kio_url(uri).is_some()
+}
+
+/// The user written in the address (`smb://me@nas`).
+pub fn user_of(uri: &str) -> Option<String> {
+    let authority = uri.split_once("://")?.1.split('/').next()?;
+    authority.rsplit_once('@').map(|(user, _)| user.to_string())
+}
+
+/// `s` with every byte an address could read as its own written as `%XX`; `;` stays (`DOMAIN;user`).
+pub(crate) fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~;".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+/// `uri` as KIO takes it, signed in as `user` with `password`.
+fn login_url(uri: &str, user: &str, password: &str) -> Option<String> {
+    let url = kio_url(uri)?;
+    let (scheme, rest) = url.split_once("://")?;
+    let (authority, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+    Some(format!("{scheme}://{}:{}@{}{path}", encode(user), encode(password), host(authority)))
+}
+
 /// How long the first reading of a mounted folder may take.
 const READ_LIMIT: Duration = Duration::from_secs(30);
+
+/// The server folders that refused to be read. KIOFuse keeps them and cannot drop one, so they are left out of the list.
+static REFUSED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+/// Remembers whether the server of `dir` let itself be read.
+fn note_reading(dir: &Path, result: &std::io::Result<()>) {
+    let Some((server, ..)) = runtime_dir().and_then(|r| split(&r, dir)) else { return };
+    let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    match result {
+        Ok(()) => refused.remove(&server),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => refused.insert(server),
+        Err(_) => false,
+    };
+}
 
 /// Reads the folder once: KIOFuse gives one even to a server that then refuses to be read. On a thread of its own, as a
 /// server that does not answer holds the reading.
 pub(crate) fn first_read(dir: PathBuf) -> std::io::Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
+    let asked = dir.clone();
     std::thread::spawn(move || {
         let _ = tx.send(std::fs::read_dir(dir).and_then(|mut d| d.next().transpose().map(|_| ())));
     });
-    rx.recv_timeout(READ_LIMIT).unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the server did not answer in time")))
+    let result = rx.recv_timeout(READ_LIMIT).unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the server did not answer in time")));
+    note_reading(&asked, &result);
+    result
 }
 
-/// Mounts `uri` through KIOFuse. `Ok(None)`: not for KIO (not KDE, another scheme, no KIOFuse), so GVfs is asked.
-/// Blocking: run it off the UI thread.
+/// Mounts `uri` signed in, over D-Bus by rustyfiles' own client: on a command line the password would show in the process
+/// list. KDE keeps the connection for the session; nothing is saved. Blocking: off the UI thread.
+pub fn mount_with_login(uri: &str, user: &str, password: &str) -> anyhow::Result<PathBuf> {
+    let url = login_url(uri, user, password).ok_or_else(|| anyhow::anyhow!("{uri}: not a KDE network address"))?;
+    let dir = call_mount_url(&url).map_err(|_| anyhow::anyhow!("{uri}: could not connect"))?;
+    match first_read(dir.clone()) {
+        Ok(()) => Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => anyhow::bail!("{uri}: {}", crate::gvfs::WRONG_LOGIN),
+        Err(e) => anyhow::bail!("{uri}: {e}"),
+    }
+}
+
+/// `org.kde.KIOFuse.VFS.mountUrl`, the folder it answers with.
+fn call_mount_url(url: &str) -> std::io::Result<PathBuf> {
+    let mut bus = crate::dbus::SessionBus::connect()?;
+    bus.stream.set_read_timeout(Some(MOUNT_LIMIT))?;
+    let mut body = crate::dbus::Writer::new();
+    body.string(url);
+    let serial = bus.send_call("org.kde.KIOFuse", "/org/kde/KIOFuse", "org.kde.KIOFuse.VFS", "mountUrl", Some("s"), &body.into_bytes())?;
+    let reply = bus.wait_reply(serial)?;
+    let path = crate::dbus::Reader::new(&reply.body, reply.le).string().map(PathBuf::from);
+    path.filter(|p| p.is_absolute()).ok_or_else(|| std::io::Error::other("KIOFuse gave no folder"))
+}
+
+/// Mounts `uri` through KIOFuse. `Ok(None)`: not for KIO (not KDE, another scheme, no KIOFuse), so GVfs is asked. Waits for
+/// KDE's password window when there is one: run it off the UI thread.
 pub fn mount(uri: &str) -> anyhow::Result<Option<PathBuf>> {
     let Some(url) = kio_url(uri).filter(|_| on_kde()) else { return Ok(None) };
-    anyhow::ensure!(!has_password(&url), "leave the password out of the address: it would show in the process list");
+    anyhow::ensure!(!has_password(&url), "leave the password out of the address: KDE asks for it");
     let timeout = format!("--timeout={}", MOUNT_LIMIT.as_secs());
     let out = Command::new("busctl")
         .args(["--user", "--json=short", &timeout, "call", "org.kde.KIOFuse", "/org/kde/KIOFuse", "org.kde.KIOFuse.VFS", "mountUrl", "s", &url])
@@ -86,7 +155,7 @@ pub fn mount(uri: &str) -> anyhow::Result<Option<PathBuf>> {
     // (KIOFuse answers with a folder even for a share the server does not have)
     match first_read(dir.clone()) {
         Ok(()) => Ok(Some(dir)),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => anyhow::bail!("{uri}: the server refused access; sign in to it once in Dolphin, then try again"),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => anyhow::bail!("{uri}: {}", crate::gvfs::ASKS_LOGIN),
         Err(e) => anyhow::bail!("{uri}: {e}"),
     }
 }
@@ -174,14 +243,33 @@ fn folders(dir: &Path) -> impl Iterator<Item = PathBuf> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir())
 }
 
-fn mounts_under(runtime: &Path) -> Vec<(String, PathBuf)> {
-    let mut out: Vec<(String, PathBuf)> = folders(runtime)
-        .filter(|p| is_under(runtime, p))
-        .flat_map(|root| SCHEMES.iter().flat_map(move |(_, kio)| folders(&root.join(kio)).collect::<Vec<_>>()))
-        .filter_map(|server| Some((host(&server.file_name()?.to_string_lossy()).to_string(), server.clone())))
+/// The list's entries for the server folders: without the refused ones, and without the try without a user name once the
+/// same server is open with one. Two users of one server are named `user@server`.
+fn listed(servers: Vec<PathBuf>, refused: &HashSet<PathBuf>) -> Vec<(String, PathBuf)> {
+    let authority = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let open: Vec<PathBuf> = servers.into_iter().filter(|p| !refused.contains(p)).collect();
+    // (the same server under the same scheme: the other folders that differ by the user only)
+    let same = |a: &Path, b: &Path| a.parent() == b.parent() && host(&authority(a)) == host(&authority(b));
+    let named = |p: &Path| authority(p).contains('@');
+    let mut out: Vec<(String, PathBuf)> = open
+        .iter()
+        .filter(|p| named(p) || !open.iter().any(|o| named(o) && same(o, p)))
+        .map(|p| {
+            let several = open.iter().filter(|o| named(o) && same(o, p)).count() > 1;
+            let name = authority(p);
+            (if several { name } else { host(&name).to_string() }, p.clone())
+        })
         .collect();
     out.sort_by(|a, b| rf_core::sort::natural_cmp(&a.0, &b.0));
     out
+}
+
+fn mounts_under(runtime: &Path) -> Vec<(String, PathBuf)> {
+    let servers = folders(runtime)
+        .filter(|p| is_under(runtime, p))
+        .flat_map(|root| SCHEMES.iter().flat_map(move |(_, kio)| folders(&root.join(kio)).collect::<Vec<_>>()))
+        .collect();
+    listed(servers, &REFUSED.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// The servers KIOFuse has mounted, by name, each with its folder (their shares are inside).
@@ -210,6 +298,43 @@ mod tests {
         assert!(has_password("smb://me:secret@nas/docs"));
         assert!(!has_password("smb://me@nas:445/docs"));
         assert!(!has_password("smb://nas/a:b@c"));
+    }
+
+    #[test]
+    fn a_login_is_written_into_the_address_safely() {
+        assert_eq!(login_url("smb://nas", "me", "p@ss:w/d #é").as_deref(), Some("smb://me:p%40ss%3Aw%2Fd%20%23%C3%A9@nas"));
+        assert_eq!(login_url("smb://old@nas/docs", "DOM;me", "x").as_deref(), Some("smb://DOM;me:x@nas/docs"));
+        assert_eq!(login_url("afp://mac", "me", "x"), None);
+    }
+
+    #[test]
+    fn a_mounted_folder_is_shown_by_its_address() {
+        let run = Path::new(RUN);
+        let address = |p: &str| address_under(run, &run.join(p));
+        assert_eq!(address("kio-fuse-ab/smb/me@nas/docs/a b").as_deref(), Some("smb://me@nas/docs/a b"));
+        assert_eq!(address("kio-fuse-ab/webdavs/cloud").as_deref(), Some("davs://cloud"));
+        assert_eq!(address("kio-fuse-ab/smb/nas/C# 100%?").as_deref(), Some("smb://nas/C%23 100%25%3F"));
+        assert_eq!(address("kio-fuse-ab/smb"), None);
+        assert_eq!(address("gvfs/a/b"), None);
+    }
+
+    #[test]
+    fn a_mounted_folder_has_one_crumb_per_level_from_the_server() {
+        let run = Path::new(RUN);
+        let server = run.join("kio-fuse-ab/smb/me@nas");
+        let found = crumbs_under(run, &server.join("docs/sub")).unwrap();
+        assert_eq!(found, vec![
+            ("nas".to_string(), server.clone()),
+            ("docs".to_string(), server.join("docs")),
+            ("sub".to_string(), server.join("docs/sub")),
+        ]);
+        assert_eq!(crumbs_under(run, Path::new("/home/me")), None);
+    }
+
+    #[test]
+    fn the_user_of_an_address_is_read() {
+        assert_eq!(user_of("smb://me@nas/docs").as_deref(), Some("me"));
+        assert_eq!(user_of("smb://nas/a@b"), None);
     }
 
     #[test]
@@ -243,6 +368,22 @@ mod tests {
         assert_eq!(name("kio-fuse-ab/smb/nas/docs/sub"), None);
         assert_eq!(name("kio-fuse-ab/smb"), None);
         assert_eq!(name("gvfs/a/b"), None);
+    }
+
+    #[test]
+    fn one_server_is_listed_once_without_the_refused_tries() {
+        let at = |a: &str| PathBuf::from(format!("/r/kio-fuse-ab/smb/{a}"));
+        let all = vec![at("nas"), at("me@nas"), at("guest"), at("wrong@box"), at("me@box")];
+        let refused = HashSet::from([at("wrong@box")]);
+        let names: Vec<_> = listed(all, &refused).into_iter().collect();
+        assert_eq!(names, vec![("box".to_string(), at("me@box")), ("guest".to_string(), at("guest")), ("nas".to_string(), at("me@nas"))]);
+    }
+
+    #[test]
+    fn two_users_of_one_server_are_told_apart() {
+        let at = |a: &str| PathBuf::from(format!("/r/kio-fuse-ab/smb/{a}"));
+        let names: Vec<_> = listed(vec![at("ann@nas"), at("bob@nas")], &HashSet::new()).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["ann@nas".to_string(), "bob@nas".to_string()]);
     }
 
     #[test]

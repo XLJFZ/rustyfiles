@@ -295,6 +295,26 @@ pub fn nice_rate(fps: f64) -> (u32, u32) {
     (fps.round().clamp(1.0, 120.0) as u32, 1)
 }
 
+/// Whether an encoder's first piece of output begins an IVF file (a small container of its own) rather than the plain AV1 it should be.
+pub fn is_ivf(first: &[u8]) -> bool {
+    first.starts_with(b"DKIF")
+}
+
+/// The AV1 frame inside one IVF-wrapped piece of output: without the file's header (the first piece has it) and without the frame's
+/// own (its length in 4 bytes, its time in 8). `None` when the lengths do not add up to exactly one frame.
+pub fn ivf_frame(piece: &[u8]) -> Option<&[u8]> {
+    let frame = if is_ivf(piece) {
+        // (the header says how long it is, 32 bytes so far)
+        let len = u16::from_le_bytes(piece.get(6..8)?.try_into().ok()?) as usize;
+        piece.get(len..)?
+    } else {
+        piece
+    };
+    let len = u32::from_le_bytes(frame.get(..4)?.try_into().ok()?) as usize;
+    let data = frame.get(12..)?;
+    (len > 0 && data.len() == len).then_some(data)
+}
+
 /// The AAC encoder of Windows takes four rates only: 96, 128, 160 and 192 kbit/s (in bytes a second).
 pub fn aac_bytes_per_sec(quality: VideoQuality) -> u32 {
     match quality {
@@ -526,12 +546,28 @@ pub fn rotate_rgba(rgba: &[u8], w: u32, h: u32, degrees: u32) -> (u32, u32, Vec<
     }
 }
 
-/// The help the CLI prints for the video words.
-pub const CLI_WORDS: &str = "mp4|hevc|av1|m4a|mp3|wav";
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 7741: Intel's AV1 encoder gives every frame wrapped as IVF.
+    #[test]
+    fn an_ivf_wrapped_frame_is_taken_out() {
+        let frame = |data: &[u8], time: u64| [&(data.len() as u32).to_le_bytes()[..], &time.to_le_bytes(), data].concat();
+        let av1 = [0x12, 0x00, 0x0a, 0x01, 0x00];
+        let mut header = b"DKIF\0\0\x20\0AV01".to_vec();
+        header.resize(32, 0);
+        let first = [&header[..], &frame(&av1, 0)].concat();
+        assert!(is_ivf(&first));
+        assert_eq!(ivf_frame(&first), Some(&av1[..]), "the first piece begins with the file's header");
+        assert_eq!(ivf_frame(&frame(&av1, 33)), Some(&av1[..]), "the later ones do not");
+        assert!(!is_ivf(&av1), "plain AV1, as other encoders give it");
+        for cut in 0..first.len() {
+            assert_eq!(ivf_frame(&first[..cut]), None, "cut short at {cut}");
+        }
+        assert_eq!(ivf_frame(&[&frame(&av1, 0)[..], &[0]].concat()), None, "more than one frame");
+        assert_eq!(ivf_frame(&frame(&[], 0)), None, "an empty frame");
+    }
 
     #[test]
     fn a_selection_of_videos_is_offered_the_video_targets_and_nothing_else_is() {

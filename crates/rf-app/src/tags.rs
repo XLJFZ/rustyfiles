@@ -396,6 +396,10 @@ pub fn sidebar_menu(id: u32, store: &TagStore) -> Option<Vec<crate::fluent_menu:
         }),
         Item::sub(t!("Renk"), MenuIcon::Dot(color(now)), color_items(id, now)),
         Item::Separator,
+        // (the order of the sidebar and the menus, and of sorting by tag: issue 236)
+        Item::action(t!("Yukarı taşı"), MenuIcon::Lucide(L::ArrowUp), move |_, cx| update(cx, |t| t.shift(id, true))).enabled(store.can_shift(id, true)),
+        Item::action(t!("Aşağı taşı"), MenuIcon::Lucide(L::ArrowDown), move |_, cx| update(cx, |t| t.shift(id, false))).enabled(store.can_shift(id, false)),
+        Item::Separator,
         Item::action(t!("Tüm dosyalardan kaldır"), MenuIcon::Lucide(L::X), move |window, cx| {
             clear_dialog(id, window, cx)
         })
@@ -540,13 +544,22 @@ mod sidebar_tests {
         let menu = sidebar_menu(id, &store).unwrap();
         assert!(matches!(
             &menu[..],
-            [Item::Action { .. }, Item::Sub { .. }, Item::Separator, Item::Action { enabled: false, .. }, Item::Action { .. }]
+            [
+                Item::Action { .. },
+                Item::Sub { .. },
+                Item::Separator,
+                Item::Action { enabled: true, .. },  // the newest tag stands last: up
+                Item::Action { enabled: false, .. }, // but not down
+                Item::Separator,
+                Item::Action { enabled: false, .. },
+                Item::Action { .. }
+            ]
         ));
         store.toggle(&[std::path::PathBuf::from(r"C:\Work\a.txt")], id);
         let with_items = sidebar_menu(id, &store).unwrap();
         assert!(matches!(
             &with_items[..],
-            [Item::Action { .. }, Item::Sub { .. }, Item::Separator, Item::Action { enabled: true, .. }, Item::Action { .. }]
+            [.., Item::Separator, Item::Action { enabled: true, .. }, Item::Action { .. }]
         ));
         let Item::Sub { items: Sub::Items(colors), .. } = &menu[1] else { panic!("the colours are a submenu") };
         let ticked: Vec<usize> = colors.iter().enumerate().filter(|(_, i)| matches!(i, Item::Action { checked: true, .. })).map(|(n, _)| n).collect();

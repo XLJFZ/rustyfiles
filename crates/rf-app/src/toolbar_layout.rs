@@ -168,6 +168,15 @@ pub fn commands_left_out(left: &[Place], right: &[Place], room: f32, now: usize,
     if needed >= now { needed } else { least(room - 4.).min(now) }
 }
 
+/// How many buttons of the right group a pane's own bar has room for (Settings → `dual_pane_own_toolbar`), `width` px wide: the last
+/// ones are left out. WHY: they have no row in the "…" menu, and a pane can be dragged to a small part of the window, where the last
+/// one stood cut in half at the edge. New and "…" always stay (in the Explorer look Sort and View too, they are in the left group).
+pub fn right_buttons_that_fit(width: f32, explorer: bool) -> usize {
+    // (as wide as they are drawn with their usual pictures, a few pixels to spare)
+    let (always, each) = (if explorer { 250. } else { 150. }, 50.);
+    ((width - always) / each).max(0.) as usize
+}
+
 /// Whether the View button menu leaves out the switch `key` because that item is already pinned as a button of the command bar
 /// (discussion 2971): "hidden", "extensions", "dual" and "shelf" stand on the bar through `toolbar_extra`, and offering them in the
 /// menu too shows the same option twice. With the bar hidden nothing is pinned on it, so the menu keeps every switch (as the More
@@ -372,6 +381,20 @@ mod tests {
                 assert_eq!(out(room as f32, settled), settled, "room {room}, now {now}");
             }
         }
+    }
+
+    #[test]
+    fn a_narrow_panes_own_bar_leaves_out_its_last_right_hand_buttons() {
+        let shown = |width: f32, explorer: bool| {
+            let mut order = right_order(&[], explorer);
+            order.truncate(right_buttons_that_fit(width, explorer));
+            order
+        };
+        assert_eq!(shown(640., false), s(&RIGHT), "an ordinary pane has them all");
+        assert_eq!(shown(322., false), s(&["filter", "sort", "view"]), "the preview's was cut in half here");
+        assert_eq!(shown(322., true), s(&["filter"]));
+        assert_eq!(shown(90., false), Vec::<String>::new());
+        assert_eq!(shown(0., true), Vec::<String>::new());
     }
 
     #[test]

@@ -448,7 +448,7 @@ fn tidy_lines(s: &str) -> String {
 
 /// Where the tag `s` begins with ends: its first `>` that is not inside a quoted value (`<a title="a > b">`). A quote opens a value
 /// only after a `=`; one that is never closed is not looked at.
-fn tag_end(s: &str) -> Option<usize> {
+pub(crate) fn tag_end(s: &str) -> Option<usize> {
     let mut quote = None;
     let mut before = ' ';
     for (i, c) in s.char_indices() {
@@ -466,6 +466,9 @@ fn tag_end(s: &str) -> Option<usize> {
     s.find('>')
 }
 
+/// The elements that have a place in a page's `<head>`.
+pub(crate) const HEAD: &[&str] = &["title", "meta", "link", "base", "style", "script", "noscript", "noframes", "template"];
+
 /// The words of an HTML page as plain text: what is in `<script>`, `<style>`, `<head>` and comments is left out, block elements
 /// (paragraphs, headings, list items, table rows, `<br>`) end their line, table cells are apart by a tab, a picture is its
 /// description, the usual character references are read. Spaces and line ends inside the text count as one space, except inside `<pre>`.
@@ -475,7 +478,6 @@ fn html_to_plain(html: &str) -> String {
         "header", "footer", "nav", "aside", "main", "figure", "figcaption", "dl", "dt", "dd", "address", "form", "fieldset", "details", "summary",
     ];
     const SKIP: &[&str] = &["script", "style", "head", "noscript", "template", "svg", "title"];
-    const HEAD: &[&str] = &["title", "meta", "link", "base", "style", "script", "noscript", "template"];
     let mut out = String::with_capacity(html.len() / 2);
     let mut rest = html;
     let mut pre = 0usize;

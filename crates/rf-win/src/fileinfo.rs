@@ -12,7 +12,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::UI::Shell::{ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, ASSOCSTR_FRIENDLYDOCNAME, AssocQueryStringW};
 use windows::core::{PCWSTR, PWSTR, w};
 
-use crate::wide::{exact, from_wide, wide};
+use crate::wide::{exact, from_wide, long_path, wide};
 
 #[derive(Debug, Clone, Default)]
 pub struct Info {
@@ -110,7 +110,7 @@ pub fn held_bytes(path: &Path) -> Option<u64> {
     if crate::netprobe::on_router_share(path) {
         return None;
     }
-    let w = wide(&*exact(path));
+    let w = long_path(path);
     let mut high = 0u32;
     let low = unsafe { GetCompressedFileSizeW(PCWSTR(w.as_ptr()), Some(&mut high)) };
     if low == INVALID_FILE_SIZE && unsafe { windows::Win32::Foundation::GetLastError() }.0 != 0 {
@@ -179,7 +179,7 @@ pub fn zone_blocked(path: &Path) -> bool {
 pub fn streams(path: &Path) -> Vec<(String, u64)> {
     use windows::Win32::Storage::FileSystem::{FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, WIN32_FIND_STREAM_DATA};
     let mut out = Vec::new();
-    let w = wide(path);
+    let w = long_path(path);
     let mut data = WIN32_FIND_STREAM_DATA::default();
     unsafe {
         let Ok(h) = FindFirstStreamW(PCWSTR(w.as_ptr()), FindStreamInfoStandard, &mut data as *mut _ as *mut _, Some(0)) else { return out };
@@ -270,7 +270,7 @@ fn set_attrs_changed(path: &Path, set: u32, clear: u32) -> std::io::Result<bool>
     }
     // SetFileAttributes refuses 0: "no attributes" is FILE_ATTRIBUTE_NORMAL
     let a = if a == 0 { 0x80 } else { a };
-    let w = wide(path);
+    let w = long_path(path);
     unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(a)) }.map_err(os_err)?;
     Ok(true)
 }
@@ -314,7 +314,7 @@ pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> boo
 pub fn set_compressed(path: &Path, on: bool) -> std::io::Result<()> {
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
-    let w = wide(&*exact(path));
+    let w = long_path(path);
     let h = unsafe {
         CreateFileW(
             PCWSTR(w.as_ptr()),
@@ -336,7 +336,7 @@ pub fn set_compressed(path: &Path, on: bool) -> std::io::Result<()> {
 
 /// EFS encryption on or off (EncryptFileW / DecryptFileW).
 pub fn set_encrypted(path: &Path, on: bool) -> std::io::Result<()> {
-    let w = wide(&*exact(path));
+    let w = long_path(path);
     if on {
         unsafe { EncryptFileW(PCWSTR(w.as_ptr())) }.map_err(os_err)
     } else {
@@ -514,6 +514,41 @@ mod tests {
     }
 
     use super::*;
+
+    /// A path past 260 characters: the listing shows such a file, so Properties has to work on it.
+    #[test]
+    fn a_file_past_260_characters_has_its_properties() {
+        let dir = std::env::temp_dir().join(format!("rf-long-props-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let deep = dir.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let f = deep.join("a.txt");
+        std::fs::write(&f, vec![b'x'; 10_000]).unwrap();
+        assert!(f.as_os_str().len() > 260);
+        let mut named = f.as_os_str().to_owned();
+        named.push(":not");
+        let has_stream = std::fs::write(&named, b"12345").is_ok();
+
+        assert!(info(&f).unwrap().size_on_disk.is_some(), "no size on disk");
+        if has_stream {
+            assert_eq!(streams(&f), vec![("not".to_string(), 5)]);
+        }
+        set_attrs(&f, NOT_INDEXED, ARCHIVE).unwrap();
+        assert!(info(&f).unwrap().attrs & (NOT_INDEXED | ARCHIVE) == NOT_INDEXED);
+        // the folder, its two folders and the file
+        assert_eq!(set_attrs_tree(&dir, HIDDEN, 0, &|| false).unwrap(), 4);
+        assert!(info(&f).unwrap().attrs & HIDDEN != 0);
+        assert_eq!(volume_caps(&f), volume_caps(&dir));
+        if volume_caps(&dir).0 {
+            set_compressed(&f, true).unwrap();
+            assert!(info(&f).unwrap().attrs & COMPRESSED != 0);
+        }
+        // (off only: on would make an encryption certificate for the user who runs the tests)
+        if volume_caps(&dir).1 {
+            set_encrypted(&f, false).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn info_and_flags_roundtrip() {

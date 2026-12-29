@@ -261,11 +261,17 @@ pub fn set(lang: Lang) {
 /// "Just now" is the Start panel's own text. The three counted ones are templates ("{n} min ago", "vor {n} Min.", "3 分钟前"),
 /// because the place of the number differs: Turkish puts it first ("5 dakika önce"), German and Chinese do not. A language
 /// that has not translated them falls back to English, as every other missing text does. A locale file has one template for
-/// each unit, so the forms Arabic needs for the small numbers come from [`arabic_ago`].
+/// each unit, so the forms Arabic needs for the small numbers come from [`arabic_ago`], and the other languages' "1 day ago" from
+/// [`rf_core::format::few_days_ago`].
 fn relative_words(kind: rf_core::format::Relative, n: i64) -> &'static str {
     use rf_core::format::Relative;
     if active().code() == "ar"
         && let Some(words) = arabic_ago(kind, n)
+    {
+        return words;
+    }
+    if kind == Relative::Day
+        && let Some(words) = rf_core::format::few_days_ago(active().code(), n)
     {
         return words;
     }
@@ -767,6 +773,15 @@ mod tests {
             ("de-DE", Minute, 5, "vor 5 Min."),
             ("de-DE", Hour, 2, "vor 2 Std."),
             ("de-DE", Day, 5, "vor 5 Tagen"),
+            ("de-DE", Day, 1, "vor 1 Tag"),
+            ("fr-FR", Day, 1, "il y a 1 jour"),
+            ("fr-FR", Day, 2, "il y a 2 jours"),
+            ("fr-FR", Hour, 1, "il y a 1 h"),
+            ("es-ES", Day, 1, "hace 1 día"),
+            ("uk-UA", Day, 1, "1 день тому"),
+            ("uk-UA", Day, 3, "3 дні тому"),
+            ("uk-UA", Day, 5, "5 днів тому"),
+            ("ja-JP", Day, 1, "1 日前"),
             ("ru-RU", Minute, 1, "1 мин назад"),
             ("ru-RU", Minute, 5, "5 мин назад"),
             ("ru-RU", Hour, 2, "2 ч назад"),
@@ -797,6 +812,17 @@ mod tests {
                 "{n} 小时前"
             );
             assert_eq!(relative_words(rf_core::format::Relative::Day, 5), "{n} 天前");
+        }
+        // "1 day ago" is not the template of the other days in the languages it is written out for, and it has the same shape
+        // (a language that gets another template later has to change both)
+        for i in 0..LOCALE_CODES.len() as u16 {
+            set(Lang::Other(i));
+            let code = LOCALE_CODES[i as usize];
+            let Some(one) = rf_core::format::few_days_ago(code, 1) else { continue };
+            let many = relative_words(rf_core::format::Relative::Day, 9);
+            assert_ne!(one, many, "{code}");
+            let ends = |s: &'static str| (s.starts_with("{n}"), s.split(' ').count());
+            assert_eq!(ends(one), ends(many), "{code}: {one:?} beside {many:?}");
         }
         // the word after a number: not every language has its singular for 1 alone
         for (code, n, shown) in [

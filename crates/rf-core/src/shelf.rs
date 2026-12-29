@@ -55,10 +55,6 @@ impl Shelf {
         self.items.retain(|i| key(i) != k);
         self.selected.remove(&k);
     }
-    /// Drops items that no longer exist (moved/deleted elsewhere). Blocking (stats each item).
-    pub fn prune_missing(&mut self) {
-        self.items.retain(|p| p.exists());
-    }
     pub fn clear(&mut self) {
         self.items.clear();
         self.deselect();

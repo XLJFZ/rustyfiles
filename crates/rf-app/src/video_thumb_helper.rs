@@ -121,7 +121,7 @@ fn allowed(path: &Path, shell: bool) -> bool {
 }
 
 /// Opens the file, decodes its first picture and makes the thumbnail on the GPU. A video that starts black (a fade, a film's or an
-/// episode's titles) gives a picture from further in: left to Windows, a folder of episodes showed the streaming service's intro on
+/// episode's titles) gives its cover, or without one a picture from further in: left to Windows, a folder of episodes showed the streaming service's intro on
 /// every one, or only the player's icon where Windows has no decoder for the codec.
 fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> Option<Bgra> {
     // (counted from here: opening a long film and its first picture take from the same 5 s)
@@ -134,6 +134,10 @@ fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> O
         return None;
     }
     if !is_black(&pic.data) {
+        return Some(pic);
+    }
+    // The cover the file carries, before a picture from further in: Windows showed it for these until 1.3.5 (issue 7677).
+    if let Some(pic) = std::fs::File::open(path).ok().and_then(|f| rustdecoder::cover::read(&mut std::io::BufReader::new(f))).and_then(|b| rf_win::thumbs::picture_of_bytes(&b, size)) {
         return Some(pic);
     }
     // (a Matroska file's table is only its start here: it is opened again at each place, the others have their whole table)
@@ -183,30 +187,51 @@ fn is_matroska(path: &Path) -> bool {
 /// A video opened for its pictures, and the last one shown.
 struct Held {
     path: PathBuf,
-    dec: VideoDecoder,
+    /// `None`: a large Matroska file, opened again at each place (`by_parts`).
+    dec: Option<VideoDecoder>,
     at: Option<i64>,
+}
+
+/// From this size on a Matroska file is opened at each place instead of indexed whole.
+const PARTS_FROM: u64 = 64 << 20;
+
+/// Whether the pictures come from the few clusters at each place, found through the file's own index (Cues).
+///
+/// WHY (issue 7608): the table of the whole file needs a look at every block. Read from the disk for the first time that took 2.4 s for
+/// an episode of 750 MB and 12 s for a film of 3.7 GB, and after 5 s the helper is ended: the pointer moved over the video and nothing
+/// came. A small file is read at once, and keeps the way that finds the exact picture between two sync samples.
+fn by_parts(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() >= PARTS_FROM)
+        && is_matroska(path)
+        // (a file without an index gives its start wherever it is asked)
+        && rustdecoder::mkv::with_part_at(0.5, || VideoDecoder::open(path)).is_ok_and(|d| d.track().samples.first().is_some_and(|s| s.pts > 0))
 }
 
 /// The picture at `place` (0 to 1) of the video.
 fn frame(converters: &mut HashMap<usize, Converter>, held: &mut Option<Held>, path: &Path, size: u32, place: f32) -> Option<Bgra> {
     if held.as_ref().is_none_or(|h| h.path != path) {
         *held = None;
-        *held = Some(Held { path: path.to_path_buf(), dec: VideoDecoder::open(path).ok()?, at: None });
+        let dec = if by_parts(path) { None } else { Some(VideoDecoder::open(path).ok()?) };
+        *held = Some(Held { path: path.to_path_buf(), dec, at: None });
     }
     let h = held.as_mut()?;
-    let samples = &h.dec.track().samples;
+    let Some(dec) = &mut h.dec else {
+        let mut part = rustdecoder::mkv::with_part_at(f64::from(place), || VideoDecoder::open(path)).ok()?;
+        return key_picture(converters, &mut part, size, |s| s.iter().position(|s| s.key));
+    };
+    let samples = &dec.track().samples;
     let (first, last) = (samples.iter().map(|s| s.pts).min()?, samples.iter().map(|s| s.pts).max()?);
     let wanted = first + ((last - first) as f64 * f64::from(place)) as i64;
     let (key, key_pts) = seek_point(samples.iter().map(|s| (s.key, s.pts)), wanted);
     // (sliding on to the right decodes on from where it is, unless a later seek point is nearer)
     if h.at.is_none_or(|at| at > wanted || at < key_pts) {
-        h.dec.seek_to_sample(key);
+        dec.seek_to_sample(key);
         h.at = None;
     }
     let until = Instant::now() + SEEK_LIMIT;
     let mut best = None;
     while best.is_none() || (h.at.is_some_and(|at| at < wanted) && Instant::now() < until) {
-        let Some(f) = h.dec.next_frame().ok()? else { break };
+        let Some(f) = dec.next_frame().ok()? else { break };
         h.at = Some(f.pts);
         best = Some(f);
     }
@@ -215,7 +240,7 @@ fn frame(converters: &mut HashMap<usize, Converter>, held: &mut Option<Held>, pa
         h.at = None;
         return None;
     };
-    shrink(converters, &h.dec, &f, size)
+    shrink(converters, dec, &f, size)
 }
 
 /// The sample to start decoding at for the picture shown at `wanted`: the last one before it that needs no other, and its time.

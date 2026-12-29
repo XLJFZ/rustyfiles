@@ -29,6 +29,8 @@ final class StatusCenter {
         /// Pauses (true) or resumes the work; nil: it can't be paused.
         var pause: ((Bool) -> Void)?
         private(set) var isPaused = false
+        /// It runs, but nothing moves for now: a download paused in the add-on, or a torrent that only uploads.
+        private(set) var isResting = false
         /// Plays what is arriving (a torrent's video, from HyperDownload's stream); nil: nothing to watch.
         @MainActor var watch: (() -> Void)? { didSet { StatusCenter.shared.changed() } }
         let started = Date()
@@ -54,6 +56,13 @@ final class StatusCenter {
             // the speed starts again from here
             lastSample = nil
             speed = 0
+            StatusCenter.shared.changed()
+        }
+
+        /// Told by the work itself; the pause button is not touched.
+        @MainActor func setResting(_ on: Bool) {
+            guard isResting != on else { return }
+            isResting = on
             StatusCenter.shared.changed()
         }
 
@@ -186,7 +195,22 @@ final class StatusCenter {
         changed()
     }
 
+    private var awake: NSObjectProtocol?
+
+    /// The Mac does not fall asleep on its own while an operation works, as on Windows (#3083). Not held for one that is
+    /// paused or rests, or that has nothing measured yet: it may wait for an answer, and nobody may be there all night.
+    private func holdAwake() {
+        let works = cards.contains { $0.state == .running && !$0.isPaused && !$0.isResting && $0.total > 0 }
+        if works, awake == nil {
+            awake = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "rustyfiles is working on files")
+        } else if !works, let a = awake {
+            ProcessInfo.processInfo.endActivity(a)
+            awake = nil
+        }
+    }
+
     func changed() {
+        holdAwake()
         NotificationCenter.default.post(name: .rfStatusCenterChanged, object: nil)
     }
 }

@@ -63,6 +63,8 @@ pub struct Core {
     clock: Box<dyn Clock>,
     /// Log lines still allowed for requests about icons the host never saw ([`UNKNOWN_LINES`] at the start).
     unknown_lines_left: AtomicU32,
+    /// See [`TIMEOUT_LINES`].
+    timeout_lines_left: AtomicU32,
     /// Answers the taskbar's own questions of `SHAppBarMessage` when there is no Explorer to pass them to (shell mode, issue 4468).
     /// Given by the window code ([`Core::set_appbar_server`]); the tests give none, so they never read this PC's screen.
     appbar: std::sync::OnceLock<Box<dyn super::appbar_server::AppBarServer + Send + Sync>>,
@@ -77,6 +79,9 @@ pub const UNSHOWN_BALLOON_MS: u64 = 5_000;
 /// 7), few enough that a program that keeps deleting an icon it never added cannot fill the log.
 pub const UNKNOWN_LINES: u32 = 40;
 
+/// How many messages Explorer did not take in time are named in the log per run.
+const TIMEOUT_LINES: u32 = 20;
+
 /// What the own step (step 3) says about an icon request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Own {
@@ -90,7 +95,7 @@ struct Own {
 
 impl Core {
     pub fn new(shared: Arc<Shared>, cfg: CoreConfig, relay: Box<dyn Relay>, pixels: Box<dyn IconPixels>, owners: Arc<dyn OwnerSend>, clock: Box<dyn Clock>) -> Core {
-        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES), appbar: std::sync::OnceLock::new(), unshown_balloons: Default::default() }
+        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES), timeout_lines_left: AtomicU32::new(TIMEOUT_LINES), appbar: std::sync::OnceLock::new(), unshown_balloons: Default::default() }
     }
 
     /// See the `appbar` field. Set once, before the window exists.
@@ -125,7 +130,10 @@ impl Core {
             Relayed::Done(outcome) => {
                 match outcome {
                     Outcome::Delivered(_) | Outcome::Posted => bump(&c.forwarded),
-                    Outcome::TimedOut => bump(&c.forward_timed_out),
+                    Outcome::TimedOut => {
+                        bump(&c.forward_timed_out);
+                        self.say_timed_out(dw_data, raw.wparam as isize);
+                    }
                     Outcome::TargetGone => bump(&c.forward_target_gone),
                 }
                 // (only an answer from Explorer is a verdict; a timeout or a vanished window says nothing about the request)
@@ -171,6 +179,16 @@ impl Core {
             Relayed::Done(Outcome::Posted) => isize::from(own.is_some_and(|o| o.answer)),
             Relayed::Done(outcome) => reply_for(outcome),
             Relayed::NoTarget => served.unwrap_or_else(|| isize::from(own.is_some_and(|o| o.answer))),
+        }
+    }
+
+    /// Says what kind of message Explorer did not take in time, and whether it was Explorer's own, a few times per run: the taskbar
+    /// stood still meanwhile, and only that tells why (issue 2195).
+    fn say_timed_out(&self, dw_data: usize, sender: isize) {
+        if self.timeout_lines_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            // (only whose it is, never which program: a user's log names no programs)
+            let shells_own = self.owners.owner_pid(sender).and_then(|pid| self.owners.owner_exe(pid)).is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
+            log::warn!("tray host: Explorer did not take a message in time (kind {dw_data}, its own: {shells_own})");
         }
     }
 

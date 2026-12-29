@@ -300,6 +300,16 @@ pub fn set_cloaked(hwnd: isize, cloaked: bool) {
     }
 }
 
+/// Has a window of this thread drawn now, inside this call, so not while the app is borrowed. WHY: Windows hands out `WM_PAINT` last of
+/// all and to the topmost waiting window first, so a window low in the pile waits for as long as one above it wants every frame.
+pub fn draw_now(hwnd: isize) {
+    use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+    // (no window means the whole screen to Windows)
+    if hwnd != 0 {
+        let _ = unsafe { RedrawWindow(Some(HWND(hwnd as *mut _)), None, None, RDW_INVALIDATE | RDW_UPDATENOW) };
+    }
+}
+
 /// Shows a panel that has something new to show at `r`, cloaked, and has it drawn at once, so that what it showed last time never comes
 /// up: a hidden window is not drawn. The caller waits for [`wait_until_composed`] and takes the cloak off ([`set_cloaked`]). A
 /// click-through panel (`WS_EX_TRANSPARENT`) is not one while it draws. WHY: Windows sends such a window no `WM_PAINT`, not even for
@@ -352,6 +362,31 @@ pub fn set_round_corners(hwnd: isize) {
     let v = DWMWCP_ROUND;
     unsafe {
         let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, &v as *const _ as _, std::mem::size_of_val(&v) as u32);
+    }
+}
+
+/// Asks the system for the corners nearest to `radius` logical px: it knows square, 4 and 8, and halfway takes the rounder one.
+/// Ignored before Windows 11.
+pub fn set_corners_near(hwnd: isize, radius: f32) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute};
+    let v = match nearest_corner(radius) {
+        0 => DWMWCP_DONOTROUND,
+        4 => DWMWCP_ROUNDSMALL,
+        _ => DWMWCP_ROUND,
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, &v as *const _ as _, std::mem::size_of_val(&v) as u32);
+    }
+}
+
+/// Which of the system's corner radii (0, 4 or 8 px) is nearest to this one.
+fn nearest_corner(radius: f32) -> u8 {
+    if radius < 2.0 {
+        0
+    } else if radius < 6.0 {
+        4
+    } else {
+        8
     }
 }
 
@@ -1072,6 +1107,13 @@ mod tests {
         assert!(is_file_manager(id));
         unsafe { DestroyWindow(h) }.unwrap();
         assert!(!is_file_manager(id));
+    }
+
+    #[test]
+    fn a_radius_gets_the_nearest_corner_the_system_has() {
+        for (radius, corner) in [(0.0, 0), (1.9, 0), (2.0, 4), (4.0, 4), (5.9, 4), (6.0, 8), (8.0, 8), (24.0, 8)] {
+            assert_eq!(nearest_corner(radius), corner, "{radius}");
+        }
     }
 
     #[test]

@@ -44,7 +44,24 @@ fn key_input(vk: u16, flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_
 fn send_inputs(inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
     // SAFETY: `inputs` is a valid slice of INPUT and the size is the size of one INPUT.
-    unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize == inputs.len() }
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+    if sent == inputs.len() {
+        return true;
+    }
+    // (the hook thread writes no log: the service does, with this beside it)
+    let error = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+    REFUSED.store((sent as u64) << 32 | error as u64, std::sync::atomic::Ordering::Relaxed);
+    false
+}
+
+/// The last refusal: how many events Windows took (high half) and its error code (low half).
+static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many events of the last refused call Windows took, and its error code: 5 is a program with more rights in front, another code
+/// something else that holds the input (issue 7687: with a game in front every one was refused, and the log could not say why).
+pub fn last_refusal() -> (u32, u32) {
+    let v = REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+    ((v >> 32) as u32, v as u32)
 }
 
 impl MaskSender for SendInputMask {

@@ -14,7 +14,7 @@ the pane itself is `crates/rf-app/src/preview_wide.rs` (a child module of `previ
 ## What it does
 
 * Settings: `preview_position` ("right", the default, or "bottom") and `preview_height` (kept; 200 px until it is dragged).
-  Where to set it: Settings > Layout, the row "Önizleme paneli yeri" next to "Önizleme paneli"; and the window's tab-actions menu
+  Where to set it: Settings > Preview pane, the row "Önizleme paneli yeri" under the pane's own switch; and the window's tab-actions menu
   (the corner button's menu that has "Kenar çubuğu" and "Klasör ağacı"), a pair "Önizleme sağda" / "Önizleme altta" with a check
   on the current one. Choosing one of them also shows the pane. Alt+P and the command bar's button still show and hide the pane,
   in whichever position it is. An unknown word in the file reads as "right".

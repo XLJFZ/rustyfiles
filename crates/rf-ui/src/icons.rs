@@ -315,7 +315,7 @@ icons! {
 impl IconName {
     #[inline]
     pub fn path(self) -> &'static str {
-        ICONS[self as usize].0
+        crate::icon_set::path(self as usize)
     }
 
     // Converting a &str with Into copies the path and allocates for longer names on every paint.

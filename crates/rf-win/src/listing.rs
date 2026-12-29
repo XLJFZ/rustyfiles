@@ -144,10 +144,50 @@ fn list_dir_here(
     cancelled: &dyn Fn() -> bool,
     on_batch: &mut dyn FnMut(Vec<Entry>),
 ) -> Result<usize, ListError> {
+    let network = crate::localized::is_network(dir);
     // a sleeping or switched-off server: said in two seconds, not after Windows' own SMB timeout (21 s and more)
-    if crate::localized::is_network(dir) && crate::netprobe::server_of(dir).is_some_and(|s| !crate::netprobe::answers(&s)) {
+    if network && crate::netprobe::server_of(dir).is_some_and(|s| !crate::netprobe::answers(&s)) {
         return Err(ListError::ServerSilent);
     }
+    if !network {
+        return look_through(dir, batch_size, cancelled, on_batch, true);
+    }
+    // A Synology NAS answered the first look at a folder with "invalid name", "invalid handle" or "nothing here", and the same folder
+    // opened when it was asked for again (issue 7641). So a network folder is asked twice before such an answer is shown.
+    let mut given = false;
+    let first = look_through(dir, batch_size, cancelled, &mut |b| { given = true; on_batch(b) }, false);
+    if given || cancelled() || !asks_the_share_again(&first) {
+        return first;
+    }
+    if first.is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let second = look_through(dir, batch_size, cancelled, on_batch, true);
+    if let (Err(e), Ok(_)) = (&first, &second) {
+        log::warn!("listing: a network folder answered \"{e}\" first and opened at the second look");
+    }
+    second
+}
+
+/// Whether what a share said about a folder is asked for once more: an answer that can be a passing one, or nothing in it.
+fn asks_the_share_again(first: &Result<usize, ListError>) -> bool {
+    matches!(first, Ok(0) | Err(ListError::NotFound | ListError::InvalidName | ListError::Os(_)))
+}
+
+/// The Win32 code of a failed call. Taken from the error itself: making it asks COM for details, and `GetLastError` after that can
+/// be another call's.
+fn win32_code(e: &windows::core::Error) -> u32 {
+    e.code().0 as u32 & 0xFFFF
+}
+
+/// One look through `dir`. `last`: no other look follows, so what was read before a failure is handed over.
+fn look_through(
+    dir: &Path,
+    batch_size: usize,
+    cancelled: &dyn Fn() -> bool,
+    on_batch: &mut dyn FnMut(Vec<Entry>),
+    last: bool,
+) -> Result<usize, ListError> {
     let _see = SeePlaceholders::new();
     let mut pattern = long_path(dir);
     pattern.pop(); // NUL
@@ -170,21 +210,18 @@ fn list_dir_here(
     };
     let handle = match handle {
         Ok(h) => h,
-        Err(_) => {
-            let err = unsafe { GetLastError() };
+        Err(e) => {
+            let err = win32_code(&e);
             // Some volumes do not answer the quick form of this call (basic records, large fetch) and say "no more files" or "bad
             // parameter" for a root that does hold files: the roots of E: and F: on a Windows 10 PC opened as "Listing error code
             // 18" while their folders opened by path (issue 3729). Asked once more the plain way before anything is concluded.
-            if !asks_again_plainly(err.0) {
-                return classify_find_failure(dir, err.0);
+            if !asks_again_plainly(err) {
+                return classify_find_failure(dir, err);
             }
             let again = unsafe { FindFirstFileExW(PCWSTR(pattern.as_ptr()), FindExInfoStandard, &mut data as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0)) };
             match again {
                 Ok(h) => h,
-                Err(_) => {
-                    let err = unsafe { GetLastError() };
-                    return classify_find_failure(dir, err.0);
-                }
+                Err(e) => return classify_find_failure(dir, win32_code(&e)),
             }
         }
     };
@@ -216,18 +253,20 @@ fn list_dir_here(
                 }
             }
         }
-        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_NO_MORE_FILES {
+        if let Err(e) = unsafe { FindNextFileW(handle, &mut data) } {
+            let err = win32_code(&e);
+            if err == ERROR_NO_MORE_FILES.0 {
                 break Ok(());
             }
-            break Err(ListError::Os(err.0));
+            break Err(ListError::Os(err));
         }
     };
     unsafe {
         let _ = FindClose(handle);
     }
-    if !batch.is_empty() {
+    // (nothing handed over yet and another look to come: that one starts from the beginning)
+    let again = !last && total == 0 && result.is_err();
+    if !batch.is_empty() && !again {
         total += batch.len();
         on_batch(batch);
     }
@@ -541,6 +580,21 @@ mod tests {
             let units: Vec<_> = name.encode_utf16().collect();
             d.cFileName[..units.len()].copy_from_slice(&units);
             assert!(to_entry(&d).is_none());
+        }
+    }
+
+    /// Issue 7641: a passing answer of a share is asked for again, a plain one is not; the code is the failed call's own.
+    #[test]
+    fn a_share_is_asked_again_only_after_an_answer_that_can_pass() {
+        use super::{asks_the_share_again, win32_code};
+        for again in [Ok(0), Err(ListError::NotFound), Err(ListError::InvalidName), Err(ListError::Os(6))] {
+            assert!(asks_the_share_again(&again), "{again:?}");
+        }
+        for plain in [Ok(3), Err(ListError::AccessDenied), Err(ListError::NetworkPath), Err(ListError::ServerSilent), Err(ListError::Cancelled)] {
+            assert!(!asks_the_share_again(&plain), "{plain:?}");
+        }
+        for code in [2, 6, 18, 123, 267] {
+            assert_eq!(win32_code(&windows::core::Error::from(windows::core::HRESULT::from_win32(code))), code);
         }
     }
 

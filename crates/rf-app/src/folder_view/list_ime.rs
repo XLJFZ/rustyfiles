@@ -95,6 +95,11 @@ impl FolderView {
 }
 
 impl EntityInputHandler for FolderView {
+    /// The list is no text field: Space, or a name typed to jump to a file, leaves the pointer where it is (issue 7591).
+    fn hides_cursor_on_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        false
+    }
+
     fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
         None
     }

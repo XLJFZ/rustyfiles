@@ -180,6 +180,20 @@ fn is_explorer_home_parsing(s: &str) -> bool {
         || s.eq_ignore_ascii_case("::{679f85cb-0220-4080-b29b-5540cc05aab6}")
 }
 
+/// The folder a new item goes to while the window `hwnd` is the one in front: the user's desktop, or what an Explorer window shows. None
+/// for a place that is no folder on a disk (This PC, the inside of a zip). Asks the shell: run off the UI thread.
+pub fn folder_of(kind: TargetKind, hwnd: isize) -> Option<PathBuf> {
+    match kind {
+        TargetKind::Desktop => crate::desktop::items::user_desktop_dir(),
+        TargetKind::Explorer => {
+            crate::shell::ensure_com();
+            explorer_place(hwnd).map(|c| c.folder)
+        }
+        _ => None,
+    }
+    .filter(|f| f.is_dir())
+}
+
 /// File-system folders currently open in Windows File Explorer windows / tabs (deduplicated).
 /// Blocking COM call: run off the UI thread.
 pub fn open_explorer_folders() -> Vec<PathBuf> {

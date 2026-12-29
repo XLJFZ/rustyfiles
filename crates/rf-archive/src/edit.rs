@@ -520,7 +520,8 @@ pub fn rename(
     let prefix = format!("{from}/");
     let mapper = |name: &str| -> Option<String> {
         let n = norm(name);
-        let slash = if name.ends_with('/') { "/" } else { "" };
+        // (a folder's entry may end in the `\` some Windows tools write: without a separator it would be written as a file)
+        let slash = if name.ends_with(['/', '\\']) { "/" } else { "" };
         if n == from {
             Some(format!("{new_from}{slash}"))
         } else {
@@ -739,6 +740,13 @@ fn rewrite_zip(
         if !removed(&name) {
             keep_bytes = keep_bytes.saturating_add(f.compressed_size());
         }
+    }
+    // The zip crate holds one entry for a name, so writing drops every other file of that name, which the listing shows. Only an
+    // edit that takes them all out goes on.
+    if za.has_duplicate_names() {
+        let mut seen = HashSet::new();
+        let lost = super::list_with(archive, opts)?.into_iter().any(|e| !e.is_dir && !removed(&e.path) && !seen.insert(e.path));
+        anyhow::ensure!(!lost, crate::tr::tr("Bu arşiv biçimi düzenlenemez"));
     }
     ctx.total = ctx.total.saturating_add(keep_bytes);
     // A file added to a protected archive is protected too, with the password the archive has: without one it went in for anyone to
@@ -1228,7 +1236,7 @@ fn tar_copy<W: Write>(
         let to = if t.is_hard_link() { e.link_name_bytes().map(|to| to.into_owned()) } else { None };
         let of = to.as_ref().and_then(|to| contents.get(&tar_key(to)).cloned());
         // (what the list does not show was not asked about: an added item takes the place of the entry of its name)
-        let listed = t.is_file() || t.is_dir() || t.is_contiguous() || t.is_gnu_sparse() || t.is_symlink();
+        let listed = t.is_file() || t.is_dir() || t.is_contiguous() || t.is_gnu_sparse() || t.is_symlink() || t.is_hard_link();
         let gone = removed(&name);
         if !record && (gone || !listed && added.contains(norm(&name).as_str())) {
             n_removed += gone as u64;
@@ -1690,6 +1698,37 @@ mod tests {
         let _ = fs::remove_dir_all(&out);
     }
 
+    /// A ZIP may hold two files under one name (a tool that appends writes them), and both are listed: an edit kept one of them.
+    #[test]
+    fn an_edit_never_drops_one_of_two_files_of_the_same_name_in_a_zip() {
+        let out = tmp("same-name");
+        let arch = out.join("twice.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+        for name in ["log1.txt", "log2.txt", "other.txt"] {
+            zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(name.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        // (the writer refuses a name twice, so the second is renamed in its two headers)
+        let mut bytes = fs::read(&arch).unwrap();
+        let at: Vec<usize> = bytes.windows(8).enumerate().filter(|(_, w)| *w == b"log2.txt").map(|(i, _)| i).collect();
+        for i in [at[0], at[at.len() - 1]] {
+            bytes[i..i + 8].copy_from_slice(b"log1.txt");
+        }
+        fs::write(&arch, &bytes).unwrap();
+        let all = ["log1.txt", "log1.txt", "other.txt"];
+        assert_eq!(names(&arch, &opts(None)), all);
+        let deleted = delete(&arch, &["other.txt".to_string()], &opts(None), &mut |_| {}, &|| false);
+        assert_eq!((names(&arch, &opts(None)), deleted.is_err()), (all.map(String::from).to_vec(), true));
+        assert!(run_rename(&arch, "other.txt", "else.txt", &opts(None)).is_err());
+        assert_eq!(fs::read(&arch).unwrap(), bytes, "nothing was written");
+        // the two can still be taken out, which leaves an archive that can be edited
+        delete(&arch, &["log1.txt".to_string()], &opts(None), &mut |_| {}, &|| false).unwrap();
+        run_rename(&arch, "other.txt", "else.txt", &opts(None)).unwrap();
+        assert_eq!(names(&arch, &opts(None)), ["else.txt"]);
+        let _ = fs::remove_dir_all(&out);
+    }
+
     /// The comment of a ZIP is not part of any entry: every edit dropped it.
     #[test]
     fn an_edit_keeps_the_comment_of_a_zip() {
@@ -1739,6 +1778,34 @@ mod tests {
             assert_eq!(text, data, "{name}");
         }
         drop(za);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// PowerShell 5.1's Compress-Archive and older .NET write `\` in names, an empty folder's `\` at its end.
+    #[test]
+    fn a_renamed_folder_entry_written_with_backslashes_stays_a_folder() {
+        let out = tmp("backslash");
+        let arch = out.join("windows.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+        for name in ["work\\report.txt", "work\\drafts_"] {
+            zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        }
+        zw.finish().unwrap();
+        // (the writer turns a `\` at the end into a folder of its own, so it is put into the two headers afterwards)
+        let mut bytes = fs::read(&arch).unwrap();
+        let at: Vec<usize> = bytes.windows(12).enumerate().filter(|(_, w)| *w == b"work\\drafts_").map(|(i, _)| i).collect();
+        for i in at {
+            bytes[i + 11] = b'\\';
+        }
+        fs::write(&arch, &bytes).unwrap();
+        let folders = || -> Vec<(String, bool)> {
+            let mut v: Vec<_> = list_with(&arch, &opts(None)).unwrap().into_iter().map(|e| (norm(&e.path), e.is_dir)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(folders(), [("work/drafts".to_string(), true), ("work/report.txt".to_string(), false)]);
+        run_rename(&arch, "work", "done", &opts(None)).unwrap();
+        assert_eq!(folders(), [("done/drafts".to_string(), true), ("done/report.txt".to_string(), false)]);
         let _ = fs::remove_dir_all(&out);
     }
 
@@ -2240,12 +2307,16 @@ mod tests {
         fs::write(&new, "new").unwrap();
         add_with(&arch, &[new], "", &opts(None), &|_| crate::Taken::Replace, &mut |_| {}, &|| false).unwrap();
         assert_eq!(tar_members(&arch), ["y.txt=old", "x.txt=new"]);
-        // the list does not show the other names: a file added under one takes its place
+        // the new file takes the other name
         let arch = tar_with("a.tar", &["x=old", "y>x", "z>y"]);
         let new = arch.with_file_name("y");
         fs::write(&new, "new").unwrap();
-        add(&arch, &[new], "", &opts(None), &mut |_| {}, &|| false).unwrap();
+        add_with(&arch, &[new.clone()], "", &opts(None), &|_| crate::Taken::Replace, &mut |_| {}, &|| false).unwrap();
         assert_eq!(tar_members(&arch), ["x=old", "z>x", "y=new"]);
+        // both stay when nobody is asked, as beside any file of the list
+        let arch = tar_with("a.tar", &["x=old", "y>x"]);
+        add(&arch, &[new], "", &opts(None), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(tar_members(&arch), ["x=old", "y>x", "y (2)=new"]);
     }
 
     /// However the target is written, and what was broken before is left as it was.

@@ -14,6 +14,7 @@ pub mod h264;
 pub mod h264_dpb;
 pub mod hevc;
 pub mod container;
+pub mod cover;
 pub mod mkv;
 pub mod mp4;
 pub mod mpeg2;

@@ -404,6 +404,8 @@ fn recordable(field: &str) -> bool {
     use crate::settings_spec::Role;
     crate::settings_spec::place_of(field).is_some_and(|p| matches!(p.role, Role::Hero | Role::Top | Role::Child))
         && !crate::settings_reset::KEEP_PRIVATE.contains(&field)
+        // (its Undo writes the old value and nothing else, which leaves these two half put back)
+        && !crate::settings_changed::MORE_THAN_A_VALUE.contains(&field)
         && crate::settings_view::row_of_id(field).is_some_and(|r| r.1.is_some())
 }
 

@@ -155,3 +155,8 @@ chevron-left
 package
 menu
 bookmark
+arrow-down-up
+layout-panel-top
+move
+square-x
+text

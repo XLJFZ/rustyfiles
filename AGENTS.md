@@ -41,6 +41,9 @@ Short rules for a tool that writes code here (and for the person driving it). Th
 - **Nothing waits on the interface thread.** Disk, shell and network calls run on a background
   executor; a slow or failing part must not freeze or take down another one.
 - **Comments say why**, in plain English, with the issue number, the way the code around them does.
+- **Wording:** read [docs/wording.md](docs/wording.md) before you write or reword anything people read:
+  interface texts, test names, comments, commits, pull requests and replies. Then check every text you
+  added against it.
 - **Interface texts** are written in Turkish inside `t!("...")`, with the English in
   `crates/rf-app/src/i18n_en.rs`. **Settings requires Turkish** and a distinct English translation
   except for existing shared names (`every_settings_text_has_a_turkish_source_and_its_english`).

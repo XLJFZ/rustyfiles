@@ -71,6 +71,51 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
         super.layout()
         removeAllToolTips()
         for i in tabs.indices where tabs[i].path != nil { addToolTip(tabRect(i), owner: self, userData: UnsafeMutableRawPointer(bitPattern: i + 1)) }
+        updateTabsArea()
+    }
+
+    // MARK: the window stays put under a dragged tab
+
+    /// Where the tabs are. Over the title bar macOS moves the window by itself: it does not ask
+    /// `mouseDownCanMoveWindow` there, and it has decided before the press gets here, so a dragged
+    /// tab took the whole window along (issue 6073). The window is held while the pointer is over
+    /// the tabs, also while another app is in front: that press can start a drag too.
+    private var tabsArea: NSTrackingArea?
+
+    private func updateTabsArea() {
+        let r = NSRect(x: 0, y: 0, width: min(usedWidth, bounds.width), height: bounds.height)
+        if tabsArea?.rect != r {
+            if let tabsArea { removeTrackingArea(tabsArea) }
+            let area = NSTrackingArea(rect: r, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+            addTrackingArea(area)
+            tabsArea = area
+        }
+        // (a tab opened or closed under a resting pointer sends no event)
+        if let window { holdWindow(pointer: convert(window.mouseLocationOutsideOfEventStream, from: nil)) }
+    }
+
+    /// Holds the window while `pointer` is over the tabs or a tab is being dragged. A window's only
+    /// tab has nowhere to go: dragging it moves the window.
+    func holdWindow(pointer: NSPoint) {
+        let overTabs = tabsArea?.rect.contains(pointer) == true
+        window?.isMovable = tabs.count < 2 || (dragging == nil && !overTabs)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        // HoverView took every area of this view away, this one too
+        tabsArea = nil
+        updateTabsArea()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if event.trackingArea === tabsArea { return holdWindow(pointer: convert(event.locationInWindow, from: nil)) }
+        super.mouseEntered(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if event.trackingArea === tabsArea { return holdWindow(pointer: convert(event.locationInWindow, from: nil)) }
+        super.mouseExited(with: event)
     }
 
     nonisolated func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
@@ -321,6 +366,7 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
             onTearOff?(d.index, w.convertPoint(toScreen: event.locationInWindow))
         }
         dragging = nil
+        holdWindow(pointer: pt)
     }
 
     // MARK: files dropped on a tab

@@ -448,7 +448,8 @@ impl<F: KeyFeed> KeyService<F> {
         let failures = shared.mask_failures();
         if failures > self.mask_failures_logged {
             self.mask_failures_logged = failures;
-            log::warn!("keys: the system did not take the mask key {failures} time(s); Windows' own Start may open as well");
+            let (sent, error) = super::mask::last_refusal();
+            log::warn!("keys: the system did not take the mask key {failures} time(s) (the last time it took {sent} event(s), error {error}); Windows' own Start may open as well");
         }
         if self.gave_up {
             let waited = now.saturating_sub(self.gave_up_at.unwrap_or(now));
@@ -1390,6 +1391,35 @@ mod tests {
             r.clock.set(t);
             assert_eq!(r.svc.heartbeat(false), Beat::Fine, "at {t}");
         }
+    }
+
+    #[test]
+    fn reinstalling_while_alt_is_held_gives_the_rest_of_that_alt_tab_hold_to_windows() {
+        // Alt went down in a window whose hook/capture hid it from ours, so two beats later the watchdog reinstalls
+        // with Alt still held. A subsequent Tab in that same hold must stay with Windows' own switcher instead of
+        // opening ours on top of it.
+        let mut r = rig();
+        r.svc.set_wanted(false, true).unwrap();
+        r.svc.heartbeat(false);
+        r.probe.set(VK_LMENU, true);
+        r.clock.set(1_000 + MIN_GAP_MS + 10);
+        assert_eq!(r.svc.heartbeat(false), Beat::Fine);
+        r.clock.set(1_000 + MIN_GAP_MS + 260);
+        assert_eq!(r.svc.heartbeat(false), Beat::Reinstalled(Why::Disagreement));
+        let _ = wait_for(&r.got, 1);
+        r.got.lock().clear();
+        assert!(!r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, true), "Tab passes to Windows' switcher");
+        assert!(!r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, false));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(r.got.lock().is_empty(), "our switcher must not open during the seeded Alt hold");
+        // Once Alt is released, the next fresh Alt+Tab is ours again.
+        r.probe.set(VK_LMENU, false);
+        assert!(!r.svc.feed_mut().push_raw(VK_LMENU, 0x38, 0, false));
+        r.probe.set(VK_LMENU, true);
+        assert!(!r.svc.feed_mut().push_raw(VK_LMENU, 0x38, LLKHF_ALTDOWN, true));
+        assert!(r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, true));
+        let posts = wait_for(&r.got, 1);
+        assert!(matches!(posts.as_slice(), [Posted::Chord { effect: crate::switcher::chord::Effect::Open { .. }, .. }]));
     }
 
     #[test]

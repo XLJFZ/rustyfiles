@@ -278,16 +278,16 @@ fn icon_of(a: &Activity) -> L {
 
 /// What the island says: its main words, the quieter second line (the artist, the drive...) and the level (0 to 1) when it has one.
 fn words_of(a: &Activity) -> (String, Option<String>, Option<f32>) {
-    let pct = |v: f32| format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32);
+    let pct = |v: f32| crate::i18n::pct((v.clamp(0.0, 1.0) * 100.0).round());
     match a {
         Activity::Volume { muted: true, .. } => (t!("Sessiz").to_string(), None, Some(0.0)),
         Activity::Volume { level, .. } => (pct(*level), None, Some(*level)),
         Activity::Brightness { level } => (pct(*level), None, Some(*level)),
-        Activity::Headset { name, battery } => (name.clone(), battery.map(|b| format!("{b}%")), None),
-        Activity::Power { charging: true, percent, .. } => (t!("Şarj oluyor").to_string(), percent.map(|p| format!("{p}%")), None),
-        Activity::Power { plugged: true, percent, .. } => (t!("Prize takılı").to_string(), percent.map(|p| format!("{p}%")), None),
-        Activity::Power { low: true, percent, .. } => (t!("Pil azaldı").to_string(), percent.map(|p| format!("{p}%")), None),
-        Activity::Power { percent, .. } => (t!("Pilde").to_string(), percent.map(|p| format!("{p}%")), None),
+        Activity::Headset { name, battery } => (name.clone(), battery.map(|b| crate::i18n::pct(f32::from(b))), None),
+        Activity::Power { charging: true, percent, .. } => (t!("Şarj oluyor").to_string(), percent.map(|p| crate::i18n::pct(f32::from(p))), None),
+        Activity::Power { plugged: true, percent, .. } => (t!("Prize takılı").to_string(), percent.map(|p| crate::i18n::pct(f32::from(p))), None),
+        Activity::Power { low: true, percent, .. } => (t!("Pil azaldı").to_string(), percent.map(|p| crate::i18n::pct(f32::from(p))), None),
+        Activity::Power { percent, .. } => (t!("Pilde").to_string(), percent.map(|p| crate::i18n::pct(f32::from(p))), None),
         Activity::Language { code } => (code.clone(), None, None),
         Activity::SafeToRemove { letter, label } => (t!("Çıkarılabilir").to_string(), Some(format!("{label} ({letter}:)")), None),
         Activity::Music { title, artist, .. } => (title.clone(), (!artist.is_empty()).then(|| artist.clone()), None),

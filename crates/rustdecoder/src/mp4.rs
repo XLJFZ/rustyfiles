@@ -18,7 +18,7 @@ use std::io::{Read, Seek, SeekFrom};
 use crate::{Error, Result};
 
 /// `moov` larger than this is refused (a two-hour film's is a few MB).
-const MOOV_MAX: u64 = 256 << 20;
+pub(crate) const MOOV_MAX: u64 = 256 << 20;
 /// Samples per track at most (a day of 240 fps video is 21 million).
 const SAMPLES_MAX: usize = 50_000_000;
 
@@ -646,7 +646,7 @@ impl<'a> Cur<'a> {
 }
 
 /// The child boxes of a box's payload, as (type, payload).
-fn children(b: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
+pub(crate) fn children(b: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
     let mut out = Vec::new();
     let mut c = Cur::new(b);
     while c.left() >= 8 {
@@ -665,7 +665,7 @@ fn children(b: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
     Ok(out)
 }
 
-fn child<'a>(boxes: &[([u8; 4], &'a [u8])], kind: &[u8; 4]) -> Option<&'a [u8]> {
+pub(crate) fn child<'a>(boxes: &[([u8; 4], &'a [u8])], kind: &[u8; 4]) -> Option<&'a [u8]> {
     boxes.iter().find(|(k, _)| k == kind).map(|(_, b)| *b)
 }
 
@@ -839,7 +839,10 @@ fn parse_trak(b: &[u8], movie_timescale: u32, fragmented: bool) -> Result<(Track
     if let Some(stsd) = child(&stbl, b"stsd") {
         parse_stsd(stsd, &mut t)?;
     }
-    let table = if kind == Kind::Audio && matches!(t.codec, Codec::Pcm { .. }) { pcm_chunks(&stbl) } else { samples(&stbl) };
+    let table = match t.codec {
+        Codec::Pcm { bits, .. } if kind == Kind::Audio => pcm_chunks(&stbl, t.channels as u64 * bits.div_ceil(8) as u64),
+        _ => samples(&stbl),
+    };
     t.samples = match table {
         Ok(s) => s,
         // a fragmented file may leave the tables out altogether
@@ -1062,8 +1065,9 @@ fn esds(kids: &[([u8; 4], &[u8])]) -> Option<(u8, Option<Vec<u8>>)> {
 // ------------------------------------------------------------------ sample tables
 
 /// Uncompressed audio lists every sample (one per channel group: 48 000 a second), so its
-/// samples are taken a chunk at a time instead: one entry per chunk, its size the chunk's bytes.
-fn pcm_chunks(stbl: &[([u8; 4], &[u8])]) -> Result<Vec<Sample>> {
+/// samples are taken a chunk at a time instead: one entry per chunk, its size the chunk's bytes. `frame` is the size of one
+/// sample of every channel, as the sample description has it.
+fn pcm_chunks(stbl: &[([u8; 4], &[u8])], frame: u64) -> Result<Vec<Sample>> {
     let Some(stsz) = child(stbl, b"stsz") else { return samples(stbl) };
     let mut c = Cur::new(stsz);
     c.full()?;
@@ -1072,6 +1076,8 @@ fn pcm_chunks(stbl: &[([u8; 4], &[u8])]) -> Result<Vec<Sample>> {
     if size == 0 {
         return samples(stbl);
     }
+    // (QuickTime writes 1 there for any format and leaves the real size to the sample description)
+    let size = if size == 1 { frame.max(1) } else { size };
     // decode times as runs (count, delta), walked alongside the chunks
     let mut stts = Vec::new();
     if let Some(b) = child(stbl, b"stts") {

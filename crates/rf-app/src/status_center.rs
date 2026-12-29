@@ -152,6 +152,8 @@ pub struct Ops {
     owner: Option<AnyWindowHandle>,
     /// The Acrylic popup could not be opened: draw the flyout inside the window instead.
     in_window: bool,
+    /// The bottom of the button the flyout opens under; `None`: the button of the shared address row.
+    under: Option<Pixels>,
     /// When the popup closed itself (focus left it): a click on the button right after must
     /// not reopen it.
     auto_closed: Option<Instant>,
@@ -234,7 +236,7 @@ impl Ops {
     }
 
     fn blank() -> Self {
-        Self { ops: Vec::new(), next: 1, open: false, unseen_failure: false, owner: None, in_window: false, auto_closed: None, busy_since: None, pulse: None, pulse_count: 0, all_done: None, done_epoch: 0, ticking: false, expanded: HashSet::new() }
+        Self { ops: Vec::new(), next: 1, open: false, unseen_failure: false, owner: None, in_window: false, under: None, auto_closed: None, busy_since: None, pulse: None, pulse_count: 0, all_done: None, done_epoch: 0, ticking: false, expanded: HashSet::new() }
     }
 
     /// Open or close the file-name list of operation `id` (clicked on its card, issue 296).
@@ -532,6 +534,7 @@ impl Ops {
     /// Opens the Status Center from a strip or card in `owner`.
     pub(crate) fn show_center(&mut self, owner: AnyWindowHandle, cx: &mut Context<Self>) {
         if !self.open {
+            self.under = None;
             self.toggle(owner, cx);
         }
     }
@@ -2862,7 +2865,13 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
                 Ok(true)
             } else {
                 retitle_if_refused(&rest, &t, refused);
-                fileops::delete_tracked(&rest, false, t.clone())
+                let started = std::time::Instant::now();
+                let r = fileops::delete_tracked(&rest, false, t.clone());
+                // (with a question of Windows' on the screen this is the user's time too)
+                if started.elapsed() >= std::time::Duration::from_secs(2) {
+                    log::warn!("recycle: Windows' engine took {} ms for {} item(s)", started.elapsed().as_millis(), rest.len());
+                }
+                r
             }
         } else {
             if !permanent {
@@ -2939,7 +2948,10 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
     }
 }
 
-pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
+/// `anchored`: the flyout opens under the button wherever it stands, not under the shared address row (Settings → `dual_pane_own_address`).
+pub fn render_button(ops: &Entity<Ops>, anchored: bool, p: &Palette, cx: &App) -> AnyElement {
+    let bottom: std::rc::Rc<std::cell::Cell<Option<Pixels>>> = Default::default();
+    let seen = bottom.clone();
     let o = ops.read(cx);
     let running = o.running();
     let ring = o.ring_state();
@@ -3009,10 +3021,14 @@ pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
                     .child(running.to_string()),
             )
         })
+        .when(anchored, |d| d.child(canvas(move |b, _, _| seen.set(Some(b.bottom())), |_, _, _, _| ()).absolute().size_full()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
             let owner = window.window_handle();
-            ops.update(cx, |o, cx| o.toggle(owner, cx))
+            ops.update(cx, |o, cx| {
+                o.under = bottom.get();
+                o.toggle(owner, cx)
+            })
         })
         .into_any_element()
 }
@@ -3023,6 +3039,7 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
     if !o.open || !o.in_window {
         return None;
     }
+    let top = o.under.map_or(top, |bottom| bottom + px(4.));
     let any_finished = o.ops.iter().any(|x| x.phase != OpPhase::Running);
     let mut list = v_flex().gap_1();
     // newest first
@@ -4091,7 +4108,7 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
             (w.bounds().origin, w.viewport_size().width, p.dark, theme::popup_display(w, cx), theme::popup(cx, p.liquid, explorer_style))
         })
         .ok()?;
-    let top = theme::titlebar_h() + px(theme::address_row_h(false) - 4.);
+    let top = ops.read(cx).under.map_or(theme::titlebar_h() + px(theme::address_row_h(false) - 4.), |bottom| bottom + px(4.));
     let x = origin.x + width - px(8. + FLYOUT_W);
     let bounds = Bounds::new(point(x, origin.y + top), size(px(FLYOUT_W), px(120.)));
     let opts = WindowOptions {

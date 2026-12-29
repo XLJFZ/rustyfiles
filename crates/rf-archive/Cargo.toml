@@ -16,8 +16,8 @@ crc32fast.workspace = true
 zip.workspace = true
 sevenz-rust2.workspace = true
 lzma-rust2.workspace = true
-# our archive engine (crates.io/crates/rarchive, github.com/gelenmedya/rarchive)
-rarchive = "0.1"
+# our archive engine (github.com/gelenmedya/rarchive); at a commit until the version that says what a RAR 5 link points to is on crates.io
+rarchive = { git = "https://github.com/gelenmedya/rarchive", rev = "19f7f66424c1df80084a73fc85dbc2cf73fe7028" }
 hadris-iso.workspace = true
 hadris-fs.workspace = true
 hadris-io.workspace = true

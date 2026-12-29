@@ -219,17 +219,24 @@ impl Activity {
     }
 }
 
-/// A search snapshot shares immutable batches with the list. Only the last batch can be short (issue 2113).
+/// A search snapshot shares immutable batches with the list (issue 2113). Any batch can be short: each drive's bin is read by itself, and
+/// ends with what is left over.
 #[derive(Clone, Default)]
 struct Rows {
     batches: Vec<Arc<[RecycleItem]>>,
+    /// The row each batch begins at.
+    starts: Vec<usize>,
     len: usize,
     total: u64,
 }
 
 impl Rows {
     fn push(&mut self, batch: Vec<RecycleItem>) {
-        debug_assert!(self.len % BATCH == 0 && batch.len() <= BATCH);
+        // (two batches that begin at one row could not be told apart)
+        if batch.is_empty() {
+            return;
+        }
+        self.starts.push(self.len);
         self.len += batch.len();
         self.total = batch.iter().fold(self.total, |sum, item| sum.saturating_add(item.size));
         self.batches.push(batch.into());
@@ -245,15 +252,22 @@ impl Rows {
     fn len(&self) -> usize { self.len }
     fn is_empty(&self) -> bool { self.len == 0 }
 
+    /// The batch row `i` is in, and its place there.
+    fn place(&self, i: usize) -> Option<(usize, usize)> {
+        let at = self.starts.partition_point(|&start| start <= i).checked_sub(1)?;
+        (i < self.len).then(|| (at, i - self.starts[at]))
+    }
+
     fn get(&self, i: usize) -> Option<&RecycleItem> {
-        self.batches.get(i / BATCH)?.get(i % BATCH)
+        let (batch, at) = self.place(i)?;
+        self.batches[batch].get(at)
     }
 }
 
 impl std::ops::Index<usize> for Rows {
     type Output = RecycleItem;
     fn index(&self, i: usize) -> &Self::Output {
-        &self.batches[i / BATCH][i % BATCH]
+        self.get(i).expect("a row of the list")
     }
 }
 
@@ -1140,10 +1154,11 @@ fn picture_tip(images: &Entity<ImageCache>, rows: &Rows, i: usize, cx: &App) -> 
         return None;
     }
     // The immutable batch keeps the right item through a sort. Build the cache key only on hover.
-    let batch = rows.batches[i / BATCH].clone();
+    let (batch, at) = rows.place(i)?;
+    let batch = rows.batches[batch].clone();
     let images = images.clone();
     Some(move |_: &mut Window, cx: &mut App| -> AnyView {
-        let item = &batch[i % BATCH];
+        let item = &batch[at];
         let path = std::path::Path::new(&item.parsing_path);
         let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
             return cx.new(|_| gpui::EmptyView).into();
@@ -1723,6 +1738,27 @@ mod tests {
         assert!(!apply_order(2, 1, &mut shown, previous_len, vec![0]));
         assert_eq!(shown, [5, BATCH]);
         assert_eq!(arrange(&items, "txt", Col::Name, false), [BATCH, 5]);
+    }
+
+    /// Each drive ends with a short batch, so the rows of the next one do not begin at a multiple of the batch size (the page closed
+    /// the window of 1.3.6-beta.1 as soon as two drives had something in their bins).
+    #[test]
+    fn the_bins_of_several_drives_make_one_list() {
+        use super::{BATCH, Rows};
+        let mut items = Rows::default();
+        let mut shown = Vec::new();
+        items.append_visible(vec![item("c.txt", "", 1, 1)], "", &mut shown);
+        items.append_visible(Vec::new(), "", &mut shown);
+        items.append_visible(vec![item("d.txt", "", 2, 2); BATCH], "", &mut shown);
+        items.append_visible(vec![item("d last.txt", "", 3, 4)], "", &mut shown);
+        items.append_visible(vec![item("e.txt", "", 4, 8), item("f.txt", "", 5, 16)], "", &mut shown);
+        assert_eq!(items.len(), BATCH + 4);
+        assert_eq!(shown, (0..BATCH + 4).collect::<Vec<_>>());
+        let name = |i: usize| items[i].name.as_str();
+        assert_eq!([name(0), name(1), name(BATCH), name(BATCH + 1), name(BATCH + 2), name(BATCH + 3)], ["c.txt", "d.txt", "d.txt", "d last.txt", "e.txt", "f.txt"]);
+        assert!(items.get(BATCH + 4).is_none() && Rows::default().get(0).is_none());
+        assert_eq!(arrange(&items, "", Col::Deleted, true)[..3], [BATCH + 3, BATCH + 2, BATCH + 1]);
+        assert_eq!(items.total, 1 + 2 * BATCH as u64 + 4 + 8 + 16);
     }
 
     #[test]

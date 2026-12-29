@@ -66,6 +66,7 @@ mod host;
 pub(crate) mod hyperisland;
 pub(crate) use host::{dock_edge, secondary_dock_monitors};
 mod hover_preview;
+mod preview_fade;
 mod island_menu;
 mod icon_levels;
 mod icon_shadow;
@@ -93,6 +94,8 @@ pub(crate) mod popup_win;
 mod recent_apps;
 mod reorder;
 mod right;
+mod list_turn;
+mod row_glide;
 pub mod size_pref;
 pub mod cc_card;
 pub mod menu_card;
@@ -166,6 +169,11 @@ pub fn toggle_start(cx: &mut App) -> bool {
     panel::toggle_start_reported(cx)
 }
 
+/// Whether the Start panel is the open one.
+pub fn start_open(cx: &App) -> bool {
+    panel::start_open(cx)
+}
+
 /// Win+A and Win+N: the right island's control centre or notification panel, as a click on its symbol does, on the monitor that has
 /// the pointer (closed wherever it is when it is the open one). False: no right island to sit above.
 pub fn toggle_control_centre(cx: &mut App) -> bool {
@@ -188,7 +196,7 @@ pub fn open_system_menu(cx: &mut App) -> bool {
 pub fn open_search(cx: &mut App) -> bool {
     let s = cx.try_global::<crate::settings::Settings>();
     if s.is_none_or(|s| s.dock_own_start) && !s.is_some_and(|s| s.dock_search_hypersearch) {
-        panel::toggle_start_reported(cx)
+        panel::toggle_search_reported(cx)
     } else {
         actions::open_quick_search();
         true

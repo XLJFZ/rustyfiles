@@ -48,9 +48,9 @@ pub static DIRECTLOOK_PROCESS: AtomicBool = AtomicBool::new(false);
 /// hotkey, and does not start or stop the dock itself.
 pub static DOCK_PROCESS: AtomicBool = AtomicBool::new(false);
 
-/// This process is a one-shot window opened beside an already running elevated instance (issue 2591):
-/// it owns no tray icon, does not stay in the background when closed, and leaves machine-wide
-/// services (Dock, DirectLook, Explorer catch, handover/search pipes) to the elevated instance.
+/// This process is a one-shot window opened beside an already running instance it cannot hand over to, an elevated one (issue
+/// 2591) or one that does not answer: it owns no tray icon, does not stay in the background when closed, and leaves machine-wide
+/// services (Dock, DirectLook, Explorer catch, name index, handover/search pipes) to that instance.
 pub static ONE_SHOT_PROCESS: AtomicBool = AtomicBool::new(false);
 
 /// A process that only helps the main rustyfiles (DirectLook, the dock) and must leave the machine-wide things to it.
@@ -58,7 +58,7 @@ pub fn side_process() -> bool {
     DIRECTLOOK_PROCESS.load(Ordering::Relaxed) || DOCK_PROCESS.load(Ordering::Relaxed)
 }
 
-/// True when this process is a one-shot window opened beside an elevated instance.
+/// True when this process is a one-shot window opened beside an instance it cannot reach.
 pub fn one_shot() -> bool {
     ONE_SHOT_PROCESS.load(Ordering::Relaxed)
 }

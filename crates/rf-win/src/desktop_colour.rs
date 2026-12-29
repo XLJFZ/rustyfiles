@@ -56,16 +56,6 @@ pub fn read_kept(dir: &Path) -> Option<(u8, u8, u8)> {
     parse(&std::fs::read_to_string(dir.join(COLOUR_FILE)).ok()?)
 }
 
-/// The session's bare-desktop colour, for this session only (nothing is written to the registry). True when Windows took it.
-pub fn paint_session(rgb: (u8, u8, u8)) -> bool {
-    use windows::Win32::Foundation::COLORREF;
-    use windows::Win32::Graphics::Gdi::{COLOR_BACKGROUND, SetSysColors};
-    let index = [COLOR_BACKGROUND.0];
-    let colour = [COLORREF(rgb.0 as u32 | (rgb.1 as u32) << 8 | (rgb.2 as u32) << 16)];
-    // SAFETY: one element in each array, as the count says.
-    unsafe { SetSysColors(1, index.as_ptr(), colour.as_ptr()) }.is_ok()
-}
-
 fn wallpaper_is_a_picture() -> bool {
     windows_registry::CURRENT_USER.open(DESKTOP).ok().and_then(|k| k.get_string("WallPaper").ok()).is_some_and(|w| !w.trim().is_empty())
 }

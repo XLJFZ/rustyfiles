@@ -3,6 +3,8 @@
 //! trait so that the order and the refusals are tested without touching any real input. Runs on a background thread, never in the
 //! keyboard hook.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use rf_core::cliphist::Kept;
 
 use super::listener::Listener;
@@ -76,10 +78,6 @@ pub fn paste(kept: &Kept, target: isize, listener: &Listener) -> PasteResult {
 }
 
 /// The hidden panel can own an excluded text write without starting clipboard history.
-pub fn paste_text(text: String, target: isize, owner: isize, listener: Option<&Listener>) -> PasteResult {
-    paste_text_with(text, target, owner, listener, || {})
-}
-
 /// The emoji panel can remember the choice before waiting for modifiers. A failed
 /// SendInput and a failed clipboard write otherwise have the same result.
 pub fn paste_text_with(text: String, target: isize, owner: isize, listener: Option<&Listener>, written: impl FnOnce()) -> PasteResult {
@@ -105,6 +103,11 @@ impl Env for SystemEnv<'_> {
     }
 
     fn write(&self, kept: &Kept) -> bool {
+        // (before the listener's mark: a wait in here must not make another program's copy count as ours)
+        let Some(exclude) = exclude_format() else {
+            log::debug!("clipboard history: nothing was pasted, Windows did not register the format that keeps it out of other histories");
+            return false;
+        };
         // (the mark comes off on every way out, a panic in a decoder included: left on, every later copy would count as ours and
         // the history would stop recording without a word)
         struct Mark<'a>(&'a Listener);
@@ -117,7 +120,7 @@ impl Env for SystemEnv<'_> {
             listener.begin_own_write();
             Mark(listener)
         });
-        write_clipboard(self.owner, kept).is_ok()
+        write_clipboard(self.owner, kept, exclude).is_ok()
     }
 
     fn modifiers_down(&self) -> bool {
@@ -156,20 +159,49 @@ pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((u32::from_be_bytes(bytes[16..20].try_into().ok()?), u32::from_be_bytes(bytes[20..24].try_into().ok()?)))
 }
 
-/// Adds the format that keeps Windows' own history, and our listener, from recording what we wrote.
-fn add_exclude_format() -> anyhow::Result<()> {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::DataExchange::{RegisterClipboardFormatW, SetClipboardData};
+const REGISTER_TRIES: u32 = 40;
+
+/// The number of the format that keeps Windows' own history and its cloud, and our listener, from recording what we write. Windows can
+/// refuse to register a name that is new in this session, for a moment, so it is asked again for about half a second. `None`: the
+/// caller leaves the clipboard alone, because an entry may be one its program keeps out of the cloud, and we do not remember that.
+fn exclude_format() -> Option<u32> {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    static FORMAT: AtomicU32 = AtomicU32::new(0);
     let name = crate::wide::wide(rf_core::cliphist::privacy::FORMAT_EXCLUDE);
+    registered(&FORMAT, || unsafe { RegisterClipboardFormatW(windows::core::PCWSTR(name.as_ptr())) }, || std::thread::sleep(std::time::Duration::from_millis(WAIT_STEP_MS)))
+}
+
+/// The number in `known`, or what `register` gives within `REGISTER_TRIES`. A refusal (0) is never remembered.
+fn registered(known: &AtomicU32, mut register: impl FnMut() -> u32, mut wait: impl FnMut()) -> Option<u32> {
+    let format = known.load(Ordering::Relaxed);
+    if format != 0 {
+        return Some(format);
+    }
+    for attempt in 0..REGISTER_TRIES {
+        if attempt > 0 {
+            wait();
+        }
+        let format = register();
+        if format != 0 {
+            known.store(format, Ordering::Relaxed);
+            return Some(format);
+        }
+    }
+    None
+}
+
+/// Adds the format [`exclude_format`] gave to what we wrote.
+fn add_exclude_format(fmt: u32) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::SetClipboardData;
     unsafe {
-        let fmt = RegisterClipboardFormatW(windows::core::PCWSTR(name.as_ptr()));
         SetClipboardData(fmt, Some(HANDLE(crate::clipboard::alloc(&0u32.to_le_bytes())?.0)))?;
     }
     Ok(())
 }
 
-/// Puts `kept` on the clipboard, marked as not to be recorded.
-fn write_clipboard(owner: windows::Win32::Foundation::HWND, kept: &Kept) -> anyhow::Result<()> {
+/// Puts `kept` on the clipboard, marked with `exclude` as not to be recorded.
+fn write_clipboard(owner: windows::Win32::Foundation::HWND, kept: &Kept, exclude: u32) -> anyhow::Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
     use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -182,12 +214,10 @@ fn write_clipboard(owner: windows::Win32::Foundation::HWND, kept: &Kept) -> anyh
                 EmptyClipboard()?;
                 SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(crate::clipboard::alloc(&units)?.0)))?;
             }
-            add_exclude_format()
+            add_exclude_format(exclude)
         }
         Kept::Files { paths, move_ } => {
-            crate::clipboard::set_files(owner, paths, if *move_ { crate::fileops::Transfer::Move } else { crate::fileops::Transfer::Copy })?;
-            let _g = crate::clipboard::open(owner)?;
-            add_exclude_format()
+            crate::clipboard::write_files(owner, paths, if *move_ { crate::fileops::Transfer::Move } else { crate::fileops::Transfer::Copy }, Some(exclude))
         }
         Kept::Image { png_or_dib, is_png } => {
             let (w, h, rgba, png) = if *is_png {
@@ -205,9 +235,7 @@ fn write_clipboard(owner: windows::Win32::Foundation::HWND, kept: &Kept) -> anyh
                     .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
                 (w, h, rgba, png)
             };
-            crate::clipboard::set_image(owner, w, h, &rgba, &png)?;
-            let _g = crate::clipboard::open(owner)?;
-            add_exclude_format()
+            crate::clipboard::write_image(owner, w, h, &rgba, &png, Some(exclude))
         }
     }
 }
@@ -419,5 +447,30 @@ mod tests {
         f.fail_write = true;
         assert_eq!(paste_steps(&f, &text(), 7), PasteResult::Failed);
         assert_eq!(f.sent.get(), 0);
+    }
+
+    /// Windows is not asked here and the clipboard is not touched: the refusals are made up.
+    #[test]
+    fn a_refused_format_is_asked_for_again_and_a_refusal_is_never_remembered() {
+        const { assert!(REGISTER_TRIES > 5, "one or two tries are over before a refusal is") };
+        let (known, asked, waited) = (AtomicU32::new(0), Cell::new(0), Cell::new(0));
+        let ask = |refusals: u32| {
+            asked.set(0);
+            waited.set(0);
+            registered(
+                &known,
+                || {
+                    asked.set(asked.get() + 1);
+                    if asked.get() > refusals { 0xC33B } else { 0 }
+                },
+                || waited.set(waited.get() + 1),
+            )
+        };
+        assert_eq!(ask(u32::MAX), None, "refused every time: nothing may be written");
+        assert_eq!((asked.get(), waited.get()), (REGISTER_TRIES, REGISTER_TRIES - 1), "and it ends");
+        assert_eq!(known.load(Ordering::Relaxed), 0, "the next paste asks again");
+        assert_eq!(ask(REGISTER_TRIES - 1), Some(0xC33B), "the last try counts too");
+        assert_eq!(ask(u32::MAX), Some(0xC33B), "known now");
+        assert_eq!(asked.get(), 0, "so Windows is not asked again");
     }
 }

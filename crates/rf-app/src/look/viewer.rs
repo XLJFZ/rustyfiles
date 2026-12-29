@@ -158,15 +158,21 @@ pub fn pick(probe: &Probe) -> Box<dyn Viewer> {
 
 /// [`pick`] with the viewers that the user turned on in Settings.
 pub fn pick_for(probe: &Probe, cx: &mut App) -> Box<dyn Viewer> {
-    pick_from(viewers_for(super::config::get(cx)), probe)
+    let html_page = cx.global::<crate::settings::Settings>().preview_html_page;
+    pick_from(viewers_for(super::config::get(cx), html_page), probe)
 }
 
 #[cfg_attr(not(windows), allow(unused_variables, unused_mut))]
-fn viewers_for(settings: &super::config::LookSettings) -> Vec<Box<dyn Viewer>> {
+fn viewers_for(settings: &super::config::LookSettings, html_page: bool) -> Vec<Box<dyn Viewer>> {
     let mut all = super::viewers::all();
     #[cfg(windows)]
     if settings.look_f3d {
         all.push(Box::new(super::viewers::f3d::F3dViewer::default()));
+    }
+    // (one switch with the preview pane, in rustyfiles' own settings: issue 6544)
+    #[cfg(windows)]
+    if html_page {
+        all.push(Box::new(super::viewers::html::HtmlViewer::default()));
     }
     all
 }
@@ -202,9 +208,20 @@ mod tests {
     #[test]
     fn f3d_is_asked_only_when_it_is_turned_on() {
         use crate::look::config::LookSettings;
-        let has_f3d = |s: &LookSettings| viewers_for(s).iter().any(|v| v.name() == "f3d");
+        let has_f3d = |s: &LookSettings| viewers_for(s, false).iter().any(|v| v.name() == "f3d");
         assert!(!has_f3d(&LookSettings::default()), "off by default");
         assert!(has_f3d(&LookSettings { look_f3d: true, ..Default::default() }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn html_is_drawn_as_a_page_only_when_it_is_turned_on() {
+        let page = probe("sayfa.html", b"<!doctype html>");
+        let picked = |on| pick_from(viewers_for(&Default::default(), on), &page).name();
+        assert_eq!(picked(false), "document");
+        // (every Windows has a handler for HTML; where it was taken away the text is still shown)
+        let handler = rf_win::preview_host::handler_for(&page.path).is_some();
+        assert_eq!(picked(true), if handler { "html" } else { "document" });
     }
 
     #[test]

@@ -19,8 +19,8 @@
 //! windows that have closed (the x, or the program itself), closes the preview when the dock hides or the monitor changes, and reads the
 //! real pointer: the toolkit's hover events do not report a pointer that leaves a window (Windows sends the window no last move), so
 //! when the pointer is on neither the preview nor the dock's glass the look tells the machine that it left both and the close grace
-//! runs from there. Closed, nothing runs. There is no easing: DWM draws the pictures at full strength, so a fading card would show its
-//! picture first.
+//! runs from there. Closed, nothing runs. The cards themselves are not eased: DWM draws the pictures at full strength, so a fading card
+//! would show its picture first. The whole window fades instead (`preview_fade`), and its pictures with it.
 //!
 //! THE WINDOWS OF THE APP are held as `winops::WinRef` (handle and process), taken when the pointer comes onto the icon: a card is
 //! drawn, activated or closed only while its handle still belongs to the process it was seen in.
@@ -284,7 +284,16 @@ fn act(out: Output<String>, cx: &mut App) {
             let started = Instant::now();
             // (a window is made, shown and styled from the message loop, not from the hover event that asked)
             cx.spawn(async move |cx| {
+                // (a preview that is open fades out before it becomes the next app's)
+                let open = cx.update(|cx| cx.try_global::<PreviewHost>().filter(|h| h.shown).and_then(|h| h.made.as_ref()).map(|m| m.hwnd).filter(|_| super::preview_fade::wanted(cx)));
+                let dipped = match open {
+                    Some(hwnd) => Some((hwnd, super::preview_fade::dip(hwnd, cx.background_executor().clone()).await)),
+                    None => None,
+                };
                 cx.update(|cx| show_now(key, started, cx));
+                if let Some((hwnd, run)) = dipped {
+                    super::preview_fade::recover(hwnd, run, cx.background_executor().clone()).await;
+                }
             })
             .detach();
         }
@@ -294,6 +303,10 @@ fn act(out: Output<String>, cx: &mut App) {
                 // made here, from the message loop and outside any update, as the panels do. Made inside an update it left "RefCell
                 // already borrowed" errors in the log and the toolkit's idea of the window out of step (seen live).
                 let Some((handle, hwnd)) = cx.update(hide_begin) else { return };
+                let animate = cx.update(|cx| super::preview_fade::wanted(cx));
+                if !super::preview_fade::fade_out(hwnd, animate, cx.background_executor().clone()).await {
+                    return;
+                }
                 geo::hide(hwnd);
                 cx.update(|cx| {
                     let _ = handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
@@ -390,7 +403,9 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
     }
     let controls = cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_controls);
     let grid = preview::grid(alive.len(), work.width() as f32 / scale);
-    let cards: Vec<Card> = alive.iter().take(grid.shown).map(|&w| Card { win: w, title: winops::window_title(w.hwnd), minimized: winops::is_minimized(w.hwnd) }).collect();
+    // (a window without a title, as some games' launchers have, is called by its app's name, as on Windows' taskbar)
+    let title_of = |hwnd| Some(winops::window_title(hwnd)).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| info.app.name.clone());
+    let cards: Vec<Card> = alive.iter().take(grid.shown).map(|&w| Card { win: w, title: title_of(w.hwnd), minimized: winops::is_minimized(w.hwnd) }).collect();
     // The card's height follows the window's shape, so the shapes are asked BEFORE the window is sized: each source is registered to the
     // (hidden or shown) preview window for a moment, asked and given back (`probe_size`); the windows that get no card stay unknown.
     let probe_started = Instant::now();
@@ -441,9 +456,11 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         let windows: Vec<_> = alive.iter().take(count).copied().collect();
         watch_controls(handle, generation, windows, key, alive.len() == 1, cx);
     }
+    let animate = super::preview_fade::wanted(cx);
     // show without activating (never brought to the front: the program in front keeps the keyboard), then glass and pictures
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
+        super::preview_fade::before_show(hwnd, animate);
         geo::show_at(hwnd, rect);
         // (the pointer inside the window, logical px: it may be resting on a card already, and then no hover event comes)
         let pointer = geo::cursor().map(|(x, y)| ((x - rect.left) as f32 / scale, (y - rect.top) as f32 / scale));
@@ -457,6 +474,9 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
             );
             start_looking(generation, cx);
         });
+        if animate {
+            super::preview_fade::fade_in(hwnd, cx.background_executor().clone()).await;
+        }
     })
     .detach();
 }
@@ -944,7 +964,9 @@ impl Render for PreviewView {
                         .child(Icon::new(L::X).size(icon::XS).text_color(if hot { text } else { secondary }))
                         // the press is the x's: the card under it took the click as its own, brought the window forward and closed
                         // the preview, and the x never got it; the window closed only at a second try (issue 132)
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // on the release, as the taskbar does: a press that slides off the x closes nothing (issue 7680)
+                        .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             close_window(win, cx);
                         })),

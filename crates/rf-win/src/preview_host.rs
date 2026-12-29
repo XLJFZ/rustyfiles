@@ -280,7 +280,24 @@ pub fn lookup_handler(path: &Path) -> HandlerLookup {
     let Some(ext) = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).filter(|e| !e.is_empty()) else {
         return HandlerLookup::None;
     };
-    lookup_handler_with(&ext, &WinReg)
+    page_not_source(&ext, lookup_handler_with(&ext, &WinReg), &WinReg)
+}
+
+/// PowerToys' code editor, which takes over `.html` and shows its source.
+const POWERTOYS_EDITOR: &str = "{D8034CFA-F34B-41FE-AD45-62FCBB52A6DA}";
+/// The handler every Windows has for `.html` and `.htm`, which draws the page.
+const WINDOWS_HTML: &str = "{F8B8412B-DEA3-4130-B36C-5E8BE73106AC}";
+
+/// HTML is asked for only to see the page (setting `preview_html_page`; its source is drawn by rustyfiles itself): with PowerToys in
+/// front, the handler of Windows that it covers is used (issue 6544).
+fn page_not_source(ext: &str, found: HandlerLookup, reg: &impl HandlerReg) -> HandlerLookup {
+    let covered = matches!(ext, "html" | "htm")
+        && matches!(&found, HandlerLookup::Found(g) if Some(*g) == parse_clsid(POWERTOYS_EDITOR))
+        && is_clsid_registered(WINDOWS_HTML, reg);
+    match parse_clsid(WINDOWS_HTML).filter(|_| covered) {
+        Some(windows) => HandlerLookup::Found(windows),
+        None => found,
+    }
 }
 
 /// Whether Windows marked `path` as downloaded from the internet (its `Zone.Identifier` stream names the Internet or the Restricted
@@ -1248,6 +1265,42 @@ unsafe fn create_handler(clsid: &GUID) -> Option<IPreviewHandler> {
 }
 
 fn load(hwnd: HWND, path: &Path, rect: RECT, colors: &Colors) -> Option<IPreviewHandler> {
+    // (a handler that does not show the copy gets the file itself, as every other kind does)
+    if let Some(copy) = pdf_in_memory(path)
+        && let Some(ph) = load_from(hwnd, path, Some(&copy), rect, colors)
+    {
+        return Some(ph);
+    }
+    load_from(hwnd, path, None, rect, colors)
+}
+
+/// The largest PDF that is shown from a copy in memory.
+const PDF_COPY_MAX: u64 = 64 << 20;
+
+/// A PDF's bytes as a stream of their own, so that the file is not open while it is shown. `None` for other kinds, larger files and
+/// files that cannot be read.
+///
+/// WHY (issue 2631): the handler keeps its stream for as long as the preview stands. The stream on the file lets other programs read
+/// and write it, but not remove or replace it (`SHCreateStreamOnFileEx` has no way to share that), and that is how Illustrator saves
+/// and Nextcloud brings a new version: both were refused while the file was only selected.
+fn pdf_in_memory(path: &Path) -> Option<windows::Win32::System::Com::IStream> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        return None;
+    }
+    // 7: shared for reading, writing and removing, for the moment it is read
+    let file = std::fs::OpenOptions::new().read(true).share_mode(7).open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size == 0 || size > PDF_COPY_MAX {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(PDF_COPY_MAX).read_to_end(&mut bytes).ok()?;
+    unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(&bytes)) }
+}
+
+fn load_from(hwnd: HWND, path: &Path, copy: Option<&windows::Win32::System::Com::IStream>, rect: RECT, colors: &Colors) -> Option<IPreviewHandler> {
     let clsid = handler_for(path)?;
     unsafe {
         let ph = create_handler(&clsid)?;
@@ -1258,7 +1311,10 @@ fn load(hwnd: HWND, path: &Path, rect: RECT, colors: &Colors) -> Option<IPreview
         // itself and can hold it against writes. The stream here is opened sharing read and
         // write. Another program can still save over the file while the preview shows it. A
         // handler with no stream route or one that refuses the stream keeps the path routes.
-        if let Ok(init) = ph.cast::<IInitializeWithStream>() {
+        if let Some(copy) = copy {
+            ph.cast::<IInitializeWithStream>().ok()?.Initialize(copy, STGM_READ.0).ok()?;
+            ok = true;
+        } else if let Ok(init) = ph.cast::<IInitializeWithStream>() {
             if let Ok(stream) = SHCreateStreamOnFileEx(PCWSTR(wpath.as_ptr()), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None) {
                 ok = init.Initialize(&stream, STGM_READ.0).is_ok();
             }
@@ -1384,6 +1440,21 @@ pub fn hide_for_owner(owner: isize) {
         unsafe { detach_window(HWND(host as *mut _)) };
     }
     crate::sta::run_preview(move |_| hide_owned_by(owner));
+}
+
+/// The process is about to end: whatever is shown or loading is hidden and its handler released, waiting at most `limit` for the
+/// preview thread. Does nothing when nothing was ever shown.
+pub fn let_go(limit: std::time::Duration) {
+    if SHOWN.load(Ordering::SeqCst) == 0 && PENDING_OWNER.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    detach_for_hide();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    crate::sta::run_preview(move |_| {
+        hide();
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(limit);
 }
 
 fn hide_owned_by(owner: isize) {
@@ -1563,6 +1634,34 @@ mod mf_tests {
     }
 
     #[test]
+    fn a_process_about_to_end_leaves_nothing_shown_or_loading() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run_preview(move |_| {
+            let _ = ensure_host_window(HostKind::Handler);
+            HOST.with(|h| {
+                let mut h = h.borrow_mut();
+                let host = h.as_mut().unwrap();
+                host.owner = 0x1234;
+                host.path = Some(r"C:\pages\report.html".into());
+            });
+            let _ = tx.send(());
+        });
+        rx.recv().unwrap();
+        let epoch = begin_show(0x1234);
+        let_go(std::time::Duration::from_secs(10));
+        assert_ne!(GEN.load(Ordering::SeqCst), epoch, "a page still loading is given up");
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run_preview(move |_| {
+            let left = HOST.with(|h| h.borrow().as_ref().map(|x| (x.owner, x.path.is_some(), x.handler.is_some())));
+            // the window goes too: one left on this thread is not named in `SHOWN` again once another test has cleared it
+            owner_closed(0);
+            let _ = tx.send(left);
+        });
+        assert_eq!(rx.recv().unwrap(), Some((0, false, false)));
+    }
+
+    #[test]
     fn a_document_never_inherits_a_hidden_video_window() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let video = ensure_host_window(HostKind::Media).unwrap();
@@ -1576,6 +1675,7 @@ mod mf_tests {
 
     #[test]
     fn pdf_preview_isolates_out_of_process_and_detaches_cleanly_across_threads() {
+        use std::os::windows::fs::OpenOptionsExt;
         use std::time::Duration;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindow, GetWindowThreadProcessId,
@@ -1647,6 +1747,11 @@ mod mf_tests {
             assert_ne!(host, 0);
             let actual_owner = unsafe { GetWindow(HWND(host as *mut _), GW_OWNER).map(|h| h.0 as isize).unwrap_or(0) };
             assert_eq!(actual_owner, owner, "host attaches to owner once loaded");
+            // Issue 2631: while the PDF is shown another program can write it anew and can put another file in its place.
+            let newer = pdf_path.with_extension("new");
+            std::fs::write(&newer, tiny_pdf).unwrap();
+            std::fs::rename(&newer, &pdf_path).expect("the shown PDF can be replaced");
+            std::fs::OpenOptions::new().write(true).truncate(true).share_mode(0).open(&pdf_path).expect("nothing holds the shown PDF");
             // Edge's surrogated PDF handler must run its child HWND out-of-process in prevhost.exe
             if clsid == edge_pdf_clsid
                 && let Some(pid) = child_pid
@@ -1925,7 +2030,7 @@ mod lookup_tests {
 
     use windows::core::GUID;
 
-    use super::{HandlerLookup, HandlerReg, PREVIEW_HANDLER_IID, lookup_handler_with};
+    use super::{HandlerLookup, HandlerReg, POWERTOYS_EDITOR, PREVIEW_HANDLER_IID, WINDOWS_HTML, lookup_handler_with, page_not_source, parse_clsid};
 
     const SAMPLE_CLSID: &str = "{3A84F9C2-6164-485C-A7D9-4B27F8AC009E}";
 
@@ -1976,6 +2081,22 @@ mod lookup_tests {
         fn assoc_handler(&self, _dotted_ext: &str) -> Option<String> {
             self.assoc_handler.clone()
         }
+    }
+
+    /// Issue 6544: a page is wanted, so PowerToys' code editor gives way to the handler Windows has, for HTML only.
+    #[test]
+    fn html_goes_to_the_handler_that_draws_the_page() {
+        let editor = || HandlerLookup::Found(parse_clsid(POWERTOYS_EDITOR).unwrap());
+        let windows = HandlerLookup::Found(parse_clsid(WINDOWS_HTML).unwrap());
+        let mut reg = FakeReg::default();
+        assert_eq!(page_not_source("html", editor(), &reg), editor(), "nothing to put in its place");
+        reg.add_key(&format!("CLSID\\{WINDOWS_HTML}\\InprocServer32"));
+        assert_eq!(page_not_source("html", editor(), &reg), windows);
+        assert_eq!(page_not_source("htm", editor(), &reg), windows);
+        assert_eq!(page_not_source("json", editor(), &reg), editor());
+        let other = || HandlerLookup::Found(parse_clsid(SAMPLE_CLSID).unwrap());
+        assert_eq!(page_not_source("html", other(), &reg), other(), "a handler the user installed stays");
+        assert_eq!(page_not_source("html", HandlerLookup::None, &reg), HandlerLookup::None);
     }
 
     #[test]

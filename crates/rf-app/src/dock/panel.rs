@@ -91,6 +91,7 @@ trait Hooks {
     fn redraw(&self, _cx: &mut App) {}
     /// The keyboard goes to the view's text field (only the Start panel has one).
     fn focus_field(&self, _cx: &mut App) {}
+    fn switch_home(&self, _search: bool, _cx: &mut App) {}
     /// Opens the text right-click menu on the view's text field at `screen_pos` (logical screen coords).
     fn field_context_menu(&self, _screen_pos: Point<Pixels>, _cx: &mut App) {}
     /// The Start panel's power menu opens with it (the desktop's Alt+F4, issue 4166); only the Start panel has one.
@@ -116,6 +117,7 @@ struct PanelHost {
     /// The left island (it shows what is typed in the Start panel).
     left: Option<Entity<LeftIsland>>,
     start: Option<Entity<StartView>>,
+    search_requested: bool,
     /// The panel that is open, if any (only one at a time).
     open: Option<PanelId>,
     /// Bumped at every open and close: a task of an earlier state sees that and does nothing.
@@ -171,6 +173,7 @@ fn host_global(cx: &mut App) -> &mut PanelHost {
             slots: Vec::new(),
             left: None,
             start: None,
+            search_requested: false,
             open: None,
             serial: 0,
             rect: Rect::default(),
@@ -253,6 +256,9 @@ impl Hooks for StartHooks {
     }
     fn focus_field(&self, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.focus_search(window, cx));
+    }
+    fn switch_home(&self, search: bool, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.switch_home(search, window, cx));
     }
     fn field_context_menu(&self, screen_pos: Point<Pixels>, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.open_field_menu(screen_pos, window, cx));
@@ -463,21 +469,60 @@ pub fn open_start_power_menu(cx: &mut App) -> bool {
 /// The island button's click on this monitor's dock: opens the Start panel there, closes it when it is the open one there (open on
 /// another monitor's dock, it moves).
 pub fn toggle_start_on(mon: MonId, cx: &mut App) {
+    toggle_home(mon, false, cx);
+}
+
+pub fn toggle_search_on(mon: MonId, cx: &mut App) {
+    toggle_home(mon, true, cx);
+}
+
+pub(super) fn separate_search(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_search_home && !s.dock_search_hypersearch)
+}
+
+// The first click creates the panel asynchronously, and another panel can still be closing.
+pub(super) fn search_requested(cx: &App) -> bool {
+    separate_search(cx) && panel(cx).is_some_and(|p| p.search_requested)
+}
+
+fn toggle_home(mon: MonId, search: bool, cx: &mut App) -> bool {
     // "Start only on the main screen" (issue 907): wherever it was asked for, it opens on the main screen's dock
     let mon = if super::plan::start_main_only() { MonId::HOME } else { mon };
+    // Preserve the activating button even when both buttons show the same page.
+    host_global(cx).search_requested = search;
+    if separate_search(cx) && host::active(cx) == mon
+        && let Some(p) = panel(cx).filter(|p| p.open == Some(PanelId::START))
+        && p.start.as_ref().is_some_and(|v| v.read(cx).search_home != search)
+        && let Some(hooks) = p.slot(PanelId::START).map(|s| s.hooks.clone()) {
+        hooks.switch_home(search, cx);
+        return true;
+    }
     more::toggle_made(PanelId::START, mon, cx);
+    false
+}
+
+pub fn start_open(cx: &App) -> bool {
+    panel(cx).is_some_and(|p| p.open == Some(PanelId::START))
 }
 
 /// [`toggle_start`], and says whether it ended with the Start panel opened or closed as asked. False: it was asked to open and could
 /// not (a full-screen program in front, the dock being rebuilt, no glass to sit above); nothing happened. The keyboard layer needs
 /// the answer: it has already kept Windows' own Start shut by then.
 pub fn toggle_start_reported(cx: &mut App) -> bool {
+    toggle_home_reported(false, cx)
+}
+
+pub fn toggle_search_reported(cx: &mut App) -> bool {
+    toggle_home_reported(true, cx)
+}
+
+fn toggle_home_reported(search: bool, cx: &mut App) -> bool {
     let seen = |cx: &App| panel(cx).map_or(grow_panels::Seen { open: None, waiting: None }, |p| grow_panels::Seen { open: p.open, waiting: p.after });
     let before = seen(cx);
     // (the Windows key: Start opens on the monitor that has the pointer, but a tap while Start is open CLOSES it, wherever the pointer is)
     let pointer = host::monitor_at_pointer(cx);
     let open_on = before.open.is_some_and(|id| id == PanelId::START).then(|| host::active(cx));
-    toggle_start_on(rf_win::dock::monitors::key_target(open_on, pointer), cx);
+    if toggle_home(rf_win::dock::monitors::key_target(open_on, pointer), search, cx) { return true; }
     // (a tap while another panel is grown only QUEUES Start behind the one shrinking into its island: that is not "could not open")
     // Nor is the FIRST press after the dock started: the panel's window is made then, from the message loop, and opens as soon as it
     // exists. Reported as a failure, it made the keyboard layer ask Windows for its own Start as well, on the first tap of the
@@ -1118,7 +1163,7 @@ pub fn close(cause: CloseCause, cx: &mut App) {
     // (the number this close's task keeps: see `CloseSeqs`)
     let mine = host_global(cx).close_seqs.bump(id);
     if let Some(left) = left {
-        left.update(cx, |l, cx| if id == PanelId::START { l.panel_changed(false, cx) } else { cx.notify() });
+        left.update(cx, |l, cx| if id == PanelId::START { l.panel_changed(false, false, cx) } else { cx.notify() });
     }
     right_islands_follow(cx);
     hooks.on_close(cx);
@@ -1193,14 +1238,20 @@ fn put_away_now(id: PanelId, cx: &mut App) {
     hooks.on_hidden(cx);
 }
 
-/// The Start panel opened or closed: the logo on the left island keeps its "active" plate while it is open and plays the press and
-/// release when the panel was opened by something other than a click on the logo. (Other panels are none of the logo's business.)
+/// The expanded field can switch to Search without opening another window.
+pub(super) fn switched_home(search: bool, cx: &mut App) {
+    host_global(cx).search_requested = search;
+    start_state_changed(PanelId::START, true, cx);
+}
+
+/// The activating button follows the panel even when it switches pages in place.
 fn start_state_changed(id: PanelId, open: bool, cx: &mut App) {
     if id != PanelId::START {
         return;
     }
     let Some(left) = host::left_island_on(host::active(cx), cx).or_else(|| panel(cx).and_then(|p| p.left.clone())) else { return };
-    left.update(cx, |l, cx| l.panel_changed(open, cx));
+    let search = panel(cx).is_some_and(|p| p.search_requested);
+    left.update(cx, |l, cx| l.panel_changed(open, search, cx));
     if host::leading_kind(cx) == Kind::Middle {
         super::thin::task_changed();
     }

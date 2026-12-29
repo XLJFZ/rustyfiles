@@ -66,6 +66,7 @@ const CHANNEL_KEY: &str = "beta_updates";
 pub const PRIVATE_KEYS: &[&str] = &[
     "before_bundle",
     "search_history",
+    "start_search_history",
     "session_tabs",
     "session_panes",
     "session_tab_marks",
@@ -223,6 +224,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.session_active = old.session_active;
                 s.saved_sessions = old.saved_sessions.clone();
                 s.search_history = old.search_history.clone();
+                s.start_search_history = old.start_search_history.clone();
                 s.dialog_folders = old.dialog_folders.clone();
                 s.dialog_last_folders = old.dialog_last_folders.clone();
                 s.dock_weather_city = old.dock_weather_city.clone();
@@ -291,6 +293,7 @@ mod tests {
         assert_eq!(changed_programs(&imported, &current), ["git_path"]);
         let mut s = toml::Table::new();
         s.insert("search_history".into(), toml::Value::Array(vec!["secret".into()]));
+        s.insert("start_search_history".into(), toml::Value::Array(vec!["secret-start".into()]));
         s.insert("recent_hidden".into(), toml::Value::Array(vec!["secret-path".into()]));
         s.insert("show_hidden".into(), true.into());
         let text = export_text(&s, false, r"C:\Users\Me").unwrap();

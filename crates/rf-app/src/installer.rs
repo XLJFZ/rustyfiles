@@ -151,6 +151,9 @@ fn before_uninstall() {
     std::thread::sleep(Duration::from_millis(500));
     // and so does a running dock (a process of its own that outlives rustyfiles' window)
     crate::dock::control::stop_for_update();
+    // Pointer motion blur and the growing pointer hide Windows' own for moments. Ended right then by the uninstall, with rustyfiles
+    // gone too, nobody put it back and the pointer stayed invisible until the next sign-in (issue 7085).
+    rf_win::cursor_blur::restore_if_hidden();
     // The add-ons live beside rustyfiles' folder, so the uninstall would leave them (see `addons::root`): HyperDownload's browser
     // and "Open with" entries go first, while its program is there, then the folder (what a running add-on holds stays).
     crate::hyperdownload::unregister_host();

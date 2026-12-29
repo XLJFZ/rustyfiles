@@ -71,6 +71,51 @@ pub(crate) fn find_bridge() {
     }
 }
 
+/// The add-on RustyTree's id in `addons.json`, and the name of the key it writes for "Scan with RustyTree" in Windows' menu, which
+/// is that entry's verb (told by it: the entry's text is in RustyTree's language).
+const RUSTYTREE: &str = "rustytree";
+
+static HAS_RUSTYTREE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Looks whether RustyTree is installed: at the start and after an add-on came or went, so that a menu does not ask the disk for it
+/// while it opens. Reads a file: call it off the interface thread.
+pub(crate) fn find_rustytree() {
+    HAS_RUSTYTREE.store(crate::addons::installed(RUSTYTREE).is_some(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the menu of the folder or drive `dir` has our "Scan with RustyTree" row. (The caller knows about archives.)
+pub(crate) fn scans_with_rustytree(dir: &std::path::Path, cx: &App) -> bool {
+    rustytree_row_wanted(cx.global::<crate::settings::Settings>().menu.rustytree, HAS_RUSTYTREE.load(std::sync::atomic::Ordering::Relaxed), dir)
+}
+
+/// Not for a folder on an FTP site or a server's list of shares: neither is a folder RustyTree could read.
+fn rustytree_row_wanted(on: bool, installed: bool, dir: &std::path::Path) -> bool {
+    on && installed && !rf_win::ftp::is_remote(dir) && rf_win::network::server_root(dir).is_none()
+}
+
+/// "Scan with RustyTree": the add-on, started on `dir`.
+pub(crate) fn rustytree_row(dir: &std::path::Path) -> Item {
+    let dir = dir.to_path_buf();
+    Item::action(t!("RustyTree ile tara"), icon(L::LayoutPanelLeft), move |_, cx| {
+        let dir = dir.clone();
+        cx.spawn(async move |cx| {
+            // (asked now, not kept from before: an update of the add-on moves its program)
+            let Some(exe) = cx.background_spawn(async { crate::addons::program(RUSTYTREE) }).await else {
+                log::warn!("rustytree: no program to start");
+                return;
+            };
+            // the folder is an argument of its own, so a space in it or the backslash of `D:\` needs no care
+            let _ = cx.update(|cx| crate::addons_page::start_program_with(exe, vec![dir], cx));
+        })
+        .detach();
+    })
+}
+
+/// Whether `it` is the entry RustyTree itself puts in Windows' menu: left out of "Show more options" where our own row stands.
+fn is_rustytree_entry(it: &ShellItem) -> bool {
+    it.verb.eq_ignore_ascii_case(RUSTYTREE)
+}
+
 #[cfg(windows)]
 fn bridge_file(items: &[PathBuf], single_dir: bool, in_archive: bool) -> Option<&PathBuf> {
     let [file] = items else { return None };
@@ -148,39 +193,6 @@ const RENEW_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
 const _: () = assert!(RENEW_AFTER.as_secs() < PREPARED_FOR.as_secs());
 /// How often that is done for one rest (five minutes): a pointer left on a file does not keep the shell's extensions busy for hours.
 const RENEWALS: u8 = 12;
-
-/// The kinds of menu whose "Show more options" had something the last time it was filled (see [`more_kind`]).
-static MORE_SEEN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
-
-/// What a menu is for, as far as "Show more options" goes: the folder's background, or items by extension (the shell's commands
-/// depend on the type; a folder and a file without an extension are one kind, as the disk is not asked on the interface thread).
-fn more_kind(background: bool, items: &[PathBuf]) -> String {
-    if background {
-        return "<background>".into();
-    }
-    match items {
-        [one] => one.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "<none>".into()),
-        _ => "<several>".into(),
-    }
-}
-
-/// Keeps what the shell answered for `kind`, for the next menu of that kind.
-fn remember_more(kind: String, has_items: bool) {
-    let mut seen = MORE_SEEN.lock();
-    if has_items {
-        seen.insert(kind);
-    } else {
-        seen.remove(&kind);
-    }
-}
-
-/// Whether "Show more options" waits outside the menu until its items come. Not where this kind had items the last time: the
-/// row then popped in after the menu was already on the screen, whenever the shell took longer than `SHELL_WAIT` (issue 5948).
-/// With the shell's items listed in the menu itself (`inline`) there is no row to show early.
-fn hold_more(inline: bool, kind: &str) -> bool {
-    inline || !MORE_SEEN.lock().contains(kind)
-}
 
 /// What the shell's worker gives for a menu: the classic menu (session, items), Windows 11's packaged commands.
 type MenuFirst = (Result<(u64, Vec<ShellItem>), String>, Vec<Packaged>);
@@ -336,18 +348,21 @@ impl FolderView {
             _ => start_menu_job(target, pkg_items, background),
         };
         let pos = window.mouse_position();
-        // "Show more options" is held back until the shell's items have come, so that it does not show for a moment and go where
-        // there are none (issue 368), and is added (or, with the shell's items in the menu itself, replaced by them) when something
-        // comes after all. It is taken out before the menu's window is made: taken out after, the window opened with its height and
-        // then shrank (issues 4146, 4058: it was held back only where it had come back empty the last time for the same kind of
-        // item, so the first menu of each kind opened with it and changed size). Where this kind of item had some the last time,
-        // the row is there from the start (issue 5948).
-        let more_key = more_kind(background, &items);
-        let inline_more = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
-        let menu_view = if hold_more(inline_more, &more_key) {
+        // With Windows' own rows under "Show more options" the menu opens at once: our rows are all there without them, those of the
+        // file's type (Install, Mount, Extract) too. The row is there from the start and stays, so nothing moves when they come
+        // (issues 368, 5948: it showed for a moment and went, or came late).
+        // Listed in the menu itself they change its height, so there the row is held back and the menu waits for them a moment
+        // (issues 1998, 4146, 4058). So it is where no rows can come: inside an archive, on an FTP or SFTP server,
+        // and on Linux.
+        let inline_more = cx.global::<crate::settings::Settings>().menu.effective_inline_more();
+        // (told by the names: a disk that sleeps or a share that is gone must not hold the menu. A folder named like an archive waits as
+        // well, no harm)
+        let by_name = crate::archive_view::is_browsable_path_by_name;
+        let in_archive = if background { by_name(&dir) } else { items.iter().any(|p| p.parent().is_some_and(by_name)) };
+        let menu_view = if inline_more || in_archive || rf_win::ftp::is_remote(&dir) || !cfg!(windows) {
             fluent_menu::show_context_holding(menu, pos, "more", window, cx)
         } else {
-            fluent_menu::show_context(menu, pos, window, cx)
+            fluent_menu::show_context_at_once(menu, pos, act(&me, move |v, w, cx| v.show_native_menu(background, w, cx)), window, cx)
         };
         if !background {
             self.prepare_again_after(&menu_view, items.clone(), cx);
@@ -366,6 +381,8 @@ impl FolderView {
         // Our own "Set as desktop background" stands for one picture: Windows' row of the same name goes then (issue 2007: both were
         // listed). With several pictures it stays, since Windows makes a slideshow of them and ours does not.
         let own_wallpaper = !background && items.len() == 1 && rf_win::fileactions::is_image(&items[0]);
+        // (as `items_menu` decides it: the row and the entry it replaces go together)
+        let own_scan = !background && items.len() == 1 && self.selected_is_single_dir() && scans_with_rustytree(&items[0], cx);
         let MenuJob { first: rx, later: rx_later, open_with: rx_ow } = job;
         let menu_weak = menu_view.downgrade();
         // "Open with" on its own thread (issue 2115, 2756): it must not wait for the menu job above.
@@ -462,6 +479,9 @@ impl FolderView {
                         if own_wallpaper {
                             shell.retain(|it| !it.verb.eq_ignore_ascii_case("setdesktopwallpaper"));
                         }
+                        if own_scan {
+                            shell.retain(|it| !is_rustytree_entry(it));
+                        }
                         split_shell_items(&me, session, shell, background, &send_names, cx)
                     }
                     Err(e) => {
@@ -476,10 +496,7 @@ impl FolderView {
                     packaged.retain(|p| !rf_win::pkgverbs::is_windows_terminal_family(&p.family));
                 }
                 let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
-                if let Pending::Ready(v) = &more {
-                    remember_more(more_key, !v.is_empty());
-                }
-                let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+                let inline = cx.global::<crate::settings::Settings>().menu.effective_inline_more();
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
                         m.set_pending("more", more, cx);
@@ -649,7 +666,8 @@ impl FolderView {
         let single_archive = items.len() == 1
             && !single_dir
             && cx.global::<crate::settings::Settings>().browse_archives
-            && ((items[0].exists() && crate::archive_view::is_browsable(&items[0]))
+            // (the name first: the disk was asked about every file right-clicked, and a sleeping share held the window for that)
+            && ((crate::archive_view::may_be_archive_name(&items[0]) && items[0].exists() && crate::archive_view::is_browsable(&items[0]))
                 || (in_archive && crate::archive_view::is_browsable_by_name(&items[0])));
         let has_files = !self.selected_is_single_dir() || items.len() > 1;
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
@@ -749,7 +767,10 @@ impl FolderView {
                 })));
             }
         }
-        if has_files {
+        // (Settings › "Programs without Open with": for programs alone with Shift only, or with "Always show every command", as `full`
+        // below: issue 3017)
+        let (leave_out, all) = (cx.global::<crate::settings::Settings>().menu_programs_no_open_with, cx.global::<crate::settings::Settings>().menu_show_all);
+        if has_files && (!leave_out || all || shift_down() || open_with_fits(items, |p| !rf_win::openrules::programs_for(p).is_empty())) {
             let icon = icon(L::LayoutGrid);
             v.push(Item::Sub { hint: None,
                 mnemonic: None,
@@ -830,6 +851,10 @@ impl FolderView {
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
             })));
+        }
+        // (in the short menu too: whoever installs the add-on wants it at hand, and its own entry was a submenu away)
+        if single_dir && !in_archive && scans_with_rustytree(&target_dir, cx) {
+            v.push(rustytree_row(&target_dir));
         }
         #[cfg(windows)]
         v.extend(pin_to_start_row(me, items, single_dir, in_archive, cx));
@@ -941,7 +966,7 @@ impl FolderView {
                         }
                     });
                 }));
-            } else if rf_win::fileactions::is_runnable(&p) && !in_archive {
+            } else if !in_archive && (rf_win::fileactions::is_runnable(&p) || rf_win::fileactions::is_program_shortcut(&p)) {
                 let run = move |_: &mut Window, _: &mut App| {
                     let p = p.clone();
                     rf_win::sta::run(move |owner| {
@@ -1263,6 +1288,9 @@ impl FolderView {
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
             })));
+        }
+        if !in_archive && !shares && !self.is_search() && scans_with_rustytree(dir, cx) {
+            v.push(rustytree_row(dir));
         }
         let show_hidden = self.filter.show_hidden;
         if mp.show_hidden {
@@ -1955,6 +1983,29 @@ fn archive_convert_targets(items: &[PathBuf]) -> Vec<rf_archive::Format> {
 fn text_convert_targets(items: &[PathBuf]) -> Vec<rf_convert::TextFormat> {
     let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
     rf_convert::text_targets(exts.iter().map(String::as_str))
+}
+
+/// Whether "Open with" is in the first menu of `items` with Settings › "Programs without Open with": not when they are all programs
+/// (.exe, .com). A program is run, seldom opened with another one, and a wrong "Always" there is hard to undo (issue 3017). `own` says
+/// the user chose programs for a file's type (Settings > File types: a disassembler for .exe): that list is in this row, so the row
+/// stays. On Linux .exe files are opened with a program of course (Wine).
+fn open_with_fits(items: &[PathBuf], own: impl Fn(&std::path::Path) -> bool) -> bool {
+    cfg!(not(windows)) || items.iter().any(|p| !matches!(rf_convert::ext_of(p).as_str(), "exe" | "com") || own(p))
+}
+
+#[cfg(all(test, windows))]
+mod open_with_tests {
+    use super::open_with_fits;
+    use std::path::PathBuf;
+
+    #[test]
+    fn programs_alone_have_no_open_with() {
+        let fits = |names: &[&str], own: bool| open_with_fits(&names.iter().map(PathBuf::from).collect::<Vec<_>>(), |_| own);
+        assert!(!fits(&["setup.exe"], false) && !fits(&["A.EXE", "old.com"], false));
+        assert!(fits(&["notes.txt"], false) && fits(&["screen.scr"], false) && fits(&["run.bat"], false));
+        assert!(fits(&["setup.exe", "notes.txt"], false), "a mixed selection keeps it");
+        assert!(fits(&["setup.exe"], true), "the user's own programs for .exe are in it");
+    }
 }
 
 /// The audio formats the selection `items` can be converted to (`rf_convert::audio_targets`); empty when one of them is no audio
@@ -2739,7 +2790,7 @@ fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
 /// (`hidden_commands`); the commands of both are noted for that list ([`seen_commands`]).
 fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings::MenuPrefs, names: &[String]) -> Pending {
     use crate::settings::ProgramCommands;
-    let prefer_classic = prefs.prefer_classic_commands;
+    let prefer_classic = prefs.effective_prefer_classic();
     let ready = matches!(rest, Pending::Ready(_));
     let mut items = packaged_items(packaged);
     let mut classic: Vec<Item> = match &rest {
@@ -2748,7 +2799,7 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings
     };
     note_seen(&items, CommandOrigin::NewMenu, names);
     note_seen(&classic, CommandOrigin::Classic, names);
-    match prefs.program_commands {
+    match prefs.effective_program_commands() {
         ProgramCommands::Both => {}
         ProgramCommands::NewMenu => classic.clear(),
         ProgramCommands::Classic => items.clear(),
@@ -3509,8 +3560,8 @@ pub(crate) fn names_of_target(target: &ShellTarget) -> Vec<String> {
 }
 
 /// Fills the "more" submenu of an open menu with the shell's items for `target` (sidebar,
-/// drives…); `me` receives "Rename" if the shell asks for it.
-pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, me: Me, cx: &mut App) {
+/// drives…); `me` receives "Rename" if the shell asks for it. `own_scan`: the menu has our "Scan with RustyTree" row.
+pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, own_scan: bool, me: Me, cx: &mut App) {
     let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
     // When shell extensions are listed inline, hold "more" back before `present_menu` runs (the popup waits up to
     // `SHELL_WAIT` whenever a "more" row is present), so a slow shell never flashes "Show more options" first.
@@ -3528,7 +3579,7 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
             let pending = match r {
                 Ok((session, shell)) => {
                     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
-                    let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it)).collect();
+                    let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it) && !(own_scan && is_rustytree_entry(it))).collect();
                     let items = to_items(&me, session, &tidy(keep), cx);
                     Pending::Ready(Rc::new(without_hidden_commands(items, &cx.global::<crate::settings::Settings>().menu, &names)))
                 }
@@ -4037,24 +4088,26 @@ mod move_to_tests {
 }
 
 #[cfg(test)]
-mod more_history_tests {
+mod shell_group_menu_tests {
     #[test]
-    fn the_row_shows_at_once_where_its_kind_had_items() {
-        use super::{hold_more, more_kind, remember_more};
-        let kind = more_kind(false, &["C:\\a\\b.Issue5948".into()]);
-        assert_eq!(kind, "issue5948");
-        assert!(hold_more(false, &kind), "nothing known yet");
-        remember_more(kind.clone(), true);
-        assert!(!hold_more(false, &kind));
-        assert!(hold_more(true, &kind), "the items are listed in the menu itself: no row");
-        remember_more(kind.clone(), false);
-        assert!(hold_more(false, &kind), "nothing the last time");
+    fn rustytree_gets_a_row_for_folders_it_can_read() {
+        let wanted = |on, installed, dir: &str| super::rustytree_row_wanted(on, installed, std::path::Path::new(dir));
+        assert!(wanted(true, true, r"C:\Demo\my folder"));
+        assert!(wanted(true, true, "D:\\"));
+        assert!(!wanted(false, true, r"C:\Demo"), "switched off in Settings");
+        assert!(!wanted(true, false, r"C:\Demo"), "not installed");
+        assert!(!wanted(true, true, "ftp://host/folder"));
+        assert!(!wanted(true, true, "sftp://host/folder"));
     }
 
-}
+    #[test]
+    fn rustytrees_own_entry_is_told_by_its_key_not_by_its_text() {
+        let item = |label: &str, verb: &str| super::ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, checked: false, separator: false, children: vec![], deferred: None };
+        assert!(super::is_rustytree_entry(&item("Przeskanuj w RustyTree", "RustyTree")));
+        assert!(!super::is_rustytree_entry(&item("Scan with RustyTree", "")));
+        assert!(!super::is_rustytree_entry(&item("Scan with RustyTree", "another")));
+    }
 
-#[cfg(test)]
-mod shell_group_menu_tests {
     #[test]
     fn inalterm_gets_a_row_of_its_own_only_when_it_is_not_the_terminal() {
         // (when it is the terminal chosen, the terminal row already is inalterm's: a second one doubled it, the user 2026-12-23)

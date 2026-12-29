@@ -66,6 +66,16 @@ fn to_image(b: rf_win::thumbs::Bgra) -> Option<Arc<RenderImage>> {
 
 /// How often an open switcher looks at the foreground and the mouse (the same as the dock's panels).
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+/// The longest the switcher waits cloaked for its glass, and how often it looks. After that it comes up with its plain fill.
+const REVEAL_WAIT: Duration = Duration::from_millis(200);
+const REVEAL_LOOK: Duration = Duration::from_millis(4);
+/// How long the glass gets to draw the mark on the chosen card.
+const LENS_DRAWN: Duration = Duration::from_millis(12);
+
+/// Whether the switcher waits on for its glass.
+fn waits_for_glass(starting: bool, waited: Duration) -> bool {
+    starting && waited < REVEAL_WAIT
+}
 
 pub struct SwitcherView {
     hwnd: isize,
@@ -87,6 +97,10 @@ pub struct SwitcherView {
     _watch: Option<Task<()>>,
     /// The look at the foreground and the mouse every 50 ms while the switcher is open (it ends with the window).
     _guard: Option<Task<()>>,
+    /// The window stands there cloaked and waits for its glass (`reveal_when_drawn`). It is drawn as if the glass were there already: a
+    /// cloaked window is not drawn again, so this first drawing is the one that comes on the screen.
+    opening: bool,
+    _reveal: Option<Task<()>>,
     /// The keys come from the host's keyboard hook: only a click outside puts the window away on its own.
     hooked: bool,
     /// While a target window is being moved on a background thread, ignore transient deactivation until this deadline.
@@ -207,6 +221,8 @@ impl SwitcherView {
             popup: None,
             _watch: None,
             _guard: None,
+            opening: PopupGlass::dock_panel_gets_glass() && cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_switcher_glass),
+            _reveal: None,
             hooked,
             moving_until: None,
             icon_px,
@@ -263,7 +279,32 @@ impl SwitcherView {
         }
         self.load_icons(cx);
         self.start_guard(cx);
+        self.reveal_when_drawn(cx);
         cx.notify();
+    }
+
+    /// Puts the switcher, which stands there cloaked, on the screen once its glass has drawn, with the lens on the chosen card. WHY: it
+    /// came up as an empty panel with its plain fill; the pictures of the windows and then the glass came one after the other, up to a
+    /// tenth of a second later (the popups' glass is looked at every 50 ms).
+    fn reveal_when_drawn(&mut self, cx: &mut Context<Self>) {
+        let since = Instant::now();
+        self._reveal = Some(cx.spawn(async move |this, cx| {
+            while this.update(cx, |this, _| waits_for_glass(this.popup.as_mut().is_some_and(|g| g.starting()), since.elapsed())).unwrap_or(false) {
+                cx.background_executor().timer(REVEAL_LOOK).await;
+            }
+            // (the card may have been chosen, or another one, before the glass knew the window; the glass needs a moment to draw it)
+            let marked = this.update(cx, |this, _| rf_win::glass::set_lens(this.hwnd, 0, this.lens().filter(|_| this.on_glass()), false));
+            if marked.is_ok() {
+                cx.background_executor().timer(LENS_DRAWN).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.opening = false;
+                rf_win::window::set_cloaked(this.hwnd, false);
+                rf_win::glass::set_opening(this.hwnd, false);
+                log::info!("switcher: on the screen, complete, {:?} after it was asked for", this.opened.elapsed());
+                cx.notify();
+            });
+        }));
     }
 
     /// The live pictures of the session's windows, at the layout's places (the registrations of an earlier set go with it).
@@ -357,6 +398,8 @@ impl SwitcherView {
         self.popup = None;
         self._watch = None;
         self._guard = None;
+        self._reveal = None;
+        rf_win::glass::set_opening(self.hwnd, false);
         self._tasks.clear();
         rf_win::switcher::unmark_shell_window(self.hwnd);
     }
@@ -515,6 +558,23 @@ impl SwitcherView {
         cx.notify();
     }
 
+    /// Whether the panel is drawn for a glass behind it.
+    fn on_glass(&self) -> bool {
+        self.opening || self.popup.as_ref().is_some_and(|g| !g.fallback())
+    }
+
+    /// The lens on the selected card.
+    fn lens(&self) -> Option<rf_win::glass::LensSpec> {
+        let i = self.session.selected()?;
+        let (key, card) = (self.session.items().get(i)?.hwnd, self.layout.card(i));
+        Some(rf_win::glass::LensSpec {
+            key: key as u64,
+            rect: [card.left as f32, card.top as f32, card.width() as f32, card.height() as f32],
+            clip: [0.0, 0.0, self.layout.window.width() as f32, self.layout.window.height() as f32],
+            radius: CARD_RADIUS * self.layout.scale,
+        })
+    }
+
     /// Puts the mark on the selected card. With glass behind the panel it is a lens, a clear piece of glass that the engine slides from
     /// card to card with its own springs and at the display's own rate; the live pictures are above it. Without glass it is a plate the
     /// view paints, moving the same way. Returns the plate's place (device px) and how far the ring on the card has faded in.
@@ -525,15 +585,9 @@ impl SwitcherView {
             return (None, 0.0);
         };
         let animate = crate::settings::animations();
-        if self.popup.as_ref().is_some_and(|g| !g.fallback()) {
+        if self.on_glass() {
             self.plate = None;
-            let lens = rf_win::glass::LensSpec {
-                key: key as u64,
-                rect: [card.left as f32, card.top as f32, card.width() as f32, card.height() as f32],
-                clip: [0.0, 0.0, self.layout.window.width() as f32, self.layout.window.height() as f32],
-                radius: CARD_RADIUS * self.layout.scale,
-            };
-            rf_win::glass::set_lens(self.hwnd, 0, Some(lens), animate && self.lens_placed);
+            rf_win::glass::set_lens(self.hwnd, 0, self.lens(), animate && self.lens_placed);
             // (the first card is marked at once: a quick Alt+Tab is over before a lens could have faded in)
             let first = !std::mem::replace(&mut self.lens_placed, true);
             if self.ring.0 != key {
@@ -619,7 +673,7 @@ impl Render for SwitcherView {
         let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
         // with the glass off (issue 1874) the plain fill is the whole panel, so it is opaque, not the see-through fallback
         let fill = if self.glass {
-            glass_watch::panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()))
+            glass_watch::panel_fill(self.dark, !self.on_glass())
         } else {
             with_alpha(glass_watch::panel_fill(self.dark, true), 1.0)
         };
@@ -675,7 +729,7 @@ impl Render for SwitcherView {
             let live = matches!(self.pictures.get(i), Some(Some(Picture::Live(_))));
             let icon_side = self.layout.small_icon();
             let big = self.layout.large_icon();
-            let title: SharedString = if item.title.trim().is_empty() { t!("(adsız)").into() } else { item.title.clone().into() };
+            let title: SharedString = item.shown_title().map_or_else(|| t!("(adsız)").into(), SharedString::from);
             let picture_box = div()
                 .absolute()
                 .left(lg(pic.left - card.left))
@@ -796,6 +850,13 @@ mod tests {
         assert_eq!(effect_while_menu_open(Effect::Move(Dir::Right)), MenuChordAction::Ignore);
         assert_eq!(effect_while_menu_open(Effect::Close), MenuChordAction::Ignore);
         assert_eq!(effect_while_menu_open(Effect::Open { scope: Scope::AllWindows, backwards: false }), MenuChordAction::Ignore);
+    }
+
+    #[test]
+    fn the_switcher_waits_for_its_glass_but_not_for_ever() {
+        assert!(super::waits_for_glass(true, std::time::Duration::from_millis(30)));
+        assert!(!super::waits_for_glass(false, std::time::Duration::from_millis(30)), "drawn, given up, or no glass at all");
+        assert!(!super::waits_for_glass(true, super::REVEAL_WAIT), "it comes up with its plain fill");
     }
 
     #[test]

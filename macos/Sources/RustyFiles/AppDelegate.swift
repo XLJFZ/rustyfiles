@@ -205,6 +205,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// A copy or a move still running is asked about, and stopped cleanly, before the app goes.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !Quit.settled, !RunningWork.current.isEmpty else { return .terminateNow }
+        Quit.stopWork { sender.reply(toApplicationShouldTerminate: $0) }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         saveSession()
         FerryService.shared.stop()

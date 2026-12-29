@@ -89,6 +89,24 @@ impl TagStore {
         }
     }
 
+    /// The place tag `id` gets when it is moved one up (`up`) or down in the list. `None`: it stands at that end already, or is gone.
+    fn place_beside(&self, id: u32, up: bool) -> Option<(usize, usize)> {
+        let at = self.defs.iter().position(|d| d.id == id)?;
+        let to = if up { at.checked_sub(1)? } else { at + 1 };
+        (to < self.defs.len()).then_some((at, to))
+    }
+
+    pub fn can_shift(&self, id: u32, up: bool) -> bool {
+        self.place_beside(id, up).is_some()
+    }
+
+    /// Moves a tag one place in the list. Its order is the one of the sidebar, of the menus and of sorting by tag.
+    pub fn shift(&mut self, id: u32, up: bool) {
+        if let Some((at, to)) = self.place_beside(id, up) {
+            self.defs.swap(at, to);
+        }
+    }
+
     /// Deletes a tag and takes it off every item.
     pub fn remove(&mut self, id: u32) {
         self.defs.retain(|d| d.id != id);
@@ -392,6 +410,23 @@ mod tests {
     use super::*;
 
     /// Tagging "Notes.txt" tagged "notes.txt" beside it too, which is another file on Linux.
+    #[test]
+    fn a_tag_moves_one_place_and_stops_at_the_ends() {
+        let mut s = TagStore::default();
+        s.defs.clear();
+        let ids: Vec<u32> = ["a", "b", "c"].iter().map(|n| s.add(n, 1)).collect();
+        let order = |s: &TagStore| s.defs.iter().map(|d| d.name.clone()).collect::<String>();
+        assert!(!s.can_shift(ids[0], true) && s.can_shift(ids[0], false) && !s.can_shift(ids[2], false));
+        s.shift(ids[2], true);
+        assert_eq!(order(&s), "acb");
+        s.shift(ids[2], true);
+        s.shift(ids[2], true);
+        assert_eq!(order(&s), "cab", "at the top it stays");
+        s.shift(ids[1], false);
+        s.shift(99, true);
+        assert_eq!(order(&s), "cab", "at the end too, and an unknown tag moves nothing");
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn files_that_differ_in_case_have_their_own_tags_on_linux() {

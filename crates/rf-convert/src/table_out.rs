@@ -336,6 +336,8 @@ fn ods_cell(cell: &Cell, out: &mut String) {
     match cell {
         Cell::Empty => out.push_str("<table:table-cell/>"),
         Cell::Text(s) => out.push_str(&format!("<table:table-cell office:value-type=\"string\" calcext:value-type=\"string\">{}</table:table-cell>", paragraphs(s))),
+        // (a spreadsheet keeps 15 digits: a longer whole number would be cut, so it goes in as the text it is, as in `xlsx`)
+        Cell::Int(i) if i.unsigned_abs() > 999_999_999_999_999 => ods_cell(&Cell::Text(i.to_string()), out),
         Cell::Int(_) | Cell::Number(_) | Cell::Decimal(..) => {
             let v = cell.text();
             out.push_str(&format!("<table:table-cell office:value-type=\"float\" office:value=\"{v}\" calcext:value-type=\"float\"><text:p>{v}</text:p></table:table-cell>"));

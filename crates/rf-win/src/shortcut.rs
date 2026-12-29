@@ -149,6 +149,43 @@ fn load_link(path: &Path) -> anyhow::Result<(IShellLinkW, IPersistFile)> {
     }
 }
 
+/// The target name and folder bit for an Open/Save filter. Use the attributes recorded in the link so that listing a
+/// desktop full of shortcuts never has to visit their targets (which may be on disconnected drives).
+pub fn filter_target(path: &Path) -> Option<(PathBuf, bool)> {
+    let (link, _file) = load_link(path).ok()?;
+    let mut buf = vec![0u16; 32768];
+    let mut fd = WIN32_FIND_DATAW::default();
+    if unsafe { link.GetPath(&mut buf, &mut fd, 0) }.is_ok() {
+        let target = from_wide(&buf);
+        if !target.is_empty() {
+            return Some((target.into(), fd.dwFileAttributes & rf_core::entry::attrs::DIRECTORY != 0));
+        }
+    }
+    // A shell folder such as This PC, a library or a phone can have only an ID list (PR 7663).
+    // Ask about that item, without resolving the link or probing an ordinary file-system target.
+    use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+    let attrs = unsafe { linked_item(&link)?.GetAttributes(SFGAO_FOLDER).ok()? };
+    attrs.contains(SFGAO_FOLDER).then(|| (PathBuf::new(), true))
+}
+
+fn linked_item(link: &IShellLinkW) -> Option<windows::Win32::UI::Shell::IShellItem> {
+    use windows::Win32::UI::Shell::{ILFree, SHCreateItemFromIDList};
+    unsafe {
+        let pidl = link.GetIDList().ok().filter(|p| !p.is_null())?;
+        let item = SHCreateItemFromIDList(pidl);
+        ILFree(Some(pidl));
+        item.ok()
+    }
+}
+
+/// Open a shortcut with no file-system path as a shell folder, only when the user opens the link.
+/// Keep the target's ID list for devices whose parsing name alone cannot be opened again.
+pub fn virtual_folder(path: &Path) -> Option<crate::shellfolder::Place> {
+    let (link, _file) = load_link(path).ok()?;
+    let place = crate::shellfolder::browsable_item(&linked_item(&link)?)?;
+    place.fs_path.is_none().then_some(place)
+}
+
 /// The desktop-absolute parsing name of a `.lnk` target's ID list (for shell targets such as `::{2559A1F3-...}` that have no
 /// file-system path), when readable.
 pub(crate) fn target_parsing_name(path: &Path) -> Option<String> {

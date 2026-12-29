@@ -1274,7 +1274,7 @@ impl MiddleIsland {
     /// Windows' volume mixer shows; the system's level is not touched. An app that has played nothing has no level: the icon says so and
     /// nothing is changed. The audio service is asked on a worker (`rf_win::appvolume`: a few milliseconds). With
     /// `dock_scroll_volume_overall` on, the wheel turns the system's overall volume instead, by the rule the volume symbol of the right
-    /// island follows, and the icon shows the system's new level (issue 3604).
+    /// island follows, and the icon shows the system's new level (issue 3604), unless HyperIsland shows it.
     fn item_scrolled(&mut self, ix: usize, ev: &ScrollEvent, cx: &mut Context<Self>) {
         if self.drag.is_some() {
             return;
@@ -1299,7 +1299,11 @@ impl MiddleIsland {
         let key = a.key.clone();
         let step = super::right::wheel_step(cx.try_global::<Settings>(), target == WheelTarget::Overall);
         if target == WheelTarget::Overall {
-            if let Some((volume, muted)) = super::right::turn_system_volume(notches, step) {
+            let island = cx.try_global::<Settings>().is_some_and(|s| s.dock_hyperisland);
+            // (HyperIsland's capsule already says the system's level, and the square covered the icon to say it again: issue 7632)
+            if let Some((volume, muted)) = super::right::turn_system_volume(notches, step)
+                && !island
+            {
                 self.volume_shown(key, Some(rf_win::appvolume::Level { volume, muted }), cx);
             }
             return;
@@ -1499,8 +1503,8 @@ impl MiddleIsland {
                     return;
                 }
                 let Some(DockItem::App(app)) = me.items.get(ix) else { return };
-                let foreground = rf_win::dock::foreground_root();
-                if let rf_win::dock::ClickAction::Raise(h) = model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground)) {
+                let foreground = rf_win::dock::foreground_among(&app.windows);
+                if let rf_win::dock::ClickAction::Raise(h) = model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground), false) {
                     std::thread::spawn(move || rf_win::dock::launch::activate(h));
                 }
             });
@@ -1610,8 +1614,7 @@ impl MiddleIsland {
     /// A click on an app: what it does is `model::click_action`'s, how the icon answers is `feedback::answer`'s.
     fn click_app(&mut self, ix: usize, mut app: rf_win::dock::DockApp, cx: &mut Context<Self>) {
         self.target_for_click(&mut app, cx);
-        let foreground = rf_win::dock::foreground_root();
-        let action = model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground));
+        let action = super::actions::click_action(&app, cx);
         // (an app that is not running and cannot be started: nothing to do, as before)
         if action == rf_win::dock::ClickAction::Start && app.launch.is_none() {
             return;
@@ -1625,7 +1628,7 @@ impl MiddleIsland {
                 // the start tells how it went from its own thread; a failure shakes the icon
                 let (tx, rx) = futures::channel::oneshot::channel::<Option<String>>();
                 let here = super::open_here::wish_with(self.mon, &app, || self.pin_of(&app), cx);
-                super::actions::click_app_reporting(&app, foreground, here, move |result| {
+                super::actions::click_app_reporting(&app, action, here, move |result| {
                     let _ = tx.send(result);
                 });
                 let failed = key.clone();
@@ -1645,7 +1648,7 @@ impl MiddleIsland {
                 }
             }
             feedback::Answer::StillStarting => {}
-            feedback::Answer::Raise | feedback::Answer::Minimize => super::actions::click_app(&app, foreground),
+            feedback::Answer::Raise | feedback::Answer::Minimize => super::actions::click_app(&app, action),
         }
         cx.notify();
     }
@@ -1969,7 +1972,7 @@ fn item_icons(item: &DockItem) -> Option<Vec<IconSource>> {
     match item {
         DockItem::App(a) => Some(a.icon_chain()),
         // (the program it starts, and Windows' own while that has no icon to give; issue 6649)
-        DockItem::Place(p @ Place::TaskManager) => Some(crate::settings::task_manager_program().map(IconSource::File).into_iter().chain([p.icon_source()]).collect()),
+        DockItem::Place(p @ Place::TaskManager) => Some(super::actions::task_manager_icon().map(IconSource::File).into_iter().chain([p.icon_source()]).collect()),
         DockItem::Place(p) => Some(vec![p.icon_source()]),
         DockItem::Separator => None,
     }
@@ -3721,12 +3724,12 @@ mod tests {
         let groups = vec![(id.to_string(), vec![task(6, "Open", "rustyfiles.exe"), browser])];
         let items = model::merge(std::slice::from_ref(&pin), groups.clone(), 0);
         let DockItem::App(app) = &items[0] else { panic!() };
-        assert_eq!(model::click_action(&app.windows, 0, false), ClickAction::Start);
+        assert_eq!(model::click_action(&app.windows, 0, false, false), ClickAction::Start);
         let restore = |app, enabled, pin: &PinnedApp| super::explorer_restore(app, enabled, false, || Some(pin.clone()), &groups, |h| h == 7);
         let mut click = app.clone();
         click.windows.extend(restore(app, true, &pin));
-        assert_eq!(model::click_action(&click.windows, 0, false), ClickAction::Raise(7));
-        assert_eq!(model::click_action(&click.windows, 7, true), ClickAction::Raise(7));
+        assert_eq!(model::click_action(&click.windows, 0, false, false), ClickAction::Raise(7));
+        assert_eq!(model::click_action(&click.windows, 7, true, false), ClickAction::Raise(7));
         assert_eq!(model::middle_click_action(), ClickAction::Start);
         assert_eq!(restore(app, false, &pin), None);
         assert_eq!(super::explorer_restore(app, false, true, || Some(pin.clone()), &groups, |h| h == 7), Some(7));

@@ -16,7 +16,7 @@ use rf_win::look::decode::DecodedSource;
 use rf_win::thumbs::Bgra;
 
 use super::zoom;
-use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
+use crate::look::viewer::{Loaded, MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use crate::look::config::LookSettings;
 use crate::settings::LookImageTheme;
 use crate::t;
@@ -24,7 +24,7 @@ use crate::t;
 /// QuickLook'un resim görüntüleyicisinin tanıdığı uzantılar.
 pub const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jfif", "jpe", "png", "apng", "gif", "bmp", "dib", "ico", "cur", "webp", "avif", "heic", "heif", "hif", "tif", "tiff", "svg",
-    "svgz", "tga", "psd", "psb", "dds", "exr", "hdr", "jxl", "qoi", "pbm", "pgm", "ppm", "pnm", "wdp", "jxr", "arw", "cr2", "cr3", "crw", "dng",
+    "svgz", "svghmi", "tga", "psd", "psb", "dds", "exr", "hdr", "jxl", "qoi", "pbm", "pgm", "ppm", "pnm", "wdp", "jxr", "arw", "cr2", "cr3", "crw", "dng",
     "erf", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
 ];
 
@@ -36,6 +36,20 @@ const RAW_PREVIEW_SIDE: u32 = 2560;
 pub struct ImageViewer {
     view: Option<Entity<ImageView>>,
     active: Option<Rc<Cell<bool>>>,
+    loaded: Option<LoadedImage>,
+}
+
+struct LoadedImage {
+    dims: Option<(u32, u32)>,
+}
+
+fn load_image(f: &Probe) -> LoadedImage {
+    let dims = if rf_win::look::decode::is_raw(&f.ext) {
+        None
+    } else {
+        rf_win::look::decode::dimensions(&f.path)
+    };
+    LoadedImage { dims }
 }
 
 impl Viewer for ImageViewer {
@@ -49,12 +63,19 @@ impl Viewer for ImageViewer {
         // design files (CorelDRAW, EPS, Krita…): the picture saved inside them
         f.is_file() && (EXTENSIONS.contains(&f.ext.as_str()) || rf_win::design::sniff(&f.ext, &f.head))
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        Some(|f| Box::new(load_image(f)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast::<LoadedImage>().ok().map(|l| *l);
+    }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let name = super::file_name(&f.path);
         let raw = rf_win::look::decode::is_raw(&f.ext);
-        let dims = if raw { None } else { rf_win::look::decode::dimensions(&f.path) };
+        let loaded = self.loaded.take();
         let path = f.path.clone();
         self.cleanup();
+        let dims = loaded.unwrap_or_else(|| load_image(f)).dims;
         let active = Rc::new(Cell::new(true));
         self.active = Some(active.clone());
         self.view = Some(cx.new(|cx| ImageView::new(path, dims, raw, active, cx)));
@@ -121,6 +142,7 @@ impl Viewer for ImageViewer {
             active.set(false);
         }
         self.view = None;
+        self.loaded = None;
     }
 }
 
@@ -741,7 +763,7 @@ impl Render for ImageView {
         }
         let (ox, oy) = self.offset;
         let image = self.frames.get(self.frame).cloned().or_else(|| self.thumb.clone());
-        let label = self.label_until.filter(|t| Instant::now() < *t).and(layout).map(|(z, ..)| format!("{:.0}%", z * 100.0));
+        let label = self.label_until.filter(|t| Instant::now() < *t).and(layout).map(|(z, ..)| crate::i18n::pct(z * 100.0));
 
         let mut root = div()
             .id("look-image")
@@ -866,7 +888,11 @@ mod tests {
     use gpui::Modifiers;
     use rf_win::thumbs::Bgra;
 
-    use super::{FileStamp, ImageAction, PendingActions, detail_improves, encode_png, invert_pixels, turn_of_key, turn_pixels, turned_size, turns_left};
+    use super::{FileStamp, ImageAction, ImageViewer, PendingActions, Probe, Viewer, detail_improves, encode_png, invert_pixels, turn_of_key, turn_pixels, turned_size, turns_left};
+
+    fn probe(path: std::path::PathBuf) -> Probe {
+        Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
+    }
 
     /// The 3×2 picture `1 2 3 / 4 5 6` turned, as its width, its height and the first byte of each pixel.
     fn turned(quarters: u8) -> (u32, u32, Vec<u8>) {
@@ -983,5 +1009,58 @@ mod tests {
         assert!(initial.is_some() && replacement.is_some());
         assert_ne!(initial, replacement);
         assert!(FileStamp::read(&path).is_none());
+    }
+
+    #[test]
+    fn loader_reads_dimensions_skips_raw_and_cleanup_clears_it() {
+        let mut viewer = ImageViewer::default();
+        let loader = viewer.loader().expect("image viewer has a loader");
+
+        let png_path = std::env::temp_dir().join(format!("rf-image-load-{}.png", std::process::id()));
+        let png = encode_png(Bgra { width: 32, height: 16, data: vec![0; 32 * 16 * 4] }, false).expect("encode png");
+        fs::write(&png_path, &png).expect("write temp png");
+        viewer.take_loaded(loader(&probe(png_path.clone())));
+        let _ = fs::remove_file(&png_path);
+        #[cfg(windows)]
+        assert_eq!(viewer.loaded.as_ref().and_then(|l| l.dims), Some((32, 16)));
+        #[cfg(not(windows))]
+        assert!(viewer.loaded.is_some());
+
+        #[cfg(windows)]
+        {
+            let svg_path = std::env::temp_dir().join(format!("rf-image-load-{}.svg", std::process::id()));
+            fs::write(&svg_path, b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80\"></svg>").expect("write temp svg");
+            viewer.take_loaded(loader(&probe(svg_path.clone())));
+            let _ = fs::remove_file(&svg_path);
+            assert_eq!(viewer.loaded.as_ref().and_then(|l| l.dims), Some((120, 80)));
+        }
+
+        let raw_path = std::env::temp_dir().join(format!("rf-image-load-{}.arw", std::process::id()));
+        fs::write(&raw_path, &png).expect("write temp raw");
+        viewer.take_loaded(loader(&probe(raw_path.clone())));
+        let _ = fs::remove_file(&raw_path);
+        assert_eq!(viewer.loaded.as_ref().and_then(|l| l.dims), None);
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
+    }
+
+    #[test]
+    fn loader_returns_none_for_missing_and_invalid_images() {
+        let mut viewer = ImageViewer::default();
+        let loader = viewer.loader().expect("image viewer has a loader");
+
+        let missing = std::env::temp_dir().join(format!("rf-image-missing-{}.png", std::process::id()));
+        viewer.take_loaded(loader(&probe(missing)));
+        assert_eq!(viewer.loaded.as_ref().and_then(|l| l.dims), None);
+
+        let bad = std::env::temp_dir().join(format!("rf-image-bad-{}.png", std::process::id()));
+        fs::write(&bad, b"not an image").expect("write temp bad image");
+        viewer.take_loaded(loader(&probe(bad.clone())));
+        let _ = fs::remove_file(&bad);
+        assert_eq!(viewer.loaded.as_ref().and_then(|l| l.dims), None);
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
     }
 }

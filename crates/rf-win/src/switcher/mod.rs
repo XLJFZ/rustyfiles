@@ -68,6 +68,14 @@ impl SwitchItem {
         self.minimized || self.suspended || self.other_desktop
     }
 
+    /// What the card is called: the window's title, or its program's name when it has none. `None` when neither is known.
+    pub fn shown_title(&self) -> Option<String> {
+        if !self.title.trim().is_empty() {
+            return Some(self.title.clone());
+        }
+        self.exe.as_ref()?.file_stem().map(|n| n.to_string_lossy().into_owned())
+    }
+
     /// Everything the icon can come from, best first (the dock's chain: the icon the program's Start menu shortcut was given, the
     /// app's own, then what its window set; issue 1434). A packaged app's program lies under `WindowsApps`, which the shell cannot read
     /// an icon from, so its package comes first and its program is not tried.
@@ -318,6 +326,17 @@ mod tests {
         i.suspended = false;
         i.other_desktop = true;
         assert!(i.no_live_picture());
+    }
+
+    #[test]
+    fn a_window_without_a_title_is_called_by_its_program() {
+        let mut i = item(None, Some(r"C:\Games\Launcher.exe"));
+        i.title = "Library".into();
+        assert_eq!(i.shown_title().as_deref(), Some("Library"));
+        i.title = "  ".into();
+        assert_eq!(i.shown_title().as_deref(), Some("Launcher"));
+        i.exe = None;
+        assert_eq!(i.shown_title(), None);
     }
 
     /// Read-only, on whatever is open: the list obeys its own contract.

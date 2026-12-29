@@ -626,7 +626,7 @@ impl RightIsland {
             let run = TextRun { len: s.len(), font: style_font.clone(), color: black(), background_color: None, underline: None, strikethrough: None };
             f32::from(ts.layout_line(s, px(size), &[run], None).width)
         };
-        let w = measure(&self.lines.time, plan::CLOCK_TIME_SIZE).max(measure(&self.lines.date, plan::CLOCK_DATE_SIZE)).ceil() + plan::CLOCK_PAD + 2.0;
+        let w = measure(&self.lines.time, plan::CLOCK_TIME_SIZE).max(measure(&self.lines.date, plan::CLOCK_DATE_SIZE)).ceil() + 2.0 * plan::CLOCK_PAD;
         self.clock_measure = Some((self.lines.time.clone(), self.lines.date.clone(), font, w));
     }
 
@@ -1052,7 +1052,7 @@ fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
         .child(Icon::new(icon).size(px(14. * k)).text_color(color));
     if let Some(p) = snap.percent {
         b = b.child(
-            div().text_size(px(9. * k)).line_height(px(10. * k)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color).child(SharedString::from(format!("{p}%"))),
+            div().text_size(px(9. * k)).line_height(px(10. * k)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color).child(SharedString::from(crate::i18n::pct(f32::from(p)))),
         );
     }
     b.into_any_element()
@@ -1445,7 +1445,7 @@ impl RightIsland {
 /// `dock_scroll_volume_overall`, the wheel over a dock icon both turn the system by this one rule (issue 3604).
 pub(super) fn turn_system_volume(notches: i32, step: u8) -> Option<(f32, bool)> {
     let now = rf_win::sysstatus::audio::snapshot().filter(|s| s.available)?;
-    let after = volume_after_notches(now.volume, notches, step);
+    let after = rf_win::sysstatus::audio::step_towards(now.volume, volume_after_notches(now.volume, notches, step), now.steps);
     let unmute = wheel_unmutes(now.muted, notches, after);
     // (the user's own change: HyperIsland shows it, as it does for the volume keys)
     super::hyperisland::sources::note_user_change();
@@ -1624,14 +1624,17 @@ impl Render for RightIsland {
         } else {
             (plan::CLOCK_H, vec![])
         };
-        let clock_w = self.clock_width();
+        // (its plate, the look of the button under the pointer, has the same room on both sides of the text. The block may be wider, for
+        // the room kept so that 9:59 -> 10:00 does not move the island: that rest is left empty before the plate, not inside it)
+        let clock_w = self.clock_measure.as_ref().map_or_else(|| self.clock_width(), |(_, _, _, w)| *w);
+        let clock_rest = self.clock_width() - clock_w;
         let clock = v_flex()
             .id("dock-clock")
             // (the gap after the separator that follows the buttons; without buttons there is no separator)
-            .when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(clock_w * k)))
+            .when(!vertical, |d| d.ml(px((clock_rest + if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP }) * k)).w(px(clock_w * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
             .h(px(clock_h * k))
-            .px(px(plan::CLOCK_PAD / 2.0 * k))
+            .px(px(if vertical { plan::CLOCK_PAD / 2.0 } else { plan::CLOCK_PAD } * k))
             .when(!vertical, |d| d.items_end()).when(vertical, |d| d.items_center())
             .justify_center()
             .rounded(px(8. * k))
@@ -1822,6 +1825,18 @@ mod tests {
 
     #[test]
     fn a_wheel_notch_over_the_volume_symbol_is_two_percent() {
+        // a device with few positions: the wheel gets from one end to the other, whatever the step
+        for steps in [2_u32, 5, 16, 33, 51, 65, 101] {
+            for step in [1_u8, 2, 5] {
+                for (notch, end) in [(-1, 0.0_f32), (1, 1.0)] {
+                    let mut v = 1.0 - end;
+                    for _ in 0..110 {
+                        v = rf_win::sysstatus::audio::step_towards(v, super::volume_after_notches(v, notch, step), steps);
+                    }
+                    assert_eq!(v, end, "{steps} positions, {step} % a notch");
+                }
+            }
+        }
         assert_eq!(super::volume_after_notches(0.40, 1, 2), 0.42);
         assert_eq!(super::volume_after_notches(0.40, -3, 2), 0.34);
         assert_eq!(super::volume_after_notches(0.99, 2, 2), 1.0);

@@ -206,9 +206,9 @@ fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, dates: &Dates) -
 
 // CONIN$/CONOUT$ and COM/LPT with a superscript ¹, ² or ³ are device names too, as archive
 // extraction already treats them in rf-archive's windows_safe().
-const RESERVED: [&str; 30] = [
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹",
+const RESERVED: [&str; 32] = [
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹",
     "LPT²", "LPT³",
 ];
 
@@ -891,7 +891,7 @@ mod tests {
     /// the way archive extraction already treats them; near names stay allowed.
     #[test]
     fn reserved_device_names_beyond_the_usual_list_are_refused() {
-        for name in ["CONIN$", "conout$.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] {
+        for name in ["CONIN$", "conout$.txt", "COM0", "lpt0.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] {
             assert_eq!(validate(name), Err(RenameError::Reserved), "{name}");
         }
         for name in ["COM10", "CONSOLE", "COM¹0"] {

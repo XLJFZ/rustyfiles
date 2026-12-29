@@ -46,7 +46,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::System::StationsAndDesktops::{
@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Interface};
 
-use super::capture::{Dirty, MonError, Monitor, Pumped, is_device_lost, locate, same_adapter};
+use super::capture::{self, ANOTHER_ADAPTER, AdapterId, Dirty, MonError, Monitor, Pumped, is_device_lost, locate};
 use super::cover;
 use super::crossproc::{self, Foreign};
 use super::geom::Rc;
@@ -185,7 +185,7 @@ fn ctx(what: &str, e: windows::core::Error) -> Fail {
     if is_device_lost(&e) { Fail::Device(format!("{what}: {e}")) } else { Fail::Window(format!("{what}: {e}")) }
 }
 
-/// The device-wide objects, made when the first window needs them and dropped when the last one is gone.
+/// The device-wide objects for one graphics adapter, made when a monitor on that adapter first needs glass and dropped once nothing uses it.
 struct Gfx {
     r: Renderer,
     factory: IDXGIFactory2,
@@ -193,17 +193,11 @@ struct Gfx {
     luid: LUID,
 }
 
-/// Whether the monitor hangs on the graphics adapter `luid`. An adapter that cannot be told is taken as another one.
-fn on_adapter_of(hmon: isize, luid: LUID) -> bool {
-    unsafe { locate(hmon) }.ok().and_then(|l| unsafe { l.adapter.GetDesc1() }.ok()).is_some_and(|d| same_adapter(d.AdapterLuid, luid))
-}
-
 impl Gfx {
-    /// On the adapter the monitor `hmon` is attached to (a duplication only works on the device of its own adapter).
-    unsafe fn new(hmon: isize) -> Result<Gfx, String> {
-        let l = locate(hmon).map_err(|e| format!("the window's monitor is not among the DXGI outputs: {e}"))?;
-        let luid = l.adapter.GetDesc1().map_err(|e| format!("adapter description: {e}"))?.AdapterLuid;
-        let gpu = Gpu::on_adapter(&l.adapter).map_err(|e| format!("cannot create the D3D11 device: {e}"))?;
+    /// On the given graphics adapter (each monitor is captured and drawn on its own adapter so hybrid-GPU laptops never copy frames across
+    /// GPUs, #2385, #4114).
+    unsafe fn from_adapter(adapter: &IDXGIAdapter1, luid: LUID) -> Result<Gfx, String> {
+        let gpu = Gpu::on_adapter(adapter).map_err(|e| format!("cannot create the D3D11 device: {e}"))?;
         let r = Renderer::new(gpu, false)?;
         let dxgi_dev: IDXGIDevice = r.g.dev.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
         let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev).map_err(|e| format!("cannot create the DirectComposition device: {e}"))?;
@@ -267,6 +261,7 @@ struct Target {
     /// Held so the visual outlives the target's root pointer.
     _visual: IDCompositionVisual,
     target: IDCompositionTarget,
+    adapter: AdapterId,
     w: u32,
     h: u32,
 }
@@ -293,7 +288,7 @@ impl Target {
         let target = gfx.dcomp.CreateTargetForHwnd(hwnd_of(hwnd), false).map_err(|e| ctx("creating the composition target", e))?;
         target.SetRoot(&visual).map_err(|e| ctx("setting the root visual", e))?;
         gfx.dcomp.Commit().map_err(|e| ctx("committing the composition", e))?;
-        let t = Target { sc, _visual: visual, target, w, h };
+        let t = Target { sc, _visual: visual, target, adapter: AdapterId::from_luid(gfx.luid), w, h };
         // both flip buffers must hold a cleared frame before the first draw, or DirectComposition may show uninitialised memory
         for _ in 0..2 {
             t.clear_and_present(gfx)?;
@@ -321,9 +316,12 @@ impl Target {
         Ok(())
     }
 
-    /// Takes the glass off the window. Errors do not matter: the window may be gone already.
-    unsafe fn remove(&self, gfx: &Gfx) {
+    /// Takes the glass off the window and commits the target's release so another adapter's composition device can bind the HWND (#4114).
+    /// Errors do not matter: the window may be gone already.
+    unsafe fn remove(self, gfx: &Gfx) {
         let _ = self.target.SetRoot(None::<&IDCompositionVisual>);
+        let _ = gfx.dcomp.Commit();
+        drop(self);
         let _ = gfx.dcomp.Commit();
     }
 }
@@ -373,9 +371,19 @@ impl WinGeo {
         self.dpi as f32 / 96.0
     }
 
-    /// Whether the window's backdrop comes (partly) from monitor `hmon`.
-    fn on(&self, hmon: isize) -> bool {
-        self.hmon == hmon || (hmon != 0 && self.also.contains(&hmon))
+    /// Whether the window's backdrop actually reads from monitor `hmon`: its primary monitor always, and a straddling `also` monitor
+    /// only when both monitors live on the same graphics adapter (cross-adapter mirrors are not bound in `draw_dirty`, #4114).
+    fn on(&self, hmon: isize, adapters: &BTreeMap<isize, AdapterId>) -> bool {
+        if self.hmon == hmon {
+            return true;
+        }
+        if hmon == 0 || !self.also.contains(&hmon) {
+            return false;
+        }
+        match (adapters.get(&self.hmon), adapters.get(&hmon)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
     }
 
     /// Every monitor its backdrop comes from.
@@ -648,6 +656,8 @@ struct Win {
     geo: Option<WinGeo>,
     target: Option<Target>,
     region: Option<Region>,
+    /// The graphics adapter `region` was allocated on (a window moving onto another GPU drops its old-device textures, #4114).
+    region_adapter: Option<AdapterId>,
     dirty: bool,
     presented: Option<Presented>,
     stats: Stats,
@@ -691,6 +701,7 @@ impl Win {
             geo: None,
             target: None,
             region: None,
+            region_adapter: None,
             dirty: true,
             presented: None,
             stats: Stats::new(Instant::now()),
@@ -828,6 +839,35 @@ impl Win {
         self.dirty = true;
         self.stale = true;
     }
+
+    /// Whether this window still holds a swap chain or backdrop pyramid on `adapter`.
+    fn uses_adapter(&self, adapter: AdapterId) -> bool {
+        self.target.as_ref().is_some_and(|t| t.adapter == adapter) || self.region_adapter == Some(adapter)
+    }
+
+    /// Drops any swap chain and backdrop pyramid created on another graphics adapter before drawing on `want` (#4114).
+    /// Returns whether any old-adapter resource was released.
+    fn detach_wrong_adapter(&mut self, gfxs: &BTreeMap<AdapterId, Gfx>, want: AdapterId) -> bool {
+        let mut switched = false;
+        if self.target.as_ref().is_some_and(|t| t.adapter != want) {
+            if let Some(t) = self.target.take() {
+                if let Some(old_gfx) = gfxs.get(&t.adapter) {
+                    unsafe { t.remove(old_gfx) };
+                }
+            }
+            switched = true;
+        }
+        if self.region_adapter.is_some_and(|a| a != want) {
+            self.region = None;
+            self.region_adapter = None;
+            switched = true;
+        }
+        if switched {
+            self.presented = None;
+            self.stale = true;
+        }
+        switched
+    }
 }
 
 /// The corner radius a window's glass is drawn with, device px: the one the app asked for, else the one the system cuts the window
@@ -904,6 +944,7 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
     let pad = region_pad(geo.scale());
     if !w.region.as_ref().is_some_and(|r| r.fits(geo.w, geo.h, pad)) {
         w.region = Some(Region::new(&gfx.r.g, geo.w, geo.h, pad).map_err(|e| ctx("creating the backdrop texture", e))?);
+        w.region_adapter = Some(AdapterId::from_luid(gfx.luid));
         w.stale = true; // the new texture is empty
     }
     let (Some(region), Some(target)) = (w.region.as_ref(), w.target.as_ref()) else { return Err(Fail::Window("lost its resources".into())) };
@@ -1076,7 +1117,12 @@ impl Reopen {
 
 struct Engine {
     rx: Receiver<Cmd>,
-    gfx: Option<Gfx>,
+    /// One D3D11 + DirectComposition device per graphics adapter, so a hybrid-GPU laptop captures and draws every monitor on its own GPU (#4114).
+    gfxs: BTreeMap<AdapterId, Gfx>,
+    /// Cached owning adapter per `HMONITOR`, used to skip cross-adapter straddling captures and preserve adapters with pending retries (#4114).
+    mon_adapters: BTreeMap<isize, AdapterId>,
+    /// When monitors whose adapter was not found are looked for again.
+    look_again: Instant,
     wins: BTreeMap<isize, Win>,
     mons: BTreeMap<isize, Monitor>,
     stats_on: bool,
@@ -1189,7 +1235,9 @@ impl Engine {
     fn new(rx: Receiver<Cmd>) -> Engine {
         Engine {
             rx,
-            gfx: None,
+            gfxs: BTreeMap::new(),
+            mon_adapters: BTreeMap::new(),
+            look_again: Instant::now(),
             wins: BTreeMap::new(),
             mons: BTreeMap::new(),
             stats_on: false,
@@ -1308,6 +1356,7 @@ impl Engine {
                 self.excl.detach(hwnd);
                 if let Some(w) = self.wins.remove(&hwnd) {
                     self.teardown(w);
+                    self.prune_unused_gfx();
                     // Only lift capture exclusion if the window was not already re-attached on the UI thread (e.g. a
                     // Start menu closed and quickly reopened before this queued Detach ran).
                     if !super::is_active(hwnd) {
@@ -1445,15 +1494,15 @@ impl Engine {
             let since = *w.idle_since.get_or_insert(now);
             if w.region.is_some() && rest::trim_due(now.saturating_duration_since(since)) {
                 w.region = None;
+                w.region_adapter = None;
                 w.stale = true;
                 dropped = true;
             }
         }
-        if dropped
-            && !self.wins.values().any(|w| w.active())
-            && let Some(gfx) = &self.gfx
-        {
-            unsafe { gfx.trim() };
+        if dropped && !self.wins.values().any(|w| w.active()) {
+            for gfx in self.gfxs.values() {
+                unsafe { gfx.trim() };
+            }
         }
     }
 
@@ -1526,10 +1575,9 @@ impl Engine {
             return;
         }
         self.warm_until = Some(Instant::now() + WARM_FOR);
-        if self.gfx.is_none() {
+        if self.gfxs.is_empty() {
             let hmon = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }.0 as isize;
-            self.gfx = unsafe { Gfx::new(hmon) }.ok();
-            self.warm_unchecked = self.gfx.is_some();
+            self.warm_unchecked = self.ensure_gfx(hmon).is_ok();
         }
     }
 
@@ -1757,7 +1805,10 @@ impl Engine {
         let Some(hmon) = self.wins.values().filter(|w| w.active()).find_map(|w| w.geo.map(|g| g.hmon)) else { return };
         let power = self.power;
         let tried = match wgc::access() {
-            Access::Allowed => self.gfx.as_ref().map(|gfx| unsafe { Monitor::open_session(&gfx.r.g, hmon, power, &self.excl) }),
+            Access::Allowed => match self.ensure_gfx(hmon) {
+                Ok(adapter) => self.gfxs.get(&adapter).map(|gfx| unsafe { Monitor::open_session(&gfx.r.g, hmon, power, &self.excl) }),
+                Err(why) => Some(Err(why)),
+            },
             other => Some(Err(other.why_not().unwrap_or("not allowed").to_string())),
         };
         match tried {
@@ -1780,6 +1831,7 @@ impl Engine {
     fn switch_to_session(&mut self, hmon: isize, first: Monitor) {
         self.mons.clear();
         self.mons.insert(hmon, first);
+        self.prune_unused_gfx(); // (a parked capture may have been the last use of its device)
         self.session_worked = true;
         self.reopen = Reopen::default();
         self.session_retry = None;
@@ -1819,11 +1871,47 @@ impl Engine {
         ready
     }
 
+    /// Monitors needed by active windows: each window's primary monitor `g.hmon`, plus any straddling `g.also` monitor on the same
+    /// graphics adapter (cross-adapter mirrors are discarded in `draw_dirty`, so capturing them would keep another GPU busy, #4114).
+    fn wanted_monitors(&self) -> BTreeSet<isize> {
+        let mut want = BTreeSet::new();
+        for g in self.wins.values().filter(|w| w.active()).filter_map(|w| w.geo) {
+            want.insert(g.hmon);
+            let Some(&main_adapter) = self.mon_adapters.get(&g.hmon) else { continue };
+            for m in g.also.iter().copied().filter(|&m| m != 0) {
+                if self.mon_adapters.get(&m) == Some(&main_adapter) {
+                    want.insert(m);
+                }
+            }
+        }
+        want
+    }
+
     /// One capture per monitor that has an ACTIVE window (shown and not covered); none for the others. A capture whose glass is no
     /// longer seen is kept for `SESSION_GRACE` (and not used), then closed, and opened again when a glass needs it. The first one made
     /// also decides the backend.
     fn sync_monitors(&mut self) {
-        let want: BTreeSet<isize> = self.wins.values().filter(|w| w.active()).filter_map(|w| w.geo).flat_map(|g| g.monitors().collect::<Vec<_>>()).collect();
+        // Resolve the adapter of any active window's primary or straddling monitor not yet cached (without creating a D3D11 device for
+        // cross-adapter straddling monitors, #4114). One that is not found (it wakes up, the desktop is locked) is not looked for on
+        // every turn: that lists all graphics cards.
+        let now = Instant::now();
+        let unknown: Vec<isize> = self
+            .wins
+            .values()
+            .filter(|w| w.active())
+            .filter_map(|w| w.geo)
+            .flat_map(|g| g.monitors().collect::<Vec<_>>())
+            .filter(|hmon| now >= self.look_again && !self.mon_adapters.contains_key(hmon))
+            .collect();
+        for hmon in unknown {
+            match unsafe { capture::adapter_of(hmon) } {
+                Ok(a) => {
+                    self.mon_adapters.insert(hmon, a);
+                }
+                Err(_) => self.look_again = now + Duration::from_millis(250),
+            }
+        }
+        let want = self.wanted_monitors();
         let open: Vec<isize> = self.mons.keys().copied().collect();
         let change = self.parked.update(&open, &want, Instant::now(), SESSION_GRACE);
         for k in change.resumed {
@@ -1833,9 +1921,14 @@ impl Engine {
                 m.resume();
             }
         }
-        for k in change.expired {
+        for k in &change.expired {
             log::debug!("glass: no glass on monitor {k:#x} is seen: its capture is closed");
-            self.mons.remove(&k);
+            self.mons.remove(k);
+            self.mon_adapters.remove(k);
+        }
+        // (with a second device on every turn: a window may have left its card before a capture there could be opened)
+        if !change.expired.is_empty() || self.gfxs.len() > 1 {
+            self.prune_unused_gfx();
         }
         let now = Instant::now();
         // A capture opened while the lock screen (or a secure desktop) is the input desktop is made from the wrong desktop and never
@@ -1848,33 +1941,65 @@ impl Engine {
             if self.mons.contains_key(&hmon) || !self.reopen.due(hmon, now) {
                 continue;
             }
-            if std::mem::take(&mut self.warm_unchecked) && self.gfx.as_ref().is_some_and(|g| !on_adapter_of(hmon, g.luid)) {
-                self.gfx = None; // made ahead on the first screen's adapter, and this screen hangs on another one
-            }
-            if self.gfx.is_none() {
-                match unsafe { Gfx::new(hmon) } {
-                    Ok(g) => self.gfx = Some(g),
-                    Err(why) => {
-                        self.fail_on_monitor(hmon, &why);
-                        continue;
-                    }
+            let adapter = match self.ensure_gfx(hmon) {
+                Ok(a) => a,
+                // (a display that wakes up or changes its mode is not among the outputs for a moment, see `open_monitor`)
+                Err(why) if self.mode == CaptureMode::Session && self.session_worked && self.reopen.failed(hmon, now) == Retry::Later => {
+                    log::info!("glass: monitor {hmon:#x} could not be found ({why}); trying again shortly");
+                    continue;
                 }
+                Err(why) => {
+                    self.fail_on_monitor(hmon, &why);
+                    continue;
+                }
+            };
+            if std::mem::take(&mut self.warm_unchecked) {
+                self.prune_unused_gfx(); // made ahead on the first screen's card, and this screen may hang on another one
             }
             if self.mode == CaptureMode::Off {
-                self.choose_backend(hmon);
+                self.choose_backend(hmon, adapter);
                 if self.mons.contains_key(&hmon) {
                     continue;
                 }
             }
-            self.open_monitor(hmon);
+            self.open_monitor(hmon, adapter);
         }
+    }
+
+    /// Finds the graphics adapter that drives `hmon` and creates its D3D11 + DirectComposition device if not open yet (#4114).
+    fn ensure_gfx(&mut self, hmon: isize) -> Result<AdapterId, String> {
+        let l = unsafe { locate(hmon) }.map_err(|e| format!("the window's monitor is not among the DXGI outputs: {e}"))?;
+        let luid = unsafe { l.adapter.GetDesc1() }.map_err(|e| format!("adapter description: {e}"))?.AdapterLuid;
+        let id = AdapterId::from_luid(luid);
+        self.mon_adapters.insert(hmon, id);
+        if !self.gfxs.contains_key(&id) {
+            let g = unsafe { Gfx::from_adapter(&l.adapter, luid) }?;
+            self.gfxs.insert(id, g);
+        }
+        Ok(id)
+    }
+
+    /// Whether `adapter`'s device must stay allocated: an open capture uses it, a window holds a swap chain or backdrop pyramid on it,
+    /// or an active window is waiting on a pending capture retry for a monitor on it (#4114).
+    fn adapter_needed(&self, adapter: AdapterId) -> bool {
+        if self.mons.values().any(|m| m.adapter() == adapter) || self.wins.values().any(|w| w.uses_adapter(adapter)) {
+            return true;
+        }
+        let want = self.wanted_monitors();
+        want.iter().any(|hmon| self.mon_adapters.get(hmon) == Some(&adapter))
+    }
+
+    /// Drops devices for adapters that nothing needs any more (lets an idle dGPU sleep once its capture and window resources are gone).
+    fn prune_unused_gfx(&mut self) {
+        let keep: BTreeSet<AdapterId> = self.gfxs.keys().copied().filter(|&a| self.adapter_needed(a)).collect();
+        self.gfxs.retain(|a, _| keep.contains(a));
     }
 
     /// Picks the backend, once per start of the engine: a capture session when the border-free capture is allowed and a session on this
     /// first monitor can be made and offers the exclusion list (that session is then the monitor's capture), Desktop Duplication with
     /// the display-affinity exclusion otherwise.
-    fn choose_backend(&mut self, hmon: isize) {
-        let Some(gfx) = self.gfx.as_ref() else { return };
+    fn choose_backend(&mut self, hmon: isize, adapter: AdapterId) {
+        let Some(gfx) = self.gfxs.get(&adapter) else { return };
         let power = self.power;
         let access = wgc::access();
         // a system that says no is a decision, a session that fails with the permission there is a failure that may pass
@@ -1916,6 +2041,7 @@ impl Engine {
             log::info!("glass: a capture session will be tried again in {} s, and every {} s after the first minutes", super::retry::PAUSES[0].as_secs(), super::retry::LAST_PAUSE.as_secs());
         }
         self.mons.clear();
+        self.prune_unused_gfx(); // (a parked capture may have been the last use of its device)
         let keys: Vec<isize> = self.wins.keys().copied().collect();
         for k in keys {
             if let Err(e) = super::set_affinity(k, true) {
@@ -1993,15 +2119,21 @@ impl Engine {
 
     /// Opens the capture of a monitor with the backend that was chosen. A session that cannot be made switches everything to Desktop
     /// Duplication; a monitor Desktop Duplication cannot use makes its windows fail.
-    fn open_monitor(&mut self, hmon: isize) {
+    fn open_monitor(&mut self, hmon: isize, adapter: AdapterId) {
         if self.mode == CaptureMode::Session {
             let power = self.power;
-            let opened = self.gfx.as_ref().map(|gfx| unsafe { Monitor::open_session(&gfx.r.g, hmon, power, &self.excl) });
+            let opened = self.gfxs.get(&adapter).map(|gfx| unsafe { Monitor::open_session(&gfx.r.g, hmon, power, &self.excl) });
             match opened {
                 Some(Ok(m)) => {
                     self.mons.insert(hmon, m);
                     self.session_worked = true;
                     self.reopen.opened(hmon);
+                    return;
+                }
+                // A monitor/adapter mismatch is not a capture-session backend failure: do not stall on reopen pauses or downgrade the whole
+                // process to Desktop Duplication (#4114).
+                Some(Err(why)) if why == ANOTHER_ADAPTER => {
+                    self.fail_on_monitor(hmon, &why);
                     return;
                 }
                 // Sessions worked in this run: this failure is probably a passing one (a display waking up, a mode change). The
@@ -2014,8 +2146,11 @@ impl Engine {
                 None => return,
             }
         }
-        let Some(luid) = self.gfx.as_ref().map(|g| g.luid) else { return };
-        match unsafe { Monitor::open(hmon, luid) } {
+        // (a window that failed while the backend changed may have taken the last use of the device with it: the next turn makes it again)
+        if !self.gfxs.contains_key(&adapter) {
+            return;
+        }
+        match unsafe { Monitor::open(hmon, adapter.to_luid()) } {
             Ok(m) => {
                 self.mons.insert(hmon, m);
             }
@@ -2055,7 +2190,7 @@ impl Engine {
     /// Takes the frames the monitors have. Returns whether a wait for a frame happened (the turn did not spin).
     fn pump(&mut self) -> bool {
         self.throttle = None;
-        if self.gfx.is_none() {
+        if self.gfxs.is_empty() {
             return false;
         }
         let now = Instant::now();
@@ -2064,6 +2199,9 @@ impl Engine {
         }
         if self.mode == CaptureMode::Session {
             self.scan_foreign(now);
+        }
+        if self.gfxs.is_empty() {
+            return false;
         }
         if let Some(until) = self.zoom_hold {
             if now < until {
@@ -2075,7 +2213,6 @@ impl Engine {
                 m.resume();
             }
         }
-        let Some(gfx) = self.gfx.as_ref() else { return false };
         let zoomed: Vec<(isize, bool)> = self.wins.iter().filter(|(_, w)| w.active() && w.had_picture).filter_map(|(h, w)| Some((*h, w.geo?.maximized))).collect();
         for m in self.mons.values_mut() {
             m.watch_zoom(&zoomed);
@@ -2085,16 +2222,18 @@ impl Engine {
             self.excl.poll_extras(wgc::probe_window);
             self.excl.settle(now, wgc::is_window);
         }
-        // only monitors with a glass that is seen are looked at; the others hold their session for a while (`parked`)
-        let in_use: BTreeSet<isize> = self.wins.values().filter(|w| w.active()).filter_map(|w| w.geo).flat_map(|g| g.monitors().collect::<Vec<_>>()).collect();
+        // only monitors with a glass that is seen (and same-adapter straddling mirrors) are looked at; the others stay parked
+        let in_use = self.wanted_monitors();
         let mut budget = self.frame_wait_ms(); // the first monitor that is waited on waits, the others only look
         // A frame on another monitor ends that wait too, or a long quiet wait (`quiet_wait_ms`) would delay the notice of it by as much.
         // With one monitor this is an empty list and costs nothing.
         let others: Vec<Receiver<()>> = if in_use.len() > 1 { self.mons.iter().filter(|(h, _)| in_use.contains(h)).filter_map(|(_, m)| m.wake().cloned()).collect() } else { Vec::new() };
         let mut waited = false;
-        let mut errors: Vec<(isize, MonError)> = vec![];
+        let mut errors: Vec<(isize, AdapterId, MonError)> = vec![];
         let mut fresh: Vec<(isize, Dirty)> = vec![];
         for (&hmon, m) in self.mons.iter_mut().filter(|(h, _)| in_use.contains(h)) {
+            let adapter = m.adapter();
+            let Some(gfx) = self.gfxs.get(&adapter) else { continue };
             match unsafe { m.pump(&gfx.r.g, budget, &self.excl, Some(&self.rx), &others) } {
                 Ok(Pumped::NoWait) => {}
                 Ok(Pumped::Waited { frame, image, dirty }) => {
@@ -2115,7 +2254,7 @@ impl Engine {
                         fresh.push((hmon, dirty));
                     }
                 }
-                Err(e) => errors.push((hmon, e)),
+                Err(e) => errors.push((hmon, adapter, e)),
             }
         }
         // a Desktop Duplication monitor that is leaving its frames alone says for how long: the turn then waits exactly that
@@ -2127,10 +2266,10 @@ impl Engine {
             let Some(r) = self.mons.get(&hmon).map(|m| m.rect()) else { continue };
             self.note_fresh(hmon, r, &dirty);
         }
-        for (hmon, e) in errors {
+        for (hmon, adapter, e) in errors {
             match e {
                 MonError::Device(why) => {
-                    self.fail_all(&why);
+                    self.fail_adapter(adapter, &why);
                     return waited;
                 }
                 MonError::Monitor(why) => self.fail_on_monitor(hmon, &why),
@@ -2150,8 +2289,9 @@ impl Engine {
     /// ordinary desktop would keep the loop at its short wait for ever instead of 20 turns a second.
     fn note_fresh(&mut self, hmon: isize, r: RECT, dirty: &Dirty) -> bool {
         let mut touched = false;
+        let adapters = &self.mon_adapters;
         for w in self.wins.values_mut().filter(|w| w.active()) {
-            let Some(g) = w.geo.filter(|g| g.on(hmon)) else { continue };
+            let Some(g) = w.geo.filter(|g| g.on(hmon, adapters)) else { continue };
             if dirty.touches(g.x - r.left, g.y - r.top, g.w, g.h, region_pad(g.scale())) {
                 w.restale();
                 touched = true;
@@ -2168,6 +2308,7 @@ impl Engine {
         let gap = rest::gap_for(rest::behind_fps());
         let todo: Vec<isize> =
             self.wins.values().filter(|w| w.active() && w.dirty && (w.draw_due(now, gap) || w.lens_on_old_backdrop(true))).map(|w| w.hwnd).collect();
+        let mut switched_any = false;
         for k in todo {
             // A short-lived popup or backdrop can be destroyed on the UI thread between `measure_all` and `draw_dirty`
             // (e.g. while `sync_monitors` runs): drop it before allocating a swap chain and composition target for a dead handle.
@@ -2175,7 +2316,6 @@ impl Engine {
                 self.drop_gone(k);
                 continue;
             }
-            let Some(gfx) = self.gfx.as_ref() else { return };
             let Some(w) = self.wins.get_mut(&k) else { continue };
             let looked = w.stale;
             let Some(hmon) = w.geo.map(|g| g.hmon) else { continue };
@@ -2184,19 +2324,31 @@ impl Engine {
                 continue;
             }
             let Some(mon) = self.mons.get(&hmon) else { continue };
+            let adapter = mon.adapter();
+            let Some(gfx) = self.gfxs.get(&adapter) else { continue };
             // Pure reuse draws (shape/effects/lens changes on an already-prepared backdrop) do not read a fresh screen capture,
             // so allow them while a WGC exclusion-list update briefly clears `has_image` (e.g. detaching a backdrop while unclipping an island).
             // (the last backdrop has to be there and of this size, or the draw would make a new one from a picture that is missing)
-            let kept = w.region.is_some() && w.geo.zip(w.presented).is_some_and(|(g, p)| (g.w, g.h) == (p.geo.w, p.geo.h));
+            let kept = w.region.is_some()
+                && w.region_adapter == Some(adapter)
+                && w.target.as_ref().is_some_and(|t| t.adapter == adapter)
+                && w.geo.zip(w.presented).is_some_and(|(g, p)| (g.w, g.h) == (p.geo.w, p.geo.h));
             let owed = w.stale && kept && w.lens_on_old_backdrop(!w.draw_due(now, gap) || !mon.has_image());
             if !owed && !w.draw_due(now, gap) {
                 continue; // it waits for its turn after all
             }
-            let reuse_ok = (!w.stale || owed) && w.presented.is_some() && mon.mirror().is_some();
+            let reuse_ok = (!w.stale || owed)
+                && w.presented.is_some()
+                && mon.mirror().is_some()
+                && w.target.as_ref().is_some_and(|t| t.adapter == adapter);
             if !mon.has_image() && !reuse_ok {
                 continue; // dirty stays; drawn as soon as the first picture of the screen is in
             }
-            // the other monitors the window reaches onto, when their picture is in (a missing one leaves its part to the edge pixels)
+            // A window that crossed onto a monitor driven by another GPU releases its old swap chain and backdrop pyramid before binding
+            // the new adapter's composition target (#4114).
+            switched_any |= w.detach_wrong_adapter(&self.gfxs, adapter);
+            // the other monitors the window reaches onto, when their picture is in and on the SAME D3D11 device (a missing or cross-GPU
+            // one leaves its part to the edge pixels)
             let others: Vec<&Monitor> = w
                 .geo
                 .map(|g| g.also)
@@ -2204,7 +2356,7 @@ impl Engine {
                 .iter()
                 .filter(|&&m| m != 0 && !self.parked.is_parked(m))
                 .filter_map(|m| self.mons.get(m))
-                .filter(|m| m.has_image())
+                .filter(|m| m.has_image() && m.adapter() == adapter)
                 .collect();
             if owed {
                 w.stale = false;
@@ -2225,10 +2377,12 @@ impl Engine {
                     self.handle_window_draw_error(k, &why, alive);
                 }
                 Err(Fail::Device(why)) => {
-                    self.fail_all(&why);
-                    return;
+                    self.fail_adapter(adapter, &why);
                 }
             }
+        }
+        if switched_any {
+            self.prune_unused_gfx();
         }
     }
 
@@ -2270,10 +2424,13 @@ impl Engine {
         }
         if now.duration_since(self.last_device_check) >= DEVICE_CHECK_EVERY {
             self.last_device_check = now;
-            if let Some(gfx) = &self.gfx
-                && let Err(e) = unsafe { gfx.r.g.dev.GetDeviceRemovedReason() }
-            {
-                self.fail_all(&format!("the graphics device was removed: {e}"));
+            let lost: Vec<(AdapterId, String)> = self
+                .gfxs
+                .iter()
+                .filter_map(|(&id, gfx)| unsafe { gfx.r.g.dev.GetDeviceRemovedReason() }.err().map(|e| (id, format!("the graphics device was removed: {e}"))))
+                .collect();
+            for (id, why) in lost {
+                self.fail_adapter(id, &why);
             }
         }
         if self.mode == CaptureMode::Session
@@ -2313,10 +2470,14 @@ impl Engine {
     }
 
     /// Takes the glass off a window that leaves the engine.
-    fn teardown(&self, w: Win) {
-        if let (Some(t), Some(gfx)) = (&w.target, &self.gfx) {
-            unsafe { t.remove(gfx) };
+    fn teardown(&self, mut w: Win) {
+        if let Some(t) = w.target.take() {
+            if let Some(gfx) = self.gfxs.get(&t.adapter) {
+                unsafe { t.remove(gfx) };
+            }
         }
+        w.region = None;
+        w.region_adapter = None;
     }
 
     /// Drops a window that was destroyed on another thread: nothing left to restore on it, no fallback warning, and its state
@@ -2326,6 +2487,7 @@ impl Engine {
         self.wins.remove(&hwnd);
         self.excl.detach(hwnd);
         super::forget(hwnd);
+        self.prune_unused_gfx();
     }
 
     /// Handles a per-window draw error: if the window was destroyed between `measure_all` and `draw` (for example
@@ -2343,6 +2505,7 @@ impl Engine {
         self.excl.detach(hwnd);
         if let Some(w) = self.wins.remove(&hwnd) {
             self.teardown(w);
+            self.prune_unused_gfx();
         }
         log::warn!("glass: window {hwnd:#x} falls back: {why}");
         super::fail(hwnd, why);
@@ -2354,14 +2517,28 @@ impl Engine {
             self.fail_window(k, why);
         }
         self.mons.remove(&hmon);
+        self.mon_adapters.remove(&hmon);
+        self.prune_unused_gfx();
     }
 
-    fn fail_all(&mut self, why: &str) {
-        let all: Vec<isize> = self.wins.keys().copied().collect();
-        for k in all {
+    /// One graphics adapter's device was lost: fail only the windows and monitors tied to that adapter, leaving other GPUs running (#4114).
+    fn fail_adapter(&mut self, adapter: AdapterId, why: &str) {
+        let affected_mons: BTreeSet<isize> = self.mons.iter().filter(|(_, m)| m.adapter() == adapter).map(|(&h, _)| h).collect();
+        let victims: Vec<isize> = self
+            .wins
+            .values()
+            .filter(|w| w.uses_adapter(adapter) || w.geo.is_some_and(|g| affected_mons.contains(&g.hmon)))
+            .map(|w| w.hwnd)
+            .collect();
+        for k in victims {
             self.fail_window(k, why);
         }
-        self.drop_all();
+        self.mons.retain(|h, _| !affected_mons.contains(h));
+        self.mon_adapters.retain(|_, a| *a != adapter);
+        self.gfxs.remove(&adapter);
+        if self.gfxs.is_empty() && self.wins.is_empty() {
+            self.release_gfx();
+        }
     }
 
     fn drop_all(&mut self) {
@@ -2372,7 +2549,7 @@ impl Engine {
         self.release_gfx();
     }
 
-    /// Lets go of the captures and the device. The next device made chooses the backend anew.
+    /// Lets go of the captures and the devices. The next device made chooses the backend anew.
     fn release_gfx(&mut self) {
         self.warm_unchecked = false;
         self.mons.clear();
@@ -2383,7 +2560,8 @@ impl Engine {
         self.reveal_until = None;
         super::set_revealing(false);
         self.reveal = None;
-        self.gfx = None;
+        self.gfxs.clear();
+        self.mon_adapters.clear();
         self.access_job = None;
         self.mode = CaptureMode::Off;
         set_mode(CaptureMode::Off);
@@ -2817,7 +2995,7 @@ mod tests {
         let mut e = Engine::new(rx);
         e.wins.insert(1, Win::new(1, GlassOptions::window(true)));
         e.warm();
-        assert!(e.warm_until.is_none() && e.gfx.is_none() && !e.warm_unchecked);
+        assert!(e.warm_until.is_none() && e.gfxs.is_empty() && !e.warm_unchecked);
     }
 
     /// A window opening under another one gets its first frame (the app keeps it off the screen until then); once open it is covered.
@@ -3299,6 +3477,128 @@ mod tests {
         e.command(Cmd::LookChanged);
         assert_eq!(e.turns.commands.get("care"), Some(&2));
         assert_eq!(e.turns.commands.get("look"), Some(&1));
+    }
+
+    /// Moving a window onto a monitor driven by another graphics adapter drops its old-adapter state so it redraws cleanly on the new
+    /// device, while staying on the same adapter leaves its cached state intact (#4114).
+    #[test]
+    fn moving_across_adapters_resets_cached_window_state_and_failing_one_adapter_spares_others() {
+        let a = AdapterId { low: 1, high: 0 };
+        let b = AdapterId { low: 2, high: 0 };
+        let gfxs = BTreeMap::new();
+
+        let mut w = settled_window(1, geo_at(0, 0, 1910, 979, 10));
+        w.region_adapter = Some(a);
+        assert!(w.uses_adapter(a) && !w.uses_adapter(b));
+
+        // Same adapter: nothing reset
+        assert!(!w.detach_wrong_adapter(&gfxs, a));
+        assert_eq!(w.region_adapter, Some(a));
+        assert!(w.presented.is_some() && !w.stale);
+
+        // Different adapter: old-adapter state cleared so the next draw recreates resources on the new adapter
+        assert!(w.detach_wrong_adapter(&gfxs, b));
+        assert_eq!(w.region_adapter, None);
+        assert!(w.presented.is_none() && w.stale);
+
+        // Losing adapter A fails only the window on adapter A, leaving the window on adapter B untouched
+        let (win_a, win_b) = (0x7e57_0101isize, 0x7e57_0102isize);
+        {
+            let mut st = super::super::states();
+            st.insert(win_a, GlassState::Running);
+            st.insert(win_b, GlassState::Running);
+        }
+        let mut e = idle_engine(CaptureMode::Session);
+        let mut wa = settled_window(win_a, geo_at(0, 0, 400, 300, 10));
+        wa.region_adapter = Some(a);
+        let mut wb = settled_window(win_b, geo_at(2000, 0, 400, 300, 20));
+        wb.region_adapter = Some(b);
+        e.wins.insert(win_a, wa);
+        e.wins.insert(win_b, wb);
+        e.fail_adapter(a, "device removed");
+        assert!(!e.wins.contains_key(&win_a) && e.wins.contains_key(&win_b));
+        assert!(matches!(super::super::state(win_a), GlassState::Failed(_)));
+        assert_eq!(super::super::state(win_b), GlassState::Running);
+        super::super::forget(win_a);
+        super::super::forget(win_b);
+    }
+
+    /// A window straddling onto a monitor of another GPU never asks to capture that monitor or redraws on its frames, while a
+    /// same-adapter straddling monitor (or one with its own window) is still captured and kept fresh (#4114).
+    #[test]
+    fn cross_adapter_straddling_skips_capture_and_freshness_while_same_adapter_keeps_both() {
+        let a = AdapterId { low: 1, high: 0 };
+        let b = AdapterId { low: 2, high: 0 };
+        let (mon_a1, mon_a2, mon_b) = (10isize, 11isize, 20isize);
+
+        let mut e = idle_engine(CaptureMode::Session);
+        e.mon_adapters.insert(mon_a1, a);
+        e.mon_adapters.insert(mon_a2, a);
+        e.mon_adapters.insert(mon_b, b);
+
+        // Window 1 on mon_a1 straddles both mon_a2 (same adapter A) and mon_b (other adapter B)
+        let mut geo1 = geo_at(1800, 100, 400, 300, mon_a1);
+        geo1.also = [mon_a2, mon_b];
+        e.wins.insert(1, settled_window(1, geo1));
+
+        assert_eq!(e.wanted_monitors(), BTreeSet::from([mon_a1, mon_a2]), "only same-adapter straddling monitors are wanted");
+
+        // A frame on mon_b must not mark window 1 stale or count as activity
+        let mon_b_rect = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert!(!e.note_fresh(mon_b, mon_b_rect, &Dirty::All));
+        assert!(!e.wins[&1].dirty && !e.wins[&1].stale);
+        assert!(e.last_activity.elapsed() > QUIET_AFTER);
+
+        // A frame on mon_a2 (same adapter) DOES mark window 1 stale
+        let mon_a2_rect = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert!(e.note_fresh(mon_a2, mon_a2_rect, &Dirty::All));
+        assert!(e.wins[&1].dirty && e.wins[&1].stale);
+
+        // If another window actually lives on mon_b, mon_b IS wanted and receives freshness, while window 1 still ignores mon_b
+        e.wins.get_mut(&1).unwrap().dirty = false;
+        e.wins.get_mut(&1).unwrap().stale = false;
+        e.wins.insert(2, settled_window(2, geo_at(2100, 100, 400, 300, mon_b)));
+        assert_eq!(e.wanted_monitors(), BTreeSet::from([mon_a1, mon_a2, mon_b]));
+        assert!(e.note_fresh(mon_b, mon_b_rect, &Dirty::All));
+        assert!(!e.wins[&1].dirty && !e.wins[&1].stale, "window 1 still discards mon_b");
+        assert!(e.wins[&2].dirty && e.wins[&2].stale, "window 2 on mon_b is marked stale");
+    }
+
+    /// An adapter stays needed while a window still owns resources on it or while an active window has a pending capture retry on it,
+    /// and stops being needed as soon as that hidden window detaches even if another adapter stays busy (#4114).
+    #[test]
+    fn adapter_liveness_tracks_window_resources_and_pending_retries() {
+        let a = AdapterId { low: 1, high: 0 };
+        let b = AdapterId { low: 2, high: 0 };
+        let (mon_a, mon_b) = (10isize, 20isize);
+
+        let mut e = idle_engine(CaptureMode::Session);
+        e.mon_adapters.insert(mon_a, a);
+        e.mon_adapters.insert(mon_b, b);
+
+        // Hidden window on adapter A (capture already expired) + active window on adapter B
+        let mut wa = settled_window(1, geo_at(0, 0, 400, 300, mon_a));
+        wa.visible = false;
+        wa.region_adapter = Some(a);
+        let mut wb = settled_window(2, geo_at(2000, 0, 400, 300, mon_b));
+        wb.region_adapter = Some(b);
+        e.wins.insert(1, wa);
+        e.wins.insert(2, wb);
+
+        assert!(e.adapter_needed(a), "retained while hidden window holds resources on adapter A");
+        assert!(e.adapter_needed(b));
+
+        // Closing the hidden window releases adapter A even though window 2 stays open on adapter B
+        e.command(Cmd::Detach { hwnd: 1 });
+        assert!(!e.adapter_needed(a), "adapter A is no longer needed once its last window detaches");
+        assert!(e.adapter_needed(b));
+
+        // A pending reopen retry for an active window's monitor keeps its adapter alive until the retry finishes or the window goes away
+        e.wins.insert(3, settled_window(3, geo_at(0, 0, 400, 300, mon_a)));
+        assert_eq!(e.reopen.failed(mon_a, Instant::now()), Retry::Later);
+        assert!(e.adapter_needed(a), "pending capture retry on mon_a keeps adapter A alive");
+        e.wins.get_mut(&3).unwrap().visible = false;
+        assert!(!e.adapter_needed(a), "once no active window wants mon_a and no resources remain, adapter A can be pruned");
     }
 
     /// DirectComposition returns `E_INVALIDARG` (`0x80070057`) when `CreateTargetForHwnd` is given a window that was destroyed

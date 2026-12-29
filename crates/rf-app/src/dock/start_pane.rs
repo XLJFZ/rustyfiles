@@ -118,7 +118,7 @@ pub(super) fn kind_of(entry: &Entry) -> Kind {
             Target::Web { .. } => Kind::Web,
             Target::RecycleBin => Kind::Folder,
             Target::Setting { .. } => Kind::Setting,
-            Target::Calc { .. } => Kind::Answer,
+            Target::Calc { .. } | Target::Command { .. } => Kind::Answer,
         },
     }
 }
@@ -202,6 +202,7 @@ impl StartView {
                 pinned_start: self.pins.is_pinned(id),
                 pinned_dock: self.detail.pinned_dock,
                 no_dock_pin: self.detail.loaded && !self.detail.can_pin_dock,
+                shortcut: startpins::own_link(id).is_some(),
                 ..Default::default()
             },
             // (a file, a folder or a program file that is an installed app's own program: the pin a Start tile can hold
@@ -428,6 +429,7 @@ impl StartView {
                     glyph(L::Search),
                     Some(web_engine_name(cx.global::<Settings>().web_search).to_string()),
                 ),
+                Target::Command { does } => (item.title.clone().into(), glyph(does.icon()), Some(item.detail.clone())),
                 Target::RecycleBin => (item.title.clone().into(), glyph(L::Trash), (!item.detail.is_empty()).then(|| item.detail.clone())),
                 // (the sum under its answer: "Copy to clipboard" is the action below)
                 Target::Calc { .. } => (item.title.clone().into(), glyph(L::Copy), Some(self.query.trim().to_string())),
@@ -570,7 +572,7 @@ mod tests {
     fn the_actions_of_a_kind_can_be_told_apart() {
         crate::dock_page::while_turkish(|| {
             for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
-                for f in [pane::Facts::default(), pane::Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, pin_start: true }] {
+                for f in [pane::Facts::default(), pane::Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, shortcut: false, pin_start: true }] {
                     let acts = pane::actions(kind, f);
                     let labels: std::collections::HashSet<&str> = acts.iter().map(|a| face(*a, kind).1).collect();
                     assert_eq!(labels.len(), acts.len(), "{kind:?}");

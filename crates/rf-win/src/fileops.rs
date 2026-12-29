@@ -792,7 +792,15 @@ pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 }
 
 pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
-    let p = unique_name(dir, name, ".txt");
+    make_file(dir, unique_name(dir, name, ".txt"))
+}
+
+/// An empty file called exactly `name`; an error when there is one.
+pub fn new_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    make_file(dir, dir.join(name))
+}
+
+fn make_file(dir: &Path, p: PathBuf) -> anyhow::Result<PathBuf> {
     match std::fs::OpenOptions::new().write(true).create_new(true).open(exact(&p)) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, false)?,
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),

@@ -92,6 +92,11 @@ extension AppSettings {
         set { store(newValue, "slowClickRename") }
     }
 
+    static var renameKeepCaret: Bool {
+        get { flag("renameKeepCaret", false) }
+        set { store(newValue, "renameKeepCaret") }
+    }
+
     /// Letters typed in a folder go to the filter box instead of selecting the item they start (Windows' type_to_filter).
     static var typeToFilter: Bool {
         get { flag("typeToFilter", false) }

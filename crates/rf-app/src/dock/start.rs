@@ -202,6 +202,10 @@ pub struct StartView {
 
     // the data
     apps: Arc<Vec<AppEntry>>,
+    pub(super) search_home: bool,
+    suggestions: home::Suggestions,
+    suggestion_cursor: Option<Spot>,
+    suggestion_scroll: ScrollHandle,
     rows: Vec<Row>,
     /// The list `apps` was made from (a newer list from the shell is sorted again).
     source: Option<Arc<Vec<AppEntry>>>,
@@ -505,6 +509,13 @@ fn set_pin(pins: &mut PinFile, app: &AppEntry, pin: bool) -> bool {
     }
 }
 
+/// Record only a choice, never each edit. As in Quick Search, keep web queries, addresses and calculations out of history.
+fn keep_search(enabled: bool, query: &str, target: &Target) -> bool {
+    let q = query.trim();
+    enabled && !q.is_empty() && q.len() <= 256 && !q.contains(char::is_control)
+        && matches!(target, Target::App { .. } | Target::Path { .. } | Target::Setting { .. } | Target::RecycleBin)
+}
+
 impl StartView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder_for(FieldAt::Top)));
@@ -523,6 +534,10 @@ impl StartView {
             notice: None,
             quiet_until: Instant::now(),
             apps: Arc::new(Vec::new()),
+            search_home: false,
+            suggestions: home::Suggestions::default(),
+            suggestion_cursor: None,
+            suggestion_scroll: ScrollHandle::new(),
             rows: Vec::new(),
             source: None,
             apps_ready: false,
@@ -635,6 +650,9 @@ impl StartView {
         // (the panel always opens on its home page, at the first page of the pins, with the keyboard nowhere in particular)
         self.page = Page::Home;
         self.overview = cx.global::<Settings>().dock_start_app_overview;
+        self.search_home = super::panel::search_requested(cx);
+        self.suggestion_cursor = None;
+        self.suggestion_scroll.set_offset(point(px(0.), px(0.)));
         self.dims = dims(cx);
         self.alphabet = None;
         self.spot = None;
@@ -660,6 +678,11 @@ impl StartView {
         self.closing = false;
         self.anim = None;
         super::panel::set_typed(&self.query, cx);
+        let search = super::panel::search_requested(cx);
+        if search != self.search_home {
+            self.switch_home(search, window, cx);
+            return;
+        }
         if search::wants_files(&self.query) {
             self.run_local(cx);
             self.request_files(cx);
@@ -683,9 +706,33 @@ impl StartView {
 
     /// The keyboard goes to the search field (a press on the island's field, which lies over the panel's in the grown panel).
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open() {
+        if self.open() && !self.search_home && self.query.is_empty() && super::panel::separate_search(cx) {
+            self.switch_home(true, window, cx);
+        } else if self.open() {
             self.focus_field(window, cx);
         }
+    }
+
+    pub fn switch_home(&mut self, search: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_drag(cx);
+        self.power = PowerMenu::Closed;
+        self.folder = None;
+        self.app_menu = None;
+        self.pending = None;
+        self.notice = None;
+        self.alphabet = None;
+        self.page = Page::Home;
+        self.grid_page = 0;
+        self.spot = None;
+        self.cursor = None;
+        self.suggestion_cursor = None;
+        self.suggestion_scroll.set_offset(point(px(0.), px(0.)));
+        self.search_home = search;
+        super::panel::switched_home(search, cx);
+        self.reset_query(window, cx);
+        self.focus_field(window, cx);
+        self.load_data(cx);
+        cx.notify();
     }
 
     /// The power menu opens as the panel does (the desktop's Alt+F4, issue 4166). Open already: it opens now; still coming up: it
@@ -715,7 +762,7 @@ impl StartView {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(PanelId::START, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_dock_panel(self.hwnd, dark),
+                None => PopupGlass::start_island_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -814,6 +861,8 @@ impl StartView {
         let turkish = self.turkish;
         let have_pins = self.pins_loaded;
         let last = self.source.clone();
+        let separate = super::panel::separate_search(cx);
+        let show_recent = cx.global::<Settings>().quick_search_recent;
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
                 let list = quick_search::apps();
@@ -822,25 +871,34 @@ impl StartView {
                     startlist::sort_and_rows((*list).clone(), turkish)
                 });
                 let pins = if have_pins { None } else { load_or_seed_pins(&list) };
-                (list, sorted, pins)
+                let suggestions = separate.then(|| home::Suggestions::read(&list, show_recent));
+                (list, sorted, pins, suggestions)
             });
-            let (list, sorted, pins) = work.await;
+            let (list, sorted, pins, suggestions) = work.await;
             let _ = this.update(cx, |me, cx| {
                 me.loading = false;
                 // (the list of the last run was shown, and the shell's own came while this one was being sorted)
                 let newer = quick_search::apps_if_read().is_some_and(|l| !Arc::ptr_eq(&l, &list));
                 me.source = Some(list);
+                if let Some(suggestions) = suggestions {
+                    me.suggestions = suggestions;
+                }
                 if let Some((v, rows)) = sorted {
                     me.apps_ready = !v.is_empty();
                     me.apps_failed = v.is_empty();
                     me.apps = Arc::new(v);
                     me.rows = rows;
                 }
+                let first = pins.is_some();
                 if let Some(p) = pins {
                     me.pins = p;
                     me.pins_loaded = true;
                 }
                 me.rebuild_pin_cells();
+                // (typed before the pins were there: searched again, with them)
+                if first && !me.query.trim().is_empty() {
+                    me.run_local(cx);
+                }
                 cx.notify();
                 if newer && me.open() {
                     me.load_data(cx);
@@ -920,6 +978,7 @@ impl StartView {
         }
         self.query = q.clone();
         self.alphabet = None;
+        self.suggestion_cursor = None;
         self.best_is_file = quick_search::best_is_a_file(&q);
         super::panel::set_typed(&q, cx);
         self.cursor = None;
@@ -951,7 +1010,9 @@ impl StartView {
         let query = self.query.clone();
         let s = cx.global::<Settings>();
         let (engine, bookmarks) = (s.web_search, s.quick_search_bookmarks);
-        let work = cx.background_spawn(async move { quick_search::search_local(&query, engine, bookmarks) });
+        // (the pinned shortcuts are in no app list: they are looked through beside it, issue 4730)
+        let pinned: Vec<AppEntry> = self.pin_apps.iter().filter(|a| startpins::own_link(&a.id).is_some()).cloned().collect();
+        let work = cx.background_spawn(async move { quick_search::search_local_with(&query, engine, bookmarks, &pinned) });
         self._search = Some(cx.spawn(async move |this, cx| {
             let local = work.await;
             let _ = this.update(cx, |me, cx| {
@@ -1027,7 +1088,8 @@ impl StartView {
         if reply.id != self.files_req || !self.shown {
             return;
         }
-        self.files = reply.hits.iter().map(search::item_of).collect();
+        // (our own copies of pinned shortcuts are no files of the user's: with hidden items shown, the index has them)
+        self.files = reply.hits.iter().filter(|h| startpins::own_link(&h.path.to_string_lossy()).is_none()).map(search::item_of).collect();
         self.files_state = Files::Done(reply.index);
         self.rebuild_entries();
         cx.notify();
@@ -1193,6 +1255,10 @@ impl StartView {
             self.pins.pin(app);
         }
         self.rebuild_pin_cells();
+        // (a shortcut unpinned from its search result starts nothing any more: its row goes)
+        if startpins::own_link(&app.id).is_some() && !self.query.trim().is_empty() {
+            self.run_local(cx);
+        }
         save_unpinned(self.pins.clone(), app.id.clone());
         cx.notify();
     }
@@ -1319,6 +1385,10 @@ impl StartView {
                 _ => None,
             };
         }
+        if self.search_home && self.page == Page::Home {
+            return self.suggestions.get(self.suggestion_cursor).cloned()
+                .map(|app| (app, point(px(PAD + 60.), px(RESULTS_TOP + 60.))));
+        }
         match (self.page, self.spot, self.cursor) {
             (Page::Home, Some(Spot::Pin(i)), _) => {
                 if self.folder_at(i).is_some() {
@@ -1343,6 +1413,12 @@ impl StartView {
             return;
         }
         if self.query.trim().is_empty() {
+            if self.search_home && self.page == Page::Home {
+                if let Some(app) = self.suggestions.get(self.suggestion_cursor).cloned() {
+                    self.activate_app(app, how, cx);
+                }
+                return;
+            }
             let app = match (self.page, self.spot, self.cursor) {
                 (Page::Home, Some(Spot::Pin(i)), _) if self.folder_at(i).is_some() => {
                     self.open_folder(i, cx);
@@ -1370,6 +1446,9 @@ impl StartView {
             Entry::StartMain => self.start_main(cx),
             Entry::Item(item) => {
                 let engine = cx.global::<Settings>().web_search;
+                if keep_search(cx.global::<Settings>().dock_search_history, &self.query, &item.target) {
+                    crate::settings::update(cx, |s| crate::workspace::remember_search(&mut s.start_search_history, &self.query));
+                }
                 match (&item.target, how) {
                     (Target::App { id, name }, how) => {
                         // (the app's use is counted where it is started; the choice for these letters is kept here)
@@ -1411,6 +1490,8 @@ impl StartView {
                         cx.write_to_clipboard(ClipboardItem::new_string(result.clone()));
                         self.finish(cx);
                     }
+                    // (only the search window offers them)
+                    (Target::Command { .. }, _) => {}
                     (Target::RecycleBin, _) => {
                         Self::let_it_come_forward();
                         super::actions::run_rustyfiles(vec!["shell:RecycleBinFolder".to_string()]);
@@ -1670,7 +1751,7 @@ impl StartView {
             cx.stop_propagation();
             return;
         }
-        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && page::letters_offered(self.page, self.overview) && self.apps_ready {
+        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && page::letters_offered(self.page, self.overview && !self.search_home) && self.apps_ready {
             self.open_alphabet(window, cx);
             cx.stop_propagation();
             return;
@@ -1730,7 +1811,7 @@ impl StartView {
                 cx.notify();
             }
             // left and right are the text field's, except while the cursor is in the pinned grid or the recommended entries
-            "left" | "right" if !searching && self.page == Page::Home && self.spot.is_some() => {
+            "left" | "right" if !searching && self.page == Page::Home && (self.spot.is_some() || self.suggestion_cursor.is_some()) => {
                 cx.stop_propagation();
                 self.move_cursor(if key == "left" { Move::Left } else { Move::Right }, field_at(cx));
                 cx.notify();
@@ -1748,6 +1829,13 @@ impl StartView {
     /// follows the cursor), on the all-apps page through the list. `field` is where the search field is: the way into the content and
     /// back to the field follows it (`startkeys`).
     fn move_cursor(&mut self, mv: Move, field: FieldAt) {
+        if self.search_home && self.page == Page::Home {
+            self.suggestion_cursor = self.suggestions.step(self.suggestion_cursor, mv, field);
+            if let Some(row) = self.suggestions.row(self.suggestion_cursor) {
+                self.suggestion_scroll.scroll_to_item(row);
+            }
+            return;
+        }
         if self.overview && self.page == Page::Home {
             if self.cursor == Some(Cursor::App(0)) && mv == Move::Up && !self.pin_cells.is_empty() {
                 let end = page::page_range(self.grid_page, self.layout.per_page, self.pin_cells.len()).end;
@@ -1802,6 +1890,7 @@ impl StartView {
             return;
         }
         self.page = to;
+        self.suggestion_cursor = None;
         self.alphabet = None;
         self.spot = None;
         self.cursor = None;
@@ -1964,6 +2053,8 @@ impl Render for StartView {
             self.render_results(pal, theme, cx)
         } else if self.alphabet.is_some() {
             self.render_alphabet(pal, theme, cx)
+        } else if self.page == Page::Home && self.search_home && self.apps_ready {
+            self.render_suggestions(pal, theme, cx)
         } else if self.page == Page::Home {
             self.render_home(pal, theme, window, cx)
         } else {
@@ -1990,7 +2081,10 @@ impl Render for StartView {
             .when_some(notice, |d, n| d.child(div().h(px(page::NOTICE_H)).flex_shrink_0().px(px(PAD)).flex().items_center().text_xs().text_color(pal.text_secondary().hsla()).truncate().child(n)))
             .when_some(own_row, |d, (line, footer)| d.child(line).child(footer));
         // the panel's search field in the island's row, and the hairline over the row (the right island's panels have the same)
-        let row_field = grown_head.map(|(l, g)| self.render_row_field(l, g.field_alpha, g.grow, pal, cx));
+        let row_field = grown_head.map(|(l, g)| {
+            let scale = super::panel::left_view(cx).map_or(1.0, |left| left.read(cx).search_scale(window));
+            self.render_row_field(l, g.field_alpha, g.grow, scale, pal, cx)
+        });
         let row_line = grown.and_then(|g| super::grow_view::hairline(&g, pal));
         let content = match grown_head {
             Some((l, _)) => {
@@ -2117,6 +2211,7 @@ impl StartView {
                         Target::Web { .. } => Icon::new(L::Search).size(icon::XL).text_color(secondary).into_any_element(),
                         Target::Setting { .. } => Icon::new(L::Settings).size(icon::XL).text_color(secondary).into_any_element(),
                         Target::Calc { .. } => Icon::new(L::Copy).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::Command { does } => Icon::new(does.icon()).size(icon::XL).text_color(secondary).into_any_element(),
                         Target::RecycleBin => Icon::new(L::Trash).size(icon::XL).text_color(secondary).into_any_element(),
                     };
                     (title, item.detail.clone(), icon)
@@ -2483,6 +2578,21 @@ mod tests {
 
     /// Typing in Start with no rustyfiles running starts one without a window for the files, at once the first time and then not
     /// more than once a minute (one that cannot start is not started again at every keystroke).
+    #[test]
+    fn only_local_result_choices_go_in_the_opt_in_start_history() {
+        use super::{Target, keep_search};
+        let app = Target::App { id: "test".into(), name: "Test".into() };
+        assert!(!keep_search(false, "test", &app));
+        assert!(!keep_search(true, "  ", &app));
+        assert!(!keep_search(true, "a\nb", &app));
+        assert!(!keep_search(true, &"x".repeat(257), &app));
+        assert!(keep_search(true, "test", &app));
+        assert!(keep_search(true, "text", &Target::Path { path: "text.txt".into(), dir: false }));
+        assert!(!keep_search(true, "private", &Target::Web { query: "private".into() }));
+        assert!(!keep_search(true, "url", &Target::Url { url: "https://example.org/".into() }));
+        assert!(!keep_search(true, "1+1", &Target::Calc { result: "2".into() }));
+    }
+
     #[test]
     fn the_dock_starts_rustyfiles_for_the_files_at_once_and_then_at_most_once_a_minute() {
         let now = Instant::now();

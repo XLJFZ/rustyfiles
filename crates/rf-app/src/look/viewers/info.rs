@@ -12,13 +12,31 @@ use rf_core::{Entry, EntryKind, format};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::image_cache::ImageCache;
-use crate::look::viewer::{Prepared, Probe, Viewer};
+use crate::look::viewer::{Loaded, Prepared, Probe, Viewer};
 use crate::t;
 use crate::theme::Palette;
 
 #[derive(Default)]
 pub struct InfoCard {
     view: Option<Entity<InfoView>>,
+    loaded: Option<LoadedInfo>,
+}
+
+struct LoadedInfo {
+    entry: Option<Entry>,
+}
+
+fn load_info(path: &Path) -> LoadedInfo {
+    let entry = if path.to_string_lossy().starts_with("::") {
+        None
+    } else {
+        std::fs::metadata(path).ok().map(|m| {
+            let name = super::file_name(path);
+            let kind = if m.is_dir() { EntryKind::Dir } else { EntryKind::File };
+            Entry::new(&name, kind, m.len(), ms(m.modified()), ms(m.created()), 0)
+        })
+    };
+    LoadedInfo { entry }
 }
 
 impl Viewer for InfoCard {
@@ -31,11 +49,18 @@ impl Viewer for InfoCard {
     fn can_handle(&self, _f: &Probe) -> bool {
         true
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        Some(|f| Box::new(load_info(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast::<LoadedInfo>().ok().map(|l| *l);
+    }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let images = crate::look::LookManager::images(cx);
         let path = f.path.clone();
         let (exists, is_dir) = (f.exists, f.is_dir);
-        self.view = Some(cx.new(|cx| InfoView::new(path, exists, is_dir, images, cx)));
+        let entry = self.loaded.take().unwrap_or_else(|| load_info(&f.path)).entry;
+        self.view = Some(cx.new(|cx| InfoView::new(path, exists, is_dir, entry, images, cx)));
         // (up to ten lines for a package, seven for an ELF file)
         let h = if f.exists && !f.is_dir && rf_win::apppkg::kind_of(&f.path).is_some() {
             380.0
@@ -58,6 +83,7 @@ impl Viewer for InfoCard {
     }
     fn cleanup(&mut self) {
         self.view = None;
+        self.loaded = None;
     }
 }
 
@@ -113,13 +139,8 @@ fn is_drive_root(p: &Path) -> bool {
 }
 
 impl InfoView {
-    fn new(path: PathBuf, exists: bool, is_dir: bool, images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
+    fn new(path: PathBuf, exists: bool, is_dir: bool, entry: Option<Entry>, images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
-        let entry = std::fs::metadata(&path).ok().map(|m| {
-            let name = super::file_name(&path);
-            let kind = if m.is_dir() { EntryKind::Dir } else { EntryKind::File };
-            Entry::new(&name, kind, m.len(), ms(m.modified()), ms(m.created()), 0)
-        });
         let mut v = Self { path, exists, entry, images, folder: None, drive: None, pe: None, cert: None, app: None, app_icon: None, elf: None, cancel: Default::default() };
         if is_dir && is_drive_root(&v.path) {
             let root = v.path.clone();
@@ -391,4 +412,52 @@ fn img_element(img: Arc<RenderImage>) -> impl IntoElement {
 /// Date only ("05.11.2026"), in the system's own short date.
 fn day(ms: i64) -> String {
     format::date(ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EntryKind, InfoCard, Probe, Viewer};
+
+    fn probe(path: std::path::PathBuf) -> Probe {
+        Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
+    }
+
+    #[test]
+    fn loader_reads_file_and_dir_metadata_and_cleanup_clears_it() {
+        let mut viewer = InfoCard::default();
+        let loader = viewer.loader().expect("info card has a loader");
+
+        let file_path = std::env::temp_dir().join(format!("rf-info-load-{}.bin", std::process::id()));
+        std::fs::write(&file_path, b"hello metadata").expect("write temp file");
+        viewer.take_loaded(loader(&probe(file_path.clone())));
+        let _ = std::fs::remove_file(&file_path);
+
+        let entry = viewer.loaded.as_ref().and_then(|l| l.entry.as_ref()).expect("file metadata loaded");
+        assert_eq!(entry.kind, EntryKind::File);
+        assert_eq!(entry.size, 14);
+
+        viewer.take_loaded(loader(&probe(std::env::temp_dir())));
+        let dir_entry = viewer.loaded.as_ref().and_then(|l| l.entry.as_ref()).expect("dir metadata loaded");
+        assert_eq!(dir_entry.kind, EntryKind::Dir);
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
+    }
+
+    #[test]
+    fn loader_returns_none_for_missing_and_virtual_paths() {
+        let mut viewer = InfoCard::default();
+        let loader = viewer.loader().expect("info card has a loader");
+
+        let missing = std::env::temp_dir().join(format!("rf-info-missing-{}.bin", std::process::id()));
+        viewer.take_loaded(loader(&probe(missing)));
+        assert!(viewer.loaded.as_ref().and_then(|l| l.entry.as_ref()).is_none());
+
+        let virtual_item = std::path::PathBuf::from("::{645FF040-5081-101B-9F08-00AA002F954E}");
+        viewer.take_loaded(loader(&probe(virtual_item)));
+        assert!(viewer.loaded.as_ref().and_then(|l| l.entry.as_ref()).is_none());
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
+    }
 }

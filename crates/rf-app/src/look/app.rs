@@ -140,6 +140,10 @@ pub(super) fn png_save_finished(cx: &mut App) {
 
 fn quit(cx: &mut App) {
     rf_win::tray::hide();
+    // (a page may still be up, or just closed: a process that ends without letting the handler go leaves `prevhost.exe` behind until
+    // Windows notices, minutes later; bounded, quitting must not hang on it)
+    #[cfg(windows)]
+    rf_win::preview_host::let_go(std::time::Duration::from_millis(500));
     cx.quit();
 }
 
@@ -186,12 +190,10 @@ fn handle(msg: Msg, cx: &mut App) {
         }
         Msg::Compare(a, b) => {
             // (the type filter is not asked: two files were chosen to be compared, whatever they are)
-            super::system::app_source(cx);
-            LookManager::compare(a, b, None, cx);
+            LookManager::toggle_compare(a, b, None, cx);
         }
         Msg::ComparePhotos(reference, candidate, session) => {
-            super::system::app_source(cx);
-            LookManager::compare(reference, candidate, Some(session), cx);
+            LookManager::toggle_compare(reference, candidate, Some(session), cx);
         }
         Msg::PhotoCandidate(session, request, candidate) => {
             let candidate = candidate.map(|(path, revision, event)| (super::native(path), revision, event));

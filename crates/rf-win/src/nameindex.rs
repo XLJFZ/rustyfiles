@@ -1074,6 +1074,26 @@ impl Index {
         if !any {
             return Some(Vec::new());
         }
+        Some(self.best_of(&matched, under, include_hidden, dirs_only, max, rank))
+    }
+
+    /// Like [`Self::search_ranked`] with no pattern before it: `rank` is asked about every different name, so it has to be quick
+    /// to say no (HyperSearch's names that are nearly what was typed, `rf_core::loose`).
+    pub fn search_every_name(&self, under: Option<&Path>, include_hidden: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> {
+        let under = match under {
+            Some(p) => Some(self.node_of(p)?),
+            None => None,
+        };
+        let names = self.names.len();
+        let mut all = vec![u64::MAX; names.div_ceil(64)];
+        if let (Some(last), rest @ 1..) = (all.last_mut(), names % 64) {
+            *last = (1 << rest) - 1;
+        }
+        Some(self.best_of(&all, under, include_hidden, false, max, rank).into_iter().map(|(sc, p, _)| (sc, p)).collect())
+    }
+
+    /// The entries of the best names among `matched` (a bit per name), best first.
+    fn best_of(&self, matched: &[u64], under: Option<u32>, include_hidden: bool, dirs_only: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Vec<(i32, PathBuf, bool)> {
         // score the matching names, keep the best few hundred (a common fragment matches tens
         // of thousands; the best are what is shown)
         const KEEP_NAMES: usize = 600;
@@ -1102,7 +1122,7 @@ impl Index {
         });
         let mut scored = parts.concat();
         if scored.is_empty() {
-            return Some(Vec::new());
+            return Vec::new();
         }
         scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         scored.truncate(KEEP_NAMES);
@@ -1145,7 +1165,7 @@ impl Index {
         });
         let mut hits = found.into_inner().unwrap();
         keep_best_hits(&mut hits, max);
-        Some(hits.into_iter().map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
+        hits.into_iter().map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect()
     }
 
     fn depth(&self, mut i: u32) -> u32 {
@@ -1902,6 +1922,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every different name is asked about, the last one of the set of bits too, and removed and hidden entries stay out.
+    #[test]
+    fn a_name_that_is_nearly_what_was_typed_is_found_among_all_names() {
+        let root = tree("near");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        for i in 0..70 {
+            std::fs::write(root.join(format!("docs/filler {i}.txt")), b"x").unwrap();
+        }
+        std::fs::write(root.join("docs/project-report.md"), b"x").unwrap();
+        std::fs::write(root.join("docs/handbook.pdf"), b"x").unwrap();
+        let mut ix = Index::build(&root, &AtomicBool::new(false));
+        let find = |ix: &Index, q: &str| {
+            let near = rf_core::loose::Loose::new(q).unwrap();
+            ix.search_every_name(None, false, 7, &|n| near.rank(n)).unwrap().into_iter().map(|(_, p)| p).collect::<Vec<_>>()
+        };
+        assert_eq!(find(&ix, "projrep"), [root.join("docs/project-report.md")]);
+        assert_eq!(find(&ix, "hanbook"), [root.join("docs/handbook.pdf")]);
+        assert!(find(&ix, "qwertyu").is_empty());
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        ix.search_every_name(None, false, 7, &|_| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        assert_eq!(asked.into_inner(), ix.distinct_names());
+        std::fs::remove_file(root.join("docs/handbook.pdf")).unwrap();
+        ix.refresh_dirs(&[root.join("docs")], &AtomicBool::new(false));
+        assert!(find(&ix, "hanbook").is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The ranked search as it ran with its names scored on one thread.

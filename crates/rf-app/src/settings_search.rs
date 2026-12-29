@@ -114,14 +114,42 @@ pub(crate) fn fold(s: &str) -> String {
 /// What ends a word. `+`, `.`, `-`, `_` and `^` do not: "alt+tab", "win+.", "auto-hide", "dock_autohide" and "^" stay whole.
 fn is_sep(c: char) -> bool {
     c.is_whitespace()
-        || matches!(c, '?' | '!' | ',' | ';' | ':' | '"' | '“' | '”' | '„' | '«' | '»' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '|' | '/' | '\\' | '·' | '›' | '…' | '=' | '*' | '&' | '#' | '~' | '—' | '–')
+        || matches!(
+            c,
+            '?' | '!' | ',' | ';' | ':' | '"' | '“' | '”' | '„' | '«' | '»' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '|' | '/' | '\\' | '·' | '›' | '…' | '=' | '*' | '&' | '#' | '~' | '—' | '–'
+                | '，' | '。' | '、' | '；' | '：' | '？' | '！' | '（' | '）' | '【' | '】' | '《' | '》' | '「' | '」' | '『' | '』' | '〔' | '〕' | '〈' | '〉' | '～' | '・' | '･' | '゠' | '／' | '｜'
+        )
+}
+
+/// Whether `c` is a Han, Kana or Hangul character for which settings search allows substring matches within a token.
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3007
+            | 0x3041..=0x309F
+            | 0x30A1..=0x30FA
+            | 0x30FC..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF66..=0xFF9F
+            | 0x20000..=0x2FA1F
+            | 0x30000..=0x323AF
+    )
+}
+
+fn has_cjk(s: &str) -> bool {
+    !s.is_ascii() && s.chars().any(is_cjk)
 }
 
 /// The words of a text with where each stands in it (for the highlights), folded; a final full stop goes ("opening." is
 /// "opening", "win+." keeps its own), and a piece with no letter or digit goes too, but for "^" and a lone "+", which joins.
+/// Splits at CJK / non-CJK boundaries so mixed text like "自动隐藏Dock" or "Dockを自動非表示" yields separate tokens.
 fn pieces(text: &str) -> Vec<(Range<usize>, String)> {
     let mut out = Vec::new();
-    let mut start = None;
+    let mut start: Option<(usize, bool)> = None;
     let push = |from: usize, to: usize, out: &mut Vec<(Range<usize>, String)>| {
         let mut w = fold(&text[from..to]);
         while w.len() > 1 && w.ends_with('.') && !w.ends_with("+.") {
@@ -133,14 +161,22 @@ fn pieces(text: &str) -> Vec<(Range<usize>, String)> {
     };
     for (i, c) in text.char_indices() {
         if is_sep(c) {
-            if let Some(s) = start.take() {
+            if let Some((s, _)) = start.take() {
                 push(s, i, &mut out);
             }
-        } else if start.is_none() {
-            start = Some(i);
+        } else {
+            let cjk = is_cjk(c);
+            match start {
+                Some((s, prev)) if prev != cjk => {
+                    push(s, i, &mut out);
+                    start = Some((i, cjk));
+                }
+                None => start = Some((i, cjk)),
+                _ => {}
+            }
         }
     }
-    if let Some(s) = start {
+    if let Some((s, _)) = start {
         push(s, text.len(), &mut out);
     }
     out
@@ -310,6 +346,7 @@ fn parse(q: &str) -> Query {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Typo,
+    Contains,
     Prefix,
     Exact,
 }
@@ -352,10 +389,17 @@ fn distance_within(a: &str, b: &str, limit: usize) -> usize {
     one[b.len()]
 }
 
-/// How a query word `w` matches a text word `x`: equal, the start of it (from 2 letters), or within the typo limit.
+/// How a query word `w` matches a text word `x`: equal, the start of it (from 2 letters), a substring for CJK scripts that
+/// write without spaces, or within the typo limit for alphabetic words.
 fn kind(w: &str, x: &str) -> Option<Kind> {
     if w == x {
         return Some(Kind::Exact);
+    }
+    if has_cjk(w) {
+        if x.starts_with(w) {
+            return Some(Kind::Prefix);
+        }
+        return x.contains(w).then_some(Kind::Contains);
     }
     if w.chars().count() >= 2 && x.starts_with(w) {
         return Some(Kind::Prefix);
@@ -384,6 +428,7 @@ fn bonus(k: Kind) -> i32 {
     match k {
         Kind::Exact => 20,
         Kind::Prefix => 10,
+        Kind::Contains => 5,
         Kind::Typo => -40,
     }
 }
@@ -658,6 +703,8 @@ const POPULAR: &[&str] = &[
     "Dock boyutu",
     "Animasyonlar",
     "Explorer pencereleri rustyfiles'a taşınsın",
+    // (before the thumbnail cache, whose title is shorter)
+    "Küçük resimleri göster",
 ];
 
 /// The tables' titles, fields and switches by the title as drawn now (in whatever language is active).
@@ -731,7 +778,7 @@ fn choice(shown: &str) -> Choice {
     // (a name can be made of several texts: "Hızlı (varsayılan)" has no English as a whole, its parts have)
     let en: Vec<&str> = match crate::i18n::english_of(shown) {
         Some(en) => vec![en],
-        None => shown.split(['(', ')', '/']).filter_map(|part| crate::i18n::english_of(part.trim())).collect(),
+        None => shown.split(['(', ')', '（', '）', '/', '／']).filter_map(|part| crate::i18n::english_of(part.trim())).collect(),
     };
     let mut texts = vec![shown];
     texts.extend(en);
@@ -961,17 +1008,83 @@ pub(crate) fn search(docs: &[Doc], query: &str) -> Vec<Hit> {
     Index::new(docs).search(query)
 }
 
+/// Byte spans in `slice` matching an already-folded `needle`, skipping spaces so joined shortcuts like "Win + 空格" map back
+/// to exact UTF-8 character boundaries in the original text.
+fn folded_spans(slice: &str, needle: &str) -> Vec<Range<usize>> {
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let mut folded_chars: Vec<char> = Vec::new();
+    let mut map: Vec<Range<usize>> = Vec::new();
+    for (i, ch) in slice.char_indices() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let end = i + ch.len_utf8();
+        for fc in fold(&slice[i..end]).chars() {
+            folded_chars.push(fc);
+            map.push(i..end);
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle_chars.len() <= folded_chars.len() {
+        if folded_chars[i..i + needle_chars.len()] == needle_chars[..] {
+            out.push(map[i].start..map[i + needle_chars.len() - 1].end);
+            i += needle_chars.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Where the query's words stand in a text (a title or a description as drawn), to draw them in bold (design 3.7).
+/// CJK spans are highlighted to the matched substrings rather than the whole unspaced phrase, with overlapping spans merged so
+/// GPUI receives strictly ordered, disjoint ranges.
 pub(crate) fn marks(text: &str, query: &str) -> Vec<Range<usize>> {
     let q = parse(query);
-    pieces(text)
-        .into_iter()
-        .filter(|(_, w)| {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for (r, w) in pieces(text) {
+        if has_cjk(&w) {
+            let slice = &text[r.clone()];
+            for c in q.content.iter().filter(|c| !c.is_empty() && has_cjk(c)) {
+                for (pos, m) in slice.match_indices(c.as_str()) {
+                    spans.push((r.start + pos)..(r.start + pos + m.len()));
+                }
+            }
+        } else {
             let parts: Vec<&str> = std::iter::once(w.as_str()).chain(w.split(['+', '-', '_', '.'])).collect();
-            q.content.iter().any(|c| parts.iter().any(|p| kind(c, p).is_some()))
-        })
-        .map(|(r, _)| r)
-        .collect()
+            if q.content.iter().any(|c| parts.iter().any(|p| kind(c, p).is_some())) {
+                spans.push(r);
+            }
+        }
+    }
+    // Mixed CJK shortcuts joined across '+' (e.g. "Win+空格" or "Win + 空格") are split by `pieces` but indexed together by
+    // `tokens_at`; highlight their matched spans too.
+    if q.content.iter().any(|c| c.contains('+') && has_cjk(c)) {
+        for (r, w) in tokens_at(text) {
+            if !w.contains('+') || !has_cjk(&w) {
+                continue;
+            }
+            let slice = &text[r.clone()];
+            for c in q.content.iter().filter(|c| c.contains('+') && has_cjk(c)) {
+                for m in folded_spans(slice, c) {
+                    spans.push((r.start + m.start)..(r.start + m.end));
+                }
+            }
+        }
+    }
+    spans.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+    for r in spans {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
 }
 
 /// For a query that found nothing: up to `n` settings whose titles come nearest it, letter for letter ("Did you mean", design
@@ -1074,10 +1187,8 @@ mod tests {
     /// or the desktop's entries hold them: their Turkish titles and pages, written out. Each title must still stand in the pages'
     /// source as a text of its own, so that renaming the row breaks this list and not, silently, the search.
     const DRAWN_WITH_CX: &[(&str, Sub)] = &[
-        ("Pencere arka planı", Sub::AppearanceGlass),
         ("Cam", Sub::AppearanceGlass),
         ("Her zaman klasik Windows menüsü", Sub::ContextMenu),
-        ("Masaüstüne kar yağsın", Sub::GeneralSeasonal),
         ("rustyfiles nasıl çalışsın", Sub::WindowsExplorer),
         ("Windows başladığında rustyfiles'ı aç", Sub::WindowsStartup),
         ("Oturum açıldığında rustyfiles'ı aç", Sub::WindowsStartup),
@@ -1086,8 +1197,6 @@ mod tests {
         ("Tüm ayarları varsayılanlara döndür", Sub::GeneralBackup),
         ("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın", Sub::WindowsExplorer),
         ("Windows kabuğu olarak rustyfiles (deneysel)", Sub::WindowsExplorer),
-        ("Boşluk şunu açsın", Sub::LookWindow),
-        ("Güncelleme kanalı", Sub::Updates),
         ("Düzenini değiştirdiğiniz klasörler kendi düzenini korur", Sub::FilesLayout),
     ];
 
@@ -1120,8 +1229,8 @@ mod tests {
                 assert!(!parse(ph).words.is_empty(), "{ph:?} is only little words");
             }
         }
-        // (thirty FAQ rows; the two taskbar-layout switches are one choice since M27)
-        assert_eq!(POPULAR.len(), 29);
+        // (thirty FAQ rows; the two taskbar-layout switches are one choice since M27; and the thumbnails' switch)
+        assert_eq!(POPULAR.len(), 30);
         assert_eq!(WORDS.iter().map(|w| w.0).collect::<HashSet<_>>().len(), WORDS.len(), "a title twice in the words");
     }
 
@@ -1365,5 +1474,87 @@ mod tests {
         let docs = vec![Doc { title: "Show thumbnails".into(), ..Default::default() }, Doc { title: "Folder tree".into(), ..Default::default() }];
         assert_eq!(nearest(&docs, "thumbnale", 3), [0]);
         assert!(nearest(&docs, "zzzz", 3).is_empty());
+    }
+
+    #[test]
+    fn cjk_queries_split_punctuation_match_substrings_and_mark_spans() {
+        // CJK punctuation and CJK / Latin boundaries split into separate tokens
+        assert_eq!(tokens("使用自有剪贴板历史记录（实验性）"), ["使用自有剪贴板历史记录", "实验性"]);
+        assert_eq!(tokens("浅色和深色主题、背景、图标主题、字体"), ["浅色和深色主题", "背景", "图标主题", "字体"]);
+        assert_eq!(tokens("自动隐藏Dock"), ["自动隐藏", "dock"]);
+        assert_eq!(tokens("用Win+V打开剪贴板，重启后生效。"), ["用", "win+v", "打开剪贴板", "重启后生效"]);
+        assert_eq!(tokens("Dockを自動非表示"), ["dock", "を自動非表示"]);
+
+        // single CJK char stays unsearchable, while multi-char or mixed queries work
+        assert!(!is_searchable("隐"));
+        assert!(is_searchable("隐藏"));
+        assert!(is_searchable("3秒"));
+
+        // Exact > Prefix > Contains ordering, CJK scripts, and no false-positive CJK typo or Latin substring matches
+        assert_eq!(kind("隐藏", "隐藏"), Some(Kind::Exact));
+        assert_eq!(kind("隐藏", "隐藏扩展名"), Some(Kind::Prefix));
+        assert_eq!(kind("隐藏", "自动隐藏程序坞"), Some(Kind::Contains));
+        assert_eq!(kind("副檔名", "顯示副檔名"), Some(Kind::Contains));
+        assert_eq!(kind("非表示", "自動的に非表示"), Some(Kind::Contains));
+        assert_eq!(kind("확장자", "파일확장자"), Some(Kind::Contains));
+        assert_eq!(kind("不显示隐藏", "显示隐藏"), None);
+        assert_eq!(kind("火星探险队", "显示隐藏项"), None);
+        assert_eq!(kind("ock", "dock"), None);
+
+        let docs = [
+            Doc { title: "显示隐藏项目".into(), ..Default::default() },
+            Doc { title: "隐藏扩展名".into(), ..Default::default() },
+            Doc { title: "隐藏".into(), ..Default::default() },
+            Doc { title: "3秒后自动收起".into(), ..Default::default() },
+            Doc { title: "选项列表".into(), choices: vec!["快速（默认）".into()], ..Default::default() },
+        ];
+        let titles = |q: &str| search(&docs, q).into_iter().map(|h| docs[h.index].title.as_str()).collect::<Vec<_>>();
+        assert_eq!(titles("隐藏"), ["隐藏", "隐藏扩展名", "显示隐藏项目"]);
+        assert_eq!(titles("扩展名"), ["隐藏扩展名"]);
+        assert_eq!(titles("3秒"), ["3秒后自动收起"]);
+        assert_eq!(titles("默认"), ["选项列表"]);
+
+        // Substring highlights are exact, sorted, and disjoint (merged on overlap), including mixed CJK shortcuts
+        let check_marks = |text: &str, q: &str, want: &[&str]| {
+            let ranges = marks(text, q);
+            for w in ranges.windows(2) {
+                assert!(w[0].end < w[1].start, "overlapping or unsorted marks {ranges:?} for {text:?} / {q:?}");
+            }
+            let got: Vec<&str> = ranges.into_iter().map(|r| &text[r]).collect();
+            assert_eq!(got, want, "{text:?} / {q:?}");
+        };
+        check_marks("显示隐藏项目和系统文件", "隐藏 文件", &["隐藏", "文件"]);
+        check_marks("显示隐藏文件", "隐藏 隐藏文件", &["隐藏文件"]);
+        check_marks("自动隐藏Dock", "隐藏 dock", &["隐藏Dock"]);
+        check_marks("浅色和深色主题、字体", "字体", &["字体"]);
+        check_marks("Win+空格", "Win+空格", &["Win+空格"]);
+        check_marks("按Win+空格切换输入法", "Win+空格", &["Win+空格"]);
+        check_marks("按 Win + 空格 切换输入法", "Win+空格", &["Win + 空格"]);
+        check_marks("Dockを自動非表示", "非表示", &["非表示"]);
+        check_marks("파일확장자 표시", "확장자", &["확장자"]);
+    }
+
+    #[test]
+    fn chinese_settings_are_found_by_substrings_and_titles() {
+        let zh = Lang::from_code("zh-Hans");
+        in_lang(zh, |docs| {
+            let index = Index::new(docs);
+            let has_title = |q: &str, key: &'static str| index.search(q).iter().any(|h| docs[h.index].title == t(key));
+            assert!(has_title("扩展名", "Dosya uzantılarını göster"));
+            assert!(has_title("缩略图", "Küçük resimleri göster"));
+            assert!(has_title("程序坞", "Dock'u otomatik gizle"));
+            assert!(has_title("隐藏", "Dock'u otomatik gizle"));
+            assert!(has_title("剪贴板", "Win+V ile rustyfiles pano geçmişini aç"));
+            assert!(has_title("字体", "Dock Windows'un yazı tipini kullansın"));
+
+            // Every Chinese setting is still found first by its own title
+            for d in docs {
+                if !is_searchable(&d.title) {
+                    continue;
+                }
+                let found = index.search(&d.title).first().map(|h| docs[h.index].title.as_str());
+                assert_eq!(found, Some(d.title.as_str()), "{:?} in zh-Hans", d.title);
+            }
+        });
     }
 }

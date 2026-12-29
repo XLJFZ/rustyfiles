@@ -192,29 +192,12 @@ fn holders_with(files: &[PathBuf], until: std::time::Instant, ask: &dyn Fn(&[Pat
     if told { Ok(out) } else { Err(refused) }
 }
 
-/// [`who_holds`], waited for no longer than `limit`: what is known by then, or nothing. Blocking for at most `limit`: off the UI
-/// thread.
+/// [`holdings`], waited for no longer than `limit`: what is known by then, or nothing (the caller then asks without the list).
 ///
 /// WHY (Discord, 2026-12-17, 1.2.2: a permanent delete of 47 files in `%TEMP%` stood at "100%, In use" for 205 s and no window
 /// ever came). The "in use" window is shown after this question is answered, and the question had no limit: a Restart Manager that
 /// does not answer (it asks every program that holds one of the files) kept the window away for good, with the operation waiting
 /// for an answer nobody could give. The window matters more than the names in it.
-pub fn who_holds_within(paths: &[PathBuf], limit: std::time::Duration) -> Vec<Locker> {
-    let owned = paths.to_vec();
-    match within(limit, move || who_holds(&owned)) {
-        Some(Ok(found)) => found,
-        Some(Err(e)) => {
-            log::info!("in use: the programs holding {} item(s) could not be told: {e:#}", paths.len());
-            Vec::new()
-        }
-        None => {
-            log::warn!("in use: Windows did not name the programs holding {} item(s) within {limit:?}; asking without the list", paths.len());
-            Vec::new()
-        }
-    }
-}
-
-/// [`holdings`], waited for no longer than `limit`: what is known by then, or nothing (the caller then asks without the list).
 pub fn holdings_within(paths: &[PathBuf], limit: std::time::Duration) -> Holdings {
     let owned = paths.to_vec();
     match within(limit, move || holdings(&owned)) {

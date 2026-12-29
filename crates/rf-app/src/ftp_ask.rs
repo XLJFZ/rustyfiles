@@ -15,13 +15,13 @@ use crate::t;
 use crate::theme::Palette;
 
 /// The dialog's fields, in Tab's order: the user name (when it is asked for) and the password.
-struct Form {
-    fields: Vec<Entity<InputState>>,
+pub(crate) struct Form {
+    pub(crate) fields: Vec<Entity<InputState>>,
     _subs: Vec<Subscription>,
 }
 
 impl Form {
-    fn new(with_name: bool, submit: Rc<dyn Fn(&mut Window, &mut App)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(with_name: bool, submit: Rc<dyn Fn(&mut Window, &mut App)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut fields = Vec::new();
         if with_name {
             fields.push(cx.new(|cx| InputState::new(window, cx).placeholder(t!("Kullanıcı adı"))));
@@ -45,11 +45,11 @@ impl Form {
         Self { fields, _subs: subs }
     }
 
-    fn at(&self, window: &Window, cx: &App) -> Option<usize> {
+    pub(crate) fn at(&self, window: &Window, cx: &App) -> Option<usize> {
         self.fields.iter().position(|i| i.read(cx).focus_handle(cx).is_focused(window))
     }
 
-    fn enter(&self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn enter(&self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = if first { self.fields.first() } else { self.fields.last() } {
             i.update(cx, |s, cx| s.focus(window, cx));
         }

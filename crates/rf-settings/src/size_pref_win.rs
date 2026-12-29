@@ -61,9 +61,9 @@ impl DockSizePref {
         DockSizePref(live::at_position(position))
     }
 
-    /// "%100" or "100%".
-    pub fn percent_text(self, turkish: bool) -> String {
-        live::percent_text(self.0, turkish)
+    /// "%100", "100%" or "100 %", as the interface language writes it.
+    pub fn percent_text(self) -> String {
+        rf_i18n::pct(((u32::from(self.0) + 5) / 10) as f32)
     }
 }
 
@@ -211,11 +211,16 @@ mod tests {
     }
 
     #[test]
-    fn the_percent_text_follows_the_value_in_both_languages() {
+    fn the_percent_text_follows_the_value_in_the_interface_language() {
         let v = DockSizePref::default();
-        assert_eq!(v.percent_text(true), "%85");
-        assert_eq!(v.percent_text(false), "85%");
-        assert_eq!(DockSizePref::from_permille(1250).percent_text(true), "%125");
+        use rf_i18n::Lang;
+        let french = Lang::from_code("fr-FR");
+        for (lang, text) in [(Lang::Tr, "%85"), (Lang::En, "85%"), (french, "85 %")] {
+            rf_i18n::set(lang);
+            assert_eq!(v.percent_text(), text);
+        }
+        rf_i18n::set(Lang::Tr);
+        assert_eq!(DockSizePref::from_permille(1250).percent_text(), "%125");
     }
 
     #[test]

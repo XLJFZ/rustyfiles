@@ -133,8 +133,7 @@ struct Page {
 
 impl RenderOnce for Page {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // (a screen reader gets the whole document)
-        if self.doc.blocks.len() > LONG && !window.is_a11y_active() {
+        if self.doc.blocks.len() > LONG {
             return LongPage(self).into_any_element();
         }
         let colors = Colors::of(window, cx);
@@ -214,7 +213,10 @@ impl Element for LongPage {
         for (i, block) in page.doc.blocks.iter().enumerate() {
             let height = match kept.blocks.get(i) {
                 Some(k) if !k.pictures && !in_sight(origin.y, k.height, &mask.bounds) => {
+                    let from = selection.len();
                     selection.keep(&k.texts, origin - k.origin, &mask);
+                    // (a screen reader gets the whole document)
+                    if window.is_a11y_active() { selection.read_out(from, window, cx); }
                     k.height
                 }
                 _ => {

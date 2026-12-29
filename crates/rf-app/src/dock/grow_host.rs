@@ -106,9 +106,6 @@ use super::grow_head::{self, Layout};
 use super::host::{self, Kind};
 use crate::settings::Settings;
 
-/// The corner radius the system gives a large panel (8 px at 100 %): the panel's glass ends with it.
-const PANEL_RADIUS: f32 = 8.0;
-
 /// How a panel is grown: which island it grows out of and what of that island stays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cfg {
@@ -409,7 +406,7 @@ pub fn panel_size(cfg: Cfg, size: (f32, f32)) -> (f32, f32) {
 /// Opening it again while it is closing keeps the clock where it is and turns it round.
 pub fn prepare(p: Prep, cx: &mut App) -> Option<Rect> {
     let unit = host::side_unit(cx)?;
-    let spec = Spec::new(p.island_glass, p.panel, Corner::from(p.side), layout::radius() * unit, PANEL_RADIUS * p.scale);
+    let spec = Spec::new(p.island_glass, p.panel, Corner::from(p.side), layout::radius() * unit, layout::panel_radius() * p.scale);
     let grown = spec.grown;
     let extra = grown.bottom - p.panel.bottom;
     // (the Start panel is as wide as its glass; a narrow panel of the right island is lined up with the island's right edge in a glass as wide as the island)

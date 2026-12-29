@@ -2,6 +2,9 @@
 
 use std::path::Path;
 
+use windows::Win32::Globalization::{CP_UTF7, WideCharToMultiByte};
+use windows::core::PCSTR;
+
 #[derive(Clone)]
 pub struct InternetShortcut {
     original: Vec<u8>,
@@ -99,6 +102,10 @@ fn encode(s: &str, enc: Encoding) -> Result<Vec<u8>, String> {
 }
 
 fn section_entry_range(s: &str, key: &str) -> Result<Option<(std::ops::Range<usize>, std::ops::Range<usize>)>, String> {
+    entry_range_in(s, "InternetShortcut", key)
+}
+
+fn entry_range_in(s: &str, name: &str, key: &str) -> Result<Option<(std::ops::Range<usize>, std::ops::Range<usize>)>, String> {
     let mut section = false;
     let mut found = None;
     let mut offset = 0;
@@ -106,7 +113,7 @@ fn section_entry_range(s: &str, key: &str) -> Result<Option<(std::ops::Range<usi
         let text = line.trim_end_matches(['\r', '\n']);
         let trimmed = text.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed[1..trimmed.len() - 1].eq_ignore_ascii_case("InternetShortcut");
+            section = trimmed[1..trimmed.len() - 1].eq_ignore_ascii_case(name);
         } else if section {
             if let Some(eq) = text.find('=') {
                 if text[..eq].trim().eq_ignore_ascii_case(key) {
@@ -126,6 +133,62 @@ fn url_range(s: &str) -> Result<std::ops::Range<usize>, String> {
     section_entry_range(s, "URL")?
         .map(|(_, value)| value)
         .ok_or_else(|| "Internet shortcut has no URL entry".into())
+}
+
+/// Windows keeps an address with letters outside the code page in two more sections: `[InternetShortcut.A]`, a copy of the line
+/// under `[InternetShortcut]` (`?` for what the code page lacks), and `[InternetShortcut.W]`, the address in UTF-7. It reads the
+/// last one only while the first two say the same. The values of the three lines then.
+fn wide_url(s: &str) -> Option<[std::ops::Range<usize>; 3]> {
+    let value = |name| Some(entry_range_in(s, name, "URL").ok()??.1);
+    let main = value("InternetShortcut")?;
+    let ansi = value("InternetShortcut.A")?;
+    let wide = value("InternetShortcut.W")?;
+    (s[main.clone()].trim() == s[ansi.clone()].trim()).then_some([main, ansi, wide])
+}
+
+/// The address Windows opens.
+fn url_of(s: &str) -> Result<String, String> {
+    match wide_url(s) {
+        Some([_, _, wide]) => crate::encoding::decode(s[wide].trim().as_bytes(), CP_UTF7).ok_or_else(|| "Invalid UTF-7 shortcut".into()),
+        None => Ok(s[url_range(s)?].to_owned()),
+    }
+}
+
+fn utf7(s: &str) -> String {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    if units.is_empty() {
+        return String::new();
+    }
+    let n = unsafe { WideCharToMultiByte(CP_UTF7, 0, &units, None, PCSTR::null(), None) };
+    let mut out = vec![0u8; n.max(0) as usize];
+    unsafe { WideCharToMultiByte(CP_UTF7, 0, &units, Some(&mut out), PCSTR::null(), None) };
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Writes `url` where Windows reads the address from. An address that stays the same leaves the lines as they are.
+fn put_url(s: &mut String, url: &str, enc: Encoding) -> Result<(), String> {
+    let Some(ranges) = wide_url(s) else {
+        let range = url_range(s)?;
+        s.replace_range(range, url);
+        return Ok(());
+    };
+    if url_of(s)? == url {
+        return Ok(());
+    }
+    let plain: String = match enc {
+        Encoding::Ansi(enc) => url
+            .chars()
+            .map(|c| if enc.encode(c.encode_utf8(&mut [0; 4])).2 { "?".repeat(c.len_utf16()) } else { c.to_string() })
+            .collect(),
+        _ => url.to_owned(),
+    };
+    let mut edits: Vec<_> = ranges.into_iter().zip([plain.clone(), plain, utf7(url)]).collect();
+    // from the end of the file, so that the ranges before an edit stay where they are
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, value) in edits {
+        s.replace_range(range, &value);
+    }
+    Ok(())
 }
 
 fn read_icon(s: &str) -> Option<(String, i32)> {
@@ -199,8 +262,7 @@ fn replace_fields(
         }
     }
     let (mut s, enc) = decode(data)?;
-    let range = url_range(&s)?;
-    s.replace_range(range, new_url);
+    put_url(&mut s, new_url, enc)?;
     match new_icon {
         Some((file, index)) => {
             set_key(&mut s, "IconFile", Some(file))?;
@@ -220,8 +282,7 @@ fn replace_url(data: &[u8], new_url: &str) -> Result<Vec<u8>, String> {
         return Err("URL must be a single line".into());
     }
     let (mut s, enc) = decode(data)?;
-    let range = url_range(&s)?;
-    s.replace_range(range, new_url);
+    put_url(&mut s, new_url, enc)?;
     encode(&s, enc)
 }
 
@@ -231,7 +292,7 @@ pub fn read(path: &Path) -> Result<InternetShortcut, String> {
         return Err("Internet shortcut is too large".into());
     }
     let (s, _) = decode(&original)?;
-    let url = s[url_range(&s)?].to_owned();
+    let url = url_of(&s)?;
     let icon = read_icon(&s);
     Ok(InternetShortcut { original, url, icon })
 }
@@ -250,8 +311,7 @@ pub fn save(
             return Err("URL must be a single line".into());
         }
         let (mut s, enc) = decode(&shortcut.original)?;
-        let range = url_range(&s)?;
-        s.replace_range(range, url);
+        put_url(&mut s, url, enc)?;
         encode(&s, enc)?
     } else {
         replace_fields(&shortcut.original, url, icon)?
@@ -445,6 +505,72 @@ mod tests {
             std::fs::read(&path).unwrap(),
             b"[InternetShortcut]\r\nURL=https://example.com/after\r\nIconFile=custom.ico\r\n"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn shell_write(path: &Path, url: &str) {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::{CLSID_InternetShortcut, IUniformResourceLocatorW};
+        use windows::core::{Interface, PCWSTR};
+        crate::shell::ensure_com();
+        unsafe {
+            let locator: IUniformResourceLocatorW =
+                CoCreateInstance(&CLSID_InternetShortcut, None, CLSCTX_INPROC_SERVER).unwrap();
+            let file: IPersistFile = locator.cast().unwrap();
+            let value = crate::wide::wide(url);
+            locator.SetURL(PCWSTR(value.as_ptr()), 0).unwrap();
+            let name = crate::wide::wide(path);
+            file.Save(PCWSTR(name.as_ptr()), true).unwrap();
+        }
+    }
+
+    /// Windows keeps an address with letters outside the PC's code page as `?????` under `[InternetShortcut]`, and the real one
+    /// under `[InternetShortcut.W]`. Greek, Cyrillic and Han together: no one ANSI code page holds all three.
+    #[test]
+    fn reads_and_edits_the_address_windows_keeps_for_other_letters() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyfiles-url-wide-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shortcut.url");
+        let url = "https://example.com/Σοφία-София-東京?q=a+b";
+        shell_write(&path, url);
+        let shortcut = read(&path).unwrap();
+        assert_eq!(shortcut.url, url);
+        // a new icon leaves the address as it was
+        let saved = save(&path, &shortcut, &shortcut.url, Some(("custom.ico", 0))).unwrap();
+        assert_eq!(shell_url(&path), url);
+        assert_eq!(read(&path).unwrap().url, url);
+        // an edit of the address is what Windows opens from then on
+        for new in [format!("{url}#top"), "https://example.com/plain".to_string()] {
+            let shortcut = read(&path).unwrap();
+            save(&path, &shortcut, &new, saved.icon.as_ref().map(|(f, i)| (f.as_str(), *i))).unwrap();
+            assert_eq!(shell_url(&path), new);
+            assert_eq!(read(&path).unwrap().url, new);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Windows uses `[InternetShortcut.W]` only while `[InternetShortcut.A]` says what `[InternetShortcut]` says: an address
+    /// another program changed under `[InternetShortcut]` alone is the one that counts.
+    #[test]
+    fn a_left_over_wide_address_is_not_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyfiles-url-stale-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shortcut.url");
+        std::fs::write(
+            &path,
+            b"[InternetShortcut]\r\nURL=https://example.com/new\r\n[InternetShortcut.A]\r\nURL=https://example.com/caf\r\n[InternetShortcut.W]\r\nURL=https://example.com/caf+AOk-\r\n",
+        )
+        .unwrap();
+        assert_eq!(shell_url(&path), "https://example.com/new");
+        assert_eq!(read(&path).unwrap().url, "https://example.com/new");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

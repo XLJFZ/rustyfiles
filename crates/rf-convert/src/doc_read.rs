@@ -689,23 +689,9 @@ fn parse_html(html: &str) -> Vec<Node> {
             rest = &rest[1..];
             continue;
         }
-        // the end of the tag, outside quotes
-        let bytes = rest.as_bytes();
-        let (mut i, mut quote) = (1, 0u8);
-        while i < bytes.len() {
-            let b = bytes[i];
-            if quote != 0 {
-                if b == quote {
-                    quote = 0;
-                }
-            } else if b == b'"' || b == b'\'' {
-                quote = b;
-            } else if b == b'>' {
-                break;
-            }
-            i += 1;
-        }
-        let tag = &rest[1..i.min(rest.len())];
+        // the end of the tag, outside quotes, found as for plain text: a stray quote (`href=page.html">`) opens no value
+        let i = crate::text::tag_end(rest).unwrap_or(rest.len());
+        let tag = &rest[1..i];
         rest = rest.get(i + 1..).unwrap_or("");
         let closing = tag.starts_with('/');
         // (`<a href=http://a.com/>`: the slash is the end of a value without quotes, not of the element)
@@ -725,6 +711,10 @@ fn parse_html(html: &str) -> Vec<Node> {
         }
         let self_closing = tag.ends_with('/') && !bare_value;
         let attrs = parse_attrs(&body[name_end..]);
+        // (a page may leave "</head>" out: the first tag that has no place in a head ends it)
+        if stack.last().is_some_and(|e| e.name == "head") && !crate::text::HEAD.contains(&name.as_str()) {
+            close_top(&mut stack, &mut root);
+        }
         // implied ends
         match name.as_str() {
             "li" => {
@@ -1185,7 +1175,20 @@ fn html_table(table: &El, style: &Style, cx: &mut HtmlCx) -> Option<Block> {
                         rows_of(c, out, in_head, head_rows);
                         *head_rows += out.len() - before;
                     }
-                    "tbody" | "tfoot" => rows_of(c, out, in_head, head_rows),
+                    // (and what a page wraps around rows: a `<form>`, a `<div>`; a browser shows the rows all the same)
+                    name if name != "table" && !SKIP.contains(&name) => rows_of(c, out, in_head, head_rows),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // the cells of a row, those inside such a wrapper too
+    fn cells_of<'a>(el: &'a El, out: &mut Vec<&'a El>) {
+        for k in &el.kids {
+            if let Node::El(c) = k {
+                match c.name.as_str() {
+                    "td" | "th" => out.push(c),
+                    name if name != "table" && !SKIP.contains(&name) => cells_of(c, out),
                     _ => {}
                 }
             }
@@ -1201,27 +1204,25 @@ fn html_table(table: &El, style: &Style, cx: &mut HtmlCx) -> Option<Block> {
     for (i, tr) in rows_el.iter().enumerate() {
         let mut cells = Vec::new();
         let mut all_th = true;
-        for k in &tr.kids {
-            if let Node::El(c) = k {
-                if c.name == "td" || c.name == "th" {
-                    all_th &= c.name == "th";
-                    if c.attr("colspan").is_some_and(|v| v.trim() != "1") || c.attr("rowspan").is_some_and(|v| v.trim() != "1") {
-                        cx.lost.other("merged table cells are shown as single cells");
-                    }
-                    let mut inner = Vec::new();
-                    html_blocks(&c.kids, &mut inner, style, false, cx);
-                    // (the cells after a merged one stay in their column, in its row and in those it reaches down into)
-                    skip_covered(&mut covered, &mut cells, &mut room);
-                    let span = |name: &str| c.attr(name).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 1000);
-                    let (wide, down) = (span("colspan").min(room + 1), span("rowspan"));
-                    room -= wide - 1;
-                    let col = cells.len();
-                    cells.push(tidy_spans(flatten(inner)));
-                    cells.resize(col + wide, Vec::new());
-                    covered.resize(covered.len().max(col + wide), 0);
-                    covered[col..col + wide].fill(down - 1);
-                }
+        let mut cells_el = Vec::new();
+        cells_of(tr, &mut cells_el);
+        for c in cells_el {
+            all_th &= c.name == "th";
+            if c.attr("colspan").is_some_and(|v| v.trim() != "1") || c.attr("rowspan").is_some_and(|v| v.trim() != "1") {
+                cx.lost.other("merged table cells are shown as single cells");
             }
+            let mut inner = Vec::new();
+            html_blocks(&c.kids, &mut inner, style, false, cx);
+            // (the cells after a merged one stay in their column, in its row and in those it reaches down into)
+            skip_covered(&mut covered, &mut cells, &mut room);
+            let span = |name: &str| c.attr(name).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 1000);
+            let (wide, down) = (span("colspan").min(room + 1), span("rowspan"));
+            room -= wide - 1;
+            let col = cells.len();
+            cells.push(tidy_spans(flatten(inner)));
+            cells.resize(col + wide, Vec::new());
+            covered.resize(covered.len().max(col + wide), 0);
+            covered[col..col + wide].fill(down - 1);
         }
         if i == 0 {
             first_all_th = all_th && !cells.is_empty();
@@ -1280,6 +1281,8 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
         if let Ok(d) = xml(&s) {
             // style id → (the style it is based on, its own outline level: 9 is body text)
             let mut bases: HashMap<String, (String, Option<u8>)> = HashMap::new();
+            // style id → the list and the level its own paragraph properties name
+            let mut own_nums: HashMap<String, (Option<String>, Option<u32>)> = HashMap::new();
             for st in d.descendants().filter(|n| is_el(*n, "style")) {
                 let id = attr(st, "styleId").unwrap_or("");
                 let name = st.children().find(|c| is_el(*c, "name")).and_then(|c| attr(c, "val")).unwrap_or("");
@@ -1288,10 +1291,25 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
                 let level = st.children().find(|c| is_el(*c, "pPr")).and_then(|p| p.children().find(|c| is_el(*c, "outlineLvl"))).and_then(|c| attr(c, "val")).and_then(|v| v.parse().ok());
                 bases.insert(id.to_string(), (base.to_string(), level));
                 if let Some(np) = st.children().find(|c| is_el(*c, "pPr")).and_then(|p| p.children().find(|c| is_el(*c, "numPr"))) {
-                    if let Some(num) = np.children().find(|c| is_el(*c, "numId")).and_then(|c| attr(c, "val")) {
-                        let lvl = np.children().find(|c| is_el(*c, "ilvl")).and_then(|c| attr(c, "val")).and_then(|v| v.parse().ok()).unwrap_or(0);
-                        cx.style_nums.insert(id.to_string(), (num.to_string(), lvl));
+                    let num = np.children().find(|c| is_el(*c, "numId")).and_then(|c| attr(c, "val"));
+                    let lvl = np.children().find(|c| is_el(*c, "ilvl")).and_then(|c| attr(c, "val")).and_then(|v| v.parse().ok());
+                    own_nums.insert(id.to_string(), (num.map(String::from), lvl));
+                }
+            }
+            // (a style based on a list style is a list too, unless it names another numbering or 0)
+            for start in bases.keys() {
+                let (mut at, mut num, mut lvl) = (start, None, None);
+                // (a file may base two styles on each other)
+                for _ in 0..16 {
+                    if let Some((n, l)) = own_nums.get(at) {
+                        num = num.or(n.as_ref());
+                        lvl = lvl.or(*l);
                     }
+                    let Some((base, _)) = bases.get(at) else { break };
+                    at = base;
+                }
+                if let Some(num) = num {
+                    cx.style_nums.insert(start.clone(), (num.clone(), lvl.unwrap_or(0)));
                 }
             }
             // (a style of the user's own that is a heading through its base or its outline level is read under a heading's name)
@@ -1310,6 +1328,16 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
                     let fmt = l.children().find(|c| is_el(*c, "numFmt")).and_then(|c| attr(c, "val")).unwrap_or("decimal").to_string();
                     let start = l.children().find(|c| is_el(*c, "start")).and_then(|c| attr(c, "val")).and_then(|v| v.parse().ok()).unwrap_or(1);
                     cx.levels.insert((aid.clone(), ilvl), (fmt, start));
+                }
+            }
+            // (a numbering made from a list style holds no levels: they are with the one that says it defines that style)
+            let link = |a: roxmltree::Node<'_, '_>, name: &str| a.children().find(|c| is_el(*c, name)).and_then(|c| attr(c, "val")).map(String::from);
+            let abstracts: Vec<_> = d.descendants().filter(|n| is_el(*n, "abstractNum")).map(|a| (attr(a, "abstractNumId").unwrap_or(""), link(a, "styleLink"), link(a, "numStyleLink"))).collect();
+            for (aid, _, wanted) in abstracts.iter().filter(|(_, _, wanted)| wanted.is_some()) {
+                let Some((from, _, _)) = abstracts.iter().find(|(_, defines, _)| defines == wanted) else { continue };
+                let levels: Vec<_> = cx.levels.iter().filter(|((of, _), _)| of == from).map(|((_, ilvl), level)| (*ilvl, level.clone())).collect();
+                for (ilvl, level) in levels {
+                    cx.levels.insert((aid.to_string(), ilvl), level);
                 }
             }
             for n in d.descendants().filter(|n| is_el(*n, "num")) {
@@ -1432,16 +1460,10 @@ fn docx_paragraph(p: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, lists: &mut 
     let quote_style = style_name == "quote" || style_name == "intense quote" || sid == "quote" || sid == "blocktext";
     let num = ppr.and_then(|x| x.children().find(|c| is_el(*c, "numPr")));
     let style_num = cx.style_nums.get(style_id).cloned();
-    let (num_id, ilvl) = match num {
-        Some(np) => (
-            np.children().find(|c| is_el(*c, "numId")).and_then(|c| attr(c, "val")).map(String::from),
-            np.children().find(|c| is_el(*c, "ilvl")).and_then(|c| attr(c, "val")).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
-        ),
-        None => match style_num {
-            Some((id, lvl)) => (Some(id), lvl),
-            None => (None, 0),
-        },
-    };
+    // (what the paragraph does not say itself is its style's: Word writes the level alone beside a list style)
+    let own = |name: &str| num.and_then(|np| np.children().find(|c| is_el(*c, name))).and_then(|c| attr(c, "val"));
+    let num_id = own("numId").map(String::from).or_else(|| style_num.as_ref().map(|(id, _)| id.clone()));
+    let ilvl = own("ilvl").and_then(|v| v.parse::<u32>().ok()).or(style_num.map(|(_, lvl)| lvl)).unwrap_or(0);
     let mut spans = Vec::new();
     let mut images = Vec::new();
     docx_runs(p, &Style::default(), &mut spans, &mut images, cx);
@@ -1579,7 +1601,11 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                 for c in n.children().filter(|c| c.is_element()) {
                     match c.tag_name().name() {
                         // (text the writer hid: Word neither shows nor prints it)
-                        "t" | "tab" | "br" | "cr" | "noBreakHyphen" | "drawing" | "pict" | "object" if hidden => {}
+                        "t" | "tab" | "br" | "cr" | "noBreakHyphen" | "sym" | "drawing" | "pict" | "object" if hidden => {}
+                        "sym" => match attr(c, "char").and_then(|v| u32::from_str_radix(v, 16).ok()).and_then(|code| symbol_char(attr(c, "font").unwrap_or(""), code)) {
+                            Some(sign) => spans.push(s.span(&sign.to_string())),
+                            None => cx.lost.other("some characters of a symbol font are not carried"),
+                        },
                         "t" => {
                             if let Some(t) = c.text() {
                                 spans.push(s.span(t));
@@ -1623,8 +1649,17 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                         // (Word writes a group of pictures or a text box twice, for itself and for older programs: one is read)
                         "AlternateContent" => {
                             let one = c.children().find(|x| is_el(*x, "Choice")).or_else(|| c.children().find(|x| is_el(*x, "Fallback")));
-                            for d in one.into_iter().flat_map(|x| x.children()).filter(|d| matches!(d.tag_name().name(), "drawing" | "pict" | "object")) {
-                                docx_picture(d, images, cx);
+                            for d in one.into_iter().flat_map(|x| x.children()) {
+                                match d.tag_name().name() {
+                                    "drawing" | "pict" | "object" => docx_picture(d, images, cx),
+                                    // (an emoji is named by its number)
+                                    "symEx" if !hidden => {
+                                        if let Some(emoji) = attr(d, "char").and_then(|v| u32::from_str_radix(v, 16).ok()).and_then(char::from_u32) {
+                                            spans.push(s.span(&emoji.to_string()));
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         _ => {}
@@ -1642,7 +1677,7 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                 docx_runs(n, &s, spans, images, cx);
             }
             // (text moved while changes were tracked stands where it is now, `moveTo`; `moveFrom` is where it was)
-            "ins" | "moveTo" | "smartTag" | "sdt" | "fldSimple" | "customXml" => {
+            "ins" | "moveTo" | "smartTag" | "sdt" | "fldSimple" | "customXml" | "dir" | "bdo" => {
                 let mut target = n;
                 if n.tag_name().name() == "sdt" {
                     if let Some(c) = n.children().find(|c| is_el(*c, "sdtContent")) {
@@ -1666,6 +1701,23 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
             }
             _ => {}
         }
+    }
+}
+
+/// The character `w:sym` stands for. A symbol font's numbers are its own (Word writes them from F000 up), so only the signs known
+/// for Symbol and Wingdings are given; another font's number is the character's own.
+fn symbol_char(font: &str, code: u32) -> Option<char> {
+    let byte = if (0xF000..=0xF0FF).contains(&code) { code - 0xF000 } else { code };
+    let pick = |from: &str, to: &str| from.chars().position(|f| u32::from(f) == byte).and_then(|i| to.chars().nth(i));
+    match font {
+        "Symbol" => pick("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖαβχδεφγηιϕκλμνοπθρστυϖωξψζ")
+            .or_else(|| pick("\u{a2}\u{a3}\u{a5}\u{ab}\u{ac}\u{ad}\u{ae}\u{af}\u{b0}\u{b1}\u{b2}\u{b3}\u{b4}\u{b5}\u{b6}\u{b7}\u{b8}\u{b9}\u{ba}\u{bb}", "′≤∞↔←↑→↓°±″≥×∝∂•÷≠≡≈"))
+            .or_else(|| pick("\"$'*-@\u{ce}\u{d1}\u{d5}\u{d6}\u{d7}\u{de}\u{db}\u{e5}\u{f2}", "∀∃∋∗−≅∈∇∏√⋅⇒⇔∑∫"))
+            .or_else(|| char::from_u32(byte).filter(|c| " !#%&()+,./0123456789:;<=>?[]_{|}".contains(*c))),
+        "Wingdings" => pick("JKLlnoqruv\u{a7}\u{a8}\u{d8}\u{df}\u{e0}\u{e1}\u{e2}\u{e7}\u{e8}\u{f3}\u{fb}\u{fc}\u{fd}\u{fe}", "☺😐☹●■□❑❒◆❖▪◻➢←→↑↓⬅➔⇔✗✓☒☑"),
+        "Wingdings 2" | "Wingdings 3" | "Webdings" => None,
+        // (a number in the private area means nothing without its font)
+        _ => char::from_u32(code).filter(|c| !('\u{e000}'..='\u{f8ff}').contains(c)),
     }
 }
 
@@ -1904,6 +1956,8 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
 fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style: Option<&str>, cx: &mut OdtCx) {
     for n in parent.children().filter(|n| n.is_element()) {
         match n.tag_name().name() {
+            // (an index keeps its entries in an `index-body`, and its heading there in an `index-title`)
+            "index-title" | "alphabetical-index" | "bibliography" | "illustration-index" | "table-index" | "object-index" | "user-index" => odt_blocks(n, out, list_style, cx),
             "h" => {
                 let level = attr(n, "outline-level").and_then(|v| v.parse::<u8>().ok()).unwrap_or(1).clamp(1, 6);
                 let mut spans = Vec::new();
@@ -1965,8 +2019,8 @@ fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style:
             "table" => {
                 let mut rows = Vec::new();
                 for tr in n.descendants().filter(|c| is_el(*c, "table-row")) {
-                    // (rows of a table inside a cell are read with that cell, not twice)
-                    if tr.ancestors().filter(|a| is_el(*a, "table")).count() > 1 {
+                    // (rows of a table inside a cell are read with that cell, not twice: a row belongs to its nearest table)
+                    if tr.ancestors().find(|a| is_el(*a, "table")) != Some(n) {
                         continue;
                     }
                     let mut cells = Vec::new();
@@ -1991,7 +2045,13 @@ fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style:
                     out.push(Block::Table { rows, header });
                 }
             }
-            "section" | "table-of-content" | "index-body" | "table-header-rows" | "table-rows" | "frame" => odt_blocks(n, out, list_style, cx),
+            // (a picture or a text box anchored to the page stands here, in no paragraph)
+            "frame" if n.children().any(|c| is_el(c, "image")) => {
+                let mut images = Vec::new();
+                odt_inline(n, &Style::default(), &mut Vec::new(), &mut images, cx);
+                out.extend(images.into_iter().map(Block::Image));
+            }
+            "section" | "table-of-content" | "index-body" | "table-header-rows" | "table-rows" | "frame" | "text-box" | "custom-shape" | "g" => odt_blocks(n, out, list_style, cx),
             _ => {}
         }
     }
@@ -2032,9 +2092,12 @@ fn odt_inline(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Sp
             "tab" => spans.push(style.span("    ")),
             "line-break" => spans.push(Span::line_break()),
             "note" => cx.lost.footnotes = true,
+            // (a picture's or a shape's own title and description; `text:title`, a field, is words of the page)
+            "desc" | "title" if n.tag_name().namespace().is_some_and(|ns| ns.contains("svg")) => {}
             "image" => {
                 if let Some(href) = attr(n, "href") {
-                    let alt = parent.parent().and_then(|f| f.children().find(|c| is_el(*c, "desc"))).and_then(|d| d.text()).unwrap_or("");
+                    let words = |name: &str| parent.children().find(|c| is_el(*c, name)).and_then(|d| d.text());
+                    let alt = words("desc").or_else(|| words("title")).unwrap_or("");
                     match zip_read(&mut cx.zip, href.trim_start_matches("./")).and_then(|b| image_from_bytes(b, alt)) {
                         Some(img) => images.push(img),
                         None => cx.lost.pictures += 1,
@@ -2059,6 +2122,20 @@ mod tests {
     use crate::doc::spans_text;
 
     #[test]
+    fn the_indexes_of_an_odt_file_and_their_titles_are_kept() {
+        use std::io::Write as _;
+        let kinds = ["table-of-content", "alphabetical-index", "bibliography", "illustration-index", "table-index", "object-index", "user-index"];
+        // (the source holds the templates an index is built from: not text of the page)
+        let index = |k: &str| format!("<t:{k}><t:{k}-source><t:index-title-template>template</t:index-title-template></t:{k}-source><t:index-body><t:index-title><t:p>{k}</t:p></t:index-title><t:p>entry of {k}</t:p></t:index-body></t:{k}>");
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(z, "<o:c xmlns:o=\"o\" xmlns:t=\"t\"><o:text>{}</o:text></o:c>", kinds.map(index).concat()).unwrap();
+        let d = odt(&z.finish().unwrap().into_inner()).unwrap();
+        let text: Vec<String> = d.blocks.iter().map(|b| if let Block::Para(s) = b { spans_text(s) } else { panic!("{b:?}") }).collect();
+        assert_eq!(text, kinds.map(|k| [k.to_string(), format!("entry of {k}")]).concat());
+    }
+
+    #[test]
     fn hidden_text_of_a_word_file_stays_hidden() {
         use std::io::Write as _;
         let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -2066,6 +2143,27 @@ mod tests {
         write!(z, "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{}</w:body></w:document>", "<w:p><w:r><w:t>shown</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t> secret</w:t><w:tab/></w:r><w:r><w:rPr><w:vanish w:val=\"0\"/></w:rPr><w:t> too</w:t></w:r></w:p>").unwrap();
         let d = docx(&z.finish().unwrap().into_inner()).unwrap();
         assert!(matches!(&d.blocks[..], [Block::Para(s)] if spans_text(s) == "shown too"), "{:?}", d.blocks);
+    }
+
+    /// A picture or a text box anchored to the page stands in the text's own list of elements, in no paragraph.
+    #[test]
+    fn what_is_anchored_to_the_page_of_an_odt_file_is_kept() {
+        use std::io::Write as _;
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::new(3, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("Pictures/a.png", o).unwrap();
+        z.write_all(png.get_ref()).unwrap();
+        z.start_file("content.xml", o).unwrap();
+        let picture = "<d:frame t:anchor-type=\"page\"><d:image x:href=\"Pictures/a.png\"/></d:frame>";
+        let boxed = "<d:frame t:anchor-type=\"page\"><d:text-box><t:p>first line</t:p><t:p>second line</t:p></d:text-box></d:frame>";
+        let shapes = "<d:g><d:custom-shape t:anchor-type=\"page\"><t:p>in a shape</t:p></d:custom-shape></d:g>";
+        write!(z, "<o:c xmlns:o=\"o\" xmlns:t=\"t\" xmlns:d=\"d\" xmlns:x=\"x\"><o:text>{picture}{boxed}{shapes}<t:p>body</t:p></o:text></o:c>").unwrap();
+        let d = odt(&z.finish().unwrap().into_inner()).unwrap();
+        let [Block::Image(i), rest @ ..] = &d.blocks[..] else { panic!("{:?}", d.blocks) };
+        let text: Vec<String> = rest.iter().map(|b| if let Block::Para(s) = b { spans_text(s) } else { panic!("{b:?}") }).collect();
+        assert_eq!((i.width, text), (3, ["first line", "second line", "in a shape", "body"].map(String::from).to_vec()));
     }
 
     #[test]
@@ -2092,6 +2190,26 @@ mod tests {
         assert!(matches!(&d.blocks[0], Block::Para(s) if s[1].text == "2" && s[1].level == Level::Above), "{:?}", d.blocks);
     }
 
+    /// A picture's title and description describe it: they are not words of the paragraph. A title field is.
+    #[test]
+    fn the_description_of_an_odt_picture_stays_with_the_picture() {
+        use std::io::Write as _;
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::new(3, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("Pictures/a.png", o).unwrap();
+        z.write_all(png.get_ref()).unwrap();
+        z.start_file("content.xml", o).unwrap();
+        let frame = |words: &str| format!("<d:frame><d:image x:href=\"Pictures/a.png\"/>{words}</d:frame>");
+        let both = frame("<s:title>Logo</s:title><s:desc>The logo of the company</s:desc>");
+        let title_only = frame("<s:title>Map</s:title>");
+        write!(z, "<o:c xmlns:o=\"o\" xmlns:t=\"t\" xmlns:d=\"d\" xmlns:x=\"x\" xmlns:s=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\"><o:text><t:p><t:title>Annual report</t:title>: {both}{title_only}done</t:p></o:text></o:c>").unwrap();
+        let d = odt(&z.finish().unwrap().into_inner()).unwrap();
+        let [Block::Para(s), Block::Image(a), Block::Image(b)] = &d.blocks[..] else { panic!("{:?}", d.blocks) };
+        assert_eq!((spans_text(s).as_str(), a.alt.as_str(), b.alt.as_str()), ("Annual report: done", "The logo of the company", "Map"));
+    }
+
     #[test]
     fn a_word_table_keeps_the_cells_and_rows_of_a_form() {
         use std::io::Write as _;
@@ -2108,9 +2226,34 @@ mod tests {
     }
 
     #[test]
+    fn a_table_inside_a_cell_of_an_odt_table_keeps_its_words() {
+        use std::io::Write as _;
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        let cell = |x: &str| format!("<table:table-cell>{x}</table:table-cell>");
+        let table = |cells: String| format!("<table:table><table:table-row>{cells}</table:table-row></table:table>");
+        let inner = table(cell("<text:p>Monday</text:p>") + &cell("<text:p>nine to five</text:p>"));
+        let outer = table(cell("<text:p>Hours</text:p>") + &cell(&inner));
+        let ns = "urn:oasis:names:tc:opendocument:xmlns";
+        write!(z, "<office:document-content xmlns:office=\"{ns}:office:1.0\" xmlns:table=\"{ns}:table:1.0\" xmlns:text=\"{ns}:text:1.0\"><office:body><office:text>{outer}</office:text></office:body></office:document-content>").unwrap();
+        let d = odt(&z.finish().unwrap().into_inner()).unwrap();
+        let Block::Table { rows, .. } = &d.blocks[0] else { panic!("{:?}", d.blocks) };
+        assert_eq!(rows.len(), 1, "the inner table's rows are not rows of the outer one");
+        let inside = spans_text(&rows[0][1]);
+        assert!(inside.contains("Monday") && inside.contains("nine to five"), "the inner table reads {inside:?}");
+    }
+
+    #[test]
     fn a_short_quote_of_a_web_page_has_its_marks() {
         let d = html("<p>He said <q>come <b>in</b></q>.", None);
         assert!(matches!(&d.blocks[..], [Block::Para(s)] if spans_text(s) == "He said \u{201c}come in\u{201d}."), "{:?}", d.blocks);
+    }
+
+    #[test]
+    fn a_stray_quote_in_a_tag_does_not_swallow_the_rest_of_the_page() {
+        let d = html("<p><a href=page.html\">Home</a></p><p>second</p><p>third</p>", None);
+        let text: Vec<String> = d.blocks.iter().map(|b| match b { Block::Para(s) => spans_text(s), other => format!("{other:?}") }).collect();
+        assert_eq!(text, ["Home", "second", "third"]);
     }
 
     #[test]
@@ -2136,6 +2279,25 @@ mod tests {
         assert_eq!(text, [["wide", "", "c"], ["1", "2", "3"]]);
     }
 
+    /// Word writes only the level beside a list style's paragraph that was moved in or out: the numbering stays the style's.
+    #[test]
+    fn a_word_list_item_that_names_only_its_level_keeps_its_number() {
+        use std::io::Write as _;
+        let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
+        let p = |num: &str, t: &str| format!("<w:p><w:pPr><w:pStyle w:val=\"ListNumber\"/>{num}</w:pPr><w:r><w:t>{t}</w:t></w:r></w:p>");
+        let level = |n: u32| format!("<w:lvl w:ilvl=\"{n}\"><w:numFmt w:val=\"decimal\"/></w:lvl>");
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("word/styles.xml", o).unwrap();
+        write!(z, "<w:styles {w}><w:style w:styleId=\"ListNumber\"><w:name w:val=\"List Number\"/><w:pPr><w:numPr><w:numId w:val=\"1\"/></w:numPr></w:pPr></w:style></w:styles>").unwrap();
+        z.start_file("word/numbering.xml", o).unwrap();
+        write!(z, "<w:numbering {w}><w:abstractNum w:abstractNumId=\"0\">{}{}</w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>", level(0), level(1)).unwrap();
+        z.start_file("word/document.xml", o).unwrap();
+        write!(z, "<w:document {w}><w:body>{}{}{}</w:body></w:document>", p("", "one"), p("<w:numPr><w:ilvl w:val=\"1\"/></w:numPr>", "under it"), p("<w:numPr><w:ilvl w:val=\"0\"/></w:numPr>", "two")).unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(crate::doc_write::markdown(&d, &mut Vec::new()), "1. one\n   1. under it\n2. two\n");
+    }
+
     #[test]
     fn text_moved_with_tracked_changes_is_read_where_it_is_now() {
         use std::io::Write as _;
@@ -2148,6 +2310,34 @@ mod tests {
     }
 
     #[test]
+    fn a_word_style_based_on_a_list_style_is_a_list() {
+        use std::io::Write as _;
+        let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
+        let style = |id: &str, on: &str, num: &str| format!("<w:style w:styleId=\"{id}\"><w:name w:val=\"{id}\"/><w:basedOn w:val=\"{on}\"/><w:pPr>{num}</w:pPr></w:style>");
+        let styles = [
+            style("Step", "Normal", "<w:numPr><w:numId w:val=\"1\"/></w:numPr>"),
+            style("MyStep", "Step", ""),
+            style("SubStep", "MyStep", "<w:numPr><w:ilvl w:val=\"1\"/></w:numPr>"),
+            // (a numbering of 0 takes the list away again)
+            style("Note", "Step", "<w:numPr><w:numId w:val=\"0\"/></w:numPr>"),
+            style("A", "B", ""),
+            style("B", "A", ""),
+        ];
+        let p = |s: &str| format!("<w:p><w:pPr><w:pStyle w:val=\"{s}\"/></w:pPr><w:r><w:t>{s}</w:t></w:r></w:p>");
+        let level = |n: u32| format!("<w:lvl w:ilvl=\"{n}\"><w:numFmt w:val=\"decimal\"/></w:lvl>");
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("word/styles.xml", o).unwrap();
+        write!(z, "<w:styles {w}>{}</w:styles>", styles.concat()).unwrap();
+        z.start_file("word/numbering.xml", o).unwrap();
+        write!(z, "<w:numbering {w}><w:abstractNum w:abstractNumId=\"0\">{}{}</w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>", level(0), level(1)).unwrap();
+        z.start_file("word/document.xml", o).unwrap();
+        write!(z, "<w:document {w}><w:body>{}</w:body></w:document>", ["MyStep", "SubStep", "Note", "A"].map(p).concat()).unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(crate::doc_write::markdown(&d, &mut Vec::new()), "1. MyStep\n   1. SubStep\n\nNote\n\nA\n");
+    }
+
+    #[test]
     fn plain_text_keeps_lines_and_paragraphs() {
         let d = plain("one\ntwo\n\n\nthree\t4\r\n");
         assert_eq!(d.blocks.len(), 2);
@@ -2155,6 +2345,22 @@ mod tests {
         assert_eq!(spans_text(p), "one\n\ntwo".replace("\n\n", "\n"));
         let Block::Para(p) = &d.blocks[1] else { panic!() };
         assert_eq!(spans_text(p), "three    4");
+    }
+
+    /// A numbering made from a list style has no levels of its own: it names the style, and the levels are with the one that defines it.
+    #[test]
+    fn a_word_list_made_from_a_list_style_keeps_its_numbers() {
+        use std::io::Write as _;
+        let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
+        let p = |t: &str| format!("<w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"2\"/></w:numPr></w:pPr><w:r><w:t>{t}</w:t></w:r></w:p>");
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("word/numbering.xml", o).unwrap();
+        write!(z, "<w:numbering {w}><w:abstractNum w:abstractNumId=\"0\"><w:numStyleLink w:val=\"Clauses\"/></w:abstractNum><w:abstractNum w:abstractNumId=\"1\"><w:styleLink w:val=\"Clauses\"/><w:lvl w:ilvl=\"0\"><w:start w:val=\"3\"/><w:numFmt w:val=\"decimal\"/></w:lvl></w:abstractNum><w:num w:numId=\"2\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>").unwrap();
+        z.start_file("word/document.xml", o).unwrap();
+        write!(z, "<w:document {w}><w:body>{}{}</w:body></w:document>", p("rent"), p("term")).unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(crate::doc_write::markdown(&d, &mut Vec::new()), "3. rent\n4. term\n");
     }
 
     #[test]
@@ -2172,6 +2378,19 @@ mod tests {
         z.write_all(b"<w:document xmlns:w=\"w\" xmlns:mc=\"mc\" xmlns:a=\"a\" xmlns:r=\"r\" xmlns:v=\"v\"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice><w:drawing><a:blip r:embed=\"r1\"/></w:drawing></mc:Choice><mc:Fallback><w:pict><v:imagedata r:id=\"r1\"/></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p></w:body></w:document>").unwrap();
         let d = docx(&z.finish().unwrap().into_inner()).unwrap();
         assert!(matches!(&d.blocks[..], [Block::Image(i)] if i.width == 3), "{:?}", d.blocks);
+    }
+
+    /// Word 365 writes an emoji twice: as a symbol of its own for itself, and as text for older programs.
+    #[test]
+    fn an_emoji_of_a_word_file_is_kept() {
+        use std::io::Write as _;
+        let emoji = |code: &str, text: &str, pr: &str| format!("<w:r>{pr}<mc:AlternateContent><mc:Choice Requires=\"w16se\"><w16se:symEx w16se:font=\"Segoe UI Emoji\" w16se:char=\"{code}\"/></mc:Choice><mc:Fallback><w:t>{text}</w:t></mc:Fallback></mc:AlternateContent></w:r>");
+        let body = format!("<w:p><w:r><w:t xml:space=\"preserve\">Done </w:t></w:r>{}{}<w:r><w:t>!</w:t></w:r></w:p>", emoji("1F60A", "\u{1F60A}", ""), emoji("1F600", "\u{1F600}", "<w:rPr><w:vanish/></w:rPr>"));
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(z, "<w:document xmlns:w=\"w\" xmlns:mc=\"mc\" xmlns:w16se=\"w16se\"><w:body>{body}</w:body></w:document>").unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        assert!(matches!(&d.blocks[..], [Block::Para(s)] if spans_text(s) == "Done \u{1F60A}!"), "{:?}", d.blocks);
     }
 
     #[test]
@@ -2244,6 +2463,43 @@ mod tests {
         assert_eq!(d.blocks.len(), 6, "no script text");
     }
 
+    /// Old pages put a form around a table's rows or a row's cells: a browser shows them all the same.
+    #[test]
+    fn table_rows_and_cells_inside_a_form_or_a_div_are_kept() {
+        let d = html("<table><thead><tr><th>Item<th>Price</tr></thead><form action=x><tr><td>Milk<td>2</tr></form><tbody><div class=row><tr><td>Bread<td>3</tr></div></tbody><tr><form><td>Eggs</td><td>4</td></form></tr><template><tr><td>model<td>0</tr></template></table>", None);
+        let [Block::Table { rows, header: true }] = &d.blocks[..] else { panic!("{:?}", d.blocks) };
+        let text: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| spans_text(c)).collect()).collect();
+        assert_eq!(text, [["Item", "Price"], ["Milk", "2"], ["Bread", "3"], ["Eggs", "4"]]);
+    }
+
+    #[test]
+    fn a_page_without_the_end_of_its_head_keeps_its_words() {
+        let words = |page: &str| {
+            let d = html(page, None);
+            let text: Vec<String> = d.blocks.iter().map(|b| if let Block::Heading(_, s) | Block::Para(s) = b { spans_text(s) } else { panic!("{b:?}") }).collect();
+            (d.title, text.join("|"))
+        };
+        let all = ("T".to_string(), "Hi|there".to_string());
+        assert_eq!(words("<html><head><meta charset=utf-8><title>T</title><body><h1>Hi</h1><p>there</p></body></html>"), all);
+        assert_eq!(words("<head>\n<title>T</title><style>p{}</style><script>1<2</script><link href=a.css>\n<h1>Hi</h1><p>there"), all);
+        // what does stand in a head does not end it, and neither does what is inside it
+        assert_eq!(words("<head><noscript><p>no</p><p>no</p></noscript><noframes>no</noframes><base href=/><title>T</title></head><h1>Hi</h1><p>there"), all);
+        assert_eq!(words("<head>\n<title>T</title>\n<meta name=a>\n</head><b>Hi</b>|there"), all);
+    }
+
+    /// Word wraps runs written in another direction (Arabic or Hebrew, and text pasted with direction marks) in `w:dir` or `w:bdo`.
+    #[test]
+    fn words_of_a_word_file_with_their_own_direction_are_kept() {
+        use std::io::Write as _;
+        let run = |t: &str| format!("<w:r><w:t xml:space=\"preserve\">{t}</w:t></w:r>");
+        let body = format!("<w:p>{}<w:dir w:val=\"rtl\">{}</w:dir><w:bdo w:val=\"ltr\">{}</w:bdo></w:p>", run("one "), run("two "), run("three"));
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(z, "<w:document xmlns:w=\"w\"><w:body>{body}</w:body></w:document>").unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        assert!(matches!(&d.blocks[..], [Block::Para(s)] if spans_text(s) == "one two three"), "{:?}", d.blocks);
+    }
+
     #[test]
     fn a_term_without_an_end_tag_ends_at_its_meaning() {
         let d = html("<dl><dt>CPU<dd>a chip<dt>RAM<dd>memory<dl><dt>DDR<dd>a kind</dl></dl>", None);
@@ -2258,6 +2514,22 @@ mod tests {
         let Block::Para(p) = &d.blocks[0] else { panic!("{:?}", d.blocks) };
         assert!(p.iter().any(|s| s.text == "home" && s.link.as_deref() == Some("http://a.com/")), "{p:?}");
         assert_eq!(spans_text(p), "go home now end");
+    }
+
+    /// Insert Symbol, and the arrow Word makes of `-->`, name a font and a number instead of a character.
+    #[test]
+    fn the_symbols_of_a_word_file_are_kept() {
+        use std::io::Write as _;
+        let run = |t: &str| format!("<w:r><w:t xml:space=\"preserve\">{t}</w:t></w:r>");
+        let sym = |font: &str, code: &str| format!("<w:r><w:sym w:font=\"{font}\" w:char=\"{code}\"/></w:r>");
+        let body = [run("5 "), sym("Symbol", "F0B0"), run("C "), sym("Wingdings", "F0E0"), run(" "), sym("Symbol", "F061"), sym("Symbol", "0057"), run(" "), sym("Wingdings", "F0FE"), sym("Wingdings", "F0A8"), run(" "), sym("Segoe UI Symbol", "2713"), sym("Webdings", "F04E")].concat();
+        let hidden = "<w:r><w:rPr><w:vanish/></w:rPr><w:sym w:font=\"Symbol\" w:char=\"F062\"/></w:r>";
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(z, "<w:document xmlns:w=\"w\"><w:body><w:p>{body}{hidden}</w:p></w:body></w:document>").unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        assert!(matches!(&d.blocks[..], [Block::Para(s)] if spans_text(s) == "5 \u{b0}C \u{2192} \u{3b1}\u{3a9} \u{2611}\u{25fb} \u{2713}"), "{:?}", d.blocks);
+        assert_eq!(d.notes, ["some characters of a symbol font are not carried"]);
     }
 
     #[test]

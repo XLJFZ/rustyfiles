@@ -49,7 +49,7 @@ fn commands(target: &Target, recent: bool) -> Vec<Command> {
             rows.extend([Properties, More]);
         }
         Target::Url { .. } | Target::Web { .. } => rows.push(CopyLink),
-        Target::App { .. } | Target::Setting { .. } | Target::Calc { .. } | Target::RecycleBin => {}
+        Target::App { .. } | Target::Setting { .. } | Target::Calc { .. } | Target::RecycleBin | Target::Command { .. } => {}
     }
     if recent {
         rows.push(Forget);

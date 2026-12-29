@@ -21,6 +21,7 @@ mod archive;
 mod ferry;
 mod search;
 mod rename;
+mod clones;
 mod diskusage;
 mod updates;
 mod namequery;
@@ -96,6 +97,8 @@ pub struct FileItem {
     pub hidden: bool,
     /// A symbolic link (shown with the alias arrow).
     pub link: bool,
+    /// Its stat failed: the size and the dates are unknown, not 0.
+    pub unread: bool,
 }
 
 impl From<&Entry> for FileItem {
@@ -109,6 +112,7 @@ impl From<&Entry> for FileItem {
             created_ms: e.created_ms,
             hidden: e.is_hidden(),
             link: e.link,
+            unread: is_unread(e),
         }
     }
 }
@@ -171,11 +175,12 @@ impl Folder {
         };
         // A short list is read on this thread: while a search runs its walk keeps every thread of
         // the pool busy, and the first hits shown while it goes on would wait for the walk's end.
-        let found: Vec<(PathBuf, Entry)> = if paths.len() <= 2000 {
+        let mut found: Vec<(PathBuf, Entry)> = if paths.len() <= 2000 {
             paths.iter().filter_map(one).collect()
         } else {
             paths.par_iter().filter_map(one).collect()
         };
+        kinds_from_listing(found.iter_mut().map(|(dir, e)| (dir.as_path(), e)));
         let (homes, entries): (Vec<PathBuf>, Vec<Entry>) = found.into_iter().unzip();
         let folder = Folder {
             path: PathBuf::from(label), entries, order: RwLock::new(Vec::new()), homes, dir_sizes: Default::default(),
@@ -322,6 +327,12 @@ impl Folder {
         let size_of = |e: &Entry| if e.is_dir() { sizes.get(&*e.name).copied() } else { Some(e.size) };
         let cmp = |&a: &u32, &b: &u32| -> std::cmp::Ordering {
             let (ea, eb) = (&self.entries[a as usize], &self.entries[b as usize]);
+            // an unknown size goes last too
+            if matches!(column, SortColumn::Size) && is_unread(ea) != is_unread(eb)
+                && !(folders_first && ea.is_dir() != eb.is_dir())
+            {
+                return is_unread(ea).cmp(&is_unread(eb));
+            }
             if by_size && (ea.is_dir() || eb.is_dir()) {
                 if folders_first && ea.is_dir() != eb.is_dir() {
                     return if ea.is_dir() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
@@ -361,6 +372,8 @@ pub fn set_core_texts(texts: std::collections::HashMap<String, String>) {
     rf_archive::set_name_guess(rf_core::legacynames::guess);
     #[cfg(not(windows))]
     rf_archive::set_east_asian_names(rf_core::legacynames::east_asian);
+    #[cfg(not(windows))]
+    rf_archive::set_page_encoder(rf_core::legacynames::encode);
 }
 
 static CORE_TEXTS: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
@@ -384,13 +397,18 @@ pub fn set_english(on: bool) {
 #[uniffi::export]
 pub fn set_format_words(language: String, now: String, minute: String, hour: String, day: String) {
     use rf_core::format::Relative;
-    static WORDS: std::sync::OnceLock<[String; 4]> = std::sync::OnceLock::new();
-    if WORDS.set([now, minute, hour, day]).is_err() {
+    static WORDS: std::sync::OnceLock<([String; 4], String)> = std::sync::OnceLock::new();
+    if WORDS.set(([now, minute, hour, day], language.clone())).is_err() {
         return;
     }
-    // (one template for each unit is all the app hands over, so the number changes nothing here)
-    rf_core::format::set_relative_words(|kind, _n| {
-        let w = WORDS.get().expect("set above");
+    // (one template for each unit is all the app hands over: "1 day ago" comes from rf-core, as on Windows)
+    rf_core::format::set_relative_words(|kind, n| {
+        let (w, language) = WORDS.get().expect("set above");
+        if kind == Relative::Day
+            && let Some(words) = rf_core::format::few_days_ago(language, n)
+        {
+            return words;
+        }
         match kind {
             Relative::Now => &w[0],
             Relative::Minute => &w[1],
@@ -424,7 +442,8 @@ pub fn format_date(ms: i64) -> String {
 /// Total size in bytes of the files under `path` ("Calculate size"). Links are not followed
 /// and unreadable folders count as empty. Blocks on the disk: call it off the main thread.
 /// How big a folder is: its files' sizes, or what they take on the disk (`on_disk`: allocated
-/// blocks). The walk stays on the folder's own disk and does not follow links, so a folder
+/// blocks, those that clones and hard links share only once: `clones`).
+/// The walk stays on the folder's own disk and does not follow links, so a folder
 /// that holds other volumes (/Volumes, a Time Machine disk) or a network share is not walked
 /// through them (issue 324: the root of Macintosh HD took every core and tens of GB), nor into
 /// folders still in the cloud. Two sizes at a time, on a pool of two threads, each walk in
@@ -466,6 +485,8 @@ pub fn folder_size_with(path: String, on_disk: bool) -> u64 {
         .entry(dev)
         .or_insert_with(|| Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).thread_name(|i| format!("rf-size-{i}")).build().expect("size pool")))
         .clone();
+    let on_disk = on_disk.then(clones::Seen::default);
+    let on_disk = on_disk.as_ref();
     // the folder's own files here; its folders on the pool, each walked by size_walk
     let mut total = 0u64;
     let mut dirs = Vec::new();
@@ -487,7 +508,7 @@ enum SizeEntry {
 
 /// One entry of a size walk: a file's size, a folder to go into, or nothing (a link, another
 /// disk, a folder whose listing is still in the cloud).
-fn size_entry(entry: &fs::DirEntry, dev: u64, on_disk: bool) -> SizeEntry {
+fn size_entry(entry: &fs::DirEntry, dev: u64, on_disk: Option<&clones::Seen>) -> SizeEntry {
     use std::os::macos::fs::MetadataExt as _;
     use std::os::unix::fs::MetadataExt;
     // iCloud Drive, a File Provider (Dropbox, Mountain Duck…): reading such a folder makes
@@ -502,7 +523,7 @@ fn size_entry(entry: &fs::DirEntry, dev: u64, on_disk: bool) -> SizeEntry {
         // on the folder's own disk only (issue 324)
         if m.dev() == dev && m.st_flags() & SF_DATALESS == 0 { SizeEntry::Dir(entry.path()) } else { SizeEntry::Skip }
     } else if ft.is_file() {
-        SizeEntry::File(if on_disk { m.blocks() * 512 } else { m.len() })
+        SizeEntry::File(on_disk.map_or(m.len(), |seen| seen.size_on_disk(&entry.path(), &m)))
     } else {
         SizeEntry::Skip
     }
@@ -510,8 +531,8 @@ fn size_entry(entry: &fs::DirEntry, dev: u64, on_disk: bool) -> SizeEntry {
 
 /// Depth first, one open listing per level and nothing else kept: the memory stays the same
 /// whatever the folder holds (issue 429; the walk before read each folder whole, several at
-/// a time).
-fn size_walk(dir: &Path, dev: u64, on_disk: bool) -> u64 {
+/// a time). Only the size on disk keeps a number for each file that shares its blocks.
+fn size_walk(dir: &Path, dev: u64, on_disk: Option<&clones::Seen>) -> u64 {
     let mut total = 0u64;
     let mut stack: Vec<fs::ReadDir> = fs::read_dir(dir).into_iter().collect();
     while let Some(top) = stack.last_mut() {
@@ -577,6 +598,30 @@ mod folder_size_tests {
         std::os::unix::fs::symlink(&d, d.join("a/b/loop")).unwrap();
         assert_eq!(super::folder_size(d.display().to_string()), 1500);
         assert!(super::folder_size_with(d.display().to_string(), true) >= 1500);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn clones_and_hard_links_take_their_blocks_once() {
+        use std::os::unix::fs::MetadataExt;
+        let d = std::env::temp_dir().join(format!("rf-mac-size-clones-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        std::fs::write(d.join("a/one"), vec![1u8; 200_000]).unwrap();
+        let size = |on_disk| super::folder_size_with(d.display().to_string(), on_disk);
+        let single = std::fs::metadata(d.join("a/one")).unwrap().blocks() * 512;
+        assert_eq!(size(true), single);
+        // cp -c clones (the temporary folder is on APFS)
+        assert!(std::process::Command::new("/bin/cp").arg("-c").arg(d.join("a/one")).arg(d.join("b/clone")).status().unwrap().success());
+        assert_eq!(size(true), single);
+        assert_eq!(size(false), 400_000);
+        std::fs::remove_file(d.join("b/clone")).unwrap();
+        std::fs::hard_link(d.join("a/one"), d.join("b/link")).unwrap();
+        assert_eq!(size(true), single);
+        // the same bytes written again are blocks of their own
+        std::fs::write(d.join("b/copy"), vec![1u8; 200_000]).unwrap();
+        assert_eq!(size(true), 2 * single);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
@@ -654,6 +699,13 @@ const EPERM: i32 = 1;
 /// `UF_HIDDEN` from `<sys/stat.h>`: hidden in Finder without a leading dot (`chflags hidden`).
 const UF_HIDDEN: u32 = 0x8000;
 
+/// Among an entry's attributes, above the ones Windows has: its stat failed.
+const UNREAD: u32 = 1 << 31;
+
+fn is_unread(e: &Entry) -> bool {
+    e.attrs & UNREAD != 0
+}
+
 fn list(dir: &Path) -> Result<Vec<Entry>, FsError> {
     let found: Vec<_> = fs::read_dir(dir)
         .map_err(|e| FsError::from_io(dir, e))?
@@ -663,13 +715,37 @@ fn list(dir: &Path) -> Result<Vec<Entry>, FsError> {
     // makes a big folder come up quickly. The entry itself carries the open folder, so its
     // metadata is read by name inside that folder. Reading it by the full path instead drops
     // a file whose path is too long for the share it sits on (issue 5477).
-    Ok(found.par_iter().filter_map(listed_entry).collect())
+    let mut entries: Vec<Entry> = found.par_iter().filter_map(listed_entry).collect();
+    kinds_from_listing(entries.iter_mut().map(|e| (dir, e)));
+    Ok(entries)
+}
+
+/// Tells which of the items whose stat failed are folders or links, from one more listing of their folders.
+/// (Asking every listing for the kinds costs one more stat per item on a disk that leaves them out.)
+fn kinds_from_listing<'a>(items: impl Iterator<Item = (&'a Path, &'a mut Entry)>) {
+    let mut unread: std::collections::HashMap<&Path, std::collections::HashMap<String, &mut Entry>> = Default::default();
+    for (dir, e) in items.filter(|(_, e)| is_unread(e)) {
+        unread.entry(dir).or_default().insert(e.name.to_string(), e);
+    }
+    for (dir, mut by_name) in unread {
+        for d in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Some(e) = d.file_name().to_str().and_then(|n| by_name.remove(n)) else { continue };
+            let Ok(kind) = d.file_type() else { continue };
+            if kind.is_dir() {
+                *e = Entry::new(&e.name, EntryKind::Dir, 0, 0, 0, e.attrs | attrs::DIRECTORY);
+            }
+            e.link = kind.is_symlink();
+        }
+    }
 }
 
 fn listed_entry(found: &fs::DirEntry) -> Option<Entry> {
     let name = found.file_name();
     let name_str = name.to_str()?;
-    let lmeta = found.metadata().ok()?;
+    let lmeta = match found.metadata() {
+        Ok(m) => m,
+        Err(e) => return unread_entry(name_str, &e),
+    };
     let link = lmeta.file_type().is_symlink();
     // A link to a folder opens like a folder, as in Finder; a broken link stays a file.
     let meta = if link { fs::metadata(found.path()).unwrap_or_else(|_| lmeta.clone()) } else { lmeta.clone() };
@@ -679,11 +755,23 @@ fn listed_entry(found: &fs::DirEntry) -> Option<Entry> {
 fn entry(dir: &Path, name: &std::ffi::OsStr) -> Option<Entry> {
     let name_str = name.to_str()?;
     let full = dir.join(name);
-    let lmeta = fs::symlink_metadata(&full).ok()?;
+    let lmeta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) => return unread_entry(name_str, &e),
+    };
     let link = lmeta.file_type().is_symlink();
     // A link to a folder opens like a folder, as in Finder; a broken link stays a file.
     let meta = if link { fs::metadata(&full).unwrap_or_else(|_| lmeta.clone()) } else { lmeta.clone() };
     Some(make_entry(name_str, &lmeta, meta))
+}
+
+/// An item whose stat failed for another reason than being gone: a folder that can be read but not searched gives only names.
+fn unread_entry(name: &str, e: &std::io::Error) -> Option<Entry> {
+    if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
+        return None;
+    }
+    let hidden = if name.starts_with('.') { attrs::HIDDEN } else { 0 };
+    Some(Entry::new(name, EntryKind::File, 0, 0, 0, UNREAD | hidden))
 }
 
 fn make_entry(name_str: &str, lmeta: &fs::Metadata, meta: fs::Metadata) -> Entry {
@@ -832,6 +920,38 @@ mod tests {
         assert_eq!(f.child_path(0).unwrap(), a.join("one.txt").display().to_string());
         assert_eq!(f.child_path(1).unwrap(), b.join("two.txt").display().to_string());
         let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&b));
+    }
+
+    #[test]
+    fn a_folder_that_gives_only_names_lists_them() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tempfile_dir("names-only");
+        let shut = d.join("shut");
+        fs::create_dir_all(shut.join("sub.d")).unwrap();
+        fs::write(shut.join("b.txt"), b"12345").unwrap();
+        symlink("b.txt", shut.join("link")).unwrap();
+        fs::write(d.join("empty.txt"), b"").unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o444)).unwrap();
+        let opened = Folder::open(shut.display().to_string(), SortColumn::Name, true, true, false);
+        let paths = ["empty.txt", "shut/b.txt", "shut/sub.d", "nope.txt"].map(|n| d.join(n).display().to_string()).to_vec();
+        let found = Folder::gathered("rustyfiles:search".into(), paths, SortColumn::Size, true, false, false);
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        let opened = opened.unwrap();
+        let rows: Vec<_> = (0..opened.count())
+            .map(|r| opened.item(r).unwrap())
+            .map(|i| format!("{} ext={} dir={} link={} unread={}", i.name, i.ext, i.is_dir, i.link, i.unread))
+            .collect();
+        assert_eq!(rows, [
+            "sub.d ext= dir=true link=false unread=true",
+            "b.txt ext=txt dir=false link=false unread=true",
+            "link ext= dir=false link=true unread=true",
+        ]);
+        assert_eq!(found.count(), 3);
+        for ascending in [true, false] {
+            found.arrange(SortColumn::Size, ascending, false, false, String::new(), None, true);
+            assert_eq!(found.item(0).unwrap().name, "empty.txt", "ascending: {ascending}");
+        }
     }
 
     #[test]

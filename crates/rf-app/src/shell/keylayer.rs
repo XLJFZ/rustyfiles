@@ -70,6 +70,29 @@ fn tap_opens_search(s: &Settings) -> bool {
     s.quick_search && s.quick_search_win_key
 }
 
+/// What a tap of the Windows key opens.
+#[derive(Debug, PartialEq, Eq)]
+enum Tap {
+    Search,
+    Start,
+    Windows,
+}
+
+/// HyperSearch when the tap is set to open it (`search`), but not over a full-screen program (issue 4248). The tap went back to
+/// Windows there, whose own Start then came up over the game, also for those who use ours (`own_start`) and with rustyfiles as the
+/// shell (issues 7541 and 7569): it opens our Start, and the next tap closes that one again.
+fn tap_target(search: bool, own_start: bool, full_screen: impl FnOnce() -> bool, start_open: impl FnOnce() -> bool) -> Tap {
+    if !search || (own_start && start_open()) {
+        Tap::Start
+    } else if !full_screen() {
+        Tap::Search
+    } else if own_start {
+        Tap::Start
+    } else {
+        Tap::Windows
+    }
+}
+
 /// Whether Win+1 .. Win+0 open the dock's apps: the dock stands in for the taskbar, unless they are left to other programs.
 pub fn digits_wanted(role: Role, win_key: bool, dock_enabled: bool, leave: bool) -> bool {
     role == Role::Dock && win_key && dock_enabled && !leave
@@ -446,16 +469,21 @@ struct GpuiActions<'a> {
 
 impl Actions for GpuiActions<'_> {
     fn toggle_start(&mut self) -> bool {
-        let done = if self.cx.try_global::<Settings>().is_some_and(tap_opens_search) {
-            // (HyperSearch stays closed over a full-screen program, issue 4248: the tap is given back to Windows there)
-            if rf_win::dock::fullscreen::foreground_is_fullscreen() {
-                return false;
+        let (search, own_start) = self.cx.try_global::<Settings>().map_or((false, true), |s| (tap_opens_search(s), s.dock_enabled && s.dock_own_start));
+        let done = match tap_target(search, own_start, || rf_win::dock::fullscreen::foreground_is_fullscreen(), || crate::dock::start_open(self.cx)) {
+            Tap::Search => {
+                self.open_quick_search();
+                true
             }
-            self.open_quick_search();
-            true
-        } else {
-            crate::dock::toggle_start(self.cx)
+            Tap::Start => crate::dock::toggle_start(self.cx),
+            Tap::Windows => false,
         };
+        // Windows' own Start is asked for then (see `handle`): without this line the log showed only the warning below, which blamed
+        // the mask key for a Start that may have been asked for (issue 7541).
+        if !done {
+            log::warn!("start: our panel could not be opened (full-screen program: {})", rf_win::dock::fullscreen::foreground_is_fullscreen());
+            return false;
+        }
         // Whether the mask key kept Windows' own Start shut cannot be seen from the hook: only from what is in front a moment later
         // (`rf_win::winkey::mask`: "whether that holds on this Windows build is the first thing the live test looks at"). One line
         // for each tap that was taken; another window's title is written only when it is Windows' Start.
@@ -1465,6 +1493,19 @@ mod tests {
         assert!(!is_windows_start("0x5 rustyfiles.exe[10] Zed::Window ''"));
         assert!(!is_windows_start("0x9 chrome.exe[7] Chrome_WidgetWin_1 'start menu experience host - Google'"), "a title does not make it Start");
         assert!(!is_windows_start("none"));
+    }
+
+    #[test]
+    fn over_a_full_screen_program_the_tap_for_hypersearch_opens_our_start() {
+        use super::{Tap, tap_target};
+        let to = |search, own, full, open| tap_target(search, own, || full, || open);
+        assert_eq!(to(true, true, false, false), Tap::Search);
+        assert_eq!(to(true, true, true, false), Tap::Start, "not Windows' own over the game");
+        assert_eq!(to(true, true, false, true), Tap::Start, "that Start is closed by the next tap");
+        assert_eq!(to(true, false, true, false), Tap::Windows, "our Start is off");
+        assert_eq!(to(true, false, false, false), Tap::Search);
+        assert_eq!(to(false, true, true, false), Tap::Start);
+        assert_eq!(to(false, false, false, false), Tap::Start, "as before: what `toggle_start` says");
     }
 
     #[test]

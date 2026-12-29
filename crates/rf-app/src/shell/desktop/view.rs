@@ -2,7 +2,7 @@
 //! operations on files are `operations.rs`, the menus are `menus.rs`; all of them are `impl DesktopView`.
 //!
 //! COST. Nothing runs at rest: no timer, no per-frame work, unless the seasonal falling snow is on (`seasonal`): then one
-//! 33 ms timer asks for frames while the desktop is not covered by a full-screen program, and stops with the switch. The view repaints when something changed (a message from a worker, a
+//! 31 ms timer asks for frames while the desktop is not covered by a full-screen program, and stops with the switch. The view repaints when something changed (a message from a worker, a
 //! mouse or key event, an icon that arrived). The wallpaper is one bitmap, made on a worker thread for the size it is shown at and
 //! uploaded once. Icons are asked of the shared `ImageCache` as they are drawn, which fetches them lazily and keeps them under its
 //! own budget, as the file list does. A label's line breaking is remembered by name, width, font size, family and line limit.
@@ -67,6 +67,10 @@ pub(super) struct Band {
     pub cur: (i32, i32),
     pub base: BTreeSet<ItemId>,
     pub additive: bool,
+    /// True when this background press was a plain click (not closing a menu, ending a rename, or clearing an active desktop selection).
+    pub can_toggle_desktop: bool,
+    /// Set once the pointer has dragged out a marquee so dragging back to the start does not trigger a click.
+    pub moved: bool,
 }
 
 /// The rubber band after the button comes up: the rectangle it had, fading out instead of vanishing at once. The look follows
@@ -76,6 +80,19 @@ pub(super) struct Band {
 pub(super) struct BandFade {
     pub rect: Rect,
     pub started: Instant,
+}
+
+/// How long one picture of the falling snow stays: two ticks of Windows' ordinary timer (15.6 ms). The 33 ms of before were rounded up to
+/// three, and the snow fell at 21 pictures a second.
+const SNOW_FRAME: Duration = Duration::from_millis(31);
+/// How often a desktop whose snow rests under a full-screen program is looked at.
+const SNOW_LOOK: Duration = Duration::from_millis(500);
+
+/// When the snow has its next turn: `wait` after the last one was `due`, not after it was done, or every frame would come later by its own
+/// work. A picture that `took` long (no graphics card, a busy one, a 30 Hz screen) is followed by a rest three times as long: it is drawn on
+/// the thread the whole shell runs on, and a turn that never waits would never give that thread back.
+fn snow_next(due: Instant, wait: Duration, now: Instant, took: Duration) -> Instant {
+    (due + wait).max(now + took * 3)
 }
 
 /// How long the released rubber band takes to fade by default (Kirigami's short duration, Plasma's rubber band).
@@ -314,8 +331,8 @@ pub struct DesktopView {
     /// The released rubber band, fading out (`None` at rest: no timer, no frames asked for).
     pub(super) band_fade: Option<BandFade>,
     pub(super) drag: Option<Drag>,
-    /// The dragged icons as last drawn: the picture, its left upper corner on the canvas and its side (see `drag_picture`).
-    pub(super) drag_icons: Vec<(Arc<RenderImage>, (i32, i32), u32)>,
+    /// The dragged icons as last drawn (see `drag_picture`).
+    pub(super) drag_icons: Vec<super::drag_picture::Shown>,
     /// Where the dragged icon would land, as the one box that glides there (`None`: no such box now).
     pub(super) landing: Option<Landing>,
     pub(super) ext_hover: Option<(i32, i32)>,
@@ -348,6 +365,9 @@ pub struct DesktopView {
     /// Cover mode: a live wallpaper app is actively drawing behind this monitor's cover window, so
     /// this view leaves its background transparent instead of drawing the static wallpaper.
     live_active: bool,
+    /// Cover mode: opacity (`0.0..=1.0`) mirrored from `SHELLDLL_DefView`'s layered alpha while a
+    /// live wallpaper app draws behind the desktop (`1.0` otherwise).
+    icon_opacity: f32,
     // misc
     wrap: HashMap<WrapKey, Wrapped>,
     /// Painted last and tested first, without changing the grid order used for keyboard navigation.
@@ -367,6 +387,8 @@ pub struct DesktopView {
     /// Whether a full-screen program covered this monitor at the last look, and when that look was (the snow pauses).
     snow_covered: bool,
     snow_checked: Option<Instant>,
+    /// When the snow was drawn last.
+    snow_drawn: Instant,
     pub(super) load_note: Option<String>,
     pub(super) tx: mpsc::UnboundedSender<Msg>,
 }
@@ -520,6 +542,7 @@ impl DesktopView {
             wall_busy: false,
             wall_gen: 0,
             live_active: false,
+            icon_opacity: 1.0,
             wrap: HashMap::new(),
             expanded: None,
             label_layout: HashMap::new(),
@@ -531,6 +554,7 @@ impl DesktopView {
             snow_task: None,
             snow_covered: false,
             snow_checked: None,
+            snow_drawn: Instant::now(),
             load_note: None,
             tx,
         }
@@ -539,9 +563,12 @@ impl DesktopView {
     /// The falling snow's timer, kept in line with its switch. The switch is explicit opt-in, so it is not gated by the
     /// Animations setting: with Animations on System and Windows animation effects off, an On switch silently drew nothing.
     /// Started when the snow should fall, dropped when it should not.
-    /// The timer asks for a frame every 33 ms (about 30 a second, half the usual refresh: snow does not need more),
+    /// The timer has a frame drawn every `SNOW_FRAME` (about 30 a second, half the usual refresh: snow does not need more),
     /// except while a full-screen program covers this monitor, looked at twice a second instead of every frame. With "Smooth
-    /// snow" the frames come from the screen (`render` asks for the next one, issue 5099) and the timer only looks, twice a second.
+    /// snow" the frames come from the screen (`render` asks for the next one, issue 5099) and the timer only fills in for late ones.
+    ///
+    /// The desktop is drawn at once and does not wait for its turn: it lies under every other window, and while the pointer was on
+    /// the Dock, which then wants every frame, the snow stood still for up to a second.
     fn sync_snow(&mut self, cx: &mut Context<Self>) {
         let want = crate::seasonal::desktop_snow_on(cx);
         if !want {
@@ -552,30 +579,37 @@ impl DesktopView {
             return;
         }
         self.snow_task = Some(cx.spawn(async move |this, cx| {
+            let (mut next, mut wait, mut took) = (Instant::now(), SNOW_FRAME, Duration::ZERO);
             loop {
-                let Ok(smooth) = this.update(cx, |_, cx| cx.global::<crate::settings::Settings>().seasonal_snow_smooth) else { break };
-                cx.background_executor().timer(Duration::from_millis(if smooth { 500 } else { 33 })).await;
-                let more = this.update(cx, |v, cx| {
+                next = snow_next(next, wait, Instant::now(), took);
+                cx.background_executor().timer(next.saturating_duration_since(Instant::now())).await;
+                let turn = this.update(cx, |v, cx| {
                     if !crate::seasonal::desktop_snow_on(cx) {
                         v.snow_task = None;
                         cx.notify();
-                        return false;
+                        return None;
                     }
-                    if v.cover.is_some() && v.snow_checked.is_none_or(|at| at.elapsed() >= Duration::from_millis(500)) {
+                    if v.cover.is_some() && v.snow_checked.is_none_or(|at| v.snow_covered || at.elapsed() >= SNOW_LOOK) {
                         v.snow_checked = Some(Instant::now());
                         v.snow_covered = v.backend.as_ref().and_then(|b| b.specs.get(b.canvas)).is_some_and(|spec| {
                             let r = spec.rect;
                             rf_win::dock::fullscreen::on_monitor(rf_win::dock::layout::Rect::new(r.left, r.top, r.right, r.bottom))
                         });
                     }
-                    if !v.snow_covered {
-                        cx.notify();
+                    if v.snow_covered {
+                        return Some((SNOW_LOOK, 0));
                     }
-                    true
+                    if cx.global::<crate::settings::Settings>().seasonal_snow_smooth && v.snow_drawn.elapsed() < SNOW_FRAME {
+                        return Some((SNOW_FRAME, 0));
+                    }
+                    cx.notify();
+                    Some((SNOW_FRAME, v.cover.unwrap_or(0)))
                 });
-                if !matches!(more, Ok(true)) {
-                    break;
-                }
+                let Ok(Some((then, hwnd))) = turn else { break };
+                wait = then;
+                let start = Instant::now();
+                rf_win::window::draw_now(hwnd);
+                took = start.elapsed();
             }
         }));
     }
@@ -609,6 +643,17 @@ impl DesktopView {
         if active {
             self.drop_wallpaper(cx);
         }
+        cx.notify();
+    }
+
+    /// Cover mode: sets the desktop icons' opacity (`0.0..=1.0`), mirrored from `SHELLDLL_DefView`
+    /// while a live wallpaper app is active (`1.0` otherwise).
+    pub fn set_icon_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let opacity = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
+        if self.icon_opacity == opacity {
+            return;
+        }
+        self.icon_opacity = opacity;
         cx.notify();
     }
 
@@ -1209,7 +1254,21 @@ impl DesktopView {
 
         let image = self.icon_for(it, frame, cx);
         if let (true, Some(im)) = (ghost, &image) {
-            self.drag_icons.push((im.clone(), (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32), frame.icon_px));
+            // (a one-line name may stand out on both sides, as `one_line_w` lets it)
+            let out = 2 * (tl.text_pad + tl.margin);
+            let name = super::drag_picture::Name {
+                lines: lines.as_ref().map(|l| l.lines.iter().cloned().collect()).unwrap_or_default(),
+                family: frame.family.clone(),
+                font: tl.font,
+                at: (bounds.rect.left + tl.text_pad as i32 - out as i32, bounds.rect.top + bounds.label_y as i32),
+                line: (tl.text_w() + 2 * out, tl.line_h),
+            };
+            self.drag_icons.push(super::drag_picture::Shown {
+                image: im.clone(),
+                at: (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32),
+                side: frame.icon_px,
+                name,
+            });
         }
         let visual: AnyElement = match image {
             Some(im) => img(im).size(px(icon_l)).object_fit(ObjectFit::Contain).into_any_element(),
@@ -1286,6 +1345,12 @@ impl DesktopView {
         let sel_bg = Hsla { a: label_shadow::SELECTION_ALPHA, ..p.accent };
         // (an item that was cut is faded until it is pasted, as in the file list and on Explorer's desktop)
         let dimmed = it.dimmed || (crate::cut_marks::any() && self.path_of(&it.id).is_some_and(|path| crate::cut_marks::is_cut(&path)));
+        let base_opacity = if dimmed || look != Look::Normal {
+            match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }
+        } else {
+            1.0
+        };
+        let tile_opacity = base_opacity * self.icon_opacity;
         let mut el = div()
             .id(("dtile", ix + if ghost { 100_000 } else { 0 }))
             .absolute()
@@ -1296,12 +1361,12 @@ impl DesktopView {
             .rounded(radius)
             .border_1()
             .border_color(transparent_black())
-            .when(dimmed || look != Look::Normal, |d| d.opacity(match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }))
+            .when(tile_opacity < 1.0, |d| d.opacity(tile_opacity))
             // (no accent bar at the left edge here: that is the file list's mark; on the desktop a selected icon has the quiet fill
             // and outline only, as on Explorer's desktop)
             .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))
             .when(drop_target, |d| d.bg(Hsla { a: 0.45, ..p.accent }).border_color(p.accent))
-            .when(!selected && !ghost && !drop_target, |d| d.hover(|s| s.bg(white(0.10))))
+            .when(!selected && !ghost && !drop_target && tile_opacity > 0.0, |d| d.hover(|s| s.bg(white(0.10))))
             .child(div().absolute().left(px(self.map.len(icon_x as f32))).top(px(self.map.len(icon_y as f32))).size(px(icon_l)).flex().items_center().justify_center().child(visual))
             .children(badge)
             .child(label);
@@ -1311,6 +1376,8 @@ impl DesktopView {
             let (id1, id2) = (id.clone(), id.clone());
             el = el
                 .when(nlines > label::NORMAL_LINES, |d| d.block_mouse_except_scroll())
+                // (the hand says that one click opens it, as in the file list: issue 5013)
+                .when(super::input::opens_on_single_click(cx.global::<crate::settings::Settings>().single_click, it.is_dir), |d| d.cursor_pointer())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_tile_down(&id1, ev, window, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_tile_right(&id2, window, cx)));
             // (a folder that would refuse the files is not lit as a target: the drop falls through to the desktop's own decision, which
@@ -1507,7 +1574,8 @@ impl Render for DesktopView {
         // the season's falling snow, over the wallpaper and under the icons; the time is the view's own clock, so the
         // flakes are where they should be after a pause instead of jumping
         let snow: Option<AnyElement> = crate::seasonal::desktop_snow_on(cx)
-            .then(|| crate::seasonal::falling_snow(cx.global::<crate::settings::Settings>().snow(), self.boot.elapsed().as_secs_f32()));
+            .then(|| crate::seasonal::falling_snow(cx.global::<crate::settings::Settings>().snow(), self.boot.elapsed().as_secs_f64()));
+        self.snow_drawn = Instant::now();
         // (not while a full-screen program covers it: the timer draws again once it is gone)
         if snow.is_some() && !self.snow_covered && cx.global::<crate::settings::Settings>().seasonal_snow_smooth {
             window.request_animation_frame();
@@ -1754,8 +1822,19 @@ mod label_tests {
 
 #[cfg(test)]
 mod landing_tests {
-    use super::{BAND_FADE_MS, Landing, band_fade_left, band_radius, landing_progress};
+    use super::{BAND_FADE_MS, Landing, SNOW_FRAME, band_fade_left, band_radius, landing_progress, snow_next};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_snow_keeps_its_pace_and_rests_after_a_slow_picture() {
+        let (due, ms) = (Instant::now(), Duration::from_millis);
+        // a picture of 2 ms that began 5 ms late does not move the next one
+        assert_eq!(snow_next(due, SNOW_FRAME, due + ms(7), ms(2)), due + SNOW_FRAME);
+        // one that took longer than a picture stays leaves the thread to the others for three times as long, and never no time at all
+        assert_eq!(snow_next(due, SNOW_FRAME, due + ms(40), ms(40)), due + ms(160));
+        // after a long pause (sleep) the missed pictures are not made up for
+        assert_eq!(snow_next(due, SNOW_FRAME, due + ms(60_000), Duration::ZERO), due + ms(60_000));
+    }
 
     /// The landing box glides: it starts where it was, is most of the way soon, and arrives; with no time to glide in it is there
     /// at once.

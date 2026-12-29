@@ -756,6 +756,27 @@ mod tests {
         assert_eq!(l.position(10), l.origin + point(px(30.), px(20.)));
     }
 
+    // Grid Tiles center a wrapped name row by row, each by its own width (issue 4741).
+    #[test]
+    fn clicks_caret_and_highlight_follow_each_centered_row() {
+        let mut l = single("", &[], TextAlign::Center);
+        l.lines = Lines::Wrapped { lines: vec![paragraph("abcde", &[0, 1, 2, 3, 4], Some(3), 0, 0.)], upstream: None };
+        l.rows = 2;
+        l.width = px(30.);
+        l.wrap = Some(px(50.));
+        l.view.size = size(px(50.), px(40.));
+        assert_eq!(l.position(1), point(px(25.), px(7.)));
+        assert_eq!(l.position(4), point(px(30.), px(27.)));
+        assert_eq!(l.hit(l.position(1) + point(px(1.), px(5.))), 1);
+        assert_eq!(l.hit(l.position(4) + point(px(1.), px(5.))), 4);
+        let mut bands = Vec::new();
+        l.bands(1..5, |b| bands.push(b));
+        assert_eq!(bands, [
+            Bounds::new(point(px(25.), px(7.)), size(px(20.), px(20.))),
+            Bounds::new(point(px(20.), px(27.)), size(px(20.), px(20.))),
+        ]);
+    }
+
     #[test]
     fn a_scrolled_line_does_not_apply_alignment_twice() {
         let mut l = single("abcd", &[0, 1, 2, 3], TextAlign::Right);

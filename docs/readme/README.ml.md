@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>ഇതൊരു പരിഭാഷയാണ്; ഇംഗ്ലീഷിലുള്ള <a href="../../README.md">README</a> ആണ് അടിസ്ഥാന രേഖ.</sub></p>
@@ -591,6 +592,7 @@ rustyfiles സൗജന്യമാണ്, തുടർന്നും സൗജ
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## കടപ്പാട്
 

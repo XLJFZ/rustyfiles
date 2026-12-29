@@ -89,18 +89,9 @@ fn mb(bytes: u64) -> String {
     format!("{} MB", (bytes as f64 / 1_048_576.0).round() as u64)
 }
 
-/// 2330750 → "2.330.750" (Turkish) / "2,330,750".
+/// 2330750 → "2.330.750" (Turkish) / "2,330,750" / "2 330 750" (French): the thousands mark of the sizes.
 pub(crate) fn count(n: u64) -> String {
-    let sep = if crate::i18n::t("1.000 dosya").starts_with("1.000") { '.' } else { ',' };
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(sep);
-        }
-        out.push(c);
-    }
-    out
+    crate::preview::group(n)
 }
 
 fn times(slow: f64, fast: f64) -> String {
@@ -1382,7 +1373,7 @@ mod tests {
     #[test]
     fn counts_get_separators() {
         let c = super::count(2_330_750);
-        assert!(c == "2.330.750" || c == "2,330,750", "{c}");
+        assert!(["2.330.750", "2,330,750", "2\u{a0}330\u{a0}750"].contains(&c.as_str()), "{c}");
         assert_eq!(super::count(999), "999");
     }
 }

@@ -786,6 +786,20 @@ pub fn search_ranked(pattern: &str, under: &Path, include_hidden: bool, max: usi
     ix.as_ref()?.search_ranked(pattern, Some(under), include_hidden, max, rank)
 }
 
+/// Every different name of the index of `under`, best first by `rank` ([`Index::search_every_name`]).
+pub fn search_every_name(under: &Path, include_hidden: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> {
+    let slot = {
+        let g = service().lock();
+        let s = g.as_ref()?;
+        s.slots.get(most_specific_root(s.slots.iter().map(|s| s.root.as_path()), under)?)?.clone()
+    };
+    if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
+        return None;
+    }
+    let ix = index_of(&slot)?;
+    ix.as_ref()?.search_every_name(Some(under), include_hidden, max, rank)
+}
+
 /// [`search_ranked`] with folder flags and optional folder-only filtering ([`Index::search_ranked_entries`]).
 pub fn search_ranked_entries(
     pattern: &str,
@@ -834,17 +848,6 @@ pub fn local_roots(hard_drives: bool) -> Vec<PathBuf> {
         .filter(indexed_by_itself)
         // hard drives only when asked for (Settings): walking one is minutes of seeking that can be heard; unknown counts as an SSD
         .filter(|d| hard_drives || crate::drives::seek_penalty(&d.root) != Some(true))
-        .map(|d| d.root)
-        .collect()
-}
-
-/// The mapped network drives worth indexing: reachable SMB shares (a drive whose server did not
-/// answer lists with an empty file system and is skipped — indexing it would only fail). There
-/// is no change journal over SMB, so these are walked and watched (see [`follow`]).
-pub fn network_roots() -> Vec<PathBuf> {
-    crate::drives::list_drives()
-        .into_iter()
-        .filter(|d| d.kind == crate::drives::DriveKind::Network && !d.fs.is_empty())
         .map(|d| d.root)
         .collect()
 }

@@ -60,6 +60,20 @@
 				<string>org.bittorrent.torrent</string>
 			</array>
 		</dict>
+		<!-- "Show in Finder" from a sandboxed app: macOS hands the item over only if it is of a type
+		     claimed here. None: never offered in Open With, never the default for anything. -->
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Item</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>None</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleURLTypes</key>
 	<array>

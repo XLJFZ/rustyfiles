@@ -82,6 +82,11 @@ fn breaks_anywhere(ch: char) -> bool {
     matches!(ch as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
 }
 
+/// A variation selector: it says which form of the sign before it is meant and draws nothing of its own.
+fn selects_form(ch: char) -> bool {
+    matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 /// A line of code with its tabs as the spaces up to the next column of four. Pure.
 fn expand_tabs(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -520,6 +525,7 @@ impl<'a> Gen<'a> {
             for ch in span.text.chars() {
                 match ch {
                     '\u{ad}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\r' => continue,
+                    c if selects_form(c) => continue,
                     '\n' => {
                         flush(self, &mut word, &mut toks);
                         toks.push(Tok::Break(size));
@@ -874,7 +880,7 @@ impl<'a> Gen<'a> {
             let slot = self.style_slot(false, false, true);
             let mut cur: Vec<Seg> = Vec::new();
             for ch in expand_tabs(&span.text).chars() {
-                if ch.is_control() || matches!(ch, '\u{200b}' | '\u{feff}' | '\u{ad}') {
+                if ch.is_control() || matches!(ch, '\u{200b}' | '\u{feff}' | '\u{ad}') || selects_form(ch) {
                     continue;
                 }
                 let (s, gid) = self.glyph(slot, ch);
@@ -1439,6 +1445,18 @@ mod tests {
         let small = subset_truetype(&f.cjk[0], &BTreeSet::from([g.0])).unwrap();
         let cut = ttf_parser::Face::parse(&small, 0).unwrap();
         assert!(cut.outline_glyph(g, &mut Counter(0)).is_some());
+    }
+
+    /// `⚠️` and `✔️` are a sign and a selector that asks for its coloured form: the selector draws nothing.
+    #[test]
+    fn a_variation_selector_is_not_an_empty_box() {
+        let Some(f) = fonts() else { return };
+        let mut notes = Vec::new();
+        let doc = crate::doc_read::markdown("\u{26a0}\u{fe0f} a \u{2714}\u{fe0f} b\n\n```\n\u{2764}\u{fe0f} \u{845b}\u{e0100}\n```\n", None);
+        document_pdf(&doc, &f, &mut notes).unwrap();
+        if !f.cjk.is_empty() {
+            assert_eq!(notes, Vec::<String>::new());
+        }
     }
 
     #[test]

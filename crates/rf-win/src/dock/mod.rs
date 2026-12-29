@@ -88,6 +88,7 @@ pub mod corners;
 pub mod covered;
 pub mod dragkeys;
 pub mod empty_spot;
+pub mod fade;
 pub mod fullscreen;
 pub mod gaps;
 pub mod ghost;
@@ -163,6 +164,21 @@ pub fn foreground_root() -> isize {
     root_in_front(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }).0 as isize
 }
 
+/// The one of `windows` that is in front, else [`foreground_root`]. A program can own its main window by a hidden one: the owner stood
+/// for it, no icon's windows held that, and a click on the icon never minimized the window (issue 3446).
+pub fn foreground_among(windows: &[isize]) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow};
+    let (root, itself) = unsafe {
+        let fg = GetForegroundWindow();
+        (root_in_front(fg).0 as isize, if fg.0.is_null() { 0 } else { GetAncestor(fg, GA_ROOT).0 as isize })
+    };
+    among(windows, root, itself)
+}
+
+fn among(windows: &[isize], root: isize, itself: isize) -> isize {
+    if !windows.contains(&root) && windows.contains(&itself) { itself } else { root }
+}
+
 /// [`foreground_root`] as a function of the window in front, with its root owner and root read: [`choose_root`] decides.
 fn root_in_front(fg: windows::Win32::Foundation::HWND) -> windows::Win32::Foundation::HWND {
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetWindowLongPtrW, WS_EX_APPWINDOW};
@@ -197,11 +213,20 @@ fn choose_root(
 
 #[cfg(test)]
 mod tests {
-    use super::choose_root;
+    use super::{among, choose_root};
     use windows::Win32::Foundation::HWND;
 
     fn h(n: isize) -> HWND {
         HWND(n as *mut _)
+    }
+
+    #[test]
+    fn a_window_owned_by_a_hidden_one_is_in_front_itself() {
+        assert_eq!(among(&[5, 6], 5, 5), 5);
+        assert_eq!(among(&[5, 6], 1, 6), 6, "its hidden owner 1 has no icon");
+        assert_eq!(among(&[5, 6], 5, 9), 5, "a dialog 9 of window 5");
+        assert_eq!(among(&[5, 6], 1, 9), 1, "another program's");
+        assert_eq!(among(&[], 0, 0), 0);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! [`map_channels`] converts between channel counts: mono to anything copies to the front
 //! pair, stereo to mono averages, 5.1 (WAVE order L R C LFE Ls Rs) to stereo uses the usual
 //! ITU weights (centre and surrounds at -3 dB, LFE dropped) scaled by 1/(1 + 2 x 0.707) so that
-//! full-scale input cannot clip.
+//! full-scale input cannot clip. 3.0 (L R C) and 5.0 (L R C Ls Rs) go the same way.
 
 use std::f64::consts::PI;
 
@@ -148,6 +148,16 @@ pub fn map_channels(input: &[f32], from: usize, to: usize, out: &mut Vec<f32>) {
                 out.extend(std::iter::repeat_n(0.0, to.saturating_sub(2)));
             }
             (_, 1) => out.push(f.iter().sum::<f32>() / from as f32),
+            (3, 2) => {
+                let g = 1.0 / (1.0 + H);
+                out.push((f[0] + H * f[2]) * g);
+                out.push((f[1] + H * f[2]) * g);
+            }
+            (5, 2) => {
+                let g = 1.0 / (1.0 + 2.0 * H);
+                out.push((f[0] + H * f[2] + H * f[3]) * g);
+                out.push((f[1] + H * f[2] + H * f[4]) * g);
+            }
             (6, 2) => {
                 let g = 1.0 / (1.0 + 2.0 * H);
                 out.push((f[0] + H * f[2] + H * f[4]) * g);
@@ -247,5 +257,20 @@ mod tests {
         // centre only reaches both sides equally
         map_channels(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0], 6, 2, &mut o);
         assert!((o[0] - o[1]).abs() < 1e-6 && o[0] > 0.2);
+        // so does the centre of 3.0 and 5.0, which have no LFE: a film's voices are there
+        for from in [3, 5] {
+            o.clear();
+            let mut f = vec![0.0; from];
+            f[2] = 1.0;
+            map_channels(&f, from, 2, &mut o);
+            assert!((o[0] - o[1]).abs() < 1e-6 && o[0] > 0.2, "{from}: {o:?}");
+            o.clear();
+            map_channels(&vec![1.0; from], from, 2, &mut o);
+            assert!(o.iter().all(|&x| x <= 1.0001 && x > 0.5), "{from}: {o:?}");
+        }
+        // the surrounds of 5.0 stay on their side
+        o.clear();
+        map_channels(&[0.0, 0.0, 0.0, 1.0, 0.0], 5, 2, &mut o);
+        assert!(o[0] > 0.2 && o[1] == 0.0, "{o:?}");
     }
 }

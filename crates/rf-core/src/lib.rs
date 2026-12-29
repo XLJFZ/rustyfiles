@@ -23,6 +23,7 @@ pub mod freedesktop_trash;
 pub mod recycle_bin;
 pub mod hyperdrive;
 pub mod launchguard;
+pub mod loose;
 pub mod propcols;
 pub mod rename;
 pub mod shelf;

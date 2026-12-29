@@ -258,6 +258,7 @@ enum Grouping {
             return c.isNumber ? "0–9" : "#"
         case .size:
             if folder { return String(localized: "Folders") }
+            if item.unread { return String(localized: "Unknown") }
             switch item.size {
             case 0: return String(localized: "Empty")
             case ..<16_384: return String(localized: "Tiny (under 16 KB)")

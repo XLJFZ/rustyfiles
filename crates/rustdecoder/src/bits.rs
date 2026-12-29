@@ -44,10 +44,6 @@ impl<'a> BitReader<'a> {
         self.pos
     }
 
-    pub fn byte_aligned(&self) -> bool {
-        self.pos % 8 == 0
-    }
-
     /// `n` bits (at most 32), most significant first.
     pub fn bits(&mut self, n: u32) -> Result<u32> {
         debug_assert!(n <= 32);

@@ -90,9 +90,9 @@ fn shrink_raw_preview(img: RgbaImage, max_side: u32) -> RgbaImage {
     shrink_fast(img, max_side, false, fast_image_resize::FilterType::Bilinear)
 }
 
-fn exif_fields(raw: &[u8], default_orientation: u8) -> (u8, Vec<(String, String)>) {
+fn exif_fields(raw: &[u8], default_orientation: u8) -> (u8, Vec<(String, String)>, bool) {
     let Ok(ex) = exif::Reader::new().read_raw(raw.to_vec()) else {
-        return (default_orientation, Vec::new());
+        return (default_orientation, Vec::new(), false);
     };
     let orientation =
         ex.get_field(exif::Tag::Orientation, exif::In::PRIMARY).and_then(|f| f.value.get_uint(0)).map_or(default_orientation, |v| v.clamp(1, 8) as u8);
@@ -102,7 +102,22 @@ fn exif_fields(raw: &[u8], default_orientation: u8) -> (u8, Vec<(String, String)
         .map(|f| (f.tag.to_string(), f.display_value().with_unit(&ex).to_string().trim_matches('"').to_string()))
         .filter(|(_, v)| !v.is_empty() && v.len() < 200)
         .collect();
-    (orientation, fields)
+    let adobe = ex.get_field(exif::Tag::ColorSpace, exif::In::PRIMARY).and_then(|f| f.value.get_uint(0)) == Some(65535)
+        && ex.get_field(exif::Tag::InteroperabilityIndex, exif::In::PRIMARY)
+            .is_some_and(|f| matches!(&f.value, exif::Value::Ascii(values) if values.len() == 1 && values[0] == b"R03"));
+    (orientation, fields, adobe)
+}
+
+// DCF R03 identifies Adobe RGB even if the camera wrote no APP2 ICC profile.
+// The two spaces share D65. Convert in linear light and leave alpha untouched.
+fn adobe_to_srgb(image: &mut RgbaImage) {
+    let linear: [f32; 256] = std::array::from_fn(|i| (i as f32 / 255.).powf(563. / 256.));
+    for p in image.pixels_mut() {
+        let [r, g, b] = [p[0], p[1], p[2]].map(|v| linear[v as usize]);
+        p[0] = srgb_byte(r + 0.39835575 * (r - g));
+        p[1] = srgb_byte(g);
+        p[2] = srgb_byte(b + 0.04292899 * (b - g));
+    }
 }
 
 /// Whether the bytes are a Targa picture. The format has no signature, so the reader above never knew one and a `.tga` file could not be
@@ -179,6 +194,30 @@ fn linear_to_srgb(img: DynamicImage) -> RgbaImage {
         }),
         _ => return img.into_rgba8(),
     }
+    RgbaImage::from_raw(w, h, out).expect("four bytes were written for every pixel")
+}
+
+/// The picture as RGBA, eight bits a channel. `image` has no direct way from grey to colour: it turns every channel into a float,
+/// rounds it and turns it back, which took longer than the decoding itself (a grey 8192 x 8192 JPEG: 411 ms after 124 ms of
+/// decoding). The bytes are the same.
+fn rgba8(img: DynamicImage) -> RgbaImage {
+    fn spread<const N: usize, T: Copy>(from: &[T], pixel: impl Fn(&[T; N]) -> [u8; 4]) -> Vec<u8> {
+        let from = from.as_chunks::<N>().0;
+        let mut out = vec![255; from.len() * 4];
+        for (to, from) in out.as_chunks_mut::<4>().0.iter_mut().zip(from) {
+            *to = pixel(from);
+        }
+        out
+    }
+    let high = |v: u16| ((u32::from(v) + 128) / 257) as u8;
+    let (w, h) = (img.width(), img.height());
+    let out = match &img {
+        DynamicImage::ImageLuma8(i) => spread(i.as_raw(), |&[g]| [g, g, g, 255]),
+        DynamicImage::ImageLumaA8(i) => spread(i.as_raw(), |&[g, a]| [g, g, g, a]),
+        DynamicImage::ImageLuma16(i) => spread(i.as_raw(), |&[g]| [high(g), high(g), high(g), 255]),
+        DynamicImage::ImageLumaA16(i) => spread(i.as_raw(), |&[g, a]| [high(g), high(g), high(g), high(a)]),
+        _ => return img.into_rgba8(),
+    };
     RgbaImage::from_raw(w, h, out).expect("four bytes were written for every pixel")
 }
 
@@ -293,26 +332,25 @@ fn with_image_crate_frames(
         super::exr_strips::check(bytes)?;
     }
     let mut dec = reader.into_decoder()?;
-    let (orientation, exif) = dec.exif_metadata().ok().flatten().map(|r| exif_fields(&r, default_orientation)).unwrap_or((default_orientation, Vec::new()));
+    let (orientation, exif, adobe) = dec.exif_metadata().ok().flatten().map(|r| exif_fields(&r, default_orientation)).unwrap_or((default_orientation, Vec::new(), false));
     // DirectLook decodes JPEGs here, bypassing the pane's colour transform (#2171).
-    let profile = if manage_jpeg && format == image::ImageFormat::Jpeg && dec.color_type() == image::ColorType::Rgb8 {
-        dec.icc_profile().ok().flatten().filter(|p| p.get(16..20) == Some(b"RGB "))
-    } else {
-        None
-    };
+    let managed = manage_jpeg && format == image::ImageFormat::Jpeg && dec.color_type() == image::ColorType::Rgb8;
+    let profile = if managed { dec.icc_profile().ok().flatten() } else { None };
     // (`from_decoder` sets the whole picture's memory aside from the header's numbers and asks no limit, which only
     // `ImageReader::decode` does: a 54-byte BMP could ask for terabytes, and the program ended; reported privately)
     decode_limits().reserve(dec.total_bytes())?;
     let img = orient(DynamicImage::from_decoder(dec)?, orientation);
     let (width, height) = (img.width(), img.height());
     let linear = matches!(format, image::ImageFormat::OpenExr | image::ImageFormat::Hdr);
-    let mut whole = if linear { linear_to_srgb(img) } else { img.into_rgba8() };
+    let mut whole = if linear { linear_to_srgb(img) } else { rgba8(img) };
     // Some programs write a TGA with a fourth byte that they leave at 0: a picture nobody could see is not what they meant.
     if format == image::ImageFormat::Tga && whole.pixels().all(|p| p[3] == 0) {
         whole.pixels_mut().for_each(|p| p[3] = 255);
     }
     let mut fitted = resize(whole, max_side);
-    if let Some(profile) = profile {
+    if managed && adobe && profile.is_none() {
+        adobe_to_srgb(&mut fitted);
+    } else if let Some(profile) = profile.filter(|p| p.get(16..20) == Some(b"RGB ")) {
         // Only transform the fitted pixels. A broken profile still leaves a usable picture.
         let (w, h) = fitted.dimensions();
         let rgb = DynamicImage::ImageRgba8(fitted).into_rgb8();
@@ -321,6 +359,12 @@ fn with_image_crate_frames(
             .unwrap_or_else(|| DynamicImage::ImageRgb8(rgb).into_rgba8());
     }
     Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(fitted), 0)], orientation, exif, width, height })
+}
+
+/// Whether an extension (in lower case) is an SVG drawing's. A `.svghmi` is one too: Siemens' WinCC Unified adds elements and attributes
+/// of its own namespace to an SVG, and the reader passes over those (issue 7796).
+pub fn is_svg(ext: &str) -> bool {
+    matches!(ext, "svg" | "svgz" | "svghmi")
 }
 
 /// An SVG file's picture for a thumbnail, at most `size` on its long side (resvg, the reader the preview uses). `None` for a file
@@ -710,7 +754,7 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
             return Some(design_size(img.width(), img.height(), u32::MAX));
         }
     }
-    if ext == "svg" || ext == "svgz" {
+    if is_svg(&ext) {
         let bytes = std::fs::read(path).ok()?;
         let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default(), &svg_resolvers()).ok()?;
         return Some((tree.size().width().round() as u32, tree.size().height().round() as u32));
@@ -1010,6 +1054,12 @@ pub(crate) fn own_picture_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     decoded.frames.into_iter().next().map(|(b, _)| b)
 }
 
+/// The same from a picture's bytes, such as the cover inside a video.
+pub(crate) fn picture_of_bytes(bytes: &[u8], size: u32) -> Option<Bgra> {
+    let decoded = with_image_crate_frames(bytes, size, 1, shrink, false, false).ok()?;
+    decoded.frames.into_iter().next().map(|(b, _)| b)
+}
+
 /// Windows' thumbnail of a TIFF, turned as the file's orientation says. Only the file's header is read.
 pub(crate) fn tiff_upright(path: &Path, picture: Bgra) -> Bgra {
     let Some(orientation @ 2..=8) = raw_container_orientation(path) else { return picture };
@@ -1068,7 +1118,7 @@ fn decode_full_with_orientation(
         return Ok(d);
     }
     let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
-    if ext == "svg" || ext == "svgz" {
+    if is_svg(&ext) {
         return svg(&bytes, max_side);
     }
     if !raw {
@@ -1109,6 +1159,25 @@ fn decode_full_with_orientation(
 
 #[cfg(test)]
 mod tests {
+    /// Every grey there is, with its alpha running the other way: the direct way gives the bytes `image` gives.
+    #[test]
+    fn grey_pictures_become_the_colours_image_makes_of_them() {
+        use image::DynamicImage;
+        let g8: Vec<u8> = (0..=255).collect();
+        let g16: Vec<u16> = (0..=65535).collect();
+        let la8 = g8.iter().flat_map(|&g| [g, 255 - g]).collect();
+        let la16 = g16.iter().flat_map(|&g| [g, 65535 - g]).collect();
+        for img in [
+            DynamicImage::ImageLuma8(image::ImageBuffer::from_raw(16, 16, g8).unwrap()),
+            DynamicImage::ImageLumaA8(image::ImageBuffer::from_raw(16, 16, la8).unwrap()),
+            DynamicImage::ImageLuma16(image::ImageBuffer::from_raw(256, 256, g16).unwrap()),
+            DynamicImage::ImageLumaA16(image::ImageBuffer::from_raw(256, 256, la16).unwrap()),
+        ] {
+            let kind = img.color();
+            assert!(super::rgba8(img.clone()) == img.into_rgba8(), "{kind:?}");
+        }
+    }
+
     #[test]
     fn a_missing_jpeg_xl_codec_is_told_from_a_damaged_file() {
         use super::{JxlProblem::*, jxl_problem};
@@ -1232,6 +1301,25 @@ mod tests {
         assert!(b.width.max(b.height) <= 96 && b.width.max(b.height) >= 48, "{}x{}", b.width, b.height);
         assert!(b.data.chunks_exact(4).any(|p| p[3] > 0), "something is drawn");
         assert!(svg_thumbnail(&data("look/a.png"), 96).is_none(), "a picture that is no SVG gives none");
+    }
+
+    /// Issue 7796: what WinCC Unified adds to an SVG does not keep the drawing from being read. The binding in `fill` stands in its own
+    /// namespace, beside the plain colour.
+    #[test]
+    fn a_siemens_svghmi_is_drawn_as_the_svg_it_is() {
+        let path = std::env::temp_dir().join(format!("rf-hmi-{}.svghmi", std::process::id()));
+        let text = r##"<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:hmi="http://svg.siemens.com/hmi/" xmlns:hmi-bind="http://svg.siemens.com/hmi/bind/" viewBox="0 0 40 20">
+<hmi:self type="widget" displayName="Valve" name="extended.Valve" version="1.0.0" performanceClass="L"><hmi:paramDef name="Color" type="HmiColor" default="0xFFFF0000"/></hmi:self>
+<rect width="40" height="20" fill="#ff0000" hmi-bind:fill="{{Converter.RGBA(ParamProps.Color)}}"/></svg>"##;
+        std::fs::write(&path, text).unwrap();
+        let (size, full, small) = (dimensions(&path), decode_full(&path, 4096), svg_thumbnail(&path, 40));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(size, Some((40, 20)));
+        assert!(full.is_ok());
+        let small = small.expect("a thumbnail");
+        let middle = ((small.height / 2 * small.width + small.width / 2) * 4) as usize;
+        assert_eq!(small.data[middle..middle + 4], [0, 0, 255, 255], "the red box");
     }
 
     #[test]
@@ -1422,6 +1510,41 @@ mod tests {
             assert!(picture.is_err());
             assert!(detail.is_err());
         }
+    }
+
+    #[test]
+    fn directlook_uses_dcf_r03_only_for_uncalibrated_jpegs_without_icc() {
+        use image::ImageEncoder;
+        let jpeg = |space: u16, index: &[u8; 4], icc: bool| {
+            // Little-endian TIFF with Exif and Interoperability IFDs at offsets 26 and 56.
+            let mut exif = b"II*\0\x08\0\0\0\x01\0\x69\x87\x04\0\x01\0\0\0\x1a\0\0\0\0\0\0\0".to_vec();
+            exif.extend([2, 0, 1, 160, 3, 0, 1, 0, 0, 0]);
+            exif.extend(space.to_le_bytes());
+            exif.extend([0, 0, 5, 160, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0, 0, 0, 0, 0]);
+            exif.extend([1, 0, 1, 0, 2, 0, 4, 0, 0, 0]);
+            exif.extend_from_slice(index);
+            exif.extend([0; 4]);
+            let mut bytes = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 100);
+            encoder.set_exif_metadata(exif).unwrap();
+            if icc {
+                let png = png::Decoder::new(Cursor::new(include_bytes!("../../tests/data/linear16.png"))).read_info().unwrap();
+                encoder.set_icc_profile(png.info().icc_profile.as_ref().unwrap().to_vec()).unwrap();
+            }
+            encoder.write_image(&[128, 80, 154].repeat(64), 8, 8, image::ExtendedColorType::Rgb8).unwrap();
+            bytes
+        };
+        let r03 = jpeg(65535, b"R03\0", false);
+        let original = with_image_crate_oriented(&r03, 8, 1, shrink).unwrap();
+        let original = &original.frames[0].0.data;
+        for bytes in [jpeg(1, b"R03\0", false), jpeg(65535, b"R98\0", false)] {
+            assert_eq!(&with_image_crate(&bytes, 8).unwrap().frames[0].0.data, original);
+        }
+        let preview = with_image_crate(&r03, 8).unwrap();
+        let p = &preview.frames[0].0.data;
+        assert!(p[2].abs_diff(143) <= 3 && p[1].abs_diff(79) <= 2 && p[0].abs_diff(158) <= 3 && p[3] == 255);
+        let tagged = with_image_crate(&jpeg(65535, b"R03\0", true), 8).unwrap();
+        assert!(tagged.frames[0].0.data[2].abs_diff(188) <= 3);
     }
 
     #[test]

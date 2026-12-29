@@ -130,9 +130,9 @@ mod linux {
             let Some(address) = loc.path().and_then(in_pin) else { return false };
             let tab = self.active_tab();
             // (the password this tab's server accepted, as for a share opened from its list)
-            let password = tab.read(cx).share_password(&address);
+            let login = tab.read(cx).share_password(&address).map(|password| (String::new(), password));
             let open = event.map(|event| (tab.downgrade(), event));
-            self.connect_network_place(address, password, open, window, cx);
+            self.connect_network_place(address, login, open, window, cx);
             true
         }
 

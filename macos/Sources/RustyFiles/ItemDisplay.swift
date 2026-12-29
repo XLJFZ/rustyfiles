@@ -214,7 +214,7 @@ final class ItemDisplay {
 
     /// Files show their size; folders leave the cell empty (Windows offers "Calculate size" there).
     func size(_ item: FileItem) -> String {
-        item.isDir ? "" : formatSize(bytes: item.size)
+        item.isDir || item.unread ? "" : formatSize(bytes: item.size)
     }
 
     /// Recent times as rf-core words them ("5 min ago", "3 d ago"); older ones in the system's

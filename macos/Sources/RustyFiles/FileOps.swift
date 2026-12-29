@@ -95,10 +95,11 @@ enum FileOps {
 
     /// As `trash`, but the items on a volume that has no Trash (an SMB share, say) are handed
     /// back instead of failing the lot, so they can be offered for deleting for good, as Finder
-    /// does (issue 1312).
-    static func trashKeepingNoTrash(_ urls: [URL]) throws -> (moved: [(from: URL, to: URL)], noTrash: [URL]) {
+    /// does (issue 1312). Any other error ends it; what was moved before it can still be undone.
+    static func trashKeepingNoTrash(_ urls: [URL]) -> (moved: [(from: URL, to: URL)], noTrash: [URL], error: Error?) {
         var out: [(from: URL, to: URL)] = []
         var noTrash: [URL] = []
+        var failed: Error?
         for u in urls {
             var result: NSURL?
             do {
@@ -106,11 +107,14 @@ enum FileOps {
             } catch let e as NSError where e.domain == NSCocoaErrorDomain && e.code == NSFeatureUnsupportedError {
                 noTrash.append(u)
                 continue
+            } catch {
+                failed = error
+                break
             }
             if let r = result as URL? { out.append((from: r, to: u)) }
         }
         TrashBin.remember(out)
-        return (out, noTrash)
+        return (out, noTrash, failed)
     }
 
     static func rename(_ url: URL, to name: String) throws -> URL {

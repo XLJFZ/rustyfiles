@@ -16,8 +16,6 @@ enum TrashBin {
         return p == t || p.hasPrefix(t + "/")
     }
 
-    static func isTrash(_ u: URL?) -> Bool { u?.standardizedFileURL.path == url.standardizedFileURL.path }
-
     /// Remembers that `trashed` (in the Trash) came from `origin`.
     nonisolated static func remember(_ pairs: [(from: URL, to: URL)]) {
         var map = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]

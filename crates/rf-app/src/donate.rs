@@ -78,23 +78,14 @@ pub fn facts(r: &Results) -> Facts {
     f
 }
 
-/// "1,6" / "1.6".
+/// "1,6" / "1.6", with the decimal mark of the sizes.
 fn times(x: f64) -> String {
     let s = if x >= 10.0 { format!("{x:.0}") } else { format!("{x:.1}") };
-    if crate::i18n::is_tr() { s.replace('.', ",") } else { s }
+    s.replace('.', rf_core::format::decimal_mark().encode_utf8(&mut [0; 4]))
 }
 
 fn thousands(n: u64) -> String {
-    let s = n.to_string();
-    let sep = if crate::i18n::is_tr() { '.' } else { ',' };
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(sep);
-        }
-        out.push(c);
-    }
-    out
+    crate::preview::group(n)
 }
 
 /// Every message the strip can show, in order; `starts` = how many times rustyfiles was opened.

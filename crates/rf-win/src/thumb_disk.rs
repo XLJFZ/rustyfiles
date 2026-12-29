@@ -34,8 +34,6 @@ use parking_lot::RwLock;
 
 use crate::thumbs::Bgra;
 
-/// The default size limit (the app's setting turns it into `configure`'s argument).
-pub const DEFAULT_LIMIT_MB: u64 = 512;
 /// Pictures bigger than this (the preview pane's, Quick Look's) are not kept: they are rare and large, and the pane has its own lane.
 pub const MAX_PX: u32 = 512;
 /// A picture made faster than this is not worth a file (the shell served it from its own cache, or it is trivial).

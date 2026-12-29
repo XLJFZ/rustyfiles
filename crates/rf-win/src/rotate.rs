@@ -57,30 +57,153 @@ pub fn next_orientation(cur: u16, clockwise: bool) -> u16 {
     }
 }
 
-/// Rotates one image by 90° (clockwise or counter-clockwise).
+/// Whether the error is Windows' "it is being used by another process" (sharing or lock violation): a thumbnail maker, a property
+/// handler or a preview often holds a picture for a while after it was last touched, and lets go by itself. The caller waits and asks
+/// again (off the UI thread), rather than telling the user the picture could not be turned.
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<windows::core::Error>().is_some_and(|w| crate::fileops::in_use(w.code()))
+            || c.downcast_ref::<std::io::Error>().is_some_and(|w| matches!(w.raw_os_error(), Some(32 | 33)))
+    })
+}
+
+fn still_open() -> &'static str {
+    crate::tr::tr("Resim başka bir programda açık. Dosya olduğu gibi bırakıldı")
+}
+
+/// Turns are done one at a time. Windows' property handler rewrites the whole picture to commit an EXIF tag, and while it does, the file
+/// cannot be touched again: two turns in a row used to collide ("being used by another process"). A second turn now waits for the first
+/// to finish and then applies, in order.
+static ROTATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Rotates one image by 90° (clockwise or counter-clockwise) in one go; `is_busy` says when to try again.
+///
+/// Blocking: call off the UI thread.
 pub fn rotate(path: &Path, clockwise: bool) -> anyhow::Result<()> {
     anyhow::ensure!(can_rotate(path), crate::tr::tr("Bu dosya türü döndürülemez"));
     crate::fileops::refuse_look_alike(path)?;
+    let _one_at_a_time = ROTATE.lock().unwrap_or_else(|e| e.into_inner());
     ensure_com();
     if uses_orientation_tag(path) {
+        // The tag says how the picture is to be shown, and it is two bytes inside the file: writing them is a turn. Windows' property
+        // handler, for what this does not read, rewrites the whole picture: a 7 MB JPEG took seconds, and was held all the while.
         // WHY never the pixels when the tag cannot be written: both formats are lossy. A HEIC that another program had open was
         // compressed anew, with less quality and without its other data, and put in place of the photo without a word.
-        return rotate_by_tag(path, clockwise).map_err(|e| {
-            let in_use = e.downcast_ref::<windows::core::Error>().is_some_and(|w| crate::fileops::in_use(w.code()));
-            if in_use { e.context(crate::tr::tr("Resim başka bir programda açık. Dosya olduğu gibi bırakıldı")) } else { e }
-        });
+        let turned = patch_orientation_tag(path, clockwise).and_then(|done| if done { Ok(()) } else { rotate_by_tag(path, clockwise) });
+        return turned.map_err(|e| if is_busy(&e) { e.context(still_open()) } else { e });
     }
     rotate_pixels(path, clockwise)
+}
+
+/// Writes the EXIF orientation tag in place: it stands as one 2-byte field of the first EXIF segment, so a turn is two bytes written at an
+/// offset — the file is opened, written and closed in a millisecond or two, and nothing is re-encoded or renamed.
+///
+/// `Ok(false)`: no orientation tag to write (none at all, or a shape this does not read); the caller then goes the old ways.
+fn patch_orientation_tag(path: &Path, clockwise: bool) -> anyhow::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut f = std::fs::File::options().read(true).write(true).open(path)?;
+    let len = f.metadata()?.len() as usize;
+    // (an EXIF segment stands right after the start of the picture; half a megabyte is more than any header)
+    let head_len = len.min(512 * 1024);
+    let mut buf = vec![0u8; head_len];
+    f.read_exact(&mut buf)?;
+    if buf.len() < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
+        return Ok(false);
+    }
+    // (Photoshop and Lightroom write the orientation a second time, as XMP: both have to change, which Windows' handler does)
+    if buf.windows(16).any(|w| w == b"tiff:Orientation") {
+        return Ok(false);
+    }
+    let be16 = |b: &[u8], i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
+    // segment by segment, as ITU T.81 lays them out, until the scans begin
+    let mut i = 2usize;
+    while i + 4 <= buf.len() {
+        if buf[i] != 0xFF {
+            return Ok(false);
+        }
+        let marker = buf[i + 1];
+        // (fill bytes, the start of picture, and the restart markers stand alone)
+        if marker == 0xFF || marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        // the scans come last: the EXIF segment comes before them
+        if marker == 0xDA || marker == 0xD9 {
+            return Ok(false);
+        }
+        let seg = be16(&buf, i + 2) as usize;
+        if seg < 2 || i + 2 + seg > buf.len() {
+            return Ok(false);
+        }
+        let payload = i + 4;
+        if marker == 0xE1 && seg >= 8 && buf[payload..payload + 6] == *b"Exif\0\0" {
+            let tiff = payload + 6;
+            if tiff + 8 > buf.len() {
+                return Ok(false);
+            }
+            let le = match &buf[tiff..tiff + 2] {
+                b"II" => true,
+                b"MM" => false,
+                _ => return Ok(false),
+            };
+            let rd16 = |o: usize| {
+                if le {
+                    u16::from_le_bytes([buf[o], buf[o + 1]])
+                } else {
+                    be16(&buf, o)
+                }
+            };
+            let rd32 = |o: usize| {
+                let b = [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]];
+                if le {
+                    u32::from_le_bytes(b)
+                } else {
+                    u32::from_be_bytes(b)
+                }
+            };
+            if rd16(tiff + 2) != 42 {
+                return Ok(false);
+            }
+            let ifd = tiff + rd32(tiff + 4) as usize;
+            if ifd + 2 > buf.len() {
+                return Ok(false);
+            }
+            let count = rd16(ifd) as usize;
+            for k in 0..count {
+                let e = ifd + 2 + k * 12;
+                if e + 12 > buf.len() {
+                    return Ok(false);
+                }
+                // (0x0112 Orientation, type 3 SHORT, one value: the value is the first two bytes of the entry's value field)
+                if rd16(e) == 0x0112 && rd16(e + 2) == 3 && rd32(e + 4) >= 1 {
+                    let at = e + 8;
+                    let next = next_orientation(rd16(at), clockwise);
+                    let bytes = if le { next.to_le_bytes() } else { next.to_be_bytes() };
+                    f.seek(SeekFrom::Start(at as u64))?;
+                    f.write_all(&bytes)?;
+                    f.flush()?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        i += 2 + seg;
+    }
+    Ok(false)
 }
 
 fn rotate_by_tag(path: &Path, clockwise: bool) -> anyhow::Result<()> {
     let w = wide(path);
     unsafe {
-        let store: IPropertyStore = SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_READWRITE)?;
+        let store: IPropertyStore = SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_READWRITE)
+            .map_err(|e| anyhow::Error::new(e).context("property store (GPS_READWRITE)"))?;
         let cur = store.GetValue(&PKEY_Photo_Orientation).ok().and_then(|v| u16::try_from(&v).ok()).unwrap_or(1);
         let next = next_orientation(cur, clockwise);
-        store.SetValue(&PKEY_Photo_Orientation, &PROPVARIANT::from(next))?;
-        store.Commit()?;
+        store
+            .SetValue(&PKEY_Photo_Orientation, &PROPVARIANT::from(next))
+            .map_err(|e| anyhow::Error::new(e).context("orientation value"))?;
+        store.Commit().map_err(|e| anyhow::Error::new(e).context("orientation commit"))?;
     }
     Ok(())
 }
@@ -379,6 +502,10 @@ fn rotate_pixels(path: &Path, clockwise: bool) -> anyhow::Result<()> {
     let r = unsafe { ReplaceFileW(PCWSTR(pw.as_ptr()), PCWSTR(tw.as_ptr()), PCWSTR::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, None, None) };
     if let Err(e) = r {
         let _ = std::fs::remove_file(&tmp);
+        // (the Windows error stays the source, so "still in use" can be told apart and waited out)
+        if crate::fileops::in_use(e.code()) {
+            return Err(anyhow::Error::new(e).context(still_open()));
+        }
         anyhow::bail!(crate::tr::tr("Resim değiştirilemedi: {error}").replace("{error}", &e.to_string()));
     }
     Ok(())
@@ -448,6 +575,55 @@ mod tests {
         rotate(&p, false).unwrap();
         rotate(&p, false).unwrap();
         assert_eq!(orient(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A camera's JPEG has the tag already: the two bytes of its value change, in either byte order, and nothing else in the file.
+    #[test]
+    fn a_tag_that_is_there_is_written_in_place() {
+        let dir = scratch("in-place");
+        let p = dir.join("t.jpg");
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpg).encode_image(&image::RgbImage::new(16, 8)).unwrap();
+        let photo = |tiff: &[u8], more: &[u8]| {
+            let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+            out.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+            out.extend_from_slice(b"Exif\0\0");
+            out.extend_from_slice(tiff);
+            out.extend_from_slice(more);
+            out.extend_from_slice(&jpg[2..]);
+            out
+        };
+        let big = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x01\0\0\0\0\0\0";
+        let little = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
+        for (tiff, at) in [(big, 31), (little, 30)] {
+            let was = photo(tiff, &[]);
+            assert_eq!(was[at], 1);
+            std::fs::write(&p, &was).unwrap();
+            assert!(patch_orientation_tag(&p, true).unwrap());
+            let now = std::fs::read(&p).unwrap();
+            let changed: Vec<_> = (0..was.len()).filter(|&i| was[i] != now[i]).collect();
+            assert_eq!((now.len(), changed, now[at]), (was.len(), vec![at], 6));
+            rotate(&p, false).unwrap();
+            assert!(std::fs::read(&p).unwrap() == was, "turned back, it is the same file");
+        }
+        // a second place for the orientation, no tag at all, a cut file, an entry past the end: not written here
+        let mut xmp = vec![0xFF, 0xE1, 0, 18];
+        xmp.extend_from_slice(b"tiff:Orientation");
+        let mut far = big.to_vec();
+        far[4..8].copy_from_slice(&[0xFF; 4]);
+        for left in [photo(big, &xmp), jpg.clone(), photo(big, &[])[..20].to_vec(), photo(&far, &[]), Vec::new()] {
+            std::fs::write(&p, &left).unwrap();
+            assert!(!patch_orientation_tag(&p, true).unwrap());
+            assert!(std::fs::read(&p).unwrap() == left);
+        }
+        // held by a program that forbids writing: said so, and worth another try
+        std::fs::write(&p, photo(big, &[])).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::File::options().read(true).share_mode(1).open(&p).unwrap();
+        assert!(is_busy(&rotate(&p, true).unwrap_err()));
+        drop(held);
+        rotate(&p, true).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

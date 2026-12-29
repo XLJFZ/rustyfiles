@@ -427,16 +427,24 @@ pub fn is_applet(parsing: &str) -> bool {
 /// open. Folders on the file system come back with their `fs_path` (the caller opens those as
 /// ordinary folders). `None` = leave it to Explorer.
 pub fn browsable(s: &str) -> Option<Place> {
-    let item = bind(s).ok()?;
-    if !attrs(&item, SFGAO_FOLDER).contains(SFGAO_FOLDER) {
+    if is_applet(s) {
         return None;
     }
-    let place = place_of(&item)?;
-    if is_applet(&place.parsing) || is_applet(s) {
+    browsable_item(&bind(s).ok()?)
+}
+
+/// Same check for a shell item already available from a shortcut's ID list.
+pub(crate) fn browsable_item(item: &IShellItem) -> Option<Place> {
+    if !attrs(item, SFGAO_FOLDER).contains(SFGAO_FOLDER) {
+        return None;
+    }
+    let place = place_of(item)?;
+    if is_applet(&place.parsing) {
         return None;
     }
     // the enumerator has to open (a namespace extension that cannot is no folder to us)
     unsafe { item.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems).ok()? };
+    remember(item, &place.parsing);
     Some(place)
 }
 

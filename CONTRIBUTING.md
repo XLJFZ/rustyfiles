@@ -55,6 +55,9 @@ For new text, use Turkish in `t!("Gizli öğeleri göster")` and add the matchin
 
 After a merge here or in [rarchive](https://github.com/gelenmedya/rarchive), [hyperdownload](https://github.com/gelenmedya/hyperdownload), [hypertask](https://github.com/gelenmedya/hypertask), [inalterm](https://github.com/gelenmedya/inalterm), [hypersnip](https://github.com/gelenmedya/hypersnip) or [rustyeq](https://github.com/gelenmedya/rustyeq), you can claim the Contributor role on [Discord](https://discord.gg/rustyfiles). Connect GitHub to Discord and choose the server name › Linked Roles › Contributor.
 
+[docs/wording.md](docs/wording.md) shows how to word texts so they are easy to understand, with examples
+from the app. It covers test names, commits and pull requests too.
+
 ## License
 
 By sending a pull request you agree to release your contribution under the project's [MIT licence](LICENSE).

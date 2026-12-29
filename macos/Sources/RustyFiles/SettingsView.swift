@@ -263,7 +263,7 @@ enum SettingsContent {
             return pick(a, ["Theme", "Window material", "Surface wash", "Accent colour", "Icons", "App icon", "Font", "Text size", "Interface scale"])
                 + [.section(String(localized: "File list background"))] + pick(a, ["Background colour", "Background picture", "Picture visibility"])
         case .window:
-            return pick(appearancePool(), ["Animations", "Show scroll bars", "Compact window", "Compact items", "Alternating row colors", "Extend stripes to empty space", "Show the status bar"])
+            return pick(appearancePool(), ["Animations", "Show scroll bars", "Compact window", "Compact items", "Alternating row colors", "Extend stripes to empty space", "Show the status bar", "Free space in the status bar"])
         case .bars:
             let a = appearancePool()
             return pick(a, ["Show the command bar", "Bookmarks bar"]) + [.section(String(localized: "Command bar buttons"))]
@@ -271,7 +271,7 @@ enum SettingsContent {
         case .sidebar:
             let a = appearancePool()
             return a.filter { if case .sidebarSectionOrder = $0 { true } else { false } }
-                + pick(a, ["Compact sidebar", "Sidebar text size", "Show drive space in numbers", "Hidden places", "Follow the open folder"])
+                + pick(a, ["Compact sidebar", "Sidebar text size", "Show drive space in numbers", "Hidden places", "Follow the open folder", "Show pinned folders in the tree"])
         case .home:
             return pick(after(appearancePool(), String(localized: "Home sections")), titles: AppSettings.HomeSection.allCases.map(\.title))
         case .tabs:
@@ -297,7 +297,7 @@ enum SettingsContent {
                 "Folders in the command palette", "Folder history", "Search subfolders while typing", "Search external disks too",
             ])
         case .delete:
-            return pick(filesPool(), ["Ask before deleting", "Rename with a slow second click", "Warn when an extension changes"])
+            return pick(filesPool(), ["Ask before deleting", "Rename with a slow second click", "Keep the caret when renaming with arrows", "Warn when an extension changes"])
         case .copy:
             return pick(advancedRows(), ["Dragging and dropping", "Drag with the right button", "Check copies", "Copy speed limit"])
         case .archives:
@@ -646,6 +646,9 @@ extension SettingsContent {
             .card(
                 title: String(localized: "Rename with a slow second click"), detail: String(localized: "A click on the name of the item already selected starts renaming it, as in Finder."), icon: "text-cursor-input",
                 control: .toggle(get: { AppSettings.slowClickRename }, set: { AppSettings.slowClickRename = $0 })),
+            .card(
+                title: String(localized: "Keep the caret when renaming with arrows"), detail: String(localized: "In Details, use Up and Down to rename adjacent files. Hold Option to count from the end of the name."), icon: "keyboard",
+                control: .toggle(get: { AppSettings.renameKeepCaret }, set: { AppSettings.renameKeepCaret = $0 })),
             .card(
                 title: String(localized: "Typing in a folder"), detail: String(localized: "What is typed in the search box filters this folder; Enter searches the subfolders too."), icon: "keyboard",
                 control: .choice(
@@ -1282,6 +1285,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
     /// Another window or the menu changed a setting: the controls show the new values and the
     /// cards redraw (the page is not rebuilt, so a slider being dragged stays in hand).
     @objc private func settingsChanged(_ note: Notification) {
+        searchable = nil
         // a setting can decide which rows a page has: rebuilt, unless a slider or the colour
         // panel is being dragged
         let key = AppSettings.changedKey(note)
@@ -1308,6 +1312,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
 
     /// Ferry's devices and state are rows of its page: the page is made again.
     @objc private func ferryChanged() {
+        searchable = nil
         if page == .ferry || !query.isEmpty { rebuild() }
     }
 
@@ -1327,6 +1332,8 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
         nav.selected = c
         search.stringValue = ""
         query = ""
+        searchSoon?.cancel()
+        searchable = nil
         rebuild()
         scroll.contentView.scroll(to: .zero)
     }
@@ -1361,9 +1368,33 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
         reportFerryPage()
     }
 
+    private var searchSoon: DispatchWorkItem?
+    /// Every page's rows, kept while a search is typed: collecting them asks macOS seven times
+    /// whether rustyfiles opens at login, about 70 ms at each letter (issue 7539).
+    private var searchable: [(SettingsPage, [SettingsRow])]?
+
+    /// The results wait for a short pause in the typing: one letter can match 190 cards, and
+    /// making them held up the next letters (issue 7539).
     func controlTextDidChange(_ note: Notification) {
+        searchSoon?.cancel()
+        let work = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.searchChanged() } }
+        searchSoon = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    /// The self-test: types `text` into the search field the way a key does.
+    func demoType(_ text: String) {
+        search.stringValue = text
+        controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
+    }
+
+    /// The self-test: the names of the settings shown, in order.
+    var demoTitles: [String] { rows.compactMap { $0.0.title } }
+
+    private func searchChanged() {
         query = search.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
         nav.selected = query.isEmpty ? category : nil
+        if query.isEmpty { searchable = nil }
         rebuild()
         reportFerryPage()
     }
@@ -1401,8 +1432,10 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
                 rows.append((.section(""), card))
             }
         } else {
-            for pg in SettingsPage.allCases {
-                let found = SettingsContent.rows(pg).filter { $0.searchText.contains(query) }
+            let all = searchable ?? SettingsPage.allCases.map { ($0, SettingsContent.rows($0)) }
+            searchable = all
+            for (pg, pageRows) in all {
+                let found = pageRows.filter { $0.searchText.contains(query) }
                 guard !found.isEmpty else { continue }
                 source.append(.section(pg.path))
                 pages.append(nil)

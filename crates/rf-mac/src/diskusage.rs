@@ -464,14 +464,14 @@ impl Walk {
 
 // getattrlistbulk(2) and <sys/attr.h>
 #[repr(C)]
-struct AttrList {
-    bitmapcount: u16,
-    reserved: u16,
-    commonattr: u32,
-    volattr: u32,
-    dirattr: u32,
-    fileattr: u32,
-    forkattr: u32,
+pub(crate) struct AttrList {
+    pub(crate) bitmapcount: u16,
+    pub(crate) reserved: u16,
+    pub(crate) commonattr: u32,
+    pub(crate) volattr: u32,
+    pub(crate) dirattr: u32,
+    pub(crate) fileattr: u32,
+    pub(crate) forkattr: u32,
 }
 
 unsafe extern "C" {
@@ -483,14 +483,14 @@ const CMN_OBJTYPE: u32 = 0x0000_0008;
 const CMN_FLAGS: u32 = 0x0004_0000;
 const CMN_FILEID: u32 = 0x0200_0000;
 const CMN_ERROR: u32 = 0x2000_0000;
-const CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+pub(crate) const CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
 const DIR_MOUNTSTATUS: u32 = 0x0000_0004;
 const FILE_LINKCOUNT: u32 = 0x0000_0001;
 const FILE_ALLOCSIZE: u32 = 0x0000_0004;
 const MNTSTATUS_MNTPOINT: u32 = 0x0000_0001;
 const VDIR: u32 = 2;
-const EINVAL: i32 = 22;
-const ENOTSUP: i32 = 45;
+pub(crate) const EINVAL: i32 = 22;
+pub(crate) const ENOTSUP: i32 = 45;
 
 /// One record of a bulk listing.
 #[derive(Default)]

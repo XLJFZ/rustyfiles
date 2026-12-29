@@ -15,12 +15,16 @@
 //! WHAT IS DONE. Events arrive in bursts (Windows writes several values for one change). [`Follower`] waits until `debounce` passes
 //! with no new event, reads the wallpaper once, and reports it only when `rf_core::desktop::wallpaper::Tracker` says something is
 //! different from the last read (another picture, the same path rewritten, position, colour, monitors, kind).
+//!
+//! A PICTURE THAT IS NOT THERE YET. A wallpaper kept on a USB drive is often read at the sign-in before the drive is, and no event
+//! above tells when it comes: the desktop stayed in its plain colour. While a picture is missing, the follower looks for that file
+//! alone ([`Retry`]) and reads again once it is there.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 pub use rf_core::desktop::wallpaper::{Cause, Changed, is_wallpaper_setting_change};
 use rf_core::desktop::wallpaper::{Stamper, Tracker, WATCHED_KEYS, Wallpaper};
 
@@ -87,7 +91,7 @@ impl Follower {
         let _ = tx.send(Cause::Manual); // the first read
         std::thread::Builder::new()
             .name("rf-wallfollow".into())
-            .spawn(move || run(rx, reader, stamper, debounce, on_change))
+            .spawn(move || run(rx, reader, stamper, debounce, RETRY, on_change))
             .expect("spawn the wallpaper follower");
         Follower { tx, _guard: guard }
     }
@@ -98,15 +102,45 @@ impl Follower {
     }
 }
 
-fn run(rx: Receiver<Cause>, reader: Arc<dyn WallpaperReader>, stamper: Arc<dyn Stamper + Send + Sync>, debounce: Duration, on_change: impl Fn(Wallpaper, Changed)) {
+/// How often a missing picture is looked for: `quick` for the first [`QUICK_LOOKS`] looks (a drive that is only late), `slow` after
+/// that (one that is plugged in some time later).
+#[derive(Clone, Copy)]
+struct Retry {
+    quick: Duration,
+    slow: Duration,
+}
+
+const RETRY: Retry = Retry { quick: Duration::from_secs(3), slow: Duration::from_secs(30) };
+const QUICK_LOOKS: u32 = 40;
+
+/// The next event, or `true` as soon as one of the `missing` files is there. `false`: the follower is gone.
+fn next(rx: &Receiver<Cause>, missing: &[PathBuf], stamper: &dyn Stamper, retry: Retry) -> bool {
+    if missing.is_empty() {
+        return rx.recv().is_ok();
+    }
+    let mut looks = 0u32;
+    loop {
+        match rx.recv_timeout(if looks < QUICK_LOOKS { retry.quick } else { retry.slow }) {
+            Ok(_) => return true,
+            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) if missing.iter().any(|p| stamper.stamp(p).is_some()) => return true,
+            Err(RecvTimeoutError::Timeout) => looks = looks.saturating_add(1),
+        }
+    }
+}
+
+fn run(rx: Receiver<Cause>, reader: Arc<dyn WallpaperReader>, stamper: Arc<dyn Stamper + Send + Sync>, debounce: Duration, retry: Retry, on_change: impl Fn(Wallpaper, Changed)) {
     let mut tracker = Tracker::default();
-    while let Ok(_first) = rx.recv() {
+    let mut missing: Vec<PathBuf> = Vec::new();
+    while next(&rx, &missing, stamper.as_ref(), retry) {
         // a burst: wait for quiet, but not for ever (the watched keys are subtree watches; a slideshow or a chatty tool can write more
         // often than the debounce interval for as long as it likes)
         if !super::settle(&rx, debounce, debounce * 5) {
             return;
         }
         let now = reader.read();
+        missing = now.pictures().into_iter().flatten().filter(|p| stamper.stamp(p).is_none()).collect();
+        missing.dedup();
         if let Some(changed) = tracker.update(now.clone(), stamper.as_ref()) {
             on_change(now, changed);
         }
@@ -224,6 +258,37 @@ mod tests {
         wait_for(&log, 4);
         assert!(log.lock()[3].1.position);
         drop(f);
+    }
+
+    #[test]
+    fn a_picture_on_a_drive_that_comes_late_is_drawn_once_it_is_there() {
+        struct Late(std::sync::atomic::AtomicBool);
+        impl Stamper for Late {
+            fn stamp(&self, _: &Path) -> Option<FileStamp> {
+                self.0.load(Ordering::SeqCst).then_some(FileStamp { modified_ms: 1, size: 1 })
+            }
+        }
+        let reader = Arc::new(Reader { pic: Mutex::new("u".into()), position: Mutex::new(Position::Fill), reads: AtomicUsize::new(0) });
+        let drive = Arc::new(Late(false.into()));
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (r2, d2, l2) = (reader.clone(), drive.clone(), log.clone());
+        let retry = Retry { quick: Duration::from_millis(20), slow: Duration::from_millis(20) };
+        let t = std::thread::spawn(move || {
+            run(rx, r2, d2, Duration::from_millis(10), retry, move |w, c| l2.lock().push((w.monitors[0].picture.clone().unwrap().to_string_lossy().into_owned(), c)));
+        });
+        tx.send(Cause::Manual).unwrap();
+        wait_for(&log, 1);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!((reader.reads.load(Ordering::SeqCst), log.lock().len()), (1, 1), "only the file is looked for, the settings are not read again");
+
+        drive.0.store(true, Ordering::SeqCst);
+        wait_for(&log, 2);
+        assert!(log.lock()[1].1.rewritten, "the desktop is drawn again");
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 2, "and the looking has ended");
+        drop(tx);
+        t.join().unwrap();
     }
 
     #[test]
