@@ -105,6 +105,21 @@ fn inverse(v: f64) -> f32 {
     (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }) as f32
 }
 
+// The 548-byte profile matched by display_p3 has its own 16.16 curve
+// coefficients. Using the sRGB defaults loses faint shadow tints (#4950).
+fn profile_linear(v: f64, p3: bool) -> f32 {
+    if !p3 { return inverse(v); }
+    (if v < 2556. / 65536. { v * (5046. / 65536.) }
+     else { ((62128. * v + 3408.) / 65536.).powf(157286. / 65536.) }) as f32
+}
+
+fn rgb16_table(p3: bool) -> &'static [f32] {
+    static SRGB: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    static P3: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let table = if p3 { &P3 } else { &SRGB };
+    table.get_or_init(|| (0..=65535).map(|i| profile_linear(i as f64 / 65535., p3)).collect())
+}
+
 // Each worker owns its buffers. Keep their high-water mark until the
 // photo is finished, even when rounding makes adjacent bands uneven.
 #[derive(Default)]
@@ -198,13 +213,12 @@ fn fit<const BYTES: usize>(src: &IWICBitmapSource, (tw, th): (u32, u32), p3: boo
     let cores = std::thread::available_parallelism().ok()?.get();
     if cores < 4 || BUSY.swap(true, Ordering::Acquire) { return None; }
     let _permit = Permit;
-    // Both profiles use the sRGB transfer curve. Preserve all 16 bits until filtering.
-    static RGB16: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
-    let rgb8: [f32; 256] = std::array::from_fn(|i| inverse(i as f64 / 255.0));
+    let rgb8: [f32; 256];
     let linear: &[f32] = if BYTES == 3 {
+        rgb8 = std::array::from_fn(|i| profile_linear(i as f64 / 255., p3));
         &rgb8
     } else {
-        RGB16.get_or_init(|| (0..=65535).map(|i| inverse(i as f64 / 65535.0)).collect())
+        rgb16_table(p3)
     };
     let mut raw = file.and_then(|mut f| {
         let start = strip(&mut f, w, h)?;
@@ -372,9 +386,19 @@ mod tests {
     }
 
     #[test]
+    fn display_p3_shadow_tint_survives_switching_profiles() {
+        for p3 in [true, false, true] {
+            let table = rgb16_table(p3);
+            let [r, g, b] = [13343usize, 13243, 13408].map(|i| table[i]);
+            let expected = if p3 { [52, 51, 52, 255] } else { [52, 52, 52, 255] };
+            assert_eq!(to_bgra([r, g, b, 1.], p3), expected);
+        }
+    }
+
+    #[test]
     fn p3_bgr8_and_rgb16_agree_across_channels() {
-        let lut8: [f32; 256] = std::array::from_fn(|i| inverse(i as f64 / 255.0));
-        let lut16: Vec<_> = (0..=65535).map(|i| inverse(i as f64 / 65535.0)).collect();
+        let lut8: [f32; 256] = std::array::from_fn(|i| profile_linear(i as f64 / 255.0, true));
+        let lut16 = rgb16_table(true);
         let mut a = [0; 4];
         let mut b = [0; 4];
         for [r, g, blue] in [[205u8, 54, 25], [36, 188, 32], [46, 32, 218], [128; 3]] {
@@ -383,7 +407,7 @@ mod tests {
             let mut large = Band { pixels: [r, r, g, g, blue, blue].repeat(8), rows: &rows, output: &mut b };
             let columns = weights(8, 1);
             filter::<3>(&mut Scratch::default(), &mut small, 8, &columns, &lut8, true);
-            filter::<6>(&mut Scratch::default(), &mut large, 8, &columns, &lut16, true);
+            filter::<6>(&mut Scratch::default(), &mut large, 8, &columns, lut16, true);
             assert_eq!(a, b);
             assert_eq!(a, to_bgra([lut8[r as usize], lut8[g as usize], lut8[blue as usize], 1.0], true));
         }

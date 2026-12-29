@@ -114,7 +114,7 @@ fn embedded_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode)
     }
 }
 
-// A matching Display P3 profile has sRGB's transfer function and D65 white.
+// Match the precise Display P3 profile whose curve jpeg_fit uses.
 // Fit in linear source space before clipping out-of-gamut pixels (#2171).
 fn display_p3(profile: &IWICColorContext) -> bool {
     use sha2::{Digest, Sha256};
