@@ -11,6 +11,7 @@
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
+  <a href="README.fa.md">فارسی</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
@@ -19,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>이 문서는 번역본입니다. 정확한 내용은 영어 <a href="../../README.md">README</a>를 참고하세요.</sub></p>
@@ -119,16 +121,16 @@
   <img alt="rustyfiles가 Projects 폴더를 자세히 보기로 보여 주는 모습. 탭, 경로 표시줄, 사이드바의 고정 폴더가 있으며 창은 바탕 화면 배경 위의 유리처럼 보임" src="projects-light.png" width="100%">
 </picture>
 
-<sub>HyperGlass 배경을 적용한 Windows 화면(GPU 전용, 설정 › 모양). 기본값은 탐색기와 같은 Mica입니다.</sub>
+<sub>HyperGlass 배경을 적용한 Windows 화면(GPU 전용, 설정 › 모양 › 유리 효과 및 투명도). 기본값은 탐색기와 같은 Mica입니다.</sub>
 
 ## 얼마나 빠른가
 
 <img alt="폴더 열기: rustyfiles와 파일 탐색기, Files, Arke, Sigma 비교" src="compare-speed.png" width="100%">
 
-파일 100,000개가 든 폴더는 rustyfiles가 백그라운드에서 실행 중일 때(설정 › 고급) 101 ms, 앱을 처음부터 시작할 때 237 ms 만에
+파일 100,000개가 든 폴더는 rustyfiles가 백그라운드에서 실행 중일 때(설정 › rustyfiles 및 Windows) 101 ms, 앱을 처음부터 시작할 때 237 ms 만에
 열립니다. 파일 탐색기는 1.15초가 걸립니다. rustyfiles는 Arke를 포함해 측정한 모든 파일 관리자 중에서 모든 폴더에서,
 처음부터 시작할 때와 백그라운드 실행 중일 때 모두 가장 빨랐습니다. 이 수치는 앱에 내장된 속도 테스트
-(설정 › 속도 테스트)에서 나온 것이므로 자신의 PC에서 직접 확인할 수 있습니다.
+(설정 › 시스템 › 진단)에서 나온 것이므로 자신의 PC에서 직접 확인할 수 있습니다.
 
 <details>
 <summary><b>모든 측정 결과와 측정 방법</b></summary>
@@ -137,7 +139,7 @@
 
 앱을 시작한 순간부터 새 창의 폴더 목록이 더 이상 움직이지 않을 때까지의 시간입니다. 한 번 예열한 뒤 세 번 측정한 중앙값이며, 모든 앱에서
 폴더와 프로그램은 이미 Windows 파일 캐시에 있는 상태입니다. "백그라운드": rustyfiles, Arke, Files가 기본으로 그러듯
-앱 프로세스가 이미 실행 중이었습니다(rustyfiles: 설정 › 고급 › 창을 닫아도 백그라운드에서 계속 실행). "처음부터":
+앱 프로세스가 이미 실행 중이었습니다(rustyfiles: 설정 › rustyfiles 및 Windows › 창을 닫아도 백그라운드에서 계속 실행). "처음부터":
 앱 프로세스가 전혀 실행 중이지 않았습니다.
 
 | 폴더 | rustyfiles, 백그라운드 | rustyfiles, 처음부터 | 파일 탐색기 | [Files](https://files.community)(백그라운드) | [Arke](https://github.com/Koimsurai/Arke), 백그라운드 | Arke, 처음부터 | [Explorer++](https://explorerplusplus.com) | [Double Commander](https://doublecmd.sourceforge.io) |
@@ -204,7 +206,7 @@ rustyfiles는 로컬 드라이브의 이름 색인을 유지하고 이 색인으
 61 MB를 차지합니다. rustyfiles가 실행 중일 때는 폴더 감시기가 색인을 최신 상태로 유지하고, 실행하지 않는 동안의 변경은
 NTFS 변경 저널(관리자 권한 없이 읽습니다)이 어느 폴더가 바뀌었는지 알려 주므로, 시작할 때 그 폴더만
 다시 읽습니다. 여기서 C:는 0.2초가 걸렸고, 전체를 훑으면 30초가 걸립니다. 앱 데이터, 캐시,
-`node_modules`, `.git`은 색인에서 제외되며, 이런 폴더 안에서 시작한 검색은 디스크를 직접 훑습니다.
+`node_modules`, `.git`은 색인에서 제외되며(설정 › 검색 › 폴더에서 검색에서 각각 포함할 수 있음), 이런 폴더 안에서 시작한 검색은 디스크를 직접 훑습니다.
 
 | `C:\Windows`에서 `*.dll` 검색(항목 342,492개, 폴더 116,851개, 캐시 예열 상태) | 시간 |
 |---|--:|
@@ -242,12 +244,12 @@ NTFS 변경 저널(관리자 권한 없이 읽습니다)이 어느 폴더가 바
 
 한 NVMe SSD에서 다른 NVMe SSD로(C:에서 E:로) 복사하며, 각 도구가 완료되었다고 알릴 때까지 잰 시간의 세 번 중앙값입니다.
 
-| | rustyfiles | 파일 탐색기 / Files(Windows 엔진) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | 파일 탐색기 / Files(Windows 엔진) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 작은 파일 10,000개(40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 사진과 영상 150개(3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| 4.3 GB 파일 1개 | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 작은 파일 10,000개를 DRAM 없는 SSD(exFAT)로 | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 작은 파일 10,000개(40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 사진과 영상 150개(3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| 4.3 GB 파일 1개 | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 작은 파일 10,000개를 DRAM 없는 SSD(exFAT)로 | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 회전식 디스크(USB 케이스에 든 것 포함)에서는 rustyfiles도 파일 탐색기처럼 한 번에 파일 하나씩 복사합니다.
 
@@ -291,12 +293,12 @@ Delete 키를 누른 순간부터 폴더가 사라질 때까지 잽니다. Arke 
 **탐색.** 탭은 끌어서 순서를 바꾸거나 새 창으로 빼낼 수 있으며, 탭을 고정하고
 이름을 붙일 수 있습니다. 창의 탭을 분할 창까지 포함해
 이름 붙인 세션으로 저장했다가 나중에 다시 열 수 있습니다. 새 탭은 홈이나 현재 폴더에서
-열립니다(설정 › 일반). 두 개의 창. 자세히, 그리드, 목록, 열 보기(목록은 탐색기처럼 열 단위로
+열립니다(설정 › 탭 및 창). 두 개의 창. 자세히, 그리드, 목록, 열 보기(목록은 탐색기처럼 열 단위로
 채울 수 있습니다), 사진을 각자의 비율대로 배치하는 사진 보기
 (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>), 탐색기의 간단히 보기 같은 좁은 항목 간격, 그룹화,
 미리 보기 창, 검색, 색상 태그, 선반, 라이브러리, 네트워크 공유, FTP와 SFTP(서버의
 폴더가 탭에서 열립니다). 자세히 보기는 여러 열로 정렬할 수 있습니다. 두 번째 머리글을 <kbd>Shift</kbd>+클릭하세요.
-미리 보기 이미지는 디스크에 저장되므로 폴더를 두 번째로 열 때는 더 빠릅니다(설정 › 파일).
+미리 보기 이미지는 디스크에 저장되므로 폴더를 두 번째로 열 때는 더 빠릅니다(설정 › 시스템 › 성능).
 Git 상태 열. 폴더 크기는 필요할 때 계산합니다. "크기 계산"을 클릭하면 되고, 결과는 다시 시작해도 기억되며
 디스크 할당 크기도 볼 수 있습니다. 폴더나 드라이브에서 "디스크 사용량 표시"를 누르면 공간을 차지하는 항목이 큰 순서대로
 클릭해서 탐색할 수 있는 트리맵 옆에 나열되고, 내용이 같은 파일을 찾아 하나씩만 남기고
@@ -323,7 +325,7 @@ UnRAR보다 10배 빠르게 풉니다.
 
 **변환.** 마우스 오른쪽 버튼 클릭 › 변환은 사진(JPEG, PNG, WebP, AVIF, GIF, ICO, JPEG XL, 입력은 SVG와
 카메라 RAW도), 소리(MP3, AAC, FLAC, WAV, AIFF, OGG, 입력은 Opus도), 동영상(MP4, 소리만,
-애니메이션 GIF, 한 프레임을 사진으로), 문서(Markdown, HTML, 텍스트를 PDF와 DOCX로, 사진을
+애니메이션 GIF, 한 프레임을 사진으로), 문서(Markdown, HTML, 텍스트를 PDF와 DOCX로, DOCX, ODT, EPUB을 PDF, 텍스트, Markdown, HTML로, 사진을
 하나의 PDF로, PDF 페이지를 사진으로), 표(CSV, TSV, XLSX, ODS, JSON, HTML, Markdown), 압축 파일
 (ZIP, 7z, tar.zst로)을 다른 형식으로 만들어 원본 옆에 저장합니다. 코드는 자체 제작이며, AAC와 동영상에는
 Windows 자체 인코더를 사용합니다. 파일을 마우스 가운데 버튼으로 클릭하면 바꿀 수 있는 형식이 원형으로 열립니다.
@@ -332,7 +334,7 @@ Windows 자체 인코더를 사용합니다. 파일을 마우스 가운데 버�
 
 **Windows.** 원하면 기본 파일 관리자로 쓸 수 있습니다. 폴더, <kbd>Win</kbd>+<kbd>E</kbd>, 내 PC,
 휴지통이 rustyfiles에서 열립니다. 원하면 다른 앱의 열기, 저장, 폴더 선택 대화 상자도
-rustyfiles로 열 수 있으며(설정 › 고급), 그 안의 고정 버튼으로 앱마다 시작 폴더를
+rustyfiles로 열 수 있으며(설정 › rustyfiles 및 Windows), 그 안의 고정 버튼으로 앱마다 시작 폴더를
 지정할 수 있습니다. 사진 앱이나 다른 Store 앱에서 연 사진과 동영상은 폴더와 함께 전달되므로
 이전, 다음 기능이 동작합니다. 탐색기의 `/select,`와 `shell:` 경로도 지원합니다. Mica, 다크 모드,
 시스템 강조 색. 게임이나 렌더링이 GPU를 가득 쓰면 화면 그리기를 CPU로 옮겼다가 깜박임 없이
@@ -345,7 +347,7 @@ rustyfiles로 열 수 있으며(설정 › 고급), 그 안의 고정 버튼으�
 드라이브, `%VAR%`, `shell:`)로 해석되며, 열려 있는 폴더에 같은 이름의 폴더나 파일이 있으면 항상 그것이 우선합니다.
 그런 위치가 없을 때만 실행 창처럼 첫 단어를 프로그램으로 찾아 열려 있는 폴더에서
 시작합니다. 자동 완성에서는 아무것도 실행되지 않으며 관리자 권한을 요청하지
-않습니다. 설정 › 파일 및 폴더 › 동작의 스위치로 끌 수 있습니다.
+않습니다. 설정 › 모양 › 도구 모음 및 주소 표시줄의 스위치로 끌 수 있습니다.
 
 **정리.** 폴더 규칙: 이름, 확장자, 종류, 크기, 기간 조건과 하나의 동작
 (이동, 템플릿으로 만든 폴더로 이동, 이름 바꾸기, 휴지통). 직접 실행하면
@@ -356,10 +358,10 @@ rustyfiles로 열 수 있으며(설정 › 고급), 그 안의 고정 버튼으�
 Windows 설정 페이지를 찾습니다. 자주 여는 항목이 먼저 나오고, 같은 글자를 입력해 전에 골랐던
 항목이 첫 줄에 옵니다.
 
-**언어.** 49개 언어를 지원하며 시스템 표시 언어를 따릅니다(설정 › 일반에서 고를 수도
+**언어.** 49개 언어를 지원하며 시스템 표시 언어를 따릅니다(설정 › 시스템에서 고를 수도
 있습니다). 인터페이스는 터키어와 영어로 작성되며, 다른 언어는 Files 커뮤니티의 표현에서
 출발했고 그 이후는 기계 번역입니다. 오른쪽에서 왼쪽으로 쓰는 이름과 텍스트는 오른쪽에서
-왼쪽으로 읽힙니다(@ialhabbal 덕분입니다). 인터페이스 자체는 아직 좌우 반전되지 않습니다. 수정 제안을 환영합니다.
+왼쪽으로 읽힙니다(@ialhabbal 덕분입니다). 아랍어, 히브리어, 페르시아어에서는 Dock의 섬을 제외한 창도 좌우 반전되며, 방향은 직접 고를 수 있습니다. 수정 제안을 환영합니다.
 각 언어는 `crates/rf-app/locales/`의 JSON 파일 하나입니다.
 
 </details>
@@ -372,12 +374,12 @@ Windows 설정 페이지를 찾습니다. 자주 여는 항목이 먼저 나오�
 코드, 압축 파일의 내용, 그 밖의 모든 것은 세부 정보 카드로 보여 줍니다. 열어 둔 채로 화살표 키로
 폴더를 이동할 수 있고, 파일 두 개를 선택하고 <kbd>Space</kbd>를 누르면 비교합니다. 텍스트는
 선택해서 복사할 수 있습니다. 별도의 프로그램으로 실행되므로 무거운 동영상이 파일 관리자에
-부담을 주지 않으며, 켜 두면 탐색기와 바탕 화면에서도 동작합니다(설정 › DirectLook).
+부담을 주지 않으며, 켜 두면 탐색기와 바탕 화면에서도 동작합니다(설정 › 미리 보기).
 
 ## Ferry
 
 같은 네트워크에 있는 다른 컴퓨터의 rustyfiles로 파일과 폴더를 AirDrop처럼
-보냅니다. 마우스 오른쪽 버튼 클릭 › **Ferry로 보내기**. 설정 › Ferry에서 켜기 전까지는 꺼져 있습니다.
+보냅니다. 마우스 오른쪽 버튼 클릭 › **Ferry로 보내기**. 설정 › 추가 기능 › Ferry에서 켜기 전까지는 꺼져 있습니다.
 
 <img alt="설정 › Ferry에 근처 장치 두 대가 있음. 속도를 측정한 페어링된 Windows PC와 예상 속도가 표시된 MacBook. Windows 알림이 MacBook의 파일을 받을지 묻고, 상태 표시줄에는 61퍼센트 진행 중인 전송이 표시됨" src="ferry.png" width="100%">
 
@@ -429,7 +431,7 @@ rustyfiles 자체 다운로드 관리자로, 추가 기능입니다. 설정 › 
 
 ## Windows: HyperGlass(GPU 전용), Dock 및 바탕 화면
 
-기본적으로 꺼져 있으며, 각각 따로 켜는 스위치가 있습니다. Dock과 바탕 화면은 더 이상 실험 기능이 아니지만, 아래에 설명하는 셸 모드는 아직 실험 기능입니다. 발견한 문제를 알려 주세요. rustyfiles를 실행하는 네 가지 방식(설정 › 일반 › rustyfiles 실행 방식) 중 세 가지에서는
+기본적으로 꺼져 있으며, 각각 따로 켜는 스위치가 있습니다. Dock과 바탕 화면은 더 이상 실험 기능이 아니지만, 아래에 설명하는 셸 모드는 아직 실험 기능입니다. 발견한 문제를 알려 주세요. rustyfiles를 실행하는 네 가지 방식(설정 › rustyfiles 및 Windows › rustyfiles 실행 방식) 중 세 가지에서는
 탐색기가 뒤에서 계속 실행되며, 디스크에 있는 Windows의 어떤 것도 제거하거나 바꾸지 않습니다. 네 번째
 방식인 rustyfiles를 Windows 셸로 쓰기(실험 기능)는 로그인할 때 탐색기를 시작하지 않습니다. 문제가 생기면 작은 감시 프로그램이
 탐색기를 되돌려 주며, 제거하면 모든 것이 원래대로 돌아옵니다.
@@ -441,26 +443,26 @@ rustyfiles 자체 다운로드 관리자로, 추가 기능입니다. 설정 › 
 <details>
 <summary><b>각 부분이 하는 일</b></summary>
 
-- **HyperGlass**(설정 › 모양)는 다섯 번째 배경 재질입니다. 창 배경이 뒤에 있는 것을
+- **HyperGlass**(설정 › 모양 › 유리 효과 및 투명도)는 다섯 번째 배경 재질입니다. 창 배경이 뒤에 있는 것을
   굴절시키고 흐리게 하는 유리가 됩니다. GPU 전용이며, CPU 렌더러를 쓰거나 Direct3D 11을 지원하지 않는
   그래픽 카드에서는 대신 Acrylic이 사용됩니다.
-- **Dock**(설정 › Dock, 스위치 하나)은 Windows 작업 표시줄 대신 모니터마다 아래에 유리 섬 세 개를
+- **Dock**(설정 › Dock 및 바탕 화면, 스위치 하나)은 Windows 작업 표시줄 대신 모니터마다 아래(원하면 다른 가장자리)에 유리 섬 세 개를
   놓습니다. 자체 시작 패널과 검색, 실행 중이거나 고정한 앱과
   창 미리 보기, 트레이 아이콘, 제어 센터, 알림 패널입니다. 켜져 있는 동안에는 Windows 키를
   누르면 Dock의 시작 패널이 열리고, <kbd>Alt</kbd>+<kbd>Tab</kbd>은 Dock의 전환기를 엽니다.
   Dock을 끄면 Windows의 것이 되돌아옵니다.
 - rustyfiles가 그리는 **바탕 화면**은 Dock과 함께 제공됩니다. 배경 화면과 아이콘이 있고,
   모서리를 둥글게 하는 옵션도 있습니다.
-- **Dock 스타일**(설정 › Dock): 분리된 섬 또는 하나의 막대를 고를 수 있고, 앱을 시작과
+- **Dock 스타일**(설정 › Dock 및 바탕 화면 › Dock 모양): 분리된 섬 또는 하나의 막대를 고를 수 있고, 앱을 시작과
   검색 바로 옆에 둘 수도 있습니다.
-- **HyperIsland**(설정 › Dock › HyperIsland, 기본적으로 꺼짐): 가운데 섬 위에 캡슐이 나타나
+- **HyperIsland**(설정 › Dock 및 바탕 화면 › 앱, 기본적으로 꺼짐): 가운데 섬 위에 캡슐이 나타나
   방금 바뀐 것을 보여 줍니다. 음량, 밝기, 새로 시작한 노래(탐색 막대 포함),
   헤드셋, 충전기, 키보드 언어, 안전하게 제거할 수 있는 USB 드라이브, 그리고 오래 걸리는 복사,
   이동, 다운로드의 진행 상황입니다.
 - **이모지 패널과 클립보드 기록.** <kbd>Win</kbd>+<kbd>.</kbd>은 이모지,
   카오모지, 기호를 담은 자체 패널을 열며, 사용 언어로 검색할 수 있고 테마와 창 재질을 따릅니다. 셸
   모드에서는 <kbd>Win</kbd>+<kbd>V</kbd>가 클립보드 기록을 보여 주며, 복사한 이미지마다 작은 그림이 표시됩니다.
-  설정 › 키보드 및 마우스 › 바로 가기 키에서 켭니다.
+  설정 › 키보드 및 마우스 › 전역 바로 가기 키에서 켭니다.
 - **셸로 사용.** 탐색기 없이도 <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd>,
   <kbd>Win</kbd>+<kbd>Space</kbd>가 동작하고, Windows 설정이 열리며, 화면 캡처는
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, 제어 센터의 버튼 또는 `rustyfiles --snip`으로 합니다. 캡처
@@ -532,7 +534,7 @@ scoop install rustyfiles/rustyfiles
 Windows 10에서도 실행되지만 시험이 덜 이루어졌고, Mica 같은 Windows 11의 일부 모양은 단순한 모양으로 대체됩니다.
 Linux 패키지(x86-64 및 ARM용 .deb, .rpm, AppImage)도 같은 페이지에 있습니다. [Linux(베타)](#linux-beta)를 참고하세요.
 
-**폴더와 <kbd>Win</kbd>+<kbd>E</kbd>를 rustyfiles로:** 설정 › 고급 › 기본 파일 관리자로 설정을
+**폴더와 <kbd>Win</kbd>+<kbd>E</kbd>를 rustyfiles로:** 설정 › rustyfiles 및 Windows › **폴더, Win+E 및 파일 탐색기를 rustyfiles에서 열기**를
 켜세요. 언제든지 끌 수 있습니다.
 
 **제거**는 다른 앱처럼 Windows 설정 › 앱에서 하세요. rustyfiles가 바꾼 모든 것이 파일 탐색기로
@@ -553,6 +555,10 @@ Remove-Item -Recurse "HKCU:\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F8
 
 ```powershell
 Remove-Item -Recurse "HKCU:\Software\Classes\Folder\shell\open", "HKCU:\Software\Classes\Folder\shell\explore", "HKCU:\Software\Classes\rustyfiles.Archive" -ErrorAction SilentlyContinue
+if ((Get-ItemProperty "HKCU:\Software\Classes\Directory\shell\open\command" -ErrorAction SilentlyContinue)."(default)" -like "*rustyfiles*") {
+    Remove-Item -Recurse "HKCU:\Software\Classes\Directory\shell\open"
+    reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+}
 ```
 
 </details>
@@ -602,7 +608,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | 실행 취소, 다시 실행 |
 | <kbd>Ctrl</kbd>+<kbd>H</kbd> | 숨김 항목 표시 |
 
-모든 바로 가기 키는 설정 › 동작에서 바꿀 수 있습니다. 명령을 클릭한 다음 새 키를 누르세요.
+모든 바로 가기 키는 설정 › 키보드 및 마우스에서 바꿀 수 있습니다. 명령을 클릭한 다음 새 키를 누르세요.
 
 </details>
 
@@ -623,9 +629,7 @@ cd rustyfiles
 | `crates/rustdecoder` | 작업 중인 자체 동영상 엔진: MP4/MOV와 MKV/WebM. H.264, HEVC, VP9, AV1은 그래픽 카드에서 D3D11 Video로 디코딩하며 테스트에서 ffmpeg / dav1d와 비트 단위로 일치. ProRes와 DNxHR은 CPU에서 처리. 오디오와 A/V 동기화([설계](../design/rustdecoder.md)) |
 | `macos/`, `crates/rf-mac` | macOS 앱(AppKit)과 Rust 코어를 잇는 브리지 |
 
-Windows 인터페이스는 Zed 편집기의 바탕이 되는 프레임워크 [GPUI](https://gpui.rs)로 만들었습니다. Windows
-계층은 GPU/CPU 전환을 추가한 포크입니다.
-[gelenmedya/gpui-pre-windows](https://github.com/gelenmedya/gpui-pre-windows).
+Windows 인터페이스는 Zed 편집기의 바탕이 되는 프레임워크 [GPUI](https://gpui.rs)로 만들었습니다. 직접 만든 포크를 통해 사용하며, 포크가 추가한 내용은 FORK.md에 있습니다. [gelenmedya/rf-gpui](https://github.com/gelenmedya/rf-gpui).
 
 </details>
 
@@ -637,7 +641,7 @@ Windows 인터페이스는 Zed 편집기의 바탕이 되는 프레임워크 [GP
 | `RUSTYFILES_RENDERER` = `gpu`, `cpu` 또는 `auto` | 창을 그릴 위치를 강제 지정 |
 | `RUSTYFILES_CONFIG_DIR` = 폴더 | 설정을 다른 폴더에 저장(포터블 사용) |
 | `RUSTYFILES_MULTI_INSTANCE=1` | 여러 개를 동시에 실행 허용(테스트용) |
-| `RUSTYFILES_FRAME_LOG=1` | 프레임 시간 기록 |
+| `GPUI_FRAME_LOG` = 파일 | 그 파일에 프레임 시간 기록 |
 | `RUSTYFILES_LOOK_TRACE=1` | DirectLook의 시간 측정값을 stderr에 기록 |
 | `RUSTYFILES_MUTE=1` | DirectLook을 소리 없이 재생(테스트용) |
 
@@ -656,7 +660,7 @@ rustyfiles는 AI 코딩 도구로 작성되며, 이는 비밀이 아닙니다. �
 이를 정직하게 유지하는 장치:
 
 - **테스트.** 모든 변경은 푸시하기 전에 4,000개가 넘는 자동 테스트를 거칩니다.
-- **측정.** 속도 수치는 앱에 내장된 테스트(설정 › 속도 테스트)에서 나오므로
+- **측정.** 속도 수치는 앱에 내장된 테스트(설정 › 시스템 › 진단)에서 나오므로
   누구나 자신의 PC에서 확인할 수 있습니다.
 - **제보.** 버그는 실제 사용자에게서 옵니다. 모든 이슈에 답변하고, 수정은 공개적으로
   진행하며, 닫기 전에 제보한 사람에게 시험해 달라고 요청합니다.
@@ -703,6 +707,7 @@ rustyfiles는 무료이며 앞으로도 무료입니다. 다음 분들이 [GitHu
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## 감사의 말
 

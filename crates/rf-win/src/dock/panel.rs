@@ -493,6 +493,12 @@ pub fn client_origin_in_window(hwnd: isize) -> (i32, i32) {
     (i[0], i[1])
 }
 
+/// Where the window's client area starts on the screen, device px. `None` for a window that is gone.
+pub fn client_origin(hwnd: isize) -> Option<(i32, i32)> {
+    let mut origin = POINT::default();
+    unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(HWND(hwnd as *mut _), &mut origin) }.as_bool().then_some((origin.x, origin.y))
+}
+
 /// Moves and sizes the panel and shows it on top without activating it; the caller then brings it to the front
 /// (`crate::window::bring_to_front`) so it gets the keyboard. `r` (device px, screen coordinates) is where the panel's CLIENT area
 /// goes, which is what `place` worked out and what is seen: a window rectangle that is `r` itself would put the visible panel

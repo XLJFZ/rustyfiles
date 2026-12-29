@@ -21,6 +21,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use rf_core::desktop::cover::activation;
 use rf_core::desktop::cover::geometry::{Pos, client_is_whole, cover_rect, min_max, outer_correction, pinned, refused_command, was_overruled};
@@ -35,7 +36,7 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GW_HWNDPREV, GetClassLongPtrW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetPropW, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     MINMAXINFO, SetPropW, WM_GETMINMAXINFO, WM_NCCALCSIZE,
-    HWND_NOTOPMOST, HWND_TOP, IsIconic, IsWindowVisible, SC_CLOSE, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos,
+    HWND_TOP, IsIconic, IsWindowVisible, SC_CLOSE, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos,
     WINDOWPOS, WM_CLOSE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_MOVE, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
@@ -490,51 +491,56 @@ pub fn activate(hwnd: isize) {
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd_of(hwnd)) };
 }
 
-/// Takes the topmost style off a window that has it (a pop-up of the toolkit starts topmost). [`place`] ends up doing the same through
-/// the procedure; this is for the moment before the procedure is in.
-pub fn make_not_topmost(hwnd: isize) {
-    if !is_ours(hwnd) {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowPos(hwnd_of(hwnd), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    }
-}
-
-/// Listens for what moves the shell's desktop above our windows (the foreground changes, windows are minimized and restored) and
-/// calls `on_event` from a thread of its own, coalesced. The callback must only hand the news to the thread that owns the windows.
+/// Listens for what moves the shell's desktop above our windows (the foreground changes, windows are minimized and restored), and for
+/// what goes under them (a desktop widget sent to the bottom, [`urgency`]), and calls `on_event` from a thread of its own, coalesced. The callback must only hand the news to the thread that owns the windows.
 pub struct ZWatch {
     thread: u32,
 }
 
 thread_local! {
-    static EVENTS: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+    static EVENTS: std::cell::RefCell<Option<std::sync::mpsc::Sender<Duration>>> = const { std::cell::RefCell::new(None) };
 }
 
-unsafe extern "system" fn on_event(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+/// How soon after an event of the watch the order is looked at; `None`: the event says nothing about it.
+///
+/// WHY THE ORDER OF THE TOP-LEVEL WINDOWS IS WATCHED AS WELL: Windows puts a window that asks for the bottom directly above the shell's
+/// desktop, which is under our covers. A widget that sends itself there when it is clicked, or when the desktop is, was gone until
+/// another program came to the front (issue 7453; measured: `EVENT_OBJECT_REORDER` for the desktop window follows within a millisecond,
+/// and nothing else does). These come with every change of the order, so they wait longer than the others: a program that keeps
+/// changing it costs a few looks a second. Not while Show Desktop is on: a program that stayed in front would end it.
+fn urgency(event: u32, of_desktop_window: bool, id_object: i32, id_child: i32, raised: bool) -> Option<Duration> {
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_REORDER, OBJID_CLIENT};
+    if event == EVENT_OBJECT_REORDER {
+        return (of_desktop_window && id_object == OBJID_CLIENT.0 && id_child == 0 && !raised).then_some(Duration::from_millis(200));
+    }
     // only whole windows, not their parts
-    if id_object != 0 || id_child != 0 || hwnd.is_invalid() {
+    (id_object == 0 && id_child == 0).then_some(Duration::from_millis(40))
+}
+
+unsafe extern "system" fn on_event(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+    if hwnd.is_invalid() {
         return;
     }
+    let of_desktop_window = hwnd == unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+    let Some(wait) = urgency(event, of_desktop_window, id_object, id_child, RAISED.load(Ordering::Relaxed)) else { return };
     EVENTS.with(|e| {
         if let Some(tx) = e.borrow().as_ref() {
-            let _ = tx.send(());
+            let _ = tx.send(wait);
         }
     });
 }
 
 impl ZWatch {
     pub fn start(on_event_cb: impl Fn() + Send + 'static) -> anyhow::Result<ZWatch> {
-        use std::time::Duration;
         use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+            DispatchMessageW, EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
         };
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel::<Duration>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u32>();
         std::thread::Builder::new().name("rf-cover-zwatch".into()).spawn(move || {
             EVENTS.with(|e| *e.borrow_mut() = Some(tx));
-            let ranges = [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND)];
+            let ranges = [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND), (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER)];
             // (our own process's events are of no interest: our windows never move the shell's desktop)
             let hooks: Vec<_> = ranges
                 .iter()
@@ -556,12 +562,12 @@ impl ZWatch {
         let thread = ready_rx.recv_timeout(Duration::from_secs(5))?;
         std::thread::Builder::new().name("rf-cover-zwatch-coalesce".into()).spawn(move || {
             // a foreground change comes with a burst (the old window deactivates, the new one activates, windows restore one by one)
-            while rx.recv().is_ok() {
-                let until = std::time::Instant::now() + Duration::from_millis(40);
+            while let Ok(wait) = rx.recv() {
+                let mut until = std::time::Instant::now() + wait;
                 loop {
                     let left = until.saturating_duration_since(std::time::Instant::now());
                     match rx.recv_timeout(left) {
-                        Ok(()) => {}
+                        Ok(wait) => until = until.min(std::time::Instant::now() + wait),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                         Err(_) => return,
                     }
@@ -585,6 +591,18 @@ impl Drop for ZWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A widget that goes to the bottom is under the covers, and only the desktop window's own event tells of it (issue 7453).
+    #[test]
+    fn a_change_of_the_window_order_is_looked_at_but_not_the_parts_of_a_window() {
+        use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, OBJID_CLIENT};
+        let client = OBJID_CLIENT.0;
+        let soon = urgency(EVENT_SYSTEM_FOREGROUND, false, 0, 0, true).expect("another window in front, also during Show Desktop");
+        assert!(urgency(EVENT_OBJECT_REORDER, true, client, 0, false).expect("the top-level windows changed places") > soon);
+        assert_eq!(urgency(EVENT_OBJECT_REORDER, false, client, 0, false), None, "a window's own parts changed places");
+        assert_eq!(urgency(EVENT_OBJECT_REORDER, true, client, 0, true), None, "Show Desktop is on");
+        assert_eq!(urgency(EVENT_SYSTEM_FOREGROUND, false, client, 0, false), None);
+    }
 
     #[test]
     fn the_extended_style_is_a_tool_window_that_may_be_activated_and_has_no_taskbar_button() {
@@ -647,7 +665,7 @@ mod tests {
         }
         // the things that change a window are each guarded: count them against the guards
         // the functions that act on a window by its handle, each starting with the ownership check
-        let acting = ["fn prepare(", "fn place(", "fn make_not_topmost(", "fn activate("];
+        let acting = ["fn prepare(", "fn place(", "fn activate("];
         for f in acting {
             let at = code.find(f).unwrap_or_else(|| panic!("{f} exists"));
             let body = &code[at..];

@@ -96,7 +96,7 @@ pub fn list() -> Vec<SyncRoot> {
 
 /// The thumbnail handler that the provider of the sync root holding `path` registered with Windows (issue 1745), if it did: it
 /// makes a placeholder's picture from the provider's server without downloading the file. OneDrive registers one. A sync client
-/// names the handler's class in the `ThumbnailProvider` value of its root's key, beside `NamespaceCLSID`. The roots are read from
+/// names the handler's class in the `ThumbnailProvider` value of its root's key, beside `NamespaceCLSID`, or in its package's manifest. The roots are read from
 /// the registry once a minute at most.
 pub fn thumbnail_provider(path: &std::path::Path) -> Option<windows::core::GUID> {
     use parking_lot::Mutex;
@@ -119,12 +119,27 @@ fn roots_with_thumbnails() -> Vec<(PathBuf, windows::core::GUID)> {
         let Ok(key) = root.open(&id) else { continue };
         // (the class is not looked up under HKCR\CLSID: OneDrive is a packaged app and registers its classes in its package, not
         // there. A value an uninstalled provider left behind does no harm: without its provider no placeholder can be downloaded.)
-        let Some(clsid) = key.get_string("ThumbnailProvider").ok().and_then(|c| parse_clsid(&c)) else { continue };
         let Ok(path) = key.open("UserSyncRoots").and_then(|u| u.get_string(&sid)) else { continue };
+        let named = key.get_string("ThumbnailProvider").ok().and_then(|c| parse_clsid(&c));
+        let Some(clsid) = named.or_else(|| package_thumbnails(&key.get_string("AUMID").ok()?)) else { continue };
         out.push((PathBuf::from(crate::localized::expand_env(&path)), clsid));
     }
     log::debug!("sync roots with a thumbnail provider: {out:?}");
     out
+}
+
+/// The thumbnail handler that the packaged app `aumid` ("family!app") names in its manifest instead of the registry (issue 7306:
+/// UniFi Drive).
+fn package_thumbnails(aumid: &str) -> Option<windows::core::GUID> {
+    let dir = crate::dock::iconload::package_dir(crate::plm::family_of_aumid(aumid)?)?;
+    manifest_thumbnails(&std::fs::read_to_string(dir.join("AppxManifest.xml")).ok()?)
+}
+
+/// The class of `<desktop3:CloudFiles><desktop3:ThumbnailProviderHandler Clsid="..."/>` in the text of an `AppxManifest.xml`. Pure.
+fn manifest_thumbnails(xml: &str) -> Option<windows::core::GUID> {
+    let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')).ok()?;
+    let clouds = doc.descendants().filter(|n| n.tag_name().name() == "CloudFiles");
+    clouds.flat_map(|c| c.descendants()).find(|n| n.tag_name().name() == "ThumbnailProviderHandler").and_then(|n| parse_clsid(n.attribute("Clsid")?))
 }
 
 /// A class as the registry writes it, `{021E4F06-9DCC-49AD-88CF-ECC2DA314C8A}`. Pure.
@@ -232,6 +247,28 @@ mod tests {
         // a root without an item of its own leaves every pinned folder where it was
         let bare = [place("pCloud", r"P:\", None)];
         assert_eq!(without_root_items(vec![place("Box", r"C:\Users\a\Box", Some("{22222222-2222-3333-4444-555555555555}"))], &bare).len(), 1);
+    }
+
+    /// Issue 7306: UniFi Drive's manifest, as its user sent it.
+    #[test]
+    fn a_packaged_providers_thumbnail_handler_is_read_from_its_manifest() {
+        let manifest = |handler: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:desktop3="http://schemas.microsoft.com/appx/manifest/desktop/windows10/3">
+  <Applications><Application Id="App"><Extensions>
+    <desktop3:Extension Category="windows.cloudFiles"><desktop3:CloudFiles>{handler}<desktop3:CloudFilesContextMenus/></desktop3:CloudFiles></desktop3:Extension>
+  </Extensions></Application></Applications>
+</Package>"#
+            )
+        };
+        let unifi = manifest(r#"<desktop3:ThumbnailProviderHandler Clsid="3d781652-78c5-4038-87a4-ec5940ab560a" />"#);
+        assert_eq!(manifest_thumbnails(&unifi), parse_clsid("{3D781652-78C5-4038-87A4-EC5940AB560A}"));
+        assert!(manifest_thumbnails(&unifi).is_some());
+        assert_eq!(manifest_thumbnails(&format!("\u{feff}{unifi}")), manifest_thumbnails(&unifi));
+        assert_eq!(manifest_thumbnails(&manifest("")), None, "a provider without one");
+        assert_eq!(manifest_thumbnails("not a manifest"), None);
+        assert_eq!(package_thumbnails("No.Such.Package_0000000000000!App"), None);
     }
 
     #[test]

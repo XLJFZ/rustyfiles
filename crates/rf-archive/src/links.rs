@@ -55,9 +55,14 @@ pub(crate) fn is_link(attributes: u64) -> bool {
     (attributes >> 16) & 0o170000 == 0o120000
 }
 
+/// Whether the target of a link can be `size` bytes long.
+pub(crate) fn fits(size: u64) -> bool {
+    (1..=LONGEST).contains(&size)
+}
+
 /// Whether a link whose target is `size` bytes long can be made here; if not, it counts as skipped.
 pub(crate) fn can_make(size: u64) -> bool {
-    cfg!(not(windows)) && (1..=LONGEST).contains(&size)
+    cfg!(not(windows)) && fits(size)
 }
 
 /// The Unix mode of a member by its attributes, when it has one.

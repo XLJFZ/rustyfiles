@@ -101,6 +101,8 @@ pub(crate) mod fixture {
         /// Made on Unix: with its mode (the tests with one don't run on Windows).
         #[cfg_attr(windows, allow(dead_code))]
         Unix(&'a str, u32, &'a [u8]),
+        /// The same content as another member, stored once: the name, that member's, and the size.
+        Copy(&'a str, &'a str, u64),
     }
 
     /// One volume. `number` 0 = first (or only) volume; `more` = another volume follows.
@@ -119,10 +121,24 @@ pub(crate) mod fixture {
         }
         out.extend(block(body, &[]));
         for it in items {
+            if let Item::Copy(name, of, size) = it {
+                // redirection record: type 5, kind 5 (file copy), flags, the other member's name
+                let record = [vint(5), vint(5), vint(0), vint(of.len() as u64), of.as_bytes().to_vec()].concat();
+                let extra = [vint(record.len() as u64), record].concat();
+                let mut body = [vint(2), vint(1), vint(extra.len() as u64)].concat(); // file header, extra area
+                for n in [0, *size, 0, 0, 0, name.len() as u64] {
+                    body.extend(vint(n)); // file flags, size, attributes, compression, Windows, name
+                }
+                body.extend_from_slice(name.as_bytes());
+                body.extend(extra);
+                out.extend(block(body, &[]));
+                continue;
+            }
             let (name, data, dir, mode) = match it {
                 Item::Dir(n) => (*n, &[][..], true, 0),
                 Item::File(n, d) => (*n, *d, false, 0),
                 Item::Unix(n, mode, d) => (*n, *d, mode & 0o170000 == 0o040000, *mode),
+                Item::Copy(..) => unreachable!(),
             };
             let mut body = vint(2);
             body.extend(vint(if dir { 0 } else { 2 })); // header flags: data area follows

@@ -12,6 +12,8 @@ pub fn set(lang: Lang) {
     rf_archive::set_name_guess(rf_core::legacynames::guess);
     #[cfg(not(windows))]
     rf_archive::set_east_asian_names(rf_core::legacynames::east_asian);
+    #[cfg(not(windows))]
+    rf_archive::set_page_encoder(rf_core::legacynames::encode);
     rf_i18n::set(lang);
 }
 

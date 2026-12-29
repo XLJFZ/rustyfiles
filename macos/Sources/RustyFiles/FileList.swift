@@ -459,6 +459,9 @@ final class NameCellView: NSTableCellView {
     /// Columns: a field as high as the text, so that it sits where the side columns draw theirs.
     /// nil: the usual 20.
     var textHeight: CGFloat? { didSet { needsLayout = true } }
+    /// The colours of the file's tags, drawn after the name.
+    var tagDots: [NSColor] = [] { didSet { needsLayout = true; needsDisplay = true } }
+    private static let dot: CGFloat = 8, dotGap: CGFloat = 2
     /// The file this cell shows now: a thumbnail that arrives late is for it or it is dropped.
     var thumbPath = ""
 
@@ -483,6 +486,16 @@ final class NameCellView: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
+        if let textField {
+            // (while the name is edited its field has the whole width)
+            let name = textField.isEditable ? textField.frame.width : min(textField.frame.width, ceil(textField.intrinsicContentSize.width))
+            var x = textField.frame.minX + name + 6
+            for color in tagDots {
+                color.setFill()
+                NSBezierPath(ovalIn: NSRect(x: x, y: textField.frame.midY - Self.dot / 2, width: Self.dot, height: Self.dot)).fill()
+                x += Self.dot + Self.dotGap
+            }
+        }
         guard showsBox else { return }
         let p = Palette.of(self)
         let r = boxRect.insetBy(dx: 2, dy: 2)
@@ -512,9 +525,11 @@ final class NameCellView: NSTableCellView {
         boxRect = showsBox ? NSRect(x: lead - 2, y: base + (rowH - 16) / 2 - 2, width: 20, height: 20) : .zero
         imageView?.frame = NSRect(x: lead + boxW, y: base + (rowH - 16) / 2, width: 16, height: 16)
         let x = lead + boxW + 16 + 8
+        let dots = tagDots.isEmpty ? 0 : 4 + CGFloat(tagDots.count) * (Self.dot + Self.dotGap)
+        if dots > 0 { needsDisplay = true }
         // (renaming: the field's frame needs more room than the text alone)
         let h = textHeight.map { textField?.isEditable == true ? max(20, min($0 + 5, rowH)) : $0 } ?? 20
-        textField?.frame = NSRect(x: x - 2, y: base + (rowH - h) / 2, width: max(bounds.width - x - trailPad, 0), height: h)
+        textField?.frame = NSRect(x: x - 2, y: base + (rowH - h) / 2, width: max(bounds.width - x - trailPad - dots, 0), height: h)
     }
 }
 
@@ -637,6 +652,16 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
         if list?.commandScrolled(event) != true { super.scrollWheel(with: event) }
     }
     private(set) var hoveredRow = -1
+
+    // a drag that went elsewhere, or was given up, no longer opens the folder it last rested on
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        list?.cancelSpringLoad()
+    }
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        // (no super: NSTableView does not have it, and calling it ends the app)
+        list?.cancelSpringLoad()
+    }
 
     override func keyDown(with event: NSEvent) {
         if list?.handleKey(event) == true { return }
@@ -866,6 +891,8 @@ final class StatusBarView: FlippedView {
     var progress = "" { didSet { needsDisplay = true } }
     var progressFraction: Double? { didSet { needsDisplay = true } }
     var performance = "" { didSet { needsDisplay = true } }
+    /// The free space of the folder's volume, last at the right (Appearance › Free space in the status bar).
+    var space = "" { didSet { if space != oldValue { needsDisplay = true } } }
     /// A search is still walking the folders: a small arc turns before the text at the right.
     var searching = false {
         didSet {
@@ -935,7 +962,7 @@ final class StatusBarView: FlippedView {
             Draw.text(text, in: NSRect(x: gitRect.minX + 6 + 16, y: gitRect.minY, width: tw, height: gitRect.height), font: Metrics.textXs, color: p.text)
             r.size.width = max(gitRect.minX - 12 - r.minX, 0)
         }
-        let right = [progress, performance].filter { !$0.isEmpty }.joined(separator: "   ")
+        let right = [progress, performance, space].filter { !$0.isEmpty }.joined(separator: "   ")
         if !right.isEmpty {
             let rw = min(Draw.textWidth(right, font: Metrics.textXs), r.width * 0.6)
             var x = r.maxX - rw

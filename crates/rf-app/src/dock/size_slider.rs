@@ -1,4 +1,4 @@
-//! The Dock page's size slider: the app's own slider control (`settings_view::slider_for`, the one the HyperGlass sliders use) over the
+//! The Dock page's size slider: the app's own slider control (`settings_view::slider_with_default`, the one the HyperGlass sliders use) over the
 //! positions 0..=20 (%50 to %150 in steps of %5), the value as a percentage beside it and a small "Sıfırla" that goes back to %100.
 //!
 //! WHAT A STEP DOES. It sets the size in the settings in memory (so the page and everything else in this process shows it at once) and
@@ -21,7 +21,7 @@ use rf_win::dock::size_live::{self as live, Msg, Outbox};
 
 use super::size_pref::DockSizePref;
 use crate::settings::{self, Settings};
-use crate::settings_view::{SliderSpec, button, hg_focus, slider_dragged, slider_for};
+use crate::settings_view::{SliderDefault, SliderSpec, button, hg_focus, slider_dragged, slider_with_default};
 use crate::t;
 use crate::theme::Palette;
 
@@ -33,14 +33,20 @@ pub(crate) fn control(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
     let value = s.dock_size;
     let focus = hg_focus(cx, SLIDER_ID);
     let dragging = slider_dragged(cx, SLIDER_ID);
-    let slider = slider_for(spec(), p, value.position(), focus, dragging);
+    let slider = slider_with_default(spec(), Some(usual()), p, value.position(), focus, dragging);
     h_flex()
         .gap_3()
         .items_center()
         .child(slider)
-        .child(div().w(px(44.)).flex_shrink_0().text_right().text_sm().text_color(p.text_secondary).child(value.percent_text(crate::i18n::is_tr())))
+        .child(div().w(px(44.)).flex_shrink_0().text_right().text_sm().text_color(p.text_secondary).child(value.percent_text()))
         .child(button("dock-size-reset", p, t!("Sıfırla"), |_, cx| reset(cx)))
         .into_any_element()
+}
+
+/// Where the slider's default is: what "Sıfırla" goes back to.
+fn usual() -> SliderDefault {
+    let size = DockSizePref::default();
+    SliderDefault { at: size.position(), words: size.percent_text(), back: None }
 }
 
 /// What the slider is bound to.
@@ -149,7 +155,7 @@ fn deliver(m: Msg) {
 #[cfg(test)]
 mod tests {
     // Explicit imports keep GPUI's test attribute from shadowing #[test].
-    use super::{DockSizePref, SLIDER_ID, next_stamp, reset_does_anything, spec};
+    use super::{DockSizePref, SLIDER_ID, next_stamp, reset_does_anything, spec, usual};
 
     #[test]
     fn a_reset_at_the_default_sends_nothing() {
@@ -175,6 +181,7 @@ mod tests {
         assert_eq!(DockSizePref::at_position(0).permille(), 500);
         assert_eq!(DockSizePref::at_position(spec.max).permille(), 1500);
         assert_eq!(DockSizePref::at_position(7), DockSizePref::default());
+        assert_eq!(DockSizePref::at_position(usual().at), DockSizePref::default(), "a double click does what the reset does");
         assert!(spec.release.is_some(), "the end of a drag is what the dock waits for");
         assert!(spec.big > 0 && spec.big <= spec.max);
         assert!(SLIDER_ID > 4, "the HyperGlass sliders are 0..=4");

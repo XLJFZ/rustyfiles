@@ -29,8 +29,6 @@ pub const SIDE_PAD: f32 = 28.0;
 pub const TOP_PAD: f32 = 24.0;
 /// The search field.
 pub const SEARCH_H: f32 = 36.0;
-/// Its corner radius (a pill).
-pub const SEARCH_RADIUS: f32 = 18.0;
 /// Between the search field and the first heading, and between two sections.
 pub const SECTION_GAP: f32 = 24.0;
 /// A section's heading row ("Sabitlenenler" and its "Tümü" button; "Önerilenler").

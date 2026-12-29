@@ -269,6 +269,13 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// Whether the shell answered "cancelled" (`ERROR_CANCELLED`): the user said no at the consent prompt, or it had a question and was
+/// told to show no window.
+pub fn cancelled(e: &anyhow::Error) -> bool {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    e.chain().filter_map(|c| c.downcast_ref::<windows::core::Error>()).any(|w| w.code() == ERROR_CANCELLED.to_hresult())
+}
+
 /// Whether an open failed because the program the file's type names cannot be found or the type has no program: `CO_E_APPNOTFOUND`
 /// (0x800401F5, the error of issue 1520) and `ERROR_NO_ASSOCIATION` (0x80070483).
 fn app_missing(e: &anyhow::Error) -> bool {
@@ -352,11 +359,11 @@ fn has_class(ext: &str) -> bool {
 /// Windows' own part behind "Open with" (`OpenWith.exe`), as the registry names it for files of an unknown type.
 const CHOOSER_DELEGATE: &str = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
 
-/// Whether the chooser may be asked for through the `openas` verb of `HKCR\Unknown` ([`explorer_chooser`]): on Windows 11, and only
-/// while that verb is still Windows' own. 360 Total Security renames its `DelegateExecute`, and the chooser then never appears
+/// Whether the chooser may be asked for through the `openas` verb of `HKCR\Unknown` ([`explorer_chooser`]): only while that verb is
+/// still Windows' own. On Windows 10 too, where `SHOpenWithDialog` was thought to offer "Always" and did not (issue 7536). 360 Total Security renames its `DelegateExecute`, and the chooser then never appears
 /// (issue 1147).
-fn windows_chooser(win11: bool, delegate: Option<&str>) -> bool {
-    win11 && delegate.is_some_and(|d| d.eq_ignore_ascii_case(CHOOSER_DELEGATE))
+fn windows_chooser(delegate: Option<&str>) -> bool {
+    delegate.is_some_and(|d| d.eq_ignore_ascii_case(CHOOSER_DELEGATE))
 }
 
 /// The chooser File Explorer shows, with "Always" beside "Just once" (issue 5177). The verb is taken from the `Unknown` class
@@ -390,9 +397,8 @@ fn explorer_chooser(path: &Path, owner: Option<windows::Win32::Foundation::HWND>
 /// it failed without a word (issue 207: "When I do a right click on a .cmd file and select open with, nothing appear"). The verb is
 /// still tried when the chooser cannot be shown at all. Cancelling the chooser is not an error.
 ///
-/// OAIF_REGISTER_EXT matches the Properties chooser. Without it the right click chooser hid the Always choice on Windows 10
-/// (issue 2528). Windows 11 leaves "Always" out of `SHOpenWithDialog` with any flags, so there File Explorer's own way comes first
-/// ([`explorer_chooser`], which returns once the chooser is up).
+/// `SHOpenWithDialog` leaves "Always" out, on Windows 11 with any flags and on Windows 10 at least on some PCs (issues 2528, 7536), so
+/// File Explorer's own way comes first ([`explorer_chooser`], which returns once the chooser is up).
 pub fn open_with(path: &Path) -> anyhow::Result<()> {
     use windows::Win32::Foundation::ERROR_CANCELLED;
     use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
@@ -401,7 +407,7 @@ pub fn open_with(path: &Path) -> anyhow::Result<()> {
     let path = crate::wide::openable_path(path)?;
     let path = path.as_path();
     let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
-    if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
+    if windows_chooser(delegate.as_deref()) {
         match off_ui(|| explorer_chooser(path, None)) {
             Ok(()) => return Ok(()),
             Err(e) => log::warn!("open with: File Explorer's chooser could not be shown ({e:#}); trying SHOpenWithDialog"),
@@ -608,7 +614,7 @@ pub fn wt_arguments_for(profile: &str) -> String {
 
 /// `args` as one text that `CommandLineToArgvW`, and so Windows Terminal, reads back as the same arguments: for `ShellExecuteExW`,
 /// which takes no list. Backslashes count only before a quote, so those are doubled there and before the closing one.
-fn command_line(args: &[String]) -> String {
+pub fn command_line(args: &[String]) -> String {
     let quoted = |arg: &String| {
         if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
             return arg.clone();
@@ -810,9 +816,20 @@ pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
 /// Starts `program` with `args` in `dir` as administrator (Windows asks for permission): the terminal add-on, when it is the
 /// terminal chosen, for "Open in Terminal as administrator". A "no" at the prompt is not an error.
 pub fn run_elevated(program: &Path, args: &[String], dir: &Path) -> anyhow::Result<()> {
+    run_elevated_line(program, &command_line(args), dir)
+}
+
+/// Whether a program was not started because it runs only as administrator (`ERROR_ELEVATION_REQUIRED`: its manifest, or "Run this
+/// program as an administrator" in its properties). Such a start answers with this error and asks nobody (issue 7234).
+pub fn needs_elevation(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(740)
+}
+
+/// [`run_elevated`] with the arguments as the one line the program gets.
+pub fn run_elevated_line(program: &Path, line: &str, dir: &Path) -> anyhow::Result<()> {
     off_ui(|| {
         ensure_com();
-        let (file, args, verb, cwd) = (wide(program), wide(command_line(args)), wide("runas"), wide(dir));
+        let (file, args, verb, cwd) = (wide(program), wide(line), wide("runas"), wide(dir));
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -988,7 +1005,7 @@ pub fn open_with_dialog(owner: windows::Win32::Foundation::HWND, path: &Path) ->
     // Windows 11 leaves "Always" out of SHOpenWithDialog here too, so "Change" only opened the file once and set no default (the
     // user, 2026-12-23): File Explorer's own chooser first, as in `open_with` (issue 5177)
     let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
-    if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
+    if windows_chooser(delegate.as_deref()) {
         match explorer_chooser(path, Some(owner)) {
             Ok(()) => return Ok(()),
             Err(e) => log::warn!("properties: File Explorer's chooser could not be shown ({e:#}); trying SHOpenWithDialog"),
@@ -1268,11 +1285,10 @@ mod tests {
     #[test]
     fn windows_own_chooser_is_used_only_while_nothing_replaced_it() {
         let own = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
-        assert!(super::windows_chooser(true, Some(own)));
-        assert!(super::windows_chooser(true, Some(&own.to_uppercase())), "a CLSID is the same in capitals");
-        assert!(!super::windows_chooser(true, None), "360 Total Security renames the value (issue 1147)");
-        assert!(!super::windows_chooser(true, Some("{00000000-0000-0000-0000-000000000000}")), "another program's");
-        assert!(!super::windows_chooser(false, Some(own)), "Windows 10 has \"Always\" in SHOpenWithDialog (issue 2528)");
+        assert!(super::windows_chooser(Some(own)));
+        assert!(super::windows_chooser(Some(&own.to_uppercase())), "a CLSID is the same in capitals");
+        assert!(!super::windows_chooser(None), "360 Total Security renames the value (issue 1147)");
+        assert!(!super::windows_chooser(Some("{00000000-0000-0000-0000-000000000000}")), "another program's");
     }
 
     /// Issue 1147: a type nothing opens is told from one a program (a Store app too) opens, without Windows' fallback.

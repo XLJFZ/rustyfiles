@@ -115,6 +115,7 @@ final class SidebarView: FlippedView {
     var onOpenInNewTab: ((URL) -> Void)?
     var onOpenInNewWindow: ((URL) -> Void)?
     var onDiskUsage: ((URL) -> Void)?
+    var onTrash: (([URL]) -> Void)?
 
     /// The menu of a folder in the sidebar, which the address bar's segments show too (issue
     /// 331): open here / in a new tab / in a new window, pin, copy the path, Terminal,
@@ -140,7 +141,17 @@ final class SidebarView: FlippedView {
     }
     var selectedURL: URL? {
         didSet {
-            if let u = selectedURL, u != oldValue { follow(u) }
+            if let u = selectedURL, u != oldValue {
+                follow(u)
+                if u.isFileURL, list.pinnedTreeIndex != nil {
+                    needsLayout = true
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.selectedURL == u else { return }
+                        self.layoutSubtreeIfNeeded()
+                        if let rect = self.list.selectedRect { self.list.scrollToVisible(rect.insetBy(dx: 0, dy: -4)) }
+                    }
+                }
+            }
             list.needsDisplay = true
             bottom.needsDisplay = true
             placeLens(animated: true)
@@ -210,6 +221,7 @@ final class SidebarView: FlippedView {
         let known: [(FileManager.SearchPathDirectory, String)] = [
             (.desktopDirectory, "place-desktop"), (.downloadsDirectory, "place-downloads"), (.documentDirectory, "place-documents"),
             (.picturesDirectory, "place-pictures"), (.musicDirectory, "place-music"), (.moviesDirectory, "place-movies"),
+            (.developerDirectory, "place-developer"),
         ]
         let path = url.standardizedFileURL.path
         for (dir, icon) in known where fm.urls(for: dir, in: .userDomainMask).first?.standardizedFileURL.path == path { return icon }
@@ -363,6 +375,10 @@ final class SidebarListView: HoverView {
     weak var owner: SidebarView?
     /// The item a drag is over (drawn as a drop target).
     private var dropIndex: Int? { didSet { if dropIndex != oldValue { needsDisplay = true } } }
+    /// Dragged folders are between two pinned ones: they are pinned before this one (the count: after the last).
+    private var pinGap: Int? { didSet { if pinGap != oldValue { needsDisplay = true } } }
+    /// Whether the drag has a folder in it, looked up once a drag (it is asked at every move of the pointer).
+    private var dragFolders: (drag: Int, any: Bool)?
     var items: [SidebarView.Item] = [] { didSet { refreshEjectIndicators() } }
     private final class EjectIndicator: NSProgressIndicator {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -451,10 +467,20 @@ final class SidebarListView: HoverView {
         }
         let urls = FileListController.droppedURLs(info)
         fileDrag = !urls.isEmpty
+        pinGap = nil
         // on the "Pinned" header, folders get pinned (files are ignored, as in Explorer)
         if let h = rowIndex(at: pt), items[h].pinHeader {
             dropIndex = Self.folders(urls).isEmpty ? nil : h
             return dropIndex == nil ? [] : .link
+        }
+        // between two pinned folders, folders are pinned there; on one, everything goes into it
+        if !urls.isEmpty, !ArchiveDrag.carries(info), let gap = pinGap(at: pt) {
+            let drag = info.draggingSequenceNumber
+            if dragFolders?.drag != drag { dragFolders = (drag, !Self.folders(urls).isEmpty) }
+            if dragFolders?.any == true {
+                (pinGap, dropIndex) = (gap, nil)
+                return info.draggingSourceOperationMask.contains(.link) ? .link : info.draggingSourceOperationMask.contains(.copy) ? .copy : .generic
+            }
         }
         dropIndex = index(at: pt).flatMap { dropURL($0) != nil ? $0 : nil }
         // out of an archive: into folders and drives only
@@ -468,17 +494,29 @@ final class SidebarListView: HoverView {
         return FileListController.dropKind(info, urls, into: dest) == .copy ? .copy : .move
     }
 
+    /// The place among the pinned folders whose edge `p` is at (0: before the first), or nil: on a row's middle.
+    /// The edge is a quarter of the row, as on Windows (763).
+    func pinGap(at p: NSPoint) -> Int? {
+        let rows = zip(items, rects()).filter { $0.0.kind == .pinned }.map(\.1)
+        for (i, r) in rows.enumerated() where p.x >= r.minX && p.x <= r.maxX {
+            let edge = r.height / 4
+            if p.y >= r.minY - 2, p.y < r.minY + edge { return i }
+            if p.y > r.maxY - edge, p.y <= r.maxY + 2 { return i + 1 }
+        }
+        return nil
+    }
+
     // (asked again while the pointer rests, so the edge keeps scrolling)
     override func wantsPeriodicDraggingUpdates() -> Bool { true }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
     override func draggingExited(_ sender: NSDraggingInfo?) {
-        dropIndex = nil
+        (dropIndex, pinGap) = (nil, nil)
         fileDrag = false
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
-        dropIndex = nil
+        (dropIndex, pinGap) = (nil, nil)
         fileDrag = false
     }
 
@@ -491,7 +529,7 @@ final class SidebarListView: HoverView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         defer {
-            dropIndex = nil
+            (dropIndex, pinGap) = (nil, nil)
             fileDrag = false
         }
         if ArchiveDrag.carries(sender) {
@@ -500,6 +538,10 @@ final class SidebarListView: HoverView {
             return true
         }
         let urls = FileListController.droppedURLs(sender)
+        if let gap = pinGap {
+            Pins.insert(Self.folders(urls), at: gap)
+            return true
+        }
         if let i = dropIndex, items[i].pinHeader {
             for d in Self.folders(urls) where !MenuActions.isPinned(d) { MenuActions.setPinned(d, true) }
             return true
@@ -513,27 +555,33 @@ final class SidebarListView: HoverView {
                 if !tags.contains(name) { tags.append(name) }
                 try? (u as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
             }
+            FileOps.notifyChanged(urls.map { $0.deletingLastPathComponent() })
             return true
         }
         if items[i].kind == .trash {
-            DispatchQueue.global(qos: .userInitiated).async {
-                let pairs = (try? FileOps.trash(urls)) ?? []
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        FileUndo.shared.record(.moves(pairs), title: String(localized: "Move to Trash"))
-                        FileOps.notifyChanged(pairs.flatMap { [$0.from.deletingLastPathComponent(), $0.to.deletingLastPathComponent()] })
-                    }
-                }
-            }
+            owner?.onTrash?(urls)
             return true
         }
         Transfer(FileListController.dropKind(sender, urls, into: dest), urls, into: dest).start(window: window) { _ in }
         return true
     }
 
+    static func pinnedTreeIndex(_ items: [SidebarView.Item], target: URL, followTree: Bool) -> Int? {
+        guard followTree else { return nil }
+        let key = SidebarView.norm(target)
+        guard items.contains(where: { $0.kind == .pinned && $0.url.map(SidebarView.norm) == key }) else { return nil }
+        return items.firstIndex { $0.kind == .tree && $0.url.map(SidebarView.norm) == key }
+    }
+
+    var pinnedTreeIndex: Int? {
+        guard AppSettings.treeFollowsPins, let target = owner?.selectedURL else { return nil }
+        return Self.pinnedTreeIndex(items, target: target, followTree: AppSettings.showsSection(.tree) && AppSettings.treeFollows)
+    }
+
     /// The selected item's box, where the lens goes.
     var selectedRect: NSRect? {
         guard hasLens else { return nil }
+        if let index = pinnedTreeIndex { return rects()[index] }
         let selected = owner?.selectedURL.map(SidebarView.norm)
         return zip(items, rects()).first { $0.0.url.map(SidebarView.norm) == selected && $0.0.kind != .header }?.1
     }
@@ -568,6 +616,16 @@ final class SidebarListView: HoverView {
         let p = Palette.of(self)
         let hot = hoverPoint.flatMap(rowIndex(at:))
         let selected = owner?.selectedURL.map(SidebarView.norm)
+        let preferred = pinnedTreeIndex
+        if let gap = pinGap {
+            // a line where the dragged folder will be pinned
+            let rows = zip(items, rects()).filter { $0.0.kind == .pinned }.map(\.1)
+            if let r = rows.indices.contains(gap) ? rows[gap] : rows.last {
+                p.accent.setFill()
+                NSBezierPath(roundedRect: NSRect(x: r.minX + 4, y: rows.indices.contains(gap) ? r.minY - 2 : r.maxY, width: r.width - 8, height: 2),
+                             xRadius: 1, yRadius: 1).fill()
+            }
+        }
         for (i, (item, r)) in zip(items, rects()).enumerated() {
             if item.kind == .header {
                 if item.pinHeader, fileDrag {
@@ -591,7 +649,7 @@ final class SidebarListView: HoverView {
                 NSBezierPath(roundedRect: NSRect(x: r.minX + 4, y: y, width: r.width - 8, height: 2), xRadius: 1, yRadius: 1).fill()
             }
             // the selected item stands on the lens: no fill, no pill
-            let isSelected = item.url.map { SidebarView.norm($0) == selected } ?? false
+            let isSelected = preferred.map { i == $0 } ?? (item.url.map { SidebarView.norm($0) == selected } ?? false)
             if dropIndex == i {
                 // a drop target: the selection fill with an accent outline
                 Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.selection)
@@ -728,13 +786,20 @@ final class SidebarListView: HoverView {
 
     /// A place that is a folder (pinned, a drive, Applications, Library) gets the Windows app's
     /// sidebar menu (workspace.rs): open here / in a new tab / in a new window, pin or unpin,
-    /// copy the path, Terminal; a drive that can be ejected also offers Eject. Home, Trash and
-    /// Settings have none, as on Windows.
+    /// copy the path, Terminal; a drive that can be ejected also offers Eject. The Trash can be
+    /// opened and emptied, as in the Dock. Home and Settings have none, as on Windows.
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let i = index(at: convert(event.locationInWindow, from: nil)), let url = items[i].url, url.isFileURL,
-            items[i].kind != .trash, let owner
+        guard let i = index(at: convert(event.locationInWindow, from: nil)), let url = items[i].url, url.isFileURL, let owner
         else { return nil }
         let item = items[i]
+        if item.kind == .trash {
+            let b = MenuBuilder()
+            b.add(String(localized: "Open"), "square-arrow-out-up-right") { owner.clicked(item) }
+            b.add(String(localized: "Open in new tab"), "square-plus") { owner.onOpenInNewTab?(url) }
+            b.separator()
+            b.add(String(localized: "Empty Trash…"), "trash") { [weak self] in TrashBin.empty(window: self?.window) }
+            return b.done()
+        }
         let b = owner.folderMenu(url, pinnable: item.kind != .drive) { owner.clicked(item) }
         // a cloud folder, a drive, Applications or Library can be hidden on its own (issue 141)
         if [.cloud, .drive, .place].contains(item.kind) {
@@ -768,6 +833,15 @@ enum Pins {
 
     static func save(_ urls: [URL]) {
         UserDefaults.standard.set(urls.map(\.path), forKey: key)
+    }
+
+    /// Pins `urls` before the pin at `i` (the count: after the last); one pinned already moves there.
+    static func insert(_ urls: [URL], at i: Int) {
+        func same(_ a: URL, _ b: URL) -> Bool { a.standardizedFileURL.path == b.standardizedFileURL.path }
+        let list = load(), i = min(max(i, 0), list.count)
+        func rest(_ part: ArraySlice<URL>) -> [URL] { part.filter { p in !urls.contains { same($0, p) } } }
+        save(rest(list[..<i]) + urls + rest(list[i...]))
+        NotificationCenter.default.post(name: .rfPinsChanged, object: nil)
     }
 
     /// `from` takes the place of `onto` (by path: the drawn list may be from before).

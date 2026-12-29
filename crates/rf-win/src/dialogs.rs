@@ -182,6 +182,33 @@ pub fn set_sign_in_task(exe: &Path, on: bool) -> std::io::Result<()> {
     }
 }
 
+/// Makes the sign-in task again when "Start with Windows" is on for `exe` and the task is not there. WHY (issue 7531): it is made when
+/// the switch is turned on and after an update; one that failed then (Windows answered an unspecified error) was never tried again, so
+/// the app came 40 to 80 seconds after Explorer, by the Run value alone, and the taskbar the Dock hides was missing for as long. The
+/// switch showed "on" all the time. Asks and makes through `schtasks.exe`: not for the interface thread.
+pub fn repair_sign_in_task(exe: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let run = windows_registry::CURRENT_USER.open(RUN_KEY).and_then(|k| k.get_string(RUN_VALUE)).unwrap_or_default();
+    if !starts_exe(&run, exe) {
+        return; // off, or it starts another copy of the app
+    }
+    let schtasks = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join(r"System32\schtasks.exe");
+    let asked = std::process::Command::new(&schtasks).args(["/Query", "/TN", &sign_in_task_name()]).creation_flags(CREATE_NO_WINDOW).output();
+    if !asked.is_ok_and(|o| !o.status.success()) {
+        return; // it is there, or nobody can tell
+    }
+    match set_sign_in_task(exe, true) {
+        Ok(()) => log::info!("start with Windows: the sign-in task was missing and is made again"),
+        Err(e) => log::warn!("start with Windows: the sign-in task is missing and could not be made: {e}"),
+    }
+}
+
+/// Whether a Run value (`"exe" args`) starts `exe`. Pure.
+fn starts_exe(command: &str, exe: &Path) -> bool {
+    command.strip_prefix('"').and_then(|c| c.split_once('"')).is_some_and(|(path, _)| path.eq_ignore_ascii_case(&exe.to_string_lossy()))
+}
+
 /// Run value `name` → `"exe" args…` (HKCU, no admin rights).
 pub fn set_start_with_windows_as(name: &str, exe: &Path, args: &[&str], on: bool) -> windows::core::Result<()> {
     let key = windows_registry::CURRENT_USER.create(RUN_KEY)?;
@@ -199,5 +226,20 @@ pub fn set_start_with_windows_as(name: &str, exe: &Path, args: &[&str], on: bool
             Err(e) if e.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() => Ok(()),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_copys_own_start_entry_counts() {
+        let me = Path::new(r"C:\Users\a b\AppData\Local\rustyfiles\current\rustyfiles.exe");
+        assert!(starts_exe(r#""C:\Users\a b\AppData\Local\rustyfiles\current\rustyfiles.exe" --background"#, me));
+        assert!(starts_exe(r#""c:\users\A B\appdata\local\rustyfiles\current\RustyFiles.exe""#, me));
+        assert!(!starts_exe(r#""D:\portable\rustyfiles.exe" --background"#, me), "another copy of the app");
+        assert!(!starts_exe("", me), "the switch is off");
+        assert!(!starts_exe(r"C:\Users\a b\AppData\Local\rustyfiles\current\rustyfiles.exe", me));
     }
 }

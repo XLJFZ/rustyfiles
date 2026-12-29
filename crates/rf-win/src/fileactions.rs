@@ -32,6 +32,22 @@ pub fn is_runnable(p: &Path) -> bool {
     matches!(e.as_str(), "exe" | "bat" | "cmd" | "ps1" | "com")
 }
 
+/// Whether `p` is a shortcut to such a program: Windows runs it as administrator through the shortcut, its arguments included (issue
+/// 7582). Asked while the menu is built, so the link is read on the thread that starts clicked apps, and a slow disk or an absent
+/// server costs a moment and the row, not the menu.
+pub fn is_program_shortcut(p: &Path) -> bool {
+    // (one on a network drive is not read at all: the wait would be there at every click while the server sleeps)
+    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) || crate::localized::is_network(p) {
+        return false;
+    }
+    let link = p.to_path_buf();
+    crate::sta::call_launch(Duration::from_millis(250), move || leads_to_program(&link)).unwrap_or(false)
+}
+
+fn leads_to_program(link: &Path) -> bool {
+    crate::shortcut::resolve(link).is_ok_and(|i| is_runnable(&i.target) && i.target.is_file())
+}
+
 /// A Windows Installer package: its verbs are install ("open"), repair and uninstall.
 pub fn is_msi(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("msi"))
@@ -263,6 +279,29 @@ mod tests {
         assert!(has_drop_handler(Path::new(r"C:\x\job.BAT")));
         assert!(!has_drop_handler(Path::new(r"C:\x\notes.rf-no-such-type")));
         assert!(!has_drop_handler(Path::new(r"C:\x\no-extension")));
+    }
+
+    #[test]
+    fn only_a_shortcut_to_a_program_that_is_there_is_a_program_shortcut() {
+        let dir = std::env::temp_dir().join(format!("rf-lnk-admin-{}", std::process::id()));
+        // (a folder may be named like a program)
+        std::fs::create_dir_all(dir.join("site.com")).unwrap();
+        for name in ["tool.exe", "notes.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let link = |name: &str| {
+            let link = dir.join(format!("{name}.LNK"));
+            crate::shortcut::create(&link, &dir.join(name)).unwrap();
+            link
+        };
+        let (tool, notes, site) = (link("tool.exe"), link("notes.txt"), link("site.com"));
+        // (without the menu's time limit, which a busy machine can pass)
+        assert!(leads_to_program(&tool));
+        assert!(!leads_to_program(&notes) && !leads_to_program(&site));
+        assert!(!is_program_shortcut(&dir.join("tool.exe")), "the program itself is no shortcut");
+        std::fs::remove_file(dir.join("tool.exe")).unwrap();
+        assert!(!leads_to_program(&tool), "its program is gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

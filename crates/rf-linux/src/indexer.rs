@@ -32,10 +32,10 @@ pub fn status() -> Vec<(PathBuf, State, usize, usize)> {
 }
 
 pub fn local_roots(_hard_drives: bool) -> Vec<PathBuf> { Vec::new() }
-pub fn network_roots() -> Vec<PathBuf> { Vec::new() }
 pub fn roots_for_letters(_letters: &[String]) -> Vec<PathBuf> { Vec::new() }
 pub fn entries_so_far() -> Vec<(PathBuf, usize)> { Vec::new() }
 pub fn release_drive(_letter: char) -> usize { 0 }
+pub fn wake() {}
 
 // Pass one literal word to Baloo. Its query operators and glob syntax differ
 // from RustyFiles, so check the full expression again using the normal matcher.
@@ -105,6 +105,11 @@ type Rank<'a> = &'a (dyn Fn(&str) -> Option<i32> + Sync);
 pub fn search_ranked(query: &str, under: &Path, hidden: bool, max: usize, rank: Rank<'_>) -> Option<Vec<(i32, PathBuf)>> {
     Some(search_ranked_entries(query, under, hidden, false, max, rank)?.into_iter()
         .map(|(score, path, _)| (score, path)).collect())
+}
+
+/// Baloo answers for whole words only, so there is no list of names here to compare with one that is nearly right.
+pub fn search_every_name(_under: &Path, _hidden: bool, _max: usize, _rank: Rank<'_>) -> Option<Vec<(i32, PathBuf)>> {
+    None
 }
 
 pub fn search_ranked_entries(pattern: &str, under: &Path, hidden: bool, dirs_only: bool, max: usize, rank: Rank<'_>) -> Option<Vec<(i32, PathBuf, bool)>> {

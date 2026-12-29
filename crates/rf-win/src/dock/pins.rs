@@ -498,7 +498,9 @@ fn pinned_from_link(path: &Path, name: &str, f: &LinkFacts, fate: &Fate) -> Pinn
     };
     // an icon of its own: another file, or another icon of the same program than its first (a file the shortcut names that does
     // not exist is not one: the program's own icon is the best left)
-    let icon_there = !f.icon_file.is_empty() && Path::new(&f.icon_file).exists();
+    // (nor is one on another computer looked for: `folder_custom::icon_on_another_computer`)
+    let icon_file = Path::new(&f.icon_file);
+    let icon_there = !f.icon_file.is_empty() && !crate::folder_custom::icon_on_another_computer(icon_file, None) && icon_file.exists();
     let own_icon = icon_there && (f.icon_index != 0 || !f.icon_file.eq_ignore_ascii_case(&f.target.to_string_lossy()));
     let icon = if let Some(id) = packaged_id {
         IconSource::Packaged(id.to_string())
@@ -562,21 +564,10 @@ fn parse_url_shortcut(text: &str) -> Option<(String, LinkFacts)> {
     Some((url, facts))
 }
 
-fn decode_ini_bytes(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        let words: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&words)
-    } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        let words: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&words)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
-}
-
 pub(crate) fn read_url_shortcut(path: &Path) -> Option<(String, LinkFacts)> {
     let bytes = std::fs::read(path).ok()?;
-    parse_url_shortcut(&decode_ini_bytes(&bytes))
+    // (Windows writes a .url without a mark in the ANSI code page: read as UTF-8, a letter like "ü" in the path of the icon was lost)
+    parse_url_shortcut(&crate::localized::decode_with_codepage(&bytes, crate::encoding::legacy_ansi_codepage()))
 }
 
 /// What the dock makes of a shortcut (`.lnk` or `.url`) that an app is dragged or pinned onto the dock with (`startdrag::dock_pin_of` or
@@ -917,6 +908,19 @@ mod tests {
     }
 
     #[test]
+    fn an_icon_file_on_another_computer_is_not_looked_for() {
+        // `\\.\C:\...` is there on this disk and is refused by the same rule as a share, so the test needs no network
+        let target = r"C:\Windows\System32\notepad.exe";
+        for (icon, taken) in [(r"C:\Windows\System32\shell32.dll", true), (r"\\.\C:\Windows\System32\shell32.dll", false)] {
+            assert!(Path::new(icon).exists(), "{icon}");
+            let f = LinkFacts { target: PathBuf::from(target), icon_file: icon.into(), icon_index: 3, ..Default::default() };
+            let p = pinned_from_link(Path::new(r"C:\pins\n.lnk"), "N", &f, &Fate::Alive);
+            let own = IconSource::Resource { file: PathBuf::from(icon), index: 3 };
+            assert_eq!(p.icon, if taken { own } else { IconSource::File(PathBuf::from(target)) });
+        }
+    }
+
+    #[test]
     fn a_shortcut_without_a_target_lives_by_its_app_id() {
         let packaged = LinkFacts { aumid: Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into()), ..Default::default() };
         assert_eq!(fate_of(&packaged, &FakeDisk::default()), Fate::Alive);
@@ -947,6 +951,22 @@ mod tests {
         assert_eq!(facts.icon_index, 2);
         assert!(parse_url_shortcut("[InternetShortcut]\r\nIconIndex=0\r\n").is_none());
         assert!(parse_url_shortcut("[Other]\r\nURL=steam://rungameid/1\r\n").is_none());
+    }
+
+    /// Windows writes a .url without a byte order mark in the user's ANSI code page.
+    #[test]
+    fn a_url_shortcut_in_the_ansi_code_page_keeps_its_icon_path() {
+        let icon: &[u8] = b"C:\\Oyunlar\\\xDEehir\\oyun.ico";
+        let mut raw = b"[InternetShortcut]\r\nURL=steam://rungameid/1\r\nIconFile=".to_vec();
+        raw.extend_from_slice(icon);
+        raw.extend_from_slice(b"\r\nIconIndex=0\r\n");
+        let file = std::env::temp_dir().join(format!("rf-ansi-pin-{}.url", std::process::id()));
+        std::fs::write(&file, raw).unwrap();
+        let read = read_url_shortcut(&file);
+        let _ = std::fs::remove_file(&file);
+        let (_, facts) = read.unwrap();
+        assert_eq!(facts.icon_file, crate::encoding::decode_ini_ansi(icon, crate::encoding::legacy_ansi_codepage()));
+        assert!(!facts.icon_file.contains('\u{FFFD}'), "{}", facts.icon_file);
     }
 
     #[test]

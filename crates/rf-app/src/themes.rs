@@ -329,6 +329,17 @@ fn apply_colours(p: &mut Palette, t: &Theme) {
     put(p, set);
 }
 
+/// Whether the theme in use brings an accent colour of its own (for its dark or light set): the accent of Settings is not seen then.
+pub fn has_accent(dark: bool) -> bool {
+    current().is_some_and(|t| t.has_accent(dark))
+}
+
+impl Theme {
+    fn has_accent(&self, dark: bool) -> bool {
+        (if dark { &self.dark } else { &self.light }).iter().any(|(k, _)| k == "accent")
+    }
+}
+
 fn put(p: &mut Palette, set: &[(String, Hsla)]) {
     for (k, c) in set {
         match k.as_str() {
@@ -490,6 +501,12 @@ accent = \"#4CC3FF\"
         let neutral = p.popup_fill(Popup::Glass, None);
         apply_colours(&mut p, &parse("[dark]\ntext = '#C0FFFF'").unwrap());
         assert_eq!(p.popup_fill(Popup::Glass, None), neutral);
+    }
+
+    #[test]
+    fn a_theme_with_its_own_accent_is_told_from_one_without() {
+        let t = parse("[dark]\naccent = \"#88C0D0\"\n[light]\ntext = \"#111111\"\n").unwrap();
+        assert!(t.has_accent(true) && !t.has_accent(false));
     }
 
     #[test]

@@ -69,12 +69,31 @@ pub enum Role {
     Forwarded,
 }
 
-pub struct InstanceGuard(pub(crate) HANDLE);
+pub struct InstanceGuard {
+    pub(crate) handle: HANDLE,
+    /// True when this process created the mutex itself (sole primary); false when it fell back
+    /// beside an unreachable, elevated, or unresponsive primary instance.
+    pub(crate) owned: bool,
+}
+impl InstanceGuard {
+    pub(crate) fn owned(handle: HANDLE) -> Self {
+        Self { handle, owned: true }
+    }
+
+    pub(crate) fn fallback(handle: HANDLE) -> Self {
+        Self { handle, owned: false }
+    }
+
+    /// Whether this process actually owns the primary single-instance slot.
+    pub fn is_owner(&self) -> bool {
+        self.owned
+    }
+}
 unsafe impl Send for InstanceGuard {}
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
         unsafe {
-            let _ = CloseHandle(self.0);
+            let _ = CloseHandle(self.handle);
         }
     }
 }
@@ -357,7 +376,7 @@ pub fn acquire_app(app: &str, message: &str) -> Role {
     let handle = unsafe { CreateMutexW(None, false, PCWSTR(w.as_ptr())) };
     let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     match handle {
-        Ok(h) if !exists => Role::Primary(InstanceGuard(h)),
+        Ok(h) if !exists => Role::Primary(InstanceGuard::owned(h)),
         Ok(h) => {
             // Primary may still be starting its pipe: retry briefly.
             for _ in 0..40 {
@@ -370,9 +389,9 @@ pub fn acquire_app(app: &str, message: &str) -> Role {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             // Primary unresponsive (hung or exiting): run on our own.
-            Role::Primary(InstanceGuard(h))
+            Role::Primary(InstanceGuard::fallback(h))
         }
-        Err(_) => Role::Primary(InstanceGuard(HANDLE::default())),
+        Err(_) => Role::Primary(InstanceGuard::fallback(HANDLE::default())),
     }
 }
 

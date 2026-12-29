@@ -355,6 +355,7 @@ enum Icons {
         "play": "play",
         "list-tree": "list.bullet.indent",
         "place-desktop": "menubar.dock.rectangle",
+        "place-developer": "hammer",
         "place-downloads": "arrow.down.circle",
         "place-documents": "doc",
         "place-pictures": "photo",

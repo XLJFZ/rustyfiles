@@ -267,7 +267,13 @@ pub fn name_dialog(existing: Option<(u32, String)>, done: impl Fn(&mut App) + 's
                 match &existing {
                     // (left as it was: the tag keeps the name it has, which every language shows in its own word)
                     Some((_, shown)) if *shown == name => {}
-                    Some((id, _)) => update(cx, |t| t.rename(*id, &name)),
+                    Some((id, _)) => {
+                        let old = cx.global::<Tags>().0.def(*id).map(|d| d.name.clone());
+                        update(cx, |t| t.rename(*id, &name));
+                        if let Some(old) = old {
+                            crate::bookmarks::follow_tag(cx, *id, &old, Some(&name));
+                        }
+                    }
                     None => {
                         update(cx, |t| {
                             t.add(&name, COLORS[t.defs.len() % COLORS.len()].1);
@@ -293,6 +299,7 @@ pub fn delete_dialog(id: u32, window: &mut Window, cx: &mut App) {
         vec![
             crate::prompt::Button::new(t!("Sil"), crate::prompt::Kind::Danger, move |_, _, cx| {
                 update(cx, |t| t.remove(id));
+                crate::bookmarks::follow_tag(cx, id, "", None);
                 Ok(())
             }),
             crate::prompt::Button::cancel(),
@@ -389,12 +396,32 @@ pub fn sidebar_menu(id: u32, store: &TagStore) -> Option<Vec<crate::fluent_menu:
         }),
         Item::sub(t!("Renk"), MenuIcon::Dot(color(now)), color_items(id, now)),
         Item::Separator,
+        // (the order of the sidebar and the menus, and of sorting by tag: issue 236)
+        Item::action(t!("Yukarı taşı"), MenuIcon::Lucide(L::ArrowUp), move |_, cx| update(cx, |t| t.shift(id, true))).enabled(store.can_shift(id, true)),
+        Item::action(t!("Aşağı taşı"), MenuIcon::Lucide(L::ArrowDown), move |_, cx| update(cx, |t| t.shift(id, false))).enabled(store.can_shift(id, false)),
+        Item::Separator,
         Item::action(t!("Tüm dosyalardan kaldır"), MenuIcon::Lucide(L::X), move |window, cx| {
             clear_dialog(id, window, cx)
         })
         .enabled(has_items),
         Item::action(t!("Sil"), MenuIcon::Lucide(L::Trash), move |window, cx| delete_dialog(id, window, cx)),
     ])
+}
+
+/// [`sidebar_menu`] with the tag's way onto the bookmarks bar above it, while the bar is shown (issue 2549).
+pub fn place_menu(id: u32, cx: &App) -> Option<Vec<crate::fluent_menu::Item>> {
+    use crate::fluent_menu::{Item, MenuIcon};
+    let store = &cx.global::<Tags>().0;
+    let mut items = sidebar_menu(id, store)?;
+    if cx.global::<crate::settings::Settings>().bookmarks_bar {
+        let bookmark = crate::bookmarks::Bookmark::for_tag(store.def(id)?);
+        let add = Item::action(t!("Yer imleri çubuğuna ekle"), MenuIcon::Lucide(rf_ui::IconName::Bookmark), move |_, cx| {
+            let bookmark = bookmark.clone();
+            crate::bookmarks::update(cx, move |list| list.push(bookmark));
+        });
+        items.splice(0..0, [add, Item::Separator]);
+    }
+    Some(items)
 }
 
 /// How a tag joins the result of a tag query.
@@ -517,13 +544,22 @@ mod sidebar_tests {
         let menu = sidebar_menu(id, &store).unwrap();
         assert!(matches!(
             &menu[..],
-            [Item::Action { .. }, Item::Sub { .. }, Item::Separator, Item::Action { enabled: false, .. }, Item::Action { .. }]
+            [
+                Item::Action { .. },
+                Item::Sub { .. },
+                Item::Separator,
+                Item::Action { enabled: true, .. },  // the newest tag stands last: up
+                Item::Action { enabled: false, .. }, // but not down
+                Item::Separator,
+                Item::Action { enabled: false, .. },
+                Item::Action { .. }
+            ]
         ));
         store.toggle(&[std::path::PathBuf::from(r"C:\Work\a.txt")], id);
         let with_items = sidebar_menu(id, &store).unwrap();
         assert!(matches!(
             &with_items[..],
-            [Item::Action { .. }, Item::Sub { .. }, Item::Separator, Item::Action { enabled: true, .. }, Item::Action { .. }]
+            [.., Item::Separator, Item::Action { enabled: true, .. }, Item::Action { .. }]
         ));
         let Item::Sub { items: Sub::Items(colors), .. } = &menu[1] else { panic!("the colours are a submenu") };
         let ticked: Vec<usize> = colors.iter().enumerate().filter(|(_, i)| matches!(i, Item::Action { checked: true, .. })).map(|(n, _)| n).collect();

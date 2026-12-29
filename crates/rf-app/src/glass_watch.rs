@@ -194,9 +194,25 @@ impl PopupGlass {
         Self::flat_or(hwnd, || Self::start_panel_thin_rim(hwnd, dark, rim_cap))
     }
 
+    /// [`start_dock_panel`](Self::start_dock_panel) for a panel of an island (Start, the calendar...) that opens in a window of its own,
+    /// whose corners the system cuts: the nearest it has to Settings > Dock > "Corner roundness of the panels", 8 px at most. The glass
+    /// follows them. (A panel that grows out of an island cuts its own, `grow_host.rs`. Menus, tips and the panels of others keep theirs.)
+    pub fn start_island_panel(hwnd: isize, dark: bool) -> PopupGlass {
+        let radius = rf_win::dock::layout::panel_radius();
+        if hwnd != 0 && radius != rf_win::dock::layout::PANEL_RADIUS {
+            rf_win::window::set_corners_near(hwnd, radius);
+        }
+        Self::start_dock_panel(hwnd, dark)
+    }
+
     /// [`start_panel_shaped`](Self::start_panel_shaped) for a popup of the dock, see [`start_dock_panel`](Self::start_dock_panel).
     pub fn start_dock_panel_shaped(hwnd: isize, dark: bool, shape: [f32; 4], radius_px: f32) -> PopupGlass {
         Self::flat_or(hwnd, || Self::start_panel_shaped(hwnd, dark, shape, radius_px))
+    }
+
+    /// Whether a panel of the dock opened now gets glass (see [`start_dock_panel`](Self::start_dock_panel)).
+    pub fn dock_panel_gets_glass() -> bool {
+        crate::settings::glass_available() && !crate::dock::look::plain() && !crate::dock::look::popup_no_glass()
     }
 
     fn flat_or(hwnd: isize, glassy: impl FnOnce() -> PopupGlass) -> PopupGlass {
@@ -262,6 +278,12 @@ impl PopupGlass {
 
     pub fn done(&self) -> bool {
         self.phase == PopupPhase::Failed
+    }
+
+    /// Looks at the engine now, not at the next turn of [`watch`]: whether the glass is still on its way (not drawn yet, not given up).
+    pub fn starting(&mut self) -> bool {
+        self.tick();
+        self.phase == PopupPhase::Starting
     }
 
     fn tick(&mut self) -> bool {

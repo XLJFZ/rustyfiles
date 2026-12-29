@@ -36,7 +36,7 @@ use windows::Win32::NetworkManagement::WiFi::{
     WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_MSM, WLAN_NOTIFICATION_SOURCE_NONE, WlanCloseHandle, WlanConnect, WlanDisconnect,
     WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanRegisterNotification, WlanScan, dot11_BSS_type_infrastructure, wlan_connection_mode_discovery_unsecure,
     wlan_connection_mode_profile, wlan_interface_state_connected, WLAN_BSS_ENTRY, WLAN_BSS_LIST, WLAN_CONNECTION_ATTRIBUTES, WlanGetNetworkBssList, WlanQueryInterface,
-    wlan_intf_opcode_current_connection, WLAN_INTERFACE_CAPABILITY, WlanGetInterfaceCapability,
+    wlan_intf_opcode_current_connection, WLAN_INTERFACE_CAPABILITY, WlanGetInterfaceCapability, WLAN_INTF_OPCODE, DOT11_PHY_TYPE,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -197,6 +197,28 @@ pub fn merged(raw: Vec<Network>) -> Vec<Network> {
 // ------------------------------------------------------------------ the Native Wifi handle
 
 struct Wlan(HANDLE);
+
+/// The dock can read the active adapter's quality without scanning or asking for location access.
+/// Older Windows versions may not support this query, in which case the caller still has WinRT's bars.
+pub(super) fn link_quality(interface: &GUID) -> Option<u32> {
+    // wlanapi.h: windows 0.62 does not yet name this opcode or WLAN_REALTIME_CONNECTION_QUALITY.
+    const REALTIME_CONNECTION_QUALITY: WLAN_INTF_OPCODE = WLAN_INTF_OPCODE(19);
+    #[repr(C)]
+    struct QualityHeader {
+        phy: DOT11_PHY_TYPE,
+        quality: u32,
+    }
+
+    let wlan = Wlan::open()?;
+    let (mut size, mut data): (u32, *mut c_void) = (0, std::ptr::null_mut());
+    if unsafe { WlanQueryInterface(wlan.0, interface, REALTIME_CONNECTION_QUALITY, None, &mut size, &mut data, None) } != 0 || data.is_null() {
+        return None;
+    }
+    // SAFETY: only the first two fields (dot11PhyType, ulLinkQuality) are read, while the buffer is ours.
+    let quality = (size as usize >= size_of::<QualityHeader>()).then(|| unsafe { (*data.cast::<QualityHeader>()).quality });
+    unsafe { WlanFreeMemory(data) };
+    quality
+}
 
 impl Drop for Wlan {
     fn drop(&mut self) {

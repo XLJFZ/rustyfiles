@@ -57,6 +57,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-git = [
     "https://github.com/gelenmedya/rf-gpui",
+    "https://github.com/gelenmedya/rarchive",
     "https://github.com/storytold/filmcraft",
     # GPUI's own git dependencies (font loading, the Linux input method)
     "https://github.com/zed-industries/font-kit",

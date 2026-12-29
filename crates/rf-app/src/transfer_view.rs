@@ -450,6 +450,12 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
         );
     }
 
+    // the dialog in the middle of a window asks: the strip only says what the copy waits for, and does not ask the same thing again
+    // with buttons that cannot be reached behind it (Discord, 2026-12-28)
+    if v.question.is_some() && ops.read(cx).asked_in_dialog(id, cx) {
+        return Some(frame.child(main(t!("Durum Merkezi").to_string()).child(words(waiting_text().to_string(), p.text_secondary))).into_any_element());
+    }
+
     // the copy waits for an answer
     if v.question.is_some() {
         let cancel = {

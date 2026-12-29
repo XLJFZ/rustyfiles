@@ -1,12 +1,12 @@
 //! Where the time of a many-small-files copy goes: our engine whole (`fastcopy::transfer`) against bare copies on the same 16
-//! threads that add one of its per-file costs at a time, and robocopy /MT:16. Uses copy_bench's `small` set (run it once).
+//! threads that add one of its per-file costs at a time, and robocopy. Uses copy_bench's `small` set (run it once).
 //!
 //!     cargo run --release -p rf-win --example copy_parts -- [E:] [runs]
 //!
 //! The variants: `bare` (CopyFile2, no callback, folders made beforehand, the file list made beforehand); `+hold` (the source held
 //! open while it is copied, as `hold_source`); `+callback` (CopyFile2's progress callback, doing nothing); `+both`; `listing` (only
 //! walking the set, what the plan costs before the first byte); `copyfileex` (CopyFileExW, no callback); `transfer` (our engine as
-//! a paste uses it); `robocopy-mt16`.
+//! a paste uses it); `robocopy`, `robocopyJ` (unbuffered).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -132,7 +132,7 @@ fn main() {
     list(&src, &src, &mut files, &mut dirs);
     println!("{} files, {} folders, to {}", files.len(), dirs.len(), root.display());
 
-    let variants: Vec<&str> = std::env::args().nth(3).map(|v| v.split(',').map(|x| &*Box::leak(x.to_string().into_boxed_str())).collect()).unwrap_or_else(|| vec!["listing", "bare", "+hold", "+callback", "+both", "copyfileex", "own", "transfer", "robocopy-mt16"]);
+    let variants: Vec<&str> = std::env::args().nth(3).map(|v| v.split(',').map(|x| &*Box::leak(x.to_string().into_boxed_str())).collect()).unwrap_or_else(|| vec!["listing", "bare", "+hold", "+callback", "+both", "copyfileex", "own", "transfer", "robocopy"]);
     let mut times: Vec<Vec<f64>> = vec![Vec::new(); variants.len()];
     for r in 0..runs {
         for k in 0..variants.len() {
@@ -174,7 +174,7 @@ fn main() {
                     let tracker = Arc::new(rf_win::fileops::Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))));
                     let _ = rf_win::fastcopy::transfer(rf_win::fileops::Transfer::Copy, std::slice::from_ref(&src), &root, tracker);
                 }
-                "robocopy1" | "robocopyJ" => {
+                "robocopy" | "robocopyJ" => {
                     let mut c = std::process::Command::new("robocopy");
                     c.arg(&src).arg(&dst).args(["/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NP", "/R:0", "/W:0"]);
                     if variants[k] == "robocopyJ" {
@@ -197,14 +197,7 @@ fn main() {
                 "xcopy" => {
                     let _ = std::process::Command::new("xcopy").arg(&src).arg(format!("{}\\", dst.display())).args(["/E", "/I", "/Q", "/Y"]).stdout(std::process::Stdio::null()).status();
                 }
-                _ => {
-                    let _ = std::process::Command::new("robocopy")
-                        .arg(&src)
-                        .arg(&dst)
-                        .args(["/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NP", "/R:0", "/W:0", "/MT:16"])
-                        .stdout(std::process::Stdio::null())
-                        .status();
-                }
+                v => panic!("unknown variant {v}"),
             }
             times[k].push(t.elapsed().as_secs_f64() * 1000.0);
         }

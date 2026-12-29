@@ -770,6 +770,10 @@ fn shortcut_files() -> Vec<Listed> {
 /// carried by none or by several is settled by the target each shortcut starts (issue 2889). Reads the disk and may ask the
 /// shell: a worker thread.
 pub fn shortcut_of(app: &App) -> Option<PathBuf> {
+    // (a pinned shortcut is its own, not one of the Start menu with the same name: issue 4730)
+    if let Some(link) = super::startpins::own_link(&app.id) {
+        return Some(link);
+    }
     if looks_packaged(&app.id) {
         return None;
     }
@@ -1540,6 +1544,8 @@ mod tests {
         assert_eq!(shortcut_of(&store), None, "no folder is even looked at for a package");
         let classic = App { name: "Zzz-no-such-app-1f3a9".into(), id: r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\zzz-no-such-app-1f3a9.exe".into() };
         assert_eq!(shortcut_of(&classic), None, "nothing in the Start menu has this name");
+        let own = App { name: "Notepad".into(), id: r"C:\cfg\start-pins\Notepad.lnk".into() };
+        assert_eq!(shortcut_of(&own), Some(PathBuf::from(&own.id)), "our own copy, whatever the Start menu has");
     }
 
     fn tmp(name: &str) -> PathBuf {

@@ -61,10 +61,7 @@ struct MenuBuilder {
         return menu
     }
 
-    static let up = String(Character(UnicodeScalar(NSUpArrowFunctionKey)!))
-    static let down = String(Character(UnicodeScalar(NSDownArrowFunctionKey)!))
     static let backspace = String(Character(UnicodeScalar(NSBackspaceCharacter)!))
-    static let f2 = String(Character(UnicodeScalar(NSF2FunctionKey)!))
 }
 
 /// The quick row: 36×32 icon buttons, 8 in from the menu's edges.
@@ -200,6 +197,8 @@ enum MenuActions {
                     if !all { tags.append(name) }
                     try? (u as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
                 }
+                // a tag does not touch the folder, so its watch stays quiet (issue 7148)
+                FileOps.notifyChanged(urls.map { $0.deletingLastPathComponent() })
             }
             item.image = TagStore.dot(TagStore.color(tag.color))
         }

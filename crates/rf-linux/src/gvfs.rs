@@ -273,7 +273,7 @@ fn root() -> Option<PathBuf> {
 pub fn mount(uri: &str, limit: Duration) -> anyhow::Result<PathBuf> {
     let uri = uri.trim();
     anyhow::ensure!(is_uri(uri), "not a network address: {uri}");
-    // (on KDE, KIO first: the logins KDE already has)
+    // (on KDE, KIO first: its own logins and password window)
     if let Some(p) = crate::kio::mount(uri)? {
         return Ok(p);
     }
@@ -309,10 +309,10 @@ pub fn mount(uri: &str, limit: Duration) -> anyhow::Result<PathBuf> {
 /// Connects the share of a [`folder_address`] and returns the folder itself. The share is mounted and the folder looked for in it,
 /// not mounted by its own address: GVfs answers a missing folder there as it does a missing share, and with "already mounted" once
 /// the share is connected (issue 6358). Run it off the UI thread.
-pub fn open_folder(address: &str, password: Option<&str>, limit: Duration) -> anyhow::Result<PathBuf> {
+pub fn open_folder(address: &str, login: Option<(&str, &str)>, limit: Duration) -> anyhow::Result<PathBuf> {
     let share = share_address(address);
-    let mut dir = match password {
-        Some(password) => mount_with_password(&share, password, limit)?,
+    let mut dir = match login {
+        Some((user, password)) => mount_with_login(&share, user, password, limit)?,
         None => mount(&share, limit)?,
     };
     dir.extend(address_folders(address).into_iter().skip(1));
@@ -361,10 +361,10 @@ const NO_GIO: &str = "GVfs is not installed (the gio command was not found)";
 
 /// What a failed mount says when the place wants a user name and password: the app then asks for the password
 /// ([`wants_login`], [`mount_with_password`]).
-const ASKS_LOGIN: &str = "the server asks for a user name and password";
+pub(crate) const ASKS_LOGIN: &str = "the server asks for a user name and password";
 
 /// What [`mount_with_password`] says when the server refused the login.
-const WRONG_LOGIN: &str = "the user name or password was not accepted";
+pub(crate) const WRONG_LOGIN: &str = "the user name or password was not accepted";
 
 /// What [`open_folder`] says when the share is there and the folder is not.
 const NO_FOLDER: &str = "the folder is not in the share";
@@ -436,6 +436,30 @@ pub fn login_target(uri: &str) -> String {
     };
     let host = host_port.strip_prefix('[').and_then(|v6| v6.split_once(']')).map_or_else(|| host_port.split(':').next().unwrap_or(""), |(h, _)| h);
     if user.is_empty() { host.to_string() } else { format!("{user}@{host}") }
+}
+
+/// Connects `uri` as `user` with `password`: through KIO on KDE, else GVfs. A user written in the address is the one used.
+/// With no user at all (`""`: a password this login's shares were listed with) GVfs signs in as it did then.
+pub fn mount_with_login(uri: &str, user: &str, password: &str, limit: Duration) -> anyhow::Result<PathBuf> {
+    let uri = uri.trim();
+    let named = crate::kio::user_of(uri);
+    let user = named.as_deref().unwrap_or(user);
+    if !user.is_empty() && crate::kio::applies(uri) {
+        return crate::kio::mount_with_login(uri, user, password);
+    }
+    match named {
+        Some(_) => mount_with_password(uri, password, limit),
+        None => mount_with_password(&with_user(uri, user), password, limit),
+    }
+}
+
+/// `uri` with the typed user name in it, written so that no character of the name (`/`, `#`, `@`) can end the user part:
+/// `DOMAIN/me` would else connect to a computer named DOMAIN, and give it the password.
+fn with_user(uri: &str, user: &str) -> String {
+    match uri.split_once("://") {
+        Some((scheme, rest)) if !user.is_empty() => format!("{scheme}://{}@{rest}", crate::kio::encode(user)),
+        _ => uri.to_string(),
+    }
 }
 
 /// Connects `uri` signed in with `password`, as the address's user (`smb://me@nas/docs`; `DOMAIN;me@` for a domain) or the
@@ -811,6 +835,17 @@ mod tests {
         assert_eq!(login_target("smb://DOM;me@[::1]:445/x"), "DOM;me@::1");
         let user = std::env::var("USER").unwrap_or_default();
         assert_eq!(login_target("smb://nas/docs"), if user.is_empty() { "nas".to_string() } else { format!("{user}@nas") });
+    }
+
+    #[test]
+    fn a_typed_user_name_cannot_change_the_server() {
+        assert_eq!(with_user("smb://nas/docs", "me"), "smb://me@nas/docs");
+        assert_eq!(with_user("smb://nas", "DOM;me"), "smb://DOM;me@nas");
+        assert_eq!(with_user("smb://nas/docs", "DOMAIN/me"), "smb://DOMAIN%2Fme@nas/docs");
+        assert_eq!(with_user("smb://nas", "host#1"), "smb://host%231@nas");
+        assert_eq!(with_user("smb://nas", "a@b%6F?"), "smb://a%40b%256F%3F@nas");
+        assert_eq!(with_user("smb://nas", "DOM\\me"), "smb://DOM%5Cme@nas");
+        assert_eq!(with_user("smb://nas", ""), "smb://nas");
     }
 
     #[test]

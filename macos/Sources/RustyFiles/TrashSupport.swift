@@ -16,8 +16,6 @@ enum TrashBin {
         return p == t || p.hasPrefix(t + "/")
     }
 
-    static func isTrash(_ u: URL?) -> Bool { u?.standardizedFileURL.path == url.standardizedFileURL.path }
-
     /// Remembers that `trashed` (in the Trash) came from `origin`.
     nonisolated static func remember(_ pairs: [(from: URL, to: URL)]) {
         var map = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
@@ -89,8 +87,49 @@ enum TrashBin {
         }
     }
 
-    nonisolated static func everything() -> [URL] {
-        (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [])) ?? []
+    /// Empty Trash from anywhere (the menu bar, the sidebar, the Trash itself), asked first. `failed` says why when an item can't go.
+    /// (`folder` and `answer`: the self-test's own Trash and its answer.)
+    static func empty(_ folder: URL = url, window: NSWindow?, answer: Bool? = nil, failed: ((String) -> Void)? = nil,
+                      then done: @escaping @MainActor () -> Void = {}) {
+        Task.detached(priority: .userInitiated) {
+            let all = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [])
+            // (asked from the run loop, never from inside a block of the main queue: see ConflictDialog)
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated {
+                    // (without Full Disk Access it can't be told whether there is anything in it)
+                    guard let all else { return offerAccess() }
+                    guard !all.isEmpty else { return NSSound.beep() }
+                    guard answer ?? confirmDelete(all, everything: true, in: window) else { return }
+                    remove(all, from: folder, failed: failed, then: done)
+                }
+            }
+        }
+    }
+
+    private static func remove(_ all: [URL], from folder: URL, failed: ((String) -> Void)?, then done: @escaping @MainActor () -> Void) {
+        Task.detached(priority: .userInitiated) {
+            let result = Result { try delete(all) }
+            await MainActor.run {
+                if case .failure(let e) = result {
+                    let title = String(localized: "Emptying the Trash"), why = e.localizedDescription
+                    Log.write(title + ": " + why)
+                    if let failed { failed(why) } else { StatusCenter.shared.failed(title: title, message: why) }
+                }
+                // (also after an error: some of it may be gone)
+                FileOps.notifyChanged([folder])
+                done()
+            }
+        }
+    }
+
+    private static func offerAccess() {
+        let a = NSAlert()
+        let name = String(localized: "Trash")
+        a.messageText = String(localized: "rustyfiles can’t open “\(name)” because it doesn’t have permission. You can give it access in System Settings › Privacy & Security › Full Disk Access.")
+        a.addButton(withTitle: String(localized: "Open Privacy Settings"))
+        a.addButton(withTitle: String(localized: "Cancel"))
+        NSApp.activate()
+        if a.runModal() == .alertFirstButtonReturn { openPrivacySettings() }
     }
 
     static func openPrivacySettings() {

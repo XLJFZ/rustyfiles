@@ -124,7 +124,7 @@ impl CloudPreview {
 
 impl Workspace {
     fn cloud_key(&self, cx: &App) -> Option<(Key, Entry)> {
-        let view = self.active_tab();
+        let view = self.bars_pane(cx);
         let (service, listing, file, size, entry) = view.read(cx).cloud_file()?;
         Some((Key { view: view.entity_id().as_u64(), service, listing, file, size, modified: entry.modified_ms }, entry))
     }

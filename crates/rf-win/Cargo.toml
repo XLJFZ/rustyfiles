@@ -9,6 +9,9 @@ publish.workspace = true
 # (the portable copy takes the installed copy's settings without its tabs: portable.rs)
 toml.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "exr", "hdr", "dds", "pnm"] }
+# the sizes in the strips of EXR files (look/exr_strips.rs); the reader `image` itself uses for them, in the same version.
+# (without its defaults: whether it uses several threads stays as `image` has it)
+exr = { version = "1.74.3", default-features = false }
 fast_image_resize = { version = "6.2", features = ["only_u8x4"] }
 resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 kamadak-exif = "0.6"

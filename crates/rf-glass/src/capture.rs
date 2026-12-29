@@ -263,7 +263,7 @@ pub(super) enum Pumped {
 /// The screen capture of one monitor, by whichever backend the engine picked.
 pub(super) enum Monitor {
     Dup(DupMonitor),
-    Session(Box<SessionMonitor>),
+    Session(Box<SessionMonitor>, AdapterId),
 }
 
 impl Monitor {
@@ -272,10 +272,11 @@ impl Monitor {
         DupMonitor::open(hmon, luid).map(Monitor::Dup)
     }
 
-    /// A capture session on the monitor. `Err` is the reason it cannot be had.
-    pub(super) unsafe fn open_session(g: &Gpu, hmon: isize, power: Power) -> Result<Monitor, String> {
+    /// A capture session on the monitor that leaves out the windows of `ex` from its first frame on. `Err` is the reason it cannot be had.
+    pub(super) unsafe fn open_session(g: &Gpu, hmon: isize, power: Power, ex: &super::wgc::Exclusion) -> Result<Monitor, String> {
         // #2385: on a laptop with two GPUs a session of a monitor on the other adapter makes the system copy every full frame across
-        // GPUs (DWM at 25-50%, a stuttering cursor). Refuse it like the duplication does, so the engine takes its fallback.
+        // GPUs (DWM at 25-50%, a stuttering cursor). Refuse it like the duplication does; the engine opens each monitor on its own
+        // adapter's device instead (#4114).
         let l = locate(hmon).map_err(|e| format!("the monitor is not among the DXGI outputs: {e}"))?;
         let al = l.adapter.GetDesc1().map_err(|e| format!("adapter description: {e}"))?.AdapterLuid;
         let dl = g.dev.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetDesc());
@@ -284,21 +285,29 @@ impl Monitor {
                 return Err(ANOTHER_ADAPTER.into());
             }
         }
-        SessionMonitor::open(g, hmon, power).map(|s| Monitor::Session(Box::new(s)))
+        SessionMonitor::open(g, hmon, power, ex).map(|s| Monitor::Session(Box::new(s), AdapterId::from_luid(al)))
+    }
+
+    /// The graphics adapter this monitor's capture and mirror texture live on.
+    pub(super) fn adapter(&self) -> AdapterId {
+        match self {
+            Monitor::Dup(m) => m.adapter,
+            Monitor::Session(_, a) => *a,
+        }
     }
 
     /// The monitor in desktop coordinates.
     pub(super) fn rect(&self) -> RECT {
         match self {
             Monitor::Dup(m) => m.rect,
-            Monitor::Session(m) => m.rect,
+            Monitor::Session(m, _) => m.rect,
         }
     }
 
     pub(super) fn mirror(&self) -> Option<&Source> {
         match self {
             Monitor::Dup(m) => m.mirror.as_ref(),
-            Monitor::Session(m) => m.mirror.as_ref(),
+            Monitor::Session(m, _) => m.mirror.as_ref(),
         }
     }
 
@@ -307,7 +316,7 @@ impl Monitor {
     pub(super) fn has_image(&self) -> bool {
         match self {
             Monitor::Dup(m) => m.has_image,
-            Monitor::Session(m) => m.ready(),
+            Monitor::Session(m, _) => m.ready(),
         }
     }
 
@@ -327,7 +336,7 @@ impl Monitor {
     ) -> Result<Pumped, MonError> {
         match self {
             Monitor::Dup(m) => m.pump(g, timeout_ms),
-            Monitor::Session(m) => m.pump(g, timeout_ms, ex, cmds, also),
+            Monitor::Session(m, _) => m.pump(g, timeout_ms, ex, cmds, also),
         }
     }
 
@@ -337,7 +346,7 @@ impl Monitor {
     /// existing one would send no frame at all, while a new one answers its first request with the current picture.
     pub(super) fn resume(&mut self) {
         match self {
-            Monitor::Session(m) => m.resume(),
+            Monitor::Session(m, _) => m.resume(),
             Monitor::Dup(m) => {
                 m.dup = None;
                 m.has_image = false;
@@ -346,9 +355,18 @@ impl Monitor {
         }
     }
 
+    /// Our glass windows and whether each is maximized, as they were last measured: a session takes no picture once one of them has
+    /// changed (see `engine::ZOOM_HOLD`).
+    pub(super) fn watch_zoom(&mut self, windows: &[(isize, bool)]) {
+        if let Monitor::Session(m, _) = self {
+            m.zoomed.clear();
+            m.zoomed.extend_from_slice(windows);
+        }
+    }
+
     /// Follows the power state and the display's refresh rate with the session's frame interval (a session only).
     pub(super) unsafe fn retune(&mut self, power: Power) {
-        if let Monitor::Session(m) = self {
+        if let Monitor::Session(m, _) = self {
             m.retune(power);
         }
     }
@@ -357,7 +375,7 @@ impl Monitor {
     /// update interval, Desktop Duplication as a gap it leaves between two `AcquireNextFrame` calls. Returns whether anything changed.
     pub(super) unsafe fn set_pace(&mut self, pace: Pace, power: Power) -> bool {
         match self {
-            Monitor::Session(m) => m.set_pace(pace, power),
+            Monitor::Session(m, _) => m.set_pace(pace, power),
             Monitor::Dup(m) => m.set_pace(pace),
         }
     }
@@ -366,7 +384,7 @@ impl Monitor {
     pub(super) fn throttled_for(&self) -> Option<Duration> {
         match self {
             Monitor::Dup(m) => m.throttled_for(Instant::now()),
-            Monitor::Session(_) => None,
+            Monitor::Session(_, _) => None,
         }
     }
 
@@ -374,7 +392,7 @@ impl Monitor {
     pub(super) fn wake(&self) -> Option<&Receiver<()>> {
         match self {
             Monitor::Dup(_) => None,
-            Monitor::Session(m) => Some(m.wake()),
+            Monitor::Session(m, _) => Some(m.wake()),
         }
     }
 }
@@ -430,6 +448,7 @@ pub(super) fn dup_dirty(image: bool, whole: bool, accumulated: u32, read: impl F
 
 pub(super) struct DupMonitor {
     pub hmon: isize,
+    pub adapter: AdapterId,
     /// The monitor in desktop coordinates.
     pub rect: RECT,
     output: IDXGIOutput,
@@ -454,7 +473,32 @@ pub(super) struct DupMonitor {
     last_taken: Option<Instant>,
 }
 
-const ANOTHER_ADAPTER: &str = "the monitor is attached to another graphics adapter than the one the glass is drawn on";
+pub(super) const ANOTHER_ADAPTER: &str = "the monitor is attached to another graphics adapter than the one the glass is drawn on";
+
+/// Graphics adapter identity (`LUID` as an ordered map key), so the engine can hold one device per adapter and capture each monitor on
+/// its own GPU with no cross-GPU frame copies (#2385, #4114).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct AdapterId {
+    pub low: u32,
+    pub high: i32,
+}
+
+impl AdapterId {
+    pub(super) fn from_luid(l: LUID) -> Self {
+        Self { low: l.LowPart, high: l.HighPart }
+    }
+
+    pub(super) fn to_luid(self) -> LUID {
+        LUID { LowPart: self.low, HighPart: self.high }
+    }
+}
+
+/// The graphics adapter that drives monitor `hmon`, without opening a capture or creating a D3D11 device (#4114).
+pub(super) unsafe fn adapter_of(hmon: isize) -> Result<AdapterId, String> {
+    let l = locate(hmon).map_err(|e| format!("the window's monitor is not among the DXGI outputs: {e}"))?;
+    let luid = l.adapter.GetDesc1().map_err(|e| format!("adapter description: {e}"))?.AdapterLuid;
+    Ok(AdapterId::from_luid(luid))
+}
 
 /// Whether two adapter ids are the same adapter. Pure, for the tests.
 pub(super) fn same_adapter(a: LUID, b: LUID) -> bool {
@@ -478,6 +522,7 @@ impl DupMonitor {
         }
         Ok(DupMonitor {
             hmon,
+            adapter: AdapterId::from_luid(al),
             rect: l.rect,
             output: l.output,
             dup: None,
@@ -542,6 +587,9 @@ impl DupMonitor {
             // The adapter list may have changed, and the output must be the current one after a mode change.
             match locate(self.hmon) {
                 Ok(l) => {
+                    if l.adapter.GetDesc1().is_ok_and(|d| AdapterId::from_luid(d.AdapterLuid) != self.adapter) {
+                        return Err(MonError::Monitor(ANOTHER_ADAPTER.into()));
+                    }
                     self.output = l.output;
                     self.rect = l.rect;
                 }
@@ -699,6 +747,9 @@ mod tests {
         assert!(same_adapter(l(1, 0), l(1, 0)));
         assert!(!same_adapter(l(1, 0), l(2, 0)));
         assert!(!same_adapter(l(1, 0), l(1, 1)));
+        let id = AdapterId::from_luid(l(42, -3));
+        assert!(same_adapter(id.to_luid(), l(42, -3)));
+        assert_ne!(id, AdapterId::from_luid(l(42, -2)));
     }
 
     #[test]

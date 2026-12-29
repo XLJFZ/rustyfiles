@@ -12,6 +12,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::doc::Level;
+
 /// A text format the converter reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextFormat {
@@ -278,12 +280,35 @@ fn resolve_links(node: &mut markdown::mdast::Node, addresses: &std::collections:
 /// times, and with every level indented further its text would be gigabytes.
 const MAX_INDENT: usize = 32;
 
+/// Reads the tag `name` when it is `<sup>` or `<sub>`: what stands between it and its end becomes raised or lowered signs in `out`.
+/// `open` is the level and the place of the one that is open.
+fn level_tag(name: &str, closing: bool, out: &mut String, open: &mut Option<(Level, usize)>) {
+    let level = match name {
+        "sup" => Level::Above,
+        "sub" => Level::Below,
+        _ => return,
+    };
+    if !closing {
+        *open = Some((level, out.len()));
+    } else if let Some((level, start)) = open.take() {
+        if let Some(signs) = out.get(start..).map(|text| level.signs(text)) {
+            out.truncate(start);
+            out.push_str(&signs);
+        }
+    }
+}
+
 /// The words of a Markdown tree as plain text: block things on lines of their own, list items with a dash or their number, a link's
 /// address after its words when they differ, a picture as its description.
 fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
     use markdown::mdast::Node;
     let kids = |out: &mut String, depth: usize| {
+        let mut level = None;
         for c in node.children().into_iter().flatten() {
+            if let Node::Html(h) = c {
+                let tag = h.value.trim_start_matches('<').trim_end_matches('>').trim().to_ascii_lowercase();
+                level_tag(tag.trim_start_matches('/'), tag.starts_with('/'), out, &mut level);
+            }
             md_plain(c, out, depth);
         }
     };
@@ -423,7 +448,7 @@ fn tidy_lines(s: &str) -> String {
 
 /// Where the tag `s` begins with ends: its first `>` that is not inside a quoted value (`<a title="a > b">`). A quote opens a value
 /// only after a `=`; one that is never closed is not looked at.
-fn tag_end(s: &str) -> Option<usize> {
+pub(crate) fn tag_end(s: &str) -> Option<usize> {
     let mut quote = None;
     let mut before = ' ';
     for (i, c) in s.char_indices() {
@@ -441,6 +466,9 @@ fn tag_end(s: &str) -> Option<usize> {
     s.find('>')
 }
 
+/// The elements that have a place in a page's `<head>`.
+pub(crate) const HEAD: &[&str] = &["title", "meta", "link", "base", "style", "script", "noscript", "noframes", "template"];
+
 /// The words of an HTML page as plain text: what is in `<script>`, `<style>`, `<head>` and comments is left out, block elements
 /// (paragraphs, headings, list items, table rows, `<br>`) end their line, table cells are apart by a tab, a picture is its
 /// description, the usual character references are read. Spaces and line ends inside the text count as one space, except inside `<pre>`.
@@ -450,7 +478,6 @@ fn html_to_plain(html: &str) -> String {
         "header", "footer", "nav", "aside", "main", "figure", "figcaption", "dl", "dt", "dd", "address", "form", "fieldset", "details", "summary",
     ];
     const SKIP: &[&str] = &["script", "style", "head", "noscript", "template", "svg", "title"];
-    const HEAD: &[&str] = &["title", "meta", "link", "base", "style", "script", "noscript", "template"];
     let mut out = String::with_capacity(html.len() / 2);
     let mut rest = html;
     let mut pre = 0usize;
@@ -460,6 +487,7 @@ fn html_to_plain(html: &str) -> String {
     // the lists the reader is in, a numbered one with its next number, and where the last item's mark ended
     let mut lists: Vec<Option<u32>> = Vec::new();
     let mut mark_end = 0usize;
+    let mut level = None;
     // (`depth` is the number of lists around the text: a line it begins stands under the words of its item, not under the dash)
     let push_text = |out: &mut String, text: &str, pre: bool, depth: usize| {
         let text = decode_entities(text);
@@ -552,6 +580,7 @@ fn html_to_plain(html: &str) -> String {
             }
             continue;
         }
+        level_tag(&name, closing, &mut out, &mut level);
         if name == "pre" {
             pre = if closing { pre.saturating_sub(1) } else { pre + 1 };
         }
@@ -731,6 +760,18 @@ mod tests {
         assert_eq!(decode_entities("f&uuml;r &Ccedil;ay &eacute;t&eacute; stra&szlig;e &yuml;"), "für Çay été straße ÿ");
         assert_eq!(decode_entities("&Idot;&scedil;&inodot;&gbreve; 5&deg; 2&times;3 &frac12; &sect;"), "İşığ 5° 2×3 ½ §");
         assert_eq!(decode_entities("&copy;&nbsp;&laquo;a&raquo; &uuml &nothing; &Uuml;"), "©\u{a0}«a» &uuml &nothing; Ü");
+    }
+
+    #[test]
+    fn raised_and_lowered_text_has_its_signs_in_text() {
+        let page = "<p>10 m<sup>2</sup>, 10<SUP class=\"e\">-3</SUP>, H<sub>2</sub>O, the 1<sup>st</sup>, <b>x</b><sup><b>2</b></sup>, a note<sup>[1]</sup></p>";
+        let text = "10 m², 10⁻³, H₂O, the 1st, x², a note[1]\n";
+        assert_eq!(html_to_plain(page), text);
+        assert_eq!(html_to_plain("<ul><li><sup>2</sup>H</li></ul><table><tr><td>m<sup>2</sup></td><td>4</td></tr></table>"), "- ²H\n\nm²\t4\n");
+        // (one that is never ended, and an end without a start)
+        assert_eq!(html_to_plain("<p>10<sup>2</p><p>next</sup> 3</sub></p>"), "102\n\nnext 3\n");
+        let md = "10 m<sup>2</sup>, 10<SUP>-3</SUP>, H<sub>2</sub>O, the 1<sup>st</sup>, **x**<sup>**2**</sup>, a note<sup>\\[1\\]</sup>\n\n# 5<sup>2</sup>\n\n| m<sup>2</sup> |\n|---|\n| 4 |\n";
+        assert_eq!(convert_text(md, TextFormat::Md, TextFormat::Txt, "").unwrap(), format!("{text}\n5²\n\nm²\n4\n"));
     }
 
     #[test]

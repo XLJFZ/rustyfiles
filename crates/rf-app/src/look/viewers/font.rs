@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use gpui::*;
 use rf_ui::v_flex;
 
-use crate::look::viewer::{Prepared, Probe, Viewer};
+use crate::look::viewer::{Loaded, Prepared, Probe, Viewer};
 
 const EXTENSIONS: &[&str] = &["ttf", "otf", "ttc", "otc"];
 const SIZES: &[f32] = &[12.0, 18.0, 24.0, 36.0, 48.0, 72.0];
@@ -16,12 +16,33 @@ const SIZES: &[f32] = &[12.0, 18.0, 24.0, 36.0, 48.0, 72.0];
 pub struct FontViewer {
     info: Option<FontInfo>,
     error: Option<String>,
+    loaded: Option<LoadedFont>,
+}
+
+enum FontLoadError {
+    Io(String),
+    Unreadable,
+}
+
+struct LoadedFont {
+    result: Result<(FontInfo, Vec<u8>), FontLoadError>,
 }
 
 struct FontInfo {
     family: SharedString,
     style: String,
     glyphs: u16,
+}
+
+fn load_font(path: &std::path::Path) -> LoadedFont {
+    let result = match std::fs::read(path) {
+        Ok(data) => match read_info(&data) {
+            Some(info) => Ok((info, data)),
+            None => Err(FontLoadError::Unreadable),
+        },
+        Err(e) => Err(FontLoadError::Io(e.to_string())),
+    };
+    LoadedFont { result }
 }
 
 /// Family and style names (English where the font has several), and the glyph count.
@@ -59,19 +80,26 @@ impl Viewer for FontViewer {
     fn can_handle(&self, f: &Probe) -> bool {
         f.is_file() && EXTENSIONS.contains(&f.ext.as_str())
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        Some(|f| Box::new(load_font(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast::<LoadedFont>().ok().map(|l| *l);
+    }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
-        match std::fs::read(&f.path) {
-            Ok(data) => match read_info(&data) {
-                Some(info) => {
-                    if let Err(e) = cx.text_system().add_fonts(vec![Cow::Owned(data)]) {
-                        self.error = Some(e.to_string());
-                    } else {
-                        self.info = Some(info);
-                    }
+        self.info = None;
+        self.error = None;
+        let loaded = self.loaded.take().unwrap_or_else(|| load_font(&f.path));
+        match loaded.result {
+            Ok((info, data)) => {
+                if let Err(e) = cx.text_system().add_fonts(vec![Cow::Owned(data)]) {
+                    self.error = Some(e.to_string());
+                } else {
+                    self.info = Some(info);
                 }
-                None => self.error = Some(crate::t!("Yazı tipi okunamadı").to_string()),
-            },
-            Err(e) => self.error = Some(e.to_string()),
+            }
+            Err(FontLoadError::Unreadable) => self.error = Some(crate::t!("Yazı tipi okunamadı").to_string()),
+            Err(FontLoadError::Io(e)) => self.error = Some(e),
         }
         Prepared::new((900.0, 760.0), super::file_name(&f.path))
     }
@@ -124,11 +152,18 @@ impl Viewer for FontViewer {
     fn cleanup(&mut self) {
         self.info = None;
         self.error = None;
+        self.loaded = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{FontLoadError, FontViewer, Probe, Viewer};
+
+    fn probe(path: std::path::PathBuf) -> Probe {
+        Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
+    }
+
     #[test]
     fn reads_a_system_font() {
         let path = std::path::Path::new(r"C:\Windows\Fonts\segoeui.ttf");
@@ -136,5 +171,41 @@ mod tests {
         let info = super::read_info(&data).expect("Segoe UI parses");
         assert_eq!(&*info.family, "Segoe UI");
         assert!(info.glyphs > 1000);
+    }
+
+    #[test]
+    fn loader_reads_font_and_cleanup_clears_it() {
+        let path = std::path::PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf");
+        if !path.is_file() {
+            return;
+        }
+        let mut viewer = FontViewer::default();
+        let loader = viewer.loader().expect("font viewer has a loader");
+        let loaded = loader(&probe(path));
+        viewer.take_loaded(loaded);
+        let (info, data) = viewer.loaded.as_ref().and_then(|l| l.result.as_ref().ok()).expect("font loaded");
+        assert_eq!(&*info.family, "Segoe UI");
+        assert!(!data.is_empty());
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
+    }
+
+    #[test]
+    fn loader_reports_io_and_unreadable_errors() {
+        let mut viewer = FontViewer::default();
+        let loader = viewer.loader().expect("font viewer has a loader");
+
+        let missing = std::env::temp_dir().join(format!("rf-font-missing-{}.ttf", std::process::id()));
+        viewer.take_loaded(loader(&probe(missing)));
+        assert!(matches!(viewer.loaded.as_ref().map(|l| &l.result), Some(Err(FontLoadError::Io(_)))));
+
+        let bad = std::env::temp_dir().join(format!("rf-font-bad-{}.ttf", std::process::id()));
+        std::fs::write(&bad, b"not a valid font file").expect("write temp file");
+        viewer.take_loaded(loader(&probe(bad.clone())));
+        let _ = std::fs::remove_file(&bad);
+        assert!(matches!(viewer.loaded.as_ref().map(|l| &l.result), Some(Err(FontLoadError::Unreadable))));
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
     }
 }

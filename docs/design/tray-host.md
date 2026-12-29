@@ -1,3 +1,5 @@
+> **Historical note.** Tray hosting now defaults to on under the [Dock switch](../../crates/rf-app/src/dock/parts.rs), which defaults to off.
+
 # The tray host (experimental, off by default)
 
 Shell plan increment D2 (rows B3 to B6 and B9 of the plan's section 1.2). One setting, one switch on the dock's Settings page

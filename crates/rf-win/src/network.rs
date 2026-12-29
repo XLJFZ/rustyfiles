@@ -197,9 +197,11 @@ pub fn sign_in_place(path: &Path) -> Option<SignInPlace> {
 }
 
 /// Whether a listing failed because the network wants a (another) sign-in: the logon failed (1326), the password is wrong (86) or
-/// the connection has no credentials (1244). `text` is the listing's error as shown ([`crate::listing::ListError`]).
+/// the connection has no credentials (1244). A drive of a domain whose remembered sign-in is not taken any more answers 1265 ("cannot
+/// contact a domain controller"), and Explorer asks there too (issue 7713). `text` is the listing's error as shown
+/// ([`crate::listing::ListError`]).
 pub fn sign_in_error(text: &str) -> bool {
-    [1326u32, 86, 1244].iter().any(|c| text == crate::listing::ListError::Os(*c).to_string())
+    [1326u32, 86, 1244, 1265].iter().any(|c| text == crate::listing::ListError::Os(*c).to_string())
 }
 
 /// Whether the folder at `path` should ask for a sign in after the listing error `text`.
@@ -280,6 +282,7 @@ mod tests {
         assert!(sign_in_error(&ListError::Os(1326).to_string()));
         assert!(sign_in_error(&ListError::Os(86).to_string()));
         assert!(sign_in_error(&ListError::Os(1244).to_string()));
+        assert!(sign_in_error(&ListError::Os(1265).to_string())); // issue 7713
         assert!(!sign_in_error(&ListError::Os(87).to_string()));
         assert!(!sign_in_error(&ListError::AccessDenied.to_string()));
         assert!(!sign_in_error(&ListError::NetworkPath.to_string()));

@@ -376,7 +376,7 @@ pub(crate) fn write(items: &[Item], part: &mut crate::Part, level: u32, ctx: &mu
 /// A conversion's members as a ZIP: the small ones compressed in memory by a pool, written in order; big ones streamed.
 pub(crate) fn write_stream(s: &mut crate::convert::Stream, part: &mut crate::Part, level: u32, ctx: &mut CompressCtx) -> Result<()> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
-    let (jobs, inbox) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
+    let (jobs, inbox) = std::sync::mpsc::channel::<(usize, Vec<u8>, u32)>();
     let inbox = Mutex::new(inbox);
     let done = Mutex::new(BTreeMap::new());
     let ready = Condvar::new();
@@ -388,7 +388,7 @@ pub(crate) fn write_stream(s: &mut crate::convert::Stream, part: &mut crate::Par
         for _ in 0..threads {
             sc.spawn(|| loop {
                 let job = inbox.lock().unwrap().recv();
-                let Ok((i, raw)) = job else { return };
+                let Ok((i, raw, level)) = job else { return };
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
@@ -416,7 +416,7 @@ pub(crate) fn write_stream(s: &mut crate::convert::Stream, part: &mut crate::Par
                     while q.held > 0 && q.held + need > BUDGET {
                         q.put(&mut out, &done, &ready, &shown, ctx, true)?;
                     }
-                    jobs.send((next, raw)).map_err(|e| io::Error::other(e.to_string()))?;
+                    jobs.send((next, raw, if m.link { 0 } else { level })).map_err(|e| io::Error::other(e.to_string()))?;
                     q.held += need;
                     q.waiting.push_back((w, Some((next, need))));
                     next += 1;

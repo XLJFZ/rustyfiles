@@ -10,6 +10,7 @@
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
+  <a href="README.fa.md">فارسی</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
@@ -19,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>本文為譯文，以英文版 <a href="../../README.md">README</a> 為準。</sub></p>
@@ -112,20 +114,20 @@
   <img alt="rustyfiles 以詳細資料檢視顯示 Projects 資料夾，有分頁、麵包屑列，側欄有釘選的資料夾；視窗是覆蓋在桌面桌布上的玻璃" src="projects-light.png" width="100%">
 </picture>
 
-<sub>Windows，使用 HyperGlass 背景（僅限 GPU，設定 › 外觀）。預設為 Mica，與 Explorer 相同。</sub>
+<sub>Windows，使用 HyperGlass 背景（僅限 GPU，設定 › 外觀 › 玻璃與透明）。預設為 Mica，與 Explorer 相同。</sub>
 
 ## 速度有多快
 
 <img alt="開啟資料夾：rustyfiles 與 File Explorer、Files、Arke 和 Sigma 的比較" src="compare-speed.png" width="100%">
 
-開啟一個有 100,000 個檔案的資料夾，rustyfiles 在背景執行時（設定 › 進階）只需 101 毫秒，從應用程式冷啟動開始也只需 237 毫秒；File Explorer 則需要 1.15 秒。rustyfiles 是我們測量過的所有檔案管理器中最快的，包括 Arke 在內，每個資料夾都是如此，無論是冷啟動還是在背景執行。這些數字來自應用程式內建的速度測試，位於 設定 › 速度測試，你可以在自己的電腦上驗證。
+開啟一個有 100,000 個檔案的資料夾，rustyfiles 在背景執行時（設定 › rustyfiles 與 Windows）只需 101 毫秒，從應用程式冷啟動開始也只需 237 毫秒；File Explorer 則需要 1.15 秒。rustyfiles 是我們測量過的所有檔案管理器中最快的，包括 Arke 在內，每個資料夾都是如此，無論是冷啟動還是在背景執行。這些數字來自應用程式內建的速度測試，位於 設定 › 系統 › 診斷，你可以在自己的電腦上驗證。
 
 <details>
 <summary><b>每一項測量，以及測量方式</b></summary>
 
 #### 開啟資料夾
 
-從啟動應用程式到資料夾的清單停止變動的時間，在新視窗中測量。暖機後執行三次，取中位數；對每個應用程式來說，資料夾與程式都已在 Windows 的檔案快取中。「背景執行」：應用程式的程序已經在執行，rustyfiles、Arke 與 Files 預設都會讓程序常駐（rustyfiles：設定 › 進階 › 關閉視窗後在背景持續執行）。「從零啟動」：測試時該應用程式沒有任何程序在執行。
+從啟動應用程式到資料夾的清單停止變動的時間，在新視窗中測量。暖機後執行三次，取中位數；對每個應用程式來說，資料夾與程式都已在 Windows 的檔案快取中。「背景執行」：應用程式的程序已經在執行，rustyfiles、Arke 與 Files 預設都會讓程序常駐（rustyfiles：設定 › rustyfiles 與 Windows › 關閉視窗後在背景持續執行）。「從零啟動」：測試時該應用程式沒有任何程序在執行。
 
 | 資料夾 | rustyfiles（背景執行） | rustyfiles（從零啟動） | File Explorer | [Files](https://files.community)（背景執行） | [Arke](https://github.com/Koimsurai/Arke)（背景執行） | Arke（從零啟動） | [Explorer++](https://explorerplusplus.com) | [Double Commander](https://doublecmd.sourceforge.io) |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -183,7 +185,7 @@ rustyfiles 會保存本機磁碟的名稱索引，並從索引回答搜尋。在
 
 索引中每個不同的名稱只儲存一次：一個有 480 萬筆項目、但只有 49 萬個不同名稱的磁碟，佔用 61 MB。rustyfiles 執行時，資料夾監看器會讓索引保持最新；
 執行之間，NTFS 的變更日誌（以非系統管理員權限讀取）會指出哪些資料夾有變動，因此啟動時只會重新列出這些資料夾：在這裡 C: 磁碟耗時 0.2 秒，而完整走訪需要 30 秒。
-應用程式資料、快取、`node_modules` 與 `.git` 不列入索引；若在其中開始搜尋，則會直接走訪磁碟：
+應用程式資料、快取、`node_modules` 與 `.git` 不列入索引（可在 設定 › 搜尋 › 在資料夾中搜尋 中逐一允許）；若在其中開始搜尋，則會直接走訪磁碟：
 
 | 在 `C:\Windows` 下的 `*.dll`（342,492 個項目，116,851 個資料夾，快取已預熱） | 時間 |
 |---|--:|
@@ -219,12 +221,12 @@ rustyfiles 會保存本機磁碟的名稱索引，並從索引回答搜尋。在
 
 從一顆 NVMe SSD 複製到另一顆（C: 到 E:），每個工具都計時到它顯示完成為止，取三次的中位數：
 
-|  | rustyfiles | File Explorer / Files（Windows 的引擎） | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+|  | rustyfiles | File Explorer / Files（Windows 的引擎） | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 個小檔案（40 MB） | **1.0 秒** | 17.0 秒 | **1.0 秒** | 5.1 秒 | 5.3 秒 |
-| 150 張照片與影片片段（3.3 GB） | **0.70 秒** | 1.32 秒 | 0.82 秒 | 0.98 秒 | 3.02 秒 |
-| 一個 4.3 GB 的檔案 | 1.53 秒 | 1.92 秒 | 1.66 秒 | **1.35 秒** | 3.41 秒 |
-| 10,000 個小檔案，複製到無 DRAM 的 SSD（exFAT） | 3.9 秒 | 44.9 秒 | **2.0 秒** | 32.5 秒 | 17.4 秒 |
+| 10,000 個小檔案（40 MB） | **1.0 秒** | 17.0 秒 | 3.0 秒 | 5.1 秒 | 5.3 秒 |
+| 150 張照片與影片片段（3.3 GB） | **0.70 秒** | 1.32 秒 | 1.11 秒 | 0.98 秒 | 3.02 秒 |
+| 一個 4.3 GB 的檔案 | 1.53 秒 | 1.92 秒 | 1.73 秒 | **1.35 秒** | 3.41 秒 |
+| 10,000 個小檔案，複製到無 DRAM 的 SSD（exFAT） | 3.9 秒 | 44.9 秒 | **3.6 秒** | 32.5 秒 | 17.4 秒 |
 
 在傳統硬碟上（包括 USB 外接盒中的），rustyfiles 與 File Explorer 一樣，一次只複製一個檔案。
 
@@ -257,24 +259,24 @@ rustyfiles 會保存本機磁碟的名稱索引，並從索引回答搜尋。在
 <details>
 <summary><b>每項功能的詳細說明</b></summary>
 
-**瀏覽。** 分頁可拖曳重新排序，或拉出成為新視窗；分頁可以釘選，也可以命名。可將視窗的分頁（包括分割的窗格）儲存為具名工作階段，之後再開啟。新分頁會開啟首頁或你目前所在的資料夾（設定 › 一般）。雙窗格。詳細資料、格狀、清單與欄位檢視（清單可像 Explorer 一樣逐欄填滿）、依圖片本身比例排列的相片檢視（<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>）、如 Explorer 精簡檢視般的精簡項目、分組、預覽窗格、搜尋、色彩標籤、Shelf、程式庫、網路共用、FTP 與 SFTP（伺服器的資料夾可在分頁中開啟）。詳細資料檢視可依多個欄位排序：以 <kbd>Shift</kbd>+點選第二個欄位標題。縮圖會存在磁碟上，因此資料夾第二次開啟更快（設定 › 檔案）。Git 狀態欄。按需計算資料夾大小：點選「計算大小」；結果會在重新啟動後保留，並可顯示磁碟上的大小。在資料夾或磁碟上按「顯示磁碟用量」，會依佔用空間由大到小列出，旁邊是可點擊逐層查看的樹狀圖，還能找出內容相同的檔案，把多餘的複本送進資源回收筒，每個檔案保留一份。
+**瀏覽。** 分頁可拖曳重新排序，或拉出成為新視窗；分頁可以釘選，也可以命名。可將視窗的分頁（包括分割的窗格）儲存為具名工作階段，之後再開啟。新分頁會開啟首頁或你目前所在的資料夾（設定 › 索引標籤與視窗）。雙窗格。詳細資料、格狀、清單與欄位檢視（清單可像 Explorer 一樣逐欄填滿）、依圖片本身比例排列的相片檢視（<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>）、如 Explorer 精簡檢視般的精簡項目、分組、預覽窗格、搜尋、色彩標籤、Shelf、程式庫、網路共用、FTP 與 SFTP（伺服器的資料夾可在分頁中開啟）。詳細資料檢視可依多個欄位排序：以 <kbd>Shift</kbd>+點選第二個欄位標題。縮圖會存在磁碟上，因此資料夾第二次開啟更快（設定 › 系統 › 效能）。Git 狀態欄。按需計算資料夾大小：點選「計算大小」；結果會在重新啟動後保留，並可顯示磁碟上的大小。在資料夾或磁碟上按「顯示磁碟用量」，會依佔用空間由大到小列出，旁邊是可點擊逐層查看的樹狀圖，還能找出內容相同的檔案，把多餘的複本送進資源回收筒，每個檔案保留一份。
 像「程式庫」與「相簿」這類虛擬資料夾會在 rustyfiles 中開啟；Windows 在「本機」下列出的裝置（透過 USB 連接的手機或 Phone Link）會出現在首頁的「裝置」下。Windows 認得的雲端資料夾（OneDrive、Proton Drive、Dropbox、MEGA 等）則位於側欄。
 
-**檔案。** 重新命名、複製、移動、移到資源回收筒的刪除，以及資料夾扁平化，都可以復原與重做。批次重新命名。複製、移動到另一個窗格，或將複製的文字或圖片貼成新檔案。完整的 Explorer 右鍵選單（包括「傳送到」）；可與 Explorer、桌面、瀏覽器與 Outlook 進行拖放；分頁、釘選的資料夾、資料夾與程式都能作為放置目標。使用 [Ferry](#ferry) 將檔案傳送到你的其他電腦，並可用 [HyperDownload](#hyperdownload) 下載。
+**檔案。** 重新命名、複製、移動、移到資源回收筒的刪除，以及資料夾扁平化，都可以復原與重做。批次重新命名。複製、移動到另一個窗格，或將複製的文字或圖片貼成新檔案。比較兩個窗格的資料夾（<kbd>Shift</kbd>+<kbd>F2</kbd>）：另一個資料夾缺少的，或在那裡較新、較舊或大小不同的項目會被標記，「選取不同的項目」會選取需要複製的項目，「同時比較窗格中的內容」則會讀取看起來仍相同的檔案。相差兩秒的時間視為相同（FAT 只以兩秒為單位儲存時間），但 FAT 或 exFAT 磁碟機可能儲存當地時間：在日光節約時間變更前複製過去的檔案，可能會顯示為新或舊一小時。完整的 Explorer 右鍵選單（包括「傳送到」）；可與 Explorer、桌面、瀏覽器與 Outlook 進行拖放；分頁、釘選的資料夾、資料夾與程式都能作為放置目標。使用 [Ferry](#ferry) 將檔案傳送到你的其他電腦，並可用 [HyperDownload](#hyperdownload) 下載。
 
 **壓縮檔。** ZIP、7z、RAR、tar 系列與 ISO 都能像資料夾一樣開啟，包括有密碼保護的 ZIP、7z 與 RAR。可在 ZIP、7z 與 tar 內新增、刪除與重新命名。在每個核心上都能建立 ZIP、7z 與 tar.zst。讀取由 [rarchive](https://github.com/gelenmedya/rarchive) 負責，這是我們自己的純 Rust 引擎（也[登載於 crates.io](https://crates.io/crates/rarchive)）：解碼一個 1.3 GB 的 WinRAR 壓縮檔，速度比 UnRAR 快十倍。
 
-**轉換。** 右鍵 › 轉換可把圖片（JPEG、PNG、WebP、AVIF、GIF、ICO、JPEG XL、SVG，輸入也可以是相機 RAW）、音訊（MP3、AAC、FLAC、WAV、AIFF、OGG，輸入也可以是 Opus）、影片（MP4、僅音訊、動態 GIF、單一畫格存成圖片）、文件（Markdown、HTML 與文字轉 PDF 和 DOCX、多張圖片合成一個 PDF、PDF 頁面轉圖片）、表格（CSV、TSV、XLSX、ODS、JSON、HTML、Markdown）與壓縮檔（轉成 ZIP、7z 或 tar.zst）寫成其他格式，放在原檔旁邊。程式碼是我們自己的；AAC 與影片使用 Windows 內建的編碼器。在檔案上按滑鼠中鍵會開啟一圈它可以變成的格式；<kbd>Shift</kbd>+點選會詢問該格式的選項（品質、位元率等），並可存成預設值。`rustyfiles convert <檔案> --to <格式>` 可在終端機中做同樣的事。
+**轉換。** 右鍵 › 轉換可把圖片（JPEG、PNG、WebP、AVIF、GIF、ICO、JPEG XL、SVG，輸入也可以是相機 RAW）、音訊（MP3、AAC、FLAC、WAV、AIFF、OGG，輸入也可以是 Opus）、影片（MP4、僅音訊、動態 GIF、單一畫格存成圖片）、文件（Markdown、HTML 與文字轉 PDF 和 DOCX、DOCX、ODT 與 EPUB 轉 PDF、文字、Markdown 與 HTML、多張圖片合成一個 PDF、PDF 頁面轉圖片）、表格（CSV、TSV、XLSX、ODS、JSON、HTML、Markdown）與壓縮檔（轉成 ZIP、7z 或 tar.zst）寫成其他格式，放在原檔旁邊。程式碼是我們自己的；AAC 與影片使用 Windows 內建的編碼器。在檔案上按滑鼠中鍵會開啟一圈它可以變成的格式；<kbd>Shift</kbd>+點選會詢問該格式的選項（品質、位元率等），並可存成預設值。`rustyfiles convert <檔案> --to <格式>` 可在終端機中做同樣的事。
 
-**Windows。** 可選擇設為預設檔案管理員：資料夾、<kbd>Win</kbd>+<kbd>E</kbd>、本機與資源回收筒都會在 rustyfiles 中開啟。也可選擇讓其他應用程式的「開啟」、「儲存」與「選取資料夾」對話框同樣在 rustyfiles 中開啟（設定 › 進階），並且那裡的釘選按鈕可為每個應用程式保留一個起始資料夾。在「相片」或其他 Store 應用程式中開啟的圖片與影片會帶著所在的資料夾，因此其「上一張」與「下一張」可以運作。Explorer 的 `/select,` 與 `shell:` 路徑可以使用。Mica、深色模式與系統強調色。當遊戲或轉譯佔滿 GPU 時，繪圖會切換到 CPU 再切回，不會閃爍。設定分為十二個類別，首頁的快速設定把最能發揮 rustyfiles 功用的項目列出來，一鍵即可。螢幕閱讀器可讀出檔案清單、分頁、側欄、工具列，以及「開啟」與「儲存」視窗。
+**Windows。** 可選擇設為預設檔案管理員：資料夾、<kbd>Win</kbd>+<kbd>E</kbd>、本機與資源回收筒都會在 rustyfiles 中開啟。也可選擇讓其他應用程式的「開啟」、「儲存」與「選取資料夾」對話框同樣在 rustyfiles 中開啟（設定 › rustyfiles 與 Windows），並且那裡的釘選按鈕可為每個應用程式保留一個起始資料夾。在「相片」或其他 Store 應用程式中開啟的圖片與影片會帶著所在的資料夾，因此其「上一張」與「下一張」可以運作。Explorer 的 `/select,` 與 `shell:` 路徑可以使用。Mica、深色模式與系統強調色。當遊戲或轉譯佔滿 GPU 時，繪圖會切換到 CPU 再切回，不會閃爍。設定分為十二個類別，首頁的快速設定把最能發揮 rustyfiles 功用的項目列出來，一鍵即可。螢幕閱讀器可讀出檔案清單、分頁、側欄、工具列，以及「開啟」與「儲存」視窗。
 
-**位址列中的指令。** 與 Explorer 相同：按 <kbd>Ctrl</kbd>+<kbd>L</kbd>，輸入 `cmd`、`powershell`、`wt` 或 `code .`，然後按 <kbd>Enter</kbd>。文字會先被當作一個位置（路徑、磁碟機、`%VAR%`、`shell:`）；若目前資料夾中有同名的資料夾或檔案，則一律優先。只有在沒有這樣的位置時，才會像「執行」方塊一樣把第一個字當作程式查找，並在目前資料夾中啟動。不會從自動完成的項目啟動任何東西，也不會要求系統管理員權限。設定 › 檔案與資料夾 › 行為 中的開關可將其關閉。
+**位址列中的指令。** 與 Explorer 相同：按 <kbd>Ctrl</kbd>+<kbd>L</kbd>，輸入 `cmd`、`powershell`、`wt` 或 `code .`，然後按 <kbd>Enter</kbd>。文字會先被當作一個位置（路徑、磁碟機、`%VAR%`、`shell:`）；若目前資料夾中有同名的資料夾或檔案，則一律優先。只有在沒有這樣的位置時，才會像「執行」方塊一樣把第一個字當作程式查找，並在目前資料夾中啟動。不會從自動完成的項目啟動任何東西，也不會要求系統管理員權限。設定 › 外觀 › 工具列與位址列 中的開關可將其關閉。
 
 **整理。** 針對資料夾的規則：依名稱、副檔名、類型、大小與時間設定條件，並執行一個動作（移動、移到依範本建立的資料夾、重新命名，或移到資源回收筒）。手動執行時會在預覽中顯示每個步驟，按下「套用」前不會移動任何東西，而且執行可以復原。永遠不會真正刪除任何東西，也不會覆寫任何東西。自動執行的規則預設為關閉。
 
 **搜尋。** 快速搜尋（<kbd>Alt</kbd>+<kbd>Space</kbd>）可找到應用程式、檔案與資料夾、瀏覽器書籤，以及 Windows 的設定頁面。你常開啟的項目會排在前面，而你之前為相同字母所選的項目會成為第一列。
 
-**語言。** 共 49 種，跟隨系統的顯示語言（或在 設定 › 一般 中挑選）。介面以土耳其語與英文撰寫；其他語言以 Files 社群的用語為起點，之後以機器翻譯為主。從右至左的名稱與文字會由右至左顯示（感謝 @ialhabbal）；介面本身尚未鏡像。歡迎提供更正：每種語言都是 `crates/rf-app/locales/` 中的一個 JSON 檔案。
+**語言。** 共 49 種，跟隨系統的顯示語言（或在 設定 › 系統 中挑選）。介面以土耳其語與英文撰寫；其他語言以 Files 社群的用語為起點，之後以機器翻譯為主。從右至左的名稱與文字會由右至左顯示（感謝 @ialhabbal）；在阿拉伯文、希伯來文與波斯文中，除 Dock 的島以外，視窗也會鏡像，你也可以自行選擇方向。歡迎提供更正：每種語言都是 `crates/rf-app/locales/` 中的一個 JSON 檔案。
 
 </details>
 
@@ -283,11 +285,11 @@ rustyfiles 會保存本機磁碟的名稱索引，並從索引回答搜尋。在
 ## DirectLook
 
 選取一個檔案並按下 <kbd>Space</kbd>：影片與音訊有各自的播放器、圖片、文字與程式碼、壓縮檔的內容，以及其他一切的詳細資料卡。方向鍵可在資料夾保持開啟時逐一瀏覽；選取兩個檔案並按 <kbd>Space</kbd> 可以比較它們。文字可以選取並複製。
-它以自己的程式執行，因此沉重的影片不會拖慢檔案管理員；若你開啟它，它也能在 Explorer 與桌面上運作（設定 › DirectLook）。
+它以自己的程式執行，因此沉重的影片不會拖慢檔案管理員；若你開啟它，它也能在 Explorer 與桌面上運作（設定 › 預覽）。
 
 ## Ferry
 
-在同一網路中的其他電腦上，將檔案與資料夾傳送到 rustyfiles，方式類似 AirDrop：按右鍵 › **以 Ferry 傳送**。在 設定 › Ferry 中開啟之前，此功能為關閉狀態。
+在同一網路中的其他電腦上，將檔案與資料夾傳送到 rustyfiles，方式類似 AirDrop：按右鍵 › **以 Ferry 傳送**。在 設定 › 增益集 › Ferry 中開啟之前，此功能為關閉狀態。
 
 <img alt="設定 › Ferry，列出兩個附近的裝置：一台已配對的 Windows 電腦及其實測速度，以及一台估計速度的 MacBook；Windows 通知詢問是否接受來自 MacBook 的檔案，狀態列顯示一個傳輸進度為 61%" src="ferry.png" width="100%">
 
@@ -307,13 +309,13 @@ rustyfiles 會保存本機磁碟的名稱索引，並從索引回答搜尋。在
 
 ## HyperDownload
 
-rustyfiles 自己的下載管理員，是一個附加元件：設定 › 附加元件 › HyperDownload › **安裝**。可同時以多個連線下載一個檔案，中斷後能從停下的地方續傳，支援種子與磁力連結，
+rustyfiles 自己的下載管理員，是一個附加元件：設定 › 增益集 › HyperDownload › **安裝**。可同時以多個連線下載一個檔案，中斷後能從停下的地方續傳，支援種子與磁力連結，
 有「下載」頁面，並且影片在下載完成前就能在 DirectLook 中播放。它是一個獨立的程式（[原始碼](https://github.com/gelenmedya/hyperdownload)，MIT），只有在你按下安裝時才會下載，
 下載前會先比對 SHA-256 檢查碼，並且可隨時移除。
 
 ## 附加元件
 
-設定 › 附加元件裡還有更多，安裝方式相同。我們自己做的（MIT）：
+設定 › 增益集裡還有更多，安裝方式相同。我們自己做的（MIT）：
 
 - **hyperdrive**：透過 rclone 存取雲端資料夾，Google Drive、OneDrive、Dropbox 等等（[原始碼](https://github.com/gelenmedya/hyperdrive)）。
 - **hypersnip**：複製之前可以先加上標註的螢幕擷取（箭頭、圖形、文字、編號、模糊、聚光燈、裁切），以及短 GIF（[原始碼](https://github.com/gelenmedya/hypersnip)）。
@@ -325,7 +327,7 @@ rustyfiles 自己的下載管理員，是一個附加元件：設定 › 附加�
 
 ## Windows：HyperGlass（僅限 GPU）、Dock 與桌面
 
-預設關閉，各有自己的開關。Dock 與桌面不再是實驗功能；下文的殼層模式仍是實驗功能。歡迎回報你的發現。在執行 rustyfiles 的四種方式中（設定 › 一般 › rustyfiles 如何執行），前三種裡 Explorer 仍在背後執行，Windows 的任何東西都不會在磁碟上被移除或取代。第四種，把 rustyfiles 當作 Windows 殼層（實驗功能），登入時不會啟動 Explorer；出問題時，一個小小的守護程式會把 Explorer 還給你，解除安裝後一切恢復原狀。
+預設關閉，各有自己的開關。Dock 與桌面不再是實驗功能；下文的殼層模式仍是實驗功能。歡迎回報你的發現。在執行 rustyfiles 的四種方式中（設定 › rustyfiles 與 Windows › rustyfiles 的執行方式），前三種裡 Explorer 仍在背後執行，Windows 的任何東西都不會在磁碟上被移除或取代。第四種，把 rustyfiles 當作 Windows 殼層（實驗功能），登入時不會啟動 Explorer；出問題時，一個小小的守護程式會把 Explorer 還給你，解除安裝後一切恢復原狀。
 
 <img alt="一個桌面，底部有 rustyfiles Dock（三個島狀區塊：開始與搜尋、釘選與執行中的應用程式、系統匣與時鐘），左側開啟了 Dock 的開始面板，顯示釘選的應用程式與最近的檔案；中間是 HyperSearch，顯示搜尋 adobe 找到的應用程式；右側是控制中心，有 Wi-Fi、藍牙、乙太網路、正在播放的歌曲、音量與亮度" src="shell.png" width="100%">
 
@@ -334,12 +336,12 @@ rustyfiles 自己的下載管理員，是一個附加元件：設定 › 附加�
 <details>
 <summary><b>每個部分的功能</b></summary>
 
-- **HyperGlass**（設定 › 外觀）是第五種背景：視窗的背景是玻璃，會折射並使後方的內容起霧。
-- **Dock**（設定 › Dock，一個開關）會在每個螢幕底部放置三個玻璃島狀區塊，取代 Windows 的工作列：各自的開始面板與搜尋、執行中與釘選的應用程式（附視窗預覽）、系統匣圖示、控制中心與通知面板。開啟時，輕按 Windows 鍵會開啟 Dock 的開始面板，<kbd>Alt</kbd>+<kbd>Tab</kbd> 則會開啟它的切換器。關閉 Dock 後，Windows 原本的就會回來。
+- **HyperGlass**（設定 › 外觀 › 玻璃與透明）是第五種背景：視窗的背景是玻璃，會折射並使後方的內容起霧。僅限 GPU：以 CPU 繪製時，或顯示卡不支援 Direct3D 11 時，會改用 Acrylic。
+- **Dock**（設定 › Dock 與桌面，一個開關）會在每個螢幕底部（也可以選擇其他邊緣）放置三個玻璃島狀區塊，取代 Windows 的工作列：各自的開始面板與搜尋、執行中與釘選的應用程式（附視窗預覽）、系統匣圖示、控制中心與通知面板。開啟時，輕按 Windows 鍵會開啟 Dock 的開始面板，<kbd>Alt</kbd>+<kbd>Tab</kbd> 則會開啟它的切換器。關閉 Dock 後，Windows 原本的就會回來。
 - **桌面**由 rustyfiles 繪製，隨 Dock 一同提供：你的桌布與圖示，並可選擇圓角。
-- **Dock 樣式**（設定 › Dock）：分開的島或一整條列，應用程式也可以緊鄰開始與搜尋擺放。
-- **HyperIsland**（設定 › Dock › HyperIsland，預設關閉）：中間的島上方會浮現一個膠囊，顯示剛剛發生的變化：音量、亮度、剛開始播放的歌曲（附進度拖曳列）、耳機、充電器、鍵盤語言、可安全移除的 USB 隨身碟，以及耗時較久的複製、移動與下載及其進度。
-- **表情符號面板與剪貼簿記錄。** <kbd>Win</kbd>+<kbd>.</kbd> 開啟我們自己的表情符號、顏文字與符號面板，可用你的語言搜尋，並沿用你的主題與視窗材質。在殼層模式下，<kbd>Win</kbd>+<kbd>V</kbd> 顯示剪貼簿記錄，每張複製的圖片都附一個小縮圖。可在 設定 › 鍵盤與滑鼠 › 快捷鍵 中開啟它們。
+- **Dock 樣式**（設定 › Dock 與桌面 › Dock 外觀）：分開的島或一整條列，應用程式也可以緊鄰開始與搜尋擺放。
+- **HyperIsland**（設定 › Dock 與桌面 › 應用程式，預設關閉）：中間的島上方會浮現一個膠囊，顯示剛剛發生的變化：音量、亮度、剛開始播放的歌曲（附進度拖曳列）、耳機、充電器、鍵盤語言、可安全移除的 USB 隨身碟，以及耗時較久的複製、移動與下載及其進度。
+- **表情符號面板與剪貼簿記錄。** <kbd>Win</kbd>+<kbd>.</kbd> 開啟我們自己的表情符號、顏文字與符號面板，可用你的語言搜尋，並沿用你的主題與視窗材質。在殼層模式下，<kbd>Win</kbd>+<kbd>V</kbd> 顯示剪貼簿記錄，每張複製的圖片都附一個小縮圖。可在 設定 › 鍵盤與滑鼠 › 各處的快捷鍵 中開啟它們。
 - **作為殼層。** 沒有 Explorer 時，<kbd>Win</kbd>+<kbd>R</kbd>、<kbd>Win</kbd>+<kbd>I</kbd> 與 <kbd>Win</kbd>+<kbd>Space</kbd> 仍可使用，Windows 設定可以開啟，螢幕擷取可用 <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>、控制中心的按鈕或 `rustyfiles --snip` 進行；它的通知可以複製圖片中的文字，由 Windows 內建的 OCR 辨識。
 - **HyperMouse**（預設關閉）：指標移動時會產生模糊殘影，搖動滑鼠時指標會變大。
 - **每個螢幕各自的亮度。** Windows 只有筆電自身螢幕的滑桿；Dock 的控制中心則為每個螢幕都提供一個。外接螢幕透過 DDC/CI 設定，過去十五年來幾乎所有桌上型螢幕都能透過 DisplayPort、HDMI 與 DVI 支援它。若某螢幕沒有滑桿，請在螢幕自己的選單中確認 DDC/CI 已開啟；有些擴充座、KVM 切換器與轉接器不會傳遞它。
@@ -358,7 +360,7 @@ Linux 上的檔案管理員，來自同一套程式碼：分頁、雙窗格、�
 
 ## 安裝
 
-> **請只從本儲存庫的 Releases、[rustyfiles.com](https://rustyfiles.com)、winget、Scoop 或 [SourceForge](https://sourceforge.net/projects/rustyfiles/) 下載 rustyfiles。** rustyfiles.org 等相似網站與我們無關：rustyfiles.org 散布的是內含隱藏挖礦程式的副本（[#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)）。
+> **請只從本儲存庫的 Releases、[rustyfiles.com](https://rustyfiles.com)、Scoop、Homebrew 或 [SourceForge](https://sourceforge.net/projects/rustyfiles/) 下載 rustyfiles。** rustyfiles.org 等相似網站與我們無關：rustyfiles.org 散布的是內含隱藏挖礦程式的副本（[#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)）。
 
 **Windows。** [下載 rustyfiles-win-Setup.exe](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe)
 （約 50 MB）並開啟。若 Windows 顯示「Windows 已保護你的電腦」，請按一下 **其他資訊**，再按 **仍要執行**：安裝程式尚未經過程式碼簽章，而每個版本都會在
@@ -386,7 +388,7 @@ scoop install rustyfiles/rustyfiles
 **可攜式或 ARM64：** 可攜式 zip 與 ARM64 安裝程式（`rustyfiles-win-arm64-Setup.exe`）都位於 [Releases](https://github.com/gelenmedya/rustyfiles/releases) 頁面。
 建議使用 Windows 11；rustyfiles 也能在 Windows 10 上執行，但在那裡測試較少，部分 Windows 11 效果（如 Mica）會顯示為純色。Linux 套件（.deb、.rpm 與 AppImage，支援 x86-64 與 ARM）也在同一頁面：請見 [Linux（測試版）](#linux測試版)。
 
-**在 rustyfiles 中開啟資料夾與 <kbd>Win</kbd>+<kbd>E</kbd>：** 開啟 設定 › 進階 › 設為預設檔案管理員。你隨時都可以關閉它。
+**在 rustyfiles 中開啟資料夾與 <kbd>Win</kbd>+<kbd>E</kbd>：** 開啟 設定 › rustyfiles 與 Windows › **在 rustyfiles 中開啟資料夾、Win+E 與檔案總管**。你隨時都可以關閉它。
 
 **解除安裝**：如同任何應用程式，從 Windows 設定 › 應用程式 進行。rustyfiles 所做的所有變更都會恢復為 File Explorer。
 
@@ -394,6 +396,16 @@ scoop install rustyfiles/rustyfiles
 
 ```powershell
 Remove-Item -Recurse "HKCU:\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}", "HKCU:\Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}"
+```
+
+**防毒軟體移除 rustyfiles 的檔案後，資料夾再也打不開**（"Windows cannot access the specified device, path, or file"）？將資料夾交給 rustyfiles 的登錄項目還在，卻指向已不存在的程式。開啟 PowerShell（Win+R、`powershell`），將資料夾交還給檔案總管：
+
+```powershell
+Remove-Item -Recurse "HKCU:\Software\Classes\Folder\shell\open", "HKCU:\Software\Classes\Folder\shell\explore", "HKCU:\Software\Classes\rustyfiles.Archive" -ErrorAction SilentlyContinue
+if ((Get-ItemProperty "HKCU:\Software\Classes\Directory\shell\open\command" -ErrorAction SilentlyContinue)."(default)" -like "*rustyfiles*") {
+    Remove-Item -Recurse "HKCU:\Software\Classes\Directory\shell\open"
+    reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+}
 ```
 
 </details>
@@ -433,6 +445,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>1</kbd> … <kbd>6</kbd> | 詳細資料、格狀、欄位、卡片、清單、相片 |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>、<kbd>F6</kbd> | 雙窗格，切換窗格 |
 | <kbd>Shift</kbd>+<kbd>F5</kbd> / <kbd>Shift</kbd>+<kbd>F6</kbd> | 複製、移到另一個窗格 |
+| <kbd>Shift</kbd>+<kbd>F2</kbd> | 比較兩個窗格 |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> | 複製一份 |
 | <kbd>Alt</kbd>+<kbd>P</kbd>、<kbd>Ctrl</kbd>+<kbd>B</kbd> | 預覽窗格，側欄 |
 | <kbd>Space</kbd> | DirectLook |
@@ -440,7 +453,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | 復原、重做 |
 | <kbd>Ctrl</kbd>+<kbd>H</kbd> | 顯示隱藏項目 |
 
-每個快速鍵都可以在 設定 › 動作 中更改：點選一個命令，然後按下新的按鍵。
+每個快速鍵都可以在 設定 › 鍵盤與滑鼠 中更改：點選一個命令，然後按下新的按鍵。
 
 </details>
 
@@ -461,8 +474,7 @@ cd rustyfiles
 | `crates/rustdecoder` | 我們自己的影片引擎，仍在開發中：MP4/MOV 與 MKV/WebM；H.264、HEVC、VP9 與 AV1 透過 D3D11 Video 在顯示卡上解碼，在其測試中與 ffmpeg / dav1d 逐位元一致；ProRes 與 DNxHR 在 CPU 上處理；音訊與 A/V 同步（[設計](../design/rustdecoder.md)） |
 | `macos/`、`crates/rf-mac` | macOS 應用程式（AppKit）及其與 Rust 核心的橋接 |
 
-Windows 介面以 [GPUI](https://gpui.rs) 建構，這是 Zed 編輯器背後的框架。它的 Windows 層是一個分支，加入了 GPU／CPU 切換功能：
-[gelenmedya/gpui-pre-windows](https://github.com/gelenmedya/gpui-pre-windows)。
+Windows 介面以 [GPUI](https://gpui.rs) 建構，這是 Zed 編輯器背後的框架。我們透過自己的分支使用它，分支加入的內容請見其 FORK.md： [gelenmedya/rf-gpui](https://github.com/gelenmedya/rf-gpui)。
 
 </details>
 
@@ -474,7 +486,7 @@ Windows 介面以 [GPUI](https://gpui.rs) 建構，這是 Zed 編輯器背後的
 | `RUSTYFILES_RENDERER` = `gpu`、`cpu` 或 `auto` | 強制指定視窗在哪裡繪製 |
 | `RUSTYFILES_CONFIG_DIR` = 資料夾 | 將設定保存在另一個資料夾（可攜式使用） |
 | `RUSTYFILES_MULTI_INSTANCE=1` | 允許同時執行多個副本（測試用） |
-| `RUSTYFILES_FRAME_LOG=1` | 記錄影格時間 |
+| `GPUI_FRAME_LOG` = 檔案 | 將影格時間記錄到該檔案 |
 | `RUSTYFILES_LOOK_TRACE=1` | 將 DirectLook 的計時記錄到 stderr |
 | `RUSTYFILES_MUTE=1` | DirectLook 靜音播放（測試用） |
 
@@ -491,7 +503,7 @@ AI 寫了大部分的程式碼；但決定什麼能出貨的，不是它。
 確保這一點誠實的做法：
 
 - **測試。** 每次變更推送之前，會執行超過 4,000 項自動化測試。
-- **測量。** 速度數字來自應用程式內建的測試（設定 › 速度測試），因此任何人都能在自己的機器上驗證。
+- **測量。** 速度數字來自應用程式內建的測試（設定 › 系統 › 診斷），因此任何人都能在自己的機器上驗證。
 - **回報。** 錯誤來自使用它的人。每個議題都會得到回覆，修正會公開進行，而回報的人在結案前會被請求試用。
 - **程式碼。** 全部都在這裡，依 MIT 授權，供你閱讀與評斷。
 
@@ -533,6 +545,7 @@ rustyfiles 免費，並將一直免費。以下使用者透過 [GitHub Sponsors]
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## 致謝
 

@@ -10,6 +10,7 @@
   <a href="docs/readme/README.es.md">Español</a> ·
   <a href="docs/readme/README.fr.md">Français</a> ·
   <a href="docs/readme/README.ar.md">العربية</a> ·
+  <a href="docs/readme/README.fa.md">فارسی</a> ·
   <a href="docs/readme/README.pt-BR.md">Português (Brasil)</a> ·
   <a href="docs/readme/README.ru.md">Русский</a> ·
   <a href="docs/readme/README.tr.md">Türkçe</a> ·
@@ -19,7 +20,8 @@
   <a href="docs/readme/README.uk.md">Українська</a> ·
   <a href="docs/readme/README.id.md">Bahasa Indonesia</a> ·
   <a href="docs/readme/README.vi.md">Tiếng Việt</a> ·
-  <a href="docs/readme/README.nl.md">Nederlands</a>
+  <a href="docs/readme/README.nl.md">Nederlands</a> ·
+  <a href="docs/readme/README.uz.md">Oʻzbekcha</a>
 </p>
 
 <img alt="rustyfiles: a file manager for Windows and macOS that never freezes. Written in Rust. Drawn as a rustyfiles window on a folder of 100,000 files, opened in 105 ms" src="docs/readme/cover.png" width="100%">
@@ -73,11 +75,11 @@
 </table>
 
 > [!WARNING]
-> **Microsoft Defender and some other antivirus programs may flag the download as a trojan (for example "Trojan:Win32/Wacatac.B!ml").
+> **Microsoft Defender and some other antivirus programs may flag the download as a trojan (for example "Trojan:Win32/Wacatac.B!ml" or "Trojan:Win32/Malgent").
 > This is a false positive.** It is a machine-learning guess about the small launcher that the installer (Velopack) puts next to the
 > app. Since 1.1.6 that launcher is our own, built from this repository (`crates/rf-launcher`), in the installer, the portable zip and
 > every updated copy. We are still waiting for a code-signing certificate from SignPath Foundation to sign every release. The files have
-> been reported to Microsoft. Details and updates are in [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200). If Defender or your browser removes the download, try the [SourceForge mirror](https://sourceforge.net/projects/rustyfiles/): several people report that the same release downloads there without the warning.
+> been reported to Microsoft. Details and updates are in [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200) and [#3698](https://github.com/gelenmedya/rustyfiles/issues/3698). If Defender or your browser removes the download, try the [SourceForge mirror](https://sourceforge.net/projects/rustyfiles/): several people report that the same release downloads there without the warning.
 
 > [!IMPORTANT]
 > **Get rustyfiles only from this repository's [Releases](https://github.com/gelenmedya/rustyfiles/releases), from
@@ -117,16 +119,16 @@
   <img alt="rustyfiles showing a Projects folder in details view, with tabs, a breadcrumb bar and pinned folders in the sidebar; the window is glass over the desktop's wallpaper" src="docs/readme/projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, with the HyperGlass backdrop, GPU only (Settings › Appearance). The default is Mica, as in Explorer.</sub>
+<sub>Windows, with the HyperGlass backdrop, GPU only (Settings › Appearance › Glass and transparency). The default is Mica, as in Explorer.</sub>
 
 ## How fast
 
 <img alt="Opening folders: rustyfiles against File Explorer, Files, Arke and Sigma" src="docs/readme/compare-speed.png" width="100%">
 
-A folder of 100,000 files opens in 101 ms while rustyfiles runs in the background (Settings › Advanced), and in 237 ms from a
+A folder of 100,000 files opens in 101 ms while rustyfiles runs in the background (Settings › rustyfiles and Windows), and in 237 ms from a
 cold start of the app; File Explorer takes 1.15 s. rustyfiles was the fastest of every file manager we measured, Arke included,
 on every folder, both from a cold start and while running in the background. The numbers come from the speed test built into
-the app, Settings › Speed test, so you can check them on your own PC.
+the app, Settings › System › Diagnostics, so you can check them on your own PC.
 
 <details>
 <summary><b>Every measurement, and how it was taken</b></summary>
@@ -135,7 +137,7 @@ the app, Settings › Speed test, so you can check them on your own PC.
 
 Time from starting the app to the folder's list standing still, in a new window. Median of three runs after a warm-up; the folder
 and the programs are already in Windows' file cache for every app. "In the background": the app's process was already running, as
-rustyfiles, Arke and Files keep it by default (rustyfiles: Settings › Advanced › Keep running in the background when the window is closed). "From scratch":
+rustyfiles, Arke and Files keep it by default (rustyfiles: Settings › rustyfiles and Windows › Keep running in the background when the window is closed). "From scratch":
 no process of the app was running.
 
 | Folder | rustyfiles, in the background | rustyfiles, from scratch | File Explorer | [Files](https://files.community) (in the background) | [Arke](https://github.com/Koimsurai/Arke), in the background | Arke, from scratch | [Explorer++](https://explorerplusplus.com) | [Double Commander](https://doublecmd.sourceforge.io) |
@@ -203,7 +205,7 @@ The index stores each different name once: a drive with 4.8 million entries but 
 different names takes 61 MB. A folder watcher keeps it current while rustyfiles runs; between runs,
 NTFS's change journal (read without administrator rights) says which folders changed, so a start
 lists only those again: 0.2 s for C: here, where a walk takes 30 s. App data, caches,
-`node_modules` and `.git` are left out (each can be let in, under Settings > Search); a search
+`node_modules` and `.git` are left out (each can be let in, under Settings › Search › Search in folders); a search
 started inside one walks the disk:
 
 | `*.dll` under `C:\Windows` (342,492 items, 116,851 folders, cache warm) | Time |
@@ -242,12 +244,12 @@ official UnRAR (decode and check every CRC, archives in the file cache):
 
 From one NVMe SSD to another (C: to E:), each tool until it says it is done, median of three:
 
-| | rustyfiles | File Explorer / Files (Windows' engine) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | File Explorer / Files (Windows' engine) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 small files (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 photos and clips (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| One 4.3 GB file | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 small files to a DRAM-less SSD (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 small files (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 photos and clips (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| One 4.3 GB file | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 small files to a DRAM-less SSD (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 On a spinning disk (also in a USB enclosure) rustyfiles copies one file at a time, as File Explorer does.
 
@@ -263,7 +265,8 @@ timed from the Delete key until the folder is gone. Arke 0.12 took 22 ms on the 
 
 The copy engine handles name conflicts itself
 (replace, skip or keep both), pauses and resumes, can verify every copy byte by byte and can cap its
-speed. The copy test script is `crates/rf-win/examples/copybench.rs`.
+speed. `rustyfiles copy <items> --to <folder>` runs it from a terminal. The copy test script is
+`crates/rf-win/examples/copybench.rs`.
 
 All numbers: one machine (Ryzen 7 9800X3D, 32 GB, NVMe SSD, Windows 11), November and December 2026.
 
@@ -293,12 +296,12 @@ All numbers: one machine (Ryzen 7 9800X3D, 32 GB, NVMe SSD, Windows 11), Novembe
 **Browsing.** Tabs you can drag to reorder or pull out into a new window; a tab can be pinned and
 given a name. Save a window's tabs,
 split panes included, as a named session and open it again later. A new tab opens Home or the folder
-you are in (Settings › General). Dual pane. Details, grid, list and column views (the list can fill
+you are in (Settings › Tabs and windows). Dual pane. Details, grid, list and column views (the list can fill
 column by column, as Explorer's does), a Photos view that lays pictures out at their own shapes
 (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>), compact items like Explorer's compact view, grouping,
 a preview pane, search, colour tags, the Shelf, libraries, network shares, FTP and SFTP (a server's
 folders open in a tab). Details can be sorted by several columns: <kbd>Shift</kbd>+click a second
-heading. Thumbnails are kept on disk, so a folder opens faster the second time (Settings › Files).
+heading. Thumbnails are kept on disk, so a folder opens faster the second time (Settings › System › Performance).
 A Git status column. Folder sizes on demand: click "Calculate size"; they are remembered across restarts and can
 show size on disk. "Show disk usage" on a folder or drive lists what takes the space, biggest first,
 next to a treemap you can click through, and finds files with the same content so the extra copies
@@ -325,8 +328,8 @@ ten times faster than UnRAR.
 
 **Convert.** Right-click › Convert writes pictures (JPEG, PNG, WebP, AVIF, GIF, ICO, JPEG XL, SVG
 and camera RAW in), sound (MP3, AAC, FLAC, WAV, AIFF, OGG, Opus in), video (MP4, sound only, an
-animated GIF, a frame as a picture), documents (Markdown, HTML and text to PDF and DOCX, pictures
-into one PDF, PDF pages to pictures), tables (CSV, TSV, XLSX, ODS, JSON, HTML, Markdown) and archives
+animated GIF, a frame as a picture), documents (Markdown, HTML and text to PDF and DOCX; DOCX,
+ODT and EPUB to PDF, text, Markdown and HTML; pictures into one PDF, PDF pages to pictures), tables (CSV, TSV, XLSX, ODS, JSON, HTML, Markdown) and archives
 (into ZIP, 7z or tar.zst) as other formats, next to the originals. The code is ours; for AAC and video
 it uses Windows' own encoders. A middle click on a file opens a ring of the formats it can become;
 <kbd>Shift</kbd>+click asks for the format's options (quality, bitrate and so on) and can keep them
@@ -334,11 +337,11 @@ as the defaults. `rustyfiles convert <files> --to <format>` does the same from a
 
 **Windows.** Optionally the default file manager: folders, <kbd>Win</kbd>+<kbd>E</kbd>, This PC
 and the Recycle Bin open in rustyfiles. Optionally, other apps' Open, Save and Select folder dialogs
-open in rustyfiles too (Settings › Advanced), and a pin button there keeps a start folder for each
+open in rustyfiles too (Settings › rustyfiles and Windows), and a pin button there keeps a start folder for each
 app. Pictures and videos opened in Photos or another Store app come with their folder, so its
 Previous and Next work. Explorer's `/select,` and `shell:` paths work. Mica, dark mode and the
 system accent colour. When a game or a render saturates the GPU, drawing moves to the CPU and back
-again without a flicker. Settings has twelve categories, and Quick setup on Home lists what gets the
+again without a flicker. Settings has thirteen categories, and Quick setup on Home lists what gets the
 most out of rustyfiles, each one click away. Screen readers read the file list, the tabs, the sidebar,
 the toolbar and the Open and Save window.
 
@@ -347,7 +350,7 @@ the toolbar and the Open and Save window.
 path, a drive, `%VAR%`, `shell:`); a folder or file of that name in the open folder always wins.
 Only when there is no such place is the first word looked up as a program, the way the Run box does,
 and started in the open folder. Nothing is started from a completion, and no administrator rights are
-asked for. A switch under Settings › Files and folders › Behaviors turns it off.
+asked for. A switch under Settings › Appearance › Toolbar and address bar turns it off.
 
 **Organizing.** Rules for a folder: conditions on name, extension, kind, size and age, and one action
 (move, move into a folder built from a template, rename, or the Recycle Bin). A run by hand shows
@@ -359,9 +362,10 @@ bookmarks and Windows' settings pages. What you open often comes first, and what
 same letters before is the first row.
 
 **Languages.** 49 of them, following the system's display language (or pick one in Settings ›
-General). The interface is written in Turkish and English; the other languages started from the Files
+System). The interface is written in Turkish and English; the other languages started from the Files
 community's wording and are machine-translated from there on. Right-to-left names and text read right
-to left (thanks to @ialhabbal); the interface itself is not mirrored yet. Corrections are welcome:
+to left (thanks to @ialhabbal); in Arabic, Hebrew and Persian the windows are mirrored too, all but
+the Dock's islands, and you can choose the side yourself. Corrections are welcome:
 each language is one JSON file in `crates/rf-app/locales/`.
 
 </details>
@@ -374,12 +378,12 @@ Select a file and press <kbd>Space</kbd>: video and audio with their own player,
 code, the contents of archives, and a details card for everything else. Arrow keys move through the
 folder while it stays open; select two files and press <kbd>Space</kbd> to compare them. Text can be
 selected and copied. It runs as its own program, so a heavy video never weighs on the file
-manager, and if you turn it on it works in Explorer and on the desktop too (Settings › DirectLook).
+manager, and if you turn it on it works in Explorer and on the desktop too (Settings › Previews).
 
 ## Ferry
 
 Send files and folders to rustyfiles on your other computers on the same network, the way AirDrop
-does: right-click › **Send with Ferry**. Off until you turn it on in Settings › Ferry.
+does: right-click › **Send with Ferry**. Off until you turn it on in Settings › Add-ons › Ferry.
 
 <img alt="Settings › Ferry with two nearby devices, a paired Windows PC with its measured speed and a MacBook with an estimated one; a Windows notification asks whether to accept files from the MacBook, and the status bar shows a transfer at 61 percent" src="docs/readme/ferry.png" width="100%">
 
@@ -432,8 +436,8 @@ applies it.
 ## On Windows: HyperGlass (GPU only), the Dock and the desktop
 
 Off by default, each with its own switch. The Dock and the desktop are no longer experimental; the shell
-mode, below, still is. Please report what you find. In three of the four ways to run rustyfiles (Settings › General › How rustyfiles
-runs) Explorer keeps running underneath and nothing of Windows is removed or replaced on disk. The
+mode, below, still is. Please report what you find. In three of the four ways to run rustyfiles (Settings › rustyfiles and Windows ›
+How rustyfiles runs) Explorer keeps running underneath and nothing of Windows is removed or replaced on disk. The
 fourth, rustyfiles as the Windows shell (experimental), starts no Explorer at sign-in; a small guard gives Explorer
 back if something goes wrong, and uninstalling puts everything back.
 
@@ -444,26 +448,27 @@ back if something goes wrong, and uninstalling puts everything back.
 <details>
 <summary><b>What each part does</b></summary>
 
-- **HyperGlass** (Settings › Appearance) is a fifth backdrop: the window's background is glass that
+- **HyperGlass** (Settings › Appearance › Glass and transparency) is a fifth backdrop: the window's background is glass that
   bends and frosts what is behind it. GPU only: with the CPU renderer, or on a graphics card without
   Direct3D 11, Acrylic is used in its place.
-- **The Dock** (Settings › Dock, one switch) puts three glass islands at the bottom of each monitor
-  in place of Windows' taskbar: a Start panel and search of its own, the running and pinned apps with
-  window previews, the tray icons, a control centre and a notification panel. While it is on, a tap
-  of the Windows key opens the Dock's Start and <kbd>Alt</kbd>+<kbd>Tab</kbd> opens its switcher.
+- **The Dock** (Settings › Dock and desktop, one switch) puts three glass islands at the bottom of each
+  monitor (or on another edge, if you like) in place of Windows' taskbar: a Start panel and search of
+  its own, the running and pinned apps with window previews, the tray icons, a control
+  centre and a notification panel. While it is on, a tap of the Windows key opens the Dock's Start and
+  <kbd>Alt</kbd>+<kbd>Tab</kbd> opens its switcher.
   Switch the Dock off and Windows' own are back.
 - **The desktop** drawn by rustyfiles comes with the Dock: your wallpaper and icons, with an option
   for rounded corners.
-- **Dock style** (Settings › Dock): separate islands or one bar, and the apps can sit right beside
+- **Dock style** (Settings › Dock and desktop › Dock look): separate islands or one bar, and the apps can sit right beside
   Start and search.
-- **HyperIsland** (Settings › Dock › HyperIsland, off by default): a capsule rises above the middle island to
+- **HyperIsland** (Settings › Dock and desktop › Apps, off by default): a capsule rises above the middle island to
   show what just changed: the volume, the brightness, the song that started (with a seek bar), a
   headset, the charger, the keyboard language, a USB drive that is safe to remove, and long copies,
   moves and downloads with their progress.
 - **Emoji panel and clipboard history.** <kbd>Win</kbd>+<kbd>.</kbd> opens our own panel of emoji,
   kaomoji and symbols, with a search in your language, in your theme and window material. In shell
   mode <kbd>Win</kbd>+<kbd>V</kbd> shows the clipboard history, with a small picture of each copied
-  image. Turn them on in Settings › Keyboard and mouse › Shortcuts.
+  image. Turn them on in Settings › Keyboard and mouse › Shortcuts everywhere.
 - **As the shell.** Without Explorer, <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> and
   <kbd>Win</kbd>+<kbd>Space</kbd> work, Windows Settings opens, and a screen snip is taken with
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, the control centre's button or `rustyfiles --snip`; its
@@ -531,8 +536,8 @@ on the [Releases](https://github.com/gelenmedya/rustyfiles/releases) page. Windo
 also runs on Windows 10, where it is tested less and a few Windows 11 looks (such as Mica) fall back to a plain one.
 Linux packages (.deb, .rpm and AppImage, for x86-64 and ARM) are on the same page: see [Linux (beta)](#linux-beta).
 
-**Folders and <kbd>Win</kbd>+<kbd>E</kbd> in rustyfiles:** turn on Settings › Advanced › Set as
-default file manager. You can turn it off any time.
+**Folders and <kbd>Win</kbd>+<kbd>E</kbd> in rustyfiles:** turn on Settings › rustyfiles and Windows ›
+**Open folders, Win+E and File Explorer in rustyfiles**. You can turn it off any time.
 
 **Uninstall** like any app, from Windows Settings › Apps. Everything rustyfiles changed goes back to
 File Explorer.
@@ -552,6 +557,10 @@ Explorer:
 
 ```powershell
 Remove-Item -Recurse "HKCU:\Software\Classes\Folder\shell\open", "HKCU:\Software\Classes\Folder\shell\explore", "HKCU:\Software\Classes\rustyfiles.Archive" -ErrorAction SilentlyContinue
+if ((Get-ItemProperty "HKCU:\Software\Classes\Directory\shell\open\command" -ErrorAction SilentlyContinue)."(default)" -like "*rustyfiles*") {
+    Remove-Item -Recurse "HKCU:\Software\Classes\Directory\shell\open"
+    reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+}
 ```
 
 </details>
@@ -601,7 +610,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Undo, redo |
 | <kbd>Ctrl</kbd>+<kbd>H</kbd> | Show hidden items |
 
-Every shortcut can be changed in Settings › Actions: click a command, then press the new keys.
+Every shortcut can be changed in Settings › Keyboard and mouse: click a command, then press the new keys.
 
 </details>
 
@@ -622,9 +631,9 @@ Every shortcut can be changed in Settings › Actions: click a command, then pre
 | `crates/rustdecoder` | Our own video engine, work in progress: MP4/MOV and MKV/WebM; H.264, HEVC, VP9 and AV1 decoded on the graphics card through D3D11 Video, bit-exact with ffmpeg / dav1d in its tests; ProRes and DNxHR on the CPU; audio and A/V sync ([design](docs/design/rustdecoder.md)) |
 | `macos/`, `crates/rf-mac` | The macOS app (AppKit) and its bridge to the Rust core |
 
-The Windows interface is built with [GPUI](https://gpui.rs), the framework behind the Zed editor. Its
-Windows layer is a fork that adds the GPU/CPU switch:
-[gelenmedya/gpui-pre-windows](https://github.com/gelenmedya/gpui-pre-windows).
+The Windows interface is built with [GPUI](https://gpui.rs), the framework behind the Zed editor. It
+is used through our own fork; what the fork adds is in its FORK.md:
+[gelenmedya/rf-gpui](https://github.com/gelenmedya/rf-gpui).
 
 </details>
 
@@ -636,7 +645,7 @@ Windows layer is a fork that adds the GPU/CPU switch:
 | `RUSTYFILES_RENDERER` = `gpu`, `cpu` or `auto` | Force where the window is drawn |
 | `RUSTYFILES_CONFIG_DIR` = folder | Keep settings in another folder (portable use) |
 | `RUSTYFILES_MULTI_INSTANCE=1` | Allow several copies at once (tests) |
-| `RUSTYFILES_FRAME_LOG=1` | Log frame times |
+| `GPUI_FRAME_LOG` = file | Log frame times to that file |
 | `RUSTYFILES_LOOK_TRACE=1` | Log DirectLook's timings to stderr |
 | `RUSTYFILES_MUTE=1` | DirectLook plays without sound (tests) |
 
@@ -655,7 +664,7 @@ turns down what doesn't hold up. The AI writes much of the code; it doesn't deci
 What keeps that honest:
 
 - **Tests.** More than 4,000 automated tests run before every change is pushed.
-- **Measurements.** The speed numbers come from a test built into the app (Settings › Speed test),
+- **Measurements.** The speed numbers come from a test built into the app (Settings › System › Diagnostics),
   so anyone can check them on their own machine.
 - **Reports.** Bugs come from the people who use it. Each issue gets an answer, the fix is made in
   the open, and the person who reported it is asked to try it before it is closed.
@@ -702,6 +711,7 @@ rustyfiles is free and stays free. These people support its work on [GitHub Spon
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Thanks
 

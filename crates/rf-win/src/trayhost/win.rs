@@ -187,6 +187,21 @@ impl MsgSender for Win32Sender {
         }
     }
 
+    fn is_from(&self, target: isize, raw: Raw) -> bool {
+        // (shell32 puts the icon's window into wParam; only icon requests are looked at, a toolbar request needs Explorer's answer)
+        if raw.msg != WM_COPYDATA || raw.wparam == 0 || raw.lparam == 0 {
+            return false;
+        }
+        // SAFETY: the pointer is the sender's COPYDATASTRUCT, copied by the system and valid while our window procedure runs.
+        let kind = unsafe { (*(raw.lparam as *const COPYDATASTRUCT)).dwData };
+        if kind != crate::tray_wire::DW_NOTIFY_ICON {
+            return false;
+        }
+        let thread = |h: isize| unsafe { GetWindowThreadProcessId(hwnd_of(h), None) };
+        let sender = thread(raw.wparam as isize);
+        sender != 0 && sender == thread(target)
+    }
+
     fn post(&self, target: isize, raw: Raw) -> bool {
         unsafe { PostMessageW(Some(hwnd_of(target)), raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam)) }.is_ok()
     }

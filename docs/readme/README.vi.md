@@ -11,6 +11,7 @@
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
+  <a href="README.fa.md">فارسی</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
@@ -19,7 +20,8 @@
   <a href="README.pl.md">Polski</a> ·
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Đây là bản dịch; bản <a href="../../README.md">README</a> tiếng Anh mới là bản chuẩn.</sub></p>
@@ -119,16 +121,16 @@
   <img alt="rustyfiles đang hiện thư mục Projects ở chế độ xem Chi tiết, có các thẻ, thanh đường dẫn và các thư mục đã ghim ở thanh bên; cửa sổ là lớp kính trên hình nền màn hình" src="projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, với nền HyperGlass, chỉ dùng GPU (Cài đặt › Giao diện). Mặc định là Mica, như trong Explorer.</sub>
+<sub>Windows, với nền HyperGlass, chỉ dùng GPU (Cài đặt › Giao diện › Kính và độ trong suốt). Mặc định là Mica, như trong Explorer.</sub>
 
 ## Nhanh đến đâu
 
 <img alt="Mở thư mục: rustyfiles so với File Explorer, Files, Arke và Sigma" src="compare-speed.png" width="100%">
 
-Thư mục 100,000 tệp mở trong 101 ms khi rustyfiles đang chạy nền (Cài đặt › Nâng cao), và trong 237 ms khi
+Thư mục 100,000 tệp mở trong 101 ms khi rustyfiles đang chạy nền (Cài đặt › rustyfiles và Windows), và trong 237 ms khi
 ứng dụng khởi động từ đầu; File Explorer mất 1.15 s. rustyfiles nhanh nhất trong mọi trình quản lý tệp chúng tôi đã đo, kể cả Arke,
 ở mọi thư mục, cả khi khởi động từ đầu lẫn khi đang chạy nền. Các con số lấy từ bài kiểm tra tốc độ tích hợp sẵn
-trong ứng dụng, Cài đặt › Kiểm tra tốc độ, nên bạn có thể tự kiểm chứng trên máy của mình.
+trong ứng dụng, Cài đặt › Hệ thống › Chẩn đoán, nên bạn có thể tự kiểm chứng trên máy của mình.
 
 <details>
 <summary><b>Toàn bộ số đo và cách đo</b></summary>
@@ -137,7 +139,7 @@ trong ứng dụng, Cài đặt › Kiểm tra tốc độ, nên bạn có thể
 
 Thời gian từ lúc khởi động ứng dụng đến khi danh sách của thư mục đứng yên, trong cửa sổ mới. Lấy trung vị của ba lần chạy sau một lần chạy làm nóng; thư mục
 và các chương trình đã nằm sẵn trong bộ nhớ đệm tệp của Windows đối với mọi ứng dụng. "Chạy nền": tiến trình của ứng dụng đang chạy sẵn, như
-rustyfiles, Arke và Files mặc định vẫn giữ (rustyfiles: Cài đặt › Nâng cao › Tiếp tục chạy ở chế độ nền khi đóng cửa sổ). "Từ đầu":
+rustyfiles, Arke và Files mặc định vẫn giữ (rustyfiles: Cài đặt › rustyfiles và Windows › Tiếp tục chạy ở chế độ nền khi đóng cửa sổ). "Từ đầu":
 không có tiến trình nào của ứng dụng đang chạy.
 
 | Thư mục | rustyfiles, chạy nền | rustyfiles, từ đầu | File Explorer | [Files](https://files.community) (chạy nền) | [Arke](https://github.com/Koimsurai/Arke), chạy nền | Arke, từ đầu | [Explorer++](https://explorerplusplus.com) | [Double Commander](https://doublecmd.sourceforge.io) |
@@ -205,7 +207,7 @@ Chỉ mục chỉ lưu mỗi tên khác nhau một lần: một ổ có 4.8 tri�
 tên khác nhau chiếm 61 MB. Một trình theo dõi thư mục giữ chỉ mục luôn mới khi rustyfiles đang chạy; giữa các lần chạy,
 nhật ký thay đổi của NTFS (đọc không cần quyền quản trị) cho biết thư mục nào đã đổi, nên lúc khởi động
 chỉ liệt kê lại những thư mục đó: 0.2 s cho ổ C: ở đây, trong khi duyệt toàn bộ mất 30 s. Dữ liệu ứng dụng, bộ nhớ đệm,
-`node_modules` và `.git` bị bỏ qua; tìm kiếm bắt đầu từ bên trong một thư mục như vậy sẽ duyệt ổ đĩa:
+`node_modules` và `.git` bị bỏ qua (có thể cho phép từng mục trong Cài đặt › Tìm kiếm › Tìm trong thư mục); tìm kiếm bắt đầu từ bên trong một thư mục như vậy sẽ duyệt ổ đĩa:
 
 | `*.dll` trong `C:\Windows` (342,492 mục, 116,851 thư mục, bộ nhớ đệm đã nóng) | Thời gian |
 |---|--:|
@@ -243,12 +245,12 @@ UnRAR chính thức (giải mã và kiểm tra mọi CRC, tệp nén đã nằm 
 
 Từ một SSD NVMe sang ổ khác (C: sang E:), tính đến khi mỗi công cụ báo xong, trung vị của ba lần:
 
-| | rustyfiles | File Explorer / Files (bộ máy của Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | File Explorer / Files (bộ máy của Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 tệp nhỏ (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 ảnh và clip (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Một tệp 4.3 GB | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 tệp nhỏ sang SSD không có DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 tệp nhỏ (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 ảnh và clip (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Một tệp 4.3 GB | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 tệp nhỏ sang SSD không có DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 Trên ổ đĩa quay (kể cả ổ trong hộp USB), rustyfiles sao chép từng tệp một, giống File Explorer.
 
@@ -293,12 +295,12 @@ Mọi con số: một máy (Ryzen 7 9800X3D, 32 GB, SSD NVMe, Windows 11), thán
 **Duyệt tệp.** Thẻ có thể kéo để đổi thứ tự hoặc kéo ra thành cửa sổ mới; có thể ghim thẻ và
 đặt tên cho nó. Lưu các thẻ của một cửa sổ,
 kể cả các ngăn chia đôi, thành một phiên có tên rồi mở lại sau. Thẻ mới mở Trang chủ hoặc thư mục bạn
-đang đứng (Cài đặt › Chung). Hai ngăn. Các chế độ xem Chi tiết, lưới, danh sách và cột (danh sách có thể xếp
+đang đứng (Cài đặt › Thẻ và cửa sổ). Hai ngăn. Các chế độ xem Chi tiết, lưới, danh sách và cột (danh sách có thể xếp
 đầy từng cột một, như của Explorer), chế độ Ảnh bày ảnh theo đúng tỉ lệ của chúng
 (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>), mục thu gọn như chế độ xem gọn của Explorer, gom nhóm,
 ngăn xem trước, tìm kiếm, thẻ màu, Ngăn tạm, thư viện, thư mục chia sẻ mạng, FTP và SFTP (thư mục trên máy chủ
 mở trong một thẻ). Chế độ Chi tiết sắp xếp được theo nhiều cột: <kbd>Shift</kbd>+nhấp vào tiêu đề
-thứ hai. Hình thu nhỏ được lưu trên đĩa, nên lần thứ hai thư mục mở nhanh hơn (Cài đặt › Tệp).
+thứ hai. Hình thu nhỏ được lưu trên đĩa, nên lần thứ hai thư mục mở nhanh hơn (Cài đặt › Hệ thống › Hiệu suất).
 Có cột trạng thái Git. Kích cỡ thư mục tính khi cần: bấm "Tính kích cỡ"; kết quả được nhớ qua các lần khởi động lại và có thể
 hiện dung lượng chiếm trên đĩa. "Hiện mức sử dụng đĩa" trên một thư mục hoặc ổ đĩa liệt kê những gì đang chiếm chỗ, lớn nhất trước,
 kèm một treemap để bấm đi sâu vào, và tìm các tệp có nội dung giống nhau để đưa bản thừa
@@ -325,7 +327,7 @@ nhanh hơn UnRAR mười lần.
 
 **Chuyển đổi.** Nhấp chuột phải › Chuyển đổi ghi ảnh (nhận cả JPEG, PNG, WebP, AVIF, GIF, ICO, JPEG XL, SVG
 và RAW từ máy ảnh), âm thanh (nhận MP3, AAC, FLAC, WAV, AIFF, OGG, Opus), video (MP4, chỉ lấy âm thanh,
-GIF động, một khung hình thành ảnh), tài liệu (Markdown, HTML và văn bản sang PDF và DOCX, nhiều ảnh
+GIF động, một khung hình thành ảnh), tài liệu (Markdown, HTML và văn bản sang PDF và DOCX; DOCX, ODT và EPUB sang PDF, văn bản, Markdown và HTML; nhiều ảnh
 gộp thành một PDF, các trang PDF thành ảnh), bảng (CSV, TSV, XLSX, ODS, JSON, HTML, Markdown) và tệp nén
 (sang ZIP, 7z hoặc tar.zst) sang định dạng khác, đặt cạnh tệp gốc. Mã là của chúng tôi; riêng AAC và video
 thì dùng bộ mã hóa của chính Windows. Nhấp chuột giữa vào một tệp sẽ mở vòng tròn các định dạng nó có thể chuyển sang;
@@ -334,11 +336,11 @@ làm mặc định. `rustyfiles convert <files> --to <format>` làm việc tươ
 
 **Windows.** Có thể đặt làm trình quản lý tệp mặc định: thư mục, <kbd>Win</kbd>+<kbd>E</kbd>, This PC
 và Thùng rác mở trong rustyfiles. Tùy chọn thêm: hộp thoại Mở, Lưu và Chọn thư mục của ứng dụng khác
-cũng mở bằng rustyfiles (Cài đặt › Nâng cao), và có nút ghim trong đó để giữ thư mục khởi đầu cho từng
+cũng mở bằng rustyfiles (Cài đặt › rustyfiles và Windows), và có nút ghim trong đó để giữ thư mục khởi đầu cho từng
 ứng dụng. Ảnh và video mở bằng Photos hoặc ứng dụng Store khác được kèm theo thư mục của chúng, nên nút
 Trước và Sau hoạt động. Đường dẫn `/select,` và `shell:` của Explorer dùng được. Mica, chế độ tối và
 màu nhấn của hệ thống. Khi game hoặc tác vụ render chiếm hết GPU, việc vẽ chuyển sang CPU rồi chuyển lại
-mà không nhấp nháy. Cài đặt có mười hai mục, và Thiết lập nhanh ở Trang chủ liệt kê những gì giúp bạn khai thác
+mà không nhấp nháy. Cài đặt có mười ba mục, và Thiết lập nhanh ở Trang chủ liệt kê những gì giúp bạn khai thác
 rustyfiles tốt nhất, mỗi thứ chỉ cách một cú nhấp. Trình đọc màn hình đọc được danh sách tệp, các thẻ, thanh bên,
 thanh công cụ và cửa sổ Mở, Lưu.
 
@@ -347,7 +349,7 @@ thanh công cụ và cửa sổ Mở, Lưu.
 dẫn, ổ đĩa, `%VAR%`, `shell:`); thư mục hoặc tệp trùng tên trong thư mục đang mở luôn được ưu tiên.
 Chỉ khi không có vị trí nào như vậy, từ đầu tiên mới được tra như tên một chương trình, giống cách hộp Run làm,
 và chương trình được chạy trong thư mục đang mở. Không có gì được chạy từ gợi ý tự hoàn thành, và không đòi quyền
-quản trị. Có công tắc để tắt trong Cài đặt › Tệp và thư mục › Hành vi.
+quản trị. Có công tắc để tắt trong Cài đặt › Giao diện › Thanh công cụ và thanh địa chỉ.
 
 **Sắp xếp.** Quy tắc cho một thư mục: điều kiện theo tên, phần mở rộng, loại, kích cỡ và tuổi tệp, cùng một hành động
 (di chuyển, di chuyển vào thư mục dựng từ mẫu, đổi tên, hoặc đưa vào Thùng rác). Khi chạy thủ công,
@@ -358,10 +360,9 @@ vĩnh viễn và không gì bị ghi đè. Quy tắc tự chạy mặc định l
 trình duyệt và các trang cài đặt Windows. Thứ bạn hay mở được xếp trước, và thứ bạn từng chọn khi gõ
 đúng những chữ đó sẽ nằm ở dòng đầu.
 
-**Ngôn ngữ.** Có 49 ngôn ngữ, theo ngôn ngữ hiển thị của hệ thống (hoặc chọn trong Cài đặt ›
-Chung). Giao diện được viết bằng tiếng Thổ Nhĩ Kỳ và tiếng Anh; các ngôn ngữ khác khởi đầu từ cách dùng từ của cộng đồng
+**Ngôn ngữ.** Có 49 ngôn ngữ, theo ngôn ngữ hiển thị của hệ thống (hoặc chọn trong Cài đặt › Hệ thống). Giao diện được viết bằng tiếng Thổ Nhĩ Kỳ và tiếng Anh; các ngôn ngữ khác khởi đầu từ cách dùng từ của cộng đồng
 Files và từ đó trở đi được dịch máy. Tên và văn bản viết từ phải sang trái hiển thị đúng chiều
-(cảm ơn @ialhabbal); bản thân giao diện chưa được lật gương. Rất hoan nghênh góp ý sửa lỗi:
+(cảm ơn @ialhabbal); với tiếng Ả Rập, tiếng Do Thái và tiếng Ba Tư, các cửa sổ cũng được lật gương, trừ các đảo của Dock, và bạn có thể tự chọn phía. Rất hoan nghênh góp ý sửa lỗi:
 mỗi ngôn ngữ là một tệp JSON trong `crates/rf-app/locales/`.
 
 </details>
@@ -374,12 +375,12 @@ Chọn một tệp và nhấn <kbd>Space</kbd>: video và âm thanh có trình p
 mã, nội dung tệp nén, và thẻ thông tin chi tiết cho mọi loại còn lại. Phím mũi tên di chuyển qua các tệp trong
 thư mục khi cửa sổ xem trước vẫn mở; chọn hai tệp rồi nhấn <kbd>Space</kbd> để so sánh. Văn bản có thể
 bôi chọn và sao chép. Nó chạy như một chương trình riêng, nên video nặng không bao giờ làm chậm trình quản lý
-tệp, và nếu bạn bật, nó dùng được cả trong Explorer lẫn trên màn hình nền (Cài đặt › DirectLook).
+tệp, và nếu bạn bật, nó dùng được cả trong Explorer lẫn trên màn hình nền (Cài đặt › Xem trước).
 
 ## Ferry
 
 Gửi tệp và thư mục sang rustyfiles trên các máy tính khác của bạn trong cùng mạng, giống cách AirDrop
-làm: nhấp chuột phải › **Gửi qua Ferry**. Mặc định tắt cho đến khi bạn bật trong Cài đặt › Ferry.
+làm: nhấp chuột phải › **Gửi qua Ferry**. Mặc định tắt cho đến khi bạn bật trong Cài đặt › Tiện ích bổ sung › Ferry.
 
 <img alt="Cài đặt › Ferry với hai thiết bị ở gần, một PC Windows đã ghép đôi kèm tốc độ đã đo và một MacBook kèm tốc độ ước tính; thông báo Windows hỏi có nhận tệp từ MacBook không, và thanh trạng thái hiện một lượt truyền đang ở 61 phần trăm" src="ferry.png" width="100%">
 
@@ -431,8 +432,7 @@ là một cửa hàng: danh sách có các dòng mở ra xem chi tiết, kèm ph
 
 ## Trên Windows: HyperGlass (chỉ GPU), Dock và màn hình nền
 
-Mặc định tắt, mỗi thứ có công tắc riêng. Dock và màn hình nền không còn là thử nghiệm; chế độ shell, ở bên dưới, vẫn còn thử nghiệm. Vui lòng báo lại những gì bạn gặp. Với ba trong bốn cách chạy rustyfiles (Cài đặt › Chung › Cách rustyfiles
-chạy), Explorer vẫn chạy bên dưới và không có gì của Windows bị gỡ hay thay thế trên đĩa. Cách
+Mặc định tắt, mỗi thứ có công tắc riêng. Dock và màn hình nền không còn là thử nghiệm; chế độ shell, ở bên dưới, vẫn còn thử nghiệm. Vui lòng báo lại những gì bạn gặp. Với ba trong bốn cách chạy rustyfiles (Cài đặt › rustyfiles và Windows › Cách rustyfiles chạy), Explorer vẫn chạy bên dưới và không có gì của Windows bị gỡ hay thay thế trên đĩa. Cách
 thứ tư, rustyfiles làm shell của Windows (thử nghiệm), không khởi động Explorer khi đăng nhập; một trình canh nhỏ sẽ gọi Explorer
 trở lại nếu có sự cố, và gỡ cài đặt sẽ trả mọi thứ về như cũ.
 
@@ -443,26 +443,25 @@ trở lại nếu có sự cố, và gỡ cài đặt sẽ trả mọi thứ v�
 <details>
 <summary><b>Từng phần làm gì</b></summary>
 
-- **HyperGlass** (Cài đặt › Giao diện) là kiểu nền thứ năm: nền cửa sổ là lớp kính
+- **HyperGlass** (Cài đặt › Giao diện › Kính và độ trong suốt) là kiểu nền thứ năm: nền cửa sổ là lớp kính
   bẻ cong và làm mờ sương những gì phía sau. Chỉ dùng GPU: với bộ vẽ CPU, hoặc trên card đồ họa không có
   Direct3D 11, Acrylic được dùng thay.
-- **Dock** (Cài đặt › Dock, một công tắc) đặt ba đảo kính ở cạnh dưới mỗi màn hình
-  thay cho thanh tác vụ của Windows: bảng Start và tìm kiếm riêng, ứng dụng đang chạy và đã ghim kèm
+- **Dock** (Cài đặt › Dock và màn hình nền, một công tắc) đặt ba đảo kính ở cạnh dưới mỗi màn hình (hoặc ở cạnh khác nếu bạn muốn) thay cho thanh tác vụ của Windows: bảng Start và tìm kiếm riêng, ứng dụng đang chạy và đã ghim kèm
   xem trước cửa sổ, biểu tượng khay, trung tâm điều khiển và bảng thông báo. Khi Dock bật, nhấn nhanh
   phím Windows sẽ mở Start của Dock và <kbd>Alt</kbd>+<kbd>Tab</kbd> mở trình chuyển cửa sổ của nó.
   Tắt Dock đi thì của Windows trở lại.
 - **Màn hình nền** do rustyfiles vẽ đi cùng Dock: hình nền và biểu tượng của bạn, có tùy chọn
   bo tròn góc.
-- **Kiểu Dock** (Cài đặt › Dock): các đảo tách rời hoặc một thanh liền, và các ứng dụng có thể nằm sát ngay
+- **Kiểu Dock** (Cài đặt › Dock và màn hình nền › Diện mạo Dock): các đảo tách rời hoặc một thanh liền, và các ứng dụng có thể nằm sát ngay
   cạnh Start và tìm kiếm.
-- **HyperIsland** (Cài đặt › Dock › HyperIsland, mặc định tắt): một viên nang nổi lên phía trên đảo giữa để
+- **HyperIsland** (Cài đặt › Dock và màn hình nền › Ứng dụng, mặc định tắt): một viên nang nổi lên phía trên đảo giữa để
   hiện điều vừa thay đổi: âm lượng, độ sáng, bài hát vừa phát (có thanh tua), tai
   nghe, bộ sạc, ngôn ngữ bàn phím, ổ USB đã rút an toàn được, và các lượt sao chép,
   di chuyển, tải xuống dài kèm tiến độ.
 - **Bảng emoji và lịch sử bảng tạm.** <kbd>Win</kbd>+<kbd>.</kbd> mở bảng emoji,
   kaomoji và ký hiệu của riêng chúng tôi, tìm được bằng ngôn ngữ của bạn, theo chủ đề và chất liệu cửa sổ của bạn. Ở chế độ
   shell, <kbd>Win</kbd>+<kbd>V</kbd> hiện lịch sử bảng tạm, kèm ảnh nhỏ cho mỗi hình
-  đã sao chép. Bật chúng trong Cài đặt › Bàn phím và chuột › Phím tắt.
+  đã sao chép. Bật chúng trong Cài đặt › Bàn phím và chuột › Phím tắt ở mọi nơi.
 - **Khi làm shell.** Không có Explorer, <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> và
   <kbd>Win</kbd>+<kbd>Space</kbd> vẫn hoạt động, Cài đặt Windows mở được, và chụp một vùng màn hình bằng
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, nút trong trung tâm điều khiển hoặc `rustyfiles --snip`; thông báo
@@ -530,8 +529,7 @@ trên trang [Releases](https://github.com/gelenmedya/rustyfiles/releases). Nên 
 cũng chạy trên Windows 10, nhưng ở đó được thử nghiệm ít hơn và vài hiệu ứng của Windows 11 (như Mica) được thay bằng nền trơn.
 Gói Linux (.deb, .rpm và AppImage, cho x86-64 và ARM) nằm cùng trang: xem [Linux (beta)](#linux-beta).
 
-**Mở thư mục và <kbd>Win</kbd>+<kbd>E</kbd> bằng rustyfiles:** bật Cài đặt › Nâng cao › Đặt làm
-trình quản lý tệp mặc định. Bạn có thể tắt bất cứ lúc nào.
+**Mở thư mục và <kbd>Win</kbd>+<kbd>E</kbd> bằng rustyfiles:** bật Cài đặt › rustyfiles và Windows › **Mở thư mục, Win+E và File Explorer trong rustyfiles**. Bạn có thể tắt bất cứ lúc nào.
 
 **Gỡ cài đặt** như mọi ứng dụng, từ Cài đặt Windows › Apps. Mọi thứ rustyfiles đã thay đổi được trả về
 cho File Explorer.
@@ -551,6 +549,10 @@ Explorer:
 
 ```powershell
 Remove-Item -Recurse "HKCU:\Software\Classes\Folder\shell\open", "HKCU:\Software\Classes\Folder\shell\explore", "HKCU:\Software\Classes\rustyfiles.Archive" -ErrorAction SilentlyContinue
+if ((Get-ItemProperty "HKCU:\Software\Classes\Directory\shell\open\command" -ErrorAction SilentlyContinue)."(default)" -like "*rustyfiles*") {
+    Remove-Item -Recurse "HKCU:\Software\Classes\Directory\shell\open"
+    reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+}
 ```
 
 </details>
@@ -600,7 +602,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Hoàn tác, làm lại |
 | <kbd>Ctrl</kbd>+<kbd>H</kbd> | Hiện mục ẩn |
 
-Mọi phím tắt đều đổi được trong Cài đặt › Phím tắt tác vụ: bấm vào một lệnh, rồi nhấn phím mới.
+Mọi phím tắt đều đổi được trong Cài đặt › Bàn phím và chuột: bấm vào một lệnh, rồi nhấn phím mới.
 
 </details>
 
@@ -621,9 +623,7 @@ Mọi phím tắt đều đổi được trong Cài đặt › Phím tắt tác 
 | `crates/rustdecoder` | Bộ máy video của chính chúng tôi, đang thực hiện: MP4/MOV và MKV/WebM; H.264, HEVC, VP9 và AV1 giải mã trên card đồ họa qua D3D11 Video, khớp từng bit với ffmpeg / dav1d trong các bài kiểm thử; ProRes và DNxHR trên CPU; âm thanh và đồng bộ A/V ([thiết kế](../design/rustdecoder.md)) |
 | `macos/`, `crates/rf-mac` | Ứng dụng macOS (AppKit) và cầu nối của nó tới lõi Rust |
 
-Giao diện Windows được xây bằng [GPUI](https://gpui.rs), framework đứng sau trình soạn thảo Zed. Lớp
-Windows của nó là một bản fork có thêm công tắc GPU/CPU:
-[gelenmedya/gpui-pre-windows](https://github.com/gelenmedya/gpui-pre-windows).
+Giao diện Windows được xây bằng [GPUI](https://gpui.rs), framework đứng sau trình soạn thảo Zed. rustyfiles dùng nó qua bản fork của chính mình; những gì bản fork thêm vào có trong FORK.md: [gelenmedya/rf-gpui](https://github.com/gelenmedya/rf-gpui).
 
 </details>
 
@@ -635,7 +635,7 @@ Windows của nó là một bản fork có thêm công tắc GPU/CPU:
 | `RUSTYFILES_RENDERER` = `gpu`, `cpu` hoặc `auto` | Ép nơi vẽ cửa sổ |
 | `RUSTYFILES_CONFIG_DIR` = thư mục | Lưu cài đặt ở thư mục khác (dùng dạng portable) |
 | `RUSTYFILES_MULTI_INSTANCE=1` | Cho chạy nhiều bản cùng lúc (để kiểm thử) |
-| `RUSTYFILES_FRAME_LOG=1` | Ghi log thời gian khung hình |
+| `GPUI_FRAME_LOG` = tệp | Ghi thời gian khung hình vào tệp đó |
 | `RUSTYFILES_LOOK_TRACE=1` | Ghi thời gian xử lý của DirectLook ra stderr |
 | `RUSTYFILES_MUTE=1` | DirectLook phát không tiếng (để kiểm thử) |
 
@@ -654,7 +654,7 @@ loại bỏ những gì không đạt. AI viết phần lớn mã; nó không qu
 Những điều giữ cho việc này trung thực:
 
 - **Kiểm thử.** Hơn 4,000 bài kiểm thử tự động chạy trước khi mỗi thay đổi được đẩy lên.
-- **Đo đạc.** Các con số tốc độ lấy từ bài kiểm tra tích hợp trong ứng dụng (Cài đặt › Kiểm tra tốc độ),
+- **Đo đạc.** Các con số tốc độ lấy từ bài kiểm tra tích hợp trong ứng dụng (Cài đặt › Hệ thống › Chẩn đoán),
   nên ai cũng có thể kiểm chứng trên máy mình.
 - **Báo lỗi.** Lỗi được báo bởi chính người dùng. Mỗi issue đều được trả lời, việc sửa diễn ra công
   khai, và người báo được mời thử trước khi đóng issue.
@@ -701,6 +701,7 @@ rustyfiles miễn phí và sẽ luôn miễn phí. Những người sau đang �
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Lời cảm ơn
 

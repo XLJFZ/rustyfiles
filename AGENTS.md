@@ -41,27 +41,30 @@ Short rules for a tool that writes code here (and for the person driving it). Th
 - **Nothing waits on the interface thread.** Disk, shell and network calls run on a background
   executor; a slow or failing part must not freeze or take down another one.
 - **Comments say why**, in plain English, with the issue number, the way the code around them does.
+- **Wording:** read [docs/wording.md](docs/wording.md) before you write or reword anything people read:
+  interface texts, test names, comments, commits, pull requests and replies. Then check every text you
+  added against it.
 - **Interface texts** are written in Turkish inside `t!("...")`, with the English in
-  `crates/rf-app/src/i18n_en.rs`. If you do not know Turkish, put the English in both places and say
-  so in the pull request. Do not edit `crates/rf-app/locales/*.json`: the maintainer runs the
-  translations.
+  `crates/rf-app/src/i18n_en.rs`. **Settings requires Turkish** and a distinct English translation
+  except for existing shared names (`every_settings_text_has_a_turkish_source_and_its_english`).
+  Ask for the Turkish wording if needed. Outside Settings, if you know no Turkish, put English in
+  both places and say so in the pull request. Leave `crates/rf-app/locales/*.json` to the maintainer.
 
 ## Building and trying
 
 ```
 cargo test -p rf-app -p rf-win -p rf-core
-cargo run -p rf-app --bin rustyfiles -- C:\some\folder
 ```
 
 - **Sharing the machine with other agents or worktrees:** run builds through the guard:
-  `scripts\cargo-guard.cmd test -p rf-app` (Windows) or `scripts/cargo-guard.sh test -p rf-app`
-  (Linux/macOS). It runs one cargo build at a time, limits `CARGO_BUILD_JOBS` to 4, turns off
-  incremental compilation and dev/test debug info, and lowers the build's priority, so parallel
+  `.\scripts\cargo-guard.cmd test -p rf-app` (Windows) or `scripts/cargo-guard.sh test -p rf-core`
+  (Linux/macOS). It runs one cargo build at a time, defaults to four jobs with incremental compilation
+  and dev/test debug info off, and requests a lower priority, so parallel
   builds do not saturate the CPU and memory or grow `target` by tens of GB. A toolchain can be
   passed first (`scripts\cargo-guard.cmd +1.100.1 test -p rf-core`). Use the `.cmd` from
   PowerShell: calling the `.ps1` directly drops `--` before it reaches cargo. When Cargo uses a
   shared `build.build-dir`, clean with `cargo clean -p <crate>`, never plain `cargo clean`.
-- **Try it in a copy with its own settings**, never on the user's real ones:
+- **Try it in a [copy with its own settings](docs/contributing/testing.md#start-a-test-copy)**, never on the user's real ones:
   `RUSTYFILES_CONFIG_DIR=<empty folder>` and `RUSTYFILES_MULTI_INSTANCE=1`.
 - Do not end `explorer.exe`, change the shell in the registry, or do anything that asks for
   administrator rights as part of a test.
@@ -71,7 +74,8 @@ cargo run -p rf-app --bin rustyfiles -- C:\some\folder
   the pull request, and do not "fix", skip or delete it on the way.
 - **What CI runs on a pull request:** `cargo test --workspace`, a release build
   (`cargo build --release -p rf-app -p rf-dialog`), and a release build for Windows on ARM with
-  `--locked` (`--target aarch64-pc-windows-msvc`). So the code has to compile for ARM64 too (no
+  `--locked` (`--target aarch64-pc-windows-msvc`). CI also checks and tests `rf-linux`, checks `rf-app`
+  on Linux (advisory) and runs cargo-deny. The code has to compile for ARM64 too (no
   x86-only code without a `cfg`), and `Cargo.lock` has to be committed whenever a dependency changed.
 
 ## Commits and the pull request's text

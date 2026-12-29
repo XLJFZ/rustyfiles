@@ -10,6 +10,7 @@
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
+  <a href="README.fa.md">فارسی</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
@@ -19,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>本文为译文，以英文版 <a href="../../README.md">README</a> 为准。</sub></p>
@@ -114,22 +116,22 @@
   <img alt="rustyfiles 以详细信息视图显示“项目”文件夹，带有标签页、面包屑导航栏，侧边栏中固定了若干文件夹；窗口是覆盖在桌面壁纸上的玻璃效果" src="projects-light.png" width="100%">
 </picture>
 
-<sub>Windows 版，启用 HyperGlass 背景（仅限 GPU，设置 › 外观）。默认是 Mica，与资源管理器相同。</sub>
+<sub>Windows 版，启用 HyperGlass 背景（仅限 GPU，设置 › 外观 › 玻璃和透明度）。默认是 Mica，与资源管理器相同。</sub>
 
 ## 速度有多快
 
 <img alt="打开文件夹：rustyfiles 与文件资源管理器、Files、Arke 和 Sigma 的对比" src="compare-speed.png" width="100%">
 
-打开含 100,000 个文件的文件夹，rustyfiles 在后台运行时（设置 › 高级）只需 101 毫秒，冷启动应用时也只需 237 毫秒；
+打开含 100,000 个文件的文件夹，rustyfiles 在后台运行时（设置 › rustyfiles 与 Windows）只需 101 毫秒，冷启动应用时也只需 237 毫秒；
 文件资源管理器需要 1.15 秒。在我们测量过的所有文件管理器中（包括 Arke），rustyfiles 在每个文件夹上都是最快的，无论是冷启动还是在后台运行。
-这些数字来自应用内置的速度测试（设置 › 速度测试），你可以在自己的电脑上亲自验证。
+这些数字来自应用内置的速度测试（设置 › 系统 › 诊断），你可以在自己的电脑上亲自验证。
 
 <details>
 <summary><b>全部测量数据及其方法</b></summary>
 
 #### 打开文件夹
 
-从启动应用到文件夹列表稳定不再变化的时间，在新窗口中测得。预热后运行三次，取中位数；对每个应用来说，文件夹和程序都已位于 Windows 的文件缓存中。“后台运行”：应用的进程已经在运行，rustyfiles、Arke 和 Files 默认都会让进程常驻（rustyfiles：设置 › 高级 › 关闭窗口后在后台继续运行）。“冷启动”：测试时该应用没有任何进程在运行。
+从启动应用到文件夹列表稳定不再变化的时间，在新窗口中测得。预热后运行三次，取中位数；对每个应用来说，文件夹和程序都已位于 Windows 的文件缓存中。“后台运行”：应用的进程已经在运行，rustyfiles、Arke 和 Files 默认都会让进程常驻（rustyfiles：设置 › rustyfiles 与 Windows › 关闭窗口后在后台继续运行）。“冷启动”：测试时该应用没有任何进程在运行。
 
 | 文件夹 | rustyfiles（后台运行） | rustyfiles（冷启动） | 文件资源管理器 | [Files](https://files.community)（后台运行） | [Arke](https://github.com/Koimsurai/Arke)（后台运行） | Arke（冷启动） | [Explorer++](https://explorerplusplus.com) | [Double Commander](https://doublecmd.sourceforge.io) |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -188,7 +190,7 @@ rustyfiles 会为本地驱动器保存一份名称索引，并直接从索引返
 索引中每个不同的名称只保存一次：一个有 480 万条记录但只有 49 万个不同名称的驱动器，索引占用 61 MB。
 rustyfiles 运行期间，文件夹监视器会保持索引为最新；两次运行之间，NTFS 的更改日志（无需管理员权限即可读取）会指明哪些文件夹发生了变化，
 因此启动时只需重新列出这些文件夹：在此测试中 C: 盘耗时 0.2 秒，而完整遍历需要 30 秒。应用数据、缓存、
-`node_modules` 与 `.git` 不包含在索引中；在其中发起的搜索会遍历磁盘：
+`node_modules` 与 `.git` 不包含在索引中（可在 设置 › 搜索 › 文件夹搜索 中逐一允许）；在其中发起的搜索会遍历磁盘：
 
 | 在 `C:\Windows` 下搜索 `*.dll`（342,492 项，116,851 个文件夹，缓存已预热） | 时间 |
 |---|--:|
@@ -225,12 +227,12 @@ rustyfiles 运行期间，文件夹监视器会保持索引为最新；两次运
 
 从一块 NVMe SSD 复制到另一块（C: 到 E:），每个工具都计时到它显示完成为止，取三次的中位数：
 
-|  | rustyfiles | 文件资源管理器 / Files（Windows 自带引擎） | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+|  | rustyfiles | 文件资源管理器 / Files（Windows 自带引擎） | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 个小文件（40 MB） | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 张照片和视频片段（3.3 GB） | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| 一个 4.3 GB 的文件 | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 个小文件，复制到无 DRAM 的 SSD（exFAT） | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 个小文件（40 MB） | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 张照片和视频片段（3.3 GB） | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| 一个 4.3 GB 的文件 | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 个小文件，复制到无 DRAM 的 SSD（exFAT） | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 在机械硬盘上（包括 USB 硬盘盒中的），rustyfiles 与文件资源管理器一样，一次只复制一个文件。
 
@@ -264,8 +266,8 @@ rustyfiles 运行期间，文件夹监视器会保持索引为最新；两次运
 <summary><b>各项功能详解</b></summary>
 
 **浏览。** 标签页可拖动以重新排序，或拖出到新窗口；标签页可以固定，也可以命名。可将窗口的标签页（包括分割窗格）保存为一个命名会话，之后再重新打开。
-新建标签页时会打开主页或当前所在的文件夹（设置 › 常规）。双窗格。详细信息、网格、列表和分栏视图（列表可像资源管理器一样逐列填充），
-按图片自身比例排布的照片视图（<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>），类似资源管理器紧凑视图的紧凑项目，分组，预览窗格，搜索，颜色标签，Shelf，库，网络共享，FTP 与 SFTP（服务器的文件夹可在标签页中打开）。详细信息视图可按多列排序：用 <kbd>Shift</kbd>+点击第二个列标题。缩略图保存在磁盘上，所以文件夹第二次打开更快（设置 › 文件）。
+新建标签页时会打开主页或当前所在的文件夹（设置 › 标签页和窗口）。双窗格。详细信息、网格、列表和分栏视图（列表可像资源管理器一样逐列填充），
+按图片自身比例排布的照片视图（<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>），类似资源管理器紧凑视图的紧凑项目，分组，预览窗格，搜索，颜色标签，Shelf，库，网络共享，FTP 与 SFTP（服务器的文件夹可在标签页中打开）。详细信息视图可按多列排序：用 <kbd>Shift</kbd>+点击第二个列标题。缩略图保存在磁盘上，所以文件夹第二次打开更快（设置 › 系统 › 性能）。
 Git 状态列。按需计算文件夹大小：点击“计算大小”；结果会在重启后保留，并可显示占用的磁盘空间。
 在文件夹或驱动器上选择“显示磁盘占用”，会列出占用空间最多的项目，并附带一个可点击进入的树状图，还能找出内容相同的文件，把多余的副本送进回收站，每个文件保留一份。
 库和图库等虚拟文件夹会在 rustyfiles 中打开；Windows 在“此电脑”下列出的设备（通过 USB 连接的手机或 Phone Link）会出现在主页的“设备”中。
@@ -281,17 +283,17 @@ Windows 已识别的云盘文件夹（OneDrive、Proton Drive、Dropbox、MEGA �
 创建 ZIP、7z 和 tar.zst 时会利用所有 CPU 核心。读取由 [rarchive](https://github.com/gelenmedya/rarchive) 完成，这是我们自研的纯 Rust
 引擎（也[发布在 crates.io 上](https://crates.io/crates/rarchive)）：解码一个 1.3 GB 的 WinRAR 压缩包，速度是 UnRAR 的十倍。
 
-**转换。** 右键 › 转换可把图片（JPEG、PNG、WebP、AVIF、GIF、ICO、JPEG XL、SVG，输入还可以是相机 RAW）、音频（MP3、AAC、FLAC、WAV、AIFF、OGG，输入还可以是 Opus）、视频（MP4、仅音频、动图 GIF、某一帧存为图片）、文档（Markdown、HTML 和文本转 PDF 与 DOCX，多张图片合成一个 PDF，PDF 页面转图片）、表格（CSV、TSV、XLSX、ODS、JSON、HTML、Markdown）和压缩包（转为 ZIP、7z 或 tar.zst）转换为其他格式，保存在原文件旁边。代码是我们自己的；AAC 和视频用的是 Windows 自带的编码器。在文件上点击鼠标中键，会弹出环形的可转换格式菜单；<kbd>Shift</kbd>+点击会询问该格式的选项（质量、比特率等），并可保存为默认值。`rustyfiles convert <文件> --to <格式>` 可在终端里做同样的事。
+**转换。** 右键 › 转换可把图片（JPEG、PNG、WebP、AVIF、GIF、ICO、JPEG XL、SVG，输入还可以是相机 RAW）、音频（MP3、AAC、FLAC、WAV、AIFF、OGG，输入还可以是 Opus）、视频（MP4、仅音频、动图 GIF、某一帧存为图片）、文档（Markdown、HTML 和文本转 PDF 与 DOCX，DOCX、ODT 和 EPUB 转 PDF、文本、Markdown 和 HTML，多张图片合成一个 PDF，PDF 页面转图片）、表格（CSV、TSV、XLSX、ODS、JSON、HTML、Markdown）和压缩包（转为 ZIP、7z 或 tar.zst）转换为其他格式，保存在原文件旁边。代码是我们自己的；AAC 和视频用的是 Windows 自带的编码器。在文件上点击鼠标中键，会弹出环形的可转换格式菜单；<kbd>Shift</kbd>+点击会询问该格式的选项（质量、比特率等），并可保存为默认值。`rustyfiles convert <文件> --to <格式>` 可在终端里做同样的事。
 
 **Windows。** 可选择将其设为默认文件管理器：文件夹、<kbd>Win</kbd>+<kbd>E</kbd>、此电脑和回收站都会在 rustyfiles 中打开。
-也可以选择让其他应用的“打开”“保存”和“选择文件夹”对话框同样在 rustyfiles 中打开（设置 › 高级），
+也可以选择让其他应用的“打开”“保存”和“选择文件夹”对话框同样在 rustyfiles 中打开（设置 › rustyfiles 与 Windows），
 并且那里的图钉按钮可以为每个应用保留一个起始文件夹。在“照片”或其他 Store 应用中打开的图片和视频会带上其所在文件夹，因此“上一个”和“下一个”可以正常使用。
 资源管理器的 `/select,` 与 `shell:` 路径均可使用。支持 Mica、深色模式和系统强调色。当游戏或渲染任务占满 GPU 时，绘制会在 GPU 与 CPU 之间切换，且不会闪烁。设置分为十二个类别，主页的快速设置把最能发挥 rustyfiles 作用的项目列出来，一键即可。屏幕阅读器可以读出文件列表、标签页、侧边栏、工具栏以及“打开”和“保存”窗口。
 
 **地址栏中的命令。** 与资源管理器相同：按 <kbd>Ctrl</kbd>+<kbd>L</kbd>，输入 `cmd`、`powershell`、`wt` 或 `code .`，然后按 <kbd>Enter</kbd>。
 输入的文本首先会被当作一个位置（路径、驱动器、`%VAR%`、`shell:`）；如果当前文件夹中有同名的文件夹或文件，则始终优先使用它。
 只有在没有这样的位置时，才会像“运行”框一样把第一个词当作程序查找，并在当前文件夹中启动。
-不会从自动补全中启动任何内容，也不会要求管理员权限。在 设置 › 文件和文件夹 › 行为 中可以关闭此功能。
+不会从自动补全中启动任何内容，也不会要求管理员权限。在 设置 › 外观 › 工具栏和地址栏 中可以关闭此功能。
 
 **整理。** 为文件夹设置规则：可按名称、扩展名、类型、大小和时间设置条件，并执行一个操作（移动、移动到由模板生成的文件夹、重命名，或移到回收站）。
 手动运行时会先在预览中显示每一步，点击“应用”之前不会移动任何文件，并且运行结果可以撤销。绝不会永久删除任何内容，也不会覆盖任何文件。
@@ -300,8 +302,8 @@ Windows 已识别的云盘文件夹（OneDrive、Proton Drive、Dropbox、MEGA �
 **搜索。** 快速搜索（<kbd>Alt</kbd>+<kbd>Space</kbd>）可查找应用、文件和文件夹、浏览器书签以及 Windows 设置页面。
 你经常打开的内容会排在前面，而你之前对相同输入所选择的项目会排在第一行。
 
-**语言。** 共 49 种，跟随系统显示语言（也可以在 设置 › 常规 中选择）。界面以土耳其语和英语编写；其他语言以 Files
-社区的措辞为起点，此后经机器翻译而来。从右到左书写的名称和文本会从右向左显示（感谢 @ialhabbal）；界面本身尚未镜像。欢迎提出更正：
+**语言。** 共 49 种，跟随系统显示语言（也可以在 设置 › 系统 中选择）。界面以土耳其语和英语编写；其他语言以 Files
+社区的措辞为起点，此后经机器翻译而来。从右到左书写的名称和文本会从右向左显示（感谢 @ialhabbal）；在阿拉伯语、希伯来语和波斯语中，除 Dock 的岛以外，窗口也会镜像，你也可以自行选择方向。欢迎提出更正：
 每种语言都是 `crates/rf-app/locales/` 中的一个 JSON 文件。
 
 </details>
@@ -311,11 +313,11 @@ Windows 已识别的云盘文件夹（OneDrive、Proton Drive、Dropbox、MEGA �
 ## DirectLook
 
 选中一个文件并按 <kbd>Space</kbd>：视频和音频用内置播放器播放，还有图片、文本和代码、压缩包的内容，以及其他所有文件的详细信息卡片。
-预览保持打开时，可用方向键在文件夹中切换文件；选中两个文件并按 <kbd>Space</kbd> 可以比较它们。文本可以选中并复制。它作为独立程序运行，因此再重的视频也不会拖累文件管理器；开启后，它也能在资源管理器和桌面上使用（设置 › DirectLook）。
+预览保持打开时，可用方向键在文件夹中切换文件；选中两个文件并按 <kbd>Space</kbd> 可以比较它们。文本可以选中并复制。它作为独立程序运行，因此再重的视频也不会拖累文件管理器；开启后，它也能在资源管理器和桌面上使用（设置 › 预览）。
 
 ## Ferry
 
-将文件和文件夹发送到同一网络中你其他电脑上的 rustyfiles，其方式类似 AirDrop：右键 › **用 Ferry 发送**。默认关闭，需在 设置 › Ferry 中开启。
+将文件和文件夹发送到同一网络中你其他电脑上的 rustyfiles，其方式类似 AirDrop：右键 › **用 Ferry 发送**。默认关闭，需在 设置 › 附加组件 › Ferry 中开启。
 
 <img alt="设置 › Ferry，显示两台附近的设备：一台已配对的 Windows 电脑及其实测速度，以及一台 MacBook 及其估算速度；Windows 通知询问是否接受来自 MacBook 的文件，状态栏显示某次传输进度为 61%" src="ferry.png" width="100%">
 
@@ -354,7 +356,7 @@ rustyfiles 自己的下载管理器，以附加组件形式提供：设置 › �
 ## Windows 上：HyperGlass（仅限 GPU）、Dock 与桌面
 
 默认关闭，各有单独的开关。Dock 和桌面不再是实验功能；下文的外壳模式仍是实验功能。欢迎反馈你发现的问题。
-在运行 rustyfiles 的四种方式中（设置 › 常规 › rustyfiles 如何运行），前三种里资源管理器会继续在后台运行，Windows 的任何内容都不会在磁盘上被删除或替换。第四种，把 rustyfiles 用作 Windows 外壳（实验功能），登录时不会启动资源管理器；出问题时，一个小小的守护程序会把资源管理器还给你，卸载后一切恢复原状。
+在运行 rustyfiles 的四种方式中（设置 › rustyfiles 与 Windows › rustyfiles 的运行方式），前三种里资源管理器会继续在后台运行，Windows 的任何内容都不会在磁盘上被删除或替换。第四种，把 rustyfiles 用作 Windows 外壳（实验功能），登录时不会启动资源管理器；出问题时，一个小小的守护程序会把资源管理器还给你，卸载后一切恢复原状。
 
 <img alt="一个桌面，底部是 rustyfiles Dock（三个玻璃岛：开始与搜索、固定和运行中的应用、托盘与时钟），左侧展开着 Dock 的开始面板，显示固定的应用和最近的文件；中间是 HyperSearch，显示搜索 adobe 找到的应用；右侧是控制中心，包含 Wi-Fi、蓝牙、以太网、正在播放的歌曲、音量和亮度" src="shell.png" width="100%">
 
@@ -363,14 +365,14 @@ rustyfiles 自己的下载管理器，以附加组件形式提供：设置 › �
 <details>
 <summary><b>各部分的作用</b></summary>
 
-- **HyperGlass**（设置 › 外观）是第五种背景：窗口的背景是玻璃，它会折射并使其后的内容变得朦胧。仅限 GPU：使用 CPU 渲染器时，或显卡不支持 Direct3D 11 时，会改用 Acrylic。
-- **Dock**（设置 › Dock，一个开关）在每台显示器底部放置三个玻璃岛，取代 Windows 的任务栏：拥有自己的开始面板和搜索，运行中和固定的应用（带窗口预览），
+- **HyperGlass**（设置 › 外观 › 玻璃和透明度）是第五种背景：窗口的背景是玻璃，它会折射并使其后的内容变得朦胧。仅限 GPU：使用 CPU 渲染器时，或显卡不支持 Direct3D 11 时，会改用 Acrylic。
+- **Dock**（设置 › 程序坞与桌面，一个开关）在每台显示器底部（也可以选择其他边缘）放置三个玻璃岛，取代 Windows 的任务栏：拥有自己的开始面板和搜索，运行中和固定的应用（带窗口预览），
   托盘图标，控制中心以及通知面板。开启后，轻触 Windows 键会打开 Dock 的开始面板，<kbd>Alt</kbd>+<kbd>Tab</kbd> 会打开它的切换器。
   关闭 Dock 后，Windows 自带的任务栏和开始菜单会恢复。
 - **桌面**由 rustyfiles 绘制，随 Dock 一同提供：保留你的壁纸和图标，并提供圆角选项。
-- **Dock 样式**（设置 › Dock）：分开的岛或一整条栏，应用也可以紧挨着开始和搜索放置。
-- **HyperIsland**（设置 › Dock › HyperIsland，默认关闭）：中间的岛上方会浮现一个胶囊，显示刚刚发生的变化：音量、亮度、刚开始播放的歌曲（带进度拖动条）、耳机、充电器、键盘语言、可以安全移除的 U 盘，以及耗时较长的复制、移动和下载及其进度。
-- **表情面板和剪贴板历史。** <kbd>Win</kbd>+<kbd>.</kbd> 打开我们自己的表情、颜文字和符号面板，可以用你的语言搜索，并沿用你的主题和窗口材质。在外壳模式下，<kbd>Win</kbd>+<kbd>V</kbd> 显示剪贴板历史，每张复制的图片都有一个小缩略图。可在 设置 › 键盘和鼠标 › 快捷键 中开启它们。
+- **Dock 样式**（设置 › 程序坞与桌面 › 程序坞外观）：分开的岛或一整条栏，应用也可以紧挨着开始和搜索放置。
+- **HyperIsland**（设置 › 程序坞与桌面 › 应用，默认关闭）：中间的岛上方会浮现一个胶囊，显示刚刚发生的变化：音量、亮度、刚开始播放的歌曲（带进度拖动条）、耳机、充电器、键盘语言、可以安全移除的 U 盘，以及耗时较长的复制、移动和下载及其进度。
+- **表情面板和剪贴板历史。** <kbd>Win</kbd>+<kbd>.</kbd> 打开我们自己的表情、颜文字和符号面板，可以用你的语言搜索，并沿用你的主题和窗口材质。在外壳模式下，<kbd>Win</kbd>+<kbd>V</kbd> 显示剪贴板历史，每张复制的图片都有一个小缩略图。可在 设置 › 键盘和鼠标 › 全局快捷键 中开启它们。
 - **作为外壳。** 没有资源管理器时，<kbd>Win</kbd>+<kbd>R</kbd>、<kbd>Win</kbd>+<kbd>I</kbd> 和 <kbd>Win</kbd>+<kbd>Space</kbd> 仍可使用，Windows 设置可以打开，截图可用 <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>、控制中心的按钮或 `rustyfiles --snip` 进行；它的通知可以复制图片里的文字，由 Windows 自带的 OCR 识别。
 - **HyperMouse**（默认关闭）：指针移动时会产生模糊拖影，摇动鼠标时指针会变大。
 - **每台显示器的亮度。** Windows 只为笔记本电脑自带的屏幕提供滑块；Dock 的控制中心则为每台显示器提供一个。外接显示器通过 DDC/CI 进行设置，过去十五年里几乎所有桌面显示器都支持通过 DisplayPort、HDMI 和 DVI 使用它。
@@ -419,7 +421,7 @@ scoop install rustyfiles/rustyfiles
 **便携版或 ARM64：** 便携版 zip 和 ARM64 安装程序（`rustyfiles-win-arm64-Setup.exe`）可在 [Releases](https://github.com/gelenmedya/rustyfiles/releases) 页面下载。
 推荐使用 Windows 11；rustyfiles 也能在 Windows 10 上运行，但在那里测试较少，部分 Windows 11 视觉效果（如 Mica）会回退为普通样式。Linux 软件包（.deb、.rpm 和 AppImage，支持 x86-64 和 ARM）也在同一页面：见 [Linux（测试版）](#linux测试版)。
 
-**在 rustyfiles 中打开文件夹和 <kbd>Win</kbd>+<kbd>E</kbd>：** 开启 设置 › 高级 › 设为默认文件管理器。你可以随时关闭它。
+**在 rustyfiles 中打开文件夹和 <kbd>Win</kbd>+<kbd>E</kbd>：** 开启 设置 › rustyfiles 与 Windows › **用 rustyfiles 打开文件夹、响应 Win+E 并接管文件资源管理器**。你可以随时关闭它。
 
 **卸载**：与其他应用一样，在 Windows 设置 › 应用 中卸载。rustyfiles 所做的所有更改都会恢复为文件资源管理器。
 
@@ -434,6 +436,10 @@ Remove-Item -Recurse "HKCU:\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F8
 
 ```powershell
 Remove-Item -Recurse "HKCU:\Software\Classes\Folder\shell\open", "HKCU:\Software\Classes\Folder\shell\explore", "HKCU:\Software\Classes\rustyfiles.Archive" -ErrorAction SilentlyContinue
+if ((Get-ItemProperty "HKCU:\Software\Classes\Directory\shell\open\command" -ErrorAction SilentlyContinue)."(default)" -like "*rustyfiles*") {
+    Remove-Item -Recurse "HKCU:\Software\Classes\Directory\shell\open"
+    reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+}
 ```
 
 </details>
@@ -482,7 +488,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | 撤销，重做 |
 | <kbd>Ctrl</kbd>+<kbd>H</kbd> | 显示隐藏项目 |
 
-每个快捷键都可以在 设置 › 操作 中更改：点击一个命令，然后按下新的按键即可。
+每个快捷键都可以在 设置 › 键盘和鼠标 中更改：点击一个命令，然后按下新的按键即可。
 
 </details>
 
@@ -503,8 +509,7 @@ cd rustyfiles
 | `crates/rustdecoder` | 我们自研的视频引擎，仍在开发中：支持 MP4/MOV 与 MKV/WebM；H.264、HEVC、VP9 和 AV1 通过 D3D11 Video 在显卡上解码，在其测试中与 ffmpeg / dav1d 逐位一致；ProRes 与 DNxHR 在 CPU 上解码；音频以及音视频同步（[设计文档](../design/rustdecoder.md)） |
 | `macos/`，`crates/rf-mac` | macOS 应用（AppKit）及其与 Rust 核心之间的桥接 |
 
-Windows 界面使用 [GPUI](https://gpui.rs) 构建，这是 Zed 编辑器背后的框架。其 Windows 层是一个分支，增加了 GPU/CPU 切换功能：
-[gelenmedya/gpui-pre-windows](https://github.com/gelenmedya/gpui-pre-windows)。
+Windows 界面使用 [GPUI](https://gpui.rs) 构建，这是 Zed 编辑器背后的框架。我们通过自己的分支使用它，分支增加的内容见其 FORK.md： [gelenmedya/rf-gpui](https://github.com/gelenmedya/rf-gpui)。
 
 </details>
 
@@ -516,7 +521,7 @@ Windows 界面使用 [GPUI](https://gpui.rs) 构建，这是 Zed 编辑器背后
 | `RUSTYFILES_RENDERER` = `gpu`、`cpu` 或 `auto` | 强制指定窗口的渲染方式 |
 | `RUSTYFILES_CONFIG_DIR` = 文件夹 | 将设置保存到其他文件夹（便携使用） |
 | `RUSTYFILES_MULTI_INSTANCE=1` | 允许同时运行多个实例（用于测试） |
-| `RUSTYFILES_FRAME_LOG=1` | 记录帧时间 |
+| `GPUI_FRAME_LOG` = 文件 | 将帧时间记录到该文件 |
 | `RUSTYFILES_LOOK_TRACE=1` | 将 DirectLook 的耗时记录到 stderr |
 | `RUSTYFILES_MUTE=1` | DirectLook 静音播放（用于测试） |
 
@@ -533,7 +538,7 @@ rustyfiles 是使用 AI 编程工具编写的，这一点并不隐瞒。由一�
 让这一说法经得起检验的是：
 
 - **测试。** 每次更改推送之前，会运行超过 4,000 个自动化测试。
-- **测量。** 速度数字来自应用内置的测试（设置 › 速度测试），因此任何人都可以在自己的机器上验证。
+- **测量。** 速度数字来自应用内置的测试（设置 › 系统 › 诊断），因此任何人都可以在自己的机器上验证。
 - **反馈。** 错误报告来自使用它的人。每个 issue 都会得到回复，修复在公开场合进行，并且报告者会被要求在问题关闭之前进行试用。
 - **代码。** 全部代码都以 MIT 许可证公开在此，供阅读和评判。
 
@@ -576,6 +581,7 @@ rustyfiles 免费，并将一直免费。以下用户通过 [GitHub Sponsors](ht
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## 致谢
 

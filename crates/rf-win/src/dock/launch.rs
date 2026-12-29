@@ -5,7 +5,8 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_OWNER, GetClassNameW, GetLastActivePopup, GetWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SC_MINIMIZE, SC_RESTORE, SW_MINIMIZE, SW_RESTORE, ShowWindowAsync, WM_SYSCOMMAND,
+    GW_OWNER, GetClassNameW, GetLastActivePopup, GetWindow, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SC_MINIMIZE, SC_RESTORE, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS,
+    SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WM_SYSCOMMAND,
 };
 
 use super::model::{ClickAction, IconSource, Launch};
@@ -198,7 +199,7 @@ fn activate_for_files(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Resu
 fn open_with_shell(file: &std::ffi::OsStr, args: &str, dir: Option<&std::path::Path>) -> anyhow::Result<()> {
     use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{PCWSTR, w};
+    use windows::core::PCWSTR;
     crate::shell::ensure_com();
     let file = crate::wide::wide(file);
     let args = (!args.is_empty()).then(|| crate::wide::wide(args));
@@ -209,7 +210,9 @@ fn open_with_shell(file: &std::ffi::OsStr, args: &str, dir: Option<&std::path::P
         // NOASYNC: the call returns when the shell is done. It runs on a thread that ends right after, and a verb the shell hands to
         // another thread (DDE, some extensions) would otherwise be lost with it.
         fMask: mon_mask | SEE_MASK_NOASYNC,
-        lpVerb: w!("open"),
+        // Null verb (the default action, as Explorer and `crate::shell` use): passing "open" on a `.lnk` makes `ShellExecuteExW`
+        // enumerate and load every registered `ContextMenuHandlers` shell extension before starting the target.
+        lpVerb: PCWSTR::null(),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: args.as_ref().map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr())),
         lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
@@ -432,6 +435,92 @@ pub fn activate(hwnd: isize) {
         Way::AltTab => unsafe { windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(restore_h, true) },
         Way::Front => crate::window::bring_to_front(focus_target(h).0 as isize),
     }
+    if taken {
+        see_it_on_top(hwnd);
+    }
+}
+
+/// What [`see_it_on_top`] does at one of its looks. Pure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lift {
+    /// It stands where it should, or the user is somewhere else by now.
+    Leave,
+    Raise,
+    /// Raising did not help: the way Alt+Tab itself switches.
+    AltTab,
+}
+
+fn lift(has_keyboard: bool, covered: bool, look: usize) -> Lift {
+    match (has_keyboard && covered, look) {
+        (false, _) => Lift::Leave,
+        (true, 0) => Lift::Raise,
+        (true, _) => Lift::AltTab,
+    }
+}
+
+/// Looks twice, a moment after a restore, whether the window that got the keyboard also came above the others, and lifts it when it did
+/// not. Issue 3446: some programs (Tauri windows) were left under the window that had been in front, with the raise that goes with the
+/// foreground call already done; the same program run as administrator, whose restore goes the Alt+Tab way ([`way`]), always came up.
+pub(crate) fn see_it_on_top(hwnd: isize) {
+    const LOOKS_MS: [u64; 2] = [80, 250];
+    let look = move || {
+        let h = HWND(hwnd as *mut _);
+        wait_restored(h, std::time::Duration::from_millis(400));
+        for (n, ms) in LOOKS_MS.into_iter().enumerate() {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            let over = normal_window_over(hwnd);
+            let what = lift(super::foreground_among(&[hwnd]) == hwnd, over.is_some(), n);
+            if what == Lift::Leave {
+                continue;
+            }
+            log::warn!("dock: a restored window ({}) has the keyboard but stands under another ({}): {what:?}", class_of(h), over.map(class_of).unwrap_or_default());
+            unsafe {
+                match what {
+                    Lift::Raise => {
+                        let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+                    }
+                    _ => windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(h, true),
+                }
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("dock-restored-on-top".into()).spawn(look) {
+        log::debug!("dock: cannot look after the restored window: {e}");
+    }
+}
+
+/// The nearest ordinary window of another program that stands above `hwnd`: seen, with a size, not always on top (those belong above),
+/// not a tool window, and not one of `hwnd`'s own dialogs.
+fn normal_window_over(hwnd: isize) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOTOWNER, GW_HWNDPREV, GWL_EXSTYLE, GetAncestor, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    let own = std::process::id();
+    let mut h = HWND(hwnd as *mut _);
+    for _ in 0..2_000 {
+        h = unsafe { GetWindow(h, GW_HWNDPREV) }.ok().filter(|w| !w.is_invalid())?;
+        unsafe {
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || GetAncestor(h, GA_ROOTOWNER).0 as isize == hwnd {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            if ex & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
+                continue;
+            }
+            let (mut pid, mut r) = (0u32, windows::Win32::Foundation::RECT::default());
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == own || GetWindowRect(h, &mut r).is_err() || r.right - r.left < 8 || r.bottom - r.top < 8 {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, size_of::<u32>() as u32);
+            if cloaked == 0 {
+                return Some(h);
+            }
+        }
+    }
+    None
 }
 
 /// Waits until `h` is no longer minimised, at most `limit` (a window that hangs is left as it is).
@@ -653,6 +742,67 @@ mod name_tests {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_restored_window_under_another_is_raised_and_then_switched_to() {
+        assert_eq!(lift(true, false, 0), Lift::Leave, "on top");
+        assert_eq!(lift(false, true, 0), Lift::Leave, "the user went to another window meanwhile");
+        assert_eq!((lift(true, true, 0), lift(true, true, 1)), (Lift::Raise, Lift::AltTab));
+    }
+
+    /// Two real windows of another program (the Character Map, twice): the one with the keyboard is put under the other, as in issue
+    /// 3446, and comes up again. `cargo test -p rf-win --lib -- --ignored a_covered_window_with_the_keyboard --nocapture`
+    #[test]
+    #[ignore = "opens two windows"]
+    fn a_covered_window_with_the_keyboard_comes_up() {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_NOACTIVATE};
+        // (ended whatever the test finds)
+        struct App(std::process::Child);
+        impl Drop for App {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+            }
+        }
+        let null = std::process::Stdio::null;
+        let apps: Vec<App> = (0..2).map(|_| App(std::process::Command::new("charmap.exe").stdout(null()).stderr(null()).spawn().unwrap())).collect();
+        let find_now = |pid: u32| {
+            let mut h = unsafe { windows::Win32::UI::WindowsAndMessaging::GetTopWindow(None) }.ok();
+            while let Some(w) = h {
+                let mut p = 0;
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(w, Some(&mut p)) };
+                if p == pid && unsafe { IsWindowVisible(w) }.as_bool() {
+                    return Some(w);
+                }
+                h = unsafe { GetWindow(w, windows::Win32::UI::WindowsAndMessaging::GW_HWNDNEXT) }.ok();
+            }
+            None
+        };
+        let find = |pid: u32| {
+            for _ in 0..80 {
+                if let Some(w) = find_now(pid) {
+                    return w;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("no window");
+        };
+        let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
+        let (a, b) = (find(apps[0].0.id()), find(apps[1].0.id()));
+        activate(a.0 as isize);
+        ms(300);
+        activate(b.0 as isize);
+        ms(300);
+        let front = super::super::foreground_among(&[b.0 as isize]) == b.0 as isize;
+        let before = normal_window_over(b.0 as isize);
+        unsafe { SetWindowPos(b, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+        ms(100);
+        let covered = normal_window_over(b.0 as isize);
+        see_it_on_top(b.0 as isize);
+        ms(600);
+        let after = normal_window_over(b.0 as isize);
+        println!("front {front}, over it before {before:?}, put down {covered:?}, after {after:?}");
+        assert!(front && before.is_none() && covered.is_some() && after.is_none());
+    }
 
     #[test]
     fn every_way_the_dock_starts_something_lets_it_come_to_the_front() {

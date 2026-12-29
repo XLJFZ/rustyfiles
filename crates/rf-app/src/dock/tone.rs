@@ -10,6 +10,10 @@
 //! the foreground is eased over [`EASE_MS`]. Another picture that comes to rest between the two lines (from a white window to a light
 //! blue wallpaper) is not near the line by chance: there the system's theme decides ([`NEW_PICTURE`]). Everything here is pure: the brightness and the time are arguments.
 //!
+//! THE ISLANDS OF ONE DOCK SHARE THE BAND BETWEEN THE LINES (issue 4994, [`shared_tones`]): over one page of middling brightness each
+//! kept what its own history had left it in, so one was light and the next dark. An island well inside the band goes with the others;
+//! outside it each still decides for itself, since a white and a dark window can lie behind two islands of one dock.
+//!
 //! WHEN THE GLASS IS NOT RUNNING there is no brightness to go by: the island paints its own fill and the system's theme decides, as
 //! it did before. The same when the engine has not measured yet, and it is where the island starts from.
 
@@ -32,6 +36,27 @@ pub fn wants_light_glass(now_light: bool, luma: f32) -> bool {
     } else {
         luma > TO_DARK_TEXT_ABOVE
     }
+}
+
+/// How far inside the band an island has to be to go with the others. Nearer to a line it keeps its tone, so one whose backdrop
+/// trembles on that line does not turn at every look: its own way on one side, the others' on the other.
+pub const FOLLOW_MARGIN: f32 = 0.02;
+
+/// The tones the measured islands of one dock take, `true` being the light glass, from what each has now and the brightness behind it.
+/// An island well inside the band takes the tone of those that are not, when these agree, and keeps its own when they do not. When
+/// all are inside and differ, the mean of their brightness picks one tone for all. Pure.
+pub fn shared_tones(islands: &[(bool, f32)]) -> Vec<bool> {
+    let follows = |luma: f32| luma > TO_LIGHT_TEXT_BELOW + FOLLOW_MARGIN && luma < TO_DARK_TEXT_ABOVE - FOLLOW_MARGIN;
+    let own: Vec<bool> = islands.iter().map(|&(light, luma)| wants_light_glass(light, luma)).collect();
+    let leaders: Vec<bool> = islands.iter().zip(&own).filter(|((_, luma), _)| !follows(*luma)).map(|(_, &light)| light).collect();
+    let agreed = |tones: &[bool]| tones.first().copied().filter(|t| tones.iter().all(|x| x == t));
+    let tone = if leaders.is_empty() {
+        let mean = islands.iter().map(|(_, luma)| luma).sum::<f32>() / islands.len().max(1) as f32;
+        Some(agreed(&own).unwrap_or(mean > (TO_LIGHT_TEXT_BELOW + TO_DARK_TEXT_ABOVE) / 2.0))
+    } else {
+        agreed(&leaders)
+    };
+    islands.iter().zip(own).map(|(&(_, luma), own)| if follows(luma) { tone.unwrap_or(own) } else { own }).collect()
 }
 
 /// The easing curve of a change: 0 to 1 over [`EASE_MS`], slow at both ends.
@@ -232,6 +257,50 @@ mod tests {
         }
         assert_eq!(changes, 2, "to dark text at 0.59, back at 0.45");
         assert!(!t.wants_light());
+    }
+
+    #[test]
+    fn islands_over_one_middling_page_take_one_tone() {
+        // the report: the left island light, the others dark, one page behind all three
+        assert_eq!(shared_tones(&[(true, 0.50), (false, 0.50), (false, 0.51)]), [false; 3]);
+        assert_eq!(shared_tones(&[(true, 0.54), (false, 0.53), (false, 0.54)]), [true; 3]);
+        // agreed already: nothing turns, whatever the mean
+        assert_eq!(shared_tones(&[(true, 0.49); 3]), [true; 3]);
+        assert_eq!(shared_tones(&[(false, 0.55); 3]), [false; 3]);
+    }
+
+    #[test]
+    fn an_island_between_the_lines_goes_with_those_that_are_not() {
+        assert_eq!(shared_tones(&[(false, 0.90), (false, 0.50), (false, 0.52)]), [true; 3]);
+        assert_eq!(shared_tones(&[(true, 0.10), (true, 0.50), (true, 0.52)]), [false; 3]);
+    }
+
+    #[test]
+    fn a_white_and_a_dark_window_keep_their_own_tones_and_the_one_between_stays() {
+        assert_eq!(shared_tones(&[(false, 0.90), (true, 0.52), (true, 0.10)]), [true, true, false]);
+        assert_eq!(shared_tones(&[(false, 0.90), (false, 0.52), (true, 0.10)]), [true, false, false]);
+    }
+
+    #[test]
+    fn an_island_alone_does_as_before_and_none_is_none() {
+        for (light, luma) in [(false, 0.3), (false, 0.5), (false, 0.59), (true, 0.3), (true, 0.5), (true, 0.59)] {
+            assert_eq!(shared_tones(&[(light, luma)]), [wants_light_glass(light, luma)], "{light} at {luma}");
+        }
+        assert!(shared_tones(&[]).is_empty());
+    }
+
+    #[test]
+    fn an_island_trembling_on_a_line_does_not_turn_at_every_look() {
+        // the other island is clearly on the other side of the band, so going with it would undo what the line decides
+        for (other, line) in [(0.9, TO_LIGHT_TEXT_BELOW), (0.1, TO_DARK_TEXT_ABOVE)] {
+            let (mut now, mut turns) = (vec![other > 0.5; 2], 0);
+            for i in 0..20 {
+                let next = shared_tones(&[(now[0], other), (now[1], if i % 2 == 0 { line - 0.005 } else { line + 0.005 })]);
+                turns += usize::from(next[1] != now[1]);
+                now = next;
+            }
+            assert_eq!(turns, 1, "beside {other}, on the line at {line}");
+        }
     }
 
     #[test]

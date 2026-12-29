@@ -75,6 +75,10 @@ impl Filter {
 /// for them, and USB force stop, which needs it).
 pub(crate) const NEEDS_ADMIN: &[&str] = &["Yönetici izni gereken özellikler", "USB sürücüyü zorla durdurma ya da yeniden bağlama kısayolu"];
 
+/// The settings whose control does more than write the value: a theme puts back what it replaced (`theme_bundle`), the program's own
+/// icon goes onto its shortcuts and windows (`app_icon`). A row's reset asks that code.
+pub(crate) const MORE_THAN_A_VALUE: &[&str] = &["theme_folder", "app_icon"];
+
 /// One row of the Changed view.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Changed {
@@ -94,6 +98,7 @@ pub(crate) struct Changed {
 /// Every setting that differs from its default, one row per row of a page, in the left list's order of pages.
 pub(crate) fn changed(s: &Settings) -> Vec<Changed> {
     let d = Settings::default();
+    let labelled = |f: &str| crate::settings_spec::LABELS.iter().any(|(k, ..)| *k == f);
     let mut seen: HashSet<&str> = HashSet::new();
     let mut out: Vec<Changed> = Vec::new();
     for f in crate::settings_reset::changed_all(s) {
@@ -108,6 +113,12 @@ pub(crate) fn changed(s: &Settings) -> Vec<Changed> {
         let Some((sub, title)) = crate::settings_view::row_of_id(key).or_else(|| crate::settings_reset::sub_of_field(key).map(|sub| (sub, None))) else {
             continue;
         };
+        // (the fields of one row are listed as that row, with one reset for them all: "Toolbar buttons" five times over, each putting
+        // back a part, would say less than the count did, issue 6082). The Dock's own rows are merged above
+        if labelled(key) && let Some(row) = out.iter_mut().find(|c| c.sub == sub && c.title == title && labelled(c.fields[0])) {
+            row.fields.extend(fields);
+            continue;
+        }
         out.push(Changed { sub, title, fields, now: crate::settings_spec::value_words(key, s), default: crate::settings_spec::value_words(key, &d), action: None });
     }
     out.extend(shortcut_rows(s));
@@ -160,14 +171,20 @@ pub(crate) fn changed_now(s: &Settings) -> Vec<Changed> {
     })
 }
 
-/// DirectLook's settings that differ from their defaults, one row each on the page that draws it (issue 6082). No row names
-/// them yet, so they are counted under their page, as a field of `settings.toml` with no label is; the page's own reset puts
-/// them back. Its bookkeeping never counts: `look_changed_on` names only the fields a page reset touches.
+/// DirectLook's settings that differ from their defaults, one row each on the page that draws it (issue 6082), named by
+/// `settings_spec::LOOK_LABELS`. Its bookkeeping never counts: `look_changed_on` names only the fields a page reset touches.
 pub(crate) fn look_changed(look: &LookSettings) -> Vec<Changed> {
-    [Sub::LookWindow, Sub::LookContent]
-        .into_iter()
-        .flat_map(|sub| crate::settings_reset::look_changed_on(look, sub).into_iter().map(move |f| Changed { sub, title: None, fields: vec![f], now: None, default: None, action: None }))
-        .collect()
+    use crate::settings_spec::{LOOK_LABELS, look_value_words};
+    let d = LookSettings::default();
+    let row = |sub: Sub, f: &'static str| Changed {
+        sub,
+        title: LOOK_LABELS.iter().find(|(k, _)| *k == f).map(|(_, title)| crate::i18n::t(title).to_string()),
+        fields: vec![f],
+        now: look_value_words(f, look),
+        default: look_value_words(f, &d),
+        action: None,
+    };
+    [Sub::LookWindow, Sub::LookContent].into_iter().flat_map(|sub| crate::settings_reset::look_changed_on(look, sub).into_iter().map(move |f| (sub, f))).map(|(sub, f)| row(sub, f)).collect()
 }
 
 /// Every changed setting of both files, in the left list's order of pages. DirectLook's rows are worked out fresh: its file
@@ -209,9 +226,9 @@ pub(crate) fn reset_shortcut(s: &Settings, action: &str) -> Settings {
 }
 
 /// The pages and titles a chip keeps among the settings found (`None`: the chip keeps by a mark of the row, not by a list).
-pub(crate) fn titled(filter: Filter, s: &Settings, page: Option<Sub>) -> Option<HashSet<(Sub, String)>> {
+pub(crate) fn titled(filter: Filter, s: &Settings, look: &LookSettings, page: Option<Sub>) -> Option<HashSet<(Sub, String)>> {
     match filter {
-        Filter::Changed => Some(changed_now(s).into_iter().filter(|c| page.is_none_or(|p| p == c.sub)).filter_map(|c| Some((c.sub, c.title?))).collect()),
+        Filter::Changed => Some(changed_all_now(s, look).into_iter().filter(|c| page.is_none_or(|p| p == c.sub)).filter_map(|c| Some((c.sub, c.title?))).collect()),
         Filter::New => Some(crate::settings_overview::NEW_IN.iter().filter_map(|(f, _)| crate::settings_view::row_of_id(f)).filter_map(|(sub, t)| Some((sub, t?))).collect()),
         Filter::Experimental | Filter::Admin => None,
     }
@@ -297,13 +314,30 @@ pub(crate) fn page_chip(p: &Palette, s: &Settings, look: &LookSettings, sub: Sub
 }
 
 /// The Changed view (design 4.6): the rows that differ, grouped by page, each with its value now and its default, a reset, and a
-/// way to its page. `page`: only that page's (its "Changed N" chip). A field no row names is counted under its page.
+/// way to its page. `page`: only that page's (its "Changed N" chip), with a line that says so and leads back. A field no row names
+/// (a width that was dragged) is counted under its page.
 pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<Sub>) -> Vec<AnyElement> {
     let rows: Vec<Changed> = changed_all_now(s, look).into_iter().filter(|c| page.is_none_or(|x| x == c.sub)).collect();
-    if rows.is_empty() {
-        return vec![typography::BODY.apply(div()).pt_4().px_1().text_color(p.text_secondary).child(t!("Varsayılanından farklı bir ayar yok.")).into_any_element()];
-    }
     let mut out: Vec<AnyElement> = Vec::new();
+    // (the rest of the page is gone at a click on a small chip, and only that chip, now filled, brought it back)
+    if page.is_some() {
+        out.push(
+            h_flex()
+                .gap_3()
+                .items_center()
+                .pb_1()
+                .child(typography::CAPTION.apply(div()).flex_1().min_w_0().px_1().whitespace_normal().text_color(p.text_secondary).child(t!("Yalnızca bu sayfada değiştirdiğiniz ayarlar gösteriliyor.")))
+                .child(crate::settings_view::button("set-changed-back", p, t!("Sayfanın tümünü göster"), |window, cx| {
+                    crate::settings_view::set_filter(None, None, cx);
+                    window.refresh();
+                }))
+                .into_any_element(),
+        );
+    }
+    if rows.is_empty() {
+        out.push(typography::BODY.apply(div()).pt_4().px_1().text_color(p.text_secondary).child(t!("Varsayılanından farklı bir ayar yok.")).into_any_element());
+        return out;
+    }
     let mut i = 0;
     let mut subs: Vec<Sub> = rows.iter().map(|c| c.sub).collect();
     subs.dedup();
@@ -317,7 +351,8 @@ pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<
         for c in here.into_iter().filter(|c| c.title.is_some()) {
             let title = c.title.clone().unwrap_or_default();
             let line = match (&c.now, &c.default) {
-                (Some(now), Some(d)) => format!("{now} → {d}"),
+                // (not "now → default": it read as the change that was made, turned round)
+                (Some(now), Some(d)) => format!("{now} · {} {d}", t!("varsayılan:")),
                 (Some(now), None) => now.clone(),
                 (_, Some(d)) => format!("{} {d}", t!("varsayılan:")),
                 _ => String::new(),
@@ -325,6 +360,15 @@ pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<
             let fields = c.fields.clone();
             let action = c.action.clone();
             let reset = crate::settings_view::button(("set-changed-reset", i), p, t!("Varsayılana döndür"), move |window, cx| {
+                match fields.first() {
+                    Some(&"theme_folder") => return crate::theme_bundle::select(String::new(), cx),
+                    Some(&"app_icon") => return crate::app_icon::set(None, cx),
+                    Some(f) if crate::settings_reset::is_look_field(f) => {
+                        crate::settings_view::reset_look_rows(&fields, cx);
+                        return window.refresh();
+                    }
+                    _ => {}
+                }
                 let was = crate::settings_risky::win_key_on(cx);
                 let back = match &action {
                     Some(a) => Some(reset_shortcut(cx.global::<Settings>(), a)),
@@ -365,7 +409,23 @@ pub(crate) fn view(p: &Palette, s: &Settings, look: &LookSettings, page: Option<
             );
             i += 1;
         }
-        if unnamed > 0 {
+        // (on the page's own list a click could only lead to a page that has no row for them)
+        if unnamed > 0 && page.is_some() {
+            out.push(
+                typography::CAPTION
+                    .apply(div())
+                    .px_1()
+                    .py_1()
+                    .whitespace_normal()
+                    .text_color(p.text_secondary)
+                    .child(crate::organizer::plural(
+                        unnamed,
+                        t!("Satırı olmayan 1 değişiklik daha var, örneğin sürüklenen bir genişlik ya da sabitlenen bir klasör. Sayfayı sıfırlamak onu da geri alır."),
+                        t!("Satırı olmayan {n} değişiklik daha var, örneğin sürüklenen bir genişlik ya da sabitlenen bir klasör. Sayfayı sıfırlamak onları da geri alır."),
+                    ))
+                    .into_any_element(),
+            );
+        } else if unnamed > 0 {
             out.push(
                 div()
                     .id(("set-changed-more", gi))
@@ -430,6 +490,34 @@ mod tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows.iter().any(|c| c.sub == Sub::LookContent && c.fields == ["look_loop"]), "{rows:?}");
         assert!(rows.iter().any(|c| c.sub == Sub::LookWindow && c.fields == ["look_topmost"]), "{rows:?}");
+    }
+
+    /// Issue 6082: a slider that the list only counted ("1 more change on this page") is a row with its value and its default; the
+    /// fields of one row are one row, and its reset puts them all back.
+    #[test]
+    fn a_changed_slider_is_a_row_with_its_values_and_one_row_is_listed_once() {
+        crate::dock_page::while_turkish(|| {
+            let s = Settings {
+                selection_fade_ms: 250,
+                seasonal_snow_amount: 200,
+                toolbar_hidden: vec!["cut".into()],
+                toolbar_order: vec!["copy".into()],
+                ..Default::default()
+            };
+            let rows = changed(&s);
+            let fade = rows.iter().find(|c| c.fields == ["selection_fade_ms"]).expect("the fade's row");
+            assert_eq!((fade.title.as_deref(), fade.now.as_deref(), fade.default.as_deref()), (Some("Masaüstü seçiminin solması"), Some("250 ms"), Some("100 ms")));
+            let snow = rows.iter().find(|c| c.fields == ["seasonal_snow_amount"]).expect("the snow's row");
+            assert!(snow.title.is_some() && snow.now.as_deref() == Some("200") && snow.default.is_some(), "{snow:?}");
+            let bar: Vec<_> = rows.iter().filter(|c| c.title.as_deref() == Some("Araç çubuğu düğmeleri")).collect();
+            assert_eq!(bar.len(), 1, "{rows:?}");
+            let back = reset_row(&s, &bar[0].fields).unwrap();
+            assert!(back.toolbar_hidden.is_empty() && back.toolbar_order.is_empty() && back.selection_fade_ms == 250);
+            // DirectLook's rows have their names and values too
+            let look = LookSettings { look_loop: true, ..LookSettings::default() };
+            let rows = look_changed(&look);
+            assert_eq!((rows[0].title.as_deref(), rows[0].now.as_deref(), rows[0].default.as_deref()), (Some("Videoları döngüde oynat"), Some("Açık"), Some("Kapalı")));
+        });
     }
 
     /// Issue 6082: each changed shortcut stands by its command, shared keys and a cleared one included, and one

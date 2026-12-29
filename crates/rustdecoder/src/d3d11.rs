@@ -272,11 +272,6 @@ pub struct HwDecoder {
     pub config_bitstream_raw: u32,
 }
 
-/// Rounds a coded size up to what the surfaces need.
-pub fn surface_size(coded: u32) -> u32 {
-    coded.div_ceil(128) * 128
-}
-
 impl HwDecoder {
     pub fn new(g: &Gpu, profile: &GUID, format: DXGI_FORMAT, coded_width: u32, coded_height: u32, surfaces: usize) -> Result<Self> {
         // D3D11 frees released objects on the next flush: the previous video's decoder and

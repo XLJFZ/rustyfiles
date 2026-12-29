@@ -499,6 +499,9 @@ enum Sent {
     Failed(Why),
     /// No pipe to talk to (not up yet, gone, or all instances busy).
     NoPipe,
+    /// Pipe exists but refused both read/write and write-only access (typically an elevated
+    /// primary instance unreachable from a medium-integrity launch).
+    AccessDenied,
 }
 
 fn open_pipe(w: &[u16], access: u32) -> Result<HANDLE, HRESULT> {
@@ -534,6 +537,7 @@ fn request(pipe_name: &str, message: &str, lim: &Limits) -> Sent {
         Ok(h) => (h, true),
         Err(e) if e == denied => match open_pipe(&w, GENERIC_WRITE.0) {
             Ok(h) => (h, false),
+            Err(e2) if e2 == denied => return Sent::AccessDenied,
             Err(_) => return Sent::NoPipe,
         },
         Err(_) => return Sent::NoPipe,
@@ -662,9 +666,9 @@ pub fn acquire_in(app: &str, message: &str, lim: &Limits) -> Role {
         match take_mutex(&w) {
             Taken::Fresh(h) => {
                 trace(&format!("second: no first instance, this process is it (after {} ms)", begun.elapsed().as_millis()));
-                return Role::Primary(InstanceGuard(h));
+                return Role::Primary(InstanceGuard::owned(h));
             }
-            Taken::Error => return Role::Primary(InstanceGuard(HANDLE::default())),
+            Taken::Error => return Role::Primary(InstanceGuard::fallback(HANDLE::default())),
             Taken::Exists => {}
         }
         let first = match request(&pipe_name, message, lim) {
@@ -680,6 +684,10 @@ pub fn acquire_in(app: &str, message: &str, lim: &Limits) -> Role {
                 trace(&format!("second: first instance did not take it ({why:?}) after {} ms", begun.elapsed().as_millis()));
                 no_pipe_since = None;
                 why.into()
+            }
+            Sent::AccessDenied => {
+                trace("second: the first instance pipe refused access (elevated?), running beside it");
+                First::Unresponsive
             }
             Sent::NoPipe => {
                 // (it may be starting and has no pipe yet, or ending and has none any more: the mutex is looked at again)
@@ -707,8 +715,8 @@ pub fn acquire_in(app: &str, message: &str, lim: &Limits) -> Role {
         }
         // beside a first instance that does not answer: a handle to the same mutex, as before
         return match take_mutex(&w) {
-            Taken::Fresh(h) => Role::Primary(InstanceGuard(h)),
-            _ => Role::Primary(InstanceGuard(unsafe { CreateMutexW(None, false, PCWSTR(w.as_ptr())) }.unwrap_or_default())),
+            Taken::Fresh(h) => Role::Primary(InstanceGuard::owned(h)),
+            _ => Role::Primary(InstanceGuard::fallback(unsafe { CreateMutexW(None, false, PCWSTR(w.as_ptr())) }.unwrap_or_default())),
         };
     }
 }

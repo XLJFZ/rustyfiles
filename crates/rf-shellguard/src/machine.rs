@@ -396,9 +396,9 @@ impl Fallback {
                 self.cleared = Some(ok);
                 FbStep::Kill
             }
-            FbStep::Kill => FbStep::Restore,
-            FbStep::Restore => FbStep::Taskbar,
-            FbStep::Taskbar => FbStep::Probe,
+            FbStep::Kill => FbStep::Taskbar,
+            FbStep::Taskbar => FbStep::Restore,
+            FbStep::Restore => FbStep::Probe,
             FbStep::Probe => {
                 if ok {
                     self.explorer = ExplorerState::AlreadyUp;
@@ -545,8 +545,8 @@ fn crashed(mut st: State, now: Millis, uptime_ms: Millis) -> (State, Vec<Action>
     if is_crash_loop(&st.crashes, now) {
         return enter_fallback(st, Reason::CrashLoop);
     }
-    // Undo what the dead host may have left changed (work areas, a hidden taskbar), then try again.
-    let mut actions = vec![Action::WriteState(Persist::Crashes(st.crashes.clone())), Action::RestoreWorkAreas, Action::ShowTaskbar];
+    // Undo what the dead host may have left changed (hidden taskbar, then work areas), then try again.
+    let mut actions = vec![Action::WriteState(Persist::Crashes(st.crashes.clone())), Action::ShowTaskbar, Action::RestoreWorkAreas];
     let delay = backoff_for(st.crashes.len());
     if delay == 0 {
         st.phase = Phase::Launching;
@@ -601,8 +601,8 @@ fn boot(mut st: State, facts: Facts, now: Millis) -> (State, Vec<Action>) {
     }
     let mut actions = Vec::new();
     if facts.pending_restore {
-        actions.push(Action::RestoreWorkAreas);
         actions.push(Action::ShowTaskbar);
+        actions.push(Action::RestoreWorkAreas);
     }
     if facts.build_changed {
         st.phase = Phase::SelfTest;

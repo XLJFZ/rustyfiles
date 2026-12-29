@@ -32,7 +32,11 @@ enum TagStore {
         return index > 0 && index < colors.count ? colors[index] : nil
     }
 
-    static func color(of name: String) -> NSColor? { all.first { $0.name == name }.flatMap { color($0.color) } }
+    static func color(of name: String) -> NSColor? {
+        if let tag = all.first(where: { $0.name == name }) { return color(tag.color) }
+        // a Finder colour tag left out of the user's own list still has its colour (issue 7148)
+        return NSWorkspace.shared.fileLabels.firstIndex(of: name).flatMap { color($0) }
+    }
 
     static let colorNames: [String] = [
         String(localized: "No colour"), String(localized: "Gray"), String(localized: "Green"), String(localized: "Purple"),
@@ -56,7 +60,8 @@ enum TagStore {
 
     /// Gives `new` in place of `old` (nil: takes it away) on every file that has `old`.
     nonisolated static func retag(_ old: String, to new: String?) {
-        for path in files(tagged: old) {
+        let paths = files(tagged: old)
+        for path in paths {
             var u = URL(fileURLWithPath: path)
             var tags = (try? u.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
             tags.removeAll { $0 == old }
@@ -64,6 +69,8 @@ enum TagStore {
             try? (u as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
             u.removeAllCachedResourceValues()
         }
+        let folders = paths.map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+        DispatchQueue.main.async { MainActor.assumeIsolated { FileOps.notifyChanged(folders) } }
     }
 
     static func rename(_ i: Int) {

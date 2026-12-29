@@ -10,6 +10,7 @@
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
+  <a href="README.fa.md">فارسی</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
@@ -19,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>これは翻訳です。正確な内容は英語版の <a href="../../README.md">README</a> を参照してください。</sub></p>
@@ -113,21 +115,21 @@
   <img alt="Projects フォルダーを詳細表示で開いた rustyfiles。タブ、パンくずバー、サイドバーに固定されたフォルダーがあり、ウィンドウはデスクトップの壁紙の上のガラスになっている" src="projects-light.png" width="100%">
 </picture>
 
-<sub>Windows、HyperGlass 背景付き（GPU 専用、設定 › 外観）。既定は Explorer と同じ Mica です。</sub>
+<sub>Windows、HyperGlass 背景付き（GPU 専用、設定 › 外観 › ガラスと透明度）。既定は Explorer と同じ Mica です。</sub>
 
 ## 速さ
 
 <img alt="フォルダーを開く速さ: rustyfiles と File Explorer、Files、Arke、Sigma の比較" src="compare-speed.png" width="100%">
 
-100,000 ファイルのフォルダーは、rustyfiles がバックグラウンドで動いていれば（設定 › 詳細設定）101 ms、アプリのコールドスタートからでも 237 ms で開きます。
-File Explorer は 1.15 秒かかります。rustyfiles は、計測したすべてのファイルマネージャーの中で最速でした。Arke も含め、すべてのフォルダーで、コールドスタートからでもバックグラウンドで動いていても。数値はアプリに組み込まれた速度テスト（設定 › 速度テスト）から取ったもので、お使いの PC でも確かめられます。
+100,000 ファイルのフォルダーは、rustyfiles がバックグラウンドで動いていれば（設定 › rustyfiles と Windows）101 ms、アプリのコールドスタートからでも 237 ms で開きます。
+File Explorer は 1.15 秒かかります。rustyfiles は、計測したすべてのファイルマネージャーの中で最速でした。Arke も含め、すべてのフォルダーで、コールドスタートからでもバックグラウンドで動いていても。数値はアプリに組み込まれた速度テスト（設定 › システム › 診断）から取ったもので、お使いの PC でも確かめられます。
 
 <details>
 <summary><b>すべての測定値と、その取り方</b></summary>
 
 #### フォルダーを開く
 
-アプリを起動してから、新しいウィンドウでフォルダーの一覧が動かなくなるまでの時間。ウォームアップの後の3回の中央値で、どのアプリでも、フォルダーとプログラムはすでに Windows のファイルキャッシュに入っている状態です。「バックグラウンド」: アプリのプロセスがすでに動いていた状態で、rustyfiles、Arke、Files は初期設定でプロセスを残します（rustyfiles: 設定 › 詳細設定 › ウィンドウを閉じてもバックグラウンドで実行を続ける）。「新規起動」: そのアプリのプロセスが1つも動いていない状態。
+アプリを起動してから、新しいウィンドウでフォルダーの一覧が動かなくなるまでの時間。ウォームアップの後の3回の中央値で、どのアプリでも、フォルダーとプログラムはすでに Windows のファイルキャッシュに入っている状態です。「バックグラウンド」: アプリのプロセスがすでに動いていた状態で、rustyfiles、Arke、Files は初期設定でプロセスを残します（rustyfiles: 設定 › rustyfiles と Windows › ウィンドウを閉じてもバックグラウンドで実行を続ける）。「新規起動」: そのアプリのプロセスが1つも動いていない状態。
 
 | フォルダー | rustyfiles（バックグラウンド） | rustyfiles（新規起動） | File Explorer | [Files](https://files.community)（バックグラウンド） | [Arke](https://github.com/Koimsurai/Arke)（バックグラウンド） | Arke（新規起動） | [Explorer++](https://explorerplusplus.com) | [Double Commander](https://doublecmd.sourceforge.io) |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -180,7 +182,7 @@ rustyfiles はローカルドライブの名前インデックスを保持し、
 | rustyfiles 0.4 | **0.38 s** |
 | File Explorer | 1.8 s（4回中の最速。ほかは 11〜32 秒） |
 
-インデックスは異なる名前をそれぞれ1回だけ保存します。4.8 million のエントリーがあっても、異なる名前が 490 thousand しかないドライブは 61 MB です。rustyfiles の実行中はフォルダー監視がインデックスを最新に保ちます。実行の合間は、NTFS の変更ジャーナル（管理者権限なしで読み取る）が変更されたフォルダーを教えてくれるので、起動時にはそれらだけを再度一覧します。ここでは C: で 0.2 秒、歩き回ると 30 秒。アプリデータ、キャッシュ、`node_modules`、`.git` は除外されます。その中で始めた検索はディスクを歩き回ります:
+インデックスは異なる名前をそれぞれ1回だけ保存します。4.8 million のエントリーがあっても、異なる名前が 490 thousand しかないドライブは 61 MB です。rustyfiles の実行中はフォルダー監視がインデックスを最新に保ちます。実行の合間は、NTFS の変更ジャーナル（管理者権限なしで読み取る）が変更されたフォルダーを教えてくれるので、起動時にはそれらだけを再度一覧します。ここでは C: で 0.2 秒、歩き回ると 30 秒。アプリデータ、キャッシュ、`node_modules`、`.git` は除外されます（それぞれ 設定 › 検索 › フォルダー内を検索 で含められます）。その中で始めた検索はディスクを歩き回ります:
 
 | `C:\Windows` 以下の `*.dll`（342,492 項目、116,851 フォルダー、キャッシュ温まった状態） | 時間 |
 |---|--:|
@@ -216,12 +218,12 @@ rustyfiles はローカルドライブの名前インデックスを保持し、
 
 1つの NVMe SSD からもう1つへ（C: から E:）。各ツールが完了を表示するまでの時間の、3回の中央値:
 
-|  | rustyfiles | File Explorer / Files（Windows のエンジン） | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+|  | rustyfiles | File Explorer / Files（Windows のエンジン） | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 小さいファイル 10,000 個（40 MB） | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 写真とクリップ 150 個（3.3 GB） | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| 4.3 GB のファイル1つ | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 小さいファイル 10,000 個を DRAM なしの SSD へ（exFAT） | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 小さいファイル 10,000 個（40 MB） | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 写真とクリップ 150 個（3.3 GB） | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| 4.3 GB のファイル1つ | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 小さいファイル 10,000 個を DRAM なしの SSD へ（exFAT） | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 回転式ディスク（USB ケース入りも含む）では、rustyfiles は File Explorer と同じように1度に1ファイルずつコピーします。
 
@@ -254,23 +256,23 @@ rustyfiles はローカルドライブの名前インデックスを保持し、
 <details>
 <summary><b>すべての機能を詳しく</b></summary>
 
-**ブラウズ。** タブはドラッグして並べ替えたり、新しいウィンドウに出したりできます。タブは固定でき、名前を付けられます。ウィンドウのタブを、分割ペインを含めて名前付きのセッションとして保存し、後で開き直せます。新しいタブはホームか、今いるフォルダーで開きます（設定 › 全般）。デュアルペイン。詳細、グリッド、一覧、列の表示（一覧は Explorer と同じく列ごとに埋められます）、画像をそれぞれの縦横比で並べるフォト表示（<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>）、Explorer のコンパクト表示のようなコンパクト項目、グループ化、プレビューペイン、検索、色タグ、Shelf、ライブラリ、ネットワーク共有、FTP と SFTP（サーバーのフォルダーをタブで開けます）。詳細表示は複数の列で並べ替えられます（2つ目の見出しを <kbd>Shift</kbd>+クリック）。サムネイルはディスクに保存されるので、フォルダーは2回目から速く開きます（設定 › ファイル）。Git の状態の列。フォルダーサイズはオンデマンド: 「サイズを計算」をクリックすると、再起動後も覚えており、ディスク上のサイズを表示できます。フォルダーまたはドライブの「ディスク使用量を表示」は、場所を取っているものを大きい順に一覧し、クリックして辿れるツリーマップと並べて表示し、中身が同じファイルを見つけて、余分なコピーを1つずつ残してごみ箱に送れます。ライブラリやギャラリーなどの仮想フォルダーは rustyfiles で開き、Windows が「この PC」に一覧するデバイス（USB 接続の電話や Phone Link）はホーム画面の「デバイス」に現れます。Windows が認識するクラウドフォルダー（OneDrive、Proton Drive、Dropbox、MEGA など）はサイドバーにあります。
+**ブラウズ。** タブはドラッグして並べ替えたり、新しいウィンドウに出したりできます。タブは固定でき、名前を付けられます。ウィンドウのタブを、分割ペインを含めて名前付きのセッションとして保存し、後で開き直せます。新しいタブはホームか、今いるフォルダーで開きます（設定 › タブとウィンドウ）。デュアルペイン。詳細、グリッド、一覧、列の表示（一覧は Explorer と同じく列ごとに埋められます）、画像をそれぞれの縦横比で並べるフォト表示（<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>）、Explorer のコンパクト表示のようなコンパクト項目、グループ化、プレビューペイン、検索、色タグ、Shelf、ライブラリ、ネットワーク共有、FTP と SFTP（サーバーのフォルダーをタブで開けます）。詳細表示は複数の列で並べ替えられます（2つ目の見出しを <kbd>Shift</kbd>+クリック）。サムネイルはディスクに保存されるので、フォルダーは2回目から速く開きます（設定 › システム › パフォーマンス）。Git の状態の列。フォルダーサイズはオンデマンド: 「サイズを計算」をクリックすると、再起動後も覚えており、ディスク上のサイズを表示できます。フォルダーまたはドライブの「ディスク使用量を表示」は、場所を取っているものを大きい順に一覧し、クリックして辿れるツリーマップと並べて表示し、中身が同じファイルを見つけて、余分なコピーを1つずつ残してごみ箱に送れます。ライブラリやギャラリーなどの仮想フォルダーは rustyfiles で開き、Windows が「この PC」に一覧するデバイス（USB 接続の電話や Phone Link）はホーム画面の「デバイス」に現れます。Windows が認識するクラウドフォルダー（OneDrive、Proton Drive、Dropbox、MEGA など）はサイドバーにあります。
 
-**ファイル。** 名前の変更、コピー、移動、ごみ箱への削除、フォルダーの平坦化について、元に戻すとやり直しができます。一括名前変更。もう一方のペインへの複製、コピー、移動。コピーしたテキストや画像を新しいファイルとして貼り付け。Send to を含む Explorer のコンテキストメニュー全体、Explorer、デスクトップ、ブラウザー、Outlook とのドラッグ＆ドロップ、そしてタブ、固定したフォルダー、フォルダー、プログラムへのドロップ先。ファイルを他のコンピューターに送るには [Ferry](#ferry) を、ダウンロードには [HyperDownload](#hyperdownload) を使います。
+**ファイル。** 名前の変更、コピー、移動、ごみ箱への削除、フォルダーの平坦化について、元に戻すとやり直しができます。一括名前変更。もう一方のペインへの複製、コピー、移動。コピーしたテキストや画像を新しいファイルとして貼り付け。2つのペインのフォルダーの比較（<kbd>Shift</kbd>+<kbd>F2</kbd>）: もう一方のフォルダーにないもの、そちらのほうが新しいもの、古いもの、サイズの違うものに印が付き、「相違点を選択」でコピーすべきものを選択でき、「ペインの内容も比較する」でまだ同じに見えるファイルの中身を読んで比べます。2秒以内の時刻の差は同じとみなします（FAT は2秒単位でしか記録しません）。ただし FAT や exFAT のドライブは現地時刻で記録することがあり、夏時間の切り替え前にコピーしたファイルが1時間新しく、または古く見えることがあります。Send to を含む Explorer のコンテキストメニュー全体、Explorer、デスクトップ、ブラウザー、Outlook とのドラッグ＆ドロップ、そしてタブ、固定したフォルダー、フォルダー、プログラムへのドロップ先。ファイルを他のコンピューターに送るには [Ferry](#ferry) を、ダウンロードには [HyperDownload](#hyperdownload) を使います。
 
 **書庫。** ZIP、7z、RAR、tar 系、ISO をフォルダーのように開きます。パスワード付きの ZIP、7z、RAR も含みます。ZIP、7z、tar の中では追加、削除、名前変更ができます。ZIP、7z、tar.zst の作成はどのコアでも可能です。読み取りは自前の純 Rust エンジン [rarchive](https://github.com/gelenmedya/rarchive)（[crates.io にも](https://crates.io/crates/rarchive)）で行い、1.3 GB の WinRAR 書庫を UnRAR の10倍速くデコードします。
 
-**変換。** 右クリック › 変換は、画像（JPEG、PNG、WebP、AVIF、GIF、ICO、JPEG XL、SVG、入力にはカメラの RAW も）、音声（MP3、AAC、FLAC、WAV、AIFF、OGG、入力には Opus も）、動画（MP4、音声のみ、アニメーション GIF、1コマを画像に）、ドキュメント（Markdown、HTML、テキストから PDF と DOCX へ、画像を1つの PDF に、PDF のページを画像に）、表（CSV、TSV、XLSX、ODS、JSON、HTML、Markdown）、書庫（ZIP、7z、tar.zst へ）を、元のファイルの隣に別の形式で書き出します。コードは自前で、AAC と動画には Windows 自身のエンコーダーを使います。ファイルを中クリックすると、変換できる形式のリングが開きます。<kbd>Shift</kbd>+クリックで形式のオプション（品質、ビットレートなど）を尋ね、既定として保持することもできます。`rustyfiles convert <ファイル> --to <形式>` でターミナルからも同じことができます。
+**変換。** 右クリック › 変換は、画像（JPEG、PNG、WebP、AVIF、GIF、ICO、JPEG XL、SVG、入力にはカメラの RAW も）、音声（MP3、AAC、FLAC、WAV、AIFF、OGG、入力には Opus も）、動画（MP4、音声のみ、アニメーション GIF、1コマを画像に）、ドキュメント（Markdown、HTML、テキストから PDF と DOCX へ、DOCX、ODT、EPUB から PDF、テキスト、Markdown、HTML へ、画像を1つの PDF に、PDF のページを画像に）、表（CSV、TSV、XLSX、ODS、JSON、HTML、Markdown）、書庫（ZIP、7z、tar.zst へ）を、元のファイルの隣に別の形式で書き出します。コードは自前で、AAC と動画には Windows 自身のエンコーダーを使います。ファイルを中クリックすると、変換できる形式のリングが開きます。<kbd>Shift</kbd>+クリックで形式のオプション（品質、ビットレートなど）を尋ね、既定として保持することもできます。`rustyfiles convert <ファイル> --to <形式>` でターミナルからも同じことができます。
 
-**Windows。** 任意で既定のファイルマネージャーに: フォルダー、<kbd>Win</kbd>+<kbd>E</kbd>、この PC、ごみ箱が rustyfiles で開きます。任意で、他のアプリの「開く」「保存」「フォルダーの選択」ダイアログも rustyfiles で開けます（設定 › 詳細設定）。そこにあるピンのボタンで、アプリごとに開始フォルダーを保持できます。フォトや他の Store アプリで開いた写真や動画は、そのフォルダーと一緒に来るので、前へ・次へが機能します。Explorer の `/select,` と `shell:` のパスも動きます。Mica、ダークモード、システムのアクセントカラー。ゲームやレンダリングが GPU を使い切ると、描画は CPU に移り、ちらつきなく戻ります。設定は12のカテゴリーに分かれ、ホームのクイックセットアップは rustyfiles を最も活かす項目をワンクリックで並べます。スクリーンリーダーは、ファイル一覧、タブ、サイドバー、ツールバー、「開く」「保存」ウィンドウを読み上げます。
+**Windows。** 任意で既定のファイルマネージャーに: フォルダー、<kbd>Win</kbd>+<kbd>E</kbd>、この PC、ごみ箱が rustyfiles で開きます。任意で、他のアプリの「開く」「保存」「フォルダーの選択」ダイアログも rustyfiles で開けます（設定 › rustyfiles と Windows）。そこにあるピンのボタンで、アプリごとに開始フォルダーを保持できます。フォトや他の Store アプリで開いた写真や動画は、そのフォルダーと一緒に来るので、前へ・次へが機能します。Explorer の `/select,` と `shell:` のパスも動きます。Mica、ダークモード、システムのアクセントカラー。ゲームやレンダリングが GPU を使い切ると、描画は CPU に移り、ちらつきなく戻ります。設定は12のカテゴリーに分かれ、ホームのクイックセットアップは rustyfiles を最も活かす項目をワンクリックで並べます。スクリーンリーダーは、ファイル一覧、タブ、サイドバー、ツールバー、「開く」「保存」ウィンドウを読み上げます。
 
-**アドレスバーのコマンド。** Explorer と同じく、<kbd>Ctrl</kbd>+<kbd>L</kbd> を押し、`cmd`、`powershell`、`wt`、`code .` と入力して <kbd>Enter</kbd> を押します。その文字列は最初に場所（パス、ドライブ、`%VAR%`、`shell:`）として解釈されます。開いているフォルダーにその名前のフォルダーやファイルがあれば、そちらが常に優先されます。そのような場所がない場合にだけ、最初の語を名前を指定して実行のように、プログラムとして探し、開いているフォルダーで起動します。補完からは何も起動せず、管理者権限も求めません。設定 › ファイルとフォルダー › 動作のスイッチで無効にできます。
+**アドレスバーのコマンド。** Explorer と同じく、<kbd>Ctrl</kbd>+<kbd>L</kbd> を押し、`cmd`、`powershell`、`wt`、`code .` と入力して <kbd>Enter</kbd> を押します。その文字列は最初に場所（パス、ドライブ、`%VAR%`、`shell:`）として解釈されます。開いているフォルダーにその名前のフォルダーやファイルがあれば、そちらが常に優先されます。そのような場所がない場合にだけ、最初の語を名前を指定して実行のように、プログラムとして探し、開いているフォルダーで起動します。補完からは何も起動せず、管理者権限も求めません。設定 › 外観 › ツールバーとアドレスバーのスイッチで無効にできます。
 
 **整理。** フォルダー用のルール: 名前、拡張子、種類、サイズ、経過時間の条件と、1つの動作（移動、テンプレートから作ったフォルダーへの移動、名前の変更、ごみ箱）。手動の実行はすべての手順をプレビューに示し、「適用」まで何も動かしません。実行は元に戻せます。完全に削除されるものも、上書きされるものもありません。自動で動くルールは既定でオフです。
 
 **検索。** クイック検索（<kbd>Alt</kbd>+<kbd>Space</kbd>）は、アプリ、ファイルとフォルダー、ブラウザーのブックマーク、Windows の設定ページを見つけます。よく開くものが先に来て、同じ文字で前に選んだものが最初の行になります。
 
-**言語。** 49 の言語があり、システムの表示言語に従います（または設定 › 全般で選択）。インターフェースは日本語と英語で書かれています。ほかの言語は Files コミュニティの表現から始まり、そこから機械翻訳されています。右から左に読む名前とテキストは右から左に表示されます（@ialhabbal のおかげ）。インターフェース自体はまだ左右反転していません。修正は歓迎します。各言語は `crates/rf-app/locales/` にある1つの JSON ファイルです。
+**言語。** 49 の言語があり、システムの表示言語に従います（または設定 › システムで選択）。インターフェースはトルコ語と英語で書かれています。ほかの言語は Files コミュニティの表現から始まり、そこから機械翻訳されています。右から左に読む名前とテキストは右から左に表示されます（@ialhabbal のおかげ）。アラビア語、ヘブライ語、ペルシア語では、Dock の島を除いてウィンドウも左右反転し、どちら側にするかは自分で選べます。修正は歓迎します。各言語は `crates/rf-app/locales/` にある1つの JSON ファイルです。
 
 </details>
 
@@ -278,11 +280,11 @@ rustyfiles はローカルドライブの名前インデックスを保持し、
 
 ## DirectLook
 
-ファイルを選択して <kbd>Space</kbd> を押すと、動画と音声は専用のプレイヤーで、画像、テキストとコード、書庫の中身、そしてそれ以外のものは詳細カードで表示されます。フォルダーを開いたままで矢印キーを使えば、フォルダー内を移動できます。2つのファイルを選んで <kbd>Space</kbd> を押すと比較できます。テキストは選択してコピーできます。独立したプログラムとして動くので、重い動画がファイルマネージャーを重くすることはありません。有効にすると、Explorer やデスクトップでも動きます（設定 › DirectLook）。
+ファイルを選択して <kbd>Space</kbd> を押すと、動画と音声は専用のプレイヤーで、画像、テキストとコード、書庫の中身、そしてそれ以外のものは詳細カードで表示されます。フォルダーを開いたままで矢印キーを使えば、フォルダー内を移動できます。2つのファイルを選んで <kbd>Space</kbd> を押すと比較できます。テキストは選択してコピーできます。独立したプログラムとして動くので、重い動画がファイルマネージャーを重くすることはありません。有効にすると、Explorer やデスクトップでも動きます（設定 › プレビュー）。
 
 ## Ferry
 
-同じネットワーク上の他のコンピューターにあるrustyfilesへ、ファイルとフォルダーを送れます。AirDrop のように: 右クリック › **Ferry で送る**。設定 › Ferry で有効にするまでオフです。
+同じネットワーク上の他のコンピューターにあるrustyfilesへ、ファイルとフォルダーを送れます。AirDrop のように: 右クリック › **Ferry で送る**。設定 › アドオン › Ferry で有効にするまでオフです。
 
 <img alt="設定 › Ferry。近くの2台のデバイス、測定済みの速度が出ているペア済みの Windows PC と、推定速度の MacBook。Windows の通知が MacBook からのファイルを受け入れるか尋ねており、ステータスバーには 61 パーセントの転送が表示されている" src="ferry.png" width="100%">
 
@@ -318,7 +320,7 @@ rustyfiles 独自のダウンロードマネージャーで、アドオンです
 
 ## Windows: HyperGlass（GPU 専用）、Dock とデスクトップ
 
-既定ではオフで、それぞれに専用のスイッチがあります。Dock とデスクトップはもう実験的ではありません。下で説明するシェルモードはまだ実験的です。見つけたことを報告してください。rustyfiles の4つの動かし方（設定 › 全般 › rustyfiles の動かし方）のうち3つでは、Explorer は下で動き続け、Windows のものはディスク上で削除も置き換えもされません。4つ目の Windows シェルとしての rustyfiles（実験的） は、サインイン時に Explorer を起動しません。問題が起きたときは小さな番人が Explorer を戻し、アンインストールすればすべて元に戻ります。
+既定ではオフで、それぞれに専用のスイッチがあります。Dock とデスクトップはもう実験的ではありません。下で説明するシェルモードはまだ実験的です。見つけたことを報告してください。rustyfiles の4つの動かし方（設定 › rustyfiles と Windows › rustyfiles の動作方法）のうち3つでは、Explorer は下で動き続け、Windows のものはディスク上で削除も置き換えもされません。4つ目の Windows シェルとしての rustyfiles（実験的） は、サインイン時に Explorer を起動しません。問題が起きたときは小さな番人が Explorer を戻し、アンインストールすればすべて元に戻ります。
 
 <img alt="rustyfiles の Dock が下部にあるデスクトップ（3つのアイランド: スタートと検索、固定と実行中のアプリ、トレイと時計）。左には Dock のスタートパネルが開き、固定したアプリと最近のファイルが表示されている。中央には adobe で見つかったアプリを表示する HyperSearch。右にはコントロールセンターがあり、Wi-Fi、Bluetooth、イーサネット、再生中の曲、音量と明るさがある" src="shell.png" width="100%">
 
@@ -327,12 +329,12 @@ rustyfiles 独自のダウンロードマネージャーで、アドオンです
 <details>
 <summary><b>各部分の役割</b></summary>
 
-- **HyperGlass**（設定 › 外観）は5つ目の背景です。ウィンドウの背景がガラスになり、その後ろにあるものを曲げてすりガラスにします。
-- **Dock**（設定 › Dock、1つのスイッチ）は、Windows のタスクバーの代わりに、各モニターの下部に3つのガラスのアイランドを置きます。独自のスタートパネルと検索、ウィンドウのプレビュー付きの実行中と固定のアプリ、トレイのアイコン、コントロールセンター、通知パネルです。オンの間は、Windows キーを1回押すと Dock のスタートが開き、<kbd>Alt</kbd>+<kbd>Tab</kbd> で Dock の切り替えが開きます。Dock をオフにすると Windows のものが戻ります。
+- **HyperGlass**（設定 › 外観 › ガラスと透明度）は5つ目の背景です。ウィンドウの背景がガラスになり、その後ろにあるものを曲げてすりガラスにします。GPU 専用です。CPU で描画しているときや、Direct3D 11 のないグラフィックスカードでは、代わりに Acrylic が使われます。
+- **Dock**（設定 › Dock とデスクトップ、1つのスイッチ）は、Windows のタスクバーの代わりに、各モニターの下部（お好みで別の端）に3つのガラスのアイランドを置きます。独自のスタートパネルと検索、ウィンドウのプレビュー付きの実行中と固定のアプリ、トレイのアイコン、コントロールセンター、通知パネルです。オンの間は、Windows キーを1回押すと Dock のスタートが開き、<kbd>Alt</kbd>+<kbd>Tab</kbd> で Dock の切り替えが開きます。Dock をオフにすると Windows のものが戻ります。
 - **rustyfiles が描くデスクトップ**は Dock と一緒に来ます。壁紙とアイコンがあり、角を丸くするオプションがあります。
-- **Dock のスタイル**（設定 › Dock）: 別々の島か1本のバーか。アプリをスタートと検索のすぐ隣に置くこともできます。
-- **HyperIsland**（設定 › Dock › HyperIsland、既定ではオフ）: 真ん中の島の上にカプセルが現れて、いま変わったことを見せます。音量、明るさ、始まった曲（シークバー付き）、ヘッドセット、充電器、キーボードの言語、安全に取り外せる USB ドライブ、そして時間のかかるコピー、移動、ダウンロードとその進み具合です。
-- **絵文字パネルとクリップボードの履歴。** <kbd>Win</kbd>+<kbd>.</kbd> で、絵文字、顔文字、記号の独自パネルが開きます。お使いの言語で検索でき、テーマとウィンドウの素材に合わせて表示されます。シェルモードでは <kbd>Win</kbd>+<kbd>V</kbd> でクリップボードの履歴が表示され、コピーした画像にはそれぞれ小さなサムネイルが付きます。設定 › キーボードとマウス › ショートカット でオンにします。
+- **Dock のスタイル**（設定 › Dock とデスクトップ › Dock の見た目）: 別々の島か1本のバーか。アプリをスタートと検索のすぐ隣に置くこともできます。
+- **HyperIsland**（設定 › Dock とデスクトップ › アプリ、既定ではオフ）: 真ん中の島の上にカプセルが現れて、いま変わったことを見せます。音量、明るさ、始まった曲（シークバー付き）、ヘッドセット、充電器、キーボードの言語、安全に取り外せる USB ドライブ、そして時間のかかるコピー、移動、ダウンロードとその進み具合です。
+- **絵文字パネルとクリップボードの履歴。** <kbd>Win</kbd>+<kbd>.</kbd> で、絵文字、顔文字、記号の独自パネルが開きます。お使いの言語で検索でき、テーマとウィンドウの素材に合わせて表示されます。シェルモードでは <kbd>Win</kbd>+<kbd>V</kbd> でクリップボードの履歴が表示され、コピーした画像にはそれぞれ小さなサムネイルが付きます。設定 › キーボードとマウス › どこでも使えるショートカット でオンにします。
 - **シェルとして。** Explorer がなくても <kbd>Win</kbd>+<kbd>R</kbd>、<kbd>Win</kbd>+<kbd>I</kbd>、<kbd>Win</kbd>+<kbd>Space</kbd> が動き、Windows の設定が開き、スクリーンショットは <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>、コントロールセンターのボタン、または `rustyfiles --snip` で撮れます。その通知は、Windows 自身の OCR で読み取った画像内の文字をコピーできます。
 - **HyperMouse**（既定ではオフ）: ポインターの動きがぼやけ、マウスを振るとポインターが大きくなります。
 - **すべてのモニターの明るさ。** Windows は、ノートPCの画面にしかスライダーを持っていません。Dock のコントロールセンターは、モニターごとにスライダーを持ちます。外部モニターは DDC/CI で設定します。過去15年のほとんどのデスクトップモニターは、DisplayPort、HDMI、DVI 上でこれを話します。モニターにスライダーがない場合は、そのモニター自身のメニューで DDC/CI がオンかを確認してください。一部のドックや KVM スイッチ、アダプターはこれを通しません。
@@ -349,7 +351,7 @@ rustyfiles 独自のダウンロードマネージャーで、アドオンです
 
 ## インストール
 
-> **rustyfiles は、このリポジトリの Releases、[rustyfiles.com](https://rustyfiles.com)、Scoop、[SourceForge](https://sourceforge.net/projects/rustyfiles/) からのみダウンロードしてください。** rustyfiles.org などの似たサイトは私たちのものではありません。rustyfiles.org は隠れた暗号資産マイナー入りのコピーを配布しています（[#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)）。
+> **rustyfiles は、このリポジトリの Releases、[rustyfiles.com](https://rustyfiles.com)、Scoop、Homebrew、[SourceForge](https://sourceforge.net/projects/rustyfiles/) からのみダウンロードしてください。** rustyfiles.org などの似たサイトは私たちのものではありません。rustyfiles.org は隠れた暗号資産マイナー入りのコピーを配布しています（[#1204](https://github.com/gelenmedya/rustyfiles/issues/1204)）。
 
 **Windows。** [rustyfiles-win-Setup.exe をダウンロード](https://github.com/gelenmedya/rustyfiles/releases/latest/download/rustyfiles-win-Setup.exe)（約 50 MB）して開きます。Windows に「Windows によって PC が保護されました」と表示されたら、**詳細情報** をクリックしてから **実行** をクリックしてください。インストーラーはまだコード署名されておらず、すべてのリリースは [VirusTotal](https://www.virustotal.com) でスキャンされています（レポートはリリースノートの末尾にリンクされています）。rustyfiles は自動で開き、スタートメニューに入ります。管理者パスワードは不要で、更新はバックグラウンドで静かにインストールされます。
 
@@ -372,7 +374,7 @@ scoop install rustyfiles/rustyfiles
 
 **ポータブル版または ARM64 版:** ポータブルの zip と ARM64 版インストーラー（`rustyfiles-win-arm64-Setup.exe`）が [Releases](https://github.com/gelenmedya/rustyfiles/releases) ページにあります。Windows 11 を推奨します。Windows 10 でも動作しますが、テストは少なめで、Mica など Windows 11 の一部の見た目は無地になります。Linux パッケージ（.deb、.rpm、AppImage、x86-64 と ARM 向け）も同じページにあります。[Linux（ベータ版）](#linuxベータ版)をご覧ください。
 
-**rustyfiles でフォルダーと <kbd>Win</kbd>+<kbd>E</kbd>:** 設定 › 詳細設定 › 既定のファイルマネージャーとして設定 をオンにします。いつでもオフにできます。
+**rustyfiles でフォルダーと <kbd>Win</kbd>+<kbd>E</kbd>:** 設定 › rustyfiles と Windows › **フォルダー、Win+E、エクスプローラーを rustyfiles で開く** をオンにします。いつでもオフにできます。
 
 **アンインストール**は、Windows の設定 › アプリから、ほかのアプリと同じように行います。rustyfiles が変更したものはすべて File Explorer に戻ります。
 
@@ -380,6 +382,16 @@ scoop install rustyfiles/rustyfiles
 
 ```powershell
 Remove-Item -Recurse "HKCU:\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}", "HKCU:\Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}"
+```
+
+**ウイルス対策ソフトが rustyfiles のファイルを削除した後、フォルダーがまったく開かなくなった**（"Windows cannot access the specified device, path, or file"）? フォルダーを rustyfiles に渡す登録が残っていて、もう存在しないプログラムを指しています。PowerShell を開き（Win+R、`powershell`）、フォルダーをエクスプローラーに戻してください:
+
+```powershell
+Remove-Item -Recurse "HKCU:\Software\Classes\Folder\shell\open", "HKCU:\Software\Classes\Folder\shell\explore", "HKCU:\Software\Classes\rustyfiles.Archive" -ErrorAction SilentlyContinue
+if ((Get-ItemProperty "HKCU:\Software\Classes\Directory\shell\open\command" -ErrorAction SilentlyContinue)."(default)" -like "*rustyfiles*") {
+    Remove-Item -Recurse "HKCU:\Software\Classes\Directory\shell\open"
+    reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+}
 ```
 
 </details>
@@ -418,6 +430,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>1</kbd> … <kbd>6</kbd> | 詳細、グリッド、列、カード、一覧、フォト |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>、<kbd>F6</kbd> | デュアルペイン、ペインの切り替え |
 | <kbd>Shift</kbd>+<kbd>F5</kbd> / <kbd>Shift</kbd>+<kbd>F6</kbd> | もう一方のペインへコピー、移動 |
+| <kbd>Shift</kbd>+<kbd>F2</kbd> | 2つのペインを比較 |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> | 複製 |
 | <kbd>Alt</kbd>+<kbd>P</kbd>、<kbd>Ctrl</kbd>+<kbd>B</kbd> | プレビューペイン、サイドバー |
 | <kbd>Space</kbd> | DirectLook |
@@ -425,7 +438,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | 元に戻す、やり直し |
 | <kbd>Ctrl</kbd>+<kbd>H</kbd> | 隠し項目を表示 |
 
-どのショートカットも、設定 › 操作 で変更できます。コマンドをクリックしてから、新しいキーを押してください。
+どのショートカットも、設定 › キーボードとマウス で変更できます。コマンドをクリックしてから、新しいキーを押してください。
 
 </details>
 
@@ -446,8 +459,7 @@ cd rustyfiles
 | `crates/rustdecoder` | 自前の動画エンジン、作業中: MP4/MOV と MKV/WebM。H.264、HEVC、VP9、AV1 は D3D11 Video を通してグラフィックスカードでデコードし、そのテストでは ffmpeg / dav1d とビット単位で一致。ProRes と DNxHR は CPU で。音声と A/V の同期（[設計](../design/rustdecoder.md)） |
 | `macos/`、`crates/rf-mac` | macOS アプリ（AppKit）と Rust コアへのブリッジ |
 
-Windows のインターフェースは [GPUI](https://gpui.rs) で作られています。Zed エディターを支えるフレームワークです。その Windows 層は、GPU/CPU の切り替えを加えたフォークです:
-[gelenmedya/gpui-pre-windows](https://github.com/gelenmedya/gpui-pre-windows)。
+Windows のインターフェースは [GPUI](https://gpui.rs) で作られています。Zed エディターを支えるフレームワークです。私たち自身のフォークを通して使っており、フォークで加えたものはその FORK.md にあります: [gelenmedya/rf-gpui](https://github.com/gelenmedya/rf-gpui)。
 
 </details>
 
@@ -459,7 +471,7 @@ Windows のインターフェースは [GPUI](https://gpui.rs) で作られて�
 | `RUSTYFILES_RENDERER` = `gpu`、`cpu` または `auto` | ウィンドウを描く場所を強制する |
 | `RUSTYFILES_CONFIG_DIR` = フォルダー | 設定を別のフォルダーに保存する（ポータブル利用） |
 | `RUSTYFILES_MULTI_INSTANCE=1` | 同時に複数起動することを許可する（テスト用） |
-| `RUSTYFILES_FRAME_LOG=1` | フレーム時間を記録する |
+| `GPUI_FRAME_LOG` = ファイル | フレーム時間をそのファイルに記録する |
 | `RUSTYFILES_LOOK_TRACE=1` | DirectLook の時間を stderr に記録する |
 | `RUSTYFILES_MUTE=1` | DirectLook を無音で再生する（テスト用） |
 
@@ -475,7 +487,7 @@ rustyfiles は AI のコーディングツールで書かれています。そ�
 それを誠実に保つもの:
 
 - **テスト。** すべての変更をプッシュする前に、4,000 を超える自動テストが走ります。
-- **計測。** 速度の数値は、アプリに組み込まれたテスト（設定 › 速度テスト）から取ったもので、誰でも自分のマシンで確かめられます。
+- **計測。** 速度の数値は、アプリに組み込まれたテスト（設定 › システム › 診断）から取ったもので、誰でも自分のマシンで確かめられます。
 - **報告。** バグは、それを使う人たちから届きます。各 issue には返信があり、修正は公開された場で行われ、報告者は閉じる前に試すよう頼まれます。
 - **コード。** そのすべてが MIT ライセンスの下でここにあり、読んで判断できます。
 
@@ -516,6 +528,7 @@ rustyfiles は無料で、これからも無料です。次の方々が [GitHub 
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## 謝辞
 

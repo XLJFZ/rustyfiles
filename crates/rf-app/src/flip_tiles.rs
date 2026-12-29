@@ -145,12 +145,17 @@ fn current(serial: u64, cx: &mut App) -> Option<&mut Hovered> {
 
 fn pointer_moved(path: &Path, x: f32, cx: &mut App) {
     let Some(h) = cx.default_global::<State>().hovered.as_mut().filter(|h| h.path == path) else { return };
+    let before = h.step();
     h.pointer = x;
     if !h.open {
         return;
     }
+    let slides = !h.none && h.step() != before;
     let serial = h.serial;
     next_frame(serial, cx);
+    if slides {
+        crate::hover_tip::slide(cx);
+    }
 }
 
 impl Hovered {

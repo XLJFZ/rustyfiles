@@ -2,7 +2,9 @@
 //! own region is the usual answer, but a Chinese, Japanese or Korean archive opened on a PC of another region then shows
 //! mojibake (issue 5201). All the names together mostly tell.
 
-use encoding_rs::{BIG5, EUC_KR, Encoding, GBK, SHIFT_JIS};
+use encoding_rs::{
+    BIG5, EUC_KR, Encoding, GBK, SHIFT_JIS, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257, WINDOWS_1258,
+};
 
 /// Reads a name in the code page that was found; `None` when its bytes don't fit it.
 pub type Decoder = Box<dyn Fn(&[u8]) -> Option<String> + Send + Sync>;
@@ -45,6 +47,29 @@ pub fn east_asian(page: u32, name: &[u8]) -> Option<String> {
     decode(enc, name)
 }
 
+/// `text` in one of Windows' ANSI pages (1250 to 1258) or in 932, 936, 949 or 950; `None` for any other page, and when the page lacks
+/// one of its letters. For the password of a ZIP made on Windows (issue 6662).
+pub fn encode(page: u32, text: &str) -> Option<Vec<u8>> {
+    let enc = match page {
+        932 => SHIFT_JIS,
+        936 => GBK,
+        949 => EUC_KR,
+        950 => BIG5,
+        1250 => WINDOWS_1250,
+        1251 => WINDOWS_1251,
+        1252 => WINDOWS_1252,
+        1253 => WINDOWS_1253,
+        1254 => WINDOWS_1254,
+        1255 => WINDOWS_1255,
+        1256 => WINDOWS_1256,
+        1257 => WINDOWS_1257,
+        1258 => WINDOWS_1258,
+        _ => return None,
+    };
+    let (bytes, _, lacks) = enc.encode(text);
+    (!lacks).then(|| bytes.into_owned())
+}
+
 fn decode(enc: &'static Encoding, name: &[u8]) -> Option<String> {
     enc.decode_without_bom_handling_and_without_replacement(name).map(|s| s.into_owned())
 }
@@ -81,6 +106,15 @@ mod tests {
         let names: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
         let d = guess(&names)?;
         names.iter().map(|n| d(n)).collect()
+    }
+
+    #[test]
+    fn writes_a_password_in_the_page_of_a_region() {
+        for (page, text, bytes) in [(1250, "zażółć", &b"za\xBF\xF3\xB3\xE6"[..]), (1251, "пароль", b"\xEF\xE0\xF0\xEE\xEB\xFC"), (1254, "şifre", b"\xFEifre"), (936, "密码", b"\xC3\xDC\xC2\xEB")] {
+            assert_eq!(encode(page, text).as_deref(), Some(bytes), "{page}");
+        }
+        assert_eq!(encode(1252, "zażółć"), None, "a letter that the page lacks is never replaced by another");
+        assert_eq!(encode(852, "zażółć"), None, "an OEM page is not one of these");
     }
 
     #[test]

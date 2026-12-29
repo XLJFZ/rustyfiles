@@ -13,7 +13,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::status_order::{self, Status};
 
 use crate::settings::{self, Settings};
-use crate::settings_view::{card_body, shell, switch};
+use crate::settings_view::{card_body, note_choices, shell, switch};
 use crate::t;
 use crate::theme::Palette;
 
@@ -88,6 +88,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
     let last = order.len() - 1;
     // (the battery's row only on a machine that has a battery; the others keep their places in the whole order)
     let battery = rf_win::sysstatus::power::read().present;
+    note_choices(order.iter().filter(|w| **w != Status::Battery || battery).map(|w| name(*w)));
     let rows = order.into_iter().enumerate().filter(move |(_, w)| *w != Status::Battery || battery).map(|(i, which)| {
         let shown = !status_order::is_hidden(&s.dock_status_hidden, which);
         let key = which.key();

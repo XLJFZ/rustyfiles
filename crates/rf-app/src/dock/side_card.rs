@@ -12,7 +12,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::size_live as live;
 
 use crate::settings::{self, Settings};
-use crate::settings_view::{SliderSpec, button, card as setting_card, hg_focus, slider_dragged, slider_for, slider_frozen, switch};
+use crate::settings_view::{SliderDefault, SliderSpec, button, card as setting_card, hg_focus, slider_dragged, slider_frozen, slider_with_default, switch};
 use crate::t;
 use crate::theme::Palette;
 
@@ -23,6 +23,8 @@ const ID_OTHER_SIZE: usize = 8;
 const MIN_PCT: u8 = (live::MIN / 10) as u8;
 const MAX_PCT: u8 = (live::MAX / 10) as u8;
 const STEP_PCT: u8 = (live::STEP / 10) as u8;
+/// What "Sıfırla" and a double click on the slider go back to.
+const USUAL_PCT: u8 = 100;
 
 fn pct_to_pos(val: u8) -> u8 {
     let clamped = val.clamp(MIN_PCT, MAX_PCT);
@@ -116,15 +118,16 @@ fn follower_card(p: &Palette, s: &Settings, f: Follower, cx: &mut App) -> AnyEle
             }),
             release: Some(Rc::new(|cx| settings::update(cx, |_| {}))),
         };
-        slider_for(spec, p, pos, focus, dragging)
+        let usual = SliderDefault { at: pct_to_pos(USUAL_PCT), words: crate::i18n::pct(f32::from(USUAL_PCT)).to_string(), back: None };
+        slider_with_default(spec, Some(usual), p, pos, focus, dragging)
     } else {
         slider_frozen(p, pos, live::POSITIONS)
     };
 
     let reset_btn: AnyElement = if slider_live {
         button(f.reset_id, p, t!("Sıfırla"), move |_, cx| {
-            if (f.size)(cx.global::<Settings>()) != 100 {
-                settings::update(cx, move |s| (f.set_size)(s, 100));
+            if (f.size)(cx.global::<Settings>()) != USUAL_PCT {
+                settings::update(cx, move |s| (f.set_size)(s, USUAL_PCT));
             }
         })
     } else {
@@ -204,5 +207,9 @@ mod tests {
             assert_eq!(pos_to_pct(pos), pct);
         }
         assert_eq!(pct_to_pos(super::MAX_PCT), super::live::POSITIONS);
+        // what a double click gives back is the settings' own default
+        let d = crate::settings::Settings::default();
+        assert_eq!((d.dock_side_size, d.dock_other_size), (super::USUAL_PCT, super::USUAL_PCT));
+        assert_eq!(pos_to_pct(pct_to_pos(super::USUAL_PCT)), super::USUAL_PCT);
     }
 }

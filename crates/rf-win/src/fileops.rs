@@ -125,6 +125,30 @@ pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, flags: u32) -> anyhow::R
     shell_copy_by(sources, dest_dir, move || new_op(flags))
 }
 
+/// Copies `sources` into `dest_dir` with the shell's engine and its own windows: a protected folder brings Windows' question for
+/// administrator rights. `false`: the user said no there, which needs no message of ours.
+pub fn copy_asking(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
+    needs_shell(Op::Copy)?;
+    let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
+    engine(Op::Copy, move |life| {
+        let op = new_op(FOFX_SHOWELEVATIONPROMPT.0)?;
+        let dest = item(&dest_dir)?;
+        for s in &sources {
+            unsafe { op.CopyItem(&item(s)?, &dest, PCWSTR::null(), None)? };
+            life.beat();
+        }
+        match perform_tracked(&op, quiet_tracker(), life) {
+            Err(e) if said_no(&e) => Ok(false),
+            r => r,
+        }
+    })
+}
+
+/// Whether the shell's engine ended because the user answered "Cancel" or "No" (ERROR_CANCELLED, COPYENGINE_E_USER_CANCELLED).
+fn said_no(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<windows::core::Error>().is_some_and(|e| matches!(e.code().0 as u32, 0x8007_04C7 | 0x8027_0000))
+}
+
 fn shell_copy_by(sources: &[PathBuf], dest_dir: &Path, make: impl FnOnce() -> anyhow::Result<IFileOperation> + Send + 'static) -> anyhow::Result<()> {
     needs_shell(Op::Copy)?;
     let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
@@ -659,16 +683,12 @@ pub fn rename_back(path: &Path, new_name: &str) -> anyhow::Result<bool> {
     // The shell would rename the item beside it, or give the item another name than the one asked for (an undo gives `Notes.` back)
     let to = path.with_file_name(new_name);
     if look_alike(path) || crate::wide::trailing_dot_or_space(&to).is_some() {
-        return match rename_no_replace(path, &to) {
-            Err(e) if e.raw_os_error().is_some_and(|c| in_use(windows::Win32::Foundation::WIN32_ERROR(c as u32).to_hresult())) => Err(InUse.into()),
-            r => Ok(r.map(|()| true)?),
-        };
+        return rename_directly(path, &to);
     }
     if guard::plan(Op::Rename, guard::shell_present()) == Plan::Own {
         // no shell: the same rename as a plain file call, failing instead of replacing; the app's own undo list records it as before
         log::info!("rename: no shell window, renaming directly");
-        rename_no_replace(path, &to)?;
-        return Ok(true);
+        return rename_directly(path, &to);
     }
     // First with the shell's error windows off: an item another program holds comes back as `InUse`, and the app says so in its own
     // window, naming the programs (Windows' "Folder In Use" came up instead of ours). Any other failure (a folder
@@ -689,6 +709,15 @@ pub fn rename_back(path: &Path, new_name: &str) -> anyhow::Result<bool> {
             let (path, new_name) = (path.to_path_buf(), new_name.to_string());
             engine(Op::Rename, move |life| rename_op(&path, &new_name, 0, quiet_tracker(), life))
         }
+    }
+}
+
+/// [`rename_no_replace`], with an item another program holds as [`InUse`], as the shell's way reports it: without Explorer, F2 on
+/// such a folder did nothing and said nothing.
+fn rename_directly(path: &Path, to: &Path) -> anyhow::Result<bool> {
+    match rename_no_replace(path, to) {
+        Err(e) if e.raw_os_error().is_some_and(|c| in_use(windows::Win32::Foundation::WIN32_ERROR(c as u32).to_hresult())) => Err(InUse.into()),
+        r => Ok(r.map(|()| true)?),
     }
 }
 
@@ -724,11 +753,31 @@ pub fn in_use(hr: HRESULT) -> bool {
 }
 
 /// Plain rename that fails instead of silently replacing an existing target
-/// (`std::fs::rename` replaces on Windows).
+/// (`std::fs::rename` replaces on Windows). The item keeps its created date.
 pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     let (a, b) = (crate::wide::long_path(from), crate::wide::long_path(to));
-    unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+    let created = |p: &Path| std::fs::symlink_metadata(exact(p)).and_then(|m| m.created()).ok();
+    let made = created(from);
+    unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+    // WHY: for 15 seconds Windows gives whatever takes a name that was just left the created date of the item that had it (its "file
+    // system tunneling", on drives with short names, as the system's is). In a bulk rename that moved the numbers up by one, every
+    // photo got the date of the next one.
+    if let Some(made) = made.filter(|made| created(to).is_some_and(|now| now != *made)) {
+        if let Err(e) = set_created(to, made) {
+            log::warn!("rename: {} keeps another item's created date ({e})", to.display());
+        }
+    }
+    Ok(())
+}
+
+/// Sets the created date of the item itself: a link's own, not its target's.
+fn set_created(p: &Path, made: std::time::SystemTime) -> std::io::Result<()> {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES};
+    let flags = FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0;
+    let f = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0).custom_flags(flags).open(exact(p))?;
+    f.set_times(std::fs::FileTimes::new().set_created(made))
 }
 
 /// `name`, `name (2)`, … (the caller passes the name in the UI language) — returns the created path.
@@ -743,7 +792,15 @@ pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 }
 
 pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
-    let p = unique_name(dir, name, ".txt");
+    make_file(dir, unique_name(dir, name, ".txt"))
+}
+
+/// An empty file called exactly `name`; an error when there is one.
+pub fn new_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    make_file(dir, dir.join(name))
+}
+
+fn make_file(dir: &Path, p: PathBuf) -> anyhow::Result<PathBuf> {
     match std::fs::OpenOptions::new().write(true).create_new(true).open(exact(&p)) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, false)?,
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
@@ -865,6 +922,9 @@ pub struct Tracker {
     /// (source, result) for every item the shell finished: the new copy/moved location, or the
     /// item's path inside the Recycle Bin for deletes. Used to build undo records.
     pub results: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// Which of `results` (by their new places) a move has only copied: their originals are still there, as it ended before it took
+    /// them away. Undo removes these copies; it does not move them back onto their originals.
+    pub copies: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// The work waits while this is set: our engine in its own loops, the shell's engine in its progress sink (`Sink::check`).
     pub paused: Arc<AtomicBool>,
     /// Copy speed limit in bytes per second; 0 = none (our engine only).
@@ -956,6 +1016,7 @@ impl Tracker {
             on_progress,
             cancel,
             results: Default::default(),
+            copies: Default::default(),
             paused: Default::default(),
             limit: Default::default(),
             verify: Default::default(),
@@ -1218,13 +1279,22 @@ pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>)
     delete_through_engine(paths, permanent, flags, tracker)
 }
 
+/// Whether `is` comes true at one of the looks, with a wait of so many milliseconds before each.
+fn soon(waits_ms: impl IntoIterator<Item = u64>, mut is: impl FnMut() -> bool) -> bool {
+    waits_ms.into_iter().any(|ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        is()
+    })
+}
+
 /// Items of a phone or a camera deleted for good. Windows' engine may end such a job with an error of its own although the device has
 /// deleted them (issue 6399: "Catastrophic failure" after a folder that was gone), so after an error the device is asked: when none of
 /// the items is listed any more, the job is done.
 pub fn delete_on_device(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let done = delete_tracked(paths, true, tracker);
     match &done {
-        Err(e) if crate::shellfolder::all_gone(paths) => {
+        // (looked at more than once: on a phone's first connection Windows went on listing a folder that was gone already, issue 6399)
+        Err(e) if soon([0, 400, 800, 1600], || crate::shellfolder::all_gone(paths)) => {
             log::warn!("delete on a device: the engine ended with {e:#}, but the items are gone");
             Ok(true)
         }
@@ -1299,6 +1369,41 @@ pub(crate) mod probe {
 mod tests {
     use super::*;
     use windows_core::HRESULT;
+
+    #[test]
+    fn a_look_that_comes_true_late_is_waited_for_and_a_false_one_ends() {
+        let mut looks = 0;
+        assert!(soon([0, 1, 1], || {
+            looks += 1;
+            looks == 2
+        }));
+        assert_eq!(looks, 2, "no further look once it is true");
+        assert!(!soon([0, 1], || false));
+    }
+
+    /// Windows gives an item that takes a name just left the created date of the one that had it.
+    #[test]
+    fn a_rename_onto_a_name_just_left_keeps_the_created_date() {
+        let dir = std::env::temp_dir().join(format!("rf-rename-created-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder 1")).unwrap();
+        std::fs::create_dir_all(dir.join("folder 2")).unwrap();
+        let day = |n: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800 + n * 86_400);
+        for n in 1..=3 {
+            std::fs::write(dir.join(format!("img {n}.jpg")), n.to_string()).unwrap();
+            set_created(&dir.join(format!("img {n}.jpg")), day(n)).unwrap();
+        }
+        for n in 1..=2 {
+            set_created(&dir.join(format!("folder {n}")), day(n)).unwrap();
+        }
+        for (from, to) in [("img 3.jpg", "img 4.jpg"), ("img 2.jpg", "img 3.jpg"), ("img 1.jpg", "img 2.jpg"), ("folder 2", "folder 3"), ("folder 1", "folder 2")] {
+            rename_no_replace(&dir.join(from), &dir.join(to)).unwrap();
+        }
+        for (name, n) in [("img 4.jpg", 3), ("img 3.jpg", 2), ("img 2.jpg", 1), ("folder 3", 2), ("folder 2", 1)] {
+            assert_eq!(std::fs::metadata(dir.join(name)).unwrap().created().unwrap(), day(n), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Issue 903: Stop pressed while the items are still being looked up ends the job there. The paths do not exist, so looking
     /// one up would be an error.
@@ -1802,6 +1907,24 @@ mod tests {
             assert_eq!(std::fs::read(d.join("b.txt")).unwrap(), b"b");
             assert!(d.join("c.txt").exists());
         });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn without_a_shell_a_rename_of_a_held_folder_says_it_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = scratch("rename-held");
+        std::fs::create_dir(d.join("Reports")).unwrap();
+        // held as by a command prompt standing in it: a handle to the folder that does not share its delete (0x02000000 opens folders)
+        let held = std::fs::OpenOptions::new().read(true).share_mode(3).custom_flags(0x0200_0000).open(d.join("Reports")).unwrap();
+        guard::with_no_shell(|| {
+            let e = rename(&d.join("Reports"), "Archive").expect_err("another handle holds it");
+            assert!(e.is::<InUse>(), "{e:#}");
+            assert!(d.join("Reports").exists());
+            drop(held);
+            assert!(rename(&d.join("Reports"), "Archive").unwrap());
+        });
+        assert!(d.join("Archive").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

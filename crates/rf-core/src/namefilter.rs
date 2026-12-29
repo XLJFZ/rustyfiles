@@ -59,8 +59,18 @@ pub fn parse(text: &str) -> NameFilter {
 /// Does `name` end in `.` and `ext` (lower case, with a dot of its own), and is there a name before that?
 fn ends_with_ext(name: &str, ext: &str) -> bool {
     use unicode_normalization::UnicodeNormalization as _;
-    let name: String = name.nfc().flat_map(char::to_lowercase).collect();
-    name.strip_suffix(ext).and_then(|rest| rest.strip_suffix('.')).is_some_and(|stem| !stem.is_empty())
+    // Count dots from the end: normalization can change byte lengths, and the stem need not be normalized.
+    let dots = ext.bytes().filter(|&b| b == b'.').count();
+    let Some((at, _)) = name.rmatch_indices('.').nth(dots) else { return false };
+    if at == 0 {
+        return false;
+    }
+    let suffix = &name[at + 1..];
+    if suffix.is_ascii() {
+        suffix.eq_ignore_ascii_case(ext)
+    } else {
+        suffix.nfc().flat_map(char::to_lowercase).eq(ext.chars())
+    }
 }
 
 impl NameFilter {
@@ -127,6 +137,14 @@ mod tests {
         assert!(!f.ext_ok("notes.gz") && !f.ext_ok("mytar.gz") && !f.ext_ok(".tar.gz") && !f.ext_ok("a.tar"));
         let without = parse("-ext:min.js");
         assert!(!without.ext_ok("app.min.js") && without.ext_ok("app.js"));
+    }
+
+    #[test]
+    fn compound_extensions_ignore_the_stem_and_normalize_the_whole_suffix() {
+        let f = parse("ext:tar.gz,café.İ.gz -ext:old.tar.gz");
+        assert!(f.ext_ok("문서.TAR.GZ") && f.ext_ok("a.CAFE\u{301}.i\u{307}.GZ"));
+        assert!(!f.ext_ok("문서.OLD.tar.gz") && !f.ext_ok(".café.İ.gz"));
+        assert!(!f.ext_ok("a.xcafé.İ.gz") && !f.ext_ok("İ.gz"));
     }
 
     /// Issue 1068: `-ext:lnk` shows the Desktop without its shortcuts.

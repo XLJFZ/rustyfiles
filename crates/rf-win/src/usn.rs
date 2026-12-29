@@ -27,6 +27,8 @@ pub struct Journal {
     pub first: i64,
     /// Where the next record will go.
     pub next: i64,
+    /// How many bytes of records Windows keeps before it drops the oldest.
+    pub max: i64,
 }
 
 struct Handle(HANDLE);
@@ -52,7 +54,7 @@ pub fn query(path: &Path) -> Option<Journal> {
     let mut jd = USN_JOURNAL_DATA_V0::default();
     let mut got = 0u32;
     unsafe { DeviceIoControl(h.0, FSCTL_QUERY_USN_JOURNAL, None, 0, Some(&mut jd as *mut _ as *mut _), std::mem::size_of_val(&jd) as u32, Some(&mut got), None) }.ok()?;
-    Some(Journal { id: jd.UsnJournalID, first: jd.FirstUsn, next: jd.NextUsn })
+    Some(Journal { id: jd.UsnJournalID, first: jd.FirstUsn, next: jd.NextUsn, max: jd.MaximumSize as i64 })
 }
 
 /// Why changes since a saved point can't be read.
@@ -74,7 +76,7 @@ pub fn changed_folders(path: &Path, id: u64, from: i64, max: usize) -> Result<(H
         let mut jd = USN_JOURNAL_DATA_V0::default();
         let mut got = 0u32;
         unsafe { DeviceIoControl(h.0, FSCTL_QUERY_USN_JOURNAL, None, 0, Some(&mut jd as *mut _ as *mut _), std::mem::size_of_val(&jd) as u32, Some(&mut got), None) }.map_err(|_| Gap::Unreadable)?;
-        Journal { id: jd.UsnJournalID, first: jd.FirstUsn, next: jd.NextUsn }
+        Journal { id: jd.UsnJournalID, first: jd.FirstUsn, next: jd.NextUsn, max: jd.MaximumSize as i64 }
     };
     if j.id != id || from < j.first || from > j.next {
         return Err(Gap::Lost);

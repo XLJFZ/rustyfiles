@@ -1,19 +1,25 @@
 # Privacy policy
 
-rustyfiles has no telemetry, no analytics, no crash reporting and no accounts. It does not collect, store or send any information about
-you, your files or how you use it.
+rustyfiles has no telemetry, analytics, crash reporting or accounts. It keeps settings and local data on your PC.
+This can include logs and a cache of events from calendars you add. Some features make requests in the background.
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person
-installing or operating it. The connections it can make are listed here, each with what starts it and how to turn it off.
+installing or operating it. The connections it can make are listed here, each with what starts it and how to control it.
 
-| Connection | When | What is sent | How to turn it off |
+| Connection | When | What is sent | How to control it |
 |---|---|---|---|
-| **Updates** from GitHub (`api.github.com`, `github.com`) | Every two hours, only while Settings › About › "Download updates automatically" is on, and when you press "Check for updates" | An ordinary request for the list of releases, then the download of the new version | Turn "Download updates automatically" off. The Microsoft Store edition asks the Store instead, and the Store installs the update |
-| **Add-on catalogue** from GitHub (`raw.githubusercontent.com`) | When you open Settings › Add-ons, and when you install an add-on | An ordinary request for the catalogue file and the add-on's download | Do not open the Add-ons page |
-| **Weather in the Dock** from Open-Meteo (`api.open-meteo.com`, `geocoding-api.open-meteo.com`) | Only when the experimental Dock is on AND you typed a city, or turned on "Use my location" (both off by default); every 30 minutes | The city you typed, or your position rounded to about a kilometre | Leave the city empty and "Use my location" off |
+| **Updates** from GitHub (`api.github.com`, `github.com`) | About 30 seconds after startup and every two hours with automatic checks on, or when you press "Check for updates" | A request for releases, then a download if needed | In Settings › System › Updates turn off "Check for and download updates automatically" (on by default). The Microsoft Store manages updates for its edition. |
+| **Add-on and theme catalogue** (`raw.githubusercontent.com`, `api.github.com`, `github.com` and hosts in the catalogue) | When you open Settings › Add-ons or install or update an item | Requests for lists, pictures, stars and download counts, then the chosen download | Avoid the page for manual requests. See the next row for background checks. |
+| **Installed add-ons** | With add-ons installed, about 30 seconds after startup and every six hours | A request for the add-on list to compare versions, then any automatic downloads | "Update add-ons automatically" is off by default. It controls installation. Background checks continue while you have add-ons installed. |
+| **Weather in the Dock** from Open-Meteo (`api.open-meteo.com`, `geocoding-api.open-meteo.com`) | With the Dock running and a city or location enabled. Refreshes after 30 minutes on success. After a failure it retries after 5, 10, 20 and then 30 minutes. An unknown city waits an hour. | The city you typed or your position rounded to about a kilometre | Leave the city empty and "Use my location" off. |
+| **Calendars in the Dock** | At startup and every 30 minutes when calendar addresses are configured | A request to each address you entered | Remove the addresses. Enter one per line to subscribe. |
 | **Web search** in HyperSearch | Only when you pick "Search the web" | Your search text, to the search engine you chose, in your browser | Do not pick a web result |
 | **Ferry** (files to your other computers) | Only when you turn Ferry on (off by default) | Device discovery and the files you send, on your local network only, directly between your devices | Leave Ferry off |
-| **Links** (GitHub, the website, Discord, donations, the speed test's share link) | Only when you click them | Your browser opens the page | Do not click them |
+| **Sharing a speed test result** (`rustyfiles.com`) | Only when you press Share or copy its link | Results, timestamp, versions and machine details such as processor, memory and disk for a short link. If that fails, the link itself carries the data. | Do not share it |
+| **Git** (fetch, pull, push) | Only when you press it | What Git itself sends to your repository's server | Do not press it |
+| **Links** (GitHub, the website, Discord, donations) | Only when you click them | Your browser opens the page | Do not click them |
+
+An add-on is a separate program, most of them by other people: what it connects to is described in its own repository.
 
 Network folders, FTP servers and phones you open are reached because you opened them, with the credentials you gave Windows or the app.
 

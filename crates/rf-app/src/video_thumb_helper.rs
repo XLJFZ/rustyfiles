@@ -5,17 +5,18 @@
 //! while a file is decoded ends only this process, and the file manager shows the shell's thumbnail for that file.
 //!
 //! It also makes the thumbnails of picture types that Windows has none for (EXR, HDR, TGA…), and
-//! asks the shell for the picture of a folder or a PDF, so that another program's thumbnail provider is loaded here and not into
-//! the file manager (issue 5483).
+//! asks the shell for the picture of a folder or a file, so that another program's thumbnail provider is loaded here and not into
+//! the file manager (issues 5483 and 7052).
 //!
 //! WHAT IT CAN DO. Only what its parent asks on stdin, one request after another: read the named file (read only), answer on stdout.
 //! It writes no file, opens no window, makes no connection, and logs nothing (stdout is the protocol). Nobody else can talk to it: its
 //! stdin and stdout are the anonymous pipes of the process that started it. It still looks at what it is asked: an absolute path of a
-//! file (not a device or a pipe) with the extension of a container or a picture it reads, of a PDF or of a folder, and a size within limits.
+//! file (not a device or a pipe) with the extension of a container or a picture it reads, or for the shell's picture an absolute path
+//! of a file or folder that is there, and a size within limits.
 //!
 //! LIFETIME. It keeps its GPU device and compiled shaders between requests (the point of a helper over a process per file). It ends
 //! when stdin closes or holds a request it cannot read (the reading thread ends the process even while a decode hangs), and after
-//! `IDLE_EXIT` with no request.
+//! `IDLE_EXIT` with no request (`NETWORK_EXIT` once it drew a folder on the network).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -78,8 +79,10 @@ pub fn run() -> i32 {
     let mut out = std::io::stdout().lock();
     let mut converters: HashMap<usize, Converter> = HashMap::new();
     let mut held: Option<Held> = None;
+    // (from the first folder on the network on: Windows holds a file open in it until this process ends, issue 7439)
+    let mut idle = IDLE_EXIT;
     loop {
-        let Request { path, size, place } = match rx.recv_timeout(if held.is_some() { HELD } else { IDLE_EXIT }) {
+        let Request { path, size, place, shell } = match rx.recv_timeout(if held.is_some() { HELD } else { idle }) {
             Ok(r) => r,
             Err(RecvTimeoutError::Timeout) if held.is_some() => {
                 held = None;
@@ -88,32 +91,37 @@ pub fn run() -> i32 {
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return 0,
         };
         let size = size.clamp(16, 1024);
+        if shell && rf_win::thumbs::network_folder(&path) {
+            idle = crate::video_thumb::NETWORK_EXIT;
+        }
         let work = || match place {
             Some(place) => frame(&mut converters, &mut held, &path, size, place),
+            None if shell => rf_win::thumbs::shell_picture_here(&path, size),
             None if crate::video_thumb::is_for_picture(&path) => rf_win::thumbs::own_picture_here(&path, size),
-            None if crate::video_thumb::is_for_shell(&path) => rf_win::thumbs::shell_picture_here(&path, size),
             None => make(&mut converters, &path, size),
         };
-        let pic = if allowed(&path) { std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(None) } else { None };
+        let pic = if allowed(&path, shell) { std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(None) } else { None };
         if crate::video_thumb::write_reply(&mut out, pic.as_ref()).is_err() || out.flush().is_err() {
             return 1;
         }
     }
 }
 
-/// What the helper agrees to open: a file (not a device name or a pipe) given by a full path, of a container it reads, or what it asks
-/// the shell about.
-fn allowed(path: &Path) -> bool {
-    let for_shell = crate::video_thumb::is_for_shell(path);
+/// What the helper agrees to open: a file (not a device name or a pipe) given by a full path, of a container it reads; or for the
+/// shell's picture a file or folder that is there, of whatever type its provider answers for.
+fn allowed(path: &Path, shell: bool) -> bool {
     path.is_absolute()
-        && (for_shell || crate::video_thumb::is_for_picture(path) || crate::video_thumb::is_video_file(path))
         && !path.to_string_lossy().starts_with(r"\\.\")
         && !path.to_string_lossy().starts_with(r"\\?\GLOBALROOT")
-        && std::fs::metadata(path).is_ok_and(|m| m.is_file() || for_shell)
+        && if shell {
+            std::fs::metadata(path).is_ok_and(|m| m.is_file() || m.is_dir())
+        } else {
+            (crate::video_thumb::is_video_file(path) || crate::video_thumb::is_for_picture(path)) && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        }
 }
 
 /// Opens the file, decodes its first picture and makes the thumbnail on the GPU. A video that starts black (a fade, a film's or an
-/// episode's titles) gives a picture from further in: left to Windows, a folder of episodes showed the streaming service's intro on
+/// episode's titles) gives its cover, or without one a picture from further in: left to Windows, a folder of episodes showed the streaming service's intro on
 /// every one, or only the player's icon where Windows has no decoder for the codec.
 fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> Option<Bgra> {
     // (counted from here: opening a long film and its first picture take from the same 5 s)
@@ -126,6 +134,10 @@ fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> O
         return None;
     }
     if !is_black(&pic.data) {
+        return Some(pic);
+    }
+    // The cover the file carries, before a picture from further in: Windows showed it for these until 1.3.5 (issue 7677).
+    if let Some(pic) = std::fs::File::open(path).ok().and_then(|f| rustdecoder::cover::read(&mut std::io::BufReader::new(f))).and_then(|b| rf_win::thumbs::picture_of_bytes(&b, size)) {
         return Some(pic);
     }
     // (a Matroska file's table is only its start here: it is opened again at each place, the others have their whole table)
@@ -175,30 +187,51 @@ fn is_matroska(path: &Path) -> bool {
 /// A video opened for its pictures, and the last one shown.
 struct Held {
     path: PathBuf,
-    dec: VideoDecoder,
+    /// `None`: a large Matroska file, opened again at each place (`by_parts`).
+    dec: Option<VideoDecoder>,
     at: Option<i64>,
+}
+
+/// From this size on a Matroska file is opened at each place instead of indexed whole.
+const PARTS_FROM: u64 = 64 << 20;
+
+/// Whether the pictures come from the few clusters at each place, found through the file's own index (Cues).
+///
+/// WHY (issue 7608): the table of the whole file needs a look at every block. Read from the disk for the first time that took 2.4 s for
+/// an episode of 750 MB and 12 s for a film of 3.7 GB, and after 5 s the helper is ended: the pointer moved over the video and nothing
+/// came. A small file is read at once, and keeps the way that finds the exact picture between two sync samples.
+fn by_parts(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() >= PARTS_FROM)
+        && is_matroska(path)
+        // (a file without an index gives its start wherever it is asked)
+        && rustdecoder::mkv::with_part_at(0.5, || VideoDecoder::open(path)).is_ok_and(|d| d.track().samples.first().is_some_and(|s| s.pts > 0))
 }
 
 /// The picture at `place` (0 to 1) of the video.
 fn frame(converters: &mut HashMap<usize, Converter>, held: &mut Option<Held>, path: &Path, size: u32, place: f32) -> Option<Bgra> {
     if held.as_ref().is_none_or(|h| h.path != path) {
         *held = None;
-        *held = Some(Held { path: path.to_path_buf(), dec: VideoDecoder::open(path).ok()?, at: None });
+        let dec = if by_parts(path) { None } else { Some(VideoDecoder::open(path).ok()?) };
+        *held = Some(Held { path: path.to_path_buf(), dec, at: None });
     }
     let h = held.as_mut()?;
-    let samples = &h.dec.track().samples;
+    let Some(dec) = &mut h.dec else {
+        let mut part = rustdecoder::mkv::with_part_at(f64::from(place), || VideoDecoder::open(path)).ok()?;
+        return key_picture(converters, &mut part, size, |s| s.iter().position(|s| s.key));
+    };
+    let samples = &dec.track().samples;
     let (first, last) = (samples.iter().map(|s| s.pts).min()?, samples.iter().map(|s| s.pts).max()?);
     let wanted = first + ((last - first) as f64 * f64::from(place)) as i64;
     let (key, key_pts) = seek_point(samples.iter().map(|s| (s.key, s.pts)), wanted);
     // (sliding on to the right decodes on from where it is, unless a later seek point is nearer)
     if h.at.is_none_or(|at| at > wanted || at < key_pts) {
-        h.dec.seek_to_sample(key);
+        dec.seek_to_sample(key);
         h.at = None;
     }
     let until = Instant::now() + SEEK_LIMIT;
     let mut best = None;
     while best.is_none() || (h.at.is_some_and(|at| at < wanted) && Instant::now() < until) {
-        let Some(f) = h.dec.next_frame().ok()? else { break };
+        let Some(f) = dec.next_frame().ok()? else { break };
         h.at = Some(f.pts);
         best = Some(f);
     }
@@ -207,7 +240,7 @@ fn frame(converters: &mut HashMap<usize, Converter>, held: &mut Option<Held>, pa
         h.at = None;
         return None;
     };
-    shrink(converters, &h.dec, &f, size)
+    shrink(converters, dec, &f, size)
 }
 
 /// The sample to start decoding at for the picture shown at `wanted`: the last one before it that needs no other, and its time.
@@ -342,7 +375,7 @@ mod tests {
         assert!(!is_empty_green(&[]), "nothing to look at is not green");
     }
 
-    /// The helper opens full paths of real video files, and asks the shell about folders and PDFs, only.
+    /// The helper opens full paths of real video files, and asks the shell about files and folders that are there, only.
     #[test]
     fn the_helper_refuses_what_is_not_a_file_of_a_container_it_reads() {
         let dir = std::env::temp_dir().join(format!("rf-video-helper-{}", std::process::id()));
@@ -350,14 +383,18 @@ mod tests {
         let ok = dir.join("a.mp4");
         std::fs::write(&ok, b"x").unwrap();
         std::fs::create_dir_all(dir.join("folder.mp4")).unwrap();
-        assert!(allowed(&ok));
+        assert!(allowed(&ok, false));
         // (a folder is the shell's to draw, whatever its name; never opened as a video. Issue 5483)
-        assert!(allowed(&dir.join("folder.mp4")) && crate::video_thumb::is_for_shell(&dir.join("folder.mp4")));
-        assert!(!allowed(&dir.join("missing.pdf")) && !allowed(Path::new(r"\\.\pipe\x.pdf")) && !allowed(Path::new("a.pdf")));
-        assert!(!allowed(&dir.join("missing.mp4")));
-        assert!(!allowed(Path::new("a.mp4")), "not a full path");
-        assert!(!allowed(Path::new(r"\\.\pipe\x.mp4")));
-        assert!(!allowed(Path::new(r"C:\Windows\notepad.exe")));
+        assert!(allowed(&dir.join("folder.mp4"), true) && !allowed(&dir.join("folder.mp4"), false));
+        // (a file of a type the shell draws through another program's provider. Issue 7052)
+        let clip = dir.join("a.insv");
+        std::fs::write(&clip, b"x").unwrap();
+        assert!(allowed(&clip, true) && !allowed(&clip, false));
+        assert!(!allowed(&dir.join("missing.pdf"), true) && !allowed(Path::new(r"\\.\pipe\x.pdf"), true) && !allowed(Path::new("a.pdf"), true));
+        assert!(!allowed(&dir.join("missing.mp4"), false));
+        assert!(!allowed(Path::new("a.mp4"), false), "not a full path");
+        assert!(!allowed(Path::new(r"\\.\pipe\x.mp4"), false));
+        assert!(!allowed(Path::new(r"C:\Windows\notepad.exe"), false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,0 +1,75 @@
+# The "What's new" page of 1.3.6-beta.1 (src/whats_new.rs), for someone coming from 1.3.5. One file per release, betas included; a new file
+# is listed in `FILES` there. `icon` is a name from the `icon_named` table, `action` (optional) a Settings page from `action_place`.
+version = "1.3.6-beta.1"
+
+[title]
+en = "What's new in 1.3.6 beta 1"
+tr = "1.3.6 beta 1'de neler yeni"
+
+[subtitle]
+en = "Glass windows open sooner, dual pane gets bars of its own, and 375 pull requests from contributors since 1.3.5."
+tr = "Cam pencereler daha çabuk açılıyor, çift bölmenin kendi çubukları var ve 1.3.5'ten bu yana katkıcılardan 375 PR."
+
+[[card]]
+icon = "zap"
+[card.title]
+en = "Glass windows open sooner"
+tr = "Cam pencereler daha çabuk açılıyor"
+[card.text]
+en = "A window with HyperGlass opens in about half the time while rustyfiles is running, and no longer flashes dark when it is maximized."
+tr = "rustyfiles çalışırken HyperGlass'lı bir pencere yaklaşık yarı sürede açılıyor ve ekranı kapladığında artık koyu yanıp sönmüyor."
+
+[[card]]
+icon = "panel-bottom"
+[card.title]
+en = "Dual pane with its own bars"
+tr = "Çift bölmenin kendi çubukları"
+[card.text]
+en = "Each pane can have its own address bar, toolbar and status line, and Tab can switch between the panes. Each has its switch in Settings."
+tr = "Her bölmenin kendi adres çubuğu, araç çubuğu ve durum satırı olabiliyor; Tab ile bölmeler arasında geçilebiliyor. Her birinin Ayarlar'da anahtarı var."
+
+[[card]]
+icon = "refresh"
+[card.title]
+en = "Save where you already are"
+tr = "Bulunduğunuz yere kaydedin"
+[card.text]
+en = "Windows' own Open and Save windows can go to the folder that is open in rustyfiles: with Ctrl+G, or by themselves."
+tr = "Windows'un kendi Aç ve Kaydet pencereleri, rustyfiles'ta açık olan klasöre gidebiliyor: Ctrl+G ile ya da kendiliğinden."
+
+[[card]]
+icon = "keyboard"
+[card.title]
+en = "HyperSearch does more"
+tr = "HyperSearch daha çok iş yapıyor"
+[card.text]
+en = "It converts units and works out percentages. Switches add names typed nearly right and commands for the open folder, such as mkdir."
+tr = "Birimleri çeviriyor, yüzde hesaplıyor. Anahtarlarla, yanlış yazılmış adları bulmak ve açık klasör için mkdir gibi komutlar da ekleniyor."
+
+[[card]]
+icon = "eye"
+[card.title]
+en = "More to see in the preview"
+tr = "Önizlemede daha çok şey"
+[card.text]
+en = "Two photos side by side, a photo's color histogram, HTML files as pages, and a folder's contents as a tree you can open."
+tr = "Yan yana iki fotoğraf, fotoğrafın renk histogramı, sayfa olarak HTML dosyaları ve açılabilen bir ağaç olarak klasör içeriği."
+
+[[card]]
+icon = "sparkles"
+[card.title]
+en = "Another set of icons"
+tr = "Başka bir simge takımı"
+[card.text]
+en = "The interface can be drawn with Hugeicons instead of Lucide. Choose it in Settings under Appearance, Interface icons."
+tr = "Arayüz, Lucide yerine Hugeicons simgeleriyle çizilebiliyor. Ayarlar'da Görünüm altındaki Arayüz simgeleri'nden seçebilirsiniz."
+
+[[card]]
+icon = "pointer"
+action = "dock"
+[card.title]
+en = "The Dock under your hand"
+tr = "Dock elinizin altında"
+[card.text]
+en = "Shift and a click opens a new window of an app. A click can also go through an app's windows, and previews can open sooner or later."
+tr = "Shift ile tıklamak uygulamanın yeni bir penceresini açıyor. Tıklama, uygulamanın pencereleri arasında da gezebiliyor; önizlemelerin gecikmesi ayarlanabiliyor."

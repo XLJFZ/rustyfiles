@@ -122,6 +122,61 @@ pub fn tidy<T>(items: Vec<Option<T>>) -> Vec<Option<T>> {
     out
 }
 
+/// One place of the bar's left group (or of the buttons moved to its right side), as wide as it was drawn, px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// A line between two buttons.
+    Line,
+    /// A button with a menu of its own (New, Sort, "…"): it always stays.
+    Menu(f32),
+    /// A plain command: with no room for it, it is a row of the "…" menu.
+    Command(f32),
+}
+
+/// How wide the places of one side are, with the gap after each, when the last commands (`left_out`) are not drawn; the lines are
+/// tidied as on the bar.
+pub fn places_width(places: &[Place], left_out: usize, line: f32, gap: f32) -> f32 {
+    let commands = places.iter().filter(|p| matches!(p, Place::Command(_))).count();
+    let mut keep = commands.saturating_sub(left_out);
+    let mut shown = Vec::with_capacity(places.len());
+    for p in places {
+        match *p {
+            Place::Line => shown.push(None),
+            Place::Menu(w) => shown.push(Some(w)),
+            Place::Command(w) if keep > 0 => {
+                keep -= 1;
+                shown.push(Some(w));
+            }
+            Place::Command(_) => {}
+        }
+    }
+    tidy(shown).into_iter().map(|w| w.unwrap_or(line) + gap).sum()
+}
+
+/// How many commands, from the end of the order, the bar has no room for: they go into the "…" menu, as in Explorer. `left` and
+/// `right` are the two sides of the gap, `room` the width there is for both, `now` how many are left out at present. A command comes
+/// back only with a few pixels to spare: a width rounded differently must not take it in and out on every frame.
+pub fn commands_left_out(left: &[Place], right: &[Place], room: f32, now: usize, line: f32, gap: f32) -> usize {
+    let commands = |side: &[Place]| side.iter().filter(|p| matches!(p, Place::Command(_))).count();
+    let (on_left, on_right) = (commands(left), commands(right));
+    let least = |room: f32| {
+        (0..on_left + on_right)
+            .find(|&out| places_width(left, out.saturating_sub(on_right), line, gap) + places_width(right, out.min(on_right), line, gap) <= room)
+            .unwrap_or(on_left + on_right)
+    };
+    let needed = least(room + 0.5);
+    if needed >= now { needed } else { least(room - 4.).min(now) }
+}
+
+/// How many buttons of the right group a pane's own bar has room for (Settings → `dual_pane_own_toolbar`), `width` px wide: the last
+/// ones are left out. WHY: they have no row in the "…" menu, and a pane can be dragged to a small part of the window, where the last
+/// one stood cut in half at the edge. New and "…" always stay (in the Explorer look Sort and View too, they are in the left group).
+pub fn right_buttons_that_fit(width: f32, explorer: bool) -> usize {
+    // (as wide as they are drawn with their usual pictures, a few pixels to spare)
+    let (always, each) = (if explorer { 250. } else { 150. }, 50.);
+    ((width - always) / each).max(0.) as usize
+}
+
 /// Whether the View button menu leaves out the switch `key` because that item is already pinned as a button of the command bar
 /// (discussion 2971): "hidden", "extensions", "dual" and "shelf" stand on the bar through `toolbar_extra`, and offering them in the
 /// menu too shows the same option twice. With the bar hidden nothing is pinned on it, so the menu keeps every switch (as the More
@@ -291,6 +346,55 @@ mod tests {
         let got = tidy(vec![None, Some(1), None, None, Some(2), None]);
         assert_eq!(got, vec![Some(1), None, Some(2)]);
         assert_eq!(tidy::<u8>(vec![None, None]), vec![]);
+    }
+
+    #[test]
+    fn commands_with_no_room_leave_the_bar_from_the_end() {
+        // New | Cut Copy Paste …, and on the right side one command: 50 + 9 + 3 * 36 + 40 + 36, a gap of 2 after each
+        let left = [Place::Menu(50.), Place::Line, Place::Command(36.), Place::Command(36.), Place::Command(36.), Place::Menu(40.)];
+        let right = [Place::Command(36.)];
+        let out = |room: f32, now: usize| commands_left_out(&left, &right, room, now, 9., 2.);
+        assert_eq!(places_width(&left, 0, 9., 2.) + places_width(&right, 0, 9., 2.), 257.);
+        assert_eq!(out(257., 0), 0, "just enough: all stay");
+        assert_eq!(out(256., 0), 1, "the last one of the order, the right side's, goes first");
+        assert_eq!(out(218., 0), 2);
+        assert_eq!(out(181., 0), 2);
+        assert_eq!(out(180., 0), 3);
+        assert_eq!(out(10., 0), 4, "the buttons with a menu stay whatever the width");
+        // with no command left the line beside them goes too
+        assert_eq!(places_width(&left, 3, 9., 2.), 50. + 9. + 40. + 6.);
+        assert_eq!(places_width(&[Place::Command(36.), Place::Line, Place::Menu(40.)], 1, 9., 2.), 42.);
+        assert_eq!(commands_left_out(&[], &[], 0., 0, 9., 2.), 0);
+    }
+
+    #[test]
+    fn a_command_comes_back_only_with_room_to_spare() {
+        let places = [Place::Command(36.), Place::Command(36.)];
+        let out = |room: f32, now: usize| commands_left_out(&places, &[], room, now, 9., 2.);
+        assert_eq!(out(76., 0), 0);
+        assert_eq!(out(76., 1), 1, "it fits to the pixel, but it was out");
+        assert_eq!(out(80., 1), 0);
+        // the same width, whatever the count was before: it settles and stays
+        for room in 0..90 {
+            for now in 0..=2 {
+                let settled = out(room as f32, now);
+                assert_eq!(out(room as f32, settled), settled, "room {room}, now {now}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_panes_own_bar_leaves_out_its_last_right_hand_buttons() {
+        let shown = |width: f32, explorer: bool| {
+            let mut order = right_order(&[], explorer);
+            order.truncate(right_buttons_that_fit(width, explorer));
+            order
+        };
+        assert_eq!(shown(640., false), s(&RIGHT), "an ordinary pane has them all");
+        assert_eq!(shown(322., false), s(&["filter", "sort", "view"]), "the preview's was cut in half here");
+        assert_eq!(shown(322., true), s(&["filter"]));
+        assert_eq!(shown(90., false), Vec::<String>::new());
+        assert_eq!(shown(0., true), Vec::<String>::new());
     }
 
     #[test]

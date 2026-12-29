@@ -10,6 +10,7 @@ use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_archive::Format;
+use rf_core::format::unit_name;
 
 use crate::prompt::{Body, Button, Kind, segmented, text_box};
 use crate::select_box::{Choice, select_box_fill};
@@ -18,13 +19,21 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 /// The part sizes offered (e-mail, CD, FAT32's largest file); [`OWN`] follows them in the list.
-fn split_sizes() -> [(&'static str, u64); 5] {
-    [(t!("25 MB (e-posta)"), 25 << 20), ("100 MB", 100 << 20), ("700 MB (CD)", 700 << 20), ("1 GB", 1 << 30), ("4 GB (FAT32)", (4 << 30) - (1 << 20))]
+fn split_sizes() -> [(String, u64); 5] {
+    let (mb, gb) = (unit_name(2), unit_name(3));
+    [
+        (t!("25 MB (e-posta)").into(), 25 << 20),
+        (format!("100 {mb}"), 100 << 20),
+        (format!("700 {mb} (CD)"), 700 << 20),
+        (format!("1 {gb}"), 1 << 30),
+        (format!("4 {gb} (FAT32)"), (4 << 30) - (1 << 20)),
+    ]
 }
 const OWN: usize = 5;
 /// The part size the list starts on (100 MB).
 const PART_FIRST: usize = 1;
-const DICT_SIZES: [(&str, u64); 4] = [("1 MB", 1 << 20), ("16 MB", 16 << 20), ("64 MB", 64 << 20), ("256 MB", 256 << 20)];
+/// The dictionary sizes offered, in MB.
+const DICT_SIZES: [u64; 4] = [1, 16, 64, 256];
 /// The compression levels offered (none, fast, normal, the most) as `rf_archive` counts them; normal to begin with.
 const LEVELS: [u32; 4] = [0, 1, 5, 9];
 const LEVEL_FIRST: usize = 2;
@@ -160,11 +169,11 @@ fn check(a: &Answers) -> Result<Plan, (Field, &'static str)> {
     };
     let volume = match split_sizes().get(a.part) {
         _ if !(a.split && splits(a.format)) => None,
-        Some(&(_, size)) => Some(size),
+        Some((_, size)) => Some(*size),
         None => Some(part_size(a.own).ok_or((Field::Size, t!("Bir boyut girin: en az 64 KB, örneğin 250 MB ya da 1,5 GB")))?),
     };
     let level = if compresses(a.format) { LEVELS[a.level.min(LEVELS.len() - 1)] } else { 0 };
-    let dict = a.dict.checked_sub(1).and_then(|i| DICT_SIZES.get(i)).map(|d| d.1).filter(|_| a.format == Some(Format::SevenZ));
+    let dict = a.dict.checked_sub(1).and_then(|i| DICT_SIZES.get(i)).map(|mb| mb << 20).filter(|_| a.format == Some(Format::SevenZ));
     Ok(Plan { name: name.to_string(), format: a.format, level, password, volume, dict })
 }
 
@@ -194,7 +203,8 @@ fn remembered(mut last: ArchiveChoices, plan: &Plan, part: usize, own: &str) -> 
 }
 
 /// A typed part size in bytes: a number and KB, MB or GB (MB when none; 1 MB = 1024 KB), with at most two decimals after a comma
-/// or a point ("1,000" is refused as unclear). `None` below 64 KB, which would make thousands of parts.
+/// or a point ("1,000" is refused as unclear). The French names count too: the field's own example is "250 Mo" there. `None` below
+/// 64 KB, which would make thousands of parts.
 fn part_size(text: &str) -> Option<u64> {
     let text = text.trim();
     let end = text.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).unwrap_or(text.len());
@@ -206,9 +216,9 @@ fn part_size(text: &str) -> Option<u64> {
     }
     let number: f64 = number.replace(',', ".").parse().ok()?;
     let shift = match unit.trim().to_ascii_lowercase().as_str() {
-        "k" | "kb" | "kib" => 10,
-        "" | "m" | "mb" | "mib" => 20,
-        "g" | "gb" | "gib" => 30,
+        "k" | "kb" | "kib" | "ko" | "kio" => 10,
+        "" | "m" | "mb" | "mib" | "mo" | "mio" => 20,
+        "g" | "gb" | "gib" | "go" | "gio" => 30,
         _ => return None,
     };
     let bytes = (number * (1u64 << shift) as f64).round();
@@ -565,7 +575,7 @@ impl Render for Form {
             .child(h_flex().justify_between().items_center().child(label(t!("Sıkıştırma düzeyi"))).children(more))
             .child(segmented("arc-level", &levels, self.level, &p, move |i, window, cx| set_level(&i, window, cx)));
 
-        let dict_names: Vec<&'static str> = std::iter::once(t!("Otomatik")).chain(DICT_SIZES.iter().map(|d| d.0)).collect();
+        let dict_names: Vec<String> = std::iter::once(t!("Otomatik").to_string()).chain(DICT_SIZES.iter().map(|mb| format!("{mb} {}", unit_name(2)))).collect();
         let (dict_now, dict_me) = (self.dict, me.clone());
         let dict_list = dict_names.clone();
         let dict = h_flex()
@@ -573,13 +583,13 @@ impl Render for Form {
             .items_center()
             .justify_between()
             .child(div().text_sm().child(t!("Sözlük boyutu (7z)")))
-            .child(div().w(px(150.)).flex_shrink_0().child(select_box_fill("arc-dict", &p, dict_names[self.dict.min(dict_names.len() - 1)], 30., move |_| {
+            .child(div().w(px(150.)).flex_shrink_0().child(select_box_fill("arc-dict", &p, dict_names[self.dict.min(dict_names.len() - 1)].clone(), 30., move |_| {
                 dict_list
                     .iter()
                     .enumerate()
                     .map(|(i, n)| {
                         let me = dict_me.clone();
-                        Choice::new(*n, i == dict_now, move |_, cx| {
+                        Choice::new(n.clone(), i == dict_now, move |_, cx| {
                             let _ = me.update(cx, |f, cx| {
                                 f.dict = i;
                                 cx.notify();
@@ -621,16 +631,16 @@ impl Render for Form {
         let can_split = splits(f);
         let split_on = can_split && self.split;
         let sizes = split_sizes();
-        let part_names: Vec<&'static str> = sizes.iter().map(|s| s.0).chain(std::iter::once(t!("Özel boyut…"))).collect();
+        let part_names: Vec<String> = sizes.iter().map(|s| s.0.clone()).chain(std::iter::once(t!("Özel boyut…").to_string())).collect();
         let (part_now, part_me) = (self.part, me);
         let part_list = part_names.clone();
-        let parts = select_box_fill("arc-part", &p, part_names[self.part.min(OWN)], 34., move |_| {
+        let parts = select_box_fill("arc-part", &p, part_names[self.part.min(OWN)].clone(), 34., move |_| {
             part_list
                 .iter()
                 .enumerate()
                 .map(|(i, n)| {
                     let me = part_me.clone();
-                    Choice::new(*n, i == part_now, move |window, cx| {
+                    Choice::new(n.clone(), i == part_now, move |window, cx| {
                         let _ = me.update(cx, |f, cx| {
                             f.part = i;
                             f.error = None;
@@ -754,6 +764,7 @@ mod tests {
         assert_eq!(part_size("1.5G"), Some(3 << 29));
         assert_eq!(part_size("512 KB"), Some(512 << 10));
         assert_eq!(part_size("100 MiB"), Some(100 << 20));
+        assert_eq!([part_size("250 Mo"), part_size("1,5 Go"), part_size("512 Ko")], [Some(250 << 20), Some(3 << 29), Some(512 << 10)], "French");
         assert_eq!(part_size("1.44 MB"), Some((1.44 * 1048576.0_f64).round() as u64), "a floppy");
     }
 

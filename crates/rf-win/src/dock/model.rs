@@ -185,13 +185,17 @@ pub enum IconMiddleClick {
 /// `foreground_minimized` is whether that window is minimised: a minimised window can still be the foreground one, so being in front
 /// alone does not make a click a minimise. (Measured on WPS Office: its document window stays the foreground window after another
 /// process minimises it - its home window gives the foreground up. A second minimise was a no-op, so the app could not be restored
-/// by clicking its icon again.)
-pub fn click_action(windows: &[isize], foreground: isize, foreground_minimized: bool) -> ClickAction {
+/// by clicking its icon again.) With `next_window` (Settings › Dock) an app in front with other windows shows the next of them instead:
+/// the one used longest ago, so that clicking on goes through all of them and not back and forth between two.
+pub fn click_action(windows: &[isize], foreground: isize, foreground_minimized: bool, next_window: bool) -> ClickAction {
     match windows.first() {
         None => ClickAction::Start,
         Some(&first) => {
             if windows.contains(&foreground) && !foreground_minimized {
-                ClickAction::Minimize(foreground)
+                match windows.iter().rev().find(|&&w| w != foreground) {
+                    Some(&next) if next_window => ClickAction::Raise(next),
+                    _ => ClickAction::Minimize(foreground),
+                }
             } else if windows.contains(&foreground) {
                 // a minimised window that is still in front: the click restores it, as Windows' own taskbar does
                 ClickAction::Raise(foreground)
@@ -1279,12 +1283,30 @@ mod tests {
 
     #[test]
     fn click_decision() {
-        assert_eq!(click_action(&[], 7, false), ClickAction::Start, "not running: start it");
-        assert_eq!(click_action(&[3, 4], 9, false), ClickAction::Raise(3), "running, not in front: its last used window");
-        assert_eq!(click_action(&[3, 4], 4, false), ClickAction::Minimize(4), "in front: minimise the one in front");
-        assert_eq!(click_action(&[3, 4], 3, false), ClickAction::Minimize(3));
-        assert_eq!(click_action(&[3], 0, false), ClickAction::Raise(3), "nothing in front at all");
+        assert_eq!(click_action(&[], 7, false, false), ClickAction::Start, "not running: start it");
+        assert_eq!(click_action(&[3, 4], 9, false, false), ClickAction::Raise(3), "running, not in front: its last used window");
+        assert_eq!(click_action(&[3, 4], 4, false, false), ClickAction::Minimize(4), "in front: minimise the one in front");
+        assert_eq!(click_action(&[3, 4], 3, false, false), ClickAction::Minimize(3));
+        assert_eq!(click_action(&[3], 0, false, false), ClickAction::Raise(3), "nothing in front at all");
         assert_eq!(middle_click_action(), ClickAction::Start, "middle click: another instance");
+    }
+
+    #[test]
+    fn clicks_go_through_all_windows_of_the_app_in_front() {
+        let mut windows = vec![3, 4, 5];
+        let mut shown = Vec::new();
+        for _ in 0..4 {
+            let ClickAction::Raise(w) = click_action(&windows, windows[0], false, true) else { panic!("a window is raised") };
+            // (what `mru::used` does when the window comes to the front)
+            windows.retain(|&o| o != w);
+            windows.insert(0, w);
+            shown.push(w);
+        }
+        assert_eq!(shown, [5, 4, 3, 5]);
+        assert_eq!(click_action(&[3, 4], 9, false, true), ClickAction::Raise(3), "not in front: its last used window");
+        assert_eq!(click_action(&[3, 4], 3, true, true), ClickAction::Raise(3), "the minimised window that is still in front");
+        assert_eq!(click_action(&[3], 3, false, true), ClickAction::Minimize(3), "no other window");
+        assert_eq!(click_action(&[], 7, false, true), ClickAction::Start);
     }
 
     #[test]
@@ -1298,9 +1320,9 @@ mod tests {
     /// WPS Office's document window stays the foreground window while minimised; a click must restore it, not minimise it again.
     #[test]
     fn a_minimised_window_that_is_still_in_front_is_restored_by_the_click() {
-        assert_eq!(click_action(&[3, 4], 3, true), ClickAction::Raise(3), "the window in front is the minimised one");
-        assert_eq!(click_action(&[3, 4], 4, true), ClickAction::Raise(4), "whichever of its windows it is");
-        assert_eq!(click_action(&[3], 0, true), ClickAction::Raise(3), "another window in front: its last used one, as before");
+        assert_eq!(click_action(&[3, 4], 3, true, false), ClickAction::Raise(3), "the window in front is the minimised one");
+        assert_eq!(click_action(&[3, 4], 4, true, false), ClickAction::Raise(4), "whichever of its windows it is");
+        assert_eq!(click_action(&[3], 0, true, false), ClickAction::Raise(3), "another window in front: its last used one, as before");
     }
 
     // The shapes below are what this machine has: the taskbar pins Telegram and Spotify by package id; their windows set no id of their

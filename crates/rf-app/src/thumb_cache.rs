@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rf_ui::IconName as L;
 use gpui::*;
+use rf_core::format::unit_name;
 use rf_core::thumbcache;
 
 use crate::image_cache::ImageCache;
@@ -144,11 +145,11 @@ pub fn cards(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             L::Image,
             t!("Küçük resim önbelleği"),
             Some(t!("Küçük resimler ve simgeler bellekte tutulur; sınır her pencerenin kendi önbelleği içindir ve aşılınca en eskiden kullanılanlar atılır. Windows'un kendi küçük resim önbelleğine dokunulmaz.")),
-            select_box("thumb-limit", p, format!("{current} MB"), move |_| {
+            select_box("thumb-limit", p, format!("{current} {}", unit_name(2)), move |_| {
                 choices
                     .iter()
                     .map(|&mb| {
-                        Choice::new(format!("{mb} MB"), mb == current, move |_, cx| {
+                        Choice::new(format!("{mb} {}", unit_name(2)), mb == current, move |_, cx| {
                             crate::settings::update(cx, |s| s.thumb_cache_mb = thumbcache::setting_for(mb));
                         })
                     })
@@ -169,11 +170,11 @@ pub fn cards(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             L::HardDrive,
             t!("Diskteki küçük resim sınırı"),
             Some(t!("Aşılınca en eskiden kullanılan dosyalar silinir.")),
-            select_box("thumb-disk-limit", p, format!("{disk_current} MB"), move |_| {
+            select_box("thumb-disk-limit", p, format!("{disk_current} {}", unit_name(2)), move |_| {
                 disk_choices
                     .iter()
                     .map(|&mb| {
-                        Choice::new(format!("{mb} MB"), mb == disk_current, move |_, cx| {
+                        Choice::new(format!("{mb} {}", unit_name(2)), mb == disk_current, move |_, cx| {
                             crate::settings::update(cx, |s| s.thumb_disk_mb = thumbcache::disk_setting_for(mb));
                         })
                     })

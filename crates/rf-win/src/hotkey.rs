@@ -18,7 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-const ID: i32 = 0x5251; // "RQ"
+/// Ctrl pressed twice, as the first hotkey can be ([`set`]): written as two strokes, so it is no shortcut [`parse`] knows.
+pub const DOUBLE_CTRL: &str = "ctrl ctrl";
+
+pub(crate) const ID: i32 = 0x5251; // "RQ"
 const ID_SECOND: i32 = 0x5252; // "RR"
 const ID_THIRD: i32 = 0x5253; // "RS"
 /// The chords of the Windows key held for the shell ([`set_chords`]): the id is this plus the virtual key.
@@ -203,9 +206,16 @@ fn set_on(pending: &Mutex<Option<(Option<(HOT_KEY_MODIFIERS, u32)>, Sender<Resul
 
 /// Makes `keys` (GPUI's syntax, as the shortcut editor records it: "alt-space",
 /// "ctrl-shift-k") the hotkey, or drops it (`None`). Waits for the answer: `Taken` when another
-/// app holds the shortcut.
+/// app holds the shortcut. [`DOUBLE_CTRL`] is heard in another way (`double_ctrl`) and no app can hold it.
 pub fn set(keys: Option<&str>) -> Result<(), HotkeyError> {
-    set_on(&hotkey().pending, WM_SET, keys)
+    let twice = keys.is_some_and(|k| k.trim() == DOUBLE_CTRL);
+    let r = set_on(&hotkey().pending, WM_SET, keys.filter(|_| !twice));
+    if !crate::double_ctrl::listen(twice.then(|| hotkey().hwnd)) {
+        log::warn!("hotkey: Windows refused the keyboard hook that hears Ctrl pressed twice");
+        // (no other app has it: "can't be used" is what Settings say to this one)
+        return Err(HotkeyError::Invalid);
+    }
+    r
 }
 
 /// The second hotkey (USB stop/resume): makes `keys` the hotkey, or drops it (`None` unregisters
@@ -342,6 +352,7 @@ mod tests {
 
     #[test]
     fn parses_shortcuts() {
+        assert_eq!(parse(DOUBLE_CTRL), None, "no key to register");
         assert_eq!(parse("alt-space"), Some((MOD_ALT, 0x20)));
         assert_eq!(parse("ctrl-shift-k"), Some((MOD_CONTROL | MOD_SHIFT, 0x4B)));
         assert_eq!(parse("win-alt-f5"), Some((MOD_WIN | MOD_ALT, 0x74)));

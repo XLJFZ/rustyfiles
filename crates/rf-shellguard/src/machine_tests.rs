@@ -103,9 +103,9 @@ fn a_changed_build_runs_the_self_test_first() {
 #[test]
 fn a_pending_restore_is_undone_before_anything_else() {
     let (_, a) = boot(Facts { pending_restore: true, ..facts() }, 0);
-    assert_eq!(kinds(&a), vec![ActionKind::RestoreWorkAreas, ActionKind::ShowTaskbar, ActionKind::ClaimIdentity, ActionKind::StartHost]);
+    assert_eq!(kinds(&a), vec![ActionKind::ShowTaskbar, ActionKind::RestoreWorkAreas, ActionKind::ClaimIdentity, ActionKind::StartHost]);
     let (_, a) = boot(Facts { pending_restore: true, build_changed: true, ..facts() }, 0);
-    assert_eq!(kinds(&a), vec![ActionKind::RestoreWorkAreas, ActionKind::ShowTaskbar, ActionKind::SelfTest]);
+    assert_eq!(kinds(&a), vec![ActionKind::ShowTaskbar, ActionKind::RestoreWorkAreas, ActionKind::SelfTest]);
 }
 
 #[test]
@@ -169,8 +169,8 @@ fn the_way_back_has_the_planned_order_and_clears_the_value_before_explorer_start
             ActionKind::ReleaseIdentity,
             ActionKind::ClearShellValue,
             ActionKind::KillHost,
-            ActionKind::RestoreWorkAreas,
             ActionKind::ShowTaskbar,
+            ActionKind::RestoreWorkAreas,
             ActionKind::ProbeExplorer,
             ActionKind::StartExplorer,
             ActionKind::WaitExplorerUp,
@@ -471,13 +471,13 @@ fn backoff_is_zero_then_one_then_three_seconds() {
     assert_eq!([backoff_for(1), backoff_for(2), backoff_for(3), backoff_for(4), backoff_for(5)], [0, 1000, 3000, 3000, 3000]);
     // First crash: relaunched at once.
     let (st, a) = step(running_state(7, 0, vec![]), Event::HostExited { pid: 7, code: 1 }, 20 * S);
-    assert_eq!(kinds(&a), vec![ActionKind::WriteState, ActionKind::RestoreWorkAreas, ActionKind::ShowTaskbar, ActionKind::ClaimIdentity, ActionKind::StartHost]);
+    assert_eq!(kinds(&a), vec![ActionKind::WriteState, ActionKind::ShowTaskbar, ActionKind::RestoreWorkAreas, ActionKind::ClaimIdentity, ActionKind::StartHost]);
     assert_eq!(st.phase, Phase::Launching);
     // Second crash, a minute and a half later (not fast, not within the window): one second.
     let st = running_state(7, 100 * S, vec![crash(20 * S, 20 * S)]);
     let (st, a) = step(st, Event::HostExited { pid: 7, code: 1 }, 130 * S);
     assert_eq!(st.phase, Phase::Backoff { since: 130 * S, delay: 1000 });
-    assert_eq!(kinds(&a), vec![ActionKind::WriteState, ActionKind::RestoreWorkAreas, ActionKind::ShowTaskbar]);
+    assert_eq!(kinds(&a), vec![ActionKind::WriteState, ActionKind::ShowTaskbar, ActionKind::RestoreWorkAreas]);
     // Third and fourth: three seconds.
     let st = running_state(7, 200 * S, vec![crash(20 * S, 20 * S), crash(130 * S, 20 * S)]);
     let (st, _) = step(st, Event::HostExited { pid: 7, code: 1 }, 230 * S);

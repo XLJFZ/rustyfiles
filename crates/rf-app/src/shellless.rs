@@ -78,6 +78,12 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
             _ => crate::t!("Bazı öğeler silinemedi (kilitli, salt okunur ya da izin yok); geri kalanı silindi. Ayrıntıyı gösterecek Windows kabuğu (Explorer) çalışmıyor.").to_string(),
         };
     }
+    if let Some(a) = err.downcast_ref::<rf_win::fastcopy::SourceAway>() {
+        return crate::t!("{path} yerinde olmadığı için devam edilemedi. Sürücüyü takın ya da klasörü geri getirip yeniden deneyin. O zamana kadar hedefteki dosyalar eksik olabilir.").replace("{path}", &a.at.display().to_string());
+    }
+    if let Some(g) = err.downcast_ref::<rf_win::fastcopy::ItemsGone>() {
+        return items_gone_text(g);
+    }
     if let Some(s) = err.downcast_ref::<rf_win::fileops::HeldSkipped>() {
         return held_skipped_text(s);
     }
@@ -93,6 +99,28 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
         return crate::t!("Windows'un dosya motoru {n} saniyede başlamadı; Explorer kapanmış ya da takılmış olabilir. İşlem yine de bitebilir: Windows'un kendi penceresine bakın.").replace("{n}", &s.waited.as_secs().to_string());
     }
     format!("{err:#}")
+}
+
+/// What a carried-on copy or move left out because it had been removed from the source, and which files at the destination the cut
+/// may have left incomplete.
+fn items_gone_text(g: &rf_win::fastcopy::ItemsGone) -> String {
+    let names = |list: &[std::path::PathBuf]| {
+        let mut text = list.iter().take(5).map(|p| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ");
+        if list.len() > 5 {
+            text.push_str(&format!(" (+{})", list.len() - 5));
+        }
+        text
+    };
+    let t = match g.kind {
+        rf_win::fileops::Transfer::Copy => crate::t!("Kaynakta artık olmadığı için kopyalanmadı: {names}. Geri kalan her şey kopyalandı."),
+        rf_win::fileops::Transfer::Move => crate::t!("Kaynakta artık olmadığı için taşınmadı: {names}. Geri kalan her şey taşındı."),
+    };
+    let mut text = t.replace("{names}", &names(&g.items));
+    if !g.maybe_cut.is_empty() {
+        text.push(' ');
+        text.push_str(&crate::t!("Hedefte şunları denetleyin, eksik olabilirler: {names}.").replace("{names}", &names(&g.maybe_cut)));
+    }
+    text
 }
 
 /// The card's sentence after "Skip" in the "in use" window: what was left, and that the rest was done.
@@ -132,6 +160,18 @@ mod tests {
         assert!(text.contains("a.log") && text.contains(crate::t!("{name} başka bir programda açık olduğu için atlandı; geri kalanı silindi.").split("{name}").nth(1).unwrap()), "{text}");
         let two: anyhow::Error = HeldSkipped { held: Held::Move, left: vec!["a".into(), "b".into()] }.into();
         assert_eq!(op_failure_text(&two), crate::t!("{n} öğe başka bir programda açık olduğu için atlandı; geri kalanı taşındı.").replace("{n}", "2"));
+    }
+
+    /// A carried-on copy names the drive that is away, and the items that were removed from the source.
+    #[test]
+    fn a_resumed_copy_names_what_is_missing() {
+        use rf_win::fastcopy::{ItemsGone, SourceAway};
+        let away: anyhow::Error = SourceAway { at: "E:\\".into() }.into();
+        assert!(op_failure_text(&away).starts_with("E:\\ "));
+        let items = (1..=7).map(|n| std::path::PathBuf::from(format!("E:\\DCIM\\{n}.jpg"))).collect();
+        let gone: anyhow::Error = ItemsGone { kind: rf_win::fileops::Transfer::Copy, items, maybe_cut: vec!["D:\\Photos\\cut.jpg".into()] }.into();
+        let text = op_failure_text(&gone);
+        assert!(text.contains("1.jpg, 2.jpg, 3.jpg, 4.jpg, 5.jpg (+2)") && text.contains("cut.jpg") && !text.contains("{names}"), "{text}");
     }
 
     #[test]

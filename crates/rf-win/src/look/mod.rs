@@ -6,4 +6,5 @@ pub mod guest;
 pub mod hook;
 pub mod win;
 pub mod decode;
+mod exr_strips;
 pub mod pdf;

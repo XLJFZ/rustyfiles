@@ -30,7 +30,8 @@ impl Matcher {
             return Matcher::Ext(Box::new(Matcher::new(&f.name)), f);
         }
         let chars = fold(pattern.trim());
-        if chars.is_empty() {
+        // Like the folder filter, keep names without a dot when Enter searches subfolders.
+        if chars.is_empty() || chars == ['*', '.', '*'] {
             Matcher::All
         } else {
             // Every ASCII char produced by `fold` is already lowercase, so an ASCII filename can
@@ -163,6 +164,17 @@ mod tests {
         } else {
             n.len() >= p.len() && n.windows(p.len()).any(|w| w == p.as_slice())
         }
+    }
+
+    #[test]
+    fn star_dot_star_includes_names_without_an_extension() {
+        let all = Matcher::new("*.*");
+        assert!(all.is_match("README"));
+        assert!(all.is_match("Отчёт"));
+        assert!(!Matcher::new("*.txt").is_match("README"));
+        let without_txt = Matcher::new("*.* -ext:txt");
+        assert!(without_txt.is_match("README"));
+        assert!(!without_txt.is_match("notes.txt"));
     }
 
     #[test]

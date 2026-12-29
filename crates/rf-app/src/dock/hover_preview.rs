@@ -1,4 +1,4 @@
-//! The dock's hover previews (shell plan increment B8): resting the pointer on a RUNNING app's icon for about 400 ms opens a small glass
+//! The dock's hover previews (shell plan increment B8): resting the pointer on a RUNNING app's icon for the opening delay opens a small glass
 //! preview above the icon with one card per window of the app: a live picture of the window (DWM, through the switcher's `ThumbApi`,
 //! with this pop-up as the destination), the app's large icon for a minimised window, the title, and on the card under the pointer a
 //! small x. A click on a card brings that window to the front with the switcher's activation sequence; the x asks the window to close,
@@ -19,8 +19,8 @@
 //! windows that have closed (the x, or the program itself), closes the preview when the dock hides or the monitor changes, and reads the
 //! real pointer: the toolkit's hover events do not report a pointer that leaves a window (Windows sends the window no last move), so
 //! when the pointer is on neither the preview nor the dock's glass the look tells the machine that it left both and the close grace
-//! runs from there. Closed, nothing runs. There is no easing: DWM draws the pictures at full strength, so a fading card would show its
-//! picture first.
+//! runs from there. Closed, nothing runs. The cards themselves are not eased: DWM draws the pictures at full strength, so a fading card
+//! would show its picture first. The whole window fades instead (`preview_fade`), and its pictures with it.
 //!
 //! THE WINDOWS OF THE APP are held as `winops::WinRef` (handle and process), taken when the pointer comes onto the icon: a card is
 //! drawn, activated or closed only while its handle still belongs to the process it was seen in.
@@ -101,14 +101,18 @@ struct PreviewHost {
 
 impl Global for PreviewHost {}
 
-fn close_grace(cx: &App) -> u64 {
-    cx.try_global::<Settings>().map_or(preview::GRACE_MS, |s| u64::from(s.dock_preview_close_ms))
+fn preview_delays(cx: &App) -> (u64, u64, u64) {
+    cx.try_global::<Settings>().map_or((preview::DWELL_MS, preview::SWAP_MS, preview::GRACE_MS), |s| {
+        (s.dock_preview_open_ms.into(), s.dock_preview_switch_ms.into(), s.dock_preview_close_ms.into())
+    })
 }
 
 fn host_g(cx: &mut App) -> &mut PreviewHost {
     if !cx.has_global::<PreviewHost>() {
         let mut machine = Machine::new();
-        machine.set_grace(close_grace(cx));
+        let (open, switch, close) = preview_delays(cx);
+        machine.set_hover_delays(open, switch);
+        machine.set_grace(close);
         cx.set_global(PreviewHost {
             machine,
             info: None,
@@ -127,17 +131,17 @@ fn host_g(cx: &mut App) -> &mut PreviewHost {
     cx.global_mut::<PreviewHost>()
 }
 
-/// Hands the close-delay setting to the machine when settings reload (issue 6202).
-/// If no preview host exists yet, `host_g` reads the setting when it creates one.
-pub fn sync_grace(cx: &mut App) {
+/// Keep the original hover time when settings change during a wait. Only replace a timer if its deadline moved.
+pub fn sync_delays(cx: &mut App) {
+    let (open, switch, close) = preview_delays(cx);
     if !cx.has_global::<PreviewHost>() {
         return;
     }
-    let ms = close_grace(cx);
     let host = cx.global_mut::<PreviewHost>();
-    let before = host.machine.grace();
-    host.machine.set_grace(ms);
-    if host.machine.grace() != before {
+    let before = host.machine.deadline();
+    host.machine.set_hover_delays(open, switch);
+    host.machine.set_grace(close);
+    if host.machine.deadline() != before {
         rearm(cx);
     }
 }
@@ -280,7 +284,16 @@ fn act(out: Output<String>, cx: &mut App) {
             let started = Instant::now();
             // (a window is made, shown and styled from the message loop, not from the hover event that asked)
             cx.spawn(async move |cx| {
+                // (a preview that is open fades out before it becomes the next app's)
+                let open = cx.update(|cx| cx.try_global::<PreviewHost>().filter(|h| h.shown).and_then(|h| h.made.as_ref()).map(|m| m.hwnd).filter(|_| super::preview_fade::wanted(cx)));
+                let dipped = match open {
+                    Some(hwnd) => Some((hwnd, super::preview_fade::dip(hwnd, cx.background_executor().clone()).await)),
+                    None => None,
+                };
                 cx.update(|cx| show_now(key, started, cx));
+                if let Some((hwnd, run)) = dipped {
+                    super::preview_fade::recover(hwnd, run, cx.background_executor().clone()).await;
+                }
             })
             .detach();
         }
@@ -290,6 +303,10 @@ fn act(out: Output<String>, cx: &mut App) {
                 // made here, from the message loop and outside any update, as the panels do. Made inside an update it left "RefCell
                 // already borrowed" errors in the log and the toolkit's idea of the window out of step (seen live).
                 let Some((handle, hwnd)) = cx.update(hide_begin) else { return };
+                let animate = cx.update(|cx| super::preview_fade::wanted(cx));
+                if !super::preview_fade::fade_out(hwnd, animate, cx.background_executor().clone()).await {
+                    return;
+                }
                 geo::hide(hwnd);
                 cx.update(|cx| {
                     let _ = handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
@@ -386,7 +403,9 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
     }
     let controls = cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_controls);
     let grid = preview::grid(alive.len(), work.width() as f32 / scale);
-    let cards: Vec<Card> = alive.iter().take(grid.shown).map(|&w| Card { win: w, title: winops::window_title(w.hwnd), minimized: winops::is_minimized(w.hwnd) }).collect();
+    // (a window without a title, as some games' launchers have, is called by its app's name, as on Windows' taskbar)
+    let title_of = |hwnd| Some(winops::window_title(hwnd)).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| info.app.name.clone());
+    let cards: Vec<Card> = alive.iter().take(grid.shown).map(|&w| Card { win: w, title: title_of(w.hwnd), minimized: winops::is_minimized(w.hwnd) }).collect();
     // The card's height follows the window's shape, so the shapes are asked BEFORE the window is sized: each source is registered to the
     // (hidden or shown) preview window for a moment, asked and given back (`probe_size`); the windows that get no card stay unknown.
     let probe_started = Instant::now();
@@ -437,9 +456,11 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         let windows: Vec<_> = alive.iter().take(count).copied().collect();
         watch_controls(handle, generation, windows, key, alive.len() == 1, cx);
     }
+    let animate = super::preview_fade::wanted(cx);
     // show without activating (never brought to the front: the program in front keeps the keyboard), then glass and pictures
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
+        super::preview_fade::before_show(hwnd, animate);
         geo::show_at(hwnd, rect);
         // (the pointer inside the window, logical px: it may be resting on a card already, and then no hover event comes)
         let pointer = geo::cursor().map(|(x, y)| ((x - rect.left) as f32 / scale, (y - rect.top) as f32 / scale));
@@ -453,6 +474,9 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
             );
             start_looking(generation, cx);
         });
+        if animate {
+            super::preview_fade::fade_in(hwnd, cx.background_executor().clone()).await;
+        }
     })
     .detach();
 }
@@ -518,6 +542,10 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
             let mut glasses = vec![axes(glass)];
             glasses.extend([host::Kind::Left, host::Kind::Right].into_iter().filter_map(|kind| host::current_glass_rect(kind, cx)).map(|r| axes(r)));
             preview::pointer_away(pointer, axes(rect), &glasses, scale, host::size_on(host::active(cx), cx))
+                // The hit region includes the narrow strips below the icons, even when the
+                // glass floats above the screen edge. Only keep a strip the island owns.
+                && !cx.try_global::<PreviewHost>().and_then(|h| h.info.as_ref())
+                    .is_some_and(|i| rf_win::dock::hit::pointer_over_window(i.glass.borrow().hwnd()) == Some(true))
         }
     {
         feed(Input::Icon(None), cx);
@@ -936,7 +964,9 @@ impl Render for PreviewView {
                         .child(Icon::new(L::X).size(icon::XS).text_color(if hot { text } else { secondary }))
                         // the press is the x's: the card under it took the click as its own, brought the window forward and closed
                         // the preview, and the x never got it; the window closed only at a second try (issue 132)
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // on the release, as the taskbar does: a press that slides off the x closes nothing (issue 7680)
+                        .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             close_window(win, cx);
                         })),
@@ -1039,6 +1069,17 @@ mod tests {
         assert_eq!(super::bar_height(96., true), 32.);
         assert_eq!(super::bar_height(26., true), 14.);
         assert_eq!(super::bar_height(10., true), 0.);
+    }
+
+    #[test]
+    fn preview_open_and_switch_delays_default_for_old_files_and_keep_zero_on_save() {
+        use crate::settings::Settings;
+        let old = Settings::parse_lenient_pub("dock_preview_close_ms = 400\n").unwrap();
+        assert_eq!(u64::from(old.dock_preview_open_ms), rf_win::dock::preview::DWELL_MS);
+        assert_eq!(u64::from(old.dock_preview_switch_ms), rf_win::dock::preview::SWAP_MS);
+        let custom = Settings { dock_preview_open_ms: 0, dock_preview_switch_ms: 0, ..old };
+        let back = Settings::parse_lenient_pub(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert_eq!((back.dock_preview_open_ms, back.dock_preview_switch_ms, back.dock_preview_close_ms), (0, 0, 400));
     }
 
     #[test]

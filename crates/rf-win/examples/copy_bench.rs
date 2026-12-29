@@ -1,5 +1,5 @@
-//! Copy engines side by side: rustyfiles' (`fastcopy`), Windows' own (what File Explorer and Files use), robocopy (one thread and
-//! 16), and FastCopy and TeraCopy when they are named, on sets of files from the C: drive to folders on other drives.
+//! Copy engines side by side: rustyfiles' (`fastcopy`), Windows' own (what File Explorer and Files use), robocopy, and
+//! FastCopy and TeraCopy when they are named, on sets of files from the C: drive to folders on other drives.
 //!
 //!     cargo run --release -p rf-win --example copy_bench -- [--runs 3] [--sets small,mixed,big] [--to C:,E:,F:] [--tools ...]
 //!
@@ -128,12 +128,9 @@ fn copy(tool: &str, src: &Path, dst: &Path) -> anyhow::Result<()> {
             anyhow::ensure!(rf_win::fastcopy::transfer(rf_win::fileops::Transfer::Copy, &[src.to_path_buf()], dst, tracker)?, "stopped");
         }
         "windows" => rf_win::bench::shell_copy_quiet(&[src.to_path_buf()], dst)?,
-        "robocopy" | "robocopy-mt16" => {
+        "robocopy" => {
             let mut c = Command::new("robocopy");
             c.arg(src).arg(dst.join(name)).args(["/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NP", "/R:0", "/W:0"]);
-            if tool == "robocopy-mt16" {
-                c.arg("/MT:16");
-            }
             let st = run(&mut c)?;
             anyhow::ensure!(st.code().is_some_and(|c| c < 8), "robocopy exit {st}");
         }
@@ -170,7 +167,7 @@ fn main() {
     let sets: Vec<String> = arg("--sets").unwrap_or("small,mixed,big".into()).split(',').filter(|s| !s.is_empty()).map(String::from).collect();
     let drives: Vec<String> = arg("--to").unwrap_or("C:,E:,F:".into()).split(',').filter(|s| !s.is_empty()).map(String::from).collect();
     let mut tools: Vec<String> = arg("--tools").map(|s| s.split(',').map(String::from).collect()).unwrap_or_else(|| {
-        vec!["rustyfiles".into(), "windows".into(), "robocopy".into(), "robocopy-mt16".into()]
+        vec!["rustyfiles".into(), "windows".into(), "robocopy".into()]
     });
     if arg("--tools").is_none() {
         for (t, var) in [("fastcopy", "RF_BENCH_FASTCOPY"), ("teracopy", "RF_BENCH_TERACOPY")] {

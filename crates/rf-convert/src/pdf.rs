@@ -13,7 +13,7 @@ use std::io::Write as _;
 
 use anyhow::{Context, bail, ensure};
 
-use crate::doc::{Block, Document, Image, Span};
+use crate::doc::{Block, Document, Image, Level, Span};
 
 // ---------------------------------------------------------------------------------------------------------------------------
 // fonts
@@ -80,6 +80,11 @@ fn is_truetype(b: &[u8]) -> bool {
 /// Chinese and Japanese are written without spaces: a line may be broken before and after any of these (issue 5739). Pure.
 fn breaks_anywhere(ch: char) -> bool {
     matches!(ch as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
+}
+
+/// A variation selector: it says which form of the sign before it is meant and draws nothing of its own.
+fn selects_form(ch: char) -> bool {
+    matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// A line of code with its tabs as the spaces up to the next column of four. Pure.
@@ -378,6 +383,9 @@ struct Seg {
     width: f32,
     color: [f32; 3],
     link: Option<usize>,
+    strike: bool,
+    /// how far above the line it stands (below it when less than 0)
+    rise: f32,
 }
 
 enum Tok {
@@ -501,6 +509,11 @@ impl<'a> Gen<'a> {
             }
             let mono = look.mono || span.code;
             let size = if span.code && !look.mono { look.size * 0.92 } else { look.size };
+            let (size, rise) = match span.level {
+                Level::Line => (size, 0.0),
+                Level::Above => (size * 0.65, size * 0.33),
+                Level::Below => (size * 0.65, size * -0.14),
+            };
             let slot = self.style_slot(look.bold || span.bold, span.italic, mono);
             // (a link to a place in the document itself, `#usage`, has nowhere to go in the PDF: it is plain text, as in a Word file)
             let target = span.link.as_ref().filter(|u| !u.starts_with('#'));
@@ -512,6 +525,7 @@ impl<'a> Gen<'a> {
             for ch in span.text.chars() {
                 match ch {
                     '\u{ad}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\r' => continue,
+                    c if selects_form(c) => continue,
                     '\n' => {
                         flush(self, &mut word, &mut toks);
                         toks.push(Tok::Break(size));
@@ -538,11 +552,11 @@ impl<'a> Gen<'a> {
                 let (s, gid) = self.glyph(slot, ch);
                 let w = self.slots[s].as_ref().unwrap().adv(gid) * size;
                 match word.last_mut() {
-                    Some(last) if last.slot == s && last.size == size && last.link == link && last.color == color => {
+                    Some(last) if last.slot == s && last.size == size && last.link == link && last.color == color && last.strike == span.strike && last.rise == rise => {
                         last.gids.push(gid);
                         last.width += w;
                     }
-                    _ => word.push(Seg { slot: s, size, gids: vec![gid], width: w, color, link }),
+                    _ => word.push(Seg { slot: s, size, gids: vec![gid], width: w, color, link, strike: span.strike, rise }),
                 }
                 if breaks_anywhere(ch) {
                     flush(self, &mut word, &mut toks);
@@ -698,7 +712,10 @@ impl<'a> Gen<'a> {
 
     fn draw_line(&mut self, line: &Line, x: f32, top: f32, lh: f32) {
         let baseline = self.baseline(top, lh, line.max_size);
+        // where the last word ends, when it is crossed out: the line goes on over the space between two such words
+        let mut struck: Option<f32> = None;
         for (dx, seg) in &line.segs {
+            let baseline = baseline - seg.rise;
             let hex: String = seg.gids.iter().map(|g| format!("{g:04X}")).collect();
             let sx = x + dx;
             let sl = self.slots[seg.slot].as_ref().unwrap();
@@ -713,6 +730,12 @@ impl<'a> Gen<'a> {
                 page.annots.push(([sx, ph - baseline - desc, sx + seg.width, ph - baseline + asc], link));
                 self.rect(sx, baseline + 1.2, seg.width, 0.6, seg.color);
             }
+            let end = sx + seg.width;
+            if seg.strike {
+                let from = struck.unwrap_or(sx);
+                self.rect(from, baseline - seg.size * 0.28, end - from, 0.6, seg.color);
+            }
+            struck = seg.strike.then_some(end);
         }
     }
 
@@ -857,7 +880,7 @@ impl<'a> Gen<'a> {
             let slot = self.style_slot(false, false, true);
             let mut cur: Vec<Seg> = Vec::new();
             for ch in expand_tabs(&span.text).chars() {
-                if ch.is_control() || matches!(ch, '\u{200b}' | '\u{feff}' | '\u{ad}') {
+                if ch.is_control() || matches!(ch, '\u{200b}' | '\u{feff}' | '\u{ad}') || selects_form(ch) {
                     continue;
                 }
                 let (s, gid) = self.glyph(slot, ch);
@@ -867,7 +890,7 @@ impl<'a> Gen<'a> {
                         l.gids.push(gid);
                         l.width += w;
                     }
-                    _ => cur.push(Seg { slot: s, size: look.size, gids: vec![gid], width: w, color: look.color, link: None }),
+                    _ => cur.push(Seg { slot: s, size: look.size, gids: vec![gid], width: w, color: look.color, link: None, strike: false, rise: 0.0 }),
                 }
             }
             if !cur.is_empty() {
@@ -1422,6 +1445,18 @@ mod tests {
         let small = subset_truetype(&f.cjk[0], &BTreeSet::from([g.0])).unwrap();
         let cut = ttf_parser::Face::parse(&small, 0).unwrap();
         assert!(cut.outline_glyph(g, &mut Counter(0)).is_some());
+    }
+
+    /// `⚠️` and `✔️` are a sign and a selector that asks for its coloured form: the selector draws nothing.
+    #[test]
+    fn a_variation_selector_is_not_an_empty_box() {
+        let Some(f) = fonts() else { return };
+        let mut notes = Vec::new();
+        let doc = crate::doc_read::markdown("\u{26a0}\u{fe0f} a \u{2714}\u{fe0f} b\n\n```\n\u{2764}\u{fe0f} \u{845b}\u{e0100}\n```\n", None);
+        document_pdf(&doc, &f, &mut notes).unwrap();
+        if !f.cjk.is_empty() {
+            assert_eq!(notes, Vec::<String>::new());
+        }
     }
 
     #[test]

@@ -278,7 +278,7 @@ fn child_key(parent_key: &str, name: &str) -> String {
 }
 
 /// Is `key` the folder `root` or somewhere below it?
-fn is_under(root: &str, key: &str) -> bool {
+pub fn is_under(root: &str, key: &str) -> bool {
     let r = root.trim_end_matches('\\');
     key == root || (key.len() > r.len() && key.starts_with(r) && key.as_bytes()[r.len()] == b'\\')
 }

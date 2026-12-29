@@ -22,6 +22,8 @@ pub(crate) struct Doc {
     pub page: String,
     /// The keys its row shows now, where its texts name another (`settings_keys`, issue 6326).
     pub keys: String,
+    /// The names of what can be chosen in it, as shown: a list's entries, a card's chips or boxes (issue 7195).
+    pub choices: Vec<String>,
 }
 
 /// How a setting was found (design 3.2), the best last so that a greater one sorts first.
@@ -29,6 +31,8 @@ pub(crate) struct Doc {
 pub(crate) enum Tier {
     /// All but one word of a query of three or more (tier 5): shown apart, under "Partly matching".
     Partly,
+    /// A word only one of its choices holds ("End task"), the other words in the same choice or in its texts or its page's (issue 7195).
+    Choice,
     /// Every word somewhere in its texts or its page's (tier 4).
     Anywhere,
     /// Every word in its title, the words people use for it, its old names or its field (tier 3).
@@ -52,6 +56,8 @@ pub(crate) enum Why {
     Word(String),
     /// By a name it had before (as it was written).
     OldName(&'static str),
+    /// By one of its choices (as it is shown).
+    Choice(String),
 }
 
 /// One setting found: which [`Doc`], how, and why.
@@ -67,13 +73,15 @@ pub(crate) struct Hit {
     popular: i32,
     /// Found only through its page's name or blurb: these keep the page's order (issue 4694).
     by_page: bool,
+    /// Found by a choice that is the query, not one that only holds its words.
+    whole: bool,
 }
 
 impl Hit {
     /// A setting listed by a filter chip with no query (M29): nothing matched, so nothing to say and no rank; the list keeps the
     /// pages' order.
     pub(crate) fn listed(index: usize) -> Hit {
-        Hit { index, tier: Tier::Exact, why: Why::Own, inner: 0, popular: 0, by_page: true }
+        Hit { index, tier: Tier::Exact, why: Why::Own, inner: 0, popular: 0, by_page: true, whole: false }
     }
 }
 
@@ -106,14 +114,42 @@ pub(crate) fn fold(s: &str) -> String {
 /// What ends a word. `+`, `.`, `-`, `_` and `^` do not: "alt+tab", "win+.", "auto-hide", "dock_autohide" and "^" stay whole.
 fn is_sep(c: char) -> bool {
     c.is_whitespace()
-        || matches!(c, '?' | '!' | ',' | ';' | ':' | '"' | '“' | '”' | '„' | '«' | '»' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '|' | '/' | '\\' | '·' | '›' | '…' | '=' | '*' | '&' | '#' | '~' | '—' | '–')
+        || matches!(
+            c,
+            '?' | '!' | ',' | ';' | ':' | '"' | '“' | '”' | '„' | '«' | '»' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '|' | '/' | '\\' | '·' | '›' | '…' | '=' | '*' | '&' | '#' | '~' | '—' | '–'
+                | '，' | '。' | '、' | '；' | '：' | '？' | '！' | '（' | '）' | '【' | '】' | '《' | '》' | '「' | '」' | '『' | '』' | '〔' | '〕' | '〈' | '〉' | '～' | '・' | '･' | '゠' | '／' | '｜'
+        )
+}
+
+/// Whether `c` is a Han, Kana or Hangul character for which settings search allows substring matches within a token.
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3007
+            | 0x3041..=0x309F
+            | 0x30A1..=0x30FA
+            | 0x30FC..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF66..=0xFF9F
+            | 0x20000..=0x2FA1F
+            | 0x30000..=0x323AF
+    )
+}
+
+fn has_cjk(s: &str) -> bool {
+    !s.is_ascii() && s.chars().any(is_cjk)
 }
 
 /// The words of a text with where each stands in it (for the highlights), folded; a final full stop goes ("opening." is
 /// "opening", "win+." keeps its own), and a piece with no letter or digit goes too, but for "^" and a lone "+", which joins.
+/// Splits at CJK / non-CJK boundaries so mixed text like "自动隐藏Dock" or "Dockを自動非表示" yields separate tokens.
 fn pieces(text: &str) -> Vec<(Range<usize>, String)> {
     let mut out = Vec::new();
-    let mut start = None;
+    let mut start: Option<(usize, bool)> = None;
     let push = |from: usize, to: usize, out: &mut Vec<(Range<usize>, String)>| {
         let mut w = fold(&text[from..to]);
         while w.len() > 1 && w.ends_with('.') && !w.ends_with("+.") {
@@ -125,14 +161,22 @@ fn pieces(text: &str) -> Vec<(Range<usize>, String)> {
     };
     for (i, c) in text.char_indices() {
         if is_sep(c) {
-            if let Some(s) = start.take() {
+            if let Some((s, _)) = start.take() {
                 push(s, i, &mut out);
             }
-        } else if start.is_none() {
-            start = Some(i);
+        } else {
+            let cjk = is_cjk(c);
+            match start {
+                Some((s, prev)) if prev != cjk => {
+                    push(s, i, &mut out);
+                    start = Some((i, cjk));
+                }
+                None => start = Some((i, cjk)),
+                _ => {}
+            }
         }
     }
-    if let Some(s) = start {
+    if let Some((s, _)) = start {
         push(s, text.len(), &mut out);
     }
     out
@@ -302,6 +346,7 @@ fn parse(q: &str) -> Query {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Typo,
+    Contains,
     Prefix,
     Exact,
 }
@@ -344,10 +389,17 @@ fn distance_within(a: &str, b: &str, limit: usize) -> usize {
     one[b.len()]
 }
 
-/// How a query word `w` matches a text word `x`: equal, the start of it (from 2 letters), or within the typo limit.
+/// How a query word `w` matches a text word `x`: equal, the start of it (from 2 letters), a substring for CJK scripts that
+/// write without spaces, or within the typo limit for alphabetic words.
 fn kind(w: &str, x: &str) -> Option<Kind> {
     if w == x {
         return Some(Kind::Exact);
+    }
+    if has_cjk(w) {
+        if x.starts_with(w) {
+            return Some(Kind::Prefix);
+        }
+        return x.contains(w).then_some(Kind::Contains);
     }
     if w.chars().count() >= 2 && x.starts_with(w) {
         return Some(Kind::Prefix);
@@ -376,6 +428,7 @@ fn bonus(k: Kind) -> i32 {
     match k {
         Kind::Exact => 20,
         Kind::Prefix => 10,
+        Kind::Contains => 5,
         Kind::Typo => -40,
     }
 }
@@ -650,6 +703,8 @@ const POPULAR: &[&str] = &[
     "Dock boyutu",
     "Animasyonlar",
     "Explorer pencereleri rustyfiles'a taşınsın",
+    // (before the thumbnail cache, whose title is shorter)
+    "Küçük resimleri göster",
 ];
 
 /// The tables' titles, fields and switches by the title as drawn now (in whatever language is active).
@@ -705,9 +760,29 @@ struct Indexed {
     fields: Vec<&'static str>,
     desc: Words,
     page: Words,
+    choices: Vec<Choice>,
     phrases: Vec<(Vec<String>, &'static str)>,
     switch: bool,
     popular: i32,
+}
+
+/// One thing that can be chosen in a setting: its name as shown, its words there and in English, and those names' own content words
+/// (to know a query that is the whole name).
+struct Choice {
+    shown: String,
+    words: Words,
+    names: Vec<Vec<String>>,
+}
+
+fn choice(shown: &str) -> Choice {
+    // (a name can be made of several texts: "Hızlı (varsayılan)" has no English as a whole, its parts have)
+    let en: Vec<&str> = match crate::i18n::english_of(shown) {
+        Some(en) => vec![en],
+        None => shown.split(['(', ')', '（', '）', '/', '／']).filter_map(|part| crate::i18n::english_of(part.trim())).collect(),
+    };
+    let mut texts = vec![shown];
+    texts.extend(en);
+    Choice { shown: shown.to_string(), words: words_of(&texts), names: texts.iter().map(|t| parse(t).content).filter(|c| !c.is_empty()).collect() }
 }
 
 fn index(d: &Doc, known: &Known) -> Indexed {
@@ -741,6 +816,7 @@ fn index(d: &Doc, known: &Known) -> Indexed {
         fields,
         desc: words_of(&[&d.desc, desc_en, &d.keys]),
         page: words_of(&[&d.page]),
+        choices: d.choices.iter().map(|c| choice(c)).collect(),
         phrases,
         switch: known.switches.contains(&d.title),
         popular: key.and_then(|k| POPULAR.iter().position(|p| *p == k)).map_or(0, |i| 30 - i as i32),
@@ -751,6 +827,35 @@ fn index(d: &Doc, known: &Known) -> Indexed {
 /// "working"). A typo never makes this tier (design 3.3).
 fn in_query(p: &str, q: &Query) -> bool {
     q.words.iter().any(|w| w == p || (p.chars().count() >= 4 && w.starts_with(p)))
+}
+
+/// The best way a word is in any of a setting's texts or its page's, its choices aside.
+fn in_texts(ix: &Indexed, w: &str) -> Option<Kind> {
+    [&ix.title_ui, &ix.title_en, &ix.syn, &ix.desc, &ix.page].into_iter().chain(ix.old.iter().map(|o| &o.1)).filter_map(|t| best_in(w, t)).max()
+}
+
+/// Whether a setting's texts hold the query only when a typo in it is forgiven ("night" for "right").
+fn needs_typo(ix: &Indexed, q: &Query) -> bool {
+    q.content.iter().any(|w| in_texts(ix, w) == Some(Kind::Typo))
+}
+
+/// The choice of a setting that answers the query, if one does: one choice holds at least one of the words, and those it does not
+/// hold are in the setting's texts or its page's ("dock end task"). A typo never counts: there are many choices, and most are short.
+fn by_choice<'a>(ix: &'a Indexed, q: &Query) -> Option<(&'a Choice, i32, bool)> {
+    let elsewhere: Vec<bool> = q.content.iter().map(|w| in_texts(ix, w).is_some_and(|k| k > Kind::Typo)).collect();
+    let mut best: Option<(&Choice, i32, bool)> = None;
+    for c in &ix.choices {
+        let found: Vec<Option<Kind>> = q.content.iter().map(|w| best_in(w, &c.words).filter(|k| *k > Kind::Typo)).collect();
+        if found.iter().all(Option::is_none) || found.iter().zip(&elsewhere).any(|(k, other)| k.is_none() && !other) {
+            continue;
+        }
+        let whole = c.names.contains(&q.content);
+        let inner = found.into_iter().flatten().map(bonus).sum::<i32>();
+        if best.as_ref().is_none_or(|b| (whole, inner) > (b.2, b.1)) {
+            best = Some((c, inner, whole));
+        }
+    }
+    best
 }
 
 /// The best way a setting matches the query, if it does: (tier, the order inside it, why, found by its page only).
@@ -800,7 +905,11 @@ fn score(ix: &Indexed, q: &Query) -> Option<(Tier, i32, Why, bool)> {
     // (the start of words or whole words is worth at most the room below the next tier; a typo always costs)
     let cap = |s: i32| s.min(90);
     let in_title = q.intent_words.iter().filter(|v| ix.title_ui.list.contains(v) || ix.title_en.list.contains(v)).count() as i32 * 20;
-    if let Some(s) = title {
+    let choice = by_choice(ix, q);
+    if let Some((c, s, true)) = choice.as_ref().filter(|_| needs_typo(ix, q)) {
+        // (the choice is the query as it is written, the other texts only look like it)
+        take((Tier::Choice, cap(*s), Why::Choice(c.shown.clone()), false));
+    } else if let Some(s) = title {
         take((Tier::Title, cap(s + in_title) + if all_ui { 10 } else { 0 }, Why::Own, false));
     } else if let Some(s) = words {
         take((Tier::Words, cap(s), why, false));
@@ -809,6 +918,8 @@ fn score(ix: &Indexed, q: &Query) -> Option<(Tier, i32, Why, bool)> {
     } else if paged {
         // (only through the page's name or blurb: below the settings that name the words themselves, issue 4694)
         take((Tier::Anywhere, -30, Why::Own, true));
+    } else if let Some((c, s, _)) = choice {
+        take((Tier::Choice, cap(s), Why::Choice(c.shown.clone()), false));
     } else if q.content.len() >= 3 && matched + 1 >= q.content.len() {
         take((Tier::Partly, 0, Why::Own, false));
     }
@@ -816,7 +927,33 @@ fn score(ix: &Indexed, q: &Query) -> Option<(Tier, i32, Why, bool)> {
 }
 
 fn scored(ix: &[Indexed], q: &Query) -> Vec<Hit> {
-    ix.iter().enumerate().filter_map(|(index, x)| score(x, q).map(|(tier, inner, why, by_page)| Hit { index, tier, why, inner, popular: x.popular, by_page })).collect()
+    ix.iter().enumerate().filter_map(|(index, x)| score(x, q).map(|(tier, inner, why, by_page)| Hit { index, tier, whole: tier == Tier::Choice && by_choice(x, q).is_some_and(|c| c.2), why, inner, popular: x.popular, by_page })).collect()
+}
+
+/// The most settings a query finds by their choices alone.
+const CHOICE_ROWS: usize = 5;
+
+/// Keeps the choices many settings have ("Left", "Small", "Default") from filling the results. When more than [`CHOICE_ROWS`]
+/// settings are found by a choice, only those whose choice is the whole query stay; when these are too many as well, the word says
+/// nothing about which setting is meant, and none stays beside results of a better tier. With no such results the first ones stay.
+fn thin_choices(hits: &mut Vec<Hit>) {
+    let count = |hits: &[Hit], whole: bool| hits.iter().filter(|h| h.tier == Tier::Choice && (h.whole || !whole)).count();
+    if count(hits, false) <= CHOICE_ROWS {
+        return;
+    }
+    if count(hits, true) > 0 {
+        hits.retain(|h| h.tier != Tier::Choice || h.whole);
+    }
+    let room = match count(hits, false) {
+        n if n <= CHOICE_ROWS => return,
+        _ if hits.iter().any(|h| h.tier > Tier::Choice) => 0,
+        _ => CHOICE_ROWS,
+    };
+    let mut kept = 0;
+    hits.retain(|h| {
+        kept += usize::from(h.tier == Tier::Choice);
+        h.tier != Tier::Choice || kept <= room
+    });
 }
 
 /// The settings to search, with their words folded once (a search per keystroke then only compares).
@@ -840,10 +977,14 @@ impl Index {
         }
         let q = parse(query);
         let mut hits = scored(&self.ix, &q);
+        // a query that is the name of a choice has no typo in it: "night light" is not "right" and "light", which many settings hold
+        let named = hits.iter().any(|h| h.whole);
+        let meant = |h: &Hit, q: &Query| !named || h.tier == Tier::Choice || h.tier > Tier::Title || !needs_typo(&self.ix[h.index], q);
+        hits.retain(|h| meant(h, &q));
         // "auto hide" for "autohide", "hyper mouse" for "HyperMouse": the words written together, when nothing better was found
         if q.content.len() >= 2 && hits.iter().all(|h| h.tier <= Tier::Anywhere) {
             let joined = Query { content: vec![q.content.concat()], shown: vec![q.shown.join(" ")], ..q.clone() };
-            for mut h in scored(&self.ix, &joined) {
+            for mut h in scored(&self.ix, &joined).into_iter().filter(|h| meant(h, &joined)) {
                 h.inner -= 40;
                 match hits.iter_mut().find(|x| x.index == h.index) {
                     Some(x) if (h.tier, h.inner) > (x.tier, x.inner) => *x = h,
@@ -856,6 +997,7 @@ impl Index {
             let len = |h: &Hit| if h.by_page { 0 } else { self.lens[h.index] };
             (b.tier, b.inner, b.popular).cmp(&(a.tier, a.inner, a.popular)).then(len(a).cmp(&len(b))).then(a.index.cmp(&b.index))
         });
+        thin_choices(&mut hits);
         hits
     }
 }
@@ -866,17 +1008,83 @@ pub(crate) fn search(docs: &[Doc], query: &str) -> Vec<Hit> {
     Index::new(docs).search(query)
 }
 
+/// Byte spans in `slice` matching an already-folded `needle`, skipping spaces so joined shortcuts like "Win + 空格" map back
+/// to exact UTF-8 character boundaries in the original text.
+fn folded_spans(slice: &str, needle: &str) -> Vec<Range<usize>> {
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let mut folded_chars: Vec<char> = Vec::new();
+    let mut map: Vec<Range<usize>> = Vec::new();
+    for (i, ch) in slice.char_indices() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let end = i + ch.len_utf8();
+        for fc in fold(&slice[i..end]).chars() {
+            folded_chars.push(fc);
+            map.push(i..end);
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle_chars.len() <= folded_chars.len() {
+        if folded_chars[i..i + needle_chars.len()] == needle_chars[..] {
+            out.push(map[i].start..map[i + needle_chars.len() - 1].end);
+            i += needle_chars.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Where the query's words stand in a text (a title or a description as drawn), to draw them in bold (design 3.7).
+/// CJK spans are highlighted to the matched substrings rather than the whole unspaced phrase, with overlapping spans merged so
+/// GPUI receives strictly ordered, disjoint ranges.
 pub(crate) fn marks(text: &str, query: &str) -> Vec<Range<usize>> {
     let q = parse(query);
-    pieces(text)
-        .into_iter()
-        .filter(|(_, w)| {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for (r, w) in pieces(text) {
+        if has_cjk(&w) {
+            let slice = &text[r.clone()];
+            for c in q.content.iter().filter(|c| !c.is_empty() && has_cjk(c)) {
+                for (pos, m) in slice.match_indices(c.as_str()) {
+                    spans.push((r.start + pos)..(r.start + pos + m.len()));
+                }
+            }
+        } else {
             let parts: Vec<&str> = std::iter::once(w.as_str()).chain(w.split(['+', '-', '_', '.'])).collect();
-            q.content.iter().any(|c| parts.iter().any(|p| kind(c, p).is_some()))
-        })
-        .map(|(r, _)| r)
-        .collect()
+            if q.content.iter().any(|c| parts.iter().any(|p| kind(c, p).is_some())) {
+                spans.push(r);
+            }
+        }
+    }
+    // Mixed CJK shortcuts joined across '+' (e.g. "Win+空格" or "Win + 空格") are split by `pieces` but indexed together by
+    // `tokens_at`; highlight their matched spans too.
+    if q.content.iter().any(|c| c.contains('+') && has_cjk(c)) {
+        for (r, w) in tokens_at(text) {
+            if !w.contains('+') || !has_cjk(&w) {
+                continue;
+            }
+            let slice = &text[r.clone()];
+            for c in q.content.iter().filter(|c| c.contains('+') && has_cjk(c)) {
+                for m in folded_spans(slice, c) {
+                    spans.push((r.start + m.start)..(r.start + m.end));
+                }
+            }
+        }
+    }
+    spans.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+    for r in spans {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
 }
 
 /// For a query that found nothing: up to `n` settings whose titles come nearest it, letter for letter ("Did you mean", design
@@ -979,10 +1187,8 @@ mod tests {
     /// or the desktop's entries hold them: their Turkish titles and pages, written out. Each title must still stand in the pages'
     /// source as a text of its own, so that renaming the row breaks this list and not, silently, the search.
     const DRAWN_WITH_CX: &[(&str, Sub)] = &[
-        ("Pencere arka planı", Sub::AppearanceGlass),
         ("Cam", Sub::AppearanceGlass),
         ("Her zaman klasik Windows menüsü", Sub::ContextMenu),
-        ("Masaüstüne kar yağsın", Sub::GeneralSeasonal),
         ("rustyfiles nasıl çalışsın", Sub::WindowsExplorer),
         ("Windows başladığında rustyfiles'ı aç", Sub::WindowsStartup),
         ("Oturum açıldığında rustyfiles'ı aç", Sub::WindowsStartup),
@@ -991,8 +1197,6 @@ mod tests {
         ("Tüm ayarları varsayılanlara döndür", Sub::GeneralBackup),
         ("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın", Sub::WindowsExplorer),
         ("Windows kabuğu olarak rustyfiles (deneysel)", Sub::WindowsExplorer),
-        ("Boşluk şunu açsın", Sub::LookWindow),
-        ("Güncelleme kanalı", Sub::Updates),
         ("Düzenini değiştirdiğiniz klasörler kendi düzenini korur", Sub::FilesLayout),
     ];
 
@@ -1025,8 +1229,8 @@ mod tests {
                 assert!(!parse(ph).words.is_empty(), "{ph:?} is only little words");
             }
         }
-        // (thirty FAQ rows; the two taskbar-layout switches are one choice since M27)
-        assert_eq!(POPULAR.len(), 29);
+        // (thirty FAQ rows; the two taskbar-layout switches are one choice since M27; and the thumbnails' switch)
+        assert_eq!(POPULAR.len(), 30);
         assert_eq!(WORDS.iter().map(|w| w.0).collect::<HashSet<_>>().len(), WORDS.len(), "a title twice in the words");
     }
 
@@ -1041,22 +1245,22 @@ mod tests {
     fn corpus() -> Vec<Doc> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let mut add = |title: &str, desc: &str, sub: Sub| {
+        let mut add = |title: &str, desc: &str, sub: Sub, choices: Vec<String>| {
             if seen.insert(title.to_string()) {
-                out.push(Doc { title: title.into(), desc: desc.into(), page: crate::settings_view::page_words(sub), ..Default::default() });
+                out.push(Doc { title: title.into(), desc: desc.into(), page: crate::settings_view::page_words(sub), choices, ..Default::default() });
             }
         };
         for e in crate::dock_page::entries() {
-            add(e.title, e.desc.unwrap_or(""), e.section.sub());
+            add(e.title, e.desc.unwrap_or(""), e.section.sub(), crate::dock_page::choice_names(&e));
         }
         for e in crate::desktop_page::entries() {
-            add(e.title, e.desc, Sub::Desktop);
+            add(e.title, e.desc, Sub::Desktop, Vec::new());
         }
         for &(field, title, _) in LABELS {
-            add(t(title), "", sub_of(field));
+            add(t(title), "", sub_of(field), Vec::new());
         }
         for &(title, sub) in DRAWN_WITH_CX {
-            add(t(title), "", sub);
+            add(t(title), "", sub, Vec::new());
         }
         out
     }
@@ -1189,6 +1393,65 @@ mod tests {
         }
     }
 
+    /// Issue 7195: a setting is found by the name of a choice in it, in the shown language and in English, below the settings whose
+    /// own texts hold the words, and the result says which choice it was.
+    #[test]
+    fn a_setting_is_found_by_the_name_of_a_choice() {
+        for lang in [Lang::En, Lang::Tr] {
+            crate::i18n::set(lang);
+            let menu = Doc { title: t("Sağ tık menüsünde gösterilenler").into(), page: "Dock".into(), choices: vec![t("Görevi sonlandır").into(), t("Özellikler").into()], ..Default::default() };
+            let told = Doc { title: "Middle click".into(), desc: "Runs End task".into(), ..Default::default() };
+            let docs = [menu, told];
+            let hits = search(&docs, "end task");
+            assert_eq!(hits.iter().map(|h| (h.index, h.tier)).collect::<Vec<_>>(), [(1, Tier::Anywhere), (0, Tier::Choice)], "{lang:?}");
+            assert_eq!(hits[1].why, Why::Choice(t("Görevi sonlandır").into()));
+            // the start of a word, and a word of its page beside the choice's
+            assert_eq!(search(&docs, "dock end ta").first().map(|h| h.index), Some(0), "{lang:?}");
+            // the words of two choices are not one choice; a typo is not forgiven here
+            assert!(search(&docs, "task properties").is_empty(), "{lang:?}");
+            assert!(search(&docs, "properteis").is_empty(), "{lang:?}");
+        }
+        crate::i18n::set(Lang::Tr);
+        let docs = [Doc { title: "x".into(), choices: vec![format!("{} (120 px)", t("Görevi sonlandır"))], ..Default::default() }];
+        assert_eq!(search(&docs, "end task").len(), 1, "a name made of parts has the English of its parts");
+        assert_eq!(search(&docs, "görevi").len(), 1);
+    }
+
+    /// Issue 7195: the name of a choice is not taken for a misspelt other word: "night light" found every setting with "right" and
+    /// "light" in it, above the one with that choice.
+    #[test]
+    fn the_name_of_a_choice_is_not_a_typo() {
+        let docs = [
+            Doc { title: "Light theme".into(), desc: "Beside the right pane".into(), ..Default::default() },
+            Doc { title: "Shown in the control centre".into(), desc: "Light, at the right".into(), choices: vec!["Night light".into(), "Sound".into()], ..Default::default() },
+            // ("nightlight", the words written together, looks like this one)
+            Doc { title: "Performance mode".into(), desc: "A plain highlight".into(), ..Default::default() },
+        ];
+        let found = |q: &str| search(&docs, q).iter().map(|h| (h.index, h.tier)).collect::<Vec<_>>();
+        assert_eq!(found("night light"), [(1, Tier::Choice)]);
+        // a word that is no choice is forgiven as before
+        assert_eq!(found("rihgt").len(), 2);
+    }
+
+    /// Issue 7195: a choice many settings have does not fill the results.
+    #[test]
+    fn a_choice_many_settings_have_does_not_fill_the_results() {
+        let doc = |title: &str, choice: &str| Doc { title: title.into(), choices: vec![choice.into()], ..Default::default() };
+        let mut docs: Vec<Doc> = (0..CHOICE_ROWS).map(|i| doc(&format!("Place {i}"), "Left")).collect();
+        assert_eq!(search(&docs, "left").len(), CHOICE_ROWS);
+        // the choices that only hold the word go first
+        docs.push(doc("Buttons", "Left and right"));
+        assert_eq!(search(&docs, "left").len(), CHOICE_ROWS);
+        assert!(search(&docs, "left").iter().all(|h| docs[h.index].title != "Buttons"));
+        assert_eq!(search(&docs, "left right").len(), 1);
+        // too many are the word itself: the first ones stay only while nothing better is found
+        docs.push(doc("Side", "Left"));
+        assert_eq!(search(&docs, "left").len(), CHOICE_ROWS);
+        docs.push(Doc { title: "Left island".into(), ..Default::default() });
+        let hits = search(&docs, "left");
+        assert_eq!(hits.iter().map(|h| docs[h.index].title.as_str()).collect::<Vec<_>>(), ["Left island"]);
+    }
+
     /// Design 3.7, the structure of the results: by page in the order of each page's best, five a page and the rest counted, the
     /// partly matches apart and last.
     #[test]
@@ -1211,5 +1474,87 @@ mod tests {
         let docs = vec![Doc { title: "Show thumbnails".into(), ..Default::default() }, Doc { title: "Folder tree".into(), ..Default::default() }];
         assert_eq!(nearest(&docs, "thumbnale", 3), [0]);
         assert!(nearest(&docs, "zzzz", 3).is_empty());
+    }
+
+    #[test]
+    fn cjk_queries_split_punctuation_match_substrings_and_mark_spans() {
+        // CJK punctuation and CJK / Latin boundaries split into separate tokens
+        assert_eq!(tokens("使用自有剪贴板历史记录（实验性）"), ["使用自有剪贴板历史记录", "实验性"]);
+        assert_eq!(tokens("浅色和深色主题、背景、图标主题、字体"), ["浅色和深色主题", "背景", "图标主题", "字体"]);
+        assert_eq!(tokens("自动隐藏Dock"), ["自动隐藏", "dock"]);
+        assert_eq!(tokens("用Win+V打开剪贴板，重启后生效。"), ["用", "win+v", "打开剪贴板", "重启后生效"]);
+        assert_eq!(tokens("Dockを自動非表示"), ["dock", "を自動非表示"]);
+
+        // single CJK char stays unsearchable, while multi-char or mixed queries work
+        assert!(!is_searchable("隐"));
+        assert!(is_searchable("隐藏"));
+        assert!(is_searchable("3秒"));
+
+        // Exact > Prefix > Contains ordering, CJK scripts, and no false-positive CJK typo or Latin substring matches
+        assert_eq!(kind("隐藏", "隐藏"), Some(Kind::Exact));
+        assert_eq!(kind("隐藏", "隐藏扩展名"), Some(Kind::Prefix));
+        assert_eq!(kind("隐藏", "自动隐藏程序坞"), Some(Kind::Contains));
+        assert_eq!(kind("副檔名", "顯示副檔名"), Some(Kind::Contains));
+        assert_eq!(kind("非表示", "自動的に非表示"), Some(Kind::Contains));
+        assert_eq!(kind("확장자", "파일확장자"), Some(Kind::Contains));
+        assert_eq!(kind("不显示隐藏", "显示隐藏"), None);
+        assert_eq!(kind("火星探险队", "显示隐藏项"), None);
+        assert_eq!(kind("ock", "dock"), None);
+
+        let docs = [
+            Doc { title: "显示隐藏项目".into(), ..Default::default() },
+            Doc { title: "隐藏扩展名".into(), ..Default::default() },
+            Doc { title: "隐藏".into(), ..Default::default() },
+            Doc { title: "3秒后自动收起".into(), ..Default::default() },
+            Doc { title: "选项列表".into(), choices: vec!["快速（默认）".into()], ..Default::default() },
+        ];
+        let titles = |q: &str| search(&docs, q).into_iter().map(|h| docs[h.index].title.as_str()).collect::<Vec<_>>();
+        assert_eq!(titles("隐藏"), ["隐藏", "隐藏扩展名", "显示隐藏项目"]);
+        assert_eq!(titles("扩展名"), ["隐藏扩展名"]);
+        assert_eq!(titles("3秒"), ["3秒后自动收起"]);
+        assert_eq!(titles("默认"), ["选项列表"]);
+
+        // Substring highlights are exact, sorted, and disjoint (merged on overlap), including mixed CJK shortcuts
+        let check_marks = |text: &str, q: &str, want: &[&str]| {
+            let ranges = marks(text, q);
+            for w in ranges.windows(2) {
+                assert!(w[0].end < w[1].start, "overlapping or unsorted marks {ranges:?} for {text:?} / {q:?}");
+            }
+            let got: Vec<&str> = ranges.into_iter().map(|r| &text[r]).collect();
+            assert_eq!(got, want, "{text:?} / {q:?}");
+        };
+        check_marks("显示隐藏项目和系统文件", "隐藏 文件", &["隐藏", "文件"]);
+        check_marks("显示隐藏文件", "隐藏 隐藏文件", &["隐藏文件"]);
+        check_marks("自动隐藏Dock", "隐藏 dock", &["隐藏Dock"]);
+        check_marks("浅色和深色主题、字体", "字体", &["字体"]);
+        check_marks("Win+空格", "Win+空格", &["Win+空格"]);
+        check_marks("按Win+空格切换输入法", "Win+空格", &["Win+空格"]);
+        check_marks("按 Win + 空格 切换输入法", "Win+空格", &["Win + 空格"]);
+        check_marks("Dockを自動非表示", "非表示", &["非表示"]);
+        check_marks("파일확장자 표시", "확장자", &["확장자"]);
+    }
+
+    #[test]
+    fn chinese_settings_are_found_by_substrings_and_titles() {
+        let zh = Lang::from_code("zh-Hans");
+        in_lang(zh, |docs| {
+            let index = Index::new(docs);
+            let has_title = |q: &str, key: &'static str| index.search(q).iter().any(|h| docs[h.index].title == t(key));
+            assert!(has_title("扩展名", "Dosya uzantılarını göster"));
+            assert!(has_title("缩略图", "Küçük resimleri göster"));
+            assert!(has_title("程序坞", "Dock'u otomatik gizle"));
+            assert!(has_title("隐藏", "Dock'u otomatik gizle"));
+            assert!(has_title("剪贴板", "Win+V ile rustyfiles pano geçmişini aç"));
+            assert!(has_title("字体", "Dock Windows'un yazı tipini kullansın"));
+
+            // Every Chinese setting is still found first by its own title
+            for d in docs {
+                if !is_searchable(&d.title) {
+                    continue;
+                }
+                let found = index.search(&d.title).first().map(|h| docs[h.index].title.as_str());
+                assert_eq!(found, Some(d.title.as_str()), "{:?} in zh-Hans", d.title);
+            }
+        });
     }
 }

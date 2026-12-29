@@ -58,6 +58,25 @@ pub fn ours(classes_root: &str, verb: &str) -> bool {
     verb_command(classes_root, verb).is_some_and(|v| v.to_lowercase().contains("rustyfiles"))
 }
 
+/// "Open in rustyfiles" in File Explorer's right-click menu, for those who keep Explorer (Discord, 2026-12-28): a command of our own
+/// beside the others, on a folder, on a drive and on the empty room of a folder. Never `open`: it changes nothing about what a double
+/// click does. Off until the user asks for it in Settings; the keys themselves say whether it is on.
+pub const MENU_VERB: &str = "rustyfiles.open";
+pub const MENU_CLASSES: [&str; 3] = ["Directory", "Drive", r"Directory\Background"];
+
+/// Whether the entry is there.
+pub fn menu_entry_on(classes_root: &str) -> bool {
+    verb_command(classes_root, &format!(r"Directory\shell\{MENU_VERB}")).is_some()
+}
+
+pub fn remove_menu_entry(classes_root: &str) {
+    // (not `create`: nothing is made in order to take something away)
+    let Ok(base) = CURRENT_USER.options().read().write().open(classes_root) else { return };
+    for class in MENU_CLASSES {
+        let _ = base.remove_tree(format!(r"{class}\shell\{MENU_VERB}"));
+    }
+}
+
 /// Our old archive verb overrides go (another app's own ones stay).
 pub fn remove_archive_verbs(classes_root: &str) -> bool {
     let Ok(base) = CURRENT_USER.create(classes_root) else { return false };

@@ -87,9 +87,11 @@ enum Switch {
 use rf_win::sysstatus::toggles::{self, PowerMode};
 use rf_win::sysstatus::wifi::{self, Listing, WifiSnapshot};
 
-use super::cc_model::{self, Area, Detail, Quick, QuickState, Section, Shown, Swap, Tile, Unfold, Words};
+use super::cc_model::{self, Area, Detail, Part, Quick, QuickState, Section, Shown, Swap, Tile, Unfold, Words};
 use super::icons::{self, IconCache};
 use super::look::{Env, Palette};
+use super::list_turn::ListTurn;
+use super::row_glide::{RowGlide, row_height};
 use super::sysstate::{self, SysState};
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
@@ -207,6 +209,22 @@ impl Render for Ghost {
     }
 }
 
+/// A row of the Wi-Fi list: a network, or the line that says they are being looked for.
+#[derive(Clone)]
+enum WifiRow {
+    Searching,
+    Network { ssid: String, icon: L, note: Option<&'static str>, mark: Option<L> },
+}
+
+impl WifiRow {
+    fn ssid(&self) -> Option<String> {
+        match self {
+            WifiRow::Searching => None,
+            WifiRow::Network { ssid, .. } => Some(ssid.clone()),
+        }
+    }
+}
+
 pub struct CcView {
     hwnd: isize,
     popup: Option<PopupGlass>,
@@ -252,6 +270,8 @@ pub struct CcView {
     /// the tiles. How far it is out is `unfold`.
     detail: Option<Detail>,
     unfold: Unfold,
+    /// The sections that stood there when the panel was last at rest: what comes or goes since then moves with the glass.
+    rest: Vec<Section>,
     /// Which side of the sound card has the slider (0 the speaker, 1 the microphone), and which display of the brightness card
     /// (its place in `brightness`), with the motion while two change places.
     sound_swap: Swap,
@@ -272,6 +292,12 @@ pub struct CcView {
     /// The network whose password is being asked for (a row with a field under its own), the field, and whether what was typed
     /// last cannot be a password (too short or too long).
     wifi_asking: Option<String>,
+    /// The tile's list that is out, and the one it has just taken the place of (the place itself stays).
+    list_shown: ListTurn<Detail>,
+    /// The rows of the Wi-Fi list, moving while networks come and go.
+    wifi_rows: RowGlide<WifiRow>,
+    /// How tall one of them is on this screen (`row_height`), for their places while they move.
+    wifi_row_h: f32,
     wifi_input: Option<Entity<InputState>>,
     wifi_bad: bool,
     /// The "Connect automatically" row under the field: ticked each time a password is asked for.
@@ -368,6 +394,7 @@ impl CcView {
             _tasks: Vec::new(),
             detail: None,
             unfold: Unfold::folded(),
+            rest: Vec::new(),
             sound_swap: Swap::at(0),
             bright_swap: Swap::at(0),
             born: Instant::now(),
@@ -378,6 +405,9 @@ impl CcView {
             wired_ask: None,
             joining: None,
             wifi_asking: None,
+            list_shown: ListTurn::new(),
+            wifi_rows: RowGlide::new(),
+            wifi_row_h: cc_model::DETAIL_ROW_H,
             wifi_input: None,
             wifi_bad: false,
             wifi_auto: true,
@@ -594,6 +624,7 @@ impl CcView {
         self.closing = false;
         self.windows_shell = rf_win::shell_switch::explorer_is_shell();
         self.anim = Some((Instant::now(), true));
+        self.rest.clear();
         self.detail = None;
         self.unfold = Unfold::folded();
         self._unfold = None;
@@ -647,7 +678,7 @@ impl CcView {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(PanelId::CONTROL_CENTRE, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_dock_panel(self.hwnd, dark),
+                None => PopupGlass::start_island_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -1530,7 +1561,7 @@ impl CcView {
             items.push(match t {
                 Tile::Wifi => {
                     let w = self.wifi_now().unwrap_or_default();
-                    self.tile("cc-wifi", cc_model::wifi_icon(&w), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
+                    self.tile("cc-wifi", cc_model::wifi_icon(&w, net.as_ref()), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
                 }
                 Tile::Network => match self.wired_card() {
                     // a wired card: the Ethernet tile, whose button turns it on and off
@@ -1875,8 +1906,23 @@ impl CcView {
         (self.detail_head(t!("Giriş aygıtları").to_string(), None, look, cx), rows)
     }
 
+    /// How much of a detail's name and of its switch is seen while one tile's list takes the place of another's: a switch that both
+    /// have, in the same position, stands still.
+    fn head_seen(&self) -> (f32, f32) {
+        let now = self.now_ms();
+        let Some((_, seen)) = self.list_shown.seen(now) else { return (1.0, 1.0) };
+        let power = |d| match d {
+            Detail::Wifi => self.wifi_now().map(|w| w.power),
+            Detail::Bluetooth => self.bt_now().map(|b| b.power),
+            _ => None,
+        };
+        let stands = self.list_shown.between(now).is_some_and(|(old, new)| power(old).is_some() && power(old) == power(new));
+        (seen, if stands { 1.0 } else { seen })
+    }
+
     /// A detail's head: its name, and a radio's switch at the right when it has one.
     fn detail_head(&self, title: String, radio: Option<(RadioKind, RadioPower)>, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let (title_seen, switch_seen) = self.head_seen();
         let switch = radio.map(|(kind, power)| {
             let me = cx.entity().downgrade();
             let id: ElementId = match kind {
@@ -1893,8 +1939,8 @@ impl CcView {
             .px(px(8.))
             .items_center()
             .justify_between()
-            .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-            .children(switch)
+            .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).opacity(title_seen).child(title))
+            .children(switch.map(|s| div().flex_shrink_0().opacity(switch_seen).child(s)))
             .into_any_element()
     }
 
@@ -1944,6 +1990,13 @@ impl CcView {
     /// A line of a detail that says why there is no list (the radio is off, nothing was found).
     fn detail_line(&self, text: &'static str, look: &Look) -> AnyElement {
         div().h(px(cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).flex().items_center().text_sm().text_color(look.pal.text_secondary().hsla()).child(div().truncate().child(text)).into_any_element()
+    }
+
+    /// [`Self::detail_line`] for a sentence: two rows tall (`detail_rows` counts them), wrapped. On one line the end was cut off, and in
+    /// Polish that was the part that says what the permission is for (issue 3543).
+    fn detail_note(&self, text: &'static str, look: &Look) -> AnyElement {
+        let words = div().flex_1().min_w_0().line_clamp(2).child(text);
+        div().h(px(2.0 * cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).flex().items_center().text_sm().text_color(look.pal.text_secondary().hsla()).child(words).into_any_element()
     }
 
     /// The last row of a detail: the way to Windows' own page for it.
@@ -2087,6 +2140,61 @@ impl CcView {
             .into_any_element()
     }
 
+    /// The rows the Wi-Fi list has now; `None` while it is no list (the radio is off, the location permission is missing).
+    fn wifi_rows_now(&self, cx: &App) -> Option<Vec<WifiRow>> {
+        let w = self.wifi_now()?;
+        if w.power != RadioPower::On || w.listing == Listing::Denied {
+            return None;
+        }
+        if w.networks.is_empty() {
+            return Some(vec![WifiRow::Searching]);
+        }
+        let sign_in = wants_sign_in(cx);
+        let connected_icon = cc_model::wifi_icon(&w, cx.try_global::<SysState>().and_then(|s| s.network.as_ref()));
+        let row = |n: &wifi::Network| {
+            let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
+            let portal = n.connected && sign_in;
+            let note = if portal {
+                Some(t!("Eylem gerekiyor"))
+            } else if n.connected {
+                Some(t!("Bağlı"))
+            } else if joining {
+                Some(t!("Bağlanıyor…"))
+            } else if n.known() {
+                Some(t!("Kayıtlı"))
+            } else {
+                None
+            };
+            // (the mark at the right: a way out to the browser for a network that wants a sign-in, else the lock of one with a password)
+            let mark = if portal { Some(L::ExternalLink) } else { n.needs_password().then_some(L::Lock) };
+            let icon = if n.connected { connected_icon } else { cc_model::signal_icon(n.bars) };
+            WifiRow::Network { ssid: n.ssid.clone(), icon, note, mark }
+        };
+        Some(w.networks.iter().map(row).collect())
+    }
+
+    /// Gives the list's motion the rows of this frame. While a password is asked for the field stands between the rows: they
+    /// change at once then, as they do without animations.
+    fn sync_wifi_rows(&mut self, now: u64, cx: &App) {
+        let seen = self.detail_now() == Some(Detail::Wifi) || self.list_shown.seen(now).is_some_and(|(d, _)| d == Detail::Wifi);
+        let rows = if seen { self.wifi_rows_now(cx) } else { None };
+        match rows {
+            Some(rows) => self.wifi_rows.set(rows, WifiRow::ssid, now, crate::settings::animations() && self.wifi_asking.is_none()),
+            None => self.wifi_rows.clear(),
+        }
+    }
+
+    /// One row of the Wi-Fi list, at place `i`; without a place it is gone and only fading, and a click does nothing.
+    fn wifi_row(&self, row: &WifiRow, i: Option<usize>, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let WifiRow::Network { ssid, icon, note, mark } = row else {
+            return self.detail_line(t!("Ağlar aranıyor…"), look);
+        };
+        let name = ssid.clone();
+        let click = i.map(|_| Rc::new(move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.choose_network(&name, window, cx)) as RowClick);
+        let id = i.map_or(("cc-wifi-gone", 0), |i| ("cc-wifi-net", i));
+        self.detail_row(id, Some(*icon), ssid.clone(), note.map(str::to_string), *mark, look, click, cx)
+    }
+
     /// Wi-Fi: its switch, the networks in range (see `choose_network` for what a click does), Windows' Wi-Fi page.
     fn detail_wifi(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let w = self.wifi_now().unwrap_or_default();
@@ -2096,36 +2204,28 @@ impl CcView {
             RadioPower::Off => rows.push(self.detail_line(t!("Wi-Fi kapalı"), look)),
             RadioPower::On if w.listing == Listing::Denied => {
                 // (the names of the networks in range are location data to Windows: with location off it does not give them)
-                rows.push(self.detail_line(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
+                rows.push(self.detail_note(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
                 rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
             }
-            RadioPower::On if w.networks.is_empty() => rows.push(self.detail_line(t!("Ağlar aranıyor…"), look)),
             RadioPower::On => {
-                let sign_in = wants_sign_in(cx);
-                for (i, n) in w.networks.iter().enumerate() {
-                    let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
-                    let portal = n.connected && sign_in;
-                    let note = if portal {
-                        Some(t!("Eylem gerekiyor"))
-                    } else if n.connected {
-                        Some(t!("Bağlı"))
-                    } else if joining {
-                        Some(t!("Bağlanıyor…"))
-                    } else if n.known() {
-                        Some(t!("Kayıtlı"))
-                    } else {
-                        None
-                    };
-                    let ssid = n.ssid.clone();
-                    let click: RowClick = Rc::new(move |this, window, cx| this.choose_network(&ssid, window, cx));
-                    // (the mark at the right: a way out to the browser for a network that wants a sign-in, else the lock of one with a password)
-                    let mark = if portal { Some(L::ExternalLink) } else { n.needs_password().then_some(L::Lock) };
-                    rows.push(self.detail_row(("cc-wifi-net", i), Some(cc_model::signal_icon(n.bars)), n.ssid.clone(), note.map(str::to_string), mark, look, Some(click), cx));
-                    // the network whose password is asked for: the field, right under its row
-                    if self.wifi_asking.as_deref() == Some(n.ssid.as_str()) {
-                        rows.extend(self.wifi_password_row(look, cx));
-                        rows.push(self.wifi_auto_row(look, cx));
+                let now = self.now_ms();
+                if self.wifi_rows.settled(now) {
+                    for d in self.wifi_rows.drawn(now) {
+                        rows.push(self.wifi_row(d.row, d.index, look, cx));
+                        // the network whose password is asked for: the field, right under its row
+                        if self.wifi_asking.is_some() && self.wifi_asking == d.row.ssid() {
+                            rows.extend(self.wifi_password_row(look, cx));
+                            rows.push(self.wifi_auto_row(look, cx));
+                        }
                     }
+                } else {
+                    // (every row at its own place, cut off where the list ends now: the rows under it stand there and never lie over one)
+                    let mut list = div().relative().w_full().h(px(self.wifi_rows.height(now) * self.wifi_row_h)).flex_shrink_0().overflow_hidden();
+                    for d in self.wifi_rows.drawn(now) {
+                        let row = self.wifi_row(d.row, d.index, look, cx);
+                        list = list.child(div().absolute().left_0().right_0().top(px(d.y * self.wifi_row_h)).opacity(d.opacity).child(row));
+                    }
+                    rows.push(list.into_any_element());
                 }
             }
         }
@@ -2310,7 +2410,7 @@ impl CcView {
         place.child(card.child(self.render_detail(area.kind, area.card(t), panel_width, look, words, cx))).into_any_element()
     }
 
-    /// What is opened out, as one card of `height`: its head, and its rows, which scroll when they are more than fit.
+    /// What is opened out, as one card of `height`.
     fn render_detail(
         &self,
         kind: Detail,
@@ -2320,6 +2420,23 @@ impl CcView {
         words: Words,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let card = self.card(look).h(px(height)).flex_shrink_0().p(px(cc_model::DETAIL_PAD)).flex().flex_col().overflow_hidden();
+        let now = self.now_ms();
+        if kind.upwards() || self.list_shown.settled(now) {
+            return card.children(self.detail_parts(kind, panel_width, look, words, cx)).into_any_element();
+        }
+        // one tile's list takes the place of another's: the old one goes first, and a click does not reach it any more
+        let (shown, seen) = self.list_shown.seen(now).unwrap_or((kind, 1.0));
+        let [head, rows] = self.detail_parts(shown, panel_width, look, words, cx);
+        card.relative()
+            .child(head)
+            .child(div().flex_1().min_h_0().flex().flex_col().opacity(seen).child(rows))
+            .children(self.list_shown.leaving(now).then(|| div().absolute().inset_0().occlude()))
+            .into_any_element()
+    }
+
+    /// What stands in a detail's card: its head, and its rows, which scroll when they are more than fit.
+    fn detail_parts(&self, kind: Detail, panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> [AnyElement; 2] {
         let (head, rows) = match kind {
             Detail::Outputs => self.detail_outputs(look, cx),
             Detail::Inputs => self.detail_inputs(look, cx),
@@ -2328,16 +2445,7 @@ impl CcView {
             Detail::Bluetooth => self.detail_bluetooth(look, words, cx),
             Detail::Network => self.detail_network(look, words, cx),
         };
-        self.card(look)
-            .h(px(height))
-            .flex_shrink_0()
-            .p(px(cc_model::DETAIL_PAD))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(head)
-            .child(v_flex().id(("cc-detail", kind as usize)).flex_1().min_h_0().overflow_y_scroll().children(rows))
-            .into_any_element()
+        [head, v_flex().id(("cc-detail", kind as usize)).flex_1().min_h_0().overflow_y_scroll().children(rows).into_any_element()]
     }
 
     fn render_brightness(
@@ -2500,20 +2608,48 @@ impl Render for CcView {
         if grown.is_none() {
             self.refit(cx);
         }
+        self.wifi_row_h = row_height(cc_model::DETAIL_ROW_H, window.scale_factor());
+        match self.detail_now() {
+            Some(d) if !d.upwards() => self.list_shown.set(d, now, crate::settings::animations()),
+            _ => self.list_shown.clear(),
+        }
+        self.sync_wifi_rows(now, cx);
         if !frame.done || grown.is_some_and(|g| g.moving) || !self.unfold.settled(now)
-            || !self.sound_swap.settled(now) || !self.bright_swap.settled(now)
+            || !self.sound_swap.settled(now) || !self.bright_swap.settled(now) || !self.wifi_rows.settled(now) || !self.list_shown.settled(now)
         {
             window.request_animation_frame();
         }
 
         let mut body = v_flex().size_full().p(px(cc_model::PAD)).gap(px(cc_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px));
-        let layout = cc_model::layout(&self.shown_now(cx));
+        let shown = self.shown_now(cx);
+        let mut layout = cc_model::layout(&shown);
+        // (the next list has fewer rows or more: its card goes there with the glass, and nothing above it jumps)
+        if let (Some(area), Some(g)) = (&mut layout.area, grown.filter(|g| g.moving))
+            && self.unfold.opening()
+            && self.unfold.settled(now)
+        {
+            area.go_with_the_glass(cc_model::height_at(&shown, 1.0) - g.area[3]);
+        }
         // Grown panels anchor to the island below, so bottom-aligning `body` keeps the lower cards stationary without flipping alignment between closed and open details (issue 3295).
         if grown.is_some() {
             body = body.justify_end();
         }
-        for s in layout.before {
-            body = body.children(self.section(s, panel_width, &look, words, cx));
+        // (with a detail out the place it opens in does the moving: `render_area`)
+        let short = grown.filter(|g| g.moving && layout.area.is_none()).map_or(0.0, |g| cc_model::height_at(&shown, 0.0) - g.area[3]);
+        for p in cc_model::parts(&self.rest, &layout.before, short) {
+            match p {
+                Part::Section { section, hidden, .. } if hidden <= 0.0 => body = body.children(self.section(section, panel_width, &look, words, cx)),
+                Part::Section { section, hidden, of } => {
+                    let h = cc_model::section_height(&section) - hidden;
+                    let seen = if of > 0.0 { 1.0 - hidden / of } else { 1.0 };
+                    let cards = v_flex().gap(px(cc_model::GAP)).children(self.section(section, panel_width, &look, words, cx));
+                    body = body.child(div().flex_shrink_0().h(px(h.max(0.0))).mt(px(h.min(0.0))).overflow_hidden().opacity(seen).child(cards));
+                }
+                Part::Gone(h) => body = body.child(div().flex_shrink_0().h(px(h)).mt(px(-cc_model::GAP))),
+            }
+        }
+        if grown.is_none_or(|g| !g.moving) {
+            self.rest = layout.before;
         }
         if let Some(area) = &layout.area {
             body = body.child(self.render_area(area, now, panel_width, &look, words, cx));

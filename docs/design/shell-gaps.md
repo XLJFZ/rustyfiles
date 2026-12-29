@@ -1,3 +1,5 @@
+> **Historical note.** The Windows key has its own switch under Start and search. [Dock parts](../../crates/rf-app/src/dock/parts.rs) lists the current overrides.
+
 # The shell host's gaps without Explorer (from the user's two trials)
 
 Facts from the trials of 2026-11-12 (the host ran as the only shell for minutes): the dock, the Start panel and the desktop worked;
@@ -92,7 +94,7 @@ TESTS: a test that needs the shell (`fileops::tests::unique`, `shell_window::tes
 a shell window it prints `NOT RUN: <name> ... no shell window exists` and returns, so the suite ends. `engine_guard::with_no_shell` makes the
 calling thread believe there is no shell window, so the no-shell paths run for real on temp files while Explorer runs (tests and the probe).
 
-## 2d. The settings file and another writer (`rf-app` `settings_merge.rs`, `Settings::load` / `save`)
+## 2d. The settings file and another writer (`crates/rf-settings/src/merge.rs`, `Settings::load` / `save`)
 
 A process remembers what the file held when it read it (its baseline, the same table form a save produces, taken before the migration). A save:
 works out the keys THIS process changed (at any depth of nested tables, plus keys that are no longer written); if none, writes nothing (a process
@@ -114,7 +116,7 @@ those changes on top of it, and writes by temp file and rename. Keys it does not
 ## 2e. Our windows in screenshots without Explorer (`rf_win::glass`)
 
 With no Explorer `CreateForMonitor` failed ("Could not capture the given monitor"); `choose_backend` took Desktop Duplication for the whole run
-and `WDA_EXCLUDEFROMCAPTURE` hid every glass window from screenshots, recordings and screen sharing. Built (`glass/retry.rs`, hooks in `engine.rs`): a
+and `WDA_EXCLUDEFROMCAPTURE` hid every glass window from screenshots, recordings and screen sharing. Built (`crates/rf-glass/src/retry.rs`, hooks in `engine.rs`): a
 fallback that came from a SESSION failure with the permission present (not from the system saying no, not from the permission being withdrawn) is tried
 again: after 10 s, 30 s, 60 s, then every 5 minutes, only while some glass is in view, the engine reads the permission and tries a session; when one opens
 it goes back to sessions for all its windows (flag removed from the glass windows and the menus/flyouts, every window drawn from a new backdrop).

@@ -11,6 +11,7 @@
 //! (PR 4264): a program that hangs holds up its own start's thread and nothing else.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, MutexGuard};
@@ -32,6 +33,8 @@ const LIMIT: Duration = Duration::from_secs(20);
 pub enum Who {
     Pin(PinnedApp),
     Group(String),
+    /// The program at this path, whatever its windows call themselves: rustyfiles, for the Dock's own places.
+    Program(PathBuf),
 }
 
 /// A start that wants its window on a screen (that monitor's handle).
@@ -58,6 +61,15 @@ pub fn wish_with(mon: MonId, app: &DockApp, pin: impl FnOnce() -> Option<PinnedA
     }
     let monitor = host::dock_monitors(cx).into_iter().find(|(id, _)| *id == mon)?.1.handle;
     Some(Wish { monitor, who: pin().map_or_else(|| Who::Group(app.key.clone()), Who::Pin) })
+}
+
+/// [`wish`] for the Recycle Bin and the Downloads button: the folder's window is rustyfiles' own (issue 5627).
+pub fn wish_place(mon: MonId, cx: &App) -> Option<Wish> {
+    if !wanted(cx.try_global::<Settings>().is_some_and(|s| s.dock_open_on_clicked_monitor), host::dock_count(cx)) {
+        return None;
+    }
+    let monitor = host::dock_monitors(cx).into_iter().find(|(id, _)| *id == mon)?.1.handle;
+    Some(Wish { monitor, who: Who::Program(std::env::current_exe().ok()?) })
 }
 
 /// What the starts that wait share.
@@ -162,6 +174,7 @@ fn next(who: &Who, groups: &Groups, known: &HashSet<isize>, shared: &Mutex<Share
     let its = |key: &str, tasks: &[rf_win::tasklist::Task]| match who {
         Who::Pin(pin) => rf_win::dock::model::pin_matches(pin, key, tasks),
         Who::Group(group) => group == key,
+        Who::Program(exe) => tasks.iter().any(|t| t.exe.as_ref().is_some_and(|e| e.as_os_str().eq_ignore_ascii_case(exe))),
     };
     for t in groups.iter().filter(|(key, tasks)| its(key, tasks)).flat_map(|(_, tasks)| tasks).filter(|t| !known.contains(&t.hwnd)) {
         // (taken under the lock and read outside it: the watch's thread takes the lock too)
@@ -187,7 +200,6 @@ mod tests {
     use super::*;
     use rf_win::dock::{IconSource, Launch};
     use rf_win::tasklist::Task;
-    use std::path::PathBuf;
 
     const NOTES: &str = r"c:\apps\notes.exe";
     const OTHER: &str = r"c:\apps\other.exe";
@@ -233,6 +245,13 @@ mod tests {
         let list = groups(&[(5, r"C:\Host\host.exe", Some(PACKAGED)), (6, NOTES, None)]);
         assert_eq!(next(&pin(Some(PACKAGED), None), &list, &HashSet::new(), &shared(), |_| AWAY), moved(5));
         assert_eq!(next(&Who::Group(NOTES.into()), &list, &HashSet::new(), &shared(), |_| AWAY), moved(6));
+    }
+
+    #[test]
+    fn a_places_window_is_the_programs_own_whatever_it_is_called() {
+        let who = Who::Program(PathBuf::from(r"C:\Apps\Notes.exe"));
+        let list = groups(&[(1, NOTES, Some("some.id")), (2, OTHER, None), (3, NOTES, Some("some.id"))]);
+        assert_eq!(next(&who, &list, &HashSet::from([1]), &shared(), |_| AWAY), moved(3));
     }
 
     #[test]

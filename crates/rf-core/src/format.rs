@@ -75,13 +75,15 @@ pub fn set_english(on: bool) {
 }
 
 /// A language's own names for sizes, where they are not the Latin "KB", "MB" (Windows writes "1,5 МБ" in Russian): the word for
-/// bytes, the five unit names from KB up, the same with the IEC "i", and the decimal mark (issue 283).
+/// bytes, the five unit names from KB up, the same with the IEC "i", the decimal mark (issue 283) and the mark between the thousands.
+/// A language that keeps the Latin names has an entry too when it does not write its numbers the English way.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Units {
     pub bytes: &'static str,
     pub units: [&'static str; 5],
     pub iec: [&'static str; 5],
     pub mark: char,
+    pub group: char,
 }
 
 static UNITS: std::sync::RwLock<Option<Units>> = std::sync::RwLock::new(None);
@@ -96,23 +98,37 @@ pub fn set_units(u: Option<Units>) {
 /// The size names of a language by its code, the Windows app's ("ru-RU") or the Mac's ("ru"), where it has its own: the Cyrillic
 /// ones, and Polish "B" with a decimal comma ("1,50 MB", "512 B"; one word for bytes, "bajtów", would be wrong after 2, 3 and 4).
 /// Arabic has its own words too, with a decimal point and one word for bytes after every number, as Windows writes them; its IEC
-/// names stay Latin. Persian and Hebrew keep the usual names. Pure.
+/// names stay Latin. French counts in "octets" ("1,50 Mo", "512 octets"), as Windows does. Persian and Hebrew keep the usual names.
+///
+/// The other languages with a decimal comma keep KB and MB and get their own marks: "2,40 MB (2.516.582 bytes)" in German, a space
+/// between the thousands in Swedish. WHY: without an entry they got the English "2.40 MB (2,516,582 bytes)", where the point and the
+/// comma mean the opposite of what the reader is used to. The marks are the CLDR's; French, whose space there is a narrow one, has
+/// the usual space that does not break, as not every font has the narrow one. Latin American Spanish writes a point, as English
+/// does. Pure.
 pub fn units_for(code: &str) -> Option<Units> {
     const LATIN: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     const LATIN_IEC: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     const CYR: [&str; 5] = ["КБ", "МБ", "ГБ", "ТБ", "ПБ"];
     const CYR_IEC: [&str; 5] = ["КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"];
+    const FRENCH: [&str; 5] = ["Ko", "Mo", "Go", "To", "Po"];
+    const FRENCH_IEC: [&str; 5] = ["Kio", "Mio", "Gio", "Tio", "Pio"];
+    const SPACE: char = '\u{a0}';
     const ARABIC: [&str; 5] = ["كيلوبايت", "ميغابايت", "غيغابايت", "تيرابايت", "بيتابايت"];
     // (exact codes: a Latin-script Serbian, "sr-Latn", must not get the Cyrillic names; the Mac's "sr" is Cyrillic)
-    let (bytes, units, iec, mark) = match code {
-        "ru-RU" | "ru" | "uk-UA" | "uk" | "be-BY" | "be" => ("байт", CYR, CYR_IEC, ','),
-        "bg" => ("байта", CYR, CYR_IEC, ','),
-        "sr-Cyrl" | "sr" => ("бајтова", CYR, CYR_IEC, ','),
-        "pl-PL" | "pl" => ("B", LATIN, LATIN_IEC, ','),
-        "ar" => ("بايت", ARABIC, LATIN_IEC, '.'),
+    let (bytes, units, iec, mark, group) = match code {
+        "ru-RU" | "ru" | "uk-UA" | "uk" | "be-BY" | "be" => ("байт", CYR, CYR_IEC, ',', SPACE),
+        "bg" => ("байта", CYR, CYR_IEC, ',', SPACE),
+        "sr-Cyrl" | "sr" => ("бајтова", CYR, CYR_IEC, ',', '.'),
+        "pl-PL" | "pl" => ("B", LATIN, LATIN_IEC, ',', SPACE),
+        "fr-FR" | "fr" => ("octets", FRENCH, FRENCH_IEC, ',', SPACE),
+        "ar" => ("بايت", ARABIC, LATIN_IEC, '.', ','),
+        "de-DE" | "de" | "es-ES" | "es" | "it-IT" | "it" | "nl-NL" | "nl" | "pt-BR" | "ca" | "da" | "el" | "hr-HR" | "hr" | "id-ID"
+        | "id" | "ro-RO" | "ro" | "vi" => ("bytes", LATIN, LATIN_IEC, ',', '.'),
+        "pt-PT" | "sv-SE" | "sv" | "nb-NO" | "nb" | "fi-FI" | "fi" | "cs-CZ" | "cs" | "sk-SK" | "sk" | "hu-HU" | "hu" | "lt-LT" | "lt"
+        | "lv-LV" | "lv" | "sq-AL" | "sq" | "hy-AM" | "hy" | "ka" | "af" => ("bytes", LATIN, LATIN_IEC, ',', SPACE),
         _ => return None,
     };
-    Some(Units { bytes, units, iec, mark })
+    Some(Units { bytes, units, iec, mark, group })
 }
 
 /// The words of the relative times ("5 minutes ago"), in the UI language.
@@ -141,6 +157,43 @@ pub enum Relative {
     Hour,
     /// "2 days ago"
     Day,
+}
+
+/// The template of "1 day ago" (and, where the word changes again, of the next few days) in a language whose one template for days, a plural,
+/// is wrong with that number: "il y a 1 jours", "vor 1 Tagen". By the language's code, the Windows app's ("fr-FR") or the Mac's ("fr");
+/// `None`: the language's own template is right. The words are the CLDR's, the order that of the language's template. The relative
+/// times count at most 6 days, and their minutes and hours are abbreviations, which do not change. Pure.
+pub fn few_days_ago(code: &str, n: i64) -> Option<&'static str> {
+    Some(match (code, n) {
+        ("af", 1) => "{n} dag gelede",
+        ("be-BY" | "be", 1) => "{n} дзень таму",
+        ("be-BY" | "be", 2..=4) => "{n} дні таму",
+        ("bg", 1) => "преди {n} ден",
+        ("ca", 1) => "fa {n} dia",
+        ("cs-CZ" | "cs", 1) => "{n} den zpět",
+        ("cs-CZ" | "cs", 2..=4) => "{n} dny zpět",
+        ("da", 1) => "{n} dag siden",
+        ("de-DE" | "de", 1) => "vor {n} Tag",
+        ("el", 1) => "πριν από {n} ημέρα",
+        ("es-ES" | "es" | "es-419", 1) => "hace {n} día",
+        ("fi-FI" | "fi", 1) => "{n} päivä sitten",
+        ("fr-FR" | "fr", 1) => "il y a {n} jour",
+        ("hr-HR" | "hr", 1) => "prije {n} dan",
+        ("it-IT" | "it", 1) => "{n} giorno fa",
+        ("lt-LT" | "lt", 1) => "{n} dieną atgal",
+        ("lt-LT" | "lt", 2..=6) => "{n} dienas atgal",
+        ("nb-NO" | "nb", 1) => "{n} dag siden",
+        ("nl-NL" | "nl", 1) => "{n} dag geleden",
+        ("pl-PL" | "pl", 1) => "{n} dzień temu",
+        ("pt-BR" | "pt-PT", 1) => "{n} dia atrás",
+        ("ro-RO" | "ro", 1) => "{n} zi în urmă",
+        ("sk-SK" | "sk", 1) => "pred {n} dňom",
+        ("sr-Cyrl" | "sr", 1) => "{n} дан раније",
+        ("sv-SE" | "sv", 1) => "{n} dag sedan",
+        ("uk-UA" | "uk", 1) => "{n} день тому",
+        ("uk-UA" | "uk", 2..=4) => "{n} дні тому",
+        _ => return None,
+    })
 }
 
 /// The words for a language nothing was handed over for: English, or Turkish when `set_english` was not called.
@@ -190,6 +243,16 @@ pub fn decimal_mark() -> char {
     }
 }
 
+/// The mark between the thousands of a whole number, the one [`size_in_step`] uses: the language's own when it has one ("2.516.582" in
+/// German, a space that does not break in French), a comma in English, a point otherwise (Turkish).
+pub fn group_mark() -> char {
+    match UNITS.read().ok().and_then(|g| g.as_ref().map(|u| u.group)) {
+        Some(m) => m,
+        None if ENGLISH.load(Ordering::Relaxed) => ',',
+        None => '.',
+    }
+}
+
 /// "0 bayt", "512 bayt", "1,2 KB", "34,5 MB", "1,02 GB" (Turkish decimal comma).
 pub fn size(bytes: u64) -> String {
     let decimal = DECIMAL.load(Ordering::Relaxed);
@@ -209,10 +272,13 @@ pub fn size_in_step(bytes: u64, step: Option<usize>) -> String {
 /// file does not read as an empty one.
 fn fixed_in(bytes: u64, step: usize, en: bool, decimal: bool, iec: bool, own: Option<&Units>) -> String {
     let step = step.min(5);
-    let unit = if step == 0 && bytes == 1 && en && own.is_none() { "byte" } else { unit_names(en, iec, own)[step] };
+    let unit = match unit_names(en, iec, own)[step] {
+        "bytes" if bytes == 1 => "byte",
+        "octets" if bytes < 2 => "octet",
+        other => other,
+    };
     let mark = own.map_or(if en { '.' } else { ',' }, |o| o.mark);
-    // (a language with a comma of its own here, Russian or Polish, sets thousands apart with a space)
-    let group = if mark == '.' { ',' } else if own.is_some() { '\u{a0}' } else { '.' };
+    let group = own.map_or(if en { ',' } else { '.' }, |o| o.group);
     let parts: u128 = if step < 2 { 1 } else { 100 };
     let base: u128 = if decimal { 1000 } else { 1024 };
     let n = (u128::from(bytes) * parts).div_ceil(base.pow(step as u32));
@@ -240,6 +306,12 @@ fn unit_names(en: bool, iec: bool, own: Option<&Units>) -> [&'static str; 6] {
     if iec { [bytes, "KiB", "MiB", "GiB", "TiB", "PiB"] } else { [bytes, "KB", "MB", "GB", "TB", "PB"] }
 }
 
+/// The interface language's name of one unit for a list of round sizes ("100 MB", "100 Mo" in French): 1 KB, 2 MB, 3 GB. The usual
+/// name also where the IEC ones are chosen, as these lists have always had it. Pure but for the language.
+pub fn unit_name(step: usize) -> &'static str {
+    unit_names(true, false, UNITS.read().ok().and_then(|g| g.clone()).as_ref())[step.min(5)]
+}
+
 fn size_with(bytes: u64, en: bool, decimal: bool, iec: bool) -> String {
     let own = UNITS.read().ok().and_then(|g| g.clone());
     size_in(bytes, en, decimal, iec, own.as_ref())
@@ -250,7 +322,12 @@ fn size_in(bytes: u64, en: bool, decimal: bool, iec: bool, own: Option<&Units>) 
     let units = unit_names(en, iec, own);
     if (bytes as f64) < base {
         // ("1 byte", not "1 bytes")
-        let word = if bytes == 1 && units[0] == "bytes" { "byte" } else { units[0] };
+        // (French has the singular after 0 too: "0 octet")
+        let word = match units[0] {
+            "bytes" if bytes == 1 => "byte",
+            "octets" if bytes < 2 => "octet",
+            other => other,
+        };
         return format!("{bytes} {word}");
     }
     let mut v = bytes as f64;
@@ -315,8 +392,40 @@ mod units_tests {
         assert_eq!(size_in(1536 * 1024, true, false, false, Some(&ru)), "1,50 МБ");
         assert_eq!(size_in(14, true, false, false, Some(&ru)), "14 байт");
         assert_eq!(size_in(1536, true, false, true, Some(&ru)), "1,50 КиБ");
-        assert!(units_for("de-DE").is_none(), "the others keep KB, MB");
         assert_eq!(size_in(1536, true, false, false, None), "1.50 KB");
+    }
+
+    #[test]
+    fn french_counts_in_octets_with_a_decimal_comma() {
+        let fr = units_for("fr-FR").unwrap();
+        assert_eq!(size_in(1536 * 1024, true, false, false, Some(&fr)), "1,50 Mo");
+        assert_eq!(size_in(1536, true, false, true, Some(&fr)), "1,50 Kio");
+        assert_eq!([0, 1, 2].map(|n| size_in(n, true, false, false, Some(&fr))), ["0 octet", "1 octet", "2 octets"]);
+        assert_eq!(fixed_in(1, 0, true, false, false, Some(&fr)), "1 octet");
+        assert_eq!(fixed_in(1536 << 20, 2, true, false, false, Some(&fr)), "1\u{a0}536,00 Mo");
+        assert_eq!(units_for("fr"), Some(fr));
+    }
+
+    /// Without an entry these fell back to the English marks: "2.40 MB (2,516,582 bytes)".
+    #[test]
+    fn a_language_with_a_decimal_comma_keeps_kb_and_mb_and_writes_its_own_marks() {
+        let shown = |code: &str| {
+            let u = units_for(code).unwrap_or_else(|| panic!("{code} has no entry"));
+            (size_in(1536 * 1024, true, false, false, Some(&u)), fixed_in(2_516_582, 0, true, false, false, Some(&u)))
+        };
+        for code in ["de-DE", "de", "es-ES", "es", "it-IT", "nl-NL", "pt-BR", "ca", "da", "el", "hr-HR", "id-ID", "ro-RO", "vi"] {
+            assert_eq!(shown(code), ("1,50 MB".into(), "2.516.582 bytes".into()), "{code}");
+        }
+        for code in ["pt-PT", "sv-SE", "sv", "nb-NO", "fi-FI", "cs-CZ", "sk-SK", "hu-HU", "lt-LT", "lv-LV", "sq-AL", "hy-AM", "ka", "af"] {
+            assert_eq!(shown(code), ("1,50 MB".into(), "2\u{a0}516\u{a0}582 bytes".into()), "{code}");
+        }
+        assert_eq!(shown("sr-Cyrl"), ("1,50 МБ".into(), "2.516.582 бајтова".into()), "Serbian has a point there, not a space");
+        assert_eq!(size_in(1, true, false, false, units_for("de-DE").as_ref()), "1 byte");
+        assert_eq!(size_in(1536, true, false, true, units_for("de-DE").as_ref()), "1,50 KiB");
+        // a decimal point, as in English
+        for code in ["en-GB", "es-419", "fil-PH", "ms-MY", "th-TH", "ja-JP", "ko-KR", "hi-IN", "zh-Hant"] {
+            assert!(units_for(code).is_none(), "{code}");
+        }
     }
 
     #[test]

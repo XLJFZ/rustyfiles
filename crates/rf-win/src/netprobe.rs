@@ -11,6 +11,9 @@
 //! disk, a report of 2026-12-27), so a connection this PC still holds to it ([`established`]) counts as an answer — but only with a
 //! word from the host itself ([`answers_ping`]), for Windows keeps a row listed long after the other side is gone.
 //!
+//! A share can be served on a port of its own (`net use ... /TCPPORT:4450`, a phone's SMB server; issue 7661): nothing listens on the
+//! usual ports there. Windows says nowhere which port a share is on, but the redirector's connection is in its table ([`redirector_to`]).
+//!
 //! A network drive that is not an SMB share is never asked. Cloud drives mounted through WinFsp (Filen, rclone) are network drives
 //! of a server name that exists nowhere (`\\Filen\Filen`): no machine has that name, Windows spends 2 to 4 seconds finding that
 //! out (measured here: 2.3 s and 3.7 s), the limit passed meanwhile and the drive read as "the server does not answer" (0.9.9, a
@@ -33,6 +36,14 @@ const KEEP_ANSWERED: Duration = Duration::from_secs(60);
 const PORTS: [u16; 2] = [445, 139];
 
 static SEEN: Mutex<Option<HashMap<String, (Instant, bool)>>> = Mutex::new(None);
+
+/// The addresses a server answered on, by its name. Looking the name up is the slow part for a computer without a DNS entry (2 to
+/// 4 seconds), and with every answer kept for a minute a folder on a share waited that long again after each minute without use,
+/// while Windows' own session to the server was alive all along (issue 7603). So these are asked first.
+static KNOWN: Mutex<Option<HashMap<String, Vec<std::net::SocketAddr>>>> = Mutex::new(None);
+/// How long a known address may take: a server on the same network answers in milliseconds, and one whose address changed must not
+/// hold the full question up for long.
+const ASK_KNOWN_FOR: Duration = Duration::from_millis(500);
 
 /// The server of a UNC path (`\\server\share\...`, `\\?\UNC\server\share\...`) or of a network drive letter, when it is one to ask.
 pub fn server_of(p: &Path) -> Option<String> {
@@ -135,12 +146,24 @@ fn answers_by(server: &str, connect: Connect) -> bool {
             return ok;
         }
     }
-    let ok = ask(server, connect);
+    let ok = known_answers(&key, connect) || ask(server, connect);
     SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, (Instant::now(), ok));
     if !ok {
         log::info!("netprobe: {server} did not answer within {ASK_FOR:?}");
     }
     ok
+}
+
+/// Whether the server `key` takes a connection on an address it answered on before: no name lookup. False says nothing about the
+/// server (its address may have changed), the full question follows then.
+fn known_answers(key: &str, connect: Connect) -> bool {
+    let known = KNOWN.lock().unwrap().as_ref().and_then(|m| m.get(key).cloned());
+    known.is_some_and(|addrs| matches!(any_answers(addrs, ASK_KNOWN_FOR, connect), Tried::Took))
+}
+
+/// Every one of `ips` on every one of [`PORTS`].
+fn on_ports(ips: &[std::net::IpAddr]) -> Vec<std::net::SocketAddr> {
+    PORTS.iter().flat_map(|&port| ips.iter().map(move |&ip| std::net::SocketAddr::new(ip, port))).collect()
 }
 
 /// The question itself, on a thread of its own so a name lookup that hangs cannot hold the caller past three times [`ASK_FOR`].
@@ -160,15 +183,35 @@ fn ask(server: &str, connect: Connect) -> bool {
             }
         };
         named_there.store(true, std::sync::atomic::Ordering::Relaxed);
-        let candidates: Vec<std::net::SocketAddr> = PORTS
-            .iter()
-            .flat_map(|&port| addrs.iter().map(move |a| std::net::SocketAddr::new(a.ip(), port)))
-            .collect();
+        let ips: Vec<std::net::IpAddr> = addrs.iter().map(|a| a.ip()).collect();
+        let v4s: Vec<std::net::Ipv4Addr> = addrs.iter().filter_map(|a| match a.ip() {
+            std::net::IpAddr::V4(v4) => Some(v4),
+            std::net::IpAddr::V6(_) => None,
+        }).collect();
+        // A share on a port of its own (issue 7661), while Windows is connected to it. The row alone is no answer here either: the
+        // host has to take or refuse a connection on that port.
+        if let Some(own) = redirector_to(&v4s, &tcp_rows()) {
+            match connect(own, ASK_FOR) {
+                Tried::Took => {
+                    KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(host.to_ascii_lowercase(), vec![own]);
+                    let _ = tx.send(true);
+                    return;
+                }
+                Tried::Refused => {
+                    let _ = tx.send(true);
+                    return;
+                }
+                Tried::Silent => {}
+            }
+        }
         // The connection gets its own full budget, whatever the lookup above cost: a name without a DNS entry (a plain
         // workgroup computer, the common case for a mapped drive) resolves over NetBIOS or LLMNR broadcast, which alone can
         // take close to ASK_FOR; taking that out of the connection's own time left as little as nothing to answer in, so a
         // server that does answer, just not inside what was left, read as silent (reported as "accessible", #4897).
-        let tried = any_answers(candidates, ASK_FOR, connect);
+        let tried = any_answers(on_ports(&ips), ASK_FOR, connect);
+        if matches!(tried, Tried::Took) {
+            KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(host.to_ascii_lowercase(), on_ports(&ips));
+        }
         // A server can be serving the one connection it already has and refusing every further one: a router sharing a USB disk
         // (a report of 2026-12-27: eleven mapped drives on one router, each reading "the server does not answer" while Explorer,
         // on the living session, opened them all). Such a server shows in Windows' table of connections, its session to this PC
@@ -176,10 +219,6 @@ fn ask(server: &str, connect: Connect) -> bool {
         // side disappeared (a NAS switched off, a dropped VPN), and the row alone would hang the listing on Windows' own
         // timeout, the very thing this question is asked to avoid. So the row is an answer only with a word from the host itself:
         // a refusal of the connection just attempted, or an echo answered within the same budget.
-        let v4s: Vec<std::net::Ipv4Addr> = addrs.iter().filter_map(|a| match a.ip() {
-            std::net::IpAddr::V4(v4) => Some(v4),
-            std::net::IpAddr::V6(_) => None,
-        }).collect();
         let _ = tx.send(match tried {
             Tried::Took => true,
             Tried::Refused => established(&v4s, &PORTS).is_some(),
@@ -188,7 +227,8 @@ fn ask(server: &str, connect: Connect) -> bool {
     });
     // The limit passed. With the name still being looked up nothing is known about any server: Windows takes seconds to give up
     // on a name no machine has, and that is what a cloud drive's made-up server name is. The listing goes ahead. The wait here
-    // covers a slow lookup (up to about ASK_FOR), the connection's own full ASK_FOR and an echo's, so none is shortchanged.
+    // covers a slow lookup (up to about ASK_FOR), the connection's own full ASK_FOR and an echo's, so none is shortchanged. (A share
+    // on a port of its own that went silent takes one ASK_FOR more; the limit then says "silent", which is what it is.)
     rx.recv_timeout(ASK_FOR * 3 + Duration::from_millis(200)).unwrap_or_else(|_| !named.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -228,6 +268,60 @@ fn established(ips: &[std::net::Ipv4Addr], ports: &[u16]) -> Option<std::net::Ip
         }
     }
     None
+}
+
+/// One IPv4 connection of Windows' table that is established: its remote end, and the process that owns it.
+struct TcpRow {
+    to: std::net::SocketAddrV4,
+    pid: u32,
+}
+
+/// The process id of Windows' kernel ("System"), which owns the SMB redirector's connections.
+const SYSTEM: u32 = 4;
+
+/// The connection the SMB redirector holds to one of `ips` on a port that is not one of [`PORTS`]. A program's own connection to the
+/// same machine (its web page, open in a browser) is not the kernel's and says nothing about its shares.
+fn redirector_to(ips: &[std::net::Ipv4Addr], rows: &[TcpRow]) -> Option<std::net::SocketAddr> {
+    rows.iter().find(|r| r.pid == SYSTEM && ips.contains(r.to.ip()) && !PORTS.contains(&r.to.port())).map(|r| r.to.into())
+}
+
+/// The established IPv4 connections of this PC with their owners (`GetExtendedTcpTable`): read here, nothing goes over the network.
+fn tcp_rows() -> Vec<TcpRow> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS};
+    use windows::Win32::Networking::WinSock::AF_INET;
+    let mut size = 32 * 1024u32;
+    let mut table: Vec<u64> = Vec::new();
+    let mut read = false;
+    for _ in 0..4 {
+        table = vec![0u64; (size as usize).div_ceil(8)];
+        // SAFETY: `table` holds `size` bytes for Windows to fill
+        let code = unsafe { GetExtendedTcpTable(Some(table.as_mut_ptr() as *mut _), &mut size, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) };
+        match code {
+            0 => {
+                read = true;
+                break;
+            }
+            // ERROR_INSUFFICIENT_BUFFER: `size` now says how much it wants
+            122 => continue,
+            _ => break,
+        }
+    }
+    if !read {
+        return Vec::new();
+    }
+    // SAFETY: Windows wrote a row count and that many rows inside `table`, both read while it lives
+    unsafe {
+        let t = &*(table.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+        (0..t.dwNumEntries as usize)
+            .map(|i| &*t.table.as_ptr().add(i))
+            .filter(|r| r.dwState == MIB_TCP_STATE_ESTAB.0 as u32)
+            .map(|r| TcpRow {
+                // (the address and the low half of the port are in network byte order)
+                to: std::net::SocketAddrV4::new(u32::from_be(r.dwRemoteAddr).into(), u16::from_be((r.dwRemotePort & 0xffff) as u16)),
+                pid: r.dwOwningPid,
+            })
+            .collect()
+    }
 }
 
 /// Whether `ip` answers an ICMP echo within `wait` (`IcmpSendEcho`): a word from the host itself, asked of a server whose
@@ -506,6 +600,27 @@ mod tests {
         drop(_served);
     }
 
+    /// Issue 7661: a phone serving a share on port 4450 was never listed, since only the usual ports were asked.
+    #[test]
+    fn a_share_on_a_port_of_its_own_is_found_by_the_redirectors_connection() {
+        let phone = std::net::Ipv4Addr::new(192, 168, 100, 20);
+        let row = |ip, port, pid| TcpRow { to: std::net::SocketAddrV4::new(ip, port), pid };
+        assert_eq!(redirector_to(&[phone], &[row(phone, 4450, SYSTEM)]), Some("192.168.100.20:4450".parse().unwrap()));
+        // a browser on the same machine's web page, another machine's share, and a share on the usual port
+        assert!(redirector_to(&[phone], &[row(phone, 8080, 1234)]).is_none());
+        assert!(redirector_to(&[phone], &[row(std::net::Ipv4Addr::new(192, 168, 100, 21), 4450, SYSTEM)]).is_none());
+        assert!(redirector_to(&[phone], &[row(phone, 445, SYSTEM)]).is_none());
+    }
+
+    #[test]
+    fn windows_table_names_the_owner_of_a_connection() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _client = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        let _served = listener.accept().unwrap();
+        assert!(tcp_rows().iter().any(|r| r.to.port() == port && r.to.ip().is_loopback() && r.pid == std::process::id()));
+    }
+
     /// How a connection attempt ended is told apart, the refusal standing on its own: a dead host cannot refuse, so a refusal is
     /// a word from a live one with no room for another connection.
     #[test]
@@ -522,6 +637,27 @@ mod tests {
     #[test]
     fn a_host_that_is_there_answers_an_echo() {
         assert!(answers_ping(std::net::Ipv4Addr::LOCALHOST, Duration::from_secs(2)));
+    }
+
+    /// Issue 7603: once a server has answered, asking it again after a while does not wait for its name to be looked up again.
+    #[test]
+    fn a_server_that_answered_before_is_asked_without_a_name_lookup() {
+        fn takes(_: std::net::SocketAddr, _: Duration) -> Tried {
+            Tried::Took
+        }
+        // (an address given as the name needs no lookup: the full question remembers it)
+        assert!(ask("192.0.2.3", takes));
+        assert_eq!(KNOWN.lock().unwrap().as_ref().and_then(|m| m.get("192.0.2.3").cloned()), Some(on_ports(&["192.0.2.3".parse().unwrap()])));
+        // (a name nothing resolves: Windows takes seconds over it, so an answer at once came from the remembered address)
+        KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert("rf-known-zq8".into(), on_ports(&["192.0.2.4".parse().unwrap()]));
+        let t = Instant::now();
+        assert!(answers_by("RF-Known-zq8", takes));
+        assert!(t.elapsed() < Duration::from_millis(300), "took {:?}", t.elapsed());
+        // an address that went silent decides nothing, and does not hold the full question up for its whole time
+        let t = Instant::now();
+        assert!(!known_answers("rf-known-zq8", silent));
+        assert!(t.elapsed() < ASK_KNOWN_FOR + Duration::from_millis(300), "took {:?}", t.elapsed());
+        assert!(!known_answers("rf-never-asked-zq8", takes));
     }
 
     #[test]

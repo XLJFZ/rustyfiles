@@ -324,6 +324,9 @@ fn owned_by_user_or_system(owner: Option<&str>, user: &str) -> bool {
     matches!(owner, Some(o) if o.eq_ignore_ascii_case(user) || o == "S-1-5-18" || o == "S-1-5-32-544")
 }
 
+/// How long a delete may take before the log says where the time went.
+const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Sends what it can of `paths` to the Recycle Bin by renaming (see the module notes) and returns the rest, for the shell's engine.
 /// Each item done is added to `tracker.results` as (original, its `$R` path), as the engine does. Nothing at all is done (all of
 /// `paths` come back) when the drive or the bin is not one this way is sure for.
@@ -359,9 +362,12 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     // The items' sizes (a walk of every file under them, on a few threads) and what the bin already holds, from the bin's own
     // listing (a bin of tens of thousands of items made Windows' count, SHQueryRecycleBinW, take 96 s here, and every record's
     // read 54 s: what is remembered from the last time and checked against the bin folder's modified time is read at once)
+    let started = std::time::Instant::now();
     let sizes: Vec<(u64, bool)> = paths.iter().map(|p| size_of_parallel(p)).collect();
+    let sized = started.elapsed();
     let settings = crate::organize::bin_settings(Path::new(&root));
     let Some(already) = bin_held(&bin).or_else(|| bin_size(&root)) else { return all() };
+    let measured = started.elapsed();
     if !crate::organize::bin_accepts(settings, already + sizes.iter().filter(|(_, cloud)| !cloud).map(|(size, _)| size).sum::<u64>()) {
         return all();
     }
@@ -393,6 +399,19 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
         }
     }
     (tracker.on_progress)(paths.len() as u32, (paths.len() - rest.len()) as u32, None);
+    // (a delete of a few files that takes seconds: only the step says why, reported on Discord on 2026-12-29)
+    let moved = started.elapsed();
+    if moved >= SLOW {
+        log::warn!(
+            "recycle: {} item(s) took {} ms: {} ms for their sizes, {} ms for what the bin holds, {} ms to move them; {} left to Windows",
+            paths.len(),
+            moved.as_millis(),
+            sized.as_millis(),
+            (measured - sized).as_millis(),
+            (moved - measured).as_millis(),
+            rest.len()
+        );
+    }
     if rest.len() < paths.len() {
         notify_bin();
         remember_added(&bin, already, added);

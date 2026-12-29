@@ -129,7 +129,8 @@ pub struct WinMachine {
     armed: bool,
     /// Nothing else happened since that press.
     clean: bool,
-    /// Nothing but chords of ours (E, D) happened since that press, and no modifier was held at it: a further chord of ours is one.
+    /// Nothing but chords of ours (E, D, ...) happened since that press: a further chord of ours is one as long as no modifier is held
+    /// when its key goes down (a modifier lingering from typing when the Windows key went down does not spoil the hold once released).
     combo_ok: bool,
     /// The key of the chord reported last and still held: its auto-repeats are not new chords.
     last_combo: Option<u32>,
@@ -171,6 +172,42 @@ impl WinMachine {
     /// nothing that follows is taken for part of it and the next press of a Windows key starts a fresh one.
     pub fn forget_held(&mut self) {
         *self = WinMachine::new();
+    }
+
+    /// A non-Win key that was already held before `Win` went down auto-repeated while `Win` is held: the hold is no longer a clean tap,
+    /// while `combo_ok` and `snip_ok` stay intact so `Win+D` / `Win+Shift+S` still fire once typing finishes.
+    pub fn note_pre_held_repeat(&mut self) {
+        if self.any_down() {
+            self.clean = false;
+        }
+    }
+
+    /// A physical `Win` press that arrived late (replayed after `hook_proc` was inside `SendInput`) while the layer is active:
+    /// never arms a `StartTap` (`armed = false`, `clean = false`), but allows subsequent `Win+D` / `Win+E` chords on this hold.
+    pub fn observe_late_win_down(&mut self, vk: u32, modifier_held: bool, shift_only: bool) {
+        if !is_win(vk) {
+            return;
+        }
+        let already = if vk == VK_LWIN { self.left } else { self.right };
+        if already {
+            return;
+        }
+        let first = !self.any_down();
+        if vk == VK_LWIN {
+            self.left = true;
+        } else {
+            self.right = true;
+        }
+        self.armed = false;
+        self.clean = false;
+        self.last_combo = None;
+        if first {
+            self.combo_ok = true;
+            self.snip_ok = !modifier_held || shift_only;
+        } else {
+            self.combo_ok = false;
+            self.snip_ok = false;
+        }
     }
 
     pub const fn any_down(&self) -> bool {
@@ -253,7 +290,9 @@ impl WinMachine {
             if first {
                 self.armed = true;
                 self.clean = !modifier_held;
-                self.combo_ok = !modifier_held;
+                // A modifier still releasing from typing when the Windows key goes down must not spoil a subsequent Win+D/Win+E once
+                // that modifier is released; `feed_ex` still requires `!modifier_held` at the moment the chord's key goes down.
+                self.combo_ok = true;
                 self.snip_ok = !modifier_held || shift_only;
                 self.last_combo = None;
             } else {
@@ -700,5 +739,63 @@ mod tests {
 
         // normal bare Win tap still opens Start afterwards
         assert_eq!(run(&mut m, &[(VK_LWIN, true), (VK_LWIN, false)]), vec![WinOutcome::Nothing, WinOutcome::Tap]);
+    }
+
+    #[test]
+    fn a_modifier_lingering_from_typing_when_win_goes_down_does_not_block_win_d_once_released() {
+        // Typing rollover: Shift or Ctrl is still down for a few ms when Win goes down, is released before D goes down,
+        // and Win+D still fires while a bare release of Win stays non-tap and holding Shift through D stays rejected.
+        for mod_case in [true, false] {
+            let mut m = WinMachine::new();
+            assert_eq!(m.feed_ex(VK_LWIN, true, false, true, mod_case, false), WinOutcome::Nothing);
+            assert_eq!(m.feed_ex(VK_D, true, false, false, false, false), WinOutcome::Combo(Combo::Desktop));
+            assert_eq!(m.feed_ex(VK_D, false, false, false, false, false), WinOutcome::Nothing);
+            assert_eq!(m.feed_ex(VK_LWIN, false, false, false, false, false), WinOutcome::Nothing);
+        }
+        // Releasing Win without a chord key after a rollover modifier is still never a Start tap.
+        let mut m = WinMachine::new();
+        assert_eq!(m.feed_ex(VK_LWIN, true, false, true, true, false), WinOutcome::Nothing);
+        assert_eq!(m.feed_ex(VK_LWIN, false, false, false, false, false), WinOutcome::Nothing);
+        // If the modifier stays held while D goes down, Win+Shift+D / Win+Ctrl+D is still rejected.
+        let mut m = WinMachine::new();
+        assert_eq!(m.feed_ex(VK_LWIN, true, false, true, true, false), WinOutcome::Nothing);
+        assert_eq!(m.feed_ex(VK_D, true, false, true, true, false), WinOutcome::Nothing);
+        // Pressing Shift *after* Win still spoils plain combos (consistent with a_shift_let_go_before_s_makes_it_windows_business).
+        let mut m = WinMachine::new();
+        assert_eq!(m.feed_ex(VK_LWIN, true, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(m.feed_ex(VK_LSHIFT, true, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(m.feed_ex(VK_LSHIFT, false, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(m.feed_ex(VK_D, true, false, false, false, false), WinOutcome::Nothing);
+    }
+
+    #[test]
+    fn note_pre_held_repeat_disarms_tap_without_spoiling_combo_or_snip() {
+        let mut m = WinMachine::new();
+        assert_eq!(m.feed_ex(VK_LWIN, true, false, true, true, false), WinOutcome::Nothing);
+        m.note_pre_held_repeat();
+        assert_eq!(m.feed_ex(VK_D, true, false, false, false, false), WinOutcome::Combo(Combo::Desktop));
+        assert_eq!(m.feed_ex(VK_D, false, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(m.feed_ex(VK_LWIN, false, false, false, false, false), WinOutcome::Nothing);
+
+        let mut s = WinMachine::new();
+        assert_eq!(s.feed_ex(VK_LWIN, true, false, true, true, false), WinOutcome::Nothing);
+        s.note_pre_held_repeat();
+        assert_eq!(s.feed_ex(VK_S, true, false, true, true, false), WinOutcome::Combo(Combo::Snip));
+        assert_eq!(s.feed_ex(VK_S, false, false, true, true, false), WinOutcome::Nothing);
+        assert_eq!(s.feed_ex(VK_LWIN, false, false, false, false, false), WinOutcome::Nothing);
+    }
+
+    #[test]
+    fn observe_late_win_down_allows_combo_but_never_arms_start_tap() {
+        let mut m = WinMachine::new();
+        m.observe_late_win_down(VK_LWIN, false, false);
+        assert!(m.any_down());
+        assert_eq!(m.feed(VK_LWIN, false, false, false), WinOutcome::Nothing, "late Win press never becomes StartTap");
+        assert!(!m.any_down());
+
+        m.observe_late_win_down(VK_LWIN, false, false);
+        assert_eq!(m.feed_ex(VK_D, true, false, false, false, false), WinOutcome::Combo(Combo::Desktop));
+        assert_eq!(m.feed_ex(VK_D, false, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(m.feed(VK_LWIN, false, false, false), WinOutcome::Nothing);
     }
 }

@@ -478,13 +478,13 @@ async fn receive(
             }
             drop(tx);
             let hash = writer.await??;
-            anyhow::Ok((index, hash))
+            anyhow::Ok((index, (written, hash)))
         }));
     }
     let mut got_hashes = std::collections::HashMap::new();
     for t in tasks {
-        let (index, hash) = t.await??;
-        anyhow::ensure!(got_hashes.insert(index, hash).is_none(), "duplicate file index {index}");
+        let (index, received) = t.await??;
+        anyhow::ensure!(got_hashes.insert(index, received).is_none(), "duplicate file index {index}");
     }
     ticker.store(true, Ordering::Relaxed);
     let Done { hashes } = proto::read_frame(ctl_recv).await?;
@@ -501,11 +501,13 @@ async fn receive(
             continue;
         }
         let want = &hashes[index];
-        let Some(got) = got_hashes.get(&index) else {
+        let Some((written, got)) = got_hashes.get(&index) else {
             failure = Some(format!("{} missing", item.path));
             continue;
         };
-        if got != want {
+        // If the file shrank while the offer was open, both sides have the same shorter bytes.
+        // Count the part already here, too, before giving the file its final name.
+        if *written != item.size || got != want {
             let _ = tokio::fs::remove_file(stage).await;
             failure = Some(format!("{} arrived damaged", item.path));
             continue;

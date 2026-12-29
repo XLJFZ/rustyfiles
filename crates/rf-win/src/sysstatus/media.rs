@@ -314,6 +314,7 @@ pub fn subscribe(callback: impl Fn(&MediaSnapshot) + Send + Sync + 'static) -> M
             callback(&MediaSnapshot::default());
             return;
         };
+        note_start(&mgr);
         let poke = || {
             let tx = wake.clone();
             move || {
@@ -440,7 +441,19 @@ pub fn preview_media(win: crate::dock::winops::WinRef, key: &str, action: Option
 }
 
 fn manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
-    GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()
+    // Windows 10 as the shell shows no player at all and nothing said why: the error goes to the log.
+    GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        .and_then(|op| op.join())
+        .map_err(|e| log::warn!("media: Windows' media sessions cannot be asked: {e}"))
+        .ok()
+}
+
+/// Said once when following starts: how many players Windows names.
+fn note_start(mgr: &GlobalSystemMediaTransportControlsSessionManager) {
+    match mgr.GetSessions().and_then(|s| s.Size()) {
+        Ok(n) => log::info!("media: following starts with {n} session(s)"),
+        Err(e) => log::warn!("media: the list of media sessions cannot be read: {e}"),
+    }
 }
 
 /// Whether a window of the program at `exe` is the player of a session called `aumid`: programs that are no packaged apps name

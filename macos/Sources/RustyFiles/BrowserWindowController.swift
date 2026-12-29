@@ -12,6 +12,8 @@ final class BrowserTab {
             archive = nil
             error = nil
             performance = ""
+            cachedInfo = nil
+            fromWatch = false
         }
     }
 
@@ -109,7 +111,20 @@ final class BrowserTab {
         return (URL(fileURLWithPath: root), q)
     }
 
+    /// The title and icon a folder tab first read for its current url (issue 6104).
+    /// refreshTabs asks every tab on each navigation. Reading volume metadata again
+    /// from a slow network share held up local folders while that tab sat inactive.
+    /// The answer is kept until the tab moves to another url.
+    private var cachedInfo: (url: URL, info: TabInfo)?
+
     var info: TabInfo {
+        if let cachedInfo, cachedInfo.url == url { return cachedInfo.info }
+        let info = makeInfo()
+        if url.isFileURL { cachedInfo = (url, info) }
+        return info
+    }
+
+    private func makeInfo() -> TabInfo {
         if isSettings { return TabInfo(title: String(localized: "Settings"), icon: "settings") }
         if isHome { return TabInfo(title: String(localized: "Home"), icon: "house") }
         if isDownloads { return TabInfo(title: "HyperDownload", icon: "download") }
@@ -173,6 +188,25 @@ final class RootView: FlippedView {
             v.subviews.forEach(redraw)
         }
         redraw(self)
+    }
+}
+
+/// A browser window. ⌘Z while a name or an address is typed takes back typing only: with none to take back, AppKit
+/// went on to the window's undo, which is for files.
+@MainActor
+final class BrowserWindow: NSWindow {
+    /// The text being typed in the window, if any.
+    static func editor(in window: NSWindow?) -> NSTextView? {
+        guard let text = window?.firstResponder as? NSTextView, text.isEditable else { return nil }
+        return text
+    }
+
+    override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        let on = super.validateMenuItem(item)
+        guard on, let text = Self.editor(in: self), item.action == Selector(("undo:")) || item.action == Selector(("redo:")) else { return on }
+        // (the text's undo manager says canUndo for the window's steps too; the counts are of its own)
+        guard let own = text.undoManager else { return false }
+        return item.action == Selector(("undo:")) ? own.undoCount > 0 || own.groupingLevel > 0 : own.redoCount > 0
     }
 }
 
@@ -241,7 +275,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     var current: URL { tab.url }
 
     init(url: URL, selecting name: String? = nil) {
-        let window = NSWindow(
+        let window = BrowserWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
@@ -294,6 +328,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         wire()
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(foldersChanged(_:)), name: .rfFoldersChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(retryFailed), name: NSApplication.didBecomeActiveNotification, object: nil)
 
         tabs = [Self.freshTab(url)]
         tab.selection = name.map { [$0] } ?? []
@@ -389,6 +424,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     func windowDidBecomeKey(_ notification: Notification) { list.updateCommands() }
+
+    /// The tab strip stands in the title bar area, which AppKit takes away with the toolbar in
+    /// full screen: the tabs vanished there and only the list was left (issue 6394). The menu bar
+    /// still comes and goes with the pointer, but the toolbar area stays, so the tabs stay with it.
+    func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions) -> NSApplication.PresentationOptions {
+        proposedOptions.subtracting(.autoHideToolbar)
+    }
 
     /// Edit › Undo and Redo, ⌘Z and ⇧⌘Z, work on file operations (text being edited keeps its own).
     func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? { FileUndo.shared.manager }
@@ -534,6 +576,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         sidebar.onOpenInNewTab = { [weak self] url in self?.openTab(url) }
         sidebar.onOpenInNewWindow = { url in AppDelegate.shared.openWindow(at: url) }
         sidebar.onDiskUsage = { [weak self] url in self?.navigate(to: BrowserTab.diskUsageURL(url)) }
+        sidebar.onTrash = { [weak self] urls in
+            self?.list.trash(urls) { moved in
+                FileOps.notifyChanged((urls + moved.map(\.from)).map { $0.deletingLastPathComponent() })
+            }
+        }
         titleBar.strip.menuFor = { [weak self] i in self?.tabMenu(i) }
         titleBar.strip.onMove = { [weak self] from, to in self?.moveTab(from, to) }
         titleBar.strip.onTearOff = { [weak self] i, at in self?.tearOff(i, at: at) }
@@ -649,6 +696,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             t.right = r
             rightActive = true
             root.needsLayout = true
+            // shown now, not at the next layout: a search shown again takes the keyboard at once, and AppKit gives the
+            // keyboard of a hidden list to the other pane, which then was the active one
+            rightList.card.isHidden = false
             load(r)
             updateChrome()
             refreshTabs()
@@ -747,12 +797,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// `t` changed: shown again where it is shown (and the chrome, when it has the keyboard).
     private func refreshPane(_ t: BrowserTab) {
         guard let l = listFor(t) else { return }
+        let hadKeyboard = l.isFocused
         show(t, in: l)
         if t === tab {
             watch()
             updateChrome()
             // a search started while typing in the box must not take the cursor away from it
-            if !(AppSettings.searchWhileTyping && navBar.omnibar.mode == .filter) { l.focus() }
+            // (nor may a change made on disk: a download would take it every second. The list that had it keeps it,
+            // also when Adaptive went from rows to tiles)
+            if !(AppSettings.searchWhileTyping && navBar.omnibar.mode == .filter), !t.fromWatch || hadKeyboard { l.focus() }
         } else {
             // the other pane went elsewhere: its watch follows it
             watch()
@@ -1536,6 +1589,24 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         for u in shown { folderChanged(u) }
     }
 
+    /// Back from System Settings, say: a folder that could not be opened (the Trash without Full
+    /// Disk Access) is listed as soon as it can be. No watch tells of this: a folder that was
+    /// never listed is not watched. Tried off the main thread first, and one still closed is left
+    /// alone: listing it again would take the cursor out of the address bar.
+    @objc func retryFailed() {
+        for t in tabs.flatMap({ [$0] + ($0.right.map { [$0] } ?? []) }) where t.error != nil && !t.isPage {
+            let (id, url) = (t.loadID, t.url)
+            Task.detached(priority: .userInitiated) {
+                guard let d = opendir(url.path) else { return }
+                closedir(d)
+                await MainActor.run { [weak self] in
+                    guard let self, t.loadID == id, t.error != nil else { return }
+                    self.load(t)
+                }
+            }
+        }
+    }
+
     /// A watched folder changed: every pane showing it lists it again in place.
     private func folderChanged(_ u: URL) {
         for (t, l) in panes where t.url == u && !t.isPage {
@@ -1769,6 +1840,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func newFolder(_ sender: Any?) { list.newFolder() }
     @objc func cut(_ sender: Any?) { list.cutItems() }
     @objc func copy(_ sender: Any?) { list.copyItems() }
+    /// The path of every selected item on the clipboard, one path per line (issue 7162).
+    @objc func copyItemPath(_ sender: Any?) {
+        let urls = list.selectedURLs
+        if !urls.isEmpty { MenuActions.copyPaths(urls) }
+    }
     @objc func paste(_ sender: Any?) { list.pasteItems() }
     @objc func moveItemsHere(_ sender: Any?) { list.pasteItems(forceMove: true) }
     @objc func duplicate(_ sender: Any?) { list.duplicateSelected() }
@@ -1808,11 +1884,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func makeAlias(_ sender: Any?) { list.makeAliasSelected() }
     @objc func ejectCurrentVolume(_ sender: Any?) { if let vol = ejectableVolume() { eject(vol) } }
 
-    private func ejectableVolume() -> URL? {
-        guard let url = list.url, url.isFileURL,
-            let v = try? url.resourceValues(forKeys: [.volumeURLKey, .volumeIsEjectableKey, .volumeIsRemovableKey]),
-            (v.volumeIsEjectable == true || v.volumeIsRemovable == true),
-            let vol = v.allValues[.volumeURLKey] as? URL, vol.path != "/"
+    /// The volume ⌘E ejects: the one selected (in /Volumes), else the one the folder shown is on; what the
+    /// sidebar has an eject button for, so network drives too.
+    func ejectableVolume() -> URL? {
+        let selected = list.selectedURLs
+        let isVolume = selected.count == 1 && (try? selected[0].resourceValues(forKeys: [.isVolumeKey]))?.isVolume == true
+        guard let url = isVolume ? selected[0] : list.url, url.isFileURL,
+            let vol = (try? url.resourceValues(forKeys: [.volumeURLKey]))?.allValues[.volumeURLKey] as? URL, vol.path != "/",
+            SidebarView.isEjectable(vol)
         else { return nil }
         return vol
     }
@@ -1831,12 +1910,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         let selected = !list.selectedNames.isEmpty
+        // while text is typed, here or in a panel over the window, ⌘⌫, ⌘↑ and ⌘↓ are the text's: a command that is
+        // off leaves its keys to it (⌘⌫ in a rename put the file in the Trash)
+        if [#selector(moveToTrash(_:)), #selector(goUp(_:)), #selector(openSelection(_:))].contains(item.action),
+            BrowserWindow.editor(in: window) != nil || BrowserWindow.editor(in: NSApp.keyWindow) != nil { return false }
         switch item.action {
         case #selector(goBack(_:)): return !tab.back.isEmpty
         case #selector(goForward(_:)): return !tab.forward.isEmpty
         case #selector(goUp(_:)): return tab.url.path != "/"
         case #selector(showPackageContents(_:)): return list.selectedPackageURL != nil
-        case #selector(openSelection(_:)), #selector(cut(_:)), #selector(BrowserWindowController.copy(_:) as (BrowserWindowController) -> (Any?) -> Void), #selector(moveToTrash(_:)),
+        case #selector(openSelection(_:)), #selector(cut(_:)), #selector(BrowserWindowController.copy(_:) as (BrowserWindowController) -> (Any?) -> Void), #selector(copyItemPath(_:)), #selector(moveToTrash(_:)),
             #selector(toggleQuickLook(_:)):
             return selected
         case #selector(rename(_:)): return !list.selectedNames.isEmpty && (list.archiveIsNil || list.archiveEditable)

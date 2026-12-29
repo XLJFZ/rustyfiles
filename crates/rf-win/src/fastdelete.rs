@@ -114,11 +114,8 @@ pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, threads: u
 /// destination, then `dirs` (parents before children in the list) deepest first, and only when
 /// empty. Something added to the source meanwhile is never touched; its folder then stays.
 /// No shell fallback. `true` when everything listed is gone.
-pub fn remove_verified(files: &[PathBuf], dirs: &[PathBuf]) -> bool {
-    remove_verified_until(files, dirs, || false)
-}
-
-/// The copy card still owns the move while its originals are being removed.
+///
+/// The copy card still owns the move while its originals are being removed: `stopped` is asked between them.
 pub(crate) fn remove_verified_until(files: &[PathBuf], dirs: &[PathBuf], stopped: impl Fn() -> bool + Sync) -> bool {
     let next = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);

@@ -4,10 +4,9 @@
 //! The app side (`rf-app/src/dock/hover_preview.rs`) feeds the machine from the icons' hover events and carries the answers out.
 //!
 //! THE RULES (what a user sees):
-//! * the pointer rests on a RUNNING app's icon for [`DWELL_MS`] (80 ms: at once to the eye, so that two windows of an app are seen the moment the pointer is on it; it was 400 ms until a user asked; a pointer that only crosses the icon on its way still opens nothing): the preview opens;
-//! * while it is open, RESTING the pointer on another running app's icon for [`SWAP_MS`] swaps the preview. It was at once, and a
-//!   preview of several windows is wider than its icon: on the way from the icon to a card at the side the pointer crosses the
-//!   neighbouring icons, and the preview turned into a neighbour's under it. A pointer that only crosses an icon swaps nothing;
+//! * resting on a running icon opens its preview after the opening delay (default [`DWELL_MS`]);
+//! * while it is open, a separate delay (default [`SWAP_MS`]) protects against crossing another icon on the way to a card.
+//!   Either delay can be zero to act on the hover event itself;
 //! * moving from the icon into the preview keeps it open; leaving both (onto nothing, onto a gap, onto an icon that is not running)
 //!   closes it after the machine's grace (default [`GRACE_MS`], clamped to [`MIN_GRACE_MS`]..=[`MAX_GRACE_MS`], issue 6202), and coming back to the icon or the preview inside that time cancels the closing;
 //! * a click on an icon closes it and it does not come back until the pointer has left that icon (clicking is an answer, not a
@@ -18,7 +17,7 @@
 
 use super::layout::{Rect, px};
 
-/// How long the pointer must rest on an icon before its preview opens.
+/// Default wait on an icon before its preview opens.
 pub const DWELL_MS: u64 = 80;
 /// How long the preview stays by default after the pointer has left the icon and the preview (configurable per [`Machine`], issue 6202).
 pub const GRACE_MS: u64 = 300;
@@ -26,7 +25,7 @@ pub const GRACE_MS: u64 = 300;
 pub const MIN_GRACE_MS: u64 = 220;
 /// Longest allowed close grace (ms; issue 6202).
 pub const MAX_GRACE_MS: u64 = 500;
-/// How long the pointer must rest on ANOTHER running app's icon before the open preview becomes that app's. Longer than a pointer
+/// Default and longest wait on another icon before switching previews. Longer than a pointer
 /// needs to cross an icon on its way up to a card, shorter than the grace (the open preview must not close first).
 pub const SWAP_MS: u64 = 200;
 
@@ -69,19 +68,27 @@ pub struct Machine<K> {
     suppressed: Option<K>,
     /// While a preview is open: another running app's icon the pointer is on, and since when (ms).
     swap: Option<(K, u64)>,
+    dwell_ms: u64,
+    swap_ms: u64,
     /// How long the open preview stays after the pointer leaves both the icon and the preview (ms, clamped to `MIN_GRACE_MS..=MAX_GRACE_MS`; issue 6202).
     grace_ms: u64,
 }
 
 impl<K> Default for Machine<K> {
     fn default() -> Self {
-        Machine { shown: None, dwell: None, on_icon: None, in_preview: false, away_since: None, blocked: false, suppressed: None, swap: None, grace_ms: GRACE_MS }
+        Machine { shown: None, dwell: None, on_icon: None, in_preview: false, away_since: None, blocked: false, suppressed: None, swap: None, dwell_ms: DWELL_MS, swap_ms: SWAP_MS, grace_ms: GRACE_MS }
     }
 }
 
 impl<K: Clone + PartialEq> Machine<K> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep switching faster than even the shortest close grace, including for hand-edited settings.
+    pub fn set_hover_delays(&mut self, open_ms: u64, switch_ms: u64) {
+        self.dwell_ms = open_ms.min(500);
+        self.swap_ms = switch_ms.min(SWAP_MS);
     }
 
     /// Sets how long the preview stays after the pointer leaves both the icon and the preview, clamped to [`MIN_GRACE_MS`]..=[`MAX_GRACE_MS`] (issue 6202).
@@ -164,6 +171,9 @@ impl<K: Clone + PartialEq> Machine<K> {
                         } else if self.swap.as_ref().map(|(s, _)| s) != Some(&k) {
                             // (the open preview stays until the pointer has rested here: see `SWAP_MS`)
                             self.swap = Some((k, now_ms));
+                            if self.swap_ms == 0 {
+                                return self.tick(now_ms);
+                            }
                         }
                         Output::Nothing
                     }
@@ -179,6 +189,9 @@ impl<K: Clone + PartialEq> Machine<K> {
                             self.dwell = None;
                         } else if self.dwell.as_ref().map(|(d, _)| d) != Some(&k) {
                             self.dwell = Some((k, now_ms));
+                            if self.dwell_ms == 0 {
+                                return self.tick(now_ms);
+                            }
                         }
                         Output::Nothing
                     }
@@ -195,7 +208,7 @@ impl<K: Clone + PartialEq> Machine<K> {
     pub fn tick(&mut self, now_ms: u64) -> Output<K> {
         if let Some((k, since)) = self.dwell.clone()
             && !self.blocked
-            && now_ms.saturating_sub(since) >= DWELL_MS
+            && now_ms.saturating_sub(since) >= self.dwell_ms
         {
             self.dwell = None;
             self.away_since = None;
@@ -205,7 +218,7 @@ impl<K: Clone + PartialEq> Machine<K> {
         if let Some((k, since)) = self.swap.clone()
             && !self.blocked
             && self.shown.is_some()
-            && now_ms.saturating_sub(since) >= SWAP_MS
+            && now_ms.saturating_sub(since) >= self.swap_ms
         {
             self.swap = None;
             self.away_since = None;
@@ -222,9 +235,9 @@ impl<K: Clone + PartialEq> Machine<K> {
 
     /// When the next tick is due (ms on the caller's clock), if anything is waiting.
     pub fn deadline(&self) -> Option<u64> {
-        let dwell = self.dwell.as_ref().filter(|_| !self.blocked).map(|(_, since)| since + DWELL_MS);
+        let dwell = self.dwell.as_ref().filter(|_| !self.blocked).map(|(_, since)| since + self.dwell_ms);
         let away = self.away_since.map(|since| since + self.grace_ms);
-        let swap = self.swap.as_ref().filter(|_| !self.blocked).map(|(_, since)| since + SWAP_MS);
+        let swap = self.swap.as_ref().filter(|_| !self.blocked).map(|(_, since)| since + self.swap_ms);
         [dwell, away, swap].into_iter().flatten().min()
     }
 }
@@ -638,6 +651,52 @@ mod tests {
     }
     fn off(m: &mut M, t: u64) -> Output<&'static str> {
         m.input(t, Input::Icon(None))
+    }
+
+    #[test]
+    fn zero_delays_act_on_hover_and_still_respect_clicks_and_blocks() {
+        let mut m = M::new();
+        m.set_hover_delays(0, 0);
+        assert_eq!(on(&mut m, 10, "a"), Output::Open("a"));
+        assert_eq!(on(&mut m, 11, "b"), Output::Swap("b"));
+        assert_eq!(on(&mut m, 12, "b"), Output::Nothing);
+        assert_eq!(m.deadline(), None);
+        assert_eq!(m.input(13, Input::Click), Output::Close);
+        assert_eq!(on(&mut m, 14, "b"), Output::Nothing);
+        m.input(15, Input::Block(true));
+        assert_eq!(on(&mut m, 16, "a"), Output::Nothing);
+        assert_eq!(m.deadline(), None);
+    }
+
+    #[test]
+    fn opening_and_switching_have_independent_delays_and_can_change_during_a_wait() {
+        let mut m = M::new();
+        m.set_hover_delays(150, 50);
+        on(&mut m, 10, "a");
+        assert_eq!(m.deadline(), Some(160));
+        assert_eq!(m.tick(159), Output::Nothing);
+        assert_eq!(m.tick(160), Output::Open("a"));
+        on(&mut m, 200, "b");
+        assert_eq!(m.deadline(), Some(250));
+        assert_eq!(m.tick(249), Output::Nothing);
+        m.set_hover_delays(150, 0);
+        assert_eq!(m.deadline(), Some(200));
+        assert_eq!(m.tick(249), Output::Swap("b"));
+        off(&mut m, 300);
+        assert_eq!(m.deadline(), Some(300 + GRACE_MS));
+    }
+
+    #[test]
+    fn hand_edited_delays_are_bounded_and_switching_stays_below_the_close_grace() {
+        let mut m = M::new();
+        m.set_hover_delays(9000, 9000);
+        m.set_grace(0);
+        on(&mut m, 0, "a");
+        assert_eq!(m.deadline(), Some(500));
+        assert_eq!(m.tick(500), Output::Open("a"));
+        on(&mut m, 501, "b");
+        assert_eq!(m.deadline(), Some(501 + SWAP_MS));
+        assert!(m.deadline().unwrap() < 501 + m.grace());
     }
 
     #[test]

@@ -11,6 +11,7 @@
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
+  <a href="README.fa.md">فارسی</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
@@ -19,7 +20,8 @@
   <a href="README.pl.md">Polski</a> ·
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
-  <a href="README.vi.md">Tiếng Việt</a>
+  <a href="README.vi.md">Tiếng Việt</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Dit is een vertaling; de Engelse <a href="../../README.md">README</a> is leidend.</sub></p>
@@ -120,16 +122,16 @@
   <img alt="rustyfiles toont een map Projects in de detailweergave, met tabbladen, een broodkruimelbalk en vastgemaakte mappen in de zijbalk; het venster is glas boven de bureaubladachtergrond" src="projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, met de HyperGlass-achtergrond, alleen GPU (Instellingen › Vormgeving). Standaard is het Mica, zoals in Verkenner.</sub>
+<sub>Windows, met de HyperGlass-achtergrond, alleen GPU (Instellingen › Vormgeving › Glas en transparantie). Standaard is het Mica, zoals in Verkenner.</sub>
 
 ## Hoe snel
 
 <img alt="Mappen openen: rustyfiles tegenover Verkenner, Files, Arke en Sigma" src="compare-speed.png" width="100%">
 
-Een map met 100,000 bestanden opent in 101 ms als rustyfiles op de achtergrond draait (Instellingen › Geavanceerd), en in 237 ms bij
+Een map met 100,000 bestanden opent in 101 ms als rustyfiles op de achtergrond draait (Instellingen › rustyfiles en Windows), en in 237 ms bij
 een koude start van de app; Verkenner doet er 1.15 s over. rustyfiles was de snelste van alle bestandsbeheerders die we hebben gemeten,
 Arke inbegrepen, bij elke map, zowel bij een koude start als op de achtergrond. De cijfers komen uit de snelheidstest die in de app
-zit, Instellingen › Snelheidstest, dus je kunt ze op je eigen pc controleren.
+zit, Instellingen › Systeem › Diagnose, dus je kunt ze op je eigen pc controleren.
 
 <details>
 <summary><b>Alle metingen, en hoe ze zijn gedaan</b></summary>
@@ -138,7 +140,7 @@ zit, Instellingen › Snelheidstest, dus je kunt ze op je eigen pc controleren.
 
 De tijd vanaf het starten van de app tot de lijst van de map stilstaat, in een nieuw venster. Mediaan van drie runs na een opwarmronde;
 de map en de programma's staan voor elke app al in de bestandscache van Windows. "Op de achtergrond": het proces van de app draaide al,
-zoals rustyfiles, Arke en Files dat standaard doen (rustyfiles: Instellingen › Geavanceerd › Op de achtergrond blijven draaien als het venster wordt gesloten). "Vanaf nul":
+zoals rustyfiles, Arke en Files dat standaard doen (rustyfiles: Instellingen › rustyfiles en Windows › Op de achtergrond blijven draaien als het venster wordt gesloten). "Vanaf nul":
 er draaide geen enkel proces van de app.
 
 | Map | rustyfiles, op de achtergrond | rustyfiles, vanaf nul | Verkenner | [Files](https://files.community) (op de achtergrond) | [Arke](https://github.com/Koimsurai/Arke), op de achtergrond | Arke, vanaf nul | [Explorer++](https://explorerplusplus.com) | [Double Commander](https://doublecmd.sourceforge.io) |
@@ -206,7 +208,7 @@ De index slaat elke verschillende naam één keer op: een schijf met 4.8 miljoen
 verschillende namen neemt 61 MB in. Een mapbewaker houdt de index actueel zolang rustyfiles draait; daartussen
 zegt het wijzigingsjournaal van NTFS (gelezen zonder beheerdersrechten) welke mappen zijn veranderd, zodat bij het
 starten alleen die opnieuw worden ingelezen: 0.2 s voor C: hier, waar alles doorlopen 30 s kost. App-gegevens, caches,
-`node_modules` en `.git` worden overgeslagen; een zoekopdracht die daarbinnen begint, doorloopt de schijf:
+`node_modules` en `.git` worden overgeslagen (elk is toe te laten onder Instellingen › Zoeken › Zoeken in mappen); een zoekopdracht die daarbinnen begint, doorloopt de schijf:
 
 | `*.dll` onder `C:\Windows` (342,492 items, 116,851 mappen, warme cache) | Tijd |
 |---|--:|
@@ -244,12 +246,12 @@ officiële UnRAR (uitpakken en elke CRC controleren, archieven in de bestandscac
 
 Van de ene NVMe-SSD naar de andere (C: naar E:), elk programma tot het meldt dat het klaar is, mediaan van drie:
 
-| | rustyfiles | Verkenner / Files (engine van Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | Verkenner / Files (engine van Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 kleine bestanden (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 foto's en clips (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Eén bestand van 4.3 GB | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 kleine bestanden naar een SSD zonder DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 kleine bestanden (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 foto's en clips (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Eén bestand van 4.3 GB | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 kleine bestanden naar een SSD zonder DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 Op een draaiende harde schijf (ook in een USB-behuizing) kopieert rustyfiles één bestand tegelijk, net als Verkenner.
 
@@ -293,13 +295,13 @@ Alle cijfers: één machine (Ryzen 7 9800X3D, 32 GB, NVMe-SSD, Windows 11), nove
 
 **Bladeren.** Tabbladen die je kunt verslepen om de volgorde te wijzigen of naar een nieuw venster kunt trekken; een tabblad kun je
 vastmaken en een naam geven. Sla de tabbladen van een venster, inclusief gesplitste deelvensters, op als een sessie met een naam
-en open die later weer. Een nieuw tabblad opent Start of de map waarin je bent (Instellingen › Algemeen). Twee deelvensters.
+en open die later weer. Een nieuw tabblad opent Start of de map waarin je bent (Instellingen › Tabbladen en vensters). Twee deelvensters.
 Detail-, raster-, lijst- en kolomweergave (de lijst kan kolom voor kolom worden gevuld, zoals in Verkenner), een foto's-weergave
 die afbeeldingen in hun eigen verhouding neerlegt (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>), compacte items zoals de
 compacte weergave van Verkenner, groeperen, een voorbeeldvenster, zoeken, kleurlabels, de Boekenplank, bibliotheken, netwerkshares,
 FTP en SFTP (de mappen van een server openen in een tabblad). De detailweergave kan op meerdere kolommen sorteren:
 <kbd>Shift</kbd>+klik op een tweede kolomkop. Miniaturen worden op schijf bewaard, zodat een map de tweede keer sneller opent
-(Instellingen › Bestanden). Een kolom met Git-status. Mapgroottes op aanvraag: klik op "Grootte berekenen"; ze worden onthouden
+(Instellingen › Systeem › Prestaties). Een kolom met Git-status. Mapgroottes op aanvraag: klik op "Grootte berekenen"; ze worden onthouden
 na een herstart en kunnen de grootte op schijf tonen. "Schijfgebruik tonen" op een map of schijf laat zien wat de ruimte inneemt,
 grootste eerst, naast een treemap waar je doorheen kunt klikken, en vindt bestanden met dezelfde inhoud, zodat de extra kopieën
 naar de Prullenbak kunnen en van elk er één overblijft. Virtuele mappen zoals Bibliotheken en Galerie openen in rustyfiles, en
@@ -324,8 +326,7 @@ en hernoemen binnen ZIP, 7z en tar. ZIP, 7z en tar.zst maken op alle cores. Het 
 
 **Converteren.** Rechtsklikken › Converteren schrijft afbeeldingen (JPEG, PNG, WebP, AVIF, GIF, ICO, JPEG XL, SVG
 en camera-RAW als invoer), geluid (MP3, AAC, FLAC, WAV, AIFF, OGG, Opus als invoer), video (MP4, alleen het geluid, een
-geanimeerde GIF, een frame als afbeelding), documenten (Markdown, HTML en tekst naar PDF en DOCX, afbeeldingen
-in één PDF, PDF-pagina's naar afbeeldingen), tabellen (CSV, TSV, XLSX, ODS, JSON, HTML, Markdown) en archieven
+geanimeerde GIF, een frame als afbeelding), documenten (Markdown, HTML en tekst naar PDF en DOCX; DOCX, ODT en EPUB naar PDF, tekst, Markdown en HTML; afbeeldingen in één PDF, PDF-pagina's naar afbeeldingen), tabellen (CSV, TSV, XLSX, ODS, JSON, HTML, Markdown) en archieven
 (naar ZIP, 7z of tar.zst) als andere indelingen, naast de originelen. De code is van onszelf; voor AAC en video
 gebruikt het de encoders van Windows zelf. Een middelklik op een bestand opent een ring met de indelingen waarin het kan
 veranderen; <kbd>Shift</kbd>+klik vraagt naar de opties van de indeling (kwaliteit, bitrate enzovoort) en kan die als
@@ -333,11 +334,10 @@ standaard bewaren. `rustyfiles convert <files> --to <format>` doet hetzelfde van
 
 **Windows.** Als je wilt de standaardbestandsbeheerder: mappen, <kbd>Win</kbd>+<kbd>E</kbd>, Deze pc
 en de Prullenbak openen in rustyfiles. Als je wilt openen ook de vensters Openen, Opslaan en Map selecteren van andere apps
-in rustyfiles (Instellingen › Geavanceerd), en een speld daar bewaart voor elke app een startmap. Afbeeldingen en video's
+in rustyfiles (Instellingen › rustyfiles en Windows), en een speld daar bewaart voor elke app een startmap. Afbeeldingen en video's
 die je in Foto's of een andere Store-app opent, komen met hun map mee, zodat Vorige en Volgende daar werken. De paden
 `/select,` en `shell:` van Verkenner werken. Mica, donkere modus en de accentkleur van het systeem. Als een game of een
-render de GPU volledig bezet, verhuist het tekenen zonder flikkering naar de CPU en weer terug. Instellingen heeft twaalf
-categorieën, en Snelle installatie op Start noemt wat het meeste uit rustyfiles haalt, elk op één klik afstand.
+render de GPU volledig bezet, verhuist het tekenen zonder flikkering naar de CPU en weer terug. Instellingen heeft dertien categorieën, en Snelle installatie op Start noemt wat het meeste uit rustyfiles haalt, elk op één klik afstand.
 Schermlezers lezen de bestandslijst, de tabbladen, de zijbalk, de werkbalk en het venster Openen en Opslaan.
 
 **Opdrachten in de adresbalk.** Net als in Verkenner: druk op <kbd>Ctrl</kbd>+<kbd>L</kbd>, typ `cmd`,
@@ -345,7 +345,7 @@ Schermlezers lezen de bestandslijst, de tabbladen, de zijbalk, de werkbalk en he
 pad, een schijf, `%VAR%`, `shell:`); een map of bestand met die naam in de geopende map wint altijd.
 Alleen als zo'n plek niet bestaat, wordt het eerste woord als programma opgezocht, zoals in het venster Uitvoeren,
 en gestart in de geopende map. Er wordt niets gestart vanuit een automatische aanvulling, en er worden geen
-beheerdersrechten gevraagd. Met een schakelaar onder Instellingen › Bestanden en mappen › Gedragingen zet je het uit.
+beheerdersrechten gevraagd. Met een schakelaar onder Instellingen › Vormgeving › Werkbalk en adresbalk zet je het uit.
 
 **Ordenen.** Regels voor een map: voorwaarden op naam, extensie, soort, grootte en leeftijd, en één actie
 (verplaatsen, verplaatsen naar een map die uit een sjabloon wordt opgebouwd, hernoemen, of de Prullenbak). Een
@@ -357,10 +357,9 @@ standaard uit.
 browser en de instellingenpagina's van Windows. Wat je vaak opent staat vooraan, en wat je eerder koos bij
 dezelfde letters is de eerste rij.
 
-**Talen.** 49 stuks, volgens de weergavetaal van het systeem (of kies er een in Instellingen ›
-Algemeen). De interface is geschreven in het Turks en het Engels; de andere talen zijn begonnen met de
+**Talen.** 49 stuks, volgens de weergavetaal van het systeem (of kies er een in Instellingen › Systeem). De interface is geschreven in het Turks en het Engels; de andere talen zijn begonnen met de
 formuleringen van de Files-community en zijn vanaf daar machinaal vertaald. Namen en tekst van rechts naar
-links worden van rechts naar links gelezen (dank aan @ialhabbal); de interface zelf wordt nog niet gespiegeld.
+links worden van rechts naar links gelezen (dank aan @ialhabbal); in het Arabisch, Hebreeuws en Perzisch worden ook de vensters gespiegeld, behalve de eilanden van de Dock, en je kunt de kant zelf kiezen.
 Verbeteringen zijn welkom: elke taal is één JSON-bestand in `crates/rf-app/locales/`.
 
 </details>
@@ -373,12 +372,12 @@ Selecteer een bestand en druk op <kbd>Space</kbd>: video en audio met een eigen 
 code, de inhoud van archieven, en een kaart met gegevens voor al het andere. Met de pijltoetsen loop je door de
 map terwijl het open blijft; selecteer twee bestanden en druk op <kbd>Space</kbd> om ze te vergelijken. Tekst kun je
 selecteren en kopiëren. Het draait als een eigen programma, zodat een zware video de bestandsbeheerder nooit belast,
-en als je het aanzet werkt het ook in Verkenner en op het bureaublad (Instellingen › DirectLook).
+en als je het aanzet werkt het ook in Verkenner en op het bureaublad (Instellingen › Voorbeelden).
 
 ## Ferry
 
 Stuur bestanden en mappen naar rustyfiles op je andere computers in hetzelfde netwerk, zoals AirDrop dat
-doet: rechtsklikken › **Verzenden met Ferry**. Staat uit tot je het aanzet in Instellingen › Ferry.
+doet: rechtsklikken › **Verzenden met Ferry**. Staat uit tot je het aanzet in Instellingen › Invoegtoepassingen › Ferry.
 
 <img alt="Instellingen › Ferry met twee apparaten in de buurt, een gekoppelde Windows-pc met de gemeten snelheid en een MacBook met een geschatte snelheid; een Windows-melding vraagt of je bestanden van de MacBook wilt accepteren, en de statusbalk toont een overdracht op 61 procent" src="ferry.png" width="100%">
 
@@ -430,8 +429,7 @@ installeert en toepast.
 
 ## Op Windows: HyperGlass (alleen GPU), de Dock en het bureaublad
 
-Staan standaard uit, elk met een eigen schakelaar. De Dock en het bureaublad zijn niet meer experimenteel; de shell-modus, hieronder, nog wel. Meld alsjeblieft wat je tegenkomt. Bij drie van de vier manieren om rustyfiles te draaien (Instellingen › Algemeen › Hoe
-rustyfiles werkt) blijft Verkenner eronder draaien en wordt er niets van Windows op de schijf verwijderd of vervangen. De
+Staan standaard uit, elk met een eigen schakelaar. De Dock en het bureaublad zijn niet meer experimenteel; de shell-modus, hieronder, nog wel. Meld alsjeblieft wat je tegenkomt. Bij drie van de vier manieren om rustyfiles te draaien (Instellingen › rustyfiles en Windows › Hoe rustyfiles werkt) blijft Verkenner eronder draaien en wordt er niets van Windows op de schijf verwijderd of vervangen. De
 vierde, rustyfiles als de shell van Windows (experimenteel), start bij het aanmelden geen Verkenner; een kleine bewaker geeft Verkenner
 terug als er iets misgaat, en bij het verwijderen wordt alles teruggezet.
 
@@ -442,26 +440,26 @@ terug als er iets misgaat, en bij het verwijderen wordt alles teruggezet.
 <details>
 <summary><b>Wat elk onderdeel doet</b></summary>
 
-- **HyperGlass** (Instellingen › Vormgeving) is een vijfde achtergrond: de achtergrond van het venster is glas dat
+- **HyperGlass** (Instellingen › Vormgeving › Glas en transparantie) is een vijfde achtergrond: de achtergrond van het venster is glas dat
   buigt en matteert wat erachter ligt. Alleen GPU: met de CPU-renderer, of op een grafische kaart zonder
   Direct3D 11, wordt in plaats daarvan Acrylic gebruikt.
-- **De Dock** (Instellingen › Dock, één schakelaar) zet onderaan elk scherm drie glazen eilanden
+- **De Dock** (Instellingen › Dock en bureaublad, één schakelaar) zet onderaan elk scherm (of aan een andere rand, als je dat wilt) drie glazen eilanden
   in plaats van de taakbalk van Windows: een eigen Start-paneel en zoekfunctie, de actieve en vastgemaakte apps met
   venstervoorbeelden, de pictogrammen van het systeemvak, een bedieningscentrum en een meldingenpaneel. Zolang hij aan
   staat, opent een tik op de Windows-toets de Start van de Dock en opent <kbd>Alt</kbd>+<kbd>Tab</kbd> zijn eigen
   vensterwisselaar. Zet de Dock uit en die van Windows zelf zijn terug.
 - **Het bureaublad**, getekend door rustyfiles, komt met de Dock mee: je achtergrond en pictogrammen, met een optie
   voor afgeronde hoeken.
-- **Dockstijl** (Instellingen › Dock): losse eilanden of één balk, en de apps kunnen direct naast
+- **Dockstijl** (Instellingen › Dock en bureaublad › Look van het Dock): losse eilanden of één balk, en de apps kunnen direct naast
   Start en zoeken staan.
-- **HyperIsland** (Instellingen › Dock › HyperIsland, standaard uit): boven het middelste eiland verschijnt een capsule om te
+- **HyperIsland** (Instellingen › Dock en bureaublad › Apps, standaard uit): boven het middelste eiland verschijnt een capsule om te
   laten zien wat er net is veranderd: het volume, de helderheid, het nummer dat begon (met een zoekbalk), een
   headset, de oplader, de toetsenbordtaal, een USB-station dat veilig kan worden verwijderd, en lange
   kopieeracties, verplaatsingen en downloads met hun voortgang.
 - **Emojipaneel en klembordgeschiedenis.** <kbd>Win</kbd>+<kbd>.</kbd> opent ons eigen paneel met emoji,
   kaomoji en symbolen, met zoeken in je eigen taal, in je thema en venstermateriaal. In de shellmodus
   toont <kbd>Win</kbd>+<kbd>V</kbd> de klembordgeschiedenis, met een kleine afbeelding van elke gekopieerde
-  afbeelding. Zet ze aan in Instellingen › Toetsenbord en muis › Sneltoetsen.
+  afbeelding. Zet ze aan in Instellingen › Toetsenbord en muis › Sneltoetsen overal.
 - **Als shell.** Zonder Verkenner werken <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> en
   <kbd>Win</kbd>+<kbd>Space</kbd>, gaat Windows Instellingen open, en maak je een schermfragment met
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, de knop in het bedieningscentrum of `rustyfiles --snip`; de
@@ -533,8 +531,7 @@ op de pagina [Releases](https://github.com/gelenmedya/rustyfiles/releases). Wind
 draait ook op Windows 10, waar het minder wordt getest en een paar uiterlijke kenmerken van Windows 11 (zoals Mica) door een eenvoudig uiterlijk worden vervangen.
 De Linux-pakketten (.deb, .rpm en AppImage, voor x86-64 en ARM) staan op dezelfde pagina: zie [Linux (bèta)](#linux-beta).
 
-**Mappen en <kbd>Win</kbd>+<kbd>E</kbd> in rustyfiles:** zet Instellingen › Geavanceerd › Instellen als
-standaardbestandsbeheerder aan. Je kunt het op elk moment weer uitzetten.
+**Mappen en <kbd>Win</kbd>+<kbd>E</kbd> in rustyfiles:** zet Instellingen › rustyfiles en Windows › **Mappen, Win+E en Verkenner openen in rustyfiles** aan. Je kunt het op elk moment weer uitzetten.
 
 **Verwijderen** doe je zoals bij elke app, via Windows Instellingen › Apps. Alles wat rustyfiles heeft veranderd, gaat terug naar
 Verkenner.
@@ -554,6 +551,10 @@ Verkenner:
 
 ```powershell
 Remove-Item -Recurse "HKCU:\Software\Classes\Folder\shell\open", "HKCU:\Software\Classes\Folder\shell\explore", "HKCU:\Software\Classes\rustyfiles.Archive" -ErrorAction SilentlyContinue
+if ((Get-ItemProperty "HKCU:\Software\Classes\Directory\shell\open\command" -ErrorAction SilentlyContinue)."(default)" -like "*rustyfiles*") {
+    Remove-Item -Recurse "HKCU:\Software\Classes\Directory\shell\open"
+    reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+}
 ```
 
 </details>
@@ -603,7 +604,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Ongedaan maken, opnieuw uitvoeren |
 | <kbd>Ctrl</kbd>+<kbd>H</kbd> | Verborgen items tonen |
 
-Elke sneltoets kun je wijzigen in Instellingen › Acties: klik op een opdracht en druk dan op de nieuwe toetsen.
+Elke sneltoets kun je wijzigen in Instellingen › Toetsenbord en muis: klik op een opdracht en druk dan op de nieuwe toetsen.
 
 </details>
 
@@ -624,9 +625,7 @@ Elke sneltoets kun je wijzigen in Instellingen › Acties: klik op een opdracht 
 | `crates/rustdecoder` | Onze eigen video-engine, nog in ontwikkeling: MP4/MOV en MKV/WebM; H.264, HEVC, VP9 en AV1 gedecodeerd op de grafische kaart via D3D11 Video, in de tests bit-exact met ffmpeg / dav1d; ProRes en DNxHR op de CPU; audio en A/V-synchronisatie ([ontwerp](../design/rustdecoder.md)) |
 | `macos/`, `crates/rf-mac` | De macOS-app (AppKit) en de brug naar de Rust-kern |
 
-De Windows-interface is gebouwd met [GPUI](https://gpui.rs), het framework achter de editor Zed. De
-Windows-laag daarvan is een fork die de schakelaar tussen GPU en CPU toevoegt:
-[gelenmedya/gpui-pre-windows](https://github.com/gelenmedya/gpui-pre-windows).
+De Windows-interface is gebouwd met [GPUI](https://gpui.rs), het framework achter de editor Zed. We gebruiken het via onze eigen fork; wat die toevoegt staat in de FORK.md ervan: [gelenmedya/rf-gpui](https://github.com/gelenmedya/rf-gpui).
 
 </details>
 
@@ -638,7 +637,7 @@ Windows-laag daarvan is een fork die de schakelaar tussen GPU en CPU toevoegt:
 | `RUSTYFILES_RENDERER` = `gpu`, `cpu` of `auto` | Afdwingen waar het venster wordt getekend |
 | `RUSTYFILES_CONFIG_DIR` = map | Instellingen in een andere map bewaren (portable gebruik) |
 | `RUSTYFILES_MULTI_INSTANCE=1` | Meerdere kopieën tegelijk toestaan (tests) |
-| `RUSTYFILES_FRAME_LOG=1` | Frametijden loggen |
+| `GPUI_FRAME_LOG` = bestand | Frametijden in dat bestand loggen |
 | `RUSTYFILES_LOOK_TRACE=1` | De tijden van DirectLook naar stderr loggen |
 | `RUSTYFILES_MUTE=1` | DirectLook speelt zonder geluid af (tests) |
 
@@ -657,7 +656,7 @@ wijst af wat niet standhoudt. De AI schrijft veel van de code; ze beslist niet w
 Wat dat eerlijk houdt:
 
 - **Tests.** Meer dan 4,000 geautomatiseerde tests draaien voordat een wijziging wordt gepusht.
-- **Metingen.** De snelheidscijfers komen uit een test die in de app is ingebouwd (Instellingen › Snelheidstest),
+- **Metingen.** De snelheidscijfers komen uit een test die in de app is ingebouwd (Instellingen › Systeem › Diagnose),
   dus iedereen kan ze op de eigen computer controleren.
 - **Meldingen.** Bugs komen van de mensen die het gebruiken. Elk issue krijgt antwoord, de oplossing wordt openlijk
   gemaakt, en de melder wordt gevraagd die te proberen voordat het issue wordt gesloten.
@@ -704,6 +703,7 @@ rustyfiles is gratis en blijft gratis. Deze mensen steunen het werk eraan via [G
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Met dank aan
 

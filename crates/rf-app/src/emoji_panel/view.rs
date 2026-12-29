@@ -648,7 +648,7 @@ impl Render for Panel {
             Tab::Kaomoji | Tab::Symbols => self.text_page(pages, &p, window, cx),
             Tab::Clipboard => self.clip_page(pages, &p, cx),
         };
-        root.child(body.child(page)).into_any_element()
+        root.children(rf_ui::wheel_pan::in_window(window, cx)).child(body.child(page)).into_any_element()
     }
 }
 

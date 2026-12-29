@@ -1044,12 +1044,12 @@ impl Controller {
                 Ok(n)
             }
             Err(e) => {
-                if self.restore_attempts >= RESTORE_RETRY_LIMIT {
+                if self.restore_attempts >= RESTORE_RETRY_LIMIT && self.guard == GuardStatus::Confirmed {
                     self.restore_pending = false;
                 } else {
                     let pause = (RESTORE_RETRY_BASE_MS << self.restore_attempts.min(8)).min(RESTORE_RETRY_MAX_MS);
                     self.next_restore_ms = w.now_ms() + pause;
-                    self.restore_attempts += 1;
+                    self.restore_attempts = self.restore_attempts.saturating_add(1);
                     self.restore_pending = true;
                 }
                 Err(e)
@@ -1071,7 +1071,14 @@ impl Controller {
         let mut asked: Vec<Target> = Vec::new();
         match &rec {
             Some(rec) => {
-                let plan = tbmodel::plan_restore(rec, &live);
+                // Merge in-memory self.hidden entries missing from a partial disk record.
+                let mut merged = rec.clone();
+                for t in &self.hidden {
+                    if !merged.windows.iter().any(|e| e.handle == t.handle) {
+                        merged.windows.push(t.clone());
+                    }
+                }
+                let plan = tbmodel::plan_restore(&merged, &live);
                 for t in &plan.show {
                     match w.show(t) {
                         Ok(()) => {

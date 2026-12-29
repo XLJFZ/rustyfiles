@@ -9,6 +9,6 @@ fuzz_target!(|text: &str| {
         chrono::NaiveDate::from_ymd_opt(2026, 1, 1),
         chrono::NaiveDate::from_ymd_opt(2026, 12, 31),
     ) {
-        let _ = rf_core::ical::occurrences(&events, from, to, 180);
+        let _ = rf_core::ical::occurrences(&events, from, to, |_| 180);
     }
 });

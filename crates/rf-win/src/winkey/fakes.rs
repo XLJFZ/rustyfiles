@@ -29,6 +29,11 @@ impl MaskSender for FakeMask {
         self.sent.fetch_add(1, Ordering::Relaxed);
         !self.refuse.load(Ordering::Relaxed)
     }
+
+    fn send_tap_mask(&self, _win_vk: u16) -> bool {
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        !self.refuse.load(Ordering::Relaxed)
+    }
 }
 
 /// A keyboard whose pressed keys the test sets.

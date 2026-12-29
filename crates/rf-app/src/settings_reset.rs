@@ -46,6 +46,7 @@ use crate::settings_nav::Sub;
 /// - `whats_new_seen`: the version whose "What's new" page was already decided on; resetting it would show the page again.
 /// - `disk_list_width`: the disk usage page's divider, as it was last dragged.
 /// - `dock_one_switch`: set once a build with the one switch has read the file; the parts it held off are `migrate`'s business.
+/// - `dock_bar_before`: the one bar's look, put aside while the Dock has no bar.
 /// - `sidebar_devices_split`: the devices hidden with the drives were given their own switch, once.
 /// - `parts_unnamed_in_old_file`: serde-skipped, the migration's working set; never in the file to begin with.
 pub(crate) const KEEP_ALWAYS: &[&str] = &[
@@ -53,7 +54,7 @@ pub(crate) const KEEP_ALWAYS: &[&str] = &[
 
     "strip_answered_ms", "discord_shown_ms", "discord_answered_ms", "discord_next_ms",
     "review_shown_ms", "review_answered_ms", "review_next_ms",
-    "adaptive_offered", "background_notice_due", "background_offered", "dock_one_switch", "flight_offered", 
+    "adaptive_offered", "background_notice_due", "background_offered", "dock_bar_before", "dock_one_switch", "flight_offered", 
     "donate_never", "donate_next_ms", "donate_seen", "first_start_ms", "live_wallpaper_notice_due", 
     "live_wallpaper_offered", "parts_unnamed_in_old_file", "quick_setup_clicked", 
     "seasonal_notice", "seasonal_strip_seen", "star_asked", "starts", "tip_answered_ms", 
@@ -69,6 +70,7 @@ pub(crate) const KEEP_ALWAYS: &[&str] = &[
 /// (`recent_hidden`, `recent_removed`, paths of this PC, kept out of an export too).
 /// `sidebar_groups` is kept by resets but still exported: the user's own groups are no setting a reset should take away.
 pub(crate) const KEEP_PRIVATE: &[&str] = &[
+    "start_search_history",
 
     "dialog_folders", "dialog_last_folders", "dock_weather_city", "ferry_inbox", "ferry_name", 
     "picker_place", "picker_preview_open", "picker_search_everywhere", "picker_size", "props_size", 
@@ -87,7 +89,7 @@ pub(crate) const KEEP_PRIVATE: &[&str] = &[
 /// with no control of its own). WHY: the DirectLook pages' "Reset to defaults" reset nothing of this file (design 1.7, inventory-d
 /// §6); only the three switches kept in `settings.toml` went back.
 pub(crate) const LOOK_FIELDS_ON: &[(Sub, &[&str])] = &[
-    (Sub::LookWindow, &["look_auto_reload", "look_backdrop", "look_backdrop_color", "look_close_on_lost_focus", "look_fit_each_file", "look_focus_on_open", "look_hold_to_close", "look_ignore_quicklook", "look_show_in_taskbar", "look_show_reload", "look_software_render", "look_svg_web", "look_system_wide", "look_text_detect_format", "look_topmost", "look_transition", "look_tray_icon"]),
+    (Sub::LookWindow, &["look_auto_reload", "look_backdrop", "look_backdrop_color", "look_close_on_lost_focus", "look_fit_each_file", "look_focus_on_open", "look_hold_to_close", "look_ignore_quicklook", "look_keys_from_list", "look_show_in_taskbar", "look_show_reload", "look_software_render", "look_svg_web", "look_system_wide", "look_text_detect_format", "look_topmost", "look_transition", "look_tray_icon"]),
     (Sub::LookContent, &["look_ext_allow_mode", "look_ext_allowlist", "look_ext_blocklist", "look_f3d", "look_image_theme", "look_loop", "look_muted", "look_pdf_borderless", "look_text_font", "look_text_font_size", "look_text_line_numbers", "look_text_wrap"]),
 ];
 
@@ -108,11 +110,16 @@ pub fn look_changed_on(look: &LookSettings, sub: Sub) -> Vec<&'static str> {
     look_fields_on(sub).into_iter().filter(|f| mine.get(*f) != theirs.get(*f)).collect()
 }
 
-/// Puts the DirectLook fields of `sub` back to [`LookSettings::default`]'s values, leaving the rest of the file as it is.
-pub fn reset_look_fields(look: &mut LookSettings, sub: Sub) {
+/// Whether `field` is one of DirectLook's own file that a reset puts back (`look_pictures_open` is not: it is in `settings.toml`).
+pub(crate) fn is_look_field(field: &str) -> bool {
+    LOOK_FIELDS_ON.iter().any(|(_, fields)| fields.contains(&field))
+}
+
+/// Puts these DirectLook fields back to [`LookSettings::default`]'s values, leaving the rest of the file as it is.
+pub fn reset_look_fields(look: &mut LookSettings, fields: &[&str]) {
     let defaults = toml::Table::try_from(LookSettings::default()).unwrap_or_default();
     let mut table = toml::Table::try_from(look.clone()).unwrap_or_default();
-    for field in look_fields_on(sub) {
+    for &field in fields {
         // (a field whose default writes no key, "no colour": its key goes)
         match defaults.get(field) {
             Some(value) => {
@@ -347,10 +354,10 @@ mod tests {
         let mut l = LookSettings { look_loop: true, look_topmost: true, look_backdrop_color: Some(0x123456), look_topmost_settled: false, ..LookSettings::default() };
         assert_eq!(look_changed_on(&l, Sub::LookContent), vec!["look_loop"]);
         assert_eq!(look_changed_on(&l, Sub::LookWindow), vec!["look_backdrop_color", "look_topmost"]);
-        reset_look_fields(&mut l, Sub::LookContent);
+        reset_look_fields(&mut l, &look_fields_on(Sub::LookContent));
         assert!(!l.look_loop, "the page's own field went back");
         assert!(l.look_topmost, "the other page's stayed");
-        reset_look_fields(&mut l, Sub::LookWindow);
+        reset_look_fields(&mut l, &look_fields_on(Sub::LookWindow));
         assert!(!l.look_topmost);
         assert_eq!(l.look_backdrop_color, None, "a field whose default writes no key goes back too");
         assert!(!l.look_topmost_settled, "the bookkeeping stays");

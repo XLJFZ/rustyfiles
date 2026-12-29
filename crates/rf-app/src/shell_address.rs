@@ -18,6 +18,9 @@ const LIBRARIES: &str = "::{031E4825-7B94-4DC3-B131-E946B44C8DD5}";
 /// The places an address by names can begin at.
 const ROOTS: [&str; 3] = [sf::THIS_PC, sf::NETWORK, LIBRARIES];
 
+/// The Control Panel. Not one of [`ROOTS`]: its pages are no folders to list, Windows shows them in a window of its own.
+const CONTROL_PANEL: &str = "::{26EE0668-A00A-44D7-9371-BEB064C98683}";
+
 /// The address of the last of `places`, the folders from the outermost to the open one as (name, parsing name): their names, or the
 /// open one's parsing name when they would not lead back to it (another place at the top, a name that is empty or holds a `\`). Pure.
 pub(crate) fn address(places: &[(String, String)]) -> Option<String> {
@@ -57,8 +60,51 @@ pub(crate) fn find(text: &str, open: Option<&Open>, stop: &AtomicBool) -> Option
     find_with(text, open, &names_of, &|parsing, name| child_folder(parsing, name, stop))
 }
 
+/// A page of the Control Panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Page {
+    pub parsing: String,
+    /// False for one that is a small window of its own (Mouse, Sound).
+    pub is_folder: bool,
+}
+
+/// What the typed text is to the Control Panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Panel {
+    /// No address in it.
+    Elsewhere,
+    Page(Page),
+    /// It begins there, and a name in it is not found.
+    NoSuchPage,
+}
+
+/// The page of the Control Panel an address by names stands for, `Control Panel\All Control Panel Items\Programs and Features`
+/// (issue 4404: the first word was taken for the program `control`). Blocks: call from a worker thread; `stop` ends the look early.
+pub(crate) fn control_panel(text: &str, stop: &AtomicBool) -> Panel {
+    let names = || sf::display_name(CONTROL_PANEL).into_iter().chain([crate::t!("Denetim Masası").to_string()]).collect();
+    control_panel_with(text, &names, &|parsing, name| child(parsing, name, stop, false))
+}
+
+/// [`control_panel`] with the shell given: the Control Panel's `names`, and the `child` of a name in a page.
+fn control_panel_with(text: &str, names: &dyn Fn() -> Vec<String>, child: &dyn Fn(&str, &str) -> Option<ShellChild>) -> Panel {
+    let mut parts = text.trim().trim_matches('"').split('\\').filter(|n| !n.trim().is_empty());
+    if !parts.next().is_some_and(|first| names().iter().any(|n| same(n, first))) {
+        return Panel::Elsewhere;
+    }
+    let mut at = Page { parsing: CONTROL_PANEL.to_string(), is_folder: true };
+    for name in parts {
+        let Some(found) = Some(&at).filter(|p| p.is_folder).and_then(|p| child(&p.parsing, name)) else { return Panel::NoSuchPage };
+        at = Page { parsing: found.parsing, is_folder: found.is_folder };
+    }
+    Panel::Page(at)
+}
+
 /// The folder called `name` in the shell folder `parsing`; the listing ends at it, or at `stop`.
 fn child_folder(parsing: &str, name: &str, stop: &AtomicBool) -> Option<ShellChild> {
+    child(parsing, name, stop, true)
+}
+
+fn child(parsing: &str, name: &str, stop: &AtomicBool, folders_only: bool) -> Option<ShellChild> {
     if stop.load(Ordering::Relaxed) {
         return None;
     }
@@ -66,7 +112,7 @@ fn child_folder(parsing: &str, name: &str, stop: &AtomicBool) -> Option<ShellChi
     let _ = sf::list(parsing, &|| hit.borrow().is_some() || stop.load(Ordering::Relaxed), &mut |batch| {
         let mut hit = hit.borrow_mut();
         if hit.is_none() {
-            *hit = batch.into_iter().find(|c| c.is_folder && same(&c.name, name));
+            *hit = batch.into_iter().find(|c| (c.is_folder || !folders_only) && same(&c.name, name));
         }
     });
     hit.into_inner()
@@ -213,6 +259,56 @@ mod tests {
         }
         for text in ["This PC", r"This PC\Galaxy S21", r"Libraries\", "docs"] {
             assert!(may_be(Path::new(text)), "{text}");
+        }
+    }
+
+    /// Issue 4404. `control` and `control printers` stay the commands they are.
+    #[test]
+    fn the_control_panel_and_its_pages_are_found_by_their_names() {
+        let names = || vec!["Systemsteuerung".to_string(), "Control Panel".to_string()];
+        let child = |parsing: &str, name: &str| {
+            let list = match parsing {
+                CONTROL_PANEL => vec![folder("All Control Panel Items", "all", None)],
+                "all" => vec![folder("Programs and Features", "programs", None), ShellChild { is_folder: false, ..folder("Mouse", "mouse", None) }],
+                _ => Vec::new(),
+            };
+            list.into_iter().find(|c| same(&c.name, name))
+        };
+        let look = |text: &str| control_panel_with(text, &names, &child);
+        let page = |parsing: &str, is_folder| Panel::Page(Page { parsing: parsing.into(), is_folder });
+        for text in ["Control Panel", "control panel", "Systemsteuerung", r"Control Panel\\", "\"Control Panel\"", "  Control Panel "] {
+            assert_eq!(look(text), page(CONTROL_PANEL, true), "{text}");
+        }
+        assert_eq!(look(r"Control Panel\All Control Panel Items\Programs and Features"), page("programs", true));
+        assert_eq!(look(r"systemsteuerung\all control panel items\mouse\\"), page("mouse", false));
+        for text in [r"Control Panel\Nothing", r"Control Panel\All Control Panel Items\Mouse\Buttons"] {
+            assert_eq!(look(text), Panel::NoSuchPage, "{text}");
+        }
+        for text in ["", r"\\", "control", "control printers", "control.exe", "control /name Microsoft.Mouse", "Control Panels", r"docs\Control Panel"] {
+            assert_eq!(look(text), Panel::Elsewhere, "{text}");
+        }
+    }
+
+    /// The same on the real shell, by the names this Windows has for them. Nothing is opened.
+    #[test]
+    #[cfg(windows)]
+    fn a_page_of_the_control_panel_is_found_on_this_windows() {
+        let go_on = AtomicBool::new(false);
+        let root = sf::display_name(CONTROL_PANEL).expect("the Control Panel has a name");
+        assert_eq!(control_panel(&root, &go_on), Panel::Page(Page { parsing: CONTROL_PANEL.into(), is_folder: true }));
+        let first = |parsing: &str| {
+            let mut all = Vec::new();
+            let _ = sf::list(parsing, &|| false, &mut |b| all.extend(b));
+            all.into_iter().find(|c: &ShellChild| c.is_folder && !c.name.contains('\\'))
+        };
+        let Some(category) = first(CONTROL_PANEL) else {
+            eprintln!("an empty Control Panel on this Windows: nothing to try");
+            return;
+        };
+        let shown = format!(r"{root}\{}", category.name);
+        assert_eq!(control_panel(&shown, &go_on), Panel::Page(Page { parsing: category.parsing.clone(), is_folder: true }));
+        if let Some(page) = first(&category.parsing) {
+            assert_eq!(control_panel(&format!(r"{shown}\{}", page.name), &go_on), Panel::Page(Page { parsing: page.parsing, is_folder: true }));
         }
     }
 

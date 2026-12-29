@@ -71,12 +71,17 @@ enum Updater {
     /// Quits, and Velopack puts the new version in place and starts it.
     static func restart() {
         guard ready != nil else { return }
-        AppDelegate.shared.saveSession()
-        if updateApplyAndRestart() {
-            NSApp.terminate(nil)
-        } else {
-            state = .failed(message: String(localized: "The update could not be applied."))
-            changed()
+        // (asked before Velopack is told: once told, it waits for this program to end)
+        Quit.stopWork { go in
+            guard go else { return }
+            AppDelegate.shared.saveSession()
+            if updateApplyAndRestart() {
+                Quit.settled = true
+                NSApp.terminate(nil)
+            } else {
+                state = .failed(message: String(localized: "The update could not be applied."))
+                changed()
+            }
         }
     }
 

@@ -11,6 +11,7 @@
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
+  <a href="README.fa.md">فارسی</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
@@ -19,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Questa è una traduzione; fa fede il <a href="../../README.md">README</a> in inglese.</sub></p>
@@ -119,16 +121,16 @@
   <img alt="rustyfiles che mostra una cartella Projects nella vista dettagli, con schede, una barra del percorso e cartelle fissate nella barra laterale; la finestra è di vetro sopra lo sfondo del desktop" src="projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, con lo sfondo HyperGlass, solo con GPU (Impostazioni › Aspetto). Quello predefinito è Mica, come in Esplora file.</sub>
+<sub>Windows, con lo sfondo HyperGlass, solo con GPU (Impostazioni › Aspetto › Vetro e trasparenza). Quello predefinito è Mica, come in Esplora file.</sub>
 
 ## Quanto è veloce
 
 <img alt="Apertura delle cartelle: rustyfiles contro Esplora file, Files, Arke e Sigma" src="compare-speed.png" width="100%">
 
-Una cartella di 100,000 file si apre in 101 ms mentre rustyfiles è in esecuzione in background (Impostazioni › Avanzate), e in 237 ms
+Una cartella di 100,000 file si apre in 101 ms mentre rustyfiles è in esecuzione in background (Impostazioni › rustyfiles e Windows), e in 237 ms
 con un avvio a freddo dell'app; Esplora file impiega 1.15 s. rustyfiles è risultato il più veloce fra tutti i gestori di file che abbiamo
 misurato, Arke compreso, su ogni cartella, sia con avvio a freddo sia già in esecuzione in background. I numeri vengono dal test di
-velocità integrato nell'app, Impostazioni › Test di velocità, così puoi verificarli sul tuo PC.
+velocità integrato nell'app, Impostazioni › Sistema › Diagnostica, così puoi verificarli sul tuo PC.
 
 <details>
 <summary><b>Tutte le misure e come sono state prese</b></summary>
@@ -137,7 +139,7 @@ velocità integrato nell'app, Impostazioni › Test di velocità, così puoi ver
 
 Tempo dall'avvio dell'app fino a quando l'elenco della cartella è fermo, in una finestra nuova. Mediana di tre esecuzioni dopo un
 riscaldamento; la cartella e i programmi sono già nella cache dei file di Windows per tutte le app. "In background": il processo
-dell'app era già in esecuzione, come rustyfiles, Arke e Files lo tengono per impostazione predefinita (rustyfiles: Impostazioni › Avanzate › Resta in esecuzione in background alla chiusura della finestra).
+dell'app era già in esecuzione, come rustyfiles, Arke e Files lo tengono per impostazione predefinita (rustyfiles: Impostazioni › rustyfiles e Windows › Resta in esecuzione in background alla chiusura della finestra).
 "Da zero": nessun processo dell'app era in esecuzione.
 
 | Cartella | rustyfiles, in background | rustyfiles, da zero | Esplora file | [Files](https://files.community) (in background) | [Arke](https://github.com/Koimsurai/Arke), in background | Arke, da zero | [Explorer++](https://explorerplusplus.com) | [Double Commander](https://doublecmd.sourceforge.io) |
@@ -205,7 +207,7 @@ L'indice memorizza ogni nome diverso una sola volta: un'unità con 4.8 milioni d
 nomi diversi occupa 61 MB. Un controllo delle cartelle lo tiene aggiornato mentre rustyfiles è in esecuzione; tra un'esecuzione e l'altra,
 il registro delle modifiche di NTFS (letto senza diritti di amministratore) indica quali cartelle sono cambiate, così all'avvio
 vengono rielencate solo quelle: qui 0.2 s per C:, dove una scansione completa ne richiede 30. I dati delle app, le cache,
-`node_modules` e `.git` sono esclusi; una ricerca avviata al loro interno scandisce il disco:
+`node_modules` e `.git` sono esclusi (ognuno si può includere in Impostazioni › Cerca › Cerca nelle cartelle); una ricerca avviata al loro interno scandisce il disco:
 
 | `*.dll` sotto `C:\Windows` (342,492 elementi, 116,851 cartelle, cache calda) | Tempo |
 |---|--:|
@@ -243,12 +245,12 @@ ufficiale (decodifica e verifica di ogni CRC, archivi nella cache dei file):
 
 Da un SSD NVMe a un altro (da C: a E:), ogni strumento fino a quando dichiara di aver finito, mediana di tre:
 
-| | rustyfiles | Esplora file / Files (motore di Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | Esplora file / Files (motore di Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 file piccoli (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 foto e filmati (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Un file da 4.3 GB | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 file piccoli su un SSD senza DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 file piccoli (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 foto e filmati (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Un file da 4.3 GB | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 file piccoli su un SSD senza DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 Su un disco meccanico (anche in un box USB) rustyfiles copia un file alla volta, come fa Esplora file.
 
@@ -293,12 +295,12 @@ Tutti i numeri: una sola macchina (Ryzen 7 9800X3D, 32 GB, SSD NVMe, Windows 11)
 **Navigazione.** Schede che puoi trascinare per riordinarle o tirare fuori in una nuova finestra; una scheda si può fissare e
 può ricevere un nome. Salva le schede di una finestra,
 compresi i riquadri divisi, come sessione con un nome e riaprila più tardi. Una nuova scheda apre la Home o la cartella
-in cui ti trovi (Impostazioni › Generale). Doppio riquadro. Viste Dettagli, griglia, elenco e colonne (l'elenco può riempirsi
+in cui ti trovi (Impostazioni › Schede e finestre). Doppio riquadro. Viste Dettagli, griglia, elenco e colonne (l'elenco può riempirsi
 una colonna dopo l'altra, come fa Esplora file), una vista Foto che dispone le immagini con le loro proporzioni
 (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>), elementi compatti come nella visualizzazione compatta di Esplora file, raggruppamento,
 un riquadro di anteprima, ricerca, tag colorati, lo Scaffale, raccolte, condivisioni di rete, FTP e SFTP (le cartelle di un
 server si aprono in una scheda). La vista Dettagli si può ordinare per più colonne: <kbd>Shift</kbd>+clic su una seconda
-intestazione. Le miniature vengono conservate su disco, così la seconda volta una cartella si apre più in fretta (Impostazioni › File).
+intestazione. Le miniature vengono conservate su disco, così la seconda volta una cartella si apre più in fretta (Impostazioni › Sistema › Prestazioni).
 Una colonna con lo stato di Git. Dimensioni delle cartelle su richiesta: clicca su "Calcola dimensione"; vengono ricordate anche dopo il riavvio e possono
 mostrare la dimensione su disco. "Mostra utilizzo del disco" su una cartella o un'unità elenca cosa occupa spazio, dal più grande,
 accanto a una mappa ad albero in cui puoi navigare a clic, e trova i file con lo stesso contenuto, così le copie in più
@@ -325,8 +327,7 @@ dieci volte più in fretta di UnRAR.
 
 **Conversione.** Clic destro › Converti salva immagini (in ingresso JPEG, PNG, WebP, AVIF, GIF, ICO, JPEG XL, SVG
 e RAW delle fotocamere), audio (in ingresso MP3, AAC, FLAC, WAV, AIFF, OGG, Opus), video (MP4, solo audio, una
-GIF animata, un fotogramma come immagine), documenti (Markdown, HTML e testo in PDF e DOCX, immagini
-in un unico PDF, pagine PDF in immagini), tabelle (CSV, TSV, XLSX, ODS, JSON, HTML, Markdown) e archivi
+GIF animata, un fotogramma come immagine), documenti (Markdown, HTML e testo in PDF e DOCX; DOCX, ODT ed EPUB in PDF, testo, Markdown e HTML; immagini in un unico PDF, pagine PDF in immagini), tabelle (CSV, TSV, XLSX, ODS, JSON, HTML, Markdown) e archivi
 (in ZIP, 7z o tar.zst) in altri formati, accanto agli originali. Il codice è nostro; per AAC e video
 usa i codificatori di Windows. Un clic con il tasto centrale su un file apre un anello con i formati in cui può essere convertito;
 <kbd>Shift</kbd>+clic chiede le opzioni del formato (qualità, bitrate e così via) e può conservarle
@@ -334,11 +335,11 @@ come predefinite. `rustyfiles convert <files> --to <format>` fa lo stesso da un 
 
 **Windows.** Facoltativamente il gestore di file predefinito: cartelle, <kbd>Win</kbd>+<kbd>E</kbd>, Questo PC
 e il Cestino si aprono in rustyfiles. Facoltativamente, anche le finestre Apri, Salva e Seleziona cartella delle altre app
-si aprono in rustyfiles (Impostazioni › Avanzate), e un pulsante a puntina lì conserva una cartella iniziale per ogni
+si aprono in rustyfiles (Impostazioni › rustyfiles e Windows), e un pulsante a puntina lì conserva una cartella iniziale per ogni
 app. Le immagini e i video aperti in Foto o in un'altra app dello Store arrivano con la loro cartella, quindi i suoi
 comandi Precedente e Successivo funzionano. I percorsi `/select,` e `shell:` di Explorer funzionano. Mica, modalità scura e il
 colore principale del sistema. Quando un gioco o un rendering saturano la GPU, il disegno passa alla CPU e poi torna
-indietro senza sfarfallii. Le Impostazioni hanno dodici categorie, e la Configurazione rapida nella Home elenca ciò che permette di
+indietro senza sfarfallii. Le Impostazioni hanno tredici categorie, e la Configurazione rapida nella Home elenca ciò che permette di
 ottenere il massimo da rustyfiles, ognuna a un clic. I lettori di schermo leggono l'elenco dei file, le schede, la barra laterale,
 la barra degli strumenti e la finestra Apri e Salva.
 
@@ -347,7 +348,7 @@ la barra degli strumenti e la finestra Apri e Salva.
 percorso, un'unità, `%VAR%`, `shell:`); una cartella o un file con quel nome nella cartella aperta vince sempre.
 Solo quando un luogo del genere non esiste, la prima parola viene cercata come programma, come fa la finestra Esegui,
 e avviata nella cartella aperta. Nulla viene avviato da un completamento automatico e non vengono chiesti diritti
-di amministratore. Un interruttore in Impostazioni › File e cartelle › Comportamenti lo disattiva.
+di amministratore. Un interruttore in Impostazioni › Aspetto › Barra degli strumenti e barra degli indirizzi lo disattiva.
 
 **Organizzazione.** Regole per una cartella: condizioni su nome, estensione, tipo, dimensione ed età, e un'azione
 (sposta, sposta in una cartella costruita da un modello, rinomina, o il Cestino). Un'esecuzione manuale mostra
@@ -358,10 +359,9 @@ definitivamente e nulla viene sovrascritto. Le regole che si eseguono da sole so
 browser e pagine delle impostazioni di Windows. Ciò che apri spesso viene per primo, e quello che avevi scelto per le
 stesse lettere in precedenza è la prima riga.
 
-**Lingue.** 49, seguendo la lingua di visualizzazione del sistema (oppure scegline una in Impostazioni ›
-Generale). L'interfaccia è scritta in turco e in inglese; le altre lingue sono partite dalle formulazioni della
+**Lingue.** 49, seguendo la lingua di visualizzazione del sistema (oppure scegline una in Impostazioni › Sistema). L'interfaccia è scritta in turco e in inglese; le altre lingue sono partite dalle formulazioni della
 comunità di Files e da lì in poi sono tradotte automaticamente. I nomi e i testi da destra a sinistra si leggono da destra
-a sinistra (grazie a @ialhabbal); l'interfaccia in sé non è ancora speculare. Le correzioni sono benvenute:
+a sinistra (grazie a @ialhabbal); in arabo, ebraico e persiano anche le finestre sono speculari, tranne le isole del Dock, e puoi scegliere tu il lato. Le correzioni sono benvenute:
 ogni lingua è un file JSON in `crates/rf-app/locales/`.
 
 </details>
@@ -374,12 +374,12 @@ Seleziona un file e premi <kbd>Space</kbd>: video e audio con un proprio lettore
 codice, il contenuto degli archivi e una scheda con i dettagli per tutto il resto. I tasti freccia scorrono la
 cartella mentre resta aperto; seleziona due file e premi <kbd>Space</kbd> per confrontarli. Il testo si può
 selezionare e copiare. Gira come programma a sé, quindi un video pesante non grava mai sul gestore di
-file, e se lo attivi funziona anche in Esplora file e sul desktop (Impostazioni › DirectLook).
+file, e se lo attivi funziona anche in Esplora file e sul desktop (Impostazioni › Anteprime).
 
 ## Ferry
 
 Invia file e cartelle a rustyfiles sugli altri tuoi computer della stessa rete, come fa
-AirDrop: clic destro › **Invia con Ferry**. Disattivato finché non lo attivi in Impostazioni › Ferry.
+AirDrop: clic destro › **Invia con Ferry**. Disattivato finché non lo attivi in Impostazioni › Componenti aggiuntivi › Ferry.
 
 <img alt="Impostazioni › Ferry con due dispositivi nelle vicinanze, un PC Windows associato con la sua velocità misurata e un MacBook con una velocità stimata; una notifica di Windows chiede se accettare i file dal MacBook, e la barra di stato mostra un trasferimento al 61 per cento" src="ferry.png" width="100%">
 
@@ -431,7 +431,7 @@ lo applica.
 
 ## Su Windows: HyperGlass (solo GPU), il Dock e il desktop
 
-Disattivati per impostazione predefinita, ognuno con il proprio interruttore. Il Dock e il desktop non sono più sperimentali; la modalità shell, più sotto, lo è ancora. Segnala ciò che trovi. In tre dei quattro modi di eseguire rustyfiles (Impostazioni › Generale › Come funziona rustyfiles)
+Disattivati per impostazione predefinita, ognuno con il proprio interruttore. Il Dock e il desktop non sono più sperimentali; la modalità shell, più sotto, lo è ancora. Segnala ciò che trovi. In tre dei quattro modi di eseguire rustyfiles (Impostazioni › rustyfiles e Windows › Come funziona rustyfiles)
 Explorer continua a girare sotto e nulla di Windows viene rimosso o sostituito sul disco. Il
 quarto, rustyfiles come shell di Windows (sperimentale), non avvia Explorer all'accesso; un piccolo programma di guardia ripristina Explorer
 se qualcosa va storto, e la disinstallazione rimette tutto com'era.
@@ -443,26 +443,25 @@ se qualcosa va storto, e la disinstallazione rimette tutto com'era.
 <details>
 <summary><b>Cosa fa ogni parte</b></summary>
 
-- **HyperGlass** (Impostazioni › Aspetto) è un quinto tipo di sfondo: il fondo della finestra è un vetro che
+- **HyperGlass** (Impostazioni › Aspetto › Vetro e trasparenza) è un quinto tipo di sfondo: il fondo della finestra è un vetro che
   piega e appanna ciò che sta dietro. Solo GPU: con il rendering tramite CPU, o su una scheda grafica senza
   Direct3D 11, al suo posto viene usato Acrylic.
-- **Il Dock** (Impostazioni › Dock, un solo interruttore) mette tre isole di vetro in fondo a ogni monitor
-  al posto della barra delle applicazioni di Windows: un pannello Start e una ricerca propri, le app in esecuzione e fissate con
+- **Il Dock** (Impostazioni › Dock e desktop, un solo interruttore) mette tre isole di vetro in fondo a ogni monitor (o su un altro bordo, se preferisci) al posto della barra delle applicazioni di Windows: un pannello Start e una ricerca propri, le app in esecuzione e fissate con
   le anteprime delle finestre, le icone dell'area di notifica, un centro di controllo e un pannello delle notifiche. Quando è attivo, una pressione
   del tasto Windows apre lo Start del Dock e <kbd>Alt</kbd>+<kbd>Tab</kbd> apre il suo selettore di finestre.
   Disattiva il Dock e tornano quelli di Windows.
 - **Il desktop** disegnato da rustyfiles arriva insieme al Dock: il tuo sfondo e le tue icone, con un'opzione
   per gli angoli arrotondati.
-- **Stile del Dock** (Impostazioni › Dock): isole separate o una sola barra, e le app possono stare subito accanto a
+- **Stile del Dock** (Impostazioni › Dock e desktop › Aspetto del Dock): isole separate o una sola barra, e le app possono stare subito accanto a
   Start e ricerca.
-- **HyperIsland** (Impostazioni › Dock › HyperIsland, disattivata per impostazione predefinita): una capsula compare sopra l'isola centrale per
+- **HyperIsland** (Impostazioni › Dock e desktop › App, disattivata per impostazione predefinita): una capsula compare sopra l'isola centrale per
   mostrare ciò che è appena cambiato: il volume, la luminosità, il brano appena iniziato (con una barra di avanzamento), delle
   cuffie, il caricabatterie, la lingua della tastiera, un'unità USB che si può rimuovere in sicurezza, e copie,
   spostamenti e download lunghi con il loro avanzamento.
 - **Pannello emoji e cronologia degli appunti.** <kbd>Win</kbd>+<kbd>.</kbd> apre il nostro pannello di emoji,
   kaomoji e simboli, con una ricerca nella tua lingua, nel tuo tema e con il materiale delle tue finestre. In modalità
   shell <kbd>Win</kbd>+<kbd>V</kbd> mostra la cronologia degli appunti, con una piccola anteprima di ogni immagine
-  copiata. Attivali in Impostazioni › Tastiera e mouse › Scorciatoie.
+  copiata. Attivali in Impostazioni › Tastiera e mouse › Scorciatoie ovunque.
 - **Come shell.** Senza Explorer, <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> e
   <kbd>Win</kbd>+<kbd>Space</kbd> funzionano, le Impostazioni di Windows si aprono, e una cattura dello schermo si fa con
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, con il pulsante del centro di controllo o con `rustyfiles --snip`; la sua
@@ -530,8 +529,7 @@ nella pagina [Releases](https://github.com/gelenmedya/rustyfiles/releases). È c
 funziona anche su Windows 10, dove è testato meno e alcuni effetti grafici di Windows 11 (come Mica) vengono sostituiti da uno sfondo semplice.
 I pacchetti Linux (.deb, .rpm e AppImage, per x86-64 e ARM) sono nella stessa pagina: vedi [Linux (beta)](#linux-beta).
 
-**Cartelle e <kbd>Win</kbd>+<kbd>E</kbd> in rustyfiles:** attiva Impostazioni › Avanzate › Imposta come
-gestore file predefinito. Puoi disattivarlo in qualsiasi momento.
+**Cartelle e <kbd>Win</kbd>+<kbd>E</kbd> in rustyfiles:** attiva Impostazioni › rustyfiles e Windows › **Apri le cartelle, Win+E ed Esplora file in rustyfiles**. Puoi disattivarlo in qualsiasi momento.
 
 **Disinstallazione** come per qualsiasi app, da Impostazioni di Windows › App. Tutto ciò che rustyfiles ha modificato torna a
 Esplora file.
@@ -551,6 +549,10 @@ file:
 
 ```powershell
 Remove-Item -Recurse "HKCU:\Software\Classes\Folder\shell\open", "HKCU:\Software\Classes\Folder\shell\explore", "HKCU:\Software\Classes\rustyfiles.Archive" -ErrorAction SilentlyContinue
+if ((Get-ItemProperty "HKCU:\Software\Classes\Directory\shell\open\command" -ErrorAction SilentlyContinue)."(default)" -like "*rustyfiles*") {
+    Remove-Item -Recurse "HKCU:\Software\Classes\Directory\shell\open"
+    reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+}
 ```
 
 </details>
@@ -600,7 +602,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Annulla, ripeti |
 | <kbd>Ctrl</kbd>+<kbd>H</kbd> | Mostra elementi nascosti |
 
-Ogni scorciatoia si può cambiare in Impostazioni › Azioni: clicca su un comando, poi premi i nuovi tasti.
+Ogni scorciatoia si può cambiare in Impostazioni › Tastiera e mouse: clicca su un comando, poi premi i nuovi tasti.
 
 </details>
 
@@ -621,9 +623,7 @@ Ogni scorciatoia si può cambiare in Impostazioni › Azioni: clicca su un coman
 | `crates/rustdecoder` | Il nostro motore video, in lavorazione: MP4/MOV e MKV/WebM; H.264, HEVC, VP9 e AV1 decodificati sulla scheda grafica tramite D3D11 Video, identici al bit a ffmpeg / dav1d nei suoi test; ProRes e DNxHR sulla CPU; audio e sincronizzazione A/V ([progettazione](../design/rustdecoder.md)) |
 | `macos/`, `crates/rf-mac` | L'app per macOS (AppKit) e il suo ponte verso il nucleo in Rust |
 
-L'interfaccia Windows è costruita con [GPUI](https://gpui.rs), il framework che sta dietro all'editor Zed. Il suo
-strato per Windows è un fork che aggiunge il passaggio GPU/CPU:
-[gelenmedya/gpui-pre-windows](https://github.com/gelenmedya/gpui-pre-windows).
+L'interfaccia Windows è costruita con [GPUI](https://gpui.rs), il framework che sta dietro all'editor Zed. Lo usiamo attraverso un nostro fork; ciò che aggiunge è nel suo FORK.md: [gelenmedya/rf-gpui](https://github.com/gelenmedya/rf-gpui).
 
 </details>
 
@@ -635,7 +635,7 @@ strato per Windows è un fork che aggiunge il passaggio GPU/CPU:
 | `RUSTYFILES_RENDERER` = `gpu`, `cpu` o `auto` | Forza dove viene disegnata la finestra |
 | `RUSTYFILES_CONFIG_DIR` = cartella | Tiene le impostazioni in un'altra cartella (uso portable) |
 | `RUSTYFILES_MULTI_INSTANCE=1` | Consente più copie contemporaneamente (test) |
-| `RUSTYFILES_FRAME_LOG=1` | Registra i tempi dei fotogrammi |
+| `GPUI_FRAME_LOG` = file | Registra i tempi dei fotogrammi in quel file |
 | `RUSTYFILES_LOOK_TRACE=1` | Scrive i tempi di DirectLook su stderr |
 | `RUSTYFILES_MUTE=1` | DirectLook riproduce senza audio (test) |
 
@@ -654,7 +654,7 @@ scarta ciò che non regge. L'IA scrive gran parte del codice; non decide cosa vi
 Cosa garantisce che sia una cosa seria:
 
 - **Test.** Più di 4,000 test automatici vengono eseguiti prima che ogni modifica venga pubblicata.
-- **Misure.** I numeri sulla velocità vengono da un test integrato nell'app (Impostazioni › Test di velocità),
+- **Misure.** I numeri sulla velocità vengono da un test integrato nell'app (Impostazioni › Sistema › Diagnostica),
   così chiunque può verificarli sul proprio computer.
 - **Segnalazioni.** I bug arrivano da chi lo usa. Ogni issue riceve una risposta, la correzione avviene alla luce
   del sole, e a chi l'ha segnalata si chiede di provarla prima di chiuderla.
@@ -701,6 +701,7 @@ rustyfiles è gratuito e resta gratuito. Queste persone ne sostengono il lavoro 
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Ringraziamenti
 

@@ -55,6 +55,8 @@ enum MainMenu {
         m.addItem(.separator())
         m.addItem(item(String(localized: "Settings…"), #selector(W.openSettings(_:)), ","))
         m.addItem(.separator())
+        m.addItem(item(String(localized: "Empty Trash…"), #selector(AppDelegate.emptyTrash(_:)), key(NSBackspaceCharacter), [.command, .shift]))
+        m.addItem(.separator())
         m.addItem(submenu(services))
         m.addItem(.separator())
         m.addItem(item(String(localized: "Hide rustyfiles"), #selector(NSApplication.hide(_:)), "h"))
@@ -92,6 +94,8 @@ enum MainMenu {
         m.addItem(.separator())
         m.addItem(item(String(localized: "Cut"), #selector(W.cut(_:)), "x"))
         m.addItem(item(String(localized: "Copy"), #selector(W.copy(_:) as (W) -> (Any?) -> Void), "c"))
+        // The same keys as the right click row, so they work from the list too (issue 7162)
+        m.addItem(item(String(localized: "Copy item path"), #selector(W.copyItemPath(_:)), "c", [.command, .option]))
         m.addItem(item(String(localized: "Paste"), #selector(W.paste(_:)), "v"))
         let moveHere = item(String(localized: "Move Item Here"), #selector(W.moveItemsHere(_:)), "v", [.command, .option])
         moveHere.isAlternate = true

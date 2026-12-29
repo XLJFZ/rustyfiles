@@ -107,3 +107,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 The interface embeds selected SVGs from Lucide 1.43.0. The [license and copyright notices](crates/rf-ui/assets/icons/LICENSE-LUCIDE)
 cover Lucide (ISC) and the icons derived from Feather (MIT).
+
+## Hugeicons
+
+The second set of interface icons comes from the free icons of Hugeicons, `@hugeicons/core-free-icons` 4.5.2
+([MIT](crates/rf-ui/assets/LICENSE-HUGEICONS)).

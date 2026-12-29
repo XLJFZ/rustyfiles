@@ -15,7 +15,11 @@
 //! HOLDING ON A SLICE (the user's: "stay long on PDF and the others shrink and fade, PDF shows a settings icon; let go like that and
 //! the conversion settings come"): after [`HOLD_MS`] on one slice the ring arms that slice's options. Choosing it then runs the row
 //! as a Shift+click on the menu row does (`ctx_menu::with_options`): the row's settings dialog, where the row has one.
+//!
+//! THE NAMES: what a menu row says in brackets stands under the format in smaller letters ("JPEG", "one frame"), and each name is
+//! fitted to its own slice (`fit`). On one line they left their slices in every language: the ring's size counts the slices only.
 
+use std::cell::OnceCell;
 use std::f32::consts::{PI, TAU};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -55,6 +59,16 @@ const OPEN_MS: f32 = 300.0;
 /// How long the pointer stays on one slice before its options are armed, and how long the others take to step back.
 pub const HOLD_MS: f32 = 700.0;
 const ARM_MS: f32 = 200.0;
+/// The size of the format on a slice and the height of its line, and the size of the note under it, at the usual text size.
+const NAME_PX: f32 = 12.0;
+const NAME_LINE: f32 = 14.0;
+const NOTE_PX: f32 = 10.0;
+/// A note that does not fit is made smaller in these steps, down to this size at any text size, before it is cut.
+const NOTE_STEP: f32 = 0.5;
+const NOTE_MIN_PX: f32 = 8.5;
+const NOTE_LINES: usize = 3;
+/// A note's line is this much higher than its letters' size.
+const NOTE_LINE: f32 = 1.2;
 /// One turn of the arrow.
 const TURN_MS: f32 = 1600.0;
 
@@ -150,12 +164,14 @@ pub struct Ring {
     pub serial: u64,
     pub opened: Instant,
     pub mode: Mode,
+    /// The names as they fit their slices, worked out at the first paint (the ring is painted again every frame).
+    names: OnceCell<Vec<Name>>,
 }
 
 impl Ring {
     pub fn new(center: Point<Pixels>, targets: Vec<Target>, serial: u64, mode: Mode) -> Ring {
         let now = Instant::now();
-        Ring { center, targets, hot: None, hot_since: now, serial, opened: now, mode }
+        Ring { center, targets, hot: None, hot_since: now, serial, opened: now, mode, names: OnceCell::new() }
     }
 
     /// Puts the pointer at `(dx, dy)` from the centre; true when the slice under it changed. Far away chooses nothing.
@@ -194,6 +210,175 @@ pub fn outer_radius(n: usize) -> f32 {
     // the slice's chord at the middle radius must hold about 52 px of name
     let mid = if n <= 2 { 0.0 } else { 26.0 / (PI / n as f32).sin() };
     (2.0 * mid - HOLE_R).clamp(HOLE_R + 74.0, 170.0)
+}
+
+/// A name as it stands on its slice: the format, the lines of the note under it and their size, and how far the middle of it all is
+/// from the middle of the slice.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Name {
+    name: String,
+    note: Vec<String>,
+    note_px: f32,
+    shift: (f32, f32),
+}
+
+/// A row's label as the format and what it says in brackets: "JPEG (one frame)" is "JPEG" and "one frame". Chinese and Japanese have
+/// wide brackets.
+fn split_label(label: &str) -> (&str, &str) {
+    let label = label.trim();
+    if let Some(body) = label.strip_suffix([')', '\u{ff09}'])
+        && let Some((name, note)) = body.split_once(['(', '\u{ff08}'])
+        && !name.trim().is_empty()
+    {
+        return (name.trim(), note.trim());
+    }
+    (label, "")
+}
+
+/// The parts a note may be broken between, each with whether a space stands before it: its words, and the letters of Chinese and
+/// Japanese, which have no spaces (but not before a mark or a small letter that belongs to the one before it).
+fn pieces(note: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    for word in note.split_whitespace() {
+        let mut first = true;
+        for c in word.chars() {
+            let own = matches!(c, '\u{3041}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}') && !"ーっッゃゅょャュョァィゥェォンん".contains(c);
+            match out.last_mut() {
+                Some((_, piece)) if !first && !own => piece.push(c),
+                _ => out.push((first, c.to_string())),
+            }
+            first = false;
+        }
+    }
+    out
+}
+
+/// The inside of slice `i` of `n`, around the ring's centre.
+struct Slice {
+    middle: (f32, f32),
+    r_out: f32,
+    /// The directions that point into the slice from its two straight edges; a ring of one slice has none.
+    edges: Option<[(f32, f32); 2]>,
+}
+
+impl Slice {
+    fn new(i: usize, n: usize) -> Slice {
+        let (a, half, r_out) = (angle(i, n), PI / n.max(1) as f32, outer_radius(n));
+        let mid = (HOLE_R + r_out) / 2.0;
+        let (from, to) = (a - half, a + half);
+        Slice { middle: (a.cos() * mid, a.sin() * mid), r_out, edges: (n > 1).then(|| [(-from.sin(), from.cos()), (to.sin(), -to.cos())]) }
+    }
+
+    /// Whether the point is inside, with a little room to the edges.
+    fn holds(&self, x: f32, y: f32) -> bool {
+        let r = (x * x + y * y).sqrt();
+        r >= HOLE_R + 2.0 && r <= self.r_out - 3.0 && self.edges.is_none_or(|e| e.iter().all(|(ex, ey)| x * ex + y * ey >= GAP_PX / 2.0 + 2.0))
+    }
+
+    /// The widest line of text around `x` that stays inside between the heights `top` and `bottom`.
+    fn width_at(&self, x: f32, top: f32, bottom: f32) -> f32 {
+        let holds = |half: f32| [top, (top + bottom) / 2.0, bottom].iter().all(|y| self.holds(x - half, *y) && self.holds(x + half, *y));
+        if !holds(0.0) {
+            return 0.0;
+        }
+        let (mut fits, mut too_wide) = (0.0, self.r_out);
+        while too_wide - fits > 0.5 {
+            let half = (fits + too_wide) / 2.0;
+            if holds(half) { fits = half } else { too_wide = half }
+        }
+        2.0 * fits
+    }
+}
+
+/// `label` fitted to slice `i` of `n`, at the text size `scale` (1 is the usual). The note is tried in its full size and in as few
+/// lines as can be, everywhere near the middle of the slice, then smaller; only what fits nowhere is cut, with "…".
+/// `width` measures a text: the format's (true) at `NAME_PX`, a note's (false) at `NOTE_PX`.
+fn fit(label: &str, i: usize, n: usize, scale: f32, width: &dyn Fn(&str, bool) -> f32) -> Name {
+    let slice = Slice::new(i, n);
+    let (name, note) = split_label(label);
+    let (name_w, name_h) = (width(name, true) * scale, NAME_LINE * scale);
+    let pieces: Vec<(f32, f32, String)> =
+        pieces(note).into_iter().map(|(space, s)| (if space { width("n n", false) - width("nn", false) } else { 0.0 }, width(&s, false), s)).collect();
+    // the places to try for the middle of the text, the slice's own middle first
+    let mut places: Vec<(f32, f32)> = (-6..=6).flat_map(|x| (-6..=6).map(move |y| (x as f32 * 4.0, y as f32 * 4.0))).collect();
+    places.sort_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)));
+    // the note in `count` lines around `place`: the lines, and how many pieces are in them. None when the format does not fit there.
+    let lay = |place: (f32, f32), px: f32, count: usize| -> Option<(Vec<String>, usize)> {
+        let (x, middle) = (slice.middle.0 + place.0, slice.middle.1 + place.1);
+        let line_h = px * NOTE_LINE;
+        let top = middle - (name_h + line_h * count as f32) / 2.0;
+        if slice.width_at(x, top + 2.0 * scale, top + name_h - scale) < name_w {
+            return None;
+        }
+        let (mut lines, mut next) = (Vec::new(), 0);
+        for l in 0..count {
+            let y = top + name_h + line_h * l as f32;
+            let room = slice.width_at(x, y + 1.0, y + line_h - 1.0) * NOTE_PX / px;
+            let (mut line, mut used) = (String::new(), 0.0);
+            while let Some((space, w, text)) = pieces.get(next) {
+                let space = if line.is_empty() { 0.0 } else { *space };
+                if used + space + w > room {
+                    break;
+                }
+                if space > 0.0 {
+                    line.push(' ');
+                }
+                line.push_str(text);
+                used += space + w;
+                next += 1;
+            }
+            if line.is_empty() {
+                break;
+            }
+            lines.push(line);
+        }
+        Some((lines, next))
+    };
+    // (fewer lines than there was room for: they are drawn around their own middle, so it moves up to where they were measured)
+    let done = |note: Vec<String>, px: f32, place: (f32, f32), count: usize| {
+        let shift = (place.0, place.1 - (count - note.len()) as f32 * px * NOTE_LINE / 2.0);
+        Name { name: name.to_string(), note, note_px: px, shift }
+    };
+    let mut px = NOTE_PX * scale;
+    if pieces.is_empty() {
+        let shift = places.into_iter().find(|p| lay(*p, px, 0).is_some()).unwrap_or_default();
+        return Name { name: name.to_string(), note: Vec::new(), note_px: px, shift };
+    }
+    let smallest = px.min(NOTE_MIN_PX);
+    loop {
+        for count in 1..=NOTE_LINES {
+            for place in &places {
+                if let Some((lines, placed)) = lay(*place, px, count) && placed == pieces.len() {
+                    return done(lines, px, *place, count);
+                }
+            }
+        }
+        if px <= smallest {
+            break;
+        }
+        px = (px - NOTE_STEP).max(smallest);
+    }
+    // it fits nowhere: the place that takes the most of it, and the "…" in the last line
+    let mut best: Option<(usize, (f32, f32), Vec<String>)> = None;
+    for place in &places {
+        if let Some((lines, placed)) = lay(*place, px, NOTE_LINES) && best.as_ref().is_none_or(|b| placed > b.0) {
+            best = Some((placed, *place, lines));
+        }
+    }
+    let (placed, shift, mut lines) = best.unwrap_or_default();
+    // (what comes next goes after the last line, or on a line of its own when there is one left)
+    let rest: String = pieces[placed..].iter().enumerate().map(|(k, (space, _, s))| if k > 0 && *space > 0.0 { format!(" {s}") } else { s.clone() }).collect();
+    let mut last = if lines.len() < NOTE_LINES { rest } else { format!("{}{}{rest}", lines.pop().unwrap_or_default(), if pieces.get(placed).is_some_and(|p| p.0 > 0.0) { " " } else { "" }) };
+    let line_h = px * NOTE_LINE;
+    let y = slice.middle.1 + shift.1 - (name_h + line_h * NOTE_LINES as f32) / 2.0 + name_h + line_h * lines.len() as f32;
+    let room = slice.width_at(slice.middle.0 + shift.0, y + 1.0, y + line_h - 1.0) * NOTE_PX / px;
+    while !last.is_empty() && width(&format!("{}\u{2026}", last.trim_end()), false) > room {
+        last.pop();
+    }
+    if !last.is_empty() {
+        lines.push(format!("{}\u{2026}", last.trim_end()));
+    }
+    done(lines, px, shift, NOTE_LINES)
 }
 
 /// Half the side of the square a ring of `n` slices is drawn in: the ring, a held slice standing out, and a little room.
@@ -274,8 +459,19 @@ fn stroke(points: &[Point<Pixels>], width: f32, closed: bool) -> Option<Path> {
 impl Ring {
     /// The ring drawn around `at` (in its parent's coordinates; the parent's own size does not matter). The caller asks for the next frame
     /// while it is open and animations are on: the arrow keeps turning.
-    pub fn render(&self, p: &Palette, at: Point<Pixels>) -> AnyElement {
+    pub fn render(&self, p: &Palette, at: Point<Pixels>, font: &SharedString, window: &Window) -> AnyElement {
         let n = self.targets.len();
+        let scale = crate::settings::text_scale();
+        let names = self.names.get_or_init(|| {
+            let width = |text: &str, name: bool| -> f32 {
+                let mut run = window.text_style().to_run(text.len());
+                run.font.family = font.clone();
+                run.font.weight = if name { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                let size = px(if name { NAME_PX } else { NOTE_PX });
+                window.text_system().shape_line(text.to_owned().into(), size, &[run], None).width.into()
+            };
+            self.targets.iter().enumerate().map(|(i, t)| fit(&t.label, i, n, scale, &width)).collect()
+        });
         let outer = outer_radius(n);
         let animate = crate::settings::animations();
         let ms = if animate { self.opened.elapsed().as_secs_f32() * 1000.0 } else { 10_000.0 };
@@ -397,20 +593,21 @@ impl Ring {
         .absolute()
         .inset_0();
 
-        // the names, each in the middle of its slice
+        // the names, each in the middle of its slice or as near to it as it fits. When a slice is held the other names go away with
+        // their slices: they stayed, and lay over the list's own text
         let mut labels = Vec::new();
-        for (i, t) in self.targets.iter().enumerate() {
+        for (i, t) in names.iter().enumerate() {
             let k = slice_progress(i, ms);
             if k <= 0.0 {
                 continue;
             }
             let is_hot = hot == Some(i);
-            let k = if is_hot { k } else { k * (1.0 - 0.72 * arm) };
+            let k = if is_hot { k } else { k * (1.0 - arm) };
             let r_in = HOLE_R * grow;
             let r_out = outer * grow + if is_hot { lift + 6.0 * arm } else { -28.0 * arm };
             let mid = (r_in + r_out) / 2.0;
             let a = angle(i, n);
-            let (x, y) = (cx_ + a.cos() * mid, cy_ + a.sin() * mid);
+            let (x, y) = (cx_ + a.cos() * mid + t.shift.0, cy_ + a.sin() * mid + t.shift.1);
             labels.push(
                 div()
                     .absolute()
@@ -428,10 +625,19 @@ impl Ring {
                             .flex_col()
                             .items_center()
                             .whitespace_nowrap()
-                            .text_xs()
+                            .text_size(px(NAME_PX * scale))
+                            .line_height(px(NAME_LINE * scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_hot { p.accent_text } else { p.text })
-                            .child(t.label.clone())
+                            .child(t.name.clone())
+                            .children(t.note.iter().map(|line| {
+                                div()
+                                    .text_size(px(t.note_px))
+                                    .line_height(px(t.note_px * NOTE_LINE))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(if is_hot { p.accent_text } else { p.text_secondary })
+                                    .child(line.clone())
+                            }))
                             .when(is_hot && arm > 0.0, |d| {
                                 d.child(div().opacity(arm).mt(px(2. * arm)).child(Icon::new(L::Settings).size(px(13.)).text_color(p.accent_text)))
                             }),
@@ -445,7 +651,7 @@ impl Ring {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOLE_R, ease_out_back, fit_center, hit, outer_radius, slice_progress};
+    use super::{HOLE_R, Name, NOTE_LINE, NOTE_MIN_PX, NOTE_PX, NAME_LINE, Slice, ease_out_back, fit, fit_center, hit, outer_radius, slice_progress, split_label};
 
     #[test]
     fn the_first_slice_is_at_the_top_and_the_pointer_picks_the_nearest() {
@@ -472,6 +678,57 @@ mod tests {
         assert!(outer_radius(3) >= HOLE_R + 74.0);
         assert!(outer_radius(12) > outer_radius(6));
         assert_eq!(outer_radius(40), 170.0);
+    }
+
+    /// Letters as wide as Segoe UI's on average, so the test needs no fonts.
+    fn width(text: &str, name: bool) -> f32 {
+        text.chars().map(|c| if c > '\u{2e80}' { 1.0 } else if name { 0.6 } else { 0.5 }).sum::<f32>() * if name { 12.0 } else { 10.0 }
+    }
+
+    fn stays_inside(name: &Name, i: usize, n: usize, scale: f32) -> bool {
+        let slice = Slice::new(i, n);
+        let (x, line_h) = (slice.middle.0 + name.shift.0, name.note_px * NOTE_LINE);
+        let top = slice.middle.1 + name.shift.1 - (NAME_LINE * scale + line_h * name.note.len() as f32) / 2.0;
+        let below = top + NAME_LINE * scale;
+        slice.width_at(x, top + 2.0 * scale, below - scale) >= width(&name.name, true) * scale
+            && name.note.iter().enumerate().all(|(l, text)| {
+                let y = below + line_h * l as f32;
+                slice.width_at(x, y + 1.0, y + line_h - 1.0) + 0.1 >= width(text, false) * name.note_px / NOTE_PX
+            })
+    }
+
+    #[test]
+    fn a_label_is_a_format_and_a_note() {
+        assert_eq!(split_label("JPEG (one frame)"), ("JPEG", "one frame"));
+        assert_eq!(split_label("PDF\u{ff08}每张图片一个文件\u{ff09}"), ("PDF", "每张图片一个文件"));
+        assert_eq!(split_label("JPEG XL"), ("JPEG XL", ""));
+        assert_eq!(split_label("(odd)"), ("(odd)", ""), "a slice always has a name");
+    }
+
+    #[test]
+    fn every_name_stays_inside_its_slice() {
+        let video = ["MP4 (H.264)", "MP4 (HEVC)", "MP4 (AV1)", "M4A (AAC)", "MP3", "WAV", "GIF (animation)", "PNG (ein Einzelbild)", "JPEG (ein Einzelbild)"];
+        let pictures =
+            ["JPEG", "WebP", "AVIF", "JPEG XL", "TIFF", "BMP", "GIF", "ICO", "QOI", "PNG…", "PDF (один файл)", "PDF (osobny plik dla każdego obrazu)"];
+        for labels in [&video[..], &pictures[..], &["PNG (a file for each page)", "JPEG (a file for each page)"][..], &["PDF"][..]] {
+            for scale in [0.75, 1.0, 1.25] {
+                for (i, label) in labels.iter().enumerate() {
+                    let name = fit(label, i, labels.len(), scale, &width);
+                    assert!(stays_inside(&name, i, labels.len(), scale), "{label} at {scale}: {name:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_grows_with_the_text_and_shrinks_only_to_fit() {
+        for scale in [0.75, 1.0, 1.25] {
+            assert_eq!(fit("PNG (one frame)", 7, 9, scale, &width).note_px, NOTE_PX * scale);
+        }
+        let tight = fit("PDF (osobny plik dla każdego obrazu)", 11, 12, 1.0, &width);
+        assert!(tight.note_px >= NOTE_MIN_PX && tight.note.concat().ends_with("obrazu"), "whole: {tight:?}");
+        let long = fit("PDF (a separate file for every single one of the pictures)", 11, 12, 1.0, &width);
+        assert!(long.note.concat().ends_with('…') && long.note.len() <= 3, "cut: {long:?}");
     }
 
     #[test]

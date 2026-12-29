@@ -11,6 +11,7 @@
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.ar.md">العربية</a> ·
+  <a href="README.fa.md">فارسی</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
   <a href="README.ru.md">Русский</a> ·
   <a href="README.tr.md">Türkçe</a> ·
@@ -19,7 +20,8 @@
   <a href="README.pl.md">Polski</a> ·
   <a href="README.uk.md">Українська</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Ini adalah terjemahan; acuannya adalah <a href="../../README.md">README</a> berbahasa Inggris.</sub></p>
@@ -119,16 +121,16 @@
   <img alt="rustyfiles menampilkan folder Projects dalam tampilan detail, dengan tab, bilah breadcrumb, dan folder yang disematkan di sidebar; jendelanya berupa kaca di atas wallpaper desktop" src="projects-light.png" width="100%">
 </picture>
 
-<sub>Windows, dengan latar HyperGlass, hanya GPU (Pengaturan › Tampilan). Bawaannya adalah Mica, seperti di Explorer.</sub>
+<sub>Windows, dengan latar HyperGlass, hanya GPU (Pengaturan › Tampilan › Kaca dan transparansi). Bawaannya adalah Mica, seperti di Explorer.</sub>
 
 ## Seberapa cepat
 
 <img alt="Membuka folder: rustyfiles dibandingkan File Explorer, Files, Arke, dan Sigma" src="compare-speed.png" width="100%">
 
-Folder berisi 100,000 file terbuka dalam 101 ms saat rustyfiles berjalan di latar belakang (Pengaturan › Lanjutan), dan dalam 237 ms
+Folder berisi 100,000 file terbuka dalam 101 ms saat rustyfiles berjalan di latar belakang (Pengaturan › rustyfiles dan Windows), dan dalam 237 ms
 dari keadaan aplikasi belum berjalan sama sekali; File Explorer butuh 1.15 s. rustyfiles adalah yang tercepat dari semua manajer file yang kami ukur, termasuk Arke,
 pada setiap folder, baik dari keadaan belum berjalan maupun saat berjalan di latar belakang. Angka-angka ini berasal dari uji kecepatan yang tertanam di
-aplikasi, Pengaturan › Uji kecepatan, jadi Anda bisa memeriksanya di PC sendiri.
+aplikasi, Pengaturan › Sistem › Diagnostik, jadi Anda bisa memeriksanya di PC sendiri.
 
 <details>
 <summary><b>Semua pengukuran, dan cara mengambilnya</b></summary>
@@ -137,7 +139,7 @@ aplikasi, Pengaturan › Uji kecepatan, jadi Anda bisa memeriksanya di PC sendir
 
 Waktu sejak aplikasi dijalankan sampai daftar isi folder diam, di jendela baru. Median dari tiga kali jalan setelah pemanasan; folder
 dan programnya sudah ada di cache file Windows untuk semua aplikasi. "Di latar belakang": proses aplikasi sudah berjalan, seperti yang
-dilakukan rustyfiles, Arke, dan Files secara bawaan (rustyfiles: Pengaturan › Lanjutan › Tetap berjalan di latar belakang saat jendela ditutup). "Dari nol":
+dilakukan rustyfiles, Arke, dan Files secara bawaan (rustyfiles: Pengaturan › rustyfiles dan Windows › Tetap berjalan di latar belakang saat jendela ditutup). "Dari nol":
 tidak ada proses aplikasi yang berjalan.
 
 | Folder | rustyfiles, di latar belakang | rustyfiles, dari nol | File Explorer | [Files](https://files.community) (di latar belakang) | [Arke](https://github.com/Koimsurai/Arke), di latar belakang | Arke, dari nol | [Explorer++](https://explorerplusplus.com) | [Double Commander](https://doublecmd.sourceforge.io) |
@@ -205,7 +207,7 @@ Indeks menyimpan setiap nama yang berbeda satu kali saja: drive dengan 4.8 juta 
 nama berbeda memakan 61 MB. Pengawas folder menjaganya tetap mutakhir selama rustyfiles berjalan; di antara sesi,
 change journal NTFS (dibaca tanpa hak administrator) memberi tahu folder mana yang berubah, sehingga saat mulai
 hanya folder itu yang didaftar ulang: 0.2 s untuk C: di sini, sementara menelusuri semuanya butuh 30 s. Data aplikasi, cache,
-`node_modules`, dan `.git` tidak disertakan; pencarian yang dimulai dari dalam salah satunya menelusuri disk:
+`node_modules`, dan `.git` tidak disertakan (masing-masing bisa diikutkan di Pengaturan › Cari › Cari di folder); pencarian yang dimulai dari dalam salah satunya menelusuri disk:
 
 | `*.dll` di bawah `C:\Windows` (342,492 item, 116,851 folder, cache hangat) | Waktu |
 |---|--:|
@@ -243,12 +245,12 @@ UnRAR resmi (dekode dan periksa setiap CRC, arsip ada di cache file):
 
 Dari satu SSD NVMe ke SSD lain (C: ke E:), setiap alat diukur sampai ia menyatakan selesai, median dari tiga kali:
 
-| | rustyfiles | File Explorer / Files (mesin Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | File Explorer / Files (mesin Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 file kecil (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 foto dan klip (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Satu file 4.3 GB | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 file kecil ke SSD tanpa DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 file kecil (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 foto dan klip (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Satu file 4.3 GB | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 file kecil ke SSD tanpa DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 Pada hard disk piringan (termasuk di casing USB), rustyfiles menyalin satu file dalam satu waktu, seperti File Explorer.
 
@@ -293,12 +295,12 @@ Semua angka: satu mesin (Ryzen 7 9800X3D, 32 GB, SSD NVMe, Windows 11), November
 **Menjelajah.** Tab yang bisa diseret untuk diurutkan ulang atau ditarik keluar menjadi jendela baru; tab bisa disematkan dan
 diberi nama. Simpan tab dalam sebuah jendela,
 termasuk panel terbaginya, sebagai sesi bernama lalu buka lagi nanti. Tab baru membuka Beranda atau folder
-tempat Anda berada (Pengaturan › Umum). Panel ganda. Tampilan detail, kisi, daftar, dan kolom (daftar bisa diisi
+tempat Anda berada (Pengaturan › Tab dan jendela). Panel ganda. Tampilan detail, kisi, daftar, dan kolom (daftar bisa diisi
 kolom demi kolom, seperti di Explorer), tampilan Foto yang menata gambar sesuai bentuk aslinya
 (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>6</kbd>), item ringkas seperti tampilan ringkas Explorer, pengelompokan,
 panel pratinjau, pencarian, tag warna, Shelf, library, folder jaringan, FTP dan SFTP (folder di server
 terbuka dalam tab). Tampilan detail bisa diurutkan menurut beberapa kolom: <kbd>Shift</kbd>+klik pada judul kolom
-kedua. Thumbnail disimpan di disk, sehingga folder terbuka lebih cepat saat dibuka kedua kalinya (Pengaturan › Berkas).
+kedua. Thumbnail disimpan di disk, sehingga folder terbuka lebih cepat saat dibuka kedua kalinya (Pengaturan › Sistem › Performa).
 Kolom status Git. Ukuran folder sesuai permintaan: klik "Hitung ukuran"; hasilnya diingat meski aplikasi dimulai ulang dan bisa
 menampilkan ukuran di disk. "Tampilkan penggunaan disk" pada folder atau drive mendaftar apa saja yang memakan ruang, dari yang terbesar,
 di samping treemap yang bisa Anda klik untuk menelusurinya, dan menemukan file dengan isi yang sama sehingga salinan berlebih
@@ -325,8 +327,7 @@ sepuluh kali lebih cepat daripada UnRAR.
 
 **Konversi.** Klik kanan › Konversi menulis gambar (masukan JPEG, PNG, WebP, AVIF, GIF, ICO, JPEG XL, SVG,
 dan RAW kamera), suara (masukan MP3, AAC, FLAC, WAV, AIFF, OGG, Opus), video (MP4, suara saja,
-GIF animasi, satu frame sebagai gambar), dokumen (Markdown, HTML, dan teks ke PDF dan DOCX, gambar
-menjadi satu PDF, halaman PDF menjadi gambar), tabel (CSV, TSV, XLSX, ODS, JSON, HTML, Markdown), dan arsip
+GIF animasi, satu frame sebagai gambar), dokumen (Markdown, HTML, dan teks ke PDF dan DOCX; DOCX, ODT, dan EPUB ke PDF, teks, Markdown, dan HTML; gambar menjadi satu PDF, halaman PDF menjadi gambar), tabel (CSV, TSV, XLSX, ODS, JSON, HTML, Markdown), dan arsip
 (menjadi ZIP, 7z, atau tar.zst) dalam format lain, di samping file aslinya. Kodenya milik kami; untuk AAC dan video
 dipakai encoder bawaan Windows. Klik tengah pada file membuka cincin berisi format yang bisa dituju;
 <kbd>Shift</kbd>+klik menanyakan opsi format tersebut (kualitas, bitrate, dan sebagainya) dan bisa menyimpannya
@@ -334,11 +335,11 @@ sebagai bawaan. `rustyfiles convert <files> --to <format>` melakukan hal yang sa
 
 **Windows.** Bisa dijadikan manajer file default: folder, <kbd>Win</kbd>+<kbd>E</kbd>, PC ini,
 dan Keranjang Sampah terbuka di rustyfiles. Secara opsional, dialog Open, Save, dan Select folder milik aplikasi lain
-juga terbuka di rustyfiles (Pengaturan › Lanjutan), dan tombol sematkan di sana menyimpan folder awal untuk tiap
+juga terbuka di rustyfiles (Pengaturan › rustyfiles dan Windows), dan tombol sematkan di sana menyimpan folder awal untuk tiap
 aplikasi. Gambar dan video yang dibuka di Photos atau aplikasi Store lain disertai foldernya, sehingga tombol
 Previous dan Next-nya berfungsi. Jalur `/select,` dan `shell:` milik Explorer berfungsi. Mica, mode gelap, dan
 warna aksen sistem. Saat game atau render membuat GPU penuh, penggambaran pindah ke CPU dan kembali
-lagi tanpa kedipan. Pengaturan punya dua belas kategori, dan Penyiapan cepat di Beranda mendaftar hal-hal yang membuat
+lagi tanpa kedipan. Pengaturan punya tiga belas kategori, dan Penyiapan cepat di Beranda mendaftar hal-hal yang membuat
 rustyfiles paling bermanfaat, masing-masing cukup sekali klik. Pembaca layar membacakan daftar file, tab, sidebar,
 toolbar, serta jendela Open dan Save.
 
@@ -347,7 +348,7 @@ toolbar, serta jendela Open dan Save.
 drive, `%VAR%`, `shell:`); folder atau file dengan nama itu di folder yang sedang terbuka selalu diutamakan.
 Hanya jika lokasi seperti itu tidak ada, kata pertamanya dicari sebagai program, sebagaimana kotak Run,
 lalu dijalankan di folder yang sedang terbuka. Tidak ada yang dijalankan dari saran pelengkapan otomatis, dan tidak pernah meminta
-hak administrator. Sebuah sakelar di Pengaturan › File dan folder › Perilaku bisa mematikannya.
+hak administrator. Sebuah sakelar di Pengaturan › Tampilan › Bilah alat dan bilah alamat bisa mematikannya.
 
 **Menata.** Aturan untuk sebuah folder: kondisi berdasarkan nama, ekstensi, jenis, ukuran, dan umur, serta satu tindakan
 (pindahkan, pindahkan ke folder yang dibuat dari templat, ubah nama, atau buang ke Keranjang Sampah). Saat dijalankan manual,
@@ -358,10 +359,9 @@ permanen dan tidak ada yang ditimpa. Aturan yang berjalan sendiri dimatikan seca
 browser, serta halaman pengaturan Windows. Yang sering Anda buka muncul paling atas, dan yang pernah Anda pilih untuk
 huruf yang sama menjadi baris pertama.
 
-**Bahasa.** Ada 49, mengikuti bahasa tampilan sistem (atau pilih sendiri di Pengaturan ›
-Umum). Antarmukanya ditulis dalam bahasa Turki dan Inggris; bahasa lain berawal dari istilah yang dipakai komunitas
+**Bahasa.** Ada 49, mengikuti bahasa tampilan sistem (atau pilih sendiri di Pengaturan › Sistem). Antarmukanya ditulis dalam bahasa Turki dan Inggris; bahasa lain berawal dari istilah yang dipakai komunitas
 Files dan selanjutnya diterjemahkan oleh mesin. Nama dan teks dari kanan ke kiri terbaca dari kanan
-ke kiri (berkat @ialhabbal); antarmukanya sendiri belum dicerminkan. Koreksi sangat diterima:
+ke kiri (berkat @ialhabbal); dalam bahasa Arab, Ibrani, dan Persia jendelanya juga dicerminkan, kecuali pulau-pulau Dock, dan Anda bisa memilih sisinya sendiri. Koreksi sangat diterima:
 setiap bahasa adalah satu file JSON di `crates/rf-app/locales/`.
 
 </details>
@@ -374,12 +374,12 @@ Pilih file lalu tekan <kbd>Space</kbd>: video dan audio dengan pemutarnya sendir
 kode, isi arsip, serta kartu detail untuk jenis lainnya. Tombol panah berpindah di dalam
 folder selagi DirectLook tetap terbuka; pilih dua file lalu tekan <kbd>Space</kbd> untuk membandingkannya. Teks bisa
 dipilih dan disalin. DirectLook berjalan sebagai program tersendiri, jadi video berat tidak pernah membebani manajer
-file, dan jika Anda menyalakannya, ia juga berfungsi di Explorer dan di desktop (Pengaturan › DirectLook).
+file, dan jika Anda menyalakannya, ia juga berfungsi di Explorer dan di desktop (Pengaturan › Pratinjau).
 
 ## Ferry
 
 Kirim file dan folder ke rustyfiles di komputer Anda yang lain dalam jaringan yang sama, seperti cara kerja
-AirDrop: klik kanan › **Kirim dengan Ferry**. Mati sampai Anda menyalakannya di Pengaturan › Ferry.
+AirDrop: klik kanan › **Kirim dengan Ferry**. Mati sampai Anda menyalakannya di Pengaturan › Add-on › Ferry.
 
 <img alt="Pengaturan › Ferry dengan dua perangkat di sekitar, sebuah PC Windows yang sudah dipasangkan beserta kecepatan terukurnya dan sebuah MacBook dengan kecepatan perkiraan; notifikasi Windows menanyakan apakah akan menerima file dari MacBook, dan bilah status menampilkan transfer yang sudah 61 persen" src="ferry.png" width="100%">
 
@@ -431,8 +431,7 @@ langsung menerapkannya.
 
 ## Di Windows: HyperGlass (hanya GPU), Dock, dan desktop
 
-Mati secara bawaan, masing-masing dengan sakelarnya sendiri. Dock dan desktop tidak lagi eksperimental; mode shell, di bawah, masih eksperimental. Tolong laporkan apa yang Anda temukan. Dalam tiga dari empat cara menjalankan rustyfiles (Pengaturan › Umum › Cara rustyfiles
-berjalan), Explorer tetap berjalan di bawahnya dan tidak ada bagian Windows di disk yang dihapus atau diganti. Cara
+Mati secara bawaan, masing-masing dengan sakelarnya sendiri. Dock dan desktop tidak lagi eksperimental; mode shell, di bawah, masih eksperimental. Tolong laporkan apa yang Anda temukan. Dalam tiga dari empat cara menjalankan rustyfiles (Pengaturan › rustyfiles dan Windows › Cara rustyfiles berjalan), Explorer tetap berjalan di bawahnya dan tidak ada bagian Windows di disk yang dihapus atau diganti. Cara
 keempat, rustyfiles sebagai shell Windows (eksperimental), tidak menjalankan Explorer saat masuk; sebuah penjaga kecil mengembalikan
 Explorer jika ada yang salah, dan mencopot pemasangan mengembalikan semuanya.
 
@@ -443,26 +442,25 @@ Explorer jika ada yang salah, dan mencopot pemasangan mengembalikan semuanya.
 <details>
 <summary><b>Fungsi tiap bagian</b></summary>
 
-- **HyperGlass** (Pengaturan › Tampilan) adalah jenis latar kelima: latar jendela berupa kaca yang
+- **HyperGlass** (Pengaturan › Tampilan › Kaca dan transparansi) adalah jenis latar kelima: latar jendela berupa kaca yang
   membiaskan dan mengaburkan apa yang ada di belakangnya. Hanya GPU: dengan perender CPU, atau pada kartu grafis tanpa
   Direct3D 11, Acrylic dipakai sebagai gantinya.
-- **Dock** (Pengaturan › Dock, satu sakelar) menempatkan tiga pulau kaca di bagian bawah setiap monitor
-  sebagai pengganti taskbar Windows: panel Start dan pencarian sendiri, aplikasi yang berjalan dan disematkan dengan
+- **Dock** (Pengaturan › Dock dan desktop, satu sakelar) menempatkan tiga pulau kaca di bagian bawah setiap monitor (atau di tepi lain, jika Anda mau) sebagai pengganti taskbar Windows: panel Start dan pencarian sendiri, aplikasi yang berjalan dan disematkan dengan
   pratinjau jendela, ikon tray, pusat kontrol, dan panel notifikasi. Selama Dock menyala, satu ketukan
   tombol Windows membuka Start milik Dock dan <kbd>Alt</kbd>+<kbd>Tab</kbd> membuka pengalih jendelanya.
   Matikan Dock dan milik Windows kembali.
 - **Desktop** yang digambar rustyfiles datang bersama Dock: wallpaper dan ikon Anda, dengan opsi
   sudut membulat.
-- **Gaya Dock** (Pengaturan › Dock): pulau terpisah atau satu bilah, dan aplikasi bisa diletakkan tepat di samping
+- **Gaya Dock** (Pengaturan › Dock dan desktop › Tampilan Dock): pulau terpisah atau satu bilah, dan aplikasi bisa diletakkan tepat di samping
   Start dan pencarian.
-- **HyperIsland** (Pengaturan › Dock › HyperIsland, mati secara bawaan): sebuah kapsul muncul di atas pulau tengah untuk
+- **HyperIsland** (Pengaturan › Dock dan desktop › Aplikasi, mati secara bawaan): sebuah kapsul muncul di atas pulau tengah untuk
   menampilkan apa yang baru berubah: volume, kecerahan, lagu yang baru diputar (dengan bilah posisi),
   headset, pengisi daya, bahasa keyboard, drive USB yang aman dilepas, serta penyalinan, pemindahan,
   dan unduhan yang lama beserta kemajuannya.
 - **Panel emoji dan riwayat papan klip.** <kbd>Win</kbd>+<kbd>.</kbd> membuka panel kami sendiri berisi emoji,
   kaomoji, dan simbol, dengan pencarian dalam bahasa Anda, mengikuti tema dan material jendela Anda. Dalam mode
   shell, <kbd>Win</kbd>+<kbd>V</kbd> menampilkan riwayat papan klip, dengan gambar kecil dari setiap gambar
-  yang disalin. Nyalakan di Pengaturan › Keyboard dan mouse › Pintasan.
+  yang disalin. Nyalakan di Pengaturan › Keyboard dan mouse › Pintasan di mana-mana.
 - **Sebagai shell.** Tanpa Explorer, <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd>, dan
   <kbd>Win</kbd>+<kbd>Space</kbd> berfungsi, Pengaturan Windows bisa terbuka, dan tangkapan layar sebagian diambil dengan
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, tombol di pusat kontrol, atau `rustyfiles --snip`;
@@ -532,8 +530,7 @@ di halaman [Releases](https://github.com/gelenmedya/rustyfiles/releases). Window
 juga berjalan di Windows 10, tetapi lebih jarang diuji di sana dan beberapa tampilan khas Windows 11 (seperti Mica) diganti dengan tampilan polos.
 Paket Linux (.deb, .rpm, dan AppImage, untuk x86-64 dan ARM) ada di halaman yang sama: lihat [Linux (beta)](#linux-beta).
 
-**Folder dan <kbd>Win</kbd>+<kbd>E</kbd> di rustyfiles:** nyalakan Pengaturan › Lanjutan › Jadikan manajer file
-default. Anda bisa mematikannya kapan saja.
+**Folder dan <kbd>Win</kbd>+<kbd>E</kbd> di rustyfiles:** nyalakan Pengaturan › rustyfiles dan Windows › **Buka folder, Win+E, dan File Explorer di rustyfiles**. Anda bisa mematikannya kapan saja.
 
 **Copot pemasangan** seperti aplikasi lain, dari Pengaturan Windows › Apps. Semua yang diubah rustyfiles kembali ke
 File Explorer.
@@ -553,6 +550,10 @@ Explorer:
 
 ```powershell
 Remove-Item -Recurse "HKCU:\Software\Classes\Folder\shell\open", "HKCU:\Software\Classes\Folder\shell\explore", "HKCU:\Software\Classes\rustyfiles.Archive" -ErrorAction SilentlyContinue
+if ((Get-ItemProperty "HKCU:\Software\Classes\Directory\shell\open\command" -ErrorAction SilentlyContinue)."(default)" -like "*rustyfiles*") {
+    Remove-Item -Recurse "HKCU:\Software\Classes\Directory\shell\open"
+    reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+}
 ```
 
 </details>
@@ -602,7 +603,7 @@ cd rustyfiles
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Urungkan, ulangi |
 | <kbd>Ctrl</kbd>+<kbd>H</kbd> | Tampilkan item tersembunyi |
 
-Setiap pintasan bisa diubah di Pengaturan › Tindakan: klik sebuah perintah, lalu tekan tombol barunya.
+Setiap pintasan bisa diubah di Pengaturan › Keyboard dan mouse: klik sebuah perintah, lalu tekan tombol barunya.
 
 </details>
 
@@ -623,9 +624,7 @@ Setiap pintasan bisa diubah di Pengaturan › Tindakan: klik sebuah perintah, la
 | `crates/rustdecoder` | Mesin video kami sendiri, masih dikerjakan: MP4/MOV dan MKV/WebM; H.264, HEVC, VP9, dan AV1 didekode di kartu grafis lewat D3D11 Video, bit-exact dengan ffmpeg / dav1d dalam pengujiannya; ProRes dan DNxHR di CPU; audio dan sinkronisasi A/V ([desain](../design/rustdecoder.md)) |
 | `macos/`, `crates/rf-mac` | Aplikasi macOS (AppKit) dan jembatannya ke inti Rust |
 
-Antarmuka Windows dibangun dengan [GPUI](https://gpui.rs), framework di balik editor Zed. Lapisan
-Windows-nya adalah fork yang menambahkan sakelar GPU/CPU:
-[gelenmedya/gpui-pre-windows](https://github.com/gelenmedya/gpui-pre-windows).
+Antarmuka Windows dibangun dengan [GPUI](https://gpui.rs), framework di balik editor Zed. GPUI dipakai melalui fork kami sendiri; apa yang ditambahkannya ada di FORK.md: [gelenmedya/rf-gpui](https://github.com/gelenmedya/rf-gpui).
 
 </details>
 
@@ -637,7 +636,7 @@ Windows-nya adalah fork yang menambahkan sakelar GPU/CPU:
 | `RUSTYFILES_RENDERER` = `gpu`, `cpu`, atau `auto` | Memaksa tempat jendela digambar |
 | `RUSTYFILES_CONFIG_DIR` = folder | Menyimpan pengaturan di folder lain (pemakaian portabel) |
 | `RUSTYFILES_MULTI_INSTANCE=1` | Mengizinkan beberapa salinan sekaligus (pengujian) |
-| `RUSTYFILES_FRAME_LOG=1` | Mencatat waktu frame |
+| `GPUI_FRAME_LOG` = file | Mencatat waktu frame ke file itu |
 | `RUSTYFILES_LOOK_TRACE=1` | Mencatat waktu-waktu DirectLook ke stderr |
 | `RUSTYFILES_MUTE=1` | DirectLook memutar tanpa suara (pengujian) |
 
@@ -656,7 +655,7 @@ menolak yang tidak lolos. AI menulis sebagian besar kodenya; AI tidak memutuskan
 Yang menjaga semua itu tetap jujur:
 
 - **Pengujian.** Lebih dari 4,000 pengujian otomatis dijalankan sebelum setiap perubahan di-push.
-- **Pengukuran.** Angka kecepatan berasal dari pengujian yang tertanam di aplikasi (Pengaturan › Uji kecepatan),
+- **Pengukuran.** Angka kecepatan berasal dari pengujian yang tertanam di aplikasi (Pengaturan › Sistem › Diagnostik),
   sehingga siapa pun bisa memeriksanya di mesin sendiri.
 - **Laporan.** Bug datang dari orang-orang yang memakainya. Setiap issue dijawab, perbaikannya dikerjakan secara
   terbuka, dan pelapornya diminta mencoba sebelum issue ditutup.
@@ -703,6 +702,7 @@ rustyfiles gratis dan akan tetap gratis. Orang-orang ini mendukung pengerjaannya
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Ucapan terima kasih
 

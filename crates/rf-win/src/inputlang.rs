@@ -632,7 +632,9 @@ fn filter_installed_layouts(list: Vec<isize>, installed: &Installed, klid_of: im
         list.retain(|&layout| {
             let lang = lang_id(layout);
             installed.unnamed.contains(&lang)
-                || (is_ime_language(layout) && installed.ime_langs.contains(&lang))
+                // (not only Japanese, Chinese and Korean: Vietnamese Telex is a text service too, and with it dropped a user of
+                // English and Vietnamese had one language left and no symbol, issue 7611)
+                || installed.ime_langs.contains(&lang)
                 || klid_of(layout).is_some_and(|klid| installed.klids.iter().any(|(l, k)| *l == lang && k.eq_ignore_ascii_case(&klid)))
         });
     }
@@ -963,6 +965,16 @@ mod tests {
         let installed = Installed { klids: vec![(0x0409, "00000409".into()), (0x0816, "00000816".into())], ..Default::default() };
         let klid_of = |l: isize| Some(format!("0000{:04x}", ((l as usize >> 16) & 0xFFFF) as u16));
         assert_eq!(filter_installed_layouts(raw, &installed, klid_of), vec![0x0409_0409, 0x0816_0816]);
+    }
+
+    /// Issue 7611: Vietnamese Telex stands in the user's list as a text service, not as a keyboard.
+    #[test]
+    fn a_language_that_types_through_a_text_service_stays_in_the_list() {
+        let installed = Installed { klids: vec![(0x0409, "00000409".into())], ime_langs: vec![0x042A], unnamed: Vec::new(), order: vec![0x0409, 0x042A] };
+        let klid_of = |layout: isize| Some(format!("0000{:04x}", (layout >> 16) & 0xFFFF));
+        let raw = vec![0x042A_042A, 0x0409_0409, 0x0816_0409];
+        assert_eq!(filter_installed_layouts(raw, &installed, klid_of), vec![0x0409_0409, 0x042A_042A], "and the mixed layout of issue 3481 is still dropped");
+        assert_eq!(parse_profile_entry("042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{5FB02EC5-0A77-4684-B4FA-DEF8A2195628}").map(|(l, _, _)| l), Some(0x042A));
     }
 
     /// Issue 7106: the reporter's list. Arabic (Qatar) and Japanese stand in it without an input method.

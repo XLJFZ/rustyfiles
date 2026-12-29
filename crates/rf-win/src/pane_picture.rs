@@ -15,23 +15,22 @@
 mod colour;
 mod jpeg_fit;
 
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
     IWICBitmapFrameDecode, IWICColorContext, WICColorContextProfile,
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
     WICBitmapTransformOptions, WICBitmapTransformRotate0, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
     WICBitmapTransformRotate90, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{Interface, w};
 
 use crate::shell::ensure_com;
 use crate::thumbs::Bgra;
-use crate::wide::wide;
 
 /// Extensions of the files WIC reads with the codecs every Windows has (WebP's is an optional package: when it is
 /// missing the decode fails and the shell is asked instead).
@@ -51,6 +50,17 @@ fn upright(orientation: u16) -> WICBitmapTransformOptions {
         7 => WICBitmapTransformOptions(WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0),
         8 => WICBitmapTransformRotate270,
         _ => WICBitmapTransformRotate0,
+    }
+}
+
+// `src` turned upright. It is made in memory first, as in `rotate.rs` (issue 1420): the rotator asks its source for columns, and each
+// time the file was decoded and scaled from the top again (6 megapixels on their side: 10 seconds as a JPEG, 47 as a TIFF).
+fn turned(factory: &IWICImagingFactory, src: &IWICBitmapSource, orientation: u16) -> windows::core::Result<IWICBitmapSource> {
+    unsafe {
+        let whole = factory.CreateBitmapFromSource(src, WICBitmapCacheOnLoad)?;
+        let rotator = factory.CreateBitmapFlipRotator()?;
+        rotator.Initialize(&whole, upright(orientation))?;
+        rotator.cast()
     }
 }
 
@@ -85,10 +95,16 @@ fn webp_profile(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn embedded_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> windows::core::Result<Option<IWICColorContext>> {
+fn embedded_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, jxl: bool) -> windows::core::Result<Option<IWICColorContext>> {
     unsafe {
         let mut count = 0;
-        frame.GetColorContexts(&mut [], &mut count)?;
+        if jxl {
+            // The JPEG XL extension reports no profile for a non-null empty slice (#4858).
+            // SAFETY: the count-only query takes a null array and a writable count.
+            (frame.vtable().GetColorContexts)(frame.as_raw(), 0, std::ptr::null_mut(), &mut count).ok()?;
+        } else {
+            frame.GetColorContexts(&mut [], &mut count)?;
+        }
         if !(1..=8).contains(&count) {
             return Ok(None);
         }
@@ -310,7 +326,8 @@ fn already_srgb(profile: &IWICColorContext) -> bool {
 }
 
 fn document_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, path: &Path) -> Option<IWICColorContext> {
-    let embedded = embedded_profile(factory, frame).ok().flatten();
+    let jxl = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"));
+    let embedded = embedded_profile(factory, frame, jxl).ok().flatten();
     if embedded.as_ref().is_some_and(|c| unsafe { c.GetType() == Ok(WICColorContextProfile) }) {
         return embedded;
     }
@@ -338,10 +355,11 @@ pub fn source_colour(path: &Path) -> Option<String> {
         return None;
     }
     ensure_com();
-    let name = wide(path);
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let decoder = factory.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        // (the same shared read as `decode`: reading the colour metadata must not forbid a write either)
+        let file = shared_read(path).ok()?;
+        let decoder = factory.CreateDecoderFromFileHandle(file.as_raw_handle() as usize, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = decoder.GetFrame(0).ok()?;
         let profile = document_profile(&factory, &frame, path)?;
         if profile.GetType().ok()? == windows::Win32::Graphics::Imaging::WICColorContextExifColorSpace {
@@ -551,6 +569,12 @@ fn copy_bgra(src: &IWICBitmapSource, width: u32, height: u32) -> Option<Bgra> {
     }
 }
 
+/// Opens a picture for reading and forbids nobody anything. `CreateDecoderFromFilename` forbids writes: while the pane was decoding a
+/// picture nothing could turn it, and a second turn was refused with "being used by another process" until the pane had finished.
+fn shared_read(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(crate::wide::exact(path))
+}
+
 /// The picture at `size` pixels on its long side (turned upright by its EXIF orientation), straight-alpha BGRA.
 /// Blocking, COM: for a worker thread, never the UI thread.
 pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
@@ -559,18 +583,16 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
 
 /// [`decode`], and the whole picture's own size as it is shown.
 pub(crate) fn decode_sized(path: &Path, size: u32) -> anyhow::Result<(Bgra, (u32, u32))> {
+    decode_in(path, size, None)
+}
+
+pub(crate) fn decode_in(path: &Path, size: u32, bounds: Option<(u32, u32)>) -> anyhow::Result<(Bgra, (u32, u32))> {
     ensure_com();
-    let name = wide(path);
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        // Hold a read-only share before WIC opens the TIFF so a concurrent
-        // save cannot swap the pixels underneath the selected ICC profile.
-        let tiff = if size <= 2048 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
-            std::fs::File::options().read(true).share_mode(FILE_SHARE_READ.0).open(path).ok()
-        } else { None };
-        let decoder = factory.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        // (the decoder reads from this handle and does not own it: it is declared first, and so closed last)
+        let file = shared_read(path)?;
+        let decoder = factory.CreateDecoderFromFileHandle(file.as_raw_handle() as usize, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
         let (mut fw, mut fh) = (0u32, 0u32);
         frame.GetSize(&mut fw, &mut fh)?;
@@ -588,7 +610,12 @@ pub(crate) fn decode_sized(path: &Path, size: u32) -> anyhow::Result<(Bgra, (u32
             .unwrap_or(1);
         // fit the picture as it is shown (a turned one swaps its sides), then scale the stored one to match
         let (dw, dh) = if orientation >= 5 { (fh, fw) } else { (fw, fh) };
-        let (sw, sh) = fitted(dw, dh, size);
+        let (sw, sh) = if let Some((bw, bh)) = bounds {
+            let scale = (bw as f64 / dw as f64).min(bh as f64 / dh as f64).min(size as f64 / dw.max(dh) as f64).min(1.);
+            (((dw as f64 * scale).round() as u32).max(1), ((dh as f64 * scale).round() as u32).max(1))
+        } else {
+            fitted(dw, dh, size)
+        };
         let (tw, th) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
         let mut src: IWICBitmapSource = frame.cast()?;
         let mut profile = document_profile(&factory, &frame, path);
@@ -616,6 +643,15 @@ pub(crate) fn decode_sized(path: &Path, size: u32) -> anyhow::Result<(Bgra, (u32
         {
             use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatJpeg, GUID_ContainerFormatTiff};
             let container = decoder.GetContainerFormat().ok();
+            // Read strips from the same TIFF even if the path was replaced. Keep
+            // a separate seek position from WIC and allow concurrent edits.
+            let tiff = if container == Some(GUID_ContainerFormatTiff) {
+                use std::os::windows::io::FromRawHandle;
+                use windows::Win32::Foundation::{GENERIC_READ, HANDLE};
+                use windows::Win32::Storage::FileSystem::{ReOpenFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+                ReOpenFile(HANDLE(file.as_raw_handle()), GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, Default::default())
+                    .ok().map(|h| std::fs::File::from_raw_handle(h.0))
+            } else { None };
             if (container == Some(GUID_ContainerFormatJpeg) || container == Some(GUID_ContainerFormatTiff))
                 && let Some(image) = jpeg_fit::resize(&src, (tw, th), !srgb, tiff)
                 && let Some(image) = orient_fitted(&factory, image, orientation)
@@ -658,9 +694,7 @@ pub(crate) fn decode_sized(path: &Path, size: u32) -> anyhow::Result<(Bgra, (u32
             };
         }
         if orientation != 1 {
-            let rotator = factory.CreateBitmapFlipRotator()?;
-            rotator.Initialize(&src, upright(orientation))?;
-            src = rotator.cast()?;
+            src = turned(&factory, &src, orientation)?;
         }
         // A bad or unsupported profile can fail as late as CopyPixels. Keep the ordinary preview.
         if let Some(picture) = profile.and_then(|p| transform_to_srgb(&factory, &p, &src, sw, sh)) {
@@ -678,6 +712,51 @@ pub(crate) fn decode_sized(path: &Path, size: u32) -> anyhow::Result<(Bgra, (u32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wide::wide;
+    use windows::core::PCWSTR;
+
+    /// The pane reads a picture without forbidding others to write it, and a path longer than 260 characters opens as before.
+    #[test]
+    fn a_long_path_opens_through_the_shared_read() {
+        let long = |p: &Path| std::path::PathBuf::from(format!(r"\\?\{}", p.display()));
+        let root = std::env::temp_dir().join(format!("rf-pane-long-{}", std::process::id()));
+        let dir = root.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(long(&dir)).unwrap();
+        let p = dir.join("c.jpg");
+        corner_jpeg(&long(&p), 640, 480, 6);
+        let answer = decode(&p, 256);
+        let _ = std::fs::remove_dir_all(long(&root));
+        assert!(answer.is_ok(), "{:?}", answer.err());
+    }
+
+    /// Times the shared read against Windows' own opening of the same picture (it forbids writing). Run by hand, in release.
+    #[test]
+    #[ignore]
+    fn time_the_shared_read() {
+        crate::shell::ensure_com();
+        let p = std::env::temp_dir().join(format!("rf-pane-time-{}.jpg", std::process::id()));
+        corner_jpeg(&p, 6000, 4000, 1);
+        for _ in 0..4 {
+            let t = std::time::Instant::now();
+            decode(&p, 1024).unwrap();
+            let shared = t.elapsed();
+            let t = std::time::Instant::now();
+            unsafe {
+                let name = wide(&p);
+                let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+                let d = f.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand).unwrap();
+                let mut all = vec![0u8; 6000 * 4000 * 3];
+                d.GetFrame(0).unwrap().CopyPixels(std::ptr::null(), 6000 * 3, &mut all).unwrap();
+                let by_name = t.elapsed();
+                let t = std::time::Instant::now();
+                let file = shared_read(&p).unwrap();
+                let d = f.CreateDecoderFromFileHandle(file.as_raw_handle() as usize, std::ptr::null(), WICDecodeMetadataCacheOnDemand).unwrap();
+                d.GetFrame(0).unwrap().CopyPixels(std::ptr::null(), 6000 * 3, &mut all).unwrap();
+                println!("pane {shared:?}, full size by name {by_name:?}, full size by handle {:?}", t.elapsed());
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+    }
 
     /// A JPEG of `w` x `h` whose four corners are told apart by colour, with the EXIF orientation `o` written in
     /// (no tag at all for 0).
@@ -739,6 +818,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A picture of 300 x 200 whose pixels say where they are, counting the rows it is asked for.
+    #[windows::core::implement(IWICBitmapSource)]
+    struct Counted(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+    impl windows::Win32::Graphics::Imaging::IWICBitmapSource_Impl for Counted_Impl {
+        fn GetSize(&self, width: *mut u32, height: *mut u32) -> windows::core::Result<()> {
+            unsafe { (*width, *height) = (300, 200) };
+            Ok(())
+        }
+        fn GetPixelFormat(&self) -> windows::core::Result<windows::core::GUID> {
+            Ok(GUID_WICPixelFormat32bppBGRA)
+        }
+        fn GetResolution(&self, x: *mut f64, y: *mut f64) -> windows::core::Result<()> {
+            unsafe { (*x, *y) = (96., 96.) };
+            Ok(())
+        }
+        fn CopyPalette(&self, _: windows::core::Ref<windows::Win32::Graphics::Imaging::IWICPalette>) -> windows::core::Result<()> {
+            Err(windows::Win32::Foundation::E_NOTIMPL.into())
+        }
+        fn CopyPixels(&self, part: *const windows::Win32::Graphics::Imaging::WICRect, stride: u32, size: u32, to: *mut u8) -> windows::core::Result<()> {
+            let (x, y, w, h) = unsafe { part.as_ref() }.map_or((0, 0, 300, 200), |r| (r.X as usize, r.Y as usize, r.Width as usize, r.Height as usize));
+            assert!(h == 0 || (h - 1) * stride as usize + w * 4 <= size as usize);
+            self.0.fetch_add(h as u32, std::sync::atomic::Ordering::Relaxed);
+            for row in 0..h {
+                let to = unsafe { std::slice::from_raw_parts_mut(to.add(row * stride as usize), w * 4) };
+                for (column, pixel) in to.chunks_exact_mut(4).enumerate() {
+                    pixel.copy_from_slice(&[((x + column) % 256) as u8, ((x + column) / 256) as u8, (y + row) as u8, 255]);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// However a picture is turned, its file is read through once: asked by the rotator itself, a source gave every row again for each
+    /// few columns, and a photo taken sideways took seconds.
+    #[test]
+    fn a_turned_picture_reads_its_source_once() {
+        ensure_com();
+        // row by row, as the converter after the rotator asks (asked for everything at once, the rotator reads its source once by itself)
+        let whole = |src: &IWICBitmapSource, w: u32, h: u32| {
+            let mut data = vec![0; (w * h * 4) as usize];
+            for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
+                let part = windows::Win32::Graphics::Imaging::WICRect { X: 0, Y: y as i32, Width: w as i32, Height: 1 };
+                unsafe { src.CopyPixels(&part, w * 4, row) }.unwrap();
+            }
+            image::RgbaImage::from_raw(w, h, data).unwrap()
+        };
+        for o in 2..=8u16 {
+            let rows = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let src: IWICBitmapSource = Counted(rows.clone()).into();
+            let mut expected = image::DynamicImage::ImageRgba8(whole(&src, 300, 200));
+            expected.apply_orientation(image::metadata::Orientation::from_exif(o as u8).unwrap());
+            rows.store(0, std::sync::atomic::Ordering::Relaxed);
+            let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+            let got = whole(&turned(&factory, &src, o).unwrap(), expected.width(), expected.height());
+            assert!(got == expected.into_rgba8(), "orientation {o}");
+            assert_eq!(rows.load(std::sync::atomic::Ordering::Relaxed), 200, "orientation {o}: rows read");
+        }
+    }
+
     #[test]
     fn long_side_is_the_size_asked_and_small_ones_are_not_enlarged() {
         let dir = std::env::temp_dir().join(format!("rf-pane-pic-size-{}", std::process::id()));
@@ -751,6 +890,25 @@ mod tests {
         corner_jpeg(&small, 64, 48, 0);
         let s = decode(&small, 384).unwrap();
         assert_eq!((s.width, s.height), (64, 48));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_previews_fit_both_sides_without_enlarging() {
+        let dir = std::env::temp_dir().join(format!("rf-pane-png-box-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("photo.png");
+        image::RgbImage::new(600, 400).save(&p).unwrap();
+        for (size, bounds, expected) in [
+            (640, (480, 522), (480, 320)),
+            (640, (480, 240), (360, 240)),
+            (640, (900, 900), (600, 400)),
+            (300, (900, 900), (300, 200)),
+        ] {
+            let (b, original) = super::decode_in(&p, size, Some(bounds)).unwrap();
+            assert_eq!(original, (600, 400));
+            assert_eq!((b.width, b.height), expected);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

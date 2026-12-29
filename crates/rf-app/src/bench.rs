@@ -1023,7 +1023,7 @@ mod live_all {
     /// can be: FROM SCRATCH (no process of it left before the start: every one is ended first) and ALREADY RUNNING (its process
     /// kept in the background, as rustyfiles, Arke, Files and Sigma do in everyday use, so a start hands the folder to it). Then
     /// the copy, ZIP and search engines against Windows'. Portable copies are named by `RF_BENCH_RUSTYFILES`, `RF_BENCH_ARKE`,
-    /// `RF_BENCH_EXPLORERPP`, `RF_BENCH_DOUBLECMD`, `RF_BENCH_SIGMA`:
+    /// `RF_BENCH_EXPLORERPP`, `RF_BENCH_DOUBLECMD`, `RF_BENCH_SIGMA`, `RF_BENCH_WINRUST`:
     /// `cargo test --release -p rf-app --lib live_all -- --ignored --nocapture`. Ends those apps' processes, so it is never part of
     /// Settings › Speed test. Opens windows on top for a while; writes `%TEMP%\rf-bench-everyone.json`.
     #[test]
@@ -1094,6 +1094,7 @@ mod live_all {
             (AppKind::ExplorerPlusPlus, "Explorer++, from scratch", None),
             (AppKind::DoubleCommander, "Double Commander, from scratch", None),
             (AppKind::Sigma, "Sigma, from scratch", Some("Sigma, already running")),
+            (AppKind::WinRust, "WinRust, from scratch", None),
         ] {
             if let Some(a) = get(k) {
                 let start_only = !k.opens_a_folder();

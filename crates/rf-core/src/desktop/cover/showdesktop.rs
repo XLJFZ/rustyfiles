@@ -68,6 +68,8 @@ struct Remembered {
     kind: Kind,
     /// Top of the z-order first.
     windows: Vec<Hwnd>,
+    /// Those of them that did not go when they were asked to (see [`State::settled`]).
+    stayed: Vec<Hwnd>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -101,7 +103,7 @@ impl State {
                     r.kind = Kind::ShowDesktop;
                 }
             }
-            None => self.current = Some(Remembered { kind, windows: fresh.clone() }),
+            None => self.current = Some(Remembered { kind, windows: fresh.clone(), stayed: Vec::new() }),
         }
         if fresh.is_empty() && !raise_desktop {
             // nothing to minimize and nothing to raise: no state to undo either
@@ -111,6 +113,17 @@ impl State {
             return Action::Nothing;
         }
         Action::Minimize { windows: fresh, raise_desktop }
+    }
+
+    /// What came of the minimizing, asked right after it. `now`: as for [`State::undo`].
+    ///
+    /// WHY (issue 7448): some windows do not take the request (a program that draws its own frame may refuse it, or come straight
+    /// back). Such a window was then taken for one the user had brought back by hand, and the next press began anew instead of
+    /// bringing the other windows back: they were forgotten.
+    pub fn settled(&mut self, now: &[Now]) {
+        if let Some(r) = &mut self.current {
+            r.stayed = r.windows.iter().copied().filter(|h| now.iter().any(|n| n.hwnd == *h && n.exists && !n.minimized)).collect();
+        }
     }
 
     /// Brings back what was minimized. `now`: what the system says about the remembered windows (one entry per window; a window
@@ -132,14 +145,15 @@ impl State {
     pub fn toggle_show_desktop(&mut self, z: &[Win], now: &[Now]) -> Action {
         match &self.current {
             Some(r) if r.kind == Kind::ShowDesktop => {
-                let restored = r.windows.iter().any(|h| now.iter().any(|n| n.hwnd == *h && n.exists && !n.minimized));
+                let restored = r.windows.iter().any(|h| !r.stayed.contains(h) && now.iter().any(|n| n.hwnd == *h && n.exists && !n.minimized));
                 if restored {
                     // A taskbar click ends the old Show Desktop cycle; the next Win+D starts a fresh one like Explorer.
                     self.current = None;
                     return self.minimize(Kind::ShowDesktop, z);
                 }
                 let any_minimized = r.windows.iter().any(|h| now.iter().any(|n| n.hwnd == *h && n.exists && n.minimized));
-                if any_minimized || r.windows.is_empty() {
+                // (with nothing but windows that stayed there is still the desktop to lower)
+                if any_minimized || r.windows.iter().all(|h| r.stayed.contains(h)) {
                     return self.undo(now);
                 }
                 self.current = None;

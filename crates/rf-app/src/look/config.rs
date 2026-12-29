@@ -29,6 +29,9 @@ pub struct LookSettings {
     /// Boşluğu basılı tutup bırakınca kapan.
     pub look_hold_to_close: bool,
     pub look_close_on_lost_focus: bool,
+    /// The keys of the shown viewer (a video's K, J, L) work while the keyboard is still in rustyfiles' list. Off: there they are letters
+    /// that look for a name.
+    pub look_keys_from_list: bool,
     pub look_show_reload: bool,
     pub look_auto_reload: bool,
     /// Another file shown in the open window gives it that file's size (off; issue 4759). Off: the window keeps its size (PR 1773).
@@ -71,6 +74,7 @@ impl Default for LookSettings {
             look_show_in_taskbar: false,
             look_hold_to_close: true,
             look_close_on_lost_focus: false,
+            look_keys_from_list: false,
             look_show_reload: false,
             look_auto_reload: false,
             look_fit_each_file: false,
@@ -198,7 +202,7 @@ mod tests {
     #[test]
     fn defaults_follow_quicklook() {
         let s = LookSettings::default();
-        assert!(!s.look_topmost && !s.look_system_wide && !s.look_fit_each_file && s.look_hold_to_close && s.look_transition && !s.look_focus_on_open);
+        assert!(!s.look_topmost && !s.look_system_wide && !s.look_fit_each_file && !s.look_keys_from_list && s.look_hold_to_close && s.look_transition && !s.look_focus_on_open);
         assert_eq!(s.look_ext_blocklist, ".insv");
         assert_eq!(s.look_volume, 1.0);
         assert!(!s.look_muted);

@@ -120,6 +120,9 @@ pub struct Installed {
     pub version: String,
     /// The program to start, relative to the version's folder.
     pub exe: String,
+    /// The add-on's name in the list, for its shortcuts. An add-on installed before this was kept has none until its next update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// This machine's processor as the list names it.
@@ -306,15 +309,32 @@ fn steady_program(id: &str) -> Option<PathBuf> {
     Some(dir_of(id)?.join(CURRENT).join(installed(id)?.exe))
 }
 
-/// The add-ons that are programs of their own, with a window, and the name of their Start menu entry. Without one they were not
-/// found by a search in Start (Windows' or the Dock's), which reads the Start menu's shortcuts (2026-12-16). HyperDownload is not
-/// here: started on its own it has no window, its downloads show in rustyfiles.
-const IN_START: [(&str, &str); 4] = [
-    ("inalterm", "inalterm"),
-    ("hypertask", "HyperTask"),
-    ("rustywallpaper", "RustyWallpaper"),
-    ("atonacht", "Atonacht"),
-];
+/// Whether the add-on `id` is a program of its own that is opened: its card has the Open button, and it has a Start menu entry.
+/// Without one it was not found by a search in Start (Windows' or the Dock's) or in HyperSearch, which read the Start menu's
+/// shortcuts (2026-12-16). HyperDownload has no window when it is started on its own, its downloads show in rustyfiles; hyperdrive
+/// is rclone, which rustyfiles runs.
+pub fn opens(id: &str) -> bool {
+    id != crate::hyperdownload::ID && id != "hyperdrive"
+}
+
+/// The installed add-ons that are opened ([`opens`]), each with the name of its shortcuts. Reads folders.
+fn openable() -> Vec<(String, String)> {
+    let dirs = [root(), old_root()].into_iter().flatten().filter_map(|r| std::fs::read_dir(r).ok()).flatten().flatten();
+    let ids: std::collections::BTreeSet<String> = dirs.map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    ids.into_iter().filter_map(|id| Some((id.clone(), link_name(&id)?))).collect()
+}
+
+/// The name of the shortcuts of the installed add-on `id`; `None` when it is not installed or has none.
+fn link_name(id: &str) -> Option<String> {
+    installed(id).filter(|_| opens(id)).map(|i| link_name_of(id, i.name.as_deref()))
+}
+
+/// The add-on's name in the list, when it can be a file name. The id otherwise, and for an add-on installed before
+/// `installed.json` had the name. Pure.
+fn link_name_of(id: &str, name: Option<&str>) -> String {
+    let usable = |n: &&str| !n.is_empty() && !n.ends_with('.') && !n.contains(|c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c));
+    name.map(str::trim).filter(usable).unwrap_or(id).to_string()
+}
 
 /// The user's Start menu programs folder.
 fn start_menu_dir() -> Option<PathBuf> {
@@ -340,26 +360,25 @@ fn start_entry_action(existing: Option<&Path>, program: Option<&Path>, create: b
     }
 }
 
-/// The desktop shortcut of a windowed add-on ([`IN_START`]), made only when the user asks for it on the add-ons page.
-fn desktop_link(id: &str) -> Option<PathBuf> {
-    let (_, name) = IN_START.iter().find(|(i, _)| *i == id)?;
+/// The desktop shortcut called `name`, made only when the user asks for it on the add-ons page.
+fn desktop_link(name: &str) -> Option<PathBuf> {
     Some(dirs::desktop_dir()?.join(format!("{name}.lnk")))
 }
 
-/// Whether `id` can have a desktop shortcut (a windowed add-on that is installed) and has none yet. A file check.
+/// Whether `id` can have a desktop shortcut (an installed add-on that is opened) and has none yet. A file check.
 pub fn can_add_desktop_link(id: &str) -> bool {
-    !keeps_own_folder() && installed(id).is_some() && desktop_link(id).is_some_and(|l| !l.exists())
+    !keeps_own_folder() && link_name(id).and_then(|n| desktop_link(&n)).is_some_and(|l| !l.exists())
 }
 
 /// Puts a shortcut of `id` on the desktop. Blocking (COM): off the interface thread. Later updates keep it pointing at the
 /// installed version ([`sync_start_entries`]), and removing the add-on removes it.
 pub fn add_desktop_link(id: &str) -> Result<(), String> {
-    let link = desktop_link(id).ok_or("no desktop shortcut for this add-on")?;
+    let link = link_name(id).and_then(|n| desktop_link(&n)).ok_or("no desktop shortcut for this add-on")?;
     let exe = program(id).ok_or("the add-on is not installed")?;
     rf_win::shortcut::create(&link, &exe).map_err(|e| e.to_string())
 }
 
-/// Brings the Start menu entries of the windowed add-ons ([`IN_START`]) in line with what is installed, and their desktop
+/// Brings the Start menu entries of the installed add-ons ([`opens`]) in line with their versions, and their desktop
 /// shortcuts where the user made one. Blocking (COM, a few small files): off the interface thread. A test copy and the portable
 /// copy leave the Start menu and the desktop alone.
 pub fn sync_start_entries() {
@@ -372,34 +391,53 @@ pub fn sync_start_entries() {
 /// [`sync_start_entries`] with the setting's value given (the switch turns it before the file is written): with `in_start` off the
 /// Start menu entries we made are taken out. The desktop's shortcuts, made only when asked for, are kept up either way.
 pub fn sync_start_entries_with(in_start: bool) {
+    for (id, name) in openable() {
+        sync_entry(&id, &name, in_start);
+    }
+}
+
+/// [`sync_start_entries_with`] for one add-on, whose shortcuts are called `name`: one that was just removed has them taken away.
+fn sync_entry(id: &str, name: &str, in_start: bool) {
     if keeps_own_folder() {
         return;
     }
-    let start = start_menu_dir();
-    for (id, name) in IN_START {
-        let program = program(id);
-        let steady = steady_program(id);
-        let places = [start.as_ref().map(|d| (d.join(format!("{name}.lnk")), true)), desktop_link(id).map(|l| (l, false))];
-        for (link, create) in places.into_iter().flatten() {
-            let existing = link.is_file().then(|| rf_win::shortcut::resolve(&link).map(|i| i.target).unwrap_or_default());
-            // (one that goes through `current` is right after every update: the user's own)
-            if existing.is_some() && existing == steady {
-                continue;
-            }
-            let wanted = program.as_deref().filter(|_| in_start || !create);
-            match start_entry_action(existing.as_deref(), wanted, create, in_our_folders) {
-                Some(true) => {
-                    if let Some(p) = &program
-                        && let Err(e) = rf_win::shortcut::create(&link, p)
-                    {
-                        log::warn!("add-on {id}: {} was not written: {e}", link.display());
-                    }
+    let program = program(id);
+    let steady = steady_program(id);
+    let places = [start_menu_dir().map(|d| (d.join(format!("{name}.lnk")), true)), desktop_link(name).map(|l| (l, false))];
+    for (link, create) in places.into_iter().flatten() {
+        let existing = link.is_file().then(|| rf_win::shortcut::resolve(&link).map(|i| i.target).unwrap_or_default());
+        // (one that goes through `current` is right after every update: the user's own)
+        if existing.is_some() && existing == steady {
+            continue;
+        }
+        let wanted = program.as_deref().filter(|_| in_start || !create);
+        match start_entry_action(existing.as_deref(), wanted, create, in_our_folders) {
+            Some(true) => {
+                if let Some(p) = &program
+                    && let Err(e) = rf_win::shortcut::create(&link, p)
+                {
+                    log::warn!("add-on {id}: {} was not written: {e}", link.display());
                 }
-                Some(false) => {
-                    let _ = std::fs::remove_file(&link);
-                }
-                None => {}
             }
+            Some(false) => {
+                let _ = std::fs::remove_file(&link);
+            }
+            None => {}
+        }
+    }
+}
+
+/// An update may bring another name: our shortcuts called `from` are called `to` from then on.
+fn rename_entries(from: &str, to: &str) {
+    if keeps_own_folder() || from == to {
+        return;
+    }
+    for dir in [start_menu_dir(), dirs::desktop_dir()].into_iter().flatten() {
+        let (old, new) = (dir.join(format!("{from}.lnk")), dir.join(format!("{to}.lnk")));
+        // (names that differ in case only are one file)
+        let free = from.eq_ignore_ascii_case(to) || !new.exists();
+        if old.is_file() && free && rf_win::shortcut::resolve(&old).is_ok_and(|i| in_our_folders(&i.target)) {
+            let _ = std::fs::rename(old, new);
         }
     }
 }
@@ -410,9 +448,8 @@ pub fn remove_start_entries() {
     if keeps_own_folder() {
         return;
     }
-    let start = start_menu_dir();
-    for (id, name) in IN_START {
-        for link in [start.as_ref().map(|d| d.join(format!("{name}.lnk"))), desktop_link(id)].into_iter().flatten().filter(|l| l.is_file()) {
+    for (_, name) in openable() {
+        for link in [start_menu_dir().map(|d| d.join(format!("{name}.lnk"))), desktop_link(&name)].into_iter().flatten().filter(|l| l.is_file()) {
             let target = rf_win::shortcut::resolve(&link).map(|i| i.target).unwrap_or_default();
             if start_entry_action(Some(&target), None, false, in_our_folders) == Some(false) {
                 let _ = std::fs::remove_file(&link);
@@ -455,7 +492,7 @@ pub fn move_out_of_the_app_folder() -> Vec<String> {
     }
     if !moved.is_empty() {
         log::info!("add-ons: moved out of rustyfiles' own folder to {}: {}", new.display(), moved.join(", "));
-        CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        changed();
     }
     moved
 }
@@ -571,6 +608,33 @@ pub fn extension_version(id: &str) -> Option<String> {
     extension_version_in(extension_dir(id)?.parent()?)
 }
 
+// Expand each placeholder from the template once: an error or a path may itself contain braces.
+fn extension_restore_error(path: &Path, e: &std::io::Error, restore: &std::io::Error) -> String {
+    let template = crate::i18n::tx("install failed ({e}); restoring {path} also failed ({restore})", "install failed ({e}); restoring {path} also failed ({restore})");
+    let path = path.display().to_string();
+    let e = e.to_string();
+    let restore = restore.to_string();
+    let mut message = String::new();
+    for part in template.split_inclusive('}') {
+        if let Some((prefix, name)) = part.rsplit_once('{') {
+            let value = match name {
+                "e}" => &e,
+                "path}" => &path,
+                "restore}" => &restore,
+                _ => {
+                    message.push_str(part);
+                    continue;
+                }
+            };
+            message.push_str(prefix);
+            message.push_str(value);
+        } else {
+            message.push_str(part);
+        }
+    }
+    message
+}
+
 fn replace_extension(
     staging: &Path,
     target: &Path,
@@ -579,9 +643,9 @@ fn replace_extension(
     let backup = target.with_file_name(".extension.old");
     if backup.exists() {
         if target.exists() {
-            return Err(format!("{} already exists; refusing to replace the current extension", backup.display()));
+            return Err(crate::i18n::tx("{path} already exists; refusing to replace the current extension", "{path} already exists; refusing to replace the current extension").replace("{path}", &backup.display().to_string()));
         }
-        rename(&backup, target).map_err(|e| format!("could not restore {}: {e}", backup.display()))?;
+        rename(&backup, target).map_err(|e| crate::i18n::tx("could not restore {detail}", "could not restore {detail}").replace("{detail}", &format!("{}: {e}", backup.display())))?;
     }
     let had_target = target.exists();
     if had_target {
@@ -591,7 +655,7 @@ fn replace_extension(
         if had_target {
             return match rename(&backup, target) {
                 Ok(()) => Err(e.to_string()),
-                Err(restore) => Err(format!("install failed ({e}); restoring {} also failed ({restore})", backup.display())),
+                Err(restore) => Err(extension_restore_error(&backup, &e, &restore)),
             };
         }
         return Err(e.to_string());
@@ -616,7 +680,7 @@ fn unpack_extension(dir: &Path, file: &FileRef, cancelled: &dyn Fn() -> bool) ->
     };
     if !sha.eq_ignore_ascii_case(file.sha256.trim()) {
         let _ = std::fs::remove_file(&zip);
-        return Err("the download is not the file the list names (its SHA-256 differs): it was not unpacked".into());
+        return Err(crate::i18n::tx("the download is not the file the list names (its SHA-256 differs): it was not unpacked", "the download is not the file the list names (its SHA-256 differs): it was not unpacked").into());
     }
     let staging = dir.join(".extension.tmp");
     let _ = std::fs::remove_dir_all(&staging);
@@ -628,7 +692,7 @@ fn unpack_extension(dir: &Path, file: &FileRef, cancelled: &dyn Fn() -> bool) ->
     }
     if !staging.join("manifest.json").is_file() {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err("manifest.json is not at the top of the extension's zip".into());
+        return Err(crate::i18n::tx("manifest.json is not at the top of the extension's zip", "manifest.json is not at the top of the extension's zip").into());
     }
     let target = dir.join(EXTENSION_DIR);
     if let Err(e) = replace_extension(&staging, &target, |from, to| std::fs::rename(from, to)) {
@@ -640,9 +704,9 @@ fn unpack_extension(dir: &Path, file: &FileRef, cancelled: &dyn Fn() -> bool) ->
 
 /// Puts the browser extension of `info` ready in its folder ([`extension_dir`]): downloaded, checked, unpacked. Blocking.
 pub fn install_extension(info: &AddonInfo, cancelled: &dyn Fn() -> bool) -> Result<PathBuf, String> {
-    let file = info.extension.as_ref().ok_or_else(|| format!("{} has no browser extension in the list", info.name))?;
-    let ext = extension_dir(&info.id).ok_or("no folder for add-ons")?;
-    let dir = ext.parent().ok_or("no folder for add-ons")?;
+    let file = info.extension.as_ref().ok_or_else(|| crate::i18n::tx("{name} has no browser extension in the list", "{name} has no browser extension in the list").replace("{name}", &info.name))?;
+    let ext = extension_dir(&info.id).ok_or(crate::i18n::tx("no folder for add-ons", "no folder for add-ons"))?;
+    let dir = ext.parent().ok_or(crate::i18n::tx("no folder for add-ons", "no folder for add-ons"))?;
     unpack_extension(dir, file, cancelled)
 }
 
@@ -749,7 +813,7 @@ pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
         let mut v = Vec::new();
         resp.into_body().into_reader().take(max + 1).read_to_end(&mut v).map_err(|e| e.to_string())?;
         if v.len() as u64 > max {
-            return Err(format!("the list is larger than {} MB", max >> 20));
+            return Err(crate::i18n::tx("the list is larger than {n} MB", "the list is larger than {n} MB").replace("{n}", &(max >> 20).to_string()));
         }
         Ok(v)
     } else {
@@ -864,7 +928,7 @@ struct Sink<'a> {
 impl Sink<'_> {
     fn take(&mut self, bytes: &[u8]) -> Result<(), String> {
         if self.done + bytes.len() as u64 > DOWNLOAD_MAX {
-            return Err("the file is too large".into());
+            return Err(crate::i18n::tx("the file is too large", "the file is too large").into());
         }
         std::io::Write::write_all(&mut self.out, bytes).map_err(|e| e.to_string())?;
         self.hash.update(bytes);
@@ -913,8 +977,8 @@ fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled:
     };
     match (resp.status().as_u16(), from) {
         (200, 0) => {}
-        (206, _) if resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).is_none_or(|v| starts_at(v, from)) => {}
-        // (another part than the one asked for: all of it again)
+        (206, _) if resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).is_some_and(|v| starts_at(v, from)) => {}
+        // (another part than the one asked for, or missing Content-Range: all of it again)
         (206, _) => {
             sink.restart()?;
             return Ok(Got::Cut("the server sent another part of the file".into()));
@@ -1011,12 +1075,14 @@ fn package_layout(staging: &Path, id: &str, version: &str, arch: &str) -> (PathB
 /// Installs (or updates to) `info`'s version for this machine: download, SHA-256 check, unpack beside any older version, switch
 /// `installed.json`, remove the older versions. Blocking.
 pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn() -> bool) -> Result<Installed, String> {
-    let file = info.file().ok_or_else(|| format!("no {} build of {}", arch(), info.name))?;
+    let file = info.file().ok_or_else(|| crate::i18n::tx("no {arch} build of {name}", "no {arch} build of {name}").replace("{arch}", arch()).replace("{name}", &info.name))?;
     if !valid_version(&info.version) {
-        return Err(format!("the list names a version that is no plain version: {:?}", info.version));
+        return Err(crate::i18n::tx("the list names a version that is no plain version: {detail}", "the list names a version that is no plain version: {detail}").replace("{detail}", &format!("{:?}", info.version)));
     }
-    let dir = dir_of(&info.id).ok_or("no folder for add-ons")?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dir = dir_of(&info.id).ok_or(crate::i18n::tx("no folder for add-ons", "no folder for add-ons"))?;
+    // (each step names its file or folder: a bare "Access is denied (os error 5)" did not say which one refused, issue 7558)
+    let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    std::fs::create_dir_all(&dir).map_err(|e| at(&dir, e))?;
     let zip = dir.join(".download.zip");
     let total = file.size;
     let got = download(&file.url, &zip, total, &|n| progress(n, total), cancelled);
@@ -1032,7 +1098,7 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     };
     if !sha.eq_ignore_ascii_case(file.sha256.trim()) {
         let _ = std::fs::remove_file(&zip);
-        return Err("the download is not the file the list names (its SHA-256 differs): it was not installed".into());
+        return Err(crate::i18n::tx("the download is not the file the list names (its SHA-256 differs): it was not installed", "the download is not the file the list names (its SHA-256 differs): it was not installed").into());
     }
     let staging = dir.join(format!(".{}.tmp", info.version));
     let _ = std::fs::remove_dir_all(&staging);
@@ -1040,7 +1106,7 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     let _ = std::fs::remove_file(&zip);
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(e.to_string());
+        return Err(format!("{}: {e}", staging.display()));
     }
     let (package, exe) = package_layout(&staging, &info.id, &info.version, arch());
     if !program_file(&package, &info.id, &exe) {
@@ -1048,16 +1114,18 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
         if info.id == "hyperdrive" {
             return Err(crate::t!("hyperdrive paketinde rclone.exe eksik veya boş.").into());
         }
-        return Err(format!("{exe} is not in the zip"));
+        return Err(crate::i18n::tx("{name} is not in the zip", "{name} is not in the zip").replace("{name}", &exe));
     }
     let target = dir.join(&info.version);
     let _ = std::fs::remove_dir_all(&target);
-    std::fs::rename(&package, &target).map_err(|e| e.to_string())?;
+    std::fs::rename(&package, &target).map_err(|e| at(&target, e))?;
     if package != staging {
         let _ = std::fs::remove_dir_all(&staging);
     }
-    let now = Installed { version: info.version.clone(), exe };
-    std::fs::write(dir.join(INSTALLED), serde_json::to_vec_pretty(&now).unwrap_or_default()).map_err(|e| e.to_string())?;
+    let old_name = link_name(&info.id);
+    let now = Installed { version: info.version.clone(), exe, name: Some(info.name.clone()) };
+    let record = dir.join(INSTALLED);
+    std::fs::write(&record, serde_json::to_vec_pretty(&now).unwrap_or_default()).map_err(|e| at(&record, e))?;
     if !keeps_own_folder() {
         point_current(&dir, &now.version);
     }
@@ -1078,7 +1146,10 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     {
         log::warn!("add-on {}: its browser extension was not brought up to {}: {e}", info.id, info.version);
     }
-    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    changed();
+    if let (Some(from), Some(to)) = (old_name, link_name(&info.id)) {
+        rename_entries(&from, &to);
+    }
     // (the Start menu entry names the version's folder: it follows the new one)
     sync_start_entries();
     Ok(now)
@@ -1086,15 +1157,26 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
 
 /// Removes `id` (its folder; its own data elsewhere stays).
 pub fn remove(id: &str) -> Result<(), String> {
-    let dir = dir_of(id).ok_or("no folder for add-ons")?;
+    let dir = dir_of(id).ok_or(crate::i18n::tx("no folder for add-ons", "no folder for add-ons"))?;
     // (with its browser extension, which may still be in rustyfiles' own folder: see [`extension_dir`])
     if let Some(old) = old_root().map(|r| r.join(id)).filter(|o| *o != dir && o.is_dir()) {
         let _ = std::fs::remove_dir_all(old);
     }
+    let name = link_name(id);
     let r = std::fs::remove_dir_all(&dir).map_err(|e| e.to_string());
-    sync_start_entries();
-    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(name) = name {
+        // (with no settings file yet the shortcuts still go: a removed add-on leaves none behind)
+        sync_entry(id, &name, crate::settings::Settings::load_readonly().is_none_or(|s| s.addons_in_start));
+    }
+    changed();
     r
+}
+
+/// An add-on came, went or moved. Called where that was done, off the interface thread: RustyTree's row in the menus is looked at
+/// again here, because a menu that opens must not ask the disk.
+fn changed() {
+    crate::ctx_menu::find_rustytree();
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Bumped when an add-on was installed, updated or removed: what shows an add-on's place (the sidebar's HyperDownload row) looks again.
@@ -1245,22 +1327,25 @@ mod tests {
     }
 
     #[test]
-    fn a_start_menu_entry_names_each_windowed_add_on_once() {
-        assert!(
-            super::IN_START.contains(&("rustywallpaper", "RustyWallpaper")),
-            "installing RustyWallpaper from the add-ons page leaves a Start menu shortcut"
-        );
-        assert!(
-            super::IN_START.contains(&("atonacht", "Atonacht")),
-            "installing Atonacht from the add-ons page leaves a Start menu shortcut"
-        );
-        for (i, (id, name)) in super::IN_START.iter().enumerate() {
-            assert!(!super::IN_START[i + 1..].iter().any(|(o, _)| o == id), "duplicate id {id}");
-            assert!(
-                !super::IN_START[i + 1..].iter().any(|(_, n)| n.eq_ignore_ascii_case(name)),
-                "two add-ons would rewrite one shortcut: {name}"
-            );
+    fn a_shortcut_has_the_add_ons_name_when_that_can_be_a_file_name() {
+        assert_eq!(super::link_name_of("wyspa", Some("Ripple Island")), "Ripple Island");
+        assert_eq!(super::link_name_of("wyspa", None), "wyspa", "installed before the name was kept");
+        for bad in ["", " ", r"..\..\Startup\x", "a/b", "a:b", "a?", "a."] {
+            assert_eq!(super::link_name_of("x", Some(bad)), "x", "{bad:?}");
         }
+        let old: super::Installed = serde_json::from_str(r#"{"version":"0.1.0","exe":"wyspa.exe"}"#).unwrap();
+        assert_eq!(old.name, None);
+    }
+
+    #[test]
+    fn no_two_listed_add_ons_share_a_shortcut() {
+        let list: super::Manifest = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json")).unwrap()).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for a in list.addons.iter().filter(|a| super::opens(&a.id)) {
+            assert_eq!(super::link_name_of(&a.id, Some(&a.name)), a.name, "{}: its name can't be a file name", a.id);
+            assert!(seen.insert(a.name.to_lowercase()), "two add-ons would rewrite one shortcut: {}", a.name);
+        }
+        assert!(!super::opens("hyperdownload") && !super::opens("hyperdrive"));
     }
 
     /// hypertask issue 42: a shortcut of the user's own through `current` opens the new version after an update, and removing the
@@ -1484,7 +1569,12 @@ mod tests {
                 let from = if continues { asked.min(body.len()) } else { 0 };
                 let rest = &body[from..];
                 let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
-                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len());
+                let range = if from > 0 {
+                    format!("Content-Range: bytes {from}-{}/{}\r\n", body.len().saturating_sub(1), body.len())
+                } else {
+                    String::new()
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n", rest.len());
                 let _ = stream.write_all(&rest[..rest.len().min(chunk)]);
                 let _ = stream.flush();
                 if !stall.is_zero() && rest.len() > chunk {
@@ -1556,6 +1646,61 @@ mod tests {
         assert_eq!(std::fs::read(target.join("manifest.json")).unwrap(), b"old version");
         assert!(!base.join(".extension.old").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_extension_restore_keeps_both_errors_and_the_path() {
+        let base = scratch_file("extension-restore-error");
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("extension");
+        let staging = base.join(".extension.tmp");
+        let backup = base.join(".extension.old");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        let mut renames = 0;
+        let result = replace_extension(&staging, &target, |from, to| {
+            renames += 1;
+            match renames {
+                2 => Err(std::io::Error::other("install error {path}")),
+                3 => Err(std::io::Error::other("restore error {e}")),
+                _ => std::fs::rename(from, to),
+            }
+        }).unwrap_err();
+        assert!(result.contains("install error {path}"), "{result}");
+        assert!(result.contains("restore error {e}"), "{result}");
+        assert!(result.contains(&backup.display().to_string()), "{result}");
+        assert!(backup.is_dir() && staging.is_dir() && !target.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extension_replacement_refuses_to_overwrite_an_existing_backup() {
+        let base = scratch_file("extension-refuse-existing");
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("extension");
+        let staging = base.join(".extension.tmp");
+        let backup = base.join(".extension.old");
+        for (folder, content) in [(&target, "current"), (&staging, "new"), (&backup, "previous")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("manifest.json"), content).unwrap();
+        }
+        let error = replace_extension(&staging, &target, |_, _| panic!("nothing may be renamed")).unwrap_err();
+        assert!(error.contains(&backup.display().to_string()), "{error}");
+        for (folder, content) in [(&target, "current"), (&staging, "new"), (&backup, "previous")] {
+            assert_eq!(std::fs::read_to_string(folder.join("manifest.json")).unwrap(), content);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_unavailable_build_keeps_the_name_verbatim() {
+        let m: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"Example {arch}","version":"1","license":"MIT","source":"","files":{}}]}"#).unwrap();
+        let info = &m.addons[0];
+        let err = install(info, &|_, _| {}, &|| false).unwrap_err();
+        assert!(err.contains("Example {arch}"), "{err}");
+        assert!(err.contains(arch()), "{err}");
+        let err = install_extension(info, &|| false).unwrap_err();
+        assert!(err.contains("Example {arch}"), "{err}");
     }
 
     #[test]
@@ -1641,6 +1786,31 @@ mod tests {
         assert!(download(&url, &to, 100_000, &|_| {}, &|| false).is_err());
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1 + DRY_TRIES);
         let _ = std::fs::remove_file(&to);
+    }
+
+    #[test]
+    fn a_partial_response_without_content_range_is_not_trusted() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/addon.zip", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while lines.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let _ = write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd");
+            let _ = stream.flush();
+        });
+        let to = scratch_file("no-range.zip");
+        let out = std::fs::File::create(&to).unwrap();
+        let mut sink = Sink { out, hash: Sha256::new(), done: 50, progress: &|_| {} };
+        let res = fetch(&url, &mut sink, std::time::Duration::from_secs(5), &|| false);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&to);
+        assert!(matches!(res, Ok(Got::Cut(_))), "expected restart on 206 without Content-Range");
+        assert_eq!(sink.done, 0, "sink must restart when Content-Range is missing");
     }
 
     #[test]

@@ -67,6 +67,18 @@ fn radio_of_adapter() -> Option<Radio> {
     BluetoothAdapter::GetDefaultAsync().ok()?.join().ok()?.GetRadioAsync().ok()?.join().ok()
 }
 
+/// What Windows answers when it is asked for the radios, for the log: "no such radio" alone did not tell an error from an empty list
+/// or from a list without this one (issue 7755: a laptop whose Bluetooth works).
+fn listing() -> String {
+    match Radio::GetRadiosAsync().and_then(|op| op.join()) {
+        Ok(all) => {
+            let kinds: Vec<String> = all.into_iter().map(|r| r.Kind().map_or_else(|e| format!("? {e}"), |k| k.0.to_string())).collect();
+            format!("Windows lists {} radios, kinds [{}]", kinds.len(), kinds.join(", "))
+        }
+        Err(e) => format!("Windows' list of radios failed: {e}"),
+    }
+}
+
 /// `ask` up to `tries` times, `wait` apart, until it finds something: a failed or empty listing is asked again before its
 /// answer is believed (see [`find`]).
 fn asked_again<T>(tries: u32, wait: Duration, mut ask: impl FnMut() -> Option<T>) -> Option<T> {
@@ -107,7 +119,7 @@ pub fn set_blocking(kind: Kind, on: bool) -> Result<(), String> {
         Ok(access) => allowed(access, "access to the radios")?,
         Err(e) => log::debug!("radio: the access question was not answered ({e}); switching without it"),
     }
-    let radio = find(kind).ok_or("the machine has no such radio")?;
+    let radio = find(kind).ok_or_else(|| format!("the machine has no such radio ({})", listing()))?;
     let answer = radio.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|op| op.join()).map_err(|e| e.to_string())?;
     allowed(answer, "the switch")
 }

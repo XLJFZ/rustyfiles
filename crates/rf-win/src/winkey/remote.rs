@@ -6,12 +6,17 @@
 //!
 //! HOW SURE EACH SIGNAL IS
 //! * `mstsc.exe` (Remote Desktop Connection), `msrdc.exe` and `msrdcw.exe` (the Microsoft Remote Desktop / RDP client of Windows 11
-//!   and the store): the program's file name. Reliable, nothing else runs under those names.
+//!   and the store), and virtual machine clients (`vmware.exe`, `vmplayer.exe`, `vmware-vmrc.exe`, `vmware-view.exe`, `vmware-kvm.exe`,
+//!   `vmware-remotemks.exe`, `mkssandbox.exe`, `virtualboxvm.exe`, `vmconnect.exe`): the program's file name. Reliable, nothing else
+//!   runs under those names, and their own keyboard hooks/capture handle Alt+Tab and the Windows key while in front.
 //! * Chrome Remote Desktop has no window of its own on the controlling PC: the session is a tab of the browser (or its installed
 //!   app window), and the window's title is the tab's title, which Chrome Remote Desktop sets to "<computer> - Chrome Remote
 //!   Desktop". So the signal is a browser program plus that title. Good while the tab is the active one (which is exactly when keys
 //!   reach it); it also matches the service's own page before a connection is made, where leaving Alt+Tab to Windows is harmless.
 //!   Not seen on a live session here: the title comes from the service's page and the reporter's report, not from a capture.
+//! * RustDesk, AnyDesk and TeamViewer show the remote computer, their own address book and, on the controlled PC, a "you are being
+//!   controlled" window from one and the same program. Only a window over the whole monitor is surely the remote computer
+//!   (issue 7598), so in a smaller window the keys stay ours. Not tried on a live session here.
 //! * `remoting_*` / `remote_assistance_host*` programs (the host side of Chrome Remote Desktop, when it is used on the same PC).
 
 use std::sync::Mutex;
@@ -19,8 +24,24 @@ use std::sync::Mutex;
 /// The browsers Chrome Remote Desktop can run in.
 const BROWSERS: &[&str] = &["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "chromium.exe"];
 
-/// Remote-desktop clients known by their program's file name alone.
-const CLIENTS: &[&str] = &["mstsc.exe", "msrdc.exe", "msrdcw.exe"];
+/// Remote-desktop and virtual-machine clients known by their program's file name alone.
+const CLIENTS: &[&str] = &[
+    "mstsc.exe",
+    "msrdc.exe",
+    "msrdcw.exe",
+    "vmware.exe",
+    "vmplayer.exe",
+    "vmware-vmrc.exe",
+    "vmware-view.exe",
+    "vmware-kvm.exe",
+    "vmware-remotemks.exe",
+    "mkssandbox.exe",
+    "virtualboxvm.exe",
+    "vmconnect.exe",
+];
+
+/// Remote-desktop programs whose window is the remote computer for sure only when it covers the monitor (see above).
+const FULL_SCREEN_CLIENTS: &[&str] = &["rustdesk.exe", "anydesk.exe", "teamviewer.exe"];
 
 /// The part of a tab's title that marks a Chrome Remote Desktop session or its page.
 const CRD_TITLE: &str = "chrome remote desktop";
@@ -29,6 +50,7 @@ const CRD_TITLE: &str = "chrome remote desktop";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExeKind {
     RemoteClient,
+    FullScreenClient,
     Browser,
     Other,
 }
@@ -41,6 +63,9 @@ fn classify_exe(exe: &str) -> ExeKind {
     if CLIENTS.contains(&file.as_str()) || file.starts_with("remoting_") || file.starts_with("remote_assistance_host") {
         return ExeKind::RemoteClient;
     }
+    if FULL_SCREEN_CLIENTS.contains(&file.as_str()) {
+        return ExeKind::FullScreenClient;
+    }
     if BROWSERS.contains(&file.as_str()) {
         return ExeKind::Browser;
     }
@@ -51,10 +76,12 @@ fn title_is_crd(title: &str) -> bool {
     title.to_ascii_lowercase().contains(CRD_TITLE)
 }
 
-/// Pure decision: is the window of program `exe` (file name or full path) with window title `title` a remote-desktop client?
-pub fn is_remote_client(exe: &str, title: &str) -> bool {
+/// Pure decision: is the window of program `exe` (file name or full path) with window title `title`, over the whole monitor or not,
+/// a remote-desktop client?
+pub fn is_remote_client(exe: &str, title: &str, full_screen: bool) -> bool {
     match classify_exe(exe) {
         ExeKind::RemoteClient => true,
+        ExeKind::FullScreenClient => full_screen,
         ExeKind::Browser => title_is_crd(title),
         ExeKind::Other => false,
     }
@@ -106,6 +133,7 @@ impl ForegroundCache {
         };
         match kind {
             ExeKind::RemoteClient => true,
+            ExeKind::FullScreenClient => false,
             ExeKind::Browser => title_is_crd(&read_title()),
             ExeKind::Other => false,
         }
@@ -160,6 +188,8 @@ pub fn foreground_is_remote_client() -> bool {
         };
         match kind {
             ExeKind::RemoteClient => true,
+            // (asked at every tick: the same window goes in and out of full screen)
+            ExeKind::FullScreenClient => crate::dock::fullscreen::foreground_is_fullscreen(),
             ExeKind::Browser => {
                 let mut t = [0u16; 256];
                 let len = GetWindowTextW(h, &mut t);
@@ -177,30 +207,57 @@ mod tests {
 
     #[test]
     fn the_windows_remote_desktop_clients_are_known_by_their_program() {
-        assert!(is_remote_client(r"C:\Windows\System32\mstsc.exe", ""));
-        assert!(is_remote_client(r"C:\Program Files\Remote Desktop\msrdc.exe", "PC - Remote Desktop"));
-        assert!(is_remote_client("MSRDCW.EXE", ""));
+        assert!(is_remote_client(r"C:\Windows\System32\mstsc.exe", "", false));
+        assert!(is_remote_client(r"C:\Program Files\Remote Desktop\msrdc.exe", "PC - Remote Desktop", false));
+        assert!(is_remote_client("MSRDCW.EXE", "", false));
+    }
+
+    #[test]
+    fn virtual_machine_clients_are_known_by_their_program() {
+        for exe in [
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmware.exe",
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmplayer.exe",
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmware-kvm.exe",
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmware-remotemks.exe",
+            r"C:\Program Files (x86)\VMware\VMware Workstation\x64\mksSandbox.exe",
+            "vmware-vmrc.exe",
+            "VMWARE-VIEW.EXE",
+            r"C:\Program Files\Oracle\VirtualBox\VirtualBoxVM.exe",
+            r"C:\Windows\System32\vmconnect.exe",
+        ] {
+            assert!(is_remote_client(exe, "", false), "{exe}");
+        }
+        assert!(!is_remote_client(r"C:\Program Files\Oracle\VirtualBox\VirtualBox.exe", "", true), "manager UI is not a VM console");
     }
 
     #[test]
     fn chrome_remote_desktop_is_a_browser_window_with_its_title() {
-        assert!(is_remote_client(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "OFFICE-PC - Chrome Remote Desktop"));
-        assert!(is_remote_client("msedge.exe", "chrome remote desktop"));
-        assert!(!is_remote_client("chrome.exe", "Wikipedia - Google Chrome"), "an ordinary tab keeps Alt+Tab ours");
-        assert!(!is_remote_client("notepad.exe", "Chrome Remote Desktop notes.txt"), "the title alone is not enough");
+        assert!(is_remote_client(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "OFFICE-PC - Chrome Remote Desktop", false));
+        assert!(is_remote_client("msedge.exe", "chrome remote desktop", false));
+        assert!(!is_remote_client("chrome.exe", "Wikipedia - Google Chrome", false), "an ordinary tab keeps Alt+Tab ours");
+        assert!(!is_remote_client("notepad.exe", "Chrome Remote Desktop notes.txt", false), "the title alone is not enough");
     }
 
     #[test]
     fn the_host_side_programs_of_chrome_remote_desktop_count() {
-        assert!(is_remote_client(r"C:\Program Files (x86)\Google\Chrome Remote Desktop\130.0\remoting_desktop.exe", ""));
-        assert!(is_remote_client("remote_assistance_host_uiaccess.exe", ""));
+        assert!(is_remote_client(r"C:\Program Files (x86)\Google\Chrome Remote Desktop\130.0\remoting_desktop.exe", "", false));
+        assert!(is_remote_client("remote_assistance_host_uiaccess.exe", "", false));
+    }
+
+    #[test]
+    fn a_program_that_is_more_than_the_remote_computer_counts_only_over_the_whole_monitor() {
+        for exe in [r"C:\Program Files\RustDesk\rustdesk.exe", "AnyDesk.exe", "TeamViewer.exe"] {
+            assert!(is_remote_client(exe, "", true), "{exe}");
+            assert!(!is_remote_client(exe, "", false), "{exe}: its address book leaves the Windows key ours");
+        }
+        assert!(!is_remote_client("game.exe", "", true), "any other full-screen program keeps our Start");
     }
 
     #[test]
     fn other_programs_and_empty_names_are_not_remote_clients() {
-        assert!(!is_remote_client("", "Chrome Remote Desktop"));
-        assert!(!is_remote_client(r"C:\Windows\explorer.exe", ""));
-        assert!(!is_remote_client("rustyfiles.exe", "Remote Desktop"));
+        assert!(!is_remote_client("", "Chrome Remote Desktop", false));
+        assert!(!is_remote_client(r"C:\Windows\explorer.exe", "", false));
+        assert!(!is_remote_client("rustyfiles.exe", "Remote Desktop", false));
     }
 
     #[test]

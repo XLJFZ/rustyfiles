@@ -104,6 +104,10 @@ impl LookManager {
         if m.active.is_some_and(|h| !alive.contains(&h)) {
             m.active = None;
         }
+        // no preview is left to take keys from the list (closed, or pinned)
+        if m.active.is_none() {
+            app::tell_keys(Vec::new());
+        }
         rf_win::look::hook::set_own_windows(hwnds);
     }
 
@@ -214,6 +218,20 @@ impl LookManager {
         }
     }
 
+    /// Space on a two-file comparison: close when that same pair is already visible on screen,
+    /// otherwise open or switch the preview to compare them (and raise it if covered or minimized).
+    pub fn toggle_compare(left: PathBuf, right: PathBuf, cx: &mut App) {
+        let (left, right) = (native(left), native(right));
+        let same_pair = Self::with_active(cx, |v, _, _| v.path == left && v.other.as_ref() == Some(&right)).unwrap_or(false);
+        match compare_toggle_action(Self::toggle_action_for(cx), same_pair) {
+            ToggleAction::Close => Self::close(cx),
+            ToggleAction::Open | ToggleAction::Raise => {
+                system::app_source(cx);
+                Self::compare(left, right, cx);
+            }
+        }
+    }
+
     /// Two files side by side (Space on two selected files in rustyfiles): in the open window,
     /// else in a new one.
     pub fn compare(left: PathBuf, right: PathBuf, cx: &mut App) {
@@ -221,12 +239,17 @@ impl LookManager {
         let (left, right) = (native(left), native(right));
         let focus_on_open = cx.global::<LookSettings>().look_focus_on_open;
         if Self::with_active(cx, |v, w, cx| {
-            v.set_pair(left.clone(), right.clone(), w, cx);
+            if v.path != left || v.other.as_ref() != Some(&right) {
+                v.set_pair(left.clone(), right.clone(), w, cx);
+            }
             if focus_on_open {
                 w.activate_window();
             }
             if !v.topmost {
                 rf_win::look::win::raise_without_focus(v.hwnd);
+            } else if rf_win::window::is_minimized(v.hwnd) {
+                rf_win::look::win::raise_without_focus(v.hwnd);
+                rf_win::look::win::set_topmost(v.hwnd, true);
             }
         })
         .is_some()
@@ -262,6 +285,11 @@ impl LookManager {
 
     pub fn reload(cx: &mut App) {
         Self::with_active(cx, |v, w, cx| v.reload(w, cx));
+    }
+
+    /// A key the list passed on (`Msg::Key`).
+    pub fn key(key: &str, cx: &mut App) {
+        Self::with_active(cx, |v, w, cx| v.viewer_key(key, w, cx));
     }
 
     pub fn fullscreen(cx: &mut App) {
@@ -392,6 +420,16 @@ pub enum ToggleAction {
     Close,
 }
 
+/// Pure decision for Space on a two-file comparison: close only when that same pair is already visible;
+/// otherwise open or switch/raise the preview to show the pair.
+fn compare_toggle_action(action: ToggleAction, same_pair: bool) -> ToggleAction {
+    match action {
+        ToggleAction::Close if same_pair => ToggleAction::Close,
+        ToggleAction::Close | ToggleAction::Raise => ToggleAction::Raise,
+        ToggleAction::Open => ToggleAction::Open,
+    }
+}
+
 /// Pure decision for [`LookManager::toggle_action_for`].
 fn toggle_action(
     open: bool,
@@ -465,7 +503,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Toggle, ToggleAction, rects_overlap, toggle_action, toggle_membership};
+    use super::{Toggle, ToggleAction, compare_toggle_action, rects_overlap, toggle_action, toggle_membership};
 
     fn id(n: &u64) -> u64 {
         *n
@@ -524,5 +562,17 @@ mod tests {
         assert_eq!(toggle_action(true, false, false, Some(true), overlapping, front), ToggleAction::Close);
         assert_eq!(toggle_action(true, false, true, None, overlapping, front), ToggleAction::Close);
         assert_eq!(toggle_action(true, false, false, None, overlapping, front), ToggleAction::Close);
+    }
+
+    #[test]
+    fn compare_toggle_closes_only_when_that_same_pair_is_visible() {
+        assert_eq!(compare_toggle_action(ToggleAction::Open, false), ToggleAction::Open);
+        // Covered or minimized preview raises to compare (whether previously showing a single file or the same pair).
+        assert_eq!(compare_toggle_action(ToggleAction::Raise, false), ToggleAction::Raise);
+        assert_eq!(compare_toggle_action(ToggleAction::Raise, true), ToggleAction::Raise);
+        // Visible preview showing a single file (e.g. the 3rd file before deselecting it) or another pair switches to the new pair.
+        assert_eq!(compare_toggle_action(ToggleAction::Close, false), ToggleAction::Raise);
+        // Visible preview already showing that same pair closes on Space.
+        assert_eq!(compare_toggle_action(ToggleAction::Close, true), ToggleAction::Close);
     }
 }

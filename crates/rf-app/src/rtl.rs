@@ -212,6 +212,13 @@ pub fn widened(from: f32, to: f32, rtl: bool) -> f32 {
     if rtl { from - to } else { to - from }
 }
 
+/// How far along a row of columns a sideways scroll by `x` goes. The scroll's direction is never mirrored (`x` above 0 moves what is
+/// shown to the right), and right to left the later columns are to the left, so moving to the right goes on to them. `turned`: a
+/// wheel turned with Shift, which goes on or back and not to a side, so it is the same in both.
+pub fn scrolled_along(x: f32, turned: bool, rtl: bool) -> f32 {
+    if rtl && !turned { x } else { -x }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +238,16 @@ mod tests {
         assert_eq!(widened(100., 140., false), 40.);
         assert_eq!(widened(100., 60., true), 40.);
         assert_eq!(widened(100., 140., true), -40.);
+    }
+
+    #[test]
+    fn a_sideways_scroll_moves_the_columns_with_the_fingers_in_both_directions() {
+        assert_eq!(scrolled_along(-40., false, false), 40., "to the left: on to the later columns, which are to the right");
+        assert_eq!(scrolled_along(40., false, true), 40., "right to left they are to the left");
+        assert_eq!(scrolled_along(-40., false, true), -40.);
+        for rtl in [false, true] {
+            assert_eq!(scrolled_along(-40., true, rtl), 40., "Shift and the wheel towards you goes on");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The controller against a pretend desktop. Each way of LOSING the taskbar, and each way of getting it back, is a named test.
 
-use crate::tbctl::{Controller, FIGHT_MOST, RESPAWN_BACKOFF_MS, RESTORE_RETRY_BASE_MS, RESTORE_RETRY_LIMIT, Status};
+use crate::tbctl::{Controller, FIGHT_MOST, RESPAWN_BACKOFF_MS, RESTORE_RETRY_BASE_MS, RESTORE_RETRY_LIMIT, RESTORE_RETRY_MAX_MS, Status};
 use crate::tbfakes::*;
 use crate::tbmodel::{GuardStatus, HideRecord, PRIMARY, Refusal, SECONDARY, Target};
 
@@ -667,6 +667,32 @@ fn the_retries_wait_longer_each_time_and_stop_after_the_limit_with_the_guard_sti
     assert!(!c.restore_pending(), "gave up");
     assert_eq!(tries, RESTORE_RETRY_LIMIT, "{:?}", w.calls);
     assert!(w.state.hidden_taskbar().is_some() && !w.guard_done && w.guard_running, "the record and the guard are what is left");
+}
+
+#[test]
+fn retries_keep_going_past_the_limit_when_no_guard_is_confirmed() {
+    let (mut c, mut w) = (ctl(), world());
+    on(&mut c, &mut w);
+    w.guard_running = false;
+    w.show_fails = vec![0x1002];
+    c.tick(&mut w);
+    assert_eq!(c.guard_status(), GuardStatus::Lost);
+    assert!(c.restore_pending());
+    c.quit(&mut w);
+    assert!(c.restore_pending());
+    for i in 0..RESTORE_RETRY_LIMIT + 3 {
+        let before = w.count("show:1002");
+        w.now += RESTORE_RETRY_MAX_MS;
+        c.tick(&mut w);
+        assert_eq!(w.count("show:1002"), before + 1, "retry {i} ran past the limit");
+        assert!(c.restore_pending(), "keeps retrying without a confirmed guard at retry {i}");
+    }
+    w.show_fails.clear();
+    w.now += RESTORE_RETRY_MAX_MS;
+    c.tick(&mut w);
+    assert!(!c.restore_pending());
+    assert_eq!(visible_handles(&w.desktop), vec![0x1001, 0x1002]);
+    assert!(w.state.hidden_taskbar().is_none() && !w.state.pending_restore());
 }
 
 #[test]

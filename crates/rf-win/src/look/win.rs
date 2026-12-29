@@ -4,9 +4,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetCursorPos, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, IsZoomed, MINMAXINFO, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_STYLE, WM_GETMINMAXINFO, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    CreateWindowExW, GW_HWNDPREV, GWL_EXSTYLE, GWLP_HWNDPARENT, GetCursorPos, GetWindow, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST,
+    IsIconic, IsZoomed, MINMAXINFO, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_STYLE, WM_GETMINMAXINFO, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::PCWSTR;
 
@@ -68,6 +68,30 @@ pub fn raise_without_focus(hwnd: isize) {
         let _ = SetWindowPos(h(hwnd), Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
         let _ = SetWindowPos(h(hwnd), Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
     }
+}
+
+/// Puts `popup` directly above `base` when it is under it, and says whether it was. A window made by another thread belongs above the one that owns it, but
+/// Windows can leave it below when the owner is raised at that very moment ([`raise_without_focus`]).
+pub fn put_above(popup: isize, base: isize) -> bool {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    unsafe {
+        let next_up = |w: HWND| GetWindow(w, GW_HWNDPREV).ok();
+        if std::iter::successors(next_up(h(base)), |w| next_up(*w)).any(|w| w == h(popup)) {
+            return false;
+        }
+        let topmost = |w: HWND| GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
+        match next_up(h(base)) {
+            Some(over) if topmost(over) == topmost(h(base)) => {
+                let _ = SetWindowPos(h(popup), Some(over), 0, 0, 0, 0, flags);
+            }
+            // (nothing of its own kind is over `base`: directly above it is the top of them)
+            _ if topmost(h(base)) => {
+                let _ = SetWindowPos(h(popup), Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
+            _ => raise_without_focus(popup),
+        }
+    }
+    true
 }
 
 /// Pencereyi mantıksal dikdörtgene taşır (`scale`: pencerenin DPI ölçeği).
@@ -260,6 +284,30 @@ mod tests {
         let name = me.file_name().unwrap().to_string_lossy().into_owned();
         assert!(super::process_running(&name));
         assert!(!super::process_running("bu-surec-yok-123.exe"));
+    }
+
+    #[test]
+    fn a_window_under_another_is_put_directly_above_it() {
+        use super::{CreateWindowExW, GW_HWNDPREV, GetWindow, PCWSTR, put_above, set_topmost};
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, WS_POPUP};
+
+        // (never shown: the order holds hidden windows too)
+        let make = || unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
+        let (popup, base) = (make(), make());
+        let above = || std::iter::successors(Some(base), |w| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok()).any(|w| w == popup);
+        let mut seen = Vec::new();
+        for pinned in [false, true] {
+            set_topmost(base.0 as isize, pinned);
+            seen.push(above());
+            assert!(put_above(popup.0 as isize, base.0 as isize));
+            seen.push(above());
+            assert!(!put_above(popup.0 as isize, base.0 as isize), "nothing left to do");
+        }
+        unsafe {
+            let _ = DestroyWindow(popup);
+            let _ = DestroyWindow(base);
+        }
+        assert_eq!(seen, [false, true, false, true], "under it, above it, and the same when the base is kept on top");
     }
 
     #[test]

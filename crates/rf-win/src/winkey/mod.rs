@@ -13,14 +13,17 @@
 //! | `layer.rs` | the hook callback: swallow or pass each event, post what happened | no lock, no allocation, no logging, no COM, nothing that waits |
 //! | `shared.rs` | the atomics shared with the interface thread: settings, heartbeat, full-screen, resets | atomics only |
 //! | `queue.rs` | the ring through which the callback posts to the interface | one writer, one reader, never blocks |
-//! | `mask.rs` | the mask key: the ONE `SendInput` of the layer | virtual key 0xE8 only |
+//! | `mask.rs` | the mask key: the ONE `SendInput` of the layer | virtual key 0xE8 (and `Win up` on tap) |
 //! | `service.rs` | install, remove, heartbeat, notice a dropped hook, dispatcher thread | on the interface thread |
 //! | `fakes.rs` | stand-ins for tests and the windowless probe | send and read nothing |
 //!
-//! What it never does: register a hotkey, send any key other than the mask, log a key or save typing to disk, or swallow a Windows key,
-//! Alt or a modifier. The tests below scan the sources for the first four, each as its own test.
+//! What it never does: register a hotkey, send any key other than the mask (plus the matching `Win` key-up in the atomic tap batch),
+//! log a key or save typing to disk, or swallow Alt, a modifier, a Windows key press, or a Windows key release except on
+//! `WinOutcome::Tap` when `send_tap_mask` succeeds (replaced atomically by `[0xE8 down, 0xE8 up, Win up]`). The tests below scan the
+//! sources for the first four, each as its own test.
 
 pub mod fakes;
+pub mod keys;
 pub mod layer;
 pub mod machine;
 pub mod mask;
@@ -44,6 +47,7 @@ mod scans {
     /// (name, text) of every source of the layer, including the two switcher files it is built on.
     fn sources() -> Vec<(&'static str, &'static str)> {
         vec![
+            ("keys.rs", include_str!("keys.rs")),
             ("machine.rs", include_str!("machine.rs")),
             ("layer.rs", include_str!("layer.rs")),
             ("shared.rs", include_str!("shared.rs")),
@@ -91,9 +95,57 @@ mod scans {
         }
         assert_eq!(calls, vec![("mask.rs", 1)], "exactly one SendInput call, in mask.rs");
         let mask = code_of(include_str!("mask.rs"));
-        assert_eq!(mask.matches("wVk:").count(), 1, "one key is described");
-        assert!(mask.contains("wVk: VIRTUAL_KEY(MASK_VK)"), "and it is the mask key");
+        assert_eq!(mask.matches("    INPUT {").count(), 1, "one INPUT construction site in mask.rs");
+        assert_eq!(mask.matches("KEYBDINPUT {").count(), 1, "one KEYBDINPUT construction site in mask.rs");
+        assert_eq!(
+            mask.lines()
+                .filter(|l| !l.trim_start().starts_with("fn key_input("))
+                .map(|l| l.matches("INPUT {").count())
+                .sum::<usize>(),
+            2,
+            "no other INPUT construction site in mask.rs"
+        );
+        assert_eq!(mask.matches("wVk:").count(), 1, "one key field is described");
         assert_eq!(mask.matches("VIRTUAL_KEY(").count(), 1, "no other virtual key is built there");
+        assert!(mask.contains("if !matches!(win_vk, 0x5B | 0x5C)"), "win_vk must be validated to VK_LWIN / VK_RWIN");
+        let mut rest = mask.as_str();
+        let mut calls_checked = 0usize;
+        let mut win_up_seen = 0usize;
+        while let Some(at) = rest.find("key_input(") {
+            let tail = &rest[at + "key_input(".len()..];
+            if !rest[..at].trim_end().ends_with("fn") {
+                let mut depth = 1usize;
+                let end = tail
+                    .char_indices()
+                    .find_map(|(idx, ch)| {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return Some(idx);
+                                }
+                            }
+                            _ => {}
+                        }
+                        None
+                    })
+                    .expect("balanced key_input call");
+                let args: String = tail[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+                if args == "win_vk, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY" {
+                    win_up_seen += 1;
+                } else {
+                    assert!(
+                        args == "MASK_VK, KEYBD_EVENT_FLAGS(0)" || args == "MASK_VK, KEYEVENTF_KEYUP",
+                        "unexpected key_input args in mask.rs: {args}"
+                    );
+                }
+                calls_checked += 1;
+            }
+            rest = tail;
+        }
+        assert_eq!(calls_checked, 5, "all key_input calls in mask.rs are accounted for");
+        assert_eq!(win_up_seen, 1, "exactly one validated win_vk key-up in mask.rs");
     }
 
     #[test]
@@ -115,7 +167,7 @@ mod scans {
     fn the_hook_callback_files_do_not_log_at_all() {
         // the callback path: nothing here may call into the logger, which can take a lock and allocate
         for (name, text) in sources() {
-            if ["machine.rs", "layer.rs", "shared.rs", "queue.rs", "mask.rs", "hook.rs", "chord.rs"].contains(&name) {
+            if ["keys.rs", "machine.rs", "layer.rs", "shared.rs", "queue.rs", "mask.rs", "hook.rs", "chord.rs"].contains(&name) {
                 let code = code_of(text);
                 for banned in ["log::", "println!", "eprintln!", "dbg!"] {
                     assert!(!code.contains(banned), "{name} uses {banned}");
@@ -127,7 +179,7 @@ mod scans {
     #[test]
     fn the_hook_callback_files_have_no_allocation_no_locks_and_nothing_that_waits() {
         for (name, text) in sources() {
-            if !["machine.rs", "layer.rs", "shared.rs", "queue.rs", "mask.rs", "chord.rs"].contains(&name) {
+            if !["keys.rs", "machine.rs", "layer.rs", "shared.rs", "queue.rs", "mask.rs", "chord.rs"].contains(&name) {
                 continue;
             }
             let code = code_of(text);

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui::*;
 use rf_ui::{h_flex, v_flex};
 
-use crate::look::viewer::{Prepared, Probe, Viewer, looks_like_text};
+use crate::look::viewer::{Loaded, Prepared, Probe, Viewer, looks_like_text};
 use crate::t;
 
 const SHOW_MAX: usize = 256 << 10;
@@ -19,6 +19,23 @@ const INFO_CARD: &[&str] = &["exe", "dll", "sys", "ocx", "cpl", "scr", "drv", "e
 #[derive(Default)]
 pub struct HexViewer {
     view: Option<Entity<HexView>>,
+    loaded: Option<LoadedHex>,
+}
+
+struct LoadedHex {
+    bytes: Arc<Vec<u8>>,
+    stream: Option<&'static str>,
+    total: u64,
+    error: Option<String>,
+}
+
+fn load_hex(path: &Path) -> LoadedHex {
+    let (bytes, total, error) = match read_head(path) {
+        Ok((b, t)) => (b, t, None),
+        Err(e) => (Vec::new(), 0, Some(e.to_string())),
+    };
+    let stream = raw_video_stream(&bytes);
+    LoadedHex { bytes: Arc::new(bytes), stream, total, error }
 }
 
 impl Viewer for HexViewer {
@@ -38,9 +55,15 @@ impl Viewer for HexViewer {
             && rf_win::apppkg::kind_of(&f.path).is_none()
             && !f.head.starts_with(b"ELF")
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        Some(|f| Box::new(load_hex(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast::<LoadedHex>().ok().map(|l| *l);
+    }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
-        let path = f.path.clone();
-        self.view = Some(cx.new(|_| HexView::new(&path)));
+        let loaded = self.loaded.take().unwrap_or_else(|| load_hex(&f.path));
+        self.view = Some(cx.new(|_| HexView::from_loaded(loaded)));
         Prepared::new((980.0, 680.0), super::file_name(&f.path))
     }
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
@@ -48,6 +71,7 @@ impl Viewer for HexViewer {
     }
     fn cleanup(&mut self) {
         self.view = None;
+        self.loaded = None;
     }
 }
 
@@ -88,13 +112,8 @@ pub(crate) fn row_text(bytes: &[u8], row: usize) -> (String, String, String) {
 }
 
 impl HexView {
-    fn new(path: &Path) -> Self {
-        let (bytes, total, error) = match read_head(path) {
-            Ok((b, t)) => (b, t, None),
-            Err(e) => (Vec::new(), 0, Some(e.to_string())),
-        };
-        let stream = raw_video_stream(&bytes);
-        Self { bytes: Arc::new(bytes), stream, total, error, scroll: UniformListScrollHandle::new() }
+    fn from_loaded(loaded: LoadedHex) -> Self {
+        Self { bytes: loaded.bytes, stream: loaded.stream, total: loaded.total, error: loaded.error, scroll: UniformListScrollHandle::new() }
     }
 }
 
@@ -187,6 +206,12 @@ impl Render for HexView {
 
 #[cfg(test)]
 mod tests {
+    use super::{HexViewer, Probe, SHOW_MAX, Viewer};
+
+    fn probe(path: std::path::PathBuf) -> Probe {
+        Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
+    }
+
     #[test]
     fn rows_have_offset_hex_and_ascii() {
         let data: Vec<u8> = (0u8..20).chain(b"Hi!".iter().copied()).collect();
@@ -198,6 +223,45 @@ mod tests {
         assert_eq!(off, "00000010");
         assert_eq!(hex, "10 11 12 13 48 69 21");
         assert_eq!(ascii, "····Hi!");
+    }
+
+    #[test]
+    fn loader_reads_head_detects_stream_and_cleanup_clears_it() {
+        let path = std::env::temp_dir().join(format!("rf-hex-load-{}.bin", std::process::id()));
+        let mut data = vec![0u8, 0, 0, 1, 0x67, 0x64, 0x00];
+        data.resize(SHOW_MAX + 128, 0xAA);
+        std::fs::write(&path, &data).expect("write temp bin");
+
+        let mut viewer = HexViewer::default();
+        let loader = viewer.loader().expect("hex viewer has a loader");
+        viewer.take_loaded(loader(&probe(path.clone())));
+        let _ = std::fs::remove_file(&path);
+
+        let loaded = viewer.loaded.as_ref().expect("hex loaded");
+        assert_eq!(loaded.bytes.len(), SHOW_MAX);
+        assert_eq!(loaded.total, data.len() as u64);
+        assert_eq!(loaded.stream, Some("H.264"));
+        assert!(loaded.error.is_none());
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
+    }
+
+    #[test]
+    fn loader_reports_io_error_for_missing_file() {
+        let missing = std::env::temp_dir().join(format!("rf-hex-missing-{}.bin", std::process::id()));
+        let mut viewer = HexViewer::default();
+        let loader = viewer.loader().expect("hex viewer has a loader");
+        viewer.take_loaded(loader(&probe(missing)));
+
+        let loaded = viewer.loaded.as_ref().expect("hex loaded");
+        assert!(loaded.error.is_some());
+        assert!(loaded.bytes.is_empty());
+        assert_eq!(loaded.total, 0);
+        assert_eq!(loaded.stream, None);
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
     }
 }
 

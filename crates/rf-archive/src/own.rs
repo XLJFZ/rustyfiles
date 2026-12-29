@@ -2,6 +2,7 @@
 //! low priority and are written straight to their final files; the calling thread only
 //! reports progress and relays cancellation.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -100,8 +101,57 @@ struct Shared<'a> {
     /// `extract_parallel` hands `begin` references into this same slice from any worker thread.
     entry_base: usize,
     entry_len: usize,
+    entries: &'a [rarchive::Entry],
     /// Big files go past the file cache (see `crate::direct`).
     direct: bool,
+    copies: Copies,
+    /// Where the files with a copy (`Copies::sources`) were written, by their place in the archive.
+    written: Mutex<HashMap<usize, PathBuf>>,
+}
+
+/// RAR 5 stores files with the same content once: the others are members without data that name the first ("save identical files as
+/// references" in WinRAR; a hard link is stored the same way). They were taken for links and left out, so a file dragged out of such
+/// an archive was "not found in the archive" (issue 5153). The content is always looked up among the members by that name, never on
+/// the disk: a crafted archive cannot copy a file of this PC.
+#[derive(Default)]
+struct Copies {
+    /// A copy's place in the archive, and the place of the member with its content.
+    source: HashMap<usize, usize>,
+    /// The members with the content of a copy.
+    sources: HashSet<usize>,
+    /// A member that is not extracted itself while a copy of it is: the first such copy, written in its place.
+    stand_in: HashMap<usize, usize>,
+}
+
+impl Copies {
+    fn of(entries: &[rarchive::Entry]) -> Copies {
+        let mut source = HashMap::new();
+        if !entries.iter().any(is_copy) {
+            return Copies::default();
+        }
+        // (the last member of a name before the copy; a copy of a copy leads to the first one's content)
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            if is_copy(e) {
+                let target = e.link.as_ref().map(|l| l.target.replace('\\', "/")).unwrap_or_default();
+                let Some(&j) = at.get(&target) else { continue };
+                source.insert(i, j);
+                at.insert(e.name.replace('\\', "/"), j);
+            } else if !e.is_dir && !e.is_link {
+                at.insert(e.name.replace('\\', "/"), i);
+            }
+        }
+        Copies { sources: source.values().copied().collect(), source, stand_in: HashMap::new() }
+    }
+
+    /// The size of the member at `i`: a copy is as big as what it is a copy of.
+    fn size(&self, entries: &[rarchive::Entry], i: usize) -> u64 {
+        entries[self.source.get(&i).copied().unwrap_or(i)].size
+    }
+}
+
+fn is_copy(e: &rarchive::Entry) -> bool {
+    !e.is_dir && e.link.as_ref().is_some_and(|l| matches!(l.kind, rarchive::LinkKind::FileCopy | rarchive::LinkKind::HardLink))
 }
 
 /// A progress callback that has not come back for this long is holding the work: the card was paused (issue 5267).
@@ -136,6 +186,8 @@ struct DiskSink<'a> {
     small: Option<SmallFile>,
     /// A link being read: its path and what it points to.
     link: Option<(PathBuf, Vec<u8>)>,
+    /// The place in the archive of the copy being written from its source's file (see [`Copies`]).
+    copy: Option<usize>,
 }
 
 struct SmallFile {
@@ -153,6 +205,8 @@ struct OpenFile {
     mtime: Option<std::time::SystemTime>,
     mode: Option<u32>,
     written: u64,
+    /// Its place in the archive, when it has copies.
+    source: Option<usize>,
 }
 
 impl DiskSink<'_> {
@@ -234,7 +288,24 @@ impl rarchive::Sink for DiskSink<'_> {
     fn begin(&mut self, e: &rarchive::Entry) -> io::Result<bool> {
         self.check_cancel()?;
         let _io = IoPriority::raise();
-        let name = self.sh.names.of_entry(e);
+        let place = self.copy.or_else(|| {
+            let addr = e as *const rarchive::Entry as usize;
+            let stride = std::mem::size_of::<rarchive::Entry>();
+            addr.checked_sub(self.sh.entry_base)
+                .filter(|off| off % stride == 0)
+                .map(|off| off / stride)
+                .filter(|&i| i < self.sh.entry_len)
+        });
+        if self.copy.is_none() && place.is_some_and(|i| self.sh.copies.source.contains_key(&i)) {
+            // written by `write_copies`, once its content is there
+            return Ok(false);
+        }
+        // written under a copy's name when only the copy is wanted
+        let stand_in = place.filter(|_| self.copy.is_none()).and_then(|i| self.sh.copies.stand_in.get(&i).copied());
+        let named = stand_in.map(|i| &self.sh.entries[i]).unwrap_or(e);
+        let order = stand_in.or(place);
+        let source = place.filter(|i| self.copy.is_none() && self.sh.copies.sources.contains(i));
+        let name = self.sh.names.of_entry(named);
         let rel = match sanitize(&name) {
             Ok(Some(r)) => r,
             Ok(None) => return Ok(false),
@@ -252,14 +323,6 @@ impl rarchive::Sink for DiskSink<'_> {
             self.sh.stats.lock().unwrap().skipped += 1;
             return Ok(false);
         }
-        let order = {
-            let addr = e as *const rarchive::Entry as usize;
-            let stride = std::mem::size_of::<rarchive::Entry>();
-            addr.checked_sub(self.sh.entry_base)
-                .filter(|off| off % stride == 0)
-                .map(|off| off / stride)
-                .filter(|&i| i < self.sh.entry_len)
-        };
         if !self.sh.collision.admits(&rel, e.is_dir, order) {
             return Ok(false);
         }
@@ -291,9 +354,10 @@ impl rarchive::Sink for DiskSink<'_> {
         let yields_name = self.sh.collision.file_yields_name(&rel);
         let next_free = |p: &Path| if yields_name { super::numbered_path(p, true) } else { super::unique_path(p, true) };
         // the pool only makes new files: one that takes another's place is written below
-        if self.pool.is_some() && !over && !yields_name && e.size <= parwrite::SMALL {
+        // (nor does it say where it wrote them, which a file with copies needs)
+        if self.pool.is_some() && source.is_none() && !over && !yields_name && e.size <= parwrite::SMALL {
             *self.sh.current.lock().unwrap() = name;
-            self.small = Some(SmallFile { wanted, mtime: mtime(e), mode, data: Vec::with_capacity(e.size as usize) });
+            self.small = Some(SmallFile { wanted, mtime: mtime(named), mode, data: Vec::with_capacity(e.size as usize) });
             return Ok(true);
         }
         let mut folder_made = false;
@@ -325,7 +389,7 @@ impl rarchive::Sink for DiskSink<'_> {
         }
         *self.sh.current.lock().unwrap() = name;
         let over = (over && target != wanted).then_some(wanted);
-        self.open = Some(OpenFile { w: file, target, over, mtime: mtime(e), mode, written: 0 });
+        self.open = Some(OpenFile { w: file, target, over, mtime: mtime(named), mode, written: 0, source });
         Ok(true)
     }
 
@@ -374,9 +438,13 @@ impl rarchive::Sink for DiskSink<'_> {
         }
         links::set_mode(&file, o.mode);
         drop(file);
+        let made = o.over.clone().unwrap_or_else(|| target.clone());
         if let Some(Err(x)) = o.over.map(|old| crate::put_over(&target, &old)) {
             let _ = std::fs::remove_file(&target);
             return Err(self.fail(x));
+        }
+        if let Some(i) = o.source {
+            self.sh.written.lock().unwrap().insert(i, made);
         }
         let mut st = self.sh.stats.lock().unwrap();
         st.files += 1;
@@ -440,6 +508,9 @@ mod hold_tests {
             collision: Default::default(),
             entry_base: 0,
             entry_len: 0,
+            entries: &[],
+            copies: Default::default(),
+            written: Default::default(),
             direct: false,
             reporting: Default::default(),
             born: Instant::now() - Duration::from_secs(10),
@@ -492,6 +563,39 @@ mod room_tests {
     }
 }
 
+/// Writes the members that are stored as "the same as that one" (see [`Copies`]) from the files their content went to, through the
+/// same sink as every other member: names that are taken, replacing, the origin mark, progress and cancelling are as for those.
+fn write_copies(sh: &Shared) -> io::Result<()> {
+    let mut copies: Vec<(usize, usize)> = sh.copies.source.iter().map(|(&copy, &source)| (copy, source)).collect();
+    copies.sort_unstable();
+    let mut buf = Vec::new();
+    for (copy, source) in copies {
+        if sh.copies.stand_in.get(&source) == Some(&copy) {
+            continue;
+        }
+        let mut e = sh.entries[copy].clone();
+        (e.is_link, e.link, e.size) = (false, None, sh.entries[source].size);
+        let mut sink = DiskSink { sh, open: None, pool: None, small: None, link: None, copy: Some(copy) };
+        let from = sh.written.lock().unwrap().get(&source).cloned();
+        // (its content was left out: a member of the same name took its place)
+        let Some(from) = from else { continue };
+        if !rarchive::Sink::begin(&mut sink, &e)? {
+            continue;
+        }
+        let mut file = File::open(&from)?;
+        buf.resize(1 << 20, 0);
+        loop {
+            let n = io::Read::read(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            rarchive::Sink::data(&mut sink, &buf[..n])?;
+        }
+        rarchive::Sink::end(&mut sink, &e)?;
+    }
+    Ok(())
+}
+
 /// Extracts with rarchive: members decode in parallel (low priority, so the machine stays
 /// responsive) and go straight to their files; this thread reports progress and relays
 /// cancellation.
@@ -508,15 +612,29 @@ pub(crate) fn extract(
     // Validate every name before writing anything.
     let (mut total, mut small) = (0u64, 0usize);
     let mut new_dirs = std::collections::HashSet::new();
-    for e in a.entries() {
+    let mut copies = if rar { Copies::of(a.entries()) } else { Copies::default() };
+    let wanted = |i: usize| -> Result<bool> {
+        let rel = sanitize(&names.of_entry(&a.entries()[i]))?;
+        Ok(rel.is_some_and(|r| only.wants(&r) && collision.admits(&r, false, Some(i))))
+    };
+    let mut places: Vec<(usize, usize)> = copies.source.iter().map(|(&copy, &source)| (copy, source)).collect();
+    places.sort_unstable();
+    for (copy, source) in places {
+        if !copies.stand_in.contains_key(&source) && !wanted(source)? && wanted(copy)? {
+            copies.stand_in.insert(source, copy);
+        }
+    }
+    for (i, e) in a.entries().iter().enumerate() {
         let rel = sanitize(&names.of_entry(e))?;
         // looked at before the first write: the writers make the folders of their files too, in any order
         // (Windows sets neither permissions nor dates on them)
         if cfg!(not(windows)) && e.is_dir && let Some(r) = rel.as_deref() && std::fs::symlink_metadata(dest.join(r)).is_err() {
             new_dirs.insert(r.to_path_buf());
         }
-        if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
-            total += e.size;
+        // (a RAR 5 link that is no copy is left out, whatever size it states: counted, the progress stopped short of the end)
+        let left_out = e.link.is_some() && !copies.source.contains_key(&i);
+        if !e.is_dir && !left_out && rel.as_deref().is_some_and(|r| only.wants(r)) {
+            total = total.saturating_add(copies.size(a.entries(), i));
             small += (e.size <= parwrite::SMALL) as usize;
         }
     }
@@ -560,6 +678,9 @@ pub(crate) fn extract(
         collision: collision.clone(),
         entry_base: a.entries().as_ptr() as usize,
         entry_len: a.entries().len(),
+        entries: a.entries(),
+        copies,
+        written: Mutex::default(),
         direct: crate::direct::wanted(dest),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
@@ -574,7 +695,7 @@ pub(crate) fn extract(
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, sh) = (&a, &sh);
         s.spawn(move || {
-            let mut r = a.extract_parallel(rarchive::threads(), || DiskSink { sh, open: None, pool: pool.as_ref(), small: None, link: None });
+            let mut r = a.extract_parallel(rarchive::threads(), || DiskSink { sh, open: None, pool: pool.as_ref(), small: None, link: None, copy: None });
             if let Some(pool) = pool {
                 if r.is_err() {
                     pool.abandon();
@@ -592,6 +713,7 @@ pub(crate) fn extract(
                     }
                 }
             }
+            let r = r.and_then(|()| write_copies(sh).map_err(rarchive::Error::Io));
             let _ = tx.send(r);
         });
         loop {

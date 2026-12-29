@@ -1,3 +1,5 @@
+> **Historical note.** The guard-started shell host now runs [sign-in programs](../shell-startup.md).
+
 # The shell host and the desktop cover (experimental)
 
 Shell plan increments A1 (the host skeleton) and F4 (cover mode). Everything here is off unless asked for, and nothing here writes

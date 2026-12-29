@@ -135,6 +135,16 @@ final class HomeView: FlippedView {
         return Int64(v.volumeAvailableCapacity ?? 0)
     }
 
+    /// "520 GB free / 926 GB" for the volume `folder` is on; "" when it doesn't say. Asks the
+    /// volume, so not on the main thread: a share that stopped answering keeps the asker waiting.
+    nonisolated static func spaceText(of folder: URL) -> String {
+        // (a new URL: one that was asked before answers with the numbers it had then)
+        let v = try? URL(fileURLWithPath: folder.path).resourceValues(
+            forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        guard let v, let total = v.volumeTotalCapacity, total > 0 else { return "" }
+        return String(localized: "\(formatSize(bytes: UInt64(max(freeBytes(v), 0)))) free / \(formatSize(bytes: UInt64(total)))")
+    }
+
     static func volumes() -> [Volume] {
         let keys: [URLResourceKey] = [
             .volumeLocalizedNameKey, .volumeIsLocalKey, .volumeIsRemovableKey, .volumeIsEjectableKey, .volumeIsInternalKey,

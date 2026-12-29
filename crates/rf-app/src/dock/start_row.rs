@@ -128,7 +128,7 @@ impl StartView {
     ///
     /// The placeholder keeps the island's colour and shares the caret's origin and text size as the glass widens.
     /// The input's own placeholder is empty in this row (see `sync_placeholder`).
-    pub(super) fn render_row_field(&mut self, layout: Layout, alpha: f32, grow: f32, pal: Palette, cx: &App) -> Div {
+    pub(super) fn render_row_field(&mut self, layout: Layout, alpha: f32, grow: f32, search_scale: f32, pal: Palette, cx: &App) -> Div {
         let [x, y, _, h] = layout.field;
         let w = layout.field_width(grow);
         let k = layout.field_k;
@@ -150,11 +150,11 @@ impl StartView {
             .px(px(plan::FIELD_PAD_X * k))
             .gap(px(plan::FIELD_GAP * k))
             .items_center()
-            .rounded_full()
+            .rounded(px(rf_win::dock::layout::field_radius(h / k) * k))
             .overflow_hidden()
             .bg(pal.field_fill().hsla())
             .opacity(alpha)
-            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).text_color(secondary))
+            .child(crate::dock::left::search_icon(plan::FIELD_ICON * k, search_scale, secondary))
             .child(
                 div().relative().flex_1().min_w_0().h_full().flex().items_center().children(word).child(
                     rf_ui::size::dock_input(crate::text_menu::input(&self.input).appearance(false).font_family(crate::dock::host::dock_input_font(cx)), font).flex_1().min_w_0(),

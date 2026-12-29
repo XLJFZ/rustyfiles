@@ -149,6 +149,15 @@ fn by_id_list(parsing: &str) -> Option<IShellItem> {
     unsafe { SHCreateItemFromIDList(id.as_ptr() as *const ITEMIDLIST) }.ok()
 }
 
+/// A portable device's item as it was listed; `None` for any other name, or one that was not listed yet.
+///
+/// WHY NOT BY NAME FIRST, as [`bind`] does: the device's folder can only look a name up among everything it holds, and the phone answers
+/// one request at a time. Opened first, a DCIM folder of an Android phone got no picture at all within the limit, and then the whole
+/// phone was left alone (issue 4916). The listing that put the item on the screen has kept its ID list already.
+pub(crate) fn listed_on_device(parsing: &str) -> Option<IShellItem> {
+    device_of(parsing).and_then(|_| by_id_list(parsing))
+}
+
 fn by_name(parsing: &str) -> windows::core::Result<IShellItem> {
     let w = crate::wide::shell_name(parsing);
     unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }
@@ -418,16 +427,24 @@ pub fn is_applet(parsing: &str) -> bool {
 /// open. Folders on the file system come back with their `fs_path` (the caller opens those as
 /// ordinary folders). `None` = leave it to Explorer.
 pub fn browsable(s: &str) -> Option<Place> {
-    let item = bind(s).ok()?;
-    if !attrs(&item, SFGAO_FOLDER).contains(SFGAO_FOLDER) {
+    if is_applet(s) {
         return None;
     }
-    let place = place_of(&item)?;
-    if is_applet(&place.parsing) || is_applet(s) {
+    browsable_item(&bind(s).ok()?)
+}
+
+/// Same check for a shell item already available from a shortcut's ID list.
+pub(crate) fn browsable_item(item: &IShellItem) -> Option<Place> {
+    if !attrs(item, SFGAO_FOLDER).contains(SFGAO_FOLDER) {
+        return None;
+    }
+    let place = place_of(item)?;
+    if is_applet(&place.parsing) {
         return None;
     }
     // the enumerator has to open (a namespace extension that cannot is no folder to us)
     unsafe { item.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems).ok()? };
+    remember(item, &place.parsing);
     Some(place)
 }
 

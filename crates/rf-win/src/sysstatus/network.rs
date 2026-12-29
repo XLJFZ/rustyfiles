@@ -1,7 +1,7 @@
 //! The network: Ethernet, Wi-Fi (its name and bars) or not connected. WinRT `NetworkInformation`, which works for a program with no
 //! package identity (checked on this build) and needs no location consent for what is read here: the connection profile, its
-//! connectivity level, its adapter type and, for Wi-Fi, `GetConnectedSsid` and `GetSignalBars` (no scan: the scanning calls are the
-//! ones Windows gates behind the user's location consent, and none is made).
+//! connectivity level, its adapter type and, for Wi-Fi, `GetConnectedSsid` and the adapter's link quality (Native Wifi, no scan),
+//! falling back to `GetSignalBars`.
 //!
 //! EVENTS. `NetworkStatusChanged` says a connection came, went or changed its level. It does NOT say that a Wi-Fi signal got stronger
 //! or weaker, so the bars on screen can lag behind the air: [`refresh`] reads again, and the panel calls it when it opens and every
@@ -444,7 +444,20 @@ fn level_of(p: &ConnectionProfile) -> NetworkConnectivityLevel {
     p.GetNetworkConnectivityLevel().unwrap_or(NetworkConnectivityLevel::None)
 }
 
+/// GetSignalBars can say four even at 95%. Use the same scale as the Wi-Fi list when the adapter gives a percentage.
+fn wifi_bars(quality: Option<u32>, profile_bars: impl FnOnce() -> Option<u8>) -> u8 {
+    match quality {
+        Some(q @ 0..=100) => super::wifi::bars_of_quality(q),
+        _ => profile_bars().unwrap_or(0).min(5),
+    }
+}
+
 fn link_of(p: &ConnectionProfile) -> Link {
+    let wifi = |name| {
+        let quality = p.NetworkAdapter().and_then(|a| a.NetworkAdapterId()).ok().and_then(|id| super::wifi::link_quality(&id));
+        let bars = wifi_bars(quality, || p.GetSignalBars().ok()?.Value().ok());
+        Link::WiFi { name, bars }
+    };
     if p.IsWlanConnectionProfile().unwrap_or(false) {
         let name = p
             .WlanConnectionProfileDetails()
@@ -454,8 +467,7 @@ fn link_of(p: &ConnectionProfile) -> Link {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| p.ProfileName().ok().map(|s| s.to_string()))
             .unwrap_or_default();
-        let bars = p.GetSignalBars().ok().and_then(|r| r.Value().ok()).unwrap_or(0).min(5);
-        return Link::WiFi { name, bars };
+        return wifi(name);
     }
     if p.IsWwanConnectionProfile().unwrap_or(false) {
         return Link::Cellular;
@@ -463,7 +475,7 @@ fn link_of(p: &ConnectionProfile) -> Link {
     let iana = p.NetworkAdapter().and_then(|a| a.IanaInterfaceType()).unwrap_or(0);
     match link_of_iana(iana) {
         "ethernet" => Link::Ethernet,
-        "wifi" => Link::WiFi { name: p.ProfileName().map(|s| s.to_string()).unwrap_or_default(), bars: 0 },
+        "wifi" => wifi(p.ProfileName().map(|s| s.to_string()).unwrap_or_default()),
         "cellular" => Link::Cellular,
         _ => Link::Other,
     }
@@ -584,6 +596,17 @@ mod tests {
         assert_eq!(reach_of(NetworkConnectivityLevel::ConstrainedInternetAccess), Reach::SignIn);
         assert_eq!(reach_of(NetworkConnectivityLevel::InternetAccess), Reach::Internet);
         assert!(SIGN_IN_PAGE.starts_with("http://"), "a portal can only answer a plain address");
+    }
+
+    #[test]
+    fn the_dock_uses_the_wifi_lists_scale_for_the_active_link() {
+        for (quality, step) in [(0, 0), (1, 1), (40, 1), (41, 2), (80, 2), (81, 3), (95, 3), (100, 3)] {
+            let bars = wifi_bars(Some(quality), || Some(4));
+            assert_eq!(glyph(&snap(Link::WiFi { name: "x".into(), bars })), NetworkGlyph::WiFi(step), "{quality}%");
+        }
+        assert_eq!(wifi_bars(None, || Some(4)), 4);
+        assert_eq!(wifi_bars(Some(101), || Some(2)), 2);
+        assert_eq!(wifi_bars(None, || None), 0);
     }
 
     #[test]

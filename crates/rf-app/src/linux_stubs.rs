@@ -38,8 +38,6 @@ pub mod gpui_platform_windows {
         pub fn set_mode(_m: RendererMode) {}
         pub fn set_auto_policy(_on: bool) {}
         pub fn switch_count() -> u64 { 0 }
-        pub fn using_cpu() -> bool { false }
-        pub fn gpu_name() -> Option<String> { None }
         pub fn current_backend_label() -> &'static str { "GPU" }
         pub fn load_snapshot() -> LoadSnapshot { LoadSnapshot::default() }
         pub fn watch_load(_on: bool) {}
@@ -238,6 +236,9 @@ pub mod dock_page {
         pub control: Control,
     }
     pub(crate) fn entries() -> Vec<Entry> { Vec::new() }
+    /// (asked by a test of the settings search only)
+    #[allow(dead_code)]
+    pub(crate) fn choice_names(_e: &Entry) -> Vec<String> { Vec::new() }
     pub(crate) fn changed_rows(_s: &Settings) -> Vec<(&'static str, Option<String>, Option<String>, Vec<&'static str>)> { Vec::new() }
     pub(crate) fn reset_field(_s: &Settings, _field: &str) -> Option<Settings> { None }
     pub(crate) fn words_of(_field: &str, _s: &Settings) -> Option<Option<String>> { None }
@@ -455,7 +456,6 @@ pub mod shell_view {
     // (cutting from a server and pasting there moves on the server; Linux keeps no pending server cut)
     pub fn take_pending_server_cut(_dir_url: &str) -> Option<Vec<String>> { None }
     pub fn read_only_notice(_cx: &mut gpui::App) {}
-    pub fn sftp_read_only_notice(_cx: &mut gpui::App) {}
     pub fn take_server_cut(_pasted: &[PathBuf], _dir_url: &str) -> Option<Vec<String>> { None }
 
     impl crate::folder_view::FolderView {

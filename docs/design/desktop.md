@@ -1,3 +1,5 @@
+> **Historical note.** The desktop has its own switch. `desktop_only` runs the desktop without the other [Dock parts](../../crates/rf-app/src/dock/parts.rs).
+
 # The desktop (experimental)
 
 The desktop that rustyfiles draws itself: the wallpaper and the icons of the user's Desktop folder, one window per monitor, over

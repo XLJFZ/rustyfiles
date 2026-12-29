@@ -761,6 +761,23 @@ pub fn on_primary() -> bool {
     on_monitor(m.rect)
 }
 
+/// One line for the log each time the window in front, its place or the answer of [`on_primary`] changes, only with the log filter
+/// `rf_win::dock=info`. WHY: a Dock that hides seconds after a borderless game came back wrote only when it hid, so nobody could tell
+/// whether the game's window was late or our answer. The window's title stays out: people post this log.
+pub(super) fn log_front(fullscreen: bool) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(Option<Foreground>, bool)>> = Mutex::new(None);
+    if !log::log_enabled!(log::Level::Info) {
+        return;
+    }
+    let now = (foreground(), fullscreen);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if last.as_ref() != Some(&now) {
+        log::info!("dock: full screen on the primary monitor: {fullscreen}; in front: {:?}", now.0);
+        *last = Some(now);
+    }
+}
+
 /// Whether the window in front is a full screen application on its own monitor (issue 4248). The HyperSearch
 /// hotkey asks this so it stays closed over a game on any monitor and not only the primary one. The decision
 /// is the same one the dock uses so a maximised window and a screenshot overlay never count.

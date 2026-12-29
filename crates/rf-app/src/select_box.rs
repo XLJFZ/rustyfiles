@@ -711,6 +711,7 @@ impl Render for SelectView {
         }
         v_flex()
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .px(px(m.pad_x))
             .py(px(m.pad_y))
             .bg(p.popup_fill(self.surface, self.glass.as_ref()))

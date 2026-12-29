@@ -929,6 +929,7 @@ impl Render for DownloadsWindow {
         v_flex()
             .relative()
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             // (without a material behind it the content's thin wash lies on the window's own ground, issue 6397)
             .bg(if p.window_bg.a >= 1.0 { p.window_bg.blend(p.content_bg) } else { p.content_bg })
             .child(

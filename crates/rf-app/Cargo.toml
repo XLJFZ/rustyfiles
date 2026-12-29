@@ -54,7 +54,6 @@ futures.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "webp"] }
 raw-window-handle.workspace = true
 chrono.workspace = true
-unicode-bidi = "0.3"
 unicode-segmentation = "1"
 # overwrites archive passwords when they are dropped (already in the tree through the archive crates, issue 6264)
 zeroize = "1.9.2"
@@ -80,7 +79,6 @@ ashpd = { version = "0.14", default-features = false, features = ["async-io", "s
 # each test thread keeps its own language (tests switch languages in parallel)
 rf-i18n = { workspace = true, features = ["test-threads"] }
 png = "0.18"
-memchr = "2"
 zstd.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]

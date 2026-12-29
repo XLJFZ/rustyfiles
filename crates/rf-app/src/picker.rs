@@ -117,6 +117,9 @@ fn is_pick_pipe(pipe: &str) -> bool {
 pub fn begin(pipe: String, cx: &mut App) {
     if !is_pick_pipe(&pipe) {
         log::warn!("picker request: not a dialog's pipe, ignored: {pipe:?}");
+        if crate::background::one_shot() {
+            crate::last_window::settle(cx, true);
+        }
         return;
     }
     let task = cx.background_spawn(async move {
@@ -133,9 +136,20 @@ pub fn begin(pipe: String, cx: &mut App) {
                     resolve_start_folder(candidates, |p, limit| crate::is_dir_bounded(p.to_path_buf(), limit))
                 })
                 .await;
-            cx.update(|cx| open_window(f, req, start, cx));
+            cx.update(|cx| {
+                if !open_window(f, req, start, cx) && crate::background::one_shot() {
+                    crate::last_window::settle(cx, true);
+                }
+            });
         }
-        Err(e) => log::warn!("picker request: {e}"),
+        Err(e) => {
+            log::warn!("picker request: {e}");
+            let _ = cx.update(|cx| {
+                if crate::background::one_shot() {
+                    crate::last_window::settle(cx, true);
+                }
+            });
+        }
     })
     .detach();
 }
@@ -572,21 +586,41 @@ fn start_folders(pinned: Option<String>, active: Option<String>, last: Option<St
     out
 }
 
-/// Picks the first usable starting folder from `candidates`, falling back to `Location::Home`. Pure.
-fn resolve_start_folder(candidates: Vec<StartCandidate>, mut check: impl FnMut(&Path, std::time::Duration) -> Option<bool>) -> Location {
-    for c in candidates {
-        let p = PathBuf::from(&c.path);
-        let ok = if c.require_confirmed {
-            check(&p, std::time::Duration::from_millis(500)) == Some(true)
-        } else {
-            // (bounded: a folder on a place that has to wake up first, a WSL distribution, must not hold the dialog's window back)
-            check(&p, std::time::Duration::from_secs(2)) != Some(false)
-        };
-        if ok {
-            return Location::Path(p);
+/// Picks the first usable starting folder from `candidates`, falling back to `Location::Home`. The candidates are checked side by
+/// side, each with its own limit, so that folders which do not answer do not add their limits together (issue 7026). The order still
+/// decides: a usable folder is taken only once every folder above it has said no, and nothing below it is waited for. A pinned folder
+/// that is slow to answer (a network drive, a WSL distribution) is not passed over for one that answers first.
+fn resolve_start_folder(candidates: Vec<StartCandidate>, check: impl Fn(&Path, std::time::Duration) -> Option<bool> + Send + Sync + 'static) -> Location {
+    let check = std::sync::Arc::new(check);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, bool)>();
+    for (i, c) in candidates.iter().enumerate() {
+        let check = check.clone();
+        let tx = tx.clone();
+        let (path, require_confirmed) = (c.path.clone(), c.require_confirmed);
+        std::thread::spawn(move || {
+            let p = PathBuf::from(&path);
+            let ok = if require_confirmed {
+                check(&p, std::time::Duration::from_millis(500)) == Some(true)
+            } else {
+                // (bounded: a folder on a place that has to wake up first, a WSL distribution, must not hold the dialog's window back)
+                check(&p, std::time::Duration::from_secs(2)) != Some(false)
+            };
+            let _ = tx.send((i, ok));
+        });
+    }
+    drop(tx);
+    let mut answered: Vec<Option<bool>> = vec![None; candidates.len()];
+    loop {
+        // the first folder that has not said no decides: it is taken, or waited for
+        let Some(first) = answered.iter().position(|a| *a != Some(false)) else { return Location::Home };
+        if answered[first] == Some(true) {
+            return Location::Path(PathBuf::from(&candidates[first].path));
+        }
+        match rx.recv() {
+            Ok((i, ok)) => answered[i] = Some(ok),
+            Err(_) => return Location::Home,
         }
     }
-    Location::Home
 }
 
 fn start_folder_candidates(req: &Request, cx: &App) -> Vec<StartCandidate> {
@@ -616,7 +650,7 @@ fn finished_folder(mode: Mode, paths: &[PathBuf]) -> Option<PathBuf> {
     if mode == Mode::Folder || first.is_dir() { Some(first.clone()) } else { first.parent().map(Path::to_path_buf) }
 }
 
-fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
+fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) -> bool {
     crate::preview_trace::process_facts("picker: window requested");
     let title = {
         let base = if req.title.trim().is_empty() { mode_title(req.mode).to_string() } else { req.title.clone() };
@@ -642,9 +676,11 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
         ..rf_ui::title_bar::window_options()
     };
-    // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in
+    // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in, unless that is
+    // switched off (issue 7446)
     let start_path = start.path().map(Path::to_path_buf);
-    let others: Vec<PathBuf> = crate::workspace::open_folders(cx)
+    let with_tabs = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dialog_open_tabs);
+    let others: Vec<PathBuf> = if with_tabs { crate::workspace::open_folders(cx) } else { Vec::new() }
         .into_iter()
         .filter(|p| start_path.as_ref().is_none_or(|s| !s.as_os_str().eq_ignore_ascii_case(p.as_os_str())))
         .take(MORE_TABS)
@@ -797,7 +833,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         Ok(picker) => picker,
         Err(e) => {
             log::error!("picker window: {e:#}");
-            return;
+            return false;
         }
     };
     // The app that asked can go away while its dialog is up (it crashed, or was ended): its window goes with it, and the dialog
@@ -880,6 +916,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         }
     })
     .detach();
+    true
 }
 
 /// Whether the picker's startup retry loop should keep pulling the dialog back to the front.
@@ -1119,12 +1156,37 @@ fn sync_name(ws: &Workspace, s: &PickSession, window: &mut Window, cx: &mut App)
         *s.last_selection.borrow_mut() = wanted;
         return;
     }
+    // A shortcut filtered out after its target was read must not come back through the suggested name as a typed file.
+    if s.req.mode == Mode::Open && wanted.len() < s.last_selection.borrow().len()
+        && s.last_selection.borrow().iter().any(|p| ws.active_view().read(cx).hides_picker_link(p))
+    {
+        let previous = s.last_selection.replace(wanted.clone());
+        if s.name.read(cx).value().as_str() == names_text(&previous) {
+            s.name.update(cx, |st, cx| st.set_value(names_text(&wanted), window, cx));
+        }
+        return;
+    }
     if wanted.is_empty() || *s.last_selection.borrow() == wanted {
         return;
     }
     *s.last_selection.borrow_mut() = wanted.clone();
     let text = names_text(&wanted);
     s.name.update(cx, |st, cx| st.set_value(text, window, cx));
+}
+
+/// Changing type on Home can hide some or all checked files. Update the suggested names only if the user kept them.
+fn recent_name_after_type_change(ws: &Workspace, window: &mut Window, cx: &mut App) {
+    let Some(s) = ws.picker() else { return };
+    if s.req.mode != Mode::Open || s.last_selection.borrow().is_empty() || !matches!(ws.active_view().read(cx).location(), Location::Home) {
+        return;
+    }
+    let files: Vec<_> = selection(ws, cx).into_iter().filter(|(_, dir)| !dir).map(|(path, _)| path).collect();
+    if files.len() < s.last_selection.borrow().len() {
+        let previous = s.last_selection.replace(files.clone());
+        if s.name.read(cx).value().as_str() == names_text(&previous) {
+            s.name.update(cx, |st, cx| st.set_value(names_text(&files), window, cx));
+        }
+    }
 }
 
 fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
@@ -1200,13 +1262,14 @@ pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<W
     // Windows' own dialog (a sponsor's mail, 2026-12-07: a folder of shortcuts to get around with, and the save made
     // "Projects.lnk.pdf" in it). The link is read off the UI thread; anything else goes on as typed.
     if !matches!(s.req.mode, Mode::Folder) {
-        let dir = ws.active_view().read(cx).current_dir();
+        let view = ws.active_view().read(cx);
+        let dir = if s.req.mode == Mode::Save { view.save_dir() } else { view.current_dir() };
         let text = s.name.read(cx).value().trim().to_string();
         if let Some(link) = typed_shortcut(dir.as_deref(), &text).filter(|l| l.is_file()) {
             cx.spawn_in(window, async move |ws, cx| {
-                let folder = cx.background_executor().spawn(async move { crate::folder_view::shortcut_folder(&link) }).await;
+                let folder = cx.background_executor().spawn(async move { crate::folder_view::picker_shortcut_location(&link) }).await;
                 let _ = ws.update_in(cx, |ws, window, cx| match folder {
-                    Some(to) => open_typed_folder(ws, &s, to, window, cx),
+                    Some(to) => open_typed_location(ws, &s, to, window, cx),
                     None => accept_as_typed(ws, window, cx),
                 });
             })
@@ -1239,7 +1302,11 @@ fn select_name(name: &Entity<InputState>, window: &mut Window, cx: &mut App) {
 
 /// Goes to a folder named in the name box.
 fn open_typed_folder(ws: &mut Workspace, s: &PickSession, to: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
-    ws.active_view().update(cx, |v, cx| v.navigate(Location::Path(to), cx));
+    open_typed_location(ws, s, Location::Path(to), window, cx);
+}
+
+fn open_typed_location(ws: &mut Workspace, s: &PickSession, to: Location, window: &mut Window, cx: &mut Context<Workspace>) {
+    ws.active_view().update(cx, |v, cx| v.navigate(to, cx));
     let name = name_after_folder(&s.req, s.filter_ix.get());
     let back = !name.is_empty();
     s.name.update(cx, |st, cx| st.set_value(name, window, cx));
@@ -1254,7 +1321,7 @@ fn open_typed_folder(ws: &mut Workspace, s: &PickSession, to: PathBuf, window: &
 fn accept_as_typed(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(s) = ws.picker() else { return };
     let view = ws.active_view();
-    let dir = view.read(cx).current_dir();
+    let dir = if s.req.mode == Mode::Save { view.read(cx).save_dir() } else { view.read(cx).current_dir() };
     let text = s.name.read(cx).value().trim().to_string();
     let sel = selection(ws, cx);
     match s.req.mode {
@@ -1449,7 +1516,10 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, strip
                     let me = me.clone();
                     crate::select_box::Choice::new(f.name.clone(), sel == i as u32 + 1, move |window, cx| {
                         if let Some(ws) = me.upgrade() {
-                            ws.update(cx, |ws, cx| ws.set_pick_filter(i as u32 + 1, window, cx));
+                            ws.update(cx, |ws, cx| {
+                                ws.set_pick_filter(i as u32 + 1, window, cx);
+                                recent_name_after_type_change(ws, window, cx);
+                            });
                         }
                     })
                 })
@@ -1801,6 +1871,47 @@ mod start_folder_tests {
         // All candidates invalid -> falls back to Home
         let bad = start_folders(None, Some(r"Z:\Gone".into()), Some(r"Y:\Gone".into()), &req(None, Some(false)));
         assert_eq!(resolve_start_folder(bad, |_, _| Some(false)), Location::Home);
+    }
+
+    /// The candidates are checked side by side: three slow answers cost one wait, not three, and the order still decides.
+    #[test]
+    fn slow_start_folders_are_checked_side_by_side() {
+        let cands = start_folders(Some(r"E:\Pinned".into()), None, Some(r"D:\Last".into()), &req(Some(r"C:\Default"), Some(false)));
+        let started = std::time::Instant::now();
+        let chosen = resolve_start_folder(cands, |p, _| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Some(p == Path::new(r"D:\Last"))
+        });
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"D:\Last")));
+        assert!(started.elapsed() < std::time::Duration::from_millis(700), "three 300 ms checks took {:?}", started.elapsed());
+    }
+
+    /// A dead drive further down the list does not hold the window back once a usable folder above it has answered.
+    #[test]
+    fn a_dead_folder_below_the_winner_does_not_delay_the_window() {
+        let cands = start_folders(Some(r"C:\Pinned".into()), None, Some(r"Z:\Dead".into()), &req(Some(r"C:\Default"), Some(false)));
+        let started = std::time::Instant::now();
+        let chosen = resolve_start_folder(cands, |p, _| {
+            if p == Path::new(r"Z:\Dead") {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+            Some(true)
+        });
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"C:\Pinned")));
+        assert!(started.elapsed() < std::time::Duration::from_millis(400), "the dead folder held the window for {:?}", started.elapsed());
+    }
+
+    /// A slow folder at the top of the list is still the one chosen: the order decides, not who answers first.
+    #[test]
+    fn a_slow_folder_above_a_fast_one_is_still_chosen() {
+        let cands = start_folders(Some(r"Z:\Slow".into()), None, Some(r"C:\Last".into()), &req(None, Some(false)));
+        let chosen = resolve_start_folder(cands, |p, _| {
+            if p == Path::new(r"Z:\Slow") {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Some(true)
+        });
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"Z:\Slow")));
     }
 
     #[test]

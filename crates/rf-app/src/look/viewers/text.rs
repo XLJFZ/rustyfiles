@@ -507,7 +507,8 @@ impl Render for TextView {
                 }
                 let d = ev.delta.pixel_delta(px(font_size * 1.45));
                 let sideways = if ev.modifiers.shift { f32::from(d.y) } else { f32::from(d.x) };
-                if sideways != 0.0 {
+                // (the wheel held and moved down says a trace of sideways, see `rf_ui::wheel_pan`)
+                if sideways.abs() > 0.01 {
                     this.hoff = (this.hoff - sideways).clamp(0.0, max_off);
                     cx.notify();
                     cx.stop_propagation();

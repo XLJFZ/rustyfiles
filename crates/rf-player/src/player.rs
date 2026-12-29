@@ -135,6 +135,18 @@ impl Player {
     }
 }
 
+impl Player {
+    /// The time of the first decoded picture that waits to be shown (`None`: none is decoded yet).
+    pub fn next_frame_at(&self) -> Option<f64> {
+        lock(&self.shared.queue).front().map(|f| f.pts)
+    }
+
+    /// How long one picture stays, in seconds.
+    pub fn frame_duration(&self) -> f64 {
+        self.shared.frame_dur
+    }
+}
+
 impl Drop for Player {
     /// İş parçacıkları beklenmez (biri büyük bir dosyada uzun bir atlamanın içinde olabilir;
     /// pencere kapanırken arayüz donmasın): durma işareti verilir, kendi paylaşımlarıyla biterler.

@@ -7,6 +7,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "Deep sea blues with a teal accent, dark first; its light side is pale sea glass.",
+      "locales": {
+        "ko-KR": {
+          "description": "깊은 바다를 닮은 파란색 계열에 청록색 강조 색을 더했습니다. 기본은 어두운 모드이며, 밝은 모드에서는 옅은 바다 유리빛을 띱니다."
+        }
+      },
       "colors": [
         "#0E1A24",
         "#152633",
@@ -25,6 +30,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "Cool greys with a clear blue accent, light first; its dark side is slate.",
+      "locales": {
+        "ko-KR": {
+          "description": "차가운 회색 계열에 맑은 파란색 강조 색을 더했습니다. 기본은 밝은 모드이며, 어두운 모드에서는 슬레이트색을 띱니다."
+        }
+      },
       "colors": [
         "#E9EEF3",
         "#FFFFFF",
@@ -43,6 +53,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "A neutral charcoal a step darker than the default, with a warm amber accent; its light side is warm stone.",
+      "locales": {
+        "ko-KR": {
+          "description": "기본 테마보다 한 단계 어두운 중립적인 숯빛에 따뜻한 호박색 강조 색을 더했습니다. 밝은 모드에서는 따뜻한 석재색을 띱니다."
+        }
+      },
       "colors": [
         "#1B1C1F",
         "#232428",
@@ -61,6 +76,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "Blue-black ink with a cobalt accent, darker than the default but not black; its light side is ink on paper.",
+      "locales": {
+        "ko-KR": {
+          "description": "기본 테마보다 어둡지만 검은색은 아닌 푸른 먹빛에 코발트색 강조 색을 더했습니다. 밝은 모드에서는 종이 위의 잉크를 연상시킵니다."
+        }
+      },
       "colors": [
         "#12151C",
         "#1A1F29",
@@ -79,6 +99,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "Deep plum with a pink-crimson accent, dark first; its light side is a pale rose.",
+      "locales": {
+        "ko-KR": {
+          "description": "짙은 자두색에 분홍빛 진홍색 강조 색을 더했습니다. 기본은 어두운 모드이며, 밝은 모드에서는 연한 장밋빛을 띱니다."
+        }
+      },
       "colors": [
         "#1E1A24",
         "#29232F",
@@ -97,6 +122,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "Arctic slate with a frost-blue accent, calm and low in contrast, dark first; its light side is snow.",
+      "locales": {
+        "ko-KR": {
+          "description": "북극의 슬레이트색에 서리빛 파란색 강조 색을 더한 차분하고 대비가 낮은 테마입니다. 기본은 어두운 모드이며, 밝은 모드에서는 눈처럼 밝아집니다."
+        }
+      },
       "colors": [
         "#262B35",
         "#2F3541",
@@ -115,6 +145,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "Warm cream paper with a terracotta accent, light first; its dark side is sepia night.",
+      "locales": {
+        "ko-KR": {
+          "description": "따뜻한 크림색 종이에 테라코타색 강조 색을 더했습니다. 기본은 밝은 모드이며, 어두운 모드에서는 세피아빛 밤을 연상시킵니다."
+        }
+      },
       "colors": [
         "#F3EFE7",
         "#FFFEFB",
@@ -133,6 +168,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "Soft green-grey with a forest-green accent, light first; its dark side is a deep forest.",
+      "locales": {
+        "ko-KR": {
+          "description": "부드러운 녹회색에 숲을 닮은 녹색 강조 색을 더했습니다. 기본은 밝은 모드이며, 어두운 모드에서는 깊은 숲을 연상시킵니다."
+        }
+      },
       "colors": [
         "#ECF0EB",
         "#FFFFFF",
@@ -151,6 +191,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "A cool graphite grey a step darker than the default, with a calm sea-green accent; its light side is pale grey.",
+      "locales": {
+        "ko-KR": {
+          "description": "기본 테마보다 한 단계 어두운 차가운 흑연색에 차분한 청록색 강조 색을 더했습니다. 밝은 모드에서는 옅은 회색을 띱니다."
+        }
+      },
       "colors": [
         "#202226",
         "#2A2C31",
@@ -169,6 +214,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "A warm near-black, darker than Charcoal but never pure black, with a soft gold accent; its light side is warm ivory.",
+      "locales": {
+        "ko-KR": {
+          "description": "Charcoal보다 어둡고 검은색에 가깝지만 완전한 검은색은 아닌 따뜻한 색조에 은은한 금색 강조 색을 더했습니다. 밝은 모드에서는 따뜻한 상아색을 띱니다."
+        }
+      },
       "colors": [
         "#19181A",
         "#222024",
@@ -187,6 +237,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "A soft charcoal, the lightest of the dark greys, with a gentle lavender accent; its light side is misty lilac grey.",
+      "locales": {
+        "ko-KR": {
+          "description": "어두운 회색 계열 중 가장 밝은 부드러운 숯빛에 은은한 라벤더색 강조 색을 더했습니다. 밝은 모드에서는 안개 낀 듯한 연보랏빛 회색을 띱니다."
+        }
+      },
       "colors": [
         "#26262A",
         "#303035",
@@ -205,6 +260,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "A brown-tinted charcoal with a copper accent, warm and easy on the eyes at night; its light side is latte.",
+      "locales": {
+        "ko-KR": {
+          "description": "밤에도 눈이 편안하도록 갈색을 띤 따뜻한 숯빛에 구릿빛 강조 색을 더했습니다. 밝은 모드에서는 라테색을 띱니다."
+        }
+      },
       "colors": [
         "#211C19",
         "#2B2521",
@@ -223,6 +283,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "A deep blue-black with a violet accent; its light side is cool lilac.",
+      "locales": {
+        "ko-KR": {
+          "description": "짙은 푸른빛 검은색에 보라색 강조 색을 더했습니다. 밝은 모드에서는 차가운 연보라색을 띱니다."
+        }
+      },
       "colors": [
         "#15141B",
         "#1E1C26",
@@ -241,6 +306,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "A plain neutral charcoal with no tint at all and a fresh lime accent; its light side is neutral grey.",
+      "locales": {
+        "ko-KR": {
+          "description": "색조를 띠지 않는 담백하고 중립적인 숯빛에 산뜻한 라임색 강조 색을 더했습니다. 밝은 모드에서는 중립적인 회색을 띱니다."
+        }
+      },
       "colors": [
         "#1C1C1C",
         "#252525",
@@ -259,6 +329,11 @@
       "by": "rustyfiles",
       "version": "1.0.0",
       "description": "A blue-grey charcoal with a sky-blue accent; its light side is cool and clear.",
+      "locales": {
+        "ko-KR": {
+          "description": "푸른빛이 도는 짙은 숯빛 회색에 하늘색 강조 색을 더했습니다. 밝은 모드에서는 차갑고 맑은 색조를 띱니다."
+        }
+      },
       "colors": [
         "#1E2228",
         "#272C33",
@@ -278,6 +353,11 @@
       "version": "1.0.0",
       "appearance": "dark",
       "description": "Near-black with warm sand text, a muted salmon accent and pale gold selections, made for HyperGlass; its light side is tan.",
+      "locales": {
+        "ko-KR": {
+          "description": "검은색에 가까운 배경에 따뜻한 모래색 텍스트, 차분한 연어색 강조 색, 옅은 금색 선택 영역을 적용한 HyperGlass용 테마입니다. 밝은 모드에서는 황갈색을 띱니다."
+        }
+      },
       "colors": [
         "#1A1D1E",
         "#25292A",
@@ -296,6 +376,11 @@
       "version": "1.0.0",
       "appearance": "dark",
       "description": "Near-black monochrome with soft white text, a silver accent and quiet grey borders; its light side is clean paper grey.",
+      "locales": {
+        "ko-KR": {
+          "description": "검은색에 가까운 단색 테마로, 부드러운 흰색 텍스트, 은색 강조 색, 차분한 회색 테두리를 사용합니다. 밝은 모드에서는 깨끗한 종이처럼 밝은 회색을 띱니다."
+        }
+      },
       "colors": [
         "#090909",
         "#181818",

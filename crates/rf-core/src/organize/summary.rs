@@ -33,9 +33,9 @@ impl SizeUnit {
     pub fn label(self) -> &'static str {
         match self {
             SizeUnit::B => "B",
-            SizeUnit::Kb => "KB",
-            SizeUnit::Mb => "MB",
-            SizeUnit::Gb => "GB",
+            SizeUnit::Kb => crate::format::unit_name(1),
+            SizeUnit::Mb => crate::format::unit_name(2),
+            SizeUnit::Gb => crate::format::unit_name(3),
         }
     }
 

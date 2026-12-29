@@ -6,7 +6,7 @@ use rf_ui::selection::SelectableText;
 use rf_ui::tokens::{space, typography};
 use rf_ui::{h_flex, v_flex};
 
-use crate::look::viewer::{Prepared, Probe, Viewer};
+use crate::look::viewer::{Loaded, Prepared, Probe, Viewer};
 use crate::t;
 
 const READ_MAX: u64 = 32 << 20;
@@ -16,6 +16,37 @@ pub struct EmailViewer {
     mail: Option<Mail>,
     paragraphs: Vec<std::sync::Arc<rf_ui::text::Rich>>,
     error: Option<String>,
+    loaded: Option<LoadedEmail>,
+}
+
+enum EmailLoadError {
+    Io(String),
+    Unreadable,
+}
+
+struct LoadedEmail {
+    result: Result<(Mail, Vec<std::sync::Arc<rf_ui::text::Rich>>), EmailLoadError>,
+}
+
+fn load_email(path: &std::path::Path) -> LoadedEmail {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let result = match std::fs::File::open(path).and_then(|file| file.take(READ_MAX).read_to_end(&mut buf)) {
+        Ok(_) => match parse(&buf) {
+            Some(m) => {
+                // Keep the existing limit on custom wrapping for very large messages.
+                let paragraphs = if m.body.len() <= 2 << 20 && crate::rtl::has_rtl(&m.body) {
+                    rf_ui::text::mail_paragraphs(&m.body)
+                } else {
+                    Vec::new()
+                };
+                Ok((m, paragraphs))
+            }
+            None => Err(EmailLoadError::Unreadable),
+        },
+        Err(e) => Err(EmailLoadError::Io(e.to_string())),
+    };
+    LoadedEmail { result }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -71,21 +102,24 @@ impl Viewer for EmailViewer {
     fn can_handle(&self, f: &Probe) -> bool {
         f.is_file() && f.ext == "eml"
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        Some(|f| Box::new(load_email(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast::<LoadedEmail>().ok().map(|l| *l);
+    }
     fn prepare(&mut self, f: &Probe, _cx: &mut App) -> Prepared {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        match std::fs::File::open(&f.path).and_then(|file| file.take(READ_MAX).read_to_end(&mut buf)) {
-            Ok(_) => match parse(&buf) {
-                Some(m) => {
-                    // Keep the existing limit on custom wrapping for very large messages.
-                    self.paragraphs = if m.body.len() <= 2 << 20 && crate::rtl::has_rtl(&m.body) {
-                        rf_ui::text::mail_paragraphs(&m.body)
-                    } else { Vec::new() };
-                    self.mail = Some(m);
-                }
-                None => self.error = Some(t!("E-posta okunamadı").to_string()),
-            },
-            Err(e) => self.error = Some(e.to_string()),
+        self.mail = None;
+        self.paragraphs.clear();
+        self.error = None;
+        let loaded = self.loaded.take().unwrap_or_else(|| load_email(&f.path));
+        match loaded.result {
+            Ok((m, paragraphs)) => {
+                self.paragraphs = paragraphs;
+                self.mail = Some(m);
+            }
+            Err(EmailLoadError::Unreadable) => self.error = Some(t!("E-posta okunamadı").to_string()),
+            Err(EmailLoadError::Io(e)) => self.error = Some(e),
         }
         Prepared::new((860.0, 760.0), super::file_name(&f.path))
     }
@@ -166,11 +200,18 @@ impl Viewer for EmailViewer {
         self.mail = None;
         self.paragraphs.clear();
         self.error = None;
+        self.loaded = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{EmailLoadError, EmailViewer, Probe, Viewer};
+
+    fn probe(path: std::path::PathBuf) -> Probe {
+        Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
+    }
+
     #[test]
     fn mixed_direction_mail_keeps_literal_punctuation_and_indentation() {
         let source = "שלום רות,\r\n\r\n# not a heading\r\n- a *b* [c](d)\r\n  indented\r\n\r\nתודה,\r\nדני";
@@ -208,5 +249,48 @@ JVBERi0xLjQK\r\n\
         assert!(m.body.starts_with("Merhaba, ekte rapor var."));
         assert_eq!(m.attachments, vec![("rapor.pdf".to_string(), 9)]);
         assert!(!m.date.is_empty());
+    }
+
+    #[test]
+    fn loader_populates_mail_and_rtl_paragraphs_and_cleanup_clears_it() {
+        let path = std::env::temp_dir().join(format!("rf-email-load-{}.eml", std::process::id()));
+        let raw = "From: Ali <ali@example.com>\r\n\
+To: Sara <sara@example.com>\r\n\
+Subject: RTL test\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+مرحبا بالعالم\r\n\r\nSecond paragraph.\r\n";
+        std::fs::write(&path, raw.as_bytes()).expect("write temp eml");
+
+        let mut viewer = EmailViewer::default();
+        let loader = viewer.loader().expect("email viewer has a loader");
+        viewer.take_loaded(loader(&probe(path.clone())));
+        let _ = std::fs::remove_file(&path);
+
+        let (mail, paragraphs) = viewer.loaded.as_ref().and_then(|l| l.result.as_ref().ok()).expect("email loaded");
+        assert_eq!(&*mail.subject, "RTL test");
+        assert_eq!(paragraphs.len(), 2);
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
+    }
+
+    #[test]
+    fn loader_reports_io_and_unreadable_errors() {
+        let mut viewer = EmailViewer::default();
+        let loader = viewer.loader().expect("email viewer has a loader");
+
+        let missing = std::env::temp_dir().join(format!("rf-email-missing-{}.eml", std::process::id()));
+        viewer.take_loaded(loader(&probe(missing)));
+        assert!(matches!(viewer.loaded.as_ref().map(|l| &l.result), Some(Err(EmailLoadError::Io(_)))));
+
+        let bad = std::env::temp_dir().join(format!("rf-email-bad-{}.eml", std::process::id()));
+        std::fs::write(&bad, b"not an email at all").expect("write temp bad eml");
+        viewer.take_loaded(loader(&probe(bad.clone())));
+        let _ = std::fs::remove_file(&bad);
+        assert!(matches!(viewer.loaded.as_ref().map(|l| &l.result), Some(Err(EmailLoadError::Unreadable))));
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
     }
 }

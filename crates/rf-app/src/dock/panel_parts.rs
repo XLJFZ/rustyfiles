@@ -63,7 +63,7 @@ pub fn round_button(id: impl Into<ElementId>, icon: L, size: f32, look: &Look, f
         .child(Icon::new(icon).size(px(size * 0.5)).text_color(glyph))
 }
 
-/// Opens a Windows page (`ms-settings:...`) through the shell, on the one shell thread and from a thread that may wait for it.
+/// Opens a Windows page (`ms-settings:...`) through the shell, on the thread for starts and from a thread that may wait for it.
 /// Called on the user's click in a panel or on an island: the window that opens (Windows' Settings, Windows Security: programs this
 /// process does not start itself) is given the right to take the foreground, or it would open behind a maximised window that is in
 /// front again the moment the panel is gone (`StartView::let_it_come_forward` has the whole reason).
@@ -74,13 +74,13 @@ pub fn open_uri(uri: &'static str) {
     });
 }
 
-/// Runs `f`, which opens what the user just clicked, on the one shell thread: before the jobs that wait there, as the start of an app
-/// does (`sta::call_first`), or the click waited behind the hundreds of icons Start's "All apps" asks for. Blocks: from a thread that
+/// Runs `f`, which opens what the user just clicked, on the thread that does nothing else, as the start of an app does
+/// (`sta::call_launch`, issue 7492), or the click waited behind the shell thread's work: the hundreds of icons Start's "All apps" asks for. Blocks: from a thread that
 /// may wait. When it does not work the log says why after `failed` (issue 4703: "could not be opened" alone told a refusal of Windows'
 /// from a shell that never answered to nobody).
 pub fn open_now<R: Send + 'static>(failed: &str, f: impl FnOnce() -> anyhow::Result<R> + Send + 'static) {
     const LIMIT: Duration = Duration::from_secs(15);
-    match rf_win::sta::call_first(LIMIT, f) {
+    match rf_win::sta::call_launch(LIMIT, f) {
         Some(Ok(_)) => {}
         Some(Err(e)) => log::warn!("{failed}: {e:#}"),
         None => log::warn!("{failed}: the shell did not answer in {LIMIT:?}"),

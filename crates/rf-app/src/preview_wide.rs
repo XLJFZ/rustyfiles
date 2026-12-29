@@ -26,7 +26,9 @@ impl Preview {
         let video = matches!(cat, Category::Video);
         let video_on = playable && video && !self.is_hidden() && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
 
-        let text = self.text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, t)| t.clone());
+        // (the page of an HTML file, not its text beside it)
+        let page = handler && html_page_for(true, &e);
+        let text = self.text.as_ref().filter(|(tp, _)| *tp == path && !page).map(|(_, t)| t.clone());
         let has_extra = self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
         let has_block = text.is_some() || has_extra;
         let kind = if has_block {
@@ -96,7 +98,9 @@ impl Preview {
                 .into_any_element()
         } else {
             self.hide_host();
-            let thumb = self.thumb_or_hold(&dir, &e, PREVIEW_PX, cx);
+            let bounds = png_bounds(&e, vw, vh, window.scale_factor());
+            let want = bounds.map_or(PREVIEW_PX, |(w, h)| w.max(h).clamp(PREVIEW_PX, 2048));
+            let thumb = self.thumb_or_hold(&dir, &e, want, bounds, cx);
             let inside: AnyElement = match thumb {
                 Some(im) => img(im).w_full().h_full().object_fit(ObjectFit::Contain).into_any_element(),
                 None => Icon::new(icons::icon_for(cat)).size(px((vh * 0.5).clamp(32., 72.))).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
@@ -171,14 +175,17 @@ impl Preview {
                     .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p_2()
                     .rounded(theme::RADIUS_SM)
                     .bg(p.tile_bg)
                     .border_1()
                     .border_color(p.border)
                     .text_xs()
+                    .when(self.shows_downloaded_note(&path), |d| d.child(div().pb_1().child(downloaded_note(&p))))
                     .map(|d| match text {
                         PreviewText::Markdown(doc) => doc.in_pane(d, window),
+                        PreviewText::Office(t) => d.child(office_text("pv-md-office", &t, is_sheet(&e), &p, window, cx)),
                         PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
                             .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
                     })
@@ -188,7 +195,7 @@ impl Preview {
             self.extra
                 .as_ref()
                 .filter(|(xp, _)| *xp == path)
-                .map(|(_, x)| div().flex_1().min_w_0().h_full().overflow_hidden().child(render_extra_sized(&p, x, true)).into_any_element())
+                .map(|(_, x)| div().flex_1().min_w_0().h_full().overflow_hidden().child(render_extra_sized(&p, x, &self.folder, &self.tree, &path, true, cx)).into_any_element())
         };
 
         // ---- the actions column at the right (wide panes only)

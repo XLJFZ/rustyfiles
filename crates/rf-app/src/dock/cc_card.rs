@@ -15,7 +15,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use super::cc_model::{self, Quick, Words};
 use crate::settings::{self, Settings};
-use crate::settings_view::{card_body, shell};
+use crate::settings_view::{card_body, note_choices, shell};
 use crate::t;
 use crate::theme::Palette;
 
@@ -52,6 +52,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
     };
     let parts: Vec<AnyElement> = cc_model::PARTS.into_iter().map(|key| chip(key, cc_model::part_name(key, words))).collect();
     let quick: Vec<AnyElement> = Quick::ALL.into_iter().map(|q| chip(q.key(), q.name(words))).collect();
+    note_choices(cc_model::PARTS.into_iter().map(|key| cc_model::part_name(key, words)).chain(Quick::ALL.into_iter().map(|q| q.name(words))));
     let inner = v_flex()
         .child(card_body(p, L::SlidersHorizontal, t!("Denetim merkezinde gösterilenler").into(), Some(desc().into()), None))
         .child(group(t!("Kartlar ve döşemeler"), parts))

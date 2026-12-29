@@ -242,8 +242,8 @@ impl Workspace {
     }
 
     /// Hands the tab's choices to its list. Called with each drawing of the strip: the folder, the tab and the tags change without it.
-    pub(super) fn apply_choices(&mut self, cx: &mut Context<Self>) {
-        let tab = self.active_tab().clone();
+    pub(super) fn apply_choices(&mut self, pane: Option<bool>, cx: &mut Context<Self>) {
+        let tab = self.command_pane(pane, cx);
         let made_for = {
             let v = tab.read(cx);
             (v.choices.clone(), v.location().clone())
@@ -263,16 +263,12 @@ impl Workspace {
     pub(super) fn clear_choices(&mut self, cx: &mut Context<Self>) {
         let views: Vec<_> = self.tabs.iter().flat_map(|t| [Some(t.left.clone()), t.right.clone()]).flatten().collect();
         for view in views {
-            view.update(cx, |v, cx| {
-                v.choices = Choices::default();
-                v.picks_made_for = None;
-                v.set_picks(Picks::default(), cx);
-            });
+            view.update(cx, |v, cx| v.clear_choices(cx));
         }
     }
 
-    pub(super) fn render_choices(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let now = self.active_tab().read(cx).choices.clone();
+    pub(super) fn render_choices(&mut self, pane: Option<bool>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let now = self.command_pane(pane, cx).read(cx).choices.clone();
         let mut row = h_flex().flex_wrap().gap_1().items_center();
         for (i, kind) in FileType::ALL.into_iter().enumerate().take(FileType::IN_STRIP) {
             let (sign, name) = kind.look();

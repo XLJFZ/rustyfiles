@@ -188,6 +188,7 @@ pub(crate) fn pick_cards<T: Copy + PartialEq + 'static>(
     own: Vec<&'static str>,
     set: impl Fn(&mut Settings, T) + Copy + 'static,
 ) -> AnyElement {
+    crate::settings_view::note_choices_above(options.iter().map(|(_, name)| name.as_str()));
     let own: Rc<[&'static str]> = own.into();
     let pp = *p;
     let list = options

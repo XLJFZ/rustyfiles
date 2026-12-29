@@ -106,6 +106,47 @@ pub fn radius() -> f32 {
 pub fn set_radius(r: f32) {
     RADIUS_BITS.store(r.clamp(0.0, 32.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
+
+/// The corner radius of the panels the dock opens when nothing else is chosen: what Windows gives a large panel. Logical px.
+pub const PANEL_RADIUS: f32 = 8.0;
+/// The most Settings > Dock > "Corner roundness of the panels" can choose, logical px: rounder, the corner would cut into what the
+/// panels draw 12 px from their edges.
+pub const PANEL_RADIUS_MAX: f32 = 24.0;
+
+static PANEL_RADIUS_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4100_0000); // 8.0
+
+/// The corner radius of the panels the dock opens, logical px: [`PANEL_RADIUS`] unless chosen.
+pub fn panel_radius() -> f32 {
+    f32::from_bits(PANEL_RADIUS_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Sets the panels' corner radius (logical px, 0 to [`PANEL_RADIUS_MAX`]).
+pub fn set_panel_radius(r: f32) {
+    PANEL_RADIUS_BITS.store(r.clamp(0.0, PANEL_RADIUS_MAX).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What `dock_search_radius` is while the search field goes with the panels.
+pub const FIELD_LIKE_PANELS: u8 = 255;
+
+static FIELD_RADIUS_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(FIELD_LIKE_PANELS);
+
+/// The corner radius of the dock's search field when it is `height` logical px high.
+pub fn field_radius(height: f32) -> f32 {
+    field_radius_of(height, FIELD_RADIUS_BITS.load(std::sync::atomic::Ordering::Relaxed), panel_radius())
+}
+
+/// [`field_radius`] for a choice and the panels' radius. Going with the panels it is fully round from Windows' own corners on, and less
+/// round in the same proportion below them: square panels have a square field.
+fn field_radius_of(height: f32, chosen: u8, panel: f32) -> f32 {
+    let full = height / 2.0;
+    if chosen == FIELD_LIKE_PANELS { full * (panel / PANEL_RADIUS).min(1.0) } else { full.min(chosen as f32) }
+}
+
+/// Sets the search field's corner radius (logical px, or [`FIELD_LIKE_PANELS`]).
+pub fn set_field_radius(r: u8) {
+    FIELD_RADIUS_BITS.store(r, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// An icon at rest, the padding inside the middle island and the gap between two items of it, logical px.
 pub const ICON_REST: f32 = 44.0;
 pub const DOCK_PADDING: f32 = 12.0;
@@ -923,6 +964,23 @@ mod tests {
         // three icons, one separator, two more icons: 6 items, 5 gaps
         let sizes = [44.0; 5];
         assert_eq!(middle_width(&sizes, 1), 24.0 + 220.0 + 1.0 + 50.0);
+    }
+
+    #[test]
+    fn the_panels_start_with_windows_own_corners() {
+        // (no test sets the radius itself: tests run side by side)
+        assert_eq!(panel_radius(), PANEL_RADIUS);
+        assert!((0.0..=PANEL_RADIUS_MAX).contains(&PANEL_RADIUS));
+    }
+
+    #[test]
+    fn the_search_field_goes_with_the_panels_unless_it_has_its_own_corners() {
+        assert_eq!(field_radius(34.0), 17.0, "fully round until something is chosen");
+        for (panel, radius) in [(0.0, 0.0), (4.0, 8.5), (8.0, 17.0), (24.0, 17.0)] {
+            assert_eq!(field_radius_of(34.0, FIELD_LIKE_PANELS, panel), radius, "panels of {panel}");
+        }
+        assert_eq!(field_radius_of(34.0, 4, 24.0), 4.0, "its own choice wins");
+        assert_eq!(field_radius_of(34.0, 100, 0.0), 17.0, "never more than fully round");
     }
 
     #[test]

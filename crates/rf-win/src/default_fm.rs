@@ -22,10 +22,47 @@ fn set_shell_class_verb(base: &Key, exe: &str, clsid: &str, shell_name: &str) ->
     set_command(base, &format!(r"{clsid}\shell\open\command"), &format!("\"{exe}\" \"{shell_name}\""))
 }
 
+/// Whether another program's command for folders asks to stand first in their menu (`Position` = `Top`).
+///
+/// WHY it matters here: NordVPN's "Send with NordVPN Meshnet" does, and with an "open" of ours beside it in `Directory` a double click
+/// on a folder started NordVPN instead (issues 7171, 7190 and 7363). It stopped when either of the two was taken away.
+fn another_stands_first(classes_root: &str) -> bool {
+    let path = format!(r"{classes_root}\Directory\shell");
+    [CURRENT_USER, windows_registry::LOCAL_MACHINE].into_iter().any(|hive| {
+        let Ok(shell) = hive.open(&path) else { return false };
+        let Ok(verbs) = shell.keys() else { return false };
+        verbs.into_iter().any(|verb| {
+            !verb.eq_ignore_ascii_case("open")
+                && shell.open(&verb).and_then(|k| k.get_string("Position")).is_ok_and(|p| p.trim().eq_ignore_ascii_case("top"))
+        })
+    })
+}
+
+/// Takes the "open" of [`add_directory_open`] away again, when it is still the one we wrote. True when it did.
+fn remove_directory_open(shell: &Key, classes_root: &str) -> bool {
+    let Ok(backup) = CURRENT_USER.options().read().write().open(backup_key(classes_root)) else { return false };
+    let Ok(saved) = backup.get_string("AutoDirectory") else { return false };
+    if verb_command(classes_root, r"Directory\shell\open").as_deref() != Some(saved.as_str()) || shell.remove_tree("open").is_err() {
+        return false;
+    }
+    if shell.get_string("").is_ok_and(|v| v.eq_ignore_ascii_case("open")) {
+        let before = backup.get_string("ShellDefault").unwrap_or_default();
+        let _ = if before.is_empty() { shell.remove_value("") } else { shell.set_string("", &before) };
+    }
+    for name in ["AutoDirectory", "ShellDefault", "OpenCommand", "Saved"] {
+        let _ = backup.remove_value(name);
+    }
+    true
+}
+
 /// Packaged Codex can open a folder directly but fails to reveal a file with only Folder registered
 /// (issue 5543). Fill an unused Directory verb without taking over another program's choice.
+/// Not where another program's command stands first: see [`another_stands_first`]. Folders open through `Folder` there, as before.
 fn add_directory_open(base: &Key, classes_root: &str, command: &str) -> anyhow::Result<bool> {
     let shell = base.create(r"Directory\shell")?;
+    if another_stands_first(classes_root) {
+        return Ok(remove_directory_open(&shell, classes_root));
+    }
     let default = shell.get_string("").unwrap_or_default();
     if !default.is_empty() && !default.eq_ignore_ascii_case("open") {
         return Ok(false);
@@ -69,11 +106,71 @@ pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     for (clsid, shell_name) in SHELL_CLASS_VERBS {
         set_shell_class_verb(&base, exe, clsid, shell_name)?;
     }
+    // (a verb another copy of rustyfiles took over from a program follows too: it beats `Folder`, so folders still opened in that copy)
+    for (class, ..) in HANDLER_CLASSES {
+        let verb = format!(r"{class}\shell\open");
+        if ours(classes_root, &verb) {
+            set_command(&base, &format!(r"{verb}\command"), &cmd)?;
+        }
+    }
     remove_archive_verbs(classes_root);
     register_app(exe, classes_root)
 }
 
 
+
+/// Puts "Open in rustyfiles" (`label`, in the interface's language) into Explorer's menu: see [`MENU_VERB`]. Windows 11 lists such an
+/// entry under "Show more options".
+pub fn add_menu_entry(exe: &str, label: &str, classes_root: &str) -> anyhow::Result<()> {
+    let base = CURRENT_USER.create(classes_root)?;
+    for class in MENU_CLASSES {
+        let verb = base.create(format!(r"{class}\shell\{MENU_VERB}"))?;
+        verb.set_string("", label)?;
+        verb.set_string("Icon", app_icon_value(exe))?;
+        // (%V: the folder itself, and on its empty room the folder that is open)
+        verb.create("command")?.set_string("", format!("\"{exe}\" \"%V\""))?;
+    }
+    Ok(())
+}
+
+/// The entry, when it is on, starts this copy and is in the interface's language. True when something was written.
+pub fn heal_menu_entry(exe: &str, label: &str, classes_root: &str) -> bool {
+    let path = format!(r"Directory\shell\{MENU_VERB}");
+    let Some(command) = verb_command(classes_root, &path) else { return false };
+    let named = CURRENT_USER.open(format!(r"{classes_root}\{path}")).and_then(|k| k.get_string("")).unwrap_or_default();
+    // (another copy's entry stays while that copy is there, as its registration for folders does)
+    let theirs = program_of(&command).is_some_and(|p| p.exists() && !p.as_os_str().eq_ignore_ascii_case(exe));
+    if theirs || (command == format!("\"{exe}\" \"%V\"") && named == label) {
+        return false;
+    }
+    add_menu_entry(exe, label, classes_root).is_ok()
+}
+
+/// Where Explorer notes, for each session, which of its windows starts a program for the taskbar without asking the registry.
+const SESSION_INFO: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo";
+
+/// Makes the File Explorer icon on Windows' taskbar open rustyfiles too. True when something had to be taken away.
+///
+/// WHY: Windows 11 26H2 hands a left click on that icon straight to a window of Explorer's, whose handle it writes here when it
+/// starts, so our registration for folders was passed by; a middle click and Win+E were not (issue 7365). Without the value the click
+/// goes the ordinary way. As measured there: Explorer keeps opening windows ahead, nothing else on the taskbar changes, and the value
+/// comes back only with a new Explorer, so this is asked again from time to time while we are the default file manager. Nothing has to
+/// be put back: the next Explorer writes its own.
+pub fn take_taskbar_icon() -> bool {
+    let mut session = 0u32;
+    // SAFETY: `session` is a valid out-pointer.
+    let known = unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session) }.is_ok();
+    known && take_direct_launch(&format!(r"{SESSION_INFO}\{session}\DirectLaunchHandlers"))
+}
+
+fn take_direct_launch(handlers: &str) -> bool {
+    const EXPLORER: &str = "microsoft.windows.explorer";
+    // (looked at first: this is asked every few seconds, and nearly always there is nothing to do)
+    if CURRENT_USER.open(handlers).and_then(|k| k.get_type(EXPLORER)).is_err() {
+        return false;
+    }
+    CURRENT_USER.options().write().open(handlers).and_then(|k| k.remove_value(EXPLORER)).is_ok()
+}
 
 /// Registers rustyfiles as an app that opens archives (Default Programs capabilities): it
 /// can then be picked in Settings → Default apps or "Open with → Always". Changes no default.
@@ -234,6 +331,17 @@ pub fn other_folder_handler(classes_root: &str) -> Option<OtherHandler> {
     HANDLER_CLASSES.iter().find_map(|(class, ..)| other_handler_of(classes_root, class))
 }
 
+/// Another copy of rustyfiles than `exe` that opens the folders (a portable copy, a build folder). Its command is ours by name, so
+/// `is_enabled` says yes in every copy: the switch looked on here while folders opened in the other one.
+pub fn other_copy(exe: &str, classes_root: &str) -> Option<OtherHandler> {
+    ["Folder", "Directory", "Drive"].iter().find_map(|class| {
+        let verb = format!(r"{class}\shell\open");
+        let command = verb_command(classes_root, &verb).filter(|_| ours(classes_root, &verb))?;
+        let program = program_of(&command).filter(|p| !p.as_os_str().eq_ignore_ascii_case(exe))?;
+        Some(OtherHandler { program_exists: program.exists(), program: Some(program), command })
+    })
+}
+
 
 /// Puts our command in the place of another program's folder handler (`Directory\shell`), keeping its values to be put back by
 /// [`disable`]. This is what the "use rustyfiles anyway" choice does.
@@ -377,6 +485,44 @@ fn note_in(log: &std::path::Path, arg: &str, now: u128) {
 
 #[cfg(test)]
 mod tests {
+    /// "Open in rustyfiles" in Explorer's menu (Discord, 2026-12-28) stands beside what is there, follows the program and goes whole.
+    #[test]
+    fn the_menu_entry_changes_no_other_command_and_goes_whole() {
+        let root = format!(r"Software\rustyfiles-test-menu-{}\Classes", std::process::id());
+        let base = CURRENT_USER.create(&root).unwrap();
+        base.create(r"Directory\shell\theirs\command").unwrap().set_string("", "x.exe").unwrap();
+        assert!(!menu_entry_on(&root) && !heal_menu_entry(r"C:\a\rustyfiles.exe", "Open in rustyfiles", &root), "off: nothing is written");
+        add_menu_entry(r"C:\a\rustyfiles.exe", "Open in rustyfiles", &root).unwrap();
+        assert!(menu_entry_on(&root));
+        for class in MENU_CLASSES {
+            assert_eq!(verb_command(&root, &format!(r"{class}\shell\{MENU_VERB}")).as_deref(), Some(r#""C:\a\rustyfiles.exe" "%V""#), "{class}");
+        }
+        assert!(base.open(r"Directory\shell").unwrap().get_string("").is_err(), "what a double click does is as it was");
+        assert!(!is_enabled(&root));
+        assert!(!heal_menu_entry(r"C:\a\rustyfiles.exe", "Open in rustyfiles", &root));
+        assert!(heal_menu_entry(r"C:\b\rustyfiles.exe", "rustyfiles'ta aç", &root), "moved, and in another language");
+        assert_eq!(base.open(format!(r"Drive\shell\{MENU_VERB}")).unwrap().get_string("").unwrap(), "rustyfiles'ta aç");
+        remove_menu_entry(&root);
+        assert!(!menu_entry_on(&root) && base.open(format!(r"Directory\Background\shell\{MENU_VERB}")).is_err());
+        assert_eq!(verb_command(&root, r"Directory\shell\theirs").as_deref(), Some("x.exe"));
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
+
+    /// Issue 7365: Explorer's own way for its taskbar icon goes, another program's stays, and a second look finds nothing to do.
+    #[test]
+    fn explorers_direct_launch_goes_and_nothing_else_with_it() {
+        let key = format!(r"Software\rustyfiles-test-direct-{}", std::process::id());
+        assert!(!take_direct_launch(&key), "a Windows without it");
+        let k = CURRENT_USER.create(&key).unwrap();
+        k.set_u32("microsoft.windows.explorer", 65876).unwrap();
+        k.set_u32("other.app", 7).unwrap();
+        assert!(take_direct_launch(&key));
+        assert!(k.get_u32("microsoft.windows.explorer").is_err());
+        assert_eq!(k.get_u32("other.app").unwrap(), 7);
+        assert!(!take_direct_launch(&key));
+        let _ = CURRENT_USER.remove_tree(&key);
+    }
+
     /// Issue (Discord, 2026-11-29): another file manager's `Directory\shell\open` is seen, taken over with a backup, and given back.
     #[test]
     fn another_programs_folder_handler_is_seen_taken_over_and_given_back() {
@@ -459,6 +605,33 @@ mod tests {
 
     use super::*;
 
+    /// Folders open in another copy of rustyfiles: that copy is named, and turning it on here takes every verb over, the ones the
+    /// other copy had taken from a program too. That program still gets its own back.
+    #[test]
+    fn another_copy_is_seen_and_replaced() {
+        let root = format!(r"Software\rustyfiles-test-copy-{}\Classes", std::process::id());
+        let (old, me) = (r"C:\old\rustyfiles.exe", r"C:\new\rustyfiles.exe");
+        assert_eq!(other_copy(me, &root), None, "nothing there");
+        // (a program that is on the disk, and not this test's own exe: see the tests above)
+        let theirs = format!(r#""{}\System32\cmd.exe" "%1""#, std::env::var("WINDIR").unwrap());
+        let base = CURRENT_USER.create(&root).unwrap();
+        for class in ["Directory", "Drive"] {
+            base.create(format!(r"{class}\shell\open\command")).unwrap().set_string("", &theirs).unwrap();
+        }
+        assert_eq!(other_copy(me, &root), None, "another program is not a copy of ours");
+        enable(old, &root).unwrap();
+        take_over_folders(old, &root).unwrap();
+        assert_eq!(other_copy(&old.to_uppercase(), &root), None, "its own path, in any letter case");
+        assert_eq!(other_copy(me, &root).and_then(|o| o.program), Some(old.into()));
+        enable(me, &root).unwrap();
+        assert_eq!(other_copy(me, &root), None);
+        disable(&root).unwrap();
+        for class in ["Directory", "Drive"] {
+            assert_eq!(verb_command(&root, &format!(r"{class}\shell\open")).as_deref(), Some(theirs.as_str()));
+        }
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
+
     #[test]
     fn directory_open_for_packaged_apps_is_reversible() {
         let root = format!(r"Software\rustyfiles-test-directory-{}\Classes", std::process::id());
@@ -483,6 +656,32 @@ mod tests {
         shell.create(r"open\command").unwrap().set_string("", "other.exe %1").unwrap();
         disable(&root).unwrap();
         assert_eq!(shell.open(r"open\command").unwrap().get_string("").unwrap(), "other.exe %1");
+        let _ = CURRENT_USER.remove_tree(software_root(&root));
+    }
+
+    /// Issues 7171, 7190 and 7363: NordVPN's command stands at the top of a folder's menu, and our "open" beside it made a double
+    /// click start NordVPN.
+    #[test]
+    fn no_directory_open_beside_a_command_that_stands_first() {
+        let root = format!(r"Software\rustyfiles-test-top-{}\Classes", std::process::id());
+        let base = CURRENT_USER.create(&root).unwrap();
+        let shell = base.create(r"Directory\shell").unwrap();
+        let exe = r"C:\x\rustyfiles.exe";
+        // registered by 1.3.5 first, the other program's command after it: ours goes at the next start
+        enable(exe, &root).unwrap();
+        assert!(shell.open("open").is_ok());
+        let nord = shell.create("NordVPN-file-share").unwrap();
+        nord.set_string("Position", "Top").unwrap();
+        assert!(add_archives(exe, &root));
+        assert!(shell.open("open").is_err() && shell.get_string("").is_err(), "the entry and its default are gone");
+        assert!(is_enabled(&root) && shell.open("NordVPN-file-share").is_ok());
+        assert!(!add_archives(exe, &root), "and it does not come back");
+        // the other command gone again: folders are registered as for everyone
+        shell.remove_tree("NordVPN-file-share").unwrap();
+        assert!(add_archives(exe, &root));
+        assert!(shell.open("open").is_ok());
+        disable(&root).unwrap();
+        assert!(shell.open("open").is_err() && shell.get_string("").is_err());
         let _ = CURRENT_USER.remove_tree(software_root(&root));
     }
 

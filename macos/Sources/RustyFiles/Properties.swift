@@ -42,6 +42,9 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         w.window?.makeKeyAndOrderFront(nil)
     }
 
+    /// ⌘W is Close Tab in the menu bar, which only a browser window answered: here it closes the window.
+    @objc func closeTab(_ sender: Any?) { window?.performClose(sender) }
+
     enum Page: Int, CaseIterable {
         case general, permissions, details, hashes
 
@@ -345,8 +348,8 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         if folder {
             rows += [(String(localized: "Size"), sizeValue), (String(localized: "Size on disk"), diskValue), (String(localized: "Contents"), contentsValue)]
         } else {
-            sizeValue.stringValue = Self.long(UInt64(v?.fileSize ?? 0))
-            diskValue.stringValue = Self.long(UInt64(v?.totalFileAllocatedSize ?? 0))
+            sizeValue.stringValue = v.map { Self.long(UInt64($0.fileSize ?? 0)) } ?? "—"
+            diskValue.stringValue = v.map { Self.long(UInt64($0.totalFileAllocatedSize ?? 0)) } ?? "—"
             rows += [(String(localized: "Size"), sizeValue), (String(localized: "Size on disk"), diskValue)]
         }
         card(rows)
@@ -659,6 +662,13 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         }
     }
 
+    /// `mode` with the read and write bits of one party (`shift` 6 owner, 3 group, 0 everyone) set to `bits`. Nothing
+    /// in a folder can be reached without its run bit, so that one goes with any access, as in Finder.
+    nonisolated static func mode(_ mode: Int, giving bits: Int, shift: Int, folder: Bool) -> Int {
+        guard folder else { return mode & ~(6 << shift) | (bits << shift) }
+        return mode & ~(7 << shift) | ((bits == 0 ? 0 : bits | 1) << shift)
+    }
+
     private func buildPermissions() {
         let u = urls[0]
         guard let a = try? FileManager.default.attributesOfItem(atPath: u.path) else {
@@ -669,9 +679,9 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         let owner = a[.ownerAccountName] as? String ?? "—"
         let group = a[.groupOwnerAccountName] as? String ?? "—"
         let mine = owner == NSUserName()
+        let folder = a[.type] as? FileAttributeType == .typeDirectory
 
-        // who may do what: the owner, the group, everyone else (each the read/write bits; the
-        // run bit is kept as it is)
+        // who may do what: the owner, the group, everyone else (each the read/write bits)
         let who: [(String, Int)] = [
             (String(localized: "\(owner) (Owner)"), 6), (String(localized: "\(group) (Group)"), 3), (String(localized: "Everyone"), 0),
         ]
@@ -686,8 +696,8 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
             let handler = ClosureTarget { [weak self, weak pop] in
                 guard let self, let pop, let access = Access(rawValue: pop.indexOfSelectedItem) else { return }
                 let current = (try? FileManager.default.attributesOfItem(atPath: u.path)[.posixPermissions] as? Int) ?? mode
-                let kept = current & ~(6 << shift)
-                do { try FileManager.default.setAttributes([.posixPermissions: kept | (access.bits << shift)], ofItemAtPath: u.path) } catch { self.fail(error) }
+                let new = Self.mode(current, giving: access.bits, shift: shift, folder: folder)
+                do { try FileManager.default.setAttributes([.posixPermissions: new], ofItemAtPath: u.path) } catch { self.fail(error) }
                 self.build()
             }
             pop.target = handler

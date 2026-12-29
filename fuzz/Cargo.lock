@@ -891,8 +891,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 [[package]]
 name = "rarchive"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3e009229540771f26962e45a2ab65d0cd18dafc8a8834d3923201611b99b3e2"
+source = "git+https://github.com/gelenmedya/rarchive?rev=19f7f66424c1df80084a73fc85dbc2cf73fe7028#19f7f66424c1df80084a73fc85dbc2cf73fe7028"
 dependencies = [
  "aes 0.8.4",
  "bzip2",

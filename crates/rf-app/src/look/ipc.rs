@@ -1,6 +1,9 @@
 //! rustyfiles ↔ DirectLook iletileri (tek örnek borusu üzerinden, satır başına bir ileti).
 
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use super::ShowOpts;
 
@@ -46,6 +49,8 @@ pub enum Msg {
     /// The shown file was deleted with Delete in DirectLook (`ToApp::Delete`): show this one, the next file of the list, with the
     /// keyboard (the list's window may have taken it for its question); `None`, no file is left, closes the preview.
     AfterDelete(Option<PathBuf>),
+    /// A key pressed in the list, one of those the preview said it knows (`ToApp::Keys`): it does here what it does in the preview.
+    Key(String),
 }
 
 impl Msg {
@@ -53,6 +58,11 @@ impl Msg {
     /// foreground permission when "Focus the window when it opens" is on (issue 4445).
     pub fn grants_foreground(&self) -> bool {
         matches!(self, Msg::Show(..) | Msg::Toggle(..) | Msg::Compare(..))
+    }
+
+    /// Messages that say what the preview shows now: the newest of them makes the ones before it void.
+    fn says_what_shows(&self) -> bool {
+        matches!(self, Msg::Show(..) | Msg::Toggle(..) | Msg::Follow(_) | Msg::Compare(..) | Msg::Close | Msg::AfterDelete(_))
     }
 
     pub fn encode(&self) -> String {
@@ -70,6 +80,7 @@ impl Msg {
             Msg::TrayAgain => format!("{PREFIX}tray"),
             Msg::ParentGone => format!("{PREFIX}parent-gone"),
             Msg::AfterDelete(p) => format!("{PREFIX}after-delete|{}", p.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
+            Msg::Key(k) => format!("{PREFIX}key|{k}"),
         }
     }
 
@@ -104,6 +115,7 @@ impl Msg {
             "tray" => Msg::TrayAgain,
             "parent-gone" => Msg::ParentGone,
             "after-delete" => Msg::AfterDelete((!arg.is_empty()).then(|| PathBuf::from(arg))),
+            "key" if !arg.is_empty() => Msg::Key(arg.to_string()),
             _ => return None,
         })
     }
@@ -118,9 +130,13 @@ pub enum ToApp {
     OpenSettings,
     /// An arrow key in DirectLook: the list's selection moves to the next (true) or the previous item, and DirectLook shows that.
     Step(bool),
+    /// The preview was pressed with the pointer: letting go of the Space that opened it does not close it (issue 404).
+    Used,
     /// Delete in DirectLook (Shift+Delete: `true`, for good): the shown file is deleted from the list it was opened from, the way
     /// Delete deletes it there (the same question, the Recycle Bin), and DirectLook goes on to the next file (`Msg::AfterDelete`).
     Delete(PathBuf, bool),
+    /// The keys the preview on the screen knows, for the list that has the keyboard to pass on (`Msg::Key`). None: they are the list's.
+    Keys(Vec<String>),
 }
 
 impl ToApp {
@@ -130,8 +146,11 @@ impl ToApp {
             ToApp::OpenSettings => format!("{TO_APP_PREFIX}settings"),
             ToApp::Step(true) => format!("{TO_APP_PREFIX}next"),
             ToApp::Step(false) => format!("{TO_APP_PREFIX}prev"),
+            ToApp::Used => format!("{TO_APP_PREFIX}used"),
             ToApp::Delete(p, false) => format!("{TO_APP_PREFIX}delete|{}", p.display()),
             ToApp::Delete(p, true) => format!("{TO_APP_PREFIX}delete-permanently|{}", p.display()),
+            ToApp::Keys(k) if k.is_empty() => format!("{TO_APP_PREFIX}keys"),
+            ToApp::Keys(k) => format!("{TO_APP_PREFIX}keys|{}", k.join(",")),
         }
     }
 
@@ -143,14 +162,17 @@ impl ToApp {
                 _ if path.is_empty() => None,
                 "delete" => Some(ToApp::Delete(PathBuf::from(path), false)),
                 "delete-permanently" => Some(ToApp::Delete(PathBuf::from(path), true)),
+                "keys" => Some(ToApp::Keys(path.split(',').map(str::to_string).collect())),
                 _ => None,
             };
         }
         match rest {
             "closed" => Some(ToApp::LookClosed),
             "settings" => Some(ToApp::OpenSettings),
+            "keys" => Some(ToApp::Keys(Vec::new())),
             "next" => Some(ToApp::Step(true)),
             "prev" => Some(ToApp::Step(false)),
+            "used" => Some(ToApp::Used),
             _ => None,
         }
     }
@@ -176,6 +198,26 @@ pub fn start_with_windows_command() -> Option<(PathBuf, Vec<&'static str>)> {
     Some((exe()?, vec![super::app::DISPATCH_ARG, "--background"]))
 }
 
+/// How long after it was asked to start DirectLook may still not listen (a few hundredths of a second, longer on a busy PC).
+const START_TIME: Duration = Duration::from_secs(10);
+/// When DirectLook was last asked for by a message that starts it.
+static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+/// The number of the newest message that says what the preview shows.
+static NEWEST: AtomicU64 = AtomicU64::new(0);
+
+/// Tries `send` until it arrives, for as long as DirectLook is `starting` and no message newer than `turn` came. WHY: the next row,
+/// or the key that closes the preview, pressed while DirectLook was still starting found nobody and was dropped, and the preview
+/// then opened, and stayed, on the row before.
+fn send_once_it_listens(turn: u64, newest: &AtomicU64, starting: impl Fn() -> bool, mut send: impl FnMut() -> bool) -> bool {
+    while starting() && newest.load(Ordering::Relaxed) == turn {
+        std::thread::sleep(Duration::from_millis(25));
+        if newest.load(Ordering::Relaxed) == turn && send() {
+            return true;
+        }
+    }
+    false
+}
+
 /// İletiyi DirectLook'a gönderir; çalışmıyorsa (ve `start` ise) onu bu iletiyle başlatır.
 /// Hiç beklemez: arka planda yapılır.
 pub fn send(msg: Msg, start: bool) {
@@ -184,12 +226,20 @@ pub fn send(msg: Msg, start: bool) {
         // lock so DirectLook can activate its window after a previous auto-close (issue 4445).
         rf_win::look::win::allow_any_foreground();
     }
+    let turn = msg.says_what_shows().then(|| NEWEST.fetch_add(1, Ordering::Relaxed) + 1);
+    if start {
+        *ASKED.lock().unwrap() = Some(Instant::now());
+    }
     std::thread::spawn(move || {
         let text = msg.encode();
         if rf_win::single_instance::send_to(&app_name(), &text) {
             return;
         }
         if !start {
+            if let Some(turn) = turn {
+                let starting = || ASKED.lock().unwrap().is_some_and(|at| at.elapsed() < START_TIME);
+                send_once_it_listens(turn, &NEWEST, starting, || rf_win::single_instance::send_to(&app_name(), &text));
+            }
             return;
         }
         let Some(exe) = exe() else {
@@ -220,11 +270,27 @@ pub fn send(msg: Msg, start: bool) {
     });
 }
 
+/// Sends one key to the preview (`Msg::Key`). All keys go through one thread: [`send`] starts a thread for each message, and two keys
+/// pressed quickly could arrive the other way round. DirectLook is not started for a key.
+pub fn send_key(key: &str) {
+    static KEYS: std::sync::OnceLock<std::sync::mpsc::Sender<String>> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for key in rx {
+                let _ = rf_win::single_instance::send_to(&app_name(), &Msg::Key(key).encode());
+            }
+        });
+        tx
+    });
+    let _ = keys.send(key.to_string());
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Msg, ToApp};
+    use super::{AtomicU64, Msg, ToApp, send_once_it_listens};
     use crate::look::ShowOpts;
 
     #[test]
@@ -253,13 +319,44 @@ mod tests {
     }
 
     #[test]
+    fn a_message_waits_for_a_directlook_that_starts() {
+        let newest = AtomicU64::new(5);
+        let mut tries = 0;
+        let mut third = || {
+            tries += 1;
+            tries == 3
+        };
+        assert!(send_once_it_listens(5, &newest, || true, &mut third));
+        assert_eq!(tries, 3);
+        // one that a newer message made void is not sent, nor one to a DirectLook nobody started
+        assert!(!send_once_it_listens(4, &newest, || true, || panic!("void")));
+        assert!(!send_once_it_listens(5, &newest, || false, || panic!("not starting")));
+        // (void while it waited)
+        assert!(!send_once_it_listens(5, &newest, || true, || {
+            newest.store(6, super::Ordering::Relaxed);
+            false
+        }));
+    }
+
+    #[test]
     fn messages_to_rustyfiles() {
         let p = PathBuf::from(r"C:\a b\ş|x.jpg");
-        for m in [ToApp::LookClosed, ToApp::OpenSettings, ToApp::Step(true), ToApp::Step(false), ToApp::Delete(p.clone(), false), ToApp::Delete(p, true)] {
+        for m in [ToApp::LookClosed, ToApp::OpenSettings, ToApp::Step(true), ToApp::Step(false), ToApp::Used, ToApp::Delete(p.clone(), false), ToApp::Delete(p, true)] {
             assert_eq!(ToApp::decode(&m.encode()), Some(m.clone()));
         }
         assert_eq!(ToApp::decode(r"C:\Windows"), None);
         assert_eq!(ToApp::decode("\u{1}directlook:delete|"), None, "no path, nothing to delete");
+    }
+
+    #[test]
+    fn the_previews_keys_go_to_the_list_and_come_back_one_by_one() {
+        for m in [ToApp::Keys(vec![]), ToApp::Keys(vec!["k".into()]), ToApp::Keys(vec!["k".into(), "pagedown".into()])] {
+            assert_eq!(ToApp::decode(&m.encode()), Some(m.clone()));
+        }
+        let key = Msg::Key("pagedown".into());
+        assert_eq!(Msg::decode(&key.encode()), Some(key.clone()));
+        assert!(!key.grants_foreground(), "the keyboard stays in the list");
+        assert_eq!(Msg::decode("\u{1}dl:key|"), None, "no key, nothing to do");
     }
 
     #[test]

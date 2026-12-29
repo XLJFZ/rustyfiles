@@ -57,6 +57,10 @@ pub trait MsgSender: Send + Sync {
     /// [`Outcome::TargetGone`]. For a message that arrives while this thread already waits for Explorer: a second wait would
     /// stack, and the thread the first one waits for can be the sender of this one (issue 2195).
     fn send_without_waiting(&self, target: isize, raw: Raw) -> Outcome;
+    /// Whether `raw` is an icon request of the very thread `target` belongs to. That thread sits in its own send to us (shell32
+    /// waits with `SMTO_BLOCK`, so nothing reaches it meanwhile): a send back to it is answered by nobody, and both wait out the
+    /// time limit while the taskbar stands still (issue 2195, Explorer's network icon while a VPN disconnects).
+    fn is_from(&self, target: isize, raw: Raw) -> bool;
     /// Posts. False when the window is gone.
     fn post(&self, target: isize, raw: Raw) -> bool;
 }
@@ -95,9 +99,10 @@ impl<F: TrayFinder, S: MsgSender> Relay for RelayCore<F, S> {
             // (`Local` never reaches a relay: the window procedure keeps those)
             Method::Send | Method::Local => {
                 let wait = WaitScope::enter();
-                if wait.nested {
-                    // A message that arrived while this thread waits for Explorer (see WAITING): pass it on, but do
-                    // not wait again. Explorer still gets it in order, after the message it holds now.
+                if wait.nested || self.sender.is_from(target, raw) {
+                    // A message that arrived while this thread waits for Explorer (see WAITING), or one whose sender is the
+                    // thread that would have to take it: pass it on, but do not wait. Explorer still gets it in order, after
+                    // the message it holds now.
                     return Relayed::Done(self.sender.send_without_waiting(target, raw));
                 }
                 let outcome = self.sender.send(target, raw);
@@ -170,13 +175,15 @@ mod tests {
         /// Targets that are gone: sending to them fails with `TargetGone`.
         gone: Arc<PMutex<Vec<isize>>>,
         answer: Arc<PMutex<Outcome>>,
+        /// What `is_from` says: the target's own thread sent the message.
+        from_target: Arc<PMutex<bool>>,
         /// Runs inside `send`, with no lock held: how a test makes another message arrive while this one waits.
         hook: Arc<PMutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     }
 
     impl FakeSender {
         fn new() -> FakeSender {
-            FakeSender { sent: Default::default(), nowaited: Default::default(), posted: Default::default(), gone: Default::default(), answer: Arc::new(PMutex::new(Outcome::Delivered(1))), hook: Default::default() }
+            FakeSender { sent: Default::default(), nowaited: Default::default(), posted: Default::default(), gone: Default::default(), answer: Arc::new(PMutex::new(Outcome::Delivered(1))), from_target: Default::default(), hook: Default::default() }
         }
 
         fn set_hook(&self, f: Arc<dyn Fn() + Send + Sync>) {
@@ -204,6 +211,9 @@ mod tests {
             } else {
                 Outcome::Posted
             }
+        }
+        fn is_from(&self, _target: isize, _raw: Raw) -> bool {
+            *self.from_target.lock()
         }
         fn post(&self, target: isize, raw: Raw) -> bool {
             self.posted.lock().push((target, raw));
@@ -320,6 +330,20 @@ mod tests {
         assert_eq!(s.sent.lock().len(), 1, "one wait only, the outer one");
         assert_eq!(s.nowaited.lock().as_slice(), &[(200, raw2())], "the second message was passed on without waiting");
         assert_eq!(*nested.lock(), Some(Relayed::Done(Outcome::Posted)));
+    }
+
+    #[test]
+    fn a_message_of_explorers_tray_thread_itself_is_passed_on_without_waiting() {
+        // That thread waits for our answer and takes nothing until it has it: waiting for it would hold both until the time limit
+        // (issue 2195, reported again on 1.3.5).
+        let (r, _f, s) = setup(vec![win(200, 1234, Some("explorer.exe"))]);
+        *s.from_target.lock() = true;
+        assert_eq!(r.relay(raw(), Method::Send), Relayed::Done(Outcome::Posted));
+        assert!(s.sent.lock().is_empty(), "nothing waited");
+        assert_eq!(s.nowaited.lock().as_slice(), &[(200, raw())]);
+        // the next message, of another program, is waited for again
+        *s.from_target.lock() = false;
+        assert_eq!(r.relay(raw2(), Method::Send), Relayed::Done(Outcome::Delivered(1)));
     }
 
     #[test]

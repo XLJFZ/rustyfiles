@@ -6,10 +6,10 @@
 //! system sees "something happened in between" and keeps Windows' own Start shut. (AutoHotkey does the same; its documentation
 //! recommends the same key.) Down and up go in one `SendInput` call, so nothing else can slip between them.
 //!
-//! It is sent from inside the hook callback, before the release is let through: the system has not yet committed the release being
-//! processed, so the mask lands before it. Whether that holds on this Windows build is the first thing the live test looks at.
-//! The event comes back through the hook flagged as injected, which every part of the layer ignores. `dwExtraInfo` carries a tag
-//! as well, for anybody who wants to tell it from other injected keys.
+//! On a clean Windows-key tap (`WinOutcome::Tap`), the physical `Win` release is swallowed and replaced atomically by
+//! `[0xE8 down, 0xE8 up, win_vk up | KEYEVENTF_EXTENDEDKEY]` in one `SendInput` batch so `win32k` commits `0xE8` before `Win up`
+//! without racing. If `SendInput` is refused (for example by UIPI), the physical release is passed untouched. The events come back
+//! through the hook flagged as injected with `MASK_TAG` in `dwExtraInfo`.
 //!
 //! This is the only place in the product's keyboard layer that sends input; a test scans the sources for it.
 
@@ -24,21 +24,64 @@ pub trait MaskSender: Send + Sync {
     /// Sends the mask key (down and up). False when the system did not take both events (a window of a higher integrity level can
     /// refuse input from a program of a lower one).
     fn send(&self) -> bool;
+
+    /// Atomically sends `[MASK_VK down, MASK_VK up, win_vk up | KEYEVENTF_EXTENDEDKEY]` in one `SendInput` batch for a clean
+    /// Windows-key tap (`win_vk` must be `0x5B` or `0x5C`). False if `win_vk` is invalid or the system refused any event.
+    fn send_tap_mask(&self, win_vk: u16) -> bool;
 }
 
 /// The real thing: `SendInput` of the mask key. Constructed by the shell host; never by a test.
 pub struct SendInputMask;
 
+fn key_input(vk: u16, flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, VIRTUAL_KEY};
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: MASK_TAG } },
+    }
+}
+
+fn send_inputs(inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
+    // SAFETY: `inputs` is a valid slice of INPUT and the size is the size of one INPUT.
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+    if sent == inputs.len() {
+        return true;
+    }
+    // (the hook thread writes no log: the service does, with this beside it)
+    let error = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+    REFUSED.store((sent as u64) << 32 | error as u64, std::sync::atomic::Ordering::Relaxed);
+    false
+}
+
+/// The last refusal: how many events Windows took (high half) and its error code (low half).
+static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many events of the last refused call Windows took, and its error code: 5 is a program with more rights in front, another code
+/// something else that holds the input (issue 7687: with a game in front every one was refused, and the log could not say why).
+pub fn last_refusal() -> (u32, u32) {
+    let v = REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+    ((v >> 32) as u32, v as u32)
+}
+
 impl MaskSender for SendInputMask {
     fn send(&self) -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY};
-        let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(MASK_VK), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: MASK_TAG } },
-        };
-        let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
-        // SAFETY: `inputs` is a valid slice of INPUT and the size is the size of one INPUT.
-        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize == inputs.len() }
+        use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP};
+        let inputs = [key_input(MASK_VK, KEYBD_EVENT_FLAGS(0)), key_input(MASK_VK, KEYEVENTF_KEYUP)];
+        send_inputs(&inputs)
+    }
+
+    fn send_tap_mask(&self, win_vk: u16) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP};
+        if !matches!(win_vk, 0x5B | 0x5C) {
+            return false;
+        }
+        let inputs = [
+            key_input(MASK_VK, KEYBD_EVENT_FLAGS(0)),
+            key_input(MASK_VK, KEYEVENTF_KEYUP),
+            key_input(win_vk, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY),
+        ];
+        send_inputs(&inputs)
     }
 }
 
@@ -61,5 +104,12 @@ mod tests {
         let _ = SendInputMask;
         fn is_sync<T: Send + Sync>() {}
         is_sync::<SendInputMask>();
+    }
+
+    #[test]
+    fn send_tap_mask_rejects_non_win_virtual_keys_before_calling_send_input() {
+        assert!(!SendInputMask.send_tap_mask(0));
+        assert!(!SendInputMask.send_tap_mask(0x41));
+        assert!(!SendInputMask.send_tap_mask(MASK_VK));
     }
 }

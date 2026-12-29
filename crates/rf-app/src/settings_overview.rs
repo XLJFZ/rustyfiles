@@ -128,7 +128,7 @@ fn value_and_control(id: &'static str, p: &Palette, s: &Settings, cx: &mut App) 
         "menu_show_all" => (on_off(s.menu_show_all).to_string(), Some(sw("menu-all", p, s.menu_show_all, |s, v| s.menu_show_all = v))),
         "launch_in_new_window" => (launch_window_choices().into_iter().find(|(c, _)| *c == s.launch_in_new_window).map(|(_, l)| l).unwrap_or_default(), Some(launch_window_control(p, s))),
         "desktop_live_wallpaper" => match crate::desktop_page::switch_of(s, id) {
-            Some((on, set)) => (on_off(on).to_string(), Some(crate::settings_view::switch("desktop-live-wallpaper", p, on, move |_, cx| settings::update(cx, |s| set(s, !on))))),
+            Some((on, set)) => (on_off(on).to_string(), Some(sw("desktop-live-wallpaper", p, on, set))),
             None => (String::new(), None),
         },
         _ => match crate::dock_page::mirror(p, s, id) {
@@ -404,6 +404,8 @@ fn recordable(field: &str) -> bool {
     use crate::settings_spec::Role;
     crate::settings_spec::place_of(field).is_some_and(|p| matches!(p.role, Role::Hero | Role::Top | Role::Child))
         && !crate::settings_reset::KEEP_PRIVATE.contains(&field)
+        // (its Undo writes the old value and nothing else, which leaves these two half put back)
+        && !crate::settings_changed::MORE_THAN_A_VALUE.contains(&field)
         && crate::settings_view::row_of_id(field).is_some_and(|r| r.1.is_some())
 }
 

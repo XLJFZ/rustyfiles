@@ -4,7 +4,9 @@
 //!
 //! THE CONTENT is written per release in `whats_new/<version>.toml` (title, subtitle, cards with an icon, a title, a text, and
 //! optionally a Settings page the card links to and a picture above the words, see [`PICTURES`]), in English and Turkish, and compiled into the program (`FILES`). A release with no
-//! file shows nothing. The page speaks Turkish when the interface is Turkish and English otherwise. A beta has a page of its own
+//! file shows nothing. The page speaks Turkish when the interface is Turkish and English otherwise, unless the file also has the
+//! interface's language: any other language is optional, under its locale code (`fr-FR = "..."`), and then stands beside every text of
+//! the file (a test holds it to that), so the page of a version never mixes two. A beta has a page of its own
 //! (`1.3.4-beta.3.toml`): the user, 2026-12-24, after 1.3.4-beta.1 to beta.3 went out without one, every beta shows its own page.
 //!
 //! WHEN IT SHOWS (`decide`, pure): `Settings::whats_new_seen` holds the last version the page was decided for. A copy whose version is
@@ -19,6 +21,7 @@
 //! Only a main (file manager) window offers it (`offer`, from `open_main_window_handle`), once per process: the dock, the desktop,
 //! the pickers and DirectLook are other windows or other processes and never come here.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -34,7 +37,7 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 /// The bundled pages, one file per release. A new release's file is listed here (a test fails for a file in the folder that is not).
-const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml"), include_str!("../whats_new/1.3.4.toml"), include_str!("../whats_new/1.3.5-beta.1.toml"), include_str!("../whats_new/1.3.5-beta.2.toml"), include_str!("../whats_new/1.3.5-beta.3.toml"), include_str!("../whats_new/1.3.5.toml")];
+const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml"), include_str!("../whats_new/1.3.4.toml"), include_str!("../whats_new/1.3.5-beta.1.toml"), include_str!("../whats_new/1.3.5-beta.2.toml"), include_str!("../whats_new/1.3.5-beta.3.toml"), include_str!("../whats_new/1.3.5.toml"), include_str!("../whats_new/1.3.6-beta.1.toml")];
 
 /// The pictures a card can name (`picture`), WebP and [`PICTURE_W`] x [`PICTURE_H`]. They are compiled into the program, so only a few
 /// cards of a release have one and a test holds each to [`PICTURE_MAX_BYTES`].
@@ -51,16 +54,20 @@ const PICTURE_MAX_BYTES: usize = 100 * 1024;
 
 const NOTES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases/tag/v";
 
-/// A text in both languages.
+/// A text in English and Turkish, and in the other languages somebody wrote it in.
 #[derive(Debug, Deserialize)]
 pub struct Text {
     pub en: String,
     pub tr: String,
+    /// By locale code, the names of the files in `locales/` ("fr-FR").
+    #[serde(flatten)]
+    pub others: BTreeMap<String, String>,
 }
 
 impl Text {
-    fn shown(&self, turkish: bool) -> &str {
-        if turkish { &self.tr } else { &self.en }
+    /// The text in the language `lang` (a code as `Lang::code` gives it), in English when it was not written in it.
+    fn shown(&self, lang: &str) -> &str {
+        if lang == "tr" { &self.tr } else { self.others.get(lang).unwrap_or(&self.en) }
     }
 }
 
@@ -328,7 +335,7 @@ fn open_notes(version: String) {
 
 /// The page of the tab (`scroll`: the tab's scroll handle).
 pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
-    let turkish = crate::i18n::is_tr();
+    let lang = crate::i18n::active().code();
     let current = core_of(&running_version());
     let since = *SINCE.lock().unwrap_or_else(|e| e.into_inner());
     let all = releases();
@@ -343,9 +350,9 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
 
     let mut parts: Vec<AnyElement> = Vec::new();
     if let Some(newest) = shown.first() {
-        parts.push(hero(p, newest, turkish));
+        parts.push(hero(p, newest, lang));
         for (i, card) in newest.cards.iter().enumerate() {
-            parts.push(card_view(p, i, card, turkish));
+            parts.push(card_view(p, i, card, lang));
         }
     }
     let mut column = v_flex().w_full().max_w(px(760.)).px_6().pt_8().pb_10().gap_4();
@@ -355,7 +362,7 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
     if shown.len() > 1 {
         column = column.child(div().pt_4().px_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(t!("Aradaki sürümlerde de")));
         for (i, release) in shown.iter().skip(1).enumerate() {
-            column = column.child(older_release(p, i, release, turkish));
+            column = column.child(older_release(p, i, release, lang));
         }
     }
     if let Some(newest) = shown.first() {
@@ -393,7 +400,7 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
 }
 
 /// The top: the version, the title and the subtitle on a wash of the accent colour. The one striking part of the page.
-fn hero(p: &Palette, release: &Release, turkish: bool) -> AnyElement {
+fn hero(p: &Palette, release: &Release, lang: &str) -> AnyElement {
     let (strong, faint) = if p.dark { (0.30, 0.05) } else { (0.22, 0.04) };
     v_flex()
         .w_full()
@@ -411,21 +418,21 @@ fn hero(p: &Palette, release: &Release, turkish: bool) -> AnyElement {
                 .child(Icon::new(L::Sparkles).size(icon::MD).text_color(p.accent))
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.accent).child(format!("rustyfiles {}", release.version))),
         )
-        .child(div().text_3xl().font_weight(FontWeight::BOLD).whitespace_normal().child(release.title.shown(turkish).to_string()))
-        .child(div().text_base().text_color(p.text_secondary).whitespace_normal().child(release.subtitle.shown(turkish).to_string()))
+        .child(div().text_3xl().font_weight(FontWeight::BOLD).whitespace_normal().child(release.title.shown(lang).to_string()))
+        .child(div().text_base().text_color(p.text_secondary).whitespace_normal().child(release.subtitle.shown(lang).to_string()))
         .into_any_element()
 }
 
 /// One highlight: its picture where it has one, its icon on an accent tile, its words, and the button to its setting where it has one.
-fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElement {
+fn card_view(p: &Palette, index: usize, card: &Card, lang: &str) -> AnyElement {
     let place = card.action.as_deref().and_then(action_place).filter(|pl| pl.sub.is_none_or(crate::settings_nav::on_this_system));
     let icon = icon_named(&card.icon).unwrap_or(L::Sparkles);
     let words = v_flex()
         .flex_1()
         .min_w_0()
         .gap_1()
-        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(card.title.shown(turkish).to_string()))
-        .child(div().text_sm().text_color(p.text_secondary).whitespace_normal().child(card.text.shown(turkish).to_string()))
+        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(card.title.shown(lang).to_string()))
+        .child(div().text_sm().text_color(p.text_secondary).whitespace_normal().child(card.text.shown(lang).to_string()))
         .when_some(place, |d, place| {
             d.child(h_flex().pt_2().child(crate::settings_view::button(("whats-new-open", index), p, t!("Bu ayarı aç"), move |_, cx| {
                 // (deferred: this click runs inside the window's update, which Settings' own window update cannot nest in)
@@ -472,7 +479,7 @@ fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElemen
 }
 
 /// A skipped version's page, smaller: its title and a line for each of its cards.
-fn older_release(p: &Palette, index: usize, release: &Release, turkish: bool) -> AnyElement {
+fn older_release(p: &Palette, index: usize, release: &Release, lang: &str) -> AnyElement {
     let rows = release.cards.iter().map(|card| {
         h_flex()
             .gap_3()
@@ -484,8 +491,8 @@ fn older_release(p: &Palette, index: usize, release: &Release, turkish: bool) ->
                     .min_w_0()
                     .text_sm()
                     .whitespace_normal()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(card.title.shown(turkish).to_string()))
-                    .child(div().text_xs().text_color(p.text_secondary).child(card.text.shown(turkish).to_string())),
+                    .child(div().font_weight(FontWeight::MEDIUM).child(card.title.shown(lang).to_string()))
+                    .child(div().text_xs().text_color(p.text_secondary).child(card.text.shown(lang).to_string())),
             )
     });
     v_flex()
@@ -497,7 +504,7 @@ fn older_release(p: &Palette, index: usize, release: &Release, turkish: bool) ->
         .rounded(theme::RADIUS)
         .border_1()
         .border_color(p.border)
-        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {}", release.version, release.title.shown(turkish))))
+        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {}", release.version, release.title.shown(lang))))
         .children(rows)
         .into_any_element()
 }
@@ -505,13 +512,13 @@ fn older_release(p: &Palette, index: usize, release: &Release, turkish: bool) ->
 #[cfg(test)]
 mod tests {
     // Explicit imports keep GPUI's test attribute from shadowing #[test].
-    use super::{FILES, ITEM_MS, NEW_INSTALL_MS, PICTURES, PICTURE_H, PICTURE_MAX_BYTES, PICTURE_W, Release, TOTAL_MS, Text, Decision, action_place, core_of, decide, entrance, icon_named, is_existing_install, pages, releases};
+    use super::{BTreeMap, FILES, ITEM_MS, NEW_INSTALL_MS, PICTURES, PICTURE_H, PICTURE_MAX_BYTES, PICTURE_W, Release, TOTAL_MS, Text, Decision, action_place, core_of, decide, entrance, icon_named, is_existing_install, pages, releases};
 
     fn page(version: &str) -> Release {
         Release {
             version: version.into(),
-            title: Text { en: "t".into(), tr: "t".into() },
-            subtitle: Text { en: "s".into(), tr: "s".into() },
+            title: Text { en: "t".into(), tr: "t".into(), others: BTreeMap::new() },
+            subtitle: Text { en: "s".into(), tr: "s".into(), others: BTreeMap::new() },
             cards: Vec::new(),
         }
     }
@@ -654,6 +661,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A language beside English and Turkish is optional, but a page that has it has it everywhere.
+    #[test]
+    fn another_language_is_a_known_one_and_covers_its_whole_page() {
+        for r in releases() {
+            let texts: Vec<&Text> = [&r.title, &r.subtitle].into_iter().chain(r.cards.iter().flat_map(|c| [&c.title, &c.text])).collect();
+            let codes: std::collections::BTreeSet<&String> = texts.iter().flat_map(|t| t.others.keys()).collect();
+            for code in codes {
+                assert_eq!(crate::i18n::Lang::from_code(code).code(), code.as_str(), "{}: '{code}' is not the code of a file in locales/", r.version);
+                for t in &texts {
+                    assert!(t.others.get(code).is_some_and(|x| !x.trim().is_empty()), "{}: '{}' has no {code} text", r.version, t.en);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_is_shown_in_its_language_and_in_english_without_one() {
+        let text: Text = toml::from_str("en = \"New\"\ntr = \"Yeni\"\nfr-FR = \"Nouveau\"").unwrap();
+        assert_eq!(["en", "tr", "fr-FR", "de-DE", "en-GB"].map(|lang| text.shown(lang)), ["New", "Yeni", "Nouveau", "New", "New"]);
     }
 
     #[test]

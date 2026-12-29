@@ -173,11 +173,11 @@ final class ItemDisplay {
     }
 
     /// Standard macOS folders that carry system icons (Desktop, Downloads, Movies, etc.) without
-    /// setting custom-icon extended attributes (issue 2343).
+    /// setting custom-icon extended attributes (issues 2343, 7164).
     nonisolated private static let standardFolderPaths: Set<String> = {
         let home = NSHomeDirectory()
-        let homeSubs = ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Movies", "Public", "Library", "Applications"]
-        return Set([home, "/Applications", "/Library", "/System", "/Users"] + homeSubs.map { "\(home)/\($0)" })
+        let homeSubs = ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Movies", "Public", "Library", "Applications", "Developer", "Sites"]
+        return Set([home, "/Applications", "/Applications/Utilities", "/Library", "/System", "/System/Library", "/Users"] + homeSubs.map { "\(home)/\($0)" })
     }()
 
     /// Finder marks a folder with an icon of its own in its attributes: the custom-icon flag of
@@ -214,7 +214,7 @@ final class ItemDisplay {
 
     /// Files show their size; folders leave the cell empty (Windows offers "Calculate size" there).
     func size(_ item: FileItem) -> String {
-        item.isDir ? "" : formatSize(bytes: item.size)
+        item.isDir || item.unread ? "" : formatSize(bytes: item.size)
     }
 
     /// Recent times as rf-core words them ("5 min ago", "3 d ago"); older ones in the system's

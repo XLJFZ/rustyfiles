@@ -18,7 +18,7 @@ use std::io::{Read, Seek, SeekFrom};
 use crate::{Error, Result};
 
 /// `moov` larger than this is refused (a two-hour film's is a few MB).
-const MOOV_MAX: u64 = 256 << 20;
+pub(crate) const MOOV_MAX: u64 = 256 << 20;
 /// Samples per track at most (a day of 240 fps video is 21 million).
 const SAMPLES_MAX: usize = 50_000_000;
 
@@ -646,7 +646,7 @@ impl<'a> Cur<'a> {
 }
 
 /// The child boxes of a box's payload, as (type, payload).
-fn children(b: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
+pub(crate) fn children(b: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
     let mut out = Vec::new();
     let mut c = Cur::new(b);
     while c.left() >= 8 {
@@ -665,7 +665,7 @@ fn children(b: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
     Ok(out)
 }
 
-fn child<'a>(boxes: &[([u8; 4], &'a [u8])], kind: &[u8; 4]) -> Option<&'a [u8]> {
+pub(crate) fn child<'a>(boxes: &[([u8; 4], &'a [u8])], kind: &[u8; 4]) -> Option<&'a [u8]> {
     boxes.iter().find(|(k, _)| k == kind).map(|(_, b)| *b)
 }
 

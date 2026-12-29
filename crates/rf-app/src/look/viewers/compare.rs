@@ -1,4 +1,4 @@
-//! Two files side by side (Space on two selected files): text and code line by line with their
+//! Two files side by side (Space on two selected files): photos with linked zoom and pan, text and code line by line with their
 //! differences, other files as bytes from the first byte that differs. Everything is read and
 //! compared off the UI thread.
 
@@ -20,6 +20,9 @@ use crate::look::config::LookSettings;
 use crate::look::viewer::{Prepared, Probe, Viewer, looks_like_text};
 use crate::t;
 use crate::theme::{self, Palette};
+
+mod photo_zoom;
+use photo_zoom::{PhotoLayout, PhotoZoom};
 
 /// Texts are compared line by line up to this size each; bigger files are compared as bytes.
 const TEXT_MAX: u64 = 16 << 20;
@@ -143,6 +146,7 @@ struct Bytes {
 }
 
 enum State {
+    Photos([Arc<RenderImage>; 2]),
     Loading,
     Failed(String),
     Text(Box<Texts>),
@@ -151,6 +155,7 @@ enum State {
 
 /// What the background work hands back.
 enum Loaded {
+    Photos([Arc<RenderImage>; 2]),
     Failed(String),
     Text(Box<Texts>),
     Bytes(Box<Bytes>),
@@ -163,6 +168,9 @@ pub struct CompareView {
     /// Tells the background work that its result is no longer wanted (the window moved on).
     cancelled: Arc<AtomicBool>,
     _task: Option<Task<()>>,
+    photo_zoom: PhotoZoom,
+    photo_areas: [Rc<Cell<Option<Bounds<Pixels>>>>; 2],
+    photo_drag: Option<(usize, Point<Pixels>)>,
     // text
     scroll: UniformListScrollHandle,
     byte_scroll: UniformListScrollHandle,
@@ -177,7 +185,11 @@ impl CompareView {
     /// (also made by rustyfiles' preview pane for two selected files, issue 1915)
     pub(crate) fn new(left: PathBuf, right: PathBuf, cx: &mut Context<Self>) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
-        cx.on_release(|v: &mut Self, _| v.cancelled.store(true, Ordering::Relaxed)).detach();
+        cx.on_release(|v: &mut Self, cx| {
+            v.cancelled.store(true, Ordering::Relaxed);
+            v.release_photos(cx);
+        })
+        .detach();
         let (l, r, c) = (left.clone(), right.clone(), cancelled.clone());
         let work = cx.background_spawn(async move { load(&l, &r, &c) });
         let task = cx.spawn(async move |this, cx| {
@@ -190,6 +202,9 @@ impl CompareView {
             state: State::Loading,
             cancelled,
             _task: Some(task),
+            photo_zoom: PhotoZoom::default(),
+            photo_areas: Default::default(),
+            photo_drag: None,
             scroll: UniformListScrollHandle::new(),
             byte_scroll: UniformListScrollHandle::new(),
             hunk: None,
@@ -211,9 +226,118 @@ impl CompareView {
                 }
                 State::Text(t)
             }
+            Loaded::Photos(pair) => State::Photos(pair),
             Loaded::Bytes(b) => State::Bytes(b),
         };
         cx.notify();
+    }
+
+    fn release_photos(&mut self, cx: &mut App) {
+        if let State::Photos(pair) = std::mem::replace(&mut self.state, State::Loading) {
+            for img in pair {
+                cx.drop_image(img, None);
+            }
+        }
+    }
+
+    fn compare_bytes(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state, State::Photos(_)) {
+            return;
+        }
+        self.release_photos(cx);
+        let (l, r, c) = (self.left.clone(), self.right.clone(), self.cancelled.clone());
+        let work = cx.background_spawn(async move { load_bytes(&l, &r, &c) });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let loaded = work.await;
+            let _ = this.update(cx, |v, cx| v.loaded(loaded, cx));
+        }));
+        cx.notify();
+    }
+
+    fn photo_layout(&self, side: usize, window: &Window) -> Option<(Bounds<Pixels>, PhotoLayout)> {
+        let State::Photos(pair) = &self.state else { return None };
+        let bounds = self.photo_areas[side].get()?;
+        let area = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+        if area[0] <= 0. || area[1] <= 0. {
+            return None;
+        }
+        let photo = pair[side].size(0);
+        let layout = self.photo_zoom.layout([photo.width.0 as f32, photo.height.0 as f32], area, window.scale_factor());
+        Some((bounds, layout))
+    }
+
+    fn render_photo(&self, side: usize, path: &Path, photo: &Arc<RenderImage>, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let bounds_cell = self.photo_areas[side].clone();
+        let zoom = self.photo_zoom;
+        let photo = photo.clone();
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(bar(p).child(div().min_w_0().truncate().child(super::file_name(path))))
+            .child(
+                div().id(("cmp-photo", side)).relative().flex_1().min_h_0().w_full().overflow_hidden()
+                    .on_scroll(cx.listener(move |v, ev: &ScrollEvent, window, cx| {
+                        // (the wheel held and moved is no zoom)
+                        if rf_ui::wheel_pan::sending() {
+                            return;
+                        }
+                        let notches = match ev.delta {
+                            ScrollDelta::Pixels(p) => f32::from(p.y) / 100.,
+                            ScrollDelta::Lines(l) => l.y / 3.,
+                        };
+                        if notches == 0. {
+                            return;
+                        }
+                        if let Some((bounds, layout)) = v.photo_layout(side, window) {
+                            let cursor = ev.position - bounds.origin;
+                            if v.photo_zoom.wheel(&layout, [f32::from(cursor.x), f32::from(cursor.y)], notches) {
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+                        if ev.click_count == 2 {
+                            v.photo_drag = None;
+                            if let Some((bounds, layout)) = v.photo_layout(side, window) {
+                                let cursor = ev.position - bounds.origin;
+                                v.photo_zoom.toggle_native(&layout, [f32::from(cursor.x), f32::from(cursor.y)]);
+                                cx.notify();
+                            }
+                        } else {
+                            v.photo_drag = Some((side, ev.position));
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(canvas(
+                        move |bounds, _, _| bounds_cell.set(Some(bounds)),
+                        move |bounds, _, window, _| {
+                            let dims = photo.size(0);
+                            let area = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+                            let layout = zoom.layout([dims.width.0 as f32, dims.height.0 as f32], area, window.scale_factor());
+                            let image_bounds = Bounds::new(
+                                bounds.origin + point(px(layout.offset[0]), px(layout.offset[1])),
+                                size(px(layout.size[0]), px(layout.size[1])),
+                            );
+                            let _ = window.paint_image(bounds, image_bounds, Corners::default(), photo, 0, false);
+                        },
+                    ).absolute().inset_0().size_full()),
+            )
+    }
+
+    fn pan_photos(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        let Some((side, previous)) = self.photo_drag.take() else { return };
+        if ev.pressed_button == Some(MouseButton::Left) {
+            self.photo_drag = Some((side, ev.position));
+            if let Some((_, layout)) = self.photo_layout(side, window) {
+                let delta = ev.position - previous;
+                if self.photo_zoom.pan(&layout, [f32::from(delta.x), f32::from(delta.y)]) {
+                    cx.notify();
+                }
+            }
+        }
     }
 
     /// An arrow key. Every arrow is taken: in rustyfiles it would move the list's selection, and
@@ -310,6 +434,16 @@ fn kind_of(probe: &Probe) -> Kind {
     if size <= TEXT_MAX && looks_like_text(&probe.head) { Kind::Text } else { Kind::Bytes }
 }
 
+// A mixed pair still gets the normal comparison. Decode in order so only one
+// full-size input is in memory at a time and a change of selection can stop the second.
+fn photo_pair<T>(paths: [&Path; 2], cancelled: &AtomicBool, decode: impl Fn(&Path) -> Option<T>) -> Option<[T; 2]> {
+    if !paths.iter().all(|p| super::image::EXTENSIONS.contains(&Probe::ext_of(p).as_str())) {
+        return None;
+    }
+    let read = |p: &Path| if cancelled.load(Ordering::Relaxed) { None } else { decode(p) };
+    Some([read(paths[0])?, read(paths[1])?])
+}
+
 /// Reads and compares the two files (the background executor). `None` when given up.
 fn load(left: &Path, right: &Path, cancelled: &AtomicBool) -> Option<Loaded> {
     let (pl, pr) = (Probe::read(left), Probe::read(right));
@@ -320,6 +454,16 @@ fn load(left: &Path, right: &Path, cancelled: &AtomicBool) -> Option<Loaded> {
         if !p.exists {
             return Some(Loaded::Failed(format!("{}: {}", super::file_name(&p.path), t!("dosya yok"))));
         }
+    }
+    let photos = photo_pair([left, right], cancelled, |path| {
+        let frame = rf_win::look::decode::comparison_picture(path, 2048)?;
+        super::image::render_image_owned(frame)
+    });
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    if let Some(pair) = photos {
+        return Some(Loaded::Photos(pair));
     }
     let r = match (kind_of(&pl), kind_of(&pr)) {
         (Kind::Text, Kind::Text) => load_text(left, right, cancelled),
@@ -638,7 +782,8 @@ impl CompareView {
                     .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
                         let d = ev.delta.pixel_delta(row_h);
                         let sideways = if ev.modifiers.shift { f32::from(d.y) } else { f32::from(d.x) };
-                        if sideways != 0.0 {
+                        // (the wheel held and moved down says a trace of sideways, see `rf_ui::wheel_pan`)
+                        if sideways.abs() > 0.01 {
                             this.hoff = (this.hoff - sideways).clamp(0.0, max_off);
                             cx.notify();
                             cx.stop_propagation();
@@ -731,6 +876,33 @@ impl Render for CompareView {
                 .child(div().text_sm().text_color(p.text_secondary).child(t!("Karşılaştırılıyor…")))
                 .into_any_element(),
             State::Failed(e) => div().size_full().p_4().bg(p.content_bg).text_color(p.danger).child(e.clone()).into_any_element(),
+            State::Photos([a, b]) => {
+                v_flex()
+                    .size_full()
+                    .bg(p.content_bg)
+                    .text_color(p.text)
+                    .child(
+                        h_flex().id("cmp-photos").flex_1().min_h_0().w_full()
+                            .on_mouse_move(cx.listener(|v, ev, window, cx| v.pan_photos(ev, window, cx)))
+                            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.photo_drag = None))
+                            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.photo_drag = None))
+                            .child(self.render_photo(0, &self.left, a, &p, cx))
+                            .child(div().w(px(1.)).h_full().flex_shrink_0().bg(p.divider))
+                            .child(self.render_photo(1, &self.right, b, &p, cx)),
+                    )
+                    .child(
+                        bar(&p).justify_end()
+                            .when(self.photo_zoom.at_native_size(), |bar| {
+                                bar.child(div().mr_auto().min_w_0().truncate().child(t!("%100 (önizleme pikselleri)")))
+                            })
+                            .child(
+                            div().id("cmp-bytes").rounded(theme::RADIUS_SM).px_2().py_1().hover(|s| s.bg(p.hover))
+                                .child(t!("Baytları karşılaştır"))
+                                .on_click(cx.listener(|v, _, _, cx| v.compare_bytes(cx))),
+                        ),
+                    )
+                    .into_any_element()
+            }
             State::Text(_) => self.render_text(&p, cx),
             State::Bytes(_) => self.render_bytes(&p, cx),
         }
@@ -740,6 +912,22 @@ impl Render for CompareView {
 #[cfg(test)]
 mod tests {
     use super::{hex_row, shown_line};
+
+    #[test]
+    fn photos_need_two_decodable_images_in_selection_order() {
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = AtomicBool::new(false);
+        let (a, b) = (Path::new("second.JPG"), Path::new("first.nef"));
+        assert_eq!(super::photo_pair([a, b], &stop, |p| Some(p.to_owned())), Some([a.to_owned(), b.to_owned()]));
+        assert_eq!(super::photo_pair([a, Path::new("notes.txt")], &stop, |_| panic!()), None::<[(); 2]>);
+        assert!(super::photo_pair([a, b], &stop, |p| (p == a).then_some(())).is_none());
+        assert!(super::photo_pair([a, b], &stop, |p| {
+            assert_eq!(p, a);
+            stop.store(true, Ordering::Relaxed);
+            Some(())
+        }).is_none());
+    }
 
     #[test]
     fn hex_rows_mark_the_bytes_that_differ() {

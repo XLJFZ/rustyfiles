@@ -1,4 +1,4 @@
-//! A bookmarks bar as browsers have one, under the address bar (Settings › Appearance › "Bookmarks bar", issue 694). A bookmark is a folder or a file of this PC, or a web address; bookmarks can be grouped in folders, which open
+//! A bookmarks bar as browsers have one, under the address bar (Settings › Appearance › "Bookmarks bar", issue 694). A bookmark is a folder or a file of this PC, a tag, or a web address; bookmarks can be grouped in folders, which open
 //! as menus. The bar is kept in `bookmarks.json` beside `settings.toml`, and it is imported from and exported to the Netscape bookmark
 //! file that browsers write (Chrome, Edge, Firefox) and that Clover, the tabs-for-Explorer extension, wrote too.
 
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Bookmark {
-    /// A folder or a file (a path), or a web address.
+    /// A folder or a file (a path), a tag ([`tag_id`]), or a web address.
     Link { name: String, target: String },
     /// A group of bookmarks: a menu on the bar.
     Folder { name: String, children: Vec<Bookmark> },
@@ -29,9 +29,22 @@ impl Bookmark {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
         Bookmark::Link { name, target: path.to_string_lossy().into_owned() }
     }
+
+    /// The bookmark of a tag (issue 2549), under the name the tag is kept by (`crate::i18n::td` shows it in the interface's language).
+    pub fn for_tag(tag: &rf_core::tags::TagDef) -> Self {
+        Bookmark::Link { name: tag.name.clone(), target: format!("tag:{}", tag.id) }
+    }
 }
 
-/// Where a link leads: a path of this PC, or (`None`) a web address for the browser.
+/// The tag a link leads to, by its number, which a renamed tag keeps: `tag:3`.
+///
+/// WHY a link and not a kind of its own: an older version takes a file with a kind it does not know for a damaged one, sets it aside
+/// and starts with an empty bar.
+pub fn tag_id(target: &str) -> Option<u32> {
+    target.trim().strip_prefix("tag:")?.parse().ok()
+}
+
+/// Where a link leads: a path of this PC, or (`None`) a tag ([`tag_id`]) or a web address for the browser.
 pub fn local_path(target: &str) -> Option<PathBuf> {
     let t = target.trim();
     let b = t.as_bytes();
@@ -249,6 +262,36 @@ fn followed(items: &mut [Bookmark], pairs: &[(PathBuf, PathBuf)]) -> bool {
                 *target = new.to_string_lossy().into_owned();
                 changed = true;
             }
+        }
+    }
+    changed
+}
+
+/// The bookmarks of tag `id` follow it: renamed from `old` to `new`, or deleted (`None`), which takes them off the bar.
+pub fn follow_tag(cx: &mut App, id: u32, old: &str, new: Option<&str>) {
+    ensure_loaded(cx);
+    if is_loading(cx) || tag_followed(&mut cx.global::<Bookmarks>().items.to_vec(), id, old, new) {
+        let (old, new) = (old.to_string(), new.map(str::to_string));
+        update(cx, move |items| {
+            tag_followed(items, id, &old, new.as_deref());
+        });
+    }
+}
+
+/// [`follow_tag`] on the list itself. Whether any did. A name of the user's own stays, as in [`followed`].
+fn tag_followed(items: &mut Vec<Bookmark>, id: u32, old: &str, new: Option<&str>) -> bool {
+    let of_tag = |target: &str| tag_id(target) == Some(id);
+    let before = items.len();
+    items.retain(|b| new.is_some() || !matches!(b, Bookmark::Link { target, .. } if of_tag(target)));
+    let mut changed = items.len() != before;
+    for item in items {
+        match (item, new) {
+            (Bookmark::Folder { children, .. }, _) => changed |= tag_followed(children, id, old, new),
+            (Bookmark::Link { name, target }, Some(new)) if of_tag(target) && *name == old && old != new => {
+                *name = new.to_string();
+                changed = true;
+            }
+            _ => {}
         }
     }
     changed
@@ -599,6 +642,34 @@ mod tests {
         assert!(!super::followed(&mut items, &[(at("x"), at("y"))]), "nothing of it is a bookmark");
         assert!(super::followed(&mut items, &[(at("a"), at("b")), (at("b"), at("a"))]));
         assert_eq!(items, [link("b", at("b")), link("Mine", at("a")), web, group(vec![link("in", at("b/in"))]), link("ab", at("ab"))]);
+    }
+
+    #[test]
+    fn the_bookmark_of_a_tag_follows_it_and_keeps_a_name_of_the_users_own() {
+        let tag = |name: &str, id| Bookmark::for_tag(&rf_core::tags::TagDef { id, name: name.into(), color: 0 });
+        let own = Bookmark::Link { name: "Mine".into(), target: "tag:3".into() };
+        let path = Bookmark::Link { name: "Work".into(), target: r"C:\Work".into() };
+        let group = |children| Bookmark::Folder { name: "Work".into(), children };
+        let mut items = vec![tag("Work", 3), own.clone(), path.clone(), tag("Work", 30), group(vec![tag("Work", 3)])];
+        assert!(!super::tag_followed(&mut items, 4, "Work", Some("Job")), "no bookmark of that tag");
+        assert!(super::tag_followed(&mut items, 3, "Work", Some("Job")));
+        assert_eq!(items, [tag("Job", 3), own, path.clone(), tag("Work", 30), group(vec![tag("Job", 3)])]);
+        // deleted: its bookmarks go, whatever they are called
+        assert!(super::tag_followed(&mut items, 3, "Job", None));
+        assert_eq!(items, [path, tag("Work", 30), group(vec![])]);
+    }
+
+    #[test]
+    fn the_bookmark_of_a_tag_is_a_link_that_older_versions_can_read() {
+        let tag = Bookmark::for_tag(&rf_core::tags::TagDef { id: 3, name: "R&D".into(), color: 0 });
+        assert_eq!(serde_json::to_string(&tag).unwrap(), r#"{"kind":"link","name":"R&D","target":"tag:3"}"#);
+        assert_eq!(super::tag_id("tag:3"), Some(3));
+        for other in ["tag:", "tag:red", "https://example.com/tag:3", r"C:\tag"] {
+            assert_eq!(super::tag_id(other), None, "{other}");
+        }
+        assert_eq!(super::local_path("tag:3"), None);
+        // and it comes back from an exported file as it was
+        assert_eq!(parse_html(&to_html(std::slice::from_ref(&tag))), [tag]);
     }
 
     #[test]
